@@ -41,6 +41,58 @@ use super::*;
 use xcr_wire_protocol::discovery_wire::{
     HolePunchPlan as WireHolePunchPlan, derive_hole_punch_nonce,
 };
+use xcr_wire_protocol::p2p::{MAX_HOLE_PUNCH_RELAY_PAYLOAD_BYTES, P2pMessage};
+
+/// Duration of one minute-slot bucket for legacy deterministic hole-punch nonces (`60` s).
+pub const HOLE_PUNCH_NONCE_SLOT_SECS: u64 = 60;
+/// Domain tag for minute-slot hole-punch session nonces shared across introducer and NAT pair.
+pub const HOLE_PUNCH_SLOT_NONCE_DOMAIN: &str = "XCR.HOLE_PUNCH.SESSION_NONCE.V1";
+
+/// Default per-peer circuit-relay bandwidth quota (`64 KiB/s`) for symmetric-NAT forwarding
+/// (`[S3-10]`).
+pub const DEFAULT_CIRCUIT_BYTES_PER_PEER_PER_SEC: usize = 64 * 1024;
+/// Default per-peer circuit-relay packet rate cap (`64` datagrams/s, `[S3-10]`).
+pub const DEFAULT_CIRCUIT_PACKETS_PER_PEER_PER_SEC: u32 = 64;
+/// Default aggregate circuit-relay bandwidth cap across all peers (`4 MiB/s`, `[S3-10]`).
+pub const DEFAULT_CIRCUIT_GLOBAL_BYTES_PER_SEC: usize = 4 * 1024 * 1024;
+
+/// Derives the deterministic minute-slot hole-punch nonce for `(introducer, peer_a, peer_b,
+/// minute_slot)` with canonical peer-pair ordering so both NATted peers derive the exact same
+/// 64-bit nonce.
+#[must_use]
+pub fn derive_slot_hole_punch_nonce(
+    introducer: &Address,
+    peer_a: &Address,
+    peer_b: &Address,
+    minute_slot: u64,
+) -> u64 {
+    let (lo, hi) = if peer_a.0 <= peer_b.0 {
+        (&peer_a.0, &peer_b.0)
+    } else {
+        (&peer_b.0, &peer_a.0)
+    };
+    let hash = xcr_crypto::domain_hash(
+        HOLE_PUNCH_SLOT_NONCE_DOMAIN,
+        &[introducer.as_bytes(), lo, hi, &minute_slot.to_le_bytes()],
+    );
+    u64::from_le_bytes(hash.0[..8].try_into().expect("8-byte slice"))
+}
+
+/// Returns BOTH the current and previous minute-slot nonces `[slot, slot.saturating_sub(1)]`
+/// eliminating the `:59 -> :00` minute-boundary nonce race (`[S3-10]`).
+#[must_use]
+pub fn active_slot_hole_punch_nonces(
+    introducer: &Address,
+    peer_a: &Address,
+    peer_b: &Address,
+    unix_secs: u64,
+) -> [u64; 2] {
+    let slot = unix_secs / HOLE_PUNCH_NONCE_SLOT_SECS;
+    [
+        derive_slot_hole_punch_nonce(introducer, peer_a, peer_b, slot),
+        derive_slot_hole_punch_nonce(introducer, peer_a, peer_b, slot.saturating_sub(1)),
+    ]
+}
 
 /// Coordinated 2-packet UDP hole-punch instruction sent by a common public introducer to each
 /// home-NAT peer:
@@ -65,6 +117,8 @@ pub(super) fn is_valid_hole_punch_target(addr: &SocketAddr) -> bool {
 
 impl HolePunchPlan {
     pub const DEFAULT_PROBE_PACKETS: u8 = WireHolePunchPlan::DEFAULT_PROBE_PACKETS;
+    /// Recommended staggered burst size (`3` probes) for reliable home-NAT hole-punching (`[S3-10]`).
+    pub const DEFAULT_STAGGERED_PROBES: u8 = 3;
     pub const MAX_PROBE_PACKETS: u8 = WireHolePunchPlan::MAX_PROBE_PACKETS;
     pub const DEFAULT_RETRY_SPACING_MS: u16 = WireHolePunchPlan::DEFAULT_RETRY_SPACING_MS;
 
@@ -139,6 +193,41 @@ impl HolePunchPlan {
         WireHolePunchPlan::verify_probe_payload(payload, local_address, expected_session_nonce)
     }
 
+    /// Verifies an incoming 53-byte `XCPP` probe against ANY nonce in `accepted_nonces` (e.g.
+    /// `[current_slot_nonce, prev_slot_nonce]`), failing closed if `accepted_nonces` is empty
+    /// (`[S3-10]`).
+    #[must_use]
+    pub fn verify_probe_payload_with_nonces(
+        payload: &[u8],
+        local_address: &Address,
+        accepted_nonces: &[u64],
+    ) -> Option<(Address, u64, u8)> {
+        for &nonce in accepted_nonces {
+            if let Some(verified) =
+                WireHolePunchPlan::verify_probe_payload(payload, local_address, Some(nonce))
+            {
+                return Some(verified);
+            }
+        }
+        None
+    }
+
+    /// Verifies an incoming 53-byte `XCPP` probe across BOTH the current and previous 60-second
+    /// nonce slots `[slot - 1, slot]` so probes sent across a `:59 -> :00` minute rollover or
+    /// slight NTP clock skew always succeed (`[S3-10]`).
+    #[must_use]
+    pub fn verify_probe_payload_for_slot_window(
+        payload: &[u8],
+        local_address: &Address,
+        introducer: &Address,
+        remote_peer: &Address,
+        unix_secs: u64,
+    ) -> Option<(Address, u64, u8)> {
+        let nonces =
+            active_slot_hole_punch_nonces(introducer, local_address, remote_peer, unix_secs);
+        Self::verify_probe_payload_with_nonces(payload, local_address, &nonces)
+    }
+
     /// Executes the UDP punch burst (`2..=8` packets) over `endpoint` (`ChannelTag::P2pHandshake`).
     pub fn execute_punch(
         &self,
@@ -185,14 +274,65 @@ impl RegisteredNatPeer {
 /// Maximum peers tracked concurrently by [`HolePunchRelay`].
 pub const MAX_HOLE_PUNCH_RELAY_PEERS: usize = 4_096;
 
-/// Rendezvous coordinator hosted implicitly by any public peer to introduce two home-NAT peers
-/// whose [`NatDetector`] classifications support direct UDP hole-punching (`EndpointIndependentCone`
-/// or `PublicDirect`).
+/// Reason [`HolePunchRelay::handle_relay_message`] declined a hole-punch or circuit-relay request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelayDenyReason {
+    /// Message was not a `P2pMessage::HolePunchRelay` or `initiator` did not match the
+    /// authenticated session sender.
+    InvalidSenderOrMessage,
+    /// Sender attempted to relay to itself.
+    SelfTarget,
+    /// Either initiator or target is not currently registered on this relay.
+    UnknownPeer,
+    /// Payload exceeded [`MAX_HOLE_PUNCH_RELAY_PAYLOAD_BYTES`] (`2,048` B) or was empty for circuit data.
+    InvalidPayloadSize,
+    /// Per-peer or global circuit-relay bandwidth/packet quota exceeded (`[S3-10]`).
+    QuotaExceeded,
+    /// Direct hole-punch requested (`is_circuit_data = false`), but at least one peer has an
+    /// unpunchable `SymmetricNatRelayRequired` or `Unknown` topology (use `is_circuit_data = true`).
+    NotDirectlyPunchable,
+}
+
+/// Routing decision produced by [`HolePunchRelay::handle_relay_message`] for the caller (`xcr-node`)
+/// to forward over its active encrypted P2P sessions (`[S3-10]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RelayForwardAction {
+    /// Coordinate a simultaneous direct UDP hole punch between `initiator` and `target`.
+    HolePunchCoordinate {
+        to_initiator: (SocketAddr, Box<P2pMessage>),
+        to_target: (SocketAddr, Box<P2pMessage>),
+    },
+    /// Forward a bounded symmetric-NAT circuit-relayed datagram (`is_circuit_data = true`) to `to_addr`.
+    ForwardCircuitData {
+        to_addr: SocketAddr,
+        message: Box<P2pMessage>,
+    },
+    /// Request refused (quota exceeded, unknown peer, spoofing, or oversized payload).
+    Denied(RelayDenyReason),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CircuitQuotaWindow {
+    window_start: Instant,
+    bytes: usize,
+    packets: u32,
+}
+
+/// Rendezvous & symmetric-NAT circuit-relay coordinator hosted implicitly by any public peer to:
+/// 1. Introduce two home-NAT peers whose [`NatDetector`] classifications support direct UDP
+///    hole-punching (`EndpointIndependentCone` or `PublicDirect`), AND
+/// 2. Forward bounded symmetric-NAT circuit-relay datagrams (`P2pMessage::HolePunchRelay {
+///    is_circuit_data: true }`) under strict per-peer and global bandwidth/packet quotas (`[S3-10]`).
 pub struct HolePunchRelay {
     pub(super) peers: BTreeMap<[u8; 32], RegisteredNatPeer>,
     pub(super) relay_salt: [u8; 32],
     pub(super) next_counter: u64,
     pub(super) next_order: u64,
+    per_peer_bytes_per_sec: usize,
+    per_peer_packets_per_sec: u32,
+    global_bytes_per_sec: usize,
+    peer_quotas: BTreeMap<[u8; 32], CircuitQuotaWindow>,
+    global_quota: Option<(Instant, usize)>,
 }
 
 impl Default for HolePunchRelay {
@@ -206,6 +346,21 @@ impl HolePunchRelay {
 
     #[must_use]
     pub fn new() -> Self {
+        Self::with_circuit_quotas(
+            DEFAULT_CIRCUIT_BYTES_PER_PEER_PER_SEC,
+            DEFAULT_CIRCUIT_PACKETS_PER_PEER_PER_SEC,
+            DEFAULT_CIRCUIT_GLOBAL_BYTES_PER_SEC,
+        )
+    }
+
+    /// Constructs a [`HolePunchRelay`] with explicit per-peer and global 1-second circuit-relay
+    /// bandwidth/packet quotas (`[S3-10]`).
+    #[must_use]
+    pub fn with_circuit_quotas(
+        per_peer_bytes_per_sec: usize,
+        per_peer_packets_per_sec: u32,
+        global_bytes_per_sec: usize,
+    ) -> Self {
         let mut relay_salt = [0u8; 32];
         os_random_fill(&mut relay_salt);
         Self {
@@ -213,6 +368,11 @@ impl HolePunchRelay {
             relay_salt,
             next_counter: 1,
             next_order: 1,
+            per_peer_bytes_per_sec,
+            per_peer_packets_per_sec,
+            global_bytes_per_sec,
+            peer_quotas: BTreeMap::new(),
+            global_quota: None,
         }
     }
 
@@ -220,6 +380,200 @@ impl HolePunchRelay {
     #[must_use]
     pub fn peer_count(&self) -> usize {
         self.peers.len()
+    }
+
+    /// Removes a disconnected peer from the relay registry and clears its quota state.
+    pub fn unregister_peer(&mut self, addr: &Address) {
+        self.peers.remove(&addr.0);
+        self.peer_quotas.remove(&addr.0);
+    }
+
+    /// Returns the registered session socket address for `addr` (whether public, cone NAT, or
+    /// symmetric NAT), usable for delivering circuit-relayed frames (`[S3-10]`).
+    #[must_use]
+    pub fn registered_socket(&self, addr: &Address) -> Option<SocketAddr> {
+        self.peers
+            .get(&addr.0)
+            .map(|entry| entry.descriptor.socket_addr)
+    }
+
+    /// Helper constructing a bounded `P2pMessage::HolePunchRelay { is_circuit_data: true }`
+    /// envelope for symmetric-NAT circuit forwarding (`[S3-10]`).
+    #[must_use]
+    pub fn build_circuit_data_message(
+        session_nonce: u64,
+        initiator: Address,
+        target: Address,
+        initiator_addr: SocketAddr,
+        payload: Vec<u8>,
+    ) -> Option<P2pMessage> {
+        if payload.is_empty() || payload.len() > MAX_HOLE_PUNCH_RELAY_PAYLOAD_BYTES {
+            return None;
+        }
+        Some(P2pMessage::HolePunchRelay {
+            session_nonce,
+            initiator,
+            target,
+            initiator_addr: crate::canonical_peer_addr(initiator_addr),
+            is_circuit_data: true,
+            payload,
+        })
+    }
+
+    fn consume_circuit_quota(&mut self, sender: &Address, bytes: usize, now: Instant) -> bool {
+        if self.per_peer_bytes_per_sec == 0
+            || self.per_peer_packets_per_sec == 0
+            || self.global_bytes_per_sec == 0
+        {
+            return false;
+        }
+        let one_sec = Duration::from_secs(1);
+
+        // 1. Check & update global 1-second bandwidth window.
+        let global_used = match self.global_quota {
+            Some((start, used)) if now.saturating_duration_since(start) < one_sec => used,
+            _ => 0,
+        };
+        if global_used.saturating_add(bytes) > self.global_bytes_per_sec {
+            return false;
+        }
+
+        // 2. Check per-peer 1-second byte & packet window.
+        if !self.peer_quotas.contains_key(&sender.0) && self.peer_quotas.len() >= Self::MAX_PEERS {
+            self.peer_quotas
+                .retain(|_, w| now.saturating_duration_since(w.window_start) < one_sec);
+            if self.peer_quotas.len() >= Self::MAX_PEERS
+                && let Some(oldest) = self
+                    .peer_quotas
+                    .iter()
+                    .min_by_key(|(_, w)| w.window_start)
+                    .map(|(k, _)| *k)
+            {
+                self.peer_quotas.remove(&oldest);
+            }
+        }
+        let peer_win = self
+            .peer_quotas
+            .entry(sender.0)
+            .or_insert(CircuitQuotaWindow {
+                window_start: now,
+                bytes: 0,
+                packets: 0,
+            });
+        if now.saturating_duration_since(peer_win.window_start) >= one_sec {
+            peer_win.window_start = now;
+            peer_win.bytes = 0;
+            peer_win.packets = 0;
+        }
+        if peer_win.bytes.saturating_add(bytes) > self.per_peer_bytes_per_sec
+            || peer_win.packets.saturating_add(1) > self.per_peer_packets_per_sec
+        {
+            return false;
+        }
+
+        // Commit both per-peer and global quota usage.
+        peer_win.bytes = peer_win.bytes.saturating_add(bytes);
+        peer_win.packets = peer_win.packets.saturating_add(1);
+        match &mut self.global_quota {
+            Some((start, used)) if now.saturating_duration_since(*start) < one_sec => {
+                *used = used.saturating_add(bytes);
+            }
+            slot => {
+                *slot = Some((now, bytes));
+            }
+        }
+        true
+    }
+
+    /// Processes an inbound authenticated [`P2pMessage::HolePunchRelay`] from
+    /// `(authenticated_sender, sender_socket)` (`[S3-10]`):
+    /// - When `is_circuit_data == false`: coordinates direct UDP hole-punching between two
+    ///   registered cone/public peers with a fresh cryptographic `session_nonce` (eliminating
+    ///   minute-boundary races!).
+    /// - When `is_circuit_data == true`: forwards a bounded (`<= 2,048` B) symmetric-NAT circuit
+    ///   datagram to `target`'s registered session socket under strict per-peer & global quotas.
+    pub fn handle_relay_message(
+        &mut self,
+        authenticated_sender: Address,
+        sender_socket: SocketAddr,
+        msg: &P2pMessage,
+        now: Instant,
+    ) -> RelayForwardAction {
+        let P2pMessage::HolePunchRelay {
+            session_nonce,
+            initiator,
+            target,
+            is_circuit_data,
+            payload,
+            ..
+        } = msg
+        else {
+            return RelayForwardAction::Denied(RelayDenyReason::InvalidSenderOrMessage);
+        };
+        if *initiator != authenticated_sender {
+            return RelayForwardAction::Denied(RelayDenyReason::InvalidSenderOrMessage);
+        }
+        if target == initiator {
+            return RelayForwardAction::Denied(RelayDenyReason::SelfTarget);
+        }
+        if payload.len() > MAX_HOLE_PUNCH_RELAY_PAYLOAD_BYTES {
+            return RelayForwardAction::Denied(RelayDenyReason::InvalidPayloadSize);
+        }
+
+        if *is_circuit_data {
+            if payload.is_empty() {
+                return RelayForwardAction::Denied(RelayDenyReason::InvalidPayloadSize);
+            }
+            let Some(target_entry) = self.peers.get(&target.0) else {
+                return RelayForwardAction::Denied(RelayDenyReason::UnknownPeer);
+            };
+            let to_addr = target_entry.descriptor.socket_addr;
+            if !self.consume_circuit_quota(&authenticated_sender, payload.len(), now) {
+                return RelayForwardAction::Denied(RelayDenyReason::QuotaExceeded);
+            }
+            return RelayForwardAction::ForwardCircuitData {
+                to_addr,
+                message: Box::new(P2pMessage::HolePunchRelay {
+                    session_nonce: *session_nonce,
+                    initiator: authenticated_sender,
+                    target: *target,
+                    initiator_addr: crate::canonical_peer_addr(sender_socket),
+                    is_circuit_data: true,
+                    payload: payload.clone(),
+                }),
+            };
+        }
+
+        // Direct hole-punch coordination (`is_circuit_data == false`).
+        if !self.peers.contains_key(&authenticated_sender.0) || !self.peers.contains_key(&target.0)
+        {
+            return RelayForwardAction::Denied(RelayDenyReason::UnknownPeer);
+        }
+        let Some((plan_a, plan_b)) = self.coordinate_pair(&authenticated_sender, target) else {
+            return RelayForwardAction::Denied(RelayDenyReason::NotDirectlyPunchable);
+        };
+        let init_sock = self.peers[&authenticated_sender.0].descriptor.socket_addr;
+        let targ_sock = self.peers[&target.0].descriptor.socket_addr;
+        let to_initiator = P2pMessage::HolePunchRelay {
+            session_nonce: plan_a.session_nonce,
+            initiator: authenticated_sender,
+            target: *target,
+            initiator_addr: plan_a.target_external_addr,
+            is_circuit_data: false,
+            payload: plan_a.encode(),
+        };
+        let to_target = P2pMessage::HolePunchRelay {
+            session_nonce: plan_b.session_nonce,
+            initiator: authenticated_sender,
+            target: *target,
+            initiator_addr: plan_b.target_external_addr,
+            is_circuit_data: false,
+            payload: plan_b.encode(),
+        };
+        RelayForwardAction::HolePunchCoordinate {
+            to_initiator: (init_sock, Box::new(to_initiator)),
+            to_target: (targ_sock, Box::new(to_target)),
+        }
     }
 
     /// Registers or updates a connected peer's descriptor and classified [`NatTopology`].

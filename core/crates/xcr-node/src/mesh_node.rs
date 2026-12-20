@@ -50,7 +50,7 @@
 //! `gossip_outbox`, `dandelion_relay`, `snapshot_server`, `state_sync_client`, `sync_handlers`) and client requests (`client_rpc` and the
 //! `rpc_*` and `stealth_*` modules).
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::io::{self, Write};
 use std::net::SocketAddr;
@@ -162,7 +162,6 @@ mod vote_batch_signer;
 
 use alt_transports::AltTransportManager;
 use anchors::*;
-use client_rpc::*;
 use commits::*;
 use contract_routing::*;
 pub use data_folder::*;
@@ -197,6 +196,51 @@ fn lock_or_recover<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// commitment and the length of the chain handed with it.
 type SyncSnapshotKey = (EpochId, xcr_primitives::StateCommitment, usize);
 
+/// Cached verified PoNC share metadata for the active epoch (`[S3-02]`), preventing redundant
+/// 2-MiB PoNC VM re-execution across gossip hops and seal proposal verification.
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub(super) struct VerifiedShareEntry {
+    pub(super) epoch: EpochId,
+    pub(super) epoch_seed: Hash32,
+    pub(super) share: ComputeShare,
+    pub(super) author_pubkey: PublicKey,
+    pub(super) reward_pubkey: PublicKey,
+    pub(super) difficulty_q8: u32,
+    pub(super) weight_base_q8: u32,
+}
+
+/// Bounded OMR (Oblivious Message Retrieval) detection hint entry (`[S5-E2]`, `[E-07]`).
+#[derive(Clone, Debug)]
+pub(super) struct OmrHintEntry {
+    pub(super) clue_key_bytes: Vec<u8>,
+    pub(super) from_epoch: u64,
+    pub(super) max_matches: u16,
+    #[allow(dead_code)]
+    pub(super) fee: Amount,
+    #[allow(dead_code)]
+    pub(super) registered_at_epoch: u64,
+}
+
+pub(super) const MAX_OMR_HINTS: usize = 1_024;
+
+/// Maximum verified PoNC shares cached per epoch (`[S3-02]`).
+pub(super) const MAX_VERIFIED_SHARE_CACHE: usize = 4_096;
+/// Maximum verified seal share bodies cached per epoch (`[S3-02]`).
+pub(super) const MAX_VERIFIED_SEAL_CACHE: usize = 8;
+/// Maximum multi-hop FastPay `QuorumVoteRequest` relay hops (`[S3-02]`).
+pub(super) const FAST_PAY_MAX_RELAY_HOPS: u8 = 4;
+/// High bit marking a relayed multi-hop `QuorumVoteRequest` ID (distinct from `POOL_REQUEST_BIT = 1 << 63`).
+pub(super) const RELAY_VOTE_REQUEST_BIT: u64 = 1 << 62;
+/// Bit shift packing remaining multi-hop FastPay TTL (`0..=7`) inside a relayed `request_id`.
+pub(super) const RELAY_TTL_SHIFT: u32 = 59;
+pub(super) const RELAY_TTL_MASK: u64 = 0x7 << RELAY_TTL_SHIFT;
+/// Hard per-tick send cap in `reconcile_and_retry` (eliminating `4,096 × 2,048 = 8.39M`-send
+/// storms, `[S3-06]`).
+pub(super) const MAX_RECONCILE_SENDS_PER_TICK: usize = 256;
+/// Hard per-tx peer target cap in `reconcile_and_retry` (`[S3-06]`).
+pub(super) const MAX_RECONCILE_TARGETS_PER_TX: usize = 8;
+
 /// Everything the mesh node's event loop works on, owned by the loop (`NodeState::step`).
 struct NodeState {
     active_epoch: EpochId,
@@ -213,6 +257,21 @@ struct NodeState {
     boot_instant: Instant,
     bp_pool: BulletproofVerifierPool,
     btc_proof_rx: Option<mpsc::Receiver<BitcoinGenesisChainProof>>,
+    /// Cooperative cancellation flag terminating the background Bitcoin header poller once
+    /// unlocked or on node shutdown (`[CRIT-5]`).
+    btc_poll_stop: Arc<AtomicBool>,
+    /// Verified Bitcoin 6th-confirmation unlock Unix timestamp persisted in `genesis_unlock_unix.txt`
+    /// (`[LB-2]`).
+    btc_genesis_unlock_unix: Option<u64>,
+    /// Automatic midnight cutover flag (`TestnetBeta` -> `Mainnet` at `MAINNET_GENESIS_UNIX`,
+    /// `[CRIT-1]`).
+    auto_cutover_to_mainnet: bool,
+    /// Maximum hot accounts retained in RAM before cold eviction to `DiskStateStore` (`[S2-EXIST-2]`).
+    max_hot_accounts: usize,
+    /// Autonomous horizontal address-prefix shard-splitting controller (`1..=65_536` shards).
+    shard_controller: xcr_consensus::sharding::ShardSplitController,
+    /// Active shard owned by this node (`0` at genesis until `shard_controller` splits).
+    active_shard_id: u16,
     bundle_sent_to: BTreeSet<SocketAddr>,
     cfg: MeshPeerConfig,
     /// The network every signature this node checks or makes is bound to, from `cfg.network`.
@@ -226,6 +285,11 @@ struct NodeState {
     dial_failures: BTreeMap<SocketAddr, (u32, Instant)>,
     cookie_requested_at: BTreeMap<SocketAddr, Instant>,
     discovered_candidates: DiscoveredCandidatePool,
+    /// Eclipse-hardened `new`/`tried` candidate reservoir pool (`/24` IPv4 / `/56` IPv6, `[S3-13]`).
+    eclipse_pool: xcr_p2p::EclipseSafeCandidatePool,
+    /// Bounded OMR detection hint registry (`SubmitOmrHint` / `FetchOmrDigest`, tags `251`/`252`).
+    omr_hints: BTreeMap<Hash32, OmrHintEntry>,
+    omr_hint_order: VecDeque<Hash32>,
     endpoint: DatagramEndpoint,
     endurance_pool: SecurityEndurancePool,
     epoch_start_tx_count: usize,
@@ -340,6 +404,10 @@ struct NodeState {
     standby_locked: bool,
     stark_pool: PoolStarkVerifierPool,
     stealth_announcements: BTreeMap<Address, StealthAnnouncement>,
+    /// FIFO/LRU order for bounded `MAX_HOT_STEALTH_CACHE` RAM eviction (`[S2-CRIT-2]`).
+    stealth_hot_order: VecDeque<Address>,
+    /// Unbounded disk-indexed stealth log (`stealth_outputs_v2.bin` + 16-byte `stealth_headers.idx`).
+    stealth_log: stealth_store::StealthIndexedLog,
     stealth_dir_order: VecDeque<Hash32>,
     stealth_directory: BTreeMap<Hash32, Vec<u8>>,
     stealth_disk_dirty: bool,
@@ -361,6 +429,42 @@ struct NodeState {
     unsettled_fee_bits: i128,
     validator_bundles: BTreeMap<Address, HybridKeyBundle>,
     verified_cache: BTreeMap<Hash32, ([u8; 32], Hash32)>,
+    /// Bounded per-epoch cache of PoNC shares already verified once (`[S3-02]`).
+    verified_shares_cache: HashMap<Hash32, VerifiedShareEntry>,
+    /// Inbound `GossipShare` IDs currently being verified off-loop in `CryptoVerifyPool`.
+    in_flight_ponc_shares: BTreeSet<Hash32>,
+    /// Bounded per-epoch cache of verified `SealProposal` share sets (`[S3-02]`).
+    verified_seal_cache: BTreeMap<(EpochId, Hash32, Hash32), VerifiedSeal>,
+    /// Iterative Kademlia lookup driver for O(log N) committee discovery (`[S3-02]`, `[S3-09]`).
+    kademlia_driver: xcr_p2p::KademliaQueryDriver,
+    /// Local Kademlia store for cryptographically signed `PeerEndpointRecord`s (`[S3-02]`).
+    endpoint_store: xcr_p2p::PeerEndpointStore,
+    /// Resolved committee member signed endpoints for direct committee mesh dialing (`[S3-02]`).
+    committee_endpoints: BTreeMap<Address, xcr_p2p::PeerEndpointRecord>,
+    /// Monotonic sequence number for local signed `PeerEndpointRecord` publications.
+    endpoint_publish_seq: u64,
+    /// Last time this node published its signed `PeerEndpointRecord`.
+    last_endpoint_publish: Option<Instant>,
+    /// Last Kademlia routing-table liveness prune timestamp.
+    last_kademlia_prune: Option<Instant>,
+    /// Per-bucket Kademlia refresh timestamps.
+    kademlia_bucket_refreshed: [Option<Instant>; 256],
+    /// Last time this node polled missing committee endpoints via Kademlia.
+    last_committee_lookup: Instant,
+    /// Symmetric-NAT hole-punch & circuit-relay coordinator (`[S3-09]`, `[S3-10]`).
+    hole_punch_relay: xcr_p2p::HolePunchRelay,
+    /// Multi-hop FastPay dedup table (`tx_id -> (forwarded_at, best_ttl_forwarded)`, `[S3-02]`).
+    forwarded_vote_requests: BTreeMap<Hash32, (Instant, u8)>,
+    /// Multi-hop FastPay return routes (`relay_req_id -> (origin_peer, origin_req_id, created_at)`).
+    relayed_vote_origins: BTreeMap<u64, (SocketAddr, u64, Instant)>,
+    /// Round-robin cursor across `pending_votes` inside `reconcile_and_retry` (`[S3-06]`).
+    reconcile_retry_cursor: usize,
+    /// Diagnostic count of packets emitted by the most recent `reconcile_and_retry` tick (`[S3-06]`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    reconcile_sends_last_tick: usize,
+    /// Finalized FastPay receipts waiting for the current 25 ms WAL group-commit `fsync` before
+    /// being sent to clients (`[S3-05]`: zero un-fsynced receipts, 1 fsync per batch!).
+    pending_durable_receipts: Vec<(SocketAddr, NodeRpcResponse)>,
     vote_cache: VerifiedVoteCache,
     /// Per-(peer, tx) cooldown on re-signing quorum votes for already-finalized active txs (`M-4`).
     vote_reissue_guard: BTreeMap<(SocketAddr, Hash32), Instant>,
@@ -375,33 +479,318 @@ impl NodeState {
         u64::try_from(self.boot_instant.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    /// Returns active committee member sessions (excluding `exclude`), falling back to a bounded
-    /// epidemic subset of sessions only when no committee member session is mapped (`C-2`).
+    /// Returns whether this node holds direct authenticated sessions with at least a supermajority
+    /// (`>= ceil(2/3 * committee_size)`, counting self if on committee) of the active committee.
+    pub(super) fn has_direct_committee_supermajority(&self) -> bool {
+        let Some(comm) = &self.committee else {
+            return false;
+        };
+        let comm_len = comm.members().len();
+        if comm_len == 0 {
+            return false;
+        }
+        let self_in = usize::from(comm.get_member(&self.local_address).is_some());
+        if comm_len == 1 {
+            return self_in == 1;
+        }
+        let needed_total = (comm_len * 2).div_ceil(3);
+        let needed_remote = needed_total.saturating_sub(self_in);
+        let direct_remote = self
+            .sessions
+            .values()
+            .filter(|peer| peer.hello.is_some() && comm.get_member(&peer.address).is_some())
+            .count();
+        direct_remote >= needed_remote
+    }
+
+    /// Returns active committee member sessions (excluding `exclude`), skipping epidemic fallback
+    /// **ONLY** once direct authenticated committee sessions reach supermajority (`>= ceil(2/3 *
+    /// committee_size)`, `[S3-02]`). Whenever direct committee connectivity is below supermajority
+    /// (including `1` connected committee peer out of `64`), returns ALL connected committee peers
+    /// PLUS a deduplicated bounded epidemic fanout so consensus and FastPay never stall!
     pub(super) fn committee_or_mesh_targets(
         &mut self,
         exclude: Option<SocketAddr>,
     ) -> Vec<SocketAddr> {
+        let mut targets: Vec<SocketAddr> = Vec::new();
+        let mut have_supermajority = false;
         if let Some(comm) = &self.committee {
-            let comm_targets: Vec<SocketAddr> = self
-                .sessions
-                .iter()
-                .filter(|&(&sock, peer)| {
-                    Some(sock) != exclude
-                        && peer.hello.is_some()
-                        && comm.get_member(&peer.address).is_some()
-                })
-                .map(|(&sock, _)| sock)
-                .collect();
-            if !comm_targets.is_empty() {
-                return comm_targets;
+            let comm_len = comm.members().len();
+            let self_in = usize::from(comm.get_member(&self.local_address).is_some());
+            let needed_remote = if comm_len <= 1 {
+                usize::from(self_in == 0)
+            } else {
+                (comm_len * 2).div_ceil(3).saturating_sub(self_in)
+            };
+            let mut total_direct_comm = 0usize;
+            for (&sock, peer) in &self.sessions {
+                if peer.hello.is_some() && comm.get_member(&peer.address).is_some() {
+                    total_direct_comm += 1;
+                    if Some(sock) != exclude {
+                        targets.push(sock);
+                    }
+                }
             }
+            have_supermajority = comm_len > 0 && total_direct_comm >= needed_remote;
         }
-        select_epidemic_targets(
+        if have_supermajority {
+            return targets;
+        }
+        let fallback = select_epidemic_targets(
             &self.sessions,
             exclude,
             EPIDEMIC_GOSSIP_FANOUT,
             &mut self.gossip_outbox.broadcast_cursor,
-        )
+        );
+        for sock in fallback {
+            if !targets.contains(&sock) {
+                targets.push(sock);
+            }
+        }
+        targets
+    }
+
+    /// Synchronizes priority receive & reassembly queue protection on `self.endpoint` with the
+    /// currently connected active (and trailing) committee member sockets (`[S3-02]`, `[S3-14]`).
+    pub(super) fn sync_committee_transport_priority(&mut self) {
+        let comm_socks: Vec<SocketAddr> = self
+            .sessions
+            .iter()
+            .filter(|(_, peer)| {
+                self.committee
+                    .as_ref()
+                    .is_some_and(|c| c.get_member(&peer.address).is_some())
+                    || self
+                        .committee_history
+                        .back()
+                        .is_some_and(|c| c.get_member(&peer.address).is_some())
+            })
+            .map(|(&sock, _)| sock)
+            .collect();
+        self.endpoint.set_committee_peers(comm_socks);
+    }
+
+    /// Clears epoch-scoped PoNC share and seal verification caches on epoch transition (`[S3-02]`).
+    pub(super) fn clear_epoch_verify_caches(&mut self) {
+        self.verified_shares_cache.clear();
+        self.in_flight_ponc_shares.clear();
+        self.verified_seal_cache.clear();
+    }
+
+    /// Records a verified PoNC share in the bounded per-epoch cache (`[S3-02]`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_verified_share(
+        &mut self,
+        epoch: EpochId,
+        epoch_seed: Hash32,
+        share: &ComputeShare,
+        author_pubkey: PublicKey,
+        reward_pubkey: PublicKey,
+        difficulty_q8: u32,
+        weight_base_q8: u32,
+    ) {
+        if epoch != self.active_epoch {
+            return;
+        }
+        if !self.verified_shares_cache.contains_key(&share.id)
+            && self.verified_shares_cache.len() >= MAX_VERIFIED_SHARE_CACHE
+        {
+            // Keep shares currently resident in `self.share_dag` and evict non-DAG entries first.
+            let live_ids: BTreeSet<Hash32> = self.share_dag.shares().iter().map(|s| s.id).collect();
+            self.verified_shares_cache
+                .retain(|id, _| live_ids.contains(id));
+            if self.verified_shares_cache.len() >= MAX_VERIFIED_SHARE_CACHE {
+                return;
+            }
+        }
+        self.verified_shares_cache.insert(
+            share.id,
+            VerifiedShareEntry {
+                epoch,
+                epoch_seed,
+                share: share.clone(),
+                author_pubkey,
+                reward_pubkey,
+                difficulty_q8,
+                weight_base_q8,
+            },
+        );
+    }
+
+    /// Evicts stale `validator_bundles` beyond the trailing active/recent window while keeping
+    /// local, active committee, `committee_history`, `seal_chain.bundles`, and active `share_meta`
+    /// members pinned (`[S2-HIGH-2]`).
+    pub(super) fn prune_validator_bundles(&mut self) {
+        if self.validator_bundles.len() <= MAX_VALIDATOR_BUNDLES {
+            return;
+        }
+        let mut keep: BTreeSet<Address> = BTreeSet::new();
+        keep.insert(self.local_address);
+        if let Some(c) = &self.committee {
+            for m in c.members() {
+                keep.insert(m.address);
+            }
+        }
+        for c in &self.committee_history {
+            for m in c.members() {
+                keep.insert(m.address);
+            }
+        }
+        for addr in self.seal_chain.bundles.keys() {
+            keep.insert(*addr);
+        }
+        for addr in self.share_meta.keys() {
+            keep.insert(*addr);
+        }
+        for peer in self.sessions.values() {
+            keep.insert(peer.address);
+        }
+        self.validator_bundles.retain(|addr, _| keep.contains(addr));
+    }
+
+    /// Attempts to satisfy `verify_seal_shares_with_decay` in `O(|shares|)` microseconds without
+    /// re-executing 2-MiB PoNC VMs when every share is already verified in `self.share_dag` +
+    /// `self.verified_shares_cache`, or when this exact `(epoch, seal_id, shares_digest)` was
+    /// already verified (`[S3-02]`). Falls back to full `verify_seal_shares_with_decay` on miss
+    /// and caches the result.
+    pub(super) fn verify_seal_shares_cached(
+        &mut self,
+        sealing_epoch: EpochId,
+        seal_id: Hash32,
+        shares: &[(ComputeShare, PublicKey, PublicKey)],
+        max_silence: u64,
+    ) -> io::Result<VerifiedSeal> {
+        let mut id_bytes = Vec::with_capacity(shares.len() * 32 + 16);
+        id_bytes.extend_from_slice(&sealing_epoch.0.to_le_bytes());
+        id_bytes.extend_from_slice(&max_silence.to_le_bytes());
+        for (sh, val_pk, rew_pk) in shares {
+            id_bytes.extend_from_slice(sh.id.as_bytes());
+            id_bytes.extend_from_slice(val_pk.merkle_root.as_bytes());
+            id_bytes.extend_from_slice(rew_pk.merkle_root.as_bytes());
+        }
+        let shares_digest = domain_hash("XCR.SEAL.SHARES_CACHE_KEY.V1", &[&id_bytes]);
+        let cache_key = (sealing_epoch, seal_id, shares_digest);
+        if let Some(hit) = self.verified_seal_cache.get(&cache_key) {
+            return Ok(VerifiedSeal {
+                dag: hit.dag.clone(),
+                directory: hit.directory.clone(),
+                reward_pks: hit.reward_pks.clone(),
+            });
+        }
+
+        // Fast O(|shares|) zero-VM path: if `shares` matches our already-verified local
+        // `self.share_dag` with identical epoch/seed/difficulty parameters, clone the verified DAG
+        // directly instead of re-running up to 512 2-MiB PoNC VMs!
+        if sealing_epoch == self.active_epoch
+            && shares.len() == self.share_dag.shares().len()
+            && !shares.is_empty()
+            && self.share_dag.epoch == sealing_epoch
+            && self.share_dag.epoch_seed == self.active_epoch_seed
+        {
+            let r_sealing = self.rules.rules_at(sealing_epoch);
+            let max_k = max_silence.min(64);
+            let base_q8 = derive_epoch_difficulty_q8(r_sealing, &self.last_seal_shares);
+            let effective_q8 =
+                derive_decayed_difficulty_q8(r_sealing, &self.last_seal_shares, max_k);
+            if self.share_dag.weight_base_q8 == base_q8
+                && self.share_dag.min_difficulty_q8 == effective_q8
+            {
+                let dag_by_id: HashMap<Hash32, &ComputeShare> =
+                    self.share_dag.shares().iter().map(|s| (s.id, s)).collect();
+                let mut seen_ids = BTreeSet::new();
+                let mut all_match = true;
+                let mut keys_named: BTreeMap<Address, PublicKey> = BTreeMap::new();
+                let mut directory = Vec::with_capacity(shares.len());
+                let mut voting_authors = BTreeSet::new();
+                let mut reward_pks = BTreeMap::new();
+                for (sh, val_pk, rew_pk) in shares {
+                    if !seen_ids.insert(sh.id)
+                        || sh.epoch != sealing_epoch
+                        || val_pk.to_address() != sh.author
+                        || !xcr_epoch_kernel::epoch::share_reward_key_allowed(
+                            r_sealing, sh, val_pk, rew_pk,
+                        )
+                        || keys_named
+                            .insert(sh.author, *rew_pk)
+                            .is_some_and(|prev| prev != *rew_pk)
+                    {
+                        all_match = false;
+                        break;
+                    }
+                    let Some(&dag_sh) = dag_by_id.get(&sh.id) else {
+                        all_match = false;
+                        break;
+                    };
+                    if dag_sh != sh {
+                        all_match = false;
+                        break;
+                    }
+                    if !matches!(sh.work, WorkProof::EdgeRelay { .. })
+                        && voting_authors.insert(sh.author)
+                    {
+                        directory.push((sh.author, *val_pk, 165u16));
+                    }
+                    reward_pks.insert(sh.author, *rew_pk);
+                }
+                if all_match {
+                    directory.sort_by_key(|(addr, _, _)| *addr);
+                    let verified = VerifiedSeal {
+                        dag: self.share_dag.clone(),
+                        directory,
+                        reward_pks,
+                    };
+                    if self.verified_seal_cache.len() >= MAX_VERIFIED_SEAL_CACHE
+                        && let Some(oldest) = self.verified_seal_cache.keys().next().cloned()
+                    {
+                        self.verified_seal_cache.remove(&oldest);
+                    }
+                    self.verified_seal_cache.insert(
+                        cache_key,
+                        VerifiedSeal {
+                            dag: verified.dag.clone(),
+                            directory: verified.directory.clone(),
+                            reward_pks: verified.reward_pks.clone(),
+                        },
+                    );
+                    return Ok(verified);
+                }
+            }
+        }
+
+        let verified = verify_seal_shares_with_decay(
+            &self.rules,
+            sealing_epoch,
+            &self.active_epoch_seed,
+            &self.last_seal_shares,
+            shares,
+            max_silence,
+        )?;
+        // Populate per-share cache and proposal cache so repeated rounds/relays hit in O(1).
+        for (sh, val_pk, rew_pk) in shares {
+            self.record_verified_share(
+                sealing_epoch,
+                self.active_epoch_seed,
+                sh,
+                *val_pk,
+                *rew_pk,
+                verified.dag.min_difficulty_q8,
+                verified.dag.weight_base_q8,
+            );
+        }
+        if self.verified_seal_cache.len() >= MAX_VERIFIED_SEAL_CACHE
+            && let Some(oldest) = self.verified_seal_cache.keys().next().cloned()
+        {
+            self.verified_seal_cache.remove(&oldest);
+        }
+        self.verified_seal_cache.insert(
+            cache_key,
+            VerifiedSeal {
+                dag: verified.dag.clone(),
+                directory: verified.directory.clone(),
+                reward_pks: verified.reward_pks.clone(),
+            },
+        );
+        Ok(verified)
     }
 
     /// Routes a committee consensus message (`SealProposal`, `SealVote`, `SealCommit`, BFT DAG
@@ -528,12 +917,19 @@ impl NodeState {
     }
 }
 
+impl Drop for NodeState {
+    fn drop(&mut self) {
+        self.btc_poll_stop.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Whether the event loop keeps going after a step.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Flow {
     Continue,
     Stop,
     UpgradeRestart(PathBuf),
+    MainnetCutover,
 }
 
 include!("mesh_node/mesh_component_lines.rs");
@@ -568,6 +964,8 @@ mod pool_spend_attack_tests;
 mod pool_spend_tests;
 #[cfg(test)]
 mod reward_binding_tests;
+#[cfg(test)]
+mod scale_and_hardening_tests;
 #[cfg(test)]
 mod seal_chain_store_tests;
 #[cfg(test)]

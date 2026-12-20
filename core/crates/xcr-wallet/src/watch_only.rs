@@ -40,7 +40,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 
 use xcr_crypto::domain_hash;
-use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, StealthOutputRecordV3};
+use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::{Address, Amount, EpochId, Hash32};
 use xcr_sdk::{WatchOnlyDescriptor, WatchedStealthReceipt};
 use xcr_state::{StateLeaf, verify_account_inclusion_proof};
@@ -48,6 +48,7 @@ use xcr_state::{StateLeaf, verify_account_inclusion_proof};
 use crate::node_rpc::{
     DEFAULT_RPC_TIMEOUT, cli_get_status, enforce_monotonic_root_pin, node_ip_class, rpc_call,
 };
+use crate::stealth::{StealthScanOptions, stream_stealth_outputs_since};
 use crate::wallet_file::{WalletFile, cli_network, load_wallet_seed};
 
 /// Aggregated read-only treasury audit report across an `Account` and its unspent private stealth
@@ -211,18 +212,45 @@ fn verify_remote_watch_balance(
     Ok((balance, nonce))
 }
 
-fn fetch_watched_stealth_records(node_addr: SocketAddr) -> io::Result<Vec<StealthOutputRecordV3>> {
-    crate::stealth::fetch_stealth_outputs_from_seq(node_addr, 0, DEFAULT_RPC_TIMEOUT)
-        .map(|(outputs, _)| outputs)
+/// Streams stealth announcements page-by-page (`O(1)` RAM, zero 16.77M truncation; `[S5-E3]`)
+/// and collects ONLY outputs matching `desc`.
+fn scan_watched_stealth_outputs_streaming(
+    desc: &WatchOnlyDescriptor,
+    node_addr: SocketAddr,
+    options: &StealthScanOptions,
+) -> io::Result<Vec<WatchedStealthReceipt>> {
+    let mut owned = Vec::new();
+    let mut seen_addrs = std::collections::HashSet::new();
+    stream_stealth_outputs_since(node_addr, 0, options, DEFAULT_RPC_TIMEOUT, |batch| {
+        let recs: Vec<xcr_sdk::AnnouncedStealthRecord> =
+            batch.iter().map(|(_, rec)| rec.clone()).collect();
+        for item in desc.scan_watched_outputs(&recs) {
+            if seen_addrs.insert(item.one_time_address) {
+                owned.push(item);
+            }
+        }
+        Ok(())
+    })?;
+    Ok(owned)
 }
 
 /// Loads `watch_file`, queries the watched `Account` balance (enforcing Merkle `LightAccountProof`
-/// verification when talking to a remote non-loopback RPC node), fetches all announced V3 stealth
-/// outputs via [`xcr_p2p::fetch_all_stealth_outputs_v3`], decrypts owned memos, and computes
-/// `total_balance = account_balance + unspent_stealth_balance`.
+/// verification when talking to a remote non-loopback RPC node), streams announced stealth
+/// outputs page-by-page via compact headers (`[S5-E3]`, constant RAM), decrypts owned memos, and
+/// computes `total_balance = account_balance + unspent_stealth_balance`.
 pub fn cli_watch_audit_report(
     watch_file: &Path,
     node_addr: SocketAddr,
+) -> io::Result<WatchAuditReport> {
+    cli_watch_audit_report_with_options(watch_file, node_addr, &StealthScanOptions::default())
+}
+
+/// [`cli_watch_audit_report`] with explicit [`StealthScanOptions`] (birthday epoch / view-tag
+/// filtering; `[S5-E3]`).
+pub fn cli_watch_audit_report_with_options(
+    watch_file: &Path,
+    node_addr: SocketAddr,
+    options: &StealthScanOptions,
 ) -> io::Result<WatchAuditReport> {
     let desc = WatchOnlyDescriptor::load_watch_file(watch_file)?;
     let (account_found, mut account_balance, mut account_nonce) = match rpc_call(
@@ -265,8 +293,7 @@ pub fn cli_watch_audit_report(
         account_nonce = verified_nonce;
     }
 
-    let announced: Vec<xcr_sdk::AnnouncedStealthRecord> = fetch_watched_stealth_records(node_addr)?;
-    let stealth_outputs = desc.scan_watched_outputs(&announced);
+    let stealth_outputs = scan_watched_stealth_outputs_streaming(&desc, node_addr, options)?;
 
     let mut unspent_stealth_balance = Amount::ZERO;
     for item in &stealth_outputs {
@@ -492,8 +519,27 @@ mod tests {
                             daily_limit: DEFAULT_ACCOUNT_DAILY_LIMIT,
                         }
                     }
-                    NodeRpcRequest::GetStealthOutputsSince { from_seq, .. } => {
-                        let all = [(
+                    NodeRpcRequest::GetStealthHeadersSince { since_seq, .. } => {
+                        let all = [xcr_p2p::rpc::CompactStealthHeaderWire {
+                            seq: 0,
+                            view_tag: stealth_out.view_tag,
+                            pq_view_tag: stealth_out.view_tag,
+                            epoch_hint: 5,
+                            short_digest: [
+                                stealth_out.one_time_address.0[0],
+                                stealth_out.one_time_address.0[1],
+                            ],
+                        }];
+                        let start = (since_seq as usize).min(all.len());
+                        NodeRpcResponse::StealthHeadersSince {
+                            headers: all[start..].to_vec(),
+                            next_seq: all.len() as u64,
+                            total_seq: all.len() as u64,
+                            has_more: false,
+                        }
+                    }
+                    NodeRpcRequest::GetStealthAnnouncementsBySeq { seqs } => {
+                        let rec = (
                             stealth_out.one_time_address,
                             Amount::from_credits(45).unwrap(),
                             stealth_out.ephemeral_pub,
@@ -502,14 +548,13 @@ mod tests {
                             stealth_out.kem_ciphertext.clone(),
                             stealth_out.janus_tag,
                             stealth_out.out_ciphertext.clone(),
-                        )];
-                        let start = (from_seq as usize).min(all.len());
-                        NodeRpcResponse::StealthOutputsSince {
-                            outputs: all[start..].to_vec(),
-                            next_seq: all.len() as u64,
-                            total_seq: all.len() as u64,
-                            has_more: false,
-                        }
+                        );
+                        let records = seqs
+                            .into_iter()
+                            .filter(|&s| s == 0)
+                            .map(|s| (s, rec.clone()))
+                            .collect();
+                        NodeRpcResponse::StealthAnnouncementsBySeq { records }
                     }
                     other => panic!("unexpected RPC request: {other:?}"),
                 };

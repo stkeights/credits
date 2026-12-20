@@ -84,6 +84,16 @@ impl NodeState {
         if self.runs_alone() {
             return true;
         }
+        if self.cfg.network.min_genesis_open_secs() > 0
+            && xcr_epoch_kernel::seal_chain::validate_genesis_open_window(
+                self.cfg.network,
+                current_unix_secs(),
+                self.btc_genesis_unlock_unix,
+            )
+            .is_err()
+        {
+            return false;
+        }
         self.epoch_started_at.elapsed()
             >= self.cfg.epoch_interval
                 + Duration::from_secs(xcr_epoch_kernel::genesis_turn_delay_secs(rank))
@@ -122,6 +132,15 @@ impl NodeState {
             _ => return Ok(()),
         };
         let time_unix = current_unix_secs();
+        if xcr_epoch_kernel::seal_chain::validate_genesis_open_window(
+            self.cfg.network,
+            time_unix,
+            self.btc_genesis_unlock_unix,
+        )
+        .is_err()
+        {
+            return Ok(());
+        }
         let message = P2pMessage::GenesisSeal {
             time_unix,
             shares: shares.clone(),
@@ -190,6 +209,12 @@ impl NodeState {
             || self.active_epoch != EpochId(0)
             || self.committee.is_some()
             || time_unix > current_unix_secs().saturating_add(SEAL_TIME_MAX_AHEAD_SECS)
+            || xcr_epoch_kernel::seal_chain::validate_genesis_open_window(
+                self.cfg.network,
+                time_unix,
+                self.btc_genesis_unlock_unix,
+            )
+            .is_err()
         {
             return Ok(Flow::Continue);
         }
@@ -273,18 +298,46 @@ impl NodeState {
         Some(committee)
     }
 
+    /// Whether this node is still inside the unpinned Genesis Convergence Window
+    /// (`epoch <= network.genesis_convergence_epochs()`, `[LB-1]`) during which disjoint zero-seed
+    /// islands deterministically converge onto the strictly heavier physical-PoNC-work chain.
+    pub(in crate::mesh_node) fn in_genesis_convergence_window(&self) -> bool {
+        let pin = if self.cfg.network == NetworkProfile::Mainnet {
+            xcr_epoch_kernel::seal_chain::MAINNET_GENESIS_SEAL_ID
+        } else {
+            None
+        };
+        let window = self.cfg.network.genesis_convergence_epochs();
+        pin.is_none()
+            && window > 0
+            && self.active_epoch > EpochId(0)
+            && self.active_epoch.0 <= window
+    }
+
     /// A seal of epoch 1 or later that does not follow this node's provisional Epoch 0
-    /// arrived from `src`, proven by `proof`. If members of this node's own committee signed
-    /// it, the network may have gone on from another Epoch 0: sync from `src`. One proof holds
-    /// the signatures of only some members, so whether the node may take that chain is decided
-    /// on the whole chain the peer sends with its snapshot (`backs_rival_genesis`, in
-    /// `adopt_certified_snapshot`): more than a third of this node's committee must have signed
-    /// it. A peer whose chain falls short is set aside like any peer whose snapshot is refused.
+    /// arrived from `src`, proven by `proof`.
+    /// - Inside the Genesis Convergence Window (`[LB-1]`), disjoint zero-seed islands fetch and
+    ///   compare the rival chain by cumulative physical PoNC work (`replace_chain_if_better`) even
+    ///   with zero overlapping committee signers.
+    /// - Post-convergence (or on `LocalDevnet` where `genesis_convergence_epochs == 0`), requires
+    ///   members of this node's own Epoch 1 committee to have signed it (`backs_rival_genesis`).
     pub(in crate::mesh_node) fn on_rival_genesis_seal(
         &mut self,
         src: SocketAddr,
         proof: &SealProof,
     ) {
+        if matches!(proof, SealProof::Genesis(_)) {
+            return;
+        }
+        if self.in_genesis_convergence_window() && self.seal_chain.last().is_some() {
+            if self.start_catch_up_sync(src) {
+                eprintln!(
+                    "[seal] rival island seal heard during genesis convergence window (epoch {}); comparing physical PoNC work",
+                    self.active_epoch.0
+                );
+            }
+            return;
+        }
         let Some(committee) = self.provisional_committee(&BTreeMap::new()) else {
             return;
         };

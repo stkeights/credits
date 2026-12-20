@@ -142,51 +142,119 @@ pub(super) struct PendingPreflight {
 }
 
 /// Active multi-peer `32 KiB` chunk download for one target binary, delegating chunk Merkle
-/// verification, missing-chunk tracking, and final byte assembly to [`SwarmChunkAssembler`].
+/// verification, missing-chunk tracking, and final byte assembly to [`SwarmChunkAssembler`] while
+/// coordinating BitTorrent-style rarest-first bitfield selection and staggered canary-wave HTTPS
+/// fallback (`[S3-08]`).
 pub(super) struct ActiveSwarmDownload {
     pub(super) build_number: u64,
     pub(super) target: PlatformTarget,
     pub(super) artifact: NodeBinaryArtifact,
+    /// Manifest reproducible build hash (used to seed deterministic HTTPS wave staggering).
+    pub(super) release_digest: Hash32,
     /// Pure `xcr-protocol` `32 KiB` Merkle chunk verifier, missing-chunk tracker, and assembler.
     pub(super) assembler: SwarmChunkAssembler,
     /// Verified `(chunk_bytes, merkle_proof)` cached for immediate P2P relaying before completion.
     pub(super) relay_chunks: BTreeMap<u32, (Vec<u8>, Vec<Hash32>)>,
     pub(super) in_flight: BTreeMap<u32, (SocketAddr, Instant)>,
+    /// Timestamp when this download began (governs staggered HTTPS canary wave delay, `[S3-08]`).
+    pub(super) started_at: Instant,
     /// Timestamp of download start or most recent newly verified chunk (for stall-aware HTTPS
-    /// fallback even after partial progress, `WAL Audit C-10`).
+    /// fallback even after partial progress, `WAL Audit C-10`, `[S3-08]`).
     pub(super) last_progress_at: Instant,
     /// Bad/stalled peers mapped to `(strikes, backoff_until)` so we rotate away from them.
     pub(super) peer_penalties: BTreeMap<SocketAddr, (u32, Instant)>,
+    /// Peer-advertised `SwarmBitfieldWire` availability maps for rarest-first piece selection (`[S3-08]`).
+    pub(super) peer_bitfields: BTreeMap<SocketAddr, SwarmBitfieldWire>,
+    /// Chunks explicitly reported unavailable via `ReleaseChunkNotHeld` by each peer (`[S3-08]`).
+    pub(super) peer_missing_chunks: BTreeMap<SocketAddr, BTreeSet<u32>>,
+    /// Connected peers that have already received our latest `SwarmBitfield` advertisement.
+    pub(super) bitfield_advertised_peers: BTreeSet<SocketAddr>,
+    /// Last timestamp we refreshed our `SwarmBitfield` advertisement across peers.
+    pub(super) last_bitfield_broadcast_at: Instant,
+    /// Number of newly verified chunks received since the last `SwarmBitfield` refresh.
+    pub(super) chunks_since_last_bitfield_broadcast: u32,
+    /// Per-download randomized tie-breaking seed so nodes select distinct pieces first.
+    pub(super) selection_seed: Hash32,
+    /// Deterministic staggered canary-wave & randomized stall-window HTTPS fallback schedule (`[S3-08]`).
+    pub(super) https_schedule: super::swarm_chunks::HttpsFallbackSchedule,
     pub(super) https_attempted: bool,
+    /// Count of failed HTTPS fallback attempts (drives jittered exponential backoff & circuit breaker).
+    pub(super) https_failures: u32,
+    /// Earliest time another HTTPS fallback retry is permitted after a failed attempt.
+    pub(super) https_next_retry_at: Option<Instant>,
+    /// Tripped after `MAX_HTTPS_FALLBACK_ATTEMPTS` consecutive failures to protect origin servers.
+    pub(super) https_circuit_open: bool,
     /// The HTTPS fallback download, while it runs on its worker thread.
     pub(super) https_fetch: Option<https_fallback::HttpsFetch>,
     pub(super) peer_cursor: usize,
 }
 
 impl ActiveSwarmDownload {
+    /// Initializes an active swarm download from an already-authorized [`SwarmChunkAssembler`]
+    /// (works for both keyholder-signed manifests and keyholder-free Phase 2 unsigned manifests,
+    /// `[S3-03]`, `[S3-08]`).
+    pub(super) fn from_assembler(
+        manifest: &NodeReleaseManifest,
+        target: PlatformTarget,
+        assembler: SwarmChunkAssembler,
+        local_address: &Address,
+        now: Instant,
+    ) -> Option<Self> {
+        let artifact = manifest.artifacts.get(&target)?.clone();
+        let release_digest = manifest.reproducible_build_hash();
+        let https_schedule = super::swarm_chunks::HttpsFallbackSchedule::for_node(
+            local_address,
+            manifest.build_number,
+            &release_digest,
+        );
+        let entropy = xcr_crypto::os_random_32();
+        let selection_seed = xcr_crypto::domain_hash(
+            "XCR.SWARM.SELECTION_SEED.V1",
+            &[
+                local_address.as_bytes(),
+                &manifest.build_number.to_le_bytes(),
+                release_digest.as_bytes(),
+                &entropy,
+            ],
+        );
+        Some(Self {
+            build_number: manifest.build_number,
+            target,
+            artifact,
+            release_digest,
+            assembler,
+            relay_chunks: BTreeMap::new(),
+            in_flight: BTreeMap::new(),
+            started_at: now,
+            last_progress_at: now,
+            peer_penalties: BTreeMap::new(),
+            peer_bitfields: BTreeMap::new(),
+            peer_missing_chunks: BTreeMap::new(),
+            bitfield_advertised_peers: BTreeSet::new(),
+            last_bitfield_broadcast_at: now,
+            chunks_since_last_bitfield_broadcast: 0,
+            selection_seed,
+            https_schedule,
+            https_attempted: false,
+            https_failures: 0,
+            https_next_retry_at: None,
+            https_circuit_open: false,
+            https_fetch: None,
+            peer_cursor: 0,
+        })
+    }
+
     /// Initializes an active swarm download backed by `xcr-protocol`'s [`SwarmChunkAssembler`].
+    #[cfg(test)]
     pub(super) fn from_manifest(
         manifest: &NodeReleaseManifest,
         authority: &ReleaseAuthority,
         target: PlatformTarget,
         now: Instant,
     ) -> Option<Self> {
-        let artifact = manifest.artifacts.get(&target)?.clone();
         let assembler =
             SwarmChunkAssembler::from_node_manifest(manifest, authority, target).ok()?;
-        Some(Self {
-            build_number: manifest.build_number,
-            target,
-            artifact,
-            assembler,
-            relay_chunks: BTreeMap::new(),
-            in_flight: BTreeMap::new(),
-            last_progress_at: now,
-            peer_penalties: BTreeMap::new(),
-            https_attempted: false,
-            https_fetch: None,
-            peer_cursor: 0,
-        })
+        Self::from_assembler(manifest, target, assembler, &Address([0u8; 32]), now)
     }
 }
 
@@ -207,8 +275,19 @@ pub struct NodeSwarmUpdater {
     pub(super) handover_rules: ReleaseHandoverRules,
     /// Phase 1, or the ledger's record that the Phase 2 thresholds were met.
     pub(super) phase: ReleaseAuthorityPhase,
-    /// The compute the seals this node applied credit to each author in the window.
+    /// Legacy sliding compute window kept for small-network off-chain `ReleaseBuildSignal`
+    /// compatibility and automatic migration into [`CompactSealedComputeWindow`].
     pub(super) compute_window: SealedComputeWindow,
+    /// Scalable per-epoch aggregated PoNC-work release window (`< 2 MiB` even at 1B miners,
+    /// zero 16,384 signer cap, anti-0.16%-slot-censorship, `[S3-04]`).
+    pub(super) compact_compute_window: CompactSealedComputeWindow,
+    /// `true` once the caller feeds per-epoch [`EpochReleaseWorkTally`] records via
+    /// [`Self::record_sealed_epoch_work_tally`] / [`Self::on_epoch_sealed_with_tally`].
+    pub(super) prefer_work_tallies: bool,
+    /// Snapshot before the most recent legacy `on_epoch_sealed` observation so callers that invoke
+    /// both `on_epoch_sealed` and `record_sealed_epoch_work_tally` for the same epoch upgrade
+    /// cleanly without duplicate-epoch rejection.
+    pub(super) compact_before_last_legacy: Option<(u64, CompactSealedComputeWindow)>,
     /// Who signalled for which reproducible build.
     pub(super) signals: ReleaseSignalTally,
     /// Number of signals persisted per tracked digest log (bounded by `MAX_SIGNERS_PER_RELEASE_DIGEST`).
@@ -283,6 +362,11 @@ impl NodeSwarmUpdater {
             handover_rules: ReleaseHandoverRules::PHASE2,
             phase: ReleaseAuthorityPhase::Keyholders,
             compute_window: SealedComputeWindow::new(ReleaseHandoverRules::PHASE2.window_epochs),
+            compact_compute_window: CompactSealedComputeWindow::new(
+                ReleaseHandoverRules::PHASE2.window_epochs,
+            ),
+            prefer_work_tallies: false,
+            compact_before_last_legacy: None,
             signals: ReleaseSignalTally::default(),
             persisted_signal_counts: BTreeMap::new(),
             backed_since: BTreeMap::new(),
@@ -395,7 +479,7 @@ impl NodeSwarmUpdater {
         let Ok(entries) = fs::read_dir(self.releases_dir()) else {
             return;
         };
-        let epoch = self.compute_window.last_epoch().unwrap_or(0);
+        let epoch = self.current_authority_eval_epoch();
         let mut valid_builds: BTreeMap<u64, (PathBuf, NodeReleaseManifest)> = BTreeMap::new();
         for entry in entries.flatten() {
             let dir = entry.path();
@@ -447,14 +531,13 @@ impl NodeSwarmUpdater {
                         && art.verify_complete_binary(&bytes)
                         && let Some(tree) = BinaryChunkTree::build(&bytes)
                     {
-                        if let Some(asm) = super::swarm_chunks::build_completed_assembler(
-                            &manifest,
-                            self.chain.head(),
-                            target,
-                            &bytes,
-                            &tree,
-                        ) {
-                            self.verified_assemblers.insert((b, target), asm);
+                        if let Ok(asm) = self.new_chunk_assembler_for(&manifest, target, epoch)
+                            && let Some(completed) =
+                                super::swarm_chunks::populate_completed_assembler(
+                                    asm, &bytes, &tree,
+                                )
+                        {
+                            self.verified_assemblers.insert((b, target), completed);
                         }
                         self.seeded_binaries
                             .insert((b, target), SeededArtifact { bytes, tree });
@@ -504,6 +587,22 @@ impl NodeSwarmUpdater {
         self.observe_sealed_compute(epoch, shares, ledger_retired_at);
     }
 
+    /// Scalable 1B-node equivalent of [`Self::on_epoch_sealed`]: advances rollout health,
+    /// adopts ledger Phase-2 retirement if recorded, and records `tally` directly into
+    /// [`CompactSealedComputeWindow`] (`[S3-04]`).
+    pub fn on_epoch_sealed_with_tally(
+        &mut self,
+        tally: EpochReleaseWorkTally,
+        ledger_retired_at: Option<u64>,
+    ) -> bool {
+        self.note_seal_for_health();
+        for count in self.epochs_sealed_since_seen.values_mut() {
+            *count = count.saturating_add(1);
+        }
+        self.adopt_ledger_handover(ledger_retired_at);
+        self.record_sealed_epoch_work_tally(tally)
+    }
+
     /// Verifies and records a signed `NodeReleaseManifest`. Returns `Ok(true)` the first time this
     /// `build_number` is accepted so the caller re-gossips `AnnounceNodeRelease` once.
     pub fn ingest_manifest(
@@ -546,13 +645,15 @@ impl NodeSwarmUpdater {
         if self.refuses_releases {
             return Err(REFUSING_RELEASES.to_owned());
         }
-        if xcr_release::verify_release_authority_at_epoch(
-            active_epoch,
-            &manifest,
-            self.chain.head(),
-            ReleaseAuthorityPhase::Keyholders,
-            None,
-        ) {
+        if manifest.has_keyholder_signatures()
+            && xcr_release::verify_release_authority_at_epoch(
+                active_epoch,
+                &manifest,
+                self.chain.head(),
+                ReleaseAuthorityPhase::Keyholders,
+                None,
+            )
+        {
             self.note_custodian_activity(active_epoch);
         }
         let build = manifest.build_number;
@@ -587,10 +688,12 @@ impl NodeSwarmUpdater {
                 .active_download
                 .as_ref()
                 .is_none_or(|d| build > d.build_number)
-            && let Some(download) = ActiveSwarmDownload::from_manifest(
+            && let Ok(assembler) = self.new_chunk_assembler_for(&manifest, my_target, active_epoch)
+            && let Some(download) = ActiveSwarmDownload::from_assembler(
                 &manifest,
-                self.chain.head(),
                 my_target,
+                assembler,
+                &self.local_address,
                 Instant::now(),
             )
         {

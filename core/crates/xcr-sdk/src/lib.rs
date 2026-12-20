@@ -225,7 +225,11 @@ pub use group_tabs::{
     SettlementTransfer, SignedExpense, Split, TabError, TabLedger, settle_balances,
     settlement_bundles, sign_expense,
 };
-pub use guardian_keys::StatelessGuardianKey;
+pub use guardian_keys::{
+    GUARDIAN_STATELESS_HYBRID87_TAG, GUARDIAN_STATELESS_SLH_DSA_256S_TAG,
+    GUARDIAN_STATELESS_SLH_DSA_TAG, STATELESS_GUARDIAN_KEY_FILE, STATELESS_GUARDIAN_KEY_MAGIC,
+    StatelessGuardianKey,
+};
 pub use handles::{
     DEFAULT_HANDLE_GRACE_EPOCHS, DEFAULT_HANDLE_LEASE_EPOCHS, LocalHandleBook,
     SignedHandleRegistration, SignedHandleRelease, format_well_known_pay_json, format_xcr_handle,
@@ -259,17 +263,30 @@ pub use inheritance::{
     open_legacy_note_512, policy_commitment_hash, scan_finalized_legacy_allocation,
     seal_legacy_note_512, sign_legacy_owner,
 };
+pub use key_rotation::{
+    EscapeRegistration, multisig_escape_rotation_digest_and_pop, plan_escape_key_change,
+    plan_escape_registration, plan_escape_registration_shake256, plan_key_change,
+    plan_key_change_with_scheme, plan_multisig_escape_policy,
+    plan_multisig_escape_policy_fors_shake256, plan_multisig_escape_policy_slh_dsa_256s,
+    plan_post_lattice_migration, sign_multisig_escape_share_fors,
+    sign_multisig_escape_share_slh_dsa,
+};
 pub use keystore_legacy::{
     ENCRYPTED_WALLET_LEN, ENCRYPTED_WALLET_MAGIC, LEGACY_PAIRED_WALLET_LEN,
     PAIRED_HARDENED_WALLET_MAGIC, PAIRED_WALLET_MAGIC, PLAIN_WALLET_MAGIC, derive_passphrase_kek,
     encrypt_wallet_seed, is_one_slot_wallet_bytes, seal_legacy_xcrenc01, seal_legacy_xcrenc03,
 };
 pub use keystore_v6::{
-    KEYSTORE_KDF, KeystoreError, MAX_KDF_WORK_FACTOR, MAX_M_COST_KIB, ONE_SLOT_WALLET_LEN,
-    ONE_SLOT_WALLET_MAGIC, OpenedWallet, PAIRED_ARGON2_WALLET_MAGIC, PAIRED_WALLET_LEN, SlotRole,
-    ZeroizingPassphrase, ZeroizingSeed, derive_keystore_key_zeroizing, is_encrypted_wallet_bytes,
-    is_paired_wallet_bytes, is_wallet_file_bytes, keystore_needs_upgrade, newer_wallet_format,
-    open_any_wallet, open_paired_wallet, open_wallet_bytes, seal_keystore, seal_paired_wallet,
+    KEYSTORE_KDF, KdfPolicyError, KdfPreset, KeystoreError, MAX_KDF_ITERATIONS, MAX_KDF_LANES,
+    MAX_KDF_MEMORY_KIB, MAX_KDF_WORK_FACTOR, MAX_KDF_WORK_FACTOR_MIB_PASSES, MAX_M_COST_KIB,
+    ONE_SLOT_WALLET_LEN, ONE_SLOT_WALLET_MAGIC, OpenedWallet, PAIRED_ARGON2_WALLET_MAGIC,
+    PAIRED_WALLET_LEN, SlotRole, UNTRUSTED_MAX_KDF_WORK_FACTOR, ZeroizingPassphrase, ZeroizingSeed,
+    derive_keystore_key_zeroizing, is_encrypted_wallet_bytes, is_paired_wallet_bytes,
+    is_wallet_file_bytes, kdf_work_factor_kib_passes, keystore_needs_upgrade, newer_wallet_format,
+    open_any_wallet, open_paired_wallet, open_paired_wallet_with_work_cap, open_wallet_bytes,
+    parse_keystore_header_with_work_cap, seal_keystore, seal_keystore_with_params,
+    seal_paired_wallet, seal_paired_wallet_with_params, validate_kdf_params,
+    validate_kdf_params_with_caps,
 };
 pub use lanes::{
     LaneAdvanceError, LanePayTimeError, MAX_LANE_ADVANCE_SEQ, MAX_LANE_ID, check_lane_advance,
@@ -277,7 +294,13 @@ pub use lanes::{
     parallel_lane_pay_v2_digest, sign_lane_advance, sign_parallel_lane_pay,
     sign_parallel_lane_pay_v2, verify_lane_sig,
 };
-pub use light_client::{LightClientError, LightClientVerifier, MobileLightClient};
+pub use light_client::{
+    LightClientCheckpointError, LightClientError, LightClientVerifier, MobileLightClient,
+    PROOF_SUITE_RECURSIVE_STARK, RECURSIVE_LC_CHECKPOINT_MAGIC_V2, RECURSIVE_LC_INNER_PARAMS,
+    RECURSIVE_LC_OUTER_PARAMS, RecursiveLightClientCheckpoint, RecursiveLightClientVerifier,
+    VerifiedEpochCheckpoint, VerifiedEpochCheckpointStatement, verify_epoch_checkpoint_chain,
+    verify_verified_epoch_checkpoint,
+};
 pub use metered_cheques::{
     MeterReading, MeteredCash, MeteredCheque, MeteredChequeError, check_metered_cancel,
     check_metered_cash, meter_keypair, meter_reading_digest, metered_cancel_digest,
@@ -408,10 +431,18 @@ pub use vault_ledger::{
     apply_vault_ledger, format_vault_ledger, open_vault_ledger, seal_vault_ledger,
 };
 pub use wallet_keys::{
-    ACCOUNT_KEY_TAG, ACCOUNT_SCHEME, NETWORK_SEED_TAG, PQ_GUARDIAN_TAG, STEALTH_KEY_TAG,
-    UnlockedSeed, account_keypair, account_secret, legacy_account_keypair, network_seed,
-    random_salt16, sign_fast_transfer, sign_self_contained, stealth_keypair, stealth_view_key,
-    verify_address_sig,
+    ACCOUNT_KEY_TAG, ACCOUNT_SCHEME, AgileSigError, AgileStoredKey, HYBRID87_ACCOUNT_KEY_TAG,
+    KemSuiteId, MAX_AGILE_SIG_BYTES, NETWORK_SEED_TAG, POST_LATTICE_ACCOUNT_SCHEME,
+    PQ_GUARDIAN_TAG, RotatedAccountBinding, SLH_DSA_256S_ACCOUNT_KEY_TAG,
+    SLH_DSA_256S_WIRE_SIG_BYTES, SLH_DSA_ACCOUNT_KEY_TAG, STEALTH_KEY_TAG, STEALTH_V4_KEY_TAG,
+    StealthKeypairV4, StealthMetaAddressV4, StealthOutputV4, StealthViewKeyV4, UnlockedSeed,
+    VersionedKemEnvelope, account_keypair, account_keypair_for_scheme, account_secret,
+    derive_stealth_output_v4, derive_stealth_payment_v4, legacy_account_keypair, network_seed,
+    random_salt16, sign_agile_account_message, sign_agile_envelope, sign_fast_transfer,
+    sign_fast_transfer_agile, sign_self_contained, slh_dsa_256s_account_keypair,
+    slh_dsa_256s_account_secret, stealth_keypair, stealth_keypair_v4, stealth_keypair_v4_with_kem,
+    stealth_v4_seed, stealth_view_key, stealth_view_key_v4, verify_address_sig,
+    verify_agile_account_message, verify_agile_signature, verify_agile_signature_bytes,
 };
 pub use wallet_notebook::{
     AlertSettings, Contact, Envelope, LimitStatus, PaidTo, Spend, WalletNotebook, month_of,
@@ -434,8 +465,12 @@ pub use xcr_secrets::key_file;
 /// Files and folders only the current OS user can open (owner-only on Unix and Windows), for
 /// any secret a program keeps in a file.
 pub use xcr_secrets::owner_only;
+/// Crash-safe, owner-only, rolling-segment append log (`O(1)` appends, 4 MiB segments).
+pub use xcr_secrets::segmented_store;
 pub use xcr_secrets::{
-    wipe_bytes, wipe_slice, wipe_vec, zeroize_bytes, zeroize_slice, zeroize_vec,
+    DEFAULT_MAX_SEGMENT_BYTES, EncryptedSegmentedLog, SegmentMeta, SegmentedOwnerOnlyStore,
+    SegmentedRecord, SegmentedRecordIter, SegmentedStoreConfig, wipe_bytes, wipe_slice, wipe_vec,
+    zeroize_bytes, zeroize_slice, zeroize_vec,
 };
 
 use std::sync::OnceLock;

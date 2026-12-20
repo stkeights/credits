@@ -41,7 +41,6 @@ use super::*;
 /// until `one_time_address` holds a non-zero balance on-chain.
 const MAX_PENDING_GOSSIP_STEALTH: usize = 128;
 const PENDING_GOSSIP_STEALTH_TTL: Duration = Duration::from_secs(30);
-const MAX_STEALTH_ANNOUNCEMENT_ADDRESSES: usize = 32_768;
 
 impl NodeState {
     /// Whether `one_time_address` holds a non-zero stealth UTXO balance on-chain or matches a
@@ -102,25 +101,39 @@ impl NodeState {
                 encrypted_memo.to_vec(),
             ));
         } else {
-            if self.stealth_announcements.len() >= MAX_STEALTH_ANNOUNCEMENT_ADDRESSES {
-                return false;
+            // [S2-CRIT-2]: NEVER drop announcements at 32,768! Evict the oldest entry from the
+            // bounded hot RAM cache while preserving ALL records durably in `stealth_outputs_v2.bin`
+            // + `stealth_headers.idx`.
+            while self.stealth_announcements.len() >= MAX_HOT_STEALTH_CACHE {
+                let victim = self
+                    .stealth_hot_order
+                    .pop_front()
+                    .or_else(|| self.stealth_announcements.keys().next().copied());
+                let Some(evict_addr) = victim else {
+                    break;
+                };
+                self.stealth_announcements.remove(&evict_addr);
+                self.stealth_extra_candidates.remove(&evict_addr);
             }
             self.stealth_announcements.insert(
                 one_time_address,
                 (ephemeral_pub, view_tag, kem_ciphertext.to_vec()),
             );
+            self.stealth_hot_order.push_back(one_time_address);
             if !encrypted_memo.is_empty() {
                 append_stealth_memo(&self.cfg.data_dir, &one_time_address, encrypted_memo);
                 self.stealth_memos
                     .insert(one_time_address, encrypted_memo.to_vec());
             }
         }
-        if let Err(err) = xcr_ledger_executor::append_stealth_announcement_nosync(
-            &self.cfg.data_dir,
+        let epoch_hint = self.active_epoch.0.min(u64::from(u32::MAX)) as u32;
+        if let Err(err) = self.stealth_log.append_record(
             &one_time_address,
             &ephemeral_pub,
             view_tag,
             kem_ciphertext,
+            view_tag,
+            epoch_hint,
         ) {
             eprintln!("[stealth] failed to append stealth announcement: {err}");
         } else {
@@ -357,6 +370,10 @@ impl NodeState {
                 &kem_ciphertext,
             )
         {
+            // [HIGH-3]: Flush stealth announcement durably before replying AckStealthAnnounce.
+            sync_stealth_files(&self.cfg.data_dir);
+            self.stealth_disk_dirty = false;
+            self.last_stealth_flush = Instant::now();
             broadcast_reliable(
                 &mut self.endpoint,
                 &mut self.sessions,
@@ -429,6 +446,10 @@ impl NodeState {
                 &kem_ciphertext,
             )
         {
+            // [HIGH-3]: Flush stealth announcement + memo durably before replying.
+            sync_stealth_files(&self.cfg.data_dir);
+            self.stealth_disk_dirty = false;
+            self.last_stealth_flush = Instant::now();
             broadcast_reliable(
                 &mut self.endpoint,
                 &mut self.sessions,
@@ -498,6 +519,10 @@ impl NodeState {
                 &out.out_ciphertext,
             )
         {
+            // [HIGH-3]: Flush stealth announcement + memo + v3 meta durably before replying.
+            sync_stealth_files(&self.cfg.data_dir);
+            self.stealth_disk_dirty = false;
+            self.last_stealth_flush = Instant::now();
             broadcast_reliable(
                 &mut self.endpoint,
                 &mut self.sessions,
@@ -725,6 +750,119 @@ impl NodeState {
             view_tag_filter,
             max_items,
         )
+    }
+
+    /// Serves compact 16-byte stealth headers directly from `stealth_headers.idx` (`tag 248` ->
+    /// `tag 151`, `[S5-E3]`, `[S2-CRIT-2]`).
+    pub(super) fn rpc_get_stealth_headers_since(
+        &mut self,
+        src: SocketAddr,
+        req: NodeRpcRequest,
+    ) -> io::Result<Flow> {
+        let NodeRpcRequest::GetStealthHeadersSince {
+            since_seq,
+            limit,
+            birthday_epoch,
+        } = req
+        else {
+            unreachable!("dispatched by message type")
+        };
+        let resp = self.build_stealth_headers_since_response(since_seq, limit, birthday_epoch);
+        let _ = self.send_rpc_reply_budgeted(src, &resp);
+        Ok(Flow::Continue)
+    }
+
+    pub(super) fn build_stealth_headers_since_response(
+        &mut self,
+        since_seq: u64,
+        limit: u32,
+        birthday_epoch: Option<u64>,
+    ) -> NodeRpcResponse {
+        match self
+            .stealth_log
+            .headers_since(since_seq, limit, birthday_epoch, self.active_epoch)
+        {
+            Ok((headers, next_seq, total_seq, has_more)) => NodeRpcResponse::StealthHeadersSince {
+                headers,
+                next_seq,
+                total_seq,
+                has_more,
+            },
+            Err(err) => {
+                NodeRpcResponse::Error(format!("failed reading stealth header index: {err}"))
+            }
+        }
+    }
+
+    /// Serves full stealth announcements by exact sequence numbers via `O(1)` disk seeks into
+    /// `stealth_outputs_v2.bin` (`tag 249` -> `tag 152`, `[S5-E3]`, `[S2-CRIT-2]`).
+    pub(super) fn rpc_get_stealth_announcements_by_seq(
+        &mut self,
+        src: SocketAddr,
+        req: NodeRpcRequest,
+    ) -> io::Result<Flow> {
+        let NodeRpcRequest::GetStealthAnnouncementsBySeq { seqs } = req else {
+            unreachable!("dispatched by message type")
+        };
+        let resp = self.build_stealth_announcements_by_seq_response(&seqs);
+        let _ = self.send_rpc_reply_budgeted(src, &resp);
+        Ok(Flow::Continue)
+    }
+
+    pub(super) fn build_stealth_announcements_by_seq_response(
+        &self,
+        seqs: &[u64],
+    ) -> NodeRpcResponse {
+        let mut records = Vec::with_capacity(
+            seqs.len()
+                .min(xcr_p2p::rpc::MAX_STEALTH_ANNOUNCEMENTS_BY_SEQ),
+        );
+        for &seq in seqs
+            .iter()
+            .take(xcr_p2p::rpc::MAX_STEALTH_ANNOUNCEMENTS_BY_SEQ)
+        {
+            let Ok(Some((addr, eph, vt, kem_ct))) = self.stealth_log.read_announcement_by_seq(seq)
+            else {
+                continue;
+            };
+            let amount = self
+                .ledger
+                .stealth_utxos
+                .get(&addr)
+                .copied()
+                .unwrap_or(Amount::ZERO);
+            let encrypted_memo = self
+                .stealth_extra_candidates
+                .get(&addr)
+                .and_then(|extras| {
+                    extras.iter().find_map(|((e, v, c), memo)| {
+                        (*e == eph && *v == vt && c.as_slice() == kem_ct.as_slice())
+                            .then(|| memo.clone())
+                    })
+                })
+                .or_else(|| self.stealth_memos.get(&addr).cloned())
+                .unwrap_or_default();
+            let v3_key = stealth_v3_meta_key(&eph, vt, &kem_ct);
+            let (janus_tag, out_ciphertext) = self
+                .stealth_v3_meta
+                .get(&(addr, v3_key))
+                .cloned()
+                .unwrap_or(([0u8; 16], Vec::new()));
+            records.push((
+                seq,
+                (
+                    addr,
+                    amount,
+                    eph,
+                    vt,
+                    encrypted_memo,
+                    kem_ct,
+                    janus_tag,
+                    out_ciphertext,
+                ),
+            ));
+        }
+        NodeRpcResponse::StealthAnnouncementsBySeq { records }
     }
 
     /// A claim of a stealth output into an Account. It credits an Account, so it is a contract

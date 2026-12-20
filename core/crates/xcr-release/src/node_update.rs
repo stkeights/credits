@@ -48,8 +48,11 @@ pub use xcr_wire_protocol::release_wire::{
     EMERGENCY_PATCH_GRACE_EPOCHS, FOUNDER_RELEASE_KEY_SUNSET_EPOCHS, MAX_NODE_RELEASE_BINARY_BYTES,
     MAX_NODE_RELEASE_MANIFEST_BYTES, NODE_RELEASE_CHUNK_BYTES, NODE_RELEASE_MANIFEST_FORMAT,
     NodeBinaryArtifact, NodeReleaseManifest, PlatformTarget, REPRODUCIBLE_BUILD_SUPERMAJORITY_BPS,
-    ReproducibleBuildAttestation, chunk_leaf_hash, verify_binary_chunk,
-    verify_release_authority_at_epoch,
+    ReleaseInstallContext, ReleaseInstallRefused, ReleaseInstallVerdict,
+    ReproducibleBuildAttestation, check_frozen_mainnet_release, check_frozen_mainnet_rule_entries,
+    chunk_leaf_hash, effective_release_phase, required_release_grace_epochs, verify_binary_chunk,
+    verify_release_authority_at_epoch, verify_release_authority_at_epoch_with_sunset,
+    verify_release_installable,
 };
 
 #[cfg(test)]
@@ -322,7 +325,7 @@ mod tests {
         let network = ReleaseAuthorityPhase::Network {
             keys_retired_at_epoch: 1_000,
         };
-        // Compute signals don't stand in for an expired founder key, in either phase.
+        // In Phase 1 (Keyholders), compute signals never override an expired founder key.
         assert!(!verify_release_authority_at_epoch(
             FOUNDER_RELEASE_KEY_SUNSET_EPOCHS,
             &parsed,
@@ -330,15 +333,16 @@ mod tests {
             keys,
             Some((&attested, &eligible, 1_000)),
         ));
-        assert!(!verify_release_authority_at_epoch(
+        // In Phase 2 (Network, `[S3-03]` keyholder-free), >= 85% reproducible-build compute
+        // backing authorizes the release even centuries after founder key sunset, while zero
+        // backing is still refused!
+        assert!(verify_release_authority_at_epoch(
             FOUNDER_RELEASE_KEY_SUNSET_EPOCHS + 100_000_000,
             &parsed,
             &authority,
             network,
             Some((&attested, &eligible, 1_000)),
         ));
-        // The keys still have to allow the update to be sent. 900 / 1,000 = 90% of compute
-        // with no key signature is not enough, and with the signature it is.
         assert!(!verify_release_authority_at_epoch(
             2_000, &parsed, &authority, network, None
         ));
@@ -417,5 +421,88 @@ mod tests {
         stripped.multisig_policy_root = None;
         stripped.multisig_sig = None;
         assert!(!stripped.verify_signatures(&authority));
+    }
+
+    #[test]
+    fn slh_dsa_256s_manifest_and_rotation_round_trip_and_verify() {
+        use crate::{ReleaseAuthorityChain, ReleasePolicyRotation};
+        use xcr_crypto::{Keypair, MultisigPolicy};
+
+        let seed = [0x88; 32];
+        let payload = vec![0xD5; 68_000];
+        let art =
+            NodeBinaryArtifact::from_binary(PlatformTarget::LinuxX86_64, &payload, None).unwrap();
+        let (manifest, authority) = NodeReleaseManifest::sign_slh_dsa_256s(
+            &seed,
+            "1.0.500.slh256s",
+            500,
+            1,
+            1,
+            None,
+            60,
+            "NIST Level-5 SLH-DSA-256s release",
+            vec![art],
+        )
+        .expect("SLH-DSA-256s manifest signing must succeed");
+
+        assert_eq!(
+            authority,
+            ReleaseAuthority::single_signer_slh_dsa_256s(&seed)
+        );
+        assert_eq!(
+            manifest.hybrid_sig.len(),
+            xcr_crypto::SLH_DSA_256S_WIRE_SIG_BYTES
+        );
+        assert!(manifest.verify_signatures(&authority));
+
+        let text = manifest.to_manifest_text();
+        let parsed = NodeReleaseManifest::from_manifest_text(&text)
+            .expect("SLH-DSA-256s manifest text must parse cleanly");
+        assert_eq!(parsed, manifest);
+        assert!(parsed.verify_signatures(&authority));
+        assert!(parsed.artifacts[&PlatformTarget::LinuxX86_64].verify_complete_binary(&payload));
+
+        // Flip 1 byte in SLH-DSA-256s signature -> rejected.
+        let mut tampered = parsed;
+        tampered.hybrid_sig[128] ^= 0x01;
+        assert!(!tampered.verify_signatures(&authority));
+
+        // SLH-DSA-256s founder authority rotates cleanly to a 2-of-3 threshold policy at epoch 100.
+        let member =
+            |s: u8| Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [s; 32]);
+        let next_policy = MultisigPolicy::new(
+            2,
+            vec![
+                member(1).public_key(),
+                member(2).public_key(),
+                member(3).public_key(),
+            ],
+        )
+        .unwrap();
+        let (_, next_classical) = derive_release_signing_keypair(&[0x99; 32]);
+        let mut rot = ReleasePolicyRotation::draft_at_epoch(
+            authority,
+            next_classical,
+            next_policy,
+            "SLH-DSA-256s founder -> M1",
+            100,
+        )
+        .unwrap();
+        assert!(rot.sign_as_single_signer_slh_dsa_256s(&seed));
+        assert!(rot.verify());
+
+        let parsed_rot = ReleasePolicyRotation::from_text(&rot.to_text()).unwrap();
+        assert_eq!(parsed_rot, rot);
+
+        // Survives Year-1,000 restart via `from_stored_text_at_epoch`!
+        let mut chain = ReleaseAuthorityChain::new(authority);
+        assert_eq!(chain.extend(parsed_rot, 100), Ok(true));
+        let year_1000 = 525_600_000u64;
+        let reloaded = ReleaseAuthorityChain::from_stored_text_at_epoch(
+            authority,
+            &chain.to_checkpointed_text(),
+            xcr_primitives::EpochId(year_1000),
+        );
+        assert_eq!(reloaded.head(), chain.head());
     }
 }

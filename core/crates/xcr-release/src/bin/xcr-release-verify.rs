@@ -72,8 +72,9 @@ use xcr_release::{
     is_valid_version_tag,
 };
 
-/// Bigger than any manifest a release will have (32 archives and a 6-of-n signature).
-const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
+/// Bigger than any archive or desktop manifest a release will have (accommodating 32 archives and
+/// up to 8-of-8 `SLH-DSA-256s` threshold signatures, matching `MAX_ARCHIVE_MANIFEST_BYTES` = 640 KiB).
+const MAX_MANIFEST_BYTES: u64 = 640 * 1024;
 
 /// Bigger than any desktop build (`MAX_UPDATE_DOWNLOAD_BYTES` in the desktop updater).
 const MAX_DESKTOP_FILE_BYTES: u64 = 512 * 1024 * 1024;
@@ -168,7 +169,7 @@ fn authority(args: &Args) -> Result<ReleaseAuthority, String> {
     match (args.get("--pubkey"), args.get("--authority")) {
         (None, None) => Ok(ReleaseAuthority::official()),
         (Some(p), Some(a)) => ReleaseAuthority::from_hex(p, a).ok_or_else(|| {
-            "--pubkey must be 64 hex and --authority 66 hex (04 or 05, then the key commitment)"
+            "--pubkey must be 64 hex and --authority 66 hex (04/05/06/07 scheme byte, then the key commitment)"
                 .to_owned()
         }),
         _ => Err("give both --pubkey and --authority, or neither".to_owned()),

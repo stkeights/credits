@@ -105,18 +105,36 @@ if [ "$is_v_tag" = 0 ] && git -C "$SRC" rev-parse -q --verify "refs/tags/$ref" >
     case "$ref" in v*) is_v_tag=1 ;; esac
 fi
 
+validate_pinned_rev() { # <rev> <is_v_tag> <ref> <label>
+    _rev="$1"
+    _vtag="$2"
+    _ref="$3"
+    _label="$4"
+    case "$_rev" in
+        [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f])
+            return 0
+            ;;
+        HEAD)
+            if [ "$_vtag" != 0 ]; then
+                die "release tag $_ref must pin a 40-hex SHA in $_label, not HEAD"
+                return 1
+            fi
+            if [ "${XCR_ALLOW_UNPINNED_DEV:-0}" = 1 ]; then
+                say "WARNING: XCR_ALLOW_UNPINNED_DEV=1 set; allowing unpinned HEAD in $_label for local dev"
+                return 0
+            fi
+            die "$_label must pin a 40-hex commit SHA (refusing placeholder 'HEAD' in reproducible build; run scripts/pin-revs.sh first)"
+            return 1
+            ;;
+        *)
+            die "invalid xcr-immutable revision '$_rev' in $_label (expected a lowercase 40-hex commit SHA)"
+            ;;
+    esac
+}
+
 [ -f "$BUILD/contrib/repro/xcr-immutable.rev" ] || die "missing contrib/repro/xcr-immutable.rev in $commit"
 imm_rev="$(sed -e 's/#.*//' -e 's/[[:space:]]//g' "$BUILD/contrib/repro/xcr-immutable.rev" | grep -v '^$' | head -n 1 || true)"
-case "$imm_rev" in
-    HEAD)
-        [ "$is_v_tag" = 0 ] || die "release tag $ref must pin a 40-hex SHA in contrib/repro/xcr-immutable.rev, not HEAD"
-        ;;
-    [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f])
-        ;;
-    *)
-        die "invalid xcr-immutable revision '$imm_rev' in contrib/repro/xcr-immutable.rev"
-        ;;
-esac
+validate_pinned_rev "$imm_rev" "$is_v_tag" "$ref" "contrib/repro/xcr-immutable.rev"
 
 if [ -d "$IMMUTABLE_SRC/.git" ] || [ -f "$IMMUTABLE_SRC/HEAD" ]; then
     imm_commit="$(git -C "$IMMUTABLE_SRC" rev-parse --verify "$imm_rev^{commit}")" ||

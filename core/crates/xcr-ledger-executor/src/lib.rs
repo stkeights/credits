@@ -60,10 +60,12 @@ pub mod drops;
 pub mod exchange;
 pub mod extension_rollup;
 pub mod family;
+pub mod fee_market;
 pub mod free_transfers;
 pub mod genesis_unlock;
 pub mod guardian;
 pub mod held_payments;
+pub mod hygiene;
 pub mod inheritance;
 pub mod oracle_feeds;
 pub mod polls;
@@ -354,6 +356,49 @@ pub fn conserving<T>(
     }
 }
 
+/// Like [`conserving`], but commits validated records into [`PersistentLedger`]'s in-memory
+/// batched WAL group-commit buffer (zero syscalls / zero `fsync` per transaction, `[S2-EXIST-4]`,
+/// `[S3-05]`) while still enforcing bit-for-bit monetary conservation in both debug and release
+/// builds. Pair with periodic [`PersistentLedger::flush_pending_group_commit`] (e.g. every 25 ms).
+pub fn conserving_buffered<T>(
+    ledger: &mut PersistentLedger,
+    unsettled_fee_bits: &mut i128,
+    op: impl FnOnce(&mut PersistentLedger, &mut i128) -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let fees_before = *unsettled_fee_bits;
+    let before = conserved_bits(ledger, fees_before).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "conserved supply overflow/underflow before buffered operation",
+        )
+    })?;
+    let mut staged_fees = fees_before;
+    let res = ledger.execute_atomic_operation_buffered(|staged| {
+        let out = op(staged, &mut staged_fees)?;
+        let after = conserved_bits(staged, staged_fees);
+        if after != Some(before) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "monetary conservation violated (buffered): before={before}, after={after:?}, \
+                     fees_before={fees_before}, fees_after={staged_fees}"
+                ),
+            ));
+        }
+        Ok(out)
+    });
+    match res {
+        Ok(out) => {
+            *unsettled_fee_bits = staged_fees;
+            Ok(out)
+        }
+        Err(e) => {
+            *unsettled_fee_bits = fees_before;
+            Err(e)
+        }
+    }
+}
+
 /// No-op [`xcr_state::WalByteSink`] used only while a [`xcr_state::WalEngine`] stage is open
 /// during in-memory dry runs (where [`xcr_state::WalEngine::validate_and_append_batch`] never
 /// touches the sink).
@@ -574,3 +619,5 @@ pub(crate) fn test_chain() -> xcr_primitives::ChainDomain {
 
 #[cfg(test)]
 mod audit_hardening_tests;
+#[cfg(test)]
+mod cw1_protocol_wiring_tests;

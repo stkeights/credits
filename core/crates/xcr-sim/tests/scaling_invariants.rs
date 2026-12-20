@@ -527,7 +527,18 @@ fn multidimensional_fee_market_remains_stable_and_independent_across_shocks() {
     let (slh_fee, slh_bond) = market.quote_fee_and_bond(slh_create);
     let (stark_fee, stark_bond) = market.quote_fee_and_bond(stark_tx);
     let (recursive_fee, recursive_bond) = market.quote_fee_and_bond(recursive_tx);
-    let (_, refunded_bond) = market.quote_fee_and_bond(hybrid_delete);
+    // [C-01]: Unrecorded deletion (locked_bond_bits == 0) fails closed with 0 refund; deletion
+    // carrying the exact originally locked bond refunds strictly `-locked_bond` (zero net minting).
+    let (_, unrecorded_refund) = market.quote_fee_and_bond(hybrid_delete);
+    assert_eq!(unrecorded_refund, 0);
+    let recorded_delete = TxResourceUsage::for_state_deletion(
+        500,
+        VerifyComputeClass::HybridMlDsa65,
+        0,
+        4,
+        locked_bond as u128,
+    );
+    let (_, refunded_bond) = market.quote_fee_and_bond(recorded_delete);
 
     assert!(hybrid_fee < slh_fee);
     assert!(slh_fee < stark_fee);

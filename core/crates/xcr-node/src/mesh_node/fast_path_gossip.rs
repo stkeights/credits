@@ -58,6 +58,26 @@ impl NodeState {
         };
         {
             if self.committee.is_some() {
+                let am_committee = self
+                    .committee
+                    .as_ref()
+                    .is_some_and(|c| c.get_member(&self.local_address).is_some());
+                // Multi-hop FastPay relay (`[S3-02]`): when a `QuorumVoteRequest` arrives at a
+                // non-committee relay node OR a node lacking direct supermajority committee
+                // sessions, forward it toward committee/Kademlia-routed peers (bounded TTL = 4,
+                // deduplicated by `tx.id`) and route `QuorumVoteReply` back to `src`!
+                if !am_committee || !self.has_direct_committee_supermajority() {
+                    self.maybe_forward_quorum_vote_request(
+                        src,
+                        request_id,
+                        &tx,
+                        value_commitment,
+                        &bulletproof_672,
+                    );
+                }
+                if !am_committee {
+                    return Ok(Flow::Continue);
+                }
                 if self.ledger.finalized_txs.contains(&tx.id) {
                     // M-4: Only re-sign quorum votes for active, non-expired transactions, and
                     // rate-limit per `(src, tx.id)` so a peer cannot force unbounded ML-DSA-65
@@ -213,8 +233,9 @@ impl NodeState {
                         } else if self.in_flight_peer_votes.len() < MAX_PENDING_BP_VERIFY_JOBS
                             && !self.in_flight_sender_nonces.contains(&slot)
                             && let Some(sender) = SenderKey::of(&tx, &self.ledger)
-                            && check_fast_transfer_signature(&self.chain, &tx, &sender).is_ok()
                         {
+                            // Offload heavy PQ signature (ML-DSA-65/SLH-DSA-256s) + Bulletproof
+                            // verification onto `CryptoVerifyPool` (`[S3-05]`).
                             let tx_id = tx.id;
                             if self
                                 .bp_pool
@@ -226,7 +247,7 @@ impl NodeState {
                                     sender,
                                     value_commitment,
                                     bulletproof_672,
-                                    signature_preverified: true,
+                                    signature_preverified: false,
                                 })
                                 .is_ok()
                             {
@@ -240,6 +261,89 @@ impl NodeState {
             }
         }
         Ok(Flow::Continue)
+    }
+
+    /// Forwards an inbound `QuorumVoteRequest` across up to [`FAST_PAY_MAX_RELAY_HOPS`] (`4`)
+    /// hops toward active committee / Kademlia-routed peers so FastPay submitted to non-committee
+    /// nodes reliably gathers `>= 2/3` committee votes in 1B-node meshes (`[S3-02]`).
+    fn maybe_forward_quorum_vote_request(
+        &mut self,
+        src: SocketAddr,
+        request_id: u64,
+        tx: &Transaction,
+        value_commitment: [u8; 32],
+        bulletproof_672: &[u8],
+    ) {
+        const RELAY_DEDUP_TTL: Duration = Duration::from_secs(10);
+        const MAX_RELAY_TRACKED: usize = 4_096;
+        if request_id & POOL_REQUEST_BIT != 0 || self.ledger.finalized_txs.contains(&tx.id) {
+            return;
+        }
+        let remaining_ttl = if request_id & RELAY_VOTE_REQUEST_BIT != 0 {
+            ((request_id & RELAY_TTL_MASK) >> RELAY_TTL_SHIFT) as u8
+        } else {
+            FAST_PAY_MAX_RELAY_HOPS
+        };
+        if remaining_ttl == 0 {
+            return;
+        }
+        let now = Instant::now();
+        self.forwarded_vote_requests
+            .retain(|_, (t, _)| now.saturating_duration_since(*t) < RELAY_DEDUP_TTL);
+        if self
+            .forwarded_vote_requests
+            .get(&tx.id)
+            .is_some_and(|(_, prev_ttl)| *prev_ttl >= remaining_ttl)
+        {
+            return;
+        }
+        let targets: Vec<SocketAddr> = self
+            .committee_or_mesh_targets(Some(src))
+            .into_iter()
+            .take(MAX_RECONCILE_TARGETS_PER_TX)
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        if !self.forwarded_vote_requests.contains_key(&tx.id)
+            && self.forwarded_vote_requests.len() >= MAX_RELAY_TRACKED
+            && let Some(oldest) = self
+                .forwarded_vote_requests
+                .iter()
+                .min_by_key(|(_, (t, _))| *t)
+                .map(|(&k, _)| k)
+        {
+            self.forwarded_vote_requests.remove(&oldest);
+        }
+        self.forwarded_vote_requests
+            .insert(tx.id, (now, remaining_ttl));
+
+        self.relayed_vote_origins
+            .retain(|_, (_, _, t)| now.saturating_duration_since(*t) < RELAY_DEDUP_TTL);
+        if self.relayed_vote_origins.len() >= MAX_RELAY_TRACKED
+            && let Some(oldest) = self
+                .relayed_vote_origins
+                .iter()
+                .min_by_key(|(_, (_, _, t))| *t)
+                .map(|(&k, _)| k)
+        {
+            self.relayed_vote_origins.remove(&oldest);
+        }
+
+        let next_ttl = u64::from(remaining_ttl.saturating_sub(1).min(7));
+        let seq =
+            self.next_vote_req_id & !(POOL_REQUEST_BIT | RELAY_VOTE_REQUEST_BIT | RELAY_TTL_MASK);
+        self.next_vote_req_id = self.next_vote_req_id.wrapping_add(1).max(1);
+        let relay_req_id = RELAY_VOTE_REQUEST_BIT | (next_ttl << RELAY_TTL_SHIFT) | seq;
+        self.relayed_vote_origins
+            .insert(relay_req_id, (src, request_id, now));
+        let fwd = P2pMessage::QuorumVoteRequest {
+            request_id: relay_req_id,
+            tx: tx.clone(),
+            value_commitment,
+            bulletproof_672: bulletproof_672.to_vec(),
+        };
+        broadcast_encrypted_to_targets(&mut self.endpoint, &mut self.sessions, &targets, &fwd);
     }
 
     pub(super) fn on_quorum_vote_reply(
@@ -259,6 +363,25 @@ impl NodeState {
             unreachable!("dispatched by message type")
         };
         {
+            // Multi-hop FastPay return path (`[S3-02]`): forward replies for relayed vote
+            // requests straight back to the upstream requester with its original `request_id`.
+            if request_id & RELAY_VOTE_REQUEST_BIT != 0 {
+                if let Some(&(origin_peer, origin_req_id, _)) =
+                    self.relayed_vote_origins.get(&request_id)
+                {
+                    let back = P2pMessage::QuorumVoteReply {
+                        request_id: origin_req_id,
+                        tx_id,
+                        validator,
+                        epoch,
+                        proof,
+                        vote_signature,
+                    };
+                    let _ =
+                        send_encrypted(&mut self.endpoint, &mut self.sessions, origin_peer, &back);
+                }
+                return Ok(Flow::Continue);
+            }
             let vote = BatchVote {
                 validator,
                 proof,
@@ -283,8 +406,8 @@ impl NodeState {
                 &mut self.non_equivocation_locks,
                 &mut self.unsettled_fee_bits,
                 &mut self.endpoint,
-                &mut self.rpc_rate_limiter,
                 &mut self.sessions,
+                &mut self.pending_durable_receipts,
                 &self.rules,
             )? {
                 self.relay_book.record_confirm_ms(u64::from(rtt_ms));

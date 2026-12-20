@@ -46,10 +46,12 @@
 
 #![forbid(unsafe_code)]
 
+pub mod disk_snapshot;
 pub mod disk_state_store;
 pub mod ledger;
 mod ledger_ops;
 pub mod ledger_sync;
+pub mod segmented_seal_chain;
 pub mod wal_damage;
 pub mod wal_follow;
 pub mod wal_frame_io;
@@ -74,9 +76,9 @@ pub use wal_raid6_ecc::{
 };
 pub use xcr_state::account_spending::{DailyLimitExceeded, FreeTransferOffSealDay, SealClock};
 pub use xcr_state::archival::{
-    ArchiveInclusionProof, ArchiveRecord, ArchivedAccountLeaf, ArchivedAccountStub, ArchivedBatch,
-    DEFAULT_DORMANT_THRESHOLD_EPOCHS, DormantArchiveTree, EpochNullifierArchive, MAX_ARCHIVE_BATCH,
-    RevivalError, TAG_ARCHIVE,
+    ArchiveInclusionProof, ArchiveMode, ArchiveRecord, ArchivedAccountLeaf, ArchivedAccountStub,
+    ArchivedBatch, ArchivedBatchRoot, DEFAULT_DORMANT_THRESHOLD_EPOCHS, DormantArchiveTree,
+    EpochNullifierArchive, MAX_ARCHIVE_BATCH, RevivalError, TAG_ARCHIVE,
 };
 pub use xcr_state::cancellable_sends::{
     CANCELLABLE_CANCELLED, CANCELLABLE_PENDING, CANCELLABLE_SETTLED, StoredCancellableSend,
@@ -108,9 +110,23 @@ pub use xcr_state::wal_record::*;
 
 mod release_probe;
 
-pub use disk_state_store::{DiskStateStore, DiskStateStoreConfig, DiskStateStoreStats};
+pub use disk_snapshot::{
+    DEFAULT_SNAPSHOT_PAGE_BYTES, DISK_SNAPSHOT_MAGIC, DiskSnapshotHandle, DiskSnapshotHeader,
+    StreamingSnapshotReader, StreamingSnapshotWriter, open_streaming_snapshot_reader,
+};
+pub use disk_state_store::{
+    DiskMerkleRangePage, DiskRangePage, DiskStateStore, DiskStateStoreConfig,
+    DiskStateStoreLevelStats, DiskStateStoreStats, KV_SST_V2_MAGIC, LevelStats,
+    LeveledCompactionConfig, StagedSstInfo, compute_kv_range_merkle_root,
+};
 pub use ledger::*;
 pub use release_probe::release_probe;
+pub use segmented_seal_chain::{
+    DEFAULT_SEAL_LRU_ENTRIES, DEFAULT_SEAL_SEGMENT_BYTES, RECURSIVE_ANCHORS_FILE_NAME,
+    RECURSIVE_ANCHORS_MAGIC, RecursiveCheckpointAnchorRecord, SEAL_INDEX_FILE_NAME,
+    SEAL_INDEX_MAGIC, SealChainIndexEntry, SealChainRangePage, SealChainRecord,
+    SealChainRecordKind, SegmentedSealChainConfig, SegmentedSealChainLog, SegmentedSealChainStats,
+};
 pub use wal_frame_io::*;
 
 #[cfg(test)]

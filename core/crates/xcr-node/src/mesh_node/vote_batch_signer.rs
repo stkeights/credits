@@ -165,8 +165,8 @@ pub(super) fn record_vote(
     locks: &mut BTreeMap<(Address, u64), Hash32>,
     unsettled_fee_bits: &mut i128,
     endpoint: &mut DatagramEndpoint,
-    rpc_rate_limiter: &mut RpcRateLimiter,
     sessions: &mut BTreeMap<SocketAddr, EstablishedPeer>,
+    pending_durable_receipts: &mut Vec<(SocketAddr, NodeRpcResponse)>,
     rules: &RuleSchedule,
 ) -> io::Result<Option<u16>> {
     let (Some(comm), Some(pending)) = (committee, pending_votes.get_mut(&request_id)) else {
@@ -216,10 +216,9 @@ pub(super) fn record_vote(
         ),
     };
     let _ = commit_tracker.apply_or_defer(&commit, ledger, locks, unsettled_fee_bits, rules)?;
-    // The receipt says the payment is final. The log has to be on disk first: the apply
-    // above writes without waiting, and a power cut in the gap would drop a payment the
-    // client was told had finalized.
-    ledger.flush_wal()?;
+    // Broadcast the quorum-certified commit immediately across peers while holding the client
+    // `FastPayReceipt` in `pending_durable_receipts` until `flush_pending_group_commit()` confirms
+    // WAL durability (`fsync`, `[S3-05]`): zero un-fsynced receipts, 1 fsync per 25ms batch!
     broadcast_encrypted(endpoint, sessions, None, &commit.to_message());
     let client_reply = NodeRpcResponse::FastPayReceipt {
         accepted: true,
@@ -231,12 +230,7 @@ pub(super) fn record_vote(
         message: format!("1-RTT P2P quorum finalized ({voters} independent validators)"),
     };
     if NodeState::is_real_client(completed.client_addr) {
-        let _ = send_rpc_reply_limited(
-            endpoint,
-            rpc_rate_limiter,
-            completed.client_addr,
-            &client_reply,
-        );
+        pending_durable_receipts.push((completed.client_addr, client_reply));
     }
     Ok(Some(rtt_ms))
 }

@@ -497,8 +497,8 @@ fn finalized_legacy_pages_fit_one_packet_and_reach_every_estate() {
         let page = finalized_legacy_page(all[cursor..].iter().cloned());
         assert!(!page.is_empty() && page.len() <= MAX_FINALIZED_LEGACY_PAGE);
         let reply = NodeRpcResponse::FinalizedLegacyPage {
-            total_finalized: all.len() as u32,
-            start_index: cursor as u32,
+            total_finalized: all.len() as u64,
+            start_index: cursor as u64,
             entries: page.clone(),
         };
         let bytes = reply.encode();

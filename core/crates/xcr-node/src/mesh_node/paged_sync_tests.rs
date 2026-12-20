@@ -40,7 +40,7 @@ fn tx_item(i: u32) -> SyncItem {
     SyncItem::FinalizedTx(Hash32::from_bytes(b))
 }
 
-fn requested_pages(msgs: &[P2pMessage]) -> Vec<u32> {
+fn requested_pages(msgs: &[P2pMessage]) -> Vec<u64> {
     msgs.iter()
         .map(|m| match m {
             P2pMessage::SyncChunkRequest { page, .. } => *page,
@@ -108,7 +108,7 @@ fn the_window_is_bounded_and_slow_pages_are_retried() {
     );
     s.accept(5, 0, 100, vec![tx_item(0)], now);
     let asked = requested_pages(&s.requests_due(now));
-    assert_eq!(asked, (1..=SYNC_PAGE_WINDOW as u32).collect::<Vec<_>>());
+    assert_eq!(asked, (1..=SYNC_PAGE_WINDOW as u64).collect::<Vec<_>>());
     assert!(requested_pages(&s.requests_due(now)).is_empty());
     // One page arrives: one new page may be asked for.
     s.accept(5, 2, 100, vec![tx_item(2)], now);
@@ -116,7 +116,7 @@ fn the_window_is_bounded_and_slow_pages_are_retried() {
         requested_pages(&s.requests_due(now)).is_empty(),
         "page 2 is held, not applied"
     );
-    let w = SYNC_PAGE_WINDOW as u32;
+    let w = SYNC_PAGE_WINDOW as u64;
     s.accept(5, 1, 100, vec![tx_item(1)], now);
     assert_eq!(requested_pages(&s.requests_due(now)), vec![w + 1, w + 2]);
     // Everything still outstanding is asked again once it is overdue.
@@ -137,7 +137,7 @@ fn a_peer_cannot_grow_the_sync_ahead_of_the_window_or_without_a_page_cap() {
     );
     let far = 1 + SYNC_PAGE_WINDOW as u32;
     assert_eq!(
-        s.accept(9, far, 100, vec![tx_item(far)], now),
+        s.accept(9, u64::from(far), 100, vec![tx_item(far)], now),
         SyncProgress::Ignored
     );
     assert!(s.received.is_empty(), "a page past the window was stored");
@@ -146,7 +146,7 @@ fn a_peer_cannot_grow_the_sync_ahead_of_the_window_or_without_a_page_cap() {
 
     let mut fresh = joiner();
     assert_eq!(
-        fresh.accept(9, 0, u32::MAX, vec![tx_item(0)], now),
+        fresh.accept(9, 0, u64::from(u32::MAX), vec![tx_item(0)], now),
         SyncProgress::OverLimit
     );
     assert!(fresh.finalized_txs.is_empty());
@@ -468,7 +468,7 @@ fn streaming_over_100_hybrid_seal_links_verifies_without_hitting_pre_cert_over_l
         body: vec![0xEE; 60 * 1024],
     };
     let mut hit_over_limit = false;
-    for p in 0..100u32 {
+    for p in 0..100u64 {
         let progress = junk_sync.accept_bounded(
             2,
             p,

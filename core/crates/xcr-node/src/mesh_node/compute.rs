@@ -131,7 +131,14 @@ impl NodeState {
         );
 
         if mining_active {
-            if !self.has_mined_current_epoch && !self.share_meta.contains_key(&self.local_address) {
+            // Only mine synchronously on the event loop in ultra-fast Devnet tests where
+            // `BackgroundPoncPool` is disabled (`epoch_interval < 5s`); production nodes mine
+            // 100% asynchronously off the event loop so 2-MiB PoNC VMs never stall BFT/FastPay
+            // (`[S3-05]`).
+            if self.cfg.epoch_interval < Duration::from_secs(5)
+                && !self.has_mined_current_epoch
+                && !self.share_meta.contains_key(&self.local_address)
+            {
                 if self.main_loop_mine_epoch != self.active_epoch {
                     self.main_loop_mine_epoch = self.active_epoch;
                     self.main_loop_mine_nonce =
@@ -157,6 +164,15 @@ impl NodeState {
                 if let Some(own_share) = maybe_own_share
                     && self.share_dag.upsert_best_cpu_share(own_share.clone()) == Ok(true)
                 {
+                    self.record_verified_share(
+                        self.active_epoch,
+                        self.active_epoch_seed,
+                        &own_share,
+                        self.local_val_pk,
+                        self.local_reward_pk,
+                        self.share_dag.min_difficulty_q8,
+                        self.share_dag.weight_base_q8,
+                    );
                     self.share_meta.insert(
                         self.local_address,
                         (self.local_val_pk, self.local_reward_pk),
@@ -188,6 +204,15 @@ impl NodeState {
                     )
                     && self.share_dag.upsert_best_cpu_share(upgraded_share.clone()) == Ok(true)
                 {
+                    self.record_verified_share(
+                        self.active_epoch,
+                        self.active_epoch_seed,
+                        &upgraded_share,
+                        self.local_val_pk,
+                        self.local_reward_pk,
+                        self.share_dag.min_difficulty_q8,
+                        self.share_dag.weight_base_q8,
+                    );
                     self.share_meta.insert(
                         self.local_address,
                         (self.local_val_pk, self.local_reward_pk),

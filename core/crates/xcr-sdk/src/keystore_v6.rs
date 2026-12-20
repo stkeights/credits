@@ -50,45 +50,71 @@
 //! ```
 
 use xcr_crypto::Argon2Params;
-use xcr_crypto::keystore_codec::{
-    self as proto, seal_one_slot_wallet_with_salt, seal_paired_wallet_with_entropy,
-};
+use xcr_crypto::chacha20poly1305::{open_in_place, seal_in_place};
+use xcr_crypto::keystore_codec::{self as proto};
 use xcr_crypto::os_random_fill;
 
 pub use xcr_crypto::keystore_codec::{
-    KEYSTORE_HEADER_LEN, KEYSTORE_KDF, KEYSTORE_KDF_MAX_LANES, KEYSTORE_KDF_MAX_PASSES,
-    KEYSTORE_SLOT_LEN, KeystoreError, ONE_SLOT_WALLET_LEN, ONE_SLOT_WALLET_MAGIC, OpenedWallet,
-    PAIRED_ARGON2_WALLET_MAGIC, PAIRED_WALLET_LEN, SlotRole, is_argon2_one_slot_wallet_bytes,
-    is_encrypted_wallet_bytes, is_paired_wallet_bytes, is_wallet_file_bytes, keystore_header,
-    newer_wallet_format,
+    KEYSTORE_HEADER_LEN, KEYSTORE_KDF, KEYSTORE_SLOT_LEN, KeystoreError, ONE_SLOT_WALLET_LEN,
+    ONE_SLOT_WALLET_MAGIC, OpenedWallet, PAIRED_ARGON2_WALLET_MAGIC, PAIRED_WALLET_LEN, SlotRole,
+    is_argon2_one_slot_wallet_bytes, is_encrypted_wallet_bytes, is_paired_wallet_bytes,
+    is_wallet_file_bytes, keystore_header, newer_wallet_format,
 };
 pub(crate) use xcr_crypto::keystore_codec::{
-    is_current_paired_wallet_bytes as is_current_paired, seal_keystore_slot_with_salt, slot_range,
+    is_current_paired_wallet_bytes as is_current_paired, slot_range,
+};
+pub use xcr_secrets::kdf_policy::{
+    KdfPolicyError, KdfPreset, MAX_KDF_ITERATIONS, MAX_KDF_LANES, MAX_KDF_MEMORY_KIB,
+    MAX_KDF_WORK_FACTOR, MAX_KDF_WORK_FACTOR_MIB_PASSES, UNTRUSTED_MAX_KDF_WORK_FACTOR,
+    kdf_work_factor_kib_passes, validate_kdf_params, validate_kdf_params_with_caps,
 };
 pub use xcr_secrets::passphrase::ZeroizingPassphrase;
 pub use xcr_secrets::zeroizing_seed::*;
 
-/// Maximum Argon2id memory accepted from an untrusted keystore header (`256 MiB`).
-pub const MAX_M_COST_KIB: u32 = 262_144;
-/// Alias for [`MAX_M_COST_KIB`] capping untrusted keystore memory allocations (`256 MiB`).
+/// Maximum Argon2id memory accepted from a keystore header (`2 GiB = 2,097,152 KiB`, `[S5-H1]`).
+pub const MAX_M_COST_KIB: u32 = MAX_KDF_MEMORY_KIB;
+/// Alias for [`MAX_M_COST_KIB`] (`2 GiB`).
 pub const KEYSTORE_KDF_MAX_KIB: u32 = MAX_M_COST_KIB;
-/// Maximum Argon2id total work factor (`m_kib * t <= 512 MiB-passes`) accepted from an untrusted
-/// keystore header so a 150-byte file cannot trigger a 128 GiB-pass DoS.
-pub const MAX_KDF_WORK_FACTOR: u64 = 524_288;
+/// Alias for [`MAX_KDF_ITERATIONS`] (`256` passes).
+pub const KEYSTORE_KDF_MAX_PASSES: u32 = MAX_KDF_ITERATIONS;
+/// Alias for [`MAX_KDF_LANES`] (`64` lanes).
+pub const KEYSTORE_KDF_MAX_LANES: u32 = MAX_KDF_LANES;
 
 #[inline]
 fn params_within_dos_cap(params: Argon2Params) -> bool {
-    params.m_kib <= MAX_M_COST_KIB
-        && u64::from(params.m_kib).saturating_mul(u64::from(params.t)) <= MAX_KDF_WORK_FACTOR
+    validate_kdf_params(params).is_ok()
 }
 
-/// Parses and validates a 20-byte Argon2id keystore header against RFC 9106 limits and local DoS
-/// caps (`m_kib <= 256 MiB`, `m_kib * t <= 512 MiB-passes`).
+/// Parses and validates a 20-byte Argon2id keystore header against RFC 9106 limits and 1,000-year
+/// local DoS ceilings (`m_kib <= 2 GiB`, `t <= 256`, `p <= 64`, `m_kib * t <= 64 GiB-passes`).
 pub fn parse_keystore_header(raw: &[u8]) -> Option<([u8; KEYSTORE_HEADER_LEN], Argon2Params)> {
-    let (h, params) = proto::parse_keystore_header(raw)?;
+    let h: [u8; KEYSTORE_HEADER_LEN] = raw.get(..KEYSTORE_HEADER_LEN)?.try_into().ok()?;
+    let word = |i: usize| u32::from_le_bytes(h[i..i + 4].try_into().expect("4 bytes"));
+    let params = Argon2Params {
+        m_kib: word(8),
+        t: word(12),
+        p: word(16),
+    };
     if !params_within_dos_cap(params) {
         return None;
     }
+    Some((h, params))
+}
+
+/// Like [`parse_keystore_header`], enforcing an explicit caller-supplied work-factor ceiling in
+/// KiB-passes (for example [`UNTRUSTED_MAX_KDF_WORK_FACTOR`] in non-interactive remote contexts).
+pub fn parse_keystore_header_with_work_cap(
+    raw: &[u8],
+    max_work_factor_kib_passes: u64,
+) -> Option<([u8; KEYSTORE_HEADER_LEN], Argon2Params)> {
+    let (h, params) = parse_keystore_header(raw)?;
+    validate_kdf_params_with_caps(
+        params,
+        MAX_KDF_MEMORY_KIB,
+        MAX_KDF_ITERATIONS,
+        max_work_factor_kib_passes,
+    )
+    .ok()?;
     Some((h, params))
 }
 
@@ -106,7 +132,8 @@ pub fn keystore_needs_upgrade(raw: &[u8]) -> bool {
     }
 }
 
-/// Derives the 32-byte ChaCha20-Poly1305 slot key via Argon2id, enforcing local DoS caps.
+/// Derives the 32-byte ChaCha20-Poly1305 slot key via Argon2id, enforcing 1,000-year local DoS
+/// ceilings (`m_kib <= 2 GiB`, `t <= 256`, `p <= 64`, `m_kib * t <= 64 GiB-passes`).
 pub fn derive_keystore_key(
     passphrase: &str,
     salt: &[u8; 16],
@@ -131,31 +158,131 @@ pub fn derive_keystore_key_zeroizing(
     Ok(wrapped)
 }
 
-/// Attempts to open one 65-byte Argon2id keystore slot with `passphrase`, enforcing local DoS
-/// caps before running Argon2id.
+pub(crate) fn seal_keystore_slot_with_salt(
+    header: &[u8; KEYSTORE_HEADER_LEN],
+    seed: &[u8; 32],
+    role: u8,
+    passphrase: &str,
+    salt: [u8; 16],
+) -> Result<[u8; KEYSTORE_SLOT_LEN], KeystoreError> {
+    if passphrase.is_empty() {
+        return Err(KeystoreError::EmptyPassword);
+    }
+    let (_, params) = parse_keystore_header(header).ok_or(KeystoreError::MalformedHeader)?;
+    let mut key = derive_keystore_key(passphrase, &salt, params)?;
+    let mut body = [0u8; 33];
+    body[..32].copy_from_slice(seed);
+    body[32] = role;
+    let tag = seal_in_place(&key, &[0u8; 12], header, &mut body);
+    xcr_secrets::wipe_bytes(&mut key);
+    let mut out = [0u8; KEYSTORE_SLOT_LEN];
+    out[..16].copy_from_slice(&salt);
+    out[16..49].copy_from_slice(&body);
+    out[49..].copy_from_slice(&tag);
+    xcr_secrets::wipe_bytes(&mut body);
+    Ok(out)
+}
+
+/// Attempts to open one 65-byte Argon2id keystore slot with `passphrase`, enforcing local
+/// 1,000-year DoS ceilings before running Argon2id.
 pub fn open_keystore_slot(
     header: &[u8; KEYSTORE_HEADER_LEN],
     slot: &[u8],
     passphrase: &str,
 ) -> Result<Option<(ZeroizingSeed, u8)>, KeystoreError> {
-    parse_keystore_header(header).ok_or(KeystoreError::MalformedHeader)?;
-    proto::open_keystore_slot(header, slot, passphrase)
+    let (_, params) = parse_keystore_header(header).ok_or(KeystoreError::MalformedHeader)?;
+    if slot.len() != KEYSTORE_SLOT_LEN {
+        return Err(KeystoreError::MalformedHeader);
+    }
+    let salt: [u8; 16] = slot[..16].try_into().expect("16 bytes");
+    let tag: [u8; 16] = slot[49..].try_into().expect("16 bytes");
+    let mut body = [0u8; 33];
+    body.copy_from_slice(&slot[16..49]);
+    let mut key = derive_keystore_key(passphrase, &salt, params)?;
+    let ok = open_in_place(&key, &[0u8; 12], header, &mut body, &tag);
+    xcr_secrets::wipe_bytes(&mut key);
+    if !ok {
+        xcr_secrets::wipe_bytes(&mut body);
+        return Ok(None);
+    }
+    let mut seed = [0u8; 32];
+    seed.copy_from_slice(&body[..32]);
+    let role = body[32];
+    xcr_secrets::wipe_bytes(&mut body);
+    let wrapped = ZeroizingSeed::new(seed);
+    xcr_secrets::wipe_bytes(&mut seed);
+    Ok(Some((wrapped, role)))
 }
 
-/// Opens a two-slot keystore (`XCRENC06`, `XCRENC04`, or `XCRENC02`), enforcing local Argon2id
-/// DoS caps before running the KDF.
+fn open_current_paired_local(raw: &[u8], passphrase: &str) -> Result<OpenedWallet, KeystoreError> {
+    if passphrase.is_empty() {
+        return Err(KeystoreError::EmptyPassword);
+    }
+    let (header, _) = parse_keystore_header(raw).ok_or(KeystoreError::MalformedHeader)?;
+    for idx in 0..2 {
+        if let Some((seed, role_byte)) =
+            open_keystore_slot(&header, &raw[slot_range(idx)], passphrase)?
+            && let Some(role) = SlotRole::from_code(role_byte)
+        {
+            return Ok(OpenedWallet {
+                seed,
+                role,
+                slot: Some(idx),
+            });
+        }
+    }
+    Err(KeystoreError::InvalidPassword)
+}
+
+fn open_current_one_slot_local(
+    raw: &[u8],
+    passphrase: &str,
+) -> Result<OpenedWallet, KeystoreError> {
+    if passphrase.is_empty() {
+        return Err(KeystoreError::EmptyPassword);
+    }
+    let (header, _) = parse_keystore_header(raw).ok_or(KeystoreError::MalformedHeader)?;
+    match open_keystore_slot(&header, &raw[KEYSTORE_HEADER_LEN..], passphrase)? {
+        Some((seed, _)) => Ok(OpenedWallet {
+            seed,
+            role: SlotRole::Alone,
+            slot: None,
+        }),
+        None => Err(KeystoreError::InvalidPassword),
+    }
+}
+
+/// Opens a two-slot keystore (`XCRENC06`, `XCRENC04`, or `XCRENC02`), enforcing 1,000-year Argon2id
+/// DoS ceilings before running the KDF.
 pub fn open_paired_wallet(raw: &[u8], passphrase: &str) -> Result<OpenedWallet, KeystoreError> {
     if let Some(magic) = newer_wallet_format(raw) {
         return Err(KeystoreError::NewerFormat(magic));
     }
     if is_current_paired(raw) {
-        parse_keystore_header(raw).ok_or(KeystoreError::MalformedHeader)?;
+        return open_current_paired_local(raw, passphrase);
+    }
+    proto::open_paired_wallet(raw, passphrase)
+}
+
+/// Like [`open_paired_wallet`], enforcing an explicit work-factor cap in KiB-passes.
+pub fn open_paired_wallet_with_work_cap(
+    raw: &[u8],
+    passphrase: &str,
+    max_work_factor_kib_passes: u64,
+) -> Result<OpenedWallet, KeystoreError> {
+    if let Some(magic) = newer_wallet_format(raw) {
+        return Err(KeystoreError::NewerFormat(magic));
+    }
+    if is_current_paired(raw) {
+        parse_keystore_header_with_work_cap(raw, max_work_factor_kib_passes)
+            .ok_or(KeystoreError::MalformedHeader)?;
+        return open_current_paired_local(raw, passphrase);
     }
     proto::open_paired_wallet(raw, passphrase)
 }
 
 /// Opens any recognized wallet byte slice (`XCRSEED1` or `XCRENC01`–`XCRENC06`) and returns its
-/// seed, role, and optional slot index, enforcing local Argon2id DoS caps.
+/// seed, role, and optional slot index, enforcing 1,000-year Argon2id DoS ceilings.
 pub fn open_any_wallet(
     raw: &[u8],
     passphrase: Option<&str>,
@@ -163,25 +290,26 @@ pub fn open_any_wallet(
     if let Some(magic) = newer_wallet_format(raw) {
         return Err(KeystoreError::NewerFormat(magic));
     }
-    if is_current_paired(raw) || is_argon2_one_slot_wallet_bytes(raw) {
+    if is_current_paired(raw) {
         parse_keystore_header(raw).ok_or(KeystoreError::MalformedHeader)?;
+        let pw = passphrase.ok_or(KeystoreError::PasswordRequired)?;
+        return open_current_paired_local(raw, pw);
+    }
+    if is_argon2_one_slot_wallet_bytes(raw) {
+        parse_keystore_header(raw).ok_or(KeystoreError::MalformedHeader)?;
+        let pw = passphrase.ok_or(KeystoreError::PasswordRequired)?;
+        return open_current_one_slot_local(raw, pw);
     }
     proto::open_any_wallet(raw, passphrase)
 }
 
 /// Opens any recognized wallet byte slice (`XCRSEED1` or `XCRENC01`–`XCRENC06`) and returns its
-/// zeroizing seed, enforcing local Argon2id DoS caps.
+/// zeroizing seed, enforcing 1,000-year Argon2id DoS ceilings.
 pub fn open_wallet_bytes(
     raw: &[u8],
     passphrase: Option<&str>,
 ) -> Result<ZeroizingSeed, KeystoreError> {
-    if let Some(magic) = newer_wallet_format(raw) {
-        return Err(KeystoreError::NewerFormat(magic));
-    }
-    if is_current_paired(raw) || is_argon2_one_slot_wallet_bytes(raw) {
-        parse_keystore_header(raw).ok_or(KeystoreError::MalformedHeader)?;
-    }
-    proto::open_wallet_bytes(raw, passphrase)
+    open_any_wallet(raw, passphrase).map(|o| o.seed)
 }
 
 /// Alias for [`open_wallet_bytes`].
@@ -243,17 +371,31 @@ pub(crate) fn random_slot_index() -> usize {
     usize::from(b[0] & 1)
 }
 
+pub(crate) fn seal_alone_in_slot_with_params(
+    seed: &[u8; 32],
+    passphrase: &str,
+    params: Argon2Params,
+    mine: usize,
+) -> Result<[u8; PAIRED_WALLET_LEN], KeystoreError> {
+    if !params_within_dos_cap(params) {
+        return Err(KeystoreError::MalformedHeader);
+    }
+    let header = keystore_header(&PAIRED_ARGON2_WALLET_MAGIC, params);
+    let slot = seal_keystore_slot(&header, seed, SlotRole::Alone.code(), passphrase)?;
+    let mine = mine & 1;
+    let mut out = [0u8; PAIRED_WALLET_LEN];
+    out[..KEYSTORE_HEADER_LEN].copy_from_slice(&header);
+    out[slot_range(mine)].copy_from_slice(&slot);
+    out[slot_range(1 - mine)].copy_from_slice(&noise_slot());
+    Ok(out)
+}
+
 pub(crate) fn seal_alone_in_slot(
     seed: &[u8; 32],
     passphrase: &str,
     mine: usize,
 ) -> Result<[u8; PAIRED_WALLET_LEN], KeystoreError> {
-    let mut salt = [0u8; 16];
-    os_random_fill(&mut salt);
-    let res =
-        seal_paired_wallet_with_entropy(seed, passphrase, KEYSTORE_KDF, mine, salt, noise_slot());
-    xcr_secrets::wipe_bytes(&mut salt);
-    res
+    seal_alone_in_slot_with_params(seed, passphrase, KEYSTORE_KDF, mine)
 }
 
 /// Seals `seed` as a new `XCRENC06` two-slot wallet file at [`KEYSTORE_KDF`]: the wallet in a
@@ -267,6 +409,16 @@ pub fn seal_paired_wallet(
     seal_alone_in_slot(seed, passphrase, random_slot_index())
 }
 
+/// Seals `seed` as a two-slot `XCRENC06` keystore with custom 1,000-year Argon2id `params`
+/// (up to `2 GiB`, `256` passes, and `64 GiB-passes` total work factor, `[S5-H1]`).
+pub fn seal_paired_wallet_with_params(
+    seed: &[u8; 32],
+    passphrase: &str,
+    params: Argon2Params,
+) -> Result<[u8; PAIRED_WALLET_LEN], KeystoreError> {
+    seal_alone_in_slot_with_params(seed, passphrase, params, random_slot_index())
+}
+
 /// Seals `seed` into a one-slot Argon2id `XCRENC05` file at [`KEYSTORE_KDF`].
 ///
 /// Wallet files should use the two-slot [`seal_paired_wallet`] instead, so that a file with a
@@ -276,11 +428,25 @@ pub fn seal_keystore(
     seed: &[u8; 32],
     passphrase: &str,
 ) -> Result<[u8; ONE_SLOT_WALLET_LEN], KeystoreError> {
-    let mut salt = [0u8; 16];
-    os_random_fill(&mut salt);
-    let res = seal_one_slot_wallet_with_salt(seed, passphrase, KEYSTORE_KDF, salt);
-    xcr_secrets::wipe_bytes(&mut salt);
-    res
+    seal_keystore_with_params(seed, passphrase, KEYSTORE_KDF)
+}
+
+/// Seals `seed` into a one-slot Argon2id `XCRENC05` file with custom 1,000-year Argon2id `params`
+/// (up to `2 GiB`, `256` passes, and `64 GiB-passes`, `[S5-H1]`).
+pub fn seal_keystore_with_params(
+    seed: &[u8; 32],
+    passphrase: &str,
+    params: Argon2Params,
+) -> Result<[u8; ONE_SLOT_WALLET_LEN], KeystoreError> {
+    if !params_within_dos_cap(params) {
+        return Err(KeystoreError::MalformedHeader);
+    }
+    let header = keystore_header(&ONE_SLOT_WALLET_MAGIC, params);
+    let slot = seal_keystore_slot(&header, seed, 0, passphrase)?;
+    let mut out = [0u8; ONE_SLOT_WALLET_LEN];
+    out[..KEYSTORE_HEADER_LEN].copy_from_slice(&header);
+    out[KEYSTORE_HEADER_LEN..].copy_from_slice(&slot);
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -494,10 +660,10 @@ mod tests {
     }
 
     #[test]
-    fn kdf_dos_caps_reject_excessive_memory_and_work_factor_immediately() {
+    fn kdf_dos_caps_accept_1000_year_work_factors_and_reject_excessive_dos_immediately() {
         let base = seal_paired_wallet(&MAIN, "pw-dos").unwrap();
 
-        // > 256 MiB memory rejected immediately without running Argon2id.
+        // > 2 GiB memory rejected immediately without running Argon2id.
         let mut over_mem = base;
         over_mem[8..12].copy_from_slice(&(MAX_M_COST_KIB + 1).to_le_bytes());
         over_mem[12..16].copy_from_slice(&1u32.to_le_bytes());
@@ -515,28 +681,22 @@ mod tests {
             Some(KeystoreError::MalformedHeader)
         );
 
-        // 256 MiB * 3 passes = 768 MiB-passes > 512 MiB-passes cap rejected immediately.
+        // 2 GiB * 33 passes = 66 GiB-passes > 64 GiB-passes cap rejected immediately.
         let mut over_work = base;
         over_work[8..12].copy_from_slice(&MAX_M_COST_KIB.to_le_bytes());
-        over_work[12..16].copy_from_slice(&3u32.to_le_bytes());
+        over_work[12..16].copy_from_slice(&33u32.to_le_bytes());
         assert!(parse_keystore_header(&over_work).is_none());
         assert_eq!(
             open_paired_wallet(&over_work, "pw-dos").err(),
             Some(KeystoreError::MalformedHeader)
         );
-
-        // 1 GiB * 64 passes (former upstream cap = 64 GiB-passes/slot) rejected immediately.
-        let mut extreme = base;
-        extreme[8..12].copy_from_slice(&(1024u32 * 1024).to_le_bytes());
-        extreme[12..16].copy_from_slice(&64u32.to_le_bytes());
-        assert!(parse_keystore_header(&extreme).is_none());
         assert_eq!(
             derive_keystore_key(
                 "pw-dos",
                 &[1; 16],
                 Argon2Params {
                     m_kib: MAX_M_COST_KIB,
-                    t: 3,
+                    t: 33,
                     p: 1,
                 }
             )
@@ -544,10 +704,53 @@ mod tests {
             Some(KeystoreError::MalformedHeader)
         );
 
-        // Exactly at cap (256 MiB * 2 passes == 512 MiB-passes) parses cleanly.
-        let mut at_cap = base;
-        at_cap[8..12].copy_from_slice(&MAX_M_COST_KIB.to_le_bytes());
-        at_cap[12..16].copy_from_slice(&2u32.to_le_bytes());
-        assert!(parse_keystore_header(&at_cap).is_some());
+        // > 256 passes rejected immediately without running Argon2id.
+        let mut over_iter = base;
+        over_iter[8..12].copy_from_slice(&64u32.to_le_bytes());
+        over_iter[12..16].copy_from_slice(&(MAX_KDF_ITERATIONS + 1).to_le_bytes());
+        assert!(parse_keystore_header(&over_iter).is_none());
+
+        // 1,000-year hardened presets (> 512 MiB-passes up to 64 GiB-passes) parse cleanly!
+        for preset in [
+            KdfPreset::Hardened,
+            KdfPreset::Century,
+            KdfPreset::Millennium,
+        ] {
+            let p = preset.params();
+            let mut hdr = base;
+            hdr[8..12].copy_from_slice(&p.m_kib.to_le_bytes());
+            hdr[12..16].copy_from_slice(&p.t.to_le_bytes());
+            hdr[16..20].copy_from_slice(&p.p.to_le_bytes());
+            assert_eq!(parse_keystore_header(&hdr).unwrap().1, p, "{preset:?}");
+        }
+
+        // Tighter untrusted remote cap still blocks headers > 512 MiB-passes when requested.
+        let mut hardened_hdr = base;
+        let hp = KdfPreset::Hardened.params();
+        hardened_hdr[8..12].copy_from_slice(&hp.m_kib.to_le_bytes());
+        hardened_hdr[12..16].copy_from_slice(&hp.t.to_le_bytes());
+        assert_eq!(
+            open_paired_wallet_with_work_cap(
+                &hardened_hdr,
+                "pw-dos",
+                UNTRUSTED_MAX_KDF_WORK_FACTOR
+            )
+            .err(),
+            Some(KeystoreError::MalformedHeader)
+        );
+
+        // Live end-to-end seal + open at 560 MiB-passes (8 MiB * 70 passes > legacy 512 MiB-passes
+        // cap AND > legacy 64-pass cap!) succeeds cleanly!
+        let high_work = Argon2Params {
+            m_kib: 8 * 1_024,
+            t: 70,
+            p: 1,
+        };
+        assert!(kdf_work_factor_kib_passes(high_work) > UNTRUSTED_MAX_KDF_WORK_FACTOR);
+        let sealed = seal_paired_wallet_with_params(&MAIN, "millennium-pass", high_work).unwrap();
+        let opened = open_paired_wallet(&sealed, "millennium-pass").unwrap();
+        assert_eq!(opened.seed.as_bytes(), &MAIN);
+        assert_eq!(opened.role, SlotRole::Alone);
+        assert_eq!(parse_keystore_header(&sealed).unwrap().1, high_work);
     }
 }

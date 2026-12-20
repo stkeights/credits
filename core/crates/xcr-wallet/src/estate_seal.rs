@@ -290,12 +290,14 @@ impl EstateClaimReport {
 pub fn claim_estate_seal(cards: &[EstateCard], node: SocketAddr) -> io::Result<EstateClaimReport> {
     let opened = open_estate_seal(cards)?;
     let stage_before = fetch_estate_stage(&opened.owner, node)?;
-    let sweeps = if matches!(stage_before, EstateStage::Finalized { .. }) {
-        sweep_legacy_pool(&opened.legacy_key_uri, opened.owner, node)?
+    let (sweeps, stage_after) = if matches!(stage_before, EstateStage::Finalized { .. }) {
+        (
+            sweep_legacy_pool(&opened.legacy_key_uri, opened.owner, node)?,
+            stage_before,
+        )
     } else {
-        Vec::new()
+        (Vec::new(), stage_before)
     };
-    let stage_after = fetch_estate_stage(&opened.owner, node)?;
     Ok(EstateClaimReport {
         estate_id: opened.estate_id.clone(),
         owner: opened.owner,

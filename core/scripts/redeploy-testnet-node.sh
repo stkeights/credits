@@ -64,7 +64,8 @@
 # (Restart=always), copies the node to /usr/local/bin/xcr-console, and starts or restarts the node
 # as that service from then on.
 #
-# What the download check proves. Each updated version has a signed archive manifest (XCR_ARCHIVES_V1):
+# What the download check proves. Each updated version has a signed archive manifest (XCR_ARCHIVES_V1),
+# signed and attached to the xcr-org/xcr-console release by `scripts/publish-node-release.sh --console <tag>`:
 # every archive's name and SHA-256, the tag and the channel, approved with the authentication key and the release key (a
 # classical and a quantum-safe signature). The release tag and VERIFIER_TAG are immutable (^v[0-9].*);
 # main, master, and HEAD are refused, and this script does not read a channel manifest off a branch.
@@ -121,7 +122,8 @@ if [ "$RESET" = 1 ]; then
     FORCE=1
 fi
 
-# The release authority (crates/xcr-release/src/release_authority.rs; a test keeps these equal).
+# The release authority (canonical: xcr-protocol/crates/messages/xcr-wire-protocol/src/release_wire.rs,
+# re-exported via crates/xcr-release/src/release_authority.rs; a test keeps these equal).
 RELEASE_CLASSICAL_KEY="595bf972fe2a4284ec08efe0715245a8d94ad00857c6e0cb352937ba4508cff9"
 RELEASE_AUTHORITY_KEY=""
 # xcr-release-verify for this machine: the release it is downloaded from and its SHA-256 for
@@ -491,7 +493,7 @@ build_from_source() {
         git clone --quiet --branch "$BRANCH" "$REPO" "$SRC"
     fi
     say "Building xcr-console at $(git -C "$SRC" rev-parse --short HEAD) (this takes a few minutes)"
-    cargo build --release --quiet --manifest-path "$SRC/Cargo.toml" -p xcr-console
+    cargo build --release --locked --quiet --manifest-path "$SRC/Cargo.toml" -p xcr-console --bin xcr-console
     NEW_BIN="$SRC/target/release/xcr-console"
     NEW_VERSION="$(version_of "$NEW_BIN")"
 }

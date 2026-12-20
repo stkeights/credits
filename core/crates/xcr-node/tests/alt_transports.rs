@@ -207,7 +207,7 @@ fn submit_bridge_commit_rpc(
     node: &RunningNode,
     commit: LocalityBridgeCommit,
     target_locator_bytes: Vec<u8>,
-) -> (bool, Hash32, u32, u32, String) {
+) -> (bool, Hash32, u64, u64, String) {
     let inner = NodeRpcRequest::SubmitLocalityBridgeCommit {
         source_zone_id: commit.source_zone_id,
         target_zone_id: commit.target_zone_id,
@@ -246,7 +246,7 @@ fn submit_bridge_commit_rpc(
 fn bridge_status_rpc(
     node: &RunningNode,
     nullifier: Hash32,
-) -> Option<(bool, Hash32, u32, u32, String)> {
+) -> Option<(bool, Hash32, u64, u64, String)> {
     match rpc_call(
         node.bind,
         &NodeRpcRequest::GetLocalityBridgeStatus { nullifier },

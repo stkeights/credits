@@ -37,19 +37,23 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use xcr_cli::{
     LndRestBackend, LoopbackSelfCustodyLnBackend, MAX_SWAP_SPREAD_BPS, SwapMakerConfig,
-    SwapMakerEngine, cli_build_btc_p2wsh_swap_address, cli_decode_bolt11,
-    cli_generate_bolt11_swap_invoice, cli_lock_xcr_to_bolt11, run_swap_maker_http_once_or_loop,
+    SwapMakerEngine, cli_build_btc_p2wsh_swap_address_u64, cli_decode_bolt11,
+    cli_generate_bolt11_swap_invoice, cli_lock_xcr_to_bolt11, load_wallet_seed_zeroizing,
+    run_swap_maker_http_with_shutdown,
 };
 use xcr_crypto::domain_hash;
 use xcr_p2p::NodeRpcResponse;
 use xcr_primitives::Amount;
-use xcr_sdk::parse_decimal_xcr;
+use xcr_sdk::{ZeroizingSeed, parse_decimal_xcr};
 
 use crate::passphrase_input::{PassphraseInput, ZeroizingBytes, ZeroizingString};
+use crate::session;
 use crate::{CliOpts, clean_term, clean_term_multiline, fail};
 
 /// `xcr-cli ln-gen-invoice`.
@@ -105,7 +109,6 @@ pub(crate) fn cmd_ln_decode(opts: &CliOpts) {
 /// `xcr-cli ln-swap-lock`.
 pub(crate) fn cmd_ln_swap_lock(opts: &CliOpts) {
     let CliOpts {
-        node_addr,
         wallet_path,
         amount_override,
         chips,
@@ -124,16 +127,18 @@ pub(crate) fn cmd_ln_swap_lock(opts: &CliOpts) {
         let h = domain_hash("XCR.CLI.LN_LOCK.V1", &[&os_ent]).0;
         let mut salt = [0u8; 16];
         salt.copy_from_slice(&h[..16]);
-        match cli_lock_xcr_to_bolt11(
-            &wallet_path,
-            &recipient,
-            resolved_amount(),
-            &invoice_id,
-            timelock_secs,
-            now_unix,
-            salt,
-            node_addr,
-        ) {
+        match opts.call_rpc(|peer| {
+            cli_lock_xcr_to_bolt11(
+                &wallet_path,
+                &recipient,
+                resolved_amount(),
+                &invoice_id,
+                timelock_secs,
+                now_unix,
+                salt,
+                peer,
+            )
+        }) {
             Ok((
                 inv,
                 NodeRpcResponse::ContractReceipt {
@@ -156,33 +161,25 @@ pub(crate) fn cmd_ln_swap_lock(opts: &CliOpts) {
     }
 }
 
-/// `xcr-cli btc-htlc-script`.
+/// `xcr-cli btc-htlc-script` (supports full BIP-65 5-byte `u64` CLTV locktimes past Year 2106,
+/// `[S5-M2]`).
 pub(crate) fn cmd_btc_htlc_script(opts: &CliOpts) {
-    let CliOpts {
-        use_testnet,
-        memo,
-        pubkey_hex,
-        hashlock_hex,
-        timelock_secs,
-        now_unix,
-        ..
-    } = opts.clone();
-    {
-        let locktime = now_unix.saturating_add(timelock_secs) as u32;
-        match cli_build_btc_p2wsh_swap_address(
-            !use_testnet,
-            &hashlock_hex,
-            &pubkey_hex,
-            &memo,
-            locktime,
-        ) {
-            Ok((script_hex, btc_addr)) => {
-                println!("BTC P2WSH Addr : {btc_addr}");
-                println!("Witness Script : {script_hex}");
-                println!("CLTV Locktime  : {locktime}");
-            }
-            Err(e) => fail(&format!("btc-htlc-script failed: {e}")),
+    let locktime: u64 = opts
+        .locktime_unix
+        .unwrap_or_else(|| opts.now_unix.saturating_add(opts.timelock_secs));
+    match cli_build_btc_p2wsh_swap_address_u64(
+        !opts.use_testnet,
+        &opts.hashlock_hex,
+        &opts.pubkey_hex,
+        &opts.memo,
+        locktime,
+    ) {
+        Ok((script_hex, btc_addr)) => {
+            println!("BTC P2WSH Addr : {btc_addr}");
+            println!("Witness Script : {script_hex}");
+            println!("CLTV Locktime  : {locktime}");
         }
+        Err(e) => fail(&format!("btc-htlc-script failed: {e}")),
     }
 }
 
@@ -193,7 +190,8 @@ pub(crate) fn cmd_btc_htlc_script(opts: &CliOpts) {
 #[derive(Clone, Debug)]
 pub(crate) struct SwapMakerCliArgs {
     pub bind_addr: SocketAddr,
-    pub node_addr: SocketAddr,
+    pub explicit_node: Option<SocketAddr>,
+    pub node_list: Vec<SocketAddr>,
     pub wallet_path: PathBuf,
     pub password_stdin: bool,
     pub sats_per_xcr: u64,
@@ -205,15 +203,16 @@ pub(crate) struct SwapMakerCliArgs {
     pub macaroon_hex: Option<ZeroizingString>,
     pub macaroon_file: Option<PathBuf>,
     pub max_requests: Option<usize>,
+    pub shutdown_file: Option<PathBuf>,
+    pub shutdown_on_eof: bool,
 }
 
 impl SwapMakerCliArgs {
     pub(crate) fn parse(tail: &[String]) -> Result<Self, String> {
         let defaults = SwapMakerConfig::default();
         let mut bind_addr: SocketAddr = "127.0.0.1:9455".parse().unwrap();
-        let mut node_addr: SocketAddr = defaults.node_addr;
-        let mut use_testnet = false;
-        let mut node_given = false;
+        let mut explicit_node: Option<SocketAddr> = None;
+        let mut node_list: Vec<SocketAddr> = Vec::new();
         let mut wallet_path = PathBuf::from("./credit.wallet");
         let mut password_stdin = false;
         let mut sats_per_xcr = defaults.sats_per_xcr;
@@ -225,22 +224,21 @@ impl SwapMakerCliArgs {
         let mut macaroon_hex: Option<ZeroizingString> = None;
         let mut macaroon_file: Option<PathBuf> = None;
         let mut max_requests: Option<usize> = None;
+        let mut shutdown_file: Option<PathBuf> = None;
+        let mut shutdown_on_eof = false;
 
         let mut i = 0usize;
         while i < tail.len() {
             match tail[i].as_str() {
-                "--testnet" => {
-                    use_testnet = true;
-                    if !node_given {
-                        node_addr = xcr_wallet::default_network_node(
-                            xcr_consensus::NetworkProfile::TestnetBeta,
-                        );
-                    }
+                "--testnet" | "--practice" | "--devnet" | "--mainnet" => {
                     i += 1;
                 }
-                "--devnet" | "--mainnet" => {
-                    use_testnet = false;
-                    i += 1;
+                "--network" => {
+                    let val = tail
+                        .get(i + 1)
+                        .ok_or_else(|| String::from("--network requires a value"))?;
+                    let _ = session::parse_network_name(val)?;
+                    i += 2;
                 }
                 "--password-stdin" => {
                     password_stdin = true;
@@ -250,8 +248,13 @@ impl SwapMakerCliArgs {
                     max_requests = Some(1);
                     i += 1;
                 }
+                "--shutdown-on-eof" => {
+                    shutdown_on_eof = true;
+                    i += 1;
+                }
                 flag @ ("--bind"
                 | "--node"
+                | "--nodes"
                 | "--wallet"
                 | "--sats-per-xcr"
                 | "--max-per-swap-xcr"
@@ -262,7 +265,8 @@ impl SwapMakerCliArgs {
                 | "--lnd-rest"
                 | "--macaroon-hex"
                 | "--macaroon-file"
-                | "--max-requests") => {
+                | "--max-requests"
+                | "--shutdown-file") => {
                     let val = tail
                         .get(i + 1)
                         .ok_or_else(|| format!("{flag} requires a value"))?;
@@ -273,10 +277,18 @@ impl SwapMakerCliArgs {
                                 .map_err(|e| format!("invalid --bind socket address: {e}"))?;
                         }
                         "--node" => {
-                            node_given = true;
-                            node_addr = val
+                            let parsed_addr: SocketAddr = val
                                 .parse()
                                 .map_err(|e| format!("invalid --node socket address: {e}"))?;
+                            explicit_node = Some(parsed_addr);
+                        }
+                        "--nodes" => {
+                            for item in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                                let addr: SocketAddr = item.parse().map_err(|e| {
+                                    format!("invalid --nodes address `{item}`: {e}")
+                                })?;
+                                node_list.push(addr);
+                            }
                         }
                         "--wallet" => wallet_path = PathBuf::from(val),
                         "--sats-per-xcr" => {
@@ -334,6 +346,7 @@ impl SwapMakerCliArgs {
                                     .map_err(|_| String::from("--max-requests takes a count"))?,
                             );
                         }
+                        "--shutdown-file" => shutdown_file = Some(PathBuf::from(val)),
                         _ => unreachable!(),
                     }
                     i += 2;
@@ -342,9 +355,6 @@ impl SwapMakerCliArgs {
             }
         }
 
-        if !node_given && (use_testnet || tail.iter().any(|a| a == "--mainnet")) {
-            node_addr = xcr_cli::cli_wallet_node(&wallet_path);
-        }
         let resolved_inventory = max_total_inventory_xcr
             .unwrap_or_else(|| defaults.max_total_inventory_xcr.max(max_per_swap_xcr));
         if resolved_inventory < max_per_swap_xcr {
@@ -360,7 +370,8 @@ impl SwapMakerCliArgs {
 
         Ok(Self {
             bind_addr,
-            node_addr,
+            explicit_node,
+            node_list,
             wallet_path,
             password_stdin,
             sats_per_xcr,
@@ -372,6 +383,8 @@ impl SwapMakerCliArgs {
             macaroon_hex,
             macaroon_file,
             max_requests,
+            shutdown_file,
+            shutdown_on_eof,
         })
     }
 }
@@ -390,7 +403,8 @@ pub(crate) fn main_command(args: &[String]) -> Option<i32> {
             return Some(2);
         }
     };
-    Some(match run_swap_maker_cli(parsed) {
+    let shutdown = Arc::new(AtomicBool::new(false));
+    Some(match run_swap_maker_cli_with_shutdown(parsed, shutdown) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("error: swap-maker failed: {}", clean_term_multiline(&e));
@@ -399,7 +413,13 @@ pub(crate) fn main_command(args: &[String]) -> Option<i32> {
     })
 }
 
-fn run_swap_maker_cli(parsed: SwapMakerCliArgs) -> Result<(), String> {
+/// Runs `swap-maker` wired onto `run_swap_maker_http_with_shutdown` so SIGINT/SIGTERM wrappers,
+/// `--shutdown-file <PATH>`, `--shutdown-on-eof`, and tests can gracefully drain and exit
+/// (`[S5-M2]`).
+pub(crate) fn run_swap_maker_cli_with_shutdown(
+    parsed: SwapMakerCliArgs,
+    shutdown: Arc<AtomicBool>,
+) -> Result<(), String> {
     let input = if parsed.password_stdin {
         PassphraseInput::from_stdin().map_err(|e| e.to_string())?
     } else {
@@ -408,9 +428,16 @@ fn run_swap_maker_cli(parsed: SwapMakerCliArgs) -> Result<(), String> {
     let wallet = input
         .wallet(parsed.wallet_path.clone())
         .map_err(|e| e.to_string())?;
-    let seed = xcr_cli::load_wallet_seed(&wallet)
+    let seed = load_wallet_seed_zeroizing(&wallet)
         .map_err(|e| format!("could not unlock {}: {e}", wallet.display()))?;
-    let maker_address = xcr_sdk::account_keypair(&seed).address();
+    let maker_address = xcr_sdk::account_keypair(seed.as_bytes()).address();
+
+    let resolved_node = session::resolve_node_addr_for_network(
+        xcr_cli::cli_network(),
+        &parsed.wallet_path,
+        parsed.explicit_node,
+        &parsed.node_list,
+    );
 
     let config = SwapMakerConfig {
         max_per_swap_xcr: parsed.max_per_swap_xcr,
@@ -418,14 +445,51 @@ fn run_swap_maker_cli(parsed: SwapMakerCliArgs) -> Result<(), String> {
         min_spread_bps: parsed.min_spread_bps,
         sats_per_xcr: parsed.sats_per_xcr,
         htlc_timelock_secs: parsed.htlc_timelock_secs,
-        node_addr: parsed.node_addr,
+        node_addr: resolved_node,
     };
     config.validate().map_err(str::to_owned)?;
     let mut engine = SwapMakerEngine::new(config);
 
+    // Optional graceful-shutdown watchers (safe Rust, zero `unsafe_code`):
+    // 1. `--shutdown-file <PATH>`: flips `shutdown` to true as soon as the sentinel file appears.
+    let done_flag = Arc::new(AtomicBool::new(false));
+    let file_watcher = parsed.shutdown_file.clone().map(|sentinel| {
+        let stop = Arc::clone(&shutdown);
+        let done = Arc::clone(&done_flag);
+        std::thread::Builder::new()
+            .name("swap-maker-shutdown-watch".into())
+            .spawn(move || {
+                while !done.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
+                    if sentinel.exists() {
+                        stop.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            })
+            .ok()
+    });
+    // 2. `--shutdown-on-eof`: flips `shutdown` to true when stdin closes (e.g. parent supervisor).
+    if parsed.shutdown_on_eof {
+        let stop = Arc::clone(&shutdown);
+        let _ = std::thread::Builder::new()
+            .name("swap-maker-stdin-eof".into())
+            .spawn(move || {
+                use std::io::Read;
+                let mut buf = [0u8; 64];
+                let mut stdin = std::io::stdin();
+                while let Ok(n) = stdin.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                }
+                stop.store(true, Ordering::SeqCst);
+            });
+    }
+
     println!("Swap-Maker Account : {maker_address}");
     println!("HTTP RFQ Bind      : {}", parsed.bind_addr);
-    println!("Credits Node RPC   : {}", parsed.node_addr);
+    println!("Credits Node RPC   : {resolved_node}");
     println!(
         "Rate & Spread      : {} sats/XCR (+{} bps)",
         parsed.sats_per_xcr, parsed.min_spread_bps
@@ -435,8 +499,11 @@ fn run_swap_maker_cli(parsed: SwapMakerCliArgs) -> Result<(), String> {
         parsed.max_per_swap_xcr.format_symbolic(),
         parsed.max_total_inventory_xcr.format_symbolic()
     );
+    if let Some(ref sf) = parsed.shutdown_file {
+        println!("Shutdown Sentinel  : {}", sf.display());
+    }
 
-    if let Some(host_port) = parsed.lnd_rest {
+    let serve_result = if let Some(host_port) = parsed.lnd_rest {
         let mac_hex = if let Some(ref mf) = parsed.macaroon_file {
             let raw = xcr_secrets::read_owner_only_file(mf)
                 .map_err(|e| format!("could not read {}: {e}", mf.display()))?;
@@ -463,34 +530,46 @@ fn run_swap_maker_cli(parsed: SwapMakerCliArgs) -> Result<(), String> {
         )
         .map_err(|e| e.to_string())?;
         println!("Lightning Backend  : LND REST ({})", clean_term(&host_port));
-        let bound = run_swap_maker_http_once_or_loop(
+        run_swap_maker_http_with_shutdown(
             parsed.bind_addr,
             &wallet,
             &mut engine,
             &mut backend,
             parsed.max_requests,
+            Arc::clone(&shutdown),
         )
-        .map_err(|e| e.to_string())?;
-        println!("Swap-maker finished serving on {bound}");
+        .map_err(|e| e.to_string())
     } else {
-        let loop_seed = domain_hash("XCR.CLI.SWAP_MAKER_LOOPBACK.V1", &[&seed]).0;
-        let hrp = if xcr_cli::cli_network() == xcr_consensus::NetworkProfile::Mainnet {
-            "lnbc"
-        } else {
-            "lntb"
-        };
-        let mut backend = LoopbackSelfCustodyLnBackend::with_network(loop_seed, hrp);
+        if xcr_cli::cli_network() == xcr_consensus::NetworkProfile::Mainnet {
+            done_flag.store(true, Ordering::SeqCst);
+            return Err(String::from(
+                "Mainnet swap-maker requires `--lnd-rest <HOST:PORT>` with a real LND backend (LoopbackSelfCustodyLnBackend is disallowed on Mainnet)",
+            ));
+        }
+        let mut raw_loop_seed = domain_hash("XCR.CLI.SWAP_MAKER_LOOPBACK.V1", &[seed.as_bytes()]).0;
+        let loop_seed = ZeroizingSeed::new(raw_loop_seed);
+        xcr_sdk::wipe_bytes(&mut raw_loop_seed);
+        let hrp = "lntb";
+        let mut backend = LoopbackSelfCustodyLnBackend::with_network(*loop_seed.as_bytes(), hrp);
         println!("Lightning Backend  : LoopbackSelfCustodyLnBackend ({hrp})");
-        let bound = run_swap_maker_http_once_or_loop(
+        run_swap_maker_http_with_shutdown(
             parsed.bind_addr,
             &wallet,
             &mut engine,
             &mut backend,
             parsed.max_requests,
+            Arc::clone(&shutdown),
         )
-        .map_err(|e| e.to_string())?;
-        println!("Swap-maker finished serving on {bound}");
+        .map_err(|e| e.to_string())
+    };
+
+    done_flag.store(true, Ordering::SeqCst);
+    if let Some(Some(handle)) = file_watcher {
+        let _ = handle.join();
     }
+
+    let bound = serve_result?;
+    println!("Swap-maker finished cleanly on {bound}");
     Ok(())
 }
 
@@ -545,5 +624,74 @@ mod tests {
         assert!(SwapMakerCliArgs::parse(&vec_args(&["--lnd-rest", "127.0.0.1:8080"])).is_err());
         // Spread > 2500 bps is rejected:
         assert!(SwapMakerCliArgs::parse(&vec_args(&["--min-spread-bps", "3000"])).is_err());
+
+        // Shutdown flags & legacy `--practice` alias parse cleanly:
+        let with_shutdown = SwapMakerCliArgs::parse(&vec_args(&[
+            "--practice",
+            "--shutdown-file",
+            "./stop.flag",
+            "--shutdown-on-eof",
+        ]))
+        .unwrap();
+        assert_eq!(
+            with_shutdown.shutdown_file,
+            Some(PathBuf::from("./stop.flag"))
+        );
+        assert!(with_shutdown.shutdown_on_eof);
+    }
+
+    #[test]
+    fn btc_htlc_u64_cltv_supports_year_2106_and_swap_maker_shuts_down_cleanly() {
+        let hashlock = "22".repeat(32);
+        let claim_pub = format!("02{}", "11".repeat(32));
+        let refund_pub = format!("03{}", "33".repeat(32));
+        // Year 2128 (`5_000_000_000 > u32::MAX`) must succeed without u32 truncation:
+        let (script_hex, addr) = cli_build_btc_p2wsh_swap_address_u64(
+            true,
+            &hashlock,
+            &claim_pub,
+            &refund_pub,
+            5_000_000_000,
+        )
+        .unwrap();
+        assert!(addr.starts_with("bc1q"));
+        assert!(!script_hex.is_empty());
+
+        // Graceful shutdown of swap-maker via `--shutdown-file` on LocalDevnet:
+        xcr_cli::set_cli_network(xcr_consensus::NetworkProfile::LocalDevnet);
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_cli_swap_shutdown_{}_{}",
+            std::process::id(),
+            xcr_crypto::os_random_32()[0]
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wallet_path = dir.join("maker.wallet");
+        let wf = xcr_cli::WalletFile::new(wallet_path.clone());
+        let seed = xcr_sdk::new_master_seed();
+        xcr_wallet::save_wallet_seed(&wf, &seed).unwrap();
+        let sentinel = dir.join("shutdown.flag");
+
+        let parsed = SwapMakerCliArgs::parse(&vec_args(&[
+            "--devnet",
+            "--wallet",
+            wallet_path.to_str().unwrap(),
+            "--bind",
+            "127.0.0.1:0",
+            "--node",
+            "127.0.0.1:9400",
+            "--shutdown-file",
+            sentinel.to_str().unwrap(),
+        ]))
+        .unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let sentinel_bg = sentinel.clone();
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            std::fs::write(&sentinel_bg, b"stop").unwrap();
+        });
+        run_swap_maker_cli_with_shutdown(parsed, shutdown).unwrap();
+        stopper.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

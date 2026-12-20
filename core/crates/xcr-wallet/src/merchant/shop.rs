@@ -101,9 +101,9 @@ pub fn accept_receipt(
     };
     let _lock = ReceiptBook::lock_file(book_path)
         .map_err(|e| format!("Couldn't lock the receipt book: {e}"))?;
-    let mut book = ReceiptBook::load(book_path, seed)
-        .map_err(|e| format!("Couldn't open the receipt book: {e}"))?;
-    if let Some(existing) = book.find(&tx_id) {
+    if let Some(existing) = ReceiptBook::find_in_store(book_path, seed, &tx_id)
+        .map_err(|e| format!("Couldn't open the receipt book: {e}"))?
+    {
         return Ok(existing.row());
     }
     let record = ReceiptRecord {
@@ -114,8 +114,7 @@ pub fn accept_receipt(
         refund_tx: None,
     };
     let row = record.row();
-    book.records.push(record);
-    book.save(book_path, seed)
+    ReceiptBook::append_record(book_path, seed, &record)
         .map_err(|e| format!("Couldn't save the receipt: {e}"))?;
     Ok(row)
 }
@@ -132,14 +131,9 @@ pub fn refund_receipt(
 ) -> Result<String, String> {
     let _lock = ReceiptBook::lock_file(book_path)
         .map_err(|e| format!("Couldn't lock the receipt book: {e}"))?;
-    let mut book = ReceiptBook::load(book_path, seed)
-        .map_err(|e| format!("Couldn't open the receipt book: {e}"))?;
-    let idx = book
-        .records
-        .iter()
-        .position(|r| r.receipt.id(&crate::cli_chain()) == *receipt_id)
+    let rec = ReceiptBook::find_in_store(book_path, seed, receipt_id)
+        .map_err(|e| format!("Couldn't open the receipt book: {e}"))?
         .ok_or("That receipt isn't in this wallet's book.")?;
-    let rec = &book.records[idx];
     let ra = rec
         .receipt
         .return_address
@@ -159,10 +153,8 @@ pub fn refund_receipt(
         ));
     }
     let evidence = submit_private(seed, &ra.output, ra.sealed_memo.clone(), amount, node)?;
-    let rec = &mut book.records[idx];
-    rec.refunded = amount;
-    rec.refund_tx = Some(evidence.tx_id(&crate::cli_chain()));
-    book.save(book_path, seed)
+    let refund_tx_id = evidence.tx_id(&crate::cli_chain());
+    ReceiptBook::append_refund(book_path, seed, receipt_id, amount, Some(refund_tx_id))
         .map_err(|e| format!("Refunded, but couldn't update the receipt book: {e}"))?;
     Ok(format!(
         "Refunded {} privately. The customer's wallet will find it.",

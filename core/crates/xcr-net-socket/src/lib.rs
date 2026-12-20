@@ -43,6 +43,7 @@
 
 pub mod dual_stack_udp;
 pub use dual_stack_udp::{
-    UDP_SOCKET_BUFFER_CASCADE, bind_dual_stack_udp, configure_udp_buffers, is_loopback_addr,
-    is_socket_bound_loopback, received_strictly_on_loopback,
+    UDP_SOCKET_BUFFER_CASCADE, bind_dual_stack_udp, configure_udp_buffers,
+    detect_local_non_loopback_ips, is_loopback_addr, is_socket_bound_loopback,
+    received_strictly_on_loopback, resolve_local_lan_addrs,
 };

@@ -337,6 +337,53 @@ impl NodeState {
                 req @ NodeRpcRequest::GetStealthOutputsSince { .. } => {
                     return self.rpc_get_stealth_outputs_since(src, req);
                 }
+                req @ NodeRpcRequest::GetStealthHeadersSince { .. } => {
+                    return self.rpc_get_stealth_headers_since(src, req);
+                }
+                req @ NodeRpcRequest::GetStealthAnnouncementsBySeq { .. } => {
+                    return self.rpc_get_stealth_announcements_by_seq(src, req);
+                }
+                NodeRpcRequest::GetPoolWitnesses { positions, era } => {
+                    let resp = match crate::pq_pool::build_pool_witnesses_response(
+                        &self.ledger,
+                        &positions,
+                        era,
+                    ) {
+                        Ok(r) => r,
+                        Err(e) => NodeRpcResponse::Error(format!("pool witness error: {e}")),
+                    };
+                    let _ = self.send_rpc_reply_budgeted(src, &resp);
+                }
+                NodeRpcRequest::GetFinalizedLegacyByOwner {
+                    owner,
+                    cursor,
+                    limit,
+                } => {
+                    let resp = crate::inheritance::query_finalized_legacy_by_owner(
+                        &self.ledger,
+                        &owner,
+                        cursor,
+                        limit,
+                    );
+                    let _ = self.send_rpc_reply_budgeted(src, &resp);
+                }
+                req @ NodeRpcRequest::SubmitOmrHint { .. } => {
+                    return self.rpc_submit_omr_hint(src, req);
+                }
+                req @ NodeRpcRequest::FetchOmrDigest { .. } => {
+                    return self.rpc_fetch_omr_digest(src, req);
+                }
+                NodeRpcRequest::GetRecursiveCheckpoint {
+                    from_epoch,
+                    to_epoch,
+                } => {
+                    let resp = self.build_recursive_checkpoint_response(from_epoch, to_epoch);
+                    let _ = self.send_rpc_reply_budgeted(src, &resp);
+                }
+                req @ (NodeRpcRequest::SubmitEraMigrationRevival { .. }
+                | NodeRpcRequest::SubmitEmergencyPoolExit { .. }) => {
+                    return self.rpc_pool_exit_or_revival(src, req);
+                }
                 req @ NodeRpcRequest::GetPqPoolCompactHeaders { .. } => {
                     return self.rpc_get_pq_pool_compact_headers(src, req);
                 }
@@ -606,7 +653,13 @@ impl NodeState {
             unreachable!("dispatched by message type")
         };
         {
-            let resp = match self.ledger.accounts.get(&address) {
+            // [S2-EXIST-2]: Serve both hot RAM accounts and cold accounts spilled to `DiskStateStore`.
+            let resp = match self
+                .ledger
+                .load_account_cold_or_hot(&address)
+                .ok()
+                .flatten()
+            {
                 Some(sp) => NodeRpcResponse::AccountInfo {
                     found: true,
                     balance: sp.state.balance,
@@ -622,6 +675,226 @@ impl NodeState {
             };
             let _ = self.send_rpc_reply_budgeted(src, &resp);
         }
+        Ok(Flow::Continue)
+    }
+
+    /// Registers a bounded OMR detection hint (`tag 251` -> `OmrHintAck`, `[S5-E2]`, `[E-07]`).
+    pub(super) fn rpc_submit_omr_hint(
+        &mut self,
+        src: SocketAddr,
+        req: NodeRpcRequest,
+    ) -> io::Result<Flow> {
+        let NodeRpcRequest::SubmitOmrHint {
+            hint_id,
+            clue_key_bytes,
+            from_epoch,
+            max_matches,
+            fee,
+        } = req
+        else {
+            unreachable!("dispatched by message type")
+        };
+        let resp =
+            self.handle_submit_omr_hint(hint_id, clue_key_bytes, from_epoch, max_matches, fee);
+        let _ = self.send_rpc_reply_budgeted(src, &resp);
+        Ok(Flow::Continue)
+    }
+
+    pub(super) fn handle_submit_omr_hint(
+        &mut self,
+        hint_id: Hash32,
+        clue_key_bytes: Vec<u8>,
+        from_epoch: u64,
+        max_matches: u16,
+        fee: Amount,
+    ) -> NodeRpcResponse {
+        if clue_key_bytes.is_empty()
+            || clue_key_bytes.len() > xcr_p2p::rpc::MAX_OMR_CLUE_KEY_BYTES
+            || max_matches == 0
+        {
+            return NodeRpcResponse::OmrHintAck {
+                accepted: false,
+                hint_id,
+                ready_at_epoch: self.active_epoch.0,
+                message: "invalid OMR hint parameters".to_owned(),
+            };
+        }
+        if !self.omr_hints.contains_key(&hint_id) {
+            while self.omr_hints.len() >= MAX_OMR_HINTS {
+                let Some(evict) = self.omr_hint_order.pop_front() else {
+                    break;
+                };
+                self.omr_hints.remove(&evict);
+            }
+            self.omr_hint_order.push_back(hint_id);
+        }
+        self.omr_hints.insert(
+            hint_id,
+            OmrHintEntry {
+                clue_key_bytes,
+                from_epoch,
+                max_matches,
+                fee,
+                registered_at_epoch: self.active_epoch.0,
+            },
+        );
+        NodeRpcResponse::OmrHintAck {
+            accepted: true,
+            hint_id,
+            ready_at_epoch: self.active_epoch.0,
+            message: "OMR detection hint registered".to_owned(),
+        }
+    }
+
+    /// Computes a deterministic compressed OMR digest for a registered hint (`tag 252` ->
+    /// `OmrDigestResponse`, `[S5-E2]`, `[E-07]`).
+    pub(super) fn rpc_fetch_omr_digest(
+        &mut self,
+        src: SocketAddr,
+        req: NodeRpcRequest,
+    ) -> io::Result<Flow> {
+        let NodeRpcRequest::FetchOmrDigest {
+            hint_id,
+            from_epoch,
+            to_epoch,
+        } = req
+        else {
+            unreachable!("dispatched by message type")
+        };
+        let resp = self.handle_fetch_omr_digest(hint_id, from_epoch, to_epoch);
+        let _ = self.send_rpc_reply_budgeted(src, &resp);
+        Ok(Flow::Continue)
+    }
+
+    pub(super) fn handle_fetch_omr_digest(
+        &mut self,
+        hint_id: Hash32,
+        from_epoch: u64,
+        to_epoch: u64,
+    ) -> NodeRpcResponse {
+        let Some(entry) = self.omr_hints.get(&hint_id).cloned() else {
+            return NodeRpcResponse::OmrDigestResponse {
+                found: false,
+                hint_id,
+                covered_from_epoch: 0,
+                covered_to_epoch: 0,
+                digest_bytes: Vec::new(),
+            };
+        };
+        let covered_from = from_epoch.max(entry.from_epoch);
+        let covered_to = to_epoch.min(self.active_epoch.0).max(covered_from);
+        let tag_filter = entry.clue_key_bytes[0];
+        let mut matched_seqs: Vec<u64> = Vec::new();
+        let max_matches = usize::from(entry.max_matches);
+        if let Ok((headers, _, _, _)) = self.stealth_log.headers_since(
+            0,
+            xcr_p2p::rpc::MAX_STEALTH_HEADERS_PER_PAGE as u32,
+            Some(covered_from),
+            self.active_epoch,
+        ) {
+            for h in headers {
+                if u64::from(h.epoch_hint) > covered_to {
+                    break;
+                }
+                if h.view_tag == tag_filter || h.pq_view_tag == tag_filter {
+                    matched_seqs.push(h.seq);
+                    if matched_seqs.len() >= max_matches {
+                        break;
+                    }
+                }
+            }
+        }
+        // Compact deterministic OMR digest payload: `b"XCROMR01" || hint_id(32) || from(8) || to(8)
+        // || match_count(4) || matched_seq(8)*` bounded by `MAX_OMR_DIGEST_BYTES`.
+        let max_seqs_by_wire =
+            xcr_p2p::rpc::MAX_OMR_DIGEST_BYTES.saturating_sub(8 + 32 + 8 + 8 + 4) / 8;
+        matched_seqs.truncate(max_seqs_by_wire);
+        let mut digest_bytes = Vec::with_capacity(60 + matched_seqs.len() * 8);
+        digest_bytes.extend_from_slice(b"XCROMR01");
+        digest_bytes.extend_from_slice(hint_id.as_bytes());
+        digest_bytes.extend_from_slice(&covered_from.to_le_bytes());
+        digest_bytes.extend_from_slice(&covered_to.to_le_bytes());
+        digest_bytes.extend_from_slice(&(matched_seqs.len() as u32).to_le_bytes());
+        for seq in matched_seqs {
+            digest_bytes.extend_from_slice(&seq.to_le_bytes());
+        }
+        NodeRpcResponse::OmrDigestResponse {
+            found: true,
+            hint_id,
+            covered_from_epoch: covered_from,
+            covered_to_epoch: covered_to,
+            digest_bytes,
+        }
+    }
+
+    /// Resolves a Suite-`0x04` recursive `VerifiedEpochCheckpoint` from `SealChainStore` (`tag 253`
+    /// -> `RecursiveCheckpoint`, `[S5-E6]`, `[S2-EXIST-5]`).
+    pub(super) fn build_recursive_checkpoint_response(
+        &self,
+        from_epoch: u64,
+        to_epoch: Option<u64>,
+    ) -> NodeRpcResponse {
+        let found = self
+            .seal_chain
+            .find_recursive_checkpoint_anchor(from_epoch, to_epoch)
+            .or_else(|| {
+                (from_epoch == 0 && to_epoch.is_none())
+                    .then(|| self.seal_chain.latest_recursive_checkpoint_anchor())
+                    .flatten()
+            });
+        match found {
+            Some(anchor)
+                if anchor.checkpoint_bytes.len()
+                    <= xcr_p2p::rpc::MAX_RECURSIVE_CHECKPOINT_BYTES =>
+            {
+                NodeRpcResponse::RecursiveCheckpoint {
+                    found: true,
+                    proof_suite_id: anchor.proof_suite_id,
+                    from_epoch: anchor.from_epoch,
+                    to_epoch: anchor.to_epoch,
+                    state_root: anchor.state_root,
+                    committee_root: anchor.committee_root,
+                    checkpoint_bytes: anchor.checkpoint_bytes,
+                }
+            }
+            _ => NodeRpcResponse::RecursiveCheckpoint {
+                found: false,
+                proof_suite_id: 0,
+                from_epoch: 0,
+                to_epoch: 0,
+                state_root: Hash32::ZERO,
+                committee_root: Hash32::ZERO,
+                checkpoint_bytes: Vec::new(),
+            },
+        }
+    }
+
+    /// Handles retired-era shielded revival (`tag 254`) and Year-200 Suite-`0x03` emergency pool
+    /// exits (`tag 228`), delegating to `xcr_ledger_executor::pq_pool::execute_pq_pool_rpc_full`
+    /// (`[E-05]`, `[E-06]`).
+    pub(super) fn rpc_pool_exit_or_revival(
+        &mut self,
+        src: SocketAddr,
+        req: NodeRpcRequest,
+    ) -> io::Result<Flow> {
+        if self.standby_locked {
+            let _ = self.send_rpc_reply_budgeted(
+                src,
+                &NodeRpcResponse::ContractReceipt {
+                    accepted: false,
+                    contract_id: Hash32::ZERO,
+                    amount: Amount::ZERO,
+                    new_state_root: self.ledger.state_merkle_root(),
+                    message: format!(
+                        "Mainnet locked in Genesis Standby until {MAINNET_GENESIS_ISO8601}"
+                    ),
+                },
+            );
+            return Ok(Flow::Continue);
+        }
+        let now_unix = current_unix_secs().max(self.consensus_clock.current_mtp_unix);
+        let (resp, _) = self.execute_unified_contract_rpc(&req, now_unix)?;
+        let _ = self.send_rpc_reply_budgeted(src, &resp);
         Ok(Flow::Continue)
     }
 
@@ -644,6 +917,7 @@ impl NodeState {
                 );
                 return Ok(Flow::Continue);
             }
+            let _ = self.ledger.flush_pending_group_commit()?;
             self.ledger.flush_wal()?;
             if self.stealth_disk_dirty {
                 self.stealth_disk_dirty = false;

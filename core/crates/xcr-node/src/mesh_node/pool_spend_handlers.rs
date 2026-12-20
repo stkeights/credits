@@ -1028,6 +1028,9 @@ pub(super) fn pq_pool_compact_headers_response(
         .min(pq_pool_notes.len());
     let end = start.saturating_add(req_limit).min(pq_pool_notes.len());
     let mut headers = Vec::with_capacity(end.saturating_sub(start));
+    /// High bit set on `shard_hint` in `PqPoolCompactHeaders` when the note uses an ML-KEM PQ
+    /// view tag (`note.pq_view_tag == true`, `[S5-C1]`, coordinated with `xcr-wallet`).
+    const PQ_VIEW_TAG_SHARD_FLAG: u16 = 0x8000;
     for raw in &pq_pool_notes[start..end] {
         let Some(note) = xcr_stark_circuits::pool_tx::note_from_bytes(raw) else {
             if shard_hint.is_none() {
@@ -1035,14 +1038,21 @@ pub(super) fn pq_pool_compact_headers_response(
             }
             continue;
         };
-        let note_shard = u16::from_le_bytes([note.scan_hint[0], note.scan_hint[1]]);
+        let raw_shard =
+            u16::from_le_bytes([note.scan_hint[0], note.scan_hint[1]]) & !PQ_VIEW_TAG_SHARD_FLAG;
         if let Some(expected_shard) = shard_hint
-            && note_shard != expected_shard
+            && raw_shard != (expected_shard & !PQ_VIEW_TAG_SHARD_FLAG)
         {
             continue;
         }
-        let eph_pk = note.ephemeral_x25519.unwrap_or([0u8; 32]);
-        headers.push((note.view_tag, eph_pk, note_shard));
+        // [S5-C1]: Distinguish V3 PQ-view-tag notes from legacy X25519 notes so wallets never
+        // discard 99.61% of V3 PQ notes as mismatched X25519 view tags!
+        if note.pq_view_tag {
+            headers.push((note.view_tag, [0u8; 32], raw_shard | PQ_VIEW_TAG_SHARD_FLAG));
+        } else {
+            let eph_pk = note.ephemeral_x25519.unwrap_or([0u8; 32]);
+            headers.push((note.view_tag, eph_pk, raw_shard));
+        }
     }
     NodeRpcResponse::PqPoolCompactHeaders {
         total_notes,

@@ -36,23 +36,27 @@
 //! claiming payments sent to it.
 
 use crate::wallet_file::WalletFile;
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::fs;
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use crate::node_rpc::rpc_call;
+use crate::node_rpc::{PersistentRpcChannel, rpc_call};
 use xcr_crypto::{
     Keypair, StealthKeypair, StealthOutput, open_legacy_stealth_memo_v1, open_stealth_memo,
 };
-use xcr_p2p::{
+use xcr_p2p::rpc::{
+    CompactStealthHeaderWire, MAX_STEALTH_ANNOUNCEMENTS_BY_SEQ, MAX_STEALTH_HEADERS_PER_PAGE,
     MAX_STEALTH_OUTPUTS_SINCE_PER_PAGE, NodeRpcRequest, NodeRpcResponse, StealthOutputRecordV3,
-    fetch_stealth_outputs_since,
 };
 use xcr_primitives::{Address, Amount};
-use xcr_sdk::EncryptedActivityLog;
+use xcr_sdk::{
+    EncryptedActivityLog, StealthKeypairV4, StealthMetaAddressV4, StealthOutputV4,
+    StealthViewKeyV4, ZeroizingSeed,
+};
 
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
 use crate::wallet_file::{
@@ -65,7 +69,48 @@ pub const MAX_STEALTH_SEEN_CACHE: usize = 100_000;
 
 const STEALTH_CURSOR_MAGIC: [u8; 8] = *b"XCRSCUR1";
 const STEALTH_CURSOR_BYTES: usize = 8 + 32 + 8;
-const MAX_STEALTH_SINCE_BATCHES: usize = 64;
+const STEALTH_PENDING_MAGIC: [u8; 8] = *b"XCRSPND1";
+const MAX_PENDING_UNCLAIMED_SEQS: usize = 65_536;
+
+/// Options controlling streaming compact stealth header scanning (`GetStealthHeadersSince` ->
+/// `GetStealthAnnouncementsBySeq`, `[S5-E3]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StealthScanOptions {
+    /// Wallet birthday epoch: skips pre-creation announcements server-side and client-side.
+    pub birthday_epoch: Option<u64>,
+    /// Optional classical `view_tag` filter applied locally to 16-byte compact headers before
+    /// fetching full announcements via `GetStealthAnnouncementsBySeq`.
+    pub view_tag_filter: Option<u8>,
+    /// Optional post-quantum `pq_view_tag` filter applied locally to 16-byte compact headers.
+    pub pq_view_tag_filter: Option<u8>,
+    /// Maximum 16-byte headers requested per RPC page (`1..=MAX_STEALTH_HEADERS_PER_PAGE`).
+    pub max_headers_per_page: u32,
+}
+
+impl Default for StealthScanOptions {
+    fn default() -> Self {
+        Self {
+            birthday_epoch: None,
+            view_tag_filter: None,
+            pq_view_tag_filter: None,
+            max_headers_per_page: MAX_STEALTH_HEADERS_PER_PAGE as u32,
+        }
+    }
+}
+
+/// Summary returned by [`stream_stealth_outputs_since`] after streaming through the stealth log
+/// without unbounded in-RAM buffering (`[S5-E3]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StealthStreamSummary {
+    /// Total compact headers (or legacy records) examined across all streamed pages.
+    pub headers_examined: u64,
+    /// Full announcements fetched (via `GetStealthAnnouncementsBySeq` or legacy fallback).
+    pub announcements_fetched: usize,
+    /// Next sequence cursor to resume from (`None` only on legacy non-sequenced fallback).
+    pub next_seq: Option<u64>,
+    /// Peer's reported latest sequence count.
+    pub total_seq: u64,
+}
 
 /// Bounded FIFO/ring negative cache for stealth output addresses, avoiding cyclic full-set
 /// `clear()` spikes (`C3`).
@@ -125,6 +170,30 @@ pub fn stealth_cursor_path(wallet_path: &Path) -> PathBuf {
     cli_sidecar_path(wallet_path, "stealthcursor")
 }
 
+/// Network-scoped owner-only sidecar tracking matched-but-not-yet-claimed stealth sequence
+/// numbers so scan-only runs (`claim_matches == false`) advance the scan cursor without losing
+/// track of unclaimed payments (`[S5-H6]`).
+pub fn stealth_pending_path(wallet_path: &Path) -> PathBuf {
+    cli_sidecar_path(wallet_path, "stealthpending")
+}
+
+/// Explicitly resets the persisted stealth cursor (and pending unclaimed seqs) for `wallet_path`
+/// so operators can force a deliberate genesis rescan without automatic lagging-peer resets
+/// (`[S5-H6]`).
+pub fn reset_stealth_cursor(wallet_path: &Path) -> io::Result<()> {
+    for p in [
+        stealth_cursor_path(wallet_path),
+        stealth_pending_path(wallet_path),
+    ] {
+        match fs::remove_file(p) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 fn load_stealth_cursor(wallet_path: &Path, account_addr: &Address) -> u64 {
     let Ok(bytes) = xcr_sdk::owner_only::read_owner_only_file(&stealth_cursor_path(wallet_path))
     else {
@@ -139,12 +208,65 @@ fn load_stealth_cursor(wallet_path: &Path, account_addr: &Address) -> u64 {
     u64::from_le_bytes(bytes[40..48].try_into().expect("8 bytes"))
 }
 
-fn save_stealth_cursor(wallet_path: &Path, account_addr: &Address, next_seq: u64) {
+fn save_stealth_cursor(
+    wallet_path: &Path,
+    account_addr: &Address,
+    next_seq: u64,
+) -> io::Result<()> {
     let mut buf = [0u8; STEALTH_CURSOR_BYTES];
     buf[..8].copy_from_slice(&STEALTH_CURSOR_MAGIC);
     buf[8..40].copy_from_slice(account_addr.as_bytes());
     buf[40..48].copy_from_slice(&next_seq.to_le_bytes());
-    let _ = xcr_sdk::owner_only::write_owner_only_file(&stealth_cursor_path(wallet_path), &buf);
+    xcr_sdk::owner_only::write_owner_only_file(&stealth_cursor_path(wallet_path), &buf)
+}
+
+fn load_pending_unclaimed_seqs(wallet_path: &Path, account_addr: &Address) -> Vec<u64> {
+    let Ok(bytes) = xcr_sdk::owner_only::read_owner_only_file(&stealth_pending_path(wallet_path))
+    else {
+        return Vec::new();
+    };
+    if bytes.len() < 44 || bytes[..8] != STEALTH_PENDING_MAGIC {
+        return Vec::new();
+    }
+    if &bytes[8..40] != account_addr.as_bytes() {
+        return Vec::new();
+    }
+    let count = u32::from_le_bytes(bytes[40..44].try_into().expect("4 bytes")) as usize;
+    if count > MAX_PENDING_UNCLAIMED_SEQS || bytes.len() != 44 + count * 8 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let s = 44 + i * 8;
+        out.push(u64::from_le_bytes(
+            bytes[s..s + 8].try_into().expect("8 bytes"),
+        ));
+    }
+    out
+}
+
+fn save_pending_unclaimed_seqs(
+    wallet_path: &Path,
+    account_addr: &Address,
+    seqs: &BTreeSet<u64>,
+) -> io::Result<()> {
+    let path = stealth_pending_path(wallet_path);
+    if seqs.is_empty() {
+        return match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        };
+    }
+    let take_count = seqs.len().min(MAX_PENDING_UNCLAIMED_SEQS);
+    let mut buf = Vec::with_capacity(44 + take_count * 8);
+    buf.extend_from_slice(&STEALTH_PENDING_MAGIC);
+    buf.extend_from_slice(account_addr.as_bytes());
+    buf.extend_from_slice(&(take_count as u32).to_le_bytes());
+    for &seq in seqs.iter().take(take_count) {
+        buf.extend_from_slice(&seq.to_le_bytes());
+    }
+    xcr_sdk::owner_only::write_owner_only_file(&path, &buf)
 }
 
 type SeedCursorMap = BTreeMap<(String, Address, SocketAddr), u64>;
@@ -195,20 +317,112 @@ pub fn cli_stealth_address(wallet_path: &WalletFile) -> io::Result<(Address, Str
     Ok((account_addr, stealth_kp.meta_address().to_uri()))
 }
 
+/// Parses a canonical `address/private:…` V4 [`StealthMetaAddressV4`] URI using `xcr-crypto`'s
+/// `WORD_PRIVATE` + `address_text_checksum` codec (`[S5-E3]`, `[S5-E5]`).
+///
+/// Accepts both ML-KEM-768 and ML-KEM-1024 (`1,700`-byte) V4 payloads while enforcing a strict
+/// upper bound (`<= 4,096` decoded bytes) and constant-time checksum verification.
+pub fn parse_stealth_v4_uri(uri: &str) -> Option<StealthMetaAddressV4> {
+    if let Some(bytes) = xcr_crypto::parse_address_text(xcr_crypto::WORD_PRIVATE, uri) {
+        return StealthMetaAddressV4::from_bytes(&bytes);
+    }
+    let t = uri.trim();
+    let prefix_len = xcr_crypto::WORD_PRIVATE.len() + 1;
+    let head = t.get(..prefix_len)?;
+    if !head
+        .strip_suffix(':')
+        .is_some_and(|w| w.eq_ignore_ascii_case(xcr_crypto::WORD_PRIVATE))
+    {
+        return None;
+    }
+    let rest = &t[prefix_len..];
+    // 8-hex checksum + up to 4,096 decoded bytes (covers ML-KEM-1024 V4 = 1,700 B cleanly).
+    const CHECKSUM_HEX_LEN: usize = 8;
+    const MAX_V4_REST_HEX_LEN: usize = 2 * 4_096 + CHECKSUM_HEX_LEN;
+    if !rest.is_ascii()
+        || rest.len() < CHECKSUM_HEX_LEN + 2
+        || rest.len() > MAX_V4_REST_HEX_LEN
+        || !rest.len().is_multiple_of(2)
+    {
+        return None;
+    }
+    let (value_hex, sum_hex) = rest.split_at(rest.len() - CHECKSUM_HEX_LEN);
+    let value = xcr_sdk::hex_decode(value_hex)?;
+    let got: [u8; 4] = xcr_sdk::hex_decode_array(sum_hex)?;
+    let expect = xcr_crypto::address_text_checksum(xcr_crypto::WORD_PRIVATE, &value);
+    if !xcr_crypto::ct_eq_slice(&got, &expect) {
+        return None;
+    }
+    StealthMetaAddressV4::from_bytes(&value)
+}
+
+/// Derives the wallet's Year-80 / Year-150 hardened V4 Stealth Meta-Address (`ML-KEM-1024 +
+/// SHAKE256 + SLH-DSA-256s` spend root) and its canonical URI (`[S5-E3]`, `[S5-E5]`).
+pub fn cli_stealth_address_v4(
+    wallet_path: &WalletFile,
+) -> io::Result<(StealthMetaAddressV4, String)> {
+    let master = load_wallet_seed_zeroizing(wallet_path)?;
+    let kp = xcr_sdk::stealth_keypair_v4(master.as_bytes());
+    let meta = kp.meta_address();
+    let uri = xcr_crypto::format_private_address(&meta.to_bytes());
+    Ok((meta, uri))
+}
+
+/// Derives the wallet's watch-only V4 [`StealthViewKeyV4`] (zero spend secrets; `[S5-E3]`).
+pub fn cli_stealth_view_key_v4(wallet_path: &WalletFile) -> io::Result<StealthViewKeyV4> {
+    let master = load_wallet_seed_zeroizing(wallet_path)?;
+    Ok(xcr_sdk::stealth_view_key_v4(master.as_bytes()))
+}
+
+/// Derives a fresh Year-80 / Year-150 hardened [`StealthOutputV4`] for a parsed V4 stealth URI
+/// (`[S5-E3]`, `[S5-E5]`), returning `(output, kem_shared_secret, memo_key)`.
+pub fn derive_stealth_payment_v4_for_uri(
+    recipient_v4_uri: &str,
+    ovk_receipt: Option<(&[u8; 32], &[u8])>,
+) -> io::Result<(StealthOutputV4, ZeroizingSeed, ZeroizingSeed)> {
+    let meta = parse_stealth_v4_uri(recipient_v4_uri).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid V4 stealth meta-address URI",
+        )
+    })?;
+    xcr_sdk::derive_stealth_payment_v4(&meta, ovk_receipt).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "recipient V4 stealth meta-address has invalid KEM or spend key",
+        )
+    })
+}
+
+/// Scans a V4 [`StealthOutputV4`] with `kp`, returning `(spend_tweak, memo_key)` wrapped in
+/// zeroizing seeds when the output belongs to `kp` (`[S5-E3]`).
+pub fn scan_stealth_output_v4(
+    kp: &StealthKeypairV4,
+    output: &StealthOutputV4,
+) -> Option<(ZeroizingSeed, ZeroizingSeed)> {
+    let (mut tweak, mut memo_key) = kp.scan_and_open_v4(output)?;
+    let tweak_z = ZeroizingSeed::new(tweak);
+    let memo_z = ZeroizingSeed::new(memo_key);
+    xcr_sdk::zeroize_bytes(&mut tweak);
+    xcr_sdk::zeroize_bytes(&mut memo_key);
+    Some((tweak_z, memo_z))
+}
+
 /// Tuple `(one_time_address, amount, was_claimed, updated_account_balance, decrypted_memo)` returned by `cli_scan_and_claim_stealth_v2`.
 pub type StealthScanMatchV2 = (Address, Amount, bool, Amount, Option<String>);
 
 ///Tuple `(one_time_address, amount, was_claimed, updated_account_balance)` returned by `cli_scan_and_claim_stealth`.
 pub type StealthScanMatch = (Address, Amount, bool, Amount);
 
-/// Scans unspent network stealth outputs using sequence-indexed `GetStealthOutputsSince` (`C3`)
-/// with a persisted monotonic cursor, decrypts any attached X25519 memo, and optionally sweeps
-/// matching outputs into `Account`. When opened under a duress PIN (`SlotRole::Decoy`), never
-/// writes to real wallet sidecars (`.history`, `.stealthcursor`) (`H3`).
-pub fn cli_scan_and_claim_stealth_v2(
+/// Scans unspent network stealth outputs using streaming 16-byte compact headers
+/// (`GetStealthHeadersSince` -> `GetStealthAnnouncementsBySeq`, `[S5-E3]`) with explicit
+/// [`StealthScanOptions`] (birthday epoch, optional view-tag / PQ view-tag filtering), decrypts
+/// any attached X25519 memo, and optionally sweeps matching outputs into `Account`.
+pub fn cli_scan_and_claim_stealth_v2_with_options(
     wallet_path: &WalletFile,
     node_addr: SocketAddr,
     claim_matches: bool,
+    options: &StealthScanOptions,
 ) -> io::Result<(usize, Vec<StealthScanMatchV2>)> {
     let (master, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
     let sidecar_path = (!role.is_decoy()).then_some(wallet_path.path());
@@ -219,21 +433,48 @@ pub fn cli_scan_and_claim_stealth_v2(
         None,
         claim_matches,
         None,
+        options,
     )
     .map(|(scanned, _cursor, matched)| (scanned, matched))
 }
 
-/// In-memory seed variant of [`cli_scan_and_claim_stealth_v2`] using sequence-indexed cursor
-/// progression (`GetStealthOutputsSince`, `C3`), bounded negative-cache eviction, and multi-core
-/// `std::thread::scope` parallel ECDH scanning for cold batches (`>= 128` unscanned outputs).
+/// Scans unspent network stealth outputs using streaming 16-byte compact headers
+/// (`GetStealthHeadersSince` -> `GetStealthAnnouncementsBySeq`, `[S5-E3]`) with a persisted
+/// monotonic cursor, decrypts any attached X25519 memo, and optionally sweeps matching outputs
+/// into `Account`. When opened under a duress PIN (`SlotRole::Decoy`), never writes to real
+/// wallet sidecars (`.history`, `.stealthcursor`, `.stealthpending`) (`H3`).
+pub fn cli_scan_and_claim_stealth_v2(
+    wallet_path: &WalletFile,
+    node_addr: SocketAddr,
+    claim_matches: bool,
+) -> io::Result<(usize, Vec<StealthScanMatchV2>)> {
+    cli_scan_and_claim_stealth_v2_with_options(
+        wallet_path,
+        node_addr,
+        claim_matches,
+        &StealthScanOptions::default(),
+    )
+}
+
+/// In-memory seed variant of [`cli_scan_and_claim_stealth_v2`] using streaming compact stealth
+/// headers (`[S5-E3]`), bounded negative-cache eviction, and multi-core `std::thread::scope`
+/// parallel ECDH scanning.
 pub fn cli_scan_and_claim_stealth_v2_with_seed(
     seed: &[u8; 32],
     node_addr: SocketAddr,
     claim_matches: bool,
     skip_non_mine: Option<&mut HashSet<Address>>,
 ) -> io::Result<(usize, Vec<StealthScanMatchV2>)> {
-    scan_and_claim_stealth_v2_inner(seed, None, node_addr, None, claim_matches, skip_non_mine)
-        .map(|(scanned, _cursor, matched)| (scanned, matched))
+    scan_and_claim_stealth_v2_inner(
+        seed,
+        None,
+        node_addr,
+        None,
+        claim_matches,
+        skip_non_mine,
+        &StealthScanOptions::default(),
+    )
+    .map(|(scanned, _cursor, matched)| (scanned, matched))
 }
 
 /// Explicit cursor variant of [`cli_scan_and_claim_stealth_v2_with_seed`]: starts from `from_seq`
@@ -244,7 +485,15 @@ pub fn cli_scan_and_claim_stealth_v2_since(
     from_seq: u64,
     claim_matches: bool,
 ) -> io::Result<(usize, u64, Vec<StealthScanMatchV2>)> {
-    scan_and_claim_stealth_v2_inner(seed, None, node_addr, Some(from_seq), claim_matches, None)
+    scan_and_claim_stealth_v2_inner(
+        seed,
+        None,
+        node_addr,
+        Some(from_seq),
+        claim_matches,
+        None,
+        &StealthScanOptions::default(),
+    )
 }
 
 pub(crate) type MatchedStealthCandidate = (Address, Amount, [u8; 32], Option<String>);
@@ -296,9 +545,38 @@ pub(crate) fn scan_stealth_slice(
     (hits, rejected)
 }
 
-/// Returns `true` ONLY when `fetch_stealth_outputs_since` failed because a legacy peer explicitly
-/// rejected tag `246` (`GetStealthOutputsSince`). Network timeouts (`TimedOut`/`WouldBlock`) and
-/// cursor/filter violations return `false` so we never trigger timeout fallback storms (`C3`).
+/// Local compact header predicate applying `birthday_epoch`, `view_tag_filter`, and
+/// `pq_view_tag_filter` to a 16-byte [`CompactStealthHeaderWire`] (`[S5-E3]`).
+#[inline]
+pub fn compact_stealth_header_matches(
+    hdr: &CompactStealthHeaderWire,
+    options: &StealthScanOptions,
+) -> bool {
+    if let Some(birthday) = options.birthday_epoch
+        && hdr.epoch_hint != 0
+        && u64::from(hdr.epoch_hint) < birthday
+    {
+        return false;
+    }
+    match (options.view_tag_filter, options.pq_view_tag_filter) {
+        (None, None) => true,
+        (Some(vt), None) => hdr.view_tag == vt,
+        (None, Some(pvt)) => hdr.pq_view_tag == pvt,
+        (Some(vt), Some(pvt)) => hdr.view_tag == vt || hdr.pq_view_tag == pvt,
+    }
+}
+
+/// Returns `true` ONLY when `GetStealthHeadersSince` (tag `248`) failed because a legacy peer
+/// explicitly rejected the tag. NEVER returns `true` on timeouts or network errors (`[S5-E3]`).
+fn is_explicit_unsupported_stealth_headers(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::Unsupported
+        || (e.kind() == io::ErrorKind::InvalidData
+            && e.to_string()
+                .contains("unexpected GetStealthHeadersSince reply"))
+}
+
+/// Returns `true` ONLY when `GetStealthOutputsSince` (tag `246`) failed because a legacy peer
+/// explicitly rejected the tag. NEVER returns `true` on timeouts or network errors (`C3`).
 fn is_explicit_unsupported_stealth_since(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::Unsupported
         || (e.kind() == io::ErrorKind::InvalidData
@@ -352,62 +630,350 @@ fn fetch_stealth_outputs_legacy_fallback(
     }
 }
 
-/// Fetches unclaimed stealth outputs chronologically starting from `from_seq` via
-/// [`fetch_stealth_outputs_since`] (`tag 246/149`), returning `(outputs, Some(next_seq))`.
+fn fetch_stealth_announcements_by_seq_on_channel(
+    ch: &mut PersistentRpcChannel,
+    seqs: &[u64],
+    timeout: Duration,
+) -> io::Result<Vec<(u64, StealthOutputRecordV3)>> {
+    let mut out = Vec::with_capacity(seqs.len());
+    for chunk in seqs.chunks(MAX_STEALTH_ANNOUNCEMENTS_BY_SEQ) {
+        let req = NodeRpcRequest::GetStealthAnnouncementsBySeq {
+            seqs: chunk.to_vec(),
+        };
+        match ch.call(&req, timeout)? {
+            NodeRpcResponse::StealthAnnouncementsBySeq { records } => {
+                if records.len() > chunk.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "StealthAnnouncementsBySeq returned more records than requested",
+                    ));
+                }
+                let requested: BTreeSet<u64> = chunk.iter().copied().collect();
+                for (seq, rec) in records {
+                    if !requested.contains(&seq) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "StealthAnnouncementsBySeq returned unrequested sequence number",
+                        ));
+                    }
+                    out.push((seq, rec));
+                }
+            }
+            NodeRpcResponse::Error(msg) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!("GetStealthAnnouncementsBySeq error: {msg}"),
+                ));
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unexpected GetStealthAnnouncementsBySeq reply",
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Fetches full stealth announcements ONLY for the requested sequence numbers via
+/// `NodeRpcRequest::GetStealthAnnouncementsBySeq` (tag `249`, chunked to `<= 64`/call; `[S5-E3]`).
+pub fn fetch_stealth_announcements_by_seq(
+    node_addr: SocketAddr,
+    seqs: &[u64],
+    timeout: Duration,
+) -> io::Result<Vec<(u64, StealthOutputRecordV3)>> {
+    if seqs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut ch = PersistentRpcChannel::connect(node_addr)?;
+    fetch_stealth_announcements_by_seq_on_channel(&mut ch, seqs, timeout)
+}
+
+/// Streams stealth announcements starting at `from_seq` using paginated **16-byte**
+/// `GetStealthHeadersSince` (`<= 4,096` headers/page, ZERO multi-GB in-RAM buffering, ZERO 16.77M
+/// silent truncation; `[S5-E3]`), filtering locally by `birthday_epoch`/`view_tag`/`pq_view_tag`
+/// and fetching full announcements ONLY for matched sequence numbers via
+/// `GetStealthAnnouncementsBySeq` (`<= 64`/chunk).
 ///
-/// Falls back to legacy `fetch_all_stealth_outputs_v3` ONLY if the server returns an explicit
-/// unsupported/unknown-request error (NEVER on network timeouts, eliminating 3× load
-/// amplification, `C3`).
-pub(crate) fn fetch_stealth_outputs_from_seq(
+/// - Falls back to streaming page-by-page `GetStealthOutputsSince` ONLY if the peer explicitly
+///   rejects tag `248` (NEVER on timeouts).
+/// - NEVER silently resets `cursor = 0` when a lagging peer reports `total_seq < from_seq`
+///   (`[S5-H6]`); returns an explicit `InvalidData` error so callers switch peers or invoke
+///   [`reset_stealth_cursor`] intentionally.
+pub fn stream_stealth_outputs_since(
     node_addr: SocketAddr,
     from_seq: u64,
+    options: &StealthScanOptions,
     timeout: Duration,
-) -> io::Result<(Vec<StealthOutputRecordV3>, Option<u64>)> {
+    mut on_batch: impl FnMut(&[(Option<u64>, StealthOutputRecordV3)]) -> io::Result<()>,
+) -> io::Result<StealthStreamSummary> {
+    let mut ch = PersistentRpcChannel::connect(node_addr)?;
+    let page_limit = if options.max_headers_per_page == 0 {
+        MAX_STEALTH_HEADERS_PER_PAGE as u32
+    } else {
+        options
+            .max_headers_per_page
+            .min(MAX_STEALTH_HEADERS_PER_PAGE as u32)
+    };
     let mut cursor = from_seq;
-    let mut all = Vec::new();
-    let mut reset_once = false;
+    let mut headers_examined = 0u64;
+    let mut announcements_fetched = 0usize;
+    let mut first_page = true;
 
-    for batch in 0..MAX_STEALTH_SINCE_BATCHES {
-        let res = match fetch_stealth_outputs_since(
-            node_addr,
-            cursor,
-            None,
-            MAX_STEALTH_OUTPUTS_SINCE_PER_PAGE as u16,
-            timeout,
-        ) {
-            Ok(r) => r,
-            Err(e) if batch == 0 && !reset_once && is_explicit_unsupported_stealth_since(&e) => {
-                let legacy = fetch_stealth_outputs_legacy_fallback(node_addr, timeout)?;
-                return Ok((legacy, None));
+    loop {
+        let req = NodeRpcRequest::GetStealthHeadersSince {
+            since_seq: cursor,
+            limit: page_limit,
+            birthday_epoch: options.birthday_epoch,
+        };
+        let (headers, next_seq, total_seq, has_more) = match ch.call(&req, timeout) {
+            Ok(NodeRpcResponse::StealthHeadersSince {
+                headers,
+                next_seq,
+                total_seq,
+                has_more,
+            }) => (headers, next_seq, total_seq, has_more),
+            Ok(NodeRpcResponse::Error(msg)) if first_page => {
+                let err = io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!("GetStealthHeadersSince unsupported: {msg}"),
+                );
+                if is_explicit_unsupported_stealth_headers(&err) {
+                    return stream_stealth_outputs_since_legacy_paged(
+                        &mut ch, node_addr, from_seq, timeout, on_batch,
+                    );
+                }
+                return Err(err);
+            }
+            Ok(_) if first_page => {
+                return stream_stealth_outputs_since_legacy_paged(
+                    &mut ch, node_addr, from_seq, timeout, on_batch,
+                );
+            }
+            Ok(other) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unexpected GetStealthHeadersSince reply: {other:?}"),
+                ));
+            }
+            Err(e) if first_page && is_explicit_unsupported_stealth_headers(&e) => {
+                return stream_stealth_outputs_since_legacy_paged(
+                    &mut ch, node_addr, from_seq, timeout, on_batch,
+                );
             }
             Err(e) => return Err(e),
         };
-        if batch == 0 && !reset_once && cursor > 0 && res.total_seq < cursor {
-            // Peer sequence space is shorter than our cached cursor (e.g. peer switched or
-            // local devnet restarted): rescan once from sequence 0.
-            cursor = 0;
-            reset_once = true;
-            continue;
+        first_page = false;
+
+        if cursor > 0 && total_seq < cursor {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "peer stealth log (total_seq={total_seq}) lags behind local cursor ({cursor}); switch to a synced peer or call reset_stealth_cursor explicitly"
+                ),
+            ));
         }
-        let next = res.next_seq;
-        all.extend(res.outputs);
-        if !res.has_more {
-            return Ok((all, Some(next)));
+        if headers.len() > page_limit as usize || headers.len() > MAX_STEALTH_HEADERS_PER_PAGE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "StealthHeadersSince page exceeded requested limit",
+            ));
         }
-        if next <= cursor {
+        headers_examined = headers_examined.saturating_add(headers.len() as u64);
+
+        let matched_seqs: Vec<u64> = headers
+            .iter()
+            .filter(|h| compact_stealth_header_matches(h, options))
+            .map(|h| h.seq)
+            .collect();
+        for seq_chunk in matched_seqs.chunks(MAX_STEALTH_ANNOUNCEMENTS_BY_SEQ) {
+            let fetched =
+                fetch_stealth_announcements_by_seq_on_channel(&mut ch, seq_chunk, timeout)?;
+            announcements_fetched = announcements_fetched.saturating_add(fetched.len());
+            if !fetched.is_empty() {
+                let tagged: Vec<(Option<u64>, StealthOutputRecordV3)> =
+                    fetched.into_iter().map(|(s, r)| (Some(s), r)).collect();
+                on_batch(&tagged)?;
+            }
+        }
+
+        if !has_more {
+            return Ok(StealthStreamSummary {
+                headers_examined,
+                announcements_fetched,
+                next_seq: Some(next_seq),
+                total_seq,
+            });
+        }
+        if next_seq <= cursor {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "StealthHeadersSince cursor did not advance across pages",
+            ));
+        }
+        cursor = next_seq;
+    }
+}
+
+/// Streaming page-by-page `GetStealthOutputsSince` (`tag 246`) fallback for older peers that do
+/// not yet implement `GetStealthHeadersSince` (`tag 248`), with ZERO 64-batch (`16.77M`) hard
+/// truncation and ZERO multi-GB in-RAM buffering (`[S5-E3]`).
+fn stream_stealth_outputs_since_legacy_paged(
+    ch: &mut PersistentRpcChannel,
+    node_addr: SocketAddr,
+    from_seq: u64,
+    timeout: Duration,
+    mut on_batch: impl FnMut(&[(Option<u64>, StealthOutputRecordV3)]) -> io::Result<()>,
+) -> io::Result<StealthStreamSummary> {
+    let mut cursor = from_seq;
+    let mut total_examined = 0u64;
+    let mut total_fetched = 0usize;
+    let mut first_page = true;
+
+    loop {
+        let req = NodeRpcRequest::GetStealthOutputsSince {
+            from_seq: cursor,
+            view_tag_filter: None,
+            max_items: MAX_STEALTH_OUTPUTS_SINCE_PER_PAGE as u16,
+        };
+        let (outputs, next_seq, total_seq, has_more) = match ch.call(&req, timeout) {
+            Ok(NodeRpcResponse::StealthOutputsSince {
+                outputs,
+                next_seq,
+                total_seq,
+                has_more,
+            }) => (outputs, next_seq, total_seq, has_more),
+            Ok(NodeRpcResponse::Error(msg)) if first_page => {
+                let err = io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!("GetStealthOutputsSince unsupported: {msg}"),
+                );
+                if is_explicit_unsupported_stealth_since(&err) {
+                    let legacy = fetch_stealth_outputs_legacy_fallback(node_addr, timeout)?;
+                    let count = legacy.len();
+                    let tagged: Vec<(Option<u64>, StealthOutputRecordV3)> =
+                        legacy.into_iter().map(|r| (None, r)).collect();
+                    if !tagged.is_empty() {
+                        on_batch(&tagged)?;
+                    }
+                    return Ok(StealthStreamSummary {
+                        headers_examined: count as u64,
+                        announcements_fetched: count,
+                        next_seq: None,
+                        total_seq: count as u64,
+                    });
+                }
+                return Err(err);
+            }
+            Ok(_) if first_page => {
+                let legacy = fetch_stealth_outputs_legacy_fallback(node_addr, timeout)?;
+                let count = legacy.len();
+                let tagged: Vec<(Option<u64>, StealthOutputRecordV3)> =
+                    legacy.into_iter().map(|r| (None, r)).collect();
+                if !tagged.is_empty() {
+                    on_batch(&tagged)?;
+                }
+                return Ok(StealthStreamSummary {
+                    headers_examined: count as u64,
+                    announcements_fetched: count,
+                    next_seq: None,
+                    total_seq: count as u64,
+                });
+            }
+            Ok(other) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unexpected GetStealthOutputsSince reply: {other:?}"),
+                ));
+            }
+            Err(e) if first_page && is_explicit_unsupported_stealth_since(&e) => {
+                let legacy = fetch_stealth_outputs_legacy_fallback(node_addr, timeout)?;
+                let count = legacy.len();
+                let tagged: Vec<(Option<u64>, StealthOutputRecordV3)> =
+                    legacy.into_iter().map(|r| (None, r)).collect();
+                if !tagged.is_empty() {
+                    on_batch(&tagged)?;
+                }
+                return Ok(StealthStreamSummary {
+                    headers_examined: count as u64,
+                    announcements_fetched: count,
+                    next_seq: None,
+                    total_seq: count as u64,
+                });
+            }
+            Err(e) => return Err(e),
+        };
+        first_page = false;
+
+        if cursor > 0 && total_seq < cursor {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "peer stealth log (total_seq={total_seq}) lags behind local cursor ({cursor}); switch to a synced peer or call reset_stealth_cursor explicitly"
+                ),
+            ));
+        }
+        if outputs.len() > MAX_STEALTH_OUTPUTS_SINCE_PER_PAGE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "StealthOutputsSince page exceeded MAX_STEALTH_OUTPUTS_SINCE_PER_PAGE",
+            ));
+        }
+        let batch_len = outputs.len();
+        total_examined = total_examined.saturating_add(batch_len as u64);
+        total_fetched = total_fetched.saturating_add(batch_len);
+        if !outputs.is_empty() {
+            let base_seq = cursor;
+            let tagged: Vec<(Option<u64>, StealthOutputRecordV3)> = outputs
+                .into_iter()
+                .enumerate()
+                .map(|(i, r)| (Some(base_seq.saturating_add(i as u64)), r))
+                .collect();
+            on_batch(&tagged)?;
+        }
+        if !has_more {
+            return Ok(StealthStreamSummary {
+                headers_examined: total_examined,
+                announcements_fetched: total_fetched,
+                next_seq: Some(next_seq),
+                total_seq,
+            });
+        }
+        if next_seq <= cursor {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "StealthOutputsSince cursor did not advance across batches",
             ));
         }
-        cursor = next;
+        cursor = next_seq;
     }
-
-    Ok((all, Some(cursor)))
 }
 
-/// Every unclaimed stealth output `node_addr` knows via chronological `GetStealthOutputsSince`
-/// (or explicit-unsupported legacy fallback, NEVER falling back on timeout, `C3`).
+/// Fetches unclaimed stealth outputs chronologically starting from `from_seq` via
+/// [`stream_stealth_outputs_since`] (`GetStealthHeadersSince` -> `GetStealthAnnouncementsBySeq`,
+/// falling back cleanly on explicit unsupported tags, NEVER on timeouts; `[S5-E3]`).
+pub(crate) fn fetch_stealth_outputs_from_seq(
+    node_addr: SocketAddr,
+    from_seq: u64,
+    timeout: Duration,
+) -> io::Result<(Vec<StealthOutputRecordV3>, Option<u64>)> {
+    let mut all = Vec::new();
+    let summary = stream_stealth_outputs_since(
+        node_addr,
+        from_seq,
+        &StealthScanOptions::default(),
+        timeout,
+        |batch| {
+            all.extend(batch.iter().map(|(_, rec)| rec.clone()));
+            Ok(())
+        },
+    )?;
+    Ok((all, summary.next_seq))
+}
+
+/// Every unclaimed stealth output `node_addr` knows via streaming compact stealth headers
+/// (or explicit-unsupported legacy fallback, NEVER falling back on timeout).
 pub(crate) fn fetch_stealth_outputs(
     node_addr: SocketAddr,
 ) -> io::Result<Vec<StealthOutputRecordV3>> {
@@ -453,11 +1019,23 @@ pub(crate) fn scan_unspent_stealth_candidates(
     stealth_kp: &StealthKeypair,
     node_addr: SocketAddr,
 ) -> io::Result<Vec<MatchedStealthCandidate>> {
-    let outputs = fetch_stealth_outputs(node_addr)?;
-    let (hits, _) = scan_stealth_records(stealth_kp, &outputs, false);
+    let mut hits = Vec::new();
+    stream_stealth_outputs_since(
+        node_addr,
+        0,
+        &StealthScanOptions::default(),
+        Duration::from_millis(2_500),
+        |batch| {
+            let recs: Vec<StealthOutputRecordV3> = batch.iter().map(|(_, r)| r.clone()).collect();
+            let (batch_hits, _) = scan_stealth_records(stealth_kp, &recs, false);
+            hits.extend(batch_hits);
+            Ok(())
+        },
+    )?;
     Ok(hits)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn scan_and_claim_stealth_v2_inner(
     master: &[u8; 32],
     wallet_path_opt: Option<&Path>,
@@ -465,10 +1043,10 @@ pub(crate) fn scan_and_claim_stealth_v2_inner(
     explicit_from_seq: Option<u64>,
     claim_matches: bool,
     mut skip_non_mine: Option<&mut HashSet<Address>>,
+    options: &StealthScanOptions,
 ) -> io::Result<(usize, u64, Vec<StealthScanMatchV2>)> {
     let account_kp = xcr_sdk::account_keypair(master);
     let account_addr = account_kp.address();
-
     let stealth_kp = xcr_sdk::stealth_keypair(master);
 
     let start_seq = match explicit_from_seq {
@@ -479,42 +1057,119 @@ pub(crate) fn scan_and_claim_stealth_v2_inner(
         },
     };
 
-    let (outputs, next_seq_opt) =
-        fetch_stealth_outputs_from_seq(node_addr, start_seq, Duration::from_millis(2_500))?;
-
-    let total_scanned = outputs.len();
-    let record_non_mine = skip_non_mine.is_some();
-    let unscanned: Vec<StealthOutputRecordV3> = match skip_non_mine.as_deref() {
-        Some(seen) => outputs
+    let mut pending_seqs: BTreeSet<u64> = match wallet_path_opt {
+        Some(wp) if explicit_from_seq.is_none() => load_pending_unclaimed_seqs(wp, &account_addr)
             .into_iter()
-            .filter(|(addr, ..)| !seen.contains(addr))
             .collect(),
-        None => outputs,
+        _ => BTreeSet::new(),
     };
 
-    let (hits, newly_rejected) = scan_stealth_records(&stealth_kp, &unscanned, record_non_mine);
+    let record_non_mine = skip_non_mine.is_some();
+    let mut matched_hits: Vec<(Option<u64>, MatchedStealthCandidate)> = Vec::new();
+    let mut seen_matched_addrs: HashSet<Address> = HashSet::new();
 
-    if let Some(ref mut seen) = skip_non_mine {
-        // Bounded incremental eviction instead of cyclic full-cache `seen.clear()` (`C3`).
-        let projected = seen.len().saturating_add(newly_rejected.len());
-        if projected > MAX_STEALTH_SEEN_CACHE {
-            let evict_count = (projected - MAX_STEALTH_SEEN_CACHE).min(seen.len());
-            let victims: Vec<Address> = seen.iter().take(evict_count).copied().collect();
-            for v in victims {
-                seen.remove(&v);
+    // 1. Re-fetch any previously discovered unclaimed sequence numbers first (`[S5-H6]`) so
+    //    advancing the scan cursor on scan-only runs never loses track of pending claims.
+    if !pending_seqs.is_empty() {
+        let to_recheck: Vec<u64> = pending_seqs.iter().copied().collect();
+        if let Ok(rechecked) =
+            fetch_stealth_announcements_by_seq(node_addr, &to_recheck, Duration::from_millis(2_500))
+        {
+            let live_seqs: BTreeSet<u64> = rechecked
+                .iter()
+                .filter(|(_, rec)| !rec.1.is_zero())
+                .map(|(s, _)| *s)
+                .collect();
+            // Any sequence no longer returned by the node or already spent (`Amount::ZERO`)
+            // was claimed/spent elsewhere and should be pruned from pending_seqs.
+            pending_seqs.retain(|s| live_seqs.contains(s));
+            for (seq, rec) in rechecked {
+                if rec.1.is_zero() {
+                    continue;
+                }
+                let (hits, _) = scan_stealth_slice(&stealth_kp, std::slice::from_ref(&rec), false);
+                for hit in hits {
+                    if !hit.1.is_zero() && seen_matched_addrs.insert(hit.0) {
+                        matched_hits.push((Some(seq), hit));
+                    }
+                }
             }
-        }
-        for addr in newly_rejected.into_iter().take(MAX_STEALTH_SEEN_CACHE) {
-            seen.insert(addr);
         }
     }
 
-    let mut matched = Vec::with_capacity(hits.len());
-    let mut has_unclaimed_own_hit = false;
-    for (one_time_address, utxo_amt, mut stealth_tweak, dec_memo) in hits {
+    // 2. Stream new announcements page-by-page in bounded RAM (`[S5-E3]`).
+    let mut total_scanned = 0usize;
+    let stream_summary = stream_stealth_outputs_since(
+        node_addr,
+        start_seq,
+        options,
+        Duration::from_millis(2_500),
+        |batch| {
+            total_scanned = total_scanned.saturating_add(batch.len());
+            let mut unscanned_seqs = Vec::with_capacity(batch.len());
+            let mut unscanned_recs = Vec::with_capacity(batch.len());
+            for (seq_opt, rec) in batch {
+                if skip_non_mine
+                    .as_deref()
+                    .is_some_and(|seen| seen.contains(&rec.0))
+                {
+                    continue;
+                }
+                unscanned_seqs.push(*seq_opt);
+                unscanned_recs.push(rec.clone());
+            }
+            if unscanned_recs.is_empty() {
+                return Ok(());
+            }
+            let seq_by_addr: HashMap<Address, Option<u64>> = unscanned_recs
+                .iter()
+                .zip(unscanned_seqs.iter())
+                .map(|(rec, &seq)| (rec.0, seq))
+                .collect();
+            let (hits, newly_rejected) =
+                scan_stealth_records(&stealth_kp, &unscanned_recs, record_non_mine);
+            if let Some(ref mut seen) = skip_non_mine {
+                let projected = seen.len().saturating_add(newly_rejected.len());
+                if projected > MAX_STEALTH_SEEN_CACHE {
+                    let evict_count = (projected - MAX_STEALTH_SEEN_CACHE).min(seen.len());
+                    let victims: Vec<Address> = seen.iter().take(evict_count).copied().collect();
+                    for v in victims {
+                        seen.remove(&v);
+                    }
+                }
+                for addr in newly_rejected.into_iter().take(MAX_STEALTH_SEEN_CACHE) {
+                    seen.insert(addr);
+                }
+            }
+            for hit in hits {
+                if seen_matched_addrs.insert(hit.0) {
+                    let seq_opt = seq_by_addr.get(&hit.0).copied().flatten();
+                    matched_hits.push((seq_opt, hit));
+                }
+            }
+            Ok(())
+        },
+    )?;
+
+    let mut matched = Vec::with_capacity(matched_hits.len());
+    let mut has_untracked_unclaimed_hit = false;
+    for (seq_opt, (one_time_address, utxo_amt, mut stealth_tweak, dec_memo)) in matched_hits {
+        if utxo_amt.is_zero() {
+            xcr_sdk::zeroize_bytes(&mut stealth_tweak);
+            if let Some(seq) = seq_opt {
+                pending_seqs.remove(&seq);
+            }
+            continue;
+        }
         if !claim_matches {
             xcr_sdk::zeroize_bytes(&mut stealth_tweak);
-            has_unclaimed_own_hit = true;
+            if let Some(seq) = seq_opt {
+                if wallet_path_opt.is_some() && explicit_from_seq.is_none() {
+                    pending_seqs.insert(seq);
+                }
+            } else {
+                has_untracked_unclaimed_hit = true;
+            }
             matched.push((one_time_address, utxo_amt, false, Amount::ZERO, dec_memo));
             continue;
         }
@@ -543,6 +1198,9 @@ pub(crate) fn scan_and_claim_stealth_v2_inner(
                 new_account_balance,
                 ..
             } => {
+                if let Some(seq) = seq_opt {
+                    pending_seqs.remove(&seq);
+                }
                 if let Some(wp) = wallet_path_opt {
                     EncryptedActivityLog::append_and_persist(
                         &cli_sidecar_path(wp, "history"),
@@ -562,17 +1220,31 @@ pub(crate) fn scan_and_claim_stealth_v2_inner(
                 ));
             }
             _ => {
-                has_unclaimed_own_hit = true;
+                if let Some(seq) = seq_opt {
+                    if wallet_path_opt.is_some() && explicit_from_seq.is_none() {
+                        pending_seqs.insert(seq);
+                    } else {
+                        has_untracked_unclaimed_hit = true;
+                    }
+                } else {
+                    has_untracked_unclaimed_hit = true;
+                }
                 matched.push((one_time_address, utxo_amt, false, Amount::ZERO, dec_memo));
             }
         }
     }
 
-    let effective_cursor = match next_seq_opt {
-        Some(next_seq) if !has_unclaimed_own_hit => {
+    if let Some(wp) = wallet_path_opt
+        && explicit_from_seq.is_none()
+    {
+        save_pending_unclaimed_seqs(wp, &account_addr, &pending_seqs)?;
+    }
+
+    let effective_cursor = match stream_summary.next_seq {
+        Some(next_seq) if !has_untracked_unclaimed_hit => {
             if explicit_from_seq.is_none() {
                 if let Some(wp) = wallet_path_opt {
-                    save_stealth_cursor(wp, &account_addr, next_seq);
+                    save_stealth_cursor(wp, &account_addr, next_seq)?;
                 } else {
                     save_seed_cursor(&account_addr, node_addr, next_seq);
                 }
@@ -692,21 +1364,38 @@ mod tests {
                 let Some(req) = NodeRpcRequest::decode(&pkt.frame.payload) else {
                     continue;
                 };
-                match req {
-                    NodeRpcRequest::GetStealthOutputsSince { from_seq, .. } => {
-                        sfs.lock().unwrap().push(from_seq);
-                        let start = (from_seq as usize).min(records.len());
-                        let resp = NodeRpcResponse::StealthOutputsSince {
-                            outputs: records[start..].to_vec(),
+                let resp = match req {
+                    NodeRpcRequest::GetStealthHeadersSince { since_seq, .. } => {
+                        sfs.lock().unwrap().push(since_seq);
+                        let start = (since_seq as usize).min(records.len());
+                        let headers: Vec<CompactStealthHeaderWire> = records[start..]
+                            .iter()
+                            .enumerate()
+                            .map(|(off, rec)| CompactStealthHeaderWire {
+                                seq: (start + off) as u64,
+                                view_tag: rec.3,
+                                pq_view_tag: rec.3,
+                                epoch_hint: 10,
+                                short_digest: [rec.0.0[0], rec.0.0[1]],
+                            })
+                            .collect();
+                        NodeRpcResponse::StealthHeadersSince {
+                            headers,
                             next_seq: records.len() as u64,
                             total_seq: records.len() as u64,
                             has_more: false,
-                        };
-                        let _ =
-                            ep.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+                        }
+                    }
+                    NodeRpcRequest::GetStealthAnnouncementsBySeq { seqs } => {
+                        let out = seqs
+                            .into_iter()
+                            .filter_map(|s| records.get(s as usize).cloned().map(|r| (s, r)))
+                            .collect();
+                        NodeRpcResponse::StealthAnnouncementsBySeq { records: out }
                     }
                     other => panic!("unexpected fallback RPC on modern peer: {other:?}"),
-                }
+                };
+                let _ = ep.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
             }
         });
 
@@ -726,7 +1415,7 @@ mod tests {
         srv.join().unwrap();
         assert_eq!(*seen_from_seqs.lock().unwrap(), vec![0u64, 2u64]);
 
-        // Timeout test: silent peer MUST NOT trigger V3 -> V2 -> V1 fallback storm!
+        // Timeout test: silent peer MUST NOT trigger GetStealthOutputsSince / V3 / V2 / V1 storm!
         let mut silent =
             DatagramEndpoint::bind_loopback(0xc302, Duration::from_millis(50)).unwrap();
         let silent_addr = silent.local_addr();
@@ -738,7 +1427,7 @@ mod tests {
             while !st2.load(Ordering::Relaxed) {
                 if let Ok((_, pkt)) = silent.recv_packet()
                     && let Some(req) = NodeRpcRequest::decode(&pkt.frame.payload)
-                    && !matches!(req, NodeRpcRequest::GetStealthOutputsSince { .. })
+                    && !matches!(req, NodeRpcRequest::GetStealthHeadersSince { .. })
                 {
                     sl.fetch_add(1, Ordering::Relaxed);
                 }
@@ -752,10 +1441,187 @@ mod tests {
         assert_eq!(
             saw_legacy.load(Ordering::Relaxed),
             0,
-            "timeout must NEVER fall back to legacy GetStealthOutputsV3/V2/V1"
+            "timeout must NEVER fall back to legacy stealth listing RPCs"
         );
 
         let _ = alice_seed;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compact_stealth_headers_stream_filters_view_tags_rejects_lagging_peer_and_tracks_unclaimed()
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_stealth_compact_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wallet = WalletFile::new(dir.join("alice.wallet"));
+        let seed = xcr_sdk::new_master_seed();
+        crate::save_wallet_seed(&wallet, &seed).unwrap();
+        let net_seed = crate::wallet_file::load_wallet_seed_zeroizing(&wallet).unwrap();
+        let alice_meta = xcr_sdk::stealth_keypair(net_seed.as_bytes()).meta_address();
+        let bob_meta = xcr_sdk::stealth_keypair(&[0x66; 32]).meta_address();
+
+        let (alice_out, _, _) =
+            derive_stealth_output_with_memo_key(&alice_meta, &[0x44; 32]).unwrap();
+        let (bob_out, _, _) = derive_stealth_output_with_memo_key(&bob_meta, &[0x55; 32]).unwrap();
+
+        let target_vt = alice_out.view_tag;
+        let other_vt = target_vt.wrapping_add(1);
+        let mut records = Vec::new();
+        let mut headers = Vec::new();
+        for seq in 0..20u64 {
+            if seq == 13 {
+                headers.push(CompactStealthHeaderWire {
+                    seq,
+                    view_tag: target_vt,
+                    pq_view_tag: target_vt,
+                    epoch_hint: 500,
+                    short_digest: [
+                        alice_out.one_time_address.0[0],
+                        alice_out.one_time_address.0[1],
+                    ],
+                });
+                records.push((
+                    alice_out.one_time_address,
+                    Amount::from_credits(7).unwrap(),
+                    alice_out.ephemeral_pub,
+                    alice_out.view_tag,
+                    Vec::new(),
+                    alice_out.kem_ciphertext.clone(),
+                    alice_out.janus_tag,
+                    alice_out.out_ciphertext.clone(),
+                ));
+            } else {
+                headers.push(CompactStealthHeaderWire {
+                    seq,
+                    view_tag: other_vt,
+                    pq_view_tag: other_vt,
+                    epoch_hint: if seq < 5 { 10 } else { 500 },
+                    short_digest: [bob_out.one_time_address.0[0], bob_out.one_time_address.0[1]],
+                });
+                records.push((
+                    bob_out.one_time_address,
+                    Amount::from_credits(1).unwrap(),
+                    bob_out.ephemeral_pub,
+                    bob_out.view_tag,
+                    Vec::new(),
+                    bob_out.kem_ciphertext.clone(),
+                    bob_out.janus_tag,
+                    bob_out.out_ciphertext.clone(),
+                ));
+            }
+        }
+
+        let fetched_seqs = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let claimed = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut ep = DatagramEndpoint::bind_loopback(0xc303, Duration::from_millis(100)).unwrap();
+        let server_addr = ep.local_addr();
+        let fs_bg = Arc::clone(&fetched_seqs);
+        let cl_bg = Arc::clone(&claimed);
+        let st_bg = Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            while !st_bg.load(Ordering::Relaxed) {
+                let Ok((src, pkt)) = ep.recv_packet() else {
+                    continue;
+                };
+                let Some(req) = NodeRpcRequest::decode(&pkt.frame.payload) else {
+                    continue;
+                };
+                let resp = match req {
+                    NodeRpcRequest::GetStealthHeadersSince {
+                        since_seq, limit, ..
+                    } => {
+                        let start = (since_seq as usize).min(headers.len());
+                        let end = (start + (limit as usize).min(4)).min(headers.len());
+                        NodeRpcResponse::StealthHeadersSince {
+                            headers: headers[start..end].to_vec(),
+                            next_seq: end as u64,
+                            total_seq: headers.len() as u64,
+                            has_more: end < headers.len(),
+                        }
+                    }
+                    NodeRpcRequest::GetStealthAnnouncementsBySeq { seqs } => {
+                        fs_bg.lock().unwrap().extend_from_slice(&seqs);
+                        let recs = seqs
+                            .into_iter()
+                            .filter_map(|s| {
+                                if s == 13 && cl_bg.load(Ordering::Relaxed) {
+                                    None
+                                } else {
+                                    records.get(s as usize).cloned().map(|r| (s, r))
+                                }
+                            })
+                            .collect();
+                        NodeRpcResponse::StealthAnnouncementsBySeq { records: recs }
+                    }
+                    NodeRpcRequest::ClaimStealthUtxo { .. } => {
+                        cl_bg.store(true, Ordering::Relaxed);
+                        NodeRpcResponse::StealthClaimReceipt {
+                            accepted: true,
+                            claimed_amount: Amount::from_credits(7).unwrap(),
+                            new_account_balance: Amount::from_credits(7).unwrap(),
+                            fee_burned: Amount::ZERO,
+                            new_state_root: xcr_primitives::Hash32::ZERO,
+                            message: "claimed".into(),
+                        }
+                    }
+                    other => panic!("unexpected RPC: {other:?}"),
+                };
+                let _ = ep.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+            }
+        });
+
+        let opts = StealthScanOptions {
+            birthday_epoch: Some(100),
+            view_tag_filter: Some(target_vt),
+            pq_view_tag_filter: Some(target_vt),
+            max_headers_per_page: 4,
+        };
+        // 1. Scan-only (`claim_matches == false`) fetches ONLY seq 13 (NOT all 20!) and advances
+        //    cursor to 20 while recording seq 13 in `.stealthpending` (`[S5-E3]`, `[S5-H6]`).
+        let (scanned, hits) =
+            cli_scan_and_claim_stealth_v2_with_options(&wallet, server_addr, false, &opts).unwrap();
+        assert_eq!(scanned, 1);
+        assert_eq!(hits.len(), 1);
+        assert!(!hits[0].2);
+        assert_eq!(*fetched_seqs.lock().unwrap(), vec![13u64]);
+
+        // 2. Subsequent claim run (`claim_matches == true`) starts at cursor 20 (0 old pages
+        //    re-fetched!), re-checks pending seq 13, claims it, and clears `.stealthpending`.
+        let (scanned2, hits2) =
+            cli_scan_and_claim_stealth_v2_with_options(&wallet, server_addr, true, &opts).unwrap();
+        assert_eq!(scanned2, 0);
+        assert_eq!(hits2.len(), 1);
+        assert!(hits2[0].2);
+        assert!(!stealth_pending_path(&wallet).exists());
+
+        // 3. Lagging peer (`total_seq < cursor`) MUST fail closed instead of resetting cursor = 0!
+        let lag_err = stream_stealth_outputs_since(
+            server_addr,
+            999,
+            &opts,
+            Duration::from_millis(500),
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(lag_err.kind(), io::ErrorKind::InvalidData);
+        assert!(lag_err.to_string().contains("lags behind"));
+
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+
+        // 4. Stealth V4 round-trip (`ML-KEM-1024 + SLH-DSA-256s` spend root).
+        let (meta_v4, uri_v4) = cli_stealth_address_v4(&wallet).unwrap();
+        assert_eq!(parse_stealth_v4_uri(&uri_v4), Some(meta_v4));
+        let (out_v4, _, _) = derive_stealth_payment_v4_for_uri(&uri_v4, None).unwrap();
+        let kp_v4 = xcr_sdk::stealth_keypair_v4(net_seed.as_bytes());
+        assert!(scan_stealth_output_v4(&kp_v4, &out_v4).is_some());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

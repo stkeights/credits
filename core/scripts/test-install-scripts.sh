@@ -225,26 +225,33 @@ refused "the launch key after keyholders were added" "does not match the authent
 
 # 4. scripts/pin-release-authority.sh writes the release key into a copy of every file that pins it.
 PIN="$WORK/pin"
-mkdir -p "$PIN/crates/xcr-release/src" "$PIN/scripts"
+PIN_PROTO="$WORK/pin-protocol"
+mkdir -p "$PIN/crates/xcr-release/src" "$PIN/scripts" "$PIN_PROTO/crates/messages/xcr-wire-protocol/src"
 cp "$ROOT/crates/xcr-release/src/release_authority.rs" "$PIN/crates/xcr-release/src/"
+PROTO_WIRE="$ROOT/../xcr-protocol/crates/messages/xcr-wire-protocol/src/release_wire.rs"
+if [ ! -f "$PROTO_WIRE" ]; then
+    PROTO_WIRE="$ROOT/../xcr-immutable/crates/messages/xcr-wire-protocol/src/release_wire.rs"
+fi
+[ -f "$PROTO_WIRE" ] || fail "could not locate release_wire.rs in sibling xcr-protocol / xcr-immutable"
+cp "$PROTO_WIRE" "$PIN_PROTO/crates/messages/xcr-wire-protocol/src/release_wire.rs"
 cp "$ROOT/scripts/pin-release-authority.sh" "$ROOT/scripts/install.sh" "$ROOT/scripts/install.ps1" \
     "$ROOT/scripts/redeploy-testnet-node.sh" "$PIN/scripts/"
 SINGLE="$(cat "$WORK/member1.wallet.authority")"
 case "$SINGLE" in 04*) ;; *) fail "a member authority key did not start with 04" ;; esac
-bash "$PIN/scripts/pin-release-authority.sh" keys "$CLASSICAL" "$SINGLE" >/dev/null ||
+bash "$PIN/scripts/pin-release-authority.sh" keys "$CLASSICAL" "$SINGLE" --protocol "$PIN_PROTO" >/dev/null ||
     fail "pin-release-authority.sh refused a launch key"
-if bash "$PIN/scripts/pin-release-authority.sh" keys "$CLASSICAL" "040000000000000000000000000000000000000000000000000000000000000000" >/dev/null 2>&1; then
+if bash "$PIN/scripts/pin-release-authority.sh" keys "$CLASSICAL" "040000000000000000000000000000000000000000000000000000000000000000" --protocol "$PIN_PROTO" >/dev/null 2>&1; then
     fail "pin-release-authority.sh pinned the all-zero placeholder"
 fi
-bash "$PIN/scripts/pin-release-authority.sh" keys "$CLASSICAL" "$POLICY_KEY" >/dev/null ||
+bash "$PIN/scripts/pin-release-authority.sh" keys "$CLASSICAL" "$POLICY_KEY" --protocol "$PIN_PROTO" >/dev/null ||
     fail "pin-release-authority.sh keys"
 for f in scripts/install.sh scripts/redeploy-testnet-node.sh; do
     grep -qx "RELEASE_AUTHORITY_KEY=\"$POLICY_KEY\"" "$PIN/$f" || fail "$f: release key not pinned"
     grep -qx "RELEASE_CLASSICAL_KEY=\"$CLASSICAL\"" "$PIN/$f" || fail "$f: classical key not pinned"
 done
 grep -qx "\$ReleaseAuthorityKey = \"$POLICY_KEY\"" "$PIN/scripts/install.ps1" || fail "install.ps1: release key not pinned"
-grep -A1 "^pub const OFFICIAL_RELEASE_AUTHORITY_KEY_HEX" "$PIN/crates/xcr-release/src/release_authority.rs" |
-    grep -q "\"$POLICY_KEY\"" || fail "release_authority.rs: release key not pinned"
+grep -A1 "^pub const OFFICIAL_RELEASE_AUTHORITY_KEY_HEX" "$PIN_PROTO/crates/messages/xcr-wire-protocol/src/release_wire.rs" |
+    grep -q "\"$POLICY_KEY\"" || fail "release_wire.rs: release key not pinned"
 pass "pin-release-authority.sh pins a launch key or a k-of-n policy, and refuses the placeholder"
 
 echo "All install.sh checks passed."

@@ -39,15 +39,28 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+#[cfg(test)]
+use xcr_cli::node_update_cli::cli_node_release_sign_verified_with_seed;
 use xcr_cli::node_update_cli::{
-    VerifiedReleaseBinary, cli_node_release_sign_verified,
-    cli_node_release_sign_verified_with_seed, snapshot_release_binaries,
+    VerifiedReleaseBinary, cli_node_release_sign_verified_with_scheme,
+    cli_node_release_sign_verified_with_seed_and_scheme, snapshot_release_binaries,
 };
 use xcr_cli::{
-    ReleaseArtifact, ReleaseDetails, cli_release_sign_manifest, cli_release_sign_manifest_with_seed,
+    ReleaseArtifact, ReleaseDetails, cli_release_archives_sign_with_scheme,
+    cli_release_archives_sign_with_seed_and_scheme, cli_release_sign_manifest_with_scheme,
+    cli_release_sign_manifest_with_seed_and_scheme,
 };
 
+use crate::session;
 use crate::{CliOpts, clean_term, clean_term_multiline, fail};
+
+fn resolve_release_scheme(opts: &CliOpts) -> xcr_crypto::SignatureScheme {
+    match opts.scheme_arg.as_deref().map(str::trim) {
+        None | Some("") => xcr_crypto::SignatureScheme::HybridSchnorr25519MlDsa65,
+        Some(raw) => session::parse_pq_scheme(raw)
+            .unwrap_or_else(|e| fail(&format!("invalid --scheme: {e}"))),
+    }
+}
 
 fn prompt_launch_signing_seed(opts: &CliOpts) -> xcr_sdk::ZeroizingSeed {
     let phrase = opts
@@ -98,20 +111,23 @@ pub(crate) fn cmd_release_sign(opts: &CliOpts) {
             },
             artifacts: &artifacts,
         };
+        let scheme = resolve_release_scheme(opts);
         let res = if from_phrase {
             let seed = prompt_launch_signing_seed(opts);
-            cli_release_sign_manifest_with_seed(
+            cli_release_sign_manifest_with_seed_and_scheme(
                 seed.as_bytes(),
                 &bundle_path,
                 &details,
                 Some(&multisig_policy_uri),
+                scheme,
             )
         } else {
-            cli_release_sign_manifest(
+            cli_release_sign_manifest_with_scheme(
                 &wallet_path,
                 &bundle_path,
                 &details,
                 Some(&multisig_policy_uri),
+                scheme,
             )
         };
         match res {
@@ -140,22 +156,25 @@ pub(crate) fn cmd_release_archives_sign(opts: &CliOpts) {
         .iter()
         .map(|(target, path)| (target.as_str(), path.as_path()))
         .collect();
+    let scheme = resolve_release_scheme(opts);
     let res = if *from_phrase {
         let seed = prompt_launch_signing_seed(opts);
-        xcr_cli::cli_release_archives_sign_with_seed(
+        cli_release_archives_sign_with_seed_and_scheme(
             seed.as_bytes(),
             release_tag,
             release_channel,
             &archives,
             Some(multisig_policy_uri),
+            scheme,
         )
     } else {
-        xcr_cli::cli_release_archives_sign(
+        cli_release_archives_sign_with_scheme(
             wallet_path,
             release_tag,
             release_channel,
             &archives,
             Some(multisig_policy_uri),
+            scheme,
         )
     };
     match res {
@@ -605,10 +624,12 @@ pub(crate) fn cmd_node_release_sign(opts: &CliOpts) {
         .unwrap_or(xcr_primitives::FULL_VERSION);
     let bnum = param_value_override.unwrap_or(xcr_primitives::BUILD_NUMBER);
     let window = grace_epochs_override.unwrap_or(1_440);
+    let scheme = resolve_release_scheme(opts);
     let res = if from_phrase {
         let seed = prompt_launch_signing_seed(opts);
-        cli_node_release_sign_verified_with_seed(
+        cli_node_release_sign_verified_with_seed_and_scheme(
             seed.as_bytes(),
+            scheme,
             &snapshots,
             ver,
             bnum,
@@ -618,8 +639,9 @@ pub(crate) fn cmd_node_release_sign(opts: &CliOpts) {
             &memo,
         )
     } else {
-        cli_node_release_sign_verified(
+        cli_node_release_sign_verified_with_scheme(
             &wallet_path,
+            scheme,
             &snapshots,
             ver,
             bnum,
@@ -764,8 +786,7 @@ pub(crate) fn cmd_node_release_signal(opts: &CliOpts) {
 }
 
 pub(crate) fn cmd_node_update_status(opts: &CliOpts) {
-    let CliOpts { node_addr, .. } = opts.clone();
-    match xcr_cli::node_update_cli::cli_node_update_status(node_addr) {
+    match opts.call_rpc(xcr_cli::node_update_cli::cli_node_update_status) {
         Ok(st) => {
             println!(
                 "Running Version / Build : {} (build {}, protocol v{}, max known v{})",

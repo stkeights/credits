@@ -34,42 +34,98 @@
 
 //! Balance, paying, invoices and bearer vouchers.
 
+use std::io;
 use std::process;
+use std::time::Duration;
 
+use xcr_cli::key_change::load_any_rotated_account_binding;
+use xcr_cli::pq_wallet::consolidate_notes_batched;
 use xcr_cli::private_default::{AutoShield, PayChoice, PayRoute, cli_auto_shield, cli_pay};
 use xcr_cli::{
-    cli_claim_bearer_voucher, cli_create_bearer_voucher, cli_create_invoice_qr, cli_get_balance,
+    cli_claim_bearer_voucher, cli_create_bearer_voucher, cli_create_invoice_qr,
+    cli_send_compact_fast_payment_for_account, cli_send_stealth_payment_u128,
 };
-use xcr_crypto::domain_hash;
-use xcr_p2p::NodeRpcResponse;
-use xcr_primitives::{Amount, MIN_BASE_FEE_BITS};
+use xcr_crypto::{SignatureScheme, domain_hash};
+use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
+use xcr_primitives::{Address, Amount, MIN_BASE_FEE_BITS};
+use xcr_sdk::ZeroizingSeed;
 
+use crate::session::scheme_display_name;
 use crate::{CliOpts, clean_term, fail};
 
-/// `xcr-cli balance`.
+const BALANCE_RPC_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Strictly read-only balance query using the single-unlock cached session and multi-peer
+/// failover (`[S5-C7]`, `[S5-H5]`). Never triggers pool scans or on-chain auto-shield spends.
+pub(crate) fn fetch_balance_read_only(
+    opts: &CliOpts,
+) -> io::Result<(Address, Option<SignatureScheme>, NodeRpcResponse)> {
+    let unlocked = opts.unlock_wallet()?;
+    let binding = (!unlocked.role().is_decoy())
+        .then(|| load_any_rotated_account_binding(opts.wallet_path.path()))
+        .flatten();
+    let addr = binding
+        .as_ref()
+        .map(|b| b.account_address)
+        .unwrap_or_else(|| xcr_sdk::account_keypair(unlocked.network_seed()).address());
+    let rotated_scheme = binding.map(|b| b.active_scheme);
+    let (_peer, resp) = opts.call_with_failover(|peer| {
+        xcr_p2p::rpc_call(
+            peer,
+            &NodeRpcRequest::GetAccount { address: addr },
+            BALANCE_RPC_TIMEOUT,
+        )
+    })?;
+    Ok((addr, rotated_scheme, resp))
+}
+
+/// `xcr-cli balance [--auto-shield | --shield] [--consolidate]`.
+///
+/// Strictly read-only by default (`[S5-C7]`): never scans the shielded pool or submits an
+/// auto-shield spend unless `--auto-shield` / `--shield` is explicitly passed.
 pub(crate) fn cmd_balance(opts: &CliOpts) {
-    let CliOpts {
-        node_addr,
-        wallet_path,
-        ..
-    } = opts.clone();
-    // Each balance check tops the private balance up to its target while the pool takes
-    // deposits (`docs/ZK_COMPLIANCE.md` §2).
-    match cli_auto_shield(
-        &wallet_path,
-        Amount::from_bits(MIN_BASE_FEE_BITS),
-        node_addr,
-    ) {
-        Ok(done) => {
-            if let Some(line) = done.line() {
-                println!("{}", clean_term(&line));
+    if opts.auto_shield {
+        match opts.call_with_failover(|peer| {
+            cli_auto_shield(
+                &opts.wallet_path,
+                Amount::from_bits(MIN_BASE_FEE_BITS),
+                peer,
+            )
+        }) {
+            Ok((_peer, done)) => {
+                if let Some(line) = done.line() {
+                    println!("{}", clean_term(&line));
+                }
             }
+            Err(e) => println!("Auto-shield skipped: {}", clean_term(&e.to_string())),
         }
-        Err(e) => println!("Auto-shield skipped: {}", clean_term(&e.to_string())),
     }
-    match cli_get_balance(&wallet_path, node_addr) {
+    if opts.consolidate {
+        match opts.call_with_failover(|peer| {
+            consolidate_notes_batched(
+                &opts.wallet_path,
+                Amount::from_bits(MIN_BASE_FEE_BITS),
+                opts.target_notes,
+                opts.batch_size,
+                peer,
+            )
+        }) {
+            Ok((_peer, (view, report))) => {
+                println!(
+                    "Consolidated   : {} wave(s), {} merge tx(s) -> {} unspent note(s) ({})",
+                    report.waves,
+                    report.transactions_submitted,
+                    report.remaining_unspent_notes,
+                    Amount::from_bits(view.unspent_value()).format_symbolic()
+                );
+            }
+            Err(e) => println!("Consolidation skipped: {}", clean_term(&e.to_string())),
+        }
+    }
+    match fetch_balance_read_only(opts) {
         Ok((
             addr,
+            rotated_scheme,
             NodeRpcResponse::AccountInfo {
                 found,
                 balance,
@@ -78,11 +134,14 @@ pub(crate) fn cmd_balance(opts: &CliOpts) {
             },
         )) => {
             println!("Pocket Address : {addr} (registered={found})");
+            if let Some(scheme) = rotated_scheme {
+                println!("Active Scheme  : {}", scheme_display_name(scheme));
+            }
             println!("Balance        : {}", balance.format_symbolic());
             println!("Daily Tap Cap  : {}", daily_limit.format_symbolic());
             println!("Current Nonce  : {nonce}");
         }
-        Ok((_, other)) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
+        Ok((_, _, other)) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
         Err(e) => fail(&format!("balance query failed: {e}")),
     };
 }
@@ -90,7 +149,6 @@ pub(crate) fn cmd_balance(opts: &CliOpts) {
 /// `xcr-cli pay`.
 pub(crate) fn cmd_pay(opts: &CliOpts) {
     let CliOpts {
-        node_addr,
         wallet_path,
         amount_override,
         chips,
@@ -114,11 +172,87 @@ pub(crate) fn cmd_pay(opts: &CliOpts) {
     };
     {
         let amount = resolved_amount();
+        // Unlock once into the cached session so recipient-shield routing does not re-run Argon2id
+        // (`[S5-H5]`).
+        let unlocked = opts.unlock_wallet().ok();
         // With the new-recipient shield on, a payment it wants cancellable leaves as one.
-        if crate::copilot_cmds::rerouted_by_shield(opts, &recipient, amount) {
+        if let Some(ref handle) = unlocked {
+            if crate::copilot_cmds::rerouted_by_shield_with_seed(
+                opts,
+                handle.network_seed(),
+                &recipient,
+                amount,
+                0,
+            ) {
+                return;
+            }
+        } else if crate::copilot_cmds::rerouted_by_shield(opts, &recipient, amount) {
             return;
         }
         let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+        // Multi-billion XCR (`> u64::MAX` bits) public stealth transfers exceed BulletproofRange64
+        // and route via `cli_send_stealth_payment_u128` / `cli_send_compact_fast_payment_for_account`
+        // (`[S5-M1]`, `[S5-E5]`).
+        let is_direct_payable = xcr_crypto::parse_payable_address(recipient.trim()).is_some();
+        let is_private_addr = xcr_cli::private_default::is_private_address(&recipient);
+        if opts.public_payment
+            && !is_private_addr
+            && !is_direct_payable
+            && amount.bits() > u128::from(u64::MAX)
+        {
+            let rotated = unlocked
+                .as_ref()
+                .filter(|h| !h.role().is_decoy())
+                .and_then(|_| load_any_rotated_account_binding(wallet_path.path()));
+            let resp = match opts.call_with_failover(|peer| {
+                if let Some(ref binding) = rotated {
+                    cli_send_compact_fast_payment_for_account(
+                        &wallet_path,
+                        binding,
+                        recipient.as_bytes(),
+                        amount,
+                        fee,
+                        &memo,
+                        peer,
+                    )
+                } else {
+                    cli_send_stealth_payment_u128(
+                        &wallet_path,
+                        recipient.as_bytes(),
+                        amount,
+                        fee,
+                        &memo,
+                        peer,
+                    )
+                }
+            }) {
+                Ok((_peer, r)) => r,
+                Err(e) => fail(&format!("pay: {e}")),
+            };
+            match resp {
+                NodeRpcResponse::FastPayReceipt {
+                    accepted,
+                    tx_id,
+                    finality_latency_ms,
+                    fee_worker,
+                    fee_burned,
+                    new_state_root,
+                    message,
+                } => {
+                    println!("Accepted          : {accepted} ({})", clean_term(&message));
+                    println!("Tx ID             : {tx_id}");
+                    println!("1-RTT WAN Latency : {finality_latency_ms} ms (compact u128)");
+                    println!("Fee Split         : worker={fee_worker} | burned={fee_burned}");
+                    println!("New WAL State Root: {new_state_root}");
+                    println!("Public   : the sender and amount are visible");
+                    if !accepted {
+                        process::exit(1);
+                    }
+                }
+                other => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
+            }
+            return;
+        }
         // Private by default where the pool takes deposits; public only by `--public`, or, with
         // a line saying why, while it does not (`docs/ZK_COMPLIANCE.md` §2).
         let choice = if opts.public_payment {
@@ -126,16 +260,10 @@ pub(crate) fn cmd_pay(opts: &CliOpts) {
         } else {
             PayChoice::Default
         };
-        let sent = match cli_pay(
-            &wallet_path,
-            &recipient,
-            amount,
-            &memo,
-            fee,
-            node_addr,
-            choice,
-        ) {
-            Ok(sent) => sent,
+        let sent = match opts.call_with_failover(|peer| {
+            cli_pay(&wallet_path, &recipient, amount, &memo, fee, peer, choice)
+        }) {
+            Ok((_peer, sent)) => sent,
             Err(e) => fail(&format!("pay: {e}")),
         };
         if let Some(line) = sent.shield.as_ref().and_then(AutoShield::line) {
@@ -188,7 +316,6 @@ pub(crate) fn cmd_pay(opts: &CliOpts) {
 /// `xcr-cli invoice`.
 pub(crate) fn cmd_invoice(opts: &CliOpts) {
     let CliOpts {
-        node_addr,
         wallet_path,
         amount_override,
         chips,
@@ -202,8 +329,10 @@ pub(crate) fn cmd_invoice(opts: &CliOpts) {
     };
     {
         let amount = resolved_amount();
-        match cli_create_invoice_qr(&wallet_path, amount, &invoice_id, &memo, node_addr) {
-            Ok((uri, qr)) => {
+        match opts.call_with_failover(|peer| {
+            cli_create_invoice_qr(&wallet_path, amount, &invoice_id, &memo, peer)
+        }) {
+            Ok((_peer, (uri, qr))) => {
                 println!("Payment Request URI: {uri}");
                 println!("Amount             : {}", amount.format_symbolic());
                 if !invoice_id.is_empty() {
@@ -222,7 +351,6 @@ pub(crate) fn cmd_invoice(opts: &CliOpts) {
 /// `xcr-cli voucher-create`.
 pub(crate) fn cmd_voucher_create(opts: &CliOpts) {
     let CliOpts {
-        node_addr,
         wallet_path,
         amount_override,
         chips,
@@ -238,16 +366,21 @@ pub(crate) fn cmd_voucher_create(opts: &CliOpts) {
         let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
         let os_ent = xcr_crypto::os_random_32();
         let ent = domain_hash("XCR.CLI.VOUCHER_ENT.V1", &[&os_ent]).0;
-        match cli_create_bearer_voucher(&wallet_path, ent, amount, fee, &memo, node_addr) {
+        match opts.call_with_failover(|peer| {
+            cli_create_bearer_voucher(&wallet_path, ent, amount, fee, &memo, peer)
+        }) {
             Ok((
-                uri,
-                qr,
-                NodeRpcResponse::FastPayReceipt {
-                    accepted: true,
-                    tx_id,
-                    finality_latency_ms,
-                    ..
-                },
+                _peer,
+                (
+                    uri,
+                    qr,
+                    NodeRpcResponse::FastPayReceipt {
+                        accepted: true,
+                        tx_id,
+                        finality_latency_ms,
+                        ..
+                    },
+                ),
             )) => {
                 println!("Bearer Cash Voucher Locked ({finality_latency_ms} ms):");
                 println!("Tx ID       : {tx_id}");
@@ -255,7 +388,7 @@ pub(crate) fn cmd_voucher_create(opts: &CliOpts) {
                 println!("Claim Link  : {uri}\n");
                 println!("{qr}");
             }
-            Ok((_, _, other)) => fail(&format!("voucher lock rejected: {other:?}")),
+            Ok((_, (_, _, other))) => fail(&format!("voucher lock rejected: {other:?}")),
             Err(e) => fail(&format!("voucher-create failed: {e}")),
         }
     }
@@ -264,7 +397,6 @@ pub(crate) fn cmd_voucher_create(opts: &CliOpts) {
 /// `xcr-cli voucher-claim`.
 pub(crate) fn cmd_voucher_claim(opts: &CliOpts) {
     let CliOpts {
-        node_addr,
         wallet_path,
         voucher_uri,
         ..
@@ -273,20 +405,26 @@ pub(crate) fn cmd_voucher_claim(opts: &CliOpts) {
         if voucher_uri.trim().is_empty() {
             fail("pass `--voucher \"xcr://claim#<64-hex>...\"`");
         }
-        let mut fallback_seed = xcr_sdk::new_master_seed();
-        let claim_res =
-            cli_claim_bearer_voucher(&wallet_path, &voucher_uri, fallback_seed, node_addr);
-        xcr_sdk::wipe_bytes(&mut fallback_seed);
+        let mut raw_fallback = xcr_sdk::new_master_seed();
+        let fallback_seed = ZeroizingSeed::new(raw_fallback);
+        xcr_sdk::wipe_bytes(&mut raw_fallback);
+        let claim_res = opts.call_with_failover(|peer| {
+            cli_claim_bearer_voucher(&wallet_path, &voucher_uri, *fallback_seed.as_bytes(), peer)
+        });
+        drop(fallback_seed);
         match claim_res {
             Ok((
-                account_addr,
-                v_memo,
-                NodeRpcResponse::StealthClaimReceipt {
-                    accepted: true,
-                    claimed_amount,
-                    new_account_balance,
-                    ..
-                },
+                _peer,
+                (
+                    account_addr,
+                    v_memo,
+                    NodeRpcResponse::StealthClaimReceipt {
+                        accepted: true,
+                        claimed_amount,
+                        new_account_balance,
+                        ..
+                    },
+                ),
             )) => {
                 println!("Redeemed Bearer Cash Voucher!");
                 println!("Credited Pocket : {account_addr}");
@@ -299,10 +437,10 @@ pub(crate) fn cmd_voucher_claim(opts: &CliOpts) {
                     println!("Voucher Note    : {}", clean_term(&m));
                 }
             }
-            Ok((_, _, NodeRpcResponse::StealthClaimReceipt { message, .. })) => {
+            Ok((_, (_, _, NodeRpcResponse::StealthClaimReceipt { message, .. }))) => {
                 fail(&format!("voucher claim rejected: {message}"))
             }
-            Ok((_, _, other)) => fail(&format!("unexpected reply: {other:?}")),
+            Ok((_, (_, _, other))) => fail(&format!("unexpected reply: {other:?}")),
             Err(e) => fail(&format!("voucher-claim failed: {e}")),
         }
     }

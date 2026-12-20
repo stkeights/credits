@@ -43,15 +43,20 @@
 //! - [`key_file`]: the versioned headers of key files, and how older ones are migrated and newer
 //!   ones refused.
 //! - [`owner_only`]: files and folders only the current OS user can open, on Unix and Windows.
+//! - [`segmented_store`]: crash-safe, owner-only, rolling-segment append log (`O(1)` appends,
+//!   4 MiB segments, torn-tail recovery, optional per-record ChaCha20-Poly1305 AEAD).
+//! - [`kdf_policy`]: 1,000-year Argon2id keystore work-factor ceilings and presets.
 //!
 //! Both the node and the wallet SDK need these, so they live below both.
 
 pub mod admin_cookie;
+pub mod kdf_policy;
 pub mod key_file;
 pub mod network_seed;
 pub mod owner_only;
 pub mod passphrase;
 pub mod seed_version;
+pub mod segmented_store;
 pub mod wipe;
 pub mod zeroizing_seed;
 
@@ -59,6 +64,11 @@ pub use admin_cookie::{
     ADMIN_COOKIE_ENV, ADMIN_COOKIE_FILE, BOUND_PORT_FILE, load_or_create_admin_token,
     read_admin_token, register_local_admin_token, resolve_admin_token_for_node,
     set_explicit_admin_cookie_path,
+};
+pub use kdf_policy::{
+    KdfPolicyError, KdfPreset, MAX_KDF_ITERATIONS, MAX_KDF_LANES, MAX_KDF_MEMORY_KIB,
+    MAX_KDF_WORK_FACTOR, MAX_KDF_WORK_FACTOR_MIB_PASSES, UNTRUSTED_MAX_KDF_WORK_FACTOR,
+    kdf_work_factor_kib_passes, validate_kdf_params, validate_kdf_params_with_caps,
 };
 pub use network_seed::{NETWORK_SEED_TAG, network_seed};
 pub use owner_only::{
@@ -68,6 +78,12 @@ pub use owner_only::{
 };
 pub use passphrase::ZeroizingPassphrase;
 pub use seed_version::{MOVE_TO_NEW_WALLET_MEMO, SEED_MARK, is_current_seed, new_master_seed};
+pub use segmented_store::{
+    DEFAULT_MAX_SEGMENT_BYTES, DEFAULT_SEGMENTED_STORE_DOMAIN, EncryptedSegmentedLog,
+    HARD_MAX_SEGMENT_BYTES, MIN_SEGMENT_BYTES, SEGMENT_HEADER_MAGIC, SEGMENT_INDEX_MAGIC,
+    SegmentMeta, SegmentedOwnerOnlyStore, SegmentedRecord, SegmentedRecordIter,
+    SegmentedStoreConfig,
+};
 pub use wipe::{wipe_bytes, wipe_slice, wipe_vec, zeroize_bytes, zeroize_slice, zeroize_vec};
 pub use zeroizing_seed::ZeroizingSeed;
 

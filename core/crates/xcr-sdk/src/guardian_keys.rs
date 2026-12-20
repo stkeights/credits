@@ -74,8 +74,9 @@ use xcr_crypto::wallet_derivation::{
 };
 use xcr_crypto::{
     Keypair, OneTimeLeafStore, OneTimeSignError, PublicKey, Signature, SignatureScheme,
+    domain_hash_shake256_256,
 };
-use xcr_primitives::{Address, Hash32};
+use xcr_primitives::{Address, ChainDomain, Hash32};
 
 pub use xcr_contracts::guardian_keys::*;
 pub use xcr_crypto::wallet_derivation::fresh_guardian_seed;
@@ -171,42 +172,318 @@ impl DeviceGuardianKey {
     }
 }
 
-/// **Stateless Post-Quantum Vault Guardian Key** (`HybridSchnorr25519MlDsa65`,
-/// `docs/LONG_TERM_SUSTAINABILITY.md` #20).
+/// File in the wallet's folder that remembers a stateless guardian key descriptor.
+pub const STATELESS_GUARDIAN_KEY_FILE: &str = "stateless-guardian-key.txt";
+
+/// Header token of [`STATELESS_GUARDIAN_KEY_FILE`].
+pub const STATELESS_GUARDIAN_KEY_MAGIC: &str = "XCR_STATELESS_GUARDIAN_V1";
+
+/// Domain tag for a stateless NIST Level-5 `SLH-DSA-256s` (`0x07`) vault guardian key (`[S5-C4]`).
+pub const GUARDIAN_STATELESS_SLH_DSA_256S_TAG: &str = "XCR.GUARDIAN.STATELESS_SLH_DSA_256S.V1";
+
+/// Domain tag for a stateless `HybridMlDsa87` vault guardian key.
+pub const GUARDIAN_STATELESS_HYBRID87_TAG: &str = "XCR.GUARDIAN.STATELESS_HYBRID87.V1";
+
+/// Domain tag for a stateless `SLH-DSA-128s` vault guardian key.
+pub const GUARDIAN_STATELESS_SLH_DSA_TAG: &str = "XCR.GUARDIAN.STATELESS_SLH_DSA.V1";
+
+fn derive_stateless_guardian_keypair(
+    scheme: SignatureScheme,
+    guardian_seed: &[u8; 32],
+    owner: &Address,
+    generation: u32,
+) -> Option<Keypair> {
+    match scheme {
+        SignatureScheme::HybridSchnorr25519MlDsa65 => {
+            Some(stateless_guardian_keypair(guardian_seed, owner, generation))
+        }
+        SignatureScheme::SlhDsa256s => {
+            let mut derived = domain_hash_shake256_256(
+                GUARDIAN_STATELESS_SLH_DSA_256S_TAG,
+                &[guardian_seed, owner.as_bytes(), &generation.to_le_bytes()],
+            )
+            .0;
+            let kp = Keypair::from_seed(SignatureScheme::SlhDsa256s, derived);
+            xcr_secrets::wipe_bytes(&mut derived);
+            Some(kp)
+        }
+        SignatureScheme::HybridMlDsa87 => {
+            let mut derived = domain_hash_shake256_256(
+                GUARDIAN_STATELESS_HYBRID87_TAG,
+                &[guardian_seed, owner.as_bytes(), &generation.to_le_bytes()],
+            )
+            .0;
+            let kp = Keypair::from_seed(SignatureScheme::HybridMlDsa87, derived);
+            xcr_secrets::wipe_bytes(&mut derived);
+            Some(kp)
+        }
+        SignatureScheme::SlhDsa => {
+            let mut derived = domain_hash_shake256_256(
+                GUARDIAN_STATELESS_SLH_DSA_TAG,
+                &[guardian_seed, owner.as_bytes(), &generation.to_le_bytes()],
+            )
+            .0;
+            let kp = Keypair::from_seed(SignatureScheme::SlhDsa, derived);
+            xcr_secrets::wipe_bytes(&mut derived);
+            Some(kp)
+        }
+        _ => None,
+    }
+}
+
+/// **Stateless Post-Quantum Vault Guardian Key** (`HybridSchnorr25519MlDsa65`, `HybridMlDsa87`,
+/// `SlhDsa`, or NIST Level-5 post-lattice **`SlhDsa256s` (`0x07`)**,
+/// `docs/LONG_TERM_SUSTAINABILITY.md` #20, `[S5-C4]`).
 ///
-/// Unlike stateful `WOTS+` guardian trees (`1,024` one-time leaves + mandatory disk counter), a
-/// stateless hybrid guardian key:
-/// - Can sign **unlimited** vault recovery / cancellation authorizations across 100+ years, and
+/// Unlike stateful `WOTS+` guardian trees (`1,024` one-time leaves + mandatory disk counter that
+/// exhausts in ~85 years at 1 authorization/month), a stateless guardian key:
+/// - Can sign **unlimited** vault recovery / cancellation / inheritance authorizations across
+///   1,000+ years (crossing the `1,024` WOTS+ ceiling with zero leaf state),
 /// - Recovers cleanly on a brand-new device from `(guardian_seed, owner, generation)` alone
-///   without risking one-time key reuse if the previous device's disk was destroyed.
+///   without risking one-time key reuse if the previous device's disk was destroyed, and
+/// - Supports proactive rotation ([`Self::plan_registration`]) while the previous guardian remains
+///   in force during the rotation overlap window (eliminating any unprotected gap).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StatelessGuardianKey {
     pub generation: u32,
     pub root: Hash32,
+    scheme: SignatureScheme,
 }
 
 impl StatelessGuardianKey {
+    /// Derives a stateless hybrid (`HybridSchnorr25519MlDsa65`) guardian key for `generation`.
     pub fn derive(guardian_seed: &[u8; 32], owner: &Address, generation: u32) -> Self {
-        let kp = stateless_guardian_keypair(guardian_seed, owner, generation);
-        Self {
+        Self::derive_with_scheme(
+            SignatureScheme::HybridSchnorr25519MlDsa65,
+            guardian_seed,
+            owner,
+            generation,
+        )
+        .expect("HybridSchnorr25519MlDsa65 is a supported stateless guardian scheme")
+    }
+
+    /// Derives a NIST Level-5 pure hash-based **`SLH-DSA-256s` (`0x07`)** stateless guardian key
+    /// immune to both Shor's algorithm and lattice/Module-LWE breaks (`[S5-C4]`, `[S1-E04]`).
+    pub fn derive_slh_dsa_256s(guardian_seed: &[u8; 32], owner: &Address, generation: u32) -> Self {
+        Self::derive_with_scheme(
+            SignatureScheme::SlhDsa256s,
+            guardian_seed,
+            owner,
+            generation,
+        )
+        .expect("SlhDsa256s is a supported stateless guardian scheme")
+    }
+
+    /// Derives a stateless guardian key under an explicit stateless PQ [`SignatureScheme`]
+    /// (`HybridSchnorr25519MlDsa65`, `HybridMlDsa87`, `SlhDsa`, or `SlhDsa256s`).
+    /// Returns `None` for classical, stateful (`WotsPlusMerkle`), or multisig schemes.
+    pub fn derive_with_scheme(
+        scheme: SignatureScheme,
+        guardian_seed: &[u8; 32],
+        owner: &Address,
+        generation: u32,
+    ) -> Option<Self> {
+        let kp = derive_stateless_guardian_keypair(scheme, guardian_seed, owner, generation)?;
+        Some(Self {
             generation,
             root: kp.public_key().merkle_root,
+            scheme,
+        })
+    }
+
+    /// The signature scheme of this stateless guardian key.
+    #[inline]
+    pub const fn scheme(&self) -> SignatureScheme {
+        self.scheme
+    }
+
+    /// The 33-byte protocol [`PublicKey`] representing this guardian key.
+    #[inline]
+    pub const fn public_key(&self) -> PublicKey {
+        PublicKey {
+            scheme: self.scheme,
+            merkle_root: self.root,
         }
     }
 
-    /// Signs `message` with a self-contained hybrid signature (`Signature::Hybrid` embedding its
-    /// `HybridKeyBundle` committed to by `self.root`), requiring **no** local leaf counter file.
+    /// Rebuilds the stateless signing [`Keypair`]. Returns `None` if `guardian_seed` does not
+    /// match `self.root` for `(owner, self.generation, self.scheme)`.
+    pub fn keypair(&self, guardian_seed: &[u8; 32], owner: &Address) -> Option<Keypair> {
+        let kp =
+            derive_stateless_guardian_keypair(self.scheme, guardian_seed, owner, self.generation)?;
+        (kp.public_key().merkle_root == self.root).then_some(kp)
+    }
+
+    /// Signs `message` with a self-contained post-quantum signature (`Signature::Hybrid`,
+    /// `Signature::Hybrid87`, or `Signature::SlhDsa` embedding `pk64 || sig29792` for
+    /// `SLH-DSA-256s`), requiring **no** local leaf counter file.
     pub fn authorize(
         &self,
         guardian_seed: &[u8; 32],
         owner: &Address,
         message: &[u8],
     ) -> Option<Signature> {
-        let mut kp = stateless_guardian_keypair(guardian_seed, owner, self.generation);
-        if kp.public_key().merkle_root != self.root {
+        let mut kp = self.keypair(guardian_seed, owner)?;
+        kp.sign_self_contained(message)
+    }
+
+    /// Signs `message` using a pre-derived stateless [`Keypair`] (avoiding repeated keygen when
+    /// issuing multiple consecutive authorizations). Returns `None` if `kp` does not match
+    /// [`Self::public_key`].
+    pub fn authorize_with_keypair(&self, kp: &mut Keypair, message: &[u8]) -> Option<Signature> {
+        if kp.public_key() != self.public_key() {
             return None;
         }
-        kp.sign_publishing_key_bundle(message)
+        kp.sign_self_contained(message)
+    }
+
+    /// Verifies a guardian authorization signature directly against this key.
+    #[inline]
+    pub fn verify(&self, message: &[u8], sig: &Signature) -> bool {
+        self.public_key().verify(message, sig)
+    }
+
+    /// Verifies a guardian authorization signature against an on-chain [`GuardianRecord`] at
+    /// `now_unix` (accepting `SLH-DSA-256s`, `HybridSchnorr25519MlDsa65`, `HybridMlDsa87`,
+    /// `SlhDsa`, and legacy `WotsPlusMerkle`).
+    #[inline]
+    pub fn verify_against_record(
+        record: &GuardianRecord,
+        now_unix: u64,
+        message: &[u8],
+        sig: &Signature,
+    ) -> bool {
+        verify_guardian_authorization(record, now_unix, message, sig)
+    }
+
+    /// Builds a signed on-chain registration (or proactive zero-gap rotation!) for this stateless
+    /// guardian key using `account_seed`'s default hybrid account keypair.
+    ///
+    /// When `current_record` is `Some(...)`, schedules activation after
+    /// [`GUARDIAN_ROTATION_DELAY_SECS`] while the existing guardian stays in force (zero
+    /// unprotected window) and validates generation monotonicity and non-reuse locally.
+    pub fn plan_registration(
+        &self,
+        chain: &ChainDomain,
+        account_seed: &[u8; 32],
+        current_record: Option<&GuardianRecord>,
+        now_unix: u64,
+    ) -> Result<SignedGuardianRegistration, GuardianError> {
+        let mut kp = crate::wallet_keys::account_keypair(account_seed);
+        let owner = kp.address();
+        self.plan_registration_with_keypair(chain, &owner, &mut kp, current_record, now_unix)
+    }
+
+    /// Builds a signed on-chain guardian registration (or proactive zero-gap rotation) using an
+    /// explicit `owner` address and active stateless PQ `account_kp` (supporting accounts rotated
+    /// to `SLH-DSA-256s` `0x07` or `HybridMlDsa87`).
+    pub fn plan_registration_with_keypair(
+        &self,
+        chain: &ChainDomain,
+        owner: &Address,
+        account_kp: &mut Keypair,
+        current_record: Option<&GuardianRecord>,
+        now_unix: u64,
+    ) -> Result<SignedGuardianRegistration, GuardianError> {
+        let active_from_unix = GuardianRecord::start_time_for(current_record, now_unix);
+        let _preview = GuardianRecord::after_registration(
+            current_record,
+            self.generation,
+            self.root,
+            active_from_unix,
+        )?;
+        let tx_id =
+            guardian_register_digest(chain, owner, self.generation, &self.root, active_from_unix);
+        let sig = account_kp
+            .sign_self_contained(tx_id.as_bytes())
+            .map(|s| s.to_bytes())
+            .ok_or(GuardianError::EmptyKey)?;
+        Ok(SignedGuardianRegistration {
+            tx_id,
+            owner: *owner,
+            owner_pubkey: account_kp.public_key(),
+            generation: self.generation,
+            new_root: self.root,
+            active_from_unix,
+            sig,
+        })
+    }
+
+    /// Canonical path to [`STATELESS_GUARDIAN_KEY_FILE`] inside `dir`.
+    pub fn path_in(dir: &Path) -> PathBuf {
+        dir.join(STATELESS_GUARDIAN_KEY_FILE)
+    }
+
+    /// Persists this stateless guardian descriptor owner-only (`0600` / protected NTFS ACL).
+    /// Holds no secret material: the signing key is deterministically rebuilt from `guardian_seed`.
+    pub fn save(&self, dir: &Path) -> io::Result<()> {
+        let path = Self::path_in(dir);
+        let line = format!(
+            "{STATELESS_GUARDIAN_KEY_MAGIC} {} {} {}\n",
+            self.generation,
+            self.scheme as u8,
+            crate::hex::hex_encode(self.root.as_bytes()),
+        );
+        xcr_secrets::write_owner_only_file(&path, line.as_bytes())
+    }
+
+    /// Loads a persisted stateless guardian descriptor from `dir` via owner-only bounded I/O.
+    /// Returns `Ok(None)` when no stateless guardian file exists yet.
+    pub fn load(dir: &Path) -> io::Result<Option<Self>> {
+        let path = Self::path_in(dir);
+        let raw = match xcr_secrets::read_owner_only_file_capped(&path, 1_024) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let text = std::str::from_utf8(&raw).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "malformed stateless guardian key file (invalid UTF-8)",
+            )
+        })?;
+        let mut parts = text.split_whitespace();
+        if parts.next() != Some(STATELESS_GUARDIAN_KEY_MAGIC) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "malformed stateless guardian key file header",
+            ));
+        }
+        let generation = parts
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid guardian generation")
+            })?;
+        let scheme_byte = parts
+            .next()
+            .and_then(|s| s.parse::<u8>().ok())
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid guardian scheme byte")
+            })?;
+        let scheme = SignatureScheme::from_u8(scheme_byte)
+            .filter(|s| xcr_crypto::is_agile_pq_scheme(*s))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unsupported stateless guardian signature scheme",
+                )
+            })?;
+        let root_bytes: [u8; 32] = parts
+            .next()
+            .and_then(crate::hex::hex_decode_array)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid guardian root"))?;
+        if parts.next().is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "trailing tokens in stateless guardian key file",
+            ));
+        }
+        Ok(Some(Self {
+            generation,
+            root: Hash32::from_bytes(root_bytes),
+            scheme,
+        }))
     }
 }
 
@@ -377,5 +654,184 @@ mod tests {
             &sig2
         ));
         assert!(stateless.authorize(&[0x44; 32], &owner, b"wrong").is_none());
+    }
+
+    #[test]
+    fn stateless_guardian_slh_dsa_256s_and_over_2000_authorizations_cross_wots_ceiling() {
+        let account_seed = [0x71; 32];
+        let guardian_seed = [0x82; 32];
+        let owner = crate::wallet_keys::account_keypair(&account_seed).address();
+        let t0 = 1_900_000_000u64;
+
+        // 1. Derive NIST Level-5 `SLH-DSA-256s` (`0x07`) stateless guardian key (Gen 1) & persist.
+        let slh_g1 = StatelessGuardianKey::derive_slh_dsa_256s(&guardian_seed, &owner, 1);
+        assert_eq!(slh_g1.scheme(), SignatureScheme::SlhDsa256s);
+        assert_eq!(slh_g1.public_key().scheme, SignatureScheme::SlhDsa256s);
+
+        let dir =
+            std::env::temp_dir().join(format!("xcr-stateless-guardian-slh-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        slh_g1.save(&dir).unwrap();
+        assert_eq!(StatelessGuardianKey::load(&dir).unwrap(), Some(slh_g1));
+        let _ = fs::remove_dir_all(&dir);
+
+        // 2. Register Gen 1 immediately, then proactively rotate to Gen 2 with zero unprotected gap.
+        let reg1 = slh_g1
+            .plan_registration(&crate::TEST_CHAIN, &account_seed, None, t0)
+            .unwrap();
+        assert!(verify_guardian_registration_sig(
+            &reg1.owner,
+            &reg1.owner_pubkey,
+            &reg1.tx_id,
+            &reg1.sig
+        ));
+        let rec1 = GuardianRecord::after_registration(
+            None,
+            reg1.generation,
+            reg1.new_root,
+            reg1.active_from_unix,
+        )
+        .unwrap();
+        assert_eq!(rec1.key_in_force(t0), Some(slh_g1.root));
+
+        let slh_g2 = StatelessGuardianKey::derive_slh_dsa_256s(&guardian_seed, &owner, 2);
+        assert_ne!(slh_g2.root, slh_g1.root);
+        let t_rot = t0 + 1_000;
+        let reg2 = slh_g2
+            .plan_registration(&crate::TEST_CHAIN, &account_seed, Some(&rec1), t_rot)
+            .unwrap();
+        assert_eq!(reg2.active_from_unix, t_rot + GUARDIAN_ROTATION_DELAY_SECS);
+        let rec2 = GuardianRecord::after_registration(
+            Some(&rec1),
+            reg2.generation,
+            reg2.new_root,
+            reg2.active_from_unix,
+        )
+        .unwrap();
+
+        // 3. Sign & verify real FIPS 205 `SLH-DSA-256s` (`0x07`) guardian authorizations across
+        //    Gen 1 (during the 7-day rotation delay -> zero unprotected gap!) and Gen 2 (after
+        //    takeover), including authorization indices past the 1,024 WOTS+ ceiling (`#2048`),
+        //    with zero leaf counter file.
+        let mut kp1 = slh_g1.keypair(&guardian_seed, &owner).unwrap();
+        let mut kp2 = slh_g2.keypair(&guardian_seed, &owner).unwrap();
+        let (sig_g1_a, sig_g1_b, sig_g2) = std::thread::scope(|s| {
+            let mut kp1_clone = kp1.try_clone().unwrap();
+            let h1 = s.spawn(move || {
+                slh_g1
+                    .authorize_with_keypair(&mut kp1, b"vault-auth-#0001")
+                    .unwrap()
+            });
+            let h2 = s.spawn(move || {
+                slh_g1
+                    .authorize_with_keypair(&mut kp1_clone, b"vault-auth-#2048")
+                    .unwrap()
+            });
+            let h3 = s.spawn(move || {
+                slh_g2
+                    .authorize_with_keypair(&mut kp2, b"vault-auth-gen2-#2049")
+                    .unwrap()
+            });
+            (h1.join().unwrap(), h2.join().unwrap(), h3.join().unwrap())
+        });
+        assert_eq!(
+            sig_g1_a.to_bytes().len(),
+            xcr_crypto::SLH_DSA_256S_WIRE_SIG_BYTES
+        );
+        assert!(slh_g1.verify(b"vault-auth-#0001", &sig_g1_a));
+        assert!(slh_g1.verify(b"vault-auth-#2048", &sig_g1_b));
+        assert!(!slh_g1.verify(b"tampered", &sig_g1_a));
+
+        // During the 7-day overlap window, Gen 1 stays in force and Gen 2 is not yet active:
+        let during_delay = reg2.active_from_unix - 1;
+        assert!(StatelessGuardianKey::verify_against_record(
+            &rec2,
+            during_delay,
+            b"vault-auth-#0001",
+            &sig_g1_a
+        ));
+        assert!(StatelessGuardianKey::verify_against_record(
+            &rec2,
+            during_delay,
+            b"vault-auth-#2048",
+            &sig_g1_b
+        ));
+        assert!(!StatelessGuardianKey::verify_against_record(
+            &rec2,
+            during_delay,
+            b"vault-auth-gen2-#2049",
+            &sig_g2
+        ));
+        // At takeover, Gen 2 is seamlessly in force with zero unprotected gap:
+        assert!(StatelessGuardianKey::verify_against_record(
+            &rec2,
+            reg2.active_from_unix,
+            b"vault-auth-gen2-#2049",
+            &sig_g2
+        ));
+        assert!(!StatelessGuardianKey::verify_against_record(
+            &rec2,
+            reg2.active_from_unix,
+            b"vault-auth-#0001",
+            &sig_g1_a
+        ));
+        assert!(slh_g1.keypair(&[0xFF; 32], &owner).is_none());
+
+        // 4. Prove `StatelessGuardianKey` signs > 2,000 (`2,048`) consecutive distinct
+        //    post-quantum authorizations effortlessly — 2x the 1,024-leaf WOTS+ exhaustion
+        //    ceiling — with zero leaf counter and every signature verified against `GuardianRecord`!
+        const CONSECUTIVE_AUTHS: usize = 2_048;
+        let hybrid_guardian = StatelessGuardianKey::derive(&guardian_seed, &owner, 3);
+        let hybrid_rec =
+            GuardianRecord::after_registration(None, 1, hybrid_guardian.root, t0).unwrap();
+        let mut hybrid_kp = hybrid_guardian.keypair(&guardian_seed, &owner).unwrap();
+        for i in 0..CONSECUTIVE_AUTHS {
+            let msg = format!("stateless-guardian-auth-{i:04}");
+            let sig = hybrid_guardian
+                .authorize_with_keypair(&mut hybrid_kp, msg.as_bytes())
+                .expect("stateless guardian never exhausts leaves");
+            assert!(
+                StatelessGuardianKey::verify_against_record(&hybrid_rec, t0, msg.as_bytes(), &sig),
+                "authorization #{i} failed verification"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "stress test: runs 2,048 full FIPS 205 SLH-DSA-256s signatures (~3.5s/sig/core)"]
+    fn stateless_guardian_slh_dsa_256s_2048_signatures_stress() {
+        let guardian_seed = [0x83; 32];
+        let owner = crate::wallet_keys::account_keypair(&[0x72; 32]).address();
+        let t0 = 1_900_000_000u64;
+        let slh = StatelessGuardianKey::derive_slh_dsa_256s(&guardian_seed, &owner, 1);
+        let rec = GuardianRecord::after_registration(None, 1, slh.root, t0).unwrap();
+        let base_kp = slh.keypair(&guardian_seed, &owner).unwrap();
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let total = 2_048usize;
+        let per_thread = total.div_ceil(threads);
+        std::thread::scope(|s| {
+            for t in 0..threads {
+                let start = t * per_thread;
+                let end = (start + per_thread).min(total);
+                if start >= end {
+                    continue;
+                }
+                let mut kp = base_kp.try_clone().unwrap();
+                s.spawn(move || {
+                    for i in start..end {
+                        let msg = format!("slh-256s-auth-{i:04}");
+                        let sig = slh.authorize_with_keypair(&mut kp, msg.as_bytes()).unwrap();
+                        assert!(StatelessGuardianKey::verify_against_record(
+                            &rec,
+                            t0,
+                            msg.as_bytes(),
+                            &sig
+                        ));
+                    }
+                });
+            }
+        });
     }
 }

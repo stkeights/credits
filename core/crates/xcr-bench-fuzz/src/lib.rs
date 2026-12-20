@@ -401,6 +401,9 @@ pub fn run_byzantine_adversary_simulation() -> ByzantineAuditReport {
     }
 }
 
+mod hostile_codecs;
+pub use hostile_codecs::run_protocol_hardening_fuzz_campaigns;
+
 mod release_probe;
 pub use release_probe::release_probe;
 

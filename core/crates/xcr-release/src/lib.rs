@@ -75,21 +75,30 @@ pub use node_update::{
     EMERGENCY_PATCH_GRACE_EPOCHS, FOUNDER_RELEASE_KEY_SUNSET_EPOCHS, MAX_NODE_RELEASE_BINARY_BYTES,
     MAX_NODE_RELEASE_MANIFEST_BYTES, NODE_RELEASE_CHUNK_BYTES, NODE_RELEASE_MANIFEST_FORMAT,
     NodeBinaryArtifact, NodeReleaseManifest, PlatformTarget, REPRODUCIBLE_BUILD_SUPERMAJORITY_BPS,
-    ReproducibleBuildAttestation, chunk_leaf_hash, verify_binary_chunk,
-    verify_release_authority_at_epoch,
+    ReleaseInstallContext, ReleaseInstallRefused, ReleaseInstallVerdict,
+    ReproducibleBuildAttestation, check_frozen_mainnet_release, check_frozen_mainnet_rule_entries,
+    chunk_leaf_hash, effective_release_phase, required_release_grace_epochs, verify_binary_chunk,
+    verify_release_authority_at_epoch, verify_release_authority_at_epoch_with_sunset,
+    verify_release_installable,
 };
 pub use release_authority::{
-    MAX_RELEASE_POLICY_THRESHOLD, OFFICIAL_RELEASE_AUTHORITY_KEY_HEX,
-    OFFICIAL_RELEASE_CLASSICAL_PUBKEY_HEX, ReleaseAuthority,
+    MAX_RELEASE_MULTISIG_SIG_BYTES, MAX_RELEASE_POLICY_SIGNERS, MAX_RELEASE_POLICY_THRESHOLD,
+    MAX_RELEASE_SINGLE_SIG_BYTES, OFFICIAL_RELEASE_AUTHORITY_KEY_HEX,
+    OFFICIAL_RELEASE_CLASSICAL_PUBKEY_HEX, RELEASE_SLH_DSA_256S_KEY_DOMAIN, ReleaseAuthority,
+    derive_agile_release_keypair, derive_slh_dsa_256s_release_keypair,
 };
 pub use release_handover::{
-    COMPUTE_VOTE_MAX_AUTHOR_BPS, COMPUTE_VOTE_MIN_AUTHORS_FOR_HALF, ComputeVote,
-    MAX_RELEASE_SIGNAL_BYTES, MAX_TRACKED_RELEASE_BUILDS, RELEASE_SIGNAL_FORMAT,
-    ReleaseAuthorityPhase, ReleaseBuildSignal, ReleaseHandoverRules, ReleaseSignalTally,
-    SealedComputeWindow, SignalRefused,
+    COMPACT_COMPUTE_WINDOW_MAGIC, COMPACT_COMPUTE_WINDOW_TEXT_FORMAT, COMPUTE_VOTE_MAX_AUTHOR_BPS,
+    COMPUTE_VOTE_MIN_AUTHORS_FOR_HALF, CompactSealedComputeWindow, ComputeVote,
+    EpochReleaseWorkTally, MAX_COMPACT_COMPUTE_WINDOW_BUCKETS, MAX_COMPACT_COMPUTE_WINDOW_BYTES,
+    MAX_RELEASE_SIGNAL_BYTES, MAX_TRACKED_RELEASE_BUILDS, MAX_TRACKED_RELEASE_DIGESTS,
+    RELEASE_SIGNAL_FORMAT, ReleaseAuthorityPhase, ReleaseBuildSignal, ReleaseHandoverRules,
+    ReleaseSignalTally, SealedComputeWindow, SignalRefused,
 };
 pub use release_succession::{
-    MAX_RELEASE_POLICY_CHAIN, MAX_RELEASE_POLICY_ROTATION_BYTES, MIN_RELEASE_POLICY_THRESHOLD,
-    RELEASE_POLICY_ROTATION_FORMAT, ReleaseAuthorityChain, ReleasePolicyRotation, RotationRefused,
-    release_approval_threshold, release_group_change_threshold,
+    MAX_RELEASE_POLICY_CHAIN, MAX_RELEASE_POLICY_REPLAY_ROTATIONS,
+    MAX_RELEASE_POLICY_ROTATION_BYTES, MIN_RELEASE_POLICY_THRESHOLD,
+    RELEASE_AUTHORITY_CHECKPOINT_FORMAT, RELEASE_POLICY_ROTATION_FORMAT, ReleaseAuthorityChain,
+    ReleaseAuthorityCheckpoint, ReleasePolicyRotation, RotationRefused, release_approval_threshold,
+    release_group_change_threshold,
 };

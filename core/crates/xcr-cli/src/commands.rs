@@ -46,6 +46,7 @@ pub mod deposit_filter;
 pub mod drops;
 pub mod free_transfers;
 pub mod group_pledges;
+pub mod guardian;
 pub mod handles;
 pub mod held_payments;
 pub mod htlc;
@@ -83,6 +84,7 @@ pub(crate) fn main_command(args: &[String]) -> Option<i32> {
     wallet::main_command(args)
         .or_else(|| bolt11_swaps::main_command(args))
         .or_else(|| subscriptions::main_command(args))
+        .or_else(|| guardian::main_command(args))
 }
 
 #[cfg(test)]
@@ -113,6 +115,11 @@ mod tests {
             "mandate-undo",
             "mandate-cancel",
             "mandate-list",
+            "guardian",
+            "guardian-register",
+            "guardian-status",
+            "guardian-rotate",
+            "guardian-authorize",
         ] {
             assert!(
                 main_command(&vec_args(&[routed, "--definitely-unknown-flag"])).is_some(),

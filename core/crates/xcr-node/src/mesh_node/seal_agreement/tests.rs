@@ -96,6 +96,7 @@ fn body_of(b: &Bench, shares: SealShares, time_unix: u64, fees: u64) -> SealBody
     let settled_fees = Amount::from_bits(u128::from(fees));
     let place = SealPlace {
         chain: CHAIN,
+        shard_id: 0,
         rules: &b.rules,
         epoch: EpochId(0),
         epoch_seed: b.seed,

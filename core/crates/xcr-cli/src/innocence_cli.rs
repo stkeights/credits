@@ -122,11 +122,12 @@ impl Opts {
         while i < args.len() {
             let flag = args[i].as_str();
             match flag {
-                "--testnet" => {
-                    o.node = Some(xcr_wallet::default_network_node(
-                        xcr_consensus::NetworkProfile::TestnetBeta,
-                    ));
+                "--testnet" | "--practice" => {
                     i += 1;
+                    continue;
+                }
+                "--network" if i + 1 < args.len() => {
+                    i += 2;
                     continue;
                 }
                 // The network itself is set from the arguments in `main`.
@@ -167,8 +168,11 @@ impl Opts {
     }
 
     fn node(&self) -> SocketAddr {
-        self.node
-            .unwrap_or_else(|| "127.0.0.1:9400".parse().unwrap())
+        let wp = self
+            .wallet
+            .as_deref()
+            .unwrap_or_else(|| std::path::Path::new("./credit.wallet"));
+        crate::session::resolve_node_addr_for_network(xcr_cli::cli_network(), wp, self.node, &[])
     }
 
     fn wallet(&self) -> Result<WalletFile, String> {

@@ -48,7 +48,9 @@ pub(crate) fn cmd_vault_deposit(opts: &CliOpts) {
     } else {
         opts.timelock_secs.saturating_mul(1_000)
     };
-    match xcr_cli::vault::cli_vault_deposit(&opts.wallet_path, amount, tl_ms, opts.node_addr) {
+    match opts
+        .call_rpc(|peer| xcr_cli::vault::cli_vault_deposit(&opts.wallet_path, amount, tl_ms, peer))
+    {
         Ok(NodeRpcResponse::ContractReceipt {
             accepted,
             contract_id,
@@ -73,12 +75,9 @@ pub(crate) fn cmd_vault_withdraw(opts: &CliOpts) {
     let amount = opts.amount_override.unwrap_or_else(|| {
         Amount::from_chips(opts.chips).unwrap_or_else(|| fail("amount overflow"))
     });
-    match xcr_cli::vault::cli_vault_withdraw(
-        &opts.wallet_path,
-        Some(&opts.recipient),
-        amount,
-        opts.node_addr,
-    ) {
+    match opts.call_rpc(|peer| {
+        xcr_cli::vault::cli_vault_withdraw(&opts.wallet_path, Some(&opts.recipient), amount, peer)
+    }) {
         Ok(NodeRpcResponse::ContractReceipt {
             accepted,
             contract_id,
@@ -99,13 +98,15 @@ pub(crate) fn cmd_vault_withdraw(opts: &CliOpts) {
 }
 
 pub(crate) fn cmd_vault_cancel(opts: &CliOpts) {
-    match xcr_cli::vault::cli_vault_cancel(
-        &opts.wallet_path,
-        opts.sub_id,
-        opts.use_guardian,
-        opts.now_unix,
-        opts.node_addr,
-    ) {
+    match opts.call_rpc(|peer| {
+        xcr_cli::vault::cli_vault_cancel(
+            &opts.wallet_path,
+            opts.sub_id,
+            opts.use_guardian,
+            opts.now_unix,
+            peer,
+        )
+    }) {
         Ok(NodeRpcResponse::ContractReceipt {
             accepted,
             contract_id,
@@ -126,12 +127,18 @@ pub(crate) fn cmd_vault_cancel(opts: &CliOpts) {
 }
 
 pub(crate) fn cmd_vault_status(opts: &CliOpts) {
-    match xcr_cli::vault::cli_vault_status(&opts.wallet_path, opts.node_addr) {
+    match opts.call_rpc(|peer| xcr_cli::vault::cli_vault_status(&opts.wallet_path, peer)) {
         Ok(info) => {
             println!("Owner Pocket         : {}", info.owner);
             println!("Safety Vault Balance : {}", info.balance.format_symbolic());
             println!("Timelock             : {} s", info.timelock_ms / 1_000);
-            println!("WOTS+ Guardian Ready : {}", info.has_active_guardian);
+            println!("Guardian Active      : {}", info.has_active_guardian);
+            if info.has_active_guardian {
+                println!(
+                    "  Tip: inspect remaining guardian leaves or upgrade to unlimited SLH-DSA-256s with `xcr-cli guardian status --wallet {}`.",
+                    opts.wallet_path.display()
+                );
+            }
             println!("Pending Withdrawals  : {}", info.pending.len());
             for (wid, dest, amt, unlock_ms) in &info.pending {
                 let rem_s = unlock_ms.saturating_sub(info.now_ms) / 1_000;

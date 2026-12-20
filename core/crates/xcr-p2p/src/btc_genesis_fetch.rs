@@ -35,7 +35,7 @@
 //! Fetching the Bitcoin header chain that proves the mainnet genesis block, from public Bitcoin peers.
 
 use std::io::{self, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::TcpStream;
 use std::time::Duration;
 
 use xcr_consensus::{
@@ -52,8 +52,11 @@ pub(super) const BTC_MAINNET_MAGIC: [u8; 4] = [0xf9, 0xbe, 0xb4, 0xd9];
 /// `VerifiableGenesisBeacon::from_mainnet_bitcoin_chain`.
 pub const BITCOIN_DNS_SEEDS: &[&str] = &[
     "seed.bitcoin.sipa.be:8333",
+    "dnsseed.bluematt.me:8333",
     "seed.bitcoinstats.com:8333",
     "seed.btc.petertodd.net:8333",
+    "seed.bitcoin.jonasschnelli.ch:8333",
+    "seed.bitcoin.sprovoost.nl:8333",
 ];
 
 pub(super) fn write_btc_msg(
@@ -114,14 +117,25 @@ pub(super) fn read_btc_msg(stream: &mut TcpStream) -> io::Result<([u8; 12], Vec<
 /// else on the chain; both fail verification and the next peer is asked.
 pub fn try_fetch_mainnet_bitcoin_genesis_chain() -> Option<BitcoinGenesisChainProof> {
     let checkpoint = MAINNET_BTC_GENESIS_CHECKPOINT?;
-    for &seed_host in BITCOIN_DNS_SEEDS {
-        let Ok(addrs) = seed_host.to_socket_addrs() else {
-            continue;
-        };
-        for peer_addr in addrs.take(3) {
-            if let Some(proof) = fetch_from_single_btc_peer(peer_addr, &checkpoint) {
-                return Some(proof);
-            }
+    let extra_specs: Vec<String> = std::env::var("XCR_BTC_PEERS")
+        .ok()
+        .map(|v| {
+            v.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let candidates = crate::wallet_peers::resolve_bootstrap_specs_bounded(
+        BITCOIN_DNS_SEEDS,
+        &extra_specs,
+        &[],
+        Duration::from_secs(3),
+    );
+    for peer_addr in candidates.into_iter().take(12) {
+        if let Some(proof) = fetch_from_single_btc_peer(peer_addr, &checkpoint) {
+            return Some(proof);
         }
     }
     None
@@ -155,7 +169,7 @@ pub(super) fn fetch_from_single_btc_peer(
     // message ordering (a peer may send `verack` before `version`).
     let mut got_verack = false;
     let mut sent_verack = false;
-    for _ in 0..8 {
+    for _ in 0..32 {
         let (cmd, payload) = read_btc_msg(&mut stream).ok()?;
         if &cmd[..7] == b"version" {
             write_btc_msg(&mut stream, b"verack", &[]).ok()?;
@@ -183,7 +197,7 @@ pub(super) fn fetch_from_single_btc_peer(
     write_btc_msg(&mut stream, b"getheaders", &gh).ok()?;
 
     let mut headers_payload = None;
-    for _ in 0..16 {
+    for _ in 0..64 {
         let (cmd, payload) = read_btc_msg(&mut stream).ok()?;
         if &cmd[..7] == b"headers" {
             headers_payload = Some(payload);

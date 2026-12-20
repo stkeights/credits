@@ -121,6 +121,10 @@ impl ZeroizingBytes {
         Self(v)
     }
 
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+
     /// Appends one byte; if capacity growth is needed, explicitly zeroizes the previous allocation
     /// before releasing it.
     pub(crate) fn push_zeroizing(&mut self, b: u8) -> io::Result<()> {

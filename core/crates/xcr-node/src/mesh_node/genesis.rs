@@ -59,8 +59,55 @@ pub(super) fn devnet_genesis_standby_rehearsal(network: NetworkProfile) -> bool 
 pub(super) const GENESIS_PROOF_ASK_INTERVAL: Duration = Duration::from_secs(5);
 /// An unlocked node sends the genesis proof to the same asking peer at most this often.
 pub(super) const GENESIS_PROOF_SERVE_INTERVAL: Duration = Duration::from_secs(10);
+/// Persisted Bitcoin 6th-confirmation unlock timestamp (`[LB-2]`).
+pub(super) const GENESIS_UNLOCK_UNIX_FILE: &str = "genesis_unlock_unix.txt";
+
+/// Extracts the verified 6th-confirmation header timestamp (falling back to the beacon launch
+/// timestamp) used to enforce `NetworkProfile::min_genesis_open_secs()` (`[LB-2]`).
+pub(super) fn extract_btc_unlock_unix(
+    beacon: &VerifiableGenesisBeacon,
+    proof: &BitcoinGenesisChainProof,
+) -> u64 {
+    proof
+        .headers
+        .last()
+        .map(|h| u64::from(u32::from_le_bytes([h[68], h[69], h[70], h[71]])))
+        .unwrap_or(beacon.launch_timestamp_unix)
+        .max(beacon.launch_timestamp_unix)
+}
+
+/// Reads the durably persisted Bitcoin unlock timestamp, if present (`[LB-2]`).
+pub(super) fn load_btc_unlock_unix(data_dir: &Path) -> Option<u64> {
+    fs::read_to_string(data_dir.join(GENESIS_UNLOCK_UNIX_FILE))
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
+}
 
 impl NodeState {
+    /// Returns `true` iff this standby node is eligible to transitively unlock Epoch 0 from a
+    /// peer's certified `epoch > 0` `SealChain` without downloading 2026 Bitcoin headers
+    /// (`[CRIT-5]`: Year 1–1000 & firewalled/offline boot).
+    ///
+    /// Strictly refuses pre-launch unlock (`now_unix < MAINNET_GENESIS_UNIX`) unless either a
+    /// post-launch `MAINNET_GENESIS_SEAL_ID` is compiled in or `LocalDevnet` rehearsal is active.
+    pub(in crate::mesh_node) fn can_transitively_unlock_at(&self, now_unix: u64) -> bool {
+        if !self.standby_locked || self.active_epoch != EpochId(0) {
+            return false;
+        }
+        if devnet_genesis_standby_rehearsal(self.cfg.network) {
+            return true;
+        }
+        self.cfg.network == NetworkProfile::Mainnet
+            && (now_unix >= MAINNET_GENESIS_UNIX
+                || xcr_epoch_kernel::seal_chain::MAINNET_GENESIS_SEAL_ID.is_some())
+    }
+
+    pub(in crate::mesh_node) fn can_transitively_unlock_now(&self) -> bool {
+        self.can_transitively_unlock_at(current_unix_secs())
+    }
+
     /// Starts `Epoch 0` from a verified genesis beacon and keeps the proof behind it.
     pub(super) fn unlock_epoch0(&mut self, b: &VerifiableGenesisBeacon, unlock: GenesisUnlock) {
         self.active_epoch = EpochId(0);
@@ -71,12 +118,21 @@ impl NodeState {
         self.has_mined_current_epoch = false;
         self.epoch_started_at = Instant::now();
         self.standby_locked = false;
-        // A note for the operator. Nothing reads it back: only the header chain unlocks a node.
-        let _ = fs::write(
-            &self.beacon_file,
-            format!("{}\n{}\n", b.external_randomness_hex, b.public_headline),
+        self.btc_poll_stop.store(true, Ordering::Relaxed);
+        let unlock_unix = extract_btc_unlock_unix(b, &unlock.proof);
+        self.btc_genesis_unlock_unix = Some(unlock_unix);
+        // [CRIT-5] / [LB-2]: Persist genesis files atomically via `replace_file_durably` so power
+        // loss mid-write can never leave a truncated `genesis_headers.bin`.
+        let beacon_note = format!("{}\n{}\n", b.external_randomness_hex, b.public_headline);
+        let _ = xcr_durable_fs::replace_file_durably(&self.beacon_file, beacon_note.as_bytes());
+        let _ = xcr_durable_fs::replace_file_durably(
+            &self.genesis_headers_file,
+            &unlock.proof.to_bytes(),
         );
-        let _ = fs::write(&self.genesis_headers_file, unlock.proof.to_bytes());
+        let _ = xcr_durable_fs::replace_file_durably(
+            &self.cfg.data_dir.join(GENESIS_UNLOCK_UNIX_FILE),
+            format!("{unlock_unix}\n").as_bytes(),
+        );
         println!(
             "[GENESIS] Mainnet Epoch 0 unlocked: {} (seed {})",
             b.public_headline, self.active_epoch_seed

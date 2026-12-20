@@ -34,9 +34,15 @@
 
 //! The private receiving address and scanning for payments to it.
 
-use xcr_cli::{cli_scan_and_claim_stealth_v2, cli_stealth_address};
-use xcr_primitives::{Address, Amount};
-use xcr_sdk::sanitize_terminal_text;
+use std::fs;
+
+use xcr_cli::{
+    cli_reannounce_stealth_output, cli_scan_and_claim_stealth_v2_with_options,
+    pq_wallet::load_wallet_birthday_epoch,
+    stealth::{StealthScanOptions, reset_stealth_cursor},
+};
+use xcr_primitives::{Address, Amount, Hash32};
+use xcr_sdk::{hex_decode, sanitize_terminal_text};
 
 use crate::{CliOpts, fail};
 
@@ -65,56 +71,144 @@ pub(crate) fn format_stealth_match_line(
     }
 }
 
-/// `xcr-cli stealth-address`.
-pub(crate) fn cmd_stealth_address(opts: &CliOpts) {
-    let CliOpts { wallet_path, .. } = opts.clone();
-    match cli_stealth_address(&wallet_path) {
-        Ok((account_addr, stealth_uri)) => {
-            println!("Wallet File    : {}", wallet_path.display());
-            println!("Pocket Address : {account_addr}");
-            println!("Stealth URI    : {stealth_uri}");
-        }
-        Err(e) => fail(&format!("stealth-address failed: {e}")),
+/// Decodes hex bytes either inline (`deadbeef...`) or from `@<path>` (reading text/hex).
+pub(crate) fn decode_hex_or_file(spec: &str, label: &str) -> Result<Vec<u8>, String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let hex_str = if let Some(path) = trimmed.strip_prefix('@') {
+        fs::read_to_string(path)
+            .map_err(|e| format!("could not read {label} file `{path}`: {e}"))?
+    } else {
+        trimmed.to_owned()
     };
+    let clean: String = hex_str.chars().filter(|c| !c.is_whitespace()).collect();
+    hex_decode(&clean).ok_or_else(|| format!("{label} must be valid hexadecimal bytes"))
 }
 
-/// `xcr-cli scan`.
+/// `xcr-cli stealth-address [--v4]`: prints the wallet's V3 stealth receiving URI (or Year-80/150
+/// `ML-KEM-1024 + SHAKE256 + SLH-DSA-256s` V4 stealth receiving URI with `--v4`, `[S5-E3]`).
+pub(crate) fn cmd_stealth_address(opts: &CliOpts) {
+    let unlocked = opts
+        .unlock_wallet()
+        .unwrap_or_else(|e| fail(&format!("stealth-address failed: {e}")));
+    let account_addr = unlocked.account_address(opts.wallet_path.path());
+    if opts.use_v4 {
+        let kp = xcr_sdk::stealth_keypair_v4(unlocked.network_seed());
+        let meta = kp.meta_address();
+        let uri = xcr_crypto::format_private_address(&meta.to_bytes());
+        let vk = xcr_sdk::stealth_view_key_v4(unlocked.network_seed());
+        let _ = vk;
+        println!("Wallet File       : {}", opts.wallet_path.display());
+        println!("Pocket Address    : {account_addr}");
+        println!(
+            "Stealth Version   : V4 (KEM suite 0x{:02x} ML-KEM-1024 + SHAKE256 + SLH-DSA-256s)",
+            meta.scan_kem_ek.suite as u8
+        );
+        println!("PQ Spend Root     : {}", Hash32(meta.pq_spend_root));
+        println!(
+            "KEM Encap Key Len : {} bytes",
+            meta.scan_kem_ek.payload.len()
+        );
+        println!("Stealth URI (V4)  : {uri}");
+        return;
+    }
+    let stealth_uri = xcr_sdk::stealth_keypair(unlocked.network_seed())
+        .meta_address()
+        .to_uri();
+    println!("Wallet File    : {}", opts.wallet_path.display());
+    println!("Pocket Address : {account_addr}");
+    println!("Stealth URI    : {stealth_uri}");
+}
+
+/// `xcr-cli scan` / `xcr-cli claim-stealth` (supports `--birthday-epoch`, `--view-tag`,
+/// `--pq-view-tag`, `--reset-cursor`, and multi-peer failover, `[S5-E3]`, `[S5-H6]`).
 pub(crate) fn cmd_scan(opts: &CliOpts) {
-    let CliOpts {
-        node_addr,
-        wallet_path,
-        ..
-    } = opts.clone();
     let cmd = opts.cmd.as_str();
-    {
-        let do_claim = cmd == "claim-stealth";
-        match cli_scan_and_claim_stealth_v2(&wallet_path, node_addr, do_claim) {
-            Ok((scanned, matches)) => {
-                println!(
-                    "Scanned {scanned} unspent stealth outputs via 1-byte view tag ({} owned by wallet):",
-                    matches.len()
-                );
-                for (ot_addr, amt, claimed, new_bal, dec_memo) in matches {
-                    println!(
-                        "{}",
-                        format_stealth_match_line(
-                            &ot_addr,
-                            amt,
-                            claimed,
-                            new_bal,
-                            dec_memo.as_deref()
-                        )
-                    );
-                }
-            }
-            Err(e) => fail(&format!("{cmd} failed: {e}")),
+    let do_claim = cmd == "claim-stealth";
+    if opts.reset_cursor {
+        if let Err(e) = reset_stealth_cursor(opts.wallet_path.path()) {
+            fail(&format!("{cmd} failed resetting stealth cursor: {e}"));
         }
+        println!(
+            "Reset stealth scan cursor for {} — rescanning from genesis/birthday.",
+            opts.wallet_path.display()
+        );
+    }
+    let birthday_epoch = opts.birthday_epoch.or_else(|| {
+        load_wallet_birthday_epoch(&opts.wallet_path)
+            .ok()
+            .flatten()
+            .map(|(ep, _)| ep)
+    });
+    let scan_opts = StealthScanOptions {
+        birthday_epoch,
+        view_tag_filter: opts.view_tag_filter,
+        pq_view_tag_filter: opts.pq_view_tag_filter,
+        ..StealthScanOptions::default()
+    };
+    match opts.call_rpc(|peer| {
+        cli_scan_and_claim_stealth_v2_with_options(&opts.wallet_path, peer, do_claim, &scan_opts)
+    }) {
+        Ok((scanned, matches)) => {
+            println!(
+                "Scanned {scanned} stealth headers/outputs ({} owned by wallet):",
+                matches.len()
+            );
+            for (ot_addr, amt, claimed, new_bal, dec_memo) in matches {
+                println!(
+                    "{}",
+                    format_stealth_match_line(&ot_addr, amt, claimed, new_bal, dec_memo.as_deref())
+                );
+            }
+        }
+        Err(e) => fail(&format!("{cmd} failed: {e}")),
+    }
+}
+
+/// `xcr-cli reannounce-stealth --output-hex <HEX|@FILE> [--memo-hex <HEX|@FILE>]`:
+/// explicitly re-announces a previously derived V3 stealth output (`AnnounceStealthOutputV3`,
+/// `[S5-H6]`) when the original announcement was missed by a node.
+pub(crate) fn cmd_reannounce_stealth(opts: &CliOpts) {
+    if opts.output_hex.trim().is_empty() {
+        fail("pass `--output-hex <HEX|@FILE>` with the serialized V3 stealth output bytes");
+    }
+    let output_bytes = decode_hex_or_file(&opts.output_hex, "--output-hex")
+        .unwrap_or_else(|e| fail(&format!("reannounce-stealth failed: {e}")));
+    let memo_bytes = decode_hex_or_file(&opts.memo_hex, "--memo-hex")
+        .unwrap_or_else(|e| fail(&format!("reannounce-stealth failed: {e}")));
+    match opts.call_rpc(|peer| {
+        cli_reannounce_stealth_output(peer, output_bytes.clone(), memo_bytes.clone())
+    }) {
+        Ok(()) => println!(
+            "Re-announced V3 stealth output ({} bytes, {} memo bytes) — node confirmed AckStealthAnnounce.",
+            output_bytes.len(),
+            memo_bytes.len()
+        ),
+        Err(e) => fail(&format!("reannounce-stealth failed: {e}")),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decode_hex_or_file_handles_inline_whitespace_and_at_files() {
+        assert_eq!(
+            decode_hex_or_file("de ad\nbe ef", "test").unwrap(),
+            vec![0xde, 0xad, 0xbe, 0xef]
+        );
+        assert!(decode_hex_or_file("zz", "test").is_err());
+
+        let path =
+            std::env::temp_dir().join(format!("xcr_reannounce_hex_{}.txt", std::process::id()));
+        fs::write(&path, "01 02 03 04\n").unwrap();
+        let spec = format!("@{}", path.display());
+        assert_eq!(decode_hex_or_file(&spec, "test").unwrap(), vec![1, 2, 3, 4]);
+        let _ = fs::remove_file(&path);
+    }
 
     #[test]
     fn stealth_match_line_sanitizes_terminal_escapes_and_bidi_in_memo() {

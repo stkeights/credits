@@ -37,7 +37,8 @@
 # publishes are the ones they built (docs/REPRODUCIBLE_BUILDS.md). The release keyholders run it
 # (scripts/publish-node-release.sh does) before they sign anything:
 #
-#   contrib/repro/check-builds.sh <tag> [--min <n>] [--ignore-dissent <builder>]
+#   contrib/repro/check-builds.sh <tag> [--product core|console] [--repo-dir <dir>]
+#                                 [--min <n>] [--ignore-dissent <builder>]
 #                                 [--release-files <dir>] [--attestations <dir>]
 #                                 [--signers <file>] [--write <file>]
 #
@@ -60,9 +61,11 @@ set -eu
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
-TAG=""; MIN=""; FILES=""; ATT=""; SIGNERS="$HERE/builders/allowed_signers"; WRITE=""; IGNORED_DISSENT=""
+TAG=""; PRODUCT="core"; REPO_DIR="$ROOT"; MIN=""; FILES=""; ATT=""; SIGNERS="$HERE/builders/allowed_signers"; WRITE=""; IGNORED_DISSENT=""
 while [ $# -gt 0 ]; do
     case "$1" in
+        --product) PRODUCT="$2"; shift 2 ;;
+        --repo-dir) REPO_DIR="$2"; shift 2 ;;
         --min) MIN="$2"; shift 2 ;;
         --ignore-dissent) IGNORED_DISSENT="$IGNORED_DISSENT $2"; shift 2 ;;
         --release-files) FILES="$2"; shift 2 ;;
@@ -74,7 +77,11 @@ while [ $# -gt 0 ]; do
         *) TAG="$1"; shift ;;
     esac
 done
-[ -n "$TAG" ] || { echo "usage: $0 <tag> [--min <n>] [--ignore-dissent <builder>] [--release-files <dir>]" >&2; exit 2; }
+[ -n "$TAG" ] || { echo "usage: $0 <tag> [--product core|console] [--min <n>] [--ignore-dissent <builder>] [--release-files <dir>]" >&2; exit 2; }
+case "$PRODUCT" in
+    core | console) ;;
+    *) echo "error: --product must be core or console, not '$PRODUCT'" >&2; exit 2 ;;
+esac
 if [ -n "$MIN" ]; then
     case "$MIN" in ''|*[!0-9]*|0) echo "error: --min must be a whole number of at least 1" >&2; exit 2 ;; esac
 fi
@@ -93,10 +100,10 @@ WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
 if [ -z "$ATT" ]; then
-    git -C "$ROOT" fetch -q origin build-attestations ||
-        die "can't fetch the build-attestations branch of origin"
+    git -C "$REPO_DIR" fetch -q origin build-attestations ||
+        die "can't fetch the build-attestations branch of origin in $REPO_DIR"
     mkdir -p "$WORK/att"
-    git -C "$ROOT" archive FETCH_HEAD "$TAG" 2>/dev/null | tar -xf - -C "$WORK/att" ||
+    git -C "$REPO_DIR" archive FETCH_HEAD "$TAG" 2>/dev/null | tar -xf - -C "$WORK/att" ||
         die "no builder has published a build of $TAG yet"
     ATT="$WORK/att"
 fi
@@ -176,21 +183,34 @@ check() { # <file> <path in SHA256SUMS> <plain|strip>
     [ "$got" = "$want" ] || die "$(basename "$1") is not the reproduced build ($2): $got, builders got $want"
     echo "    $(basename "$1") = $2"
 }
-for arch in x86_64 aarch64; do
-    f="$FILES/xcr-release-verify-linux-$arch"
-    [ ! -f "$f" ] || check "$f" "linux-$arch/xcr-release-verify" plain
-done
-f="$FILES/credits-$TAG-linux-x86_64.tar.gz"
-[ -f "$f" ] || die "the updated version has no credits-$TAG-linux-x86_64.tar.gz"
-check "$f" "credits-$TAG-linux-x86_64.tar.gz" plain
-f="$FILES/credits-$TAG-windows-x86_64.tar.gz"
-[ -f "$f" ] || die "the updated version has no credits-$TAG-windows-x86_64.tar.gz"
-mkdir -p "$WORK/win"
-tar -xzf "$f" -C "$WORK/win"
-for exe in xcr-cli.exe; do
-    [ -f "$WORK/win/credits-$TAG-windows-x86_64/$exe" ] || die "the Windows archive has no $exe"
-    check "$WORK/win/credits-$TAG-windows-x86_64/$exe" "windows-x86_64/$exe" strip
-done
-f="$FILES/xcr-release-verify-windows-x86_64.exe"
-[ ! -f "$f" ] || check "$f" "windows-x86_64/xcr-release-verify.exe" strip
+if [ "$PRODUCT" = console ]; then
+    for archive in xcr-console-linux-x86_64.tar.gz xcr-console-linux-aarch64.tar.gz xcr-console-windows-x86_64.zip; do
+        f="$FILES/$archive"
+        [ -f "$f" ] || die "the console release has no $archive"
+        check "$f" "$archive" plain
+    done
+    if [ -f "$FILES/xcr-console-macos-arm64.tar.gz" ] || [ -n "$(expected "xcr-console-macos-arm64.tar.gz")" ]; then
+        f="$FILES/xcr-console-macos-arm64.tar.gz"
+        [ -f "$f" ] || die "SHA256SUMS lists xcr-console-macos-arm64.tar.gz but the console release lacks it"
+        check "$f" "xcr-console-macos-arm64.tar.gz" plain
+    fi
+else
+    for arch in x86_64 aarch64; do
+        f="$FILES/xcr-release-verify-linux-$arch"
+        [ ! -f "$f" ] || check "$f" "linux-$arch/xcr-release-verify" plain
+    done
+    f="$FILES/credits-$TAG-linux-x86_64.tar.gz"
+    [ -f "$f" ] || die "the updated version has no credits-$TAG-linux-x86_64.tar.gz"
+    check "$f" "credits-$TAG-linux-x86_64.tar.gz" plain
+    f="$FILES/credits-$TAG-windows-x86_64.tar.gz"
+    [ -f "$f" ] || die "the updated version has no credits-$TAG-windows-x86_64.tar.gz"
+    mkdir -p "$WORK/win"
+    tar -xzf "$f" -C "$WORK/win"
+    for exe in xcr-cli.exe; do
+        [ -f "$WORK/win/credits-$TAG-windows-x86_64/$exe" ] || die "the Windows archive has no $exe"
+        check "$WORK/win/credits-$TAG-windows-x86_64/$exe" "windows-x86_64/$exe" strip
+    done
+    f="$FILES/xcr-release-verify-windows-x86_64.exe"
+    [ ! -f "$f" ] || check "$f" "windows-x86_64/xcr-release-verify.exe" strip
+fi
 say "Every release file of $TAG is the reproduced build"

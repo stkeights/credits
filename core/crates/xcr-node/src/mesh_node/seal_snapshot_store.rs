@@ -55,10 +55,52 @@
 
 use super::snapshot_server::{SEAL_SNAPSHOTS_KEPT, SealSnapshot};
 use super::*;
+use xcr_primitives::StateCommitment;
 use xcr_state::disk_formats::{
     SEAL_SNAPSHOT_DIR, decode_seal_snapshot_envelope, encode_seal_snapshot_header_into,
     finalize_seal_snapshot_envelope,
 };
+use xcr_wal_store::DiskSnapshotHandle;
+
+/// Subdirectory holding immutable `XCRSNP01` disk-backed paged checkpoints (`[S2-EXIST-4]`).
+pub(super) const DISK_SNAPSHOT_DIR: &str = "disk_snapshots";
+
+pub(super) fn disk_snapshot_path(data_dir: &Path, epoch: EpochId) -> PathBuf {
+    data_dir
+        .join(DISK_SNAPSHOT_DIR)
+        .join(format!("{}.snp", epoch.0))
+}
+
+pub(super) fn served_disk_snapshot_path(data_dir: &Path, snapshot_id: u64) -> PathBuf {
+    data_dir
+        .join(DISK_SNAPSHOT_DIR)
+        .join(format!("served-{snapshot_id}.snp"))
+}
+
+pub(super) fn prune_disk_snapshots_except(data_dir: &Path, keep: &[EpochId]) {
+    let dir = data_dir.join(DISK_SNAPSHOT_DIR);
+    for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.starts_with("served-") {
+            continue;
+        }
+        let epoch = name
+            .strip_suffix(".snp")
+            .and_then(|e| e.parse::<u64>().ok())
+            .map(EpochId);
+        if epoch.is_none_or(|ep| !keep.contains(&ep)) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+pub(super) fn clear_disk_snapshots(data_dir: &Path) {
+    let dir = data_dir.join(DISK_SNAPSHOT_DIR);
+    for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let _ = fs::remove_file(entry.path());
+    }
+}
 
 fn snapshot_path(dir: &Path, epoch: EpochId) -> PathBuf {
     dir.join(format!("{}.bin", epoch.0))
@@ -72,18 +114,10 @@ pub(super) fn encode_snapshot(snapshot: &SealSnapshot) -> Vec<u8> {
     let total_count = snapshot.item_count();
     let mut out = Vec::with_capacity(8 + 8 + 66 + 8 + 4_096);
     encode_seal_snapshot_header_into(snapshot.epoch, snapshot.commitment, total_count, &mut out);
-    for item in snapshot.head.iter() {
+    let _ = snapshot.stream_items_into(|item| {
         item.encode_framed(&mut out);
-    }
-    for &nf in snapshot.spent_nullifiers.iter() {
-        SyncItem::SpentNullifier(nf).encode_framed(&mut out);
-    }
-    for item in snapshot.mid.iter() {
-        item.encode_framed(&mut out);
-    }
-    for &tx in snapshot.finalized_txs.iter() {
-        SyncItem::FinalizedTx(tx).encode_framed(&mut out);
-    }
+        Ok(())
+    });
     finalize_seal_snapshot_envelope(&mut out);
     out
 }
@@ -111,6 +145,37 @@ pub(super) fn load_seal_snapshots(
     data_dir: &Path,
     active_epoch: EpochId,
 ) -> VecDeque<SealSnapshot> {
+    // Prefer immutable `XCRSNP01` disk-backed handles (`O(1)` RAM on restart `[S2-EXIST-4]`),
+    // falling back to legacy `seal_snapshots/<epoch>.bin` envelopes.
+    let disk_dir = data_dir.join(DISK_SNAPSHOT_DIR);
+    let mut disk_epochs: Vec<EpochId> = fs::read_dir(&disk_dir)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.ok()?.file_name();
+            let epoch = name.to_str()?.strip_suffix(".snp")?.parse::<u64>().ok()?;
+            Some(EpochId(epoch))
+        })
+        .filter(|epoch| *epoch < active_epoch)
+        .collect();
+    disk_epochs.sort();
+    let mut kept = VecDeque::new();
+    for epoch in disk_epochs.into_iter().rev() {
+        if kept.len() >= SEAL_SNAPSHOTS_KEPT {
+            break;
+        }
+        if let Ok(handle) = DiskSnapshotHandle::open(disk_snapshot_path(data_dir, epoch))
+            && handle.header().epoch == epoch
+        {
+            let commitment = StateCommitment::from_bytes(&handle.header().state_commitment_bytes)
+                .unwrap_or_else(|| StateCommitment::v1(handle.header().state_root));
+            kept.push_front(SealSnapshot::from_disk_handle(epoch, commitment, handle));
+        }
+    }
+    if !kept.is_empty() {
+        return kept;
+    }
+
     let dir = data_dir.join(SEAL_SNAPSHOT_DIR);
     let mut epochs: Vec<EpochId> = fs::read_dir(&dir)
         .into_iter()
@@ -123,7 +188,6 @@ pub(super) fn load_seal_snapshots(
         .filter(|epoch| *epoch < active_epoch)
         .collect();
     epochs.sort();
-    let mut kept = VecDeque::new();
     for epoch in epochs.into_iter().rev() {
         if kept.len() >= SEAL_SNAPSHOTS_KEPT {
             break;
@@ -146,17 +210,17 @@ struct SnapshotWrite {
     keep: Vec<EpochId>,
 }
 
-/// Puts the snapshots a node pins on disk, off the node's main loop: a snapshot holds the whole
-/// ledger.
+/// Puts the snapshots a node pins on disk, off the node's main loop, using a bounded channel
+/// so slow disk I/O can never accumulate unbounded snapshots in RAM.
 pub(super) struct SealSnapshotWriter {
-    tx: Option<mpsc::Sender<SnapshotWrite>>,
+    tx: Option<mpsc::SyncSender<SnapshotWrite>>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
 impl SealSnapshotWriter {
     pub(super) fn spawn(data_dir: &Path) -> io::Result<Self> {
         let dir = data_dir.join(SEAL_SNAPSHOT_DIR);
-        let (tx, rx) = mpsc::channel::<SnapshotWrite>();
+        let (tx, rx) = mpsc::sync_channel::<SnapshotWrite>(4);
         let handle = thread::Builder::new()
             .name("xcr-seal-snapshots".to_owned())
             .spawn(move || {

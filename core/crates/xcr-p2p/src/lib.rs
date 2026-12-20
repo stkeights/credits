@@ -46,7 +46,9 @@ pub mod alt_transport;
 pub mod btc_genesis_fetch;
 pub mod delay_tolerant_bridge;
 pub mod discovery;
+pub mod eclipse_guard;
 pub mod handshake;
+pub mod kademlia_driver;
 pub mod kademlia_table;
 pub mod loopback_link;
 pub mod mainline_dht;
@@ -83,35 +85,63 @@ pub use alt_transport::{
 };
 pub use delay_tolerant_bridge::LocalityBridgeCommit;
 pub use discovery::{
-    HolePunchPlan, HolePunchRelay, KrpcDecodedResponse, LAN_RENDEZVOUS_MAGIC,
-    LAN_RENDEZVOUS_MULTICAST_IPV4, LAN_RENDEZVOUS_PORT, LanRendezvousBeacon, LanRendezvousFrame,
-    MainlineDhtNode, MainlineDhtNode6, PUBLIC_MAINLINE_DHT_ROUTERS, SECONDS_PER_UTC_DAY,
-    active_rendezvous_info_hashes, decode_krpc_peers_and_nodes, discover_via_public_mainline_dht,
-    encode_announce_peer, encode_find_node, encode_get_peers, encode_get_peers_response,
-    encode_get_peers_response_v6, is_lan_or_loopback_ip, query_mainline_dht_endpoints,
+    DEFAULT_CIRCUIT_BYTES_PER_PEER_PER_SEC, DEFAULT_CIRCUIT_GLOBAL_BYTES_PER_SEC,
+    DEFAULT_CIRCUIT_PACKETS_PER_PEER_PER_SEC, HOLE_PUNCH_NONCE_SLOT_SECS, HolePunchPlan,
+    HolePunchRelay, KrpcDecodedResponse, LAN_RENDEZVOUS_MAGIC, LAN_RENDEZVOUS_MULTICAST_IPV4,
+    LAN_RENDEZVOUS_PORT, LanRendezvousBeacon, LanRendezvousFrame, MainlineDhtNode,
+    MainlineDhtNode6, PUBLIC_MAINLINE_DHT_ROUTERS, RelayDenyReason, RelayForwardAction,
+    SECONDS_PER_UTC_DAY, SIGNED_LAN_BEACON_MAGIC, SignedLanRendezvousFrame,
+    active_rendezvous_info_hashes, active_slot_hole_punch_nonces, decode_krpc_peers_and_nodes,
+    derive_slot_hole_punch_nonce, discover_via_public_mainline_dht, encode_announce_peer,
+    encode_find_node, encode_get_peers, encode_get_peers_response, encode_get_peers_response_v6,
+    is_lan_discovery_bind_eligible, is_lan_or_loopback_ip, query_mainline_dht_endpoints,
     rendezvous_info_hash,
 };
+pub use eclipse_guard::{
+    AnchorEntry, AnchorSessionView, DEFAULT_ANCHOR_GRACE, DEFAULT_ANCHOR_MIN_AGE,
+    DEFAULT_ANCHOR_ONLINE_WINDOW, DEFAULT_CANDIDATE_POOL_CAP, DEFAULT_KNOWN_TARGETS_CAP,
+    DEFAULT_MAX_ANCHORS, DiverseAnchorSet, EclipseSafeCandidatePool, MAX_CANDIDATES_PER_SUBNET,
+};
 pub use handshake::{
-    INBOUND_HANDSHAKE_TTL, InboundHandshakes, MAX_INBOUND_HANDSHAKES, MAX_INBOUND_HANDSHAKES_PER_IP,
+    DEFAULT_V4_SUPPORTED_SUITES, HANDSHAKE_V4_TAG_INIT, HANDSHAKE_V4_TAG_INITIATOR_AUTH,
+    HANDSHAKE_V4_TAG_RESP, HANDSHAKE_V4_TAG_RESPONDER_AUTH, HANDSHAKE_VERSION_V4,
+    HandshakePacketV4, INBOUND_HANDSHAKE_TTL, InboundHandshakes, InitiatorHandshakeV4, KemSuiteId,
+    MAX_INBOUND_HANDSHAKES, MAX_INBOUND_HANDSHAKES_PER_IP, MAX_INBOUND_HANDSHAKES_PER_SUBNET,
+    NegotiatedHandshakePacket, SUITE_V4_MLKEM768_HYBRID65, SUITE_V4_MLKEM768_SLHDSA256S,
+    SUITE_V4_MLKEM1024_HYBRID87, SUITE_V4_MLKEM1024_SLHDSA256S, VersionedKemEnvelope,
+};
+pub use kademlia_driver::{
+    KADEMLIA_ALPHA, KADEMLIA_HOP_TIMEOUT, KADEMLIA_K, KADEMLIA_QUERY_TIMEOUT, KademliaQueryDriver,
+    KademliaQueryKind, KademliaQueryResult, MAX_CONCURRENT_KADEMLIA_QUERIES,
+    MAX_ENDPOINT_RECORDS_PER_SUBNET, MAX_STORED_ENDPOINT_RECORDS, OutboundKademliaRpc,
+    PEER_ENDPOINT_RECORD_TTL, PeerEndpointStore,
 };
 pub use kademlia_table::{
-    K_BUCKET_MAX_FAILURES, K_BUCKET_SIZE, K_BUCKET_STALE_AFTER, KademliaRoutingTable,
-    PeerDescriptor, is_public_ip, network_range, varied_sample, xor_distance,
+    K_BUCKET_MAX_FAILURES, K_BUCKET_PRUNE_INTERVAL, K_BUCKET_REFRESH_INTERVAL, K_BUCKET_SIZE,
+    K_BUCKET_STALE_AFTER, KademliaRoutingTable, PeerDescriptor, SubnetBucket, is_public_ip,
+    network_range, subnet_bucket, varied_sample, xor_distance,
 };
 pub use loopback_link::{LoopbackEndpoint, LoopbackMessage};
 pub use mainline_dht::{
-    DHT_SHARD_COUNT_MAINNET, DHT_SHARD_COUNT_TESTNET, DHT_SHARD_EPOCH_SECS, DhtBootstrapShardPlan,
-    MAINLINE_DHT_ROUTERS, dht_shard_count, find_and_announce_mainline_dht_peers,
-    network_dht_infohash, network_dht_shard_infohash, select_bootstrap_shard_plan,
+    DEFAULT_DHT_SHARDS, DEFAULT_TARGET_SHARD_ANNOUNCERS, DHT_MIDNIGHT_LOOKAHEAD_SECS,
+    DHT_ROUTERS_FILE, DHT_SHARD_COUNT_MAINNET, DHT_SHARD_COUNT_TESTNET, DHT_SHARD_EPOCH_SECS,
+    DhtBootstrapShardPlan, DhtDiscoveryConfig, MAINLINE_DHT_ROUTERS, MAX_DHT_SHARDS,
+    MAX_PERSISTED_DHT_ROUTERS, MAX_TARGET_SHARD_ANNOUNCERS, MIN_ADAPTIVE_DHT_SHARDS,
+    MIN_TARGET_SHARD_ANNOUNCERS, active_dht_utc_days, adaptive_dht_shard_count, dht_shard_count,
+    encode_get_peers_bep32, find_and_announce_mainline_dht_peers,
+    find_and_announce_mainline_dht_peers_with_config, load_dht_routers, network_dht_infohash,
+    network_dht_shard_infohash, network_dht_shard_infohash_for_count, save_dht_routers,
+    select_adaptive_bootstrap_shard_plan, select_bootstrap_shard_plan, should_announce_to_dht,
 };
 pub use nat_detector::{
     MAX_NAT_OBSERVATIONS, NAT_OBSERVATION_WINDOW, NAT_QUORUM_MIN_PEERS, NatDetector, NatTopology,
 };
 pub use p2p::{
     GOSSIP_SKETCH_KIND_CONTRACT_OPS, GOSSIP_SKETCH_KIND_SHARES, MAX_EPOCH_SEAL_SHARES,
-    MAX_GOSSIP_SKETCH_IDS, MAX_REQUESTED_POOL_SPENDS, MAX_SEAL_POOL_RELEASES, MAX_SEAL_POOL_SPENDS,
-    MAX_SEAL_SHARES_WIRE_BYTES, MAX_SYNC_PAGE_BYTES, MAX_SYNC_PAGE_ITEMS, P2pHandshakePacket,
-    P2pMessage, SealPoolListRef, SealPoolSpendList, SealReserves, SyncItem, hello_chain_id_hash,
+    MAX_GOSSIP_SKETCH_IDS, MAX_HOLE_PUNCH_RELAY_PAYLOAD_BYTES, MAX_REQUESTED_POOL_SPENDS,
+    MAX_SEAL_POOL_RELEASES, MAX_SEAL_POOL_SPENDS, MAX_SEAL_SHARES_WIRE_BYTES, MAX_SYNC_PAGE_BYTES,
+    MAX_SYNC_PAGE_ITEMS, P2pHandshakePacket, P2pMessage, PeerEndpointRecord, SealPoolListRef,
+    SealPoolSpendList, SealReserves, SwarmBitfieldWire, SyncItem, hello_chain_id_hash,
     paginate_sync_items, seal_shares_wire_bytes,
 };
 pub use partition_mode::{PartitionModeController, SettlementConnectivityMode};
@@ -164,11 +194,17 @@ pub use sketch_reconcile::{
     siphash24,
 };
 pub use transport::{
-    DatagramEndpoint, MAX_PREAUTH_COOKIES, PREAUTH_RPC_RESPONSE_AMPLIFICATION, QUIC_UDP_MAGIC,
-    Session, SessionOpenError, Xq02Header, can_dial, can_dial_from, can_dial_mode,
+    COMMITTEE_RECEIVE_QUEUE_DATAGRAMS, DatagramEndpoint, ESTABLISHED_RECEIVE_QUEUE_DATAGRAMS,
+    MAX_COMMITTEE_REASSEMBLIES, MAX_COMMITTEE_REASSEMBLY_BYTES, MAX_INBOUND_COOKIES_PER_SUBNET,
+    MAX_KNOWN_PEER_REASSEMBLIES, MAX_KNOWN_REASSEMBLY_BYTES, MAX_PREAUTH_COOKIES,
+    MAX_UNKNOWN_PEER_REASSEMBLIES, MAX_UNKNOWN_REASSEMBLIES_PER_SUBNET,
+    MAX_UNKNOWN_REASSEMBLY_BYTES, PREAUTH_RPC_RESPONSE_AMPLIFICATION, QUIC_UDP_MAGIC,
+    ReassemblyTier, ReceivePriority, ReceiveQueueStats, Session, SessionOpenError,
+    UNAUTH_RECEIVE_QUEUE_DATAGRAMS, Xq02Header, can_dial, can_dial_from, can_dial_mode,
     canonical_peer_addr, wire_peer_addr,
 };
 pub use wallet_peers::{
-    MAX_NEARBY_NODES, PeerBook, PeerSource, find_nearby_nodes, network_lan_discovery_ports,
+    MAX_NEARBY_NODES, PeerBook, PeerSource, find_nearby_nodes, find_nearby_nodes_for_network,
+    network_lan_discovery_ports, network_lan_discovery_ports_with_local,
     resolve_bootstrap_specs_bounded, resolve_network_bootstrap_peers,
 };

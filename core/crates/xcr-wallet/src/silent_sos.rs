@@ -679,6 +679,14 @@ pub const SOS_COVERED_REQUESTS: &[(&str, &str)] = &[
         "PqPoolTransact",
         "shielded pool deposit, transfer or withdrawal",
     ),
+    (
+        "SubmitEraMigrationRevival",
+        "revives a retired-era shielded note into a new recipient note",
+    ),
+    (
+        "SubmitEmergencyPoolExit",
+        "emergency post-quantum shielded pool exit to a public address",
+    ),
     ("CreateGroupPledge", "group pledge"),
     ("JoinGroupPledge", "group pledge contribution"),
     ("CreateMilestonePledge", "group pledge released in tranches"),
@@ -780,6 +788,14 @@ pub const SOS_UNCOVERED_REQUESTS: &[(&str, &str)] = &[
         "replaces the wallet's own guardian key, a day later; SOS cancellations don't use it",
     ),
     ("ProofOfLife", "a sign of life"),
+    (
+        "SubmitOmrHint",
+        "registers an oblivious message retrieval scan hint; moves nothing",
+    ),
+    (
+        "FetchOmrDigest",
+        "reads the wallet's own oblivious message retrieval digest; moves nothing",
+    ),
     (
         "CancelLegacyClaim",
         "keeps the wallet's own money where it is",

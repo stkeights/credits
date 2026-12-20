@@ -159,7 +159,7 @@ pub fn cli_poll_vote(
     )
 }
 
-pub fn cli_list_polls(node_addr: SocketAddr) -> io::Result<(u32, Vec<PollWireRecord>)> {
+pub fn cli_list_polls(node_addr: SocketAddr) -> io::Result<(u64, Vec<PollWireRecord>)> {
     match rpc_call(
         node_addr,
         &NodeRpcRequest::GetPollSummary,

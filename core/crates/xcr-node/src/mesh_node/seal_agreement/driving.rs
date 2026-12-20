@@ -216,8 +216,8 @@ impl NodeState {
             let messages = if let Some(round) = self.seal.round.as_mut() {
                 round.last_gossip = now;
                 let (proposal, votes) = round.engine.gossip_messages();
-                const MAX_GOSSIP_VOTES_PER_PASS: usize = 4;
-                let mut messages = Vec::with_capacity(MAX_GOSSIP_VOTES_PER_PASS + 3);
+                let max_gossip_votes_per_pass = members.clamp(8, 64);
+                let mut messages = Vec::with_capacity(max_gossip_votes_per_pass + 3);
                 if let Some(body) = proposal.and_then(|p| round.bodies.get(&p.seal_id)) {
                     if let Some(list) = body
                         .reserves
@@ -231,13 +231,13 @@ impl NodeState {
                     }
                     messages.push(body.message());
                 }
-                if votes.len() <= MAX_GOSSIP_VOTES_PER_PASS {
+                if votes.len() <= max_gossip_votes_per_pass {
                     messages.extend(votes.into_iter().map(P2pMessage::seal_vote));
                 } else {
                     let n = votes.len();
                     let start = round.vote_gossip_cursor % n;
-                    round.vote_gossip_cursor = start.wrapping_add(MAX_GOSSIP_VOTES_PER_PASS);
-                    for i in 0..MAX_GOSSIP_VOTES_PER_PASS {
+                    round.vote_gossip_cursor = start.wrapping_add(max_gossip_votes_per_pass);
+                    for i in 0..max_gossip_votes_per_pass {
                         messages.push(P2pMessage::seal_vote(votes[(start + i) % n].clone()));
                     }
                 }
@@ -368,6 +368,9 @@ impl NodeState {
         let sealing_committee = self.committee.clone();
         let link_proof = link.proof.clone();
         let relay_ctx = self.build_relay_seal_context(epoch, verified, reserves);
+        // Flush any buffered fast-pay group-commit WAL records before opening the seal group so
+        // pre-seal fast-pay finality and seal settlement stay strictly ordered (`[S3-05]`).
+        let _ = self.ledger.flush_pending_group_commit()?;
         // The supply the seal's outcome was computed with: before its own operations.
         let supply = supply_before_seal(&self.ledger);
         self.ledger.begin_group();
@@ -383,30 +386,33 @@ impl NodeState {
             xcr_epoch_kernel::SealApplyStep::RunContractOps => {
                 self.run_sealed_contract_ops(epoch, time_unix, ops, reserves)
             }
-            xcr_epoch_kernel::SealApplyStep::ApplyVerifiedSeal => apply_verified_seal_with_relay(
-                &mut self.rules,
-                epoch,
-                settled_fees,
-                supply,
-                time_unix,
-                shares,
-                verified,
-                reserves,
-                relay_ctx.as_ref(),
-                &mut self.active_epoch,
-                &mut self.active_epoch_seed,
-                &mut self.share_dag,
-                &mut self.share_meta,
-                &mut self.unsettled_fee_bits,
-                &mut self.endurance_pool,
-                &mut self.ledger,
-                &mut self.stealth_announcements,
-                Some(&self.cfg.data_dir),
-                &mut self.committee,
-                &mut self.last_seal_shares,
-                &mut self.epoch_started_at,
-                &mut self.has_mined_current_epoch,
-            ),
+            xcr_epoch_kernel::SealApplyStep::ApplyVerifiedSeal => {
+                apply_verified_seal_with_relay_on_shard(
+                    self.active_shard_id,
+                    &mut self.rules,
+                    epoch,
+                    settled_fees,
+                    supply,
+                    time_unix,
+                    shares,
+                    verified,
+                    reserves,
+                    relay_ctx.as_ref(),
+                    &mut self.active_epoch,
+                    &mut self.active_epoch_seed,
+                    &mut self.share_dag,
+                    &mut self.share_meta,
+                    &mut self.unsettled_fee_bits,
+                    &mut self.endurance_pool,
+                    &mut self.ledger,
+                    &mut self.stealth_announcements,
+                    Some(&self.cfg.data_dir),
+                    &mut self.committee,
+                    &mut self.last_seal_shares,
+                    &mut self.epoch_started_at,
+                    &mut self.has_mined_current_epoch,
+                )
+            }
         })?;
         self.refresh_reward_pubkey();
         self.last_epoch_difficulty_q8 = Some(sealed_epoch_q8);
@@ -416,10 +422,42 @@ impl NodeState {
             &self.last_seal_shares,
         );
         self.share_dag.set_baseline_difficulty_q8(next_bounded_q8);
-        self.ledger.commit_group()?;
+        // [CRIT-3]: Persist the certified seal link BEFORE committing the ledger WAL group so a
+        // crash between the two NEVER leaves `credit.wal` ahead of `seal_chain` with `committee =
+        // None`. If `commit_group()` fails, roll back the uncommitted tail link cleanly.
         self.seal_chain.append(link, &self.validator_bundles)?;
-        tidy_ledger_after_seal(&mut self.ledger, epoch, time_unix);
+        if let Err(e) = self.ledger.commit_group() {
+            let _ = self.seal_chain.truncate_from_epoch(epoch);
+            return Err(e);
+        }
+        // Build protected account set for post-seal hygiene and cold-state eviction.
+        let mut protected_accounts = BTreeSet::new();
+        protected_accounts.insert(self.local_address);
+        protected_accounts.insert(reward_account_address_for_pubkey(
+            &self.ledger,
+            &self.local_reward_pk,
+        ));
+        if let Some(comm) = &self.committee {
+            for m in comm.members() {
+                protected_accounts.insert(m.address);
+            }
+        }
+        for &(addr, _) in &reserves.account_nonce_pins {
+            protected_accounts.insert(addr);
+        }
+        // [S2-CRIT-1] / [S2-HIGH-1]: Run deterministic post-seal hygiene (RootOnly dormant sweep,
+        // retired-era nullifier compaction, `epoch_mutated_keys` drain, zero-miner eviction)
+        // BEFORE computing `ledger_commitment`, deferring WAL checkpoint compaction until AFTER
+        // `seal_chain_root.bin` and `epoch_state.bin` are durably persisted (`[CRIT-4]`).
+        let needs_wal_compaction = tidy_ledger_after_seal_with_hygiene(
+            &mut self.ledger,
+            epoch,
+            time_unix,
+            protected_accounts.clone(),
+            false,
+        );
         self.tidy_pool_spends(epoch);
+        let r_sealing = *self.rules.rules_at(epoch);
         let r_next = self.rules.rules_at(self.active_epoch);
         self.fee_rooms.reconfigure_for_rules(
             r_next.min_base_fee_bits,
@@ -443,9 +481,9 @@ impl NodeState {
             "a seal elected another committee than its id commits to"
         );
         let _ = elects;
-        // The state this node holds right after the seal, before any payment of the new epoch:
-        // its precommits in the next seal (`self.active_epoch`) attest this commitment, and
-        // joiners are served this state once that seal's certificate does (`CLAIM-SAFE-14`).
+        // [CRIT-4]: Compute state commitment, write zero-clone disk snapshot (`[MED-2]`), and
+        // durably persist `seal_chain_root.bin` BEFORE any multi-second WAL compaction runs so a
+        // mid-compaction power cut can NEVER reset `last_commitment` to `Hash32::ZERO`!
         let next_width = self
             .rules
             .rules_at(self.active_epoch)
@@ -462,6 +500,49 @@ impl NodeState {
         );
         self.seal_chain
             .note_commitment(&self.cfg.data_dir, commitment);
+        // [HIGH-2]: Persist `epoch_state.bin` (with exact `i128` `unsettled_fee_bits`) synchronously
+        // at the seal boundary so a restart never sees a stale `EpochStateWriter` queue.
+        let epoch_snap = EpochStateSnapshot::capture(
+            self.active_epoch,
+            self.active_epoch_seed,
+            &self.endurance_pool,
+            self.unsettled_fee_bits,
+            &self.committee,
+            &self.validator_bundles,
+        );
+        if let Err(e) = save_epoch_state(&self.cfg.data_dir, &epoch_snap) {
+            eprintln!("[seal] could not durably flush epoch_state.bin: {e}");
+        } else {
+            self.saved_epoch_state = Some(epoch_snap);
+        }
+        // Now safely run zero-reload streaming WAL compaction if due (`[CRIT-4]`, `[S2-CRIT-1]`).
+        if needs_wal_compaction {
+            let _ = self.ledger.compact_checkpoint_streaming();
+        }
+        // [S2-EXIST-2]: Evict cold accounts to `DiskStateStore` when hot RAM exceeds limit.
+        if self.ledger.accounts.len() > self.max_hot_accounts {
+            let _ = self
+                .ledger
+                .evict_cold_accounts_keeping_hot(self.max_hot_accounts, &protected_accounts);
+        }
+        // Advance autonomous horizontal sharding controller (`ShardSplitController`).
+        let used_txs = (epoch_fast_pay_count + ops.len() + pool_spend_count) as u64;
+        let total_cap = r_sealing
+            .fast_path_lane_capacity
+            .saturating_add(r_sealing.seal_lane_capacity)
+            .saturating_add(r_sealing.shielded_lane_capacity)
+            .max(1);
+        let active_validators = self.committee.as_ref().map_or(0, |c| c.members().len());
+        let next_shard_cfg =
+            self.shard_controller
+                .observe_epoch(used_txs, u64::from(total_cap), active_validators);
+        self.active_shard_id = next_shard_cfg.shard_for_address(&self.local_address);
+        // Clear per-epoch PoNC/proposal verify caches, refresh committee transport priority, and
+        // bound `validator_bundles` memory (`[S3-02]`, `[S2-HIGH-2]`).
+        self.clear_epoch_verify_caches();
+        self.sync_committee_transport_priority();
+        self.prune_validator_bundles();
+        clear_proposed_seal(&self.cfg.data_dir);
         self.seal.round = None;
         self.seal.last_seal_time_unix = time_unix;
         // CLAIM-SAFE-10b: Derive committee-weighted median-time-past directly from all signed

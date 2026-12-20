@@ -47,22 +47,167 @@
 //!   sector healing; this module owns only OS file handles, `sync_data()`, `.pending` group
 //!   recovery, and atomic file replacement.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use std::{fs, io};
 
 use xcr_primitives::Address;
 use xcr_state::LedgerState;
 use xcr_state::account_spending::{DailyLimitExceeded, FreeTransferOffSealDay, SealClock};
+use xcr_state::disk_formats::{WAL_FRAME_CHECKSUM_LEN, WAL_FRAME_HEADER_LEN};
+use xcr_state::store::BatchOp;
 use xcr_state::wal_engine::{WalByteSink, WalEngine, WalEngineError, WalReplayError};
+use xcr_state::wal_header::record_checksum_16;
+use xcr_state::wal_record::TAG_UPSERT_ACCOUNT;
 
 pub use xcr_state::wal_engine::{WalSpendGuard, refuse_unknown_accounts_in};
 
+use crate::disk_state_store::{DiskRangePage, DiskStateStore, DiskStateStoreConfig, StagedSstInfo};
+use crate::records::StoredAccount;
 use crate::wal_frame_io::undecodable_wal_frame;
 use crate::wal_record::{WAL_MAGIC, WalRecord};
 use crate::{wal_damage, wal_raid6_ecc};
+
+/// Key prefix for cold-spilled [`StoredAccount`] records in [`DiskStateStore`] (`b"acct:" || addr[32]`).
+pub const COLD_ACCOUNT_PREFIX: &[u8] = b"acct:";
+/// Exclusive upper bound for scanning [`COLD_ACCOUNT_PREFIX`] (`b"acct;"`).
+pub(crate) const COLD_ACCOUNT_END: &[u8] = b"acct;";
+/// Key prefix for cold-spilled shielded-pool notes in [`DiskStateStore`] (`b"note:" || idx_be[8]`).
+pub const COLD_PQ_NOTE_PREFIX: &[u8] = b"note:";
+/// Key prefix for cold-spilled spent nullifiers in [`DiskStateStore`] (`b"null:" || nf[32]`).
+pub const COLD_NULLIFIER_PREFIX: &[u8] = b"null:";
+
+/// Target bounded byte size per `DiskStateStore::put_batch` call during cold-state spillover (`512 KiB`).
+const COLD_SPILL_BATCH_TARGET_BYTES: usize = 512 * 1024;
+
+/// Summary returned by [`PersistentLedger::flush_cold_state_to_disk`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ColdSpillReport {
+    pub accounts_written: usize,
+    pub pq_notes_written: usize,
+    pub nullifiers_written: usize,
+    pub batches_committed: usize,
+}
+
+#[inline]
+pub(crate) fn cold_account_key(address: &Address) -> [u8; 37] {
+    let mut k = [0u8; 37];
+    k[..5].copy_from_slice(COLD_ACCOUNT_PREFIX);
+    k[5..37].copy_from_slice(address.as_bytes());
+    k
+}
+
+#[inline]
+fn cold_pq_note_key(global_index: u64) -> [u8; 13] {
+    let mut k = [0u8; 13];
+    k[..5].copy_from_slice(COLD_PQ_NOTE_PREFIX);
+    k[5..13].copy_from_slice(&global_index.to_be_bytes());
+    k
+}
+
+#[inline]
+fn cold_nullifier_key(nf: &xcr_primitives::Hash32) -> [u8; 37] {
+    let mut k = [0u8; 37];
+    k[..5].copy_from_slice(COLD_NULLIFIER_PREFIX);
+    k[5..37].copy_from_slice(nf.as_bytes());
+    k
+}
+
+pub(crate) fn encode_cold_account(address: Address, stored: &StoredAccount) -> Vec<u8> {
+    let rec = WalRecord::UpsertAccount {
+        address,
+        public_key: stored.public_key,
+        state: stored.state.clone(),
+    };
+    let mut buf = Vec::with_capacity(256);
+    let _tag = rec.encode_payload_into(&mut buf);
+    buf
+}
+
+pub(crate) fn decode_cold_account(bytes: &[u8]) -> io::Result<(Address, StoredAccount)> {
+    match WalRecord::decode(TAG_UPSERT_ACCOUNT, bytes) {
+        Some(WalRecord::UpsertAccount {
+            address,
+            public_key,
+            state,
+        }) => Ok((address, StoredAccount { public_key, state })),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "corrupt cold StoredAccount payload in DiskStateStore",
+        )),
+    }
+}
+
+#[inline]
+pub(crate) fn rebase_seq(engine_seq: u64, seq_offset: i128) -> io::Result<u64> {
+    let rebased = (engine_seq as i128)
+        .checked_add(seq_offset)
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "WAL sequence rebase overflow")
+        })?;
+    u64::try_from(rebased).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "WAL sequence rebase out of u64 range",
+        )
+    })
+}
+
+/// Rewrites each `XCRWAL02` frame's `seq` by `seq_offset` and recomputes its 16-byte MAC.
+/// Zero-copy fast path whenever `seq_offset == 0`.
+pub(crate) fn rebase_wal_frames(bytes: &[u8], seq_offset: i128) -> io::Result<Cow<'_, [u8]>> {
+    if seq_offset == 0 || bytes.is_empty() {
+        return Ok(Cow::Borrowed(bytes));
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let hdr_end = pos.checked_add(WAL_FRAME_HEADER_LEN).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "WAL frame header overflow")
+        })?;
+        let hdr = bytes.get(pos..hdr_end).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated WAL frame during rebase",
+            )
+        })?;
+        let orig_seq = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
+        let payload_len = u32::from_le_bytes(hdr[8..12].try_into().unwrap()) as usize;
+        let tag = hdr[12];
+        let payload_end = hdr_end
+            .checked_add(payload_len)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "WAL payload overflow"))?;
+        let frame_end = payload_end
+            .checked_add(WAL_FRAME_CHECKSUM_LEN)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "WAL checksum overflow"))?;
+        let payload = bytes.get(hdr_end..payload_end).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated WAL payload during rebase",
+            )
+        })?;
+        if frame_end > bytes.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated WAL checksum during rebase",
+            ));
+        }
+        let new_seq = rebase_seq(orig_seq, seq_offset)?;
+        let mac = record_checksum_16(new_seq, tag, payload);
+        out.extend_from_slice(&new_seq.to_le_bytes());
+        out.extend_from_slice(&(payload_len as u32).to_le_bytes());
+        out.push(tag);
+        out.extend_from_slice(payload);
+        out.extend_from_slice(&mac);
+        pos = frame_end;
+    }
+    Ok(Cow::Owned(out))
+}
 
 // ============================================================================================== //
 // Error wrappers & classification helpers
@@ -184,27 +329,63 @@ pub fn unknown_account(error: &io::Error) -> Option<Address> {
 // Thin OS File durability sinks for `WalEngine`
 // ============================================================================================== //
 
+/// No-op sink used to reset `WalEngine::unflushed_count` after an already-fsynced compaction or
+/// batched group-commit flush without issuing a duplicate `sync_data()`.
+pub(crate) struct NoopWalSink;
+
+impl WalByteSink for NoopWalSink {
+    type Error = io::Error;
+
+    fn append_bytes(&mut self, _bytes: &[u8], _sync_now: bool) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn sync_durably(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Thin OS `File` + `sync_data` durability adapter implementing [`WalByteSink`].
+/// Automatically rebases frame sequence numbers after streaming compaction and drains any
+/// buffered group-commit frames ahead of the new frames so on-disk sequence numbers remain
+/// strictly contiguous.
 struct FileWalSink<'a> {
     wal_file: &'a mut Option<File>,
+    pending_batch_bytes: &'a mut Vec<u8>,
+    pending_batch_records: &'a mut usize,
+    pending_batch_since: &'a mut Option<Instant>,
+    seq_offset: i128,
 }
 
 impl WalByteSink for FileWalSink<'_> {
     type Error = io::Error;
 
     fn append_bytes(&mut self, bytes: &[u8], sync_now: bool) -> io::Result<()> {
+        let rebased = rebase_wal_frames(bytes, self.seq_offset)?;
         let file = self
             .wal_file
             .as_mut()
             .ok_or_else(|| io::Error::other("WAL file handle is closed"))?;
         let len_before = file.metadata()?.len();
-        let res = file
-            .write_all(bytes)
-            .and_then(|()| if sync_now { file.sync_data() } else { Ok(()) });
+        let res = (|| -> io::Result<()> {
+            if !self.pending_batch_bytes.is_empty() {
+                file.write_all(self.pending_batch_bytes)?;
+            }
+            file.write_all(&rebased)?;
+            if sync_now {
+                file.sync_data()?;
+            }
+            Ok(())
+        })();
         if let Err(e) = res {
             let _ = file.set_len(len_before);
             let _ = file.seek(SeekFrom::End(0));
             return Err(e);
+        }
+        if !self.pending_batch_bytes.is_empty() {
+            self.pending_batch_bytes.clear();
+            *self.pending_batch_records = 0;
+            *self.pending_batch_since = None;
         }
         Ok(())
     }
@@ -214,7 +395,55 @@ impl WalByteSink for FileWalSink<'_> {
             .wal_file
             .as_mut()
             .ok_or_else(|| io::Error::other("WAL file handle is closed"))?;
-        file.sync_data()
+        let len_before = file.metadata()?.len();
+        let res = (|| -> io::Result<()> {
+            if !self.pending_batch_bytes.is_empty() {
+                file.write_all(self.pending_batch_bytes)?;
+            }
+            file.sync_data()
+        })();
+        if let Err(e) = res {
+            let _ = file.set_len(len_before);
+            let _ = file.seek(SeekFrom::End(0));
+            return Err(e);
+        }
+        if !self.pending_batch_bytes.is_empty() {
+            self.pending_batch_bytes.clear();
+            *self.pending_batch_records = 0;
+            *self.pending_batch_since = None;
+        }
+        Ok(())
+    }
+}
+
+/// Zero-syscall in-memory buffer sink for high-throughput batched WAL group-commit
+/// (`[S2-EXIST-4]`, `[S3-05]`). Frames are accumulated and flushed in a single `write_all` +
+/// `sync_data()` by [`PersistentLedger::flush_pending_group_commit`].
+struct BufferedGroupWalSink<'a> {
+    pending_batch_bytes: &'a mut Vec<u8>,
+    pending_batch_records: &'a mut usize,
+    pending_batch_since: &'a mut Option<Instant>,
+    seq_offset: i128,
+    record_count_in_call: usize,
+}
+
+impl WalByteSink for BufferedGroupWalSink<'_> {
+    type Error = io::Error;
+
+    fn append_bytes(&mut self, bytes: &[u8], _sync_now: bool) -> io::Result<()> {
+        let rebased = rebase_wal_frames(bytes, self.seq_offset)?;
+        self.pending_batch_bytes.extend_from_slice(&rebased);
+        *self.pending_batch_records = self
+            .pending_batch_records
+            .saturating_add(self.record_count_in_call);
+        if self.pending_batch_since.is_none() {
+            *self.pending_batch_since = Some(Instant::now());
+        }
+        Ok(())
+    }
+
+    fn sync_durably(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -223,12 +452,14 @@ impl WalByteSink for FileWalSink<'_> {
 struct GroupPendingWalSink<'a> {
     wal_path: &'a Path,
     wal_file: &'a mut Option<File>,
+    seq_offset: i128,
 }
 
 impl WalByteSink for GroupPendingWalSink<'_> {
     type Error = io::Error;
 
     fn append_bytes(&mut self, frames: &[u8], _sync_now: bool) -> io::Result<()> {
+        let rebased = rebase_wal_frames(frames, self.seq_offset)?;
         let len_before = self
             .wal_file
             .as_mut()
@@ -236,16 +467,16 @@ impl WalByteSink for GroupPendingWalSink<'_> {
             .metadata()?
             .len();
         let pending = group_pending_path(self.wal_path);
-        let mut staged = Vec::with_capacity(8 + frames.len());
+        let mut staged = Vec::with_capacity(8 + rebased.len());
         staged.extend_from_slice(&len_before.to_le_bytes());
-        staged.extend_from_slice(frames);
+        staged.extend_from_slice(&rebased);
         xcr_durable_fs::replace_file_durably(&pending, &staged)?;
         let write_sync = {
             let file = self
                 .wal_file
                 .as_mut()
                 .ok_or_else(|| io::Error::other("WAL file handle is closed"))?;
-            file.write_all(frames).and_then(|()| file.sync_data())
+            file.write_all(&rebased).and_then(|()| file.sync_data())
         };
         if let Err(e) = write_sync {
             if let Some(file) = self.wal_file.as_mut() {
@@ -485,6 +716,22 @@ pub struct PersistentLedger {
     nested_stage_tainted: bool,
     /// The time last given to [`Self::prune_closed_contracts`].
     pub(crate) pruned_at_unix: u64,
+    /// Signed offset (`disk_seq - engine_seq`) maintained across zero-reload streaming compactions
+    /// (`[S2-EXIST-4]`) so subsequent WAL frames write contiguous on-disk sequence numbers without
+    /// ever reloading a second `LedgerState` or recomputing the Merkle tree.
+    pub(crate) seq_offset: i128,
+    /// Optional disk-backed LSM cold-state store (`[S2-EXIST-2]`) enabling bounded-RAM hot sets
+    /// and streaming Merkle-range sync at 1B+ accounts.
+    pub(crate) disk_state: Option<Arc<DiskStateStore>>,
+    /// True once [`Self::evict_cold_accounts_keeping_hot`] has evicted at least one account from
+    /// hot RAM into `disk_state`, signaling checkpoint/snapshot streamers to merge cold accounts.
+    pub(crate) has_cold_evicted_accounts: bool,
+    /// Accumulated encoded `XCRWAL02` frames awaiting batched group-commit flush (`[S2-EXIST-4]`).
+    pub(crate) pending_batch_bytes: Vec<u8>,
+    /// Number of WAL records buffered inside `pending_batch_bytes`.
+    pub(crate) pending_batch_records: usize,
+    /// Timestamp when the oldest buffered frame entered `pending_batch_bytes`.
+    pub(crate) pending_batch_since: Option<Instant>,
 }
 
 impl std::ops::Deref for PersistentLedger {
@@ -520,6 +767,38 @@ impl PersistentLedger {
     /// written whole, so the file is left exactly as it is rather than truncated.
     pub fn open(wal_path: impl AsRef<Path>) -> io::Result<Self> {
         Self::open_with_legacy_supply_floor(wal_path, 0, 0)
+    }
+
+    /// Opens the WAL at `wal_path` and attaches a disk-backed V2 LSM [`DiskStateStore`] at
+    /// `disk_state_dir` for cold-account spillover, bounded hot-set eviction, and streaming
+    /// Merkle-range state sync (`[S2-EXIST-2]`).
+    pub fn open_with_disk_state(
+        wal_path: impl AsRef<Path>,
+        disk_state_dir: impl AsRef<Path>,
+        config: DiskStateStoreConfig,
+    ) -> io::Result<Self> {
+        let mut ledger = Self::open(wal_path)?;
+        let store = Arc::new(DiskStateStore::open(disk_state_dir, config)?);
+        ledger.disk_state = Some(store);
+        Ok(ledger)
+    }
+
+    /// Attaches an already-open [`DiskStateStore`] to this ledger (`[S2-EXIST-2]`).
+    #[inline]
+    pub fn attach_disk_state(&mut self, store: Arc<DiskStateStore>) {
+        self.disk_state = Some(store);
+    }
+
+    /// Returns the attached [`DiskStateStore`], if configured (`[S2-EXIST-2]`).
+    #[inline]
+    pub fn disk_state_store(&self) -> Option<&Arc<DiskStateStore>> {
+        self.disk_state.as_ref()
+    }
+
+    /// Returns `true` if one or more accounts have been evicted from hot RAM into `disk_state`.
+    #[inline]
+    pub fn has_cold_evicted_accounts(&self) -> bool {
+        self.has_cold_evicted_accounts
     }
 
     /// Opens the log the way [`Self::open`] does, and checks each settlement against the supply
@@ -568,6 +847,12 @@ impl PersistentLedger {
                 preflight_stopped: None,
                 nested_stage_tainted: false,
                 pruned_at_unix: 0,
+                seq_offset: 0,
+                disk_state: None,
+                has_cold_evicted_accounts: false,
+                pending_batch_bytes: Vec::new(),
+                pending_batch_records: 0,
+                pending_batch_since: None,
             });
         }
 
@@ -622,6 +907,12 @@ impl PersistentLedger {
             preflight_stopped: None,
             nested_stage_tainted: false,
             pruned_at_unix: 0,
+            seq_offset: 0,
+            disk_state: None,
+            has_cold_evicted_accounts: false,
+            pending_batch_bytes: Vec::new(),
+            pending_batch_records: 0,
+            pending_batch_since: None,
         })
     }
 
@@ -675,10 +966,12 @@ impl PersistentLedger {
         self.engine.end_spend_guard()
     }
 
-    /// The number of records appended to this ledger since it was created (`next_seq`).
+    /// The number of records appended to this ledger since it was created or last compacted
+    /// (`next_seq` on disk).
     #[inline]
     pub fn record_count(&self) -> u64 {
-        self.engine.next_seq()
+        let rebased = (self.engine.next_seq() as i128).saturating_add(self.seq_offset);
+        u64::try_from(rebased).unwrap_or(0)
     }
 
     /// Begins a staged operation backed by an `O(k)` [`xcr_state::LedgerUndoLog`], delegated to
@@ -712,12 +1005,37 @@ impl PersistentLedger {
     pub fn commit_stage(&mut self, sync_now: bool) -> io::Result<()> {
         let mut sink = FileWalSink {
             wal_file: &mut self.wal_file,
+            pending_batch_bytes: &mut self.pending_batch_bytes,
+            pending_batch_records: &mut self.pending_batch_records,
+            pending_batch_since: &mut self.pending_batch_since,
+            seq_offset: self.seq_offset,
         };
         self.engine
             .commit_stage_into(&mut sink, sync_now)
             .map_err(|e| {
                 map_engine_error(e, self.engine.state(), None, &mut self.preflight_stopped)
             })
+    }
+
+    /// Commits all buffered records from the open staged operation into the in-memory group-commit
+    /// buffer (zero syscalls / zero `fsync`), returning the number of records buffered (`[S2-EXIST-4]`).
+    /// Call [`Self::flush_pending_group_commit`] on a 25 ms timer or batch threshold to fsync all
+    /// accumulated batches in a single `write_all` + `sync_data()`.
+    pub fn commit_stage_buffered(&mut self) -> io::Result<usize> {
+        let staged_count = self.engine.staged_record_count();
+        let mut sink = BufferedGroupWalSink {
+            pending_batch_bytes: &mut self.pending_batch_bytes,
+            pending_batch_records: &mut self.pending_batch_records,
+            pending_batch_since: &mut self.pending_batch_since,
+            seq_offset: self.seq_offset,
+            record_count_in_call: staged_count,
+        };
+        self.engine
+            .commit_stage_into(&mut sink, false)
+            .map_err(|e| {
+                map_engine_error(e, self.engine.state(), None, &mut self.preflight_stopped)
+            })?;
+        Ok(staged_count)
     }
 
     /// Evaluates `operation` across **all** WAL records it emits using an `O(k)`
@@ -762,6 +1080,43 @@ impl PersistentLedger {
         match result {
             Ok(val) if !tainted => {
                 self.commit_stage(false)?;
+                Ok(val)
+            }
+            Ok(_) => {
+                let _ = self.abort_stage();
+                Err(io::Error::other(
+                    "nested atomic operation failed inside staged transaction",
+                ))
+            }
+            Err(e) => {
+                let _ = self.abort_stage();
+                Err(e)
+            }
+        }
+    }
+
+    /// Like [`Self::execute_atomic_operation`], but commits validated records into the in-memory
+    /// batched WAL group-commit buffer (zero syscalls / zero `fsync`) instead of issuing per-tx
+    /// disk writes (`[S2-EXIST-4]`, `[S3-05]`). Pair with [`Self::flush_pending_group_commit`].
+    pub fn execute_atomic_operation_buffered<T>(
+        &mut self,
+        operation: impl FnOnce(&mut Self) -> io::Result<T>,
+    ) -> io::Result<T> {
+        if self.engine.has_open_stage() {
+            let res = operation(self);
+            if res.is_err() {
+                self.nested_stage_tainted = true;
+            }
+            return res;
+        }
+        self.nested_stage_tainted = false;
+        self.begin_stage()?;
+        let result = operation(self);
+        let tainted = self.nested_stage_tainted;
+        self.nested_stage_tainted = false;
+        match result {
+            Ok(val) if !tainted => {
+                self.commit_stage_buffered()?;
                 Ok(val)
             }
             Ok(_) => {
@@ -827,12 +1182,16 @@ impl PersistentLedger {
         if self.engine.pending_group_record_count() <= 1 {
             let mut sink = FileWalSink {
                 wal_file: &mut self.wal_file,
+                pending_batch_bytes: &mut self.pending_batch_bytes,
+                pending_batch_records: &mut self.pending_batch_records,
+                pending_batch_since: &mut self.pending_batch_since,
+                seq_offset: self.seq_offset,
             };
             self.engine.commit_group(&mut sink).map_err(|e| {
                 map_engine_error(e, self.engine.state(), None, &mut self.preflight_stopped)
             })
         } else {
-            // H-1: Flush prior `append_nosync` frames (if any) before snapshotting `len_before`.
+            // H-1: Flush prior `append_nosync` / buffered frames before snapshotting `len_before`.
             if let Err(e) = self.flush_wal() {
                 let _ = self.engine.abort_group();
                 return Err(e);
@@ -840,6 +1199,7 @@ impl PersistentLedger {
             let mut sink = GroupPendingWalSink {
                 wal_path: &self.wal_path,
                 wal_file: &mut self.wal_file,
+                seq_offset: self.seq_offset,
             };
             self.engine.commit_group(&mut sink).map_err(|e| {
                 map_engine_error(e, self.engine.state(), None, &mut self.preflight_stopped)
@@ -850,7 +1210,7 @@ impl PersistentLedger {
     /// Appends `record` to the WAL, waits for it to reach the disk (`fsync`), and updates the
     /// materialized state.
     pub fn append(&mut self, record: WalRecord) -> io::Result<u64> {
-        let assigned_seq = self.engine.next_staged_seq();
+        let assigned_seq = rebase_seq(self.engine.next_staged_seq(), self.seq_offset)?;
         self.append_batch_internal(vec![record], true)?;
         Ok(assigned_seq)
     }
@@ -858,7 +1218,7 @@ impl PersistentLedger {
     /// Appends `record` to the OS kernel WAL buffer (`~5 us`) and updates materialized state
     /// immediately; pair with periodic `flush_wal()` for high-throughput group-commit `fsync`.
     pub fn append_nosync(&mut self, record: WalRecord) -> io::Result<u64> {
-        let assigned_seq = self.engine.next_staged_seq();
+        let assigned_seq = rebase_seq(self.engine.next_staged_seq(), self.seq_offset)?;
         self.append_batch_internal(vec![record], false)?;
         Ok(assigned_seq)
     }
@@ -874,20 +1234,128 @@ impl PersistentLedger {
         }
         let mut sink = FileWalSink {
             wal_file: &mut self.wal_file,
+            pending_batch_bytes: &mut self.pending_batch_bytes,
+            pending_batch_records: &mut self.pending_batch_records,
+            pending_batch_since: &mut self.pending_batch_since,
+            seq_offset: self.seq_offset,
         };
-        self.engine
+        let engine_seq = self
+            .engine
             .append_snapshot_record(&mut sink, record, false)
             .map_err(|e| {
                 map_engine_error(e, self.engine.state(), None, &mut self.preflight_stopped)
-            })
+            })?;
+        rebase_seq(engine_seq, self.seq_offset)
     }
 
-    /// Issues a single hardware `sync_data()` (`fsync`) if any group-commit records are buffered,
-    /// delegated to [`WalEngine::flush`].
+    /// Validates `records` atomically and appends their encoded `XCRWAL02` frames into an
+    /// in-memory group-commit batch buffer without issuing any `write()` or `fsync()` syscalls
+    /// (`[S2-EXIST-4]`, `[S3-05]`).
+    ///
+    /// Pair with [`Self::flush_pending_group_commit`] (e.g. every 25 ms or every 256 records) to
+    /// amortize one `sync_data()` across hundreds of transactions (`10,000+ TPS`), while keeping
+    /// consensus votes and epoch seals on strict synchronous [`Self::append`] / [`Self::commit_group`].
+    ///
+    /// Note: buffered frames are not durable until [`Self::flush_pending_group_commit`] (or a
+    /// subsequent synchronous append / [`Self::flush_wal`]) succeeds.
+    pub fn append_group_buffered(&mut self, records: Vec<WalRecord>) -> io::Result<usize> {
+        if records.is_empty() {
+            return Ok(0);
+        }
+        let count = records.len();
+        let hints = BatchErrorHints::from_records(self.engine.state(), &records);
+        let mut sink = BufferedGroupWalSink {
+            pending_batch_bytes: &mut self.pending_batch_bytes,
+            pending_batch_records: &mut self.pending_batch_records,
+            pending_batch_since: &mut self.pending_batch_since,
+            seq_offset: self.seq_offset,
+            record_count_in_call: count,
+        };
+        self.engine
+            .validate_and_append_batch(&mut sink, records, false)
+            .map_err(|e| {
+                map_engine_error(
+                    e,
+                    self.engine.state(),
+                    Some(&hints),
+                    &mut self.preflight_stopped,
+                )
+            })?;
+        Ok(count)
+    }
+
+    /// Writes all frames accumulated by [`Self::append_group_buffered`] /
+    /// [`Self::commit_stage_buffered`] in a single `write_all` + single `sync_data()` (`fsync`)
+    /// and returns the number of buffered records flushed (`[S2-EXIST-4]`, `[S3-05]`).
+    pub fn flush_pending_group_commit(&mut self) -> io::Result<usize> {
+        let buffered_records = self.pending_batch_records;
+        if self.pending_batch_bytes.is_empty() {
+            self.flush_wal()?;
+            return Ok(0);
+        }
+        let file = self
+            .wal_file
+            .as_mut()
+            .ok_or_else(|| io::Error::other("WAL file handle is closed"))?;
+        let len_before = file.metadata()?.len();
+        let res = file
+            .write_all(&self.pending_batch_bytes)
+            .and_then(|()| file.sync_data());
+        if let Err(e) = res {
+            let _ = file.set_len(len_before);
+            let _ = file.seek(SeekFrom::End(0));
+            return Err(e);
+        }
+        self.pending_batch_bytes.clear();
+        self.pending_batch_records = 0;
+        self.pending_batch_since = None;
+        if self.engine.unflushed_count() > 0 {
+            let _ = self.engine.flush(&mut NoopWalSink);
+        }
+        Ok(buffered_records)
+    }
+
+    /// Returns `(pending_record_count, pending_byte_len)` currently queued for the next
+    /// [`Self::flush_pending_group_commit`].
+    #[inline]
+    pub fn pending_group_commit_len(&self) -> (usize, usize) {
+        (self.pending_batch_records, self.pending_batch_bytes.len())
+    }
+
+    /// Returns `true` when buffered group-commit frames should be flushed based on record count,
+    /// byte volume, or maximum batch latency (e.g. `Duration::from_millis(25)`).
+    pub fn should_flush_pending_group_commit(
+        &self,
+        max_records: usize,
+        max_bytes: usize,
+        max_age: Duration,
+    ) -> bool {
+        if self.pending_batch_bytes.is_empty() {
+            return false;
+        }
+        if self.pending_batch_records >= max_records.max(1)
+            || self.pending_batch_bytes.len() >= max_bytes.max(1)
+        {
+            return true;
+        }
+        self.pending_batch_since
+            .is_some_and(|since| since.elapsed() >= max_age)
+    }
+
+    /// Issues a single hardware `sync_data()` (`fsync`) if any group-commit or `append_nosync`
+    /// records are buffered, delegated to [`WalEngine::flush`].
     pub fn flush_wal(&mut self) -> io::Result<()> {
+        if !self.pending_batch_bytes.is_empty() {
+            let _ = self.flush_pending_group_commit()?;
+            return Ok(());
+        }
         if self.engine.unflushed_count() > 0 {
             let mut sink = FileWalSink {
                 wal_file: &mut self.wal_file,
+                pending_batch_bytes: &mut self.pending_batch_bytes,
+                pending_batch_records: &mut self.pending_batch_records,
+                pending_batch_since: &mut self.pending_batch_since,
+                seq_offset: self.seq_offset,
             };
             self.engine.flush(&mut sink).map_err(|e| {
                 map_engine_error(e, self.engine.state(), None, &mut self.preflight_stopped)
@@ -911,6 +1379,10 @@ impl PersistentLedger {
         let hints = BatchErrorHints::from_records(self.engine.state(), &records);
         let mut sink = FileWalSink {
             wal_file: &mut self.wal_file,
+            pending_batch_bytes: &mut self.pending_batch_bytes,
+            pending_batch_records: &mut self.pending_batch_records,
+            pending_batch_since: &mut self.pending_batch_since,
+            seq_offset: self.seq_offset,
         };
         self.engine
             .validate_and_append_batch(&mut sink, records, sync_now)
@@ -922,6 +1394,261 @@ impl PersistentLedger {
                     &mut self.preflight_stopped,
                 )
             })
+    }
+
+    // ------------------------------------------------------------------------------------------ //
+    // DiskStateStore cold-state spillover, hot-set eviction & streaming sync (`[S2-EXIST-2]`)
+    // ------------------------------------------------------------------------------------------ //
+
+    /// Streams hot accounts, shielded-pool notes, and spent nullifiers in bounded `<= 512 KiB`
+    /// batches into the attached [`DiskStateStore`] (`[S2-EXIST-2]`).
+    pub fn flush_cold_state_to_disk(&mut self) -> io::Result<ColdSpillReport> {
+        let store = self.disk_state.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "DiskStateStore is not attached to PersistentLedger",
+            )
+        })?;
+        let state = self.engine.state();
+        let mut report = ColdSpillReport::default();
+        let mut batch: Vec<BatchOp> = Vec::new();
+        let mut batch_bytes = 0usize;
+
+        let flush_batch = |batch: &mut Vec<BatchOp>,
+                           batch_bytes: &mut usize,
+                           report: &mut ColdSpillReport|
+         -> io::Result<()> {
+            if batch.is_empty() {
+                return Ok(());
+            }
+            let ops = std::mem::take(batch);
+            store.try_put_batch(&ops)?;
+            *batch_bytes = 0;
+            report.batches_committed = report.batches_committed.saturating_add(1);
+            Ok(())
+        };
+
+        for (&addr, stored) in &state.accounts {
+            let k = cold_account_key(&addr).to_vec();
+            let v = encode_cold_account(addr, stored);
+            batch_bytes = batch_bytes.saturating_add(k.len() + v.len());
+            batch.push(BatchOp::Put(k, v));
+            report.accounts_written = report.accounts_written.saturating_add(1);
+            if batch_bytes >= COLD_SPILL_BATCH_TARGET_BYTES {
+                flush_batch(&mut batch, &mut batch_bytes, &mut report)?;
+            }
+        }
+
+        let base_note_idx = state.pq_pool_notes_window_start;
+        for (offset, note) in state.pq_pool_notes.iter().enumerate() {
+            let global_idx = base_note_idx.saturating_add(offset as u64);
+            let k = cold_pq_note_key(global_idx).to_vec();
+            let v = note.clone();
+            batch_bytes = batch_bytes.saturating_add(k.len() + v.len());
+            batch.push(BatchOp::Put(k, v));
+            report.pq_notes_written = report.pq_notes_written.saturating_add(1);
+            if batch_bytes >= COLD_SPILL_BATCH_TARGET_BYTES {
+                flush_batch(&mut batch, &mut batch_bytes, &mut report)?;
+            }
+        }
+
+        for nf in &state.spent_nullifiers {
+            let k = cold_nullifier_key(nf).to_vec();
+            batch_bytes = batch_bytes.saturating_add(k.len());
+            batch.push(BatchOp::Put(k, Vec::new()));
+            report.nullifiers_written = report.nullifiers_written.saturating_add(1);
+            if batch_bytes >= COLD_SPILL_BATCH_TARGET_BYTES {
+                flush_batch(&mut batch, &mut batch_bytes, &mut report)?;
+            }
+        }
+
+        flush_batch(&mut batch, &mut batch_bytes, &mut report)?;
+        Ok(report)
+    }
+
+    /// Durably spills the coldest non-pinned accounts into the attached [`DiskStateStore`] and
+    /// evicts them from hot `LedgerState::accounts` RAM until at most `max_hot_accounts` (plus any
+    /// `pinned` addresses) remain in RAM (`[S2-EXIST-2]`).
+    ///
+    /// Preserves `state_merkle_root()` and `accounts_total_bits` bit-for-bit because `state_tree`
+    /// and incremental balance totals remain exact. Call [`Self::promote_cold_account`] before
+    /// executing a state mutation against a cold address.
+    pub fn evict_cold_accounts_keeping_hot(
+        &mut self,
+        max_hot_accounts: usize,
+        pinned: &BTreeSet<Address>,
+    ) -> io::Result<usize> {
+        let store = self
+            .disk_state
+            .as_ref()
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "DiskStateStore is not attached to PersistentLedger",
+                )
+            })?
+            .clone();
+        let current_len = self.engine.state().accounts.len();
+        if current_len <= max_hot_accounts {
+            return Ok(0);
+        }
+        let target_evict = current_len.saturating_sub(max_hot_accounts);
+        let mut candidates: Vec<(u64, u64, Address)> = self
+            .engine
+            .state()
+            .accounts
+            .iter()
+            .filter(|(addr, _)| !pinned.contains(*addr))
+            .map(|(&addr, acct)| (acct.state.current_day, acct.state.nonce, addr))
+            .collect();
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+        candidates.sort_unstable();
+        candidates.truncate(target_evict);
+
+        let mut batch: Vec<BatchOp> = Vec::new();
+        let mut batch_bytes = 0usize;
+        let mut evicted_addrs: Vec<Address> = Vec::with_capacity(candidates.len());
+        for (_, _, addr) in candidates {
+            if let Some(stored) = self.engine.state().accounts.get(&addr) {
+                let k = cold_account_key(&addr).to_vec();
+                let v = encode_cold_account(addr, stored);
+                batch_bytes = batch_bytes.saturating_add(k.len() + v.len());
+                batch.push(BatchOp::Put(k, v));
+                evicted_addrs.push(addr);
+                if batch_bytes >= COLD_SPILL_BATCH_TARGET_BYTES {
+                    let ops = std::mem::take(&mut batch);
+                    store.try_put_batch(&ops)?;
+                    batch_bytes = 0;
+                }
+            }
+        }
+        if !batch.is_empty() {
+            store.try_put_batch(&batch)?;
+        }
+
+        // Only remove from hot RAM AFTER every evicted account is durably persisted in `DiskStateStore`.
+        let accounts = &mut self.engine.state_mut().accounts;
+        let mut evicted = 0usize;
+        for addr in evicted_addrs {
+            if accounts.remove(&addr).is_some() {
+                evicted += 1;
+            }
+        }
+        if evicted > 0 {
+            self.has_cold_evicted_accounts = true;
+        }
+        Ok(evicted)
+    }
+
+    /// Reads `address` from hot RAM if resident, falling back to `O(log B)` V2 SSTable lookup in
+    /// the attached [`DiskStateStore`] (`[S2-EXIST-2]`).
+    pub fn load_account_cold_or_hot(&self, address: &Address) -> io::Result<Option<StoredAccount>> {
+        if let Some(hot) = self.engine.state().accounts.get(address) {
+            return Ok(Some(hot.clone()));
+        }
+        let Some(store) = self.disk_state.as_ref() else {
+            return Ok(None);
+        };
+        let key = cold_account_key(address);
+        let Some(raw) = store.try_get(&key)? else {
+            return Ok(None);
+        };
+        let (decoded_addr, stored) = decode_cold_account(&raw)?;
+        if decoded_addr != *address {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "cold account address mismatch in DiskStateStore",
+            ));
+        }
+        Ok(Some(stored))
+    }
+
+    /// Promotes a cold-evicted account from [`DiskStateStore`] back into hot `LedgerState::accounts`
+    /// RAM so subsequent mutations see it with zero change to `accounts_total_bits` or
+    /// `state_merkle_root()`. Returns `Ok(true)` if promoted from disk, `Ok(false)` if already hot
+    /// or nonexistent.
+    pub fn promote_cold_account(&mut self, address: &Address) -> io::Result<bool> {
+        if self.engine.state().accounts.contains_key(address) {
+            return Ok(false);
+        }
+        let Some(stored) = self.load_account_cold_or_hot(address)? else {
+            return Ok(false);
+        };
+        self.engine.state_mut().accounts.insert(*address, stored);
+        Ok(true)
+    }
+
+    /// Convenience batch variant of [`Self::promote_cold_account`], returning the count of
+    /// addresses promoted from disk.
+    pub fn promote_cold_accounts(&mut self, addresses: &[Address]) -> io::Result<usize> {
+        let mut promoted = 0usize;
+        for addr in addresses {
+            if self.promote_cold_account(addr)? {
+                promoted += 1;
+            }
+        }
+        Ok(promoted)
+    }
+
+    /// Reads shielded-pool note `global_index` from hot RAM if inside the retained window,
+    /// otherwise falls back to the attached [`DiskStateStore`] (`[S2-EXIST-2]`).
+    pub fn load_pq_pool_note_cold_or_hot(&self, global_index: u64) -> io::Result<Option<Vec<u8>>> {
+        let state = self.engine.state();
+        if let Some(rel) = global_index.checked_sub(state.pq_pool_notes_window_start)
+            && let Some(hot) = state.pq_pool_notes.get(rel as usize)
+        {
+            return Ok(Some(hot.clone()));
+        }
+        let Some(store) = self.disk_state.as_ref() else {
+            return Ok(None);
+        };
+        let key = cold_pq_note_key(global_index);
+        store.try_get(&key)
+    }
+
+    /// Streams a bounded sorted key-value page directly from the attached [`DiskStateStore`] in
+    /// `O(limit)` RAM (`[S2-EXIST-2]`).
+    pub fn snapshot_range_stream(
+        &self,
+        start_key: Option<&[u8]>,
+        end_key_exclusive: Option<&[u8]>,
+        limit: usize,
+    ) -> io::Result<DiskRangePage> {
+        let store = self.disk_state.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "DiskStateStore is not attached to PersistentLedger",
+            )
+        })?;
+        store.scan_range_stream(start_key, end_key_exclusive, limit)
+    }
+
+    /// Streams verified state-sync `(key, value)` records straight into a staged V2 SSTable inside
+    /// the attached [`DiskStateStore`] in `O(1)` RAM (`[S2-EXIST-2]`).
+    pub fn stage_verified_sync_records<I, K, V>(
+        &self,
+        staging_id: u64,
+        sorted_records: I,
+    ) -> io::Result<Option<StagedSstInfo>>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<[u8]>,
+        V: AsRef<[u8]>,
+    {
+        let store = self.disk_state.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "DiskStateStore is not attached to PersistentLedger",
+            )
+        })?;
+        store.write_verified_sync_chunk_to_staging_sst(
+            staging_id,
+            sorted_records
+                .into_iter()
+                .map(|(k, v)| (k.as_ref().to_vec(), v.as_ref().to_vec())),
+        )
     }
 }
 

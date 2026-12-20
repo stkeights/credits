@@ -44,9 +44,12 @@
 
 use std::io;
 use xcr_consensus::ProtocolRules;
+use xcr_contracts::restricted_keys::AgentQuotaPolicy;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
-use xcr_primitives::ChainDomain;
+use xcr_primitives::{Address, Amount, ChainDomain};
 use xcr_wal_store::PersistentLedger;
+
+pub use xcr_state_transition::restricted_keys::agent_quota_spend_digest;
 
 /// Whether `req` is a restricted-key request.
 pub fn is_restricted_key_request(req: &NodeRpcRequest) -> bool {
@@ -78,4 +81,87 @@ pub fn execute_restricted_keys_rpc_at(
         rules,
         now_unix,
     )
+}
+
+/// Executes an autonomous AI-agent spend guarded by [`AgentQuotaPolicy`] (`[E-07]`) under
+/// release-enforced bit-for-bit monetary conservation, returning
+/// `(response, mutated, updated_epoch_spent_bits)`.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_agent_quota_spend_tracked(
+    chain: &ChainDomain,
+    owner: &Address,
+    policy: &AgentQuotaPolicy,
+    epoch_spent_bits: u128,
+    recipient: &Address,
+    amount: Amount,
+    fee: Amount,
+    epoch: u64,
+    salt: &[u8; 16],
+    agent_signature_bytes: &[u8],
+    ledger: &mut PersistentLedger,
+    unsettled_fee_bits: &mut i128,
+    rules: &ProtocolRules,
+    now_unix: u64,
+) -> io::Result<(NodeRpcResponse, bool, Option<u128>)> {
+    let (mut resp, mutated, next_spent) =
+        crate::conserving(ledger, unsettled_fee_bits, |ledger, unsettled_fee_bits| {
+            let ctx = xcr_state_transition::Ctx::new(rules, now_unix);
+            let (outcome, next_spent) =
+                xcr_state_transition::restricted_keys::execute_agent_quota_spend_tracked(
+                    chain,
+                    owner,
+                    policy,
+                    epoch_spent_bits,
+                    recipient,
+                    amount,
+                    fee,
+                    epoch,
+                    salt,
+                    agent_signature_bytes,
+                    ledger,
+                    &ctx,
+                );
+            let (resp, mutated) =
+                crate::contracts::write_outcome(ledger, unsettled_fee_bits, outcome)?;
+            Ok((resp, mutated, next_spent))
+        })?;
+    crate::refresh_receipt_state_root(&mut resp, mutated, ledger);
+    Ok((resp, mutated, next_spent))
+}
+
+/// Convenience wrapper over [`execute_agent_quota_spend_tracked`] returning `(response, mutated)`.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_agent_quota_spend(
+    chain: &ChainDomain,
+    owner: &Address,
+    policy: &AgentQuotaPolicy,
+    epoch_spent_bits: u128,
+    recipient: &Address,
+    amount: Amount,
+    fee: Amount,
+    epoch: u64,
+    salt: &[u8; 16],
+    agent_signature_bytes: &[u8],
+    ledger: &mut PersistentLedger,
+    unsettled_fee_bits: &mut i128,
+    rules: &ProtocolRules,
+    now_unix: u64,
+) -> io::Result<(NodeRpcResponse, bool)> {
+    let (resp, mutated, _) = execute_agent_quota_spend_tracked(
+        chain,
+        owner,
+        policy,
+        epoch_spent_bits,
+        recipient,
+        amount,
+        fee,
+        epoch,
+        salt,
+        agent_signature_bytes,
+        ledger,
+        unsettled_fee_bits,
+        rules,
+        now_unix,
+    )?;
+    Ok((resp, mutated))
 }

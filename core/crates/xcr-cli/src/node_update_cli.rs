@@ -471,9 +471,37 @@ pub fn cli_node_release_sign_verified(
     rollout_window_epochs: u64,
     notes: &str,
 ) -> io::Result<SignedNodeReleaseSummary> {
+    cli_node_release_sign_verified_with_scheme(
+        wallet_path,
+        xcr_crypto::SignatureScheme::HybridSchnorr25519MlDsa65,
+        snapshots,
+        version,
+        build_number,
+        protocol_version,
+        required_by_epoch,
+        rollout_window_epochs,
+        notes,
+    )
+}
+
+/// Agile post-quantum variant of [`cli_node_release_sign_verified`] supporting `SLH-DSA-256s`
+/// (`0x07`), `HybridMlDsa87`, `SlhDsa`, and `HybridSchnorr25519MlDsa65`.
+#[allow(clippy::too_many_arguments)]
+pub fn cli_node_release_sign_verified_with_scheme(
+    wallet_path: &WalletFile,
+    scheme: xcr_crypto::SignatureScheme,
+    snapshots: &[VerifiedReleaseBinary],
+    version: &str,
+    build_number: u64,
+    protocol_version: u16,
+    required_by_epoch: Option<u64>,
+    rollout_window_epochs: u64,
+    notes: &str,
+) -> io::Result<SignedNodeReleaseSummary> {
     let mut seed = crate::release_cli::load_release_seed(wallet_path)?;
-    let res = cli_node_release_sign_verified_with_seed(
+    let res = cli_node_release_sign_verified_with_seed_and_scheme(
         &seed,
+        scheme,
         snapshots,
         version,
         build_number,
@@ -498,6 +526,32 @@ pub fn cli_node_release_sign_verified_with_seed(
     rollout_window_epochs: u64,
     notes: &str,
 ) -> io::Result<SignedNodeReleaseSummary> {
+    cli_node_release_sign_verified_with_seed_and_scheme(
+        seed,
+        xcr_crypto::SignatureScheme::HybridSchnorr25519MlDsa65,
+        snapshots,
+        version,
+        build_number,
+        protocol_version,
+        required_by_epoch,
+        rollout_window_epochs,
+        notes,
+    )
+}
+
+/// In-memory seed + agile scheme variant of [`cli_node_release_sign_verified`].
+#[allow(clippy::too_many_arguments)]
+pub fn cli_node_release_sign_verified_with_seed_and_scheme(
+    seed: &[u8; 32],
+    scheme: xcr_crypto::SignatureScheme,
+    snapshots: &[VerifiedReleaseBinary],
+    version: &str,
+    build_number: u64,
+    protocol_version: u16,
+    required_by_epoch: Option<u64>,
+    rollout_window_epochs: u64,
+    notes: &str,
+) -> io::Result<SignedNodeReleaseSummary> {
     if !xcr_sdk::is_current_seed(seed) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -510,17 +564,42 @@ pub fn cli_node_release_sign_verified_with_seed(
     } else {
         protocol_version
     };
-    let (manifest, authority) = NodeReleaseManifest::sign(
-        seed,
-        version,
-        build_number,
-        proto_ver,
-        xcr_consensus::PRACTICE_NETWORK_RUN,
-        required_by_epoch,
-        rollout_window_epochs,
-        notes,
-        artifacts,
-    )
+    let (manifest, authority) = match scheme {
+        xcr_crypto::SignatureScheme::HybridSchnorr25519MlDsa65 => NodeReleaseManifest::sign(
+            seed,
+            version,
+            build_number,
+            proto_ver,
+            xcr_consensus::PRACTICE_NETWORK_RUN,
+            required_by_epoch,
+            rollout_window_epochs,
+            notes,
+            artifacts,
+        ),
+        xcr_crypto::SignatureScheme::SlhDsa256s => NodeReleaseManifest::sign_slh_dsa_256s(
+            seed,
+            version,
+            build_number,
+            proto_ver,
+            xcr_consensus::PRACTICE_NETWORK_RUN,
+            required_by_epoch,
+            rollout_window_epochs,
+            notes,
+            artifacts,
+        ),
+        other => NodeReleaseManifest::sign_with_scheme(
+            seed,
+            other,
+            version,
+            build_number,
+            proto_ver,
+            xcr_consensus::PRACTICE_NETWORK_RUN,
+            required_by_epoch,
+            rollout_window_epochs,
+            notes,
+            artifacts,
+        ),
+    }
     .ok_or_else(|| io::Error::other("failed signing NodeReleaseManifest"))?;
 
     if !manifest.verify_signatures(&authority) {

@@ -49,20 +49,206 @@ use std::path::Path;
 
 use xcr_consensus::ProtocolRules;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
-use xcr_primitives::{Address, ChainDomain};
+use xcr_primitives::{Address, ChainDomain, Hash32};
+use xcr_stark::StarkParams;
+use xcr_stark_circuits::pool::{
+    NoteFrontier, NoteTree, TREE_DEPTH, digest_bytes, digest_from_bytes, global_position,
+};
 use xcr_state_transition::pq_pool::CorruptFrontier;
 use xcr_wal_store::PersistentLedger;
+use xcr_wire_protocol::rpc::{MAX_POOL_WITNESS_POSITIONS, PoolWitnessWire};
+
+pub use xcr_state_transition::pq_pool::{
+    decode_emergency_exit_payload, emergency_exit_binding, encode_emergency_exit_payload,
+    era_migration_revival_binding,
+};
 
 use crate::StealthAnnouncement;
 use crate::inheritance::apply_estate_cascade_output;
 
 // For the tests, which `use super::*`.
 #[cfg(test)]
-use xcr_primitives::{Amount, Hash32};
+use xcr_primitives::Amount;
 #[cfg(test)]
 use xcr_stark_circuits::pool_tx::PoolTx;
 #[cfg(test)]
 use xcr_wal_store::WalRecord;
+
+/// Returns `true` when `req` is handled by the quantum-safe shielded pool executor.
+pub fn is_pq_pool_request(req: &NodeRpcRequest) -> bool {
+    matches!(
+        req,
+        NodeRpcRequest::PqPoolTransact { .. }
+            | NodeRpcRequest::GetPqPoolNotes { .. }
+            | NodeRpcRequest::CheckPqNullifiers { .. }
+            | NodeRpcRequest::GetPoolWitnesses { .. }
+            | NodeRpcRequest::SubmitEraMigrationRevival { .. }
+            | NodeRpcRequest::SubmitEmergencyPoolExit { .. }
+    )
+}
+
+/// Builds a [`NodeRpcResponse::PoolWitnesses`] reply (`[S5-E2]`) containing `O(log N)` Merkle
+/// authentication paths for up to [`MAX_POOL_WITNESS_POSITIONS`] requested note positions in
+/// `era` (defaulting to `ledger.pq_pool_active_era`), reading notes transparently from hot RAM
+/// and/or an attached [`xcr_wal_store::DiskStateStore`].
+pub fn build_pool_witnesses_response(
+    ledger: &PersistentLedger,
+    positions: &[u64],
+    era: Option<u32>,
+) -> io::Result<NodeRpcResponse> {
+    if positions.len() > MAX_POOL_WITNESS_POSITIONS {
+        return Ok(NodeRpcResponse::Error(format!(
+            "GetPoolWitnesses exceeds maximum {} positions per request",
+            MAX_POOL_WITNESS_POSITIONS
+        )));
+    }
+    let target_era = era.unwrap_or(ledger.pq_pool_active_era);
+    let total_notes = ledger.pq_pool_total_notes;
+    if target_era > ledger.pq_pool_active_era {
+        return Ok(NodeRpcResponse::PoolWitnesses {
+            era: target_era,
+            root: [0u8; 32],
+            total_notes,
+            witnesses: Vec::new(),
+        });
+    }
+
+    let era_cap = 1u64 << TREE_DEPTH;
+    let era_base = global_position(target_era, 0);
+    let (era_root, era_note_count) = if target_era == ledger.pq_pool_active_era {
+        let frontier = if ledger.pq_pool_frontier.is_empty() {
+            NoteFrontier::default()
+        } else {
+            NoteFrontier::from_bytes(&ledger.pq_pool_frontier)
+                .ok_or_else(|| corrupt(CorruptFrontier))?
+        };
+        (digest_bytes(&frontier.root()), frontier.len())
+    } else {
+        let root = ledger
+            .retired_era_note_roots
+            .get(&target_era)
+            .copied()
+            .unwrap_or([0u8; 32]);
+        (root, era_cap.min(total_notes.saturating_sub(era_base)))
+    };
+
+    if positions.is_empty() || era_note_count == 0 {
+        return Ok(NodeRpcResponse::PoolWitnesses {
+            era: target_era,
+            root: era_root,
+            total_notes,
+            witnesses: Vec::new(),
+        });
+    }
+
+    // Reconstruct the target era's `NoteTree` from available hot + disk-backed note commitments.
+    let mut tree = NoteTree::new();
+    let mut leaf_cms: Vec<Hash32> = Vec::with_capacity(era_note_count as usize);
+    for local_idx in 0..era_note_count {
+        let global_idx = era_base.saturating_add(local_idx);
+        let Some(raw_note) = ledger.load_pq_pool_note_cold_or_hot(global_idx)? else {
+            // Historical notes before the retained window are not locally available on disk;
+            // return verified root/total_notes with empty witnesses rather than fabricating paths.
+            return Ok(NodeRpcResponse::PoolWitnesses {
+                era: target_era,
+                root: era_root,
+                total_notes,
+                witnesses: Vec::new(),
+            });
+        };
+        let Some(cm_slice) = raw_note.get(..32) else {
+            return Err(corrupt(CorruptFrontier));
+        };
+        let cm = digest_from_bytes(cm_slice).ok_or_else(|| corrupt(CorruptFrontier))?;
+        tree.append(cm).map_err(|_| corrupt(CorruptFrontier))?;
+        leaf_cms.push(Hash32::from_bytes(digest_bytes(&cm)));
+    }
+
+    let computed_root = digest_bytes(&tree.root());
+    let mut witnesses: Vec<PoolWitnessWire> = Vec::with_capacity(positions.len());
+    for &pos in positions {
+        // Accept either global position (`(era << 32) | local`) or era-local position when in range.
+        let local_pos = if let Some(rel) = pos.checked_sub(era_base)
+            && rel < era_note_count
+        {
+            rel
+        } else if target_era == 0 && pos < era_note_count {
+            pos
+        } else {
+            continue;
+        };
+        if let Some(path) = tree.path(local_pos) {
+            let siblings: Vec<Hash32> = path
+                .iter()
+                .map(|d| Hash32::from_bytes(digest_bytes(d)))
+                .collect();
+            let leaf_cm = leaf_cms[local_pos as usize];
+            witnesses.push((
+                global_position(target_era, local_pos as u32),
+                leaf_cm,
+                siblings,
+            ));
+        }
+    }
+
+    let root = if era_root == [0u8; 32] {
+        computed_root
+    } else {
+        era_root
+    };
+    Ok(NodeRpcResponse::PoolWitnesses {
+        era: target_era,
+        root,
+        total_notes,
+        witnesses,
+    })
+}
+
+/// Executes [`NodeRpcRequest::SubmitEraMigrationRevival`] (`[E-05]`) under release-enforced
+/// bit-for-bit monetary conservation.
+pub fn execute_era_migration_revival(
+    chain: &ChainDomain,
+    req: &NodeRpcRequest,
+    ledger: &mut PersistentLedger,
+    unsettled_fee_bits: &mut i128,
+    rules: &ProtocolRules,
+) -> io::Result<(NodeRpcResponse, bool)> {
+    let (mut resp, mutated) =
+        crate::conserving(ledger, unsettled_fee_bits, |ledger, unsettled_fee_bits| {
+            let ctx = xcr_state_transition::Ctx::new(rules, 0);
+            let outcome = xcr_state_transition::pq_pool::submit_era_migration_revival(
+                chain, req, ledger, &ctx,
+            )
+            .map_err(corrupt)?;
+            crate::contracts::write_outcome(ledger, unsettled_fee_bits, outcome)
+        })?;
+    crate::refresh_receipt_state_root(&mut resp, mutated, ledger);
+    Ok((resp, mutated))
+}
+
+/// Executes [`NodeRpcRequest::SubmitEmergencyPoolExit`] (`[E-06]`) under release-enforced
+/// bit-for-bit monetary conservation, optionally overriding the Suite-`0x03` `StarkParams` (pass
+/// `None` for canonical production verification).
+pub fn execute_emergency_pool_exit(
+    chain: &ChainDomain,
+    req: &NodeRpcRequest,
+    ledger: &mut PersistentLedger,
+    unsettled_fee_bits: &mut i128,
+    rules: &ProtocolRules,
+    params: Option<&StarkParams>,
+) -> io::Result<(NodeRpcResponse, bool)> {
+    let (mut resp, mutated) =
+        crate::conserving(ledger, unsettled_fee_bits, |ledger, unsettled_fee_bits| {
+            let ctx = xcr_state_transition::Ctx::new(rules, 0);
+            let outcome = xcr_state_transition::pq_pool::submit_emergency_pool_exit_with_params(
+                chain, req, ledger, &ctx, params,
+            )
+            .map_err(corrupt)?;
+            crate::contracts::write_outcome(ledger, unsettled_fee_bits, outcome)
+        })?;
+    crate::refresh_receipt_state_root(&mut resp, mutated, ledger);
+    Ok((resp, mutated))
+}
 
 fn corrupt(_: CorruptFrontier) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, CorruptFrontier::MESSAGE)
@@ -158,6 +344,20 @@ fn execute_pq_pool_rpc_full_unchecked(
         ),
         NodeRpcRequest::CheckPqNullifiers { nullifiers } => (
             xcr_state_transition::pq_pool::nullifier_status(nullifiers, ledger),
+            None,
+        ),
+        NodeRpcRequest::GetPoolWitnesses { positions, era } => {
+            let resp = build_pool_witnesses_response(ledger, positions, *era)?;
+            return Ok(Some((resp, false, Vec::new())));
+        }
+        NodeRpcRequest::SubmitEraMigrationRevival { .. } => (
+            xcr_state_transition::pq_pool::submit_era_migration_revival(chain, req, ledger, ctx)
+                .map_err(corrupt)?,
+            None,
+        ),
+        NodeRpcRequest::SubmitEmergencyPoolExit { .. } => (
+            xcr_state_transition::pq_pool::submit_emergency_pool_exit(chain, req, ledger, ctx)
+                .map_err(corrupt)?,
             None,
         ),
         _ => return Ok(None),

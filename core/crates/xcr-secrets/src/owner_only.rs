@@ -652,6 +652,40 @@ pub fn read_owner_only_file_capped(path: &Path, max_bytes: usize) -> io::Result<
 }
 
 #[cfg(unix)]
+pub(crate) fn open_private_file_ro(path: &Path) -> io::Result<File> {
+    open_private_file(path)
+}
+
+#[cfg(unix)]
+pub(crate) fn open_private_file_rw(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let seen = fs::symlink_metadata(path)?;
+    if seen.file_type().is_symlink() || !seen.file_type().is_file() {
+        return Err(refuse(path, "is not a regular file"));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true);
+    if let Some(flags) = unix_private_open_flags() {
+        opts.custom_flags(flags);
+    }
+    let f = opts.open(path)?;
+    let opened = f.metadata()?;
+    if !opened.file_type().is_file() {
+        return Err(refuse(path, "is not a regular file"));
+    }
+    if (opened.dev(), opened.ino()) != (seen.dev(), seen.ino()) {
+        return Err(refuse(path, "changed while it was being opened"));
+    }
+    if opened.uid() != current_uid()? {
+        return Err(refuse(path, "belongs to another user"));
+    }
+    if opened.permissions().mode() & 0o077 != 0 {
+        return Err(refuse(path, "is open to other users"));
+    }
+    Ok(f)
+}
+
+#[cfg(unix)]
 fn open_private_file(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     let seen = fs::symlink_metadata(path)?;
@@ -683,6 +717,31 @@ fn open_private_file(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(windows)]
+pub(crate) fn open_private_file_ro(path: &Path) -> io::Result<File> {
+    open_private_file(path)
+}
+
+#[cfg(windows)]
+pub(crate) fn open_private_file_rw(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(windows_acl::FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    if !f.metadata()?.file_type().is_file() {
+        return Err(refuse(path, "is not a regular file"));
+    }
+    if !windows_acl::is_owner_only(&f)? {
+        return Err(refuse(
+            path,
+            "is open to other users or belongs to another user",
+        ));
+    }
+    Ok(f)
+}
+
+#[cfg(windows)]
 fn open_private_file(path: &Path) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
     // Opens a link itself rather than what it points to, so it is seen and refused below.
@@ -700,6 +759,16 @@ fn open_private_file(path: &Path) -> io::Result<File> {
         ));
     }
     Ok(f)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn open_private_file_ro(path: &Path) -> io::Result<File> {
+    open_private_file(path)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn open_private_file_rw(path: &Path) -> io::Result<File> {
+    open_private_file(path)
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -752,15 +821,50 @@ fn meta_is_owner_only(_path: &Path, _meta: &fs::Metadata) -> io::Result<bool> {
     Ok(false)
 }
 
-/// This process's effective user id. The standard library has no call for it, but a pipe is
-/// owned by the user who creates it, and its owner can be read like a file's.
+/// Parses the effective UID (second column of the `Uid:` line) from Linux `/proc/self/status`.
+#[allow(dead_code)]
+fn parse_proc_status_euid(status: &str) -> Option<u32> {
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            let mut cols = rest.split_whitespace();
+            let _real = cols.next()?;
+            let effective = cols.next()?;
+            return effective.parse::<u32>().ok();
+        }
+    }
+    None
+}
+
+/// Resolves this process's effective user id once without `unsafe`: reads Linux
+/// `/proc/self/status` when available (zero pipe FDs), falling back to a single `io::pipe()`
+/// metadata query on other Unix platforms.
 #[cfg(unix)]
-fn current_uid() -> io::Result<u32> {
+fn resolve_current_uid() -> io::Result<u32> {
+    #[cfg(target_os = "linux")]
+    if let Ok(status) = fs::read_to_string("/proc/self/status")
+        && let Some(euid) = parse_proc_status_euid(&status)
+    {
+        return Ok(euid);
+    }
     use std::os::unix::fs::MetadataExt;
     let (reader, _writer) = io::pipe()?;
     Ok(File::from(std::os::fd::OwnedFd::from(reader))
         .metadata()?
         .uid())
+}
+
+/// This process's effective user id, cached for the lifetime of the process (`[S5-M3]`) so
+/// repeated owner-only file checks never churn OS pipe FDs or hit `EMFILE` under tight
+/// `RLIMIT_NOFILE`.
+#[cfg(unix)]
+fn current_uid() -> io::Result<u32> {
+    static CACHED_UID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    if let Some(&uid) = CACHED_UID.get() {
+        return Ok(uid);
+    }
+    let uid = resolve_current_uid()?;
+    let _ = CACHED_UID.set(uid);
+    Ok(uid)
 }
 
 #[cfg(test)]
@@ -933,6 +1037,15 @@ mod tests {
         let err = open_or_create_lock_file(&dir).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_proc_status_euid_extracts_effective_uid() {
+        let sample = "Name:\txcr-node\nUmask:\t0077\nState:\tR (running)\nUid:\t1000\t1001\t1001\t1001\nGid:\t1000\t1000\t1000\t1000\n";
+        assert_eq!(parse_proc_status_euid(sample), Some(1001));
+        assert_eq!(parse_proc_status_euid("Uid:\t0\t0\t0\t0\n"), Some(0));
+        assert_eq!(parse_proc_status_euid("Uid:\t1000\n"), None);
+        assert_eq!(parse_proc_status_euid("NoUidLineHere\n"), None);
     }
 
     /// `unsafe` is denied in this crate and allowed only on the Windows module: nothing else may

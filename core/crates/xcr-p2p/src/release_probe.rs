@@ -261,7 +261,7 @@ fn dht_table() -> Result<(), String> {
         }
     }
     decision(
-        "xcr-p2p.dht a public /16 was not capped at two peers",
+        "xcr-p2p.dht a public /24 was not capped at two peers",
         same_range == MAX_PUBLIC_PEERS_PER_RANGE_PER_BUCKET,
     )?;
     let mut other = [0u8; 32];
@@ -277,14 +277,14 @@ fn dht_table() -> Result<(), String> {
         public.upsert_peer(diverse.clone()),
     )?;
     let mut hijack = diverse;
-    hijack.socket_addr = sock("203.0.9.9:9501");
+    hijack.socket_addr = sock("203.0.1.99:9501");
     decision(
-        "xcr-p2p.dht a peer was allowed to move into a full /16",
+        "xcr-p2p.dht a peer was allowed to move into a full /24",
         !public.upsert_peer(hijack.clone()),
     )?;
-    hijack.socket_addr = sock("[::ffff:203.0.8.8]:9501");
+    hijack.socket_addr = sock("[::ffff:203.0.1.88]:9501");
     decision(
-        "xcr-p2p.dht an IPv4-mapped address slipped into a full /16",
+        "xcr-p2p.dht an IPv4-mapped address slipped into a full /24",
         !public.upsert_peer(hijack),
     )?;
 

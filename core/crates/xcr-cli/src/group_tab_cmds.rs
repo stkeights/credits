@@ -45,16 +45,17 @@ use xcr_cli::group_tabs::{
     export_tab, group_tab_book_path, import_codes, invite_code, join_group, list_tabs,
     read_code_argument, settle_tab, settlement_fee, view_tab,
 };
-use xcr_cli::load_wallet_seed;
 use xcr_primitives::Amount;
 use xcr_sdk::group_tabs::{Group, Recorded, SettlementMethod, SignedExpense};
 
 use super::{CliOpts, clean_term, fail};
+use crate::session::UnlockedWalletHandle;
 
-fn open(opts: &CliOpts) -> ([u8; 32], std::path::PathBuf) {
-    let seed = load_wallet_seed(&opts.wallet_path)
+fn open(opts: &CliOpts) -> (UnlockedWalletHandle, std::path::PathBuf) {
+    let unlocked = opts
+        .unlock_wallet()
         .unwrap_or_else(|e| fail(&format!("could not open the wallet: {e}")));
-    (seed, group_tab_book_path(&opts.wallet_path))
+    (unlocked, group_tab_book_path(&opts.wallet_path))
 }
 
 /// The name this wallet goes by in a group: `--as`, or its short address.
@@ -114,9 +115,10 @@ fn print_group(group: &Group) {
 
 /// `xcr-cli group-tab-create --name <group name> [--as <your name>]`.
 pub(crate) fn cmd_group_tab_create(opts: &CliOpts) {
-    let (seed, book) = open(opts);
-    let name = my_name(opts, &seed);
-    match create_group(&book, &seed, &opts.group_name, &name, opts.now_unix) {
+    let (unlocked, book) = open(opts);
+    let seed = unlocked.network_seed();
+    let name = my_name(opts, seed);
+    match create_group(&book, seed, &opts.group_name, &name, opts.now_unix) {
         Ok(group) => {
             print_group(&group);
             emit(opts, "Invitation", &[group.to_invite()]);
@@ -130,11 +132,12 @@ pub(crate) fn cmd_group_tab_create(opts: &CliOpts) {
 
 /// `xcr-cli group-tab-join --code <invitation|@file> [--as <your name>]`.
 pub(crate) fn cmd_group_tab_join(opts: &CliOpts) {
-    let (seed, book) = open(opts);
-    let name = my_name(opts, &seed);
+    let (unlocked, book) = open(opts);
+    let seed = unlocked.network_seed();
+    let name = my_name(opts, seed);
     let code = read_code_argument(&opts.code_arg)
         .unwrap_or_else(|e| fail(&format!("could not read --code: {e}")));
-    match join_group(&book, &seed, &code, &name) {
+    match join_group(&book, seed, &code, &name) {
         Ok((group, _)) => {
             print_group(&group);
             emit(opts, "Invitation", &[group.to_invite()]);
@@ -148,8 +151,8 @@ pub(crate) fn cmd_group_tab_join(opts: &CliOpts) {
 
 /// `xcr-cli group-tab-invite [--group <name|id>]`.
 pub(crate) fn cmd_group_tab_invite(opts: &CliOpts) {
-    let (seed, book) = open(opts);
-    match invite_code(&book, &seed, &opts.group_arg) {
+    let (unlocked, book) = open(opts);
+    match invite_code(&book, unlocked.network_seed(), &opts.group_arg) {
         Ok(code) => emit(opts, "Invitation", &[code]),
         Err(e) => fail(&format!("group-tab-invite failed: {e}")),
     }
@@ -157,9 +160,9 @@ pub(crate) fn cmd_group_tab_invite(opts: &CliOpts) {
 
 /// `xcr-cli group-tab-list`.
 pub(crate) fn cmd_group_tab_list(opts: &CliOpts) {
-    let (seed, book) = open(opts);
-    let tabs =
-        list_tabs(&book, &seed).unwrap_or_else(|e| fail(&format!("group-tab-list failed: {e}")));
+    let (unlocked, book) = open(opts);
+    let tabs = list_tabs(&book, unlocked.network_seed())
+        .unwrap_or_else(|e| fail(&format!("group-tab-list failed: {e}")));
     if tabs.is_empty() {
         println!("No groups yet. Start one with: xcr-cli group-tab-create --name <group name>");
     }
@@ -179,13 +182,14 @@ pub(crate) fn cmd_group_tab_list(opts: &CliOpts) {
 /// `--split` is `all` (the default: equally among every member), `name,name` (equally among
 /// those listed) or `name:amount,name:amount` (explicit shares that add up to the amount).
 pub(crate) fn cmd_group_tab_add(opts: &CliOpts) {
-    let (seed, book) = open(opts);
+    let (unlocked, book) = open(opts);
+    let seed = unlocked.network_seed();
     let amount = opts
         .amount_override
         .unwrap_or_else(|| fail("group-tab-add needs --amount <XCR>"));
     match add_expense(
         &book,
-        &seed,
+        seed,
         &opts.group_arg,
         amount,
         &opts.split_arg,
@@ -195,7 +199,7 @@ pub(crate) fn cmd_group_tab_add(opts: &CliOpts) {
         Ok(entry) => {
             println!("Entry ID       : {}", entry.id());
             println!("Paid           : {}", amount.format_display());
-            print_waiting(opts, &seed, &entry);
+            print_waiting(opts, seed, &entry);
             emit(opts, "Entry", &[entry.to_code()]);
             println!(
                 "Send the entry to everyone who shares it: xcr-cli group-tab-sign --code <entry>"
@@ -292,13 +296,14 @@ fn print_imported(
 }
 
 fn import(opts: &CliOpts, sign: bool, what: &str) {
-    let (seed, book) = open(opts);
+    let (unlocked, book) = open(opts);
+    let seed = unlocked.network_seed();
     let text = read_code_argument(&opts.code_arg)
         .unwrap_or_else(|e| fail(&format!("could not read --code: {e}")));
     // Signing a payment to this wallet first looks its Bundle up on the node.
     let node = sign.then_some(opts.node_addr);
-    match import_codes(&book, &seed, &text, sign, node) {
-        Ok(results) => print_imported(opts, &seed, &results),
+    match import_codes(&book, seed, &text, sign, node) {
+        Ok(results) => print_imported(opts, seed, &results),
         Err(e) => fail(&format!("{what} failed: {e}")),
     }
 }
@@ -317,8 +322,8 @@ pub(crate) fn cmd_group_tab_import(opts: &CliOpts) {
 /// `xcr-cli group-tab-export [--group <name|id>] --out <file>`: the roster and every entry, for
 /// another member to import.
 pub(crate) fn cmd_group_tab_export(opts: &CliOpts) {
-    let (seed, book) = open(opts);
-    match export_tab(&book, &seed, &opts.group_arg) {
+    let (unlocked, book) = open(opts);
+    match export_tab(&book, unlocked.network_seed(), &opts.group_arg) {
         Ok(text) => {
             let codes: Vec<String> = text.lines().map(str::to_owned).collect();
             emit(opts, "Code", &codes);
@@ -372,8 +377,8 @@ fn print_view(view: &TabView) {
 
 /// `xcr-cli group-tab-balances [--group <name|id>]`.
 pub(crate) fn cmd_group_tab_balances(opts: &CliOpts) {
-    let (seed, book) = open(opts);
-    match view_tab(&book, &seed, &opts.group_arg) {
+    let (unlocked, book) = open(opts);
+    match view_tab(&book, unlocked.network_seed(), &opts.group_arg) {
         Ok(view) => print_view(&view),
         Err(e) => fail(&format!("group-tab-balances failed: {e}")),
     }
@@ -381,10 +386,11 @@ pub(crate) fn cmd_group_tab_balances(opts: &CliOpts) {
 
 /// `xcr-cli group-tab-settle [--group <name|id>]`: pays what this wallet owes, all or nothing.
 pub(crate) fn cmd_group_tab_settle(opts: &CliOpts) {
-    let (seed, book) = open(opts);
-    let view = view_tab(&book, &seed, &opts.group_arg)
+    let (unlocked, book) = open(opts);
+    let seed = unlocked.network_seed();
+    let view = view_tab(&book, seed, &opts.group_arg)
         .unwrap_or_else(|e| fail(&format!("group-tab-settle failed: {e}")));
-    match settle_tab(&book, &seed, &opts.group_arg, opts.node_addr, opts.now_unix) {
+    match settle_tab(&book, seed, &opts.group_arg, opts.node_addr, opts.now_unix) {
         Ok(SettleOutcome::NothingOwed) => {
             println!("Nothing to pay : you owe nothing in this group")
         }

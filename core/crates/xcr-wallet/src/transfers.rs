@@ -49,22 +49,90 @@ use xcr_crypto::{
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32, Transaction, TransactionKind};
 use xcr_sdk::{
-    EncryptedActivityLog, HandleLookup, LocalHandleBook, resolve_stealth_target_for_network,
+    EncryptedActivityLog, HandleLookup, LocalHandleBook, RotatedAccountBinding,
+    resolve_stealth_target_for_network,
 };
+
+/// Maximum `AnnounceStealthOutputV3` RPC attempts after a `FastTransfer` settles (`[S5-H6]`).
+const ANNOUNCE_STEALTH_MAX_ATTEMPTS: usize = 3;
+const ANNOUNCE_STEALTH_TIMEOUT: Duration = Duration::from_millis(2_500);
+
+/// Announces a settled stealth output (`AnnounceStealthOutputV3`) with retries and explicit
+/// `AckStealthAnnounce` confirmation (`[S5-H6]`). Never silently swallows failures: returns an
+/// error carrying `tx_id` and `one_time_address` if every attempt fails so recipient funds are
+/// never silently left unannounced.
+pub fn announce_stealth_output_with_retry(
+    node_addr: SocketAddr,
+    output_bytes: Vec<u8>,
+    encrypted_memo: Vec<u8>,
+    tx_id: Hash32,
+    one_time_address: Address,
+) -> io::Result<()> {
+    let req = NodeRpcRequest::AnnounceStealthOutputV3 {
+        output_bytes,
+        encrypted_memo,
+    };
+    let mut last_err = String::from("no response");
+    for attempt in 0..ANNOUNCE_STEALTH_MAX_ATTEMPTS {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(150 * attempt as u64));
+        }
+        match rpc_call(node_addr, &req, ANNOUNCE_STEALTH_TIMEOUT) {
+            Ok(NodeRpcResponse::AckStealthAnnounce) => return Ok(()),
+            Ok(NodeRpcResponse::Error(msg)) => {
+                last_err = format!("node rejected announcement: {msg}");
+            }
+            Ok(other) => {
+                last_err = format!("unexpected announcement reply: {other:?}");
+            }
+            Err(e) => {
+                last_err = e.to_string();
+            }
+        }
+    }
+    Err(io::Error::other(format!(
+        "payment {tx_id} settled to stealth output {}, but AnnounceStealthOutputV3 failed after {ANNOUNCE_STEALTH_MAX_ATTEMPTS} attempts ({last_err}); re-announce stealth output before resending",
+        one_time_address.short_hex(),
+    )))
+}
+
+/// Explicitly re-announces a previously derived stealth output (`AnnounceStealthOutputV3`) to
+/// `node_addr`, confirming `AckStealthAnnounce` (`[S5-H6]`).
+pub fn cli_reannounce_stealth_output(
+    node_addr: SocketAddr,
+    output_bytes: Vec<u8>,
+    encrypted_memo: Vec<u8>,
+) -> io::Result<()> {
+    let parsed = StealthOutput::from_bytes(&output_bytes).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "malformed V3 stealth output bytes",
+        )
+    })?;
+    announce_stealth_output_with_retry(
+        node_addr,
+        output_bytes,
+        encrypted_memo,
+        Hash32::ZERO,
+        parsed.one_time_address,
+    )
+}
 
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
-use crate::wallet_file::{
-    cli_sidecar_path, load_wallet_seed_with_role_zeroizing, load_wallet_seed_zeroizing,
-};
+use crate::wallet_file::{cli_sidecar_path, load_wallet_seed_with_role_zeroizing};
 
-/// Queries the live `Account` balance and `nonce` for `wallet_path` from `node_addr`.
+/// Queries the live `Account` balance and `nonce` for `wallet_path` from `node_addr`, honoring
+/// any persisted rotated-account binding (`<wallet>.accountbinding`, `[S5-E5]`).
 pub fn cli_get_balance(
     wallet_path: &WalletFile,
     node_addr: SocketAddr,
 ) -> io::Result<(Address, NodeRpcResponse)> {
-    let master = load_wallet_seed_zeroizing(wallet_path)?;
-    let kp = xcr_sdk::account_keypair(master.as_bytes());
-    let address = kp.address();
+    let (master, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let address = (!role.is_decoy())
+        .then(|| crate::key_change::load_any_rotated_account_binding(wallet_path.path()))
+        .flatten()
+        .map(|b| b.account_address)
+        .unwrap_or_else(|| xcr_sdk::account_keypair(master.as_bytes()).address());
     let resp = rpc_call(
         node_addr,
         &NodeRpcRequest::GetAccount { address },
@@ -330,6 +398,31 @@ fn fast_payment_ephemeral_seed(master: &[u8; 32], nonce: u64, recipient_tag: &[u
 /// PIN raises its silent SOS about it ([`crate::silent_sos::observe`]). Only protocol traffic
 /// goes out with it false: the co-pilot's own notes, which carry a few bits, and the silent
 /// SOS's carrier and courier payments.
+/// Sends a Bulletproof64 `FastTransfer` signed under an explicit [`RotatedAccountBinding`]
+/// (e.g. an account rotated to `SLH-DSA-256s` `0x07`, `[S5-E5]`).
+pub fn cli_send_bulletproof_payment_for_account(
+    wallet_path: &WalletFile,
+    binding: &RotatedAccountBinding,
+    recipient_tag: &[u8],
+    amount: Amount,
+    fee: Amount,
+    memo: &str,
+    node_addr: SocketAddr,
+) -> io::Result<NodeRpcResponse> {
+    let (master, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    send_bulletproof_payment_for_binding_inner(
+        master.as_bytes(),
+        (!role.is_decoy()).then_some(wallet_path.path()),
+        binding,
+        recipient_tag,
+        amount,
+        fee,
+        memo,
+        node_addr,
+        true,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn send_bulletproof_payment_with_memo_inner(
     master: &[u8; 32],
@@ -341,10 +434,47 @@ pub(crate) fn send_bulletproof_payment_with_memo_inner(
     node_addr: SocketAddr,
     guard: bool,
 ) -> io::Result<NodeRpcResponse> {
+    let from = xcr_sdk::account_keypair(master).address();
+    let binding = wallet_path_opt
+        .and_then(crate::key_change::load_any_rotated_account_binding)
+        .unwrap_or_else(|| RotatedAccountBinding::from_key_record(from, None));
+    send_bulletproof_payment_for_binding_inner(
+        master,
+        wallet_path_opt,
+        &binding,
+        recipient_tag,
+        amount,
+        fee,
+        memo,
+        node_addr,
+        guard,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn send_bulletproof_payment_for_binding_inner(
+    master: &[u8; 32],
+    wallet_path_opt: Option<&Path>,
+    binding: &RotatedAccountBinding,
+    recipient_tag: &[u8],
+    amount: Amount,
+    fee: Amount,
+    memo: &str,
+    node_addr: SocketAddr,
+    guard: bool,
+) -> io::Result<NodeRpcResponse> {
     // Protocol traffic is not a payment anyone was made to send: no silent SOS about it.
     let _quiet = (!guard).then(crate::silent_sos::quiet);
-    let mut kp = xcr_sdk::account_keypair(master);
-    let from = kp.address();
+    let mut kp = binding.signing_keypair(master).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "unsupported active signing scheme {:?} for account",
+                binding.active_scheme
+            ),
+        )
+    })?;
+    let from = binding.account_address;
 
     let NodeRpcResponse::AccountInfo {
         found: true, nonce, ..
@@ -356,7 +486,7 @@ pub(crate) fn send_bulletproof_payment_with_memo_inner(
     else {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            "wallet Pocket is not registered on target node",
+            "wallet Account is not registered on target node",
         ));
     };
 
@@ -382,6 +512,17 @@ pub(crate) fn send_bulletproof_payment_with_memo_inner(
     } else {
         uri_memo.unwrap_or_default()
     };
+
+    if final_amount.bits() > u128::from(u64::MAX) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "Bulletproof64 range proof caps single stealth payments at {} (u64::MAX bits); use cli_send_compact_fast_payment_with_memo or cli_send_stealth_payment_u128 for {} transfers",
+                Amount::from_bits(u128::from(u64::MAX)).format_symbolic(),
+                final_amount.format_symbolic(),
+            ),
+        ));
+    }
 
     let mut eph_seed = fast_payment_ephemeral_seed(master, nonce, recipient_tag);
     let derived = derive_stealth_output_with_memo_key(&target_meta, &eph_seed);
@@ -424,7 +565,14 @@ pub(crate) fn send_bulletproof_payment_with_memo_inner(
         commitment: commitment_hash,
         innocence_nullifier: None,
     };
-    let (tx_id, sig_bytes) = xcr_sdk::sign_fast_transfer(&crate::cli_chain(), &mut kp, &kind);
+    let (tx_id, sig_bytes) = xcr_sdk::sign_fast_transfer_agile(&crate::cli_chain(), &mut kp, &kind)
+        .map_err(|e| {
+            zeroize_bytes(&mut memo_key);
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("agile FastTransfer signing failed: {e:?}"),
+            )
+        })?;
 
     let req = NodeRpcRequest::SubmitBulletproofFastPay {
         tx: Transaction::new(tx_id, kind, sig_bytes),
@@ -448,14 +596,6 @@ pub(crate) fn send_bulletproof_payment_with_memo_inner(
             crate::recipient_shield::remember_paid(master, &shield_to);
         }
         let encrypted_memo = seal_stealth_memo(&memo_key, &final_memo);
-        let _ = rpc_call(
-            node_addr,
-            &NodeRpcRequest::AnnounceStealthOutputV3 {
-                output_bytes: stealth_out.to_bytes(),
-                encrypted_memo,
-            },
-            Duration::from_millis(2_500),
-        );
         if let Some(wp) = wallet_path_opt {
             EncryptedActivityLog::append_and_persist(
                 &cli_sidecar_path(wp, "history"),
@@ -466,20 +606,30 @@ pub(crate) fn send_bulletproof_payment_with_memo_inner(
                 &final_memo,
             );
         }
+        let announce_res = announce_stealth_output_with_retry(
+            node_addr,
+            stealth_out.to_bytes(),
+            encrypted_memo,
+            *tx_id,
+            stealth_out.one_time_address,
+        );
+        zeroize_bytes(&mut memo_key);
+        announce_res?;
+        return Ok(resp);
     }
     zeroize_bytes(&mut memo_key);
     Ok(resp)
 }
 
-/// Builds an offline-verifiable signed 1-RTT plaintext `FastTransfer` using the deterministic
-/// zero-range-proof commitment (`0` Bulletproof bytes, saving `672 B` per packet and skipping
-/// client Bulletproof proving CPU, `IFR-11`).
-///
-/// Returns `(tx, value_commitment, stealth_output, encrypted_memo)`.
+/// Builds an offline-verifiable signed 1-RTT plaintext `FastTransfer` using an explicit
+/// [`RotatedAccountBinding`] (supporting Genesis `Hybrid65`, `HybridMlDsa87`, `SlhDsa`, and
+/// post-lattice `SLH-DSA-256s` `0x07` rotated accounts, plus full `u128` amounts; `[S5-E5]`,
+/// `[S5-M1]`).
 #[allow(clippy::too_many_arguments)]
-pub fn build_signed_compact_fast_transfer(
+pub fn build_signed_compact_fast_transfer_agile(
     chain: &ChainDomain,
     master_seed: &[u8; 32],
+    binding: &RotatedAccountBinding,
     nonce: u64,
     recipient_tag: &[u8],
     target_meta: &StealthMetaAddress,
@@ -487,8 +637,16 @@ pub fn build_signed_compact_fast_transfer(
     fee: Amount,
     memo: &str,
 ) -> io::Result<(Transaction, [u8; 32], StealthOutput, Vec<u8>)> {
-    let mut kp = xcr_sdk::account_keypair(master_seed);
-    let from = kp.address();
+    let mut kp = binding.signing_keypair(master_seed).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "unsupported active signing scheme {:?} for account",
+                binding.active_scheme
+            ),
+        )
+    })?;
+    let from = binding.account_address;
     let mut eph_seed = fast_payment_ephemeral_seed(master_seed, nonce, recipient_tag);
     let derived = derive_stealth_output_with_memo_key(target_meta, &eph_seed);
     zeroize_bytes(&mut eph_seed);
@@ -512,7 +670,14 @@ pub fn build_signed_compact_fast_transfer(
         commitment: commitment_hash,
         innocence_nullifier: None,
     };
-    let (tx_id, sig_bytes) = xcr_sdk::sign_fast_transfer(chain, &mut kp, &kind);
+    let (tx_id, sig_bytes) =
+        xcr_sdk::sign_fast_transfer_agile(chain, &mut kp, &kind).map_err(|e| {
+            zeroize_bytes(&mut memo_key);
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("agile FastTransfer signing failed: {e:?}"),
+            )
+        })?;
     let encrypted_memo = seal_stealth_memo(&memo_key, memo);
     zeroize_bytes(&mut memo_key);
     Ok((
@@ -521,6 +686,94 @@ pub fn build_signed_compact_fast_transfer(
         stealth_out,
         encrypted_memo,
     ))
+}
+
+/// Builds an offline-verifiable signed 1-RTT plaintext `FastTransfer` using the deterministic
+/// zero-range-proof commitment (`0` Bulletproof bytes, saving `672 B` per packet and skipping
+/// client Bulletproof proving CPU, `IFR-11`).
+///
+/// Returns `(tx, value_commitment, stealth_output, encrypted_memo)`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_signed_compact_fast_transfer(
+    chain: &ChainDomain,
+    master_seed: &[u8; 32],
+    nonce: u64,
+    recipient_tag: &[u8],
+    target_meta: &StealthMetaAddress,
+    amount: Amount,
+    fee: Amount,
+    memo: &str,
+) -> io::Result<(Transaction, [u8; 32], StealthOutput, Vec<u8>)> {
+    let from = xcr_sdk::account_keypair(master_seed).address();
+    let binding = RotatedAccountBinding::from_key_record(from, None);
+    build_signed_compact_fast_transfer_agile(
+        chain,
+        master_seed,
+        &binding,
+        nonce,
+        recipient_tag,
+        target_meta,
+        amount,
+        fee,
+        memo,
+    )
+}
+
+/// Sends a stealth payment of arbitrary `u128` `amount` (supporting multi-billion XCR
+/// institutional settlements above the `18.44M XCR` Bulletproof64 cap by routing `> u64::MAX`
+/// bits automatically over compact zero-range-proof `FastTransfer`, `[S5-M1]`).
+pub fn cli_send_stealth_payment_u128(
+    wallet_path: &WalletFile,
+    recipient_tag: &[u8],
+    amount: Amount,
+    fee: Amount,
+    memo: &str,
+    node_addr: SocketAddr,
+) -> io::Result<NodeRpcResponse> {
+    if amount.bits() > u128::from(u64::MAX) {
+        cli_send_compact_fast_payment_with_memo(
+            wallet_path,
+            recipient_tag,
+            amount,
+            fee,
+            memo,
+            node_addr,
+        )
+    } else {
+        cli_send_bulletproof_payment_with_memo(
+            wallet_path,
+            recipient_tag,
+            amount,
+            fee,
+            memo,
+            node_addr,
+        )
+    }
+}
+
+/// Sends a compact zero-range-proof `FastTransfer` signed under an explicit
+/// [`RotatedAccountBinding`] (e.g. an account rotated to `SLH-DSA-256s` `0x07`, `[S5-E5]`).
+pub fn cli_send_compact_fast_payment_for_account(
+    wallet_path: &WalletFile,
+    binding: &RotatedAccountBinding,
+    recipient_tag: &[u8],
+    amount: Amount,
+    fee: Amount,
+    memo: &str,
+    node_addr: SocketAddr,
+) -> io::Result<NodeRpcResponse> {
+    let (master, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    send_compact_fast_payment_for_binding_inner(
+        master.as_bytes(),
+        (!role.is_decoy()).then_some(wallet_path.path()),
+        binding,
+        recipient_tag,
+        amount,
+        fee,
+        memo,
+        node_addr,
+        true,
+    )
 }
 
 /// Builds a signed 1-RTT compact zero-range-proof `FastTransfer` (`0`-byte proof, saving `672 B`
@@ -591,8 +844,37 @@ pub(crate) fn send_compact_fast_payment_with_memo_inner(
     node_addr: SocketAddr,
     guard: bool,
 ) -> io::Result<NodeRpcResponse> {
-    let _quiet = (!guard).then(crate::silent_sos::quiet);
     let from = xcr_sdk::account_keypair(master).address();
+    let binding = wallet_path_opt
+        .and_then(crate::key_change::load_any_rotated_account_binding)
+        .unwrap_or_else(|| RotatedAccountBinding::from_key_record(from, None));
+    send_compact_fast_payment_for_binding_inner(
+        master,
+        wallet_path_opt,
+        &binding,
+        recipient_tag,
+        amount,
+        fee,
+        memo,
+        node_addr,
+        guard,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn send_compact_fast_payment_for_binding_inner(
+    master: &[u8; 32],
+    wallet_path_opt: Option<&Path>,
+    binding: &RotatedAccountBinding,
+    recipient_tag: &[u8],
+    amount: Amount,
+    fee: Amount,
+    memo: &str,
+    node_addr: SocketAddr,
+    guard: bool,
+) -> io::Result<NodeRpcResponse> {
+    let _quiet = (!guard).then(crate::silent_sos::quiet);
+    let from = binding.account_address;
 
     let NodeRpcResponse::AccountInfo {
         found: true, nonce, ..
@@ -604,7 +886,7 @@ pub(crate) fn send_compact_fast_payment_with_memo_inner(
     else {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            "wallet Pocket is not registered on target node",
+            "wallet Account is not registered on target node",
         ));
     };
 
@@ -631,16 +913,18 @@ pub(crate) fn send_compact_fast_payment_with_memo_inner(
         uri_memo.unwrap_or_default()
     };
 
-    let (tx, v_commit_bytes, stealth_out, encrypted_memo) = build_signed_compact_fast_transfer(
-        &crate::cli_chain(),
-        master,
-        nonce,
-        recipient_tag,
-        &target_meta,
-        final_amount,
-        fee,
-        &final_memo,
-    )?;
+    let (tx, v_commit_bytes, stealth_out, encrypted_memo) =
+        build_signed_compact_fast_transfer_agile(
+            &crate::cli_chain(),
+            master,
+            binding,
+            nonce,
+            recipient_tag,
+            &target_meta,
+            final_amount,
+            fee,
+            &final_memo,
+        )?;
 
     let req = NodeRpcRequest::SubmitBulletproofFastPay {
         tx,
@@ -657,14 +941,6 @@ pub(crate) fn send_compact_fast_payment_with_memo_inner(
         if guard {
             crate::recipient_shield::remember_paid(master, &shield_to);
         }
-        let _ = rpc_call(
-            node_addr,
-            &NodeRpcRequest::AnnounceStealthOutputV3 {
-                output_bytes: stealth_out.to_bytes(),
-                encrypted_memo,
-            },
-            Duration::from_millis(2_500),
-        );
         if let Some(wp) = wallet_path_opt {
             EncryptedActivityLog::append_and_persist(
                 &cli_sidecar_path(wp, "history"),
@@ -675,6 +951,13 @@ pub(crate) fn send_compact_fast_payment_with_memo_inner(
                 &final_memo,
             );
         }
+        announce_stealth_output_with_retry(
+            node_addr,
+            stealth_out.to_bytes(),
+            encrypted_memo,
+            *tx_id,
+            stealth_out.one_time_address,
+        )?;
     }
     Ok(resp)
 }
@@ -1030,5 +1313,111 @@ mod tests {
             reconcile_uri_amount(Some(Amount::ZERO), explicit_amt).unwrap(),
             explicit_amt
         );
+    }
+
+    #[test]
+    fn announce_stealth_output_failure_is_surfaced_not_swallowed() {
+        let mut ep = DatagramEndpoint::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            0x7711_0002,
+            Duration::from_secs(10),
+        )
+        .expect("bind mock node endpoint");
+        let node_addr = ep.local_addr();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = std::sync::Arc::clone(&stop);
+        let server = std::thread::spawn(move || {
+            let mut announce_attempts = 0usize;
+            while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                let Ok((src, pkt)) = ep.recv_packet() else {
+                    continue;
+                };
+                let Some(req) = NodeRpcRequest::decode(&pkt.frame.payload) else {
+                    continue;
+                };
+                let resp = match req {
+                    NodeRpcRequest::GetAccount { .. } => NodeRpcResponse::AccountInfo {
+                        found: true,
+                        balance: Amount::from_credits(50).unwrap(),
+                        nonce: 0,
+                        daily_limit: DEFAULT_ACCOUNT_DAILY_LIMIT,
+                    },
+                    NodeRpcRequest::SubmitBulletproofFastPay { tx, .. } => {
+                        NodeRpcResponse::FastPayReceipt {
+                            accepted: true,
+                            tx_id: tx.id,
+                            finality_latency_ms: 50,
+                            fee_worker: Amount::from_bits(7),
+                            fee_burned: Amount::from_bits(2),
+                            new_state_root: Hash32::from_bytes([0xaa; 32]),
+                            message: "ok".into(),
+                        }
+                    }
+                    NodeRpcRequest::AnnounceStealthOutputV3 { .. } => {
+                        announce_attempts += 1;
+                        NodeRpcResponse::Error("rate limited".into())
+                    }
+                    other => panic!("unexpected RPC: {other:?}"),
+                };
+                let _ = ep.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+                if announce_attempts >= ANNOUNCE_STEALTH_MAX_ATTEMPTS {
+                    break;
+                }
+            }
+            announce_attempts
+        });
+
+        let recipient_uri = xcr_sdk::stealth_keypair(&[0x78; 32])
+            .meta_address()
+            .to_uri();
+        let err = cli_send_compact_fast_payment_with_memo_with_seed(
+            &[0x44; 32],
+            recipient_uri.as_bytes(),
+            Amount::from_bits(10_000),
+            Amount::from_bits(MIN_BASE_FEE_BITS),
+            "must surface error",
+            node_addr,
+        )
+        .unwrap_err();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let attempts = server.join().unwrap();
+        assert_eq!(attempts, ANNOUNCE_STEALTH_MAX_ATTEMPTS);
+        assert!(
+            err.to_string().contains("AnnounceStealthOutputV3 failed"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn rotated_slh_dsa_256s_account_signs_and_verifies_compact_fast_transfer_above_u64_max() {
+        let chain = ChainDomain::new("xcr-slh-fast-test", Hash32::from_bytes([0x55; 32]));
+        let sender_seed = [0x91; 32];
+        let genesis_addr = xcr_sdk::account_keypair(&sender_seed).address();
+        let binding = RotatedAccountBinding {
+            account_address: genesis_addr,
+            active_scheme: xcr_crypto::SignatureScheme::SlhDsa256s,
+            generation: 1,
+        };
+        let recipient_kp = xcr_sdk::stealth_keypair(&[0x92; 32]);
+        let recipient_uri = recipient_kp.meta_address().to_uri();
+        // 25,000,000 XCR (> u64::MAX = 18.44M XCR)!
+        let huge_amount = Amount::from_credits(25_000_000).unwrap();
+        assert!(huge_amount.bits() > u128::from(u64::MAX));
+
+        let (tx, _, _, _) = build_signed_compact_fast_transfer_agile(
+            &chain,
+            &sender_seed,
+            &binding,
+            7,
+            recipient_uri.as_bytes(),
+            &recipient_kp.meta_address(),
+            huge_amount,
+            Amount::from_bits(MIN_BASE_FEE_BITS),
+            "treasury settlement",
+        )
+        .expect("SLH-DSA-256s u128 fast transfer must build");
+        let slh_pub = xcr_sdk::slh_dsa_256s_account_keypair(&sender_seed).public_key();
+        xcr_sdk::verify_agile_account_message(&slh_pub, tx.id.as_bytes(), &tx.signature_bytes)
+            .expect("SLH-DSA-256s agile signature must verify");
     }
 }

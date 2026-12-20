@@ -1426,6 +1426,9 @@ mod tests {
                         nonce: 7,
                         daily_limit: DEFAULT_ACCOUNT_DAILY_LIMIT,
                     },
+                    NodeRpcRequest::GetStealthHeadersSince { .. } => {
+                        NodeRpcResponse::Error("unsupported".to_owned())
+                    }
                     NodeRpcRequest::GetStealthOutputsSince { from_seq, .. } => {
                         let records = [
                             (

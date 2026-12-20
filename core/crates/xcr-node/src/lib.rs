@@ -59,17 +59,19 @@ pub use self_update::{
 };
 
 pub use mesh_node::{
-    GpuWorkerLimits, GpuWorkerProver, GpuZkBatchProver, MAX_PEER_SESSIONS_PER_SUBNET,
-    MAX_REWARD_POLICY_TARGETS, MeshPeerConfig, NETWORK_FILE, PAY_TO_FILE, PAY_TO_POLICY_FILE,
+    DEFAULT_MAX_HOT_ACCOUNTS, GpuWorkerLimits, GpuWorkerProver, GpuZkBatchProver,
+    MAX_PEER_SESSIONS_PER_SUBNET, MAX_REWARD_POLICY_TARGETS, MeshPeerConfig, NETWORK_FILE,
+    NodeRunOptions, NodeShutdownReason, PAY_TO_FILE, PAY_TO_POLICY_FILE,
     PEER_DISCOVERY_REFRESH_INTERVAL, PEERS_FILE, REWARD_POLICY_DOMAIN, RewardTarget,
-    RewardTargetSpec, SignedRewardPolicy, check_data_folder_network, current_ponc_miner_threads,
-    gpu_zk_device_name, is_gpu_zk_boost_enabled, load_node_wallet_seed,
-    load_reward_policy_from_dir, local_gpu_zk_evals_per_sec, local_ponc_epoch_weight,
-    local_ponc_hashrate_hps, pay_to_bytes, pay_to_handle_bytes, pay_to_pubkey, pay_to_target,
-    read_pay_to_target, register_gpu_zk_prover, resolve_epoch_reward_pubkey, reward_policy_digest,
-    run_mesh_peer, run_mesh_peer_with_reward_pubkey, save_reward_policy_to_dir,
-    set_aside_refused_data_folder, set_devnet_genesis_standby_rehearsal, set_gpu_zk_boost_enabled,
-    set_ponc_miner_threads, start_gpu_worker,
+    RewardTargetSpec, SignedRewardPolicy, auto_cutover_to_mainnet_enabled,
+    check_data_folder_network, current_ponc_miner_threads, gpu_zk_device_name,
+    is_gpu_zk_boost_enabled, load_node_wallet_seed, load_reward_policy_from_dir,
+    local_gpu_zk_evals_per_sec, local_ponc_epoch_weight, local_ponc_hashrate_hps, pay_to_bytes,
+    pay_to_handle_bytes, pay_to_pubkey, pay_to_target, read_pay_to_target, register_gpu_zk_prover,
+    resolve_epoch_reward_pubkey, reward_policy_digest, run_mesh_peer, run_mesh_peer_with_options,
+    run_mesh_peer_with_reward_pubkey, save_reward_policy_to_dir, set_aside_refused_data_folder,
+    set_auto_cutover_to_mainnet, set_devnet_genesis_standby_rehearsal, set_gpu_zk_boost_enabled,
+    set_ponc_miner_threads, should_cutover_to_mainnet, start_gpu_worker,
 };
 pub use xcr_consensus::{NetworkProfile, ProtocolRules, RuleSchedule};
 pub use xcr_crypto::format_payable_address as format_node_payable_address;
@@ -357,7 +359,7 @@ mod btc_genesis {
                 panic!(
                     "MAINNET_BTC_GENESIS_CHECKPOINT is not pinned: this build can never unlock Mainnet \
                      Epoch 0. Pin a Bitcoin block 24 to 48 hours older than {MAINNET_GENESIS_ISO8601} in \
-                     protocol/crates/consensus/xcr-consensus/src/btc_genesis.rs before the final \
+                     xcr-protocol/crates/consensus/xcr-consensus/src/btc_genesis.rs before the final \
                      readiness release (docs/RELEASE_AND_OPERATIONS.md, \"Pinning the Bitcoin genesis checkpoint\")."
                 );
             };

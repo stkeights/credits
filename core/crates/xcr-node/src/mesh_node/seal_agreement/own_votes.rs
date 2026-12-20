@@ -210,6 +210,15 @@ impl NodeState {
         if let P2pMessage::SealProposal { proposal: sent, .. } = &mut message {
             *sent = proposal.clone();
         }
+        // [MED-2]: Persist our active proposal identity durably before broadcasting so a crash
+        // before Prevote never silently drops the round proposal record.
+        if let Err(e) = persist_proposed_seal(&self.cfg.data_dir, epoch, round, id) {
+            eprintln!(
+                "[seal] not broadcasting proposal in epoch {} round {}: could not save proposal ({e})",
+                epoch.0, round
+            );
+            return Vec::new();
+        }
         state.relayed.insert((round, id));
         let actions = state.engine.on_proposal(proposal, true);
         self.broadcast_to_committee(None, &message);

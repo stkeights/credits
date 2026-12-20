@@ -435,19 +435,19 @@ impl AltTransportManager {
     }
 
     /// Number of pending `.xdtn` bundles across all configured DTN spool outboxes.
-    pub fn pending_outbox_count(&self) -> u32 {
+    pub fn pending_outbox_count(&self) -> u64 {
         self.dtn_drivers
             .iter()
-            .map(DtnBundleSpoolDriver::outbox_count)
-            .fold(0u32, u32::saturating_add)
+            .map(|d| u64::from(d.outbox_count()))
+            .fold(0u64, u64::saturating_add)
     }
 
     /// Number of distinct [`LocalityBridgeCommit`] nullifiers durably accepted inbound.
-    pub fn delivered_bridge_count(&self) -> u32 {
+    pub fn delivered_bridge_count(&self) -> u64 {
         self.bridge_nullifiers
             .values()
             .filter(|&&k| k == BRIDGE_NULLIFIER_KIND_DELIVERED)
-            .count() as u32
+            .count() as u64
     }
 
     /// Periodically announces this node's [`MultiTransportPeerRecord`] over configured Overlay,
@@ -636,7 +636,7 @@ impl AltTransportManager {
         &mut self,
         commit: LocalityBridgeCommit,
         target_locator_bytes: &[u8],
-    ) -> (bool, Hash32, u32, u32, String) {
+    ) -> (bool, Hash32, u64, u64, String) {
         let nullifier = commit.bridge_nullifier();
         if !commit.is_conservation_valid() {
             return (
@@ -806,7 +806,7 @@ impl AltTransportManager {
     ///
     /// Returns `(accepted, nullifier, pending_outbox, delivered_count, message)` matching
     /// `NodeRpcResponse::LocalityBridgeStatus`.
-    pub fn bridge_status(&self, nullifier: Hash32) -> (bool, Hash32, u32, u32, String) {
+    pub fn bridge_status(&self, nullifier: Hash32) -> (bool, Hash32, u64, u64, String) {
         let pending_outbox = self.pending_outbox_count();
         let delivered_count = self.delivered_bridge_count();
         match self.bridge_nullifiers.get(&nullifier).copied() {

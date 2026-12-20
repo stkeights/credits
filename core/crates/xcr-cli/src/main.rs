@@ -40,6 +40,7 @@ mod group_tab_cmds;
 mod innocence_cli;
 mod merchant_cli;
 mod passphrase_input;
+mod session;
 mod sos_cmds;
 
 use std::env;
@@ -91,10 +92,14 @@ fn take_arg_secret(arg: &mut String) -> ZeroizingString {
 struct CliOpts {
     cmd: String,
     node_addr: SocketAddr,
+    node_given: bool,
+    explicit_nodes: Vec<SocketAddr>,
     node_list: Vec<SocketAddr>,
     use_testnet: bool,
     /// The `--wallet` file, with how to get its passphrase.
     wallet_path: xcr_cli::WalletFile,
+    /// Single-unlock in-memory session cache avoiding redundant Argon2id KDF runs (`[S5-H5]`).
+    wallet_session: session::CliWalletSession,
     /// `--from-phrase`: derive the launch release-signing seed in memory from the operator phrase
     /// (byte-for-byte compatible with `xcr-operator-keys launch-key`, no wallet file read/written).
     from_phrase: bool,
@@ -231,6 +236,88 @@ struct CliOpts {
     pool_fee_bps: u16,
     /// The limits of a trade-only key, as `restricted-key-bind --role trade` takes them.
     band_args: TradeBandArgs,
+    /// `--auto-shield` / `--shield`: explicit opt-in for `balance` (read-only by default, `[S5-C7]`).
+    auto_shield: bool,
+    /// `--consolidate`: explicit opt-in for batched pool consolidation (`[S5-C2]`).
+    consolidate: bool,
+    /// `--scheme <hybrid65|hybrid87|slh-dsa|slh-dsa-256s|fors-shake256>`: agile PQ scheme (`[S5-E5]`).
+    scheme_arg: Option<String>,
+    /// `--use-escape`: rotate an account key (including `--escape-only`) with its escape key (`[S5-E5]`).
+    use_escape: bool,
+    /// `--shake256`: use century-hardened FORS-SHAKE256-32x8 escape keys (`[S5-E5]`).
+    use_shake256: bool,
+    /// `--v4`: derive/display Year-80/150 hardened V4 Stealth address (`ML-KEM-1024 + SHAKE256 + SLH-DSA-256s`, `[S5-E3]`).
+    use_v4: bool,
+    /// `--reset-cursor`: explicitly reset persisted stealth cursor before scanning (`[S5-H6]`).
+    reset_cursor: bool,
+    /// `--birthday-epoch` / `--epoch`: wallet birthday epoch skipping pre-creation history (`[S5-E2]`, `[S5-E3]`).
+    birthday_epoch: Option<u64>,
+    /// `--start-index`: pool note start index paired with `set-birthday-epoch` (`[S5-E2]`).
+    start_index: u64,
+    /// `--from-epoch`: starting anchor epoch for `light-sync` / `pool-omr-*` (`[S5-E6]`, `[S5-E2]`).
+    from_epoch: Option<u64>,
+    /// `--to-epoch`: target epoch for `light-sync` / `pool-omr-digest` (`[S5-E6]`, `[S5-E2]`).
+    to_epoch: Option<u64>,
+    /// `--committee-root`: pinned 64-hex committee root for `light-sync` (`[S5-E6]`).
+    committee_root_hex: String,
+    /// `--state-root`: pinned 64-hex state root for `light-sync` (`[S5-E6]`).
+    state_root_hex: String,
+    /// `--min-quorum`: minimum quorum weight floor for Suite `0x04` recursive checkpoint sync (`[S5-E6]`).
+    min_quorum: u128,
+    /// `--checkpoint-file`: path to persist/load light-client recursive checkpoint anchor (`[S5-E6]`).
+    checkpoint_file: Option<PathBuf>,
+    /// `--view-tag`: optional classical 1-byte view-tag filter for compact stealth scanning (`[S5-E3]`).
+    view_tag_filter: Option<u8>,
+    /// `--pq-view-tag`: optional PQ 1-byte view-tag filter for compact stealth scanning (`[S5-E3]`).
+    pq_view_tag_filter: Option<u8>,
+    /// `--output-hex`: serialized V3 stealth output bytes (hex or `@file`) for `reannounce-stealth` (`[S5-H6]`).
+    output_hex: String,
+    /// `--memo-hex`: encrypted stealth memo bytes (hex or `@file`) for `reannounce-stealth` (`[S5-H6]`).
+    memo_hex: String,
+    /// `--target-notes`: target maximum unspent note count for `consolidate-pool` (`[S5-C2]`).
+    target_notes: usize,
+    /// `--batch-size`: parallel merge batch size per epoch wave for `consolidate-pool` (`[S5-C2]`).
+    batch_size: usize,
+    /// `--position`: 64-bit global shielded note position (`[S5-E1]`).
+    note_position: Option<u64>,
+    /// `--active-era`: active shielded-pool era for retired-era note revival (`[S5-E1]`).
+    active_era: Option<u32>,
+    /// `--request-file`: serialized revival/emergency-exit request bundle path (`[S5-E1]`).
+    request_file: Option<PathBuf>,
+    /// `--max-matches`: maximum OMR digest matches for `pool-omr-hint` (`[S5-E2]`).
+    omr_max_matches: u16,
+    /// `--locktime`: explicit Year-2106-safe `u64` CLTV locktime for `btc-htlc-script` (`[S5-M2]`).
+    locktime_unix: Option<u64>,
+}
+
+impl CliOpts {
+    pub(crate) fn explicit_node(&self) -> Option<SocketAddr> {
+        self.node_given.then_some(self.node_addr)
+    }
+
+    pub(crate) fn call_with_failover<T, F>(&self, call: F) -> std::io::Result<(SocketAddr, T)>
+    where
+        F: FnMut(SocketAddr) -> std::io::Result<T>,
+    {
+        session::call_with_peer_failover(
+            xcr_cli::cli_network(),
+            self.wallet_path.path(),
+            self.explicit_node(),
+            &self.explicit_nodes,
+            call,
+        )
+    }
+
+    pub(crate) fn call_rpc<T, F>(&self, call: F) -> std::io::Result<T>
+    where
+        F: FnMut(SocketAddr) -> std::io::Result<T>,
+    {
+        self.call_with_failover(call).map(|(_, v)| v)
+    }
+
+    pub(crate) fn unlock_wallet(&self) -> std::io::Result<session::UnlockedWalletHandle> {
+        self.wallet_session.unlock()
+    }
 }
 
 /// The flags that set a trade-only key's limits. Each is `None` until its flag is given.
@@ -261,16 +348,39 @@ fn parse_flag<T: std::str::FromStr>(flag: &str, value: &str) -> T {
     }
 }
 
-/// The network a run is for: `--testnet`, `--devnet` or `--mainnet`, mainnet when none is given.
+/// The network a run is for: `--testnet` (or legacy `--practice`), `--devnet`, `--mainnet`, or
+/// `--network <mainnet|testnet|practice|devnet>`; mainnet when none is given (`[S5-C7]`, `[S5-M5]`).
 fn network_from_args(args: &[String]) -> Result<xcr_consensus::NetworkProfile, String> {
     use xcr_consensus::NetworkProfile;
     let mut found = None;
-    for a in args {
-        let n = match a.as_str() {
-            "--testnet" => NetworkProfile::TestnetBeta,
-            "--devnet" => NetworkProfile::LocalDevnet,
-            "--mainnet" => NetworkProfile::Mainnet,
-            _ => continue,
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let n = match args[idx].as_str() {
+            "--testnet" | "--practice" => {
+                idx += 1;
+                NetworkProfile::TestnetBeta
+            }
+            "--devnet" => {
+                idx += 1;
+                NetworkProfile::LocalDevnet
+            }
+            "--mainnet" => {
+                idx += 1;
+                NetworkProfile::Mainnet
+            }
+            "--network" => {
+                let Some(val) = args.get(idx + 1) else {
+                    return Err(
+                        "--network requires a value (mainnet, testnet, or devnet)".to_owned()
+                    );
+                };
+                idx += 2;
+                session::parse_network_name(val)?
+            }
+            _ => {
+                idx += 1;
+                continue;
+            }
         };
         if found.is_some_and(|f| f != n) {
             return Err("choose one of --testnet, --devnet and --mainnet".to_owned());
@@ -280,13 +390,107 @@ fn network_from_args(args: &[String]) -> Result<xcr_consensus::NetworkProfile, S
     Ok(found.unwrap_or(NetworkProfile::Mainnet))
 }
 
+/// Returns `false` for strictly local/offline commands so implicit Mainnet peer discovery never
+/// stalls offline invocations (`check-seed`, `encrypt-wallet`, `backup`, `release-sign`, etc.).
+fn command_needs_network(cmd: &str) -> bool {
+    !matches!(
+        cmd,
+        "check-seed"
+            | "encrypt-wallet"
+            | "decrypt-wallet"
+            | "backup"
+            | "century-backup"
+            | "recover"
+            | "century-recover"
+            | "split-backup"
+            | "combine-backup"
+            | "export-pubkey"
+            | "export-view-key"
+            | "cold-sign"
+            | "prove-address"
+            | "verify-address-proof"
+            | "history"
+            | "tax-export"
+            | "pool-keys"
+            | "pool-target"
+            | "set-birthday-epoch"
+            | "birthday-epoch"
+            | "stealth-address"
+            | "pocket-id"
+            | "release-keygen"
+            | "release-sign"
+            | "release-archives-sign"
+            | "release-authority"
+            | "release-policy"
+            | "release-key-create"
+            | "release-key-update"
+            | "release-key-remove"
+            | "release-cosign"
+            | "release-combine"
+            | "node-release-sign"
+            | "node-release-signal"
+            | "estate-seal-inspect"
+            | "estate-seal-combine"
+            | "presigned-sign"
+            | "channel-tick"
+            | "htlc-secret"
+            | "btc-htlc-script"
+            | "ln-gen-invoice"
+            | "ln-decode"
+            | "multisig-create"
+            | "multisig-sign"
+            | "multisig-combine"
+            | "escape-policy-plan"
+            | "copilot-key"
+            | "copilot-undo-code"
+            | "shield-set"
+            | "shield-off"
+            | "shield-keep"
+            | "shield-status"
+            | "shield-trust"
+            | "shield-untrust"
+            | "copilot-clear"
+            | "group-tab-create"
+            | "group-tab-join"
+            | "group-tab-invite"
+            | "group-tab-list"
+            | "group-tab-add"
+            | "group-tab-sign"
+            | "group-tab-import"
+            | "group-tab-export"
+            | "group-tab-balances"
+            | "legacy-export-executor-card"
+            | "raw-lane-hex"
+            | "agent-key"
+            | "sos-guard-list"
+            | "sos-guard-remove"
+            | "sos-threshold"
+            | "sos-remove"
+            | "sos-status"
+    )
+}
+
 fn main() {
+    // Dispatch CLI execution onto a dedicated 16 MiB stack thread so Windows's 1 MiB default
+    // main-thread stack never overflows during STARK proving, `SLH-DSA-256s`, or `ML-KEM-1024`
+    // (`[S5-H5]`).
+    if let Err(e) = session::run_on_large_stack(run_cli_main) {
+        eprintln!("error: failed to start 16 MiB worker thread: {e}");
+        process::exit(1);
+    }
+}
+
+fn run_cli_main() {
     let mut args: Vec<String> = env::args().skip(1).collect();
     let Some(cmd_owned) = args.first().cloned() else {
         print_usage();
         process::exit(2);
     };
     let cmd = cmd_owned.as_str();
+    if matches!(cmd, "--help" | "-h" | "help") {
+        print_usage();
+        return;
+    }
     if matches!(cmd, "--version" | "-V" | "version") {
         println!("xcr-cli {}", xcr_primitives::FULL_VERSION);
         return;
@@ -446,20 +650,48 @@ fn main() {
     let mut band_max_units_order: Option<u64> = None;
     let mut band_max_fee_bits: Option<u64> = None;
     let mut band_max_fee_bits_day: Option<u64> = None;
+    let mut auto_shield = false;
+    let mut consolidate = false;
+    let mut scheme_arg: Option<String> = None;
+    let mut use_escape = false;
+    let mut use_shake256 = false;
+    let mut use_v4 = false;
+    let mut reset_cursor = false;
+    let mut birthday_epoch: Option<u64> = None;
+    let mut start_index: u64 = 0;
+    let mut from_epoch: Option<u64> = None;
+    let mut to_epoch: Option<u64> = None;
+    let mut committee_root_hex = String::new();
+    let mut state_root_hex = String::new();
+    let mut min_quorum: u128 = 1;
+    let mut checkpoint_file: Option<PathBuf> = None;
+    let mut view_tag_filter: Option<u8> = None;
+    let mut pq_view_tag_filter: Option<u8> = None;
+    let mut output_hex = String::new();
+    let mut memo_hex = String::new();
+    let mut target_notes: usize = 1;
+    let mut batch_size: usize = 16;
+    let mut note_position: Option<u64> = None;
+    let mut active_era: Option<u32> = None;
+    let mut request_file: Option<PathBuf> = None;
+    let mut omr_max_matches: u16 = 64;
+    let mut locktime_unix: Option<u64> = None;
 
     let mut i = 1usize;
     while i < args.len() {
         match args[i].as_str() {
-            "--testnet" => {
+            "--testnet" | "--practice" => {
                 use_testnet = true;
-                node_addr =
-                    xcr_wallet::default_network_node(xcr_consensus::NetworkProfile::TestnetBeta);
                 i += 1;
             }
             // The network itself was read before this loop (`network_from_args`).
             "--devnet" | "--mainnet" => {
                 use_testnet = false;
                 i += 1;
+            }
+            "--network" if i + 1 < args.len() => {
+                use_testnet = xcr_cli::cli_network() == xcr_consensus::NetworkProfile::TestnetBeta;
+                i += 2;
             }
             "--node" if i + 1 < args.len() => {
                 node_given = true;
@@ -1022,6 +1254,110 @@ fn main() {
                 admin_cookie_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
+            "--auto-shield" | "--shield" => {
+                auto_shield = true;
+                i += 1;
+            }
+            "--consolidate" => {
+                consolidate = true;
+                i += 1;
+            }
+            "--scheme" if i + 1 < args.len() => {
+                scheme_arg = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--use-escape" => {
+                use_escape = true;
+                i += 1;
+            }
+            "--shake256" => {
+                use_shake256 = true;
+                i += 1;
+            }
+            "--v4" => {
+                use_v4 = true;
+                i += 1;
+            }
+            "--reset-cursor" => {
+                reset_cursor = true;
+                i += 1;
+            }
+            "--birthday-epoch" | "--epoch" if i + 1 < args.len() => {
+                birthday_epoch = Some(parse_flag(&args[i], &args[i + 1]));
+                i += 2;
+            }
+            "--start-index" if i + 1 < args.len() => {
+                start_index = parse_flag("--start-index", &args[i + 1]);
+                i += 2;
+            }
+            "--from-epoch" if i + 1 < args.len() => {
+                from_epoch = Some(parse_flag("--from-epoch", &args[i + 1]));
+                i += 2;
+            }
+            "--to-epoch" if i + 1 < args.len() => {
+                to_epoch = Some(parse_flag("--to-epoch", &args[i + 1]));
+                i += 2;
+            }
+            "--committee-root" if i + 1 < args.len() => {
+                committee_root_hex = args[i + 1].clone();
+                i += 2;
+            }
+            "--state-root" if i + 1 < args.len() => {
+                state_root_hex = args[i + 1].clone();
+                i += 2;
+            }
+            "--min-quorum" if i + 1 < args.len() => {
+                min_quorum = parse_flag("--min-quorum", &args[i + 1]);
+                i += 2;
+            }
+            "--checkpoint-file" if i + 1 < args.len() => {
+                checkpoint_file = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--view-tag" if i + 1 < args.len() => {
+                view_tag_filter = Some(parse_flag("--view-tag", &args[i + 1]));
+                i += 2;
+            }
+            "--pq-view-tag" if i + 1 < args.len() => {
+                pq_view_tag_filter = Some(parse_flag("--pq-view-tag", &args[i + 1]));
+                i += 2;
+            }
+            "--output-hex" if i + 1 < args.len() => {
+                output_hex = args[i + 1].clone();
+                i += 2;
+            }
+            "--memo-hex" if i + 1 < args.len() => {
+                memo_hex = args[i + 1].clone();
+                i += 2;
+            }
+            "--target-notes" if i + 1 < args.len() => {
+                target_notes = parse_flag("--target-notes", &args[i + 1]);
+                i += 2;
+            }
+            "--batch-size" if i + 1 < args.len() => {
+                batch_size = parse_flag("--batch-size", &args[i + 1]);
+                i += 2;
+            }
+            "--position" if i + 1 < args.len() => {
+                note_position = Some(parse_flag("--position", &args[i + 1]));
+                i += 2;
+            }
+            "--active-era" if i + 1 < args.len() => {
+                active_era = Some(parse_flag("--active-era", &args[i + 1]));
+                i += 2;
+            }
+            "--request-file" if i + 1 < args.len() => {
+                request_file = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--max-matches" if i + 1 < args.len() => {
+                omr_max_matches = parse_flag("--max-matches", &args[i + 1]);
+                i += 2;
+            }
+            "--locktime" if i + 1 < args.len() => {
+                locktime_unix = Some(parse_flag("--locktime", &args[i + 1]));
+                i += 2;
+            }
             other => {
                 eprintln!("unknown option: {}", clean_term(other));
                 print_usage();
@@ -1030,10 +1366,18 @@ fn main() {
         }
     }
 
-    // On a public network without --node, the wallet uses its own list of nodes, saved beside
-    // the wallet file: the built-in seeds only introduce it to others (`xcr_p2p::PeerBook`).
-    if !node_given && (use_testnet || args.iter().any(|a| a == "--mainnet")) {
-        node_addr = xcr_cli::cli_wallet_node(&wallet_path);
+    let explicit_nodes = node_list.clone();
+    let active_network = xcr_cli::cli_network();
+    // On any public network (implicit Mainnet, explicit `--mainnet`, or `--testnet`/`--practice`)
+    // without `--node`/`--nodes`, resolve a live peer from `PeerBook` + LAN/DHT discovery ONLY for
+    // online commands (`[S5-C7]`).
+    if command_needs_network(cmd) {
+        node_addr = session::resolve_node_addr_for_network(
+            active_network,
+            &wallet_path,
+            node_given.then_some(node_addr),
+            &explicit_nodes,
+        );
     }
 
     // Passphrases come from standard input (`--password-stdin`) or a no-echo prompt, never from
@@ -1107,10 +1451,12 @@ fn main() {
     resolve_secret("--executor-key", &mut executor_key_uri, true, true, false);
 
     if node_list.is_empty() {
-        if use_testnet {
-            node_list = xcr_p2p::resolve_network_bootstrap_peers(
-                xcr_consensus::NetworkProfile::TestnetBeta,
-                std::time::Duration::from_millis(1_500),
+        if matches!(cmd, "bench" | "attack-audit") {
+            node_list = session::discover_network_peers(
+                active_network,
+                &wallet_path,
+                node_given.then_some(node_addr),
+                &explicit_nodes,
             );
         } else {
             node_list.push(node_addr);
@@ -1126,12 +1472,17 @@ fn main() {
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
+    let wallet_session = session::CliWalletSession::new(wallet.clone());
+
     let opts = CliOpts {
         cmd: cmd.to_owned(),
         node_addr,
+        node_given,
+        explicit_nodes,
         node_list: node_list.clone(),
         use_testnet,
         wallet_path: wallet.clone(),
+        wallet_session: wallet_session.clone(),
         from_phrase,
         bundle_path: bundle_path.clone(),
         amount_override,
@@ -1251,10 +1602,37 @@ fn main() {
             max_fee_bits: band_max_fee_bits,
             max_fee_bits_day: band_max_fee_bits_day,
         },
+        auto_shield,
+        consolidate,
+        scheme_arg,
+        use_escape,
+        use_shake256,
+        use_v4,
+        reset_cursor,
+        birthday_epoch,
+        start_index,
+        from_epoch,
+        to_epoch,
+        committee_root_hex,
+        state_root_hex,
+        min_quorum,
+        checkpoint_file,
+        view_tag_filter,
+        pq_view_tag_filter,
+        output_hex,
+        memo_hex,
+        target_notes,
+        batch_size,
+        note_position,
+        active_era,
+        request_file,
+        omr_max_matches,
+        locktime_unix,
     };
     xcr_sdk::set_explicit_admin_cookie_path(admin_cookie_path);
     // On Mainnet, refuse spending/signing with pre-rotation clock-seeded wallets (`!is_current_seed`),
-    // while still permitting inspection, backup, and `move-wallet` migration.
+    // while still permitting inspection, backup, and `move-wallet` migration. Uses the single-unlock
+    // `wallet_session` cache so downstream commands never re-run Argon2id (`[S5-H5]`).
     if xcr_cli::cli_network() == xcr_consensus::NetworkProfile::Mainnet
         && !from_phrase
         && wallet_path.exists()
@@ -1274,6 +1652,10 @@ fn main() {
                 | "status"
                 | "inspect"
                 | "resolve"
+                | "light-sync"
+                | "reannounce-stealth"
+                | "pool-omr-digest"
+                | "escape-policy-plan"
                 | "bench"
                 | "attack-audit"
                 | "shutdown"
@@ -1294,7 +1676,7 @@ fn main() {
                 | "node-release-signal"
                 | "node-update-status"
         )
-        && let Ok(chk) = xcr_cli::cli_check_seed(&wallet)
+        && let Ok(chk) = wallet_session.seed_check()
         && (!chk.current || chk.file_leaks_seed)
     {
         fail(&format!(
@@ -1337,6 +1719,12 @@ fn main() {
         "pool-shield" | "pool-send" | "pool-unshield" => cmd_pool_shield(&opts),
         "pool-status" => cmd_pool_status(&opts),
         "pool-target" => cmd_pool_target(&opts),
+        "set-birthday-epoch" | "birthday-epoch" => cmd_set_birthday_epoch(&opts),
+        "consolidate-pool" | "pool-consolidate" => cmd_consolidate_pool(&opts),
+        "revive-retired-note" | "pool-revive" => cmd_revive_retired_note(&opts),
+        "emergency-exit-pool" | "pool-emergency-exit" => cmd_emergency_exit_pool(&opts),
+        "pool-omr-hint" => cmd_pool_omr_hint(&opts),
+        "pool-omr-digest" => cmd_pool_omr_digest(&opts),
         "balance" => cmd_balance(&opts),
         "pay" => cmd_pay(&opts),
         "invoice" => cmd_invoice(&opts),
@@ -1349,6 +1737,7 @@ fn main() {
         "alias-set" => cmd_alias_set(&opts),
         "resolve" => cmd_resolve(&opts),
         "light-verify" => cmd_light_verify(&opts),
+        "light-sync" => cmd_light_sync(&opts),
         "shutdown" => cmd_shutdown(&opts),
         "bench" => {
             if let Err(e) = run_tps_benchmark(&node_list, bench_txs, bench_streams) {
@@ -1362,6 +1751,7 @@ fn main() {
         },
         "stealth-address" => cmd_stealth_address(&opts),
         "scan" | "claim-stealth" => cmd_scan(&opts),
+        "reannounce-stealth" => cmd_reannounce_stealth(&opts),
         "multisig-create" => cmd_multisig_create(&opts),
         "multisig-sign" => cmd_multisig_sign(&opts),
         "multisig-combine" => cmd_multisig_combine(&opts),
@@ -1444,8 +1834,9 @@ fn main() {
         "deposit-filter" => cmd_deposit_filter(&opts),
         "deposit-filter-show" => cmd_deposit_filter_show(&opts),
         "deposit-filter-clear" => cmd_deposit_filter_clear(&opts),
-        "key-change" => cmd_key_change(&opts),
-        "escape-key-register" => cmd_escape_key_register(&opts),
+        "key-change" | "rotate-key" | "escape-rotate-key" => cmd_key_change(&opts),
+        "escape-key-register" | "register-escape-key" => cmd_escape_key_register(&opts),
+        "escape-policy-plan" => cmd_escape_policy_plan(&opts),
         "key-record" => cmd_key_record(&opts),
         "ln-gen-invoice" => cmd_ln_gen_invoice(&opts),
         "ln-decode" => cmd_ln_decode(&opts),
@@ -1454,21 +1845,41 @@ fn main() {
         "raw-lane-hex" => cmd_raw_lane_hex(&opts),
         "unlock-genesis" => cmd_unlock_genesis(&opts),
         "pocket-id" => cmd_account_id(&opts),
-        "release-keygen" => match cli_release_keygen(&wallet)
-            .and_then(|_| xcr_cli::release_cli::cli_release_authority(&wallet))
-        {
-            Ok(authority) => {
-                println!("Authentication key : {}", authority.classical_pubkey_hex());
-                println!(
-                    "Key custodian authentication key : {}",
-                    authority.authority_key_hex()
-                );
-                println!(
-                    "Give the key custodian authentication key to `release-policy --members`."
-                );
+        "release-keygen" => {
+            let scheme = opts
+                .scheme_arg
+                .as_deref()
+                .map(|raw| session::parse_pq_scheme(raw).unwrap_or_else(|e| fail(&e)));
+            let res = cli_release_keygen(&wallet).and_then(|_| match scheme {
+                Some(s) => xcr_cli::release_cli::cli_release_authority_with_scheme(&wallet, s),
+                None => xcr_cli::release_cli::cli_release_authority(&wallet),
+            });
+            match res {
+                Ok(authority) => {
+                    println!("Authentication key : {}", authority.classical_pubkey_hex());
+                    println!(
+                        "Key custodian authentication key : {}",
+                        authority.authority_key_hex()
+                    );
+                    if scheme.is_none()
+                        && let Ok(slh_auth) =
+                            xcr_cli::release_cli::cli_release_authority_with_scheme(
+                                &wallet,
+                                xcr_crypto::SignatureScheme::SlhDsa256s,
+                            )
+                    {
+                        println!(
+                            "SLH-DSA-256s post-lattice key    : {}",
+                            slh_auth.authority_key_hex()
+                        );
+                    }
+                    println!(
+                        "Give the key custodian authentication key to `release-policy --members`."
+                    );
+                }
+                Err(e) => fail(&format!("release-keygen failed: {e}")),
             }
-            Err(e) => fail(&format!("release-keygen failed: {e}")),
-        },
+        }
         "release-sign" => cmd_release_sign(&opts),
         "release-archives-sign" => cmd_release_archives_sign(&opts),
         "release-authority" => {
@@ -1586,7 +1997,7 @@ fn main() {
 
 fn print_usage() {
     eprintln!(
-        "Usage: xcr-cli <status|release-keygen|release-authority|release-sign|release-archives-sign|release-policy|release-cosign|release-combine|release-verify|node-release-verify|agent-key|node-update-status|node-release-sign|node-release-seed|node-release-signal|init-wallet|encrypt-wallet|decrypt-wallet|split-backup|combine-backup|export-pubkey|export-view-key|export-watch-key|import-watch-key|watch-balance|watch-tax-export|cold-prepare|cold-sign|cold-broadcast|cold-claim-prepare|cold-claim-broadcast|pay|pay-multi|split-bill|sub-add|sub-list|sub-cancel|sub-run|mandate-create|mandate-pull|mandate-undo|mandate-cancel|mandate-list|liquidity-add|liquidity-remove|liquidity-list|swap|swap-maker|balance|history|tax-export|prove-address|check-seed|move-wallet|verify-address-proof|watch|inspect|stealth-address|invoice|scan|claim-stealth|voucher-create|voucher-claim|backup|recover|alias-set|resolve|light-verify|vault-deposit|vault-withdraw|vault-cancel|vault-status|legacy-set|legacy-clear|legacy-ping|legacy-cancel-claim|legacy-status|legacy-export-executor-card|legacy-sweep-pool|pool-pay-clean|pool-accept-clean|pool-carry-forward|legacy-scan|estate-seal-split|estate-seal-inspect|estate-seal-combine|estate-seal-claim|unlock-genesis-headers|bench|attack-audit|shutdown|reserves-build|reserves-verify|pay-with-receipt|receipt-accept|receipts|refund|send-cancellable|cancel-send|pending-sends|cash-link-create|cash-link-show|cash-link-claim|cash-link-list|cash-link-take-back|group-tab-create|group-tab-join|group-tab-invite|group-tab-list|group-tab-add|group-tab-sign|group-tab-import|group-tab-export|group-tab-balances|group-tab-settle|shield-set|shield-off|shield-keep|shield-status|shield-trust|shield-untrust|copilot-set|copilot-clear|copilot-watch|copilot-check|copilot-ask-undo|copilot-undo-code|copilot-undo|copilot-key|copilot-register|copilot-unregister|copilot-status|copilot-cancel|sos-enrol|sos-fund|sos-sweep|sos-status|sos-threshold|sos-remove|sos-drill|sos-guard-add|sos-guard-list|sos-guard-remove|sos-watch|metered-check-issue|metered-check-reading|metered-check-cash|metered-check-cancel|milestone-pledge-create|milestone-pledge-show|milestone-pledge-list|milestone-pledge-veto|milestone-pledge-unveto|key-change|escape-key-register|key-record> [options]"
+        "Usage: xcr-cli <status|release-keygen|release-authority|release-sign|release-archives-sign|release-policy|release-cosign|release-combine|release-verify|node-release-verify|agent-key|node-update-status|node-release-sign|node-release-seed|node-release-signal|init-wallet|encrypt-wallet|decrypt-wallet|split-backup|combine-backup|export-pubkey|export-view-key|export-watch-key|import-watch-key|watch-balance|watch-tax-export|cold-prepare|cold-sign|cold-broadcast|cold-claim-prepare|cold-claim-broadcast|pay|pay-multi|split-bill|sub-add|sub-list|sub-cancel|sub-run|mandate-create|mandate-pull|mandate-undo|mandate-cancel|mandate-list|liquidity-add|liquidity-remove|liquidity-list|swap|swap-maker|balance|history|tax-export|prove-address|check-seed|move-wallet|verify-address-proof|watch|inspect|stealth-address|reannounce-stealth|invoice|scan|claim-stealth|voucher-create|voucher-claim|backup|recover|alias-set|resolve|light-verify|light-sync|set-birthday-epoch|consolidate-pool|revive-retired-note|emergency-exit-pool|pool-omr-hint|pool-omr-digest|guardian|vault-deposit|vault-withdraw|vault-cancel|vault-status|legacy-set|legacy-clear|legacy-ping|legacy-cancel-claim|legacy-status|legacy-export-executor-card|legacy-sweep-pool|pool-pay-clean|pool-accept-clean|pool-carry-forward|legacy-scan|estate-seal-split|estate-seal-inspect|estate-seal-combine|estate-seal-claim|unlock-genesis-headers|bench|attack-audit|shutdown|reserves-build|reserves-verify|pay-with-receipt|receipt-accept|receipts|refund|send-cancellable|cancel-send|pending-sends|cash-link-create|cash-link-show|cash-link-claim|cash-link-list|cash-link-take-back|group-tab-create|group-tab-join|group-tab-invite|group-tab-list|group-tab-add|group-tab-sign|group-tab-import|group-tab-export|group-tab-balances|group-tab-settle|shield-set|shield-off|shield-keep|shield-status|shield-trust|shield-untrust|copilot-set|copilot-clear|copilot-watch|copilot-check|copilot-ask-undo|copilot-undo-code|copilot-undo|copilot-key|copilot-register|copilot-unregister|copilot-status|copilot-cancel|sos-enrol|sos-fund|sos-sweep|sos-status|sos-threshold|sos-remove|sos-drill|sos-guard-add|sos-guard-list|sos-guard-remove|sos-watch|metered-check-issue|metered-check-reading|metered-check-cash|metered-check-cancel|milestone-pledge-create|milestone-pledge-show|milestone-pledge-list|milestone-pledge-veto|milestone-pledge-unveto|key-change|rotate-key|escape-rotate-key|escape-key-register|register-escape-key|escape-policy-plan|key-record> [options]"
     );
 }
 

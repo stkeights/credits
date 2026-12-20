@@ -71,6 +71,10 @@ use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 use xcr_stark::field::Fp;
 use xcr_stark::rpo::Digest;
 use xcr_stark_circuits::pool::{MAX_NOTE_VALUE, digest_bytes, digest_from_bytes};
+pub use xcr_stark_circuits::pq_reserves::{
+    MAX_CUSTOMER_TREE_DEPTH, PqCustomerReserveEntryV3, PqCustomerSumSiblingV3, PqCustomerTreeV3,
+    PqSolvencyProofV3, PqSolvencyStatementV3,
+};
 use xcr_stark_circuits::{
     PqCustomerReserveEntry, PqCustomerSumSibling, PqCustomerTree, PqSolvencyProof,
     build_pq_customer_tree, prove_pq_solvency, verify_pq_solvency,
@@ -83,7 +87,7 @@ use xcr_wire_protocol::cold_sign_wire::{
 
 pub use xcr_wire_protocol::cold_sign_wire::{
     MAX_CUSTOMER_ID_BYTES, MAX_RESERVES_ADDRESSES, MAX_RESERVES_LABEL_BYTES, MAX_RESERVES_LEAVES,
-    RESERVES_ENTRY_PREFIX, RESERVES_REPORT_PREFIX,
+    MAX_RESERVES_TREE_DEPTH, RESERVES_ENTRY_PREFIX, RESERVES_REPORT_PREFIX,
 };
 
 use crate::hex::hex_encode;
@@ -213,8 +217,9 @@ pub struct AssetClaim {
 pub struct ReservesReport {
     pub label: String,
     pub as_of_unix: u64,
-    /// Total leaves committed in the `RPO-256` Merkle-sum tree (customers plus padding).
-    pub entry_count: u32,
+    /// Total leaves committed in the `RPO-256` Merkle-sum tree (customers plus padding; `u64`
+    /// supporting `1,000,000,000+` accounts up to [`MAX_RESERVES_LEAVES`], `[H-01]`).
+    pub entry_count: u64,
     pub assets: Vec<AssetClaim>,
     /// Canonical `PqSolvencyProof::to_bytes()` proving `0 <= total_liabilities <= assets < 2^60`
     /// directly against the signed `PqCustomerTree` root.
@@ -243,7 +248,7 @@ pub struct ReservesSummary {
 pub struct ReservesEntry {
     pub label: String,
     pub as_of_unix: u64,
-    pub index: u32,
+    pub index: u64,
     pub customer_id: String,
     pub salt: [u8; 16],
     pub balance: Amount,
@@ -284,7 +289,7 @@ pub struct LiabilitySet {
     pub label: String,
     pub as_of_unix: u64,
     /// Total leaves committed in the `RPO-256` Merkle-sum tree (customers plus padding).
-    pub entry_count: u32,
+    pub entry_count: u64,
     /// One per real customer, in the order the shop listed them.
     pub entries: Vec<ReservesEntry>,
     pub total: Amount,
@@ -346,11 +351,12 @@ fn pq_salt_fp(salt: &[u8; 16]) -> [Fp; 3] {
     out
 }
 
-fn expected_tree_depth(entry_count: u32) -> usize {
-    (entry_count as usize)
+fn expected_tree_depth(entry_count: u64) -> usize {
+    entry_count
         .max(2)
-        .next_power_of_two()
-        .trailing_zeros() as usize
+        .checked_next_power_of_two()
+        .map(|p| p.trailing_zeros() as usize)
+        .unwrap_or(64)
 }
 
 fn parse_pq_solvency(raw: &[u8]) -> Result<PqSolvencyProof, ReservesError> {
@@ -364,7 +370,13 @@ fn parse_pq_solvency(raw: &[u8]) -> Result<PqSolvencyProof, ReservesError> {
 impl LiabilitySet {
     /// Total leaves committed in the Merkle-sum tree (customers plus padding).
     pub fn entry_count(&self) -> usize {
-        self.entry_count as usize
+        usize::try_from(self.entry_count).unwrap_or(usize::MAX)
+    }
+
+    /// Exact 64-bit count of leaves committed in the Merkle-sum tree (`[H-01]`).
+    #[inline]
+    pub const fn entry_count_u64(&self) -> u64 {
+        self.entry_count
     }
 
     /// The `RPO-256` Merkle-sum root committing all customer entries and their total balance.
@@ -460,7 +472,12 @@ pub fn commit_liabilities(
             "List at least one customer balance.".into(),
         ));
     }
-    if count > MAX_RESERVES_LEAVES {
+    let count_u64 = u64::try_from(count).map_err(|_| {
+        ReservesError::Invalid(format!(
+            "A report can list at most {MAX_RESERVES_LEAVES} entries."
+        ))
+    })?;
+    if count_u64 > MAX_RESERVES_LEAVES {
         return Err(ReservesError::Invalid(format!(
             "A report can list at most {MAX_RESERVES_LEAVES} entries."
         )));
@@ -556,11 +573,11 @@ pub fn commit_liabilities(
             balance,
         } = slot_data.expect("every input has a slot");
         let pq_entry = &pq_entries[slot];
-        debug_assert_eq!(pq_entry.leaf_index, slot as u32);
+        debug_assert_eq!(pq_entry.leaf_index, slot as u64);
         entries.push(ReservesEntry {
             label: label.clone(),
             as_of_unix,
-            index: slot as u32,
+            index: slot as u64,
             customer_id,
             salt,
             balance,
@@ -571,7 +588,7 @@ pub fn commit_liabilities(
     Ok(LiabilitySet {
         label,
         as_of_unix,
-        entry_count: count as u32,
+        entry_count: count_u64,
         entries,
         total,
         tree,
@@ -581,7 +598,13 @@ pub fn commit_liabilities(
 impl ReservesReport {
     /// Total leaves committed in the `RPO-256` Merkle-sum tree (customers plus padding).
     pub fn entry_count(&self) -> usize {
-        self.entry_count as usize
+        usize::try_from(self.entry_count).unwrap_or(usize::MAX)
+    }
+
+    /// Exact 64-bit count of leaves committed in the `RPO-256` Merkle-sum tree (`[H-01]`).
+    #[inline]
+    pub const fn entry_count_u64(&self) -> u64 {
+        self.entry_count
     }
 
     /// Challenge text signed by every asset account's hybrid `xcrown1_` ownership proof: binds
@@ -591,7 +614,7 @@ impl ReservesReport {
         label: &str,
         as_of_unix: u64,
         pq_customer_tree_root: &[u8; 32],
-        entry_count: u32,
+        entry_count: u64,
         asset_total: Amount,
     ) -> String {
         reserves_report_challenge(
@@ -629,7 +652,7 @@ impl ReservesReport {
                 "Count 1 to {MAX_RESERVES_ADDRESSES} pockets as assets."
             )));
         }
-        if set.entry_count == 0 || (set.entry_count as usize) > MAX_RESERVES_LEAVES {
+        if set.entry_count == 0 || set.entry_count > MAX_RESERVES_LEAVES {
             return Err(ReservesError::Malformed);
         }
         let mut asset_total = Amount::ZERO;
@@ -768,10 +791,10 @@ pub fn verify_reserves(
     balance_now: &mut dyn FnMut(&Address) -> Result<Amount, String>,
 ) -> Result<ReservesSummary, ReservesError> {
     check_label(&report.label)?;
-    let entry_count = report.entry_count as usize;
-    if entry_count == 0 || entry_count > MAX_RESERVES_LEAVES {
+    if report.entry_count == 0 || report.entry_count > MAX_RESERVES_LEAVES {
         return Err(ReservesError::Malformed);
     }
+    let entry_count = usize::try_from(report.entry_count).unwrap_or(usize::MAX);
     if report.assets.is_empty() || report.assets.len() > MAX_RESERVES_ADDRESSES {
         return Err(ReservesError::Malformed);
     }
@@ -874,7 +897,7 @@ pub fn check_entry(
         return Err(ReservesError::EntryForAnotherCustomer);
     }
     if report.entry_count == 0
-        || (report.entry_count as usize) > MAX_RESERVES_LEAVES
+        || report.entry_count > MAX_RESERVES_LEAVES
         || entry.index >= report.entry_count
         || entry.siblings.len() != expected_tree_depth(report.entry_count)
     {
@@ -1383,5 +1406,152 @@ mod tests {
         let dbg = format!("{:?}", good_set.entries[0]);
         assert!(!dbg.contains("alice@example"));
         assert!(dbg.contains("[redacted]"));
+    }
+
+    #[test]
+    fn u64_por_entry_above_u32_max_roundtrips_wire_v4_and_verifies() {
+        use xcr_stark_circuits::pq_reserves::{
+            customer_leaf_commitment, customer_leaf_commitment_v3, rpo_merge_sum, rpo_merge_sum_v3,
+        };
+
+        // Construct a depth-34 Merkle-sum inclusion path (`2^34 = 17.18 billion` leaves) with
+        // `leaf_index = u32::MAX + 1_337` (`4,294,968,632 > u32::MAX`, `[H-01]`).
+        let label = "Global 10B Exchange";
+        let as_of_unix = 1_900_000_000u64;
+        let customer_id = "alice-billion@example";
+        let salt = [0x4Au8; 16];
+        let balance = xcr(42);
+        let balance_bits = u64::try_from(balance.bits()).unwrap();
+        let entry_count: u64 = 1u64 << 34;
+        let leaf_index: u64 = u64::from(u32::MAX) + 1_337;
+        assert!(leaf_index > u64::from(u32::MAX));
+        assert!(leaf_index < entry_count);
+        assert_eq!(expected_tree_depth(entry_count), 34);
+
+        let tag = reserves_customer_tag(label, as_of_unix, &salt, customer_id);
+        let pq_tag = pq_canonical_digest(&tag.0);
+        let pq_salt = pq_salt_fp(&salt);
+
+        // Compute the exact 34-level RPO-256 Merkle-sum root for this high-index leaf.
+        let mut cur_hash = customer_leaf_commitment(&pq_tag, balance_bits, &pq_salt);
+        let mut cur_sum = balance_bits;
+        let mut siblings = Vec::with_capacity(34);
+        let mut idx = leaf_index;
+        for level in 0..34u64 {
+            let sib_hash = [
+                Fp::new(0x1000 + level),
+                Fp::new(0x2000 + level),
+                Fp::new(0x3000 + level),
+                Fp::new(0x4000 + level),
+            ];
+            let sib_sum = 100u64 + level;
+            siblings.push(PqCustomerSumSibling {
+                hash: sib_hash,
+                sum_bits: sib_sum,
+            });
+            let (parent_hash, parent_sum) = if (idx & 1) == 0 {
+                rpo_merge_sum(&cur_hash, cur_sum, &sib_hash, sib_sum).unwrap()
+            } else {
+                rpo_merge_sum(&sib_hash, sib_sum, &cur_hash, cur_sum).unwrap()
+            };
+            cur_hash = parent_hash;
+            cur_sum = parent_sum;
+            idx >>= 1;
+        }
+        assert_eq!(idx, 0);
+        let expected_root = cur_hash;
+
+        // 1. Direct `PqCustomerReserveEntry` verifies with `leaf_index > u32::MAX`.
+        let pq_entry = PqCustomerReserveEntry {
+            leaf_index,
+            customer_tag: pq_tag,
+            balance_bits,
+            salt: pq_salt,
+            siblings: siblings.clone(),
+        };
+        assert!(pq_entry.verify_against_root(&expected_root));
+
+        // 2. `ReservesEntry` wire V3 (`xcrreserve1_`) round-trips full `u64` index cleanly.
+        let entry = ReservesEntry {
+            label: label.to_owned(),
+            as_of_unix,
+            index: leaf_index,
+            customer_id: customer_id.to_owned(),
+            salt,
+            balance,
+            siblings,
+        };
+        let decoded_entry = ReservesEntry::from_code(&entry.to_code()).unwrap();
+        assert_eq!(decoded_entry.index, leaf_index);
+        assert_eq!(decoded_entry, entry);
+
+        // 3. `ReservesReport` wire V4 (`xcrreserves1_`) round-trips `u64` `entry_count > u32::MAX`
+        //    and `check_entry` verifies inclusion against the report's committed STARK root!
+        let (template_report, _) = report(0, xcr(100), xcr(100));
+        let mut proof = template_report.solvency_proof().unwrap();
+        proof.statement.customer_tree_root = expected_root;
+        let huge_report = ReservesReport {
+            label: label.to_owned(),
+            as_of_unix,
+            entry_count,
+            assets: template_report.assets,
+            surplus_proof: proof.to_bytes(),
+        };
+        let decoded_report = ReservesReport::from_text(&huge_report.to_text()).unwrap();
+        assert_eq!(decoded_report.entry_count, entry_count);
+        assert_eq!(decoded_report.entry_count_u64(), entry_count);
+
+        check_entry(&decoded_report, &decoded_entry, customer_id, balance)
+            .expect("u64 leaf_index > u32::MAX verifies through check_entry");
+
+        // Flipping a bit in `leaf_index` (or exceeding `entry_count`) is strictly rejected!
+        let mut bad_entry = decoded_entry.clone();
+        bad_entry.index ^= 1;
+        assert_eq!(
+            check_entry(&decoded_report, &bad_entry, customer_id, balance),
+            Err(ReservesError::EntryNotIncluded)
+        );
+        let mut oob_entry = decoded_entry;
+        oob_entry.index = entry_count;
+        assert_eq!(
+            check_entry(&decoded_report, &oob_entry, customer_id, balance),
+            Err(ReservesError::EntryNotIncluded)
+        );
+
+        // 4. `PqCustomerReserveEntryV3` also verifies cleanly at `leaf_index > u32::MAX` (depth 34 <= 60).
+        let mut cur_h3 = customer_leaf_commitment_v3(&pq_tag, balance.bits(), &pq_salt)
+            .expect("valid v3 customer leaf commitment");
+        let mut cur_s3 = balance.bits();
+        let mut sibs_v3 = Vec::with_capacity(34);
+        let mut idx3 = leaf_index;
+        for level in 0..34u64 {
+            let sh = [
+                Fp::new(0x5000 + level),
+                Fp::new(0x6000 + level),
+                Fp::new(0x7000 + level),
+                Fp::new(0x8000 + level),
+            ];
+            let ss = u128::from(200u64 + level);
+            sibs_v3.push(PqCustomerSumSiblingV3 {
+                hash: sh,
+                sum_bits: ss,
+            });
+            let (ph, ps) = if (idx3 & 1) == 0 {
+                rpo_merge_sum_v3(&cur_h3, cur_s3, &sh, ss).unwrap()
+            } else {
+                rpo_merge_sum_v3(&sh, ss, &cur_h3, cur_s3).unwrap()
+            };
+            cur_h3 = ph;
+            cur_s3 = ps;
+            idx3 >>= 1;
+        }
+        let v3_entry = PqCustomerReserveEntryV3 {
+            leaf_index,
+            customer_tag: pq_tag,
+            balance_bits: balance.bits(),
+            salt: pq_salt,
+            siblings: sibs_v3,
+        };
+        assert!(v3_entry.verify_against_root(&cur_h3));
     }
 }

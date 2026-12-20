@@ -879,9 +879,22 @@ fn regression_guard_dht_and_lan_peers_never_mutate_seed_peers() {
         "peers.rs must define `DiscoveredCandidatePool`"
     );
     let absorb = extract_fn_body(&text, "fn absorb_resolved_seeds(");
+    let absorb_compact = compact_ws(&absorb);
     assert!(
-        compact_ws(&absorb).contains("self.discovered_candidates.insert("),
+        absorb_compact.contains("self.discovered_candidates.insert("),
         "`absorb_resolved_seeds` must route discovered peers into `self.discovered_candidates`"
+    );
+    assert!(
+        absorb_compact.contains("self.eclipse_pool.insert_discovered(")
+            && absorb_compact.contains("self.eclipse_pool.sample_dial_targets("),
+        "`absorb_resolved_seeds` must route discovered peers through `EclipseSafeCandidatePool`"
+    );
+    let mesh_node = read_text(root().join("crates/xcr-node/src/mesh_node.rs"));
+    assert!(
+        production_code_lines(&mesh_node)
+            .iter()
+            .any(|(_, code)| code.contains("xcr_p2p::EclipseSafeCandidatePool")),
+        "xcr-node/src/mesh_node.rs must hold `xcr_p2p::EclipseSafeCandidatePool`"
     );
 }
 
@@ -1020,5 +1033,701 @@ fn regression_guard_linux_arm_powerpc_o_nofollow_is_0x8000() {
         table_compact.contains("\"arm\"|\"aarch64\"|\"powerpc\"|\"powerpc64\"")
             && table_compact.contains("=>Some(0x8000)"),
         "xcr-durable-fs `linux_o_nofollow_for_arch` must map arm/aarch64/powerpc/powerpc64 to `Some(0x8000)`:\n{table_body}"
+    );
+}
+
+/// Extracts the RHS expression of a `const <const_name>: usize = <rhs>;` item from production
+/// lines (collapsing multi-line definitions into one whitespace-stripped expression).
+fn extract_const_usize_rhs(src: &str, const_name: &str) -> String {
+    let lines = production_code_lines(src);
+    let needle = format!("const{const_name}:usize=");
+    let start_idx = lines
+        .iter()
+        .position(|(_, line)| compact_ws(line).contains(&needle))
+        .unwrap_or_else(|| panic!("expected `const {const_name}: usize = ...;`"));
+    let mut combined = String::new();
+    for (_, line) in &lines[start_idx..] {
+        combined.push_str(&compact_ws(line));
+        if combined.contains(';') {
+            break;
+        }
+    }
+    let after_eq = combined
+        .split_once(&needle)
+        .unwrap_or_else(|| panic!("missing `{needle}` in `{combined}`"))
+        .1;
+    after_eq
+        .split_once(';')
+        .unwrap_or_else(|| panic!("unterminated `const {const_name}` in `{combined}`"))
+        .0
+        .to_owned()
+}
+
+/// Evaluates a simple constant `usize` literal or `*`-product (e.g. `36_864`, `16*1024*1024`).
+fn eval_const_usize(expr: &str) -> Option<usize> {
+    let mut acc = 1usize;
+    for part in expr.split('*') {
+        let cleaned = part.replace('_', "");
+        let cleaned = cleaned.strip_suffix("usize").unwrap_or(&cleaned);
+        let factor = if let Some(hex) = cleaned.strip_prefix("0x") {
+            usize::from_str_radix(hex, 16).ok()?
+        } else {
+            cleaned.parse::<usize>().ok()?
+        };
+        acc = acc.checked_mul(factor)?;
+    }
+    Some(acc)
+}
+
+/// Whether `ident` occurs in `code` as a standalone Rust identifier (neither preceded nor followed
+/// by ASCII alphanumeric or `_`).
+fn contains_exact_ident(code: &str, ident: &str) -> bool {
+    let bytes = code.as_bytes();
+    let mut from = 0usize;
+    while let Some(rel) = code[from..].find(ident) {
+        let start = from + rel;
+        let end = start + ident.len();
+        let before_ok =
+            start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+        let after_ok =
+            end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        if before_ok && after_ok {
+            return true;
+        }
+        from = start + 1;
+    }
+    false
+}
+
+/// Removes the first brace-delimited block starting at `header_needle` from `body`, returning
+/// `(extracted_block, remainder)`.
+fn split_out_brace_block(body: &str, header_needle: &str) -> (String, String) {
+    let lines: Vec<&str> = body.lines().collect();
+    let start_idx = lines
+        .iter()
+        .position(|line| compact_ws(line).contains(&compact_ws(header_needle)))
+        .unwrap_or_else(|| panic!("expected block matching `{header_needle}` in:\n{body}"));
+    let mut depth = 0isize;
+    let mut started = false;
+    let mut end_idx = start_idx;
+    for (idx, line) in lines.iter().enumerate().skip(start_idx) {
+        let (d, opened) = brace_delta(line);
+        depth += d;
+        if opened {
+            started = true;
+        }
+        end_idx = idx;
+        if started && depth == 0 {
+            break;
+        }
+    }
+    assert!(
+        started && depth == 0,
+        "unbalanced braces while splitting `{header_needle}`"
+    );
+    let block = lines[start_idx..=end_idx].join("\n");
+    let mut remainder = Vec::with_capacity(lines.len());
+    remainder.extend_from_slice(&lines[..start_idx]);
+    remainder.extend_from_slice(&lines[end_idx + 1..]);
+    (block, remainder.join("\n"))
+}
+
+/// Permanent 1,000-year / 1B-node regression guard #7: pinned `xcr-protocol` keeps Mainnet
+/// `recursive_zk_fold_enabled == false` at Genesis, sizes `MAX_AGILE_SIG_BYTES` and
+/// `MAX_ACCOUNT_SIG_BYTES` to `>= 36_864` (fitting NIST Level-5 `SLH-DSA-SHAKE-256s`), and
+/// defaults `ArchiveMode` to `ArchiveMode::RootOnly`.
+#[test]
+fn regression_guard_mainnet_zk_fold_disabled_and_account_sig_fits_slh_dsa_256s() {
+    let proto = xcr_claims::pinned_protocol_root(&root())
+        .expect("pinned xcr-protocol checkout must be available");
+
+    // 1. `!Rules::mainnet().recursive_zk_fold_enabled` (both `V1_BASE` and `MAINNET_TABLE` Genesis).
+    let rules_text = read_text(proto.join("crates/consensus/xcr-consensus/src/rules.rs"));
+    let v1_base = compact_ws(&extract_fn_body(&rules_text, "const V1_BASE:"));
+    assert!(
+        v1_base.contains("recursive_zk_fold_enabled:false")
+            && !v1_base.contains("recursive_zk_fold_enabled:true"),
+        "`V1_BASE` in xcr-consensus/src/rules.rs must keep `recursive_zk_fold_enabled: false`:\n{v1_base}"
+    );
+    let mainnet_genesis = compact_ws(&extract_fn_body(&rules_text, "static MAINNET_TABLE:"));
+    assert!(
+        mainnet_genesis.contains("activation:Activation::Genesis"),
+        "`MAINNET_TABLE` first entry must be `Activation::Genesis`"
+    );
+    assert!(
+        !mainnet_genesis.contains("recursive_zk_fold_enabled:true"),
+        "`MAINNET_TABLE` Genesis rules must NEVER enable `recursive_zk_fold_enabled: true`:\n{mainnet_genesis}"
+    );
+    assert!(
+        mainnet_genesis.contains("recursive_zk_fold_enabled:false")
+            || mainnet_genesis.contains("..V1_BASE"),
+        "`MAINNET_TABLE` Genesis rules must keep `recursive_zk_fold_enabled: false`"
+    );
+    assert!(
+        mainnet_genesis.contains("max_zk_work_share_bps:3_000")
+            || mainnet_genesis.contains("max_zk_work_share_bps:3000"),
+        "`MAINNET_TABLE` must preserve the 30% (`3_000` bps) ZK work share ceiling"
+    );
+
+    // 2. `MAX_AGILE_SIG_BYTES >= 36_864` in `xcr-primitives` and `xcr-crypto`.
+    let primitives_text = read_text(proto.join("crates/primitives/xcr-primitives/src/lib.rs"));
+    let agile_rhs = extract_const_usize_rhs(&primitives_text, "MAX_AGILE_SIG_BYTES");
+    let agile_bytes = eval_const_usize(&agile_rhs)
+        .unwrap_or_else(|| panic!("could not parse `MAX_AGILE_SIG_BYTES = {agile_rhs}`"));
+    assert!(
+        agile_bytes >= 36_864,
+        "xcr-primitives `MAX_AGILE_SIG_BYTES` must be >= 36_864 to fit SLH-DSA-256s (got {agile_bytes})"
+    );
+
+    let signing_keys_text = read_text(proto.join("crates/crypto/xcr-crypto/src/signing_keys.rs"));
+    let crypto_agile_rhs = extract_const_usize_rhs(&signing_keys_text, "MAX_AGILE_SIG_BYTES");
+    let crypto_agile_ok = crypto_agile_rhs == "xcr_primitives::MAX_AGILE_SIG_BYTES"
+        || eval_const_usize(&crypto_agile_rhs).is_some_and(|v| v >= 36_864);
+    assert!(
+        crypto_agile_ok,
+        "xcr-crypto `MAX_AGILE_SIG_BYTES` must stay >= 36_864 (got `{crypto_agile_rhs}`)"
+    );
+
+    // 3. `MAX_ACCOUNT_SIG_BYTES >= 36_864` in `xcr-contracts` and wired into `Sig` codec.
+    let contracts_wire_text = read_text(proto.join("crates/contracts/xcr-contracts/src/wire.rs"));
+    let account_sig_rhs = extract_const_usize_rhs(&contracts_wire_text, "MAX_ACCOUNT_SIG_BYTES");
+    let account_sig_ok = account_sig_rhs == "xcr_primitives::MAX_AGILE_SIG_BYTES"
+        || account_sig_rhs == "xcr_crypto::MAX_AGILE_SIG_BYTES"
+        || eval_const_usize(&account_sig_rhs).is_some_and(|v| v >= 36_864);
+    assert!(
+        account_sig_ok,
+        "xcr-contracts `MAX_ACCOUNT_SIG_BYTES` must stay >= 36_864 for SLH-DSA-256s (got `{account_sig_rhs}`)"
+    );
+    let sig_codec = compact_ws(&extract_fn_body(
+        &contracts_wire_text,
+        "impl Codec<Vec<u8>> for Sig",
+    ));
+    assert!(
+        sig_codec.contains("Bytes(MAX_ACCOUNT_SIG_BYTES)"),
+        "xcr-contracts `Sig` codec must bound signatures by `MAX_ACCOUNT_SIG_BYTES`"
+    );
+
+    // 4. `ArchiveMode::default() == ArchiveMode::RootOnly` in `xcr-state` + wired in hygiene.
+    let archival_text = read_text(proto.join("crates/ledger/xcr-state/src/archival.rs"));
+    let prod_archival = production_code_lines(&archival_text);
+    let enum_idx = prod_archival
+        .iter()
+        .position(|(_, code)| compact_ws(code).starts_with("pubenumArchiveMode{"))
+        .expect("expected `pub enum ArchiveMode` in xcr-state/src/archival.rs");
+    let derive_above = enum_idx > 0
+        && compact_ws(prod_archival[enum_idx - 1].1).contains("#[derive(")
+        && compact_ws(prod_archival[enum_idx - 1].1).contains("Default");
+    let enum_body = compact_ws(&extract_fn_body(&archival_text, "pub enum ArchiveMode"));
+    let derived_root_only = derive_above
+        && enum_body.contains("#[default]RootOnly")
+        && !enum_body.contains("#[default]WithStub");
+    let manual_root_only = archival_text.contains("impl Default for ArchiveMode")
+        && compact_ws(&extract_fn_body(
+            &archival_text,
+            "impl Default for ArchiveMode",
+        ))
+        .contains("RootOnly");
+    assert!(
+        derived_root_only || manual_root_only,
+        "`ArchiveMode::default()` must be `ArchiveMode::RootOnly` in xcr-state/src/archival.rs:\n{enum_body}"
+    );
+    let hygiene_text = read_text(root().join("crates/xcr-ledger-executor/src/hygiene.rs"));
+    assert!(
+        production_code_lines(&hygiene_text)
+            .iter()
+            .any(|(_, code)| code.contains("archive_dormant_root_only_batches(")),
+        "xcr-ledger-executor/src/hygiene.rs must archive dormant accounts via `archive_dormant_root_only_batches`"
+    );
+}
+
+/// Permanent 1,000-year / 1B-node regression guard #8: `xcr-node` production code wires
+/// `PersistentLedger::open_with_disk_state`, `SegmentedSealChainLog`, `DiskSnapshotHandle`,
+/// `run_post_seal_hygiene`, and SST staging (`write_verified_sync_chunk_to_staging_sst` /
+/// `stage_verified_sync_records`).
+#[test]
+fn regression_guard_disk_state_store_and_segmented_seal_chain_are_wired_in_node() {
+    let node_src = root().join("crates/xcr-node/src");
+    let mut files = Vec::new();
+    collect_rs_src_files(&node_src, &mut files);
+    assert!(!files.is_empty(), "xcr-node/src has no production files");
+
+    let startup = read_text(node_src.join("mesh_node/startup.rs"));
+    let startup_prod = production_code_lines(&startup);
+    assert!(
+        startup_prod
+            .iter()
+            .any(|(_, code)| code.contains("PersistentLedger::open_with_disk_state(")),
+        "xcr-node startup must open the ledger with `PersistentLedger::open_with_disk_state`"
+    );
+    assert!(
+        !startup_prod
+            .iter()
+            .any(|(_, code)| compact_ws(code).contains("PersistentLedger::open(")),
+        "xcr-node startup must not regress to legacy RAM-only `PersistentLedger::open(...)`"
+    );
+
+    let seal_chain_store = read_text(node_src.join("mesh_node/seal_chain_store.rs"));
+    let seal_chain_prod = production_code_lines(&seal_chain_store);
+    assert!(
+        seal_chain_prod
+            .iter()
+            .any(|(_, code)| code.contains("SegmentedSealChainLog::open("))
+            && seal_chain_prod
+                .iter()
+                .any(|(_, code)| code.contains("Mutex<SegmentedSealChainLog>"))
+            && seal_chain_prod
+                .iter()
+                .any(|(_, code)| code.contains(".append_record(")),
+        "xcr-node `seal_chain_store.rs` must back the seal chain with `SegmentedSealChainLog`"
+    );
+
+    let seal_snap = read_text(node_src.join("mesh_node/seal_snapshot_store.rs"));
+    let snap_server = read_text(node_src.join("mesh_node/snapshot_server.rs"));
+    let sync_client = read_text(node_src.join("mesh_node/state_sync_client.rs"));
+    assert!(
+        production_code_lines(&seal_snap)
+            .iter()
+            .any(|(_, code)| code.contains("DiskSnapshotHandle::open(")),
+        "xcr-node `seal_snapshot_store.rs` must open persisted snapshots via `DiskSnapshotHandle::open`"
+    );
+    assert!(
+        production_code_lines(&snap_server)
+            .iter()
+            .any(|(_, code)| code.contains("Option<DiskSnapshotHandle>")),
+        "xcr-node `snapshot_server.rs` must serve `O(1)`-RAM `DiskSnapshotHandle` snapshots"
+    );
+    assert!(
+        production_code_lines(&sync_client)
+            .iter()
+            .any(|(_, code)| code.contains("DiskSnapshotHandle"))
+            && production_code_lines(&sync_client)
+                .iter()
+                .any(|(_, code)| code.contains("from_disk_handle(")),
+        "xcr-node `state_sync_client.rs` must stream sync snapshots through `DiskSnapshotHandle`"
+    );
+
+    let seal_apply = read_text(node_src.join("mesh_node/seal_apply.rs"));
+    let driving = read_text(node_src.join("mesh_node/seal_agreement/driving.rs"));
+    assert!(
+        production_code_lines(&seal_apply)
+            .iter()
+            .any(|(_, code)| code.contains("run_post_seal_hygiene(")),
+        "xcr-node `seal_apply.rs` must execute `xcr_ledger_executor::hygiene::run_post_seal_hygiene`"
+    );
+    assert!(
+        compact_ws(&extract_fn_body(&driving, "fn apply_seal("))
+            .contains("tidy_ledger_after_seal_with_hygiene("),
+        "xcr-node `driving.rs::apply_seal` must invoke `tidy_ledger_after_seal_with_hygiene`"
+    );
+
+    let sync_client_prod = production_code_lines(&sync_client);
+    assert!(
+        sync_client_prod.iter().any(|(_, code)| {
+            code.contains("write_verified_sync_chunk_to_staging_sst(")
+                || code.contains("stage_verified_sync_records(")
+        }),
+        "xcr-node `state_sync_client.rs` must flush verified sync chunks to staging SSTs via `write_verified_sync_chunk_to_staging_sst` or `stage_verified_sync_records`"
+    );
+    let wal_ledger = read_text(root().join("crates/xcr-wal-store/src/ledger.rs"));
+    let stage_fn = compact_ws(&extract_fn_body(
+        &wal_ledger,
+        "pub fn stage_verified_sync_records",
+    ));
+    assert!(
+        stage_fn.contains("write_verified_sync_chunk_to_staging_sst("),
+        "xcr-wal-store `stage_verified_sync_records` must delegate to `DiskStateStore::write_verified_sync_chunk_to_staging_sst`"
+    );
+}
+
+/// Permanent 1,000-year / 1B-node regression guard #9: `driving.rs::apply_seal` MUST append the
+/// certified seal link to `seal_chain` BEFORE `ledger.commit_group()`, roll back on WAL commit
+/// error, persist `seal_chain_root.bin` and `epoch_state.bin` BEFORE WAL compaction, and NEVER
+/// zero `last_commitment` on append.
+#[test]
+fn regression_guard_seal_chain_appends_before_wal_commit_group() {
+    let driving_path = root().join("crates/xcr-node/src/mesh_node/seal_agreement/driving.rs");
+    let driving_text = read_text(&driving_path);
+    let apply_body = extract_fn_body(&driving_text, "fn apply_seal(");
+    let apply_compact = compact_ws(&apply_body);
+
+    let append_pos = apply_compact
+        .find("self.seal_chain.append(")
+        .expect("`apply_seal` must call `self.seal_chain.append(`");
+    let commit_pos = apply_compact
+        .find("self.ledger.commit_group()")
+        .expect("`apply_seal` must call `self.ledger.commit_group()`");
+    let truncate_pos = apply_compact
+        .find("self.seal_chain.truncate_from_epoch(")
+        .expect("`apply_seal` must roll back `seal_chain` via `truncate_from_epoch` if `commit_group()` fails");
+    let pin_pos = apply_compact
+        .find("self.pin_seal_snapshot(")
+        .expect("`apply_seal` must call `self.pin_seal_snapshot(`");
+    let note_pos = apply_compact
+        .find("self.seal_chain.note_commitment(")
+        .expect("`apply_seal` must persist `seal_chain_root.bin` via `self.seal_chain.note_commitment(`");
+    let epoch_state_pos = apply_compact.find("save_epoch_state(").expect(
+        "`apply_seal` must synchronously persist `epoch_state.bin` via `save_epoch_state(`",
+    );
+    let compact_pos = apply_compact
+        .find("self.ledger.compact_checkpoint_streaming(")
+        .expect("`apply_seal` must run deferred `compact_checkpoint_streaming()` after durable persistence");
+
+    assert!(
+        append_pos < commit_pos,
+        "`driving.rs::apply_seal` MUST call `self.seal_chain.append(...)` BEFORE `self.ledger.commit_group()`"
+    );
+    assert!(
+        commit_pos < truncate_pos && truncate_pos < pin_pos,
+        "`driving.rs::apply_seal` must roll back `seal_chain` immediately on `commit_group()` failure before snapshot pinning"
+    );
+    assert!(
+        pin_pos < note_pos && note_pos < compact_pos,
+        "`driving.rs::apply_seal` must pin the snapshot and persist `seal_chain_root.bin` (`note_commitment`) BEFORE `compact_checkpoint_streaming()`"
+    );
+    assert!(
+        epoch_state_pos < compact_pos,
+        "`driving.rs::apply_seal` must persist `epoch_state.bin` (`save_epoch_state`) BEFORE `compact_checkpoint_streaming()`"
+    );
+    let hygiene_call_start = apply_compact
+        .find("tidy_ledger_after_seal_with_hygiene(")
+        .expect("`apply_seal` must invoke `tidy_ledger_after_seal_with_hygiene(`");
+    let hygiene_call_tail = &apply_compact[hygiene_call_start..];
+    let hygiene_call_end = hygiene_call_tail
+        .find(");")
+        .expect("unterminated `tidy_ledger_after_seal_with_hygiene` call");
+    let hygiene_call = &hygiene_call_tail[..hygiene_call_end];
+    assert!(
+        hygiene_call.ends_with(",false") || hygiene_call.ends_with(",false,"),
+        "`driving.rs::apply_seal` must defer WAL compaction (`persist_wal_compaction = false`) until after `seal_chain_root.bin` and `epoch_state.bin` are persisted:\n{hygiene_call}"
+    );
+
+    for forbidden in [
+        "last_commitment=StateCommitment::v1(Hash32::ZERO)",
+        "last_commitment=xcr_primitives::StateCommitment::v1(Hash32::ZERO)",
+        "last_commitment=Hash32::ZERO",
+    ] {
+        assert!(
+            !apply_compact.contains(forbidden),
+            "`driving.rs::apply_seal` must never zero `last_commitment` (`{forbidden}`)"
+        );
+    }
+
+    let store_path = root().join("crates/xcr-node/src/mesh_node/seal_chain_store.rs");
+    let store_text = read_text(&store_path);
+    let append_body = compact_ws(&extract_fn_body(&store_text, "pub(super) fn append("));
+    assert!(
+        !append_body.contains("last_commitment="),
+        "`seal_chain_store.rs::append` must preserve `self.last_commitment` (never zero it before `note_commitment` persists `seal_chain_root.bin`):\n{append_body}"
+    );
+    let note_body = compact_ws(&extract_fn_body(
+        &store_text,
+        "pub(super) fn note_commitment(",
+    ));
+    let save_body = compact_ws(&extract_fn_body(&store_text, "fn save_last_commitment("));
+    assert!(
+        note_body.contains("save_last_commitment(")
+            && save_body.contains("SEAL_CHAIN_ROOT_FILE")
+            && save_body.contains("replace_file_durably("),
+        "`seal_chain_store.rs::note_commitment` must durably persist `SEAL_CHAIN_ROOT_FILE`"
+    );
+}
+
+/// Permanent 1,000-year / 1B-node regression guard #10: `ReceiptBook`, `.poolcache`, `.history`,
+/// and `.handlepins` all use rolling `SegmentedOwnerOnlyStore` / `EncryptedSegmentedLog` storage
+/// (eliminating the `16 MiB` monolithic wallet cliffs), and production `pq_wallet.rs` has zero
+/// `u32::try_from(*pos)` / `u32::try_from(pos)` note-position truncations.
+#[test]
+fn regression_guard_segmented_owner_only_stores_replace_16mib_wallet_cliffs() {
+    // Canonical segmented owner-only store + AEAD log wrapper in `xcr-secrets`.
+    let seg_store_src = read_text(root().join("crates/xcr-secrets/src/segmented_store.rs"));
+    let seg_prod = production_code_lines(&seg_store_src);
+    assert!(
+        seg_prod
+            .iter()
+            .any(|(_, code)| code.contains("pub struct SegmentedOwnerOnlyStore"))
+            && seg_prod
+                .iter()
+                .any(|(_, code)| code.contains("pub struct EncryptedSegmentedLog")),
+        "xcr-secrets/src/segmented_store.rs must define `SegmentedOwnerOnlyStore` and `EncryptedSegmentedLog`"
+    );
+
+    // 1. `ReceiptBook` (`xcr-wallet/src/merchant/files.rs`)
+    let receipt_src = read_text(root().join("crates/xcr-wallet/src/merchant/files.rs"));
+    let receipt_prod = production_code_lines(&receipt_src);
+    assert!(
+        receipt_prod
+            .iter()
+            .any(|(_, code)| code.contains("EncryptedSegmentedLog::open("))
+            && receipt_prod
+                .iter()
+                .any(|(_, code)| code.contains("EncryptedSegmentedLog::has_segments(")),
+        "`ReceiptBook` in xcr-wallet/src/merchant/files.rs must use `EncryptedSegmentedLog`"
+    );
+
+    // 2. `.poolcache` (`xcr-wallet/src/pq_wallet.rs`) + zero `u32::try_from(*pos)` / `u32::try_from(pos)`
+    let pq_wallet_path = root().join("crates/xcr-wallet/src/pq_wallet.rs");
+    let pq_wallet_src = read_text(&pq_wallet_path);
+    let pq_prod = production_code_lines(&pq_wallet_src);
+    assert!(
+        pq_prod
+            .iter()
+            .any(|(_, code)| code.contains("EncryptedSegmentedLog::open("))
+            && pq_prod
+                .iter()
+                .any(|(_, code)| code.contains("EncryptedSegmentedLog::has_segments(")),
+        "`.poolcache` in xcr-wallet/src/pq_wallet.rs must use `EncryptedSegmentedLog`"
+    );
+    let mut pos_truncations = Vec::new();
+    for (line_no, code) in &pq_prod {
+        let compact = compact_ws(code);
+        if compact.contains("u32::try_from(*pos)") || compact.contains("u32::try_from(pos)") {
+            pos_truncations.push(format!("{}:{line_no}: {code}", pq_wallet_path.display()));
+        }
+    }
+    assert!(
+        pos_truncations.is_empty(),
+        "forbidden 32-bit note position truncation in production xcr-wallet/src/pq_wallet.rs:\n{}",
+        pos_truncations.join("\n")
+    );
+
+    // 3. `.history` (`xcr-sdk/src/history.rs`)
+    let history_src = read_text(root().join("crates/xcr-sdk/src/history.rs"));
+    let history_prod = production_code_lines(&history_src);
+    assert!(
+        history_prod
+            .iter()
+            .any(|(_, code)| code.contains("EncryptedSegmentedLog::open("))
+            && history_prod
+                .iter()
+                .any(|(_, code)| code.contains("EncryptedSegmentedLog::has_segments(")),
+        "`.history` in xcr-sdk/src/history.rs must use `EncryptedSegmentedLog`"
+    );
+
+    // 4. `.handlepins` (`xcr-wallet/src/handles.rs`)
+    let handles_src = read_text(root().join("crates/xcr-wallet/src/handles.rs"));
+    let handles_prod = production_code_lines(&handles_src);
+    assert!(
+        handles_prod.iter().any(|(_, code)| {
+            code.contains("SegmentedOwnerOnlyStore::open_with_config(")
+                || code.contains("SegmentedOwnerOnlyStore::open(")
+        }) && handles_prod
+            .iter()
+            .any(|(_, code)| code.contains("EncryptedSegmentedLog::has_segments(")),
+        "`.handlepins` in xcr-wallet/src/handles.rs must use `SegmentedOwnerOnlyStore`"
+    );
+}
+
+/// Permanent 1,000-year / 1B-node regression guard #11: all 7 1B-scale RPC tags are dispatched in
+/// `xcr-node`, DHT anti-meltdown (`DhtDiscoveryConfig`, `should_announce_to_dht`,
+/// `active_dht_utc_days`) is wired in `xcr-p2p` and `xcr-node`, and `CompactSealedComputeWindow` +
+/// `SwarmBitfieldWire` are wired in `xcr-self-update`.
+#[test]
+fn regression_guard_1b_rpc_tags_and_dht_anti_meltdown_wired() {
+    // 1. All 7 1B-scale RPC tags wired in `xcr-node/src/mesh_node/client_rpc.rs`.
+    let client_rpc = read_text(root().join("crates/xcr-node/src/mesh_node/client_rpc.rs"));
+    let client_rpc_prod = production_code_lines(&client_rpc);
+    for tag in [
+        "NodeRpcRequest::GetPoolWitnesses",
+        "NodeRpcRequest::GetStealthHeadersSince",
+        "NodeRpcRequest::GetStealthAnnouncementsBySeq",
+        "NodeRpcRequest::GetFinalizedLegacyByOwner",
+        "NodeRpcRequest::GetRecursiveCheckpoint",
+        "NodeRpcRequest::SubmitEraMigrationRevival",
+        "NodeRpcRequest::SubmitEmergencyPoolExit",
+    ] {
+        assert!(
+            client_rpc_prod.iter().any(|(_, code)| code.contains(tag)),
+            "xcr-node `client_rpc.rs` must dispatch `{tag}` in production code"
+        );
+    }
+
+    // 2. DHT anti-meltdown wired in `xcr-p2p` and called from `xcr-node/src/mesh_node/peers.rs`.
+    let p2p_lib = read_text(root().join("crates/xcr-p2p/src/lib.rs"));
+    let p2p_lib_prod = production_code_lines(&p2p_lib);
+    for sym in [
+        "DhtDiscoveryConfig",
+        "should_announce_to_dht",
+        "active_dht_utc_days",
+    ] {
+        assert!(
+            p2p_lib_prod.iter().any(|(_, code)| code.contains(sym)),
+            "xcr-p2p/src/lib.rs must re-export `{sym}`"
+        );
+    }
+    let dht_src = read_text(root().join("crates/xcr-p2p/src/mainline_dht.rs"));
+    let dht_prod = production_code_lines(&dht_src);
+    assert!(
+        dht_prod
+            .iter()
+            .any(|(_, code)| code.contains("pub struct DhtDiscoveryConfig")),
+        "xcr-p2p/src/mainline_dht.rs must define `DhtDiscoveryConfig`"
+    );
+    let plan_body = compact_ws(&extract_fn_body(
+        &dht_src,
+        "pub fn select_adaptive_bootstrap_shard_plan(",
+    ));
+    assert!(
+        plan_body.contains("active_dht_utc_days("),
+        "`select_adaptive_bootstrap_shard_plan` must compute rollover days via `active_dht_utc_days`"
+    );
+    assert!(
+        !plan_body.contains("chosen.push(0)"),
+        "`select_adaptive_bootstrap_shard_plan` must never unconditionally query bucket 0"
+    );
+    assert!(
+        dht_prod
+            .iter()
+            .filter(|(_, code)| !code.contains("pub fn should_announce_to_dht"))
+            .any(|(_, code)| code.contains("should_announce_to_dht(")),
+        "xcr-p2p/src/mainline_dht.rs must gate DHT announcements via `should_announce_to_dht(...)` in production code"
+    );
+    let node_peers = read_text(root().join("crates/xcr-node/src/mesh_node/peers.rs"));
+    let node_peers_prod = production_code_lines(&node_peers);
+    assert!(
+        node_peers_prod
+            .iter()
+            .any(|(_, code)| code.contains("DhtDiscoveryConfig::new("))
+            && node_peers_prod
+                .iter()
+                .any(|(_, code)| code.contains("find_and_announce_mainline_dht_peers_with_config(")),
+        "xcr-node/src/mesh_node/peers.rs must wire `DhtDiscoveryConfig` into Mainline DHT discovery"
+    );
+
+    // 3. `CompactSealedComputeWindow` + `SwarmBitfieldWire` wired in `xcr-self-update`.
+    let update_lib = read_text(root().join("crates/xcr-self-update/src/lib.rs"));
+    let update_handover = read_text(root().join("crates/xcr-self-update/src/handover.rs"));
+    let update_swarm = read_text(root().join("crates/xcr-self-update/src/swarm.rs"));
+    let update_chunks = read_text(root().join("crates/xcr-self-update/src/swarm_chunks.rs"));
+    assert!(
+        production_code_lines(&update_lib)
+            .iter()
+            .any(|(_, code)| code.contains("CompactSealedComputeWindow"))
+            && production_code_lines(&update_lib)
+                .iter()
+                .any(|(_, code)| code.contains("SwarmBitfieldWire")),
+        "xcr-self-update/src/lib.rs must re-export `CompactSealedComputeWindow` and `SwarmBitfieldWire`"
+    );
+    assert!(
+        production_code_lines(&update_handover)
+            .iter()
+            .any(|(_, code)| code.contains("CompactSealedComputeWindow::from_bytes("))
+            && production_code_lines(&update_swarm).iter().any(
+                |(_, code)| code.contains("compact_compute_window: CompactSealedComputeWindow")
+            ),
+        "xcr-self-update must wire `CompactSealedComputeWindow` across `handover.rs` and `swarm.rs`"
+    );
+    assert!(
+        production_code_lines(&update_swarm)
+            .iter()
+            .any(|(_, code)| code
+                .contains("peer_bitfields: BTreeMap<SocketAddr, SwarmBitfieldWire>"))
+            && production_code_lines(&update_chunks)
+                .iter()
+                .any(|(_, code)| code.contains("SwarmBitfieldWire::new("))
+            && production_code_lines(&update_chunks)
+                .iter()
+                .any(|(_, code)| code.contains("local_swarm_bitfields(")),
+        "xcr-self-update must wire `SwarmBitfieldWire` across `swarm.rs` and `swarm_chunks.rs`"
+    );
+}
+
+/// Permanent 1,000-year / 1B-node regression guard #12: `xcr-cli/src/main.rs` dispatches onto a
+/// `>= 16 MiB` worker stack (`run_on_large_stack`), `balance` is strictly read-only unless
+/// explicitly opted in (`--auto-shield` / `--shield` / `--consolidate`), and zero raw non-zeroizing
+/// `load_wallet_seed` / `load_master_seed` calls remain anywhere in `xcr-cli/src/`.
+#[test]
+fn regression_guard_cli_large_stack_and_readonly_balance() {
+    // 1. `main()` dispatches via `run_on_large_stack` with `>= 16 * 1024 * 1024` stack bytes.
+    let cli_main = read_text(root().join("crates/xcr-cli/src/main.rs"));
+    let main_body = compact_ws(&extract_fn_body(&cli_main, "fn main()"));
+    assert!(
+        main_body.contains("run_on_large_stack(run_cli_main)"),
+        "xcr-cli/src/main.rs `main()` must dispatch via `session::run_on_large_stack(run_cli_main)`:\n{main_body}"
+    );
+    let cli_session = read_text(root().join("crates/xcr-cli/src/session.rs"));
+    let stack_rhs = extract_const_usize_rhs(&cli_session, "CLI_WORKER_STACK_BYTES");
+    let stack_bytes = eval_const_usize(&stack_rhs)
+        .unwrap_or_else(|| panic!("could not parse `CLI_WORKER_STACK_BYTES = {stack_rhs}`"));
+    assert!(
+        stack_bytes >= 16 * 1024 * 1024,
+        "xcr-cli `CLI_WORKER_STACK_BYTES` must be >= 16 MiB (`16 * 1024 * 1024`), got {stack_bytes}"
+    );
+    let run_stack_body = compact_ws(&extract_fn_body(&cli_session, "fn run_on_large_stack<"));
+    assert!(
+        run_stack_body.contains(".stack_size(CLI_WORKER_STACK_BYTES)"),
+        "xcr-cli `run_on_large_stack` must configure `.stack_size(CLI_WORKER_STACK_BYTES)`"
+    );
+
+    // 2. `balance` is read-only unless explicitly opted in.
+    let cli_main_prod = production_code_lines(&cli_main);
+    assert!(
+        cli_main_prod
+            .iter()
+            .any(|(_, code)| compact_ws(code) == "letmutauto_shield=false;")
+            && cli_main_prod
+                .iter()
+                .any(|(_, code)| compact_ws(code) == "letmutconsolidate=false;"),
+        "xcr-cli/src/main.rs must default both `auto_shield` and `consolidate` to `false`"
+    );
+    let pay_src = read_text(root().join("crates/xcr-cli/src/commands/pay.rs"));
+    let balance_body = extract_fn_body(&pay_src, "fn cmd_balance(");
+    let (auto_shield_block, after_auto) =
+        split_out_brace_block(&balance_body, "if opts.auto_shield");
+    let (consolidate_block, default_balance_body) =
+        split_out_brace_block(&after_auto, "if opts.consolidate");
+    assert!(
+        compact_ws(&auto_shield_block).contains("cli_auto_shield("),
+        "`cmd_balance` must invoke `cli_auto_shield` only inside `if opts.auto_shield`"
+    );
+    assert!(
+        compact_ws(&consolidate_block).contains("consolidate_notes_batched("),
+        "`cmd_balance` must invoke `consolidate_notes_batched` only inside `if opts.consolidate`"
+    );
+    let default_compact = compact_ws(&default_balance_body);
+    assert!(
+        default_compact.contains("fetch_balance_read_only(opts)"),
+        "`cmd_balance` default path must call `fetch_balance_read_only(opts)`"
+    );
+    assert!(
+        !default_compact.contains("cli_auto_shield(")
+            && !default_compact.contains("consolidate_notes_batched("),
+        "`cmd_balance` must NOT execute mutating pool operations outside explicit opt-in flags:\n{default_balance_body}"
+    );
+
+    // 3. Zero raw `load_wallet_seed` / `load_wallet_seed_with_role` / `load_master_seed` leaks in `xcr-cli/src/`.
+    let cli_src = root().join("crates/xcr-cli/src");
+    let mut cli_files = Vec::new();
+    collect_rs_src_files(&cli_src, &mut cli_files);
+    assert!(!cli_files.is_empty(), "xcr-cli/src has no production files");
+
+    let mut raw_leaks = Vec::new();
+    let mut uses_zeroizing_loader = false;
+    for path in cli_files {
+        let text = read_text(&path);
+        for (line_no, code) in production_code_lines(&text) {
+            if code.contains("load_wallet_seed_zeroizing")
+                || code.contains("load_master_seed_zeroizing")
+            {
+                uses_zeroizing_loader = true;
+            }
+            for forbidden in [
+                "load_wallet_seed",
+                "load_wallet_seed_with_role",
+                "load_master_seed",
+            ] {
+                if contains_exact_ident(code, forbidden) {
+                    raw_leaks.push(format!("{}:{line_no}: {code}", path.display()));
+                }
+            }
+        }
+    }
+    assert!(
+        raw_leaks.is_empty(),
+        "forbidden raw non-zeroizing seed loader call(s) in xcr-cli/src (use `*_zeroizing` / `CliWalletSession`):\n{}",
+        raw_leaks.join("\n")
+    );
+    assert!(
+        uses_zeroizing_loader,
+        "xcr-cli/src must load wallet seeds through `*_zeroizing` loaders"
     );
 }

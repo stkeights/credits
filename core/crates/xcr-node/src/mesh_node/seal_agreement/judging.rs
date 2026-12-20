@@ -103,6 +103,7 @@ impl SealBody {
 /// before it.
 pub(in crate::mesh_node) struct SealPlace<'a> {
     pub(in crate::mesh_node) chain: ChainDomain,
+    pub(in crate::mesh_node) shard_id: u16,
     pub(in crate::mesh_node) rules: &'a RuleSchedule,
     pub(in crate::mesh_node) epoch: EpochId,
     pub(in crate::mesh_node) epoch_seed: Hash32,
@@ -132,7 +133,7 @@ pub(in crate::mesh_node) fn header_of(
 ) -> (SealHeader, QuorumCommittee) {
     let ctx = SealHeaderContext {
         chain: place.chain,
-        shard_id: 0,
+        shard_id: place.shard_id,
         rules: place.rules,
         epoch: place.epoch,
         epoch_seed: place.epoch_seed,

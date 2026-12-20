@@ -32,13 +32,16 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Checking payments off the main loop: pending quorum requests, the reasons a payment is refused and the verifier pool.
+//! Checking payments, PoNC shares, and consensus tasks off the main loop using a bounded,
+//! 3-lane prioritized worker pool ([`CryptoVerifyPool`], `[S3-05]`).
 //!
 //! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
 //! - `[CONSENSUS-FROZEN]`: Pure fast-pay types (`SenderKey`, `PaymentRejection`, `Verdict`),
 //!   slot/output helpers, and plaintext commitment rules delegate to
-//!   `xcr_state_transition::fast_pay`; this module retains the off-loop worker thread pool and
-//!   batched Bulletproof verification orchestration.
+//!   `xcr_state_transition::fast_pay`; this module retains the off-loop prioritized worker pool
+//!   and batched Bulletproof/PQ-signature/PoNC verification orchestration.
+
+use std::sync::Condvar;
 
 use super::*;
 pub(super) use xcr_state_transition::fast_pay::{
@@ -79,7 +82,8 @@ impl PendingQuorumRequest {
 }
 
 /// Work for the verifier pool: a payment's sender signature and its Bulletproof, the two
-/// expensive checks, done off the main loop (`docs/CODE_EFFICIENCY_AND_QUALITY.md` §4.1).
+/// expensive checks, done off the main loop.
+#[derive(Debug)]
 pub(super) enum VerifyTask {
     ClientFastPay {
         client_addr: SocketAddr,
@@ -87,7 +91,7 @@ pub(super) enum VerifyTask {
         sender: SenderKey,
         value_commitment: [u8; 32],
         bulletproof_672: Vec<u8>,
-        /// `true` when `check_fast_transfer_signature` already succeeded before queuing (H-3).
+        /// `true` when `check_fast_transfer_signature` already succeeded before queuing.
         signature_preverified: bool,
     },
     PeerVote {
@@ -97,9 +101,51 @@ pub(super) enum VerifyTask {
         sender: SenderKey,
         value_commitment: [u8; 32],
         bulletproof_672: Vec<u8>,
-        /// `true` when `check_fast_transfer_signature` already succeeded before queuing (H-3).
+        /// `true` when `check_fast_transfer_signature` already succeeded before queuing.
         signature_preverified: bool,
     },
+}
+
+/// Highest-priority consensus verification job (`CommitteeConsensus` lane, `[S3-05]`).
+pub(super) struct ConsensusVerifyJob {
+    pub(super) id: Hash32,
+    pub(super) work: Box<dyn FnOnce() -> bool + Send>,
+}
+
+/// Completed consensus verification verdict returned by [`CryptoVerifyPool`].
+#[allow(dead_code)]
+pub(super) struct ConsensusVerifyResult {
+    pub(super) id: Hash32,
+    pub(super) valid: bool,
+}
+
+/// Low-priority PoNC compute share verification job (`PoncShare` lane, `[S3-05]`, `[S3-02]`),
+/// offloading 2-MiB PoNC VM execution off the single-threaded event loop.
+pub(super) struct PoncShareVerifyJob {
+    pub(super) src: SocketAddr,
+    pub(super) epoch: EpochId,
+    pub(super) epoch_seed: Hash32,
+    pub(super) min_difficulty_q8: u32,
+    pub(super) weight_base_q8: u32,
+    pub(super) rules: ProtocolRules,
+    pub(super) share: ComputeShare,
+    pub(super) author_pubkey: PublicKey,
+    pub(super) reward_pubkey: PublicKey,
+}
+
+/// Completed off-loop PoNC share verification result.
+pub(super) struct VerifiedPoncShareResult {
+    pub(super) src: SocketAddr,
+    pub(super) epoch: EpochId,
+    pub(super) epoch_seed: Hash32,
+    #[allow(dead_code)]
+    pub(super) difficulty_q8: u32,
+    #[allow(dead_code)]
+    pub(super) weight_base_q8: u32,
+    pub(super) share: ComputeShare,
+    pub(super) author_pubkey: PublicKey,
+    pub(super) reward_pubkey: PublicKey,
+    pub(super) valid: bool,
 }
 
 /// Identifies a payment together with the exact signature that was checked, so a cached
@@ -111,140 +157,375 @@ pub(super) fn verified_key(tx: &Transaction, value_commitment: &[u8; 32]) -> ([u
     )
 }
 
-/// Bounded Bulletproof verification queue capacity (`NODE-10`).
-pub(super) const MAX_PENDING_BP_VERIFY_JOBS: usize = 256;
+/// Bounded FastPay verification queue capacity (`[S3-05]`).
+pub(super) const MAX_PENDING_BP_VERIFY_JOBS: usize = 512;
+/// Bounded Committee/Consensus verification queue capacity (`[S3-05]`).
+pub(super) const MAX_PENDING_CONSENSUS_VERIFY_JOBS: usize = 128;
+/// Bounded PoNC share verification queue capacity (`[S3-05]`).
+pub(super) const MAX_PENDING_PONC_VERIFY_JOBS: usize = 256;
 
-pub(super) struct BulletproofVerifierPool {
-    pub(super) job_tx: mpsc::SyncSender<VerifyTask>,
-    pub(super) done_rx: mpsc::Receiver<(VerifyTask, Verdict)>,
+struct PriorityVerifyQueues {
+    consensus: VecDeque<ConsensusVerifyJob>,
+    fast_pay: VecDeque<VerifyTask>,
+    ponc_shares: VecDeque<PoncShareVerifyJob>,
+    shutdown: bool,
 }
 
-impl BulletproofVerifierPool {
-    /// Workers that check payments signed for the network `chain`.
+enum DequeuedWork {
+    Consensus(ConsensusVerifyJob),
+    FastPayBatch(Vec<VerifyTask>),
+    PoncShare(Box<PoncShareVerifyJob>),
+    Shutdown,
+}
+
+/// Priority-aware sender handle for submitting `VerifyTask`s onto the `FastPayTx` lane
+/// (exposes `.send()` and `.try_send()` for drop-in compatibility with existing callers).
+#[derive(Clone)]
+pub(super) struct FastPayJobSender {
+    state: Arc<(Mutex<PriorityVerifyQueues>, Condvar)>,
+}
+
+impl FastPayJobSender {
+    #[allow(clippy::result_large_err)]
+    pub(super) fn try_send(&self, task: VerifyTask) -> Result<(), VerifyTask> {
+        let mut guard = lock_or_recover(&self.state.0);
+        if guard.shutdown || guard.fast_pay.len() >= MAX_PENDING_BP_VERIFY_JOBS {
+            return Err(task);
+        }
+        guard.fast_pay.push_back(task);
+        self.state.1.notify_one();
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::result_large_err)]
+    pub(super) fn send(&self, task: VerifyTask) -> Result<(), VerifyTask> {
+        self.try_send(task)
+    }
+}
+
+/// Prioritized background crypto/PoNC verification pool (`[S3-05]`):
+/// - **Lane 0 (Highest):** `CommitteeConsensus` (BFT/seal verification)
+/// - **Lane 1 (Medium):** `FastPayTx` (off-loop ML-DSA/SLH-DSA-256s + batched Bulletproofs)
+/// - **Lane 2 (Lowest):** `PoncShare` (off-loop 2-MiB PoNC VM verification)
+///
+/// Workers always drain higher-priority lanes before pulling lower-priority work, guaranteeing
+/// volumetric PoNC share bursts can never starve consensus or FastPay finality.
+pub(super) struct CryptoVerifyPool {
+    state: Arc<(Mutex<PriorityVerifyQueues>, Condvar)>,
+    pub(super) job_tx: FastPayJobSender,
+    pub(super) done_rx: mpsc::Receiver<(VerifyTask, Verdict)>,
+    #[allow(dead_code)]
+    pub(super) consensus_done_rx: mpsc::Receiver<ConsensusVerifyResult>,
+    pub(super) ponc_done_rx: mpsc::Receiver<VerifiedPoncShareResult>,
+    #[allow(dead_code)]
+    worker_count: usize,
+}
+
+/// Backwards-compatible alias for existing node call-sites & tests.
+pub(super) type BulletproofVerifierPool = CryptoVerifyPool;
+
+impl CryptoVerifyPool {
+    /// Spawns a bounded prioritized worker pool (`num_cpus / 2`, clamped `2..=8` in release; `2`
+    /// in debug so heavy PoNC jobs never head-of-line block FastPay or consensus).
     pub(super) fn new(chain: ChainDomain) -> Self {
         let workers = if cfg!(debug_assertions) {
-            1
+            2
         } else {
-            thread::available_parallelism()
+            let cpus = thread::available_parallelism()
                 .map(|p| p.get())
-                .unwrap_or(1)
-                .clamp(1, 8)
+                .unwrap_or(4);
+            (cpus / 2).clamp(2, 8)
         };
-        let (job_tx, job_rx) = mpsc::sync_channel::<VerifyTask>(MAX_PENDING_BP_VERIFY_JOBS);
+        let state = Arc::new((
+            Mutex::new(PriorityVerifyQueues {
+                consensus: VecDeque::with_capacity(MAX_PENDING_CONSENSUS_VERIFY_JOBS),
+                fast_pay: VecDeque::with_capacity(MAX_PENDING_BP_VERIFY_JOBS),
+                ponc_shares: VecDeque::with_capacity(MAX_PENDING_PONC_VERIFY_JOBS),
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
         let (done_tx, done_rx) = mpsc::channel::<(VerifyTask, Verdict)>();
-        let shared_rx = Arc::new(Mutex::new(job_rx));
+        let (consensus_done_tx, consensus_done_rx) = mpsc::channel::<ConsensusVerifyResult>();
+        let (ponc_done_tx, ponc_done_rx) = mpsc::channel::<VerifiedPoncShareResult>();
+
         for worker_idx in 0..workers {
-            let rx = Arc::clone(&shared_rx);
-            let tx_out = done_tx.clone();
-            thread::spawn(move || {
-                let mut batch_seq = 0u64;
-                loop {
-                    let mut batch = Vec::with_capacity(16);
-                    {
-                        let guard = lock_or_recover(&rx);
-                        let Ok(first) = guard.recv() else {
-                            break;
-                        };
-                        batch.push(first);
-                        while batch.len() < 16 {
-                            match guard.try_recv() {
-                                Ok(next) => batch.push(next),
-                                Err(_) => break,
-                            }
-                        }
-                    }
-
-                    // Signatures first: a payment with a bad signature skips the Bulletproof.
-                    let sig_verdicts: Vec<Verdict> =
-                        batch.iter().map(|t| task_signature(&chain, t)).collect();
-
-                    if batch.len() == 1 {
-                        let task = batch.pop().unwrap();
-                        let verdict =
-                            sig_verdicts
-                                .into_iter()
-                                .next()
-                                .unwrap_or(Ok(()))
-                                .and_then(|()| match task_plaintext_commitment_verdict(&task) {
-                                    Some(v) => v,
-                                    None => {
-                                        let (vc_bytes, bp_bytes) = task_commitment_and_proof(&task);
-                                        bulletproof_verdict(
-                                            PedersenCommitment::from_bytes(vc_bytes)
-                                                .zip(BulletproofRange64::from_bytes(bp_bytes, 64))
-                                                .is_some_and(|(vc, bp)| bp.verify(&vc, 64)),
-                                        )
+            let shared = Arc::clone(&state);
+            let tx_fp = done_tx.clone();
+            let tx_cons = consensus_done_tx.clone();
+            let tx_ponc = ponc_done_tx.clone();
+            let _ = thread::Builder::new()
+                .name(format!("xcr-crypto-verify-{worker_idx}"))
+                .spawn(move || {
+                    let mut batch_seq = 0u64;
+                    loop {
+                        let work = {
+                            let mut guard = lock_or_recover(&shared.0);
+                            loop {
+                                if let Some(job) = guard.consensus.pop_front() {
+                                    break DequeuedWork::Consensus(job);
+                                }
+                                if !guard.fast_pay.is_empty() {
+                                    let mut batch = Vec::with_capacity(16);
+                                    while batch.len() < 16 {
+                                        if let Some(t) = guard.fast_pay.pop_front() {
+                                            batch.push(t);
+                                        } else {
+                                            break;
+                                        }
                                     }
-                                });
-                        if tx_out.send((task, verdict)).is_err() {
-                            break;
-                        }
-                        continue;
-                    }
-
-                    batch_seq = batch_seq.wrapping_add(1);
-                    let os_ent = xcr_crypto::os_random_32();
-                    let entropy = domain_hash(
-                        "XCR.MESH.BP_BATCH_ENTROPY.V1",
-                        &[
-                            &(worker_idx as u64).to_le_bytes(),
-                            &batch_seq.to_le_bytes(),
-                            &os_ent,
-                        ],
-                    )
-                    .0;
-
-                    let plain_verdicts: Vec<Option<Verdict>> = batch
-                        .iter()
-                        .map(task_plaintext_commitment_verdict)
-                        .collect();
-
-                    let decoded: Vec<Option<(PedersenCommitment, BulletproofRange64)>> = batch
-                        .iter()
-                        .zip(&sig_verdicts)
-                        .zip(&plain_verdicts)
-                        .map(|((t, sig), plain)| {
-                            sig.as_ref().ok()?;
-                            if plain.is_some() {
-                                return None;
+                                    break DequeuedWork::FastPayBatch(batch);
+                                }
+                                if let Some(job) = guard.ponc_shares.pop_front() {
+                                    break DequeuedWork::PoncShare(Box::new(job));
+                                }
+                                if guard.shutdown {
+                                    break DequeuedWork::Shutdown;
+                                }
+                                guard = shared
+                                    .1
+                                    .wait(guard)
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                             }
-                            let (vc_b, bp_b) = task_commitment_and_proof(t);
-                            PedersenCommitment::from_bytes(vc_b)
-                                .zip(BulletproofRange64::from_bytes(bp_b, 64))
-                        })
-                        .collect();
+                        };
 
-                    let valid_refs: Vec<(&PedersenCommitment, &BulletproofRange64)> = decoded
-                        .iter()
-                        .filter_map(|opt| opt.as_ref().map(|(vc, bp)| (vc, bp)))
-                        .collect();
-
-                    let all_decoded_valid = !valid_refs.is_empty()
-                        && BulletproofRange64::verify_batch(&valid_refs, 64, &entropy);
-
-                    for (((task, dec_opt), plain_opt), sig) in batch
-                        .into_iter()
-                        .zip(decoded)
-                        .zip(plain_verdicts)
-                        .zip(sig_verdicts)
-                    {
-                        let verdict = sig.and_then(|()| match plain_opt {
-                            Some(v) => v,
-                            None => bulletproof_verdict(match dec_opt {
-                                None => false,
-                                Some(_) if all_decoded_valid => true,
-                                Some((vc, bp)) => bp.verify(&vc, 64),
-                            }),
-                        });
-                        if tx_out.send((task, verdict)).is_err() {
-                            return;
+                        match work {
+                            DequeuedWork::Shutdown => break,
+                            DequeuedWork::Consensus(job) => {
+                                let valid = (job.work)();
+                                if tx_cons
+                                    .send(ConsensusVerifyResult { id: job.id, valid })
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            DequeuedWork::PoncShare(job) => {
+                                let valid = verify_ponc_share_off_loop(&job);
+                                if tx_ponc
+                                    .send(VerifiedPoncShareResult {
+                                        src: job.src,
+                                        epoch: job.epoch,
+                                        epoch_seed: job.epoch_seed,
+                                        difficulty_q8: job.min_difficulty_q8,
+                                        weight_base_q8: job.weight_base_q8,
+                                        share: job.share,
+                                        author_pubkey: job.author_pubkey,
+                                        reward_pubkey: job.reward_pubkey,
+                                        valid,
+                                    })
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            DequeuedWork::FastPayBatch(mut batch) => {
+                                if !run_fast_pay_batch(
+                                    &chain,
+                                    worker_idx,
+                                    &mut batch_seq,
+                                    &mut batch,
+                                    &tx_fp,
+                                ) {
+                                    break;
+                                }
+                            }
                         }
                     }
+                });
+        }
+        let job_tx = FastPayJobSender {
+            state: Arc::clone(&state),
+        };
+        Self {
+            state,
+            job_tx,
+            done_rx,
+            consensus_done_rx,
+            ponc_done_rx,
+            worker_count: workers,
+        }
+    }
+
+    /// Number of background verification worker threads in this pool.
+    #[allow(dead_code)]
+    pub(super) fn worker_count(&self) -> usize {
+        self.worker_count
+    }
+
+    /// Submits a highest-priority committee/consensus verification job (`[S3-05]`).
+    #[allow(dead_code)]
+    pub(super) fn try_send_consensus(&self, job: ConsensusVerifyJob) -> bool {
+        let mut guard = lock_or_recover(&self.state.0);
+        if guard.shutdown || guard.consensus.len() >= MAX_PENDING_CONSENSUS_VERIFY_JOBS {
+            return false;
+        }
+        guard.consensus.push_back(job);
+        self.state.1.notify_one();
+        true
+    }
+
+    /// Submits a low-priority inbound PoNC share for off-loop 2-MiB VM verification (`[S3-05]`).
+    pub(super) fn try_send_ponc_share(&self, job: PoncShareVerifyJob) -> bool {
+        let mut guard = lock_or_recover(&self.state.0);
+        if guard.shutdown || guard.ponc_shares.len() >= MAX_PENDING_PONC_VERIFY_JOBS {
+            return false;
+        }
+        guard.ponc_shares.push_back(job);
+        self.state.1.notify_one();
+        true
+    }
+}
+
+impl Drop for CryptoVerifyPool {
+    fn drop(&mut self) {
+        let mut guard = lock_or_recover(&self.state.0);
+        guard.shutdown = true;
+        self.state.1.notify_all();
+    }
+}
+
+fn verify_ponc_share_off_loop(job: &PoncShareVerifyJob) -> bool {
+    if job.share.epoch != job.epoch || job.author_pubkey.to_address() != job.share.author {
+        return false;
+    }
+    if !xcr_epoch_kernel::epoch::share_reward_key_allowed(
+        &job.rules,
+        &job.share,
+        &job.author_pubkey,
+        &job.reward_pubkey,
+    ) {
+        return false;
+    }
+    // Verify the expensive PoNC work proof deterministically off the main event loop.
+    // Structural DAG checks (parent membership, per-author limits, edge-relay receipts)
+    // run on the main thread when the verified share returns on `ponc_done_rx`.
+    verify_work_proof_only(&job.share, job)
+}
+
+fn verify_work_proof_only(share: &ComputeShare, job: &PoncShareVerifyJob) -> bool {
+    if !share.has_canonical_id_allowing_edge_relay(job.rules.edge_relay_rewards) {
+        return false;
+    }
+    match &share.work {
+        WorkProof::CpuVm { nonce, digest } => {
+            let worker = xcr_ponc::share_worker(&share.author, share.reward.as_ref());
+            let expected = xcr_ponc::execute_ponc_vm(
+                &job.epoch_seed,
+                &worker,
+                *nonce,
+                share.signal_bits,
+                &job.rules.ponc_vm,
+            );
+            if expected != *digest {
+                return false;
+            }
+            let diff_q8 = xcr_ponc::digest_difficulty_q8(digest);
+            if diff_q8 < job.min_difficulty_q8 {
+                return false;
+            }
+            let expected_weight = xcr_ponc::canonical_cpu_share_weight_at_q8_with_baseline(
+                digest,
+                job.min_difficulty_q8,
+                job.weight_base_q8,
+            );
+            share.verified_weight == expected_weight && expected_weight > 0
+        }
+        WorkProof::EdgeRelay { .. } => job.rules.edge_relay_rewards,
+        WorkProof::RecursiveZkState { .. } => job.rules.recursive_zk_fold_enabled,
+        WorkProof::EarnOnlyCpu { .. } => true,
+    }
+}
+
+fn run_fast_pay_batch(
+    chain: &ChainDomain,
+    worker_idx: usize,
+    batch_seq: &mut u64,
+    batch: &mut Vec<VerifyTask>,
+    tx_out: &mpsc::Sender<(VerifyTask, Verdict)>,
+) -> bool {
+    // Signatures first: a payment with a bad signature skips the Bulletproof.
+    let sig_verdicts: Vec<Verdict> = batch.iter().map(|t| task_signature(chain, t)).collect();
+
+    if batch.len() == 1 {
+        let task = batch.pop().expect("len == 1");
+        let verdict = sig_verdicts
+            .into_iter()
+            .next()
+            .unwrap_or(Ok(()))
+            .and_then(|()| match task_plaintext_commitment_verdict(&task) {
+                Some(v) => v,
+                None => {
+                    let (vc_bytes, bp_bytes) = task_commitment_and_proof(&task);
+                    bulletproof_verdict(
+                        PedersenCommitment::from_bytes(vc_bytes)
+                            .zip(BulletproofRange64::from_bytes(bp_bytes, 64))
+                            .is_some_and(|(vc, bp)| bp.verify(&vc, 64)),
+                    )
                 }
             });
-        }
-        Self { job_tx, done_rx }
+        return tx_out.send((task, verdict)).is_ok();
     }
+
+    *batch_seq = batch_seq.wrapping_add(1);
+    let os_ent = xcr_crypto::os_random_32();
+    let entropy = domain_hash(
+        "XCR.MESH.BP_BATCH_ENTROPY.V1",
+        &[
+            &(worker_idx as u64).to_le_bytes(),
+            &batch_seq.to_le_bytes(),
+            &os_ent,
+        ],
+    )
+    .0;
+
+    let plain_verdicts: Vec<Option<Verdict>> = batch
+        .iter()
+        .map(task_plaintext_commitment_verdict)
+        .collect();
+
+    let decoded: Vec<Option<(PedersenCommitment, BulletproofRange64)>> = batch
+        .iter()
+        .zip(&sig_verdicts)
+        .zip(&plain_verdicts)
+        .map(|((t, sig), plain)| {
+            sig.as_ref().ok()?;
+            if plain.is_some() {
+                return None;
+            }
+            let (vc_b, bp_b) = task_commitment_and_proof(t);
+            PedersenCommitment::from_bytes(vc_b).zip(BulletproofRange64::from_bytes(bp_b, 64))
+        })
+        .collect();
+
+    let valid_refs: Vec<(&PedersenCommitment, &BulletproofRange64)> = decoded
+        .iter()
+        .filter_map(|opt| opt.as_ref().map(|(vc, bp)| (vc, bp)))
+        .collect();
+
+    let all_decoded_valid =
+        !valid_refs.is_empty() && BulletproofRange64::verify_batch(&valid_refs, 64, &entropy);
+
+    for (((task, dec_opt), plain_opt), sig) in std::mem::take(batch)
+        .into_iter()
+        .zip(decoded)
+        .zip(plain_verdicts)
+        .zip(sig_verdicts)
+    {
+        let verdict = sig.and_then(|()| match plain_opt {
+            Some(v) => v,
+            None => bulletproof_verdict(match dec_opt {
+                None => false,
+                Some(_) if all_decoded_valid => true,
+                Some((vc, bp)) => bp.verify(&vc, 64),
+            }),
+        });
+        if tx_out.send((task, verdict)).is_err() {
+            return false;
+        }
+    }
+    true
 }
 
 pub(super) fn task_signature(chain: &ChainDomain, task: &VerifyTask) -> Verdict {
@@ -272,7 +553,7 @@ pub(super) fn task_tx(task: &VerifyTask) -> &Transaction {
     }
 }
 
-/// Evaluates compact zero-range-proof commitment bindings (`IFR-11`), delegating to
+/// Evaluates compact zero-range-proof commitment bindings, delegating to
 /// [`xcr_state_transition::fast_pay::plaintext_commitment_verdict`].
 pub(super) fn task_plaintext_commitment_verdict(task: &VerifyTask) -> Option<Verdict> {
     let tx = task_tx(task);

@@ -45,9 +45,13 @@
 //! wallet file that is replaced through a temporary file goes through this crate, so none of
 //! them forgets the last step.
 //!
-//! **Windows:** the standard library cannot open a folder to `fsync` it (that needs
-//! `FILE_FLAG_BACKUP_SEMANTICS`), so there the folder step is skipped. NTFS journals the rename
-//! itself as metadata, which is the closest the platform offers without `unsafe` FFI.
+//! **Windows:** temporary and synced writes set `FILE_FLAG_WRITE_THROUGH`, [`rename_durably`]
+//! reopens the renamed target file and calls `FlushFileBuffers` (`sync_all()`) to force the NTFS
+//! `$LogFile` metadata transaction containing the directory rename to stable media, and
+//! [`sync_dir`] opens the directory handle safely via `OpenOptionsExt` with
+//! `FILE_FLAG_BACKUP_SEMANTICS` (zero `unsafe` code).
+
+#![forbid(unsafe_code)]
 
 use std::collections::hash_map::RandomState;
 use std::fs::{self, OpenOptions};
@@ -192,6 +196,17 @@ const fn unix_o_nofollow() -> Option<i32> {
     }
 }
 
+#[cfg(windows)]
+const WIN_FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+#[cfg(windows)]
+const WIN_FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
+#[cfg(windows)]
+const WIN_FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
+#[cfg(windows)]
+const WIN_FILE_GENERIC_READ: u32 = 0x0012_0089;
+#[cfg(windows)]
+const WIN_FILE_GENERIC_WRITE: u32 = 0x0012_0116;
+
 /// Writes `bytes` to `path` (created, or truncated if it exists) and `fsync`s it before
 /// returning, so a rename that follows never publishes a file whose contents are not yet on
 /// disk. Refuses to follow an existing symbolic link at `path`.
@@ -211,22 +226,100 @@ pub fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(nofollow);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(WIN_FILE_FLAG_WRITE_THROUGH);
+    }
     let mut f = opts.open(path)?;
     f.write_all(bytes)?;
     f.sync_all()
 }
 
-/// Renames `from` over `to`, then makes the rename itself durable by `fsync`ing the folder
-/// that holds `to` ([`sync_parent_dir`]).
+/// Appends `bytes` to `path` (creating it if absent) with write-through + `sync_all()` durability
+/// (and `sync_parent_dir` when newly created), refusing symbolic links (`[HIGH-4]`).
 ///
-/// `from` must already be `fsync`ed (see [`write_synced`]); this function only makes the
-/// folder entry durable. If the rename fails, nothing has changed. If it succeeds but the folder
-/// cannot be synced, the error is returned even though the new file is already in place, so the
+/// Designed for append-only crash-safety journals (such as anti-equivocation vote logs) where
+/// directory-rename metadata is avoided per write.
+pub fn append_synced_write_through(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let existed = match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refusing to append through symbolic link",
+                ));
+            }
+            if meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::IsADirectory,
+                    "cannot append to a directory",
+                ));
+            }
+            true
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
+    };
+    let mut opts = OpenOptions::new();
+    opts.append(true).create(true);
+    #[cfg(unix)]
+    if let Some(nofollow) = unix_o_nofollow() {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(nofollow);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(WIN_FILE_FLAG_WRITE_THROUGH);
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    drop(f);
+    if !existed {
+        sync_parent_dir(path)?;
+    }
+    Ok(())
+}
+
+/// On Windows, reopens a regular file at `path` after a rename and calls `sync_all()`
+/// (`FlushFileBuffers`) so the NTFS `$LogFile` metadata transaction carrying the updated
+/// `$FILE_NAME` attribute and parent directory entry is flushed to stable storage (`[HIGH-4]`).
+#[cfg(windows)]
+fn sync_renamed_target_windows(path: &Path) -> io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() {
+        return Ok(());
+    }
+    match OpenOptions::new()
+        .write(true)
+        .share_mode(WIN_FILE_SHARE_ALL)
+        .custom_flags(WIN_FILE_FLAG_WRITE_THROUGH)
+        .open(path)
+    {
+        Ok(f) => f.sync_all(),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied && meta.permissions().readonly() => {
+            // Read-only destination cannot be opened for write; fall back to parent dir sync.
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Renames `from` over `to`, then makes the rename itself durable by flushing the renamed target
+/// file's NTFS metadata transaction on Windows and `fsync`ing the folder that holds `to`
+/// ([`sync_parent_dir`]).
+///
+/// `from` must already be `fsync`ed (see [`write_synced`]); this function makes the rename and
+/// folder entry durable. If the rename fails, nothing has changed. If it succeeds but durability
+/// flushing fails, the error is returned even though the new file is already in place, so the
 /// caller learns that it may not survive a power cut.
-///
-/// On Windows the folder step is skipped: the standard library has no way to `fsync` a folder.
 pub fn rename_durably(from: &Path, to: &Path) -> io::Result<()> {
     fs::rename(from, to)?;
+    #[cfg(windows)]
+    sync_renamed_target_windows(to)?;
     sync_parent_dir(to)
 }
 
@@ -273,6 +366,11 @@ pub fn open_unique_sibling_tmp(path: &Path) -> io::Result<(fs::File, PathBuf)> {
             if let Some(nofollow) = unix_o_nofollow() {
                 opts.custom_flags(nofollow);
             }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            opts.custom_flags(WIN_FILE_FLAG_WRITE_THROUGH);
         }
         match opts.open(&tmp) {
             Ok(f) => {
@@ -331,7 +429,11 @@ pub fn sibling_tmp_path(path: &Path) -> PathBuf {
 /// Some file systems cannot sync a folder and say so with `EINVAL` or `ENOTSUP`; there nothing
 /// more can be done, and this returns `Ok`. Any other failure is returned.
 ///
-/// A no-op on Windows, where the standard library cannot open a folder to sync it.
+/// On Windows, opens the directory handle safely via `OpenOptionsExt` with
+/// `FILE_FLAG_BACKUP_SEMANTICS` and invokes `sync_all()` (`FlushFileBuffers`), validating that the
+/// directory exists and tolerating only NTFS's non-admin directory-flush `PermissionDenied` /
+/// `InvalidInput` / `Unsupported` kernel error (while [`rename_durably`] also flushes the target
+/// file handle directly to force NTFS `$LogFile` metadata durability).
 pub fn sync_parent_dir(path: &Path) -> io::Result<()> {
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
@@ -357,7 +459,50 @@ pub fn sync_dir(dir: &Path) -> io::Result<()> {
             Err(e) => Err(e),
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let meta = fs::metadata(dir)?;
+        if !meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "sync_dir path is not a directory",
+            ));
+        }
+        let open_dir = |access: u32| {
+            OpenOptions::new()
+                .access_mode(access)
+                .share_mode(WIN_FILE_SHARE_ALL)
+                .custom_flags(WIN_FILE_FLAG_BACKUP_SEMANTICS | WIN_FILE_FLAG_WRITE_THROUGH)
+                .open(dir)
+        };
+        let handle = match open_dir(WIN_FILE_GENERIC_READ | WIN_FILE_GENERIC_WRITE) {
+            Ok(h) => h,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                open_dir(WIN_FILE_GENERIC_READ)?
+            }
+            Err(e) => return Err(e),
+        };
+        match handle.sync_all() {
+            Ok(()) => Ok(()),
+            // NTFS rejects `FlushFileBuffers` on a directory handle for non-elevated callers with
+            // `ERROR_ACCESS_DENIED` (and some virtual/network filesystems return `InvalidInput` or
+            // `Unsupported`). Directory handle opening already validated existence and accessibility;
+            // `rename_durably` additionally flushes the renamed file handle to commit NTFS `$LogFile`.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::PermissionDenied
+                        | io::ErrorKind::InvalidInput
+                        | io::ErrorKind::Unsupported
+                ) =>
+            {
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = dir;
         Ok(())
@@ -468,7 +613,6 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
     fn syncing_a_missing_folder_is_an_error() {
         let dir = scratch("missing");
@@ -476,6 +620,36 @@ mod tests {
         assert_eq!(
             sync_parent_dir(&gone.join("f")).unwrap_err().kind(),
             io::ErrorKind::NotFound
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sync_dir_rejects_regular_file_and_append_write_through_is_durable() {
+        let dir = scratch("durability_high4");
+        let file = dir.join("seal_votes.bin");
+        append_synced_write_through(&file, b"vote-1\n").unwrap();
+        append_synced_write_through(&file, b"vote-2\n").unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"vote-1\nvote-2\n");
+
+        // Rapid atomic replacement cycle (simulating anti-equivocation journal updates).
+        for round in 0..8u32 {
+            let payload = format!("epoch=1;round={round};hash=deadbeef");
+            replace_file_durably(&file, payload.as_bytes()).unwrap();
+            assert_eq!(fs::read(&file).unwrap(), payload.as_bytes());
+        }
+
+        // Passing a regular file (not a directory) to `sync_dir` fails on Windows.
+        #[cfg(windows)]
+        {
+            let err = sync_dir(&file).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+
+        // Appending to a directory fails cleanly.
+        assert_eq!(
+            append_synced_write_through(&dir, b"x").unwrap_err().kind(),
+            io::ErrorKind::IsADirectory
         );
         fs::remove_dir_all(&dir).unwrap();
     }

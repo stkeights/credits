@@ -39,13 +39,16 @@ use core::fmt;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use xcr_crypto::{ct_eq_slice, domain_hash, sha256};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::{Amount, BITS_PER_CREDIT, Hash32};
+use xcr_sdk::bolt11_swap::{bech32_encode, convert_bits};
+use xcr_sdk::htlc::btc_ntime_to_unix_u64;
 use xcr_sdk::http_client::{
     dechunk, json_bool_field, json_escape, json_string_field, require_https_for_non_loopback,
     resolve_socket_addrs_timeout,
@@ -57,7 +60,7 @@ use xcr_sdk::{
 
 use crate::atomic_swaps::{HtlcView, StoredSwapSecret, persist_swap_secret};
 use crate::helpers::{decode_hex32_cli, decode_hex33_cli};
-use crate::htlc::{cli_htlc_claim, cli_htlc_lock};
+use crate::htlc::{cli_htlc_claim, cli_htlc_lock, cli_htlc_refund};
 use crate::node_rpc::{DEFAULT_RPC_TIMEOUT, rpc_call};
 use crate::wallet_file::{WalletFile, load_wallet_seed_zeroizing};
 
@@ -175,6 +178,34 @@ pub fn cli_build_btc_p2wsh_swap_address(
     refund_pub33_hex: &str,
     refund_unix_locktime: u32,
 ) -> io::Result<(String, String)> {
+    cli_build_btc_p2wsh_swap_address_u64(
+        mainnet,
+        hashlock_hex,
+        claim_pub33_hex,
+        refund_pub33_hex,
+        u64::from(refund_unix_locktime),
+    )
+}
+
+/// Unwraps a 32-bit Bitcoin header/CLTV timestamp into a Year-2106-safe `u64` Unix timestamp
+/// relative to `reference_unix_u64` using [`xcr_sdk::htlc::btc_ntime_to_unix_u64`] (`[S5-M2]`).
+#[inline]
+pub const fn btc_cltv_locktime_to_unix_u64(locktime_u32: u32, reference_unix_u64: u64) -> u64 {
+    btc_ntime_to_unix_u64(locktime_u32, reference_unix_u64)
+}
+
+/// Year-2106-safe `u64` variant of [`cli_build_btc_p2wsh_swap_address`] supporting BIP-65 minimal
+/// 5-byte positive `CScriptNum` CLTV locktimes up to `0x7fff_ffff_ff` (Year 19,391; `[S5-M2]`).
+pub fn cli_build_btc_p2wsh_swap_address_u64(
+    mainnet: bool,
+    hashlock_hex: &str,
+    claim_pub33_hex: &str,
+    refund_pub33_hex: &str,
+    refund_unix_locktime: u64,
+) -> io::Result<(String, String)> {
+    /// Maximum positive 5-byte BIP-65 `CScriptNum` (`2^39 - 1`, Year 19,391).
+    const MAX_BIP65_CSCRIPTNUM_U64: u64 = 0x007f_ffff_ffff;
+
     let hl = Hash32::from_bytes(decode_hex32_cli(hashlock_hex).ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "hashlock must be 64 hex chars")
     })?);
@@ -190,10 +221,60 @@ pub fn cli_build_btc_p2wsh_swap_address(
             "refund pubkey must be 66-hex compressed SEC1 key (02.../03...)",
         )
     })?;
-    let (script, addr) =
-        build_bitcoin_p2wsh_htlc(mainnet, &hl, &claim33, &refund33, refund_unix_locktime)
+    if let Ok(lt32) = u32::try_from(refund_unix_locktime) {
+        let (script, addr) = build_bitcoin_p2wsh_htlc(mainnet, &hl, &claim33, &refund33, lt32)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    Ok((hex_encode(&script), addr))
+        return Ok((hex_encode(&script), addr));
+    }
+    if refund_unix_locktime > MAX_BIP65_CSCRIPTNUM_U64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refund_unix_locktime exceeds 5-byte BIP-65 CScriptNum maximum (0x7fffffffff)",
+        ));
+    }
+    if claim33[0] != 0x02 && claim33[0] != 0x03 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "claim pubkey must be a 33-byte SEC1 compressed key (0x02 / 0x03)",
+        ));
+    }
+    if refund33[0] != 0x02 && refund33[0] != 0x03 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refund pubkey must be a 33-byte SEC1 compressed key (0x02 / 0x03)",
+        ));
+    }
+    let le = refund_unix_locktime.to_le_bytes();
+    let mut script = Vec::with_capacity(116);
+    script.push(0x63); // OP_IF
+    script.push(0xa8); // OP_SHA256
+    script.push(0x20); // PUSH 32
+    script.extend_from_slice(hl.as_bytes());
+    script.push(0x88); // OP_EQUALVERIFY
+    script.push(0x21); // PUSH 33
+    script.extend_from_slice(&claim33);
+    script.push(0xac); // OP_CHECKSIG
+    script.push(0x67); // OP_ELSE
+    script.push(0x05); // Minimal 5-byte positive LE CScriptNum (bit 39 == 0)
+    script.extend_from_slice(&le[..5]);
+    script.push(0xb1); // OP_CHECKLOCKTIMEVERIFY
+    script.push(0x75); // OP_DROP
+    script.push(0x21); // PUSH 33
+    script.extend_from_slice(&refund33);
+    script.push(0xac); // OP_CHECKSIG
+    script.push(0x68); // OP_ENDIF
+
+    let wsh = sha256(&script);
+    let mut prog_5bit = Vec::with_capacity(53);
+    prog_5bit.push(0u8);
+    prog_5bit.extend_from_slice(
+        &convert_bits(&wsh, 8, 5, true)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
+    );
+    let hrp = if mainnet { "bc" } else { "tb" };
+    let address = bech32_encode(hrp, &prog_5bit)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    Ok((hex_encode(&script), address))
 }
 
 // ============================================================================================== //
@@ -913,12 +994,35 @@ impl fmt::Debug for SwapSettlement {
     }
 }
 
+/// Active on-chain `LN -> XCR` HTLC reservation tracked by [`SwapMakerEngine`] so committed
+/// inventory is released cleanly on claim, refund, expiry, or explicit cancellation (`[S5-M2]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActiveSwapReservation {
+    pub escrow_id: Hash32,
+    pub payment_hash: Hash32,
+    pub amount_xcr: Amount,
+    pub expiry_unix: u64,
+    pub created_unix: u64,
+}
+
+/// Summary returned by [`SwapMakerEngine::reconcile_active_swaps`] after inspecting tracked HTLC
+/// escrows on-chain and reclaiming expired locks (`[S5-M2]`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SwapReconcileReport {
+    pub checked: usize,
+    pub released_claimed: usize,
+    pub released_refunded: usize,
+    pub refunded_expired: usize,
+    pub released_xcr: Amount,
+}
+
 /// Non-custodial `XCR <-> BTC (Lightning)` RFQ pricing, inventory risk manager, and HTLC
 /// settlement engine.
 #[derive(Clone, Debug)]
 pub struct SwapMakerEngine {
     pub config: SwapMakerConfig,
     committed_inventory_xcr: Amount,
+    active_reservations: HashMap<Hash32, ActiveSwapReservation>,
 }
 
 impl SwapMakerEngine {
@@ -927,6 +1031,7 @@ impl SwapMakerEngine {
         Self {
             config,
             committed_inventory_xcr: Amount::ZERO,
+            active_reservations: HashMap::new(),
         }
     }
 
@@ -945,6 +1050,17 @@ impl SwapMakerEngine {
             .unwrap_or(Amount::ZERO)
     }
 
+    /// Number of tracked active `LN -> XCR` HTLC inventory reservations (`[S5-M2]`).
+    #[inline]
+    pub fn active_reservation_count(&self) -> usize {
+        self.active_reservations.len()
+    }
+
+    /// Snapshot of currently tracked active HTLC reservations (`[S5-M2]`).
+    pub fn active_reservations(&self) -> Vec<ActiveSwapReservation> {
+        self.active_reservations.values().copied().collect()
+    }
+
     /// Releases previously committed `XCR` inventory once an `LN -> XCR` HTLC has been claimed or
     /// refunded.
     pub fn release_inventory(&mut self, amount_xcr: Amount) {
@@ -953,6 +1069,73 @@ impl SwapMakerEngine {
                 .bits()
                 .saturating_sub(amount_xcr.bits()),
         );
+    }
+
+    /// Idempotently removes a tracked escrow reservation and releases its committed `XCR`
+    /// inventory (used on cancellation, claim, or refund; `[S5-M2]`).
+    pub fn release_escrow_inventory(&mut self, escrow_id: &Hash32) -> Option<Amount> {
+        let res = self.active_reservations.remove(escrow_id)?;
+        self.release_inventory(res.amount_xcr);
+        Some(res.amount_xcr)
+    }
+
+    /// Reconciles every tracked active `LN -> XCR` HTLC reservation against the Credits node:
+    /// - Releases inventory immediately for escrows already `CLAIMED`, `REFUNDED`, or removed.
+    /// - Automatically triggers permissionless `cli_htlc_refund` for expired `OPEN` escrows
+    ///   (`now_unix >= expiry_unix`) and releases their reserved inventory once refunded.
+    ///
+    /// Permanently fixes the `committed_inventory_xcr` saturation leak (`[S5-M2]`).
+    pub fn reconcile_active_swaps(&mut self, now_unix: u64) -> io::Result<SwapReconcileReport> {
+        let tracked: Vec<ActiveSwapReservation> =
+            self.active_reservations.values().copied().collect();
+        let mut report = SwapReconcileReport::default();
+        for res in tracked {
+            report.checked += 1;
+            let htlc_resp = rpc_call(
+                self.config.node_addr,
+                &NodeRpcRequest::GetHtlcById {
+                    escrow_id: res.escrow_id,
+                },
+                DEFAULT_RPC_TIMEOUT,
+            )?;
+            let NodeRpcResponse::HtlcList { escrows } = htlc_resp else {
+                continue;
+            };
+            match escrows.first() {
+                None => {
+                    if let Some(amt) = self.release_escrow_inventory(&res.escrow_id) {
+                        report.released_refunded += 1;
+                        report.released_xcr = report.released_xcr.saturating_add(amt);
+                    }
+                }
+                Some((_, _, _, _, _, _, status, _)) if *status == HtlcView::CLAIMED => {
+                    if let Some(amt) = self.release_escrow_inventory(&res.escrow_id) {
+                        report.released_claimed += 1;
+                        report.released_xcr = report.released_xcr.saturating_add(amt);
+                    }
+                }
+                Some((_, _, _, _, _, _, status, _)) if *status == HtlcView::REFUNDED => {
+                    if let Some(amt) = self.release_escrow_inventory(&res.escrow_id) {
+                        report.released_refunded += 1;
+                        report.released_xcr = report.released_xcr.saturating_add(amt);
+                    }
+                }
+                Some((_, _, _, _, _, expiry_unix, status, _))
+                    if *status == HtlcView::OPEN
+                        && now_unix >= (*expiry_unix).min(res.expiry_unix) =>
+                {
+                    if let Ok(NodeRpcResponse::ContractReceipt { accepted: true, .. }) =
+                        cli_htlc_refund(&res.escrow_id.to_hex(), self.config.node_addr)
+                        && let Some(amt) = self.release_escrow_inventory(&res.escrow_id)
+                    {
+                        report.refunded_expired += 1;
+                        report.released_xcr = report.released_xcr.saturating_add(amt);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(report)
     }
 
     /// Quotes required `XCR` input (including `+min_spread_bps`, rounded up to the nearest bit)
@@ -1303,7 +1486,23 @@ impl SwapMakerEngine {
             self.config.node_addr,
         );
         match lock_res {
-            Ok(resp @ NodeRpcResponse::ContractReceipt { accepted: true, .. }) => {
+            Ok(
+                resp @ NodeRpcResponse::ContractReceipt {
+                    accepted: true,
+                    contract_id,
+                    ..
+                },
+            ) => {
+                self.active_reservations.insert(
+                    contract_id,
+                    ActiveSwapReservation {
+                        escrow_id: contract_id,
+                        payment_hash: invoice.payment_hash,
+                        amount_xcr,
+                        expiry_unix: xcr_expiry,
+                        created_unix: now_unix,
+                    },
+                );
                 Ok((quote, invoice, resp))
             }
             Ok(NodeRpcResponse::ContractReceipt {
@@ -1749,25 +1948,55 @@ pub fn serve_swap_maker_http_listener(
     backend: &mut dyn LightningSwapBackend,
     max_requests: Option<usize>,
 ) -> io::Result<usize> {
+    serve_swap_maker_http_listener_until(
+        listener,
+        wallet_path,
+        engine,
+        backend,
+        max_requests,
+        Arc::new(AtomicBool::new(false)),
+    )
+}
+
+/// Gracefully interruptible variant of [`serve_swap_maker_http_listener`] (`[S5-M2]`):
+/// polls `listener` in non-blocking mode so setting `shutdown` stops the server cleanly within
+/// `~25ms` while periodically reconciling expired/claimed `LN -> XCR` HTLC inventory reservations.
+pub fn serve_swap_maker_http_listener_until(
+    listener: &TcpListener,
+    wallet_path: &WalletFile,
+    engine: &mut SwapMakerEngine,
+    backend: &mut dyn LightningSwapBackend,
+    max_requests: Option<usize>,
+    shutdown: Arc<AtomicBool>,
+) -> io::Result<usize> {
     engine
         .config
         .validate()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    if max_requests == Some(0) {
+    if max_requests == Some(0) || shutdown.load(Ordering::Acquire) {
         return Ok(0);
     }
 
+    listener.set_nonblocking(true)?;
     let active_workers = AtomicUsize::new(0);
     let active_ref = &active_workers;
     let (work_tx, work_rx) = mpsc::channel::<SwapHttpWork>();
+    let shutdown_accept = Arc::clone(&shutdown);
 
     let accept_res: io::Result<usize> = std::thread::scope(|scope| {
         let accept_handle = scope.spawn(move || -> io::Result<usize> {
             let mut limiter = SwapHttpRateLimiter::new();
             let mut handled = 0usize;
-            for incoming in listener.incoming() {
-                let mut stream = match incoming {
-                    Ok(s) => s,
+            while !shutdown_accept.load(Ordering::Acquire) {
+                let mut stream = match listener.accept() {
+                    Ok((s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        s
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(25));
+                        continue;
+                    }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(e) => return Err(e),
                 };
@@ -1807,24 +2036,72 @@ pub fn serve_swap_maker_http_listener(
             Ok(handled)
         });
 
-        while let Ok(work) = work_rx.recv() {
-            let reply = dispatch_swap_http_request(
-                &work.method,
-                &work.target,
-                &work.body,
-                wallet_path,
-                engine,
-                backend,
-            );
-            let _ = work.reply_tx.send(reply);
+        let mut last_reconcile = Instant::now();
+        loop {
+            match work_rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(work) => {
+                    if engine.active_reservation_count() > 0
+                        && last_reconcile.elapsed() >= Duration::from_secs(1)
+                    {
+                        let _ = engine.reconcile_active_swaps(current_unix_secs());
+                        last_reconcile = Instant::now();
+                    }
+                    let reply = dispatch_swap_http_request(
+                        &work.method,
+                        &work.target,
+                        &work.body,
+                        wallet_path,
+                        engine,
+                        backend,
+                    );
+                    let _ = work.reply_tx.send(reply);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if engine.active_reservation_count() > 0
+                        && last_reconcile.elapsed() >= Duration::from_secs(1)
+                    {
+                        let _ = engine.reconcile_active_swaps(current_unix_secs());
+                        last_reconcile = Instant::now();
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
         }
 
         accept_handle
             .join()
             .unwrap_or_else(|e| std::panic::resume_unwind(e))
     });
+    let _ = listener.set_nonblocking(false);
 
     accept_res
+}
+
+/// Binds `bind_addr` and runs the gracefully interruptible HTTP/1.1 JSON swap-maker responder
+/// until `shutdown` is set or `max_requests` is reached (`[S5-M2]`).
+pub fn run_swap_maker_http_with_shutdown(
+    bind_addr: SocketAddr,
+    wallet_path: &WalletFile,
+    engine: &mut SwapMakerEngine,
+    backend: &mut dyn LightningSwapBackend,
+    max_requests: Option<usize>,
+    shutdown: Arc<AtomicBool>,
+) -> io::Result<SocketAddr> {
+    engine
+        .config
+        .validate()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let listener = TcpListener::bind(bind_addr)?;
+    let local_addr = listener.local_addr()?;
+    serve_swap_maker_http_listener_until(
+        &listener,
+        wallet_path,
+        engine,
+        backend,
+        max_requests,
+        shutdown,
+    )?;
+    Ok(local_addr)
 }
 
 /// Binds `bind_addr` and runs the lightweight HTTP/1.1 JSON swap-maker responder supporting
@@ -2495,6 +2772,189 @@ mod tests {
         drop(slow_client);
 
         assert_eq!(server.join().unwrap(), 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn swap_maker_reconciles_inventory_gracefully_stops_http_and_supports_year_2106_cltv() {
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_swap_maker_m2_{}_{}",
+            std::process::id(),
+            xcr_crypto::os_random_32()[0]
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let wallet = WalletFile::new(dir.join("maker.wallet"));
+        let seed = [0x81; 32];
+        save_wallet_seed(&wallet, &seed).unwrap();
+        let taker_addr = xcr_sdk::account_keypair(&[0x82; 32]).address();
+        let taker_str = xcr_crypto::format_payable_address(&taker_addr);
+
+        let escrow_1 = Hash32::from_bytes([0xe1; 32]);
+        let escrow_2 = Hash32::from_bytes([0xe2; 32]);
+        let lock_count = Arc::new(AtomicUsize::new(0));
+        let refunded_e2 = Arc::new(AtomicBool::new(false));
+        let stop_node = Arc::new(AtomicBool::new(false));
+        let mut ep = DatagramEndpoint::bind_loopback(0xc602, Duration::from_millis(100)).unwrap();
+        let node_addr = ep.local_addr();
+        let lc = Arc::clone(&lock_count);
+        let re2 = Arc::clone(&refunded_e2);
+        let sn = Arc::clone(&stop_node);
+        let node_srv = std::thread::spawn(move || {
+            while !sn.load(Ordering::Relaxed) {
+                let Ok((src, pkt)) = ep.recv_packet() else {
+                    continue;
+                };
+                let Some(req) = NodeRpcRequest::decode(&pkt.frame.payload) else {
+                    continue;
+                };
+                let resp = match req {
+                    NodeRpcRequest::LockHtlc { amount, .. } => {
+                        let idx = lc.fetch_add(1, Ordering::Relaxed);
+                        let id = if idx == 0 { escrow_1 } else { escrow_2 };
+                        NodeRpcResponse::ContractReceipt {
+                            accepted: true,
+                            contract_id: id,
+                            amount,
+                            new_state_root: Hash32::ZERO,
+                            message: "locked".into(),
+                        }
+                    }
+                    NodeRpcRequest::GetHtlcById { escrow_id } => {
+                        let status = if escrow_id == escrow_1 {
+                            HtlcView::CLAIMED
+                        } else if re2.load(Ordering::Relaxed) {
+                            HtlcView::REFUNDED
+                        } else {
+                            HtlcView::OPEN
+                        };
+                        NodeRpcResponse::HtlcList {
+                            escrows: vec![(
+                                escrow_id,
+                                taker_addr,
+                                taker_addr,
+                                Amount::from_credits(100).unwrap(),
+                                Hash32::from_bytes([0x55; 32]),
+                                1_800_000_900,
+                                status,
+                                None,
+                            )],
+                        }
+                    }
+                    NodeRpcRequest::RefundHtlc { escrow_id, .. } => {
+                        assert_eq!(escrow_id, escrow_2);
+                        re2.store(true, Ordering::Relaxed);
+                        NodeRpcResponse::ContractReceipt {
+                            accepted: true,
+                            contract_id: escrow_id,
+                            amount: Amount::from_credits(100).unwrap(),
+                            new_state_root: Hash32::ZERO,
+                            message: "refunded".into(),
+                        }
+                    }
+                    other => panic!("unexpected swap-maker RPC: {other:?}"),
+                };
+                let _ = ep.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+            }
+        });
+
+        let mut engine = SwapMakerEngine::new(SwapMakerConfig {
+            max_per_swap_xcr: Amount::from_credits(200).unwrap(),
+            max_total_inventory_xcr: Amount::from_credits(250).unwrap(),
+            min_spread_bps: 50,
+            sats_per_xcr: 1_000,
+            htlc_timelock_secs: 900,
+            node_addr,
+        });
+        let mut backend = LoopbackSelfCustodyLnBackend::new([0x99; 32]);
+        let now = 1_800_000_000u64;
+
+        // Lock 2 swaps of 100 XCR each -> 200 XCR committed (only 50 XCR remaining!).
+        let _ = engine
+            .initiate_ln_to_xcr_swap(
+                &wallet,
+                &taker_str,
+                Amount::from_credits(100).unwrap(),
+                now,
+                [1; 16],
+                &mut backend,
+            )
+            .unwrap();
+        let _ = engine
+            .initiate_ln_to_xcr_swap(
+                &wallet,
+                &taker_str,
+                Amount::from_credits(100).unwrap(),
+                now,
+                [2; 16],
+                &mut backend,
+            )
+            .unwrap();
+        assert_eq!(
+            engine.committed_inventory_xcr(),
+            Amount::from_credits(200).unwrap()
+        );
+        assert_eq!(engine.active_reservation_count(), 2);
+
+        // Reconcile past expiry: escrow_1 (CLAIMED) + escrow_2 (expired -> auto-refunded) BOTH
+        // release their reserved inventory -> committed returns to 0!
+        let rep = engine.reconcile_active_swaps(now + 1_000).unwrap();
+        assert_eq!(rep.released_claimed, 1);
+        assert_eq!(rep.refunded_expired, 1);
+        assert_eq!(rep.released_xcr, Amount::from_credits(200).unwrap());
+        assert_eq!(engine.committed_inventory_xcr(), Amount::ZERO);
+        assert_eq!(engine.active_reservation_count(), 0);
+        stop_node.store(true, Ordering::Relaxed);
+        node_srv.join().unwrap();
+
+        // 2. Gracefully interruptible HTTP server stops promptly on `shutdown.store(true)`!
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_bg = Arc::clone(&shutdown);
+        let wallet_bg = wallet.clone();
+        let server = std::thread::spawn(move || {
+            let mut eng = SwapMakerEngine::new(SwapMakerConfig::default());
+            let mut ln = LoopbackSelfCustodyLnBackend::new([0x33; 32]);
+            serve_swap_maker_http_listener_until(
+                &listener,
+                &wallet_bg,
+                &mut eng,
+                &mut ln,
+                None,
+                shutdown_bg,
+            )
+            .unwrap()
+        });
+        std::thread::sleep(Duration::from_millis(60));
+        let stop_started = Instant::now();
+        shutdown.store(true, Ordering::Release);
+        let handled = server.join().unwrap();
+        assert_eq!(handled, 0);
+        assert!(
+            stop_started.elapsed() < Duration::from_secs(2),
+            "HTTP swap maker took too long to stop gracefully"
+        );
+
+        // 3. Year-2106+ BTC P2WSH CLTV (`5_000_000_000u64 > u32::MAX`) + ntime unwrap!
+        let hl_hex = hex_encode(&[0xaa; 32]);
+        let mut claim33 = [0x11; 33];
+        claim33[0] = 0x02;
+        let mut refund33 = [0x22; 33];
+        refund33[0] = 0x03;
+        let (script_hex, addr_bc1) = cli_build_btc_p2wsh_swap_address_u64(
+            true,
+            &hl_hex,
+            &hex_encode(&claim33),
+            &hex_encode(&refund33),
+            5_000_000_000u64,
+        )
+        .expect("Year-2128 BIP-65 5-byte CLTV P2WSH must succeed");
+        assert!(addr_bc1.starts_with("bc1q"));
+        assert!(!script_hex.is_empty());
+        assert_eq!(
+            btc_cltv_locktime_to_unix_u64((5_000_000_000u64 & 0xffff_ffff) as u32, 5_000_000_100),
+            5_000_000_000u64
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

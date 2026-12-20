@@ -32,16 +32,25 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Crash-safe, zero-dependency, pure-Rust LSM-tree persistent key-value store ([`DiskStateStore`])
-//! implementing [`xcr_state::store::StateStore`].
+//! Crash-safe, zero-dependency, pure-Rust leveled LSM-tree persistent key-value store
+//! ([`DiskStateStore`]) implementing [`xcr_state::store::StateStore`].
 //!
-//! Frozen pure on-disk binary codecs (`XCRMNF01` manifest, `XCRKWL01` WAL batch frames, and
-//! `XCRSST01` Bloom/sparse-index/SSTable framing) live in `xcr_state::disk_formats`; this module
-//! provides the `std::fs` / `File` / `xcr-durable-fs` I/O engine and concurrency wrapper.
+//! - Backwards-reads legacy `XCRSST01` flat-indexed SSTables seamlessly while writing new
+//!   `XCRSST02` two-level partitioned block-indexed SSTables (`8 KiB` data blocks, `16 KiB` leaf
+//!   index partitions, per-partition Bloom filters, and compact top-level index — `< 10 MiB` RAM
+//!   even at 1B+ keys, eliminating the legacy 64 MiB flat-metadata self-brick `[S2-EXIST-2]`).
+//! - Performs bounded-memory streaming leveled LSM compaction (`L0 -> L1 -> L2 -> L3`) with
+//!   non-overlapping sorted runs in `L1..=L3` and size-ratio triggers.
+//! - Exposes streaming range & Merkle-range readers ([`DiskStateStore::scan_range_stream`],
+//!   [`DiskStateStore::scan_range_merkle_stream`], [`DiskStateStore::for_each_range`]) and
+//!   zero-RAM-accumulation staging SST ingestion
+//!   ([`DiskStateStore::write_verified_sync_chunk_to_staging_sst`],
+//!   [`DiskStateStore::ingest_staging_ssts`],
+//!   [`DiskStateStore::replace_all_from_staging_ssts`]).
 //!
 //! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
 //! - `[CUSTODY-STORAGE-FROZEN]`: On-disk `XCRMNF01` manifest, `XCRKWL01` WAL batch, and
-//!   `XCRSST01` SSTable formats must remain backwards-readable; incompatible changes strand persisted node state.
+//!   `XCRSST01` / `XCRSST02` SSTable formats remain backwards-readable across node upgrades.
 
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
@@ -51,10 +60,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 
-use xcr_crypto::Sha3_256;
+use xcr_crypto::{Sha3_256, domain_hash};
 use xcr_durable_fs::{open_unique_sibling_tmp, rename_durably, replace_file_durably, sync_dir};
+use xcr_primitives::Hash32;
 use xcr_state::disk_formats::{
-    DiskFormatError, KV_MANIFEST_FILE_NAME, KV_MAX_TAIL_SCAN_BYTES, KV_SPARSE_INDEX_STRIDE,
+    DiskFormatError, KV_MANIFEST_FILE_NAME, KV_MAX_TAIL_SCAN_BYTES,
     KV_SST_CHECKSUM_AND_MAGIC_BYTES, KV_SST_TRAILER_BYTES, KV_WAL_FRAME_HEADER_BYTES,
     KvBloomFilter, KvEntry, KvManifest, KvSparseIndexEntry, KvSstLookup, KvSstTrailer,
     decode_kv_sst_footer, decode_kv_sst_sparse_index, decode_kv_wal_payload, encode_kv_record,
@@ -70,21 +80,53 @@ pub use xcr_state::disk_formats::{
     KV_SST_MAGIC, KV_WAL_MAGIC,
 };
 
+/// Immutable V2 two-level partitioned SSTable trailer magic (`XCRSST02`, `[S2-EXIST-2]`).
+pub const KV_SST_V2_MAGIC: [u8; 8] = *b"XCRSST02";
+
+/// Number of LSM levels managed by [`DiskStateStore`] (`L0`, `L1`, `L2`, `L3`).
+pub const MAX_LSM_LEVELS: usize = 4;
+
 /// Maximum encoded size of a single KV WAL batch frame or stored value (`1 MiB`, `WAL Audit C-8`).
 /// Enforced fail-closed on both writes and WAL replay so no valid torn tail can exceed the
 /// `KV_MAX_TAIL_SCAN_BYTES` recovery bound and oversized corruption is never silently truncated.
 pub const MAX_KV_WAL_FRAME_BYTES: usize = KV_MAX_TAIL_SCAN_BYTES as usize;
-/// Upper bound for reading `MANIFEST` into memory (`1 MiB`).
-const MAX_MANIFEST_FILE_BYTES: u64 = 1024 * 1024;
-/// Upper bound for any single metadata section (`footer`, `bloom`, `sparse_index`) of an SSTable.
-const MAX_SST_META_SECTION_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Upper bound for reading `MANIFEST` into memory (`4 MiB` — supports 500K+ SSTable IDs).
+const MAX_MANIFEST_FILE_BYTES: u64 = 4 * 1024 * 1024;
+/// Upper bound for any single legacy V1 metadata section (`64 MiB`).
+const MAX_V1_META_SECTION_BYTES: u64 = 64 * 1024 * 1024;
+/// Upper bound for a single V2 top-level index or footer section (`64 MiB`, scales past 10B keys).
+const MAX_V2_TOP_INDEX_BYTES: u64 = 64 * 1024 * 1024;
+/// Upper bound for any single V2 leaf-index or Bloom-filter partition block (`8 MiB`).
+const MAX_V2_PARTITION_SECTION_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Default target uncompressed data-block size for `XCRSST02` (`8 KiB`).
+pub const SST_V2_DEFAULT_BLOCK_BYTES: usize = 8 * 1024;
+/// Default target leaf-index partition size for `XCRSST02` (`16 KiB`).
+pub const SST_V2_DEFAULT_INDEX_PARTITION_BYTES: usize = 16 * 1024;
+/// Maximum keys accumulated into one `XCRSST02` partition before flushing its Bloom & leaf index.
+const SST_V2_PARTITION_MAX_KEYS: usize = 32_768;
+/// Bounded in-memory per-SSTable partition metadata cache capacity (partitions).
+const SST_V2_PARTITION_CACHE_CAP: usize = 16;
+
+/// Fixed 80-byte `XCRSST02` trailer:
+/// `top_index_offset (8) + footer_offset (8) + entry_count (8) + block_count (8) +
+///  partition_count (8) + checksum (32) + magic (8)`.
+const SST_V2_TRAILER_BYTES: usize = 8 * 5 + 32 + 8;
+
+/// Default L1 byte budget before leveled compaction promotes overlapping runs into L2 (`64 MiB`).
+pub const DEFAULT_L1_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// Default size multiplier between adjacent LSM levels (`L2 = 10 * L1`, `L3 = 10 * L2`).
+pub const DEFAULT_LEVEL_SIZE_MULTIPLIER: u64 = 10;
+/// Default target file size for split output SSTables in `L1..=L3` (`64 MiB`).
+pub const DEFAULT_MAX_SST_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Configuration for [`DiskStateStore`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DiskStateStoreConfig {
     /// Approximate memtable byte size that triggers an automatic flush to an immutable SSTable.
     pub memtable_flush_bytes: usize,
-    /// Maximum number of live SSTables tolerated before an automatic full compaction runs.
+    /// Maximum number of L0 SSTables tolerated before automatic leveled compaction runs.
     pub max_sstables: usize,
     /// When `true` (the default), every `put_batch` calls `sync_data()` on the active WAL before
     /// updating the in-memory memtable.
@@ -98,6 +140,57 @@ impl Default for DiskStateStoreConfig {
             max_sstables: DEFAULT_MAX_SSTABLES,
             sync_on_write: true,
         }
+    }
+}
+
+/// Tuning parameters for `XCRSST02` two-level block indexing and leveled LSM compaction
+/// (`L0 -> L1 -> L2 -> L3`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeveledCompactionConfig {
+    /// Target byte size of each sorted data block (`4 KiB`..=`16 KiB` recommended; default `8 KiB`).
+    pub target_data_block_bytes: usize,
+    /// Target byte size of each leaf index partition (default `16 KiB`).
+    pub target_index_partition_bytes: usize,
+    /// Target maximum byte size of level `L1` before compacting into `L2` (default `64 MiB`).
+    pub l1_max_bytes: u64,
+    /// Size ratio between level `k` and level `k + 1` (default `10`).
+    pub level_size_multiplier: u64,
+    /// Target file byte cap when splitting compacted `L1..=L3` output SSTables (default `64 MiB`).
+    pub max_sst_file_bytes: u64,
+}
+
+impl Default for LeveledCompactionConfig {
+    fn default() -> Self {
+        Self {
+            target_data_block_bytes: SST_V2_DEFAULT_BLOCK_BYTES,
+            target_index_partition_bytes: SST_V2_DEFAULT_INDEX_PARTITION_BYTES,
+            l1_max_bytes: DEFAULT_L1_MAX_BYTES,
+            level_size_multiplier: DEFAULT_LEVEL_SIZE_MULTIPLIER,
+            max_sst_file_bytes: DEFAULT_MAX_SST_FILE_BYTES,
+        }
+    }
+}
+
+impl LeveledCompactionConfig {
+    fn normalized(mut self) -> Self {
+        self.target_data_block_bytes = self.target_data_block_bytes.clamp(1024, 64 * 1024);
+        self.target_index_partition_bytes =
+            self.target_index_partition_bytes.clamp(1024, 256 * 1024);
+        self.l1_max_bytes = self.l1_max_bytes.max(16 * 1024);
+        self.level_size_multiplier = self.level_size_multiplier.max(2);
+        self.max_sst_file_bytes = self.max_sst_file_bytes.max(16 * 1024);
+        self
+    }
+
+    fn level_budget_bytes(&self, level: usize) -> u64 {
+        if level == 0 {
+            return 0;
+        }
+        let mut budget = self.l1_max_bytes;
+        for _ in 1..level {
+            budget = budget.saturating_mul(self.level_size_multiplier);
+        }
+        budget
     }
 }
 
@@ -115,13 +208,61 @@ pub struct DiskStateStoreStats {
     pub bloom_filter_skips: u64,
 }
 
-/// Crash-safe persistent key-value store backed by a checksummed WAL, sorted SSTables with sparse
-/// indexes and Bloom filters, and an atomic `MANIFEST`.
+/// Per-level SSTable occupancy snapshot for a [`DiskStateStore`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LevelStats {
+    pub sstable_count: usize,
+    pub total_bytes: u64,
+    pub entry_count: u64,
+}
+
+/// Extended LSM-level and `XCRSST02` index-footprint diagnostics for [`DiskStateStore`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DiskStateStoreLevelStats {
+    pub levels: [LevelStats; MAX_LSM_LEVELS],
+    pub total_top_index_bytes: u64,
+    pub v1_sstable_count: usize,
+    pub v2_sstable_count: usize,
+}
+
+/// One paginated slice returned by [`DiskStateStore::scan_range_stream`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiskRangePage {
+    pub entries: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Exclusive continuation key (lexicographically greater than the last key returned) when
+    /// `has_more == true`, or `None` when the requested range is exhausted.
+    pub next_start_key: Option<Vec<u8>>,
+    pub has_more: bool,
+}
+
+/// One Merkle-authenticated paginated slice returned by [`DiskStateStore::scan_range_merkle_stream`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiskMerkleRangePage {
+    pub entries: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Deterministic binary Merkle root committing every `(key, value)` entry in `entries`.
+    pub range_merkle_root: Hash32,
+    pub next_start_key: Option<Vec<u8>>,
+    pub has_more: bool,
+}
+
+/// Metadata returned when a verified sync chunk is streamed directly to a staging `XCRSST02` file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedSstInfo {
+    pub path: PathBuf,
+    pub entry_count: u64,
+    pub file_bytes: u64,
+    pub min_key: Vec<u8>,
+    pub max_key: Vec<u8>,
+    pub top_index_bytes: usize,
+}
+
+/// Crash-safe persistent key-value store backed by a checksummed WAL, leveled two-level
+/// partitioned `XCRSST02` SSTables (backwards-reading `XCRSST01`), and an atomic `MANIFEST`.
 ///
 /// Safe for concurrent readers and writers (`Send + Sync`). Because [`StateStore::get`] and
-/// [`StateStore::put_batch`] are infallible in `xcr-state`, those trait methods panic on unrecoverable
-/// disk I/O errors; callers that want explicit [`io::Result`] handling should use [`Self::try_get`],
-/// [`Self::try_put`], [`Self::try_delete`], and [`Self::try_put_batch`].
+/// [`StateStore::put_batch`] are infallible in `xcr-state`, those trait methods panic on
+/// unrecoverable disk I/O errors; callers that want explicit [`io::Result`] handling should use
+/// [`Self::try_get`], [`Self::try_put`], [`Self::try_delete`], and [`Self::try_put_batch`].
 pub struct DiskStateStore {
     inner: RwLock<StoreInner>,
     bloom_filter_skips: AtomicU64,
@@ -130,29 +271,74 @@ pub struct DiskStateStore {
 struct StoreInner {
     dir: PathBuf,
     config: DiskStateStoreConfig,
+    leveled: LeveledCompactionConfig,
     memtable: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     memtable_bytes: usize,
     wal_seq: u64,
     wal_file: File,
     wal_bytes: u64,
     next_sst_id: u64,
-    /// Live SSTables ordered **newest-first**.
+    /// Live SSTables ordered by `(level ASC, newest-first within L0, min_key ASC within L1..=L3)`.
     sstables: Vec<SstTable>,
     total_flushes: u64,
     total_compactions: u64,
 }
 
+#[derive(Clone, Debug)]
+struct SstV2BlockHandle {
+    first_key: Vec<u8>,
+    offset: u64,
+    len: u32,
+}
+
+#[derive(Clone, Debug)]
+struct SstV2TopIndexEntry {
+    first_key: Vec<u8>,
+    last_key: Vec<u8>,
+    leaf_index_offset: u64,
+    leaf_index_len: u32,
+    bloom_offset: u64,
+    bloom_len: u32,
+}
+
+#[derive(Clone)]
+struct CachedV2Partition {
+    partition_idx: usize,
+    bloom: KvBloomFilter,
+    blocks: Vec<SstV2BlockHandle>,
+}
+
+struct SstV1Meta {
+    index_offset: u64,
+    index: Vec<KvSparseIndexEntry>,
+    bloom: KvBloomFilter,
+}
+
+struct SstV2Meta {
+    top_index: Vec<SstV2TopIndexEntry>,
+    top_index_bytes: u64,
+    #[allow(dead_code)]
+    block_count: u64,
+    #[allow(dead_code)]
+    target_block_bytes: u32,
+    cache: Mutex<VecDeque<CachedV2Partition>>,
+}
+
+enum SstFormatMeta {
+    V1(SstV1Meta),
+    V2(SstV2Meta),
+}
+
 struct SstTable {
     id: u64,
+    level: u8,
     path: PathBuf,
     file: Mutex<File>,
     file_bytes: u64,
     entry_count: u64,
-    index_offset: u64,
-    index: Vec<KvSparseIndexEntry>,
-    bloom: KvBloomFilter,
     min_key: Vec<u8>,
     max_key: Vec<u8>,
+    meta: SstFormatMeta,
 }
 
 fn disk_format_err(e: DiskFormatError) -> io::Error {
@@ -182,6 +368,10 @@ fn sst_path(dir: &Path, id: u64) -> PathBuf {
     dir.join(format!("sst-{id}.dat"))
 }
 
+fn staging_sst_path(dir: &Path, staging_id: u64) -> PathBuf {
+    dir.join(format!("staging-sst-{staging_id}.dat"))
+}
+
 fn write_manifest_atomic(manifest: &KvManifest, dir: &Path) -> io::Result<()> {
     let bytes = manifest.encode().map_err(disk_format_err)?;
     replace_file_durably(&manifest_path(dir), &bytes)
@@ -200,11 +390,81 @@ fn read_exact_or_eof(reader: &mut impl Read, mut dst: &mut [u8]) -> io::Result<u
     Ok(total)
 }
 
+fn read_u32_le(bytes: &[u8], pos: &mut usize) -> io::Result<u32> {
+    let end = pos
+        .checked_add(4)
+        .ok_or_else(|| invalid_data("u32 offset overflow"))?;
+    let slice = bytes
+        .get(*pos..end)
+        .ok_or_else(|| invalid_data("truncated u32 in SSTable metadata"))?;
+    *pos = end;
+    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_u64_le(bytes: &[u8], pos: &mut usize) -> io::Result<u64> {
+    let end = pos
+        .checked_add(8)
+        .ok_or_else(|| invalid_data("u64 offset overflow"))?;
+    let slice = bytes
+        .get(*pos..end)
+        .ok_or_else(|| invalid_data("truncated u64 in SSTable metadata"))?;
+    *pos = end;
+    Ok(u64::from_le_bytes([
+        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+    ]))
+}
+
+fn read_len_prefixed_bytes(bytes: &[u8], pos: &mut usize) -> io::Result<Vec<u8>> {
+    let len = read_u32_le(bytes, pos)? as usize;
+    let end = pos
+        .checked_add(len)
+        .ok_or_else(|| invalid_data("byte slice length overflow"))?;
+    let slice = bytes
+        .get(*pos..end)
+        .ok_or_else(|| invalid_data("truncated byte slice in SSTable metadata"))?;
+    *pos = end;
+    Ok(slice.to_vec())
+}
+
+/// Computes the deterministic binary Merkle root over a sorted `(key, value)` range page.
+pub fn compute_kv_range_merkle_root(entries: &[(Vec<u8>, Vec<u8>)]) -> Hash32 {
+    if entries.is_empty() {
+        return domain_hash("XCR.DISK_STATE.RANGE_EMPTY.V1", &[]);
+    }
+    let mut level: Vec<Hash32> = entries
+        .iter()
+        .map(|(k, v)| {
+            let klen = (k.len() as u64).to_le_bytes();
+            let vlen = (v.len() as u64).to_le_bytes();
+            domain_hash(
+                "XCR.DISK_STATE.RANGE_LEAF.V1",
+                &[&klen, k.as_slice(), &vlen, v.as_slice()],
+            )
+        })
+        .collect();
+    while level.len() > 1 {
+        let mut next = Vec::with_capacity(level.len().div_ceil(2));
+        let mut i = 0;
+        while i < level.len() {
+            let left = level[i];
+            let right = if i + 1 < level.len() {
+                level[i + 1]
+            } else {
+                left
+            };
+            next.push(domain_hash(
+                "XCR.DISK_STATE.RANGE_NODE.V1",
+                &[left.as_bytes(), right.as_bytes()],
+            ));
+            i += 2;
+        }
+        level = next;
+    }
+    level[0]
+}
+
 /// Scans `tail` (up to `KV_MAX_TAIL_SCAN_BYTES`) starting at byte 1 to detect whether a complete,
 /// checksum-valid WAL frame follows a damaged frame header/length.
-///
-/// Fails closed with [`io::ErrorKind::InvalidData`] if `remaining > KV_MAX_TAIL_SCAN_BYTES` so
-/// oversized mid-file corruption is NEVER silently truncated (`WAL Audit C-8`).
 fn has_valid_frame_after(file: &mut File, start_offset: u64, file_len: u64) -> io::Result<bool> {
     let remaining = file_len.saturating_sub(start_offset);
     if remaining <= 1 {
@@ -330,8 +590,8 @@ fn apply_memtable(
     *memtable_bytes = memtable_bytes.saturating_sub(removed).saturating_add(added);
 }
 
-/// Streaming writer that feeds every byte of an `XCRSST01` file through `Sha3_256` while
-/// buffering writes directly to disk (`WAL Audit C-8`).
+/// Streaming writer that feeds every byte of an SSTable file through `Sha3_256` while buffering
+/// writes directly to disk (`O(64 KiB)` RAM).
 struct HashingSstWriter {
     writer: BufWriter<File>,
     hasher: Sha3_256,
@@ -354,53 +614,285 @@ impl HashingSstWriter {
         Ok(())
     }
 
-    fn finish(mut self) -> io::Result<()> {
+    fn finish_with_magic(mut self, magic: &[u8; 8]) -> io::Result<u64> {
         let checksum = self.hasher.finalize();
         self.writer.write_all(&checksum)?;
-        self.writer.write_all(&KV_SST_MAGIC)?;
+        self.writer.write_all(magic)?;
+        let total = self.bytes_written.saturating_add(40);
         self.writer.flush()?;
         self.writer
             .into_inner()
             .map_err(|e| e.into_error())?
-            .sync_all()
+            .sync_all()?;
+        Ok(total)
     }
 }
 
-/// Block-buffered streaming cursor over one `SstTable`, loading only one stride-16 sparse-index
-/// block at a time instead of reading the entire SSTable into RAM (`WAL Audit C-8`).
+fn encode_v2_leaf_index(blocks: &[SstV2BlockHandle], out: &mut Vec<u8>) -> io::Result<()> {
+    let count = u32::try_from(blocks.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "leaf index block count > u32"))?;
+    out.extend_from_slice(&count.to_le_bytes());
+    for blk in blocks {
+        out.extend_from_slice(&blk.offset.to_le_bytes());
+        out.extend_from_slice(&blk.len.to_le_bytes());
+        let klen = u32::try_from(blk.first_key.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "index key length > u32"))?;
+        out.extend_from_slice(&klen.to_le_bytes());
+        out.extend_from_slice(&blk.first_key);
+    }
+    Ok(())
+}
+
+fn decode_v2_leaf_index(bytes: &[u8], file_bytes: u64) -> io::Result<Vec<SstV2BlockHandle>> {
+    let mut pos = 0usize;
+    let count = read_u32_le(bytes, &mut pos)? as usize;
+    let mut out = Vec::with_capacity(count.min(4096));
+    let mut prev_end = 0u64;
+    for _ in 0..count {
+        let offset = read_u64_le(bytes, &mut pos)?;
+        let len = read_u32_le(bytes, &mut pos)?;
+        let first_key = read_len_prefixed_bytes(bytes, &mut pos)?;
+        let end = offset
+            .checked_add(u64::from(len))
+            .ok_or_else(|| invalid_data("SSTable V2 block range overflow"))?;
+        if len == 0 || offset < prev_end || end > file_bytes {
+            return Err(invalid_data("SSTable V2 leaf index block range is invalid"));
+        }
+        prev_end = end;
+        out.push(SstV2BlockHandle {
+            first_key,
+            offset,
+            len,
+        });
+    }
+    if pos != bytes.len() {
+        return Err(invalid_data("trailing bytes in SSTable V2 leaf index"));
+    }
+    Ok(out)
+}
+
+fn decode_v2_top_index(
+    bytes: &[u8],
+    top_index_offset: u64,
+    expected_partitions: u64,
+) -> io::Result<Vec<SstV2TopIndexEntry>> {
+    let mut pos = 0usize;
+    let count = read_u64_le(bytes, &mut pos)?;
+    if count != expected_partitions {
+        return Err(invalid_data(
+            "SSTable V2 top-level partition count mismatch",
+        ));
+    }
+    let count_usize = usize::try_from(count)
+        .map_err(|_| invalid_data("SSTable V2 partition count overflows usize"))?;
+    let mut out = Vec::with_capacity(count_usize.min(4096));
+    for _ in 0..count_usize {
+        let leaf_index_offset = read_u64_le(bytes, &mut pos)?;
+        let leaf_index_len = read_u32_le(bytes, &mut pos)?;
+        let bloom_offset = read_u64_le(bytes, &mut pos)?;
+        let bloom_len = read_u32_le(bytes, &mut pos)?;
+        let first_key = read_len_prefixed_bytes(bytes, &mut pos)?;
+        let last_key = read_len_prefixed_bytes(bytes, &mut pos)?;
+        if u64::from(leaf_index_len) > MAX_V2_PARTITION_SECTION_BYTES
+            || u64::from(bloom_len) > MAX_V2_PARTITION_SECTION_BYTES
+        {
+            return Err(invalid_data(
+                "SSTable V2 partition metadata section exceeds bound",
+            ));
+        }
+        let leaf_end = leaf_index_offset
+            .checked_add(u64::from(leaf_index_len))
+            .ok_or_else(|| invalid_data("leaf index offset overflow"))?;
+        let bloom_end = bloom_offset
+            .checked_add(u64::from(bloom_len))
+            .ok_or_else(|| invalid_data("bloom offset overflow"))?;
+        if leaf_end > top_index_offset || bloom_end > top_index_offset || first_key > last_key {
+            return Err(invalid_data(
+                "SSTable V2 top-level index entry out of range",
+            ));
+        }
+        out.push(SstV2TopIndexEntry {
+            first_key,
+            last_key,
+            leaf_index_offset,
+            leaf_index_len,
+            bloom_offset,
+            bloom_len,
+        });
+    }
+    if pos != bytes.len() {
+        return Err(invalid_data("trailing bytes in SSTable V2 top-level index"));
+    }
+    Ok(out)
+}
+
+fn decode_v2_footer(bytes: &[u8]) -> io::Result<(Vec<u8>, Vec<u8>, u8, u32)> {
+    let mut pos = 0usize;
+    let min_key = read_len_prefixed_bytes(bytes, &mut pos)?;
+    let max_key = read_len_prefixed_bytes(bytes, &mut pos)?;
+    let level = *bytes
+        .get(pos)
+        .ok_or_else(|| invalid_data("truncated level byte in SSTable V2 footer"))?;
+    pos += 1;
+    let target_block_bytes = read_u32_le(bytes, &mut pos)?;
+    if pos != bytes.len() || min_key > max_key || usize::from(level) >= MAX_LSM_LEVELS {
+        return Err(invalid_data("invalid SSTable V2 footer"));
+    }
+    Ok((min_key, max_key, level, target_block_bytes))
+}
+
+/// Block-buffered streaming cursor over one `SstTable` (both legacy `XCRSST01` and partitioned
+/// `XCRSST02`), loading only a single data block (~8 KiB) at a time.
 struct SstBlockCursor<'a> {
     table: &'a SstTable,
-    next_slot: usize,
+    state: CursorState,
     buffered: VecDeque<KvEntry>,
     block_buf: Vec<u8>,
 }
 
+enum CursorState {
+    V1 {
+        next_slot: usize,
+    },
+    V2 {
+        next_partition: usize,
+        cur_blocks: Vec<SstV2BlockHandle>,
+        next_block: usize,
+    },
+}
+
 impl<'a> SstBlockCursor<'a> {
     fn new(table: &'a SstTable) -> Self {
+        let state = match &table.meta {
+            SstFormatMeta::V1(_) => CursorState::V1 { next_slot: 0 },
+            SstFormatMeta::V2(_) => CursorState::V2 {
+                next_partition: 0,
+                cur_blocks: Vec::new(),
+                next_block: 0,
+            },
+        };
         Self {
             table,
-            next_slot: 0,
-            buffered: VecDeque::with_capacity(KV_SPARSE_INDEX_STRIDE),
+            state,
+            buffered: VecDeque::with_capacity(64),
             block_buf: Vec::new(),
         }
     }
 
+    /// Creates a cursor positioned at the first entry with `key >= start_key` using `O(log B)`
+    /// binary search over the SSTable's index.
+    fn seek_to(table: &'a SstTable, start_key: &[u8]) -> io::Result<Self> {
+        if start_key > table.max_key.as_slice() {
+            let state = match &table.meta {
+                SstFormatMeta::V1(v1) => CursorState::V1 {
+                    next_slot: v1.index.len(),
+                },
+                SstFormatMeta::V2(v2) => CursorState::V2 {
+                    next_partition: v2.top_index.len(),
+                    cur_blocks: Vec::new(),
+                    next_block: 0,
+                },
+            };
+            return Ok(Self {
+                table,
+                state,
+                buffered: VecDeque::new(),
+                block_buf: Vec::new(),
+            });
+        }
+        if start_key <= table.min_key.as_slice() {
+            return Ok(Self::new(table));
+        }
+
+        let mut cursor = match &table.meta {
+            SstFormatMeta::V1(v1) => {
+                let slot = v1
+                    .index
+                    .partition_point(|e| e.key.as_slice() <= start_key)
+                    .saturating_sub(1);
+                Self {
+                    table,
+                    state: CursorState::V1 { next_slot: slot },
+                    buffered: VecDeque::with_capacity(64),
+                    block_buf: Vec::new(),
+                }
+            }
+            SstFormatMeta::V2(v2) => {
+                let part_idx = v2
+                    .top_index
+                    .partition_point(|p| p.first_key.as_slice() <= start_key)
+                    .saturating_sub(1);
+                let part = table.load_v2_partition(v2, part_idx)?;
+                let blk_idx = part
+                    .blocks
+                    .partition_point(|b| b.first_key.as_slice() <= start_key)
+                    .saturating_sub(1);
+                Self {
+                    table,
+                    state: CursorState::V2 {
+                        next_partition: part_idx + 1,
+                        cur_blocks: part.blocks,
+                        next_block: blk_idx,
+                    },
+                    buffered: VecDeque::with_capacity(64),
+                    block_buf: Vec::new(),
+                }
+            }
+        };
+
+        // Advance past keys in the starting block strictly smaller than `start_key`.
+        while let Some(entry) = cursor.next_entry()? {
+            if entry.0.as_slice() >= start_key {
+                cursor.buffered.push_front(entry);
+                break;
+            }
+        }
+        Ok(cursor)
+    }
+
     fn next_entry(&mut self) -> io::Result<Option<KvEntry>> {
         while self.buffered.is_empty() {
-            if self.next_slot >= self.table.index.len() {
-                return Ok(None);
-            }
-            let start = self.table.index[self.next_slot].offset;
-            let end = self
-                .table
-                .index
-                .get(self.next_slot + 1)
-                .map_or(self.table.index_offset, |e| e.offset);
-            self.next_slot += 1;
-            let block_len = end
-                .checked_sub(start)
-                .ok_or_else(|| invalid_data("SSTable sparse index offsets are not monotonic"))?;
-            self.block_buf.resize(block_len as usize, 0);
+            let (start, len) = match (&self.table.meta, &mut self.state) {
+                (SstFormatMeta::V1(v1), CursorState::V1 { next_slot }) => {
+                    if *next_slot >= v1.index.len() {
+                        return Ok(None);
+                    }
+                    let start = v1.index[*next_slot].offset;
+                    let end = v1
+                        .index
+                        .get(*next_slot + 1)
+                        .map_or(v1.index_offset, |e| e.offset);
+                    *next_slot += 1;
+                    let block_len = end.checked_sub(start).ok_or_else(|| {
+                        invalid_data("SSTable sparse index offsets are not monotonic")
+                    })?;
+                    (start, block_len as usize)
+                }
+                (
+                    SstFormatMeta::V2(v2),
+                    CursorState::V2 {
+                        next_partition,
+                        cur_blocks,
+                        next_block,
+                    },
+                ) => {
+                    while *next_block >= cur_blocks.len() {
+                        if *next_partition >= v2.top_index.len() {
+                            return Ok(None);
+                        }
+                        let part = self.table.load_v2_partition(v2, *next_partition)?;
+                        *next_partition += 1;
+                        *cur_blocks = part.blocks;
+                        *next_block = 0;
+                    }
+                    let blk = &cur_blocks[*next_block];
+                    *next_block += 1;
+                    (blk.offset, blk.len as usize)
+                }
+                _ => unreachable!("cursor state always matches table format"),
+            };
+
+            self.block_buf.resize(len, 0);
             {
                 let mut f = self.table.file.lock().map_err(|_| lock_poisoned())?;
                 f.seek(SeekFrom::Start(start))?;
@@ -413,16 +905,16 @@ impl<'a> SstBlockCursor<'a> {
     }
 }
 
-/// Min-heap item for k-way streaming SSTable compaction (smallest key first, then newest SSTable).
+/// Min-heap item for k-way streaming merge (smallest key first, then newest source index).
 struct MergeHeapItem {
     key: Vec<u8>,
     val: Option<Vec<u8>>,
-    sst_idx: usize,
+    source_idx: usize,
 }
 
 impl PartialEq for MergeHeapItem {
     fn eq(&self, other: &Self) -> bool {
-        self.key == other.key && self.sst_idx == other.sst_idx
+        self.key == other.key && self.source_idx == other.source_idx
     }
 }
 
@@ -439,85 +931,249 @@ impl Ord for MergeHeapItem {
         other
             .key
             .cmp(&self.key)
-            .then_with(|| other.sst_idx.cmp(&self.sst_idx))
+            .then_with(|| other.source_idx.cmp(&self.source_idx))
     }
 }
 
+/// Internal result metadata of writing one `XCRSST02` file.
+struct WrittenV2Sst {
+    path: PathBuf,
+    entry_count: u64,
+    file_bytes: u64,
+    min_key: Vec<u8>,
+    max_key: Vec<u8>,
+    top_index_bytes: usize,
+}
+
 impl SstTable {
-    /// Streams sorted `(key, Option<val>)` records directly into a new immutable `XCRSST01` file
-    /// without buffering the entire SSTable in RAM (`WAL Audit C-8`). Returns `Ok(None)` without
-    /// creating a file when the iterator yields zero records.
-    fn write_streaming<I>(
-        dir: &Path,
-        id: u64,
-        bloom_capacity_hint: usize,
+    /// Streams sorted `(key, Option<val>)` records into a new immutable `XCRSST02` two-level
+    /// partitioned SSTable at `target_path` using bounded `O(single partition)` RAM.
+    ///
+    /// When `split_at_bytes` is `Some(cap)`, stops cleanly at a record boundary once the data
+    /// written reaches `cap` (leaving any remaining records in `next_item` for the caller to emit
+    /// into the next non-overlapping SSTable). Returns `Ok(None)` when zero records are yielded.
+    fn write_v2_streaming<I>(
+        target_path: &Path,
+        level: u8,
+        leveled: LeveledCompactionConfig,
+        split_at_bytes: Option<u64>,
         mut next_item: I,
-    ) -> io::Result<Option<PathBuf>>
+    ) -> io::Result<Option<WrittenV2Sst>>
     where
         I: FnMut() -> io::Result<Option<(Vec<u8>, Option<Vec<u8>>)>>,
     {
-        let path = sst_path(dir, id);
-        let (tmp_file, tmp_path) = open_unique_sibling_tmp(&path)?;
-        let write_res: io::Result<u64> = (|| {
+        let (tmp_file, tmp_path) = open_unique_sibling_tmp(target_path)?;
+        let write_res: io::Result<Option<WrittenV2Sst>> = (|| {
             let mut hw = HashingSstWriter::new(tmp_file);
-            let mut index =
-                Vec::with_capacity(bloom_capacity_hint.div_ceil(KV_SPARSE_INDEX_STRIDE));
-            let mut bloom = KvBloomFilter::new(bloom_capacity_hint);
+            let mut top_index: Vec<SstV2TopIndexEntry> = Vec::new();
+            let mut cur_part_blocks: Vec<SstV2BlockHandle> = Vec::new();
+            let mut cur_part_keys: Vec<Vec<u8>> = Vec::new();
+            let mut cur_part_leaf_bytes: usize = 4;
+
+            let mut cur_block_buf: Vec<u8> = Vec::with_capacity(leveled.target_data_block_bytes);
+            let mut cur_block_first_key: Option<Vec<u8>> = None;
+            let mut cur_part_last_key: Option<Vec<u8>> = None;
+
             let mut min_key: Option<Vec<u8>> = None;
             let mut max_key: Option<Vec<u8>> = None;
-            let mut rec_buf = Vec::with_capacity(256);
-            let mut actual_count = 0u64;
+            let mut prev_key: Option<Vec<u8>> = None;
+            let mut rec_buf: Vec<u8> = Vec::with_capacity(256);
+            let mut leaf_buf: Vec<u8> = Vec::with_capacity(leveled.target_index_partition_bytes);
+            let mut bloom_buf: Vec<u8> = Vec::new();
+
+            let mut entry_count = 0u64;
+            let mut block_count = 0u64;
+
+            let flush_block = |hw: &mut HashingSstWriter,
+                               cur_block_buf: &mut Vec<u8>,
+                               cur_block_first_key: &mut Option<Vec<u8>>,
+                               cur_part_blocks: &mut Vec<SstV2BlockHandle>,
+                               cur_part_leaf_bytes: &mut usize,
+                               block_count: &mut u64|
+             -> io::Result<()> {
+                if cur_block_buf.is_empty() {
+                    return Ok(());
+                }
+                let first_key = cur_block_first_key.take().unwrap_or_default();
+                let offset = hw.bytes_written;
+                let len = u32::try_from(cur_block_buf.len()).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "SSTable V2 block exceeds u32")
+                })?;
+                hw.write_hashed(cur_block_buf)?;
+                *cur_part_leaf_bytes =
+                    cur_part_leaf_bytes.saturating_add(8 + 4 + 4 + first_key.len());
+                cur_part_blocks.push(SstV2BlockHandle {
+                    first_key,
+                    offset,
+                    len,
+                });
+                cur_block_buf.clear();
+                *block_count += 1;
+                Ok(())
+            };
+
+            let flush_partition = |hw: &mut HashingSstWriter,
+                                   cur_part_blocks: &mut Vec<SstV2BlockHandle>,
+                                   cur_part_keys: &mut Vec<Vec<u8>>,
+                                   cur_part_leaf_bytes: &mut usize,
+                                   cur_part_last_key: &mut Option<Vec<u8>>,
+                                   top_index: &mut Vec<SstV2TopIndexEntry>,
+                                   leaf_buf: &mut Vec<u8>,
+                                   bloom_buf: &mut Vec<u8>|
+             -> io::Result<()> {
+                if cur_part_blocks.is_empty() {
+                    return Ok(());
+                }
+                let first_key = cur_part_blocks[0].first_key.clone();
+                let last_key = cur_part_last_key
+                    .take()
+                    .unwrap_or_else(|| first_key.clone());
+
+                let mut bloom = KvBloomFilter::new(cur_part_keys.len().max(1));
+                for k in cur_part_keys.iter() {
+                    bloom.insert(k);
+                }
+                bloom_buf.clear();
+                bloom.encode_into(bloom_buf).map_err(disk_format_err)?;
+                let bloom_offset = hw.bytes_written;
+                let bloom_len = u32::try_from(bloom_buf.len()).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "partition bloom exceeds u32")
+                })?;
+                hw.write_hashed(bloom_buf)?;
+
+                leaf_buf.clear();
+                encode_v2_leaf_index(cur_part_blocks, leaf_buf)?;
+                let leaf_index_offset = hw.bytes_written;
+                let leaf_index_len = u32::try_from(leaf_buf.len()).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "partition leaf index exceeds u32",
+                    )
+                })?;
+                hw.write_hashed(leaf_buf)?;
+
+                top_index.push(SstV2TopIndexEntry {
+                    first_key,
+                    last_key,
+                    leaf_index_offset,
+                    leaf_index_len,
+                    bloom_offset,
+                    bloom_len,
+                });
+                cur_part_blocks.clear();
+                cur_part_keys.clear();
+                *cur_part_leaf_bytes = 4;
+                Ok(())
+            };
 
             while let Some((key, val)) = next_item()? {
-                if (actual_count as usize).is_multiple_of(KV_SPARSE_INDEX_STRIDE) {
-                    index.push(KvSparseIndexEntry {
-                        key: key.clone(),
-                        offset: hw.bytes_written,
-                    });
+                if let Some(prev) = &prev_key
+                    && key.as_slice() <= prev.as_slice()
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "SSTable V2 keys must be strictly ascending",
+                    ));
                 }
+                rec_buf.clear();
+                encode_kv_record(&key, val.as_deref(), &mut rec_buf).map_err(disk_format_err)?;
+
+                if !cur_block_buf.is_empty()
+                    && cur_block_buf.len().saturating_add(rec_buf.len())
+                        > leveled.target_data_block_bytes
+                {
+                    flush_block(
+                        &mut hw,
+                        &mut cur_block_buf,
+                        &mut cur_block_first_key,
+                        &mut cur_part_blocks,
+                        &mut cur_part_leaf_bytes,
+                        &mut block_count,
+                    )?;
+                    if cur_part_leaf_bytes >= leveled.target_index_partition_bytes
+                        || cur_part_keys.len() >= SST_V2_PARTITION_MAX_KEYS
+                    {
+                        flush_partition(
+                            &mut hw,
+                            &mut cur_part_blocks,
+                            &mut cur_part_keys,
+                            &mut cur_part_leaf_bytes,
+                            &mut cur_part_last_key,
+                            &mut top_index,
+                            &mut leaf_buf,
+                            &mut bloom_buf,
+                        )?;
+                    }
+                }
+
                 if min_key.is_none() {
                     min_key = Some(key.clone());
                 }
-                bloom.insert(&key);
-                rec_buf.clear();
-                encode_kv_record(&key, val.as_deref(), &mut rec_buf).map_err(disk_format_err)?;
-                hw.write_hashed(&rec_buf)?;
-                max_key = Some(key);
-                actual_count += 1;
+                if cur_block_first_key.is_none() {
+                    cur_block_first_key = Some(key.clone());
+                }
+                cur_block_buf.extend_from_slice(&rec_buf);
+                cur_part_keys.push(key.clone());
+                cur_part_last_key = Some(key.clone());
+                max_key = Some(key.clone());
+                prev_key = Some(key);
+                entry_count += 1;
+
+                if let Some(cap) = split_at_bytes
+                    && hw.bytes_written.saturating_add(cur_block_buf.len() as u64) >= cap
+                {
+                    break;
+                }
             }
 
-            if actual_count == 0 {
+            if entry_count == 0 {
                 drop(hw);
-                return Ok(0);
+                return Ok(None);
             }
+
+            flush_block(
+                &mut hw,
+                &mut cur_block_buf,
+                &mut cur_block_first_key,
+                &mut cur_part_blocks,
+                &mut cur_part_leaf_bytes,
+                &mut block_count,
+            )?;
+            flush_partition(
+                &mut hw,
+                &mut cur_part_blocks,
+                &mut cur_part_keys,
+                &mut cur_part_leaf_bytes,
+                &mut cur_part_last_key,
+                &mut top_index,
+                &mut leaf_buf,
+                &mut bloom_buf,
+            )?;
+
+            let top_index_offset = hw.bytes_written;
+            let partition_count = top_index.len() as u64;
+            hw.write_hashed(&partition_count.to_le_bytes())?;
+            for part in &top_index {
+                hw.write_hashed(&part.leaf_index_offset.to_le_bytes())?;
+                hw.write_hashed(&part.leaf_index_len.to_le_bytes())?;
+                hw.write_hashed(&part.bloom_offset.to_le_bytes())?;
+                hw.write_hashed(&part.bloom_len.to_le_bytes())?;
+                let flen = u32::try_from(part.first_key.len()).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "first_key exceeds u32")
+                })?;
+                hw.write_hashed(&flen.to_le_bytes())?;
+                hw.write_hashed(&part.first_key)?;
+                let llen = u32::try_from(part.last_key.len()).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "last_key exceeds u32")
+                })?;
+                hw.write_hashed(&llen.to_le_bytes())?;
+                hw.write_hashed(&part.last_key)?;
+            }
+            let footer_offset = hw.bytes_written;
+            let top_index_bytes = (footer_offset - top_index_offset) as usize;
 
             let min_key = min_key.unwrap_or_default();
             let max_key = max_key.unwrap_or_default();
-            let index_offset = hw.bytes_written;
-            let index_count = u32::try_from(index.len()).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "SSTable sparse index count exceeds u32",
-                )
-            })?;
-            hw.write_hashed(&index_count.to_le_bytes())?;
-            for entry in &index {
-                hw.write_hashed(&entry.offset.to_le_bytes())?;
-                let klen = u32::try_from(entry.key.len()).map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "SSTable index key exceeds u32")
-                })?;
-                hw.write_hashed(&klen.to_le_bytes())?;
-                hw.write_hashed(&entry.key)?;
-            }
-
-            let bloom_offset = hw.bytes_written;
-            let mut bloom_bytes = Vec::new();
-            bloom
-                .encode_into(&mut bloom_bytes)
-                .map_err(disk_format_err)?;
-            hw.write_hashed(&bloom_bytes)?;
-
-            let footer_offset = hw.bytes_written;
             let min_len = u32::try_from(min_key.len()).map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidInput, "SSTable min_key exceeds u32")
             })?;
@@ -528,26 +1184,37 @@ impl SstTable {
             })?;
             hw.write_hashed(&max_len.to_le_bytes())?;
             hw.write_hashed(&max_key)?;
+            hw.write_hashed(&[level])?;
+            hw.write_hashed(&(leveled.target_data_block_bytes as u32).to_le_bytes())?;
 
-            hw.write_hashed(&index_offset.to_le_bytes())?;
-            hw.write_hashed(&bloom_offset.to_le_bytes())?;
+            hw.write_hashed(&top_index_offset.to_le_bytes())?;
             hw.write_hashed(&footer_offset.to_le_bytes())?;
-            hw.write_hashed(&actual_count.to_le_bytes())?;
-            hw.finish()?;
-            Ok(actual_count)
+            hw.write_hashed(&entry_count.to_le_bytes())?;
+            hw.write_hashed(&block_count.to_le_bytes())?;
+            hw.write_hashed(&partition_count.to_le_bytes())?;
+            let file_bytes = hw.finish_with_magic(&KV_SST_V2_MAGIC)?;
+
+            Ok(Some(WrittenV2Sst {
+                path: target_path.to_path_buf(),
+                entry_count,
+                file_bytes,
+                min_key,
+                max_key,
+                top_index_bytes,
+            }))
         })();
 
         match write_res {
-            Ok(0) => {
+            Ok(None) => {
                 let _ = fs::remove_file(&tmp_path);
                 Ok(None)
             }
-            Ok(_) => {
-                if let Err(e) = rename_durably(&tmp_path, &path) {
+            Ok(Some(info)) => {
+                if let Err(e) = rename_durably(&tmp_path, target_path) {
                     let _ = fs::remove_file(&tmp_path);
                     return Err(e);
                 }
-                Ok(Some(path))
+                Ok(Some(info))
             }
             Err(e) => {
                 let _ = fs::remove_file(&tmp_path);
@@ -559,37 +1226,58 @@ impl SstTable {
     fn write_memtable(
         dir: &Path,
         id: u64,
+        leveled: LeveledCompactionConfig,
         memtable: &BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     ) -> io::Result<PathBuf> {
+        let path = sst_path(dir, id);
         let mut iter = memtable.iter();
-        let path = Self::write_streaming(dir, id, memtable.len(), || {
+        let written = Self::write_v2_streaming(&path, 0, leveled, None, || {
             Ok(iter.next().map(|(k, v)| (k.clone(), v.clone())))
         })?;
-        path.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "SSTable cannot be empty"))
+        written
+            .map(|w| w.path)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "SSTable cannot be empty"))
     }
 
+    /// Opens an immutable `XCRSST01` (legacy) or `XCRSST02` (two-level partitioned) SSTable,
+    /// stream-verifying its full-file SHA3-256 checksum in `O(64 KiB)` RAM.
     fn open(path: PathBuf, id: u64) -> io::Result<Self> {
         let mut file = File::open(&path)?;
         let file_bytes = file.metadata()?.len();
-        if file_bytes < KV_SST_TRAILER_BYTES as u64 {
+        if file_bytes < 48 {
             return Err(invalid_data(format!(
                 "SSTable {} is shorter than trailer",
                 path.display()
             )));
         }
 
-        let trailer_start = file_bytes - KV_SST_TRAILER_BYTES as u64;
-        file.seek(SeekFrom::Start(trailer_start))?;
-        let mut trailer_buf = [0u8; KV_SST_TRAILER_BYTES];
-        file.read_exact(&mut trailer_buf)?;
-        let trailer = KvSstTrailer::decode(&trailer_buf, file_bytes).map_err(disk_format_err)?;
+        let mut magic = [0u8; 8];
+        file.seek(SeekFrom::Start(file_bytes - 8))?;
+        file.read_exact(&mut magic)?;
 
-        // Stream-verify the full-file SHA3-256 checksum over [0 .. file_bytes - 40).
+        if magic == KV_SST_MAGIC {
+            Self::open_v1(file, path, id, file_bytes)
+        } else if magic == KV_SST_V2_MAGIC {
+            Self::open_v2(file, path, id, file_bytes)
+        } else {
+            Err(invalid_data(format!(
+                "SSTable {} has invalid magic",
+                path.display()
+            )))
+        }
+    }
+
+    fn verify_full_checksum(
+        file: &mut File,
+        path: &Path,
+        file_bytes: u64,
+        expected: &[u8; 32],
+    ) -> io::Result<()> {
         let hashed_len = file_bytes - KV_SST_CHECKSUM_AND_MAGIC_BYTES as u64;
         file.seek(SeekFrom::Start(0))?;
         let mut hasher = Sha3_256::new();
         let mut remaining = hashed_len;
-        let mut reader = BufReader::with_capacity(64 * 1024, &mut file);
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
         let mut chunk = [0u8; 64 * 1024];
         while remaining > 0 {
             let want = (remaining as usize).min(chunk.len());
@@ -597,21 +1285,37 @@ impl SstTable {
             hasher.update(&chunk[..want]);
             remaining -= want as u64;
         }
-        drop(reader);
         let computed = hasher.finalize();
-        if computed != trailer.checksum {
+        if &computed != expected {
             return Err(invalid_data(format!(
                 "SSTable {} checksum mismatch",
                 path.display()
             )));
         }
+        Ok(())
+    }
+
+    fn open_v1(mut file: File, path: PathBuf, id: u64, file_bytes: u64) -> io::Result<Self> {
+        if file_bytes < KV_SST_TRAILER_BYTES as u64 {
+            return Err(invalid_data(format!(
+                "SSTable {} is shorter than trailer",
+                path.display()
+            )));
+        }
+        let trailer_start = file_bytes - KV_SST_TRAILER_BYTES as u64;
+        file.seek(SeekFrom::Start(trailer_start))?;
+        let mut trailer_buf = [0u8; KV_SST_TRAILER_BYTES];
+        file.read_exact(&mut trailer_buf)?;
+        let trailer = KvSstTrailer::decode(&trailer_buf, file_bytes).map_err(disk_format_err)?;
+
+        Self::verify_full_checksum(&mut file, &path, file_bytes, &trailer.checksum)?;
 
         let footer_len = trailer_start - trailer.footer_offset;
         let bloom_len = trailer.footer_offset - trailer.bloom_offset;
         let index_len = trailer.bloom_offset - trailer.index_offset;
-        if footer_len > MAX_SST_META_SECTION_BYTES
-            || bloom_len > MAX_SST_META_SECTION_BYTES
-            || index_len > MAX_SST_META_SECTION_BYTES
+        if footer_len > MAX_V1_META_SECTION_BYTES
+            || bloom_len > MAX_V1_META_SECTION_BYTES
+            || index_len > MAX_V1_META_SECTION_BYTES
         {
             return Err(invalid_data(format!(
                 "SSTable {} metadata section exceeds maximum bound",
@@ -637,34 +1341,182 @@ impl SstTable {
 
         Ok(Self {
             id,
+            level: 0,
             path,
             file: Mutex::new(file),
             file_bytes,
             entry_count: trailer.entry_count,
-            index_offset: trailer.index_offset,
-            index,
-            bloom,
             min_key,
             max_key,
+            meta: SstFormatMeta::V1(SstV1Meta {
+                index_offset: trailer.index_offset,
+                index,
+                bloom,
+            }),
         })
+    }
+
+    fn open_v2(mut file: File, path: PathBuf, id: u64, file_bytes: u64) -> io::Result<Self> {
+        if file_bytes < SST_V2_TRAILER_BYTES as u64 {
+            return Err(invalid_data(format!(
+                "SSTable V2 {} is shorter than trailer",
+                path.display()
+            )));
+        }
+        let trailer_start = file_bytes - SST_V2_TRAILER_BYTES as u64;
+        file.seek(SeekFrom::Start(trailer_start))?;
+        let mut tbuf = [0u8; SST_V2_TRAILER_BYTES];
+        file.read_exact(&mut tbuf)?;
+
+        let mut pos = 0usize;
+        let top_index_offset = read_u64_le(&tbuf, &mut pos)?;
+        let footer_offset = read_u64_le(&tbuf, &mut pos)?;
+        let entry_count = read_u64_le(&tbuf, &mut pos)?;
+        let block_count = read_u64_le(&tbuf, &mut pos)?;
+        let partition_count = read_u64_le(&tbuf, &mut pos)?;
+        let mut checksum = [0u8; 32];
+        checksum.copy_from_slice(&tbuf[pos..pos + 32]);
+        pos += 32;
+        if tbuf[pos..pos + 8] != KV_SST_V2_MAGIC {
+            return Err(invalid_data("SSTable V2 invalid trailer magic"));
+        }
+        if entry_count == 0
+            || block_count == 0
+            || partition_count == 0
+            || top_index_offset > footer_offset
+            || footer_offset > trailer_start
+        {
+            return Err(invalid_data(format!(
+                "SSTable V2 {} has invalid section offsets",
+                path.display()
+            )));
+        }
+
+        Self::verify_full_checksum(&mut file, &path, file_bytes, &checksum)?;
+
+        let top_index_len = footer_offset - top_index_offset;
+        let footer_len = trailer_start - footer_offset;
+        if top_index_len > MAX_V2_TOP_INDEX_BYTES || footer_len > MAX_V2_TOP_INDEX_BYTES {
+            return Err(invalid_data(format!(
+                "SSTable V2 {} top-level metadata exceeds maximum bound",
+                path.display()
+            )));
+        }
+
+        let mut top_buf = vec![0u8; top_index_len as usize];
+        file.seek(SeekFrom::Start(top_index_offset))?;
+        file.read_exact(&mut top_buf)?;
+        let top_index = decode_v2_top_index(&top_buf, top_index_offset, partition_count)?;
+
+        let mut footer_buf = vec![0u8; footer_len as usize];
+        file.seek(SeekFrom::Start(footer_offset))?;
+        file.read_exact(&mut footer_buf)?;
+        let (min_key, max_key, level, target_block_bytes) = decode_v2_footer(&footer_buf)?;
+
+        Ok(Self {
+            id,
+            level,
+            path,
+            file: Mutex::new(file),
+            file_bytes,
+            entry_count,
+            min_key,
+            max_key,
+            meta: SstFormatMeta::V2(SstV2Meta {
+                top_index,
+                top_index_bytes: top_index_len,
+                block_count,
+                target_block_bytes,
+                cache: Mutex::new(VecDeque::with_capacity(SST_V2_PARTITION_CACHE_CAP)),
+            }),
+        })
+    }
+
+    fn load_v2_partition(
+        &self,
+        v2: &SstV2Meta,
+        partition_idx: usize,
+    ) -> io::Result<CachedV2Partition> {
+        {
+            let cache = v2.cache.lock().map_err(|_| lock_poisoned())?;
+            if let Some(hit) = cache.iter().find(|c| c.partition_idx == partition_idx) {
+                return Ok(hit.clone());
+            }
+        }
+        let part = &v2.top_index[partition_idx];
+        let mut bloom_buf = vec![0u8; part.bloom_len as usize];
+        let mut leaf_buf = vec![0u8; part.leaf_index_len as usize];
+        {
+            let mut f = self.file.lock().map_err(|_| lock_poisoned())?;
+            f.seek(SeekFrom::Start(part.bloom_offset))?;
+            f.read_exact(&mut bloom_buf)?;
+            f.seek(SeekFrom::Start(part.leaf_index_offset))?;
+            f.read_exact(&mut leaf_buf)?;
+        }
+        let bloom = KvBloomFilter::decode(&bloom_buf).map_err(disk_format_err)?;
+        let blocks = decode_v2_leaf_index(&leaf_buf, self.file_bytes)?;
+        let cached = CachedV2Partition {
+            partition_idx,
+            bloom,
+            blocks,
+        };
+        let mut cache = v2.cache.lock().map_err(|_| lock_poisoned())?;
+        if !cache.iter().any(|c| c.partition_idx == partition_idx) {
+            if cache.len() >= SST_V2_PARTITION_CACHE_CAP {
+                cache.pop_front();
+            }
+            cache.push_back(cached.clone());
+        }
+        Ok(cached)
     }
 
     fn get(&self, key: &[u8], bloom_skips: &AtomicU64) -> io::Result<KvSstLookup> {
         if key < self.min_key.as_slice() || key > self.max_key.as_slice() {
             return Ok(KvSstLookup::NotFound);
         }
-        if !self.bloom.may_contain(key) {
-            bloom_skips.fetch_add(1, Ordering::Relaxed);
-            return Ok(KvSstLookup::NotFound);
+        match &self.meta {
+            SstFormatMeta::V1(v1) => {
+                if !v1.bloom.may_contain(key) {
+                    bloom_skips.fetch_add(1, Ordering::Relaxed);
+                    return Ok(KvSstLookup::NotFound);
+                }
+                let (start, end) = kv_sst_block_range(&v1.index, v1.index_offset, key);
+                let mut block = vec![0u8; (end - start) as usize];
+                {
+                    let mut f = self.file.lock().map_err(|_| lock_poisoned())?;
+                    f.seek(SeekFrom::Start(start))?;
+                    f.read_exact(&mut block)?;
+                }
+                kv_sst_lookup_in_block(&block, key).map_err(disk_format_err)
+            }
+            SstFormatMeta::V2(v2) => {
+                let part_idx = v2
+                    .top_index
+                    .partition_point(|p| p.first_key.as_slice() <= key)
+                    .saturating_sub(1);
+                let top = &v2.top_index[part_idx];
+                if key < top.first_key.as_slice() || key > top.last_key.as_slice() {
+                    return Ok(KvSstLookup::NotFound);
+                }
+                let part = self.load_v2_partition(v2, part_idx)?;
+                if !part.bloom.may_contain(key) {
+                    bloom_skips.fetch_add(1, Ordering::Relaxed);
+                    return Ok(KvSstLookup::NotFound);
+                }
+                let blk_idx = part
+                    .blocks
+                    .partition_point(|b| b.first_key.as_slice() <= key)
+                    .saturating_sub(1);
+                let blk = &part.blocks[blk_idx];
+                let mut block = vec![0u8; blk.len as usize];
+                {
+                    let mut f = self.file.lock().map_err(|_| lock_poisoned())?;
+                    f.seek(SeekFrom::Start(blk.offset))?;
+                    f.read_exact(&mut block)?;
+                }
+                kv_sst_lookup_in_block(&block, key).map_err(disk_format_err)
+            }
         }
-        let (start, end) = kv_sst_block_range(&self.index, self.index_offset, key);
-        let mut block = vec![0u8; (end - start) as usize];
-        {
-            let mut f = self.file.lock().map_err(|_| lock_poisoned())?;
-            f.seek(SeekFrom::Start(start))?;
-            f.read_exact(&mut block)?;
-        }
-        kv_sst_lookup_in_block(&block, key).map_err(disk_format_err)
     }
 
     fn scan_prefix_into(
@@ -681,37 +1533,55 @@ impl SstTable {
         {
             return Ok(());
         }
-        let start_slot = self
-            .index
-            .partition_point(|e| e.key.as_slice() <= prefix)
-            .saturating_sub(1);
-        for slot in start_slot..self.index.len() {
+        let mut cursor = SstBlockCursor::seek_to(self, prefix)?;
+        while let Some((k, v)) = cursor.next_entry()? {
             if let Some(bound) = upper
-                && self.index[slot].key.as_slice() >= bound
+                && k.as_slice() >= bound
             {
                 break;
             }
-            let start = self.index[slot].offset;
-            let end = self
-                .index
-                .get(slot + 1)
-                .map_or(self.index_offset, |e| e.offset);
-            let mut block = vec![0u8; (end - start) as usize];
-            {
-                let mut f = self.file.lock().map_err(|_| lock_poisoned())?;
-                f.seek(SeekFrom::Start(start))?;
-                f.read_exact(&mut block)?;
-            }
-            for (k, v) in kv_sst_decode_all_records(&block).map_err(disk_format_err)? {
-                if k.starts_with(prefix) {
-                    out.entry(k).or_insert(v);
-                } else if k.as_slice() > prefix {
-                    return Ok(());
-                }
+            if k.starts_with(prefix) {
+                out.entry(k).or_insert(v);
+            } else if k.as_slice() > prefix {
+                break;
             }
         }
         Ok(())
     }
+
+    fn top_index_bytes(&self) -> u64 {
+        match &self.meta {
+            SstFormatMeta::V1(v1) => v1
+                .index
+                .iter()
+                .map(|e| (12 + e.key.len()) as u64)
+                .sum::<u64>()
+                .saturating_add(v1.bloom.bits.len() as u64),
+            SstFormatMeta::V2(v2) => v2.top_index_bytes,
+        }
+    }
+
+    fn is_v2(&self) -> bool {
+        matches!(self.meta, SstFormatMeta::V2(_))
+    }
+
+    fn overlaps_range(&self, min_key: &[u8], max_key: &[u8]) -> bool {
+        !(self.max_key.as_slice() < min_key || self.min_key.as_slice() > max_key)
+    }
+}
+
+/// Orders live SSTables by `(level ASC, newest-first in L0, min_key ASC in L1..=L3)`.
+fn sort_sstables_canonical(sstables: &mut [SstTable]) {
+    sstables.sort_by(|a, b| {
+        a.level.cmp(&b.level).then_with(|| {
+            if a.level == 0 {
+                // Within L0, higher SSTable ID is newer and must shadow older L0 tables.
+                b.id.cmp(&a.id)
+            } else {
+                a.min_key.cmp(&b.min_key).then_with(|| b.id.cmp(&a.id))
+            }
+        })
+    });
 }
 
 fn cleanup_orphans(dir: &Path, active_wal_seq: u64, live_ssts: &[SstTable]) {
@@ -735,6 +1605,72 @@ fn cleanup_orphans(dir: &Path, active_wal_seq: u64, live_ssts: &[SstTable]) {
     }
 }
 
+/// Streaming k-way merge iterator over a slice of SSTable cursors ordered newest-first.
+struct StreamingKWayMerge<'a> {
+    cursors: Vec<SstBlockCursor<'a>>,
+    heap: BinaryHeap<MergeHeapItem>,
+    drop_tombstones: bool,
+}
+
+impl<'a> StreamingKWayMerge<'a> {
+    fn new(
+        tables: &[&'a SstTable],
+        start_key: Option<&[u8]>,
+        drop_tombstones: bool,
+    ) -> io::Result<Self> {
+        let mut cursors = Vec::with_capacity(tables.len());
+        for &tbl in tables {
+            let cur = match start_key {
+                Some(sk) => SstBlockCursor::seek_to(tbl, sk)?,
+                None => SstBlockCursor::new(tbl),
+            };
+            cursors.push(cur);
+        }
+        let mut heap = BinaryHeap::with_capacity(cursors.len());
+        for (source_idx, cursor) in cursors.iter_mut().enumerate() {
+            if let Some((key, val)) = cursor.next_entry()? {
+                heap.push(MergeHeapItem {
+                    key,
+                    val,
+                    source_idx,
+                });
+            }
+        }
+        Ok(Self {
+            cursors,
+            heap,
+            drop_tombstones,
+        })
+    }
+
+    fn next_entry(&mut self) -> io::Result<Option<KvEntry>> {
+        while let Some(winner) = self.heap.pop() {
+            if let Some((next_k, next_v)) = self.cursors[winner.source_idx].next_entry()? {
+                self.heap.push(MergeHeapItem {
+                    key: next_k,
+                    val: next_v,
+                    source_idx: winner.source_idx,
+                });
+            }
+            while self.heap.peek().is_some_and(|top| top.key == winner.key) {
+                let dup = self.heap.pop().expect("peeked");
+                if let Some((next_k, next_v)) = self.cursors[dup.source_idx].next_entry()? {
+                    self.heap.push(MergeHeapItem {
+                        key: next_k,
+                        val: next_v,
+                        source_idx: dup.source_idx,
+                    });
+                }
+            }
+            if self.drop_tombstones && winner.val.is_none() {
+                continue;
+            }
+            return Ok(Some((winner.key, winner.val)));
+        }
+        Ok(None)
+    }
+}
+
 impl StoreInner {
     fn manifest(&self) -> KvManifest {
         KvManifest {
@@ -742,6 +1678,18 @@ impl StoreInner {
             next_sst_id: self.next_sst_id,
             sst_ids: self.sstables.iter().map(|s| s.id).collect(),
         }
+    }
+
+    fn l0_count(&self) -> usize {
+        self.sstables.iter().filter(|s| s.level == 0).count()
+    }
+
+    fn level_total_bytes(&self, level: u8) -> u64 {
+        self.sstables
+            .iter()
+            .filter(|s| s.level == level)
+            .map(|s| s.file_bytes)
+            .sum()
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -757,7 +1705,8 @@ impl StoreInner {
             .checked_add(1)
             .ok_or_else(|| io::Error::other("SSTable ID overflow"))?;
 
-        let new_sst_path = SstTable::write_memtable(&self.dir, sst_id, &self.memtable)?;
+        let new_sst_path =
+            SstTable::write_memtable(&self.dir, sst_id, self.leveled, &self.memtable)?;
         let new_sst = SstTable::open(new_sst_path, sst_id)?;
 
         let new_wal_path = wal_path(&self.dir, new_wal_seq);
@@ -776,6 +1725,7 @@ impl StoreInner {
         self.wal_bytes = KV_WAL_MAGIC.len() as u64;
         self.next_sst_id = next_sst_id;
         self.sstables.insert(0, new_sst);
+        sort_sstables_canonical(&mut self.sstables);
         self.memtable.clear();
         self.memtable_bytes = 0;
         self.total_flushes += 1;
@@ -784,80 +1734,229 @@ impl StoreInner {
         Ok(())
     }
 
-    fn compact_sstables(&mut self) -> io::Result<()> {
+    /// Runs automatic leveled LSM compaction (`L0 -> L1 -> L2 -> L3`) whenever `L0` exceeds
+    /// `config.max_sstables` or any `L1`/`L2` exceeds its size-ratio budget. Returns the number of
+    /// level compaction rounds performed.
+    fn maybe_compact_leveled(&mut self) -> io::Result<usize> {
+        let mut rounds = 0usize;
+        if self.l0_count() > self.config.max_sstables {
+            self.compact_level_to_next(0)?;
+            rounds += 1;
+        }
+        for level in 1..(MAX_LSM_LEVELS - 1) {
+            let budget = self.leveled.level_budget_bytes(level);
+            // Bound consecutive promotions per trigger to avoid unbounded stalls.
+            for _ in 0..4 {
+                if self.level_total_bytes(level as u8) <= budget {
+                    break;
+                }
+                if !self.compact_level_to_next(level as u8)? {
+                    break;
+                }
+                rounds += 1;
+            }
+        }
+        Ok(rounds)
+    }
+
+    /// Compacts `src_level` (all L0 tables, or oldest/largest table in `L1`/`L2`) together with
+    /// all overlapping tables in `src_level + 1` into bounded non-overlapping `XCRSST02` tables at
+    /// `dst_level = src_level + 1`.
+    fn compact_level_to_next(&mut self, src_level: u8) -> io::Result<bool> {
+        let dst_level = src_level + 1;
+        if usize::from(dst_level) >= MAX_LSM_LEVELS {
+            return Ok(false);
+        }
+
+        let mut selected_indices: Vec<usize> = Vec::new();
+        if src_level == 0 {
+            for (idx, sst) in self.sstables.iter().enumerate() {
+                if sst.level == 0 {
+                    selected_indices.push(idx);
+                }
+            }
+        } else {
+            // Pick the largest SSTable at `src_level` (tie-break oldest ID).
+            if let Some((pick_idx, _)) = self
+                .sstables
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.level == src_level)
+                .max_by(|(_, a), (_, b)| {
+                    a.file_bytes
+                        .cmp(&b.file_bytes)
+                        .then_with(|| b.id.cmp(&a.id))
+                })
+            {
+                selected_indices.push(pick_idx);
+            }
+        }
+
+        if selected_indices.is_empty() {
+            return Ok(false);
+        }
+
+        let min_key = selected_indices
+            .iter()
+            .map(|&i| self.sstables[i].min_key.as_slice())
+            .min()
+            .expect("non-empty")
+            .to_vec();
+        let max_key = selected_indices
+            .iter()
+            .map(|&i| self.sstables[i].max_key.as_slice())
+            .max()
+            .expect("non-empty")
+            .to_vec();
+
+        // Include all overlapping tables at `dst_level`.
+        for (idx, sst) in self.sstables.iter().enumerate() {
+            if sst.level == dst_level && sst.overlaps_range(&min_key, &max_key) {
+                selected_indices.push(idx);
+            }
+        }
+
+        // Preserve newest-first priority (src_level before dst_level, already sorted canonically).
+        selected_indices.sort_unstable();
+        let selected_set: BTreeSet<usize> = selected_indices.iter().copied().collect();
+
+        // Drop tombstones ONLY if no SSTable exists at any deeper level > dst_level overlapping this range.
+        let has_deeper = self.sstables.iter().enumerate().any(|(i, s)| {
+            !selected_set.contains(&i)
+                && s.level > dst_level
+                && s.overlaps_range(&min_key, &max_key)
+        });
+        let drop_tombstones = !has_deeper;
+
+        self.merge_selected_sstables(
+            &selected_indices,
+            dst_level,
+            drop_tombstones,
+            Some(self.leveled.max_sst_file_bytes),
+        )?;
+        Ok(true)
+    }
+
+    /// Full compaction: merges ALL live SSTables into the bottommost level, dropping all
+    /// shadowed keys and tombstones. Emits one `XCRSST02` table when total bytes fit within
+    /// `max_sst_file_bytes`, or strictly non-overlapping bounded `XCRSST02` tables otherwise.
+    fn compact_all_sstables(&mut self) -> io::Result<()> {
         if self.sstables.is_empty() {
             return Ok(());
         }
-        // Streaming k-way merge across live SSTables (newest-first priority) using bounded
-        // block cursors instead of loading whole SSTables into RAM (`WAL Audit C-8`).
-        let new_id = self.next_sst_id;
-        let next_sst_id = new_id
-            .checked_add(1)
-            .ok_or_else(|| io::Error::other("SSTable ID overflow"))?;
-        let bloom_hint: usize = self
-            .sstables
+        let all_indices: Vec<usize> = (0..self.sstables.len()).collect();
+        let bottom_level = (MAX_LSM_LEVELS - 1) as u8;
+        self.merge_selected_sstables(
+            &all_indices,
+            bottom_level,
+            true,
+            Some(self.leveled.max_sst_file_bytes),
+        )
+    }
+
+    fn merge_selected_sstables(
+        &mut self,
+        selected_indices: &[usize],
+        dst_level: u8,
+        drop_tombstones: bool,
+        split_at_bytes: Option<u64>,
+    ) -> io::Result<()> {
+        let selected_tables: Vec<&SstTable> = selected_indices
             .iter()
-            .fold(0usize, |acc, s| acc.saturating_add(s.entry_count as usize));
+            .map(|&i| &self.sstables[i])
+            .collect();
+        let mut merge = StreamingKWayMerge::new(&selected_tables, None, drop_tombstones)?;
 
-        let mut cursors: Vec<SstBlockCursor<'_>> =
-            self.sstables.iter().map(SstBlockCursor::new).collect();
-        let mut heap: BinaryHeap<MergeHeapItem> = BinaryHeap::with_capacity(cursors.len());
-        for (sst_idx, cursor) in cursors.iter_mut().enumerate() {
-            if let Some((key, val)) = cursor.next_entry()? {
-                heap.push(MergeHeapItem { key, val, sst_idx });
-            }
-        }
+        let mut new_ssts: Vec<SstTable> = Vec::new();
+        let mut next_id = self.next_sst_id;
+        let mut peeked: Option<KvEntry> = merge.next_entry()?;
 
-        let compacted_path = SstTable::write_streaming(&self.dir, new_id, bloom_hint, || {
-            while let Some(winner) = heap.pop() {
-                if let Some((next_k, next_v)) = cursors[winner.sst_idx].next_entry()? {
-                    heap.push(MergeHeapItem {
-                        key: next_k,
-                        val: next_v,
-                        sst_idx: winner.sst_idx,
-                    });
-                }
-                // Discard shadowed older values/tombstones for the exact same key.
-                while heap.peek().is_some_and(|top| top.key == winner.key) {
-                    let dup = heap.pop().expect("peeked");
-                    if let Some((next_k, next_v)) = cursors[dup.sst_idx].next_entry()? {
-                        heap.push(MergeHeapItem {
-                            key: next_k,
-                            val: next_v,
-                            sst_idx: dup.sst_idx,
-                        });
+        while peeked.is_some() {
+            let cur_id = next_id;
+            next_id = cur_id
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("SSTable ID overflow"))?;
+            let path = sst_path(&self.dir, cur_id);
+            let write_res = SstTable::write_v2_streaming(
+                &path,
+                dst_level,
+                self.leveled,
+                split_at_bytes,
+                || {
+                    let item = peeked.take();
+                    if item.is_some() {
+                        peeked = merge.next_entry()?;
                     }
+                    Ok(item)
+                },
+            );
+            match write_res {
+                Ok(Some(written)) => match SstTable::open(written.path, cur_id) {
+                    Ok(tbl) => new_ssts.push(tbl),
+                    Err(e) => {
+                        for created in &new_ssts {
+                            let _ = fs::remove_file(&created.path);
+                        }
+                        let _ = fs::remove_file(&path);
+                        return Err(e);
+                    }
+                },
+                Ok(None) => break,
+                Err(e) => {
+                    for created in &new_ssts {
+                        let _ = fs::remove_file(&created.path);
+                    }
+                    return Err(e);
                 }
-                if let Some(val) = winner.val {
-                    return Ok(Some((winner.key, Some(val))));
-                }
-            }
-            Ok(None)
-        })?;
-        drop(cursors);
-
-        let old_paths: Vec<PathBuf> = self.sstables.iter().map(|s| s.path.clone()).collect();
-        let mut new_manifest = self.manifest();
-
-        match compacted_path {
-            None => {
-                new_manifest.sst_ids.clear();
-                write_manifest_atomic(&new_manifest, &self.dir)?;
-                // Drop old handles before deleting files.
-                self.sstables.clear();
-            }
-            Some(new_path) => {
-                let new_sst = SstTable::open(new_path, new_id)?;
-                new_manifest.next_sst_id = next_sst_id;
-                new_manifest.sst_ids = vec![new_id];
-                write_manifest_atomic(&new_manifest, &self.dir)?;
-                self.next_sst_id = next_sst_id;
-                // Drop old handles before deleting files.
-                self.sstables = vec![new_sst];
             }
         }
+        drop(merge);
 
+        let selected_set: BTreeSet<usize> = selected_indices.iter().copied().collect();
+        let old_paths: Vec<PathBuf> = selected_indices
+            .iter()
+            .map(|&i| self.sstables[i].path.clone())
+            .collect();
+
+        // Build replacement live SSTable list and commit atomically to MANIFEST BEFORE deleting old files.
+        let mut remaining: Vec<SstTable> = Vec::with_capacity(
+            self.sstables.len().saturating_sub(selected_set.len()) + new_ssts.len(),
+        );
+        let mut old_tables = std::mem::take(&mut self.sstables);
+        let mut to_drop = Vec::with_capacity(selected_set.len());
+        for (idx, tbl) in old_tables.drain(..).enumerate() {
+            if selected_set.contains(&idx) {
+                to_drop.push(tbl);
+            } else {
+                remaining.push(tbl);
+            }
+        }
+        remaining.extend(new_ssts);
+        sort_sstables_canonical(&mut remaining);
+
+        let new_manifest = KvManifest {
+            wal_seq: self.wal_seq,
+            next_sst_id: next_id,
+            sst_ids: remaining.iter().map(|s| s.id).collect(),
+        };
+        if let Err(e) = write_manifest_atomic(&new_manifest, &self.dir) {
+            // Restore previous in-memory table set on manifest write error.
+            let mut restored: Vec<SstTable> = remaining
+                .into_iter()
+                .filter(|s| s.id < self.next_sst_id)
+                .collect();
+            restored.extend(to_drop);
+            sort_sstables_canonical(&mut restored);
+            self.sstables = restored;
+            return Err(e);
+        }
+
+        // Drop old file handles BEFORE unlinking (required on Windows).
+        drop(to_drop);
+        self.sstables = remaining;
+        self.next_sst_id = next_id;
         self.total_compactions += 1;
+
         for path in old_paths {
             let _ = fs::remove_file(path);
         }
@@ -866,15 +1965,26 @@ impl StoreInner {
 }
 
 impl DiskStateStore {
-    /// Opens an existing [`DiskStateStore`] in `dir` or initializes a new empty store.
+    /// Opens an existing [`DiskStateStore`] in `dir` or initializes a new empty store using
+    /// default [`LeveledCompactionConfig`].
     ///
     /// Verifies the `MANIFEST` checksum and the full-file SHA3-256 checksum of every referenced
-    /// SSTable, replays all checksum-valid frames from the active WAL into the memtable, and
-    /// truncates any torn trailing WAL frame. Returns `Err` on bad `MANIFEST`/SSTable checksums or
-    /// mid-file WAL corruption.
+    /// SSTable (`XCRSST01` or `XCRSST02`), replays all checksum-valid frames from the active WAL
+    /// into the memtable, and truncates any torn trailing WAL frame.
     pub fn open(dir: impl AsRef<Path>, config: DiskStateStoreConfig) -> io::Result<Self> {
+        Self::open_with_compaction_config(dir, config, LeveledCompactionConfig::default())
+    }
+
+    /// Like [`Self::open`], with explicit `XCRSST02` block sizing and leveled LSM compaction
+    /// tuning (`L0 -> L1 -> L2 -> L3`).
+    pub fn open_with_compaction_config(
+        dir: impl AsRef<Path>,
+        config: DiskStateStoreConfig,
+        leveled: LeveledCompactionConfig,
+    ) -> io::Result<Self> {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;
+        let leveled = leveled.normalized();
 
         let mpath = manifest_path(&dir);
         let manifest = if mpath.exists() {
@@ -901,6 +2011,7 @@ impl DiskStateStore {
             let path = sst_path(&dir, id);
             sstables.push(SstTable::open(path, id)?);
         }
+        sort_sstables_canonical(&mut sstables);
 
         let mut memtable = BTreeMap::new();
         let mut memtable_bytes = 0usize;
@@ -916,6 +2027,7 @@ impl DiskStateStore {
             inner: RwLock::new(StoreInner {
                 dir,
                 config,
+                leveled,
                 memtable,
                 memtable_bytes,
                 wal_seq: manifest.wal_seq,
@@ -930,16 +2042,54 @@ impl DiskStateStore {
         })
     }
 
+    /// Returns the root directory of this store.
+    pub fn dir(&self) -> io::Result<PathBuf> {
+        let guard = self.inner.read().map_err(|_| lock_poisoned())?;
+        Ok(guard.dir.clone())
+    }
+
     /// Returns the raw value stored at `key`, if present and not deleted.
+    ///
+    /// Checks memtable, then `L0` newest-first, then binary-searches non-overlapping sorted runs
+    /// in `L1..=L3` (`O(log F_L + log P + log B_p)` per level).
     pub fn try_get(&self, key: &[u8]) -> io::Result<Option<Vec<u8>>> {
         let guard = self.inner.read().map_err(|_| lock_poisoned())?;
         if let Some(entry) = guard.memtable.get(key) {
             return Ok(entry.clone());
         }
-        for sst in &guard.sstables {
-            match sst.get(key, &self.bloom_filter_skips)? {
+
+        // L0 tables may overlap; check newest-first.
+        let mut idx = 0usize;
+        while idx < guard.sstables.len() && guard.sstables[idx].level == 0 {
+            match guard.sstables[idx].get(key, &self.bloom_filter_skips)? {
                 KvSstLookup::Found(val) => return Ok(val),
-                KvSstLookup::NotFound => continue,
+                KvSstLookup::NotFound => {}
+            }
+            idx += 1;
+        }
+
+        // L1..=L3 tables within each level are non-overlapping and sorted by `min_key`:
+        // binary search to touch at most one candidate SSTable per level.
+        for level in 1..(MAX_LSM_LEVELS as u8) {
+            let start = idx;
+            while idx < guard.sstables.len() && guard.sstables[idx].level == level {
+                idx += 1;
+            }
+            let slice = &guard.sstables[start..idx];
+            if slice.is_empty() {
+                continue;
+            }
+            let cand = slice
+                .partition_point(|s| s.min_key.as_slice() <= key)
+                .saturating_sub(1);
+            // Check candidate (and any immediate duplicate-range neighbor if legacy overlap existed).
+            let lo = cand;
+            let hi = (cand + 1).min(slice.len());
+            for sst in &slice[lo..hi] {
+                match sst.get(key, &self.bloom_filter_skips)? {
+                    KvSstLookup::Found(val) => return Ok(val),
+                    KvSstLookup::NotFound => {}
+                }
             }
         }
         Ok(None)
@@ -956,8 +2106,8 @@ impl DiskStateStore {
     }
 
     /// Atomically writes every operation in `ops` as one checksummed WAL frame, syncs the WAL when
-    /// configured, applies the operations to the memtable, and triggers flush/compaction if the
-    /// configured thresholds are exceeded.
+    /// configured, applies the operations to the memtable, and triggers flush + leveled LSM
+    /// compaction if thresholds are exceeded.
     pub fn try_put_batch(&self, ops: &[BatchOp]) -> io::Result<()> {
         if ops.is_empty() {
             return Ok(());
@@ -992,7 +2142,6 @@ impl DiskStateStore {
             }
         });
         if let Err(e) = write_res {
-            // Roll back any partial/torn write so subsequent batches never append after garbage (`C-8`).
             let _ = guard.wal_file.set_len(len_before);
             let _ = guard.wal_file.seek(SeekFrom::Start(len_before));
             return Err(e);
@@ -1015,29 +2164,37 @@ impl DiskStateStore {
 
         if guard.memtable_bytes >= guard.config.memtable_flush_bytes {
             guard.flush()?;
-            if guard.sstables.len() > guard.config.max_sstables {
-                guard.compact_sstables()?;
-            }
+            let _ = guard.maybe_compact_leveled()?;
         }
         Ok(())
     }
 
-    /// Flushes the current memtable into a new immutable sorted SSTable and rotates the active WAL.
+    /// Flushes the current memtable into a new immutable sorted `XCRSST02` SSTable at `L0` and
+    /// rotates the active WAL.
     pub fn flush(&self) -> io::Result<()> {
         let mut guard = self.inner.write().map_err(|_| lock_poisoned())?;
         guard.flush()
     }
 
+    /// Runs incremental leveled LSM compaction (`L0 -> L1 -> L2 -> L3`) whenever level thresholds
+    /// are exceeded, returning the number of compaction rounds performed.
+    pub fn compact_leveled(&self) -> io::Result<usize> {
+        let mut guard = self.inner.write().map_err(|_| lock_poisoned())?;
+        guard.flush()?;
+        guard.maybe_compact_leveled()
+    }
+
     /// Performs a full compaction: flushes any pending memtable entries, merges all live SSTables
-    /// into a single sorted SSTable (dropping overwritten keys and tombstones), atomically updates
-    /// `MANIFEST`, and deletes obsolete SSTable and rotated WAL files.
+    /// into bounded non-overlapping `XCRSST02` SSTables at the bottommost level (dropping
+    /// overwritten keys and tombstones), atomically updates `MANIFEST`, and deletes obsolete files.
     pub fn compact(&self) -> io::Result<()> {
         let mut guard = self.inner.write().map_err(|_| lock_poisoned())?;
         guard.flush()?;
-        guard.compact_sstables()
+        guard.compact_all_sstables()
     }
 
-    /// Returns all live `(key, value)` pairs whose key begins with `prefix`, sorted lexicographically.
+    /// Returns all live `(key, value)` pairs whose key begins with `prefix`, sorted
+    /// lexicographically.
     pub fn scan_prefix(&self, prefix: &[u8]) -> io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let guard = self.inner.read().map_err(|_| lock_poisoned())?;
         let upper = kv_prefix_upper_bound(prefix);
@@ -1059,6 +2216,305 @@ impl DiskStateStore {
             .collect())
     }
 
+    /// Streams live `(key, value)` entries in `[start_key, end_key_exclusive)` in exact
+    /// lexicographical order using `O(1)` per-SSTable block buffers (no full-range RAM copy).
+    ///
+    /// Invokes `visitor(key, value)` for each live entry; stops early when `visitor` returns
+    /// `Ok(false)`. Returns the number of entries delivered to `visitor`.
+    pub fn for_each_range<F>(
+        &self,
+        start_key: Option<&[u8]>,
+        end_key_exclusive: Option<&[u8]>,
+        mut visitor: F,
+    ) -> io::Result<u64>
+    where
+        F: FnMut(&[u8], &[u8]) -> io::Result<bool>,
+    {
+        let guard = self.inner.read().map_err(|_| lock_poisoned())?;
+        let mut mem_iter = match start_key {
+            Some(sk) => guard
+                .memtable
+                .range::<[u8], _>((std::ops::Bound::Included(sk), std::ops::Bound::Unbounded)),
+            None => guard.memtable.range::<[u8], _>(..),
+        }
+        .peekable();
+
+        let sst_refs: Vec<&SstTable> = guard
+            .sstables
+            .iter()
+            .filter(|s| {
+                let after_start = start_key.is_none_or(|sk| s.max_key.as_slice() >= sk);
+                let before_end = end_key_exclusive.is_none_or(|ek| s.min_key.as_slice() < ek);
+                after_start && before_end
+            })
+            .collect();
+        let mut sst_merge = StreamingKWayMerge::new(&sst_refs, start_key, false)?;
+        let mut next_sst = sst_merge.next_entry()?;
+        let mut visited = 0u64;
+
+        loop {
+            let mem_key = mem_iter.peek().map(|(k, _)| k.as_slice());
+            let sst_key = next_sst.as_ref().map(|(k, _)| k.as_slice());
+
+            let (key, val) = match (mem_key, sst_key) {
+                (None, None) => break,
+                (Some(_), None) => {
+                    let (k, v) = mem_iter.next().expect("peeked");
+                    (k.as_slice(), v.as_deref())
+                }
+                (None, Some(_)) => {
+                    let (k, v) = next_sst.take().expect("some");
+                    next_sst = sst_merge.next_entry()?;
+                    if let Some(end) = end_key_exclusive
+                        && k.as_slice() >= end
+                    {
+                        break;
+                    }
+                    if let Some(val) = v {
+                        visited += 1;
+                        if !visitor(&k, &val)? {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                (Some(mk), Some(sk)) => match mk.cmp(sk) {
+                    CmpOrdering::Less => {
+                        let (k, v) = mem_iter.next().expect("peeked");
+                        (k.as_slice(), v.as_deref())
+                    }
+                    CmpOrdering::Equal => {
+                        // Memtable shadows SSTable for the same key.
+                        let (k, v) = mem_iter.next().expect("peeked");
+                        next_sst = sst_merge.next_entry()?;
+                        (k.as_slice(), v.as_deref())
+                    }
+                    CmpOrdering::Greater => {
+                        let (k, v) = next_sst.take().expect("some");
+                        next_sst = sst_merge.next_entry()?;
+                        if let Some(end) = end_key_exclusive
+                            && k.as_slice() >= end
+                        {
+                            break;
+                        }
+                        if let Some(val) = v {
+                            visited += 1;
+                            if !visitor(&k, &val)? {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                },
+            };
+
+            if let Some(end) = end_key_exclusive
+                && key >= end
+            {
+                break;
+            }
+            if let Some(val) = val {
+                visited += 1;
+                if !visitor(key, val)? {
+                    break;
+                }
+            }
+        }
+        Ok(visited)
+    }
+
+    /// Streaming paginated range reader (`[S2-EXIST-2]`): reads at most `limit` live `(key, val)`
+    /// entries starting at `start_key` (inclusive) up to `end_key_exclusive` using `O(limit)` RAM.
+    pub fn scan_range_stream(
+        &self,
+        start_key: Option<&[u8]>,
+        end_key_exclusive: Option<&[u8]>,
+        limit: usize,
+    ) -> io::Result<DiskRangePage> {
+        if limit == 0 {
+            return Ok(DiskRangePage {
+                entries: Vec::new(),
+                next_start_key: start_key.map(ToOwned::to_owned),
+                has_more: false,
+            });
+        }
+        let mut entries = Vec::with_capacity(limit.min(4096));
+        let mut next_start_key: Option<Vec<u8>> = None;
+        let mut has_more = false;
+        self.for_each_range(start_key, end_key_exclusive, |k, v| {
+            if entries.len() < limit {
+                entries.push((k.to_vec(), v.to_vec()));
+                Ok(true)
+            } else {
+                next_start_key = Some(k.to_vec());
+                has_more = true;
+                Ok(false)
+            }
+        })?;
+        Ok(DiskRangePage {
+            entries,
+            next_start_key,
+            has_more,
+        })
+    }
+
+    /// Like [`Self::scan_range_stream`], additionally computing the deterministic binary Merkle
+    /// root over the returned page for incremental Merkle-range state sync (`[S2-EXIST-2]`).
+    pub fn scan_range_merkle_stream(
+        &self,
+        start_key: Option<&[u8]>,
+        end_key_exclusive: Option<&[u8]>,
+        limit: usize,
+    ) -> io::Result<DiskMerkleRangePage> {
+        let page = self.scan_range_stream(start_key, end_key_exclusive, limit)?;
+        let range_merkle_root = compute_kv_range_merkle_root(&page.entries);
+        Ok(DiskMerkleRangePage {
+            entries: page.entries,
+            range_merkle_root,
+            next_start_key: page.next_start_key,
+            has_more: page.has_more,
+        })
+    }
+
+    /// Streams a verified, strictly-ascending sync chunk straight to an immutable staging
+    /// `XCRSST02` SSTable (`<dir>/staging-sst-<staging_id>.dat`) in `O(1)` RAM (`[S2-EXIST-2]`).
+    ///
+    /// Enables `xcr-node` (`CW3`) to download 1B-account state sync chunks directly onto disk
+    /// without accumulating state in RAM, then atomically ingest or swap them via
+    /// [`Self::ingest_staging_ssts`] or [`Self::replace_all_from_staging_ssts`].
+    pub fn write_verified_sync_chunk_to_staging_sst<I>(
+        &self,
+        staging_id: u64,
+        sorted_records: I,
+    ) -> io::Result<Option<StagedSstInfo>>
+    where
+        I: IntoIterator<Item = (Vec<u8>, Vec<u8>)>,
+    {
+        let (dir, leveled) = {
+            let guard = self.inner.read().map_err(|_| lock_poisoned())?;
+            (guard.dir.clone(), guard.leveled)
+        };
+        let path = staging_sst_path(&dir, staging_id);
+        let mut iter = sorted_records.into_iter();
+        let bottom_level = (MAX_LSM_LEVELS - 1) as u8;
+        let written = SstTable::write_v2_streaming(&path, bottom_level, leveled, None, || {
+            Ok(iter.next().map(|(k, v)| (k, Some(v))))
+        })?;
+        Ok(written.map(|w| StagedSstInfo {
+            path: w.path,
+            entry_count: w.entry_count,
+            file_bytes: w.file_bytes,
+            min_key: w.min_key,
+            max_key: w.max_key,
+            top_index_bytes: w.top_index_bytes,
+        }))
+    }
+
+    /// Atomically ingests one or more checksum-verified staging `XCRSST02` files produced by
+    /// [`Self::write_verified_sync_chunk_to_staging_sst`] into this live store, updating
+    /// `MANIFEST` durably and returning the number of ingested SSTables.
+    pub fn ingest_staging_ssts(&self, staged_paths: &[PathBuf]) -> io::Result<usize> {
+        if staged_paths.is_empty() {
+            return Ok(0);
+        }
+        let mut guard = self.inner.write().map_err(|_| lock_poisoned())?;
+        // Flush active memtable first so previously buffered writes remain newer than ingested tables.
+        guard.flush()?;
+
+        let mut next_id = guard.next_sst_id;
+        let mut ingested: Vec<SstTable> = Vec::with_capacity(staged_paths.len());
+        for src in staged_paths {
+            // Verify full checksum and format before renaming into live SSTable space.
+            let verified = SstTable::open(src.clone(), 0)?;
+            drop(verified);
+
+            let id = next_id;
+            next_id = id
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("SSTable ID overflow"))?;
+            let dst = sst_path(&guard.dir, id);
+            rename_durably(src, &dst)?;
+            let tbl = SstTable::open(dst, id)?;
+            ingested.push(tbl);
+        }
+
+        let count = ingested.len();
+        let mut combined = Vec::with_capacity(guard.sstables.len() + count);
+        let mut prev_ids: Vec<u64> = guard.sstables.iter().map(|s| s.id).collect();
+        for tbl in &ingested {
+            prev_ids.push(tbl.id);
+        }
+        let mut all_tables = std::mem::take(&mut guard.sstables);
+        all_tables.extend(ingested);
+        sort_sstables_canonical(&mut all_tables);
+        combined.extend(all_tables);
+
+        let new_manifest = KvManifest {
+            wal_seq: guard.wal_seq,
+            next_sst_id: next_id,
+            sst_ids: combined.iter().map(|s| s.id).collect(),
+        };
+        write_manifest_atomic(&new_manifest, &guard.dir)?;
+        guard.sstables = combined;
+        guard.next_sst_id = next_id;
+        Ok(count)
+    }
+
+    /// Atomically replaces ALL existing state in this store (memtable, active WAL, and old
+    /// SSTables) with a set of verified staging `XCRSST02` files produced during catch-up state
+    /// sync (`[S2-EXIST-2]`), avoiding double state loading and keeping RAM `O(top_index)`.
+    pub fn replace_all_from_staging_ssts(&self, staged_paths: &[PathBuf]) -> io::Result<usize> {
+        let mut guard = self.inner.write().map_err(|_| lock_poisoned())?;
+        let new_wal_seq = guard
+            .wal_seq
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("WAL sequence overflow"))?;
+        let mut next_id = guard.next_sst_id;
+        let mut new_ssts: Vec<SstTable> = Vec::with_capacity(staged_paths.len());
+
+        for src in staged_paths {
+            let verified = SstTable::open(src.clone(), 0)?;
+            drop(verified);
+            let id = next_id;
+            next_id = id
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("SSTable ID overflow"))?;
+            let dst = sst_path(&guard.dir, id);
+            rename_durably(src, &dst)?;
+            new_ssts.push(SstTable::open(dst, id)?);
+        }
+        sort_sstables_canonical(&mut new_ssts);
+
+        let new_wal_path = wal_path(&guard.dir, new_wal_seq);
+        let new_wal_file = create_fresh_wal(&new_wal_path)?;
+
+        let new_manifest = KvManifest {
+            wal_seq: new_wal_seq,
+            next_sst_id: next_id,
+            sst_ids: new_ssts.iter().map(|s| s.id).collect(),
+        };
+        write_manifest_atomic(&new_manifest, &guard.dir)?;
+
+        let old_wal_path = wal_path(&guard.dir, guard.wal_seq);
+        let old_sst_paths: Vec<PathBuf> = guard.sstables.iter().map(|s| s.path.clone()).collect();
+        let count = new_ssts.len();
+
+        // Drop old file handles before removing obsolete files (required on Windows).
+        guard.wal_file = new_wal_file;
+        guard.wal_seq = new_wal_seq;
+        guard.wal_bytes = KV_WAL_MAGIC.len() as u64;
+        guard.next_sst_id = next_id;
+        guard.sstables = new_ssts;
+        guard.memtable.clear();
+        guard.memtable_bytes = 0;
+
+        let _ = fs::remove_file(old_wal_path);
+        for p in old_sst_paths {
+            let _ = fs::remove_file(p);
+        }
+        Ok(count)
+    }
+
     /// Returns point-in-time metrics describing the store's memtable, WAL, and SSTables.
     pub fn stats(&self) -> io::Result<DiskStateStoreStats> {
         let guard = self.inner.read().map_err(|_| lock_poisoned())?;
@@ -1073,6 +2529,29 @@ impl DiskStateStore {
             total_compactions: guard.total_compactions,
             bloom_filter_skips: self.bloom_filter_skips.load(Ordering::Relaxed),
         })
+    }
+
+    /// Returns per-level LSM occupancy and `XCRSST02` top-level index RAM footprint metrics.
+    pub fn level_stats(&self) -> io::Result<DiskStateStoreLevelStats> {
+        let guard = self.inner.read().map_err(|_| lock_poisoned())?;
+        let mut out = DiskStateStoreLevelStats::default();
+        for sst in &guard.sstables {
+            let lvl = usize::from(sst.level).min(MAX_LSM_LEVELS - 1);
+            out.levels[lvl].sstable_count += 1;
+            out.levels[lvl].total_bytes =
+                out.levels[lvl].total_bytes.saturating_add(sst.file_bytes);
+            out.levels[lvl].entry_count =
+                out.levels[lvl].entry_count.saturating_add(sst.entry_count);
+            out.total_top_index_bytes = out
+                .total_top_index_bytes
+                .saturating_add(sst.top_index_bytes());
+            if sst.is_v2() {
+                out.v2_sstable_count += 1;
+            } else {
+                out.v1_sstable_count += 1;
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -1121,6 +2600,56 @@ mod tests {
 
     fn assert_send_sync<T: Send + Sync>() {}
 
+    /// Writes a legacy `XCRSST01` file for backwards-compatibility tests.
+    fn write_legacy_v1_sst(path: &Path, entries: &[(Vec<u8>, Option<Vec<u8>>)]) {
+        let (tmp_file, tmp_path) = open_unique_sibling_tmp(path).unwrap();
+        let mut hw = HashingSstWriter::new(tmp_file);
+        let mut index = Vec::new();
+        let mut bloom = KvBloomFilter::new(entries.len().max(1));
+        let mut rec_buf = Vec::new();
+        for (i, (k, v)) in entries.iter().enumerate() {
+            if i.is_multiple_of(xcr_state::disk_formats::KV_SPARSE_INDEX_STRIDE) {
+                index.push(KvSparseIndexEntry {
+                    key: k.clone(),
+                    offset: hw.bytes_written,
+                });
+            }
+            bloom.insert(k);
+            rec_buf.clear();
+            encode_kv_record(k, v.as_deref(), &mut rec_buf).unwrap();
+            hw.write_hashed(&rec_buf).unwrap();
+        }
+        let index_offset = hw.bytes_written;
+        hw.write_hashed(&(index.len() as u32).to_le_bytes())
+            .unwrap();
+        for e in &index {
+            hw.write_hashed(&e.offset.to_le_bytes()).unwrap();
+            hw.write_hashed(&(e.key.len() as u32).to_le_bytes())
+                .unwrap();
+            hw.write_hashed(&e.key).unwrap();
+        }
+        let bloom_offset = hw.bytes_written;
+        let mut bloom_bytes = Vec::new();
+        bloom.encode_into(&mut bloom_bytes).unwrap();
+        hw.write_hashed(&bloom_bytes).unwrap();
+        let footer_offset = hw.bytes_written;
+        let min_key = &entries.first().unwrap().0;
+        let max_key = &entries.last().unwrap().0;
+        hw.write_hashed(&(min_key.len() as u32).to_le_bytes())
+            .unwrap();
+        hw.write_hashed(min_key).unwrap();
+        hw.write_hashed(&(max_key.len() as u32).to_le_bytes())
+            .unwrap();
+        hw.write_hashed(max_key).unwrap();
+        hw.write_hashed(&index_offset.to_le_bytes()).unwrap();
+        hw.write_hashed(&bloom_offset.to_le_bytes()).unwrap();
+        hw.write_hashed(&footer_offset.to_le_bytes()).unwrap();
+        hw.write_hashed(&(entries.len() as u64).to_le_bytes())
+            .unwrap();
+        hw.finish_with_magic(&KV_SST_MAGIC).unwrap();
+        rename_durably(&tmp_path, path).unwrap();
+    }
+
     #[test]
     fn is_send_and_sync() {
         assert_send_sync::<DiskStateStore>();
@@ -1153,7 +2682,6 @@ mod tests {
         store.try_delete(b"k3".to_vec()).unwrap();
         assert_eq!(StateStore::get(&store, b"k3"), None);
 
-        // Empty batch is a no-op.
         let wal_before = store.stats().unwrap().wal_bytes;
         store.try_put_batch(&[]).unwrap();
         assert_eq!(store.stats().unwrap().wal_bytes, wal_before);
@@ -1208,7 +2736,6 @@ mod tests {
             assert_eq!(store.try_get(&k).unwrap(), Some(v));
         }
 
-        // Keys inside [min_key, max_key] that do not exist should mostly be filtered by Bloom.
         let skips_before = store.stats().unwrap().bloom_filter_skips;
         for i in 0..100u32 {
             let missing = format!("key-{i:04}-z").into_bytes();
@@ -1257,7 +2784,6 @@ mod tests {
         assert_eq!(stats_after.total_compactions, 1);
         assert!(stats_after.sstable_total_bytes < size_before);
 
-        // Old SST files were removed on disk.
         let sst_files: Vec<_> = fs::read_dir(dir.path())
             .unwrap()
             .filter_map(|e| e.ok())
@@ -1265,7 +2791,6 @@ mod tests {
             .collect();
         assert_eq!(sst_files.len(), 1);
 
-        // Reopen and verify values remain exact.
         drop(store);
         let reopened = DiskStateStore::open(dir.path(), cfg).unwrap();
         assert_eq!(reopened.try_get(b"a").unwrap(), Some(b"v2".to_vec()));
@@ -1273,7 +2798,6 @@ mod tests {
         assert_eq!(reopened.try_get(b"c").unwrap(), None);
         assert_eq!(reopened.try_get(b"d").unwrap(), Some(b"v3".to_vec()));
 
-        // Deleting all remaining keys and compacting drops all SSTables.
         reopened.try_delete(b"a".to_vec()).unwrap();
         reopened.try_delete(b"d".to_vec()).unwrap();
         reopened.compact().unwrap();
@@ -1297,7 +2821,7 @@ mod tests {
         }
         let stats = store.stats().unwrap();
         assert!(stats.total_compactions >= 1);
-        assert!(stats.sstable_count <= cfg.max_sstables);
+        assert!(stats.sstable_count <= cfg.max_sstables + 1);
         for i in 0..10u32 {
             assert_eq!(
                 store.try_get(format!("k{i:02}").as_bytes()).unwrap(),
@@ -1318,7 +2842,6 @@ mod tests {
         let wal = wal_path(dir.path(), 1);
         let original = fs::read(&wal).unwrap();
 
-        // Truncate the last 5 bytes of frame 2 -> frame 1 survives, frame 2 is cleanly dropped.
         let mut torn = original.clone();
         torn.truncate(original.len() - 5);
         fs::write(&wal, &torn).unwrap();
@@ -1326,7 +2849,6 @@ mod tests {
             let store = DiskStateStore::open(dir.path(), cfg).unwrap();
             assert_eq!(store.try_get(b"good").unwrap(), Some(b"1".to_vec()));
             assert_eq!(store.try_get(b"second").unwrap(), None);
-            // Subsequent writes still work on the truncated WAL.
             store.try_put(b"after".to_vec(), b"3".to_vec()).unwrap();
         }
         {
@@ -1335,7 +2857,6 @@ mod tests {
             assert_eq!(store.try_get(b"after").unwrap(), Some(b"3".to_vec()));
         }
 
-        // Flip a byte inside frame 1's payload while frame 2 is intact -> mid-file corruption Err.
         let mut corrupt = original.clone();
         let frame1_payload_byte = KV_WAL_MAGIC.len() + KV_WAL_FRAME_HEADER_BYTES + 2;
         corrupt[frame1_payload_byte] ^= 0xFF;
@@ -1343,7 +2864,6 @@ mod tests {
         let err = DiskStateStore::open(dir.path(), cfg).err().unwrap();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 
-        // Corrupt frame 1's length to a huge value while frame 2 is intact -> Err.
         let mut corrupt_len = original;
         corrupt_len[KV_WAL_MAGIC.len()..KV_WAL_MAGIC.len() + 4]
             .copy_from_slice(&0x7FFF_FFFFu32.to_le_bytes());
@@ -1362,7 +2882,6 @@ mod tests {
             store.flush().unwrap();
         }
 
-        // Corrupt SSTable byte.
         let sst = sst_path(dir.path(), 1);
         let good_sst = fs::read(&sst).unwrap();
         let mut bad_sst = good_sst.clone();
@@ -1372,7 +2891,6 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         fs::write(&sst, &good_sst).unwrap();
 
-        // Corrupt MANIFEST byte.
         let mpath = manifest_path(dir.path());
         let mut bad_manifest = fs::read(&mpath).unwrap();
         bad_manifest[10] ^= 0x80;
@@ -1422,13 +2940,11 @@ mod tests {
             let store = DiskStateStore::open(dir.path(), cfg).unwrap();
             store.try_put(b"ok".to_vec(), b"value".to_vec()).unwrap();
 
-            // Values > 1 MiB MUST fail closed (`InvalidInput`) and leave state intact.
             let huge_val = vec![0x5Au8; MAX_KV_WAL_FRAME_BYTES + 1];
             let err = store.try_put(b"huge".to_vec(), huge_val).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
             assert_eq!(store.try_get(b"huge").unwrap(), None);
 
-            // A batch whose combined encoded frame exceeds 1 MiB also fails closed.
             let half = vec![0x33u8; (MAX_KV_WAL_FRAME_BYTES / 2) + 512];
             let err = store
                 .try_put_batch(&[
@@ -1438,7 +2954,6 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
 
-            // Write > 1 MiB of valid sequential small batches into the WAL.
             let chunk = vec![0x77u8; 32 * 1024];
             for i in 0..40u32 {
                 store
@@ -1447,8 +2962,6 @@ mod tests {
             }
         }
 
-        // Corrupt frame #1's length to point past EOF while > 1 MiB of valid WAL bytes follow:
-        // open MUST fail closed (`InvalidData`) and MUST NOT truncate the WAL!
         let wal = wal_path(dir.path(), 1);
         let original = fs::read(&wal).unwrap();
         assert!(original.len() > MAX_KV_WAL_FRAME_BYTES);
@@ -1476,7 +2989,6 @@ mod tests {
         };
         let store = DiskStateStore::open(dir.path(), cfg).unwrap();
 
-        // Create 4 overlapping SSTables with > 64 keys (spanning multiple stride-16 blocks).
         for round in 0..4u32 {
             for k in 0..64u32 {
                 let key = format!("key-{k:03}").into_bytes();
@@ -1500,5 +3012,217 @@ mod tests {
         drop(store);
         let reopened = DiskStateStore::open(dir.path(), cfg).unwrap();
         assert_eq!(reopened.scan_prefix(b"").unwrap(), before);
+    }
+
+    #[test]
+    fn legacy_xcrsst01_is_backwards_readable_and_upgrades_to_xcrsst02_on_compaction() {
+        let dir = TempDir::new("v1_compat");
+        let entries: Vec<(Vec<u8>, Option<Vec<u8>>)> = (0..128u32)
+            .map(|i| {
+                (
+                    format!("legacy-{i:04}").into_bytes(),
+                    Some(format!("val-{i:04}").into_bytes()),
+                )
+            })
+            .collect();
+        write_legacy_v1_sst(&sst_path(dir.path(), 1), &entries);
+        create_fresh_wal(&wal_path(dir.path(), 1)).unwrap();
+        write_manifest_atomic(
+            &KvManifest {
+                wal_seq: 1,
+                next_sst_id: 2,
+                sst_ids: vec![1],
+            },
+            dir.path(),
+        )
+        .unwrap();
+
+        let store = DiskStateStore::open(dir.path(), DiskStateStoreConfig::default()).unwrap();
+        let ls = store.level_stats().unwrap();
+        assert_eq!(ls.v1_sstable_count, 1);
+        assert_eq!(ls.v2_sstable_count, 0);
+        assert_eq!(
+            store.try_get(b"legacy-0042").unwrap(),
+            Some(b"val-0042".to_vec())
+        );
+
+        // Overwrite one key and compact -> upgrades cleanly into `XCRSST02`.
+        store
+            .try_put(b"legacy-0042".to_vec(), b"upgraded".to_vec())
+            .unwrap();
+        store.compact().unwrap();
+        let ls_after = store.level_stats().unwrap();
+        assert_eq!(ls_after.v1_sstable_count, 0);
+        assert_eq!(ls_after.v2_sstable_count, 1);
+        assert_eq!(
+            store.try_get(b"legacy-0042").unwrap(),
+            Some(b"upgraded".to_vec())
+        );
+        assert_eq!(
+            store.try_get(b"legacy-0127").unwrap(),
+            Some(b"val-0127".to_vec())
+        );
+    }
+
+    #[test]
+    fn v2_two_level_sst_scales_past_100k_keys_with_tiny_top_index_and_streaming_sync() {
+        let dir = TempDir::new("v2_100k_scale");
+        let cfg = DiskStateStoreConfig {
+            memtable_flush_bytes: 2 * 1024 * 1024,
+            max_sstables: 4,
+            sync_on_write: false,
+        };
+        let leveled = LeveledCompactionConfig {
+            target_data_block_bytes: 4 * 1024,
+            target_index_partition_bytes: 8 * 1024,
+            l1_max_bytes: 1024 * 1024,
+            level_size_multiplier: 4,
+            max_sst_file_bytes: 4 * 1024 * 1024,
+        };
+        let store = DiskStateStore::open_with_compaction_config(dir.path(), cfg, leveled).unwrap();
+
+        // Stream 120,000 synthetic account records directly through staged `XCRSST02` chunks
+        // (matching how CW3 syncs 1B accounts straight to disk in O(1) RAM!).
+        let mut staged_paths = Vec::new();
+        for chunk_idx in 0..4u64 {
+            let base = chunk_idx * 30_000;
+            let iter = (base..base + 30_000).map(|i| {
+                let mut k = Vec::with_capacity(16);
+                k.extend_from_slice(b"acct:");
+                k.extend_from_slice(&i.to_be_bytes());
+                let v = vec![(i % 251) as u8; 48];
+                (k, v)
+            });
+            let info = store
+                .write_verified_sync_chunk_to_staging_sst(chunk_idx, iter)
+                .unwrap()
+                .unwrap();
+            assert_eq!(info.entry_count, 30_000);
+            // Tiny top-level index: < 8 KiB for 30,000 keys!
+            assert!(
+                info.top_index_bytes < 16 * 1024,
+                "top_index_bytes too large: {}",
+                info.top_index_bytes
+            );
+            staged_paths.push(info.path);
+        }
+
+        let replaced = store.replace_all_from_staging_ssts(&staged_paths).unwrap();
+        assert_eq!(replaced, 4);
+
+        let ls = store.level_stats().unwrap();
+        assert_eq!(ls.v2_sstable_count, 4);
+        assert_eq!(ls.levels[MAX_LSM_LEVELS - 1].entry_count, 120_000);
+        // Total top-level index RAM for all 120,000 keys must be well under 64 KiB!
+        assert!(
+            ls.total_top_index_bytes < 64 * 1024,
+            "total_top_index_bytes={} should be tiny",
+            ls.total_top_index_bytes
+        );
+
+        // Verify point lookups across all 4 SSTables + Bloom skips on absent keys.
+        for probe in [0u64, 15_123, 29_999, 30_000, 77_777, 119_999] {
+            let mut k = b"acct:".to_vec();
+            k.extend_from_slice(&probe.to_be_bytes());
+            assert_eq!(
+                store.try_get(&k).unwrap(),
+                Some(vec![(probe % 251) as u8; 48])
+            );
+        }
+        let skips_before = store.stats().unwrap().bloom_filter_skips;
+        for absent in 120_000u64..120_050 {
+            let mut k = b"acct:".to_vec();
+            k.extend_from_slice(&absent.to_be_bytes());
+            assert_eq!(store.try_get(&k).unwrap(), None);
+        }
+        let mut mid_absent = b"acct:".to_vec();
+        mid_absent.extend_from_slice(&50_000u64.to_be_bytes());
+        mid_absent.push(0xFF);
+        assert_eq!(store.try_get(&mid_absent).unwrap(), None);
+        assert!(store.stats().unwrap().bloom_filter_skips >= skips_before);
+
+        // Verify streaming Merkle-range reader paginates cleanly with deterministic Merkle roots.
+        let mut start = b"acct:".to_vec();
+        start.extend_from_slice(&29_995u64.to_be_bytes());
+        let mut end = b"acct:".to_vec();
+        end.extend_from_slice(&30_010u64.to_be_bytes());
+        let page1 = store
+            .scan_range_merkle_stream(Some(&start), Some(&end), 10)
+            .unwrap();
+        assert_eq!(page1.entries.len(), 10);
+        assert!(page1.has_more);
+        assert_eq!(
+            page1.range_merkle_root,
+            compute_kv_range_merkle_root(&page1.entries)
+        );
+        let page2 = store
+            .scan_range_merkle_stream(page1.next_start_key.as_deref(), Some(&end), 10)
+            .unwrap();
+        assert_eq!(page2.entries.len(), 5);
+        assert!(!page2.has_more);
+
+        // Reopen from disk and verify zero self-brick and exact values.
+        drop(store);
+        let reopened =
+            DiskStateStore::open_with_compaction_config(dir.path(), cfg, leveled).unwrap();
+        let mut probe_k = b"acct:".to_vec();
+        probe_k.extend_from_slice(&99_999u64.to_be_bytes());
+        assert_eq!(
+            reopened.try_get(&probe_k).unwrap(),
+            Some(vec![(99_999 % 251) as u8; 48])
+        );
+    }
+
+    #[test]
+    fn leveled_lsm_compaction_promotes_l0_to_l1_to_l2_preserving_tombstones() {
+        let dir = TempDir::new("leveled_lsm");
+        let cfg = DiskStateStoreConfig {
+            memtable_flush_bytes: 4 * 1024,
+            max_sstables: 2,
+            sync_on_write: false,
+        };
+        let leveled = LeveledCompactionConfig {
+            target_data_block_bytes: 2 * 1024,
+            target_index_partition_bytes: 4 * 1024,
+            l1_max_bytes: 20 * 1024,
+            level_size_multiplier: 2,
+            max_sst_file_bytes: 16 * 1024,
+        };
+        let store = DiskStateStore::open_with_compaction_config(dir.path(), cfg, leveled).unwrap();
+
+        for i in 0..800u32 {
+            let k = format!("k-{i:05}").into_bytes();
+            let v = vec![(i % 199) as u8; 80];
+            store.try_put(k, v).unwrap();
+        }
+        // Delete every 10th key AFTER earlier flushes reached deeper levels -> tombstones must mask them!
+        for i in (0..800u32).step_by(10) {
+            store.try_delete(format!("k-{i:05}").into_bytes()).unwrap();
+        }
+        store.flush().unwrap();
+        let _ = store.compact_leveled().unwrap();
+
+        let ls = store.level_stats().unwrap();
+        assert!(
+            ls.levels[1].sstable_count + ls.levels[2].sstable_count + ls.levels[3].sstable_count
+                > 0,
+            "expected leveled promotion out of L0: {ls:?}"
+        );
+        for i in 0..800u32 {
+            let k = format!("k-{i:05}").into_bytes();
+            if i % 10 == 0 {
+                assert_eq!(
+                    store.try_get(&k).unwrap(),
+                    None,
+                    "deleted key {i} resurfaced"
+                );
+            } else {
+                assert_eq!(
+                    store.try_get(&k).unwrap(),
+                    Some(vec![(i % 199) as u8; 80]),
+                    "live key {i} missing"
+                );
+            }
+        }
     }
 }

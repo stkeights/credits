@@ -92,15 +92,17 @@ pub(crate) fn cmd_deposit_filter(opts: &CliOpts) {
 /// else's.
 pub(crate) fn cmd_deposit_filter_show(opts: &CliOpts) {
     let owner = if opts.recipient.trim().is_empty() {
-        let seed = xcr_cli::load_wallet_seed(&opts.wallet_path)
+        let unlocked = opts
+            .unlock_wallet()
             .unwrap_or_else(|e| fail(&format!("deposit-filter-show failed: {e}")));
-        xcr_sdk::account_keypair(&seed).address()
+        unlocked.account_address(opts.wallet_path.path())
     } else {
-        xcr_cli::cli_resolve_account_address(&opts.recipient, opts.node_addr)
+        opts.call_with_failover(|peer| xcr_cli::cli_resolve_account_address(&opts.recipient, peer))
+            .map(|(_, addr)| addr)
             .unwrap_or_else(|e| fail(&format!("deposit-filter-show failed: {e}")))
     };
-    match xcr_cli::deposit_filter::get_deposit_filter(owner, opts.node_addr) {
-        Ok(f) => {
+    match opts.call_with_failover(|peer| xcr_cli::deposit_filter::get_deposit_filter(owner, peer)) {
+        Ok((_peer, f)) => {
             println!("Deposit filter : {}", clean_term(&f.summary()));
             if f.active && !f.only_approved {
                 println!("Minimum        : {}", f.min_deposit.format_display());
@@ -118,17 +120,20 @@ pub(crate) fn cmd_deposit_filter_show(opts: &CliOpts) {
 
 /// `xcr-cli deposit-filter-clear`: turns your deposit filter off.
 pub(crate) fn cmd_deposit_filter_clear(opts: &CliOpts) {
-    let seed = xcr_cli::load_wallet_seed(&opts.wallet_path)
+    let unlocked = opts
+        .unlock_wallet()
         .unwrap_or_else(|e| fail(&format!("deposit-filter-clear failed: {e}")));
     let salt = xcr_sdk::random_salt16("XCR.CLI.DEPOSIT_FILTER_CLEAR.V1");
-    match xcr_cli::deposit_filter::clear_deposit_filter_with_seed(&seed, salt, opts.node_addr) {
-        Ok(NodeRpcResponse::ContractReceipt { accepted: true, .. }) => {
+    match opts.call_with_failover(|peer| {
+        xcr_cli::deposit_filter::clear_deposit_filter_with_seed(unlocked.network_seed(), salt, peer)
+    }) {
+        Ok((_peer, NodeRpcResponse::ContractReceipt { accepted: true, .. })) => {
             println!("Deposit filter : off. You accept payments of any size from anyone.")
         }
-        Ok(NodeRpcResponse::ContractReceipt { message, .. }) => {
+        Ok((_peer, NodeRpcResponse::ContractReceipt { message, .. })) => {
             fail(&format!("deposit-filter-clear refused: {message}"))
         }
-        Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
+        Ok((_peer, other)) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
         Err(e) => fail(&format!("deposit-filter-clear failed: {e}")),
     }
 }

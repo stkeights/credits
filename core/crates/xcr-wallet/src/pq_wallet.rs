@@ -53,7 +53,7 @@
 //! derived from the incoming viewing key. Every scan still checks the rebuilt tree against the
 //! node's root, and rescans from nothing if they differ.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io;
 use std::net::SocketAddr;
@@ -61,40 +61,67 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use crate::node_rpc::rpc_call;
-use xcr_crypto::domain_hash;
+use crate::node_rpc::{PersistentRpcChannel, rpc_call};
+use xcr_crypto::omr::{
+    DetectionKey, OmrDigest, OmrError, OmrParams, OmrSecretKey, PvwClueKey, RecoveredMessage,
+};
+#[cfg(test)]
+use xcr_crypto::wallet_derivation::seal_pool_scan_cache;
 pub use xcr_crypto::wallet_derivation::{
     POOL_FVK_PREFIX as FVK_PREFIX, POOL_IVK_PREFIX as IVK_PREFIX, POOL_KEYS_TAG,
 };
 use xcr_crypto::wallet_derivation::{
     PoolViewingKeyBytes, format_pool_fvk_uri, format_pool_ivk_uri, open_pool_scan_cache,
-    parse_pool_viewing_key_uri, pool_spending_seed, seal_pool_scan_cache,
+    parse_pool_viewing_key_uri, pool_spending_seed,
 };
-use xcr_p2p::{
-    MAX_COMPACT_HEADERS_PER_REPLY, MAX_PQ_NULLIFIER_QUERY, NodeRpcRequest, NodeRpcResponse,
-    fetch_pq_pool_compact_headers,
+use xcr_crypto::{chain_domain_hash, domain_hash};
+use xcr_p2p::rpc::{
+    MAX_COMPACT_HEADERS_PER_REPLY, MAX_EMERGENCY_EXIT_PROOF_BYTES, MAX_ERA_REVIVAL_PROOF_BYTES,
+    MAX_OMR_CLUE_KEY_BYTES, MAX_OMR_DIGEST_BYTES, MAX_POOL_WITNESS_DEPTH,
+    MAX_POOL_WITNESS_POSITIONS, MAX_PQ_NULLIFIER_QUERY, NodeRpcRequest, NodeRpcResponse,
 };
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
+use xcr_sdk::{EncryptedSegmentedLog, ZeroizingSeed};
 use xcr_stark::field::Fp;
 use xcr_stark::rpo::{self, Digest};
 use xcr_stark_circuits::association_set_proof::{
     CleanLeaf, CleanSet, PoolInnocence, prove_pool_innocence, verify_pool_innocence,
 };
 use xcr_stark_circuits::pool::{
-    CompactNoteHeader, EncryptedNote, FullViewingKey, IncomingViewingKey, LegacySweepKey, Note,
-    NoteTree, SpendingKey, TREE_DEPTH, create_note, digest_bytes, digest_from_bytes,
-    nullifier_in_era,
+    CompactNoteHeader, EmergencyExitOpening, EmergencyExitProof, EmergencyExitStatement,
+    EmergencyExitWitness, EncryptedNote, FullViewingKey, IncomingViewingKey, LegacySweepKey,
+    MAX_NOTE_TREE_DEPTH, MAX_NOTE_VALUE, Note, NoteTree, ShieldedAddress, SpendingKey, TREE_DEPTH,
+    TurnstileSunsetCondition, create_note, derive_emergency_m31_keys, digest_bytes,
+    digest_from_bytes, m31_digest_to_bytes, m31_exit_nullifier, m31_owner_commitment,
+    nullifier_global, prove_emergency_exit, root_from_path_u64, split_global_position,
 };
-use xcr_stark_circuits::pool_air::{LegacySweepInput, SpendInput};
+use xcr_stark_circuits::pool_air::{
+    EraMigrationRevivalProof, EraMigrationRevivalStatement, EraMigrationRevivalWitness,
+    GlobalSpendInput, LegacySweepInput, NullifierGapWitness, SpendInput, compute_revival_nullifier,
+    prove_era_migration_revival,
+};
 use xcr_stark_circuits::pool_tx::{
-    Deposit, PoolTx, Withdrawal, address_from_uri, address_to_uri, build_legacy_sweep_pool_tx,
-    build_pool_tx, note_from_bytes,
+    Deposit, PoolTx, Withdrawal, address_from_uri, address_to_uri,
+    build_legacy_sweep_pool_tx_in_era, build_pool_tx, build_pool_tx_global, note_bytes,
+    note_from_bytes,
 };
 
 use crate::{WalletFile, load_wallet_seed_with_role_zeroizing, load_wallet_seed_zeroizing};
 
 /// Proving takes a second or more; verifying a few milliseconds.
 const POOL_RPC_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// High bit of a compact header's `shard_hint` flagging a V3 `pq_view_tag == true` note whose
+/// view tag requires ML-KEM-768 trial decapsulation (`[S5-C1]`).
+pub const PQ_VIEW_TAG_SHARD_FLAG: u16 = 0x8000;
+
+/// Domain separation tag for the rolling 4 MiB AEAD-encrypted segmented `.poolcache` store
+/// (`[S5-E7]`).
+const POOL_SCAN_CACHE_SEG_DOMAIN: &str = "XCR.WALLET.POOL_SCAN_CACHE.SEG.V1";
+
+/// Default maximum parallel `2 -> 1` consolidation transactions proved and submitted per wave
+/// (`[S5-C2]`).
+pub const DEFAULT_CONSOLIDATION_BATCH_TXS: usize = 64;
 
 fn bad(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg.into())
@@ -270,6 +297,90 @@ impl IncrementalFrontier {
         (pos, new_witness)
     }
 
+    /// Amortized `O(log M)` witness-maintaining append (`[S5-C2]`): updates ONLY owned witnesses
+    /// in the completed left-sibling subtree `[min_pos..pos)` inside `witnesses` rather than
+    /// scanning all `M` owned witnesses on every global pool leaf.
+    ///
+    /// Across `N` global notes and `M` owned notes, every witness is visited at most `TREE_DEPTH`
+    /// (`32`) times total (`O(N + M log N)` instead of `O(N * M)`).
+    pub fn append_with_map(
+        &mut self,
+        leaf: Digest,
+        witnesses: &mut BTreeMap<u64, IncrementalWitness>,
+        track_witness: bool,
+    ) -> u64 {
+        let pos = self.len;
+        let era = pos >> TREE_DEPTH;
+        let local = pos & ((1u64 << TREE_DEPTH) - 1);
+        if local == 0 && pos > 0 {
+            self.filled = [EMPTY_DIGEST; TREE_DEPTH];
+        }
+
+        let new_witness = if track_witness {
+            let empty = empty_roots();
+            let mut auth = [EMPTY_DIGEST; TREE_DEPTH];
+            for (d, slot) in auth.iter_mut().enumerate() {
+                if (local >> d) & 1 == 1 {
+                    *slot = self.filled[d];
+                } else {
+                    *slot = empty[d];
+                }
+            }
+            Some(IncrementalWitness { pos, auth })
+        } else {
+            None
+        };
+
+        let mut completed = [EMPTY_DIGEST; TREE_DEPTH + 1];
+        let mut node = leaf;
+        completed[0] = node;
+        let mut idx = local;
+        let mut height = 0usize;
+        let mut placed = false;
+        for d in 0..TREE_DEPTH {
+            if idx & 1 == 0 {
+                self.filled[d] = node;
+                height = d;
+                placed = true;
+                break;
+            }
+            node = rpo::merge(&self.filled[d], &node);
+            completed[d + 1] = node;
+            idx >>= 1;
+        }
+        if !placed {
+            self.filled = [EMPTY_DIGEST; TREE_DEPTH];
+            self.filled[0] = node;
+            height = TREE_DEPTH;
+        }
+        self.len = self.len.saturating_add(1);
+
+        // When `height == 0` (`local` is even), this leaf is a left child and completes zero
+        // right-sibling subtrees for any earlier witness. For `height > 0`, only witnesses whose
+        // `w_local` shares all bits `>= height` with `local` have `k < height`.
+        if height > 0 && !witnesses.is_empty() {
+            let min_local = if height >= TREE_DEPTH {
+                0u64
+            } else {
+                local & !((1u64 << height) - 1)
+            };
+            let min_pos = (era << TREE_DEPTH) | min_local;
+            for (_, w) in witnesses.range_mut(min_pos..pos) {
+                let w_local = w.pos & ((1u64 << TREE_DEPTH) - 1);
+                let xor = w_local ^ local;
+                let k = (63 - xor.leading_zeros()) as usize;
+                if k <= height && k < TREE_DEPTH {
+                    w.auth[k] = completed[k];
+                }
+            }
+        }
+
+        if let Some(w) = new_witness {
+            witnesses.insert(pos, w);
+        }
+        pos
+    }
+
     /// Computes the active era's RPO Merkle root in `O(TREE_DEPTH)` hashes.
     pub fn root(&self) -> Digest {
         if self.len == 0 {
@@ -351,20 +462,25 @@ impl IncrementalFrontier {
     }
 }
 
-/// Compact view of the shielded pool note tree returned inside [`PoolView`] (`C2`).
+/// Compact view of the shielded pool note tree returned inside [`PoolView`] (`C2`, `[S5-E1]`, `[S5-E2]`).
 ///
-/// Holds only the `O(log N)` [`IncrementalFrontier`] and witnesses for this wallet's own notes
-/// (never storing all global commitments in RAM). When populated by a compact-header-only scan
-/// before spend-witness hydration, `total_len` and `known_root` reflect the node's authenticated
-/// tip and [`Self::has_witnesses`] returns `false` until witnesses are hydrated for spending.
+/// Holds only the `O(log N)` [`IncrementalFrontier`], per-era roots (`era_roots`), and either
+/// incremental witnesses or `GetPoolWitnesses`-hydrated Merkle paths (`direct_paths`) for this
+/// wallet's own notes (never storing all global commitments in RAM).
 #[derive(Clone, Debug)]
 pub struct PoolTreeView {
     total_len: u64,
     known_root: Digest,
     frontier: IncrementalFrontier,
     witnesses: BTreeMap<u64, IncrementalWitness>,
-    /// `true` iff `frontier.len() == total_len` and every owned note has a live witness against
-    /// `known_root`.
+    /// Per-era commitment roots (`era -> root`) so multi-era wallets prove notes against their
+    /// exact era root (`[S5-E1]`).
+    era_roots: BTreeMap<u32, Digest>,
+    /// `O(log N)` Merkle authentication paths hydrated directly via `NodeRpcRequest::GetPoolWitnesses`
+    /// (`tag 247/150`, `[S5-E2]`) and verified locally via `root_from_path_u64`.
+    direct_paths: BTreeMap<u64, Vec<Digest>>,
+    /// `true` iff every unspent owned note has either an incremental witness at `total_len` or a
+    /// verified `GetPoolWitnesses` path against `era_roots`.
     witnesses_ready: bool,
 }
 
@@ -372,11 +488,15 @@ impl Default for PoolTreeView {
     fn default() -> Self {
         let frontier = IncrementalFrontier::default();
         let known_root = frontier.root();
+        let mut era_roots = BTreeMap::new();
+        era_roots.insert(0, known_root);
         Self {
             total_len: 0,
             known_root,
             frontier,
             witnesses: BTreeMap::new(),
+            era_roots,
+            direct_paths: BTreeMap::new(),
             witnesses_ready: true,
         }
     }
@@ -388,24 +508,65 @@ impl PoolTreeView {
     pub fn from_note_tree(tree: &NoteTree, owned_positions: &[u64]) -> Self {
         let owned_set: BTreeSet<u64> = owned_positions.iter().copied().collect();
         let mut frontier = IncrementalFrontier::default();
-        let mut witnesses = Vec::with_capacity(owned_set.len());
+        let mut witnesses = BTreeMap::new();
         for i in 0..(tree.len() as u64) {
             let cm = tree.leaf(i).expect("leaf within tree len");
             let track = owned_set.contains(&i);
-            let (_, maybe_w) = frontier.append(cm, &mut witnesses, track);
-            if let Some(w) = maybe_w {
-                witnesses.push(w);
-            }
+            let _ = frontier.append_with_map(cm, &mut witnesses, track);
         }
         let known_root = frontier.root();
-        let witness_map = witnesses.into_iter().map(|w| (w.pos, w)).collect();
+        let mut era_roots = BTreeMap::new();
+        let active_era = if frontier.is_empty() {
+            0
+        } else {
+            ((frontier.len() - 1) >> TREE_DEPTH) as u32
+        };
+        era_roots.insert(active_era, known_root);
         Self {
             total_len: frontier.len(),
             known_root,
             frontier,
-            witnesses: witness_map,
+            witnesses,
+            era_roots,
+            direct_paths: BTreeMap::new(),
             witnesses_ready: true,
         }
+    }
+
+    /// Builds a [`PoolTreeView`] directly from verified `GetPoolWitnesses` Merkle paths at an
+    /// arbitrary 64-bit global `total_len` (e.g. Era 1+ `> u32::MAX`) without replaying prior
+    /// global commitments (`[S5-E1]`, `[S5-E2]`).
+    pub fn from_verified_witnesses(
+        total_len: u64,
+        era: u32,
+        era_root: Digest,
+        direct_paths: BTreeMap<u64, Vec<Digest>>,
+    ) -> Self {
+        let mut era_roots = BTreeMap::new();
+        era_roots.insert(era, era_root);
+        Self {
+            total_len,
+            known_root: era_root,
+            frontier: IncrementalFrontier::default(),
+            witnesses: BTreeMap::new(),
+            era_roots,
+            direct_paths,
+            witnesses_ready: true,
+        }
+    }
+
+    /// Records a locally verified `GetPoolWitnesses` Merkle authentication path for `position`
+    /// under `era` / `era_root`.
+    pub fn insert_verified_witness(
+        &mut self,
+        era: u32,
+        era_root: Digest,
+        position: u64,
+        path: Vec<Digest>,
+    ) {
+        self.era_roots.insert(era, era_root);
+        self.direct_paths.insert(position, path);
+        self.witnesses_ready = true;
     }
 
     /// Total notes in the shielded pool tree.
@@ -419,21 +580,43 @@ impl PoolTreeView {
         self.total_len == 0
     }
 
-    /// Current RPO Merkle root of the note tree.
+    /// Current RPO Merkle root of the active era of the note tree.
     #[inline]
     pub fn root(&self) -> Digest {
         self.known_root
     }
 
-    /// `true` when incremental Merkle witnesses are hydrated up to [`Self::len`].
+    /// RPO Merkle root for `era`, falling back to [`Self::root`] when `era` is the active era.
+    #[inline]
+    pub fn root_for_era(&self, era: u32) -> Digest {
+        self.era_roots.get(&era).copied().unwrap_or(self.known_root)
+    }
+
+    /// `true` when witnesses are hydrated (either via full incremental frontier or via
+    /// `GetPoolWitnesses` direct paths).
     #[inline]
     pub fn has_witnesses(&self) -> bool {
-        self.witnesses_ready && self.frontier.len() == self.total_len
+        self.witnesses_ready
+            && (self.frontier.len() == self.total_len || !self.direct_paths.is_empty())
+    }
+
+    /// `true` when this tree view holds a usable Merkle authentication path for `position`.
+    #[inline]
+    pub fn has_witness_for(&self, position: u64) -> bool {
+        if self.direct_paths.contains_key(&position) {
+            return true;
+        }
+        self.witnesses_ready
+            && self.frontier.len() == self.total_len
+            && self.witnesses.contains_key(&position)
     }
 
     /// Merkle authentication path for an owned note at 64-bit global leaf `position`.
     pub fn path(&self, position: u64) -> Option<Vec<Digest>> {
-        if !self.has_witnesses() {
+        if let Some(p) = self.direct_paths.get(&position) {
+            return Some(p.clone());
+        }
+        if !self.witnesses_ready || self.frontier.len() != self.total_len {
             return None;
         }
         let w = self.witnesses.get(&position)?;
@@ -467,6 +650,47 @@ impl PoolView {
             acc.saturating_add(u128::from(n.value))
         })
     }
+
+    /// Builds an `O(1)` lookup index mapping note commitment bytes -> index in `self.notes`
+    /// (`[S5-C2]`).
+    pub fn commitment_index(&self) -> HashMap<[u8; 32], usize> {
+        let mut idx = HashMap::with_capacity(self.notes.len());
+        for (i, (note, _, _)) in self.notes.iter().enumerate() {
+            idx.insert(digest_bytes(&note.commitment()), i);
+        }
+        idx
+    }
+
+    /// Builds an `O(1)` lookup index mapping 64-bit global note position -> index in `self.notes`
+    /// (`[S5-C2]`).
+    pub fn position_index(&self) -> HashMap<u64, usize> {
+        let mut idx = HashMap::with_capacity(self.notes.len());
+        for (i, (_, pos, _)) in self.notes.iter().enumerate() {
+            idx.insert(*pos, i);
+        }
+        idx
+    }
+
+    /// Checks via [`FullViewingKey::is_own_spend_global`] whether `nf` spends any note in this
+    /// view across all eras (`u64` global positions, `[S5-E1]`), returning the matching global
+    /// position if found.
+    pub fn match_own_spend_global(&self, fvk: &FullViewingKey, nf: &Digest) -> Option<u64> {
+        for (note, pos, _) in &self.notes {
+            if fvk.is_own_spend_global(note, *pos, nf) {
+                return Some(*pos);
+            }
+        }
+        None
+    }
+
+    /// Returns `true` iff every unspent note in this view has a usable Merkle authentication path
+    /// in `self.tree`.
+    pub fn all_unspent_witnesses_ready(&self) -> bool {
+        self.notes
+            .iter()
+            .filter(|(_, _, s)| *s == Some(false))
+            .all(|(_, pos, _)| self.tree.has_witness_for(*pos))
+    }
 }
 
 /// Where a wallet keeps its pool scan cache: beside the wallet file, scoped by network.
@@ -474,34 +698,364 @@ pub fn scan_cache_path(wallet_path: &Path) -> PathBuf {
     crate::cli_sidecar_path(wallet_path, "poolcache")
 }
 
+/// Optional scan parameters for birthday-epoch skipping, shard-hint filtering, and V3 PQ-tag
+/// handling (`[S5-E2]`, `[S5-C1]`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PoolScanOptions {
+    /// Wallet creation/birthday epoch (`None` = unknown / scan from cache cursor or genesis).
+    pub birthday_epoch: Option<u64>,
+    /// Earliest global note index corresponding to `birthday_epoch` (skips centuries of
+    /// pre-creation notes on fresh seed recovery).
+    pub birthday_start_index: Option<u64>,
+    /// Optional client-side set of shard hints to scan (without corrupting global leaf positions).
+    pub shard_hints: Option<Vec<u16>>,
+    /// When `true` (default), always trial-decrypt V3 `pq_view_tag` sentinel headers so 0% of V3
+    /// PQ-tagged notes are ever dropped (`[S5-C1]`).
+    pub include_v3_pq_notes: bool,
+}
+
+impl PoolScanOptions {
+    pub fn standard() -> Self {
+        Self {
+            birthday_epoch: None,
+            birthday_start_index: None,
+            shard_hints: None,
+            include_v3_pq_notes: true,
+        }
+    }
+}
+
 const SCAN_CACHE_V2_MAGIC: [u8; 8] = *b"XCRSC02\0";
+const SEG_REC_META: u8 = 0x01;
+const SEG_REC_OWN: u8 = 0x02;
+const SEG_REC_SPENT: u8 = 0x03;
+const SEG_REC_WITNESS: u8 = 0x04;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct OwnedNoteCache {
     pos: u64,
+    cm_bytes: [u8; 32],
+    spent: Option<bool>,
     raw: Vec<u8>,
     witness: Option<IncrementalWitness>,
+    direct_path: Option<Vec<Digest>>,
 }
 
-/// Compact `O(log N)` encrypted scan cache (`C2`):
-/// - `scanned_notes`: monotonic 64-bit note cursor scanned via 35-byte `GetPqPoolCompactHeaders`
-///   (or legacy `GetPqPoolNotes`).
-/// - `last_root`: last node root verified at `scanned_notes`.
-/// - `frontier`: compact 32-hash [`IncrementalFrontier`] (no unbounded global `Vec<[u8; 32]>`!).
-/// - `own`: this wallet's encrypted notes at 64-bit leaf positions with incrementally maintained
-///   Merkle witnesses.
-///
-/// Backwards-compatible: [`Self::decode`] transparently upgrades legacy V1 commitment-list caches
-/// into the compact V2 incremental frontier on load.
-#[derive(Clone, Default, Debug, PartialEq, Eq)]
+impl OwnedNoteCache {
+    fn new(pos: u64, raw: Vec<u8>, witness: Option<IncrementalWitness>) -> Self {
+        let cm_bytes = note_from_bytes(&raw)
+            .map(|e| digest_bytes(&e.cm))
+            .unwrap_or([0u8; 32]);
+        Self {
+            pos,
+            cm_bytes,
+            spent: None,
+            raw,
+            witness,
+            direct_path: None,
+        }
+    }
+
+    fn encode_seg_record(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(
+            1 + 8 + 32 + 1 + 4 + self.raw.len() + 1 + 32 * TREE_DEPTH + 1 + 32 * TREE_DEPTH,
+        );
+        out.push(SEG_REC_OWN);
+        out.extend_from_slice(&self.pos.to_le_bytes());
+        out.extend_from_slice(&self.cm_bytes);
+        out.push(match self.spent {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        });
+        out.extend_from_slice(&(self.raw.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.raw);
+        match &self.witness {
+            Some(w) => {
+                out.push(1);
+                for d in &w.auth {
+                    out.extend_from_slice(&digest_bytes(d));
+                }
+            }
+            None => out.push(0),
+        }
+        match &self.direct_path {
+            Some(path) => {
+                out.push(1);
+                out.push(path.len() as u8);
+                for d in path {
+                    out.extend_from_slice(&digest_bytes(d));
+                }
+            }
+            None => out.push(0),
+        }
+        out
+    }
+
+    fn decode_seg_record(body: &[u8]) -> Option<Self> {
+        let mut pos = 0usize;
+        let mut take = |n: usize| -> Option<&[u8]> {
+            let s = body.get(pos..pos.checked_add(n)?)?;
+            pos += n;
+            Some(s)
+        };
+        let at = u64::from_le_bytes(take(8)?.try_into().ok()?);
+        let cm_bytes: [u8; 32] = take(32)?.try_into().ok()?;
+        let spent = match take(1)?[0] {
+            0 => None,
+            1 => Some(false),
+            2 => Some(true),
+            _ => return None,
+        };
+        let raw_len = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+        let raw = take(raw_len)?.to_vec();
+        let witness = match take(1)?[0] {
+            0 => None,
+            1 => {
+                let mut auth = [EMPTY_DIGEST; TREE_DEPTH];
+                for slot in &mut auth {
+                    *slot = digest_from_bytes(take(32)?)?;
+                }
+                Some(IncrementalWitness { pos: at, auth })
+            }
+            _ => return None,
+        };
+        let direct_path = match take(1)?[0] {
+            0 => None,
+            1 => {
+                let plen = usize::from(take(1)?[0]);
+                if plen > MAX_POOL_WITNESS_DEPTH {
+                    return None;
+                }
+                let mut path = Vec::with_capacity(plen);
+                for _ in 0..plen {
+                    path.push(digest_from_bytes(take(32)?)?);
+                }
+                Some(path)
+            }
+            _ => return None,
+        };
+        (pos == body.len()).then_some(Self {
+            pos: at,
+            cm_bytes,
+            spent,
+            raw,
+            witness,
+            direct_path,
+        })
+    }
+}
+
+/// Compact `O(log N)` segmented encrypted scan cache (`[S5-E7]`, `[S5-C2]`, `[S5-E2]`):
+/// - Backed by [`xcr_sdk::EncryptedSegmentedLog`] (rolling `4 MiB` owner-only AEAD segments —
+///   zero `16 MiB` ceiling, handles 100,000+ owned notes with `O(1)` incremental append).
+/// - Maintains `O(1)` `HashMap` indices by global position (`pos_index`) and note commitment
+///   (`cm_index`) so scans never perform `O(N * M)` linear sweeps.
+/// - Prunes spent notes' witnesses immediately upon nullifier confirmation.
+/// - Persists `birthday_epoch` / `birthday_start_index` and per-era roots (`era_roots`).
+/// - Backwards-compatible: transparently upgrades legacy monolithic `XCRSC02\0` and V1 caches.
+#[derive(Clone, Default, Debug)]
 struct ScanCache {
     scanned_notes: u64,
+    birthday_epoch: Option<u64>,
+    birthday_start_index: u64,
     last_root: Option<[u8; 32]>,
     frontier: IncrementalFrontier,
+    era_roots: BTreeMap<u32, [u8; 32]>,
     own: Vec<OwnedNoteCache>,
+    pos_index: HashMap<u64, usize>,
+    cm_index: HashMap<[u8; 32], usize>,
+}
+
+impl PartialEq for ScanCache {
+    fn eq(&self, other: &Self) -> bool {
+        self.scanned_notes == other.scanned_notes
+            && self.birthday_epoch == other.birthday_epoch
+            && self.birthday_start_index == other.birthday_start_index
+            && self.last_root == other.last_root
+            && self.frontier == other.frontier
+            && self.era_roots == other.era_roots
+            && self.own == other.own
+    }
+}
+
+impl Eq for ScanCache {}
+
+fn segmented_cache_key(ivk: &IncomingViewingKey) -> ZeroizingSeed {
+    let mut ivk_bytes = ivk.to_bytes();
+    let mut raw = domain_hash("XCR.WALLET.POOL_SCAN_CACHE.SEG_KEY.V1", &[&ivk_bytes]).0;
+    xcr_sdk::wipe_bytes(&mut ivk_bytes);
+    let key = ZeroizingSeed::new(raw);
+    xcr_sdk::wipe_bytes(&mut raw);
+    key
 }
 
 impl ScanCache {
+    fn rebuild_indices(&mut self) {
+        self.pos_index.clear();
+        self.cm_index.clear();
+        self.pos_index.reserve(self.own.len());
+        self.cm_index.reserve(self.own.len());
+        for (i, entry) in self.own.iter().enumerate() {
+            self.pos_index.insert(entry.pos, i);
+            if entry.cm_bytes != [0u8; 32] {
+                self.cm_index.insert(entry.cm_bytes, i);
+            }
+        }
+    }
+
+    fn upsert_own(&mut self, entry: OwnedNoteCache) -> bool {
+        if let Some(&idx) = self.pos_index.get(&entry.pos) {
+            let slot = &mut self.own[idx];
+            if entry.cm_bytes != [0u8; 32] {
+                slot.cm_bytes = entry.cm_bytes;
+                self.cm_index.insert(entry.cm_bytes, idx);
+            }
+            if !entry.raw.is_empty() {
+                slot.raw = entry.raw;
+            }
+            if entry.spent.is_some() {
+                slot.spent = entry.spent;
+            }
+            if slot.spent == Some(true) {
+                slot.witness = None;
+                slot.direct_path = None;
+            } else {
+                if entry.witness.is_some() {
+                    slot.witness = entry.witness;
+                }
+                if entry.direct_path.is_some() {
+                    slot.direct_path = entry.direct_path;
+                }
+            }
+            false
+        } else {
+            let idx = self.own.len();
+            self.pos_index.insert(entry.pos, idx);
+            if entry.cm_bytes != [0u8; 32] {
+                self.cm_index.insert(entry.cm_bytes, idx);
+            }
+            self.own.push(entry);
+            true
+        }
+    }
+
+    fn mark_spent(&mut self, pos: u64) -> bool {
+        if let Some(&idx) = self.pos_index.get(&pos) {
+            let entry = &mut self.own[idx];
+            if entry.spent != Some(true) {
+                entry.spent = Some(true);
+                // Prune Merkle witness immediately upon confirmed spend (`[S5-C2]`).
+                entry.witness = None;
+                entry.direct_path = None;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn encode_meta_seg_record(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(
+            1 + 8 + 1 + 8 + 8 + 1 + 32 + (8 + TREE_DEPTH * 32) + 4 + self.era_roots.len() * 36,
+        );
+        out.push(SEG_REC_META);
+        out.extend_from_slice(&self.scanned_notes.to_le_bytes());
+        match self.birthday_epoch {
+            Some(ep) => {
+                out.push(1);
+                out.extend_from_slice(&ep.to_le_bytes());
+            }
+            None => out.push(0),
+        }
+        out.extend_from_slice(&self.birthday_start_index.to_le_bytes());
+        match self.last_root {
+            Some(r) => {
+                out.push(1);
+                out.extend_from_slice(&r);
+            }
+            None => out.push(0),
+        }
+        self.frontier.encode_into(&mut out);
+        out.extend_from_slice(&(self.era_roots.len() as u32).to_le_bytes());
+        for (&era, root) in &self.era_roots {
+            out.extend_from_slice(&era.to_le_bytes());
+            out.extend_from_slice(root);
+        }
+        out
+    }
+
+    fn apply_meta_seg_record(&mut self, body: &[u8]) -> Option<()> {
+        let mut pos = 0usize;
+        let mut take = |n: usize| -> Option<&[u8]> {
+            let s = body.get(pos..pos.checked_add(n)?)?;
+            pos += n;
+            Some(s)
+        };
+        let scanned_notes = u64::from_le_bytes(take(8)?.try_into().ok()?);
+        let birthday_epoch = match take(1)?[0] {
+            0 => None,
+            1 => Some(u64::from_le_bytes(take(8)?.try_into().ok()?)),
+            _ => return None,
+        };
+        let birthday_start_index = u64::from_le_bytes(take(8)?.try_into().ok()?);
+        let last_root = match take(1)?[0] {
+            0 => None,
+            1 => Some(take(32)?.try_into().ok()?),
+            _ => return None,
+        };
+        let frontier = IncrementalFrontier::decode_from(&mut take)?;
+        if frontier.len() > scanned_notes {
+            return None;
+        }
+        let era_count = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+        if era_count > 65_536 {
+            return None;
+        }
+        let mut era_roots = BTreeMap::new();
+        for _ in 0..era_count {
+            let era = u32::from_le_bytes(take(4)?.try_into().ok()?);
+            let root: [u8; 32] = take(32)?.try_into().ok()?;
+            era_roots.insert(era, root);
+        }
+        if pos != body.len() {
+            return None;
+        }
+        self.scanned_notes = scanned_notes;
+        self.birthday_epoch = birthday_epoch;
+        self.birthday_start_index = birthday_start_index;
+        self.last_root = last_root;
+        self.frontier = frontier;
+        self.era_roots = era_roots;
+        Some(())
+    }
+
+    fn encode_spent_seg_record(pos: u64, cm_bytes: [u8; 32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(1 + 8 + 32);
+        out.push(SEG_REC_SPENT);
+        out.extend_from_slice(&pos.to_le_bytes());
+        out.extend_from_slice(&cm_bytes);
+        out
+    }
+
+    fn encode_witness_seg_record(
+        pos: u64,
+        era: u32,
+        era_root: [u8; 32],
+        path: &[Digest],
+    ) -> Vec<u8> {
+        let mut out = Vec::with_capacity(1 + 8 + 4 + 32 + 1 + path.len() * 32);
+        out.push(SEG_REC_WITNESS);
+        out.extend_from_slice(&pos.to_le_bytes());
+        out.extend_from_slice(&era.to_le_bytes());
+        out.extend_from_slice(&era_root);
+        out.push(path.len() as u8);
+        for d in path {
+            out.extend_from_slice(&digest_bytes(d));
+        }
+        out
+    }
+
+    #[cfg(test)]
     fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(
             8 + 8 + 1 + 32 + (8 + TREE_DEPTH * 32) + 4 + self.own.len() * (8 + 4 + 32 * TREE_DEPTH),
@@ -576,18 +1130,24 @@ impl ScanCache {
                 }
                 _ => return None,
             };
-            own.push(OwnedNoteCache {
-                pos: at,
-                raw,
-                witness,
-            });
+            own.push(OwnedNoteCache::new(at, raw, witness));
         }
-        (pos == b.len()).then_some(Self {
+        if pos != b.len() {
+            return None;
+        }
+        let mut cache = Self {
             scanned_notes,
+            birthday_epoch: None,
+            birthday_start_index: 0,
             last_root,
             frontier,
+            era_roots: BTreeMap::new(),
             own,
-        })
+            pos_index: HashMap::new(),
+            cm_index: HashMap::new(),
+        };
+        cache.rebuild_indices();
+        Some(cache)
     }
 
     /// Backwards-compatible decoder for V1 commitment-list caches: replays commitments once into
@@ -616,59 +1176,152 @@ impl ScanCache {
             return None;
         }
         let mut frontier = IncrementalFrontier::default();
-        let mut witnesses = Vec::with_capacity(own_raw_by_pos.len());
+        let mut witness_by_pos: BTreeMap<u64, IncrementalWitness> = BTreeMap::new();
         for (i, cm) in commitments.into_iter().enumerate() {
             let track = own_raw_by_pos.contains_key(&(i as u64));
-            let (_, maybe_w) = frontier.append(cm, &mut witnesses, track);
-            if let Some(w) = maybe_w {
-                witnesses.push(w);
-            }
+            let _ = frontier.append_with_map(cm, &mut witness_by_pos, track);
         }
-        let mut witness_by_pos: BTreeMap<u64, IncrementalWitness> =
-            witnesses.into_iter().map(|w| (w.pos, w)).collect();
         let own = own_raw_by_pos
             .into_iter()
-            .map(|(at, raw)| OwnedNoteCache {
-                pos: at,
-                raw,
-                witness: witness_by_pos.remove(&at),
-            })
+            .map(|(at, raw)| OwnedNoteCache::new(at, raw, witness_by_pos.remove(&at)))
             .collect();
         let last_root = Some(digest_bytes(&frontier.root()));
-        Some(Self {
+        let mut cache = Self {
             scanned_notes: frontier.len(),
+            birthday_epoch: None,
+            birthday_start_index: 0,
             last_root,
             frontier,
+            era_roots: BTreeMap::new(),
             own,
-        })
+            pos_index: HashMap::new(),
+            cm_index: HashMap::new(),
+        };
+        cache.rebuild_indices();
+        Some(cache)
     }
 
+    #[inline]
     fn has_own_pos(&self, pos: u64) -> bool {
-        self.own.iter().any(|o| o.pos == pos)
+        self.pos_index.contains_key(&pos)
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    fn find_by_commitment(&self, cm_bytes: &[u8; 32]) -> Option<&OwnedNoteCache> {
+        self.cm_index.get(cm_bytes).map(|&idx| &self.own[idx])
     }
 
     fn build_tree_view(&self, total_notes: u64, node_root: Digest) -> PoolTreeView {
-        let witnesses_ready =
-            self.frontier.len() == total_notes && self.own.iter().all(|o| o.witness.is_some());
-        let witnesses = if witnesses_ready {
-            self.own
-                .iter()
-                .filter_map(|o| o.witness.clone().map(|w| (w.pos, w)))
-                .collect()
+        let mut era_roots = BTreeMap::new();
+        for (&era, raw_root) in &self.era_roots {
+            if let Some(d) = digest_from_bytes(raw_root) {
+                era_roots.insert(era, d);
+            }
+        }
+        let active_era = if total_notes == 0 {
+            0
         } else {
-            BTreeMap::new()
+            ((total_notes - 1) >> TREE_DEPTH) as u32
         };
+        era_roots.insert(active_era, node_root);
+
+        let mut direct_paths = BTreeMap::new();
+        let mut witnesses = BTreeMap::new();
+        let mut unspent_count = 0usize;
+        let mut all_unspent_have_path = true;
+        let frontier_complete = self.frontier.len() == total_notes;
+
+        for o in &self.own {
+            if o.spent == Some(true) {
+                continue;
+            }
+            unspent_count += 1;
+            let mut has_path = false;
+            if let Some(p) = &o.direct_path {
+                direct_paths.insert(o.pos, p.clone());
+                has_path = true;
+            }
+            if frontier_complete && let Some(w) = &o.witness {
+                witnesses.insert(w.pos, w.clone());
+                has_path = true;
+            }
+            if !has_path {
+                all_unspent_have_path = false;
+            }
+        }
+        let witnesses_ready = unspent_count == 0
+            || (all_unspent_have_path && (frontier_complete || !direct_paths.is_empty()));
         PoolTreeView {
             total_len: total_notes,
             known_root: node_root,
             frontier: self.frontier.clone(),
             witnesses,
+            era_roots,
+            direct_paths,
             witnesses_ready,
         }
     }
 
-    /// Reads and decrypts the cache; `None` if it is missing, from another key, or damaged.
+    fn open_segmented(path: &Path, ivk: &IncomingViewingKey) -> io::Result<EncryptedSegmentedLog> {
+        let key = segmented_cache_key(ivk);
+        EncryptedSegmentedLog::open(path, key.as_bytes(), POOL_SCAN_CACHE_SEG_DOMAIN)
+    }
+
+    /// Reads and decrypts the cache from rolling `4 MiB` AEAD segments (`[S5-E7]`), falling back
+    /// to legacy monolithic `XCRSC02\0` / V1 files transparently. Returns `None` if missing,
+    /// wrong key, or damaged.
     fn load(path: &Path, ivk: &IncomingViewingKey) -> Option<Self> {
+        if EncryptedSegmentedLog::has_segments(path) {
+            let log = Self::open_segmented(path, ivk).ok()?;
+            let mut cache = Self::default();
+            let mut saw_any = false;
+            for item in log.iter().ok()? {
+                let rec = item.ok()?;
+                let (&tag, body) = rec.payload.split_first()?;
+                saw_any = true;
+                match tag {
+                    SEG_REC_META => {
+                        cache.apply_meta_seg_record(body)?;
+                    }
+                    SEG_REC_OWN => {
+                        let own = OwnedNoteCache::decode_seg_record(body)?;
+                        cache.upsert_own(own);
+                    }
+                    SEG_REC_SPENT => {
+                        if body.len() != 40 {
+                            return None;
+                        }
+                        let at = u64::from_le_bytes(body[..8].try_into().ok()?);
+                        let _ = cache.mark_spent(at);
+                    }
+                    SEG_REC_WITNESS => {
+                        if body.len() < 45 {
+                            return None;
+                        }
+                        let at = u64::from_le_bytes(body[..8].try_into().ok()?);
+                        let era = u32::from_le_bytes(body[8..12].try_into().ok()?);
+                        let era_root: [u8; 32] = body[12..44].try_into().ok()?;
+                        let plen = usize::from(body[44]);
+                        if body.len() != 45 + plen * 32 || plen > MAX_POOL_WITNESS_DEPTH {
+                            return None;
+                        }
+                        let mut path_digests = Vec::with_capacity(plen);
+                        for i in 0..plen {
+                            let start = 45 + i * 32;
+                            path_digests.push(digest_from_bytes(&body[start..start + 32])?);
+                        }
+                        cache.era_roots.insert(era, era_root);
+                        if let Some(&idx) = cache.pos_index.get(&at) {
+                            cache.own[idx].direct_path = Some(path_digests);
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            return saw_any.then_some(cache);
+        }
+        // Legacy monolithic fallback (`XCRSC02\0` or V1):
         let file = xcr_sdk::owner_only::read_owner_only_file(path).ok()?;
         let mut ivk_bytes = ivk.to_bytes();
         let mut body = open_pool_scan_cache(&ivk_bytes, &file);
@@ -679,8 +1332,83 @@ impl ScanCache {
         decoded
     }
 
-    /// Encrypts and writes the cache atomically.
+    /// `O(1)` incremental append of newly discovered notes, newly verified witnesses, spent
+    /// tombstones, and a meta checkpoint into rolling `4 MiB` AEAD segments without rewriting
+    /// prior notes (`[S5-E7]`, `[S5-C3]`).
+    fn append_incremental(
+        &self,
+        path: &Path,
+        ivk: &IncomingViewingKey,
+        new_positions: &[u64],
+        spent_positions: &[u64],
+        witness_updates: &[(u64, u32, [u8; 32])],
+    ) -> io::Result<()> {
+        if !EncryptedSegmentedLog::has_segments(path) && path.exists() {
+            // Migrate legacy monolithic file onto segmented storage once cleanly.
+            return self.save(path, ivk);
+        }
+        let log = Self::open_segmented(path, ivk)?;
+        let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(
+            new_positions.len() + spent_positions.len() + witness_updates.len() + 1,
+        );
+        for &p in new_positions {
+            if let Some(&idx) = self.pos_index.get(&p) {
+                payloads.push(self.own[idx].encode_seg_record());
+            }
+        }
+        for &p in spent_positions {
+            let cm = self
+                .pos_index
+                .get(&p)
+                .map(|&idx| self.own[idx].cm_bytes)
+                .unwrap_or([0u8; 32]);
+            payloads.push(Self::encode_spent_seg_record(p, cm));
+        }
+        for &(p, era, root) in witness_updates {
+            if let Some(&idx) = self.pos_index.get(&p)
+                && let Some(dp) = &self.own[idx].direct_path
+            {
+                payloads.push(Self::encode_witness_seg_record(p, era, root, dp));
+            }
+        }
+        payloads.push(self.encode_meta_seg_record());
+        let refs: Vec<&[u8]> = payloads.iter().map(Vec::as_slice).collect();
+        let res = log.append_batch(&refs);
+        for buf in &mut payloads {
+            xcr_sdk::wipe_vec(buf);
+        }
+        res?;
+        Ok(())
+    }
+
+    /// Compacts and writes the full scan cache across rolling `4 MiB` owner-only AEAD segments
+    /// (`[S5-E7]`, eliminating the `16 MiB` monolithic cap) and removes any superseded legacy
+    /// monolithic file.
     fn save(&self, path: &Path, ivk: &IncomingViewingKey) -> io::Result<()> {
+        let log = Self::open_segmented(path, ivk)?;
+        let _ = log.compact_with_filter(|_| false)?;
+        let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(self.own.len() + 1);
+        for entry in &self.own {
+            payloads.push(entry.encode_seg_record());
+        }
+        payloads.push(self.encode_meta_seg_record());
+        let refs: Vec<&[u8]> = payloads.iter().map(Vec::as_slice).collect();
+        let res = log.append_batch(&refs);
+        for buf in &mut payloads {
+            xcr_sdk::wipe_vec(buf);
+        }
+        res?;
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        Ok(())
+    }
+
+    /// Legacy monolithic serializer retained only for migration tests.
+    #[cfg(test)]
+    fn save_legacy_monolithic(&self, path: &Path, ivk: &IncomingViewingKey) -> io::Result<()> {
         let mut nonce = [0u8; 12];
         xcr_crypto::os_random_fill(&mut nonce);
         let mut body = self.encode();
@@ -692,15 +1420,50 @@ impl ScanCache {
     }
 }
 
+/// Persists the wallet's birthday epoch and starting pool note cursor inside its encrypted
+/// segmented `.poolcache` so future scans skip pre-creation history (`[S5-E2]`).
+pub fn set_wallet_birthday_epoch(
+    wallet_path: &WalletFile,
+    birthday_epoch: u64,
+    start_note_index: u64,
+) -> io::Result<()> {
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    if role.is_decoy() {
+        return Ok(());
+    }
+    let ivk = pool_spending_key(seed.as_bytes()).incoming_viewing_key();
+    let path = scan_cache_path(wallet_path);
+    let mut cache = ScanCache::load(&path, &ivk).unwrap_or_default();
+    cache.birthday_epoch = Some(birthday_epoch);
+    cache.birthday_start_index = start_note_index;
+    if cache.scanned_notes < start_note_index {
+        cache.scanned_notes = start_note_index;
+    }
+    cache.append_incremental(&path, &ivk, &[], &[], &[])
+}
+
+/// Reads the persisted `(birthday_epoch, start_note_index)` stored for `wallet_path`, if any
+/// (`[S5-E2]`).
+pub fn load_wallet_birthday_epoch(wallet_path: &WalletFile) -> io::Result<Option<(u64, u64)>> {
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    if role.is_decoy() {
+        return Ok(None);
+    }
+    let ivk = pool_spending_key(seed.as_bytes()).incoming_viewing_key();
+    let path = scan_cache_path(wallet_path);
+    Ok(ScanCache::load(&path, &ivk)
+        .and_then(|c| c.birthday_epoch.map(|ep| (ep, c.birthday_start_index))))
+}
+
 /// Per-chunk page budget for bounded scan progress with checkpointed cursor continuation (`C2`).
 ///
 /// At 4,096 compact headers per page, one chunk scans up to `16,777,216` notes before checkpointing
 /// the cache and continuing — eliminating any hard abort cliff above 16.7M notes.
 const MAX_SCAN_PAGES_PER_CHECKPOINT: usize = 4_096;
 
-/// Returns `true` ONLY when `fetch_pq_pool_compact_headers` failed because a legacy peer
-/// explicitly does not support tag `245` (`GetPqPoolCompactHeaders`). Network timeouts and
-/// malicious cursor/limit errors MUST return `false` so we never fall back on timeout.
+/// Returns `true` ONLY when `GetPqPoolCompactHeaders` failed because a legacy peer explicitly
+/// does not support tag `245`. Network timeouts and malicious cursor/limit errors MUST return
+/// `false` so we never fall back on timeout.
 fn is_compact_headers_unsupported(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::Unsupported
         || (e.kind() == io::ErrorKind::InvalidData
@@ -708,30 +1471,170 @@ fn is_compact_headers_unsupported(e: &io::Error) -> bool {
                 .contains("unexpected GetPqPoolCompactHeaders reply"))
 }
 
+/// Returns `true` ONLY when `GetPoolWitnesses` (`tag 247`) failed because a legacy peer
+/// explicitly rejected the tag. Never returns `true` on timeouts.
+fn is_pool_witnesses_unsupported(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::Unsupported
+        || (e.kind() == io::ErrorKind::InvalidData
+            && e.to_string().contains("unexpected GetPoolWitnesses reply"))
+}
+
+/// Returns `true` if a 35-byte compact pool header `(view_tag, eph_pk, shard_hint)` either matches
+/// `ivk`'s V2 X25519 view tag OR carries a V3 `pq_view_tag` / untagged sentinel requiring full
+/// ML-KEM-768 trial decryption (`[S5-C1]`).
+#[inline]
+pub fn compact_header_matches_or_needs_pq_trial(
+    ivk: &IncomingViewingKey,
+    view_tag: u8,
+    eph_pk: [u8; 32],
+    shard_hint: u16,
+) -> bool {
+    let is_untagged_or_pq_v3 =
+        xcr_crypto::ct_eq_slice(&eph_pk, &[0u8; 32]) || (shard_hint & PQ_VIEW_TAG_SHARD_FLAG) != 0;
+    if is_untagged_or_pq_v3 {
+        return true;
+    }
+    let hdr = CompactNoteHeader {
+        view_tag,
+        eph_pk,
+        shard_hint: shard_hint & !PQ_VIEW_TAG_SHARD_FLAG,
+    };
+    ivk.matches_compact_header(&hdr)
+}
+
+/// Fetches a single page of 35-byte compact pool headers over an existing
+/// [`PersistentRpcChannel`] with strict bounds and start-index verification.
+fn fetch_compact_headers_on_channel(
+    ch: &mut PersistentRpcChannel,
+    start_index: u64,
+    limit: u16,
+    timeout: Duration,
+) -> io::Result<xcr_p2p::PqPoolCompactHeadersResult> {
+    let req_limit = if limit == 0 {
+        MAX_COMPACT_HEADERS_PER_REPLY as u16
+    } else {
+        limit.min(MAX_COMPACT_HEADERS_PER_REPLY as u16)
+    };
+    let req = NodeRpcRequest::GetPqPoolCompactHeaders {
+        start_index,
+        shard_hint: None,
+        limit: req_limit,
+    };
+    match ch.call(&req, timeout)? {
+        NodeRpcResponse::PqPoolCompactHeaders {
+            total_notes,
+            start_index: resp_start,
+            headers,
+        } => {
+            if resp_start != start_index {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "PqPoolCompactHeaders start_index did not match request",
+                ));
+            }
+            if headers.len() > usize::from(req_limit)
+                || headers.len() > MAX_COMPACT_HEADERS_PER_REPLY
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "PqPoolCompactHeaders exceeded requested limit",
+                ));
+            }
+            let next_index = start_index
+                .saturating_add(headers.len() as u64)
+                .min(total_notes);
+            Ok(xcr_p2p::PqPoolCompactHeadersResult {
+                total_notes,
+                start_index: resp_start,
+                next_index,
+                headers,
+            })
+        }
+        NodeRpcResponse::Error(msg) => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("GetPqPoolCompactHeaders unsupported: {msg}"),
+        )),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected GetPqPoolCompactHeaders reply",
+        )),
+    }
+}
+
 /// Downloads the notes published since the last scan (all of them without a cache), updates the
 /// compact incremental frontier/cursor, and finds this key's notes. With `cache`, checkpoints
-/// progress cleanly across arbitrary pool sizes (no 16.7M cliff) and saves the result.
+/// progress cleanly across arbitrary pool sizes (no 16.7M cliff) and appends incrementally into
+/// rolling `4 MiB` AEAD segments (`[S5-E2]`, `[S5-E7]`).
 pub fn scan_pool(
     node_addr: SocketAddr,
     ivk: &IncomingViewingKey,
     nk: Option<&[xcr_stark::Fp; 4]>,
     cache: Option<&Path>,
 ) -> io::Result<PoolView> {
+    scan_pool_with_options(node_addr, ivk, nk, cache, &PoolScanOptions::standard())
+}
+
+/// Scans the shielded pool with explicit [`PoolScanOptions`] (birthday-epoch start index,
+/// client-side shard-hint filtering without global-position corruption, and V3 `pq_view_tag`
+/// handling; `[S5-E2]`, `[S5-C1]`).
+pub fn scan_pool_with_options(
+    node_addr: SocketAddr,
+    ivk: &IncomingViewingKey,
+    nk: Option<&[xcr_stark::Fp; 4]>,
+    cache: Option<&Path>,
+    options: &PoolScanOptions,
+) -> io::Result<PoolView> {
     let saved = cache.and_then(|p| ScanCache::load(p, ivk));
     let from_cache = saved.is_some();
-    match scan_to_tip(node_addr, ivk, nk, saved.unwrap_or_default(), cache) {
-        // The node's root disagrees with what the cache holds: start again from nothing.
+    let mut initial = saved.unwrap_or_default();
+    apply_scan_options_to_cache(&mut initial, options);
+    let mut reset_needed = false;
+    let res = match scan_to_tip(node_addr, ivk, nk, initial, cache, options) {
+        // The node's root disagrees with what the cache holds: start again from nothing (honoring
+        // birthday start index if set).
         Err(e) if from_cache && e.kind() == io::ErrorKind::InvalidData => {
-            scan_to_tip(node_addr, ivk, nk, ScanCache::default(), cache)
+            reset_needed = true;
+            let mut fresh = ScanCache::default();
+            apply_scan_options_to_cache(&mut fresh, options);
+            scan_to_tip(node_addr, ivk, nk, fresh, cache, options)
         }
         other => other,
-    }
-    .and_then(|(view, updated)| {
+    };
+    res.and_then(|(view, updated, delta)| {
         if let Some(path) = cache {
-            updated.save(path, ivk)?;
+            if reset_needed || delta.rewrite_full {
+                updated.save(path, ivk)?;
+            } else {
+                updated.append_incremental(
+                    path,
+                    ivk,
+                    &delta.new_positions,
+                    &delta.newly_spent,
+                    &[],
+                )?;
+            }
         }
         Ok(view)
     })
+}
+
+fn apply_scan_options_to_cache(cache: &mut ScanCache, options: &PoolScanOptions) {
+    if let Some(ep) = options.birthday_epoch {
+        cache.birthday_epoch = Some(ep);
+    }
+    if let Some(start_idx) = options.birthday_start_index {
+        cache.birthday_start_index = start_idx;
+    }
+    if cache.scanned_notes < cache.birthday_start_index {
+        cache.scanned_notes = cache.birthday_start_index;
+    }
+}
+
+#[derive(Default)]
+struct ScanCacheDelta {
+    new_positions: Vec<u64>,
+    newly_spent: Vec<u64>,
+    rewrite_full: bool,
 }
 
 fn scan_to_tip(
@@ -740,13 +1643,41 @@ fn scan_to_tip(
     nk: Option<&[xcr_stark::Fp; 4]>,
     mut cache: ScanCache,
     checkpoint_path: Option<&Path>,
-) -> io::Result<(PoolView, ScanCache)> {
+    options: &PoolScanOptions,
+) -> io::Result<(PoolView, ScanCache, ScanCacheDelta)> {
+    let mut total_delta = ScanCacheDelta::default();
     loop {
-        match scan_from_bounded(node_addr, ivk, nk, cache, MAX_SCAN_PAGES_PER_CHECKPOINT)? {
-            ScanStep::Complete(view, updated) => return Ok((*view, *updated)),
-            ScanStep::Checkpoint(partial) => {
+        match scan_from_bounded(
+            node_addr,
+            ivk,
+            nk,
+            cache,
+            MAX_SCAN_PAGES_PER_CHECKPOINT,
+            options,
+        )? {
+            ScanStep::Complete(view, updated, delta) => {
+                total_delta.new_positions.extend(delta.new_positions);
+                total_delta.newly_spent.extend(delta.newly_spent);
+                total_delta.rewrite_full |= delta.rewrite_full;
+                return Ok((*view, *updated, total_delta));
+            }
+            ScanStep::Checkpoint(partial, delta) => {
                 if let Some(path) = checkpoint_path {
-                    partial.save(path, ivk)?;
+                    if delta.rewrite_full {
+                        partial.save(path, ivk)?;
+                    } else {
+                        partial.append_incremental(
+                            path,
+                            ivk,
+                            &delta.new_positions,
+                            &delta.newly_spent,
+                            &[],
+                        )?;
+                    }
+                } else {
+                    total_delta.new_positions.extend(delta.new_positions);
+                    total_delta.newly_spent.extend(delta.newly_spent);
+                    total_delta.rewrite_full |= delta.rewrite_full;
                 }
                 cache = *partial;
             }
@@ -755,15 +1686,14 @@ fn scan_to_tip(
 }
 
 enum ScanStep {
-    Complete(Box<PoolView>, Box<ScanCache>),
-    Checkpoint(Box<ScanCache>),
+    Complete(Box<PoolView>, Box<ScanCache>, ScanCacheDelta),
+    Checkpoint(Box<ScanCache>, ScanCacheDelta),
 }
 
 /// Trial-decrypts `encs` with `ivk` across the machine's cores. Tagged V2 notes pre-filter via
 /// ephemeral X25519 + a 1-byte view tag before running `ML-KEM-768` decapsulation (bypassing
 /// ~255/256 decapsulations for unrelated notes while keeping payload encryption 100% ML-KEM-768
-/// keyed and legacy V1 untagged notes readable); work runs side by side across cores
-/// (`docs/CODE_EFFICIENCY_AND_QUALITY.md` §4.4).
+/// keyed and legacy V1 / V3 PQ-tagged notes readable).
 fn decrypt_in_parallel(ivk: &IncomingViewingKey, encs: &[EncryptedNote]) -> Vec<Option<Note>> {
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -785,57 +1715,67 @@ fn decrypt_in_parallel(ivk: &IncomingViewingKey, encs: &[EncryptedNote]) -> Vec<
     })
 }
 
+/// Decrypted pool note entry `(note, global_position, spent_flag)`.
+type PoolNoteEntry = (Note, u64, Option<bool>);
+
+/// Checks nullifiers across Era 0 and Era 1+ (`u64` global positions via [`nullifier_global`],
+/// `[S5-E1]`), reusing a single [`PersistentRpcChannel`] and skipping notes already confirmed
+/// spent in `cache` so 100,000-note merchants do not re-query historical spent notes (`[S5-C2]`).
 fn check_nullifiers_for_notes(
-    node_addr: SocketAddr,
+    ch: &mut PersistentRpcChannel,
     nk: Option<&[xcr_stark::Fp; 4]>,
-    found: Vec<(Note, u64)>,
-) -> io::Result<Vec<(Note, u64, Option<bool>)>> {
+    found: Vec<PoolNoteEntry>,
+) -> io::Result<(Vec<PoolNoteEntry>, Vec<u64>)> {
     let mut notes = Vec::with_capacity(found.len());
-    for chunk in found.chunks(MAX_PQ_NULLIFIER_QUERY) {
-        let status: Vec<Option<bool>> = match nk {
-            None => vec![None; chunk.len()],
-            Some(nk) => {
-                let mut nfs = Vec::with_capacity(chunk.len());
-                for (n, pos) in chunk {
-                    let era = u32::try_from(*pos >> TREE_DEPTH)
-                        .map_err(|_| bad("note era overflows u32"))?;
-                    let local_idx = (*pos & ((1u64 << TREE_DEPTH) - 1)) as u32;
-                    nfs.push(digest_bytes(&nullifier_in_era(
-                        &n.commitment(),
-                        nk,
-                        era,
-                        local_idx,
-                    )));
-                }
-                match rpc_call(
-                    node_addr,
-                    &NodeRpcRequest::CheckPqNullifiers { nullifiers: nfs },
-                    POOL_RPC_TIMEOUT,
-                )? {
-                    NodeRpcResponse::PqNullifierStatus { spent } if spent.len() == chunk.len() => {
-                        spent.into_iter().map(Some).collect()
+    let mut newly_spent = Vec::new();
+    let Some(nk) = nk else {
+        for (n, pos, cached) in found {
+            notes.push((n, pos, cached));
+        }
+        return Ok((notes, newly_spent));
+    };
+
+    let mut to_query_indices: Vec<usize> = Vec::new();
+    for (idx, (n, pos, cached)) in found.into_iter().enumerate() {
+        if cached == Some(true) {
+            notes.push((n, pos, Some(true)));
+        } else {
+            to_query_indices.push(idx);
+            notes.push((n, pos, cached));
+        }
+    }
+
+    for chunk in to_query_indices.chunks(MAX_PQ_NULLIFIER_QUERY) {
+        let mut nfs = Vec::with_capacity(chunk.len());
+        for &idx in chunk {
+            let (n, pos, _) = &notes[idx];
+            let nf = nullifier_global(&n.commitment(), nk, *pos)
+                .ok_or_else(|| bad(format!("note position {pos} exceeds maximum pool era")))?;
+            nfs.push(digest_bytes(&nf));
+        }
+        match ch.call(
+            &NodeRpcRequest::CheckPqNullifiers { nullifiers: nfs },
+            POOL_RPC_TIMEOUT,
+        )? {
+            NodeRpcResponse::PqNullifierStatus { spent } if spent.len() == chunk.len() => {
+                for (&idx, is_spent) in chunk.iter().zip(spent) {
+                    notes[idx].2 = Some(is_spent);
+                    if is_spent {
+                        newly_spent.push(notes[idx].1);
                     }
-                    other => return Err(bad(format!("unexpected node response: {other:?}"))),
                 }
             }
-        };
-        notes.extend(
-            chunk
-                .iter()
-                .cloned()
-                .zip(status)
-                .map(|((n, p), s)| (n, p, s)),
-        );
+            other => return Err(bad(format!("unexpected node response: {other:?}"))),
+        }
     }
-    Ok(notes)
+    Ok((notes, newly_spent))
 }
 
-fn fetch_pool_tip_meta(
-    node_addr: SocketAddr,
+fn fetch_pool_tip_meta_on_channel(
+    ch: &mut PersistentRpcChannel,
     start_index: u64,
 ) -> io::Result<(u64, Amount, [u8; 32])> {
-    let resp = rpc_call(
-        node_addr,
+    let resp = ch.call(
         &NodeRpcRequest::GetPqPoolNotes { start_index },
         POOL_RPC_TIMEOUT,
     )?;
@@ -851,35 +1791,50 @@ fn fetch_pool_tip_meta(
     Ok((total_notes, pool_balance, root))
 }
 
+/// Decrypts cached owned notes in parallel across CPU cores, preserving cached `spent` status
+/// (`[S5-C2]`).
 fn decrypt_cached_own_notes(
     ivk: &IncomingViewingKey,
     own: &[OwnedNoteCache],
     limit: u64,
-) -> Vec<(Note, u64)> {
-    own.iter()
-        .filter(|entry| entry.pos < limit)
-        .filter_map(|entry| {
-            note_from_bytes(&entry.raw)
-                .and_then(|enc| ivk.decrypt(&enc))
-                .map(|n| (n, entry.pos))
-        })
+) -> Vec<(Note, u64, Option<bool>)> {
+    let mut eligible_meta: Vec<(u64, Option<bool>)> = Vec::with_capacity(own.len());
+    let mut encs: Vec<EncryptedNote> = Vec::with_capacity(own.len());
+    for entry in own {
+        if entry.pos < limit
+            && let Some(enc) = note_from_bytes(&entry.raw)
+        {
+            eligible_meta.push((entry.pos, entry.spent));
+            encs.push(enc);
+        }
+    }
+    let plains = decrypt_in_parallel(ivk, &encs);
+    eligible_meta
+        .into_iter()
+        .zip(plains)
+        .filter_map(|((pos, spent), maybe_n)| maybe_n.map(|n| (n, pos, spent)))
         .collect()
 }
 
-/// Advances `cache.frontier` and updates owned-note witnesses across a slice of full encrypted
-/// notes starting at `start_pos == cache.frontier.len()`.
+/// Advances `cache.frontier` and updates owned-note witnesses in `O(N + M log N)` using
+/// [`IncrementalFrontier::append_with_map`] (`[S5-C2]`), eliminating the `O(N * M)` inner loop.
 fn ingest_contiguous_notes_into_frontier(
     cache: &mut ScanCache,
     start_pos: u64,
     notes: &[Vec<u8>],
     encs: &[EncryptedNote],
     decrypted: &[Option<Note>],
+    new_positions_out: &mut Vec<u64>,
 ) -> io::Result<()> {
     if cache.frontier.len() != start_pos {
         return Ok(());
     }
-    let mut existing_witnesses: Vec<IncrementalWitness> =
-        cache.own.iter().filter_map(|o| o.witness.clone()).collect();
+    let mut witness_map: BTreeMap<u64, IncrementalWitness> = cache
+        .own
+        .iter_mut()
+        .filter(|o| o.spent != Some(true))
+        .filter_map(|o| o.witness.take().map(|w| (w.pos, w)))
+        .collect();
     let mut new_own_entries: Vec<OwnedNoteCache> = Vec::new();
     for (offset, ((raw, enc), maybe_note)) in notes
         .iter()
@@ -892,45 +1847,40 @@ fn ingest_contiguous_notes_into_frontier(
             .ok_or_else(|| bad("pool note position overflow"))?;
         let already_owned = cache.has_own_pos(expected_pos);
         let is_own = already_owned || maybe_note.is_some();
-        let (pos, maybe_w) = cache
+        let pos = cache
             .frontier
-            .append(enc.cm, &mut existing_witnesses, is_own);
+            .append_with_map(enc.cm, &mut witness_map, is_own);
         debug_assert_eq!(pos, expected_pos);
-        if let Some(w) = maybe_w {
-            existing_witnesses.push(w);
-        }
         if maybe_note.is_some() && !already_owned {
-            new_own_entries.push(OwnedNoteCache {
-                pos,
-                raw: raw.clone(),
-                witness: None,
-            });
+            new_own_entries.push(OwnedNoteCache::new(pos, raw.clone(), None));
+            new_positions_out.push(pos);
         }
     }
-    let mut witness_by_pos: BTreeMap<u64, IncrementalWitness> =
-        existing_witnesses.into_iter().map(|w| (w.pos, w)).collect();
     for entry in &mut cache.own {
-        if let Some(w) = witness_by_pos.remove(&entry.pos) {
+        if let Some(w) = witness_map.remove(&entry.pos) {
             entry.witness = Some(w);
         }
     }
     for mut entry in new_own_entries {
-        entry.witness = witness_by_pos.remove(&entry.pos);
-        cache.own.push(entry);
+        entry.witness = witness_map.remove(&entry.pos);
+        cache.upsert_own(entry);
     }
     Ok(())
 }
 
-/// Primary shielded-pool scan using 35-byte [`fetch_pq_pool_compact_headers`] (`tag 245/148`,
-/// up to 4,096 headers/page), fetching full ciphertexts ONLY on compact view-tag hits, and
-/// falling back to legacy `GetPqPoolNotes` ONLY when a legacy peer explicitly rejects tag `245`.
+/// Primary shielded-pool scan using 35-byte `GetPqPoolCompactHeaders` (`tag 245/148`, up to 4,096
+/// headers/page) over a persistent UDP RPC channel, fetching full ciphertexts ONLY on view-tag or
+/// V3 `pq_view_tag` hits (`[S5-E2]`, `[S5-C1]`), and falling back to legacy `GetPqPoolNotes` ONLY
+/// when a legacy peer explicitly rejects tag `245`.
 fn scan_from_bounded(
     node_addr: SocketAddr,
     ivk: &IncomingViewingKey,
     nk: Option<&[xcr_stark::Fp; 4]>,
     mut cache: ScanCache,
     max_pages: usize,
+    options: &PoolScanOptions,
 ) -> io::Result<ScanStep> {
+    let mut ch = PersistentRpcChannel::connect(node_addr)?;
     let prev_scanned = cache.scanned_notes;
     let mut cursor = prev_scanned;
     let mut pages = 0usize;
@@ -938,16 +1888,21 @@ fn scan_from_bounded(
     let mut hit_positions: Vec<u64> = Vec::new();
     let mut used_compact_headers = false;
     let mut reached_tip = false;
+    let mut delta = ScanCacheDelta::default();
+    let shard_filter: Option<BTreeSet<u16>> = options
+        .shard_hints
+        .as_ref()
+        .filter(|v| !v.is_empty())
+        .map(|v| v.iter().map(|s| s & !PQ_VIEW_TAG_SHARD_FLAG).collect());
 
     loop {
         if pages >= max_pages {
             break;
         }
         pages += 1;
-        let res = match fetch_pq_pool_compact_headers(
-            node_addr,
+        let res = match fetch_compact_headers_on_channel(
+            &mut ch,
             cursor,
-            None,
             MAX_COMPACT_HEADERS_PER_REPLY as u16,
             POOL_RPC_TIMEOUT,
         ) {
@@ -956,7 +1911,7 @@ fn scan_from_bounded(
                 r
             }
             Err(e) if !used_compact_headers && is_compact_headers_unsupported(&e) => {
-                return scan_from_legacy_notes_bounded(node_addr, ivk, nk, cache, max_pages);
+                return scan_from_legacy_notes_bounded(&mut ch, ivk, nk, cache, max_pages);
             }
             Err(e) => return Err(e),
         };
@@ -989,13 +1944,28 @@ fn scan_from_bounded(
             let pos = cursor
                 .checked_add(offset as u64)
                 .ok_or_else(|| bad("pool note position overflow"))?;
-            let is_untagged_sentinel = xcr_crypto::ct_eq_slice(&eph_pk, &[0u8; 32]);
-            let hdr = CompactNoteHeader {
-                view_tag,
-                eph_pk,
-                shard_hint,
+            let is_pq_v3 = xcr_crypto::ct_eq_slice(&eph_pk, &[0u8; 32])
+                || (shard_hint & PQ_VIEW_TAG_SHARD_FLAG) != 0;
+            if let Some(allowed) = &shard_filter {
+                let clean_shard = shard_hint & !PQ_VIEW_TAG_SHARD_FLAG;
+                // Never drop untagged/V3 notes when shard_hint == 0.
+                if clean_shard != 0 && !allowed.contains(&clean_shard) {
+                    continue;
+                }
+            }
+            let matched = if options.include_v3_pq_notes {
+                compact_header_matches_or_needs_pq_trial(ivk, view_tag, eph_pk, shard_hint)
+            } else if is_pq_v3 {
+                false
+            } else {
+                let hdr = CompactNoteHeader {
+                    view_tag,
+                    eph_pk,
+                    shard_hint: shard_hint & !PQ_VIEW_TAG_SHARD_FLAG,
+                };
+                ivk.matches_compact_header(&hdr)
             };
-            if is_untagged_sentinel || ivk.matches_compact_header(&hdr) {
+            if matched {
                 hit_positions.push(pos);
             }
         }
@@ -1006,8 +1976,8 @@ fn scan_from_bounded(
         }
     }
 
-    // Fetch full ciphertexts ONLY for compact view-tag hits (skipping hits already covered by an
-    // earlier hit's returned page window).
+    // Fetch full ciphertexts ONLY for compact view-tag / V3 PQ-tag hits (skipping hits already
+    // covered by an earlier hit's returned page window).
     let hit_set: BTreeSet<u64> = hit_positions.iter().copied().collect();
     let mut fetched_window_end: u64 = 0;
     let mut tip_meta: Option<(u64, Amount, [u8; 32])> = None;
@@ -1016,8 +1986,7 @@ fn scan_from_bounded(
         if hit_pos < fetched_window_end {
             continue;
         }
-        let resp = rpc_call(
-            node_addr,
+        let resp = ch.call(
             &NodeRpcRequest::GetPqPoolNotes {
                 start_index: hit_pos,
             },
@@ -1055,8 +2024,6 @@ fn scan_from_bounded(
             .map(|raw| note_from_bytes(raw).ok_or_else(|| bad("malformed note from node")))
             .collect::<io::Result<Vec<_>>>()?;
 
-        // Only trial-decrypt notes that actually hit the compact view-tag filter (or all notes in
-        // a contiguous frontier page if we are advancing the frontier seamlessly).
         let mut decrypted: Vec<Option<Note>> = vec![None; encs.len()];
         let candidate_indices: Vec<usize> = (0..encs.len())
             .filter(|&off| hit_set.contains(&(hit_pos + off as u64)))
@@ -1069,7 +2036,15 @@ fn scan_from_bounded(
         }
 
         if cache.frontier.len() == hit_pos {
-            ingest_contiguous_notes_into_frontier(&mut cache, hit_pos, &notes, &encs, &decrypted)?;
+            ingest_contiguous_notes_into_frontier(
+                &mut cache,
+                hit_pos,
+                &notes,
+                &encs,
+                &decrypted,
+                &mut delta.new_positions,
+            )?;
+            delta.rewrite_full = true;
         } else {
             for (offset, (raw, maybe_note)) in notes.into_iter().zip(decrypted).enumerate() {
                 if maybe_note.is_some() {
@@ -1077,11 +2052,8 @@ fn scan_from_bounded(
                         .checked_add(offset as u64)
                         .ok_or_else(|| bad("pool note position overflow"))?;
                     if !cache.has_own_pos(pos) {
-                        cache.own.push(OwnedNoteCache {
-                            pos,
-                            raw,
-                            witness: None,
-                        });
+                        cache.upsert_own(OwnedNoteCache::new(pos, raw, None));
+                        delta.new_positions.push(pos);
                     }
                 }
             }
@@ -1091,13 +2063,13 @@ fn scan_from_bounded(
 
     cache.scanned_notes = cursor;
     if !reached_tip {
-        return Ok(ScanStep::Checkpoint(Box::new(cache)));
+        return Ok(ScanStep::Checkpoint(Box::new(cache), delta));
     }
 
     let total_notes = expected_total.unwrap_or(cursor);
     let (meta_total, pool_balance, node_root) = match tip_meta {
         Some((t, bal, r)) if t == total_notes => (t, bal, r),
-        _ => fetch_pool_tip_meta(node_addr, total_notes)?,
+        _ => fetch_pool_tip_meta_on_channel(&mut ch, total_notes)?,
     };
     if meta_total < total_notes {
         return Err(io::Error::new(
@@ -1107,7 +2079,7 @@ fn scan_from_bounded(
     }
     if meta_total > total_notes {
         // New notes arrived during our scan; checkpoint and continue scanning the tail.
-        return Ok(ScanStep::Checkpoint(Box::new(cache)));
+        return Ok(ScanStep::Checkpoint(Box::new(cache), delta));
     }
 
     if cache.frontier.len() == total_notes {
@@ -1126,13 +2098,32 @@ fn scan_from_bounded(
             "note tree doesn't match the node's root",
         ));
     }
+    let active_era = if total_notes == 0 {
+        0
+    } else {
+        ((total_notes - 1) >> TREE_DEPTH) as u32
+    };
+    // If the active era's root changed (new notes arrived), invalidate stale direct_paths for the
+    // active era so witnesses refresh on spend via O(log N) GetPoolWitnesses.
+    if cache.era_roots.get(&active_era) != Some(&node_root) {
+        for entry in &mut cache.own {
+            if (entry.pos >> TREE_DEPTH) as u32 == active_era {
+                entry.direct_path = None;
+            }
+        }
+    }
     cache.last_root = Some(node_root);
+    cache.era_roots.insert(active_era, node_root);
 
     let root_digest = digest_from_bytes(&node_root)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed node pool root"))?;
-    let tree = cache.build_tree_view(total_notes, root_digest);
     let found = decrypt_cached_own_notes(ivk, &cache.own, total_notes);
-    let notes = check_nullifiers_for_notes(node_addr, nk, found)?;
+    let (notes, newly_spent) = check_nullifiers_for_notes(&mut ch, nk, found)?;
+    for &sp in &newly_spent {
+        cache.mark_spent(sp);
+    }
+    delta.newly_spent.extend(newly_spent);
+    let tree = cache.build_tree_view(total_notes, root_digest);
     Ok(ScanStep::Complete(
         Box::new(PoolView {
             tree,
@@ -1140,14 +2131,15 @@ fn scan_from_bounded(
             notes,
         }),
         Box::new(cache),
+        delta,
     ))
 }
 
 /// Legacy `GetPqPoolNotes` fallback used ONLY when a peer explicitly returns unsupported/unknown
-/// tag for `GetPqPoolCompactHeaders`. Streams commitments straight into [`IncrementalFrontier`]
-/// (`O(log N)` memory) with bounded per-chunk pages and zero hard 16.7M abort cliff (`C2`).
+/// tag for `GetPqPoolCompactHeaders` or `GetPoolWitnesses`. Streams commitments straight into
+/// [`IncrementalFrontier`] (`O(N + M log N)` CPU, `O(log N)` RAM) with bounded per-chunk pages.
 fn scan_from_legacy_notes_bounded(
-    node_addr: SocketAddr,
+    ch: &mut PersistentRpcChannel,
     ivk: &IncomingViewingKey,
     nk: Option<&[xcr_stark::Fp; 4]>,
     mut cache: ScanCache,
@@ -1155,15 +2147,18 @@ fn scan_from_legacy_notes_bounded(
 ) -> io::Result<ScanStep> {
     let mut pages = 0usize;
     let mut expected_total: Option<u64> = None;
+    let mut delta = ScanCacheDelta {
+        rewrite_full: true,
+        ..ScanCacheDelta::default()
+    };
     let (pool_balance, node_root, total_notes) = loop {
         if pages >= max_pages {
             cache.scanned_notes = cache.frontier.len();
-            return Ok(ScanStep::Checkpoint(Box::new(cache)));
+            return Ok(ScanStep::Checkpoint(Box::new(cache), delta));
         }
         pages += 1;
         let start = cache.frontier.len();
-        let resp = rpc_call(
-            node_addr,
+        let resp = ch.call(
             &NodeRpcRequest::GetPqPoolNotes { start_index: start },
             POOL_RPC_TIMEOUT,
         )?;
@@ -1215,7 +2210,14 @@ fn scan_from_legacy_notes_bounded(
             .map(|raw| note_from_bytes(raw).ok_or_else(|| bad("malformed note from node")))
             .collect::<io::Result<Vec<_>>>()?;
         let mine = decrypt_in_parallel(ivk, &encs);
-        ingest_contiguous_notes_into_frontier(&mut cache, start, &notes, &encs, &mine)?;
+        ingest_contiguous_notes_into_frontier(
+            &mut cache,
+            start,
+            &notes,
+            &encs,
+            &mine,
+            &mut delta.new_positions,
+        )?;
     };
     if digest_bytes(&cache.frontier.root()) != node_root {
         return Err(io::Error::new(
@@ -1223,13 +2225,23 @@ fn scan_from_legacy_notes_bounded(
             "note tree doesn't match the node's root",
         ));
     }
+    let active_era = if total_notes == 0 {
+        0
+    } else {
+        ((total_notes - 1) >> TREE_DEPTH) as u32
+    };
     cache.scanned_notes = total_notes;
     cache.last_root = Some(node_root);
+    cache.era_roots.insert(active_era, node_root);
     let root_digest = digest_from_bytes(&node_root)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed node pool root"))?;
-    let tree = cache.build_tree_view(total_notes, root_digest);
     let found = decrypt_cached_own_notes(ivk, &cache.own, total_notes);
-    let notes = check_nullifiers_for_notes(node_addr, nk, found)?;
+    let (notes, newly_spent) = check_nullifiers_for_notes(ch, nk, found)?;
+    for &sp in &newly_spent {
+        cache.mark_spent(sp);
+    }
+    delta.newly_spent.extend(newly_spent);
+    let tree = cache.build_tree_view(total_notes, root_digest);
     Ok(ScanStep::Complete(
         Box::new(PoolView {
             tree,
@@ -1237,34 +2249,302 @@ fn scan_from_legacy_notes_bounded(
             notes,
         }),
         Box::new(cache),
+        delta,
     ))
 }
 
-/// Hydrates incremental Merkle witnesses in `cache` (and refreshes `view.tree`) when a compact
-/// header scan skipped non-hit commitments and the wallet now needs Merkle authentication paths
-/// to prove a shielded spend (`C2`). Keeps only `O(log N)` frontier + owned-note witnesses in RAM.
+/// Verified Merkle witnesses returned by [`fetch_pool_witnesses`] (`GetPoolWitnesses`, tag `247`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedPoolWitnessBatch {
+    pub era: u32,
+    pub root: Digest,
+    pub total_notes: u64,
+    pub paths: BTreeMap<u64, Vec<Digest>>,
+}
+
+/// Fetches and cryptographically verifies `O(log N)` Merkle authentication paths for `positions`
+/// in `era` via `NodeRpcRequest::GetPoolWitnesses` (tag `247`, chunked to `<= 64` positions per
+/// call, `[S5-E2]`), killing the 173.3 TB first-spend full-pool download cliff.
+///
+/// Every returned sibling path is checked locally via [`root_from_path_u64`] against the returned
+/// `root` AND against `expected_commitments` (when provided) so a malicious RPC node cannot
+/// substitute forged or wrong-note paths.
+pub fn fetch_pool_witnesses(
+    node_addr: SocketAddr,
+    positions: &[u64],
+    era: Option<u32>,
+    expected_commitments: Option<&HashMap<u64, [u8; 32]>>,
+) -> io::Result<VerifiedPoolWitnessBatch> {
+    let mut ch = PersistentRpcChannel::connect(node_addr)?;
+    fetch_pool_witnesses_on_channel(&mut ch, positions, era, expected_commitments)
+}
+
+fn fetch_pool_witnesses_on_channel(
+    ch: &mut PersistentRpcChannel,
+    positions: &[u64],
+    era: Option<u32>,
+    expected_commitments: Option<&HashMap<u64, [u8; 32]>>,
+) -> io::Result<VerifiedPoolWitnessBatch> {
+    if positions.is_empty() {
+        return Err(bad("fetch_pool_witnesses requires at least one position"));
+    }
+    let mut resolved_era: Option<u32> = era;
+    let mut resolved_root: Option<Digest> = None;
+    let mut resolved_total: u64 = 0;
+    let mut paths: BTreeMap<u64, Vec<Digest>> = BTreeMap::new();
+
+    for chunk in positions.chunks(MAX_POOL_WITNESS_POSITIONS) {
+        let req = NodeRpcRequest::GetPoolWitnesses {
+            positions: chunk.to_vec(),
+            era: resolved_era,
+        };
+        let (resp_era, root_bytes, total_notes, witnesses) =
+            match ch.call(&req, POOL_RPC_TIMEOUT)? {
+                NodeRpcResponse::PoolWitnesses {
+                    era,
+                    root,
+                    total_notes,
+                    witnesses,
+                } => (era, root, total_notes, witnesses),
+                NodeRpcResponse::Error(msg) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        format!("GetPoolWitnesses unsupported: {msg}"),
+                    ));
+                }
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unexpected GetPoolWitnesses reply",
+                    ));
+                }
+            };
+        let root_digest = digest_from_bytes(&root_bytes).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "malformed root in PoolWitnesses",
+            )
+        })?;
+        if let Some(prev_era) = resolved_era {
+            if resp_era != prev_era {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "node changed era mid PoolWitnesses batch",
+                ));
+            }
+        } else {
+            resolved_era = Some(resp_era);
+        }
+        if let Some(prev_root) = resolved_root {
+            if prev_root != root_digest {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "node pool root changed mid PoolWitnesses batch; retry spend",
+                ));
+            }
+        } else {
+            resolved_root = Some(root_digest);
+        }
+        resolved_total = resolved_total.max(total_notes);
+
+        let requested: BTreeSet<u64> = chunk.iter().copied().collect();
+        let mut got_in_chunk = BTreeSet::new();
+        for (w_pos, leaf_cm_hash, sibling_hashes) in witnesses {
+            if !requested.contains(&w_pos) || !got_in_chunk.insert(w_pos) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "node returned unrequested or duplicate PoolWitnesses entry",
+                ));
+            }
+            let Some((w_era, local_idx)) = split_global_position(w_pos) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "PoolWitnesses position exceeds maximum note era",
+                ));
+            };
+            if w_era != resp_era {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "PoolWitnesses entry era does not match response era",
+                ));
+            }
+            if sibling_hashes.len() != TREE_DEPTH {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "PoolWitnesses sibling path length mismatch",
+                ));
+            }
+            if let Some(expected_map) = expected_commitments
+                && let Some(expected_cm) = expected_map.get(&w_pos)
+                && leaf_cm_hash.0 != *expected_cm
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "PoolWitnesses leaf commitment does not match owned note",
+                ));
+            }
+            let leaf_cm = digest_from_bytes(&leaf_cm_hash.0).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "malformed leaf commitment in PoolWitnesses",
+                )
+            })?;
+            let mut siblings = Vec::with_capacity(TREE_DEPTH);
+            for h in &sibling_hashes {
+                siblings.push(digest_from_bytes(&h.0).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "malformed sibling digest in PoolWitnesses",
+                    )
+                })?);
+            }
+            if root_from_path_u64(&leaf_cm, u64::from(local_idx), &siblings) != root_digest {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "PoolWitnesses Merkle path failed local root verification",
+                ));
+            }
+            paths.insert(w_pos, siblings);
+        }
+        if got_in_chunk.len() != requested.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "node omitted requested positions in PoolWitnesses reply",
+            ));
+        }
+    }
+
+    Ok(VerifiedPoolWitnessBatch {
+        era: resolved_era.unwrap_or(0),
+        root: resolved_root.ok_or_else(|| bad("no pool witness root received"))?,
+        total_notes: resolved_total,
+        paths,
+    })
+}
+
+/// Hydrates Merkle authentication paths ONLY for the user's unspent owned notes using
+/// `NodeRpcRequest::GetPoolWitnesses` (`O(log N)` bandwidth, `[S5-E2]`), falling back to legacy
+/// `GetPqPoolNotes` frontier replay ONLY when talking to an older peer that explicitly rejects
+/// tag `247`.
 fn hydrate_witnesses_for_spend(
     node_addr: SocketAddr,
     ivk: &IncomingViewingKey,
     nk: Option<&[xcr_stark::Fp; 4]>,
     mut cache: ScanCache,
     cache_path: Option<&Path>,
+    existing_view: Option<PoolView>,
 ) -> io::Result<(PoolView, ScanCache)> {
+    // Identify unspent owned note positions missing a usable Merkle path, grouped by era.
+    let mut by_era: BTreeMap<u32, Vec<u64>> = BTreeMap::new();
+    let mut expected_cms: HashMap<u64, [u8; 32]> = HashMap::new();
+    if let Some(view) = &existing_view {
+        for (note, pos, spent) in &view.notes {
+            if *spent == Some(false) && !view.tree.has_witness_for(*pos) {
+                let (era, _) = split_global_position(*pos)
+                    .ok_or_else(|| bad(format!("note position {pos} exceeds maximum pool era")))?;
+                by_era.entry(era).or_default().push(*pos);
+                expected_cms.insert(*pos, digest_bytes(&note.commitment()));
+            }
+        }
+    } else {
+        for entry in &cache.own {
+            if entry.spent != Some(true) && entry.direct_path.is_none() {
+                let (era, _) = split_global_position(entry.pos).ok_or_else(|| {
+                    bad(format!(
+                        "note position {} exceeds maximum pool era",
+                        entry.pos
+                    ))
+                })?;
+                by_era.entry(era).or_default().push(entry.pos);
+                expected_cms.insert(entry.pos, entry.cm_bytes);
+            }
+        }
+    }
+
+    if !by_era.is_empty() {
+        let mut ch = PersistentRpcChannel::connect(node_addr)?;
+        let mut witness_updates: Vec<(u64, u32, [u8; 32])> = Vec::new();
+        let mut fetched_batches: Vec<VerifiedPoolWitnessBatch> = Vec::new();
+        let mut unsupported = false;
+        for (era, positions) in &by_era {
+            match fetch_pool_witnesses_on_channel(
+                &mut ch,
+                positions,
+                Some(*era),
+                Some(&expected_cms),
+            ) {
+                Ok(batch) => fetched_batches.push(batch),
+                Err(e) if is_pool_witnesses_unsupported(&e) => {
+                    unsupported = true;
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        if !unsupported {
+            let mut view = match existing_view {
+                Some(v) => v,
+                None => {
+                    let total = fetched_batches
+                        .iter()
+                        .map(|b| b.total_notes)
+                        .max()
+                        .unwrap_or(cache.scanned_notes);
+                    let root = fetched_batches
+                        .last()
+                        .map(|b| b.root)
+                        .or_else(|| cache.last_root.and_then(|r| digest_from_bytes(&r)))
+                        .unwrap_or_else(|| cache.frontier.root());
+                    let found = decrypt_cached_own_notes(ivk, &cache.own, total);
+                    let (notes, _) = check_nullifiers_for_notes(&mut ch, nk, found)?;
+                    PoolView {
+                        tree: cache.build_tree_view(total, root),
+                        pool_balance: Amount::ZERO,
+                        notes,
+                    }
+                }
+            };
+            for batch in fetched_batches {
+                let root_raw = digest_bytes(&batch.root);
+                cache.era_roots.insert(batch.era, root_raw);
+                if batch.total_notes >= cache.scanned_notes {
+                    cache.last_root = Some(root_raw);
+                }
+                for (pos, path) in batch.paths {
+                    view.tree.total_len = view.tree.total_len.max(batch.total_notes);
+                    view.tree
+                        .insert_verified_witness(batch.era, batch.root, pos, path.clone());
+                    if let Some(&idx) = cache.pos_index.get(&pos) {
+                        cache.own[idx].direct_path = Some(path);
+                        witness_updates.push((pos, batch.era, root_raw));
+                    }
+                }
+            }
+            if let Some(p) = cache_path {
+                cache.append_incremental(p, ivk, &[], &[], &witness_updates)?;
+            }
+            return Ok((view, cache));
+        }
+    }
+
+    // Legacy fallback ONLY for older peers that do not implement `GetPoolWitnesses` (tag 247).
+    let mut ch = PersistentRpcChannel::connect(node_addr)?;
     loop {
         match scan_from_legacy_notes_bounded(
-            node_addr,
+            &mut ch,
             ivk,
             nk,
             cache,
             MAX_SCAN_PAGES_PER_CHECKPOINT,
         )? {
-            ScanStep::Complete(view, updated) => {
+            ScanStep::Complete(view, updated, _) => {
                 if let Some(p) = cache_path {
                     updated.save(p, ivk)?;
                 }
                 return Ok((*view, *updated));
             }
-            ScanStep::Checkpoint(partial) => {
+            ScanStep::Checkpoint(partial, _) => {
                 if let Some(p) = cache_path {
                     partial.save(p, ivk)?;
                 }
@@ -1282,7 +2562,7 @@ fn ensure_view_witnesses(
     role_is_decoy: bool,
     view: PoolView,
 ) -> io::Result<PoolView> {
-    if view.tree.has_witnesses() {
+    if view.all_unspent_witnesses_ready() {
         return Ok(view);
     }
     let cache_path = (!role_is_decoy).then(|| scan_cache_path(wallet_path));
@@ -1291,21 +2571,32 @@ fn ensure_view_witnesses(
         .and_then(|p| ScanCache::load(p, ivk))
         .unwrap_or_default();
     let (hydrated, _) =
-        hydrate_witnesses_for_spend(node_addr, ivk, nk, saved, cache_path.as_deref())?;
+        hydrate_witnesses_for_spend(node_addr, ivk, nk, saved, cache_path.as_deref(), Some(view))?;
     Ok(hydrated)
 }
 
 /// Scans with this wallet's own keys. When unlocked under a duress PIN (`SlotRole::Decoy`),
 /// never reads or overwrites the real wallet's `<wallet>.poolcache` (`H3`).
 pub fn cli_pool_scan(wallet_path: &WalletFile, node_addr: SocketAddr) -> io::Result<PoolView> {
+    cli_pool_scan_with_options(wallet_path, node_addr, &PoolScanOptions::standard())
+}
+
+/// Scans with this wallet's own keys using explicit [`PoolScanOptions`] (birthday epoch, shard
+/// hints, and V3 `pq_view_tag` scanning; `[S5-E2]`, `[S5-C1]`).
+pub fn cli_pool_scan_with_options(
+    wallet_path: &WalletFile,
+    node_addr: SocketAddr,
+    options: &PoolScanOptions,
+) -> io::Result<PoolView> {
     let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
     let key = pool_spending_key(seed.as_bytes());
     let cache = (!role.is_decoy()).then(|| scan_cache_path(wallet_path));
-    scan_pool(
+    scan_pool_with_options(
         node_addr,
         &key.incoming_viewing_key(),
         Some(&key.nk),
         cache.as_deref(),
+        options,
     )
 }
 
@@ -1318,6 +2609,150 @@ pub fn cli_pool_audit(viewing_key: &str, node_addr: SocketAddr) -> io::Result<Po
             scan_pool(node_addr, &fvk.incoming, Some(&nk), None)
         }
     }
+}
+
+// ============================================================================================== //
+// Oblivious Message Retrieval (OMR) Client Helpers (`SubmitOmrHint` / `FetchOmrDigest`, `[S5-E2]`)
+// ============================================================================================== //
+
+/// Acknowledgment returned by a detector node after [`submit_omr_hint`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OmrHintSubmission {
+    pub accepted: bool,
+    pub hint_id: Hash32,
+    pub ready_at_epoch: u64,
+    pub message: String,
+}
+
+/// Encrypted OMR digest response returned by [`fetch_omr_digest`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OmrDigestFetch {
+    pub found: bool,
+    pub hint_id: Hash32,
+    pub covered_from_epoch: u64,
+    pub covered_to_epoch: u64,
+    pub digest_bytes: Vec<u8>,
+}
+
+/// Deterministically derives the wallet's PVW + RNS-BFV OMR key triple
+/// `(OmrSecretKey, PvwClueKey, DetectionKey)` from its 32-byte wallet seed (`[S5-E2]`).
+pub fn derive_omr_keys(
+    wallet_seed: &[u8; 32],
+    params: OmrParams,
+) -> io::Result<(OmrSecretKey, PvwClueKey, DetectionKey)> {
+    let mut omr_seed = domain_hash("XCR.WALLET.OMR.KEYGEN_SEED.V1", &[wallet_seed]).0;
+    let res = xcr_crypto::omr::keygen_from_seed(params, omr_seed)
+        .map_err(|e| bad(format!("OMR keygen failed: {e}")));
+    xcr_sdk::wipe_bytes(&mut omr_seed);
+    res
+}
+
+/// Registers an OMR clue-key / detection hint with a detector node (`NodeRpcRequest::SubmitOmrHint`,
+/// tag `251`, `[S5-E2]`).
+pub fn submit_omr_hint(
+    node_addr: SocketAddr,
+    clue_key_bytes: Vec<u8>,
+    from_epoch: u64,
+    max_matches: u16,
+    fee: Amount,
+) -> io::Result<OmrHintSubmission> {
+    if clue_key_bytes.is_empty() || clue_key_bytes.len() > MAX_OMR_CLUE_KEY_BYTES {
+        return Err(bad(format!(
+            "OMR clue key length must be in 1..={MAX_OMR_CLUE_KEY_BYTES} bytes"
+        )));
+    }
+    if max_matches == 0 {
+        return Err(bad("OMR max_matches must be positive"));
+    }
+    let hint_id = domain_hash(
+        "XCR.WALLET.OMR.HINT_ID.V1",
+        &[
+            &clue_key_bytes,
+            &from_epoch.to_le_bytes(),
+            &max_matches.to_le_bytes(),
+        ],
+    );
+    match rpc_call(
+        node_addr,
+        &NodeRpcRequest::SubmitOmrHint {
+            hint_id,
+            clue_key_bytes,
+            from_epoch,
+            max_matches,
+            fee,
+        },
+        POOL_RPC_TIMEOUT,
+    )? {
+        NodeRpcResponse::OmrHintAck {
+            accepted,
+            hint_id: resp_id,
+            ready_at_epoch,
+            message,
+        } if resp_id == hint_id => Ok(OmrHintSubmission {
+            accepted,
+            hint_id: resp_id,
+            ready_at_epoch,
+            message,
+        }),
+        NodeRpcResponse::Error(msg) => Err(bad(format!("SubmitOmrHint refused: {msg}"))),
+        other => Err(bad(format!("unexpected SubmitOmrHint reply: {other:?}"))),
+    }
+}
+
+/// Fetches a server-compressed oblivious message digest (`NodeRpcRequest::FetchOmrDigest`,
+/// tag `252`, `[S5-E2]`).
+pub fn fetch_omr_digest(
+    node_addr: SocketAddr,
+    hint_id: Hash32,
+    from_epoch: u64,
+    to_epoch: u64,
+) -> io::Result<OmrDigestFetch> {
+    if to_epoch < from_epoch {
+        return Err(bad("OMR to_epoch must be >= from_epoch"));
+    }
+    match rpc_call(
+        node_addr,
+        &NodeRpcRequest::FetchOmrDigest {
+            hint_id,
+            from_epoch,
+            to_epoch,
+        },
+        POOL_RPC_TIMEOUT,
+    )? {
+        NodeRpcResponse::OmrDigestResponse {
+            found,
+            hint_id: resp_id,
+            covered_from_epoch,
+            covered_to_epoch,
+            digest_bytes,
+        } if resp_id == hint_id => {
+            if digest_bytes.len() > MAX_OMR_DIGEST_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "OMR digest exceeded MAX_OMR_DIGEST_BYTES",
+                ));
+            }
+            Ok(OmrDigestFetch {
+                found,
+                hint_id: resp_id,
+                covered_from_epoch,
+                covered_to_epoch,
+                digest_bytes,
+            })
+        }
+        NodeRpcResponse::Error(msg) => Err(bad(format!("FetchOmrDigest refused: {msg}"))),
+        other => Err(bad(format!("unexpected FetchOmrDigest reply: {other:?}"))),
+    }
+}
+
+/// Decodes and locally decrypts a fetched OMR digest with `sk`, returning verified matching note
+/// indices and payloads (`[S5-E2]`).
+pub fn recover_omr_digest(
+    sk: &OmrSecretKey,
+    digest_bytes: &[u8],
+) -> Result<Vec<RecoveredMessage>, OmrError> {
+    let digest = OmrDigest::from_bytes(digest_bytes)?;
+    xcr_crypto::omr::recover(sk, &digest)
 }
 
 fn entropy(label: &str) -> [u8; 32] {
@@ -1493,7 +2928,21 @@ pub fn cli_pool_received(
 }
 
 fn to_pool_bits(bits: u128) -> io::Result<u64> {
-    u64::try_from(bits).map_err(|_| bad("amount exceeds shielded pool note capacity (u64 bits)"))
+    u64::try_from(bits).map_err(|_| bad("amount exceeds shielded pool u64 field capacity"))
+}
+
+/// Validates that a single shielded note's value fits within the 60-bit circuit range check
+/// (`MAX_NOTE_VALUE = 2^60 - 1`, ~1.1529M XCR; `[S5-M1]`).
+pub fn to_note_value_bits(bits: u128) -> io::Result<u64> {
+    let v = to_pool_bits(bits)?;
+    if v > MAX_NOTE_VALUE {
+        return Err(bad(format!(
+            "single shielded note value {} exceeds 60-bit circuit cap {} (~1.1529M XCR); split across multiple notes or transactions",
+            Amount::from_bits(bits).format_symbolic(),
+            Amount::from_bits(u128::from(MAX_NOTE_VALUE)).format_symbolic(),
+        )));
+    }
+    Ok(v)
 }
 
 fn new_note(
@@ -1505,8 +2954,9 @@ fn new_note(
         .ok_or_else(|| bad("note value too large or memo too long"))
 }
 
-/// Builds a deposit of `amount` from this wallet's Account into its own pool address. The note
-/// is worth `amount - fee`.
+/// Builds a deposit of `amount` from this wallet's Account into its own pool address. The note(s)
+/// total `amount - fee`, automatically splitting into two outputs when `MAX_NOTE_VALUE < net <= 2 * MAX_NOTE_VALUE`
+/// (`[S5-M1]`).
 pub fn build_shield_tx(
     wallet_path: &WalletFile,
     amount: Amount,
@@ -1516,16 +2966,30 @@ pub fn build_shield_tx(
     let seed = load_wallet_seed_zeroizing(wallet_path)?;
     let key = pool_spending_key(seed.as_bytes());
     let mut account = xcr_sdk::account_keypair(seed.as_bytes());
-    let value = to_pool_bits(
-        amount
-            .bits()
-            .checked_sub(fee.bits())
-            .filter(|v| *v > 0)
-            .ok_or_else(|| bad("amount must exceed the fee"))?,
-    )?;
+    let net_bits = amount
+        .bits()
+        .checked_sub(fee.bits())
+        .filter(|v| *v > 0)
+        .ok_or_else(|| bad("amount must exceed the fee"))?;
+    let max_two_notes = u128::from(MAX_NOTE_VALUE).saturating_mul(2);
+    if net_bits > max_two_notes {
+        return Err(bad(format!(
+            "shield amount {} exceeds single-tx 2-note shielded capacity {} (~2.305M XCR); split across multiple shield transactions",
+            Amount::from_bits(net_bits).format_symbolic(),
+            Amount::from_bits(max_two_notes).format_symbolic(),
+        )));
+    }
     let amount_u64 = to_pool_bits(amount.bits())?;
     let fee_u64 = to_pool_bits(fee.bits())?;
-    let out = new_note(&key.tagged_address(), value, b"")?;
+    let mut outputs = Vec::with_capacity(2);
+    if net_bits <= u128::from(MAX_NOTE_VALUE) {
+        outputs.push(new_note(&key.tagged_address(), net_bits as u64, b"")?);
+    } else {
+        let first = MAX_NOTE_VALUE;
+        let second = (net_bits - u128::from(first)) as u64;
+        outputs.push(new_note(&key.tagged_address(), first, b"")?);
+        outputs.push(new_note(&key.tagged_address(), second, b"")?);
+    }
     let deposit = Deposit {
         from: account.address(),
         amount: amount_u64,
@@ -1536,7 +3000,7 @@ pub fn build_shield_tx(
         &crate::cli_chain(),
         root,
         &[],
-        &[out],
+        &outputs,
         fee_u64,
         Some(deposit),
         None,
@@ -1544,7 +3008,10 @@ pub fn build_shield_tx(
     )
     .map_err(|e| bad(e.to_string()))?;
     let sig = xcr_sdk::sign_self_contained(&mut account, tx.tx_id(&crate::cli_chain()).as_bytes());
-    tx.deposit.as_mut().unwrap().signature = sig;
+    tx.deposit
+        .as_mut()
+        .ok_or_else(|| bad("shield tx missing deposit"))?
+        .signature = sig;
     Ok(tx)
 }
 
@@ -1560,50 +3027,56 @@ pub fn cli_pool_shield(
     submit(node_addr, &tx)
 }
 
-/// Picks up to two unspent notes covering `need`, largest first, accumulating in `u128` (`C1`).
+/// Picks up to two unspent notes from a single note-tree era covering `need`, largest first,
+/// accumulating in `u128` (`[S5-E1]`, `C1`).
 fn select_notes(view: &PoolView, need: u128) -> io::Result<Vec<(Note, u64)>> {
     select_notes_where(view, need, |_, _| true)
 }
 
-/// Picks up to two unspent notes that pass `eligible` covering `need`, largest first,
-/// accumulating in `u128` (`C1`).
+/// Picks up to two unspent notes within the same note-tree era (`pos >> TREE_DEPTH`) that pass
+/// `eligible` covering `need`, largest first, accumulating in `u128` (`[S5-E1]`).
 fn select_notes_where(
     view: &PoolView,
     need: u128,
     eligible: impl Fn(&Note, u64) -> bool,
 ) -> io::Result<Vec<(Note, u64)>> {
-    let mut unspent: Vec<(Note, u64)> = view
-        .notes
-        .iter()
-        .filter(|(n, p, s)| *s == Some(false) && eligible(n, *p))
-        .map(|(n, p, _)| (n.clone(), *p))
-        .collect();
-    unspent.sort_by_key(|(n, _)| std::cmp::Reverse(n.value));
-    for k in 1..=2.min(unspent.len()) {
-        let pick = &unspent[..k];
-        let sum = pick
+    let mut by_era: BTreeMap<u32, Vec<(Note, u64)>> = BTreeMap::new();
+    for (n, p, s) in &view.notes {
+        if *s == Some(false)
+            && eligible(n, *p)
+            && let Some((era, _)) = split_global_position(*p)
+        {
+            by_era.entry(era).or_default().push((n.clone(), *p));
+        }
+    }
+    let mut best_two_sum = 0u128;
+    for notes in by_era.values_mut() {
+        notes.sort_by_key(|(n, _)| std::cmp::Reverse(n.value));
+        let top2 = notes
             .iter()
-            .try_fold(0u128, |acc, (n, _)| acc.checked_add(u128::from(n.value)))
-            .ok_or_else(|| bad("selected note sum overflow"))?;
-        if sum >= need {
-            return Ok(pick.to_vec());
+            .take(2)
+            .fold(0u128, |acc, (n, _)| acc.saturating_add(u128::from(n.value)));
+        best_two_sum = best_two_sum.max(top2);
+        for k in 1..=2.min(notes.len()) {
+            let pick = &notes[..k];
+            let sum = pick
+                .iter()
+                .try_fold(0u128, |acc, (n, _)| acc.checked_add(u128::from(n.value)))
+                .ok_or_else(|| bad("selected note sum overflow"))?;
+            if sum >= need {
+                return Ok(pick.to_vec());
+            }
         }
     }
     Err(bad(format!(
-        "not enough in two notes: need {}, largest two hold {}",
+        "not enough in two notes (same era): need {}, largest two in any era hold {}",
         Amount::from_bits(need).format_symbolic(),
-        Amount::from_bits(
-            unspent
-                .iter()
-                .take(2)
-                .fold(0u128, |acc, (n, _)| acc.saturating_add(u128::from(n.value)))
-        )
-        .format_symbolic()
+        Amount::from_bits(best_two_sum).format_symbolic()
     )))
 }
 
 /// Builds a spend: `pay` (to a shielded address) and/or `withdraw` (to an Account), with change
-/// back to this wallet.
+/// back to this wallet. Supports full 64-bit Era-1+ note positions (`>= 2^32`, `[S5-E1]`).
 pub fn build_spend_tx(
     wallet_path: &WalletFile,
     view: &PoolView,
@@ -1623,7 +3096,21 @@ pub fn build_spend_tx(
     spend_picked(&crate::cli_chain(), &key, view, &picked, pay, withdraw, fee).map(|(tx, _)| tx)
 }
 
-/// Builds a spend of exactly the notes `picked`, returning the transaction and its inputs.
+/// Builds a spend of exactly the same-era notes `picked` (supporting full 64-bit Era-1+ global
+/// positions via [`GlobalSpendInput`] + [`build_pool_tx_global`], `[S5-E1]`), returning the
+/// transaction and its era-local [`SpendInput`]s for optional Proof of Innocence generation.
+pub fn build_spend_tx_for_picked(
+    chain: &ChainDomain,
+    key: &SpendingKey,
+    view: &PoolView,
+    picked: &[(Note, u64)],
+    pay: Option<(&str, Amount, &[u8])>,
+    withdraw: Option<(Address, Amount)>,
+    fee: Amount,
+) -> io::Result<PoolTx> {
+    spend_picked(chain, key, view, picked, pay, withdraw, fee).map(|(tx, _)| tx)
+}
+
 fn spend_picked(
     chain: &ChainDomain,
     key: &SpendingKey,
@@ -1633,6 +3120,9 @@ fn spend_picked(
     withdraw: Option<(Address, Amount)>,
     fee: Amount,
 ) -> io::Result<(PoolTx, Vec<SpendInput>)> {
+    if picked.is_empty() || picked.len() > 2 {
+        return Err(bad("a shielded spend requires 1 or 2 input notes"));
+    }
     let pay_value = pay.map_or(0, |(_, a, _)| a.bits());
     let out_value = withdraw.map_or(0, |(_, a)| a.bits());
     let need = pay_value
@@ -1644,37 +3134,71 @@ fn spend_picked(
         .iter()
         .try_fold(0u128, |acc, (n, _)| acc.checked_add(u128::from(n.value)))
         .ok_or_else(|| bad("input note sum overflow"))?;
-    let mut inputs = Vec::with_capacity(picked.len());
+
+    let mut shared_era: Option<u32> = None;
+    let mut global_inputs = Vec::with_capacity(picked.len());
+    let mut era_inputs = Vec::with_capacity(picked.len());
     for (note, pos) in picked {
-        let local_pos = u32::try_from(*pos)
-            .map_err(|_| bad(format!("note position {pos} exceeds era-0 u32 range")))?;
-        let path = view
-            .tree
-            .path(*pos)
-            .ok_or_else(|| bad(format!("note position {pos} out of tree bounds")))?;
-        inputs.push(SpendInput {
+        let (era, _) = split_global_position(*pos)
+            .ok_or_else(|| bad(format!("note position {pos} exceeds maximum pool era")))?;
+        if let Some(prev) = shared_era {
+            if prev != era {
+                return Err(bad(format!(
+                    "cannot mix notes from different eras ({prev} vs {era}) in one PoolTx"
+                )));
+            }
+        } else {
+            shared_era = Some(era);
+        }
+        let path = view.tree.path(*pos).ok_or_else(|| {
+            bad(format!(
+                "note position {pos} missing Merkle authentication path"
+            ))
+        })?;
+        let (_, spend_in) =
+            SpendInput::from_global_position(note.clone(), *pos, path.clone(), key.ask, key.nk)
+                .ok_or_else(|| bad(format!("note position {pos} exceeds maximum pool era")))?;
+        global_inputs.push(GlobalSpendInput {
             note: note.clone(),
-            position: local_pos,
+            global_position: *pos,
             path,
             ask: key.ask,
             nk: key.nk,
         });
+        era_inputs.push(spend_in);
     }
+    let era = shared_era.ok_or_else(|| bad("no input notes selected"))?;
+    let anchor = view.tree.root_for_era(era);
+
     let mut outputs = Vec::new();
     if let Some((to, amount, memo)) = pay {
         let addr = address_from_uri(to).ok_or_else(|| bad("invalid address/shielded: address"))?;
-        outputs.push(new_note(&addr, to_pool_bits(amount.bits())?, memo)?);
+        outputs.push(new_note(&addr, to_note_value_bits(amount.bits())?, memo)?);
     }
     let change_bits = total
         .checked_sub(need)
         .ok_or_else(|| bad("selected notes do not cover spend amount + fee"))?;
     // Every transaction has at least one output; an unshield with no change sends 0 to self.
     if change_bits > 0 || outputs.is_empty() {
-        outputs.push(new_note(
-            &key.tagged_address(),
-            to_pool_bits(change_bits)?,
-            b"change",
-        )?);
+        if change_bits <= u128::from(MAX_NOTE_VALUE) {
+            outputs.push(new_note(
+                &key.tagged_address(),
+                change_bits as u64,
+                b"change",
+            )?);
+        } else if outputs.is_empty() && change_bits <= u128::from(MAX_NOTE_VALUE).saturating_mul(2)
+        {
+            let first = MAX_NOTE_VALUE;
+            let second = (change_bits - u128::from(first)) as u64;
+            outputs.push(new_note(&key.tagged_address(), first, b"change")?);
+            outputs.push(new_note(&key.tagged_address(), second, b"change")?);
+        } else {
+            return Err(bad(format!(
+                "change {} exceeds single 60-bit note cap {}; spend a larger amount or split outputs",
+                Amount::from_bits(change_bits).format_symbolic(),
+                Amount::from_bits(u128::from(MAX_NOTE_VALUE)).format_symbolic(),
+            )));
+        }
     }
     let withdrawal = withdraw
         .map(|(to, a)| {
@@ -1684,10 +3208,10 @@ fn spend_picked(
             })
         })
         .transpose()?;
-    let tx = build_pool_tx(
+    let tx = build_pool_tx_global(
         chain,
-        view.tree.root(),
-        &inputs,
+        anchor,
+        &global_inputs,
         &outputs,
         fee_u64,
         None,
@@ -1695,7 +3219,7 @@ fn spend_picked(
         entropy("XCR.WALLET.POOL.PROVE.V1"),
     )
     .map_err(|e| bad(e.to_string()))?;
-    Ok((tx, inputs))
+    Ok((tx, era_inputs))
 }
 
 /// A pool payment with its zero-knowledge Proof of Innocence (`docs/ZK_COMPLIANCE.md` §4), as
@@ -1730,8 +3254,9 @@ impl InnocentPayment {
 }
 
 /// Builds a private payment of `amount` to the `address/shielded:` address `to` that spends only notes
-/// in the clean-deposit set `clean`, with a Proof of Innocence for every note it spends. Notes
-/// are never merged first: a merged note is a new commitment that is in no clean set.
+/// in the clean-deposit set `clean`, with a Proof of Innocence for every note it spends. Supports
+/// Era-0 and Era-1+ global positions (`[S5-E1]`). Notes are never merged first: a merged note is a
+/// new commitment that is in no clean set.
 #[allow(clippy::too_many_arguments)]
 pub fn build_innocent_payment(
     chain: &ChainDomain,
@@ -1748,7 +3273,8 @@ pub fn build_innocent_payment(
         .checked_add(fee.bits())
         .ok_or_else(|| bad("spend amount + fee overflow"))?;
     let picked = select_notes_where(view, need, |n, p| {
-        u32::try_from(p).is_ok_and(|p32| clean.contains(&n.commitment(), p32))
+        split_global_position(p)
+            .is_some_and(|(era, local)| clean.contains_in_era(&n.commitment(), era, local))
     })
     .map_err(|e| bad(format!("in notes from the clean-deposit set: {e}")))?;
     let (tx, inputs) = spend_picked(
@@ -1762,7 +3288,7 @@ pub fn build_innocent_payment(
     )?;
     let leaves: Vec<CleanLeaf> = inputs
         .iter()
-        .map(|i| clean.leaf(&i.note.commitment(), i.position))
+        .map(|i| clean.leaf_in_era(&i.note.commitment(), tx.era, i.position))
         .collect::<Option<_>>()
         .ok_or_else(|| bad("a picked note is not in the clean-deposit set"))?;
     let poi = prove_pool_innocence(
@@ -1875,8 +3401,325 @@ pub fn cli_pool_accept_innocent(
     )
 }
 
-/// Automatically consolidates pairs of unspent shielded notes (`2 -> 1` self-transfers) whenever
-/// `need` cannot be covered by two notes alone, until the largest two unspent notes cover `need`.
+// ============================================================================================== //
+// Batched Parallel Multi-Input Consolidation (`[S5-C2]`)                                         //
+// ============================================================================================== //
+
+/// A single disjoint same-era `2 -> 1` consolidation pair planned for parallel proving &
+/// submission in one epoch wave (`[S5-C2]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConsolidationPairPlan {
+    pub era: u32,
+    pub first: (Note, u64),
+    pub second: (Note, u64),
+    pub merged_value: u64,
+}
+
+/// Summary returned by [`consolidate_notes_batched`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConsolidationBatchReport {
+    pub waves: usize,
+    pub transactions_submitted: usize,
+    pub notes_merged: usize,
+    pub remaining_unspent_notes: usize,
+}
+
+/// Plans up to `max_pairs` disjoint same-era `2 -> 1` merge pairs from `view`'s unspent notes
+/// that can all be proved and submitted **in parallel in a single epoch** (`[S5-C2]`).
+///
+/// Guarantees:
+/// - Disjoint input positions (zero double-spend conflicts within a wave).
+/// - Every pair belongs to the same note-tree era (`u64` global positions supported).
+/// - Every merged output strictly obeys `0 < merged_value <= MAX_NOTE_VALUE`.
+/// - Pair selection prefers smallest-first within each era when consolidating many dust/merchant
+///   notes, or largest-safe-pair when `prefer_largest_first` is true.
+pub fn plan_batched_consolidation(
+    view: &PoolView,
+    fee: Amount,
+    max_pairs: usize,
+    prefer_largest_first: bool,
+) -> io::Result<Vec<ConsolidationPairPlan>> {
+    let fee_u64 = to_pool_bits(fee.bits())?;
+    let limit = max_pairs.max(1);
+    let mut by_era: BTreeMap<u32, Vec<(Note, u64)>> = BTreeMap::new();
+    for (n, p, s) in &view.notes {
+        if *s == Some(false)
+            && n.value > 0
+            && let Some((era, _)) = split_global_position(*p)
+        {
+            by_era.entry(era).or_default().push((n.clone(), *p));
+        }
+    }
+
+    let mut pairs = Vec::new();
+    for (era, mut notes) in by_era {
+        if notes.len() < 2 {
+            continue;
+        }
+        if prefer_largest_first {
+            notes.sort_by_key(|(n, _)| std::cmp::Reverse(n.value));
+        } else {
+            notes.sort_by_key(|(n, _)| n.value);
+        }
+        let mut used = vec![false; notes.len()];
+        let mut i = 0usize;
+        while i < notes.len() && pairs.len() < limit {
+            if used[i] {
+                i += 1;
+                continue;
+            }
+            // Find the best partner `j > i` whose sum minus fee fits in `1..=MAX_NOTE_VALUE`.
+            let mut partner = None;
+            for j in (i + 1)..notes.len() {
+                if used[j] {
+                    continue;
+                }
+                let sum = u128::from(notes[i].0.value) + u128::from(notes[j].0.value);
+                if let Some(net) = sum.checked_sub(u128::from(fee_u64))
+                    && net > 0
+                    && net <= u128::from(MAX_NOTE_VALUE)
+                {
+                    partner = Some((j, net as u64));
+                    break;
+                }
+            }
+            if let Some((j, merged_value)) = partner {
+                used[i] = true;
+                used[j] = true;
+                pairs.push(ConsolidationPairPlan {
+                    era,
+                    first: notes[i].clone(),
+                    second: notes[j].clone(),
+                    merged_value,
+                });
+            }
+            i += 1;
+        }
+        if pairs.len() >= limit {
+            break;
+        }
+    }
+    Ok(pairs)
+}
+
+/// Proves a batch of disjoint [`ConsolidationPairPlan`] transactions in parallel across CPU cores
+/// using full 64-bit [`GlobalSpendInput`]s (`[S5-C2]`, `[S5-E1]`).
+pub fn build_consolidation_wave_parallel(
+    chain: &ChainDomain,
+    key: &SpendingKey,
+    view: &PoolView,
+    pairs: &[ConsolidationPairPlan],
+    fee: Amount,
+) -> io::Result<Vec<PoolTx>> {
+    let fee_u64 = to_pool_bits(fee.bits())?;
+    let self_addr = key.tagged_address();
+    let mut prepared = Vec::with_capacity(pairs.len());
+    for pair in pairs {
+        let p0 = view.tree.path(pair.first.1).ok_or_else(|| {
+            bad(format!(
+                "note position {} missing Merkle authentication path",
+                pair.first.1
+            ))
+        })?;
+        let p1 = view.tree.path(pair.second.1).ok_or_else(|| {
+            bad(format!(
+                "note position {} missing Merkle authentication path",
+                pair.second.1
+            ))
+        })?;
+        let anchor = view.tree.root_for_era(pair.era);
+        let inputs = vec![
+            GlobalSpendInput {
+                note: pair.first.0.clone(),
+                global_position: pair.first.1,
+                path: p0,
+                ask: key.ask,
+                nk: key.nk,
+            },
+            GlobalSpendInput {
+                note: pair.second.0.clone(),
+                global_position: pair.second.1,
+                path: p1,
+                ask: key.ask,
+                nk: key.nk,
+            },
+        ];
+        let out = new_note(&self_addr, pair.merged_value, b"merge")?;
+        let prove_seed = entropy("XCR.WALLET.POOL.MERGE.V1");
+        prepared.push((anchor, inputs, out, prove_seed));
+    }
+
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 16)
+        .min(prepared.len().max(1));
+    if prepared.len() <= 1 || threads == 1 {
+        return prepared
+            .into_iter()
+            .map(|(anchor, inputs, out, prove_seed)| {
+                build_pool_tx_global(
+                    chain,
+                    anchor,
+                    &inputs,
+                    &[out],
+                    fee_u64,
+                    None,
+                    None,
+                    prove_seed,
+                )
+                .map_err(|e| bad(e.to_string()))
+            })
+            .collect();
+    }
+
+    let chunk_size = prepared.len().div_ceil(threads);
+    let mut chunks: Vec<Vec<_>> = Vec::with_capacity(threads);
+    let mut iter = prepared.into_iter();
+    loop {
+        let chunk: Vec<_> = iter.by_ref().take(chunk_size).collect();
+        if chunk.is_empty() {
+            break;
+        }
+        chunks.push(chunk);
+    }
+
+    std::thread::scope(|s| {
+        let handles: Vec<_> = chunks
+            .into_iter()
+            .map(|chunk| {
+                s.spawn(move || {
+                    chunk
+                        .into_iter()
+                        .map(|(anchor, inputs, out, prove_seed)| {
+                            build_pool_tx_global(
+                                chain,
+                                anchor,
+                                &inputs,
+                                &[out],
+                                fee_u64,
+                                None,
+                                None,
+                                prove_seed,
+                            )
+                            .map_err(|e| bad(e.to_string()))
+                        })
+                        .collect::<io::Result<Vec<PoolTx>>>()
+                })
+            })
+            .collect();
+        let mut txs = Vec::with_capacity(pairs.len());
+        for h in handles {
+            let part = h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))?;
+            txs.extend(part);
+        }
+        Ok(txs)
+    })
+}
+
+/// Consolidates a wallet's fragmented unspent shielded notes in parallel epoch waves
+/// (up to `batch_size` disjoint `2 -> 1` merges per wave, collapsing 10,000 notes in
+/// `O(log2(N))` waves instead of 6.94 days of sequential 1-per-epoch merges; `[S5-C2]`)
+/// until at most `target_max_notes` unspent notes remain (or no more legal merges exist).
+pub fn consolidate_notes_batched(
+    wallet_path: &WalletFile,
+    fee: Amount,
+    target_max_notes: usize,
+    batch_size: usize,
+    node_addr: SocketAddr,
+) -> io::Result<(PoolView, ConsolidationBatchReport)> {
+    let target = target_max_notes.max(1);
+    let wave_limit = batch_size.clamp(1, DEFAULT_CONSOLIDATION_BATCH_TXS);
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let key = pool_spending_key(seed.as_bytes());
+    let ivk = key.incoming_viewing_key();
+    let chain = crate::cli_chain();
+
+    let mut view = cli_pool_scan(wallet_path, node_addr)?;
+    let mut waves = 0usize;
+    let mut transactions_submitted = 0usize;
+    let mut notes_merged = 0usize;
+
+    loop {
+        let unspent_count = view
+            .notes
+            .iter()
+            .filter(|(_, _, s)| *s == Some(false))
+            .count();
+        if unspent_count <= target {
+            break;
+        }
+        view = ensure_view_witnesses(
+            wallet_path,
+            node_addr,
+            &ivk,
+            Some(&key.nk),
+            role.is_decoy(),
+            view,
+        )?;
+        let pairs_needed = unspent_count.saturating_sub(target);
+        let plan = plan_batched_consolidation(&view, fee, pairs_needed.min(wave_limit), false)?;
+        if plan.is_empty() {
+            break;
+        }
+        let txs = build_consolidation_wave_parallel(&chain, &key, &view, &plan, fee)?;
+        waves += 1;
+        let mut accepted_ids = Vec::with_capacity(txs.len());
+        for tx in &txs {
+            match submit(node_addr, tx)? {
+                NodeRpcResponse::ContractReceipt {
+                    accepted: true,
+                    contract_id,
+                    ..
+                } => {
+                    accepted_ids.push(contract_id);
+                    transactions_submitted += 1;
+                    notes_merged += 2;
+                }
+                NodeRpcResponse::ContractReceipt { message, .. } => {
+                    if accepted_ids.is_empty() {
+                        return Err(bad(format!("note consolidation rejected: {message}")));
+                    }
+                    break;
+                }
+                other => {
+                    return Err(bad(format!("unexpected consolidation response: {other:?}")));
+                }
+            }
+        }
+        for cid in accepted_ids {
+            wait_pool_spend_settled(cid, node_addr, POOL_SETTLE_TIMEOUT)?;
+        }
+        view = cli_pool_scan(wallet_path, node_addr)?;
+    }
+
+    let remaining_unspent_notes = view
+        .notes
+        .iter()
+        .filter(|(_, _, s)| *s == Some(false))
+        .count();
+    let view = ensure_view_witnesses(
+        wallet_path,
+        node_addr,
+        &ivk,
+        Some(&key.nk),
+        role.is_decoy(),
+        view,
+    )?;
+    Ok((
+        view,
+        ConsolidationBatchReport {
+            waves,
+            transactions_submitted,
+            notes_merged,
+            remaining_unspent_notes,
+        },
+    ))
+}
+
+/// Automatically consolidates disjoint pairs of unspent shielded notes in parallel waves whenever
+/// `need` cannot be covered by two same-era notes alone, until the largest two unspent notes in a
+/// single era cover `need` (`[S5-E1]`, `[S5-C2]`).
 pub fn consolidate_until_covered(
     wallet_path: &WalletFile,
     need: u128,
@@ -1887,15 +3730,15 @@ pub fn consolidate_until_covered(
     let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
     let key = pool_spending_key(seed.as_bytes());
     let ivk = key.incoming_viewing_key();
-    let self_addr = key.tagged_address();
+    let chain = crate::cli_chain();
     let mut view = cli_pool_scan(wallet_path, node_addr)?;
-    const MAX_CONSOLIDATION_ROUNDS: usize = 64;
-    let mut rounds = 0usize;
+    const MAX_CONSOLIDATION_WAVES: usize = 64;
+    let mut waves = 0usize;
     while select_notes(&view, need).is_err() {
-        rounds += 1;
-        if rounds > MAX_CONSOLIDATION_ROUNDS {
+        waves += 1;
+        if waves > MAX_CONSOLIDATION_WAVES {
             return Err(bad(
-                "exceeded maximum note consolidation rounds; retry after pending notes settle",
+                "exceeded maximum note consolidation waves; retry after pending notes settle",
             ));
         }
         view = ensure_view_witnesses(
@@ -1906,19 +3749,7 @@ pub fn consolidate_until_covered(
             role.is_decoy(),
             view,
         )?;
-        let mut unspent: Vec<(Note, u64)> = view
-            .notes
-            .iter()
-            .filter(|(_, _, s)| *s == Some(false))
-            .map(|(n, p, _)| (n.clone(), *p))
-            .collect();
-        if unspent.len() <= 2 {
-            break;
-        }
-        let total_unspent = unspent
-            .iter()
-            .try_fold(0u128, |acc, (n, _)| acc.checked_add(u128::from(n.value)))
-            .ok_or_else(|| bad("unspent note sum overflow"))?;
+        let total_unspent = view.unspent_value();
         let need_with_fee = need
             .checked_add(u128::from(fee_u64))
             .ok_or_else(|| bad("consolidation need + fee overflow"))?;
@@ -1929,63 +3760,36 @@ pub fn consolidate_until_covered(
                 Amount::from_bits(total_unspent).format_symbolic(),
             )));
         }
-        // Merge the two largest notes first so fewer consolidation rounds are needed.
-        unspent.sort_by_key(|(n, _)| std::cmp::Reverse(n.value));
-        let pair = &unspent[..2];
-        let pair_sum = u128::from(pair[0].0.value)
-            .checked_add(u128::from(pair[1].0.value))
-            .ok_or_else(|| bad("consolidation pair sum overflow"))?;
-        let Some(merged_bits) = pair_sum.checked_sub(u128::from(fee_u64)).filter(|&v| v > 0) else {
+        let plan = plan_batched_consolidation(&view, fee, DEFAULT_CONSOLIDATION_BATCH_TXS, true)?;
+        if plan.is_empty() {
             return Err(bad(
-                "unspent notes are too small to cover consolidation fee",
+                "unspent notes cannot be merged further (too small for fee or already at 60-bit per-note cap)",
             ));
-        };
-        let merged_val = to_pool_bits(merged_bits)?;
-        let mut inputs = Vec::with_capacity(pair.len());
-        for (note, pos) in pair {
-            let local_pos = u32::try_from(*pos)
-                .map_err(|_| bad(format!("note position {pos} exceeds era-0 u32 range")))?;
-            let path = view
-                .tree
-                .path(*pos)
-                .ok_or_else(|| bad(format!("note position {pos} out of tree bounds")))?;
-            inputs.push(SpendInput {
-                note: note.clone(),
-                position: local_pos,
-                path,
-                ask: key.ask,
-                nk: key.nk,
-            });
         }
-        let out = new_note(&self_addr, merged_val, b"merge")?;
-        let merge_tx = build_pool_tx(
-            &crate::cli_chain(),
-            view.tree.root(),
-            &inputs,
-            &[out],
-            fee_u64,
-            None,
-            None,
-            entropy("XCR.WALLET.POOL.MERGE.V1"),
-        )
-        .map_err(|e| bad(e.to_string()))?;
-        match submit(node_addr, &merge_tx)? {
-            NodeRpcResponse::ContractReceipt {
-                accepted: true,
-                contract_id,
-                ..
-            } => {
-                // The merged note can be spent once the seal has placed it in the tree.
-                wait_pool_spend_settled(contract_id, node_addr, POOL_SETTLE_TIMEOUT)?;
-                view = cli_pool_scan(wallet_path, node_addr)?;
-            }
-            NodeRpcResponse::ContractReceipt { message, .. } => {
-                return Err(bad(format!("note consolidation rejected: {message}")));
-            }
-            other => {
-                return Err(bad(format!("unexpected consolidation response: {other:?}")));
+        let txs = build_consolidation_wave_parallel(&chain, &key, &view, &plan, fee)?;
+        let mut accepted_ids = Vec::with_capacity(txs.len());
+        for tx in &txs {
+            match submit(node_addr, tx)? {
+                NodeRpcResponse::ContractReceipt {
+                    accepted: true,
+                    contract_id,
+                    ..
+                } => accepted_ids.push(contract_id),
+                NodeRpcResponse::ContractReceipt { message, .. } => {
+                    if accepted_ids.is_empty() {
+                        return Err(bad(format!("note consolidation rejected: {message}")));
+                    }
+                    break;
+                }
+                other => {
+                    return Err(bad(format!("unexpected consolidation response: {other:?}")));
+                }
             }
         }
+        for cid in accepted_ids {
+            wait_pool_spend_settled(cid, node_addr, POOL_SETTLE_TIMEOUT)?;
+        }
+        view = cli_pool_scan(wallet_path, node_addr)?;
     }
     ensure_view_witnesses(
         wallet_path,
@@ -2052,12 +3856,13 @@ pub fn export_legacy_sweep_key_with_seed(seed: &[u8; 32]) -> (Address, String) {
     (account_addr, lsk.to_uri())
 }
 
-/// Scans all unspent shielded notes belonging to `legacy_key_uri` (`xcrlegacy1_...`) and sweeps
-/// them in `1..=2`-note STARK proofs (`LegacySweepAir`) into `deceased_account`'s finalized
-/// on-chain `LegacySplitPolicy` percentage router.
+/// Scans all unspent shielded notes belonging to `legacy_key_uri` (`xcrlegacy1_...`) across all
+/// eras (`u64` global positions, `[S5-E1]`) and sweeps them in `1..=2`-note same-era STARK proofs
+/// (`LegacySweepAir`) into `deceased_account`'s finalized on-chain `LegacySplitPolicy` percentage
+/// router.
 ///
-/// Reuses a single incremental [`ScanCache`] across all sweep rounds so each round fetches only
-/// newly appended notes instead of rescanning from leaf `0` (`C2`).
+/// Reuses a single incremental [`ScanCache`] and `O(log N)` `GetPoolWitnesses` hydration across
+/// all sweep rounds without any 256-round silent truncation cliff.
 pub fn cli_pool_legacy_sweep(
     legacy_key_uri: &str,
     deceased_account: Address,
@@ -2066,17 +3871,21 @@ pub fn cli_pool_legacy_sweep(
 ) -> io::Result<Vec<(Amount, NodeRpcResponse)>> {
     let lsk = LegacySweepKey::from_uri(legacy_key_uri)
         .ok_or_else(|| bad("invalid `xcrlegacy1_...` LegacySweepKey URI"))?;
-    const MAX_LEGACY_SWEEP_ROUNDS: usize = 256;
+    let options = PoolScanOptions::standard();
+    let fee_u64 = to_pool_bits(fee.bits())?;
     let mut results = Vec::new();
     let mut scan_cache = ScanCache::default();
-    for _ in 0..MAX_LEGACY_SWEEP_ROUNDS {
+    let mut prev_unspent_count: Option<usize> = None;
+
+    loop {
         let had_cache = scan_cache.scanned_notes > 0;
-        let (mut view, updated_cache) = match scan_to_tip(
+        let (mut view, updated_cache, _) = match scan_to_tip(
             node_addr,
             &lsk.fvk.incoming,
             Some(&lsk.fvk.nk),
             scan_cache,
             None,
+            &options,
         ) {
             Err(e) if had_cache && e.kind() == io::ErrorKind::InvalidData => scan_to_tip(
                 node_addr,
@@ -2084,75 +3893,95 @@ pub fn cli_pool_legacy_sweep(
                 Some(&lsk.fvk.nk),
                 ScanCache::default(),
                 None,
+                &options,
             )?,
             other => other?,
         };
         scan_cache = updated_cache;
-        let mut unspent: Vec<(Note, u64)> = view
+        let unspent_total = view
             .notes
             .iter()
-            .filter(|(_, _, s)| *s == Some(false))
-            .map(|(n, p, _)| (n.clone(), *p))
-            .filter(|(n, _)| n.value > 0)
-            .collect();
-        if unspent.is_empty() {
+            .filter(|(n, _, s)| *s == Some(false) && n.value > 0)
+            .count();
+        if unspent_total == 0 {
             break;
         }
-        if !view.tree.has_witnesses() {
+        if prev_unspent_count.is_some_and(|prev| unspent_total >= prev) {
+            return Err(bad(
+                "legacy sweep made no progress across rounds; stopping to prevent infinite retry",
+            ));
+        }
+        prev_unspent_count = Some(unspent_total);
+
+        if !view.all_unspent_witnesses_ready() {
             let (hydrated, hydrated_cache) = hydrate_witnesses_for_spend(
                 node_addr,
                 &lsk.fvk.incoming,
                 Some(&lsk.fvk.nk),
                 scan_cache,
                 None,
+                Some(view),
             )?;
             view = hydrated;
             scan_cache = hydrated_cache;
-            unspent = view
-                .notes
+        }
+
+        // Group unspent notes by era so each `LegacySweep` transaction proves against one era root.
+        let mut by_era: BTreeMap<u32, Vec<(Note, u64)>> = BTreeMap::new();
+        for (n, p, s) in &view.notes {
+            if *s == Some(false)
+                && n.value > 0
+                && let Some((era, _)) = split_global_position(*p)
+            {
+                by_era.entry(era).or_default().push((n.clone(), *p));
+            }
+        }
+        type EraSweepBatch = (u32, Vec<(Note, u64)>, u128);
+        let mut chosen: Option<EraSweepBatch> = None;
+        for (era, mut era_notes) in by_era {
+            era_notes.sort_by_key(|(n, _)| std::cmp::Reverse(n.value));
+            let batch: Vec<(Note, u64)> = era_notes.into_iter().take(2).collect();
+            let batch_sum = batch
                 .iter()
-                .filter(|(_, _, s)| *s == Some(false))
-                .map(|(n, p, _)| (n.clone(), *p))
-                .filter(|(n, _)| n.value > 0)
-                .collect();
-            if unspent.is_empty() {
+                .try_fold(0u128, |acc, (n, _)| acc.checked_add(u128::from(n.value)))
+                .ok_or_else(|| bad("legacy sweep batch sum overflow"))?;
+            if let Some(swept_bits) = batch_sum
+                .checked_sub(u128::from(fee_u64))
+                .filter(|&v| v > 0)
+            {
+                chosen = Some((era, batch, swept_bits));
                 break;
             }
         }
-        unspent.sort_by_key(|(n, _)| std::cmp::Reverse(n.value));
-        let batch: Vec<(Note, u64)> = unspent.into_iter().take(2).collect();
-        let batch_sum = batch
-            .iter()
-            .try_fold(0u128, |acc, (n, _)| acc.checked_add(u128::from(n.value)))
-            .ok_or_else(|| bad("legacy sweep batch sum overflow"))?;
-        let fee_u64 = to_pool_bits(fee.bits())?;
-        let Some(swept_bits) = batch_sum
-            .checked_sub(u128::from(fee_u64))
-            .filter(|&v| v > 0)
-        else {
+        let Some((era, batch, swept_bits)) = chosen else {
             break;
         };
+
         let mut inputs = Vec::with_capacity(batch.len());
         for (note, pos) in &batch {
-            let local_pos = u32::try_from(*pos)
-                .map_err(|_| bad(format!("note position {pos} exceeds era-0 u32 range")))?;
             let path = view
                 .tree
                 .path(*pos)
-                .ok_or_else(|| bad(format!("note position {pos} out of tree bounds")))?;
-            inputs.push(LegacySweepInput {
-                note: note.clone(),
-                position: local_pos,
+                .ok_or_else(|| bad(format!("note position {pos} missing Merkle path")))?;
+            let (in_era, sweep_in) = LegacySweepInput::from_global_position(
+                note.clone(),
+                *pos,
                 path,
-                ak: lsk.ak,
-                nk: lsk.fvk.nk,
-                lsk: lsk.lsk,
-            });
+                lsk.ak,
+                lsk.fvk.nk,
+                lsk.lsk,
+            )
+            .ok_or_else(|| bad(format!("note position {pos} exceeds maximum pool era")))?;
+            if in_era != era {
+                return Err(bad("legacy sweep era mismatch"));
+            }
+            inputs.push(sweep_in);
         }
         let dummy = new_note(&lsk.dummy_address(), 0, b"")?;
-        let tx = build_legacy_sweep_pool_tx(
+        let tx = build_legacy_sweep_pool_tx_in_era(
             &crate::cli_chain(),
-            view.tree.root(),
+            era,
+            view.tree.root_for_era(era),
             deceased_account,
             &inputs,
             dummy,
@@ -2177,6 +4006,396 @@ pub fn cli_pool_legacy_sweep(
         }
     }
     Ok(results)
+}
+
+// ============================================================================================== //
+// Retired-Era Unspent Note Revival (`SubmitEraMigrationRevival`, `[S5-E1]`)                      //
+// ============================================================================================== //
+
+/// Inputs required to revive an unspent cold-storage note from a retired shielded-pool era into
+/// `active_era` (`[S5-E1]`).
+#[derive(Clone, Debug)]
+pub struct EraMigrationRevivalRequest {
+    pub old_note: Note,
+    /// Full 64-bit global note position in the retired era (`(source_era << 32) | local_idx`).
+    pub retired_global_position: u64,
+    /// Active pool era (`> source_era`) receiving the freshly re-emitted note.
+    pub active_era: u32,
+    /// Frozen note-commitment Merkle root of `source_era`.
+    pub retired_era_note_root: Digest,
+    /// Depth-32 Merkle inclusion path of `old_note.commitment()` in `retired_era_note_root`.
+    pub note_merkle_path: Vec<Digest>,
+    /// Compacted 128-bit sorted non-membership root of `source_era`'s spent nullifiers.
+    pub retired_nullifier_root: Digest,
+    /// Gap witness proving `old_note`'s retired spend nullifier is strictly outside the spent set.
+    pub gap_witness: NullifierGapWitness,
+    /// Optional recipient shielded address (defaults to the wallet's own tagged address).
+    pub recipient: Option<ShieldedAddress>,
+    /// Optional memo attached to the revived active-era note.
+    pub memo: Vec<u8>,
+}
+
+/// Canonical transcript binding matching `xcr_state_transition::pq_pool::era_migration_revival_binding`.
+#[allow(clippy::too_many_arguments)]
+fn era_migration_revival_binding(
+    chain: &ChainDomain,
+    tx_id: &Hash32,
+    source_era: u32,
+    note_position: u64,
+    nullifier: &Hash32,
+    archive_root: &Hash32,
+    new_encrypted_note: &[u8],
+    fee: Amount,
+) -> [u8; 32] {
+    chain_domain_hash(
+        "XCR.POOL.ERA_MIGRATION_REVIVAL.BINDING.V1",
+        chain,
+        &[
+            tx_id.as_bytes(),
+            &source_era.to_le_bytes(),
+            &note_position.to_le_bytes(),
+            nullifier.as_bytes(),
+            archive_root.as_bytes(),
+            new_encrypted_note,
+            &fee.bits().to_le_bytes(),
+        ],
+    )
+    .0
+}
+
+/// Builds and STARK-proves a [`NodeRpcRequest::SubmitEraMigrationRevival`] reviving an unspent
+/// note from a retired era into `req.active_era` (`[S5-E1]`), returning `(request, statement, proof)`.
+pub fn build_era_migration_revival_request(
+    chain: &ChainDomain,
+    key: &SpendingKey,
+    req: &EraMigrationRevivalRequest,
+) -> io::Result<(
+    NodeRpcRequest,
+    EraMigrationRevivalStatement,
+    EraMigrationRevivalProof,
+)> {
+    let (source_era, _) = split_global_position(req.retired_global_position)
+        .ok_or_else(|| bad("retired_global_position exceeds maximum note era"))?;
+    if req.active_era <= source_era {
+        return Err(bad(format!(
+            "active_era ({}) must exceed retired source_era ({source_era})",
+            req.active_era
+        )));
+    }
+    if req.old_note.asset_id != xcr_stark_circuits::pool::NATIVE_ASSET_ID {
+        return Err(bad(
+            "era migration revival currently supports native XCR notes (asset_id == 0)",
+        ));
+    }
+    if req.note_merkle_path.len() != TREE_DEPTH {
+        return Err(bad(format!(
+            "note_merkle_path must have length {TREE_DEPTH}"
+        )));
+    }
+    let old_nf = nullifier_global(
+        &req.old_note.commitment(),
+        &key.nk,
+        req.retired_global_position,
+    )
+    .ok_or_else(|| bad("retired_global_position exceeds maximum note era"))?;
+    let revival_nf = compute_revival_nullifier(&old_nf, u64::from(source_era));
+    let nullifier = Hash32(digest_bytes(&revival_nf));
+    let archive_root = Hash32(digest_bytes(&req.retired_nullifier_root));
+    let recip = req
+        .recipient
+        .clone()
+        .unwrap_or_else(|| key.tagged_address());
+    let (new_note, new_enc) = new_note(&recip, req.old_note.value, &req.memo)?;
+    let new_encrypted_note = note_bytes(&new_enc);
+    let nonce = entropy("XCR.WALLET.POOL.ERA_REVIVAL.NONCE.V1");
+    let tx_id = domain_hash(
+        "XCR.WALLET.POOL.ERA_REVIVAL.TXID.V1",
+        &[
+            &source_era.to_le_bytes(),
+            &req.retired_global_position.to_le_bytes(),
+            nullifier.as_bytes(),
+            archive_root.as_bytes(),
+            &new_encrypted_note,
+            &nonce,
+        ],
+    );
+    let fee = Amount::ZERO;
+    let binding = era_migration_revival_binding(
+        chain,
+        &tx_id,
+        source_era,
+        req.retired_global_position,
+        &nullifier,
+        &archive_root,
+        &new_encrypted_note,
+        fee,
+    );
+    let statement = EraMigrationRevivalStatement {
+        retired_era: u64::from(source_era),
+        active_era: u64::from(req.active_era),
+        retired_era_note_root: req.retired_era_note_root,
+        retired_nullifier_root: req.retired_nullifier_root,
+        asset_id: Hash32(req.old_note.asset_id),
+        revival_nullifier: revival_nf,
+        new_commitment: new_note.commitment(),
+        binding,
+    };
+    let witness = EraMigrationRevivalWitness {
+        old_note: req.old_note.clone(),
+        retired_global_position: req.retired_global_position,
+        note_merkle_path: req.note_merkle_path.clone(),
+        ask: key.ask,
+        nk: key.nk,
+        gap_witness: req.gap_witness.clone(),
+        new_note,
+    };
+    let proof = prove_era_migration_revival(
+        &statement,
+        &witness,
+        entropy("XCR.WALLET.POOL.ERA_REVIVAL.PROVE.V1"),
+    )
+    .map_err(|e| bad(format!("era migration revival proof failed: {e}")))?;
+    let revival_proof_bytes = proof.to_bytes();
+    if revival_proof_bytes.len() > MAX_ERA_REVIVAL_PROOF_BYTES {
+        return Err(bad("era migration revival proof exceeds wire limit"));
+    }
+    let rpc = NodeRpcRequest::SubmitEraMigrationRevival {
+        tx_id,
+        source_era,
+        note_position: req.retired_global_position,
+        nullifier,
+        archive_root,
+        revival_proof_bytes,
+        new_encrypted_note,
+        fee,
+    };
+    Ok((rpc, statement, proof))
+}
+
+/// Builds, proves, and submits a retired-era unspent note revival (`SubmitEraMigrationRevival`)
+/// to `node_addr` (`[S5-E1]`).
+pub fn revive_retired_era_note(
+    wallet_path: &WalletFile,
+    req: &EraMigrationRevivalRequest,
+    node_addr: SocketAddr,
+) -> io::Result<NodeRpcResponse> {
+    let seed = load_wallet_seed_zeroizing(wallet_path)?;
+    let key = pool_spending_key(seed.as_bytes());
+    let (rpc, _, _) = build_era_migration_revival_request(&crate::cli_chain(), &key, req)?;
+    rpc_call(node_addr, &rpc, POOL_RPC_TIMEOUT)
+}
+
+// ============================================================================================== //
+// Suite `0x03` Emergency Pool Exit (`SubmitEmergencyPoolExit`, `[S5-E1]`)                        //
+// ============================================================================================== //
+
+/// Canonical transcript binding matching `xcr_state_transition::pq_pool::emergency_exit_binding`.
+#[allow(clippy::too_many_arguments)]
+fn emergency_exit_binding(
+    chain: &ChainDomain,
+    tx_id: &Hash32,
+    era: u32,
+    note_position: u64,
+    nullifier: &Hash32,
+    recipient: &Address,
+    amount: Amount,
+    fee: Amount,
+) -> [u8; 32] {
+    chain_domain_hash(
+        "XCR.POOL.EMERGENCY_EXIT.BINDING.V1",
+        chain,
+        &[
+            tx_id.as_bytes(),
+            &era.to_le_bytes(),
+            &note_position.to_le_bytes(),
+            nullifier.as_bytes(),
+            recipient.as_bytes(),
+            &amount.bits().to_le_bytes(),
+            &fee.bits().to_le_bytes(),
+        ],
+    )
+    .0
+}
+
+/// Encodes `(statement, proof)` into the canonical `SubmitEmergencyPoolExit::exit_proof_bytes`
+/// wire payload matching `xcr_state_transition::pq_pool::encode_emergency_exit_payload`.
+pub fn encode_emergency_exit_payload(
+    statement: &EmergencyExitStatement,
+    proof: &EmergencyExitProof,
+) -> io::Result<Vec<u8>> {
+    let proof_bytes = proof.to_bytes();
+    let mut out = Vec::with_capacity(512 + proof_bytes.len());
+    out.push(statement.sunset.trigger as u8);
+    out.extend_from_slice(&statement.sunset.sunset_epoch.to_le_bytes());
+    out.extend_from_slice(&statement.sunset.frozen_pool_balance.to_le_bytes());
+    out.extend_from_slice(&statement.sunset.frozen_total_notes.to_le_bytes());
+    out.extend_from_slice(&digest_bytes(&statement.sunset.frozen_rpo_root));
+    out.extend_from_slice(&statement.sunset.frozen_backup_root);
+    out.extend_from_slice(&statement.global_position.to_le_bytes());
+    out.extend_from_slice(&statement.value.to_le_bytes());
+    out.extend_from_slice(statement.asset_id.as_bytes());
+    out.extend_from_slice(statement.recipient.as_bytes());
+    out.extend_from_slice(&m31_digest_to_bytes(&statement.owner_m31));
+    out.extend_from_slice(&m31_digest_to_bytes(&statement.exit_nullifier_m31));
+    out.extend_from_slice(&statement.binding);
+    match &statement.opening {
+        EmergencyExitOpening::Suite03BackupRoot {
+            backup_salt,
+            backup_merkle_path,
+        } => {
+            if backup_merkle_path.is_empty() || backup_merkle_path.len() > MAX_NOTE_TREE_DEPTH {
+                return Err(bad("invalid backup_merkle_path length"));
+            }
+            out.push(1);
+            out.extend_from_slice(backup_salt);
+            out.push(backup_merkle_path.len() as u8);
+            for node in backup_merkle_path {
+                out.extend_from_slice(node);
+            }
+        }
+        EmergencyExitOpening::TransparentRpoSunsetOpening {
+            ak_rpo,
+            nkc_rpo,
+            r_rpo,
+            note_merkle_path,
+            spend_nullifier_rpo,
+        } => {
+            if note_merkle_path.len() != TREE_DEPTH {
+                return Err(bad("invalid note_merkle_path length"));
+            }
+            out.push(2);
+            out.extend_from_slice(&digest_bytes(ak_rpo));
+            out.extend_from_slice(&digest_bytes(nkc_rpo));
+            for fp in r_rpo {
+                out.extend_from_slice(&fp.value().to_le_bytes());
+            }
+            out.extend_from_slice(&digest_bytes(spend_nullifier_rpo));
+            out.push(note_merkle_path.len() as u8);
+            for node in note_merkle_path {
+                out.extend_from_slice(&digest_bytes(node));
+            }
+        }
+    }
+    let proof_len =
+        u32::try_from(proof_bytes.len()).map_err(|_| bad("emergency exit proof exceeds u32"))?;
+    out.extend_from_slice(&proof_len.to_le_bytes());
+    out.extend_from_slice(&proof_bytes);
+    if out.len() > MAX_EMERGENCY_EXIT_PROOF_BYTES {
+        return Err(bad(
+            "emergency exit payload exceeds MAX_EMERGENCY_EXIT_PROOF_BYTES",
+        ));
+    }
+    Ok(out)
+}
+
+/// Inputs required to execute a Year-200 Suite `0x03` (`M31/QM31` + `SHAKE256-384`) emergency
+/// shielded-pool exit to a transparent L1 [`Address`] (`[S5-E1]`).
+#[derive(Clone, Debug)]
+pub struct EmergencyPoolExitRequest {
+    pub sunset: TurnstileSunsetCondition,
+    /// Full 64-bit global note position (`u64`, supports Era-1+ positions `>= 2^32`).
+    pub global_position: u64,
+    /// Exact gross note value (`amount + fee`).
+    pub note_value: u64,
+    /// Native L1 asset id (`Hash32::ZERO` = native XCR).
+    pub asset_id: Hash32,
+    /// Transparent L1 recipient address receiving `note_value - fee`.
+    pub recipient: Address,
+    /// Fee deducted from `note_value`.
+    pub fee: Amount,
+    /// Transparent commitment opening (`Suite03BackupRoot` or `TransparentRpoSunsetOpening`).
+    pub opening: EmergencyExitOpening,
+}
+
+/// Builds and proves a Suite `0x03` (`M31/QM31` + `SHAKE256-384`) [`NodeRpcRequest::SubmitEmergencyPoolExit`]
+/// from `wallet_seed` (`[S5-E1]`), returning `(request, statement, proof)`.
+pub fn build_emergency_pool_exit_request(
+    chain: &ChainDomain,
+    wallet_seed: &[u8; 32],
+    req: &EmergencyPoolExitRequest,
+) -> io::Result<(NodeRpcRequest, EmergencyExitStatement, EmergencyExitProof)> {
+    let (era, _) = split_global_position(req.global_position)
+        .ok_or_else(|| bad("emergency exit global_position exceeds maximum note era"))?;
+    if req.note_value == 0 || req.note_value > MAX_NOTE_VALUE {
+        return Err(bad("emergency exit note_value out of range"));
+    }
+    let amount_bits = u128::from(req.note_value)
+        .checked_sub(req.fee.bits())
+        .filter(|&v| v > 0)
+        .ok_or_else(|| bad("emergency exit note_value must strictly exceed fee"))?;
+    let amount = Amount::from_bits(amount_bits);
+
+    let (ask_m31, nk_m31) = derive_emergency_m31_keys(wallet_seed);
+    let owner_m31 = m31_owner_commitment(&ask_m31, &nk_m31);
+    let exit_nullifier_m31 =
+        m31_exit_nullifier(&nk_m31, req.global_position, req.note_value, &req.asset_id);
+    let nullifier = Hash32(m31_digest_to_bytes(&exit_nullifier_m31));
+    let nonce = entropy("XCR.WALLET.POOL.EMERGENCY_EXIT.NONCE.V1");
+    let tx_id = domain_hash(
+        "XCR.WALLET.POOL.EMERGENCY_EXIT.TXID.V1",
+        &[
+            &era.to_le_bytes(),
+            &req.global_position.to_le_bytes(),
+            nullifier.as_bytes(),
+            req.recipient.as_bytes(),
+            &amount.bits().to_le_bytes(),
+            &req.fee.bits().to_le_bytes(),
+            &nonce,
+        ],
+    );
+    let binding = emergency_exit_binding(
+        chain,
+        &tx_id,
+        era,
+        req.global_position,
+        &nullifier,
+        &req.recipient,
+        amount,
+        req.fee,
+    );
+    let statement = EmergencyExitStatement {
+        sunset: req.sunset,
+        global_position: req.global_position,
+        value: req.note_value,
+        asset_id: req.asset_id,
+        recipient: req.recipient,
+        owner_m31,
+        exit_nullifier_m31,
+        opening: req.opening.clone(),
+        binding,
+    };
+    let witness = EmergencyExitWitness { ask_m31, nk_m31 };
+    let proof = prove_emergency_exit(
+        &statement,
+        &witness,
+        entropy("XCR.WALLET.POOL.EMERGENCY_EXIT.PROVE.V1"),
+    )
+    .map_err(|e| bad(format!("Suite 0x03 emergency exit proof failed: {e}")))?;
+    let exit_proof_bytes = encode_emergency_exit_payload(&statement, &proof)?;
+    let rpc = NodeRpcRequest::SubmitEmergencyPoolExit {
+        tx_id,
+        proof_suite_id: xcr_stark::PROOF_SUITE_BACKUP_M31_SHAKE256_V1,
+        era,
+        note_position: req.global_position,
+        nullifier,
+        recipient: req.recipient,
+        amount,
+        fee: req.fee,
+        exit_proof_bytes,
+    };
+    Ok((rpc, statement, proof))
+}
+
+/// Builds, proves (under Suite `0x03`), and submits an emergency shielded-pool exit
+/// (`NodeRpcRequest::SubmitEmergencyPoolExit`) to `node_addr` (`[S5-E1]`).
+pub fn emergency_exit_pool_note(
+    wallet_path: &WalletFile,
+    req: &EmergencyPoolExitRequest,
+    node_addr: SocketAddr,
+) -> io::Result<NodeRpcResponse> {
+    let seed = load_wallet_seed_zeroizing(wallet_path)?;
+    let (rpc, _, _) = build_emergency_pool_exit_request(&crate::cli_chain(), seed.as_bytes(), req)?;
+    rpc_call(node_addr, &rpc, POOL_RPC_TIMEOUT)
 }
 
 /// Submits an already-built transaction (for tests and offline signing).
@@ -2211,15 +4430,12 @@ pub fn admit_innocent_payment(
 }
 
 /// Every note commitment in the pool, in order, checked against the node's root using an
-/// `O(log N)` [`IncrementalFrontier`] with no hard 16.7M abort cliff (`C2`).
-///
-/// Probes `fetch_pq_pool_compact_headers` first (short-circuiting empty pools and failing fast on
-/// timeouts without redundant fallback; falling back to `GetPqPoolNotes` cleanly on explicit
-/// unsupported-tag errors or to retrieve commitments for non-empty pools).
+/// `O(log N)` [`IncrementalFrontier`] over a [`PersistentRpcChannel`].
 pub fn fetch_pool_commitments(node_addr: SocketAddr) -> io::Result<Vec<Digest>> {
-    match fetch_pq_pool_compact_headers(node_addr, 0, None, 1, POOL_RPC_TIMEOUT) {
+    let mut ch = PersistentRpcChannel::connect(node_addr)?;
+    match fetch_compact_headers_on_channel(&mut ch, 0, 1, POOL_RPC_TIMEOUT) {
         Ok(hdr) if hdr.total_notes == 0 => {
-            let (total, _, root) = fetch_pool_tip_meta(node_addr, 0)?;
+            let (total, _, root) = fetch_pool_tip_meta_on_channel(&mut ch, 0)?;
             if total == 0 {
                 if digest_bytes(&IncrementalFrontier::default().root()) != root {
                     return Err(bad("node returned an inconsistent empty pool root"));
@@ -2237,8 +4453,7 @@ pub fn fetch_pool_commitments(node_addr: SocketAddr) -> io::Result<Vec<Digest>> 
     let mut expected_total: Option<u64> = None;
     loop {
         let start = out.len() as u64;
-        let resp = rpc_call(
-            node_addr,
+        let resp = ch.call(
             &NodeRpcRequest::GetPqPoolNotes { start_index: start },
             POOL_RPC_TIMEOUT,
         )?;
@@ -2320,33 +4535,66 @@ mod scan_cache_tests {
                 witnesses.push(w);
             }
         }
-        let cache = ScanCache {
+        let mut cache = ScanCache {
             scanned_notes: 3,
+            birthday_epoch: Some(42),
+            birthday_start_index: 1,
             last_root: Some(digest_bytes(&frontier.root())),
             frontier,
-            own: vec![OwnedNoteCache {
-                pos: 1,
-                raw: vec![9; 40],
-                witness: Some(witnesses[0].clone()),
-            }],
+            era_roots: BTreeMap::new(),
+            own: vec![OwnedNoteCache::new(
+                1,
+                vec![9; 40],
+                Some(witnesses[0].clone()),
+            )],
+            pos_index: HashMap::new(),
+            cm_index: HashMap::new(),
         };
+        cache.rebuild_indices();
         let dir = std::env::temp_dir().join(format!("xcr_scan_cache_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("w.poolcache");
         cache.save(&path, &key.incoming_viewing_key()).unwrap();
+        assert!(EncryptedSegmentedLog::has_segments(&path));
         assert_eq!(
             ScanCache::load(&path, &key.incoming_viewing_key()),
-            Some(cache)
+            Some(cache.clone())
         );
         assert_eq!(ScanCache::load(&path, &other.incoming_viewing_key()), None);
-        // The file reveals nothing in clear, and any change to it is refused.
-        let mut bytes = fs::read(&path).unwrap();
+        // The rolling segment file reveals nothing in clear, and any change to it is refused.
+        let seg0 = dir.join("w.poolcache.seg.000000");
+        let mut bytes = fs::read(&seg0).unwrap();
         assert!(!bytes.windows(32).any(|w| w == [9u8; 32]));
         let mid = bytes.len() / 2;
         bytes[mid] ^= 1;
-        xcr_sdk::owner_only::write_owner_only_file(&path, &bytes).unwrap();
+        xcr_sdk::owner_only::write_owner_only_file(&seg0, &bytes).unwrap();
         assert_eq!(ScanCache::load(&path, &key.incoming_viewing_key()), None);
+
+        // Legacy monolithic `XCRSC02\0` file loads and auto-migrates onto segmented storage cleanly.
+        let legacy_path = dir.join("legacy.poolcache");
+        cache
+            .save_legacy_monolithic(&legacy_path, &key.incoming_viewing_key())
+            .unwrap();
+        assert!(!EncryptedSegmentedLog::has_segments(&legacy_path));
+        let expected_legacy = ScanCache {
+            birthday_epoch: None,
+            birthday_start_index: 0,
+            ..cache.clone()
+        };
+        assert_eq!(
+            ScanCache::load(&legacy_path, &key.incoming_viewing_key()),
+            Some(expected_legacy)
+        );
+        cache
+            .append_incremental(&legacy_path, &key.incoming_viewing_key(), &[], &[], &[])
+            .unwrap();
+        assert!(EncryptedSegmentedLog::has_segments(&legacy_path));
+        assert!(!legacy_path.exists());
+        assert_eq!(
+            ScanCache::load(&legacy_path, &key.incoming_viewing_key()),
+            Some(cache)
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2378,20 +4626,22 @@ mod scan_cache_tests {
         assert_eq!(migrated.frontier.path_for(w), full.path(1));
 
         // High 64-bit position (> u32::MAX) round-trips without silent u32 truncation.
-        let high_pos: u64 = (1u64 << 32) + 42;
-        let high_cache = ScanCache {
+        let high_pos: u64 = 5_000_000_000u64;
+        let mut high_cache = ScanCache {
             scanned_notes: high_pos + 10,
+            birthday_epoch: None,
+            birthday_start_index: 0,
             last_root: Some([0x77; 32]),
             frontier: IncrementalFrontier {
                 len: high_pos + 10,
                 filled: [EMPTY_DIGEST; TREE_DEPTH],
             },
-            own: vec![OwnedNoteCache {
-                pos: high_pos,
-                raw: vec![1, 2, 3, 4],
-                witness: None,
-            }],
+            era_roots: BTreeMap::new(),
+            own: vec![OwnedNoteCache::new(high_pos, vec![1, 2, 3, 4], None)],
+            pos_index: HashMap::new(),
+            cm_index: HashMap::new(),
         };
+        high_cache.rebuild_indices();
         let encoded = high_cache.encode();
         let decoded = ScanCache::decode(&encoded).expect("high u64 cache decodes");
         assert_eq!(decoded, high_cache);
@@ -2403,6 +4653,8 @@ mod scan_cache_tests {
         let mut full = NoteTree::new();
         let mut frontier = IncrementalFrontier::default();
         let mut witnesses = Vec::new();
+        let mut map_frontier = IncrementalFrontier::default();
+        let mut witness_map: BTreeMap<u64, IncrementalWitness> = BTreeMap::new();
         let mut leaves = Vec::new();
         // Track a mix of even, odd, power-of-2 boundary, and tail owned leaves across 130 notes.
         let owned_set: BTreeSet<u64> = [0, 1, 2, 3, 7, 8, 15, 16, 31, 32, 63, 64, 99, 127, 128]
@@ -2417,27 +4669,23 @@ mod scan_cache_tests {
             ];
             let p_full = full.append(cm).unwrap();
             let (p_inc, maybe_w) = frontier.append(cm, &mut witnesses, owned_set.contains(&i));
+            let p_map = map_frontier.append_with_map(cm, &mut witness_map, owned_set.contains(&i));
             assert_eq!(p_inc, p_full);
+            assert_eq!(p_map, p_full);
             if let Some(w) = maybe_w {
                 witnesses.push(w);
             }
             leaves.push(cm);
-            assert_eq!(
-                frontier.root(),
-                full.root(),
-                "root mismatch at len {}",
-                i + 1
-            );
+            assert_eq!(frontier.root(), full.root());
+            assert_eq!(map_frontier.root(), full.root());
             for w in &witnesses {
                 let inc_path = frontier.path_for(w).unwrap();
+                let map_path = map_frontier
+                    .path_for(witness_map.get(&w.pos).unwrap())
+                    .unwrap();
                 let full_path = full.path(w.pos).unwrap();
-                assert_eq!(
-                    inc_path,
-                    full_path,
-                    "path mismatch for leaf {} at len {}",
-                    w.pos,
-                    i + 1
-                );
+                assert_eq!(inc_path, full_path);
+                assert_eq!(map_path, full_path);
                 assert_eq!(
                     xcr_stark_circuits::pool::root_from_path_u64(
                         &leaves[w.pos as usize],
@@ -2449,17 +4697,440 @@ mod scan_cache_tests {
             }
         }
         // Cache encoded size is O(log N) + O(owned), never O(total_notes * 32).
-        let cache = ScanCache {
+        let mut cache = ScanCache {
             scanned_notes: frontier.len(),
+            birthday_epoch: None,
+            birthday_start_index: 0,
             last_root: Some(digest_bytes(&frontier.root())),
             frontier,
-            own: vec![OwnedNoteCache {
-                pos: 0,
-                raw: vec![0xaa; 32],
-                witness: Some(witnesses[0].clone()),
-            }],
+            era_roots: BTreeMap::new(),
+            own: vec![OwnedNoteCache::new(
+                0,
+                vec![0xaa; 32],
+                Some(witnesses[0].clone()),
+            )],
+            pos_index: HashMap::new(),
+            cm_index: HashMap::new(),
         };
+        cache.rebuild_indices();
         assert!(cache.encode().len() < 2_500);
+    }
+
+    #[test]
+    fn era1_note_beyond_u32_max_builds_and_verifies_pool_tx_cleanly() {
+        let chain = ChainDomain::new("xcr-wallet-era1-test", Hash32([0xe1; 32]));
+        let alice = SpendingKey::from_seed(&[0x11; 32]);
+        let bob = SpendingKey::from_seed(&[0x22; 32]);
+        let (note, enc) =
+            create_note(&alice.tagged_address(), 50_000, b"era1", &[0x33; 32]).unwrap();
+
+        // Global position `5_000_000_000` sits squarely in Era 1 (`> u32::MAX = 4_294_967_295`).
+        let era1_pos: u64 = 5_000_000_000;
+        let (era, local_idx) = split_global_position(era1_pos).unwrap();
+        assert_eq!(era, 1);
+        assert!(era1_pos > u64::from(u32::MAX));
+
+        // Build a valid depth-32 path for `local_idx` inside Era 1 (with empty sibling subtrees).
+        let siblings: Vec<Digest> = empty_roots()[..TREE_DEPTH].to_vec();
+        let era1_root = root_from_path_u64(&enc.cm, u64::from(local_idx), &siblings);
+        let mut direct_paths = BTreeMap::new();
+        direct_paths.insert(era1_pos, siblings);
+        let tree =
+            PoolTreeView::from_verified_witnesses(era1_pos + 1, era, era1_root, direct_paths);
+        let view = PoolView {
+            tree,
+            pool_balance: Amount::from_bits(50_000),
+            notes: vec![(note.clone(), era1_pos, Some(false))],
+        };
+        let tx = build_spend_tx_for_picked(
+            &chain,
+            &alice,
+            &view,
+            &[(note, era1_pos)],
+            Some((
+                &address_to_uri(&bob.tagged_address()),
+                Amount::from_bits(40_000),
+                b"hi",
+            )),
+            None,
+            Amount::from_bits(1_000),
+        )
+        .expect("Era-1 note spend beyond u32::MAX must succeed");
+        assert_eq!(tx.era, 1);
+        assert_eq!(tx.root, era1_root);
+        let expected_nf = nullifier_global(&enc.cm, &alice.nk, era1_pos).unwrap();
+        assert_eq!(tx.nullifiers, vec![expected_nf]);
+        assert_eq!(
+            view.match_own_spend_global(&alice.full_viewing_key(), &expected_nf),
+            Some(era1_pos)
+        );
+        tx.verify_proof(&chain)
+            .expect("Era-1 PoolTx STARK proof must verify");
+    }
+
+    #[test]
+    fn get_pool_witnesses_rpc_hydrates_and_rejects_tampered_siblings() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use xcr_p2p::{ChannelTag, DatagramEndpoint};
+
+        let alice = SpendingKey::from_seed(&[0x41; 32]);
+        let (note, enc) = create_note(&alice.tagged_address(), 12_345, b"", &[0x44; 32]).unwrap();
+        let era1_pos: u64 = 5_000_000_000;
+        let (era, local_idx) = split_global_position(era1_pos).unwrap();
+        let siblings: Vec<Digest> = empty_roots()[..TREE_DEPTH].to_vec();
+        let era1_root = root_from_path_u64(&enc.cm, u64::from(local_idx), &siblings);
+        let sib_hashes: Vec<Hash32> = siblings.iter().map(|d| Hash32(digest_bytes(d))).collect();
+        let cm_hash = Hash32(digest_bytes(&enc.cm));
+
+        let tamper = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut ep = DatagramEndpoint::bind_loopback(0xc210, Duration::from_millis(100)).unwrap();
+        let server_addr = ep.local_addr();
+        let tamper_bg = Arc::clone(&tamper);
+        let stop_bg = Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((src, pkt)) = ep.recv_packet() else {
+                    continue;
+                };
+                let Some(req) = NodeRpcRequest::decode(&pkt.frame.payload) else {
+                    continue;
+                };
+                let resp = match req {
+                    NodeRpcRequest::GetPoolWitnesses { positions, .. } => {
+                        let mut bad_sibs = sib_hashes.clone();
+                        if tamper_bg.load(Ordering::Relaxed) {
+                            bad_sibs[0].0[0] ^= 0xff;
+                        }
+                        NodeRpcResponse::PoolWitnesses {
+                            era,
+                            root: digest_bytes(&era1_root),
+                            total_notes: era1_pos + 1,
+                            witnesses: positions
+                                .into_iter()
+                                .map(|p| (p, cm_hash, bad_sibs.clone()))
+                                .collect(),
+                        }
+                    }
+                    other => panic!("unexpected RPC: {other:?}"),
+                };
+                let _ = ep.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+            }
+        });
+
+        let expected_cms = HashMap::from([(era1_pos, digest_bytes(&note.commitment()))]);
+        let batch = fetch_pool_witnesses(server_addr, &[era1_pos], Some(era), Some(&expected_cms))
+            .expect("valid GetPoolWitnesses must verify");
+        assert_eq!(batch.era, era);
+        assert_eq!(batch.root, era1_root);
+        assert_eq!(batch.paths.get(&era1_pos), Some(&siblings));
+
+        // Tampering any sibling digest MUST be rejected locally by `root_from_path_u64`.
+        tamper.store(true, Ordering::Relaxed);
+        let err = fetch_pool_witnesses(server_addr, &[era1_pos], Some(era), Some(&expected_cms))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn segmented_pool_cache_exceeds_16_mib_across_rolling_segments_with_o1_append() {
+        let key = SpendingKey::from_seed(&[0x77; 32]);
+        let ivk = key.incoming_viewing_key();
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_poolcache_16mib_{}_{}",
+            std::process::id(),
+            xcr_crypto::os_random_32()[0]
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("merchant.poolcache");
+
+        // 10,500 owned notes * ~1,800 bytes each > 18.9 MiB (surpasses legacy 16 MiB cap!).
+        let count = 10_500usize;
+        let payload = vec![0x5au8; 1_750];
+        let mut cache = ScanCache {
+            scanned_notes: count as u64,
+            birthday_epoch: Some(100),
+            birthday_start_index: 50,
+            last_root: Some([0x33; 32]),
+            ..ScanCache::default()
+        };
+        let mut new_positions = Vec::with_capacity(count);
+        for i in 0..count {
+            let pos = i as u64;
+            cache.upsert_own(OwnedNoteCache::new(pos, payload.clone(), None));
+            new_positions.push(pos);
+        }
+        cache
+            .append_incremental(&path, &ivk, &new_positions, &[], &[])
+            .expect("writing > 16 MiB segmented poolcache must succeed");
+
+        // Verify multiple rolling 4 MiB segments were created and total bytes > 16 MiB.
+        let mut seg_count = 0usize;
+        let mut total_bytes = 0u64;
+        for entry in fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("merchant.poolcache.seg.") {
+                seg_count += 1;
+                total_bytes += entry.metadata().unwrap().len();
+            }
+        }
+        assert!(
+            seg_count >= 5,
+            "expected >= 5 rolling 4 MiB segments, got {seg_count}"
+        );
+        assert!(
+            total_bytes > 16 * 1024 * 1024,
+            "expected > 16 MiB total cache size, got {total_bytes}"
+        );
+
+        // Append 1 more note incrementally (`O(1)`) and mark 1 note spent without rewriting segments.
+        let extra_pos = count as u64;
+        cache.scanned_notes = extra_pos + 1;
+        cache.upsert_own(OwnedNoteCache::new(extra_pos, payload, None));
+        cache.mark_spent(7);
+        cache
+            .append_incremental(&path, &ivk, &[extra_pos], &[7], &[])
+            .unwrap();
+
+        let loaded = ScanCache::load(&path, &ivk).expect("reloading > 16 MiB cache must succeed");
+        assert_eq!(loaded.own.len(), count + 1);
+        assert_eq!(loaded.birthday_epoch, Some(100));
+        assert_eq!(loaded.birthday_start_index, 50);
+        assert_eq!(loaded.own[loaded.pos_index[&7]].spent, Some(true));
+        assert!(loaded.has_own_pos(extra_pos));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ten_thousand_owned_notes_index_fast_and_plan_parallel_consolidation_waves() {
+        let alice = SpendingKey::from_seed(&[0x91; 32]);
+        let (base_note, _) = create_note(&alice.address(), 1_000, b"", &[0x92; 32]).unwrap();
+        let n = 10_000usize;
+        let mut frontier = IncrementalFrontier::default();
+        let mut witness_map: BTreeMap<u64, IncrementalWitness> = BTreeMap::new();
+        let mut notes = Vec::with_capacity(n);
+
+        let started = Instant::now();
+        for i in 0..n as u64 {
+            let mut note = base_note.clone();
+            note.value = 1_000 + (i % 17);
+            note.r[0] = Fp::new(i + 1);
+            let cm = note.commitment();
+            let pos = frontier.append_with_map(cm, &mut witness_map, true);
+            notes.push((note, pos, Some(false)));
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "10,000-note append_with_map took {elapsed:?} (expected O(N + M log N) milliseconds)"
+        );
+
+        let view = PoolView {
+            tree: PoolTreeView {
+                total_len: frontier.len(),
+                known_root: frontier.root(),
+                frontier,
+                witnesses: witness_map,
+                era_roots: BTreeMap::new(),
+                direct_paths: BTreeMap::new(),
+                witnesses_ready: true,
+            },
+            pool_balance: Amount::from_bits(10_100_000),
+            notes,
+        };
+        let cm_idx = view.commitment_index();
+        let pos_idx = view.position_index();
+        assert_eq!(cm_idx.len(), n);
+        assert_eq!(pos_idx.len(), n);
+
+        // Plan a 64-tx disjoint parallel consolidation wave (`128` inputs merged in one epoch!).
+        let plan = plan_batched_consolidation(
+            &view,
+            Amount::from_bits(10),
+            DEFAULT_CONSOLIDATION_BATCH_TXS,
+            false,
+        )
+        .unwrap();
+        assert_eq!(plan.len(), DEFAULT_CONSOLIDATION_BATCH_TXS);
+        let mut seen = BTreeSet::new();
+        for pair in &plan {
+            assert_eq!(pair.era, 0);
+            assert!(
+                seen.insert(pair.first.1),
+                "duplicate input position in wave"
+            );
+            assert!(
+                seen.insert(pair.second.1),
+                "duplicate input position in wave"
+            );
+            assert_eq!(
+                pair.merged_value,
+                pair.first.0.value + pair.second.0.value - 10
+            );
+            assert!(pair.merged_value <= MAX_NOTE_VALUE);
+        }
+    }
+
+    #[test]
+    fn compact_header_v3_pq_view_tag_is_never_dropped() {
+        let alice = SpendingKey::from_seed(&[0xa3; 32]);
+        let ivk = alice.incoming_viewing_key();
+        // Sentinel V3 header with zeroed `eph_pk` and `PQ_VIEW_TAG_SHARD_FLAG` MUST pass filter.
+        assert!(compact_header_matches_or_needs_pq_trial(
+            &ivk, 0x7b, [0u8; 32], 0,
+        ));
+        assert!(compact_header_matches_or_needs_pq_trial(
+            &ivk,
+            0x7b,
+            [0x55u8; 32],
+            PQ_VIEW_TAG_SHARD_FLAG | 3,
+        ));
+    }
+
+    #[test]
+    fn era_migration_revival_and_suite03_emergency_exit_and_omr_round_trip() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use xcr_p2p::{ChannelTag, DatagramEndpoint};
+        use xcr_stark_circuits::pool::{
+            BackupNoteTree384, SunsetTrigger, backup_note_commitment, verify_emergency_exit,
+        };
+        use xcr_stark_circuits::pool_air::{RetiredEraNullifierSet, verify_era_migration_revival};
+
+        let chain = ChainDomain::new("xcr-wallet-revival-exit-test", Hash32([0x99; 32]));
+        let seed = [0x4c; 32];
+        let key = pool_spending_key(&seed);
+
+        // 1. Retired-Era Revival (`SubmitEraMigrationRevival`): Era 0 -> Era 1
+        let (old_note, old_enc) =
+            create_note(&key.tagged_address(), 25_000, b"cold", &[0x12; 32]).unwrap();
+        let mut era0_tree = NoteTree::new();
+        let pos0 = era0_tree.append(old_enc.cm).unwrap();
+        let spent_set = RetiredEraNullifierSet::with_depth(4, []);
+        let old_nf = nullifier_global(&old_note.commitment(), &key.nk, pos0).unwrap();
+        let gap = spent_set.prove_non_membership(&old_nf).unwrap();
+        let revival_req = EraMigrationRevivalRequest {
+            old_note,
+            retired_global_position: pos0,
+            active_era: 1,
+            retired_era_note_root: era0_tree.root(),
+            note_merkle_path: era0_tree.path(pos0).unwrap(),
+            retired_nullifier_root: spent_set.root(),
+            gap_witness: gap,
+            recipient: None,
+            memo: b"revived".to_vec(),
+        };
+        let (rpc, stmt, proof) =
+            build_era_migration_revival_request(&chain, &key, &revival_req).unwrap();
+        verify_era_migration_revival(&stmt, &proof)
+            .expect("wallet EraMigrationRevivalProof must verify");
+        assert!(matches!(
+            rpc,
+            NodeRpcRequest::SubmitEraMigrationRevival {
+                source_era: 0,
+                fee,
+                ..
+            } if fee.is_zero()
+        ));
+
+        // 2. Year-200 Suite `0x03` Emergency Pool Exit (`SubmitEmergencyPoolExit`)
+        let (ask_m31, nk_m31) = derive_emergency_m31_keys(&seed);
+        let owner_m31 = m31_owner_commitment(&ask_m31, &nk_m31);
+        let backup_salt = [0x88; 32];
+        let mut btree = BackupNoteTree384::with_depth(8);
+        let bcm = backup_note_commitment(&owner_m31, 40_000, &backup_salt, &Hash32::ZERO);
+        let bpos = btree.append(bcm).unwrap();
+        let sunset = TurnstileSunsetCondition {
+            trigger: SunsetTrigger::UserSuite03Exit,
+            sunset_epoch: 1_000_000,
+            frozen_pool_balance: 100_000,
+            frozen_total_notes: 10,
+            frozen_rpo_root: era0_tree.root(),
+            frozen_backup_root: btree.root(),
+        };
+        let exit_req = EmergencyPoolExitRequest {
+            sunset,
+            global_position: bpos,
+            note_value: 40_000,
+            asset_id: Hash32::ZERO,
+            recipient: Address([0xee; 32]),
+            fee: Amount::from_bits(500),
+            opening: EmergencyExitOpening::Suite03BackupRoot {
+                backup_salt,
+                backup_merkle_path: btree.path(bpos).unwrap(),
+            },
+        };
+        let (exit_rpc, exit_stmt, exit_proof) =
+            build_emergency_pool_exit_request(&chain, &seed, &exit_req).unwrap();
+        verify_emergency_exit(&exit_stmt, &exit_proof)
+            .expect("wallet Suite 0x03 EmergencyExitProof must verify");
+        assert!(matches!(
+            exit_rpc,
+            NodeRpcRequest::SubmitEmergencyPoolExit {
+                proof_suite_id,
+                amount,
+                fee,
+                ..
+            } if proof_suite_id == xcr_stark::PROOF_SUITE_BACKUP_M31_SHAKE256_V1
+                && amount == Amount::from_bits(39_500)
+                && fee == Amount::from_bits(500)
+        ));
+
+        // 3. OMR `SubmitOmrHint` (tag 251) + `FetchOmrDigest` (tag 252) RPC round-trip
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let mut ep = DatagramEndpoint::bind_loopback(0xc211, Duration::from_millis(100)).unwrap();
+        let server_addr = ep.local_addr();
+        let srv = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((src, pkt)) = ep.recv_packet() else {
+                    continue;
+                };
+                let Some(req) = NodeRpcRequest::decode(&pkt.frame.payload) else {
+                    continue;
+                };
+                let resp = match req {
+                    NodeRpcRequest::SubmitOmrHint {
+                        hint_id,
+                        from_epoch,
+                        ..
+                    } => NodeRpcResponse::OmrHintAck {
+                        accepted: true,
+                        hint_id,
+                        ready_at_epoch: from_epoch + 10,
+                        message: "registered".into(),
+                    },
+                    NodeRpcRequest::FetchOmrDigest {
+                        hint_id,
+                        from_epoch,
+                        to_epoch,
+                    } => NodeRpcResponse::OmrDigestResponse {
+                        found: true,
+                        hint_id,
+                        covered_from_epoch: from_epoch,
+                        covered_to_epoch: to_epoch,
+                        digest_bytes: vec![0xab; 64],
+                    },
+                    other => panic!("unexpected OMR RPC: {other:?}"),
+                };
+                let _ = ep.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+            }
+        });
+        let sub =
+            submit_omr_hint(server_addr, vec![0x01; 128], 100, 16, Amount::from_bits(50)).unwrap();
+        assert!(sub.accepted);
+        assert_eq!(sub.ready_at_epoch, 110);
+        let fetched = fetch_omr_digest(server_addr, sub.hint_id, 100, 200).unwrap();
+        assert!(fetched.found);
+        assert_eq!(fetched.digest_bytes, vec![0xab; 64]);
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
     }
 
     #[test]

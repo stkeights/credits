@@ -366,7 +366,7 @@ pub const PEER_DISCOVERY_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 /// Mainline DHT while connected so future cold-start nodes can discover it.
 const MAINLINE_DHT_REANNOUNCE_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
-const PEER_DISCOVERY_WORKER_TIMEOUT: Duration = Duration::from_millis(2_500);
+const PEER_DISCOVERY_WORKER_TIMEOUT: Duration = Duration::from_secs(8);
 
 pub(super) fn operator_peer_specs_for_network(network: NetworkProfile) -> Vec<String> {
     if !matches!(
@@ -391,6 +391,9 @@ pub(super) fn operator_peer_specs_for_network(network: NetworkProfile) -> Vec<St
 pub(super) fn spawn_nonblocking_peer_discovery_refresh(
     network: NetworkProfile,
     announce_port: Option<u16>,
+    publicly_reachable: bool,
+    estimated_network_nodes: u64,
+    router_cache_path: Option<PathBuf>,
     specs: Vec<String>,
     timeout: Duration,
 ) -> mpsc::Receiver<Vec<SocketAddr>> {
@@ -408,16 +411,18 @@ pub(super) fn spawn_nonblocking_peer_discovery_refresh(
             );
             xcr_p2p::wallet_peers::shuffle_addrs(&mut discovered);
 
-            // 2. Ownerless global discovery & self-announcement via public BitTorrent Mainline DHT.
-            let dht_budget = deadline
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_millis(2_000));
+            // 2. Ownerless global discovery & self-announcement via public BitTorrent Mainline DHT
+            //    with adaptive 1B-node sharding, dual-day rollover, BEP-32 IPv6 dual-stack,
+            //    public-reachability gate, O(1/N) announce lottery, and `dht_routers.bin` cache
+            //    (`[S3-01]`, `[CRIT-2]`).
+            let dht_budget = deadline.saturating_duration_since(Instant::now());
             if !dht_budget.is_zero() {
-                for addr in xcr_p2p::find_and_announce_mainline_dht_peers(
-                    network,
-                    announce_port,
-                    dht_budget,
-                ) {
+                let mut dht_cfg = xcr_p2p::DhtDiscoveryConfig::new(network, dht_budget);
+                dht_cfg.announce_port = announce_port;
+                dht_cfg.publicly_reachable = publicly_reachable;
+                dht_cfg.estimated_network_nodes = estimated_network_nodes;
+                dht_cfg.router_cache_path = router_cache_path;
+                for addr in xcr_p2p::find_and_announce_mainline_dht_peers_with_config(&dht_cfg) {
                     if !discovered.contains(&addr) {
                         discovered.push(addr);
                     }
@@ -499,6 +504,9 @@ impl NodeState {
             {
                 continue;
             }
+            let _ = self
+                .eclipse_pool
+                .insert_discovered(canonical, self.actual_bind);
             added += 1;
             if self.known_targets.contains(&canonical)
                 || (self.known_targets.len() < MAX_KNOWN_TARGETS
@@ -509,6 +517,18 @@ impl NodeState {
                     ))
             {
                 self.known_targets.insert(canonical);
+            }
+        }
+        // Blend eclipse-hardened reservoir dial targets (`[S3-13]`) into `known_targets` when room exists.
+        if self.known_targets.len() < MAX_KNOWN_TARGETS {
+            let entropy = xcr_crypto::os_random_32();
+            let room = MAX_KNOWN_TARGETS
+                .saturating_sub(self.known_targets.len())
+                .min(16);
+            for addr in self.eclipse_pool.sample_dial_targets(room, &entropy) {
+                if peer_subnet_admission_allowed(addr, &self.known_targets, &self.cfg.seed_peers) {
+                    self.known_targets.insert(addr);
+                }
             }
         }
         added
@@ -548,10 +568,16 @@ impl NodeState {
             return;
         }
         let specs = operator_peer_specs_for_network(self.cfg.network);
+        let publicly_reachable = self.nat_detector.is_publicly_reachable();
+        let estimated_nodes = self.peers_seen.len().max(self.sessions.len()) as u64;
+        let router_cache_path = Some(self.cfg.data_dir.join(xcr_p2p::DHT_ROUTERS_FILE));
         self.last_peer_discovery_refresh = Some(Instant::now());
         self.peer_discovery_rx = Some(spawn_nonblocking_peer_discovery_refresh(
             self.cfg.network,
             Some(self.actual_bind.port()),
+            publicly_reachable,
+            estimated_nodes,
+            router_cache_path,
             specs,
             PEER_DISCOVERY_WORKER_TIMEOUT,
         ));

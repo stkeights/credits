@@ -1138,26 +1138,7 @@ fn a_committee_without_its_quorum_seals_nothing_until_its_members_return() {
 /// The epochs of the seals a node keeps in `seal_chain.bin`, read from the file: each record
 /// is `length (4) ‖ body ‖ check (32)`, and a seal's body is `1 ‖ SyncItem`.
 fn kept_seal_epochs(data_dir: &Path) -> Vec<u64> {
-    let bytes = fs::read(data_dir.join("seal_chain.bin")).unwrap_or_default();
-    let mut epochs = Vec::new();
-    let mut pos = 8;
-    while pos + 4 <= bytes.len() {
-        let len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
-        let body = &bytes[pos + 4..pos + 4 + len];
-        if body[0] == 1 {
-            let mut at = 1;
-            if let Some(
-                xcr_p2p::SyncItem::GenesisSealLink { header, .. }
-                | xcr_p2p::SyncItem::SealLink { header, .. }
-                | xcr_p2p::SyncItem::HandoverSealLink { header, .. },
-            ) = xcr_p2p::SyncItem::decode_from(body, &mut at)
-            {
-                epochs.push(header.epoch.0);
-            }
-        }
-        pos += 4 + len + 32;
-    }
-    epochs
+    xcr_node::mesh_node::retained_seal_epochs(data_dir)
 }
 
 /// Every eight epochs on the development network, the committee the previous checkpoint

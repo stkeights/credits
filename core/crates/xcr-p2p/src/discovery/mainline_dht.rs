@@ -35,7 +35,7 @@
 //! Finding peers through the public BitTorrent DHT.
 
 use super::*;
-use crate::kademlia_table::network_range;
+use crate::kademlia_table::{SubnetBucket, subnet_bucket};
 use std::collections::HashMap;
 use xcr_wire_protocol::discovery_wire::xor_distance;
 
@@ -137,7 +137,7 @@ fn dht_walk(
     let mut pending_queries: HashMap<([u8; 2], SocketAddr), Instant> = HashMap::new();
     let mut discovered_peers: Vec<SocketAddr> = Vec::new();
     let mut discovered_seen: HashSet<SocketAddr> = HashSet::new();
-    let mut subnet_counts: HashMap<[u8; 5], usize> = HashMap::new();
+    let mut subnet_counts: HashMap<SubnetBucket, usize> = HashMap::new();
     let deadline = Instant::now() + timeout;
     let mut rx_buf = [0u8; 4_096];
 
@@ -155,7 +155,7 @@ fn dht_walk(
             let mut tx_id = [0u8; 2];
             os_random_fill(&mut tx_id);
             pending_queries.insert((tx_id, target_addr), Instant::now());
-            let pkt = encode_get_peers(&tx_id, local_node_id, info_hash);
+            let pkt = crate::mainline_dht::encode_get_peers_bep32(&tx_id, local_node_id, info_hash);
             let _ = socket.send_to(&pkt, target_addr);
             sent_this_wave += 1;
         }
@@ -190,7 +190,7 @@ fn dht_walk(
                         if p.port() == 0 || discovered_seen.contains(&p) {
                             continue;
                         }
-                        let range = network_range(&p.ip());
+                        let range = subnet_bucket(&p.ip());
                         let count = subnet_counts.entry(range).or_insert(0);
                         if *count >= MAX_WALK_PEERS_PER_SUBNET {
                             continue;

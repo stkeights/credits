@@ -50,14 +50,201 @@ use super::*;
 
 /// Maximum stalled/bad chunk peer penalty entries tracked per active download.
 const MAX_PENALIZED_CHUNK_PEERS: usize = 512;
+/// Maximum peer `SwarmBitfieldWire` entries tracked per active download (`512 * 256 B = 128 KiB`).
+const MAX_TRACKED_PEER_BITFIELDS: usize = 512;
+/// Maximum `SwarmBitfield` messages emitted per `poll_swarm_requests` pass to avoid bursty ticks.
+const MAX_BITFIELD_BROADCAST_PEERS_PER_POLL: usize = 16;
+/// Refresh our advertised `SwarmBitfield` after receiving this many new chunks (or every 2s).
+const BITFIELD_REBROADCAST_MIN_CHUNKS: u32 = 4;
+const BITFIELD_REBROADCAST_INTERVAL: Duration = Duration::from_secs(2);
 /// Base backoff duration when a peer times out on a chunk request (doubles per strike up to 60s).
 const TIMEOUT_BACKOFF_BASE_SECS: u64 = 2;
 /// Maximum backoff duration for a stalled or corrupt chunk peer (60s).
 const MAX_PEER_BACKOFF_SECS: u64 = 60;
 /// Strikes added immediately when a peer delivers a chunk failing Merkle verification.
 const CORRUPT_CHUNK_STRIKES: u32 = 3;
-/// Stall window before triggering the HTTPS fallback even after partial swarm progress.
-const SWARM_STALL_HTTPS_FALLBACK: Duration = Duration::from_secs(10);
+
+/// Wave-0 canary origin-seeder slot ceiling out of `10_000` (`0.01%` of nodes, `[S3-08]`).
+pub const HTTPS_WAVE_CANARY_SLOT_LIMIT: u32 = 1;
+/// Minimum zero-progress stall window for Wave-0 (`0.01%`) canary origin seeders (`15s`, strictly
+/// `> 10s` so 0% of nodes ever fire HTTPS fallback at `t = 10s`).
+pub const HTTPS_CANARY_STALL_MIN_SECS: u64 = 15;
+/// Maximum zero-progress stall window for Wave-0 (`0.01%`) canary origin seeders (`45s`).
+pub const HTTPS_CANARY_STALL_MAX_SECS: u64 = 45;
+/// Minimum randomized P2P stall window for non-canary Waves `1..=6` (`120s`, `[S3-08]`).
+pub const HTTPS_STALL_MIN_SECS: u64 = 120;
+/// Maximum randomized P2P stall window for non-canary Waves `1..=6` (`900s`, `[S3-08]`).
+pub const HTTPS_STALL_MAX_SECS: u64 = 900;
+/// Maximum failed HTTPS fallback attempts per download before tripping the origin circuit breaker.
+pub const MAX_HTTPS_FALLBACK_ATTEMPTS: u32 = 3;
+/// Base exponential backoff (seconds) after a failed HTTPS fallback attempt (`300s -> 600s -> 1200s`).
+const HTTPS_RETRY_BACKOFF_BASE_SECS: u64 = 300;
+/// Deterministic jitter span (seconds) added to HTTPS retry backoff (`0..=180s`).
+const HTTPS_RETRY_JITTER_SECS: u64 = 180;
+/// Maximum exponential HTTPS retry backoff ceiling (`2,400s` = 40 min).
+const HTTPS_RETRY_BACKOFF_MAX_SECS: u64 = 2_400;
+
+/// Deterministic staggered canary-wave & randomized P2P stall-window policy governing HTTPS
+/// fallback (`[S3-08]`).
+///
+/// Defeats the 1B-node 32-Exabyte `t = 10s` `curl` thundering herd:
+/// - **Wave 0 (`0.01%` canary origin seeders):** earliest HTTPS fallback after `15s..=45s` stall
+///   when no P2P peer holds chunks, immediately seeding the P2P swarm with `SwarmBitfieldWire`.
+/// - **Waves 1..=6 (`99.99%` of nodes):** deterministic exponential wave delay (`2m..160m`)
+///   derived from `H(node_id || build_number || release_digest)` PLUS a randomized zero-progress
+///   P2P stall window (`120s..=900s`).
+/// - **Swarm-first suppression:** HTTPS fallback is strictly suppressed whenever ANY healthy P2P
+///   peer advertises a missing chunk via `SwarmBitfieldWire` or swarm progress is advancing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HttpsFallbackSchedule {
+    /// Deterministic wave slot in `0..10_000` derived from `H(node_id || build || release_digest)`.
+    pub wave_slot: u32,
+    /// Staggered rollout tier (`0` = `0.01%` canary origin seeder, `1..=6` = exponential P2P waves).
+    pub wave_tier: u8,
+    /// Minimum elapsed time since download start before this node's HTTPS wave opens.
+    pub wave_delay: Duration,
+    /// Minimum continuous zero-progress P2P stall window required before HTTPS fallback may run.
+    pub stall_window: Duration,
+}
+
+impl HttpsFallbackSchedule {
+    /// Computes this node's deterministic HTTPS fallback wave & stall window from
+    /// `H(node_id || build_number || release_digest)` (`[S3-08]`).
+    #[must_use]
+    pub fn for_node(node_id: &Address, build_number: u64, release_digest: &Hash32) -> Self {
+        let digest = xcr_crypto::domain_hash(
+            "XCR.SWARM.HTTPS_WAVE.V1",
+            &[
+                node_id.as_bytes(),
+                &build_number.to_le_bytes(),
+                release_digest.as_bytes(),
+            ],
+        );
+        let wave_slot = u32::from_le_bytes(digest.0[0..4].try_into().expect("4 bytes")) % 10_000;
+        let jitter_a = u64::from_le_bytes(digest.0[8..16].try_into().expect("8 bytes"));
+        let jitter_b = u64::from_le_bytes(digest.0[16..24].try_into().expect("8 bytes"));
+
+        let (wave_tier, wave_delay_secs, stall_secs) = if wave_slot < HTTPS_WAVE_CANARY_SLOT_LIMIT {
+            // Wave 0 (`0.01%`): canary origin seeders fetch first (after 15s..=45s) and seed P2P.
+            let canary_span = HTTPS_CANARY_STALL_MAX_SECS - HTTPS_CANARY_STALL_MIN_SECS + 1;
+            (
+                0u8,
+                jitter_a % 30,
+                HTTPS_CANARY_STALL_MIN_SECS + (jitter_b % canary_span),
+            )
+        } else if wave_slot < 10 {
+            // Wave 1 (`0.09%`): 2m..4m wave delay, 120s..=300s stall window.
+            (
+                1u8,
+                120 + (jitter_a % 120),
+                HTTPS_STALL_MIN_SECS + (jitter_b % 181),
+            )
+        } else if wave_slot < 100 {
+            // Wave 2 (`0.90%`): 5m..10m wave delay, 180s..=420s stall window.
+            (2u8, 300 + (jitter_a % 300), 180 + (jitter_b % 241))
+        } else if wave_slot < 500 {
+            // Wave 3 (`4.00%`): 10m..20m wave delay, 240s..=600s stall window.
+            (3u8, 600 + (jitter_a % 600), 240 + (jitter_b % 361))
+        } else if wave_slot < 2_000 {
+            // Wave 4 (`15.00%`): 20m..40m wave delay, 300s..=780s stall window.
+            (4u8, 1_200 + (jitter_a % 1_200), 300 + (jitter_b % 481))
+        } else if wave_slot < 5_000 {
+            // Wave 5 (`30.00%`): 40m..80m wave delay, 420s..=900s stall window.
+            (
+                5u8,
+                2_400 + (jitter_a % 2_400),
+                (420 + (jitter_b % 481)).min(HTTPS_STALL_MAX_SECS),
+            )
+        } else {
+            // Wave 6 (`50.00%`): 80m..160m wave delay, 480s..=900s stall window.
+            (
+                6u8,
+                4_800 + (jitter_a % 4_800),
+                (480 + (jitter_b % 421)).min(HTTPS_STALL_MAX_SECS),
+            )
+        };
+
+        Self {
+            wave_slot,
+            wave_tier,
+            wave_delay: Duration::from_secs(wave_delay_secs),
+            stall_window: Duration::from_secs(stall_secs),
+        }
+    }
+
+    /// Returns `true` iff this node's staggered wave delay AND zero-progress stall window have
+    /// BOTH elapsed AND no healthy P2P peer currently advertises any missing chunk (`[S3-08]`).
+    #[must_use]
+    pub fn is_eligible(
+        &self,
+        elapsed_since_start: Duration,
+        elapsed_since_progress: Duration,
+        any_healthy_peer_advertises_missing: bool,
+    ) -> bool {
+        if any_healthy_peer_advertises_missing {
+            return false;
+        }
+        elapsed_since_start >= self.wave_delay && elapsed_since_progress >= self.stall_window
+    }
+
+    /// Computes hard jittered exponential backoff after `failure_count` consecutive HTTPS fallback
+    /// failures (`300s -> 600s -> 1,200s -> 2,400s` + deterministic `0..=180s` jitter).
+    #[must_use]
+    pub fn retry_backoff(
+        &self,
+        failure_count: u32,
+        node_id: &Address,
+        release_digest: &Hash32,
+    ) -> Duration {
+        let shift = failure_count.saturating_sub(1).min(4);
+        let base = HTTPS_RETRY_BACKOFF_BASE_SECS
+            .saturating_mul(1u64 << shift)
+            .min(HTTPS_RETRY_BACKOFF_MAX_SECS);
+        let h = xcr_crypto::domain_hash(
+            "XCR.SWARM.HTTPS_BACKOFF.V1",
+            &[
+                node_id.as_bytes(),
+                release_digest.as_bytes(),
+                &failure_count.to_le_bytes(),
+            ],
+        );
+        let jitter = u64::from_le_bytes(h.0[0..8].try_into().expect("8 bytes"))
+            % (HTTPS_RETRY_JITTER_SECS + 1);
+        Duration::from_secs(base.saturating_add(jitter))
+    }
+}
+
+fn chunk_tie_key(selection_seed: &Hash32, chunk_index: u32) -> u64 {
+    let h = xcr_crypto::domain_hash(
+        "XCR.SWARM.RAREST_TIE.V1",
+        &[selection_seed.as_bytes(), &chunk_index.to_le_bytes()],
+    );
+    u64::from_le_bytes(h.0[0..8].try_into().expect("8 bytes"))
+}
+
+fn build_swarm_bitfield(
+    build_number: u64,
+    target: PlatformTarget,
+    total_chunks: u32,
+    chunks: impl IntoIterator<Item = u32>,
+) -> Option<SwarmBitfieldWire> {
+    let mut bf = SwarmBitfieldWire::new(build_number, target.as_str().to_owned(), total_chunks)?;
+    for idx in chunks {
+        let _ = bf.set_chunk(idx);
+    }
+    bf.is_canonical().then_some(bf)
+}
+
+fn clear_bitfield_chunk(bf: &mut SwarmBitfieldWire, index: u32) {
+    if index >= bf.total_chunks {
+        return;
+    }
+    let byte_idx = (index / 8) as usize;
+    let bit = 1u8 << (index % 8);
+    if let Some(slot) = bf.bitfield.get_mut(byte_idx) {
+        *slot &= !bit;
+    }
+}
 
 fn penalize_chunk_peer(
     penalties: &mut BTreeMap<SocketAddr, (u32, Instant)>,
@@ -86,17 +273,13 @@ fn penalize_chunk_peer(
     entry.1 = now + Duration::from_secs(backoff_secs);
 }
 
-/// Builds a fully populated, verified [`SwarmChunkAssembler`] for an already-verified binary image
-/// (used for HTTPS fallback, disk reload, and Gate 3 of [`authorize_binary_swap`]).
-pub(super) fn build_completed_assembler(
-    manifest: &NodeReleaseManifest,
-    authority: &ReleaseAuthority,
-    target: PlatformTarget,
+/// Populates an already-authorized [`SwarmChunkAssembler`] with all verified `32 KiB` chunks of
+/// `bytes` (works for both keyholder-signed and keyholder-free Phase 2 manifests).
+pub(super) fn populate_completed_assembler(
+    mut assembler: SwarmChunkAssembler,
     bytes: &[u8],
     tree: &BinaryChunkTree,
 ) -> Option<SwarmChunkAssembler> {
-    let mut assembler =
-        SwarmChunkAssembler::from_node_manifest(manifest, authority, target).ok()?;
     for idx in 0..tree.total_chunks() {
         let start = idx as usize * NODE_RELEASE_CHUNK_BYTES;
         let end = ((idx as usize + 1) * NODE_RELEASE_CHUNK_BYTES).min(bytes.len());
@@ -106,6 +289,20 @@ pub(super) fn build_completed_assembler(
             .ok()?;
     }
     assembler.is_complete().then_some(assembler)
+}
+
+/// Builds a fully populated, verified [`SwarmChunkAssembler`] for an already-verified signed
+/// binary image (used for tests and Gate 3 of [`authorize_binary_swap`]).
+#[cfg(test)]
+pub(super) fn build_completed_assembler(
+    manifest: &NodeReleaseManifest,
+    authority: &ReleaseAuthority,
+    target: PlatformTarget,
+    bytes: &[u8],
+    tree: &BinaryChunkTree,
+) -> Option<SwarmChunkAssembler> {
+    let assembler = SwarmChunkAssembler::from_node_manifest(manifest, authority, target).ok()?;
+    populate_completed_assembler(assembler, bytes, tree)
 }
 
 impl NodeSwarmUpdater {
@@ -147,12 +344,12 @@ impl NodeSwarmUpdater {
             return Err("chunk count does not match signed manifest byte_len".to_owned());
         }
 
-        let authority = *self.chain.head();
         let key = (build, target);
-        if let std::collections::btree_map::Entry::Vacant(e) = self.rpc_seed_assemblers.entry(key) {
-            let asm = SwarmChunkAssembler::from_node_manifest(&manifest, &authority, target)
+        if !self.rpc_seed_assemblers.contains_key(&key) {
+            let asm = self
+                .new_chunk_assembler_for(&manifest, target, active_epoch)
                 .map_err(|err| format!("failed initializing chunk assembler: {err}"))?;
-            e.insert(asm);
+            self.rpc_seed_assemblers.insert(key, asm);
         }
         let is_complete = {
             let assembler = self
@@ -224,14 +421,10 @@ impl NodeSwarmUpdater {
         }
         let tree = BinaryChunkTree::build(&disk_bytes)
             .ok_or_else(|| "failed building chunk Merkle tree from disk parts".to_owned())?;
-        let completed = build_completed_assembler(
-            &manifest,
-            &authority,
-            target,
-            &disk_bytes,
-            &tree,
-        )
-        .ok_or_else(|| {
+        let base_asm = self
+            .new_chunk_assembler_for(&manifest, target, active_epoch)
+            .map_err(|err| format!("failed initializing chunk assembler: {err}"))?;
+        let completed = populate_completed_assembler(base_asm, &disk_bytes, &tree).ok_or_else(|| {
             format!(
                 "assembled binary for build {build} ({}) failed SwarmChunkAssembler verification",
                 target.as_str()
@@ -297,6 +490,16 @@ impl NodeSwarmUpdater {
                 dl.last_progress_at = now;
                 dl.relay_chunks
                     .insert(chunk_index, (chunk_bytes, merkle_proof));
+                dl.chunks_since_last_bitfield_broadcast =
+                    dl.chunks_since_last_bitfield_broadcast.saturating_add(1);
+                if let Some(peer) = from_peer.or(tracked_peer) {
+                    if let Some(missing) = dl.peer_missing_chunks.get_mut(&peer) {
+                        missing.remove(&chunk_index);
+                    }
+                    if let Some(bf) = dl.peer_bitfields.get_mut(&peer) {
+                        let _ = bf.set_chunk(chunk_index);
+                    }
+                }
                 Ok(false)
             }
             Ok(ChunkIngestStatus::Complete) => {
@@ -433,14 +636,13 @@ impl NodeSwarmUpdater {
                 if !self
                     .verified_assemblers
                     .contains_key(&(build_number, target))
-                    && let Some(manifest) = self.manifests.get(&build_number)
-                    && let Some(asm) = build_completed_assembler(
-                        manifest,
-                        self.chain.head(),
+                    && let Some(manifest) = self.manifests.get(&build_number).cloned()
+                    && let Ok(base_asm) = self.new_chunk_assembler_for(
+                        &manifest,
                         target,
-                        &assembled,
-                        &tree,
+                        self.current_authority_eval_epoch(),
                     )
+                    && let Some(asm) = populate_completed_assembler(base_asm, &assembled, &tree)
                 {
                     self.verified_assemblers.insert((build_number, target), asm);
                 }
@@ -602,9 +804,10 @@ impl NodeSwarmUpdater {
         if !self
             .verified_assemblers
             .contains_key(&(build_number, target))
-            && let Some(manifest) = self.manifests.get(&build_number)
-            && let Some(asm) =
-                build_completed_assembler(manifest, self.chain.head(), target, &assembled, &tree)
+            && let Some(manifest) = self.manifests.get(&build_number).cloned()
+            && let Ok(base_asm) =
+                self.new_chunk_assembler_for(&manifest, target, self.current_authority_eval_epoch())
+            && let Some(asm) = populate_completed_assembler(base_asm, &assembled, &tree)
         {
             self.verified_assemblers.insert((build_number, target), asm);
         }
@@ -627,6 +830,182 @@ impl NodeSwarmUpdater {
             "verified & staged xcr-console build {build_number} ({}) for P2P swarm seeding",
             target.as_str()
         ))
+    }
+
+    /// Builds a canonical [`SwarmBitfieldWire`] advertising every verified `32 KiB` chunk this
+    /// node currently holds for `(build_number, target)` (either a complete seeded binary or
+    /// partial chunks cached for relaying in the active download, `[S3-08]`).
+    pub fn local_swarm_bitfield(
+        &self,
+        build_number: u64,
+        target: PlatformTarget,
+    ) -> Option<SwarmBitfieldWire> {
+        if self.refuses_releases {
+            return None;
+        }
+        if let Some(seeded) = self.seeded_binaries.get(&(build_number, target)) {
+            let total = seeded.tree.total_chunks();
+            return build_swarm_bitfield(build_number, target, total, 0..total);
+        }
+        if let Some(dl) = &self.active_download
+            && dl.build_number == build_number
+            && dl.target == target
+            && !dl.relay_chunks.is_empty()
+        {
+            return build_swarm_bitfield(
+                build_number,
+                target,
+                dl.assembler.total_chunks(),
+                dl.relay_chunks.keys().copied(),
+            );
+        }
+        None
+    }
+
+    /// Returns all canonical [`SwarmBitfieldWire`] advertisements this node can send to newly
+    /// connected peers on session establishment (`[S3-08]`).
+    pub fn local_swarm_bitfields(&self) -> Vec<SwarmBitfieldWire> {
+        if self.refuses_releases {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for (&(build_number, target), seeded) in &self.seeded_binaries {
+            let total = seeded.tree.total_chunks();
+            if let Some(bf) = build_swarm_bitfield(build_number, target, total, 0..total) {
+                out.push(bf);
+            }
+        }
+        if let Some(dl) = &self.active_download
+            && !dl.relay_chunks.is_empty()
+            && !self
+                .seeded_binaries
+                .contains_key(&(dl.build_number, dl.target))
+            && let Some(bf) = build_swarm_bitfield(
+                dl.build_number,
+                dl.target,
+                dl.assembler.total_chunks(),
+                dl.relay_chunks.keys().copied(),
+            )
+        {
+            out.push(bf);
+        }
+        out
+    }
+
+    /// Records a peer's advertised [`SwarmBitfieldWire`] (`P2pMessage::SwarmBitfield`) so
+    /// [`Self::poll_swarm_requests`] selects the rarest missing chunks from verified holders
+    /// (`[S3-08]`).
+    pub fn ingest_peer_bitfield(
+        &mut self,
+        from_peer: SocketAddr,
+        bitfield: SwarmBitfieldWire,
+    ) -> bool {
+        if self.refuses_releases || !bitfield.is_canonical() {
+            return false;
+        }
+        let Some(target) = PlatformTarget::parse(&bitfield.target) else {
+            return false;
+        };
+        let Some(dl) = self.active_download.as_mut() else {
+            return false;
+        };
+        if dl.build_number != bitfield.build_number
+            || dl.target != target
+            || dl.assembler.total_chunks() != bitfield.total_chunks
+        {
+            return false;
+        }
+        if !dl.peer_bitfields.contains_key(&from_peer)
+            && dl.peer_bitfields.len() >= MAX_TRACKED_PEER_BITFIELDS
+            && let Some(oldest) = dl.peer_bitfields.keys().next().copied()
+        {
+            dl.peer_bitfields.remove(&oldest);
+            dl.peer_missing_chunks.remove(&oldest);
+        }
+        if let Some(missing) = dl.peer_missing_chunks.get_mut(&from_peer) {
+            missing.retain(|&idx| !bitfield.has_chunk(idx));
+        }
+        dl.peer_bitfields.insert(from_peer, bitfield);
+        true
+    }
+
+    /// Processes an explicit `P2pMessage::ReleaseChunkNotHeld` from `from_peer`: immediately
+    /// releases the in-flight slot without penalizing an honest peer with timeout backoff, marks
+    /// that peer as lacking `chunk_index`, and allows immediate re-routing to another seeder
+    /// (`[S3-08]`).
+    pub fn ingest_chunk_not_held(
+        &mut self,
+        from_peer: SocketAddr,
+        build_number: u64,
+        target_str: &str,
+        chunk_index: u32,
+    ) -> bool {
+        let Some(target) = PlatformTarget::parse(target_str) else {
+            return false;
+        };
+        let Some(dl) = self.active_download.as_mut() else {
+            return false;
+        };
+        if dl.build_number != build_number
+            || dl.target != target
+            || chunk_index >= dl.assembler.total_chunks()
+        {
+            return false;
+        }
+        if dl
+            .in_flight
+            .get(&chunk_index)
+            .is_some_and(|&(p, _)| p == from_peer)
+        {
+            dl.in_flight.remove(&chunk_index);
+        }
+        if let Some(bf) = dl.peer_bitfields.get_mut(&from_peer) {
+            clear_bitfield_chunk(bf, chunk_index);
+        }
+        if !dl.peer_missing_chunks.contains_key(&from_peer)
+            && dl.peer_missing_chunks.len() >= MAX_TRACKED_PEER_BITFIELDS
+            && let Some(oldest) = dl.peer_missing_chunks.keys().next().copied()
+        {
+            dl.peer_missing_chunks.remove(&oldest);
+        }
+        dl.peer_missing_chunks
+            .entry(from_peer)
+            .or_default()
+            .insert(chunk_index);
+        true
+    }
+
+    /// Serves a `32 KiB` chunk + Merkle proof to `peer` if held, OR returns an explicit
+    /// `P2pMessage::ReleaseChunkNotHeld` so requesters immediately pivot without triggering a
+    /// `600 ms` timeout + peer penalty backoff (`[S3-08]`). Still enforces both per-peer and
+    /// global rate limits before replying.
+    pub fn serve_chunk_or_not_held(
+        &self,
+        peer: SocketAddr,
+        build_number: u64,
+        target_str: &str,
+        chunk_index: u32,
+    ) -> Option<P2pMessage> {
+        if self.refuses_releases {
+            return None;
+        }
+        let target = PlatformTarget::parse(target_str)?;
+        let allowed = self
+            .chunk_serve_limiter
+            .lock()
+            .map(|mut lim| lim.allow(peer, Instant::now()))
+            .unwrap_or(false);
+        if !allowed {
+            return None;
+        }
+        if let Some(msg) = self.serve_chunk_unlocked(build_number, target, chunk_index) {
+            return Some(msg);
+        }
+        Some(P2pMessage::ReleaseChunkNotHeld {
+            build_number,
+            target: target.as_str().to_owned(),
+            chunk_index,
+        })
     }
 
     /// Serves a `32 KiB` chunk + Merkle proof to `peer`, subject to both per-peer
@@ -652,6 +1031,15 @@ impl NodeSwarmUpdater {
         if !allowed {
             return None;
         }
+        self.serve_chunk_unlocked(build_number, target, chunk_index)
+    }
+
+    fn serve_chunk_unlocked(
+        &self,
+        build_number: u64,
+        target: PlatformTarget,
+        chunk_index: u32,
+    ) -> Option<P2pMessage> {
         if let Some(seeded) = self.seeded_binaries.get(&(build_number, target)) {
             let total_chunks = seeded.tree.total_chunks();
             if chunk_index >= total_chunks {
@@ -687,25 +1075,40 @@ impl NodeSwarmUpdater {
         None
     }
 
-    /// Generates up to `MAX_IN_FLIGHT_SWARM_CHUNKS` parallel chunk requests striped across
-    /// healthy connected peers, rotating away from timed-out/corrupt peers and keeping the HTTPS
-    /// fallback armed whenever the swarm stalls for [`SWARM_STALL_HTTPS_FALLBACK`] (even after
-    /// partial progress, `WAL Audit C-10`). Also harvests any finished background pre-flight job.
+    /// Returns the deterministic staggered HTTPS fallback schedule for the currently active
+    /// download, if any (`[S3-08]`).
+    pub fn active_https_fallback_schedule(&self) -> Option<HttpsFallbackSchedule> {
+        self.active_download.as_ref().map(|d| d.https_schedule)
+    }
+
+    /// Generates up to `MAX_IN_FLIGHT_SWARM_CHUNKS` parallel chunk requests using BitTorrent-style
+    /// **rarest-first `SwarmBitfieldWire` selection** (with randomized tie-breaking) and emits
+    /// local `SwarmBitfield` advertisements, while suppressing HTTPS fallback via staggered
+    /// deterministic canary waves + swarm-first suppression + jittered exponential backoff +
+    /// origin circuit-breaker (`[S3-08]`). Also harvests any finished background pre-flight job.
     pub fn poll_swarm_requests(
         &mut self,
         connected_peers: &[(SocketAddr, u64)],
+    ) -> Vec<(SocketAddr, P2pMessage)> {
+        self.poll_swarm_requests_at(connected_peers, Instant::now())
+    }
+
+    /// Deterministic-clock implementation of [`Self::poll_swarm_requests`] (`[S3-08]`).
+    pub fn poll_swarm_requests_at(
+        &mut self,
+        connected_peers: &[(SocketAddr, u64)],
+        now: Instant,
     ) -> Vec<(SocketAddr, P2pMessage)> {
         let _ = self.poll_pending_preflight();
 
         let Some(dl) = self.active_download.as_mut() else {
             return Vec::new();
         };
-        let now = Instant::now();
 
         // Penalize peers whose chunk requests timed out so we rotate away from stalled peers.
         let mut timed_out_chunks = Vec::new();
         for (&idx, &(peer, sent_at)) in &dl.in_flight {
-            if now.duration_since(sent_at) >= CHUNK_REQUEST_TIMEOUT {
+            if now.saturating_duration_since(sent_at) >= CHUNK_REQUEST_TIMEOUT {
                 timed_out_chunks.push((idx, peer));
             }
         }
@@ -719,13 +1122,30 @@ impl NodeSwarmUpdater {
             && let Some(result) = fetch.poll()
         {
             dl.https_fetch = None;
+            let mut succeeded = false;
             if let Ok(bytes) = result {
                 let (build, target, art) = (dl.build_number, dl.target, dl.artifact.clone());
                 if self
                     .finalize_assembled_binary(build, target, &art, bytes)
                     .is_ok()
                 {
-                    return Vec::new();
+                    succeeded = true;
+                }
+            }
+            if succeeded {
+                return Vec::new();
+            }
+            if let Some(dl) = self.active_download.as_mut() {
+                dl.https_failures = dl.https_failures.saturating_add(1);
+                if dl.https_failures >= MAX_HTTPS_FALLBACK_ATTEMPTS {
+                    dl.https_circuit_open = true;
+                } else {
+                    let backoff = dl.https_schedule.retry_backoff(
+                        dl.https_failures,
+                        &self.local_address,
+                        &dl.release_digest,
+                    );
+                    dl.https_next_retry_at = Some(now + backoff);
                 }
             }
         }
@@ -733,76 +1153,239 @@ impl NodeSwarmUpdater {
         let Some(dl) = self.active_download.as_mut() else {
             return Vec::new();
         };
-        // Trigger HTTPS fallback whenever no new verified chunk has arrived for 10s (even if some
-        // earlier chunks succeeded, defeating 1-chunk trickle swarm eclipse attacks!).
-        if !dl.https_attempted
+        let is_healthy = |penalties: &BTreeMap<SocketAddr, (u32, Instant)>, addr: &SocketAddr| {
+            penalties.get(addr).is_none_or(|(_, until)| now >= *until)
+        };
+        let healthy_peers: Vec<(SocketAddr, u64)> = connected_peers
+            .iter()
+            .copied()
+            .filter(|(a, _)| is_healthy(&dl.peer_penalties, a))
+            .collect();
+
+        let missing = dl.assembler.missing_chunks();
+
+        // Swarm-first HTTPS suppression (`[S3-08]`): NEVER fire HTTPS fallback while ANY healthy
+        // connected peer advertises a chunk we still need, OR before this node's deterministic
+        // canary wave delay + randomized zero-progress stall window (`120s..=900s`) have BOTH
+        // elapsed, OR while exponential retry backoff / origin circuit breaker is active.
+        let any_healthy_peer_advertises_missing = healthy_peers.iter().any(|(peer, _)| {
+            dl.peer_bitfields
+                .get(peer)
+                .is_some_and(|bf| missing.iter().any(|&idx| bf.has_chunk(idx)))
+        });
+        let retry_ready = dl.https_next_retry_at.is_none_or(|t| now >= t);
+        if !dl.https_circuit_open
             && dl.https_fetch.is_none()
-            && now.duration_since(dl.last_progress_at) >= SWARM_STALL_HTTPS_FALLBACK
+            && retry_ready
+            && dl.https_schedule.is_eligible(
+                now.saturating_duration_since(dl.started_at),
+                now.saturating_duration_since(dl.last_progress_at),
+                any_healthy_peer_advertises_missing,
+            )
             && let Some(url) = dl.artifact.https_url.clone()
         {
             dl.https_attempted = true;
             if https_fallback::https_url_is_acceptable(&url) {
-                dl.https_fetch = https_fallback::HttpsFetch::start(
+                match https_fallback::HttpsFetch::start(
                     self.curl_program.clone(),
                     url,
                     dl.artifact.byte_len,
                     self.https_pinned_ip_override,
-                )
-                .ok();
+                ) {
+                    Ok(fetch) => dl.https_fetch = Some(fetch),
+                    Err(_) => {
+                        dl.https_failures = dl.https_failures.saturating_add(1);
+                        if dl.https_failures >= MAX_HTTPS_FALLBACK_ATTEMPTS {
+                            dl.https_circuit_open = true;
+                        } else {
+                            let backoff = dl.https_schedule.retry_backoff(
+                                dl.https_failures,
+                                &self.local_address,
+                                &dl.release_digest,
+                            );
+                            dl.https_next_retry_at = Some(now + backoff);
+                        }
+                    }
+                }
+            } else {
+                dl.https_circuit_open = true;
             }
         }
 
         let Some(dl) = self.active_download.as_mut() else {
             return Vec::new();
         };
-        if connected_peers.is_empty() || dl.in_flight.len() >= MAX_IN_FLIGHT_SWARM_CHUNKS {
+        if connected_peers.is_empty() {
             return Vec::new();
         }
 
-        let is_healthy = |addr: &SocketAddr| {
-            dl.peer_penalties
-                .get(addr)
-                .is_none_or(|(_, until)| now >= *until)
-        };
-        // Prefer healthy peers already running `>= build_number`, then any healthy peer, and only
-        // fall back to least-penalized peers if every connected peer is currently in backoff.
-        let healthy_preferred: Vec<SocketAddr> = connected_peers
-            .iter()
-            .filter(|(a, b)| *b >= dl.build_number && is_healthy(a))
-            .map(|(a, _)| *a)
-            .collect();
-        let pool: Vec<SocketAddr> = if !healthy_preferred.is_empty() {
-            healthy_preferred
-        } else {
-            let healthy_any: Vec<SocketAddr> = connected_peers
-                .iter()
-                .filter(|(a, _)| is_healthy(a))
-                .map(|(a, _)| *a)
-                .collect();
-            if !healthy_any.is_empty() {
-                healthy_any
-            } else {
-                let mut fallback: Vec<(u32, SocketAddr)> = connected_peers
-                    .iter()
-                    .map(|(a, _)| {
-                        let strikes = dl.peer_penalties.get(a).map_or(0, |(s, _)| *s);
-                        (strikes, *a)
-                    })
-                    .collect();
-                fallback.sort_by_key(|(s, _)| *s);
-                fallback.into_iter().map(|(_, a)| a).collect()
+        let mut out = Vec::new();
+
+        // Advertise our verified chunks via compact `SwarmBitfieldWire` to healthy connected peers
+        // so neighbors immediately learn what pieces we can seed (`[S3-08]`).
+        if !dl.relay_chunks.is_empty() && !healthy_peers.is_empty() {
+            if dl.chunks_since_last_bitfield_broadcast >= BITFIELD_REBROADCAST_MIN_CHUNKS
+                || (dl.chunks_since_last_bitfield_broadcast > 0
+                    && now.saturating_duration_since(dl.last_bitfield_broadcast_at)
+                        >= BITFIELD_REBROADCAST_INTERVAL)
+            {
+                dl.bitfield_advertised_peers.clear();
+                dl.chunks_since_last_bitfield_broadcast = 0;
+                dl.last_bitfield_broadcast_at = now;
             }
+            if let Some(local_bf) = build_swarm_bitfield(
+                dl.build_number,
+                dl.target,
+                dl.assembler.total_chunks(),
+                dl.relay_chunks.keys().copied(),
+            ) {
+                let mut sent = 0usize;
+                for &(peer, _) in &healthy_peers {
+                    if sent >= MAX_BITFIELD_BROADCAST_PEERS_PER_POLL {
+                        break;
+                    }
+                    if dl.bitfield_advertised_peers.insert(peer) {
+                        out.push((
+                            peer,
+                            P2pMessage::SwarmBitfield {
+                                bitfield: local_bf.clone(),
+                            },
+                        ));
+                        sent += 1;
+                    }
+                }
+            }
+        }
+
+        if dl.in_flight.len() >= MAX_IN_FLIGHT_SWARM_CHUNKS {
+            return out;
+        }
+
+        // Build candidate peer list (prefer healthy peers, falling back to least-penalized peers
+        // only when every connected peer is currently in backoff).
+        let candidate_peers: Vec<(SocketAddr, u64)> = if !healthy_peers.is_empty() {
+            healthy_peers
+        } else {
+            let mut fallback: Vec<(u32, SocketAddr, u64)> = connected_peers
+                .iter()
+                .map(|&(a, b)| {
+                    let strikes = dl.peer_penalties.get(&a).map_or(0, |(s, _)| *s);
+                    (strikes, a, b)
+                })
+                .collect();
+            fallback.sort_by_key(|(s, _, _)| *s);
+            fallback.into_iter().map(|(_, a, b)| (a, b)).collect()
         };
 
-        let mut out = Vec::new();
-        for idx in dl.assembler.missing_chunks() {
+        // Pass 1 (`[S3-08]`): True rarest-first chunk selection guided by `SwarmBitfieldWire`
+        // availability with randomized per-node tie-breaking so every peer seeds distinct pieces.
+        let mut rarest_candidates: Vec<(usize, u64, u32, Vec<SocketAddr>)> = Vec::new();
+        for &idx in &missing {
+            if dl.in_flight.contains_key(&idx) {
+                continue;
+            }
+            let holders: Vec<SocketAddr> = candidate_peers
+                .iter()
+                .filter(|(peer, _)| {
+                    dl.peer_bitfields
+                        .get(peer)
+                        .is_some_and(|bf| bf.has_chunk(idx))
+                        && dl
+                            .peer_missing_chunks
+                            .get(peer)
+                            .is_none_or(|miss| !miss.contains(&idx))
+                })
+                .map(|(peer, _)| *peer)
+                .collect();
+            if !holders.is_empty() {
+                rarest_candidates.push((
+                    holders.len(),
+                    chunk_tie_key(&dl.selection_seed, idx),
+                    idx,
+                    holders,
+                ));
+            }
+        }
+        rarest_candidates.sort_unstable_by_key(|(rarity, tie, idx, _)| (*rarity, *tie, *idx));
+
+        for (_, _, idx, holders) in rarest_candidates {
             if dl.in_flight.len() >= MAX_IN_FLIGHT_SWARM_CHUNKS {
                 break;
             }
             if dl.in_flight.contains_key(&idx) {
                 continue;
             }
-            let peer = pool[dl.peer_cursor % pool.len()];
+            // Balance load across holders advertising this rare chunk (fewest in-flight first).
+            let cursor = dl.peer_cursor;
+            let best_pos = (0..holders.len())
+                .min_by_key(|&offset| {
+                    let p = holders[(cursor + offset) % holders.len()];
+                    let load = dl.in_flight.values().filter(|(ip, _)| *ip == p).count();
+                    (load, offset)
+                })
+                .unwrap_or(0);
+            let peer = holders[(cursor + best_pos) % holders.len()];
+            dl.peer_cursor = dl.peer_cursor.wrapping_add(1);
+            dl.in_flight.insert(idx, (peer, now));
+            out.push((
+                peer,
+                P2pMessage::RequestReleaseChunk {
+                    build_number: dl.build_number,
+                    target: dl.target.as_str().to_owned(),
+                    chunk_index: idx,
+                },
+            ));
+        }
+
+        if dl.in_flight.len() >= MAX_IN_FLIGHT_SWARM_CHUNKS {
+            return out;
+        }
+
+        // Pass 2 (`[S3-08]`): Optimistic randomized-order requests to peers that have not yet sent
+        // a `SwarmBitfieldWire` (never requesting sequentially `0, 1, 2, ...`, and never re-asking
+        // a peer that already replied `ReleaseChunkNotHeld` for a chunk).
+        let preferred_unadvertised: Vec<SocketAddr> = candidate_peers
+            .iter()
+            .filter(|(a, b)| *b >= dl.build_number && !dl.peer_bitfields.contains_key(a))
+            .map(|(a, _)| *a)
+            .collect();
+        let optimistic_pool: Vec<SocketAddr> = if !preferred_unadvertised.is_empty() {
+            preferred_unadvertised
+        } else {
+            candidate_peers
+                .iter()
+                .filter(|(a, _)| !dl.peer_bitfields.contains_key(a))
+                .map(|(a, _)| *a)
+                .collect()
+        };
+        if optimistic_pool.is_empty() {
+            return out;
+        }
+
+        let mut randomized_missing: Vec<(u64, u32)> = missing
+            .into_iter()
+            .filter(|idx| !dl.in_flight.contains_key(idx))
+            .map(|idx| (chunk_tie_key(&dl.selection_seed, idx), idx))
+            .collect();
+        randomized_missing.sort_unstable_by_key(|&(tie, idx)| (tie, idx));
+
+        for (_, idx) in randomized_missing {
+            if dl.in_flight.len() >= MAX_IN_FLIGHT_SWARM_CHUNKS {
+                break;
+            }
+            let eligible: Vec<SocketAddr> = optimistic_pool
+                .iter()
+                .copied()
+                .filter(|peer| {
+                    dl.peer_missing_chunks
+                        .get(peer)
+                        .is_none_or(|miss| !miss.contains(&idx))
+                })
+                .collect();
+            if eligible.is_empty() {
+                continue;
+            }
+            let peer = eligible[dl.peer_cursor % eligible.len()];
             dl.peer_cursor = dl.peer_cursor.wrapping_add(1);
             dl.in_flight.insert(idx, (peer, now));
             out.push((

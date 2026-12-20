@@ -157,7 +157,7 @@ impl NodeSwarmUpdater {
     pub fn with_network(mut self, network: NetworkProfile) -> Self {
         self.safeguards.network = network;
         if network == NetworkProfile::Mainnet {
-            let epoch = self.compute_window.last_epoch().unwrap_or(0);
+            let epoch = self.current_authority_eval_epoch();
             let disallowed: Vec<u64> = self
                 .manifests
                 .iter()

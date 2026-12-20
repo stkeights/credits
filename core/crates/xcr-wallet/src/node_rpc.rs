@@ -110,6 +110,151 @@ pub fn cli_tax_export(wallet_path: &WalletFile, year: Option<i64>) -> io::Result
     Ok((csv, rows))
 }
 
+/// Verified Suite `0x04` recursive checkpoint reply returned by [`fetch_recursive_checkpoint`]
+/// (`NodeRpcRequest::GetRecursiveCheckpoint`, tag `253/156`, `[S5-E6]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecursiveCheckpointReply {
+    pub found: bool,
+    pub proof_suite_id: u8,
+    pub from_epoch: u64,
+    pub to_epoch: u64,
+    pub state_root: Hash32,
+    pub committee_root: Hash32,
+    pub checkpoint_bytes: Vec<u8>,
+}
+
+/// Requests a Suite `0x04` recursive `VerifiedEpochCheckpoint` bridging `from_epoch` to
+/// `to_epoch` (or latest tip when `None`, `tag 253/156`, `[S5-E6]`), enforcing the wire size cap
+/// (`MAX_RECURSIVE_CHECKPOINT_BYTES = 512 KiB`) and `PROOF_SUITE_RECURSIVE_STARK` (`0x04`).
+pub fn fetch_recursive_checkpoint(
+    node_addr: SocketAddr,
+    from_epoch: u64,
+    to_epoch: Option<u64>,
+) -> io::Result<RecursiveCheckpointReply> {
+    match rpc_call(
+        node_addr,
+        &NodeRpcRequest::GetRecursiveCheckpoint {
+            from_epoch,
+            to_epoch,
+        },
+        DEFAULT_RPC_TIMEOUT,
+    )? {
+        NodeRpcResponse::RecursiveCheckpoint {
+            found,
+            proof_suite_id,
+            from_epoch: resp_from,
+            to_epoch: resp_to,
+            state_root,
+            committee_root,
+            checkpoint_bytes,
+        } => {
+            if checkpoint_bytes.len() > xcr_p2p::rpc::MAX_RECURSIVE_CHECKPOINT_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "RecursiveCheckpoint exceeded MAX_RECURSIVE_CHECKPOINT_BYTES",
+                ));
+            }
+            if found && proof_suite_id != xcr_sdk::PROOF_SUITE_RECURSIVE_STARK {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "SECURITY ALERT: RecursiveCheckpoint returned non-0x04 proof suite 0x{proof_suite_id:02x}"
+                    ),
+                ));
+            }
+            Ok(RecursiveCheckpointReply {
+                found,
+                proof_suite_id,
+                from_epoch: resp_from,
+                to_epoch: resp_to,
+                state_root,
+                committee_root,
+                checkpoint_bytes,
+            })
+        }
+        NodeRpcResponse::Error(msg) => Err(io::Error::other(msg)),
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unexpected GetRecursiveCheckpoint reply: {other:?}"),
+        )),
+    }
+}
+
+/// Syncs a [`xcr_sdk::MobileLightClient`] across arbitrary epoch spans (e.g. 100 or 1,000 years
+/// in `O(1)` `< 100 KiB`) via Suite `0x04` recursive checkpoint verification (`GetRecursiveCheckpoint`
+/// tag `253` -> [`xcr_sdk::MobileLightClient::advance_with_recursive_checkpoint`], `[S5-E6]`).
+pub fn sync_light_client_via_recursive_checkpoint(
+    client: &mut xcr_sdk::MobileLightClient,
+    node_addr: SocketAddr,
+    to_epoch: Option<u64>,
+) -> io::Result<RecursiveCheckpointReply> {
+    let from_epoch = client.verifier().latest_epoch.0;
+    let reply = fetch_recursive_checkpoint(node_addr, from_epoch, to_epoch)?;
+    if !reply.found {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("node has no Suite 0x04 recursive checkpoint from epoch {from_epoch}"),
+        ));
+    }
+    client
+        .advance_with_recursive_checkpoint(&reply.checkpoint_bytes)
+        .map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("SECURITY ALERT: Suite 0x04 recursive checkpoint rejected: {e:?}"),
+            )
+        })?;
+    if client.verifier().latest_state_root != reply.state_root
+        || client.verifier().latest_epoch.0 != reply.to_epoch
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "SECURITY ALERT: RecursiveCheckpoint metadata disagreed with verified STARK proof",
+        ));
+    }
+    Ok(reply)
+}
+
+/// Like [`sync_light_client_via_recursive_checkpoint`] with explicit inner/outer STARK parameters
+/// (still enforcing `xcr_stark` security floors and Layer-0 committee-quorum v2).
+pub fn sync_light_client_via_recursive_checkpoint_with_params(
+    client: &mut xcr_sdk::MobileLightClient,
+    node_addr: SocketAddr,
+    to_epoch: Option<u64>,
+    inner_params: &xcr_stark::StarkParams,
+    outer_params: &xcr_stark::StarkParams,
+) -> io::Result<RecursiveCheckpointReply> {
+    let from_epoch = client.verifier().latest_epoch.0;
+    let reply = fetch_recursive_checkpoint(node_addr, from_epoch, to_epoch)?;
+    if !reply.found {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("node has no Suite 0x04 recursive checkpoint from epoch {from_epoch}"),
+        ));
+    }
+    client
+        .advance_with_recursive_checkpoint_with_params(
+            &reply.checkpoint_bytes,
+            inner_params,
+            outer_params,
+        )
+        .map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("SECURITY ALERT: Suite 0x04 recursive checkpoint rejected: {e:?}"),
+            )
+        })?;
+    if client.verifier().latest_state_root != reply.state_root
+        || client.verifier().latest_epoch.0 != reply.to_epoch
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "SECURITY ALERT: RecursiveCheckpoint metadata disagreed with verified STARK proof",
+        ));
+    }
+    Ok(reply)
+}
+
 /// Queries live node status (`epoch`, `circulating_supply`, `state_root`, etc.) over UDP.
 pub fn cli_get_status(node_addr: SocketAddr) -> io::Result<NodeRpcResponse> {
     rpc_call(node_addr, &NodeRpcRequest::GetStatus, DEFAULT_RPC_TIMEOUT)
@@ -1227,5 +1372,89 @@ mod tests {
         w_ok_thread.join().unwrap();
         w_bad_thread.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recursive_checkpoint_rpc_round_trips_and_rejects_forged_suite_or_payload() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::thread;
+        use xcr_p2p::{ChannelTag, DatagramEndpoint};
+
+        let mut ep = DatagramEndpoint::bind_loopback(0xc503, Duration::from_millis(100)).unwrap();
+        let node_addr = ep.local_addr();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let srv = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((src, pkt)) = ep.recv_packet() else {
+                    continue;
+                };
+                let Some(req) = NodeRpcRequest::decode(&pkt.frame.payload) else {
+                    continue;
+                };
+                let resp = match req {
+                    NodeRpcRequest::GetRecursiveCheckpoint {
+                        from_epoch,
+                        to_epoch,
+                    } => {
+                        if from_epoch == 999 {
+                            NodeRpcResponse::RecursiveCheckpoint {
+                                found: true,
+                                proof_suite_id: 0x01, // non-0x04 suite MUST be rejected!
+                                from_epoch,
+                                to_epoch: to_epoch.unwrap_or(1_000),
+                                state_root: Hash32::from_bytes([0xaa; 32]),
+                                committee_root: Hash32::from_bytes([0xbb; 32]),
+                                checkpoint_bytes: vec![0x01; 64],
+                            }
+                        } else {
+                            NodeRpcResponse::RecursiveCheckpoint {
+                                found: true,
+                                proof_suite_id: xcr_sdk::PROOF_SUITE_RECURSIVE_STARK,
+                                from_epoch,
+                                to_epoch: to_epoch.unwrap_or(525_600_000),
+                                state_root: Hash32::from_bytes([0xaa; 32]),
+                                committee_root: Hash32::from_bytes([0xbb; 32]),
+                                checkpoint_bytes: vec![0xde; 64],
+                            }
+                        }
+                    }
+                    other => panic!("unexpected RPC: {other:?}"),
+                };
+                let _ = ep.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+            }
+        });
+
+        let ok = fetch_recursive_checkpoint(node_addr, 0, Some(525_600_000)).unwrap();
+        assert!(ok.found);
+        assert_eq!(ok.proof_suite_id, xcr_sdk::PROOF_SUITE_RECURSIVE_STARK);
+        assert_eq!(ok.to_epoch, 525_600_000);
+
+        // Non-0x04 suite is rejected immediately on wire decode.
+        let bad_suite = fetch_recursive_checkpoint(node_addr, 999, None).unwrap_err();
+        assert_eq!(bad_suite.kind(), io::ErrorKind::InvalidData);
+
+        // Malformed/forged Suite-0x04 bytes are rejected by MobileLightClient verifier without
+        // mutating the anchored client state.
+        let mut client = xcr_sdk::MobileLightClient::from_recursive_checkpoint_anchor(
+            EpochId(0),
+            Hash32::from_bytes([0x11; 32]),
+            Hash32::from_bytes([0x22; 32]),
+            1,
+        )
+        .expect("valid anchor");
+        let sync_err =
+            sync_light_client_via_recursive_checkpoint(&mut client, node_addr, Some(525_600_000))
+                .unwrap_err();
+        assert_eq!(sync_err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(client.verifier().latest_epoch, EpochId(0));
+        assert_eq!(
+            client.verifier().latest_state_root,
+            Hash32::from_bytes([0x11; 32])
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
     }
 }

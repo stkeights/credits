@@ -145,10 +145,12 @@ pub(super) enum BookLoad {
 
 impl OfflineBook {
     pub(super) fn load(path: &Path, seed: &[u8; 32]) -> BookLoad {
-        match fs::metadata(path) {
-            Err(_) => return BookLoad::Fresh,
-            Ok(m) if m.len() == 0 => return BookLoad::Fresh,
-            Ok(_) => {}
+        if !xcr_sdk::EncryptedSegmentedLog::has_segments(path) {
+            match fs::metadata(path) {
+                Err(_) => return BookLoad::Fresh,
+                Ok(m) if m.len() == 0 => return BookLoad::Fresh,
+                Ok(_) => {}
+            }
         }
         let log = EncryptedActivityLog::load(path, seed);
         let mut entries: Vec<xcr_sdk::history::ActivityEntry> = Vec::new();

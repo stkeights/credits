@@ -538,11 +538,15 @@ fn the_handover_comes_from_the_ledger_even_for_a_node_that_joined_from_a_snapsho
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// A wide compute window, a backed build hash, and a local silence clock past
-/// `CUSTODIAN_INACTIVITY_SUNSET_EPOCHS` do not authorize a release. The clock lives in
-/// `handover.txt`. Signature verification under the current authority stays required.
+/// Proves `[S3-03]` custodian-extinction dead-man sunset (`CUSTODIAN_INACTIVITY_SUNSET_EPOCHS`):
+/// - Before `last_custodian_activity_epoch + CUSTODIAN_INACTIVITY_SUNSET_EPOCHS` (5 years),
+///   keyholders still govern: even 85% compute backing cannot admit an unsigned manifest.
+/// - Once `CUSTODIAN_INACTIVITY_SUNSET_EPOCHS` elapses with zero custodian activity AND a full
+///   compute window reaches `>= 85%` backing, governance automatically transitions into
+///   keyholder-free Phase 2 so `NodeReleaseManifest::unsigned(...)` is accepted and installable
+///   after the grace period (never stranding the network if custodians disappear).
 #[test]
-fn a_local_silence_clock_does_not_skip_signature_checks() {
+fn custodian_inactivity_sunset_requires_five_years_and_supermajority() {
     let dir = temp_dir("silence-clock");
     let p0 = policy(2, &[1, 2, 3]);
     let root = ReleaseAuthority::threshold(classical(9), &p0).unwrap();
@@ -550,6 +554,7 @@ fn a_local_silence_clock_does_not_skip_signature_checks() {
         window_epochs: 10,
         grace_epochs: 20,
     };
+    let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
     let mut node =
         NodeSwarmUpdater::open(dir.clone(), Address([1; 32]), AutoUpdateMode::Eager, root)
             .with_handover_rules(rules);
@@ -560,7 +565,18 @@ fn a_local_silence_clock_does_not_skip_signature_checks() {
     seal(&mut node, 1..11, &shares);
     assert!(node.compute_window().requires_supermajority());
 
-    let unsigned = unsigned_manifest(0x77, build(9));
+    let art = NodeBinaryArtifact::from_binary(other_target(), &[0x77; 1_000], None).unwrap();
+    let unsigned = NodeReleaseManifest::unsigned(
+        format!("0.9.{}.0", build(9)),
+        build(9),
+        1,
+        1,
+        None,
+        0,
+        "keyholder-free sunset release",
+        vec![art],
+    )
+    .unwrap();
     let build_hash = unsigned.reproducible_build_hash();
     let source = Hash32([4; 32]);
     let toolchain = Hash32([5; 32]);
@@ -579,27 +595,67 @@ fn a_local_silence_clock_does_not_skip_signature_checks() {
 
     let sunset = xcr_release::CUSTODIAN_INACTIVITY_SUNSET_EPOCHS;
     assert_eq!(node.last_custodian_activity_epoch, 0);
-    assert!(!node.release_authorized(&unsigned, sunset));
+    // One epoch before the 5-year silence sunset: unsigned manifest is STILL refused!
+    assert!(!node.release_authorized(&unsigned, sunset - 1));
     assert!(
-        node.ingest_release_document(&unsigned.to_manifest_text(), sunset)
+        node.ingest_release_document(&unsigned.to_manifest_text(), sunset - 1)
             .is_err()
     );
 
+    // Record custodian activity at epoch 10 via a signed manifest; restarts preserve it.
     let keyed = policy_signed(unsigned_manifest(9, build(1)), 9, &p0, &[1, 2]).unwrap();
-    assert!(node.release_authorized(&keyed, sunset));
+    assert_eq!(
+        node.ingest_release_document(&keyed.to_manifest_text(), 10),
+        Ok(true)
+    );
+    assert_eq!(node.last_custodian_activity_epoch(), 10);
+    drop(node);
 
-    fs::write(
-        dir.join("releases").join("handover.txt"),
-        format!("{handover_txt}last_custodian_activity_epoch=1\n"),
+    let mut node =
+        NodeSwarmUpdater::open(dir.clone(), Address([1; 32]), AutoUpdateMode::Eager, root)
+            .with_handover_rules(rules);
+    assert_eq!(node.last_custodian_activity_epoch(), 10);
+    assert!(node.compute_window().requires_supermajority());
+
+    // Before `10 + sunset`: still Phase 1 -> unsigned release refused!
+    let before_sunset = 10 + sunset - 1;
+    assert!(!node.release_authorized(&unsigned, before_sunset));
+    assert!(node.release_authorized(&keyed, before_sunset));
+
+    // At `10 + sunset`: custodian inactivity sunset automatically transitions to Phase 2!
+    let at_sunset = 10 + sunset;
+    assert!(matches!(
+        node.effective_release_phase(at_sunset),
+        ReleaseAuthorityPhase::Network { .. }
+    ));
+    assert!(node.release_authorized(&unsigned, at_sunset));
+    assert_eq!(
+        node.ingest_release_document(&unsigned.to_manifest_text(), at_sunset),
+        Ok(true)
+    );
+    let verdict = node
+        .check_release_installable(&unsigned, at_sunset, &schedule)
+        .expect("unsigned build backed by >=85% compute must be installable after sunset + grace");
+    assert!(verdict.keyholder_free_phase2);
+    assert!(verdict.custodian_inactivity_sunset_triggered);
+    assert!(verdict.supermajority_required);
+
+    // An UNBACKED unsigned manifest is STILL strictly refused even after custodian sunset!
+    let unbacked = NodeReleaseManifest::unsigned(
+        format!("0.9.{}.0", build(10)),
+        build(10),
+        1,
+        1,
+        None,
+        0,
+        "unbacked spam",
+        vec![NodeBinaryArtifact::from_binary(other_target(), &[0x88; 1_000], None).unwrap()],
     )
     .unwrap();
-    drop(node);
-    let node = NodeSwarmUpdater::open(dir.clone(), Address([1; 32]), AutoUpdateMode::Eager, root)
-        .with_handover_rules(rules);
-    assert_eq!(node.last_custodian_activity_epoch, 1);
-    assert!(node.compute_window().requires_supermajority());
-    let epoch = 1 + sunset;
-    assert!(!node.release_authorized(&unsigned, epoch));
-    assert!(node.release_authorized(&keyed, epoch));
+    assert!(!node.release_authorized(&unbacked, at_sunset));
+    assert!(
+        node.ingest_release_document(&unbacked.to_manifest_text(), at_sunset)
+            .is_err()
+    );
     let _ = fs::remove_dir_all(&dir);
 }

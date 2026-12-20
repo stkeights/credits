@@ -57,19 +57,120 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use xcr_crypto::{
-    AuthenticatedPeer, HandshakeAuth, HandshakeInit, HandshakeResp, PeerIdentity,
-    ResponderHandshake, SessionCipher,
+    AgilePeerIdentity, AuthenticatedAgilePeer, AuthenticatedPeer, HandshakeAuth, HandshakeAuthV4,
+    HandshakeInit, HandshakeInitV4, HandshakeResp, HandshakeRespV4, PeerIdentity,
+    ResponderHandshake, ResponderHandshakeV4, SessionCipher,
 };
 use xcr_primitives::Hash32;
+use xcr_wire_protocol::p2p::P2pHandshakePacket;
 use xcr_wire_protocol::transport_frame::{handshake_source_bucket, inbound_handshake_init_id};
+
+use crate::kademlia_table::{SubnetBucket, subnet_bucket};
+
+pub use xcr_crypto::{
+    DEFAULT_V4_SUPPORTED_SUITES, HANDSHAKE_VERSION_V4, InitiatorHandshakeV4, KemSuiteId,
+    SUITE_V4_MLKEM768_HYBRID65, SUITE_V4_MLKEM768_SLHDSA256S, SUITE_V4_MLKEM1024_HYBRID87,
+    SUITE_V4_MLKEM1024_SLHDSA256S, VersionedKemEnvelope,
+};
 
 /// Most inbound handshakes waiting for their flight 3 at once (about 1.3 KB each).
 pub const MAX_INBOUND_HANDSHAKES: usize = 1_024;
 /// Most of them from one IP address, whatever its ports.
 pub const MAX_INBOUND_HANDSHAKES_PER_IP: usize = 8;
+/// Most pending V4 inbound handshakes per non-loopback `/24` IPv4 or `/56` IPv6 subnet (`[S3-07]`).
+pub const MAX_INBOUND_HANDSHAKES_PER_SUBNET: usize = 16;
 /// How long an inbound handshake waits for its flight 3. An initiator gives up and starts
 /// again well before this.
 pub const INBOUND_HANDSHAKE_TTL: Duration = Duration::from_secs(3);
+
+/// Wire tags for additive Handshake V4 flights (`16..=19`, strictly disjoint from V3 tags
+/// `3, 5, 6, 7, 8` and retired tags `1, 2, 4`, `[E-04]`).
+pub const HANDSHAKE_V4_TAG_INIT: u8 = 16;
+pub const HANDSHAKE_V4_TAG_RESP: u8 = 17;
+pub const HANDSHAKE_V4_TAG_INITIATOR_AUTH: u8 = 18;
+pub const HANDSHAKE_V4_TAG_RESPONDER_AUTH: u8 = 19;
+
+/// Unencrypted outer Handshake V4 packets (`SLH-DSA-256s` `0x07` + versioned KEMs `ML-KEM-768` /
+/// `ML-KEM-1024`, `[E-04]`), carried on `ChannelTag::P2pHandshake` alongside V3 during negotiation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HandshakePacketV4 {
+    Init {
+        cookie: [u8; 8],
+        init: HandshakeInitV4,
+    },
+    Resp(HandshakeRespV4),
+    InitiatorAuth(HandshakeAuthV4),
+    ResponderAuth(HandshakeAuthV4),
+}
+
+impl HandshakePacketV4 {
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let (tag, raw) = match self {
+            Self::Init { cookie, init } => (
+                HANDSHAKE_V4_TAG_INIT,
+                [&cookie[..], &init.to_bytes()].concat(),
+            ),
+            Self::Resp(resp) => (HANDSHAKE_V4_TAG_RESP, resp.to_bytes()),
+            Self::InitiatorAuth(auth) => (HANDSHAKE_V4_TAG_INITIATOR_AUTH, auth.to_bytes()),
+            Self::ResponderAuth(auth) => (HANDSHAKE_V4_TAG_RESPONDER_AUTH, auth.to_bytes()),
+        };
+        let mut out = Vec::with_capacity(1 + raw.len());
+        out.push(tag);
+        out.extend_from_slice(&raw);
+        out
+    }
+
+    #[must_use]
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let &tag = bytes.first()?;
+        let body = &bytes[1..];
+        match tag {
+            HANDSHAKE_V4_TAG_INIT if body.len() > 8 => Some(Self::Init {
+                cookie: body[..8].try_into().ok()?,
+                init: HandshakeInitV4::from_bytes(&body[8..])?,
+            }),
+            HANDSHAKE_V4_TAG_RESP => Some(Self::Resp(HandshakeRespV4::from_bytes(body)?)),
+            HANDSHAKE_V4_TAG_INITIATOR_AUTH => {
+                Some(Self::InitiatorAuth(HandshakeAuthV4::from_bytes(body)?))
+            }
+            HANDSHAKE_V4_TAG_RESPONDER_AUTH => {
+                Some(Self::ResponderAuth(HandshakeAuthV4::from_bytes(body)?))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Unified handshake packet supporting backwards-compatible V3 and post-lattice agile V4
+/// (`SLH-DSA-256s` + versioned KEMs) on the same `ChannelTag::P2pHandshake` wire channel (`[E-04]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NegotiatedHandshakePacket {
+    V3(P2pHandshakePacket),
+    V4(HandshakePacketV4),
+}
+
+impl NegotiatedHandshakePacket {
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        match self {
+            Self::V3(pkt) => pkt.encode(),
+            Self::V4(pkt) => pkt.encode(),
+        }
+    }
+
+    #[must_use]
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if let Some(v3) = P2pHandshakePacket::decode(bytes) {
+            return Some(Self::V3(v3));
+        }
+        HandshakePacketV4::decode(bytes).map(Self::V4)
+    }
+}
+
+fn inbound_handshake_v4_init_id(init: &HandshakeInitV4) -> Hash32 {
+    xcr_crypto::domain_hash("XCR.NET.INBOUND_HANDSHAKE_V4_ID.V1", &[&init.to_bytes()])
+}
 
 struct Pending {
     state: ResponderHandshake,
@@ -79,10 +180,19 @@ struct Pending {
     started: Instant,
 }
 
-/// The responder's half-finished handshakes, by the address that started them.
+struct PendingV4 {
+    state: ResponderHandshakeV4,
+    init_id: Hash32,
+    resp: HandshakeRespV4,
+    started: Instant,
+}
+
+/// The responder's half-finished handshakes (both V3 and agile V4), by the address that started
+/// them.
 pub struct InboundHandshakes {
     network_id: Hash32,
     pending: HashMap<SocketAddr, Pending>,
+    pending_v4: HashMap<SocketAddr, PendingV4>,
 }
 
 impl InboundHandshakes {
@@ -92,6 +202,7 @@ impl InboundHandshakes {
         Self {
             network_id,
             pending: HashMap::new(),
+            pending_v4: HashMap::new(),
         }
     }
 
@@ -106,9 +217,15 @@ impl InboundHandshakes {
         self.pending.len()
     }
 
+    /// Number of pending agile V4 inbound handshakes awaiting flight 3 (`[E-04]`).
+    #[inline]
+    pub fn len_v4(&self) -> usize {
+        self.pending_v4.len()
+    }
+
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.pending.is_empty()
+        self.pending.is_empty() && self.pending_v4.is_empty()
     }
 
     /// `true` while `src` has a handshake here that is still waiting for its flight 3.
@@ -119,15 +236,32 @@ impl InboundHandshakes {
             .is_some_and(|p| now.saturating_duration_since(p.started) < INBOUND_HANDSHAKE_TTL)
     }
 
-    /// Drops the handshake `src` started, if any.
+    /// `true` while `src` has a V4 agile handshake waiting for its flight 3 (`[E-04]`).
+    pub fn contains_v4(&self, src: &SocketAddr, now: Instant) -> bool {
+        let src = crate::transport::canonical_peer_addr(*src);
+        self.pending_v4
+            .get(&src)
+            .is_some_and(|p| now.saturating_duration_since(p.started) < INBOUND_HANDSHAKE_TTL)
+    }
+
+    /// Drops the handshake `src` started (V3 and/or V4), if any.
     pub fn forget(&mut self, src: &SocketAddr) {
         let src = crate::transport::canonical_peer_addr(*src);
         self.pending.remove(&src);
+        self.pending_v4.remove(&src);
     }
 
-    /// Drops every handshake older than [`INBOUND_HANDSHAKE_TTL`].
+    /// Drops only the V4 handshake `src` started, if any.
+    pub fn forget_v4(&mut self, src: &SocketAddr) {
+        let src = crate::transport::canonical_peer_addr(*src);
+        self.pending_v4.remove(&src);
+    }
+
+    /// Drops every V3 and V4 handshake older than [`INBOUND_HANDSHAKE_TTL`].
     pub fn expire(&mut self, now: Instant) {
         self.pending
+            .retain(|_, p| now.saturating_duration_since(p.started) < INBOUND_HANDSHAKE_TTL);
+        self.pending_v4
             .retain(|_, p| now.saturating_duration_since(p.started) < INBOUND_HANDSHAKE_TTL);
     }
 
@@ -223,6 +357,107 @@ impl InboundHandshakes {
         };
         if let Some(addr) = evict {
             self.pending.remove(&addr);
+        }
+    }
+
+    /// V4 Flight 1 from `src` (`SLH-DSA-256s` + versioned KEM negotiation, `[E-04]`): returns V4
+    /// Flight 2 to send back, or `None` if network/suite/KEM is invalid. Replaying the same V4
+    /// Flight 1 returns the cached Flight 2 without re-running KEM encapsulation.
+    pub fn on_init_v4(
+        &mut self,
+        local: &AgilePeerIdentity,
+        src: SocketAddr,
+        init: &HandshakeInitV4,
+        ephemeral_entropy: &[u8; 32],
+        now: Instant,
+    ) -> Option<HandshakeRespV4> {
+        if init.network_id != self.network_id {
+            return None;
+        }
+        let src = crate::transport::canonical_peer_addr(src);
+        self.expire(now);
+        let init_id = inbound_handshake_v4_init_id(init);
+        if let Some(p) = self.pending_v4.get(&src)
+            && p.init_id == init_id
+        {
+            return Some(p.resp.clone());
+        }
+        let (state, resp) = ResponderHandshakeV4::accept_with_entropy(
+            local,
+            &self.network_id,
+            init,
+            ephemeral_entropy,
+        )?;
+        self.pending_v4.remove(&src);
+        self.make_room_v4(src);
+        self.pending_v4.insert(
+            src,
+            PendingV4 {
+                state,
+                init_id,
+                resp: resp.clone(),
+                started: now,
+            },
+        );
+        Some(resp)
+    }
+
+    /// V4 Flight 3 from `src` (`[E-04]`): verifies key confirmation + agile PQ identity proof
+    /// (including `SLH-DSA-256s` `0x07`), returning `(SessionCipher, HandshakeAuthV4,
+    /// AuthenticatedAgilePeer)`.
+    pub fn on_auth_v4(
+        &mut self,
+        local: &AgilePeerIdentity,
+        src: SocketAddr,
+        auth: &HandshakeAuthV4,
+        now: Instant,
+    ) -> Option<(SessionCipher, HandshakeAuthV4, AuthenticatedAgilePeer)> {
+        let src = crate::transport::canonical_peer_addr(src);
+        if !self.contains_v4(&src, now) {
+            self.pending_v4.remove(&src);
+            return None;
+        }
+        if auth.ciphertext.len() < 100 || auth.ciphertext.len() > HandshakeAuthV4::MAX_WIRE_LEN {
+            return None;
+        }
+        let pending = self.pending_v4.remove(&src)?;
+        pending.state.finish(local, auth).ok()
+    }
+
+    fn make_room_v4(&mut self, src: SocketAddr) {
+        let bucket_key = handshake_source_bucket(src);
+        let from_ip = self
+            .pending_v4
+            .keys()
+            .filter(|a| handshake_source_bucket(**a) == bucket_key)
+            .count();
+        let sb = subnet_bucket(&src.ip());
+        let from_subnet = if sb == SubnetBucket::Loopback {
+            0
+        } else {
+            self.pending_v4
+                .keys()
+                .filter(|a| subnet_bucket(&a.ip()) == sb)
+                .count()
+        };
+        let oldest = |keep: &dyn Fn(&SocketAddr) -> bool| {
+            self.pending_v4
+                .iter()
+                .filter(|(a, _)| keep(a))
+                .min_by_key(|(_, p)| p.started)
+                .map(|(a, _)| *a)
+        };
+        let evict = if from_ip >= MAX_INBOUND_HANDSHAKES_PER_IP {
+            oldest(&|a| handshake_source_bucket(*a) == bucket_key)
+        } else if sb != SubnetBucket::Loopback && from_subnet >= MAX_INBOUND_HANDSHAKES_PER_SUBNET {
+            oldest(&|a| subnet_bucket(&a.ip()) == sb)
+        } else if self.pending_v4.len() >= MAX_INBOUND_HANDSHAKES {
+            oldest(&|_| true)
+        } else {
+            None
+        };
+        if let Some(addr) = evict {
+            self.pending_v4.remove(&addr);
         }
     }
 }
@@ -712,5 +947,148 @@ mod tests {
         let (_, bob_seen) = state.finish(&alice, &auth).unwrap();
         assert_eq!(bob_seen.address(), bob.address());
         assert_eq!(b.reassembler.pending_count(), 0);
+    }
+
+    #[test]
+    fn handshake_v4_slh_dsa_256s_and_ml_kem_1024_roundtrips_over_real_udp_with_v3_compat() {
+        use xcr_crypto::{
+            AgilePeerIdentity, DEFAULT_V4_SUPPORTED_SUITES, InitiatorHandshakeV4, KemSuiteId,
+        };
+
+        let net_id = net();
+        let alice = AgilePeerIdentity::from_slh_dsa_256s_seed([0xa7; 32]);
+        let bob = AgilePeerIdentity::from_slh_dsa_256s_seed([0xb7; 32]);
+        assert_eq!(alice.scheme(), xcr_crypto::SignatureScheme::SlhDsa256s);
+        assert_eq!(bob.scheme(), xcr_crypto::SignatureScheme::SlhDsa256s);
+
+        let timeout = Duration::from_millis(80);
+        let mut ep_a = DatagramEndpoint::bind_loopback(0x4101, timeout).unwrap();
+        let mut ep_b = DatagramEndpoint::bind_loopback(0x4202, timeout).unwrap();
+        let (addr_a, addr_b) = (ep_a.local_addr(), ep_b.local_addr());
+        let mut inbound = InboundHandshakes::new(net_id);
+        let now = Instant::now();
+
+        // Flight 1 (V4, ML-KEM-1024 + X25519 + SHAKE256): > 1,200 B so it fragments and
+        // exercises the full unauthenticated `XQR1` return-routability cookie flow automatically!
+        let (mut init_state, init_v4) = InitiatorHandshakeV4::start_with_entropy(
+            &alice,
+            &net_id,
+            KemSuiteId::X25519MlKem1024Shake256,
+            DEFAULT_V4_SUPPORTED_SUITES,
+            &[0x11; 32],
+        )
+        .expect("start V4 handshake");
+        let f1_wire = NegotiatedHandshakePacket::V4(HandshakePacketV4::Init {
+            cookie: [0u8; 8],
+            init: init_v4,
+        })
+        .encode();
+        ep_a.send_1rtt_raw(addr_b, ChannelTag::P2pHandshake, &f1_wire)
+            .unwrap();
+        // Bob receives the uncookied Flight 1 fragment, drops it, and replies with an `XQR1` cookie.
+        assert!(ep_b.recv_packet().is_err());
+        // Alice receives Bob's `XQR1` cookie and automatically resends stashed Flight 1 WITH cookie!
+        assert!(ep_a.recv_packet().is_err());
+        let (_, pkt1) = ep_b.recv_packet().unwrap();
+        let NegotiatedHandshakePacket::V4(HandshakePacketV4::Init { init: rx_init, .. }) =
+            NegotiatedHandshakePacket::decode(&pkt1.frame.payload).expect("decode V4 flight 1")
+        else {
+            panic!("expected V4 Init");
+        };
+
+        // Flight 2 (V4, Responder accepts and caches reply):
+        let resp_v4 = inbound
+            .on_init_v4(&bob, addr_a, &rx_init, &[0x22; 32], now)
+            .expect("responder accept V4 flight 1");
+        assert_eq!(inbound.len_v4(), 1);
+        assert!(inbound.contains_v4(&addr_a, now));
+        // Replaying the exact same V4 Init returns the cached Flight 2!
+        let resp_v4_cached = inbound
+            .on_init_v4(&bob, addr_a, &rx_init, &[0x99; 32], now)
+            .expect("cached V4 flight 2");
+        assert_eq!(resp_v4_cached.to_bytes(), resp_v4.to_bytes());
+
+        let f2_wire = NegotiatedHandshakePacket::V4(HandshakePacketV4::Resp(resp_v4)).encode();
+        ep_b.send_1rtt_raw(addr_a, ChannelTag::P2pHandshake, &f2_wire)
+            .unwrap();
+        // Alice's `XQF2` from Flight 1 already carried Alice's cookie for Bob, so Bob's Flight 2
+        // crosses UDP immediately without another cookie round-trip!
+        let (_, pkt2) = ep_a.recv_packet().unwrap();
+        let NegotiatedHandshakePacket::V4(HandshakePacketV4::Resp(rx_resp)) =
+            NegotiatedHandshakePacket::decode(&pkt2.frame.payload).expect("decode V4 flight 2")
+        else {
+            panic!("expected V4 Resp");
+        };
+
+        // Flight 3 (V4, ~30 KiB SLH-DSA-256s encrypted AuthV4 fragmented across real UDP!):
+        let auth_init_v4 = init_state
+            .answer(&alice, &rx_resp)
+            .expect("initiator sign SLH-DSA-256s flight 3");
+        let f3_wire =
+            NegotiatedHandshakePacket::V4(HandshakePacketV4::InitiatorAuth(auth_init_v4)).encode();
+        assert!(
+            f3_wire.len() > 28_000,
+            "SLH-DSA-256s AuthV4 should exceed 28 KiB, got {} B",
+            f3_wire.len()
+        );
+        ep_a.send_1rtt_raw(addr_b, ChannelTag::P2pHandshake, &f3_wire)
+            .unwrap();
+        let (_, pkt3) = ep_b.recv_packet().unwrap();
+        let NegotiatedHandshakePacket::V4(HandshakePacketV4::InitiatorAuth(rx_auth_init)) =
+            NegotiatedHandshakePacket::decode(&pkt3.frame.payload).expect("decode V4 flight 3")
+        else {
+            panic!("expected V4 InitiatorAuth");
+        };
+
+        // Flight 4 (V4, Responder verifies Alice's SLH-DSA-256s identity and returns Bob's SLH-DSA-256s proof):
+        let (mut bob_cipher, auth_resp_v4, seen_alice) = inbound
+            .on_auth_v4(&bob, addr_a, &rx_auth_init, now)
+            .expect("responder finish V4 SLH-DSA-256s handshake");
+        assert_eq!(seen_alice.address(), alice.address());
+        assert_eq!(
+            seen_alice.validator_pubkey.scheme,
+            xcr_crypto::SignatureScheme::SlhDsa256s
+        );
+        assert_eq!(inbound.len_v4(), 0);
+
+        let f4_wire =
+            NegotiatedHandshakePacket::V4(HandshakePacketV4::ResponderAuth(auth_resp_v4)).encode();
+        ep_b.send_1rtt_raw(addr_a, ChannelTag::P2pHandshake, &f4_wire)
+            .unwrap();
+        let (_, pkt4) = ep_a.recv_packet().unwrap();
+        let NegotiatedHandshakePacket::V4(HandshakePacketV4::ResponderAuth(rx_auth_resp)) =
+            NegotiatedHandshakePacket::decode(&pkt4.frame.payload).expect("decode V4 flight 4")
+        else {
+            panic!("expected V4 ResponderAuth");
+        };
+
+        let (mut alice_cipher, seen_bob) = init_state
+            .finish(&alice, &rx_auth_resp)
+            .expect("initiator finish V4 SLH-DSA-256s handshake");
+        assert_eq!(seen_bob.address(), bob.address());
+        assert_eq!(
+            seen_bob.validator_pubkey.scheme,
+            xcr_crypto::SignatureScheme::SlhDsa256s
+        );
+
+        // Both sides derived matching session ciphers and exchange encrypted data!
+        let ct = alice_cipher.seal(b"slh-dsa-256s-v4-hello");
+        let pt = bob_cipher.open(&ct).unwrap();
+        assert_eq!(pt, b"slh-dsa-256s-v4-hello");
+
+        // Backwards compatibility: `NegotiatedHandshakePacket::decode` still cleanly decodes V3!
+        let v3_peer = PeerIdentity::from_seed([0x33; 32]);
+        let (_, v3_init) = InitiatorHandshake::start(&v3_peer, &net_id, &[0x44; 32]);
+        let v3_wire = P2pHandshakePacket::Init {
+            cookie: [0u8; 8],
+            init: v3_init,
+        }
+        .encode();
+        assert!(matches!(
+            NegotiatedHandshakePacket::decode(&v3_wire),
+            Some(NegotiatedHandshakePacket::V3(
+                P2pHandshakePacket::Init { .. }
+            ))
+        ));
     }
 }

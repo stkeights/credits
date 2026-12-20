@@ -583,7 +583,7 @@ fn submit_and_await_contract_op(
 fn relay_nodes_earn_verified_forwarding_rewards_within_thermostat_bounds() {
     let relay_active = xcr_ponc::edge_relay_accepted();
     let mut config = Config::new("relay-rewards", 5).with_edge_relay_rewards(relay_active);
-    config.epoch_ms = 3_000;
+    config.epoch_ms = 4_000;
     let net = Testnet::start(config);
     let all = net.all();
     net.wait_for_sealed_epochs(&all, 1, WAIT);
@@ -595,46 +595,54 @@ fn relay_nodes_earn_verified_forwarding_rewards_within_thermostat_bounds() {
     net.wait_for_balance(&alice_addr, xcr(20), &all, WAIT);
     net.wait_for_balance(&bob_addr, xcr(20), &all, WAIT);
 
-    // Send real payments coordinated across multiple nodes over two epochs so nodes collect
-    // verified `RelayAckReceipt`s from >= 2 distinct eligible committee receivers and publish
-    // `EdgeRelay` commitment shares + `RelayReceiptBundle`s. Wait for a fresh epoch boundary
-    // first so each round's payments, acks, and bundle gossip land cleanly before the seal.
+    // Send real payments coordinated across two epochs so designated relay nodes collect verified
+    // `RelayAckReceipt`s across >= 8 distinct packets (> 24 total receipts across 4 committee
+    // receivers so global `packet_digest` deduplication in `score_relay_receipts_with_keys`
+    // credits >= MIN_DISTINCT_RELAY_PEERS_DEVNET distinct receivers under `select_publishable_bundle`),
+    // and publish `EdgeRelay` commitment shares + `RelayReceiptBundle`s. Wait for a fresh epoch
+    // boundary first so each round's payments, acks, and bundle gossip land cleanly before the seal.
     net.wait_for_sealed_epochs(&all, 1, WAIT);
     let fee = Amount::from_bits(100 * MIN_BASE_FEE_BITS);
-    for (round, via_a, via_b) in [(0u8, 0usize, 2usize), (1u8, 3usize, 4usize)] {
-        let r1 = net
-            .pay(
-                &alice,
-                &recipient(&format!("relay-shop-a-{round}")),
-                Amount::from_chips(100).unwrap(),
-                fee,
-                via_a,
-            )
-            .expect("alice payment answered");
-        assert!(
-            matches!(r1, NodeRpcResponse::FastPayReceipt { accepted: true, .. }),
-            "alice payment refused: {r1:?}"
-        );
-        let r2 = net
-            .pay(
-                &bob,
-                &recipient(&format!("relay-shop-b-{round}")),
-                Amount::from_chips(100).unwrap(),
-                fee,
-                via_b,
-            )
-            .expect("bob payment answered");
-        assert!(
-            matches!(r2, NodeRpcResponse::FastPayReceipt { accepted: true, .. }),
-            "bob payment refused: {r2:?}"
-        );
+    const PAIRS_PER_ROUND: u8 = 4;
+    for (round, via_relay) in [(0u8, 0usize), (1u8, 2usize)] {
+        for seq in 0..PAIRS_PER_ROUND {
+            let r1 = net
+                .pay(
+                    &alice,
+                    &recipient(&format!("relay-shop-a-{round}-{seq}")),
+                    Amount::from_chips(100).unwrap(),
+                    fee,
+                    via_relay,
+                )
+                .expect("alice payment answered");
+            assert!(
+                matches!(r1, NodeRpcResponse::FastPayReceipt { accepted: true, .. }),
+                "alice payment refused: {r1:?}"
+            );
+            let r2 = net
+                .pay(
+                    &bob,
+                    &recipient(&format!("relay-shop-b-{round}-{seq}")),
+                    Amount::from_chips(100).unwrap(),
+                    fee,
+                    via_relay,
+                )
+                .expect("bob payment answered");
+            assert!(
+                matches!(r2, NodeRpcResponse::FastPayReceipt { accepted: true, .. }),
+                "bob payment refused: {r2:?}"
+            );
+        }
         net.wait_for_sealed_epochs(&all, 1, WAIT);
     }
 
     // Seal one more epoch and wait until all 5 nodes converge on one exact state root.
     net.wait_for_sealed_epochs(&all, 1, WAIT);
     let agreed = net.wait_for_agreement(&all, WAIT);
-    assert_eq!(agreed.finalized_tx_count, 4);
+    assert_eq!(
+        agreed.finalized_tx_count,
+        2 * u64::from(PAIRS_PER_ROUND) * 2
+    );
 
     // Collect every node's validator address (CPU author) and node.wallet address (EdgeRelay author).
     let mut node_wallet_addrs = Vec::with_capacity(all.len());

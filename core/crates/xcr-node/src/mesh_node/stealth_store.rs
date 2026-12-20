@@ -39,6 +39,8 @@
 //!   `stealth_memos.bin`, and `stealth_directory.bin` binary codecs delegate to
 //!   `xcr_state::disk_formats`; this module retains file I/O, compaction triggers, and RPC paging.
 
+use std::io::{Read, Seek, SeekFrom};
+
 use super::*;
 pub(super) use xcr_state::disk_formats::{
     MAX_STEALTH_CANDIDATES_PER_UTXO, MAX_STEALTH_DIRECTORY, STEALTH_DIRECTORY_FILE,
@@ -51,8 +53,305 @@ use xcr_state::disk_formats::{
     encode_stealth_v3_meta_map, encode_stealth_v3_meta_record_into,
 };
 
+/// Fixed-stride 16-byte compact stealth scan header index (`stealth_headers.idx`, `[S2-CRIT-2]`,
+/// `[S5-E3]`). Record `seq` lives at exact byte offset `seq * 16`, matching `stealth_outputs_v2.bin`
+/// record `seq` at exact byte offset `seq * STEALTH_RECORD_BYTES` (`1,153`).
+pub(super) const STEALTH_HEADERS_INDEX_FILE: &str = "stealth_headers.idx";
+/// Fixed byte size of one `stealth_headers.idx` entry (`CompactStealthHeaderWire::ENCODED_LEN`).
+const STEALTH_HEADER_INDEX_BYTES: usize = xcr_p2p::rpc::CompactStealthHeaderWire::ENCODED_LEN;
+/// Bounded hot in-RAM stealth announcement cache size (`65,536` entries; disk log is unbounded,
+/// `[S2-CRIT-2]`).
+pub(super) const MAX_HOT_STEALTH_CACHE: usize = 65_536;
+
 /// Extra candidate announcements (`#2..=#4`) per `one_time_address`: `(announcement, encrypted_memo)`.
 pub(super) type StealthExtraCandidates = BTreeMap<Address, Vec<(StealthAnnouncement, Vec<u8>)>>;
+/// Decoded stealth announcement record `(one_time_address, ephemeral_pub, view_tag, kem_ct)`.
+pub(super) type StealthAnnouncementRecord = (Address, [u8; 32], u8, Vec<u8>);
+
+#[inline]
+fn encode_compact_header(
+    h: &xcr_p2p::rpc::CompactStealthHeaderWire,
+) -> [u8; STEALTH_HEADER_INDEX_BYTES] {
+    let mut buf = [0u8; STEALTH_HEADER_INDEX_BYTES];
+    buf[0..8].copy_from_slice(&h.seq.to_le_bytes());
+    buf[8] = h.view_tag;
+    buf[9] = h.pq_view_tag;
+    buf[10..14].copy_from_slice(&h.epoch_hint.to_le_bytes());
+    buf[14..16].copy_from_slice(&h.short_digest);
+    buf
+}
+
+#[inline]
+fn decode_compact_header(
+    raw: &[u8; STEALTH_HEADER_INDEX_BYTES],
+) -> xcr_p2p::rpc::CompactStealthHeaderWire {
+    let seq = u64::from_le_bytes(raw[0..8].try_into().unwrap_or([0u8; 8]));
+    let view_tag = raw[8];
+    let pq_view_tag = raw[9];
+    let epoch_hint = u32::from_le_bytes(raw[10..14].try_into().unwrap_or([0u8; 4]));
+    let short_digest = [raw[14], raw[15]];
+    xcr_p2p::rpc::CompactStealthHeaderWire {
+        seq,
+        view_tag,
+        pq_view_tag,
+        epoch_hint,
+        short_digest,
+    }
+}
+
+/// Truncates any partial/torn trailing record on `stealth_outputs_v2.bin` (`[HIGH-3]`), returning
+/// the exact number of clean `STEALTH_RECORD_BYTES` records on disk.
+pub(super) fn truncate_torn_stealth_outputs_tail(data_dir: &Path) -> io::Result<u64> {
+    let path = data_dir.join(STEALTH_OUTPUTS_FILE);
+    let meta = match fs::metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    let raw_len = meta.len();
+    let rec_len = STEALTH_RECORD_BYTES as u64;
+    let records = raw_len / rec_len;
+    let clean_len = records * rec_len;
+    if clean_len < raw_len {
+        let f = fs::OpenOptions::new().write(true).open(&path)?;
+        f.set_len(clean_len)?;
+        f.sync_data()?;
+    }
+    Ok(records)
+}
+
+/// Ensures `stealth_headers.idx` is torn-tail-free and synchronized with `stealth_outputs_v2.bin`
+/// (`[S2-CRIT-2]`, `[HIGH-3]`), returning the total clean record count (`total_seq`).
+pub(super) fn sync_stealth_header_index_with_outputs(
+    data_dir: &Path,
+    default_epoch_hint: u32,
+) -> io::Result<u64> {
+    let output_records = truncate_torn_stealth_outputs_tail(data_dir)?;
+    let idx_path = data_dir.join(STEALTH_HEADERS_INDEX_FILE);
+    let idx_rec_len = STEALTH_HEADER_INDEX_BYTES as u64;
+    let mut idx_records = match fs::metadata(&idx_path) {
+        Ok(m) => {
+            let raw_len = m.len();
+            let recs = raw_len / idx_rec_len;
+            let clean_len = recs * idx_rec_len;
+            if clean_len < raw_len {
+                let f = fs::OpenOptions::new().write(true).open(&idx_path)?;
+                f.set_len(clean_len)?;
+                f.sync_data()?;
+            }
+            recs
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(e),
+    };
+
+    if idx_records > output_records {
+        let f = fs::OpenOptions::new().write(true).open(&idx_path)?;
+        f.set_len(output_records * idx_rec_len)?;
+        f.sync_data()?;
+        return Ok(output_records);
+    }
+    if idx_records == output_records {
+        return Ok(output_records);
+    }
+
+    // Stream missing tail from `stealth_outputs_v2.bin` into `stealth_headers.idx` in 256-record
+    // chunks (O(1) RAM regardless of whether the file holds 100 or 1,000,000,000 records).
+    let mut out_file = fs::File::open(data_dir.join(STEALTH_OUTPUTS_FILE))?;
+    out_file.seek(SeekFrom::Start(idx_records * STEALTH_RECORD_BYTES as u64))?;
+    let mut idx_opts = fs::OpenOptions::new();
+    idx_opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        idx_opts.mode(0o600);
+    }
+    let mut idx_file = idx_opts.open(&idx_path)?;
+    const BATCH_RECS: usize = 256;
+    let mut read_buf = vec![0u8; BATCH_RECS * STEALTH_RECORD_BYTES];
+    let mut idx_buf = Vec::with_capacity(BATCH_RECS * STEALTH_HEADER_INDEX_BYTES);
+    while idx_records < output_records {
+        let want = ((output_records - idx_records) as usize).min(BATCH_RECS);
+        let want_bytes = want * STEALTH_RECORD_BYTES;
+        out_file.read_exact(&mut read_buf[..want_bytes])?;
+        idx_buf.clear();
+        for rec in read_buf[..want_bytes].as_chunks::<STEALTH_RECORD_BYTES>().0 {
+            let short_digest = [rec[0], rec[1]];
+            let view_tag = rec[64];
+            let hdr = xcr_p2p::rpc::CompactStealthHeaderWire {
+                seq: idx_records,
+                view_tag,
+                pq_view_tag: view_tag,
+                epoch_hint: default_epoch_hint,
+                short_digest,
+            };
+            idx_buf.extend_from_slice(&encode_compact_header(&hdr));
+            idx_records += 1;
+        }
+        idx_file.write_all(&idx_buf)?;
+    }
+    idx_file.sync_data()?;
+    Ok(output_records)
+}
+
+/// Disk-indexed stealth announcement log (`stealth_outputs_v2.bin` + 16-byte `stealth_headers.idx`)
+/// supporting billions of stealth outputs over 1,000 years with `O(1)` seek, `O(log N)` birthday
+/// epoch lookup, and zero `32,768` blackout cap (`[S2-CRIT-2]`, `[HIGH-3]`, `[S5-E3]`).
+#[derive(Clone, Debug)]
+pub(super) struct StealthIndexedLog {
+    data_dir: PathBuf,
+    total_seq: u64,
+}
+
+impl StealthIndexedLog {
+    pub(super) fn open(data_dir: &Path, active_epoch: EpochId) -> io::Result<Self> {
+        let epoch_hint = active_epoch.0.min(u64::from(u32::MAX)) as u32;
+        let total_seq = sync_stealth_header_index_with_outputs(data_dir, epoch_hint)?;
+        Ok(Self {
+            data_dir: data_dir.to_path_buf(),
+            total_seq,
+        })
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn total_seq(&self) -> u64 {
+        self.total_seq
+    }
+
+    /// Appends one validated stealth announcement to `stealth_outputs_v2.bin` and its 16-byte
+    /// compact scan header to `stealth_headers.idx`, returning its monotonic sequence number `seq`.
+    pub(super) fn append_record(
+        &mut self,
+        one_time_address: &Address,
+        ephemeral_pub: &[u8; 32],
+        view_tag: u8,
+        kem_ciphertext: &[u8],
+        pq_view_tag: u8,
+        epoch_hint: u32,
+    ) -> io::Result<u64> {
+        // Catch up any out-of-band appends (e.g., estate splits writing directly via
+        // `xcr_ledger_executor::append_stealth_announcement`) so seq numbers stay strictly aligned.
+        self.total_seq = sync_stealth_header_index_with_outputs(&self.data_dir, epoch_hint)?;
+        xcr_ledger_executor::append_stealth_announcement_nosync(
+            &self.data_dir,
+            one_time_address,
+            ephemeral_pub,
+            view_tag,
+            kem_ciphertext,
+        )?;
+        let seq = self.total_seq;
+        let hdr = xcr_p2p::rpc::CompactStealthHeaderWire {
+            seq,
+            view_tag,
+            pq_view_tag,
+            epoch_hint,
+            short_digest: [one_time_address.0[0], one_time_address.0[1]],
+        };
+        let idx_path = self.data_dir.join(STEALTH_HEADERS_INDEX_FILE);
+        let mut opts = fs::OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut idx_file = opts.open(&idx_path)?;
+        idx_file.write_all(&encode_compact_header(&hdr))?;
+        self.total_seq = seq.saturating_add(1);
+        Ok(seq)
+    }
+
+    /// Reads a page of compact 16-byte stealth headers directly from `stealth_headers.idx`
+    /// (`GetStealthHeadersSince`, tag 248 -> 151, `[S5-E3]`).
+    pub(super) fn headers_since(
+        &mut self,
+        since_seq: u64,
+        limit: u32,
+        birthday_epoch: Option<u64>,
+        active_epoch: EpochId,
+    ) -> io::Result<(Vec<xcr_p2p::rpc::CompactStealthHeaderWire>, u64, u64, bool)> {
+        let epoch_hint = active_epoch.0.min(u64::from(u32::MAX)) as u32;
+        self.total_seq = sync_stealth_header_index_with_outputs(&self.data_dir, epoch_hint)?;
+        let total = self.total_seq;
+        let cap = (limit as usize).clamp(1, xcr_p2p::rpc::MAX_STEALTH_HEADERS_PER_PAGE);
+        if total == 0 || since_seq >= total {
+            return Ok((Vec::new(), total, total, false));
+        }
+
+        let mut f = fs::File::open(self.data_dir.join(STEALTH_HEADERS_INDEX_FILE))?;
+        let mut start_seq = since_seq;
+        if let Some(b_epoch) = birthday_epoch
+            && start_seq == 0
+        {
+            let target = b_epoch.min(u64::from(u32::MAX)) as u32;
+            let mut lo = 0u64;
+            let mut hi = total;
+            let mut raw = [0u8; STEALTH_HEADER_INDEX_BYTES];
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                f.seek(SeekFrom::Start(mid * STEALTH_HEADER_INDEX_BYTES as u64))?;
+                f.read_exact(&mut raw)?;
+                let hdr = decode_compact_header(&raw);
+                if hdr.epoch_hint < target {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            start_seq = lo;
+        }
+        if start_seq >= total {
+            return Ok((Vec::new(), total, total, false));
+        }
+
+        let take = ((total - start_seq) as usize).min(cap);
+        let mut buf = vec![0u8; take * STEALTH_HEADER_INDEX_BYTES];
+        f.seek(SeekFrom::Start(
+            start_seq * STEALTH_HEADER_INDEX_BYTES as u64,
+        ))?;
+        f.read_exact(&mut buf)?;
+        let mut headers = Vec::with_capacity(take);
+        for chunk in buf.as_chunks::<STEALTH_HEADER_INDEX_BYTES>().0 {
+            headers.push(decode_compact_header(chunk));
+        }
+        let next_seq = start_seq.saturating_add(take as u64);
+        let has_more = next_seq < total;
+        Ok((headers, next_seq, total, has_more))
+    }
+
+    /// Decoded stealth announcement tuple `(one_time_address, ephemeral_pub, view_tag, kem_ct)`.
+    pub(super) fn read_announcement_by_seq(
+        &self,
+        seq: u64,
+    ) -> io::Result<Option<StealthAnnouncementRecord>> {
+        let path = self.data_dir.join(STEALTH_OUTPUTS_FILE);
+        let mut f = match fs::File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let len = f.metadata()?.len();
+        let Some(offset) = seq.checked_mul(STEALTH_RECORD_BYTES as u64) else {
+            return Ok(None);
+        };
+        if offset.saturating_add(STEALTH_RECORD_BYTES as u64) > len {
+            return Ok(None);
+        }
+        f.seek(SeekFrom::Start(offset))?;
+        let mut rec = [0u8; STEALTH_RECORD_BYTES];
+        f.read_exact(&mut rec)?;
+        let mut addr = [0u8; 32];
+        addr.copy_from_slice(&rec[..32]);
+        let mut eph = [0u8; 32];
+        eph.copy_from_slice(&rec[32..64]);
+        let view_tag = rec[64];
+        let kem_ct = rec[65..].to_vec();
+        if !xcr_ledger_executor::is_valid_stealth_announcement(&eph, &kem_ct) {
+            return Ok(None);
+        }
+        Ok(Some((Address::from_bytes(addr), eph, view_tag, kem_ct)))
+    }
+}
 
 /// Paginated unclaimed V3 stealth outputs emitting `(one_time_address, amount, ephemeral_pub,
 /// view_tag, encrypted_memo, kem_ciphertext, janus_tag, out_ciphertext)` for all `1..=4`
@@ -184,44 +483,84 @@ pub(super) fn load_stealth_announcements_with_extras(
     BTreeMap<Address, StealthAnnouncement>,
     StealthExtraCandidates,
 ) {
+    load_stealth_announcements_hot_filtered(data_dir, |_| true)
+}
+
+/// Loads up to [`MAX_HOT_STEALTH_CACHE`] (`65,536`) **newest** matching stealth announcements from
+/// `stealth_outputs_v2.bin` by scanning backwards in bounded chunks so restarts NEVER wipe recent
+/// live outputs by filling RAM with the oldest 32,768 spent entries (`[S2-CRIT-2]`).
+pub(super) fn load_stealth_announcements_hot_filtered(
+    data_dir: &Path,
+    mut keep_addr: impl FnMut(&Address) -> bool,
+) -> (
+    BTreeMap<Address, StealthAnnouncement>,
+    StealthExtraCandidates,
+) {
     let mut map: BTreeMap<Address, StealthAnnouncement> = BTreeMap::new();
     let mut extras: StealthExtraCandidates = BTreeMap::new();
-    let path = data_dir.join(STEALTH_OUTPUTS_FILE);
-    let Ok(raw) = fs::read(&path) else {
+    let Ok(records) = truncate_torn_stealth_outputs_tail(data_dir) else {
         return (map, extras);
     };
-    let clean_len = (raw.len() / STEALTH_RECORD_BYTES) * STEALTH_RECORD_BYTES;
-    if clean_len < raw.len()
-        && let Ok(f) = fs::OpenOptions::new().write(true).open(&path)
-    {
-        let _ = f.set_len(clean_len as u64);
-        let _ = f.sync_all();
+    if records == 0 {
+        return (map, extras);
     }
-    for rec in raw[..clean_len].as_chunks::<STEALTH_RECORD_BYTES>().0 {
-        let mut addr_bytes = [0u8; 32];
-        addr_bytes.copy_from_slice(&rec[..32]);
-        let mut eph = [0u8; 32];
-        eph.copy_from_slice(&rec[32..64]);
-        let vt = rec[64];
-        let ct = rec[65..].to_vec();
-        if !xcr_ledger_executor::is_valid_stealth_announcement(&eph, &ct) {
-            continue;
+    let path = data_dir.join(STEALTH_OUTPUTS_FILE);
+    let Ok(mut f) = fs::File::open(&path) else {
+        return (map, extras);
+    };
+    const CHUNK_RECS: usize = 256;
+    let mut buf = vec![0u8; CHUNK_RECS * STEALTH_RECORD_BYTES];
+    let mut remaining = records;
+    while remaining > 0 {
+        let take = (remaining as usize).min(CHUNK_RECS);
+        let start_rec = remaining - take as u64;
+        let bytes = take * STEALTH_RECORD_BYTES;
+        if f.seek(SeekFrom::Start(start_rec * STEALTH_RECORD_BYTES as u64))
+            .is_err()
+            || f.read_exact(&mut buf[..bytes]).is_err()
+        {
+            break;
         }
-        let addr = Address::from_bytes(addr_bytes);
-        if let Some(first) = map.get(&addr) {
-            if first.0 == eph && first.1 == vt && first.2 == ct {
+        // Scan newest-to-oldest within each chunk so the hot cache always retains the freshest
+        // live outputs even across billions of historical outputs.
+        for rec in buf[..bytes]
+            .as_chunks::<STEALTH_RECORD_BYTES>()
+            .0
+            .iter()
+            .rev()
+        {
+            let mut addr_bytes = [0u8; 32];
+            addr_bytes.copy_from_slice(&rec[..32]);
+            let addr = Address::from_bytes(addr_bytes);
+            if !keep_addr(&addr) {
                 continue;
             }
-            let list = extras.entry(addr).or_default();
-            if list.len() < MAX_STEALTH_CANDIDATES_PER_UTXO - 1
-                && !list
-                    .iter()
-                    .any(|((e, v, c), _)| *e == eph && *v == vt && *c == ct)
-            {
-                list.push(((eph, vt, ct), Vec::new()));
+            let mut eph = [0u8; 32];
+            eph.copy_from_slice(&rec[32..64]);
+            let vt = rec[64];
+            let ct = rec[65..].to_vec();
+            if !xcr_ledger_executor::is_valid_stealth_announcement(&eph, &ct) {
+                continue;
             }
-        } else if map.len() < 32_768 {
-            map.insert(addr, (eph, vt, ct));
+            if let Some(first) = map.get(&addr) {
+                if first.0 == eph && first.1 == vt && first.2 == ct {
+                    continue;
+                }
+                let list = extras.entry(addr).or_default();
+                if list.len() < MAX_STEALTH_CANDIDATES_PER_UTXO - 1
+                    && !list
+                        .iter()
+                        .any(|((e, v, c), _)| *e == eph && *v == vt && *c == ct)
+                {
+                    list.push(((eph, vt, ct), Vec::new()));
+                }
+            } else if map.len() < MAX_HOT_STEALTH_CACHE {
+                map.insert(addr, (eph, vt, ct));
+            }
+        }
+        remaining = start_rec;
+        if map.len() >= MAX_HOT_STEALTH_CACHE {
+            break;
         }
     }
     (map, extras)
@@ -303,13 +642,14 @@ pub(crate) fn accept_stealth_address_ordered(
     Some((id, true))
 }
 
-/// Flushes pending writes on `stealth_outputs_v2.bin`, `stealth_memos.bin`, and
-/// `stealth_directory.bin` once per batch interval instead of per packet (`NODE-03`, `NODE-17`).
+/// Flushes pending writes on `stealth_outputs_v2.bin`, `stealth_headers.idx`, `stealth_memos.bin`,
+/// `stealth_v3_meta.bin`, and `stealth_directory.bin` (`NODE-03`, `NODE-17`, `[HIGH-3]`).
 pub(super) fn sync_stealth_files(data_dir: &Path) {
     if let Err(err) = xcr_ledger_executor::sync_stealth_announcements_file(data_dir) {
         eprintln!("[stealth] failed to sync stealth announcements file: {err}");
     }
     for name in [
+        STEALTH_HEADERS_INDEX_FILE,
         STEALTH_DIRECTORY_FILE,
         STEALTH_MEMOS_FILE,
         STEALTH_V3_META_FILE,
@@ -320,17 +660,52 @@ pub(super) fn sync_stealth_files(data_dir: &Path) {
     }
 }
 
+/// Computes the exact clean byte prefix of `stealth_memos.bin` before any torn frame (`[HIGH-3]`).
+fn stealth_memos_clean_len(raw: &[u8]) -> usize {
+    let mut pos = 0usize;
+    while pos + STEALTH_MEMO_HEADER_BYTES <= raw.len() {
+        let len = raw[pos + 32] as usize;
+        let next = pos + STEALTH_MEMO_HEADER_BYTES + len;
+        if len > xcr_crypto::MAX_SEALED_STEALTH_MEMO_BYTES || next > raw.len() {
+            break;
+        }
+        pos = next;
+    }
+    pos
+}
+
+/// Computes the exact clean byte prefix of `stealth_v3_meta.bin` before any torn frame (`[HIGH-3]`).
+fn stealth_v3_meta_clean_len(raw: &[u8]) -> usize {
+    let mut pos = 0usize;
+    while pos + STEALTH_V3_META_HEADER_BYTES <= raw.len() {
+        let out_len = u16::from_le_bytes([raw[pos + 80], raw[pos + 81]]) as usize;
+        let next = pos + STEALTH_V3_META_HEADER_BYTES + out_len;
+        if out_len > xcr_crypto::MAX_STEALTH_OUT_CIPHERTEXT_BYTES || next > raw.len() {
+            break;
+        }
+        pos = next;
+    }
+    pos
+}
+
 pub(super) fn load_stealth_memos(data_dir: &Path) -> BTreeMap<Address, Vec<u8>> {
     let path = data_dir.join(STEALTH_MEMOS_FILE);
     let Ok(raw) = fs::read(&path) else {
         return BTreeMap::new();
     };
-    let map = decode_stealth_memos_bytes(&raw);
+    let clean_len = stealth_memos_clean_len(&raw);
+    if clean_len < raw.len()
+        && let Ok(f) = fs::OpenOptions::new().write(true).open(&path)
+    {
+        let _ = f.set_len(clean_len as u64);
+        let _ = f.sync_data();
+    }
+    let map = decode_stealth_memos_bytes(&raw[..clean_len]);
     let live_bytes: usize = map
         .values()
         .map(|v| STEALTH_MEMO_HEADER_BYTES + v.len())
         .sum();
-    if raw.len() > live_bytes.saturating_mul(2) && !map.is_empty() {
+    if clean_len > live_bytes.saturating_mul(2) && !map.is_empty() {
         compact_stealth_memos(data_dir, &map);
     }
     map
@@ -370,12 +745,19 @@ pub(super) fn load_stealth_v3_meta(data_dir: &Path) -> StealthV3Meta {
     let Ok(raw) = fs::read(&path) else {
         return StealthV3Meta::new();
     };
-    let map = decode_stealth_v3_meta_bytes(&raw);
+    let clean_len = stealth_v3_meta_clean_len(&raw);
+    if clean_len < raw.len()
+        && let Ok(f) = fs::OpenOptions::new().write(true).open(&path)
+    {
+        let _ = f.set_len(clean_len as u64);
+        let _ = f.sync_data();
+    }
+    let map = decode_stealth_v3_meta_bytes(&raw[..clean_len]);
     let live_bytes: usize = map
         .values()
         .map(|(_, ct)| STEALTH_V3_META_HEADER_BYTES + ct.len())
         .sum();
-    if raw.len() > live_bytes.saturating_mul(2) && !map.is_empty() {
+    if clean_len > live_bytes.saturating_mul(2) && !map.is_empty() {
         compact_stealth_v3_meta(data_dir, &map);
     }
     map

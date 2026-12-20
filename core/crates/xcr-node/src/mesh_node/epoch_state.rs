@@ -97,13 +97,7 @@ impl EpochStateSnapshot {
                 active_epoch: self.active_epoch,
                 active_epoch_seed: self.active_epoch_seed,
                 endurance_balance: self.endurance_balance,
-                unsettled_fee_bits: i64::try_from(self.unsettled_fee_bits).unwrap_or(
-                    if self.unsettled_fee_bits < 0 {
-                        i64::MIN
-                    } else {
-                        i64::MAX
-                    },
-                ),
+                unsettled_fee_bits: self.unsettled_fee_bits,
             },
             &mut out,
         );
@@ -165,7 +159,7 @@ impl EpochStateSnapshot {
             active_epoch: hdr.active_epoch,
             active_epoch_seed: hdr.active_epoch_seed,
             endurance_balance: hdr.endurance_balance,
-            unsettled_fee_bits: i128::from(hdr.unsettled_fee_bits),
+            unsettled_fee_bits: hdr.unsettled_fee_bits,
             members,
             bundles,
         })

@@ -35,6 +35,7 @@
 //! Commands about a node or the chain: status, light verification, supply, shutdown and the
 //! Mainnet genesis unlock.
 
+use std::fs;
 use std::process;
 
 use xcr_cli::{
@@ -42,25 +43,28 @@ use xcr_cli::{
     cli_verify_light_balance,
 };
 use xcr_p2p::NodeRpcResponse;
+use xcr_primitives::{EpochId, Hash32};
 
 use crate::{CliOpts, clean_term, fail};
 
 /// `xcr-cli status`.
 pub(crate) fn cmd_status(opts: &CliOpts) {
-    let CliOpts { node_addr, .. } = opts.clone();
-    match cli_get_telemetry(node_addr) {
-        Ok(NodeRpcResponse::NetworkTelemetry {
-            epoch,
-            circulating_supply,
-            total_burned,
-            finalized_tx_count,
-            state_root,
-            validator_address,
-            connected_peers,
-            active_miners,
-            peers_seen_24h,
-        }) => {
-            println!("Node              : {node_addr} ({validator_address})");
+    match opts.call_with_failover(cli_get_telemetry) {
+        Ok((
+            peer,
+            NodeRpcResponse::NetworkTelemetry {
+                epoch,
+                circulating_supply,
+                total_burned,
+                finalized_tx_count,
+                state_root,
+                validator_address,
+                connected_peers,
+                active_miners,
+                peers_seen_24h,
+            },
+        )) => {
+            println!("Node              : {peer} ({validator_address})");
             println!("Epoch             : {}", epoch.0);
             println!(
                 "Circulating Supply: {}",
@@ -74,15 +78,18 @@ pub(crate) fn cmd_status(opts: &CliOpts) {
             );
             println!("WAL State Root    : {state_root}");
         }
-        Ok(NodeRpcResponse::Status {
-            epoch,
-            circulating_supply,
-            total_burned,
-            finalized_tx_count,
-            state_root,
-            validator_address,
-        }) => {
-            println!("Node              : {node_addr} ({validator_address})");
+        Ok((
+            peer,
+            NodeRpcResponse::Status {
+                epoch,
+                circulating_supply,
+                total_burned,
+                finalized_tx_count,
+                state_root,
+                validator_address,
+            },
+        )) => {
+            println!("Node              : {peer} ({validator_address})");
             println!("Epoch             : {}", epoch.0);
             println!(
                 "Circulating Supply: {}",
@@ -92,19 +99,14 @@ pub(crate) fn cmd_status(opts: &CliOpts) {
             println!("Finalized Txs     : {finalized_tx_count}");
             println!("WAL State Root    : {state_root}");
         }
-        Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
+        Ok((_, other)) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
         Err(e) => fail(&format!("status RPC failed: {e}")),
     };
 }
 
 /// `xcr-cli light-verify`.
 pub(crate) fn cmd_light_verify(opts: &CliOpts) {
-    let CliOpts {
-        node_addr,
-        wallet_path,
-        ..
-    } = opts.clone();
-    match cli_verify_light_balance(&wallet_path, node_addr) {
+    match opts.call_rpc(|peer| cli_verify_light_balance(&opts.wallet_path, peer)) {
         Ok((addr, balance, nonce, proof_bytes, auth_root)) => {
             println!("Light-Verified Addr: {addr}");
             println!("Verified Balance   : {}", balance.format_symbolic());
@@ -114,6 +116,195 @@ pub(crate) fn cmd_light_verify(opts: &CliOpts) {
         }
         Err(e) => fail(&format!("light-verify failed: {e}")),
     };
+}
+
+/// Persisted Suite `0x04` light-client checkpoint anchor (`--checkpoint-file`, `[S5-E6]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LightSyncAnchor {
+    pub epoch: u64,
+    pub state_root: Hash32,
+    pub committee_root: Hash32,
+    pub min_quorum: u128,
+}
+
+pub(crate) fn parse_light_sync_anchor_text(text: &str) -> Result<LightSyncAnchor, String> {
+    let mut epoch: Option<u64> = None;
+    let mut state_root: Option<Hash32> = None;
+    let mut committee_root: Option<Hash32> = None;
+    let mut min_quorum: u128 = 1;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            return Err(format!("malformed anchor line `{line}`"));
+        };
+        let key = k.trim();
+        let val = v.trim();
+        match key {
+            "epoch" => {
+                epoch = Some(
+                    val.parse::<u64>()
+                        .map_err(|_| format!("invalid anchor epoch `{val}`"))?,
+                );
+            }
+            "state_root" => {
+                let bytes = xcr_sdk::hex_decode_array::<32>(val)
+                    .ok_or_else(|| format!("invalid 64-hex state_root `{val}`"))?;
+                state_root = Some(Hash32::from_bytes(bytes));
+            }
+            "committee_root" => {
+                let bytes = xcr_sdk::hex_decode_array::<32>(val)
+                    .ok_or_else(|| format!("invalid 64-hex committee_root `{val}`"))?;
+                committee_root = Some(Hash32::from_bytes(bytes));
+            }
+            "min_quorum" => {
+                min_quorum = val
+                    .parse::<u128>()
+                    .map_err(|_| format!("invalid anchor min_quorum `{val}`"))?;
+            }
+            other => return Err(format!("unknown anchor key `{other}`")),
+        }
+    }
+    Ok(LightSyncAnchor {
+        epoch: epoch.unwrap_or(0),
+        state_root: state_root.unwrap_or(Hash32::ZERO),
+        committee_root: committee_root
+            .ok_or_else(|| String::from("checkpoint anchor missing `committee_root=<64-hex>`"))?,
+        min_quorum: min_quorum.max(1),
+    })
+}
+
+pub(crate) fn format_light_sync_anchor_text(anchor: &LightSyncAnchor) -> String {
+    format!(
+        "epoch={}\nstate_root={}\ncommittee_root={}\nmin_quorum={}\n",
+        anchor.epoch, anchor.state_root, anchor.committee_root, anchor.min_quorum
+    )
+}
+
+pub(crate) fn build_light_sync_client(
+    opts: &CliOpts,
+    file_anchor: Option<LightSyncAnchor>,
+) -> Result<(xcr_sdk::MobileLightClient, u128), String> {
+    let min_quorum = if opts.min_quorum > 1 {
+        opts.min_quorum
+    } else {
+        file_anchor.map_or(opts.min_quorum, |a| a.min_quorum)
+    }
+    .max(1);
+
+    let committee_override = if !opts.committee_root_hex.trim().is_empty() {
+        let bytes = xcr_sdk::hex_decode_array::<32>(opts.committee_root_hex.trim())
+            .ok_or_else(|| String::from("--committee-root must be 64 hex characters"))?;
+        Some(Hash32::from_bytes(bytes))
+    } else {
+        file_anchor.map(|a| a.committee_root)
+    };
+
+    let state_override = if !opts.state_root_hex.trim().is_empty() {
+        let bytes = xcr_sdk::hex_decode_array::<32>(opts.state_root_hex.trim())
+            .ok_or_else(|| String::from("--state-root must be 64 hex characters"))?;
+        Some(Hash32::from_bytes(bytes))
+    } else {
+        file_anchor.map(|a| a.state_root)
+    };
+
+    let from_epoch = opts
+        .from_epoch
+        .or_else(|| file_anchor.map(|a| a.epoch))
+        .unwrap_or(0);
+
+    let client = if let Some(committee_root) = committee_override {
+        xcr_sdk::MobileLightClient::from_recursive_checkpoint_anchor(
+            EpochId(from_epoch),
+            state_override.unwrap_or(Hash32::ZERO),
+            committee_root,
+            min_quorum,
+        )
+        .map_err(|e| format!("invalid light-sync anchor: {e:?}"))?
+    } else {
+        let mut client = xcr_sdk::MobileLightClient::for_network(xcr_cli::cli_network(), None)
+            .map_err(|e| format!("failed to initialize MobileLightClient: {e:?}"))?;
+        if from_epoch > 0 || state_override.is_some() {
+            return Err(String::from(
+                "--from-epoch / --state-root requires --committee-root <64-hex> or --checkpoint-file <PATH>",
+            ));
+        }
+        client.latest_epoch = EpochId(from_epoch);
+        client
+    };
+    Ok((client, min_quorum))
+}
+
+/// `xcr-cli light-sync [--checkpoint-file <PATH>] [--from-epoch N] [--to-epoch N]
+/// [--committee-root <64-hex>] [--state-root <64-hex>] [--min-quorum N]`:
+/// verifies a Suite `0x04` recursive STARK epoch checkpoint (`GetRecursiveCheckpoint`, `[S5-E6]`)
+/// in `O(1)` (`< 100 KiB`) across arbitrary epoch spans.
+pub(crate) fn cmd_light_sync(opts: &CliOpts) {
+    let file_anchor = if let Some(ref cp_path) = opts.checkpoint_file
+        && cp_path.exists()
+    {
+        let text = fs::read_to_string(cp_path).unwrap_or_else(|e| {
+            fail(&format!(
+                "light-sync failed reading {}: {e}",
+                cp_path.display()
+            ))
+        });
+        Some(
+            parse_light_sync_anchor_text(&text)
+                .unwrap_or_else(|e| fail(&format!("light-sync invalid anchor file: {e}"))),
+        )
+    } else {
+        None
+    };
+
+    let (mut client, min_quorum) = build_light_sync_client(opts, file_anchor)
+        .unwrap_or_else(|e| fail(&format!("light-sync failed: {e}")));
+
+    match opts.call_rpc(|peer| {
+        xcr_cli::node_rpc::sync_light_client_via_recursive_checkpoint(
+            &mut client,
+            peer,
+            opts.to_epoch,
+        )
+    }) {
+        Ok(reply) => {
+            println!(
+                "Suite 0x{:02x} Recursive Sync : VERIFIED",
+                reply.proof_suite_id
+            );
+            println!(
+                "Verified Epoch Span     : {} -> {}",
+                reply.from_epoch, reply.to_epoch
+            );
+            println!("Authenticated State Root: {}", reply.state_root);
+            println!("Committee Root          : {}", reply.committee_root);
+            println!(
+                "Checkpoint Proof Size   : {} bytes (O(1) recursive STARK)",
+                reply.checkpoint_bytes.len()
+            );
+            if let Some(ref cp_path) = opts.checkpoint_file {
+                let updated = LightSyncAnchor {
+                    epoch: reply.to_epoch,
+                    state_root: reply.state_root,
+                    committee_root: reply.committee_root,
+                    min_quorum,
+                };
+                if let Err(e) = xcr_secrets::write_owner_only_file(
+                    cp_path,
+                    format_light_sync_anchor_text(&updated).as_bytes(),
+                ) {
+                    fail(&format!(
+                        "light-sync verified checkpoint, but failed saving {}: {e}",
+                        cp_path.display()
+                    ));
+                }
+                println!("Saved Checkpoint Anchor : {}", cp_path.display());
+            }
+        }
+        Err(e) => fail(&format!("light-sync failed: {e}")),
+    }
 }
 
 /// `xcr-cli shutdown`.
@@ -131,8 +322,7 @@ pub(crate) fn cmd_shutdown(opts: &CliOpts) {
 
 /// `xcr-cli supply-check`.
 pub(crate) fn cmd_supply_check(opts: &CliOpts) {
-    let CliOpts { node_addr, .. } = opts.clone();
-    match cli_supply_check(node_addr) {
+    match opts.call_rpc(cli_supply_check) {
         Ok(NodeRpcResponse::SupplyAndContractsSummary {
             accounts_total,
             stealth_utxos_total,
@@ -238,5 +428,26 @@ pub(crate) fn cmd_unlock_genesis_headers(opts: &CliOpts) {
         }
         Ok(other) => fail(&format!("unexpected reply: {other:?}")),
         Err(e) => fail(&format!("unlock-genesis-headers failed: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn light_sync_anchor_text_round_trips_and_validates_fields() {
+        let anchor = LightSyncAnchor {
+            epoch: 525_600,
+            state_root: Hash32::from_bytes([0xab; 32]),
+            committee_root: Hash32::from_bytes([0xcd; 32]),
+            min_quorum: 7,
+        };
+        let encoded = format_light_sync_anchor_text(&anchor);
+        let decoded = parse_light_sync_anchor_text(&encoded).unwrap();
+        assert_eq!(decoded, anchor);
+
+        assert!(parse_light_sync_anchor_text("epoch=10\nstate_root=00\n").is_err());
+        assert!(parse_light_sync_anchor_text("epoch=abc\n").is_err());
     }
 }

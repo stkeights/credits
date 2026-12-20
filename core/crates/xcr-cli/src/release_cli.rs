@@ -60,15 +60,18 @@ use std::io;
 use std::path::Path;
 use xcr_wallet::WalletFile;
 
-use xcr_crypto::{MultisigPolicy, PublicKey};
+use xcr_crypto::{MultisigPolicy, PublicKey, SignatureScheme};
 use xcr_primitives::Hash32;
+use xcr_sdk::release_authority::{
+    derive_agile_release_keypair, derive_slh_dsa_256s_release_keypair,
+};
 use xcr_sdk::{
     DesktopUpdateManifest, MAX_RELEASE_POLICY_THRESHOLD, MultisigShare, NodeReleaseManifest,
     OFFICIAL_RELEASE_CLASSICAL_PUBKEY_HEX, ReleaseArchiveManifest, ReleaseAuthority,
     ReleasePolicyRotation, derive_hybrid_release_keypair, policy_from_uri, policy_to_uri,
 };
 
-use xcr_wallet::load_master_seed;
+use xcr_wallet::load_master_seed_zeroizing;
 
 pub(crate) fn invalid_input(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg.into())
@@ -80,9 +83,8 @@ fn refused(msg: impl Into<String>) -> io::Error {
 
 /// Loads the release wallet at `wallet_path`, refusing one made by an earlier build.
 pub fn load_release_seed(wallet_path: &xcr_wallet::WalletFile) -> io::Result<[u8; 32]> {
-    let mut seed = load_master_seed(wallet_path)?;
-    if !xcr_sdk::is_current_seed(&seed) {
-        xcr_sdk::wipe_bytes(&mut seed);
+    let seed = load_master_seed_zeroizing(wallet_path)?;
+    if !xcr_sdk::is_current_seed(seed.as_bytes()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
@@ -91,16 +93,33 @@ pub fn load_release_seed(wallet_path: &xcr_wallet::WalletFile) -> io::Result<[u8
             ),
         ));
     }
-    Ok(seed)
+    Ok(*seed.as_bytes())
 }
 
-/// The authority of the release wallet at `wallet_path` signing on its own. Its
-/// `authority_key_hex` is also this wallet's member key in a `k`-of-`n` policy.
+/// The authority of the release wallet at `wallet_path` signing on its own (`Hybrid65` default).
+/// Its `authority_key_hex` is also this wallet's member key in a `k`-of-`n` policy.
 pub fn cli_release_authority(wallet_path: &WalletFile) -> io::Result<ReleaseAuthority> {
     let mut seed = load_release_seed(wallet_path)?;
     let auth = ReleaseAuthority::single_signer(&seed);
     xcr_sdk::wipe_bytes(&mut seed);
     Ok(auth)
+}
+
+/// The authority of the release wallet at `wallet_path` signing under an agile post-quantum
+/// `scheme` (including NIST Level-5 post-lattice **`SLH-DSA-256s` (`0x07`)**, `HybridMlDsa87`,
+/// `SlhDsa`, or `HybridSchnorr25519MlDsa65`).
+pub fn cli_release_authority_with_scheme(
+    wallet_path: &WalletFile,
+    scheme: SignatureScheme,
+) -> io::Result<ReleaseAuthority> {
+    let mut seed = load_release_seed(wallet_path)?;
+    let auth = ReleaseAuthority::single_signer_with_scheme(&seed, scheme).ok_or_else(|| {
+        invalid_input(format!(
+            "unsupported release authority signature scheme {scheme:?}"
+        ))
+    });
+    xcr_sdk::wipe_bytes(&mut seed);
+    auth
 }
 
 /// The authority a manifest is checked against: the official one, or the one named by
@@ -118,7 +137,7 @@ pub fn release_authority_from_args(
         (None, None) => Ok(ReleaseAuthority::official()),
         (Some(c), Some(q)) => ReleaseAuthority::from_hex(c, q).ok_or_else(|| {
             invalid_input(
-                "--pubkey must be 64 hex and --authority 66 hex (04 or 05, then the key commitment)",
+                "--pubkey must be 64 hex and --authority 66 hex (04, 05, 06, 07, or 08, then the key commitment)",
             )
         }),
         _ => Err(invalid_input(
@@ -129,8 +148,17 @@ pub fn release_authority_from_args(
 
 fn parse_member_key(hex66: &str) -> Option<PublicKey> {
     let raw = xcr_sdk::hex::hex_decode_array::<33>(hex66.trim())?;
-    (raw[0] == xcr_crypto::SignatureScheme::HybridSchnorr25519MlDsa65 as u8).then(|| PublicKey {
-        scheme: xcr_crypto::SignatureScheme::HybridSchnorr25519MlDsa65,
+    let scheme = match raw[0] {
+        x if x == SignatureScheme::HybridSchnorr25519MlDsa65 as u8 => {
+            SignatureScheme::HybridSchnorr25519MlDsa65
+        }
+        x if x == SignatureScheme::HybridMlDsa87 as u8 => SignatureScheme::HybridMlDsa87,
+        x if x == SignatureScheme::SlhDsa as u8 => SignatureScheme::SlhDsa,
+        x if x == SignatureScheme::SlhDsa256s as u8 => SignatureScheme::SlhDsa256s,
+        _ => return None,
+    };
+    Some(PublicKey {
+        scheme,
         merkle_root: Hash32(raw[1..].try_into().expect("33 - 1 bytes")),
     })
 }
@@ -248,7 +276,7 @@ fn canonical_member_key(hex: &str) -> io::Result<String> {
     let hex = hex.trim().to_ascii_lowercase();
     if parse_member_key(&hex).is_none() {
         return Err(invalid_input(
-            "a key custodian authentication key is 66 hex characters and starts with 04",
+            "a key custodian authentication key is 66 hex characters starting with 04, 06, 07, or 08",
         ));
     }
     Ok(hex)
@@ -328,7 +356,13 @@ pub fn cli_release_policy_rotation_with_seed(
                 "release signing seed was made by an earlier build and its key can be guessed",
             ));
         }
-        if !rotation.sign_as_single_signer(seed) {
+        let signed = match previous.quantum_safe_key().scheme {
+            SignatureScheme::HybridSchnorr25519MlDsa65 => rotation.sign_as_single_signer(seed),
+            SignatureScheme::SlhDsa256s => rotation.sign_as_single_signer_slh_dsa_256s(seed),
+            other => derive_agile_release_keypair(seed, other)
+                .is_some_and(|(mut kp, _)| rotation.sign_as_single_signer_with_keypair(&mut kp)),
+        };
+        if !signed {
             return Err(refused(
                 "the current authority is a single key, and the signing key does not match it",
             ));
@@ -503,7 +537,22 @@ pub fn cli_release_cosign_with_seed(
         ));
     }
     let digest = manifest.signing_digest(&authority);
-    let (mut member, _) = derive_hybrid_release_keypair(seed);
+    let mut member = [
+        SignatureScheme::HybridSchnorr25519MlDsa65,
+        SignatureScheme::SlhDsa256s,
+        SignatureScheme::HybridMlDsa87,
+        SignatureScheme::SlhDsa,
+    ]
+    .into_iter()
+    .find_map(|scheme| {
+        let (kp, _) = match scheme {
+            SignatureScheme::HybridSchnorr25519MlDsa65 => derive_hybrid_release_keypair(seed),
+            SignatureScheme::SlhDsa256s => derive_slh_dsa_256s_release_keypair(seed),
+            other => derive_agile_release_keypair(seed, other)?,
+        };
+        policy.members().contains(&kp.public_key()).then_some(kp)
+    })
+    .ok_or_else(|| refused("this key is not a member of the release policy"))?;
     let (member_index, signature) = policy
         .sign_share(&mut member, digest.as_bytes())
         .ok_or_else(|| refused("this key is not a member of the release policy"))?;
@@ -616,5 +665,42 @@ mod custodian_key_tests {
         assert!(custodian_member_list(CustodianKeyAction::Create, &current, "ab", "").is_err());
         let eight = list(&[1, 2, 3, 4, 5, 6, 7, 8]);
         assert!(custodian_member_list(CustodianKeyAction::Create, &eight, &key(9), "").is_err());
+    }
+
+    #[test]
+    fn slh_dsa_256s_release_authority_policy_and_rotation_round_trip() {
+        let seed_a = xcr_sdk::new_master_seed();
+        let seed_b = xcr_sdk::new_master_seed();
+        let auth_a = ReleaseAuthority::single_signer_slh_dsa_256s(&seed_a);
+        let auth_b = ReleaseAuthority::single_signer_slh_dsa_256s(&seed_b);
+        assert!(auth_a.authority_key_hex().starts_with("08"));
+        assert!(auth_b.authority_key_hex().starts_with("08"));
+
+        let members = format!(
+            "{},{}",
+            auth_a.authority_key_hex(),
+            auth_b.authority_key_hex()
+        );
+        let (policy_uri, threshold_auth) =
+            cli_release_policy(2, &members, Some(&auth_a.classical_pubkey_hex())).unwrap();
+        assert!(policy_uri.starts_with("xcrmsig1_"));
+        assert!(threshold_auth.is_threshold());
+
+        let replaces = format!(
+            "{}:{}",
+            auth_a.classical_pubkey_hex(),
+            auth_a.authority_key_hex()
+        );
+        let rot_text = cli_release_policy_rotation_with_seed(
+            &replaces,
+            2,
+            &members,
+            Some(&auth_a.classical_pubkey_hex()),
+            "upgrade single founder to 2-of-2 SLH-DSA-256s",
+            Some(&seed_a),
+        )
+        .unwrap();
+        let rot = ReleasePolicyRotation::from_text(&rot_text).unwrap();
+        assert!(rot.verify());
     }
 }

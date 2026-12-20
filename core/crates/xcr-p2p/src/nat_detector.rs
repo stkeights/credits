@@ -39,7 +39,7 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use crate::kademlia_table::network_range;
+use crate::kademlia_table::{SubnetBucket, is_public_ip, subnet_bucket};
 
 /// Detected home/cloud router NAT mapping behavior learned from remote STUN-style peer reflections.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,8 +61,8 @@ pub enum NatTopology {
 /// Maximum distinct reporter peer observations retained by [`NatDetector`].
 pub const MAX_NAT_OBSERVATIONS: usize = 64;
 
-/// Minimum number of distinct IPv4 `/16` or IPv6 `/32` reporter subnets that must agree before
-/// [`NatDetector`] commits to an observed external mapping (`M-2`).
+/// Minimum number of distinct IPv4 `/24` or IPv6 `/56` reporter subnets that must agree before
+/// [`NatDetector`] commits to an observed external mapping (`M-2`, `[S3-12]`).
 pub const NAT_QUORUM_MIN_PEERS: usize = 3;
 
 /// Rolling time window during which STUN-style peer reflections remain valid (`10` minutes).
@@ -75,14 +75,15 @@ struct NatObservation {
 }
 
 /// Tracks STUN-style `observed_addr` reflections returned in `Pong` frames from distinct peers,
-/// requiring multi-peer subnet-diverse quorum (`>= 3` distinct `/16` IPv4 or `/32` IPv6 reporter
-/// ranges agreeing within [`NAT_OBSERVATION_WINDOW`]) so a single malicious peer or `/16` Sybil
-/// cluster can never poison our external address classification (`M-2`).
+/// requiring multi-peer subnet-diverse quorum (`>= 3` distinct `/24` IPv4 or `/56` IPv6 reporter
+/// ranges agreeing within [`NAT_OBSERVATION_WINDOW`]) so a single malicious peer or `/24` Sybil
+/// cluster can never poison our external address classification (`M-2`, `[S3-12]`).
 #[derive(Clone, Debug)]
 pub struct NatDetector {
     local_bind: SocketAddr,
     observations: BTreeMap<SocketAddr, NatObservation>,
     order: Vec<SocketAddr>,
+    inbound_reachability_verified: bool,
 }
 
 impl NatDetector {
@@ -94,6 +95,37 @@ impl NatDetector {
             local_bind,
             observations: BTreeMap::new(),
             order: Vec::new(),
+            inbound_reachability_verified: false,
+        }
+    }
+
+    /// Records the result of an unsolicited inbound reachability check (`[S3-01]` public-reachability
+    /// gate for Mainline DHT announcements so the ~85% NATted nodes never pollute the DHT).
+    #[inline]
+    pub fn record_inbound_reachability(&mut self, verified: bool) {
+        self.inbound_reachability_verified = verified;
+    }
+
+    /// Returns `true` iff this node passed inbound reachability verification AND its quorum NAT
+    /// classification confirms a publicly routable external endpoint (`PublicDirect` or open
+    /// `EndpointIndependentCone`), gating Mainline DHT `announce_peer` (`[S3-01]`).
+    #[must_use]
+    pub fn is_publicly_reachable(&self) -> bool {
+        self.is_publicly_reachable_at(Instant::now())
+    }
+
+    /// Deterministic-clock version of [`Self::is_publicly_reachable`].
+    #[must_use]
+    pub fn is_publicly_reachable_at(&self, now: Instant) -> bool {
+        if !self.inbound_reachability_verified {
+            return false;
+        }
+        match self.classify_at(now) {
+            NatTopology::PublicDirect(addr) => addr.port() != 0 && is_public_ip(&addr.ip()),
+            NatTopology::EndpointIndependentCone {
+                external_mapped, ..
+            } => external_mapped.port() != 0 && is_public_ip(&external_mapped.ip()),
+            NatTopology::Unknown | NatTopology::SymmetricNatRelayRequired { .. } => false,
         }
     }
 
@@ -156,11 +188,11 @@ impl NatDetector {
     }
 
     /// Classifies NAT topology from fresh observations within [`NAT_OBSERVATION_WINDOW`], granting
-    /// at most one vote per distinct IPv4 `/16` or IPv6 `/32` reporter network range (`M-2`).
+    /// at most one vote per distinct IPv4 `/24` or IPv6 `/56` reporter subnet (`M-2`, `[S3-12]`).
     pub fn classify_at(&self, now: Instant) -> NatTopology {
-        // Each distinct `/16` (IPv4) or `/32` (IPv6) reporter subnet casts at most ONE vote
+        // Each distinct `/24` (IPv4) or `/56` (IPv6) reporter subnet casts at most ONE vote
         // (its most recent fresh observation, following `self.order` chronological sequence).
-        let mut per_subnet: BTreeMap<[u8; 5], (SocketAddr, usize)> = BTreeMap::new();
+        let mut per_subnet: BTreeMap<SubnetBucket, (SocketAddr, usize)> = BTreeMap::new();
         for (seq, reporter) in self.order.iter().enumerate() {
             let Some(obs) = self.observations.get(reporter) else {
                 continue;
@@ -168,7 +200,7 @@ impl NatDetector {
             if now.saturating_duration_since(obs.recorded_at) > NAT_OBSERVATION_WINDOW {
                 continue;
             }
-            let range = network_range(&reporter.ip());
+            let range = subnet_bucket(&reporter.ip());
             per_subnet.insert(range, (obs.observed_external, seq));
         }
 
@@ -336,32 +368,36 @@ mod tests {
     }
 
     #[test]
-    fn nat_detector_enforces_ipv6_slash32_quorum() {
+    fn nat_detector_enforces_ipv6_slash56_quorum() {
         let bind: SocketAddr = "[fd00::10]:9400".parse().unwrap();
-        let mapped: SocketAddr = "[2001:db8:cafe::1]:54321".parse().unwrap();
+        let mapped: SocketAddr = "[2001:4860:cafe::1]:54321".parse().unwrap();
         let mut det = NatDetector::new(bind);
 
-        // Two peers in the same IPv6 /32 count as only 1 subnet vote.
+        // Two peers in the same IPv6 /56 (`2001:4860:4860:0100::/56`) count as only 1 subnet vote.
         assert_eq!(
-            det.record_observation("[2001:4860:1::1]:9500".parse().unwrap(), mapped),
+            det.record_observation("[2001:4860:4860:0101::1]:9500".parse().unwrap(), mapped),
             NatTopology::Unknown
         );
         assert_eq!(
-            det.record_observation("[2001:4860:2::1]:9500".parse().unwrap(), mapped),
+            det.record_observation("[2001:4860:4860:01ff::2]:9500".parse().unwrap(), mapped),
             NatTopology::Unknown
         );
-        // Second distinct /32 -> still 2 < 3.
+        // Second distinct /56 -> still 2 < 3.
         assert_eq!(
-            det.record_observation("[2606:4700:1::1]:9500".parse().unwrap(), mapped),
+            det.record_observation("[2001:4860:4860:0200::1]:9500".parse().unwrap(), mapped),
             NatTopology::Unknown
         );
-        // Third distinct /32 -> quorum achieved!
+        // Third distinct /56 -> quorum achieved (without ISP /32 collateral DoS)!
         assert_eq!(
-            det.record_observation("[2620:fe::9]:9500".parse().unwrap(), mapped),
+            det.record_observation("[2001:4860:4860:0300::9]:9500".parse().unwrap(), mapped),
             NatTopology::EndpointIndependentCone {
                 local_bind: bind,
                 external_mapped: mapped,
             }
         );
+        // Public reachability gate stays false until inbound reachability probe passes!
+        assert!(!det.is_publicly_reachable());
+        det.record_inbound_reachability(true);
+        assert!(det.is_publicly_reachable());
     }
 }

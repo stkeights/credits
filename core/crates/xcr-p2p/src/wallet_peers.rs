@@ -53,7 +53,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::kademlia_table::{is_public_ip, network_range, varied_sample};
+use crate::kademlia_table::{is_public_ip, subnet_bucket, varied_sample};
 use crate::rpc::{NodeRpcRequest, NodeRpcResponse, rpc_call};
 use crate::{ChannelTag, DatagramEndpoint};
 
@@ -250,10 +250,10 @@ impl PeerBook {
     }
 
     fn in_range(&self, addr: &SocketAddr) -> usize {
-        let range = network_range(&addr.ip());
+        let range = subnet_bucket(&addr.ip());
         self.peers
             .iter()
-            .filter(|p| p.source != PeerSource::BuiltIn && network_range(&p.addr.ip()) == range)
+            .filter(|p| p.source != PeerSource::BuiltIn && subnet_bucket(&p.addr.ip()) == range)
             .count()
     }
 
@@ -279,7 +279,7 @@ impl PeerBook {
     pub fn second_opinion(&self, than: SocketAddr, entropy: &[u8; 32]) -> Option<SocketAddr> {
         let source_of = |a: SocketAddr| self.peers.iter().find(|p| p.addr == a).map(|p| p.source);
         let than_source = source_of(than);
-        let than_range = network_range(&than.ip());
+        let than_range = subnet_bucket(&than.ip());
         let others: Vec<&WalletPeer> = self
             .usable()
             .filter(|p| p.addr != than && p.addr != than_source_addr(than_source))
@@ -288,7 +288,7 @@ impl PeerBook {
             .iter()
             .filter(|p| {
                 Some(p.source) != than_source
-                    && (!is_public_ip(&p.addr.ip()) || network_range(&p.addr.ip()) != than_range)
+                    && (!is_public_ip(&p.addr.ip()) || subnet_bucket(&p.addr.ip()) != than_range)
             })
             .map(|p| p.addr)
             .collect();
@@ -632,17 +632,49 @@ pub fn resolve_bootstrap_specs_bounded(
     dns_resolved
 }
 
-/// Default UDP ports probed via LAN broadcast (`255.255.255.255`) for `network`.
+/// Default UDP ports probed via LAN broadcast (`255.255.255.255`) for `network` (`[CRIT-2]`).
 ///
-/// Mainnet (`9500, 9502, 9504`) and TestnetBeta (`9501, 9503, 9505`) use disjoint port sets so
-/// LAN discovery broadcasts never cross-talk across networks, and all are distinct from the
-/// multicast `XCL1` beacon port [`crate::LAN_RENDEZVOUS_PORT`] (`9509`).
+/// Mainnet probes BOTH `9500` and `9501` (matching `xcr-console`'s default Mainnet bind `9501`
+/// and standalone Mainnet nodes on `9500`, plus `9502`/`9504`), while TestnetBeta probes
+/// `9501, 9503, 9505`. All are distinct from the multicast `XCL1`/`XCL2` beacon port
+/// [`crate::LAN_RENDEZVOUS_PORT`] (`9509`), and cross-network isolation is cryptographically
+/// enforced by `network_id` and `Hello::chain_id_hash`.
 pub fn network_lan_discovery_ports(network: xcr_consensus::NetworkProfile) -> &'static [u16] {
     match network {
-        xcr_consensus::NetworkProfile::Mainnet => &[9500, 9502, 9504],
+        xcr_consensus::NetworkProfile::Mainnet => &[9500, 9501, 9502, 9504],
         xcr_consensus::NetworkProfile::TestnetBeta => &[9501, 9503, 9505],
         xcr_consensus::NetworkProfile::LocalDevnet => &[],
     }
+}
+
+/// Returns the LAN discovery port list for `network`, appending `active_local_port` (when nonzero
+/// and distinct from [`crate::LAN_RENDEZVOUS_PORT`]) so nodes bound to a fallback or custom local
+/// port also discover and respond cleanly on the LAN (`[CRIT-2]`).
+#[must_use]
+pub fn network_lan_discovery_ports_with_local(
+    network: xcr_consensus::NetworkProfile,
+    active_local_port: Option<u16>,
+) -> Vec<u16> {
+    let mut ports = network_lan_discovery_ports(network).to_vec();
+    if let Some(p) = active_local_port
+        && p != 0
+        && p != crate::LAN_RENDEZVOUS_PORT
+        && !ports.contains(&p)
+    {
+        ports.push(p);
+    }
+    ports
+}
+
+/// Convenience wrapper around [`find_nearby_nodes`] probing both the canonical ports for
+/// `network` (including Mainnet `9500` & `9501`) and `active_local_port` (`[CRIT-2]`).
+pub fn find_nearby_nodes_for_network(
+    network: xcr_consensus::NetworkProfile,
+    active_local_port: Option<u16>,
+    wait: Duration,
+) -> Vec<SocketAddr> {
+    let ports = network_lan_discovery_ports_with_local(network, active_local_port);
+    find_nearby_nodes(&ports, wait)
 }
 
 /// Discovers peers for `network` without any hardcoded Credits seed servers or Credits DNS domains:
@@ -861,14 +893,24 @@ mod tests {
         let main_ports = network_lan_discovery_ports(xcr_consensus::NetworkProfile::Mainnet);
         let test_ports = network_lan_discovery_ports(xcr_consensus::NetworkProfile::TestnetBeta);
 
-        // Mainnet and TestnetBeta LAN broadcast port sets are disjoint and don't collide with 9509.
-        assert!(main_ports.iter().all(|p| !test_ports.contains(p)));
+        // Mainnet covers BOTH 9500 and 9501 (`[CRIT-2]` default `xcr-console` Mainnet port), and
+        // neither network collides with the multicast beacon port 9509.
+        assert!(main_ports.contains(&9500));
+        assert!(main_ports.contains(&9501));
         assert!(!main_ports.contains(&crate::LAN_RENDEZVOUS_PORT));
         assert!(!test_ports.contains(&crate::LAN_RENDEZVOUS_PORT));
+        let with_custom = network_lan_discovery_ports_with_local(
+            xcr_consensus::NetworkProfile::Mainnet,
+            Some(9507),
+        );
+        assert!(with_custom.contains(&9500));
+        assert!(with_custom.contains(&9501));
+        assert!(with_custom.contains(&9507));
 
         // RFC 1918 / link-local / loopback sources on a probed port are accepted.
         for ok in [
             "192.168.1.20:9500",
+            "192.168.1.21:9501",
             "10.0.0.15:9502",
             "172.16.4.9:9504",
             "169.254.12.34:9500",
@@ -886,7 +928,7 @@ mod tests {
             "1.1.1.1:9500",
             "203.0.113.5:9500",
             "100.64.0.1:9500",
-            "192.168.1.20:9501", // Testnet port when probing Mainnet
+            "192.168.1.20:9503", // Unprobed Testnet-only port when probing Mainnet
             "192.168.1.20:0",
         ] {
             assert!(

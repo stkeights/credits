@@ -168,7 +168,7 @@ fn incomplete_reassemblies_are_bounded_and_expire() {
     }
     assert_eq!(r.pending_count(), MAX_PENDING_PER_PEER);
     // Many senders together are capped at MAX_PENDING_REASSEMBLIES.
-    for port in 2..200u16 {
+    for port in 2..(MAX_PENDING_REASSEMBLIES as u16 + 200) {
         let f = fragment_packet(1, FragmentCookies::default(), &[0u8; 3_000]).unwrap();
         r.absorb(addr(port), false, &f[0], now);
     }
@@ -278,8 +278,8 @@ fn spoofed_xqf1_flood_from_200_random_ips_cannot_evict_established_peer_40kb_pac
     assert!(peer_b.recv_packet().is_err());
     assert_eq!(peer_b.reassembler.known_pending.len(), 1);
 
-    // 3. Flood 200 spoofed `XQF2` fragments from 200 distinct random IPs while `peer_a`'s
-    // 40 KB packet is still half-assembled in flight:
+    // 3. Flood 200 spoofed `XQF2` fragments from 200 distinct random IPs inside a single `/24`
+    // while `peer_a`'s 40 KB packet is still half-assembled in flight:
     let now = Instant::now();
     let spoof_frags =
         fragment_packet(0xdead_0001, FragmentCookies::default(), &[0xaa; 8_000]).unwrap();
@@ -293,9 +293,10 @@ fn spoofed_xqf1_flood_from_200_random_ips_cannot_evict_established_peer_40kb_pac
                 .is_none()
         );
     }
+    // Single `/24` flood is strictly capped at `MAX_UNKNOWN_REASSEMBLIES_PER_SUBNET` (`[S3-07]`).
     assert_eq!(
         peer_b.reassembler.unknown_pending.len(),
-        MAX_UNKNOWN_PEER_REASSEMBLIES
+        MAX_UNKNOWN_REASSEMBLIES_PER_SUBNET
     );
     // `peer_a`'s half-assembled 40 KB packet in `known_pending` was NEVER evicted!
     assert_eq!(peer_b.reassembler.known_pending.len(), 1);
@@ -448,7 +449,12 @@ fn hostile_datagrams_never_panic() {
         let src = senders[*i % senders.len()];
         let mut r = reassembler.borrow_mut();
         let out = r.absorb(src, i.is_multiple_of(2), d, now);
-        assert!(r.pending_count() <= MAX_KNOWN_PEER_REASSEMBLIES + MAX_UNKNOWN_PEER_REASSEMBLIES);
+        assert!(
+            r.pending_count()
+                <= MAX_COMMITTEE_REASSEMBLIES
+                    + MAX_KNOWN_PEER_REASSEMBLIES
+                    + MAX_UNKNOWN_PEER_REASSEMBLIES
+        );
         assert!(
             out.as_ref()
                 .is_none_or(|p| p.len() <= MAX_FRAGMENTED_PACKET_BYTES)
@@ -961,11 +967,15 @@ fn preauth_cookie_flood_cannot_allocate_in_peers_or_evict_established_sessions_c
         assert!(ep.is_known_peer(&p), "established peer {p} was evicted");
     }
     assert!(
-        ep.preauth_cookies.len() <= MAX_PREAUTH_COOKIES,
-        "preauth_cookies exceeded cap: {}",
-        ep.preauth_cookies.len()
+        ep.inbound_preauth_cookie_count() <= MAX_PREAUTH_COOKIES,
+        "inbound_preauth_cookies exceeded cap: {}",
+        ep.inbound_preauth_cookie_count()
     );
-    assert_eq!(ep.preauth_cookies.len(), MAX_PREAUTH_COOKIES);
+    assert_eq!(
+        ep.outbound_preauth_cookie_count(),
+        0,
+        "inbound XQR1 flood must never touch outbound_preauth_cookies"
+    );
 
     // Most recent unauthenticated sender still has its cookie readable via `peer_cookie`.
     let last_src = SocketAddr::from((
@@ -1114,4 +1124,163 @@ fn reassembler_supports_2048_active_sessions_fairly_within_32mib_budget_h2() {
         "quiet single-assembly peer must be spared while noisy 8-assembly peer is evicted"
     );
     assert!(r.total_unknown_bytes() <= MAX_UNKNOWN_REASSEMBLY_BYTES);
+}
+
+#[test]
+fn sybil_1536_fragment_flood_cannot_evict_committee_reassembly_or_4mib_slh_dsa_seal() {
+    let mut r = Reassembler::default();
+    let now = Instant::now();
+
+    // 1. A committee validator begins transmitting a large SLH-DSA-256s committee seal (3.2 MiB,
+    // exercising the widened 4 MiB `MAX_FRAGMENTED_PACKET_BYTES` budget, `[S3-07]`).
+    let committee_peer = SocketAddr::from(([198, 51, 100, 1], 9501));
+    let big_seal: Vec<u8> = (0..3_200_000usize)
+        .map(|i| ((i.wrapping_mul(31).wrapping_add(7)) & 0xff) as u8)
+        .collect();
+    let committee_frags = fragment_packet(0x5ea1_0001, FragmentCookies::default(), &big_seal)
+        .expect("3.2 MiB SLH-DSA-256s seal fits within 4 MiB reassembly limit");
+    let mid = committee_frags.len() / 2;
+    for f in &committee_frags[..mid] {
+        assert!(
+            r.absorb_tiered(committee_peer, ReassemblyTier::Committee, f, now)
+                .is_none()
+        );
+    }
+    assert_eq!(r.pending_committee_count(), 1);
+
+    // 2. Simultaneously, 1,536 authenticated Sybils each send ~22 KiB of incomplete fragments
+    // (~33.8 MiB total, exceeding the 16 MiB `Established` pool) PLUS 512 unauthenticated
+    // attackers across distinct `/24`s flood the `Unauthenticated` pool.
+    let sybil_payload = vec![0xdd; 22_000];
+    let sybil_frags = fragment_packet(0xbad_0001, FragmentCookies::default(), &sybil_payload)
+        .expect("22 KiB sybil fragments");
+    for s in 0..1_536u16 {
+        let sybil = SocketAddr::from(([10, (s >> 8) as u8, (s & 0xff) as u8, 42], 9501));
+        for f in &sybil_frags[..sybil_frags.len() - 1] {
+            assert!(
+                r.absorb_tiered(sybil, ReassemblyTier::Established, f, now)
+                    .is_none()
+            );
+        }
+    }
+    let unauth_frags =
+        fragment_packet(0xbad_0002, FragmentCookies::default(), &[0xee; 8_000]).unwrap();
+    for u in 0..512u16 {
+        let attacker = SocketAddr::from(([45, (u >> 8) as u8 + 1, (u & 0xff) as u8, 9], 30_000));
+        assert!(
+            r.absorb_tiered(
+                attacker,
+                ReassemblyTier::Unauthenticated,
+                &unauth_frags[0],
+                now
+            )
+            .is_none()
+        );
+    }
+
+    // Established and Unauthenticated pools stayed strictly within their isolated byte caps,
+    // and ZERO Committee assemblies were evicted!
+    assert!(r.total_known_bytes() <= MAX_KNOWN_REASSEMBLY_BYTES);
+    assert!(r.total_unknown_bytes() <= MAX_UNKNOWN_REASSEMBLY_BYTES);
+    assert_eq!(r.pending_committee_count(), 1);
+    assert!(r.total_committee_bytes() <= MAX_COMMITTEE_REASSEMBLY_BYTES);
+
+    // 3. Deliver the remaining fragments of the 3.2 MiB committee seal — it reassembles bit-for-bit!
+    for f in &committee_frags[mid..committee_frags.len() - 1] {
+        assert!(
+            r.absorb_tiered(committee_peer, ReassemblyTier::Committee, f, now)
+                .is_none()
+        );
+    }
+    let rebuilt = r
+        .absorb_tiered(
+            committee_peer,
+            ReassemblyTier::Committee,
+            committee_frags.last().unwrap(),
+            now,
+        )
+        .expect("3.2 MiB SLH-DSA-256s committee seal must complete untouched by 1,536-Sybil flood");
+    assert_eq!(rebuilt, big_seal);
+    assert_eq!(r.pending_committee_count(), 0);
+}
+
+#[test]
+fn unknown_pending_65_attacker_ips_cannot_block_legitimate_handshakes() {
+    let mut r = Reassembler::default();
+    let now = Instant::now();
+    let attack_frags = fragment_packet(0x6500, FragmentCookies::default(), &[0xaa; 6_000]).unwrap();
+
+    // Attack A: 65 distinct attacker IPs from 65 distinct `/24`s flood incomplete handshakes.
+    // Under the legacy `MAX_UNKNOWN_PEER_REASSEMBLIES = 64` kill switch, 65 IPs completely saturated
+    // the pool and blocked legitimate handshakes. With `1,024` capacity + per-subnet cap (`4` per
+    // `/24`), all 65 fit easily with massive headroom, AND even a 2,000-IP botnet flood across
+    // distinct `/24`s cannot lock out an honest handshake!
+    for i in 0..65u8 {
+        let attacker = SocketAddr::from(([198, 51, i, 10], 40_000));
+        assert!(r.absorb(attacker, false, &attack_frags[0], now).is_none());
+    }
+    assert_eq!(r.unknown_pending.len(), 65);
+
+    // Attack B: Another attacker floods 200 IPs inside ONE `/24` — capped at 4 slots!
+    for host in 1..=200u8 {
+        let same_sub = SocketAddr::from(([203, 0, 113, host], 41_000));
+        assert!(r.absorb(same_sub, false, &attack_frags[0], now).is_none());
+    }
+    assert_eq!(
+        r.unknown_pending.len(),
+        65 + MAX_UNKNOWN_REASSEMBLIES_PER_SUBNET
+    );
+
+    // Honest peer from a fresh `/24` completes a ~30 KiB SLH-DSA-256s-sized handshake flight!
+    let honest = SocketAddr::from(([192, 0, 2, 77], 9501));
+    let honest_handshake: Vec<u8> = (0..30_000usize).map(|i| (i % 241) as u8).collect();
+    let honest_frags =
+        fragment_packet(0x7777, FragmentCookies::default(), &honest_handshake).unwrap();
+    for f in &honest_frags[..honest_frags.len() - 1] {
+        assert!(r.absorb(honest, false, f, now).is_none());
+    }
+    let completed = r
+        .absorb(honest, false, honest_frags.last().unwrap(), now)
+        .expect("honest handshake must complete despite 65-IP + /24 flood");
+    assert_eq!(completed, honest_handshake);
+}
+
+#[test]
+fn inbound_cookie_flood_cannot_evict_outbound_cookies() {
+    let mut ep = DatagramEndpoint::bind_loopback(0x8410, Duration::from_millis(30)).unwrap();
+    let now = Instant::now();
+
+    // 1. Initiate an outbound cookie request to an honest target peer (simulating `request_cookie`
+    // -> peer echoes back `XQR1` with its cookie `[0xab; 8]`).
+    let honest_target = SocketAddr::from(([127, 0, 0, 1], 49_111));
+    ep.request_cookie(honest_target).unwrap();
+    assert_eq!(ep.outbound_preauth_cookie_count(), 1);
+    let our_echo = ep.cookie_guard.cookie_for_at(honest_target, now);
+    let honest_reply = super::retry_cookie::encode_cookie_reply(our_echo, [0xab; 8]);
+    assert!(ep.on_datagram(honest_target, &honest_reply, now).is_none());
+    assert_eq!(ep.peer_cookie(&honest_target), Some([0xab; 8]));
+    assert_eq!(ep.outbound_preauth_cookie_count(), 1);
+    assert_eq!(ep.inbound_preauth_cookie_count(), 0);
+
+    // 2. Flood 4,096 inbound `XQR1` cookie replies from 4,096 distinct `/24` subnets — more than
+    // twice `MAX_PREAUTH_COOKIES` (`2,048`)!
+    for i in 0..4_096u32 {
+        let attacker = SocketAddr::from((
+            [45, ((i >> 8) & 0x7f) as u8 + 1, (i & 0xff) as u8, 5],
+            35_000,
+        ));
+        let echo = ep.cookie_guard.cookie_for_at(attacker, now);
+        let reply = super::retry_cookie::encode_cookie_reply(echo, [0xcd; 8]);
+        assert!(ep.on_datagram(attacker, &reply, now).is_none());
+    }
+
+    // 3. Inbound cache saturated at cap, while our outbound cookie for `honest_target` is 100%
+    // untouched and still readable without any 0.2s lockout (`[S3-07]`)!
+    assert_eq!(ep.inbound_preauth_cookie_count(), MAX_PREAUTH_COOKIES);
+    assert_eq!(ep.outbound_preauth_cookie_count(), 1);
+    assert_eq!(
+        ep.peer_cookie(&honest_target),
+        Some([0xab; 8]),
+        "inbound cookie flood MUST NEVER evict an outbound handshake cookie"
+    );
 }

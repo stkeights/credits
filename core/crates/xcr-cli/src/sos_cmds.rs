@@ -40,6 +40,7 @@
 //! duress: a wallet opened with the duress PIN raises the alarm by itself from every command
 //! that moves money, and these commands answer it exactly as they answer a wallet with no decoy.
 
+use xcr_cli::cli_sidecar_path;
 use xcr_cli::group_tabs::read_code_argument;
 use xcr_cli::silent_sos::{
     SOS_COURIER_FLOAT, add_ward, courier_balance, decoy_seed_for_setup, describe_alert,
@@ -48,23 +49,28 @@ use xcr_cli::silent_sos::{
     sweep_courier, watch,
 };
 use xcr_cli::vault::fetch_vault_state;
-use xcr_cli::{cli_sidecar_path, load_wallet_seed};
+use xcr_sdk::ZeroizingSeed;
 
 use super::{CliOpts, clean_term, fail};
+use crate::session::UnlockedWalletHandle;
 
-/// The decoy's seed, from the wallet password and `--duress-pin`.
-fn decoy(opts: &CliOpts) -> [u8; 32] {
+/// The decoy's seed, from the wallet password and `--duress-pin`, wrapped in [`ZeroizingSeed`].
+fn decoy(opts: &CliOpts) -> ZeroizingSeed {
     let mut raw = xcr_cli::duress_pin::read_wallet_file(opts.wallet_path.path())
         .unwrap_or_else(|e| fail(&format!("could not read the wallet file: {e}")));
     let password_res = opts.wallet_path.passphrase_for(&raw);
     xcr_secrets::zeroize_vec(&mut raw);
     let password =
         password_res.unwrap_or_else(|e| fail(&format!("could not open the wallet: {e}")));
-    decoy_seed_for_setup(&opts.wallet_path, password, &opts.duress_pin).unwrap_or_else(|e| fail(&e))
+    let mut raw_decoy = decoy_seed_for_setup(&opts.wallet_path, password, &opts.duress_pin)
+        .unwrap_or_else(|e| fail(&e));
+    let wrapped = ZeroizingSeed::new(raw_decoy);
+    xcr_sdk::wipe_bytes(&mut raw_decoy);
+    wrapped
 }
 
-fn wallet_seed(opts: &CliOpts) -> [u8; 32] {
-    load_wallet_seed(&opts.wallet_path)
+fn wallet_seed(opts: &CliOpts) -> UnlockedWalletHandle {
+    opts.unlock_wallet()
         .unwrap_or_else(|e| fail(&format!("could not open the wallet: {e}")))
 }
 
@@ -80,7 +86,7 @@ pub(crate) fn cmd_sos_enrol(opts: &CliOpts) {
         opts.node_addr,
     )
     .unwrap_or_else(|e| fail(&format!("--to: {e}")));
-    let vault = xcr_sdk::account_keypair(&decoy_seed).address();
+    let vault = xcr_sdk::account_keypair(decoy_seed.as_bytes()).address();
     let owner_name = if opts.member_name.trim().is_empty() {
         vault.short_hex()
     } else {
@@ -88,7 +94,7 @@ pub(crate) fn cmd_sos_enrol(opts: &CliOpts) {
     };
     // Where their cancellations start: `--first-id`, or the number the vault itself gives.
     let first_id = if opts.sos_first_id == 0 {
-        next_withdrawal_number(&decoy_seed, opts.node_addr).unwrap_or_else(|e| {
+        next_withdrawal_number(decoy_seed.as_bytes(), opts.node_addr).unwrap_or_else(|e| {
             fail(&format!(
                 "{e} (`--first-id <N>` sets it by hand: 1 for a vault that has never queued a withdrawal)"
             ))
@@ -98,7 +104,7 @@ pub(crate) fn cmd_sos_enrol(opts: &CliOpts) {
     };
     match enrol_guardian(
         &sos_kit_path(&opts.wallet_path),
-        &decoy_seed,
+        decoy_seed.as_bytes(),
         &meta,
         &opts.group_name,
         &owner_name,
@@ -124,15 +130,20 @@ pub(crate) fn cmd_sos_enrol(opts: &CliOpts) {
             );
             println!("Pack           : written to {}", out.display());
             // Keep the courier able to pay for a few alarms; the real wallet pays for that.
-            let count = match kit(&sos_kit_path(&opts.wallet_path), &decoy_seed) {
+            let count = match kit(&sos_kit_path(&opts.wallet_path), decoy_seed.as_bytes()) {
                 Ok(k) => k.guardians.len(),
                 Err(e) => fail(&e),
             };
-            let low = courier_balance(&decoy_seed, opts.node_addr)
+            let low = courier_balance(decoy_seed.as_bytes(), opts.node_addr)
                 .is_ok_and(|(_, held)| held < sos_cost(count.saturating_mul(2)));
             if low {
                 let payer = wallet_seed(opts);
-                match fund_courier(&payer, &decoy_seed, SOS_COURIER_FLOAT, opts.node_addr) {
+                match fund_courier(
+                    payer.network_seed(),
+                    decoy_seed.as_bytes(),
+                    SOS_COURIER_FLOAT,
+                    opts.node_addr,
+                ) {
                     Ok(held) => println!(
                         "Courier        : filled; holds {} to pay for SOS messages",
                         held.format_display()
@@ -159,11 +170,11 @@ pub(crate) fn cmd_sos_status(opts: &CliOpts) {
         return;
     }
     let decoy_seed = decoy(opts);
-    let kit = match kit(&sos_kit_path(&opts.wallet_path), &decoy_seed) {
+    let kit = match kit(&sos_kit_path(&opts.wallet_path), decoy_seed.as_bytes()) {
         Ok(k) => k,
         Err(e) => fail(&e),
     };
-    let vault = xcr_sdk::account_keypair(&decoy_seed).address();
+    let vault = xcr_sdk::account_keypair(decoy_seed.as_bytes()).address();
     if kit.guardians.is_empty() {
         println!("Silent SOS     : off (no guardians)");
         return;
@@ -175,7 +186,7 @@ pub(crate) fn cmd_sos_status(opts: &CliOpts) {
         kit.min_transfer.format_display()
     );
     let each = sos_cost(kit.guardians.len());
-    match courier_balance(&decoy_seed, opts.node_addr) {
+    match courier_balance(decoy_seed.as_bytes(), opts.node_addr) {
         Ok((_, held)) => {
             let alarms = held.bits() / each.bits().max(1);
             println!(
@@ -216,7 +227,12 @@ pub(crate) fn cmd_sos_fund(opts: &CliOpts) {
     let decoy_seed = decoy(opts);
     let payer = wallet_seed(opts);
     let amount = opts.amount_override.unwrap_or(SOS_COURIER_FLOAT);
-    match fund_courier(&payer, &decoy_seed, amount, opts.node_addr) {
+    match fund_courier(
+        payer.network_seed(),
+        decoy_seed.as_bytes(),
+        amount,
+        opts.node_addr,
+    ) {
         Ok(held) => println!(
             "Courier        : holds {} to pay for SOS messages",
             held.format_display()
@@ -229,7 +245,7 @@ pub(crate) fn cmd_sos_fund(opts: &CliOpts) {
 pub(crate) fn cmd_sos_sweep(opts: &CliOpts) {
     let decoy_seed = decoy(opts);
     let mine = wallet_seed(opts);
-    match sweep_courier(&decoy_seed, &mine, opts.node_addr) {
+    match sweep_courier(decoy_seed.as_bytes(), mine.network_seed(), opts.node_addr) {
         Ok(back) => {
             println!("Returned       : {} to this wallet", back.format_display());
             println!(
@@ -246,7 +262,11 @@ pub(crate) fn cmd_sos_threshold(opts: &CliOpts) {
     let Some(amount) = opts.amount_override else {
         fail("give --amount <XCR>: payments of at least this much raise the alarm (0: all)");
     };
-    match set_transfer_threshold(&sos_kit_path(&opts.wallet_path), &decoy_seed, amount) {
+    match set_transfer_threshold(
+        &sos_kit_path(&opts.wallet_path),
+        decoy_seed.as_bytes(),
+        amount,
+    ) {
         Ok(()) => println!(
             "Raised by      : payments of {} or more made with the duress PIN",
             amount.format_display()
@@ -260,7 +280,7 @@ pub(crate) fn cmd_sos_remove(opts: &CliOpts) {
     let decoy_seed = decoy(opts);
     match remove_guardian(
         &sos_kit_path(&opts.wallet_path),
-        &decoy_seed,
+        decoy_seed.as_bytes(),
         &opts.group_name,
     ) {
         Ok(g) => {
@@ -280,7 +300,7 @@ pub(crate) fn cmd_sos_drill(opts: &CliOpts) {
     let decoy_seed = decoy(opts);
     match send_drill(
         &sos_kit_path(&opts.wallet_path),
-        &decoy_seed,
+        decoy_seed.as_bytes(),
         opts.now_unix,
         opts.node_addr,
     ) {
@@ -306,7 +326,7 @@ pub(crate) fn cmd_sos_guard_add(opts: &CliOpts) {
     let label = Some(opts.group_name.as_str()).filter(|n| !n.trim().is_empty());
     match add_ward(
         &sos_guard_book_path(&opts.wallet_path),
-        &seed,
+        seed.network_seed(),
         &code,
         label,
         opts.now_unix,
@@ -330,8 +350,8 @@ pub(crate) fn cmd_sos_guard_add(opts: &CliOpts) {
 /// `xcr-cli sos-guard-list`.
 pub(crate) fn cmd_sos_guard_list(opts: &CliOpts) {
     let seed = wallet_seed(opts);
-    let book =
-        guardian_book(&sos_guard_book_path(&opts.wallet_path), &seed).unwrap_or_else(|e| fail(&e));
+    let book = guardian_book(&sos_guard_book_path(&opts.wallet_path), seed.network_seed())
+        .unwrap_or_else(|e| fail(&e));
     if book.wards.is_empty() {
         println!("You guard nobody's vault.");
     }
@@ -356,7 +376,7 @@ pub(crate) fn cmd_sos_guard_remove(opts: &CliOpts) {
     let seed = wallet_seed(opts);
     match remove_ward(
         &sos_guard_book_path(&opts.wallet_path),
-        &seed,
+        seed.network_seed(),
         &opts.group_name,
     ) {
         Ok(w) => println!("No longer guarding: {}", clean_term(&w.label)),
@@ -370,7 +390,7 @@ pub(crate) fn cmd_sos_watch(opts: &CliOpts) {
     let history = cli_sidecar_path(&opts.wallet_path, "history");
     match watch(
         &sos_guard_book_path(&opts.wallet_path),
-        &seed,
+        seed.network_seed(),
         Some(&history),
         opts.sos_delay_secs,
         opts.now_unix,

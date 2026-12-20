@@ -444,19 +444,13 @@ impl NodeState {
                 self.cfg.epoch_interval.as_secs().max(1),
                 proposal.round,
             );
-            match verify_seal_shares_with_decay(
-                &self.rules,
-                proposal.epoch,
-                &self.active_epoch_seed,
-                &self.last_seal_shares,
-                &shares,
-                max_silence,
-            ) {
+            match self.verify_seal_shares_cached(proposal.epoch, id, &shares, max_silence) {
                 Ok(verified) => {
                     let relay_ctx =
                         self.build_relay_seal_context(proposal.epoch, &verified, &reserves);
                     let place = SealPlace {
                         chain: self.chain,
+                        shard_id: self.active_shard_id,
                         rules: &self.rules,
                         epoch: proposal.epoch,
                         epoch_seed: self.active_epoch_seed,

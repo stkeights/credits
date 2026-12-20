@@ -89,6 +89,9 @@ use xcr_epoch_kernel::vote_safety::{DurableVoteJournal, SealVoteRequest, SealVot
 
 /// Where a validator keeps what it has voted for in the epoch being sealed.
 const SEAL_VOTES_FILE: &str = "seal_votes.bin";
+/// Durable write-before-broadcast record of this node's active round proposal (`[MED-2]`).
+const PROPOSED_SEAL_FILE: &str = "proposed_seal.bin";
+const PROPOSED_SEAL_MAGIC: &[u8; 8] = b"XCRPROP1";
 /// Decided seals kept for peers that missed them.
 const DECIDED_SEALS_KEPT: usize = 8;
 /// Proposed seals a node keeps the contents of in one epoch.
@@ -293,6 +296,7 @@ impl NodeState {
     pub(in crate::mesh_node) fn seal_place(&self) -> SealPlace<'_> {
         SealPlace {
             chain: self.chain,
+            shard_id: self.active_shard_id,
             rules: &self.rules,
             epoch: self.active_epoch,
             epoch_seed: self.active_epoch_seed,
@@ -307,6 +311,40 @@ impl NodeState {
             proven_miners: proven_miners_of(&self.ledger),
         }
     }
+}
+
+/// Durably persists this validator's proposed `(epoch, round, seal_id)` to `proposed_seal.bin`
+/// BEFORE broadcasting `SealProposal` (`[MED-2]`).
+pub(super) fn persist_proposed_seal(
+    data_dir: &Path,
+    epoch: EpochId,
+    round: u32,
+    seal_id: Hash32,
+) -> io::Result<()> {
+    let mut buf = Vec::with_capacity(8 + 8 + 4 + 32);
+    buf.extend_from_slice(PROPOSED_SEAL_MAGIC);
+    buf.extend_from_slice(&epoch.0.to_le_bytes());
+    buf.extend_from_slice(&round.to_le_bytes());
+    buf.extend_from_slice(seal_id.as_bytes());
+    xcr_durable_fs::replace_file_durably(&data_dir.join(PROPOSED_SEAL_FILE), &buf)
+}
+
+/// Reads the durably persisted active proposal record, if present and well-formed (`[MED-2]`).
+#[allow(dead_code)]
+pub(super) fn load_proposed_seal(data_dir: &Path) -> Option<(EpochId, u32, Hash32)> {
+    let raw = fs::read(data_dir.join(PROPOSED_SEAL_FILE)).ok()?;
+    if raw.len() != 52 || &raw[..8] != PROPOSED_SEAL_MAGIC {
+        return None;
+    }
+    let epoch = EpochId(u64::from_le_bytes(raw[8..16].try_into().ok()?));
+    let round = u32::from_le_bytes(raw[16..20].try_into().ok()?);
+    let seal_id = Hash32::from_bytes(raw[20..52].try_into().ok()?);
+    Some((epoch, round, seal_id))
+}
+
+/// Removes any persisted proposal record after the epoch closes or syncs forward.
+pub(super) fn clear_proposed_seal(data_dir: &Path) {
+    let _ = fs::remove_file(data_dir.join(PROPOSED_SEAL_FILE));
 }
 
 /// Thin local [`DurableVoteJournal`] writing & `fsync`ing `<data_dir>/seal_votes.bin` BEFORE

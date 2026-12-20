@@ -105,12 +105,7 @@ impl NodeState {
         {
             return Ok(());
         }
-        let awaiting: Vec<(SealLink, SealLink)> = self
-            .seal_chain
-            .checkpoints_awaiting_handover()
-            .into_iter()
-            .map(|(from, to)| (from.clone(), to.clone()))
-            .collect();
+        let awaiting: Vec<(SealLink, SealLink)> = self.seal_chain.checkpoints_awaiting_handover();
         if awaiting.is_empty() {
             return Ok(());
         }
@@ -183,14 +178,14 @@ impl NodeState {
     fn take_handover_vote(&mut self, vote: HandoverVote) -> io::Result<bool> {
         let interval = checkpoint_interval(self.cfg.network);
         let (Some(from), Some(to)) = (
-            self.seal_chain.get(vote.from_epoch).cloned(),
+            self.seal_chain.get(vote.from_epoch),
             self.seal_chain.get(vote.to_epoch),
         ) else {
             return Ok(false);
         };
         if !is_checkpoint(self.cfg.network, vote.to_epoch)
             || vote.from_epoch.0.checked_add(interval) != Some(vote.to_epoch.0)
-            || self.seal_chain.handover(vote.to_epoch).is_some()
+            || self.seal_chain.has_handover(vote.to_epoch)
             || from.seal_id(&self.chain) != vote.from_seal_id
             || to.seal_id(&self.chain) != vote.to_seal_id
         {
@@ -250,10 +245,10 @@ impl NodeState {
         let P2pMessage::SealHandover { certificate } = msg else {
             unreachable!("dispatched by message type")
         };
-        if self.standby_locked || self.seal_chain.handover(certificate.to_epoch).is_some() {
+        if self.standby_locked || self.seal_chain.has_handover(certificate.to_epoch) {
             return Ok(Flow::Continue);
         }
-        let Some(from) = self.seal_chain.get(certificate.from_epoch).cloned() else {
+        let Some(from) = self.seal_chain.get(certificate.from_epoch) else {
             return Ok(Flow::Continue);
         };
         let committee = self.elected_with_bundles(&from);

@@ -60,62 +60,143 @@ impl NodeState {
                 }
                 return Ok(Flow::Continue);
             }
+            if self.verified_shares_cache.contains_key(&share.id)
+                || self.in_flight_ponc_shares.contains(&share.id)
+            {
+                // Already verified (or queued for verification) in this epoch: skip redundant
+                // 2-MiB PoNC VM execution (`[S3-02]`).
+                return Ok(Flow::Continue);
+            }
             let tx_claim_plausible = match &share.work {
                 WorkProof::RecursiveZkState {
                     verified_tx_count, ..
                 } => (*verified_tx_count as usize) <= self.ledger.finalized_txs.len().max(1),
                 _ => true,
             };
-            if tx_claim_plausible
-                && take_peer_share(
-                    &self.rules,
-                    self.active_epoch,
-                    &mut self.share_dag,
-                    &mut self.share_meta,
-                    &share,
-                    author_pubkey,
-                    reward_pubkey,
-                )
+            if !tx_claim_plausible {
+                return Ok(Flow::Continue);
+            }
+            // Fast pre-VM admission check: if the epoch DAG already holds `>= MAX_EPOCH_SEAL_SHARES`
+            // shares, reject sub-cutoff CPU shares BEFORE running the 2-MiB PoNC VM (`[S3-02]`).
+            if let WorkProof::CpuVm { .. } = &share.work
+                && share.epoch == self.active_epoch
+                && self.share_dag.cpu_share_count() >= xcr_p2p::MAX_EPOCH_SEAL_SHARES
             {
-                let is_relay = matches!(share.work, WorkProof::EdgeRelay { .. });
-                if is_relay {
-                    self.relay_book
-                        .note_relay_share_key(share.author, author_pubkey);
-                } else {
-                    self.relay_book
-                        .note_peer_reward_addr(share.author, reward_pubkey);
-                }
-                self.relay_book
-                    .restore_relay_share_meta(&self.share_dag, &mut self.share_meta);
-                // Top-K (`MAX_EPOCH_SEAL_SHARES = 512`) gossip admission floor (`H-5`): once the
-                // epoch DAG exceeds its quota, drop sub-cutoff compute AND `EdgeRelay` shares at
-                // hop 1 (`O(log N)` gossip at scale).
-                let passes_floor = if is_relay {
-                    edge_relay_passes_top_k_gossip_floor(
-                        &self.share_dag,
-                        &share.author,
-                        xcr_p2p::MAX_EPOCH_SEAL_SHARES,
-                    )
-                } else {
-                    author_passes_top_k_gossip_floor(
-                        &self.share_dag,
-                        &share.author,
-                        xcr_p2p::MAX_EPOCH_SEAL_SHARES,
-                    )
-                };
-                if passes_floor {
-                    self.broadcast_share_gossip(
-                        Some(src),
-                        &P2pMessage::GossipShare {
-                            share,
-                            author_pubkey,
-                            reward_pubkey,
-                        },
-                    );
+                let floor_weight = self
+                    .share_dag
+                    .shares()
+                    .iter()
+                    .filter(|s| matches!(s.work, WorkProof::CpuVm { .. }))
+                    .map(|s| s.verified_weight)
+                    .min()
+                    .unwrap_or(0);
+                if share.verified_weight <= floor_weight {
+                    return Ok(Flow::Continue);
                 }
             }
+            // Offload heavy 2-MiB PoNC VM verification onto `CryptoVerifyPool`'s low-priority
+            // `PoncShare` lane on normal nodes (`epoch_interval >= 5s`, `[S3-05]`, `[S3-02]`).
+            if matches!(share.work, WorkProof::CpuVm { .. })
+                && share.epoch == self.active_epoch
+                && self.cfg.epoch_interval >= Duration::from_secs(5)
+                && self.share_dag.precheck_share_header(&share).is_ok()
+            {
+                let share_id = share.id;
+                let job = PoncShareVerifyJob {
+                    src,
+                    epoch: self.active_epoch,
+                    epoch_seed: self.active_epoch_seed,
+                    min_difficulty_q8: self.share_dag.min_difficulty_q8,
+                    weight_base_q8: self.share_dag.weight_base_q8,
+                    rules: *self.rules.rules_at(self.active_epoch),
+                    share,
+                    author_pubkey,
+                    reward_pubkey,
+                };
+                if self.bp_pool.try_send_ponc_share(job) {
+                    self.in_flight_ponc_shares.insert(share_id);
+                }
+                return Ok(Flow::Continue);
+            }
+            self.admit_peer_share_sync(src, share, author_pubkey, reward_pubkey);
         }
         Ok(Flow::Continue)
+    }
+
+    /// Admits a peer share synchronously into `share_dag`, caches it in `verified_shares_cache`,
+    /// and relays it if it clears the top-K admission floor (`[S3-02]`).
+    pub(super) fn admit_peer_share_sync(
+        &mut self,
+        src: SocketAddr,
+        share: ComputeShare,
+        author_pubkey: PublicKey,
+        reward_pubkey: PublicKey,
+    ) {
+        if take_peer_share(
+            &self.rules,
+            self.active_epoch,
+            &mut self.share_dag,
+            &mut self.share_meta,
+            &share,
+            author_pubkey,
+            reward_pubkey,
+        ) {
+            self.record_verified_share(
+                self.active_epoch,
+                self.active_epoch_seed,
+                &share,
+                author_pubkey,
+                reward_pubkey,
+                self.share_dag.min_difficulty_q8,
+                self.share_dag.weight_base_q8,
+            );
+            let is_relay = matches!(share.work, WorkProof::EdgeRelay { .. });
+            if is_relay {
+                self.relay_book
+                    .note_relay_share_key(share.author, author_pubkey);
+            } else {
+                self.relay_book
+                    .note_peer_reward_addr(share.author, reward_pubkey);
+            }
+            self.relay_book
+                .restore_relay_share_meta(&self.share_dag, &mut self.share_meta);
+            let passes_floor = if is_relay {
+                edge_relay_passes_top_k_gossip_floor(
+                    &self.share_dag,
+                    &share.author,
+                    xcr_p2p::MAX_EPOCH_SEAL_SHARES,
+                )
+            } else {
+                author_passes_top_k_gossip_floor(
+                    &self.share_dag,
+                    &share.author,
+                    xcr_p2p::MAX_EPOCH_SEAL_SHARES,
+                )
+            };
+            if passes_floor {
+                self.broadcast_share_gossip(
+                    Some(src),
+                    &P2pMessage::GossipShare {
+                        share,
+                        author_pubkey,
+                        reward_pubkey,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Finishes an inbound PoNC share verified off-loop by `CryptoVerifyPool` (`[S3-05]`).
+    pub(super) fn on_verified_ponc_share(&mut self, res: VerifiedPoncShareResult) {
+        self.in_flight_ponc_shares.remove(&res.share.id);
+        if !res.valid
+            || res.epoch != self.active_epoch
+            || res.epoch_seed != self.active_epoch_seed
+            || self.verified_shares_cache.contains_key(&res.share.id)
+        {
+            return;
+        }
+        self.admit_peer_share_sync(res.src, res.share, res.author_pubkey, res.reward_pubkey);
     }
 
     /// Relays a PoNC compute share across all peers on small meshes (`<= 4` sessions), or pushes

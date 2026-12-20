@@ -190,11 +190,13 @@ impl SignedColdTransfer {
     /// Decoded length of a single-key reply: `tx_id` (32) and a hybrid signature with its key
     /// bundle (5,359).
     pub const SINGLE_KEY_RAW_LEN: usize = wire::SignedColdTransfer::SINGLE_KEY_RAW_LEN;
-    /// Longest decoded reply: `tx_id` and the largest multisig signature (eight members).
+    /// Longest decoded reply: `tx_id` (32) and the largest agile/multisig signature (`144 KiB`,
+    /// fitting single-signer `SLH-DSA-256s`, 8-of-8 `HybridMlDsa87`, and up to 4-member
+    /// `SLH-DSA-256s` multisig inside [`crate::multipart_qr::MAX_PARTS`] QR frames, `[E-04]`).
     pub const MAX_RAW_LEN: usize = wire::SignedColdTransfer::MAX_RAW_LEN;
     /// QR codes a single-key reply is shown as (`9`).
     pub const SINGLE_KEY_QR_PARTS: usize = wire::SignedColdTransfer::SINGLE_KEY_QR_PARTS;
-    /// QR codes the longest reply is shown as (`73`, an 8-of-8 multisig).
+    /// QR codes the longest reply is shown as (`246`, within `MAX_PARTS = 250`).
     pub const MAX_QR_PARTS: usize = wire::SignedColdTransfer::MAX_QR_PARTS;
 
     /// Pairs a transfer id with the account's signature over it.
@@ -382,10 +384,11 @@ mod tests {
 
     #[test]
     fn longest_multisig_reply_still_splits_into_parts() {
-        assert_eq!(SignedColdTransfer::MAX_RAW_LEN, 43_196);
+        assert_eq!(SignedColdTransfer::MAX_RAW_LEN, 32 + 144 * 1024);
         // Within the parts one code may have (checked at compile time too).
-        assert_eq!(SignedColdTransfer::MAX_QR_PARTS, 73);
+        assert_eq!(SignedColdTransfer::MAX_QR_PARTS, 246);
         assert_eq!(MAX_PARTS, 250);
+        const { assert!(SignedColdTransfer::MAX_QR_PARTS <= MAX_PARTS) };
     }
 
     #[test]

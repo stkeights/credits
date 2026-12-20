@@ -250,6 +250,9 @@ pub(crate) struct PeerSession {
     /// Never evicted to make room for another peer: a long-standing peer the node keeps as an
     /// anchor ([`super::DatagramEndpoint::set_peer_protected`]).
     pub(super) protected: bool,
+    /// Active BFT committee validator (`[S3-07]`, `[S3-14]`): receives dedicated priority UDP
+    /// receive queue slots, isolated `16 MiB` reassembly pool, and eviction immunity.
+    pub(super) committee: bool,
     pub(super) last_active: Instant,
     /// Directional per-session `XQF3` fragment authentication key for outbound datagrams (`M-1`).
     pub(super) frag_tx_key: Option<[u8; 32]>,
@@ -282,6 +285,7 @@ impl PeerSession {
             created_at: now,
             established: false,
             protected: false,
+            committee: false,
             last_active: now,
             frag_tx_key: None,
             frag_rx_key: None,

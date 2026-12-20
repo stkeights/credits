@@ -40,8 +40,7 @@ use std::thread;
 use std::time::Duration;
 
 use xcr_cli::{
-    StealthScanMatchV2, cli_inspect_query, cli_read_activity_history,
-    cli_scan_and_claim_stealth_v2_since, cli_sidecar_path, load_wallet_seed_with_role_zeroizing,
+    StealthScanMatchV2, cli_inspect_query, cli_scan_and_claim_stealth_v2_since, cli_sidecar_path,
     stealth_cursor_path,
 };
 use xcr_p2p::NodeRpcResponse;
@@ -96,67 +95,73 @@ pub(crate) fn format_watch_claim_line(
 
 /// `xcr-cli tax-export`.
 pub(crate) fn cmd_tax_export(opts: &CliOpts) {
-    let CliOpts {
-        wallet_path,
-        out_path,
-        tax_year,
-        ..
-    } = opts.clone();
-    match xcr_cli::cli_tax_export(&wallet_path, tax_year) {
-        Ok((csv, rows)) => {
-            let path = out_path.clone().unwrap_or_else(|| {
-                PathBuf::from(match tax_year {
-                    Some(y) => format!("./credits-tax-{y}.csv"),
-                    None => "./credits-tax.csv".to_string(),
-                })
-            });
-            if let Err(e) = write_owner_only_file(&path, csv.as_bytes()) {
-                fail(&format!("couldn't write {}: {e}", path.display()));
-            }
-            println!(
-                "Wrote {rows} payment{} to {}. Built on this computer from your encrypted history; nothing was sent anywhere.",
-                if rows == 1 { "" } else { "s" },
-                path.display()
-            );
-            println!(
-                "Money out is negative. Dates are UTC. Check your local rules for how to report it."
-            );
-        }
-        Err(e) => fail(&format!("tax-export failed: {e}")),
+    let unlocked = opts
+        .unlock_wallet()
+        .unwrap_or_else(|e| fail(&format!("tax-export failed: {e}")));
+    let entries = if unlocked.role().is_decoy() {
+        Vec::new()
+    } else {
+        EncryptedActivityLog::load(
+            &cli_sidecar_path(opts.wallet_path.path(), "history"),
+            unlocked.network_seed(),
+        )
+        .entries()
+        .to_vec()
     };
+    let csv = xcr_sdk::tax_csv(&entries, opts.tax_year);
+    let rows = csv.lines().count().saturating_sub(1);
+    let path = opts.out_path.clone().unwrap_or_else(|| {
+        PathBuf::from(match opts.tax_year {
+            Some(y) => format!("./credits-tax-{y}.csv"),
+            None => "./credits-tax.csv".to_string(),
+        })
+    });
+    if let Err(e) = write_owner_only_file(&path, csv.as_bytes()) {
+        fail(&format!("couldn't write {}: {e}", path.display()));
+    }
+    println!(
+        "Wrote {rows} payment{} to {}. Built on this computer from your encrypted history; nothing was sent anywhere.",
+        if rows == 1 { "" } else { "s" },
+        path.display()
+    );
+    println!("Money out is negative. Dates are UTC. Check your local rules for how to report it.");
 }
 
 /// `xcr-cli history`.
 pub(crate) fn cmd_history(opts: &CliOpts) {
-    let CliOpts { wallet_path, .. } = opts.clone();
-    match cli_read_activity_history(&wallet_path) {
-        Ok(entries) => {
-            println!(
-                "Encrypted Activity History for {} ({} entries):",
-                wallet_path.display(),
-                entries.len()
-            );
-            for (idx, e) in entries.iter().enumerate() {
-                println!("{}", format_history_line(idx, e));
-            }
-        }
-        Err(e) => fail(&format!("history read failed: {e}")),
+    let unlocked = opts
+        .unlock_wallet()
+        .unwrap_or_else(|e| fail(&format!("history read failed: {e}")));
+    let entries = if unlocked.role().is_decoy() {
+        Vec::new()
+    } else {
+        EncryptedActivityLog::load(
+            &cli_sidecar_path(opts.wallet_path.path(), "history"),
+            unlocked.network_seed(),
+        )
+        .entries()
+        .to_vec()
     };
+    println!(
+        "Encrypted Activity History for {} ({} entries):",
+        opts.wallet_path.display(),
+        entries.len()
+    );
+    for (idx, e) in entries.iter().enumerate() {
+        println!("{}", format_history_line(idx, e));
+    }
 }
 
 /// `xcr-cli inspect`.
 pub(crate) fn cmd_inspect(opts: &CliOpts) {
-    let CliOpts {
-        node_addr,
-        query_arg,
-        ..
-    } = opts.clone();
-    {
-        if query_arg.trim().is_empty() {
-            fail("pass `--query <address:... | tx_id_hex>`");
-        }
-        match cli_inspect_query(node_addr, &query_arg) {
-            Ok((
+    let query_arg = opts.query_arg.clone();
+    if query_arg.trim().is_empty() {
+        fail("pass `--query <address:... | tx_id_hex>`");
+    }
+    match opts.call_with_failover(|peer| cli_inspect_query(peer, &query_arg)) {
+        Ok((
+            _peer,
+            (
                 NodeRpcResponse::InspectResult {
                     kind: 1,
                     target_hex,
@@ -171,22 +176,25 @@ pub(crate) fn cmd_inspect(opts: &CliOpts) {
                     ..
                 },
                 merkle_ok,
-            )) => {
-                let target_hex = clean_term(&target_hex);
-                println!("Inspect Type       : Pocket Account ({target_hex})");
-                println!("Balance            : {}", balance.format_symbolic());
-                println!("Nonce              : {nonce} (Epoch {})", epoch.0);
-                println!(
-                    "Daily Limit        : {} ({} spent on day {current_day})",
-                    daily_limit.format_symbolic(),
-                    daily_spent.format_symbolic()
-                );
-                println!(
-                    "Merkle Inclusion   : verified={merkle_ok} ({} bytes, root {authenticated_root})",
-                    inclusion_proof_bytes.len()
-                );
-            }
-            Ok((
+            ),
+        )) => {
+            let target_hex = clean_term(&target_hex);
+            println!("Inspect Type       : Pocket Account ({target_hex})");
+            println!("Balance            : {}", balance.format_symbolic());
+            println!("Nonce              : {nonce} (Epoch {})", epoch.0);
+            println!(
+                "Daily Limit        : {} ({} spent on day {current_day})",
+                daily_limit.format_symbolic(),
+                daily_spent.format_symbolic()
+            );
+            println!(
+                "Merkle Inclusion   : verified={merkle_ok} ({} bytes, root {authenticated_root})",
+                inclusion_proof_bytes.len()
+            );
+        }
+        Ok((
+            _peer,
+            (
                 NodeRpcResponse::InspectResult {
                     kind: 2,
                     target_hex,
@@ -195,19 +203,16 @@ pub(crate) fn cmd_inspect(opts: &CliOpts) {
                     ..
                 },
                 _,
-            )) => {
-                let target_hex = clean_term(&target_hex);
-                println!("Inspect Type       : 1-RTT Finalized Transaction");
-                println!("Tx ID              : {target_hex}");
-                println!("Node Epoch         : {}", epoch.0);
-                println!("WAL State Root     : {authenticated_root}");
-            }
-            Ok(_) => fail(&format!(
-                "`{}` not found on {node_addr}",
-                clean_term(&query_arg)
-            )),
-            Err(e) => fail(&format!("inspect RPC failed: {e}")),
+            ),
+        )) => {
+            let target_hex = clean_term(&target_hex);
+            println!("Inspect Type       : 1-RTT Finalized Transaction");
+            println!("Tx ID              : {target_hex}");
+            println!("Node Epoch         : {}", epoch.0);
+            println!("WAL State Root     : {authenticated_root}");
         }
+        Ok((peer, _)) => fail(&format!("`{}` not found on {peer}", clean_term(&query_arg))),
+        Err(e) => fail(&format!("inspect RPC failed: {e}")),
     }
 }
 
@@ -339,40 +344,54 @@ where
 /// `xcr-cli watch`.
 ///
 /// Unlocks the wallet ONCE before entering the polling loop (zero Argon2id KDF derivations per
-/// tick), scans monotonically via `cli_scan_and_claim_stealth_v2_since`, honors `SlotRole::Decoy`
-/// sidecar isolation, sanitizes decrypted memos, and backs off exponentially with jitter when idle
-/// or on RPC error (`C3`, `H3`, `H6`).
+/// tick), scans monotonically via `cli_scan_and_claim_stealth_v2_since` with multi-peer failover
+/// (`[S5-C7]`), honors `SlotRole::Decoy` sidecar isolation, sanitizes decrypted memos, and backs
+/// off exponentially with jitter when idle or on RPC error (`C3`, `H3`, `H6`).
 pub(crate) fn cmd_watch(opts: &CliOpts) {
-    let CliOpts {
-        node_addr,
-        wallet_path,
-        ..
-    } = opts.clone();
-    let (seed, role) = load_wallet_seed_with_role_zeroizing(&wallet_path)
+    let unlocked = opts
+        .unlock_wallet()
         .unwrap_or_else(|e| fail(&format!("watch failed to unlock wallet: {e}")));
-    let account_addr = xcr_sdk::account_keypair(seed.as_bytes()).address();
+    let role = unlocked.role();
+    let account_addr = unlocked.account_address(opts.wallet_path.path());
     let initial_cursor = if role.is_decoy() {
         0
     } else {
-        load_persisted_watch_cursor(wallet_path.path(), &account_addr)
+        load_persisted_watch_cursor(opts.wallet_path.path(), &account_addr)
     };
     let mut state = WatchPollState::new(initial_cursor);
+    let mut active_peer = opts.node_addr;
     println!(
-        "Watching 1-byte stealth view tags on {node_addr} for {} from cursor {} (Ctrl+C to stop)...",
-        wallet_path.display(),
+        "Watching 1-byte stealth view tags via {active_peer} (failover enabled) for {} from cursor {} (Ctrl+C to stop)...",
+        opts.wallet_path.display(),
         state.cursor
     );
     loop {
+        let mut switched_to = None;
         let lines = watch_poll_tick(
-            seed.as_bytes(),
+            unlocked.network_seed(),
             &account_addr,
             role,
-            wallet_path.path(),
+            opts.wallet_path.path(),
             &mut state,
             |from_seq| {
-                cli_scan_and_claim_stealth_v2_since(seed.as_bytes(), node_addr, from_seq, true)
+                let (peer, res) = opts.call_with_failover(|peer| {
+                    cli_scan_and_claim_stealth_v2_since(
+                        unlocked.network_seed(),
+                        peer,
+                        from_seq,
+                        true,
+                    )
+                })?;
+                if peer != active_peer {
+                    switched_to = Some(peer);
+                }
+                Ok(res)
             },
         );
+        if let Some(peer) = switched_to {
+            active_peer = peer;
+            println!("  [FAILOVER] Switched stealth watch peer -> {peer}");
+        }
         for line in lines {
             println!("{line}");
         }
@@ -448,7 +467,7 @@ mod tests {
                 Ok(ZeroizingPassphrase::from("real watch pass"))
             }),
         );
-        let (seed, role) = load_wallet_seed_with_role_zeroizing(&wf).unwrap();
+        let (seed, role) = xcr_cli::load_wallet_seed_with_role_zeroizing(&wf).unwrap();
         assert_eq!(role, SlotRole::Guarded);
         assert_eq!(unlock_prompts.load(Ordering::SeqCst), 1);
 
@@ -494,7 +513,21 @@ mod tests {
         assert!(xcr_secrets::is_owner_only(&stealth_cursor_path(
             &wallet_file_path
         )));
-        assert!(cli_sidecar_path(&wallet_file_path, "history").exists());
+        let hist_path = cli_sidecar_path(&wallet_file_path, "history");
+        let hist_seg0 = hist_path.with_file_name(format!(
+            "{}.seg.000000",
+            hist_path.file_name().unwrap().to_string_lossy()
+        ));
+        assert!(
+            hist_path.exists() || hist_seg0.exists(),
+            "expected encrypted activity log sidecar"
+        );
+        assert_eq!(
+            EncryptedActivityLog::load(&hist_path, seed.as_bytes())
+                .entries()
+                .len(),
+            1
+        );
 
         // Tick 2 & 3: idle ticks advance idle_streak and grow delay exponentially (cursor stays 3).
         let base_delay = state.next_delay(128);
@@ -567,7 +600,12 @@ mod tests {
         assert_eq!(decoy_lines.len(), 1);
         assert_eq!(decoy_state.cursor, 2);
         assert!(!stealth_cursor_path(&decoy_wallet).exists());
-        assert!(!cli_sidecar_path(&decoy_wallet, "history").exists());
+        let decoy_hist = cli_sidecar_path(&decoy_wallet, "history");
+        let decoy_hist_seg0 = decoy_hist.with_file_name(format!(
+            "{}.seg.000000",
+            decoy_hist.file_name().unwrap().to_string_lossy()
+        ));
+        assert!(!decoy_hist.exists() && !decoy_hist_seg0.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

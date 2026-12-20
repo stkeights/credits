@@ -179,7 +179,9 @@ pub fn request_accepts_contract_pending(req: &NodeRpcRequest) -> bool {
         | NodeRpcRequest::ReplaceEscapeKey(_)
         | NodeRpcRequest::CreateRecurringMandate { .. }
         | NodeRpcRequest::PullRecurringMandate { .. }
-        | NodeRpcRequest::UndoOrCancelRecurringMandate { .. } => true,
+        | NodeRpcRequest::UndoOrCancelRecurringMandate { .. }
+        | NodeRpcRequest::SubmitEraMigrationRevival { .. }
+        | NodeRpcRequest::SubmitEmergencyPoolExit { .. } => true,
 
         // Read-only queries and immediate non-contract RPCs (NEVER honor ContractPending):
         NodeRpcRequest::GetStatus
@@ -243,6 +245,13 @@ pub fn request_accepts_contract_pending(req: &NodeRpcRequest) -> bool {
         | NodeRpcRequest::GetStealthOutputsV3After { .. }
         | NodeRpcRequest::GetPqPoolCompactHeaders { .. }
         | NodeRpcRequest::GetStealthOutputsSince { .. }
+        | NodeRpcRequest::GetPoolWitnesses { .. }
+        | NodeRpcRequest::GetStealthHeadersSince { .. }
+        | NodeRpcRequest::GetStealthAnnouncementsBySeq { .. }
+        | NodeRpcRequest::GetFinalizedLegacyByOwner { .. }
+        | NodeRpcRequest::SubmitOmrHint { .. }
+        | NodeRpcRequest::FetchOmrDigest { .. }
+        | NodeRpcRequest::GetRecursiveCheckpoint { .. }
         | NodeRpcRequest::WithCookie { .. }
         | NodeRpcRequest::WithAdminToken { .. } => false,
     }

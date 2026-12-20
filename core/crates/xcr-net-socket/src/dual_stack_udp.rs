@@ -92,6 +92,94 @@ pub fn received_strictly_on_loopback(local_addr: SocketAddr, src: SocketAddr) ->
     is_loopback_addr(local_addr) && is_loopback_addr(src)
 }
 
+/// Probes local OS routing tables via zero-packet UDP `connect` calls against private/multicast
+/// targets (zero hardcoded public IPv4 addresses, zero network traffic emitted) to discover
+/// active non-loopback local interface IPs suitable for LAN discovery when a node binds wildcard
+/// `0.0.0.0` or `[::]`.
+#[must_use]
+pub fn detect_local_non_loopback_ips() -> Vec<IpAddr> {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    let mut out = Vec::new();
+    let mut push_unique = |ip: IpAddr| {
+        let canonical = match ip {
+            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => IpAddr::V4(v4),
+                None => IpAddr::V6(v6),
+            },
+            v4 => v4,
+        };
+        let usable = match canonical {
+            IpAddr::V4(v4) => {
+                !v4.is_loopback()
+                    && !v4.is_unspecified()
+                    && !v4.is_multicast()
+                    && !v4.is_broadcast()
+            }
+            IpAddr::V6(v6) => !v6.is_loopback() && !v6.is_unspecified() && !v6.is_multicast(),
+        };
+        if usable && !out.contains(&canonical) {
+            out.push(canonical);
+        }
+    };
+
+    // Private RFC1918 and administratively-scoped LAN multicast targets only (never public IPv4s).
+    let v4_probes: [SocketAddr; 4] = [
+        SocketAddr::from((Ipv4Addr::new(10, 255, 255, 254), 9)),
+        SocketAddr::from((Ipv4Addr::new(192, 168, 255, 254), 9)),
+        SocketAddr::from((Ipv4Addr::new(172, 16, 255, 254), 9)),
+        SocketAddr::from((Ipv4Addr::new(239, 255, 88, 67), 9_509)),
+    ];
+    for probe in v4_probes {
+        if let Ok(sock) = UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))
+            && sock.connect(probe).is_ok()
+            && let Ok(local) = sock.local_addr()
+        {
+            push_unique(local.ip());
+        }
+    }
+
+    // Unique-local IPv6 (RFC 4193) and link-local all-nodes multicast targets.
+    let v6_probes: [SocketAddr; 2] = [
+        SocketAddr::from((Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1), 9)),
+        SocketAddr::from((Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1), 9_509)),
+    ];
+    for probe in v6_probes {
+        if let Ok(sock) = UdpSocket::bind(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)))
+            && sock.connect(probe).is_ok()
+            && let Ok(local) = sock.local_addr()
+        {
+            push_unique(local.ip());
+        }
+    }
+
+    out
+}
+
+/// Resolves concrete non-loopback local `SocketAddr`s reachable on the LAN for `bind_addr`.
+///
+/// - If `bind_addr` is bound to a specific non-loopback IP, returns `[bind_addr]`.
+/// - If `bind_addr` is bound to wildcard `0.0.0.0:port` or `[::]:port`, resolves concrete active
+///   local interface IPs via [`detect_local_non_loopback_ips`] filtered to compatible families
+///   (IPv4-only for `0.0.0.0`; both IPv4 and IPv6 for dual-stack `[::]`).
+/// - Returns empty for loopback binds or port `0`.
+#[must_use]
+pub fn resolve_local_lan_addrs(bind_addr: SocketAddr) -> Vec<SocketAddr> {
+    let port = bind_addr.port();
+    if port == 0 || is_loopback_addr(bind_addr) {
+        return Vec::new();
+    }
+    if !bind_addr.ip().is_unspecified() {
+        return vec![bind_addr];
+    }
+    let allow_v6 = bind_addr.is_ipv6();
+    detect_local_non_loopback_ips()
+        .into_iter()
+        .filter(|ip| allow_v6 || ip.is_ipv4())
+        .map(|ip| SocketAddr::new(ip, port))
+        .collect()
+}
+
 /// Binds a UDP socket at `bind_addr`, clearing `IPV6_V6ONLY` before `bind` when `bind_addr` is
 /// IPv6 so `[::]` accepts and sends both native IPv6 and IPv4-mapped (`::ffff:a.b.c.d`) datagrams,
 /// and applies best-effort [`configure_udp_buffers`] sizing.
@@ -1035,5 +1123,44 @@ mod tests {
 
         let sock_any = bind_dual_stack_udp("0.0.0.0:0".parse().unwrap()).unwrap();
         assert!(!is_socket_bound_loopback(&sock_any));
+    }
+
+    #[test]
+    fn resolve_local_lan_addrs_handles_wildcards_explicit_lan_and_rejects_loopback() {
+        use super::{detect_local_non_loopback_ips, resolve_local_lan_addrs};
+
+        // Port 0 and loopback addresses are never LAN-advertisable.
+        assert!(resolve_local_lan_addrs("0.0.0.0:0".parse().unwrap()).is_empty());
+        assert!(resolve_local_lan_addrs("[::]:0".parse().unwrap()).is_empty());
+        assert!(resolve_local_lan_addrs("127.0.0.1:9501".parse().unwrap()).is_empty());
+        assert!(resolve_local_lan_addrs("[::1]:9501".parse().unwrap()).is_empty());
+        assert!(resolve_local_lan_addrs("[::ffff:127.0.0.1]:9501".parse().unwrap()).is_empty());
+
+        // Specific non-loopback LAN bind is preserved directly.
+        let explicit_v4: SocketAddr = "192.168.10.22:9501".parse().unwrap();
+        assert_eq!(resolve_local_lan_addrs(explicit_v4), vec![explicit_v4]);
+        let explicit_v6: SocketAddr = "[fd00::42]:9501".parse().unwrap();
+        assert_eq!(resolve_local_lan_addrs(explicit_v6), vec![explicit_v6]);
+
+        // Wildcard `0.0.0.0:9501` resolves only concrete non-loopback IPv4 interface addresses
+        // with port 9501 (never `0.0.0.0` or `127.x.x.x`).
+        let v4_resolved = resolve_local_lan_addrs("0.0.0.0:9501".parse().unwrap());
+        for a in &v4_resolved {
+            assert!(a.is_ipv4());
+            assert_eq!(a.port(), 9501);
+            assert!(!a.ip().is_unspecified());
+            assert!(!a.ip().is_loopback());
+        }
+
+        // Wildcard `[::]:9501` resolves concrete non-loopback IPv4 and/or IPv6 interface addrs
+        // matching `detect_local_non_loopback_ips()`.
+        let detected = detect_local_non_loopback_ips();
+        let v6_resolved = resolve_local_lan_addrs("[::]:9501".parse().unwrap());
+        assert_eq!(v6_resolved.len(), detected.len());
+        for a in &v6_resolved {
+            assert_eq!(a.port(), 9501);
+            assert!(!a.ip().is_unspecified());
+            assert!(!a.ip().is_loopback());
+        }
     }
 }

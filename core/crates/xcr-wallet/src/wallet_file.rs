@@ -1068,6 +1068,12 @@ mod tests {
         // Seed real wallet history, pooltarget, and handlepins sidecars.
         let (real_net, _) = load_wallet_seed_with_role_zeroizing(&real_wallet).unwrap();
         let hist_path = cli_sidecar_path(&path, "history");
+        let seg0_of = |base: &Path| {
+            base.with_file_name(format!(
+                "{}.seg.000000",
+                base.file_name().unwrap().to_string_lossy()
+            ))
+        };
         EncryptedActivityLog::append_and_persist(
             &hist_path,
             real_net.as_bytes(),
@@ -1076,7 +1082,8 @@ mod tests {
             "ref-real-1",
             "secret salary",
         );
-        let hist_before = fs::read(&hist_path).unwrap();
+        let hist_seg0 = seg0_of(&hist_path);
+        let hist_before = fs::read(&hist_seg0).unwrap();
 
         crate::private_default::cli_save_pool_target(
             &real_wallet,
@@ -1096,7 +1103,8 @@ mod tests {
             5,
         )
         .unwrap();
-        let pins_before = fs::read(crate::handles::handle_pins_path(&path)).unwrap();
+        let pins_seg0 = seg0_of(&crate::handles::handle_pins_path(&path));
+        let pins_before = fs::read(&pins_seg0).unwrap();
 
         // Decoy session must neither expose nor overwrite real wallet sidecars.
         assert!(cli_read_activity_history(&decoy_wallet).unwrap().is_empty());
@@ -1115,15 +1123,12 @@ mod tests {
                 .is_empty()
         );
 
-        assert_eq!(fs::read(&hist_path).unwrap(), hist_before);
+        assert_eq!(fs::read(&hist_seg0).unwrap(), hist_before);
         assert_eq!(
             fs::read(crate::private_default::pool_target_path(&path)).unwrap(),
             target_before
         );
-        assert_eq!(
-            fs::read(crate::handles::handle_pins_path(&path)).unwrap(),
-            pins_before
-        );
+        assert_eq!(fs::read(&pins_seg0).unwrap(), pins_before);
 
         // Real wallet still sees its intact sidecars.
         assert_eq!(cli_read_activity_history(&real_wallet).unwrap().len(), 1);

@@ -43,10 +43,12 @@
 //!   rules, and Phase-2 activation thresholds are evaluated by deployed updaters; breaking edits stall upgrades.
 
 pub use xcr_wire_protocol::release_wire::{
-    COMPUTE_VOTE_MAX_AUTHOR_BPS, COMPUTE_VOTE_MIN_AUTHORS_FOR_HALF, ComputeVote,
-    MAX_RELEASE_SIGNAL_BYTES, MAX_TRACKED_RELEASE_BUILDS, RELEASE_SIGNAL_FORMAT,
-    ReleaseAuthorityPhase, ReleaseBuildSignal, ReleaseHandoverRules, ReleaseSignalTally,
-    SealedComputeWindow, SignalRefused,
+    COMPACT_COMPUTE_WINDOW_MAGIC, COMPACT_COMPUTE_WINDOW_TEXT_FORMAT, COMPUTE_VOTE_MAX_AUTHOR_BPS,
+    COMPUTE_VOTE_MIN_AUTHORS_FOR_HALF, CompactSealedComputeWindow, ComputeVote,
+    EpochReleaseWorkTally, MAX_COMPACT_COMPUTE_WINDOW_BUCKETS, MAX_COMPACT_COMPUTE_WINDOW_BYTES,
+    MAX_RELEASE_SIGNAL_BYTES, MAX_TRACKED_RELEASE_BUILDS, MAX_TRACKED_RELEASE_DIGESTS,
+    RELEASE_SIGNAL_FORMAT, ReleaseAuthorityPhase, ReleaseBuildSignal, ReleaseHandoverRules,
+    ReleaseSignalTally, SealedComputeWindow, SignalRefused,
 };
 
 #[cfg(test)]

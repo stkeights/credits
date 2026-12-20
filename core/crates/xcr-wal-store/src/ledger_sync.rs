@@ -44,7 +44,10 @@ use std::path::Path;
 use xcr_crypto::HybridKeyBundle;
 use xcr_primitives::{Address, Amount, EpochId, Hash32};
 
-use crate::ledger::PersistentLedger;
+use crate::disk_snapshot::{DiskSnapshotHandle, StreamingSnapshotWriter};
+use crate::ledger::{
+    COLD_ACCOUNT_END, COLD_ACCOUNT_PREFIX, NoopWalSink, PersistentLedger, decode_cold_account,
+};
 use crate::ledger_queries::key_bundle_matches;
 use crate::records::{StoredAccount, StoredOrder};
 use crate::wal_frame_io::write_buffered_frame;
@@ -372,20 +375,40 @@ impl PersistentLedger {
                 chunk_idx += 1;
             }
         }
+        // Emit decoupled shielded-pool metadata (`total_notes`, `active_era`, `note_acc`,
+        // `backup_root_384`, retired era roots, revival nullifiers) AFTER `SnapshotPqPool` so
+        // replay restores exact `pq_pool_total_notes` even when old notes were pruned from RAM.
+        state.push_pq_pool_meta_snapshot(&mut scratch);
+        flush_snapshot_scratch(&mut scratch, &mut emit)?;
 
         if let Some(anchor_tx) = anchor {
             for pool in state.liquidity_pools.values() {
                 if pool.total_lp_shares > 0 || !pool.reserve_xcr.is_zero() || pool.reserve_asset > 0
                 {
-                    emit(&WalRecord::UpsertLiquidityPool {
-                        tx_id: anchor_tx,
-                        pool: Some(pool.clone()),
-                        lp_updates: Vec::new(),
-                        order_updates: Vec::new(),
-                        asset_updates: Vec::new(),
-                        account_updates: Vec::new(),
-                        fee_burned: Amount::ZERO,
-                    })?;
+                    match pool.curve {
+                        xcr_contracts::amm_pools::PoolCurve::ConstantProduct => {
+                            emit(&WalRecord::UpsertLiquidityPool {
+                                tx_id: anchor_tx,
+                                pool: Some(pool.clone()),
+                                lp_updates: Vec::new(),
+                                order_updates: Vec::new(),
+                                asset_updates: Vec::new(),
+                                account_updates: Vec::new(),
+                                fee_burned: Amount::ZERO,
+                            })?;
+                        }
+                        xcr_contracts::amm_pools::PoolCurve::StableSwap { .. } => {
+                            emit(&WalRecord::UpsertLiquidityPoolV2 {
+                                tx_id: anchor_tx,
+                                pool: Some(pool.clone()),
+                                lp_updates: Vec::new(),
+                                order_updates: Vec::new(),
+                                asset_updates: Vec::new(),
+                                account_updates: Vec::new(),
+                                fee_burned: Amount::ZERO,
+                            })?;
+                        }
+                    }
                 }
             }
             let mut lp_chunk: Vec<(Address, Hash32, u64)> = Vec::with_capacity(32);
@@ -515,6 +538,10 @@ impl PersistentLedger {
         state.push_extension_locked_snapshot(&mut scratch);
         flush_snapshot_scratch(&mut scratch, &mut emit)?;
         state.push_swap_offers_snapshot(&mut scratch);
+        flush_snapshot_scratch(&mut scratch, &mut emit)?;
+        state.push_state_bond_locks_snapshot(&mut scratch);
+        flush_snapshot_scratch(&mut scratch, &mut emit)?;
+        state.push_compacted_legacies_snapshot(&mut scratch);
         flush_snapshot_scratch(&mut scratch, &mut emit)?;
         Ok(())
     }
@@ -747,9 +774,11 @@ impl PersistentLedger {
         let _ = std::fs::remove_file(wal_raid6_ecc::parity_sidecar_path(&self.wal_path));
         let _ = std::fs::remove_file(crate::ledger::group_pending_path(&self.wal_path));
         let wal_path = self.wal_path.clone();
+        let disk_state = self.disk_state.clone();
         *self = Self::open_with_legacy_supply_floor(&wal_path, floor_bps, floor_from_epoch)?;
+        self.disk_state = disk_state;
         let _ = wal_raid6_ecc::write_wal_parity_sidecar(&wal_path);
-        debug_assert_eq!(self.engine.next_seq(), seq);
+        debug_assert_eq!(self.record_count(), seq);
         debug_assert_eq!(self.latest_epoch, latest_epoch);
         debug_assert_eq!(self.circulating_supply, circulating_supply);
         Ok(())
@@ -761,6 +790,7 @@ impl PersistentLedger {
     pub fn adopt_staged_wal(&mut self, staged_path: &Path) -> io::Result<()> {
         let floor_bps = self.engine.state().legacy_supply_floor_bps;
         let floor_from_epoch = self.engine.state().legacy_supply_floor_from_epoch;
+        let disk_state = self.disk_state.clone();
         OpenOptions::new()
             .write(true)
             .open(staged_path)?
@@ -771,6 +801,7 @@ impl PersistentLedger {
         let _ = std::fs::remove_file(crate::ledger::group_pending_path(&self.wal_path));
         let wal_path = self.wal_path.clone();
         *self = Self::open_with_legacy_supply_floor(&wal_path, floor_bps, floor_from_epoch)?;
+        self.disk_state = disk_state;
         let _ = wal_raid6_ecc::write_wal_parity_sidecar(&wal_path);
         Ok(())
     }
@@ -796,85 +827,44 @@ impl PersistentLedger {
         self.engine.state().contract_snapshot_records(anchor)
     }
 
-    /// Atomically compacts the WAL into a minimal lossless checkpoint snapshot preserving the
-    /// exact 256-bit `state_merkle_root()`, `AccountIndexRegistry` ID ordering, real
-    /// `finalized_tx_order` epochs, stealth UTXO set, nullifier set, shielded pool, extensions,
-    /// swap offers, archival waterlines/retired eras, and active open contracts while streaming
-    /// records directly to disk (`WAL Audit C-4`).
-    pub fn compact_checkpoint(&mut self) -> io::Result<()> {
-        debug_assert!(!self.engine.has_open_group(), "compaction inside a group");
-        // Closed contracts go at the time the node last pruned them, which is a seal's time:
-        // the node's own clock must not decide what the ledger holds.
-        let _ =
-            self.prune_closed_contracts(self.pruned_at_unix, xcr_state::HTLC_PREIMAGE_GRACE_SECS);
+    /// Streams every canonical checkpoint [`WalRecord`] in deterministic replay order without
+    /// duplicating `LedgerState` in RAM, seamlessly merging any cold-evicted accounts from the
+    /// attached [`crate::DiskStateStore`].
+    fn stream_all_checkpoint_records(
+        &self,
+        mut emit: impl FnMut(&WalRecord) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let state = self.engine.state();
+        let anchor_tx = state.default_snapshot_anchor();
 
-        let floor_bps = self.engine.state().legacy_supply_floor_bps;
-        let floor_from_epoch = self.engine.state().legacy_supply_floor_from_epoch;
-        let pruned_at_unix = self.pruned_at_unix;
-        let seal_clock = self.engine.state().seal_clock;
-        let spend_guard = self.engine.spend_guard().cloned();
-        let preflight = self.engine.is_preflight();
-        let preflight_stopped = self.preflight_stopped;
-
-        let anchor_tx = self.engine.state().default_snapshot_anchor();
-        let (tmp_file, tmp_path) = xcr_durable_fs::open_unique_sibling_tmp(&self.wal_path)?;
-        let write_res: io::Result<u64> = (|| {
-            let state = self.engine.state();
-            let mut tmp = BufWriter::with_capacity(64 * 1024, tmp_file);
-            tmp.write_all(&WAL_MAGIC)?;
-            let mut seq = 1u64;
-            let mut write_buf = Vec::with_capacity(512);
-
-            if state.latest_epoch.0 > 0
-                || !state.circulating_supply.is_zero()
-                || !state.total_burned.is_zero()
-                || !state.miner_balances.is_empty()
-            {
-                // H-4: Stream `miner_balances` payouts in <= 65_536-entry slices without
-                // materializing all lifetime miners into one `Vec`.
-                let minted_emission = state.circulating_supply.saturating_add(state.total_burned);
-                if state.miner_balances.is_empty() {
-                    let rec = WalRecord::RecordEpochSettlement {
-                        epoch: state.latest_epoch,
-                        minted_emission,
-                        worker_fees: Amount::ZERO,
-                        burned_fees: state.total_burned,
-                        payouts: Vec::new(),
-                    };
-                    write_buffered_frame(&mut tmp, &mut write_buf, seq, &rec)?;
-                    seq = seq.saturating_add(1);
-                } else {
-                    let mut payout_chunk: Vec<(Address, Amount)> = Vec::with_capacity(
-                        state
-                            .miner_balances
-                            .len()
-                            .min(MAX_PAYOUTS_PER_SETTLEMENT_FRAME),
-                    );
-                    let mut chunk_idx = 0usize;
-                    for (&addr, &amt) in &state.miner_balances {
-                        payout_chunk.push((addr, amt));
-                        if payout_chunk.len() == MAX_PAYOUTS_PER_SETTLEMENT_FRAME {
-                            let rec = WalRecord::RecordEpochSettlement {
-                                epoch: state.latest_epoch,
-                                minted_emission: if chunk_idx == 0 {
-                                    minted_emission
-                                } else {
-                                    Amount::ZERO
-                                },
-                                worker_fees: Amount::ZERO,
-                                burned_fees: if chunk_idx == 0 {
-                                    state.total_burned
-                                } else {
-                                    Amount::ZERO
-                                },
-                                payouts: std::mem::take(&mut payout_chunk),
-                            };
-                            write_buffered_frame(&mut tmp, &mut write_buf, seq, &rec)?;
-                            seq = seq.saturating_add(1);
-                            chunk_idx += 1;
-                        }
-                    }
-                    if !payout_chunk.is_empty() {
+        if state.latest_epoch.0 > 0
+            || !state.circulating_supply.is_zero()
+            || !state.total_burned.is_zero()
+            || !state.miner_balances.is_empty()
+        {
+            // H-4: Stream `miner_balances` payouts in <= 65_536-entry slices without
+            // materializing all lifetime miners into one `Vec`.
+            let minted_emission = state.circulating_supply.saturating_add(state.total_burned);
+            if state.miner_balances.is_empty() {
+                let rec = WalRecord::RecordEpochSettlement {
+                    epoch: state.latest_epoch,
+                    minted_emission,
+                    worker_fees: Amount::ZERO,
+                    burned_fees: state.total_burned,
+                    payouts: Vec::new(),
+                };
+                emit(&rec)?;
+            } else {
+                let mut payout_chunk: Vec<(Address, Amount)> = Vec::with_capacity(
+                    state
+                        .miner_balances
+                        .len()
+                        .min(MAX_PAYOUTS_PER_SETTLEMENT_FRAME),
+                );
+                let mut chunk_idx = 0usize;
+                for (&addr, &amt) in &state.miner_balances {
+                    payout_chunk.push((addr, amt));
+                    if payout_chunk.len() == MAX_PAYOUTS_PER_SETTLEMENT_FRAME {
                         let rec = WalRecord::RecordEpochSettlement {
                             epoch: state.latest_epoch,
                             minted_emission: if chunk_idx == 0 {
@@ -888,39 +878,85 @@ impl PersistentLedger {
                             } else {
                                 Amount::ZERO
                             },
-                            payouts: payout_chunk,
+                            payouts: std::mem::take(&mut payout_chunk),
                         };
-                        write_buffered_frame(&mut tmp, &mut write_buf, seq, &rec)?;
-                        seq = seq.saturating_add(1);
+                        emit(&rec)?;
+                        chunk_idx += 1;
                     }
                 }
+                if !payout_chunk.is_empty() {
+                    let rec = WalRecord::RecordEpochSettlement {
+                        epoch: state.latest_epoch,
+                        minted_emission: if chunk_idx == 0 {
+                            minted_emission
+                        } else {
+                            Amount::ZERO
+                        },
+                        worker_fees: Amount::ZERO,
+                        burned_fees: if chunk_idx == 0 {
+                            state.total_burned
+                        } else {
+                            Amount::ZERO
+                        },
+                        payouts: payout_chunk,
+                    };
+                    emit(&rec)?;
+                }
             }
+        }
 
-            // Open HTLC snapshot records re-insert their `htlc_opened_marker` when replayed, and
-            // `apply_upsert_htlc` refuses an open HTLC whose marker is already in
-            // `spent_nullifiers`. Defer those markers to the `UpsertHtlc` records written below.
-            let open_htlc_markers: BTreeSet<Hash32> = state
-                .htlcs
-                .values()
-                .filter(|h| h.status == 0)
-                .map(|h| xcr_state::htlc_opened_marker(h.escrow_id.as_bytes()))
-                .collect();
-            let mut utxo_iter = state.stealth_utxos.iter().map(|(&a, &amt)| (a, amt));
-            let mut null_iter = state
-                .spent_nullifiers
+        // Open HTLC snapshot records re-insert their `htlc_opened_marker` when replayed, and
+        // `apply_upsert_htlc` refuses an open HTLC whose marker is already in `spent_nullifiers`.
+        let open_htlc_markers: BTreeSet<Hash32> = state
+            .htlcs
+            .values()
+            .filter(|h| h.status == 0)
+            .map(|h| xcr_state::htlc_opened_marker(h.escrow_id.as_bytes()))
+            .collect();
+        let mut utxo_iter = state.stealth_utxos.iter().map(|(&a, &amt)| (a, amt));
+        let mut null_iter = state
+            .spent_nullifiers
+            .iter()
+            .copied()
+            .filter(|nf| !open_htlc_markers.contains(nf));
+
+        // Emit finalized transactions in ascending `(EpochId, Hash32)` order from
+        // `finalized_tx_order`, preserving the exact real `EpochId` of every transaction.
+        let mut emitted_ordered_count = 0usize;
+        for &(ep, tx_id) in state.finalized_tx_order.iter() {
+            if !state.finalized_txs.contains(&tx_id) {
+                continue;
+            }
+            emitted_ordered_count += 1;
+            let (recipient_stealth, stealth_amount) = utxo_iter
+                .next()
+                .unwrap_or((Address::from_bytes([0u8; 32]), Amount::ZERO));
+            let rec = WalRecord::RecordFastFinality {
+                tx_id,
+                sender: Address::from_bytes([0u8; 32]),
+                new_nonce: 0,
+                new_balance: Amount::ZERO,
+                new_daily_spent: Amount::ZERO,
+                day_index: 0,
+                recipient_stealth,
+                stealth_amount,
+                fee_worker: Amount::ZERO,
+                fee_burned: Amount::ZERO,
+                nullifier: null_iter.next(),
+                epoch: ep,
+            };
+            emit(&rec)?;
+        }
+        if emitted_ordered_count < state.finalized_txs.len() {
+            let ordered_set: BTreeSet<Hash32> = state
+                .finalized_tx_order
                 .iter()
-                .copied()
-                .filter(|nf| !open_htlc_markers.contains(nf));
-
-            // Emit finalized transactions in ascending `(EpochId, Hash32)` order from
-            // `finalized_tx_order`, preserving the exact real `EpochId` of every transaction
-            // instead of hardcoding `EpochId(0)` (`WAL Audit C-4`).
-            let mut emitted_ordered_count = 0usize;
-            for &(ep, tx_id) in state.finalized_tx_order.iter() {
-                if !state.finalized_txs.contains(&tx_id) {
+                .map(|&(_, tx_id)| tx_id)
+                .collect();
+            for &tx_id in state.finalized_txs.iter() {
+                if ordered_set.contains(&tx_id) {
                     continue;
                 }
-                emitted_ordered_count += 1;
                 let (recipient_stealth, stealth_amount) = utxo_iter
                     .next()
                     .unwrap_or((Address::from_bytes([0u8; 32]), Amount::ZERO));
@@ -936,119 +972,141 @@ impl PersistentLedger {
                     fee_worker: Amount::ZERO,
                     fee_burned: Amount::ZERO,
                     nullifier: null_iter.next(),
-                    epoch: ep,
+                    epoch: state.latest_epoch,
                 };
-                write_buffered_frame(&mut tmp, &mut write_buf, seq, &rec)?;
-                seq = seq.saturating_add(1);
+                emit(&rec)?;
             }
-            // Fallback for any `finalized_txs` entry not tracked in `finalized_tx_order` (e.g.
-            // contract records that inserted into `finalized_txs` directly).
-            if emitted_ordered_count < state.finalized_txs.len() {
-                let ordered_set: BTreeSet<Hash32> = state
-                    .finalized_tx_order
-                    .iter()
-                    .map(|&(_, tx_id)| tx_id)
-                    .collect();
-                for &tx_id in state.finalized_txs.iter() {
-                    if ordered_set.contains(&tx_id) {
-                        continue;
-                    }
-                    let (recipient_stealth, stealth_amount) = utxo_iter
-                        .next()
-                        .unwrap_or((Address::from_bytes([0u8; 32]), Amount::ZERO));
-                    let rec = WalRecord::RecordFastFinality {
-                        tx_id,
-                        sender: Address::from_bytes([0u8; 32]),
-                        new_nonce: 0,
-                        new_balance: Amount::ZERO,
-                        new_daily_spent: Amount::ZERO,
-                        day_index: 0,
-                        recipient_stealth,
-                        stealth_amount,
-                        fee_worker: Amount::ZERO,
-                        fee_burned: Amount::ZERO,
-                        nullifier: null_iter.next(),
-                        epoch: state.latest_epoch,
-                    };
-                    write_buffered_frame(&mut tmp, &mut write_buf, seq, &rec)?;
-                    seq = seq.saturating_add(1);
-                }
-            }
-            // Any stealth UTXOs left over after `finalized_txs` use `KeepStealthRemainder` so
-            // compaction never injects synthetic transaction IDs into `finalized_txs`.
-            for (one_time_address, amount) in utxo_iter {
-                let rec = WalRecord::KeepStealthRemainder {
-                    one_time_address,
-                    amount,
-                };
-                write_buffered_frame(&mut tmp, &mut write_buf, seq, &rec)?;
-                seq = seq.saturating_add(1);
-            }
-            // Stream remaining spent nullifiers in `MAX_NULLIFIERS_PER_RECORD` chunks without
-            // collecting all nullifiers into one giant `Vec`.
-            let mut nf_chunk: Vec<Hash32> = Vec::with_capacity(MAX_NULLIFIERS_PER_RECORD);
-            for nf in null_iter {
-                nf_chunk.push(nf);
-                if nf_chunk.len() == MAX_NULLIFIERS_PER_RECORD {
-                    let rec = WalRecord::RecordSpentNullifiers {
-                        nullifiers: std::mem::take(&mut nf_chunk),
-                    };
-                    write_buffered_frame(&mut tmp, &mut write_buf, seq, &rec)?;
-                    seq = seq.saturating_add(1);
-                    nf_chunk.reserve(MAX_NULLIFIERS_PER_RECORD);
-                }
-            }
-            if !nf_chunk.is_empty() {
+        }
+        for (one_time_address, amount) in utxo_iter {
+            let rec = WalRecord::KeepStealthRemainder {
+                one_time_address,
+                amount,
+            };
+            emit(&rec)?;
+        }
+        let mut nf_chunk: Vec<Hash32> = Vec::with_capacity(MAX_NULLIFIERS_PER_RECORD);
+        for nf in null_iter {
+            nf_chunk.push(nf);
+            if nf_chunk.len() == MAX_NULLIFIERS_PER_RECORD {
                 let rec = WalRecord::RecordSpentNullifiers {
-                    nullifiers: nf_chunk,
+                    nullifiers: std::mem::take(&mut nf_chunk),
                 };
-                write_buffered_frame(&mut tmp, &mut write_buf, seq, &rec)?;
-                seq = seq.saturating_add(1);
+                emit(&rec)?;
+                nf_chunk.reserve(MAX_NULLIFIERS_PER_RECORD);
             }
+        }
+        if !nf_chunk.is_empty() {
+            let rec = WalRecord::RecordSpentNullifiers {
+                nullifiers: nf_chunk,
+            };
+            emit(&rec)?;
+        }
 
-            // Emit accounts in ascending `AccountIndexRegistry` ID order so dense account indices
-            // (`[CONSENSUS-FROZEN]`) are never scrambled across compaction (`WAL Audit C-4`).
-            let mut emitted_indexed = 0usize;
-            for &address in state.account_index.index_to_addr.values() {
-                if let Some(stored) = state.accounts.get(&address) {
-                    emitted_indexed += 1;
-                    let rec = WalRecord::UpsertAccount {
-                        address,
-                        public_key: stored.public_key,
-                        state: stored.state.clone(),
-                    };
-                    write_buffered_frame(&mut tmp, &mut write_buf, seq, &rec)?;
-                    seq = seq.saturating_add(1);
-                }
+        // Emit accounts in ascending `AccountIndexRegistry` ID order so dense account indices
+        // (`[CONSENSUS-FROZEN]`) are never scrambled across compaction (`WAL Audit C-4`).
+        // If cold accounts were evicted to `DiskStateStore`, transparently read them from disk.
+        let mut emitted_hot_indexed = 0usize;
+        for &address in state.account_index.index_to_addr.values() {
+            if let Some(stored) = state.accounts.get(&address) {
+                emitted_hot_indexed += 1;
+                let rec = WalRecord::UpsertAccount {
+                    address,
+                    public_key: stored.public_key,
+                    state: stored.state.clone(),
+                };
+                emit(&rec)?;
+            } else if self.has_cold_evicted_accounts
+                && let Some(stored) = self.load_account_cold_or_hot(&address)?
+            {
+                let rec = WalRecord::UpsertAccount {
+                    address,
+                    public_key: stored.public_key,
+                    state: stored.state,
+                };
+                emit(&rec)?;
             }
-            if emitted_indexed < state.accounts.len() {
-                for (&address, stored) in &state.accounts {
-                    if state.account_index.addr_to_index.contains_key(&address) {
-                        continue;
+        }
+        if emitted_hot_indexed < state.accounts.len() {
+            for (&address, stored) in &state.accounts {
+                if state.account_index.addr_to_index.contains_key(&address) {
+                    continue;
+                }
+                let rec = WalRecord::UpsertAccount {
+                    address,
+                    public_key: stored.public_key,
+                    state: stored.state.clone(),
+                };
+                emit(&rec)?;
+            }
+        }
+        if self.has_cold_evicted_accounts
+            && let Some(store) = self.disk_state.as_ref()
+        {
+            store.for_each_range(
+                Some(COLD_ACCOUNT_PREFIX),
+                Some(COLD_ACCOUNT_END),
+                |_key, value| {
+                    let (address, stored) = decode_cold_account(value)?;
+                    if state.accounts.contains_key(&address)
+                        || state.account_index.addr_to_index.contains_key(&address)
+                    {
+                        return Ok(true);
                     }
                     let rec = WalRecord::UpsertAccount {
                         address,
                         public_key: stored.public_key,
-                        state: stored.state.clone(),
+                        state: stored.state,
                     };
-                    write_buffered_frame(&mut tmp, &mut write_buf, seq, &rec)?;
-                    seq = seq.saturating_add(1);
-                }
-            }
-            for (&address, bundle) in &state.key_bundles {
-                let rec = WalRecord::PublishKeyBundle {
-                    address,
-                    bundle: bundle.clone(),
-                };
-                write_buffered_frame(&mut tmp, &mut write_buf, seq, &rec)?;
-                seq = seq.saturating_add(1);
-            }
-            self.stream_contract_snapshot_records(anchor_tx, |rec| {
+                    emit(&rec)?;
+                    Ok(true)
+                },
+            )?;
+        }
+        for (&address, bundle) in &state.key_bundles {
+            let rec = WalRecord::PublishKeyBundle {
+                address,
+                bundle: bundle.clone(),
+            };
+            emit(&rec)?;
+        }
+        self.stream_contract_snapshot_records(anchor_tx, emit)
+    }
+
+    /// Atomically compacts the WAL into a minimal lossless checkpoint snapshot in **zero-reload
+    /// streaming mode** (`[S2-EXIST-4]`): streams directly from live state (+ any cold-evicted
+    /// accounts in [`crate::DiskStateStore`]) through a 64 KiB `BufWriter`, atomically swaps
+    /// `credit.wal`, and rebases subsequent WAL frame sequence numbers in place without ever
+    /// allocating a second `LedgerState` or re-running `recompute_state_tree()`.
+    ///
+    /// Returns the number of compacted WAL records written to the new checkpoint file.
+    pub fn compact_checkpoint_streaming(&mut self) -> io::Result<u64> {
+        debug_assert!(!self.engine.has_open_group(), "compaction inside a group");
+        if self.engine.has_open_group() || self.engine.has_open_stage() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot compact WAL while a group or stage is open",
+            ));
+        }
+        // Drain any buffered group-commit or unflushed records so the pre-compaction WAL stays
+        // consistent if compaction aborts before the atomic swap.
+        let _ = self.flush_pending_group_commit()?;
+
+        // Closed contracts go at the time the node last pruned them, which is a seal's time:
+        // the node's own clock must not decide what the ledger holds.
+        let _ =
+            self.prune_closed_contracts(self.pruned_at_unix, xcr_state::HTLC_PREIMAGE_GRACE_SECS);
+
+        let (tmp_file, tmp_path) = xcr_durable_fs::open_unique_sibling_tmp(&self.wal_path)?;
+        let write_res: io::Result<u64> = (|| {
+            let mut tmp = BufWriter::with_capacity(64 * 1024, tmp_file);
+            tmp.write_all(&WAL_MAGIC)?;
+            let mut seq = 1u64;
+            let mut write_buf = Vec::with_capacity(512);
+            self.stream_all_checkpoint_records(|rec| {
                 write_buffered_frame(&mut tmp, &mut write_buf, seq, rec)?;
                 seq = seq.saturating_add(1);
                 Ok(())
             })?;
-
             tmp.flush()?;
             tmp.into_inner().map_err(|e| e.into_error())?.sync_all()?;
             Ok(seq)
@@ -1064,21 +1122,67 @@ impl PersistentLedger {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(e);
         }
-        // H-1: Remove stale `.parity` and `.pending` sidecars for the replaced WAL and reload
-        // `WalEngine` from the newly compacted WAL so `next_seq` and `unflushed_count` match disk.
+        // Remove stale `.parity` and `.pending` sidecars belonging to the replaced WAL (`NODE-05`).
         let _ = std::fs::remove_file(wal_raid6_ecc::parity_sidecar_path(&self.wal_path));
         let _ = std::fs::remove_file(crate::ledger::group_pending_path(&self.wal_path));
-        let wal_path = self.wal_path.clone();
-        *self = Self::open_with_legacy_supply_floor(&wal_path, floor_bps, floor_from_epoch)?;
-        self.pruned_at_unix = pruned_at_unix;
-        self.engine.state_mut().seal_clock = seal_clock;
-        if let Some(guard) = spend_guard {
-            self.engine.set_spend_guard(guard);
+
+        // Reopen the newly compacted WAL at EOF and rebase `seq_offset` in place — ZERO full-WAL
+        // read-back, ZERO second `LedgerState` allocation, ZERO `recompute_state_tree()` spike!
+        let mut reopened = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.wal_path)?;
+        reopened.seek(SeekFrom::End(0))?;
+        self.wal_file = Some(reopened);
+        if self.engine.unflushed_count() > 0 {
+            let _ = self.engine.flush(&mut NoopWalSink);
         }
-        self.engine.set_preflight(preflight);
-        self.preflight_stopped = preflight_stopped;
-        debug_assert_eq!(self.engine.next_seq(), seq);
-        let _ = wal_raid6_ecc::write_wal_parity_sidecar(&wal_path);
-        Ok(())
+        self.seq_offset = (seq as i128) - (self.engine.next_seq() as i128);
+        debug_assert_eq!(self.record_count(), seq);
+        let _ = wal_raid6_ecc::write_wal_parity_sidecar(&self.wal_path);
+        Ok(seq.saturating_sub(1))
+    }
+
+    /// Atomically compacts the WAL into a minimal lossless checkpoint snapshot preserving the
+    /// exact 256-bit `state_merkle_root()`, `AccountIndexRegistry` ID ordering, real
+    /// `finalized_tx_order` epochs, stealth UTXO set, nullifier set, shielded pool, extensions,
+    /// swap offers, archival waterlines/retired eras, and active open contracts while streaming
+    /// records directly to disk without reloading a second `LedgerState` (`[S2-EXIST-4]`).
+    pub fn compact_checkpoint(&mut self) -> io::Result<()> {
+        self.compact_checkpoint_streaming().map(|_| ())
+    }
+
+    /// Streams the current live ledger state (+ any cold-evicted accounts in [`crate::DiskStateStore`])
+    /// directly into an immutable, copy-on-write, disk-backed paged checkpoint (`XCRSNP01`,
+    /// `[S2-EXIST-4]`) using strictly `O(page_size)` RAM.
+    ///
+    /// Each framed item inside a page encodes `tag (1 byte) || WalRecord payload` and can be
+    /// served straight to syncing peers via [`DiskSnapshotHandle::read_page`] or decoded via
+    /// [`DiskSnapshotHandle::decode_wal_record_page`].
+    pub fn create_disk_snapshot(
+        &self,
+        snapshot_path: impl AsRef<Path>,
+        state_commitment_bytes: Vec<u8>,
+        page_size_bytes: usize,
+    ) -> io::Result<DiskSnapshotHandle> {
+        let state = self.engine.state();
+        let mut writer = StreamingSnapshotWriter::create(
+            snapshot_path,
+            state.latest_epoch,
+            state.state_merkle_root(),
+            state_commitment_bytes,
+            state.circulating_supply,
+            state.total_burned,
+            page_size_bytes,
+        )?;
+        let mut item_buf = Vec::with_capacity(512);
+        self.stream_all_checkpoint_records(|rec| {
+            item_buf.clear();
+            item_buf.push(0);
+            let tag = rec.encode_payload_into(&mut item_buf);
+            item_buf[0] = tag;
+            writer.push_item(&item_buf)
+        })?;
+        writer.finish()
     }
 }

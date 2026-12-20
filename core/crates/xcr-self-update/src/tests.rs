@@ -321,10 +321,13 @@ fn stalled_download(dir: &Path, url: &str, payload: &[u8]) -> (NodeSwarmUpdater,
         AutoUpdateMode::StageOnly,
         authority,
     );
-    let stalled_at = Instant::now() - Duration::from_secs(11);
+    let stalled_at = Instant::now() - Duration::from_secs(2);
     updater.https_pinned_ip_override = Some("2606:4700:4700::1111".parse().unwrap());
-    updater.active_download =
-        ActiveSwarmDownload::from_manifest(&manifest, &authority, target, stalled_at);
+    let mut dl = ActiveSwarmDownload::from_manifest(&manifest, &authority, target, stalled_at)
+        .expect("active download");
+    dl.https_schedule.wave_delay = Duration::ZERO;
+    dl.https_schedule.stall_window = Duration::from_secs(1);
+    updater.active_download = Some(dl);
     (updater, target)
 }
 

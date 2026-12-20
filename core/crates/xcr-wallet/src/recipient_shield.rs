@@ -772,6 +772,7 @@ pub fn sync(
         None,
         true,
         None,
+        &crate::stealth::StealthScanOptions::default(),
     )?;
     let mut memos: Vec<String> = matches.into_iter().filter_map(|m| m.4).collect();
     if let Some(wp) = wallet_path {

@@ -54,6 +54,7 @@ use xcr_primitives::ChainDomain;
 use xcr_consensus::ProtocolRules;
 #[cfg(test)]
 use xcr_contracts::cheques::DigitalCheque;
+use xcr_contracts::cheques::DtnOfflineVoucher;
 #[cfg(test)]
 use xcr_contracts::paychan::{PayChanVoucher, SubBitPayChanVoucher};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
@@ -63,6 +64,8 @@ use xcr_primitives::{AccountState, Amount, MIN_BASE_FEE_BITS};
 use xcr_wal_store::PersistentLedger;
 #[cfg(test)]
 use xcr_wal_store::WalRecord;
+
+pub use xcr_state_transition::script_vaults::covenant_oracle_price_bits;
 
 /// [`execute_contract_rpc_with_rules`] under the local devnet's genesis rules, for tests.
 #[cfg(test)]
@@ -184,6 +187,65 @@ mod cheques;
 pub mod swaps;
 
 pub use xcr_state_transition::session_keys::limited_key_states;
+
+/// Executes [`NodeRpcRequest::SpendScriptVault`] with full `CovenantEvalCtx` + `CredScriptTxContext`
+/// evaluation (`[S2-CRIT-3]`) and an optional explicit attested `oracle_price_override` (falling
+/// back to [`covenant_oracle_price_bits`] when `None`), under release-enforced conservation.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_spend_script_vault_with_oracle_price(
+    chain: &ChainDomain,
+    req: &NodeRpcRequest,
+    oracle_price_override: Option<u128>,
+    ledger: &mut PersistentLedger,
+    unsettled_fee_bits: &mut i128,
+    rules: &ProtocolRules,
+    now_unix: u64,
+) -> io::Result<(NodeRpcResponse, bool)> {
+    let (mut resp, mutated) =
+        crate::conserving(ledger, unsettled_fee_bits, |ledger, unsettled_fee_bits| {
+            let ctx = xcr_state_transition::Ctx::new(rules, now_unix);
+            let outcome = xcr_state_transition::script_vaults::spend_with_oracle_price(
+                chain,
+                req,
+                ledger,
+                &ctx,
+                oracle_price_override,
+            );
+            write_outcome(ledger, unsettled_fee_bits, outcome)
+        })?;
+    crate::refresh_receipt_state_root(&mut resp, mutated, ledger);
+    Ok((resp, mutated))
+}
+
+/// Verifies and settles a [`DtnOfflineVoucher`] at `(current_epoch, hop_count)` (`[E-07]`) under
+/// release-enforced bit-for-bit monetary conservation.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_dtn_offline_voucher(
+    chain: &ChainDomain,
+    voucher: &DtnOfflineVoucher,
+    current_epoch: u64,
+    hop_count: u8,
+    ledger: &mut PersistentLedger,
+    unsettled_fee_bits: &mut i128,
+    rules: &ProtocolRules,
+    now_unix: u64,
+) -> io::Result<(NodeRpcResponse, bool)> {
+    let (mut resp, mutated) =
+        crate::conserving(ledger, unsettled_fee_bits, |ledger, unsettled_fee_bits| {
+            let ctx = xcr_state_transition::Ctx::new(rules, now_unix);
+            let outcome = xcr_state_transition::cheques::execute_dtn_offline_voucher(
+                chain,
+                voucher,
+                current_epoch,
+                hop_count,
+                ledger,
+                &ctx,
+            );
+            write_outcome(ledger, unsettled_fee_bits, outcome)
+        })?;
+    crate::refresh_receipt_state_root(&mut resp, mutated, ledger);
+    Ok((resp, mutated))
+}
 
 /// Pays out of every milestone pledge what has fallen due by `time_unix`, a seal's time, after
 /// the operations that seal lists (`xcr_state_transition::milestone_pledges::settle` decides), and returns

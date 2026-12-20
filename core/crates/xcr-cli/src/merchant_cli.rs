@@ -59,7 +59,8 @@ use xcr_cli::merchant::{
     PayWithReceipt, ReceiptBook, accept_receipt, accepted_message, build_reserves, check_reserves,
     parse_receipt_id, pay_with_receipt, refund_receipt,
 };
-use xcr_cli::{WalletFile, load_wallet_seed};
+use xcr_cli::{WalletFile, load_wallet_seed_zeroizing};
+use xcr_sdk::ZeroizingSeed;
 
 use crate::passphrase_input::PassphraseInput;
 use crate::{clean_term, clean_term_multiline};
@@ -111,6 +112,7 @@ pub fn main_command(args: &[String]) -> Option<i32> {
 
 struct Opts {
     node: SocketAddr,
+    node_given: bool,
     wallets: Vec<PathBuf>,
     /// `wallets` (or the default wallet), each with how to get its passphrase.
     wallet_files: Vec<WalletFile>,
@@ -137,6 +139,7 @@ impl Opts {
     fn parse(args: &[String]) -> Result<Self, String> {
         let mut o = Self {
             node: "127.0.0.1:9400".parse().unwrap(),
+            node_given: false,
             wallets: Vec::new(),
             wallet_files: Vec::new(),
             password_stdin: false,
@@ -161,11 +164,12 @@ impl Opts {
         while i < args.len() {
             let flag = args[i].as_str();
             match flag {
-                "--testnet" => {
-                    o.node = xcr_wallet::default_network_node(
-                        xcr_consensus::NetworkProfile::TestnetBeta,
-                    );
+                "--testnet" | "--practice" => {
                     i += 1;
+                    continue;
+                }
+                "--network" if i + 1 < args.len() => {
+                    i += 2;
                     continue;
                 }
                 // The network itself is set from the arguments in `main`.
@@ -195,7 +199,10 @@ impl Opts {
                 .ok_or_else(|| format!("{flag} needs a value"))?
                 .clone();
             match flag {
-                "--node" => o.node = v.parse().map_err(|e| format!("--node: {e}"))?,
+                "--node" => {
+                    o.node_given = true;
+                    o.node = v.parse().map_err(|e| format!("--node: {e}"))?;
+                }
                 "--wallet" => o.wallets.push(PathBuf::from(v)),
                 "--label" => o.label = v,
                 "--liabilities" => o.liabilities = Some(PathBuf::from(v)),
@@ -247,9 +254,18 @@ impl Opts {
             .unwrap_or_else(|| PathBuf::from("./credit.wallet"))
     }
 
-    fn seed(&self) -> Result<[u8; 32], String> {
+    fn resolved_node(&self) -> SocketAddr {
+        crate::session::resolve_node_addr_for_network(
+            xcr_cli::cli_network(),
+            &self.wallet(),
+            self.node_given.then_some(self.node),
+            &[],
+        )
+    }
+
+    fn seed(&self) -> Result<ZeroizingSeed, String> {
         let w = &self.wallet_files[0];
-        load_wallet_seed(w).map_err(|e| format!("couldn't open {}: {e}", w.display()))
+        load_wallet_seed_zeroizing(w).map_err(|e| format!("couldn't open {}: {e}", w.display()))
     }
 }
 
@@ -281,11 +297,18 @@ fn reserves_build(o: &Opts) -> Result<(), String> {
         return Err("--label NAME (your exchange or shop's name) is required".into());
     }
     let csv = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut seeds = Vec::new();
+    let mut zeroizing_seeds = Vec::new();
     for w in &o.wallet_files {
-        seeds.push(load_wallet_seed(w).map_err(|e| format!("{}: {e}", w.display()))?);
+        zeroizing_seeds
+            .push(load_wallet_seed_zeroizing(w).map_err(|e| format!("{}: {e}", w.display()))?);
     }
-    let built = build_reserves(&o.label, &csv, &seeds, o.pad, now(), o.node)?;
+    let mut raw_seeds: Vec<[u8; 32]> = zeroizing_seeds.iter().map(|s| *s.as_bytes()).collect();
+    let built_res = build_reserves(&o.label, &csv, &raw_seeds, o.pad, now(), o.resolved_node());
+    for s in &mut raw_seeds {
+        xcr_sdk::wipe_bytes(s);
+    }
+    drop(zeroizing_seeds);
+    let built = built_res?;
     let out = o
         .out
         .clone()
@@ -338,7 +361,7 @@ fn reserves_verify(o: &Opts) -> Result<(), String> {
         &entry,
         &o.customer_id,
         o.expected_balance,
-        o.node,
+        o.resolved_node(),
     )?;
     println!(
         "Report : {} (made {})",
@@ -422,14 +445,16 @@ fn pay(o: &Opts) -> Result<(), String> {
             let text = fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
             let mut t = parse_travel_rule_file(&text)?;
             if t.originator.account.is_empty() {
-                t.originator.account = xcr_sdk::account_keypair(&seed).address().short_hex();
+                t.originator.account = xcr_sdk::account_keypair(seed.as_bytes())
+                    .address()
+                    .short_hex();
             }
             Some(t)
         }
         None => None,
     };
     let paid = pay_with_receipt(
-        &seed,
+        seed.as_bytes(),
         &PayWithReceipt {
             to: &o.to,
             amount: o.amount.unwrap_or(Amount::ZERO),
@@ -438,7 +463,7 @@ fn pay(o: &Opts) -> Result<(), String> {
             return_address: o.return_address,
         },
         now(),
-        o.node,
+        o.resolved_node(),
     )?;
     println!("{}", clean_term(&paid.message));
     println!("Payment: {}", paid.tx_id.to_hex());
@@ -465,7 +490,13 @@ fn receipt_accept(o: &Opts) -> Result<(), String> {
         return Err("--receipt CODE|FILE is required".into());
     }
     let seed = o.seed()?;
-    let row = accept_receipt(&seed, &code, &book_path(o), now(), o.node)?;
+    let row = accept_receipt(
+        seed.as_bytes(),
+        &code,
+        &book_path(o),
+        now(),
+        o.resolved_node(),
+    )?;
     println!("{}", clean_term(&accepted_message(&row)));
     println!("Receipt id: {}", row.id.to_hex());
     if !row.travel_rule.is_empty() {
@@ -478,7 +509,7 @@ fn receipt_accept(o: &Opts) -> Result<(), String> {
 fn receipts(o: &Opts) -> Result<(), String> {
     let seed = o.seed()?;
     let path = book_path(o);
-    let rows = ReceiptBook::load(&path, &seed)
+    let rows = ReceiptBook::load(&path, seed.as_bytes())
         .map_err(|e| format!("couldn't read {}: {e}", path.display()))?
         .rows();
     if rows.is_empty() {
@@ -518,7 +549,14 @@ fn refund(o: &Opts) -> Result<(), String> {
         .ok_or("--receipt takes a receipt id (64 hex characters, from `xcr-cli receipts`)")?;
     let amount = o.amount.ok_or("--amount is required")?;
     let seed = o.seed()?;
-    let msg = refund_receipt(&seed, &book_path(o), &id, amount, now(), o.node)?;
+    let msg = refund_receipt(
+        seed.as_bytes(),
+        &book_path(o),
+        &id,
+        amount,
+        now(),
+        o.resolved_node(),
+    )?;
     println!("{}", clean_term(&msg));
     Ok(())
 }

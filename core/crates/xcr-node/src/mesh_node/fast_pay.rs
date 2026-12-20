@@ -90,6 +90,7 @@ pub(super) fn validate_fast_transfer_state(
 /// A `BatchFastTransfer` or `DirectStealthTransfer` puts the debit and every output in one
 /// [`PersistentLedger::append_batch`]. None of those records are applied unless that whole
 /// batch is what gets written, so a crash cannot leave the debit in the log and the outputs out.
+#[cfg(test)]
 pub(super) fn apply_finalized_tx_to_wal(
     tx: &Transaction,
     epoch: EpochId,
@@ -107,15 +108,34 @@ pub(super) fn apply_finalized_tx_to_wal(
     ) else {
         return Ok(false);
     };
-    if matches!(tx.kind, TransactionKind::FastTransfer { .. }) {
-        locks.insert(applied.lock_slot, tx.id);
-        for rec in applied.records {
-            ledger.append_nosync(rec)?;
-        }
-    } else {
-        ledger.append_batch(applied.records)?;
-        locks.insert(applied.lock_slot, tx.id);
-    }
+    ledger.append_batch(applied.records)?;
+    locks.insert(applied.lock_slot, tx.id);
+    Ok(true)
+}
+
+/// Batched group-commit twin of [`apply_finalized_tx_to_wal`] (`[S3-05]`): appends fast-pay
+/// records into the WAL group-commit buffer so the main event loop amortizes 1 `fsync` per 25 ms
+/// / 256-record batch while `pending_durable_receipts` holds client finality replies until
+/// `flush_pending_group_commit()` confirms durability.
+pub(super) fn apply_finalized_tx_to_wal_buffered(
+    tx: &Transaction,
+    epoch: EpochId,
+    day: u64,
+    legacy_supply_floor_bps: u16,
+    ledger: &mut PersistentLedger,
+    locks: &mut BTreeMap<(Address, u64), Hash32>,
+) -> io::Result<bool> {
+    let Some(applied) = xcr_state_transition::fast_pay::apply_fast_transfer_records(
+        tx,
+        epoch,
+        day,
+        legacy_supply_floor_bps,
+        ledger,
+    ) else {
+        return Ok(false);
+    };
+    ledger.append_group_buffered(applied.records)?;
+    locks.insert(applied.lock_slot, tx.id);
     Ok(true)
 }
 
@@ -293,23 +313,6 @@ impl NodeState {
                 );
                 return Ok(Flow::Continue);
             };
-            // `NODE-10`: Verify account signature BEFORE inserting into `in_flight_client_txs` or
-            // queuing expensive Bulletproof verification, and enforce bounded queue + per-(sender, nonce) dedup.
-            if let Err(reason) = check_fast_transfer_signature(&self.chain, &tx, &sender) {
-                let _ = self.send_rpc_reply_budgeted(
-                    src,
-                    &NodeRpcResponse::FastPayReceipt {
-                        accepted: false,
-                        tx_id: tx.id,
-                        finality_latency_ms: 0,
-                        fee_worker: Amount::ZERO,
-                        fee_burned: Amount::ZERO,
-                        new_state_root: self.ledger.state_merkle_root(),
-                        message: reason.to_string(),
-                    },
-                );
-                return Ok(Flow::Continue);
-            }
             let Some(sender_nonce) = fast_path_slot(&tx) else {
                 unreachable!("checked in validate_fast_transfer_state");
             };
@@ -334,13 +337,15 @@ impl NodeState {
                 );
                 return Ok(Flow::Continue);
             }
+            // Offload heavy PQ signature (ML-DSA-65 / SLH-DSA-256s) + Bulletproof verification
+            // onto `CryptoVerifyPool` so client bursts never block the main event loop (`[S3-05]`).
             match self.bp_pool.job_tx.try_send(VerifyTask::ClientFastPay {
                 client_addr: src,
                 tx: tx.clone(),
                 sender,
                 value_commitment,
                 bulletproof_672,
-                signature_preverified: true,
+                signature_preverified: false,
             }) {
                 Ok(()) => {
                     self.in_flight_client_txs.insert(tx.id);

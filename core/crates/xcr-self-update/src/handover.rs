@@ -63,14 +63,22 @@ use xcr_wire_protocol::release_wire::{
 pub use xcr_wire_protocol::update_abi::is_release_side_document;
 use xcr_wire_protocol::update_abi::{ReleaseDocumentKind, classify_release_document};
 
-/// The replacement policies this node accepted, in order.
+/// The replacement policies this node accepted, in order (checkpointed for 1,000+ years, `[S3-03]`).
 const AUTHORITY_CHAIN_FILE: &str = "authority_chain.txt";
-/// The handover epoch, once the keys retired, and when each build was first seen backed.
+/// The handover epoch, once the keys retired, custodian activity epoch, and when each build was
+/// first seen backed.
 const HANDOVER_FILE: &str = "handover.txt";
-/// The compute window's closed buckets, rewritten when a bucket closes (once a day).
+/// Scalable compact compute window persisted in canonical `XCRCW02` binary format (`< 2 MiB` even
+/// at 1B miners, `[S3-04]`).
+const COMPACT_COMPUTE_WINDOW_BIN_FILE: &str = "compact_compute_window.bin";
+/// Optional text fallback for [`CompactSealedComputeWindow`] (`XCR_COMPACT_COMPUTE_WINDOW_V2`).
+const COMPACT_COMPUTE_WINDOW_TEXT_FILE: &str = "compact_compute_window.txt";
+/// Legacy compute window closed buckets (read-only migration & small-network compatibility).
 const COMPUTE_WINDOW_FILE: &str = "compute_window.txt";
-/// The compute window's open bucket and last epoch, rewritten at every seal.
+/// Legacy compute window open bucket (read-only migration & small-network compatibility).
 const COMPUTE_WINDOW_OPEN_FILE: &str = "compute_window_open.txt";
+/// Maximum legacy distinct miners before skipping redundant legacy text writes (`[S3-04]`).
+const MAX_LEGACY_COMPUTE_WINDOW_PERSIST_MINERS: usize = 4_096;
 /// Compact per-digest signal logs (`<digest>.log`), capped at `MAX_TRACKED_RELEASE_BUILDS` files.
 pub(super) const SIGNALS_DIR: &str = "signals";
 /// Magic header for each compact signal log (`XCRSIG01`).
@@ -83,22 +91,185 @@ impl NodeSwarmUpdater {
     /// which every network uses. For tests.
     pub fn with_handover_rules(mut self, rules: ReleaseHandoverRules) -> Self {
         self.handover_rules = rules;
-        self.compute_window = self.load_compute_window();
-        self.reload_signals();
-        self.prune_stale_backed_since();
+        self.load_release_authority_state();
         self
     }
 
-    fn load_compute_window(&self) -> SealedComputeWindow {
+    fn load_compute_window(&self) -> (SealedComputeWindow, bool) {
         let dir = self.releases_dir();
-        let closed = fs::read_to_string(dir.join(COMPUTE_WINDOW_FILE)).unwrap_or_default();
-        let open = fs::read_to_string(dir.join(COMPUTE_WINDOW_OPEN_FILE)).unwrap_or_default();
-        SealedComputeWindow::from_text(&(closed + &open), self.handover_rules.window_epochs)
+        let closed_path = dir.join(COMPUTE_WINDOW_FILE);
+        let open_path = dir.join(COMPUTE_WINDOW_OPEN_FILE);
+        let closed = if crate::binary_swap::ensure_not_symlink(&closed_path).is_ok() {
+            fs::read_to_string(&closed_path).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let open = if crate::binary_swap::ensure_not_symlink(&open_path).is_ok() {
+            fs::read_to_string(&open_path).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let expected_window = self.handover_rules.window_epochs.max(1);
+        let mismatched = open
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("window="))
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .is_some_and(|w| w != expected_window);
+        (
+            SealedComputeWindow::from_text(&(closed + &open), expected_window),
+            mismatched,
+        )
     }
 
-    /// Who may publish releases now.
+    /// Loads [`CompactSealedComputeWindow`] from `<data_dir>/releases/compact_compute_window.bin`
+    /// (`XCRCW02`) or `.txt` (`XCR_COMPACT_COMPUTE_WINDOW_V2`), automatically migrating any legacy
+    /// `compute_window.txt` + `signals/*.log` via [`CompactSealedComputeWindow::from_legacy_window`]
+    /// (`[S3-04]`).
+    ///
+    /// Returns `(window, loaded_from_compact_file, window_epochs_mismatch_on_disk)`.
+    fn load_compact_compute_window(&self) -> (CompactSealedComputeWindow, bool, bool) {
+        let dir = self.releases_dir();
+        let expected_window = self.handover_rules.window_epochs.max(1);
+        let bin_path = dir.join(COMPACT_COMPUTE_WINDOW_BIN_FILE);
+        if crate::binary_swap::ensure_not_symlink(&bin_path).is_ok()
+            && let Ok(bytes) = crate::binary_swap::read_regular_bytes(&bin_path)
+            && let Some(parsed) = CompactSealedComputeWindow::from_bytes(&bytes)
+        {
+            if parsed.window_epochs() == expected_window {
+                return (parsed, true, false);
+            }
+            return (
+                CompactSealedComputeWindow::new(expected_window),
+                false,
+                true,
+            );
+        }
+
+        let txt_path = dir.join(COMPACT_COMPUTE_WINDOW_TEXT_FILE);
+        if crate::binary_swap::ensure_not_symlink(&txt_path).is_ok()
+            && let Ok(text) = fs::read_to_string(&txt_path)
+        {
+            if let Some(parsed) = CompactSealedComputeWindow::from_text(&text, expected_window) {
+                return (parsed, true, false);
+            }
+            let mismatched = text
+                .lines()
+                .find_map(|l| l.trim().strip_prefix("window="))
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .is_some_and(|w| w != expected_window);
+            if mismatched {
+                return (
+                    CompactSealedComputeWindow::new(expected_window),
+                    false,
+                    true,
+                );
+            }
+        }
+
+        // Legacy upgrade migration (`[S3-04]`): preserve any pre-existing compute window + signals.
+        if self.compute_window.last_epoch().is_some() {
+            let migrated =
+                CompactSealedComputeWindow::from_legacy_window(&self.compute_window, &self.signals);
+            if migrated.window_epochs() == expected_window {
+                let bytes = migrated.to_bytes();
+                if bytes.len() <= xcr_release::MAX_COMPACT_COMPUTE_WINDOW_BYTES {
+                    let _ = fs::create_dir_all(&dir);
+                    let _ = crate::binary_swap::write_regular_file_atomically(&bin_path, &bytes);
+                }
+                return (migrated, false, false);
+            }
+        }
+
+        (
+            CompactSealedComputeWindow::new(expected_window),
+            false,
+            false,
+        )
+    }
+
+    fn save_compact_compute_window(&self) {
+        let bytes = self.compact_compute_window.to_bytes();
+        if bytes.len() > xcr_release::MAX_COMPACT_COMPUTE_WINDOW_BYTES {
+            return;
+        }
+        let dir = self.releases_dir();
+        let _ = fs::create_dir_all(&dir);
+        let _ = crate::binary_swap::write_regular_file_atomically(
+            &dir.join(COMPACT_COMPUTE_WINDOW_BIN_FILE),
+            &bytes,
+        );
+    }
+
+    /// Last sealed epoch recorded in either the compact or legacy compute window.
+    pub(super) fn last_observed_compute_epoch(&self) -> Option<u64> {
+        match (
+            self.compact_compute_window.last_epoch(),
+            self.compute_window.last_epoch(),
+        ) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    /// Best known consensus epoch from persisted compute window, custodian activity, and Phase 2
+    /// handover metadata.
+    pub(super) fn current_authority_eval_epoch(&self) -> u64 {
+        let phase_epoch = match self.phase {
+            ReleaseAuthorityPhase::Keyholders => 0,
+            ReleaseAuthorityPhase::Network {
+                keys_retired_at_epoch,
+            } => keys_retired_at_epoch,
+        };
+        self.last_observed_compute_epoch()
+            .unwrap_or(0)
+            .max(self.last_custodian_activity_epoch)
+            .max(phase_epoch)
+    }
+
+    /// Who may publish releases now (persisted phase prior to inactivity sunset evaluation).
     pub const fn release_phase(&self) -> ReleaseAuthorityPhase {
         self.phase
+    }
+
+    /// Effective release authority phase at `current_epoch`, automatically enforcing
+    /// [`xcr_release::CUSTODIAN_INACTIVITY_SUNSET_EPOCHS`] (`5 years`) into keyholder-free Phase 2
+    /// if all custodians disappear (`[S3-03]`).
+    pub const fn effective_release_phase(&self, current_epoch: u64) -> ReleaseAuthorityPhase {
+        effective_release_phase(
+            self.phase,
+            current_epoch,
+            self.last_custodian_activity_epoch,
+        )
+    }
+
+    /// Latest epoch at which the active keyholder authority signed a release or policy rotation.
+    pub const fn last_custodian_activity_epoch(&self) -> u64 {
+        self.last_custodian_activity_epoch
+    }
+
+    /// Scalable per-epoch aggregated PoNC-work release window (`< 2 MiB` even at 1B miners, `[S3-04]`).
+    pub const fn compact_compute_window(&self) -> &CompactSealedComputeWindow {
+        &self.compact_compute_window
+    }
+
+    /// Current basis-point compute backing (`0..=10_000`) for `build_hash`.
+    pub fn build_backing_bps(&self, build_hash: &Hash32) -> u64 {
+        if self.compact_compute_window.total_physical_ponc_work() > 0 {
+            self.compact_compute_window.backing_bps(build_hash)
+        } else {
+            self.signals.backing_bps(
+                build_hash,
+                &self.compute_window.weights(),
+                self.compute_window.total_weight(),
+            )
+        }
+    }
+
+    /// `true` when `build_hash` is currently backed by `>= 85%` of a full sealed compute window.
+    pub fn is_build_backed(&self, build_hash: &Hash32) -> bool {
+        self.build_backed(build_hash)
     }
 
     /// The authority a release must be signed by while the keys hold.
@@ -106,8 +277,41 @@ impl NodeSwarmUpdater {
         self.chain.head()
     }
 
-    /// The replacement policies from the pinned authority to the current one, as text, to hand
-    /// to a peer before a manifest the current authority signed.
+    /// Compacted checkpoint summarizing the authority chain prefix (`[S3-03]`).
+    pub fn authority_chain_checkpoint(&self) -> ReleaseAuthorityCheckpoint {
+        self.chain.checkpoint()
+    }
+
+    /// Total verified policy rotations applied across the full lifetime of this authority chain
+    /// (compacted + active rolling window, supporting 1,000+ years / `> 64` rotations, `[S3-03]`).
+    pub fn authority_chain_total_rotations(&self) -> u64 {
+        self.chain.total_rotations()
+    }
+
+    /// Serialized checkpointed authority chain text (`XCR_RELEASE_AUTHORITY_CHECKPOINT_V1` header
+    /// when compacted/anchored + active rotations) for durable storage or peer bootstrap.
+    pub fn authority_chain_stored_text(&self) -> String {
+        self.chain.to_checkpointed_text()
+    }
+
+    /// Compacts all active policy rotations into a finalized [`ReleaseAuthorityCheckpoint`]
+    /// anchored to `seal_header_hash` and persists the checkpointed chain durably (`[S3-03]`).
+    pub fn compact_and_anchor_authority_chain(
+        &mut self,
+        seal_header_hash: Hash32,
+    ) -> ReleaseAuthorityCheckpoint {
+        let checkpoint = self.chain.compact_and_anchor(seal_header_hash);
+        let dir = self.releases_dir();
+        let _ = fs::create_dir_all(&dir);
+        let _ = durable_write(
+            &dir.join(AUTHORITY_CHAIN_FILE),
+            &self.chain.to_checkpointed_text(),
+        );
+        checkpoint
+    }
+
+    /// The replacement policies from the pinned authority (or checkpoint) to the current one, as
+    /// text, to hand to a peer before a manifest the current authority signed.
     pub fn authority_chain_texts(&self) -> Vec<String> {
         self.chain
             .rotations()
@@ -141,6 +345,9 @@ impl NodeSwarmUpdater {
         text: &str,
         active_epoch: u64,
     ) -> Result<bool, String> {
+        if self.refuses_releases {
+            return Err(REFUSING_RELEASES.to_owned());
+        }
         let rotation = ReleasePolicyRotation::from_text(text)
             .ok_or_else(|| "malformed release policy rotation".to_owned())?;
         let added = self
@@ -151,7 +358,10 @@ impl NodeSwarmUpdater {
             self.note_custodian_activity(active_epoch);
             let dir = self.releases_dir();
             let _ = fs::create_dir_all(&dir);
-            let _ = durable_write(&dir.join(AUTHORITY_CHAIN_FILE), &self.chain.to_text());
+            let _ = durable_write(
+                &dir.join(AUTHORITY_CHAIN_FILE),
+                &self.chain.to_checkpointed_text(),
+            );
             eprintln!(
                 "[self-update] release authority is now {}:{}",
                 self.chain.head().classical_pubkey_hex(),
@@ -195,7 +405,14 @@ impl NodeSwarmUpdater {
                     *count += 1;
                 }
             }
-            self.refresh_backing(self.compute_window.last_epoch().unwrap_or(0));
+            if !self.prefer_work_tallies {
+                self.compact_compute_window = CompactSealedComputeWindow::from_legacy_window(
+                    &self.compute_window,
+                    &self.signals,
+                );
+                self.save_compact_compute_window();
+            }
+            self.refresh_backing(self.last_observed_compute_epoch().unwrap_or(0));
         }
         Ok(added)
     }
@@ -207,11 +424,19 @@ impl NodeSwarmUpdater {
         }
     }
 
-    /// Whether `manifest` is authorized by the current release authority at `epoch` AND conforms
-    /// to the **Frozen Mainnet Protocol Invariant** (`check_frozen_mainnet_release`) on Mainnet.
+    /// Whether `manifest` is authorized for ingestion/staging at `epoch` AND conforms to the
+    /// **Frozen Mainnet Protocol Invariant** (`check_frozen_mainnet_release`) on Mainnet.
+    ///
+    /// Accepts:
+    /// 1. A manifest carrying valid keyholder signatures under the active (non-sunset) release
+    ///    authority (including agile `SLH-DSA-256s` and threshold multisig policies); OR
+    /// 2. In keyholder-free Phase 2 (`ReleaseAuthorityPhase::Network`, or once
+    ///    [`xcr_release::CUSTODIAN_INACTIVITY_SUNSET_EPOCHS`] automatically sunsets silent
+    ///    custodians, `[S3-03]`), ANY structurally valid manifest (including
+    ///    [`NodeReleaseManifest::unsigned`]) whose reproducible build hash is backed by `>= 85%`
+    ///    of the full sealed compute window.
     pub(super) fn release_authorized(&self, manifest: &NodeReleaseManifest, epoch: u64) -> bool {
-        let authority = self.chain.head();
-        if self.safeguards.network == NetworkProfile::Mainnet && !authority.is_mainnet_ready() {
+        if !manifest.is_structurally_valid() {
             return false;
         }
         let canonical_rules = RuleSchedule::for_network(self.safeguards.network);
@@ -220,27 +445,78 @@ impl NodeSwarmUpdater {
         {
             return false;
         }
-        manifest.verify_signatures(authority)
+        let authority = self.chain.head();
+        let keyholder_ok = (self.safeguards.network != NetworkProfile::Mainnet
+            || authority.is_mainnet_ready())
+            && manifest.has_keyholder_signatures()
+            && manifest.verify_signatures(authority)
             && verify_release_authority_at_epoch(
                 epoch,
                 manifest,
                 authority,
                 ReleaseAuthorityPhase::Keyholders,
                 None,
-            )
+            );
+        if keyholder_ok {
+            return true;
+        }
+        let effective = self.effective_release_phase(epoch);
+        matches!(effective, ReleaseAuthorityPhase::Network { .. })
+            && self.build_backed(&manifest.reproducible_build_hash())
+    }
+
+    /// Initializes a verified [`SwarmChunkAssembler`] for `manifest` and `target`: uses
+    /// [`SwarmChunkAssembler::from_node_manifest`] for keyholder-signed manifests (including
+    /// `SLH-DSA-256s` and threshold policies) and falls back to
+    /// [`SwarmChunkAssembler::from_installable_node_manifest`] for keyholder-free Phase-2
+    /// `NodeReleaseManifest::unsigned(...)` releases backed by `>= 85%` sealed PoNC compute
+    /// (`[S3-03]`).
+    pub(super) fn new_chunk_assembler_for(
+        &self,
+        manifest: &NodeReleaseManifest,
+        target: PlatformTarget,
+        active_epoch: u64,
+    ) -> Result<SwarmChunkAssembler, ChunkAssemblyError> {
+        if let Ok(asm) =
+            SwarmChunkAssembler::from_node_manifest(manifest, self.chain.head(), target)
+        {
+            return Ok(asm);
+        }
+        let rules = RuleSchedule::for_network(self.safeguards.network);
+        let staging_rules = ReleaseHandoverRules {
+            window_epochs: self.handover_rules.window_epochs,
+            grace_epochs: 0,
+        };
+        let ctx = ReleaseInstallContext {
+            network: self.safeguards.network,
+            current_epoch: EpochId(active_epoch),
+            authority: self.chain.head(),
+            phase: self.phase,
+            handover_rules: staging_rules,
+            compute_window: &self.compute_window,
+            signals: &self.signals,
+            backed_since_epoch: Some(EpochId(active_epoch)),
+            current_rules: &rules,
+            candidate_rules: None,
+            candidate_rule_entries: None,
+            last_authority_activity_epoch: Some(EpochId(self.last_custodian_activity_epoch)),
+            compact_compute_window: Some(&self.compact_compute_window),
+        };
+        SwarmChunkAssembler::from_installable_node_manifest(manifest, &ctx, target)
     }
 
     /// Evaluates the single authoritative protocol installability gate
     /// ([`verify_release_installable`]) for `manifest` at `epoch` under `rules` (WAL Audit C-9,
-    /// Boundary Audit P2.4).
+    /// Boundary Audit P2.4, Stress Audit `[S3-03]` & `[S3-04]`).
     ///
-    /// - Enforces Mainnet pinned authority + Frozen Mainnet Protocol Invariant (`protocol_version
-    ///   == rules.max_known_version()` and immutable `RuleSchedule` with zero `PauseModule`).
-    /// - Enforces founder-key sunset + dual classical & PQ/threshold signatures.
-    /// - In Phase 2 (`ReleaseAuthorityPhase::Network { .. }`) OR on a broad compute window,
-    ///   ALWAYS requires a full compute window + `>= 85%` compute supermajority + continuous
-    ///   grace period (closing the empty-window fail-open bypass!).
-    pub(super) fn check_release_installable(
+    /// - Enforces Mainnet pinned authority (Phase 1) + Frozen Mainnet Protocol Invariant
+    ///   (`protocol_version == rules.max_known_version()` and immutable `RuleSchedule` with zero
+    ///   `PauseModule`).
+    /// - Threads `last_authority_activity_epoch` so [`xcr_release::CUSTODIAN_INACTIVITY_SUNSET_EPOCHS`]
+    ///   automatically transitions into keyholder-free Phase 2 if custodians go silent for 5 years.
+    /// - Threads [`CompactSealedComputeWindow`] so 1B+ miners reach `>= 85%` Phase-2 supermajority
+    ///   in `< 2 MiB` with zero 16,384 signer cap and top-K anti-censorship eviction.
+    pub fn check_release_installable(
         &self,
         manifest: &NodeReleaseManifest,
         epoch: u64,
@@ -259,6 +535,8 @@ impl NodeSwarmUpdater {
             current_rules: rules,
             candidate_rules: None,
             candidate_rule_entries: None,
+            last_authority_activity_epoch: Some(EpochId(self.last_custodian_activity_epoch)),
+            compact_compute_window: Some(&self.compact_compute_window),
         };
         verify_release_installable(manifest, &ctx)
     }
@@ -276,7 +554,13 @@ impl NodeSwarmUpdater {
 
     /// 85% of the window's compute signalled for `build_hash`, measured over a whole window.
     fn build_backed(&self, build_hash: &Hash32) -> bool {
-        self.compute_window.covers_full_window()
+        if self.compact_compute_window.covers_full_window()
+            && self.compact_compute_window.is_backed(build_hash)
+        {
+            return true;
+        }
+        !self.prefer_work_tallies
+            && self.compute_window.covers_full_window()
             && self.signals.is_backed(
                 build_hash,
                 &self.compute_window.weights(),
@@ -298,10 +582,32 @@ impl NodeSwarmUpdater {
             keys_retired_at_epoch: epoch,
         };
         eprintln!(
-            "[self-update] the ledger recorded the Phase 2 thresholds at epoch {epoch}: the keys still decide when an update can be sent, and a node installs one only with 85% of compute behind it"
+            "[self-update] the ledger recorded the Phase 2 thresholds at epoch {epoch}: releases now require >= 85% sealed compute supermajority (keyholder-free Phase 2 enabled)"
         );
         self.save_handover_state();
-        self.refresh_backing(self.compute_window.last_epoch().unwrap_or(epoch));
+        self.refresh_backing(self.last_observed_compute_epoch().unwrap_or(epoch));
+    }
+
+    /// Records one sealed epoch's compact aggregated PoNC-work release-signal tally directly into
+    /// [`CompactSealedComputeWindow`] (`[S3-04]`, zero 16,384 signer cap, `< 2 MiB` on disk even
+    /// at 1B miners).
+    ///
+    /// Safe to invoke either standalone (or via [`Self::on_epoch_sealed_with_tally`]) OR right
+    /// alongside [`Self::on_epoch_sealed`] for the same epoch.
+    pub fn record_sealed_epoch_work_tally(&mut self, tally: EpochReleaseWorkTally) -> bool {
+        let epoch = tally.epoch;
+        if let Some((legacy_ep, prev_compact)) = self.compact_before_last_legacy.take()
+            && legacy_ep == epoch
+        {
+            self.compact_compute_window = prev_compact;
+        }
+        self.prefer_work_tallies = true;
+        if !self.compact_compute_window.observe_epoch(tally) {
+            return false;
+        }
+        self.save_compact_compute_window();
+        self.refresh_backing(epoch);
+        true
     }
 
     /// Adds a sealed epoch to the compute window, takes the handover if the ledger recorded it,
@@ -313,6 +619,9 @@ impl NodeSwarmUpdater {
         ledger_retired_at: Option<u64>,
     ) {
         self.adopt_ledger_handover(ledger_retired_at);
+        if self.prefer_work_tallies {
+            return;
+        }
         let bucket_before = self.compute_window.open_bucket();
         if !self
             .compute_window
@@ -320,20 +629,36 @@ impl NodeSwarmUpdater {
         {
             return;
         }
-        let dir = self.releases_dir();
-        let _ = fs::create_dir_all(&dir);
-        // The closed buckets first: after a crash between the two writes the files disagree
-        // and the window starts again, never the other way round.
-        if self.compute_window.open_bucket() != bucket_before {
+        self.compact_before_last_legacy = Some((epoch, self.compact_compute_window.clone()));
+        let tally = EpochReleaseWorkTally::from_epoch_shares(
+            epoch,
+            shares
+                .iter()
+                .map(|&(author, weight)| (author, weight, None)),
+        );
+        let _ = self.compact_compute_window.observe_epoch(tally);
+        if !self.signals.build_hashes().is_empty() {
+            self.compact_compute_window =
+                CompactSealedComputeWindow::from_legacy_window(&self.compute_window, &self.signals);
+        }
+        self.save_compact_compute_window();
+
+        // Preserve legacy text persistence only while miner cardinality is small so large fleets
+        // never hit `MAX_COMPUTE_WINDOW_TEXT_BYTES` restart self-wipes (`[S3-04]`).
+        if self.compute_window.weights().len() <= MAX_LEGACY_COMPUTE_WINDOW_PERSIST_MINERS {
+            let dir = self.releases_dir();
+            let _ = fs::create_dir_all(&dir);
+            if self.compute_window.open_bucket() != bucket_before {
+                let _ = durable_write(
+                    &dir.join(COMPUTE_WINDOW_FILE),
+                    &self.compute_window.closed_buckets_text(),
+                );
+            }
             let _ = durable_write(
-                &dir.join(COMPUTE_WINDOW_FILE),
-                &self.compute_window.closed_buckets_text(),
+                &dir.join(COMPUTE_WINDOW_OPEN_FILE),
+                &self.compute_window.open_bucket_text(),
             );
         }
-        let _ = durable_write(
-            &dir.join(COMPUTE_WINDOW_OPEN_FILE),
-            &self.compute_window.open_bucket_text(),
-        );
         self.refresh_backing(epoch);
     }
 
@@ -341,9 +666,14 @@ impl NodeSwarmUpdater {
     /// below it, so their grace period starts again.
     fn refresh_backing(&mut self, epoch: u64) {
         let before = self.backed_since.clone();
-        let backed: BTreeSet<Hash32> = self
-            .signals
-            .build_hashes()
+        let mut candidates: BTreeSet<Hash32> = self
+            .compact_compute_window
+            .tracked_digests()
+            .into_iter()
+            .map(|(d, _)| d)
+            .collect();
+        candidates.extend(self.signals.build_hashes());
+        let backed: BTreeSet<Hash32> = candidates
             .into_iter()
             .filter(|b| self.build_backed(b))
             .collect();
@@ -358,15 +688,17 @@ impl NodeSwarmUpdater {
 
     /// Drops stale `backed_since` entries after reload (WAL Audit M-2):
     /// - If no compute window exists on disk, no build can claim prior backing.
-    /// - Entries dated past `compute_window.last_epoch()` are impossible/stale.
-    /// - When the window is full, any build not currently backed by reloaded signals is pruned.
-    fn prune_stale_backed_since(&mut self) {
+    /// - Entries dated past the window's `last_epoch()` are impossible/stale.
+    /// - When the window is full, any build not currently backed is pruned.
+    fn prune_stale_backed_since(&mut self, persist_changes: bool) {
         let before = self.backed_since.clone();
-        match self.compute_window.last_epoch() {
+        match self.last_observed_compute_epoch() {
             None => self.backed_since.clear(),
             Some(last_epoch) => {
                 self.backed_since.retain(|_, since| *since <= last_epoch);
-                if self.compute_window.covers_full_window() {
+                if self.compact_compute_window.covers_full_window()
+                    || self.compute_window.covers_full_window()
+                {
                     let backed: BTreeSet<Hash32> = self
                         .backed_since
                         .keys()
@@ -377,7 +709,7 @@ impl NodeSwarmUpdater {
                 }
             }
         }
-        if self.backed_since != before {
+        if persist_changes && self.backed_since != before {
             self.save_handover_state();
         }
     }
@@ -462,30 +794,26 @@ impl NodeSwarmUpdater {
             }
         }
 
-        self.compute_window = self.load_compute_window();
+        let (legacy_window, legacy_mismatch) = self.load_compute_window();
+        self.compute_window = legacy_window;
         self.reload_signals();
-        self.prune_stale_backed_since();
+        let (compact_window, loaded_from_compact, compact_mismatch) =
+            self.load_compact_compute_window();
+        self.compact_compute_window = compact_window;
+        self.prefer_work_tallies =
+            loaded_from_compact && self.compute_window.last_epoch().is_none();
+        self.compact_before_last_legacy = None;
+        self.prune_stale_backed_since(!(legacy_mismatch || compact_mismatch));
 
-        let phase_epoch = match self.phase {
-            ReleaseAuthorityPhase::Keyholders => 0,
-            ReleaseAuthorityPhase::Network {
-                keys_retired_at_epoch,
-            } => keys_retired_at_epoch,
-        };
-        let current_epoch = self
-            .compute_window
-            .last_epoch()
-            .unwrap_or(0)
-            .max(self.last_custodian_activity_epoch)
-            .max(phase_epoch);
+        let current_epoch = self.current_authority_eval_epoch();
 
         let chain_path = dir.join(AUTHORITY_CHAIN_FILE);
         if crate::binary_swap::ensure_not_symlink(&chain_path).is_ok()
             && let Ok(text) = fs::read_to_string(&chain_path)
         {
-            self.chain = ReleaseAuthorityChain::rebuild_at_epoch(
+            self.chain = ReleaseAuthorityChain::from_stored_text_at_epoch(
                 *self.chain.root(),
-                ReleaseAuthorityChain::parse_stored(&text),
+                &text,
                 EpochId(current_epoch),
             );
         }

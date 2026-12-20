@@ -41,6 +41,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
+use xcr_crypto::SignatureScheme;
 use xcr_primitives::Hash32;
 use xcr_wallet::save_wallet_seed;
 
@@ -54,13 +55,16 @@ pub fn cli_release_keygen(wallet_path: &WalletFile) -> io::Result<String> {
         // updates that every installed app would trust.
         release_cli::load_release_seed(wallet_path)?
     } else {
-        let fresh = xcr_sdk::new_master_seed();
+        let mut fresh = xcr_sdk::new_master_seed();
         if let Some(parent) = wallet_path.parent()
             && !parent.as_os_str().is_empty()
         {
             fs::create_dir_all(parent)?;
         }
-        save_wallet_seed(wallet_path, &fresh)?;
+        if let Err(e) = save_wallet_seed(wallet_path, &fresh) {
+            xcr_sdk::wipe_bytes(&mut fresh);
+            return Err(e);
+        }
         fresh
     };
     let (_, pub_bytes) = xcr_sdk::derive_release_signing_keypair(&seed);
@@ -159,8 +163,32 @@ pub fn cli_release_sign_manifest(
     release: &ReleaseDetails<'_>,
     policy_uri: Option<&str>,
 ) -> io::Result<(String, String)> {
+    cli_release_sign_manifest_with_scheme(
+        wallet_path,
+        binary_path,
+        release,
+        policy_uri,
+        SignatureScheme::HybridSchnorr25519MlDsa65,
+    )
+}
+
+/// Agile post-quantum variant of [`cli_release_sign_manifest`] supporting `SLH-DSA-256s` (`0x07`)
+/// single-signer desktop release manifests (`DesktopUpdateManifest::attach_v3_slh_dsa_256s`).
+pub fn cli_release_sign_manifest_with_scheme(
+    wallet_path: &WalletFile,
+    binary_path: &Path,
+    release: &ReleaseDetails<'_>,
+    policy_uri: Option<&str>,
+    scheme: SignatureScheme,
+) -> io::Result<(String, String)> {
     let mut seed = release_cli::load_release_seed(wallet_path)?;
-    let res = cli_release_sign_manifest_with_seed(&seed, binary_path, release, policy_uri);
+    let res = cli_release_sign_manifest_with_seed_and_scheme(
+        &seed,
+        binary_path,
+        release,
+        policy_uri,
+        scheme,
+    );
     xcr_sdk::wipe_bytes(&mut seed);
     res
 }
@@ -172,6 +200,23 @@ pub fn cli_release_sign_manifest_with_seed(
     binary_path: &Path,
     release: &ReleaseDetails<'_>,
     policy_uri: Option<&str>,
+) -> io::Result<(String, String)> {
+    cli_release_sign_manifest_with_seed_and_scheme(
+        seed,
+        binary_path,
+        release,
+        policy_uri,
+        SignatureScheme::HybridSchnorr25519MlDsa65,
+    )
+}
+
+/// In-memory seed + agile scheme variant of [`cli_release_sign_manifest`].
+pub fn cli_release_sign_manifest_with_seed_and_scheme(
+    seed: &[u8; 32],
+    binary_path: &Path,
+    release: &ReleaseDetails<'_>,
+    policy_uri: Option<&str>,
+    scheme: SignatureScheme,
 ) -> io::Result<(String, String)> {
     if !xcr_sdk::is_current_seed(seed) {
         return Err(io::Error::new(
@@ -213,19 +258,47 @@ pub fn cli_release_sign_manifest_with_seed(
         }
         return Ok((Hash32(pub_bytes).to_hex(), manifest.to_manifest_text()));
     }
-    let (mut manifest, authority) = xcr_sdk::DesktopUpdateManifest::sign_for_binary_with_protocol(
-        seed,
-        version,
-        build_number,
-        download_url,
-        notes,
-        &bin_bytes,
-        protocol,
-    );
-    let attached = attach_release_artifacts(&mut manifest, artifacts)?;
-    if !attached.is_empty() {
-        manifest.resign_multi_os(seed);
-    }
+    let (manifest, authority, attached) = match scheme {
+        SignatureScheme::HybridSchnorr25519MlDsa65 => {
+            let (mut m, auth) = xcr_sdk::DesktopUpdateManifest::sign_for_binary_with_protocol(
+                seed,
+                version,
+                build_number,
+                download_url,
+                notes,
+                &bin_bytes,
+                protocol,
+            );
+            let att = attach_release_artifacts(&mut m, artifacts)?;
+            if !att.is_empty() {
+                m.resign_multi_os(seed);
+            }
+            (m, auth, att)
+        }
+        SignatureScheme::SlhDsa256s => {
+            let (mut m, _) = xcr_sdk::DesktopUpdateManifest::sign_classical_for_binary(
+                seed,
+                version,
+                build_number,
+                download_url,
+                notes,
+                &bin_bytes,
+                protocol,
+            );
+            let att = attach_release_artifacts(&mut m, artifacts)?;
+            if !att.is_empty() {
+                m.resign_classical(seed);
+            }
+            m.attach_v3_slh_dsa_256s(seed);
+            let auth = xcr_sdk::ReleaseAuthority::single_signer_slh_dsa_256s(seed);
+            (m, auth, att)
+        }
+        other => {
+            return Err(invalid_input(format!(
+                "desktop release single-signer supports hybrid65 or slh-dsa-256s, not {other:?}"
+            )));
+        }
+    };
     if !manifest.verify_downloaded_binary(&authority, &bin_bytes)
         || !attached.iter().all(|(os, arch, bytes)| {
             manifest.verify_downloaded_binary_for_os_arch(os, arch, &authority, bytes)
@@ -258,8 +331,29 @@ pub fn cli_release_archives_sign(
     archives: &[(&str, &Path)],
     policy_uri: Option<&str>,
 ) -> io::Result<String> {
+    cli_release_archives_sign_with_scheme(
+        wallet_path,
+        tag,
+        channel,
+        archives,
+        policy_uri,
+        SignatureScheme::HybridSchnorr25519MlDsa65,
+    )
+}
+
+/// Agile post-quantum variant of [`cli_release_archives_sign`] supporting `SLH-DSA-256s` (`0x07`).
+pub fn cli_release_archives_sign_with_scheme(
+    wallet_path: &WalletFile,
+    tag: &str,
+    channel: &str,
+    archives: &[(&str, &Path)],
+    policy_uri: Option<&str>,
+    scheme: SignatureScheme,
+) -> io::Result<String> {
     let mut seed = release_cli::load_release_seed(wallet_path)?;
-    let res = cli_release_archives_sign_with_seed(&seed, tag, channel, archives, policy_uri);
+    let res = cli_release_archives_sign_with_seed_and_scheme(
+        &seed, tag, channel, archives, policy_uri, scheme,
+    );
     xcr_sdk::wipe_bytes(&mut seed);
     res
 }
@@ -271,6 +365,25 @@ pub fn cli_release_archives_sign_with_seed(
     channel: &str,
     archives: &[(&str, &Path)],
     policy_uri: Option<&str>,
+) -> io::Result<String> {
+    cli_release_archives_sign_with_seed_and_scheme(
+        seed,
+        tag,
+        channel,
+        archives,
+        policy_uri,
+        SignatureScheme::HybridSchnorr25519MlDsa65,
+    )
+}
+
+/// In-memory seed + agile scheme variant of [`cli_release_archives_sign`].
+pub fn cli_release_archives_sign_with_seed_and_scheme(
+    seed: &[u8; 32],
+    tag: &str,
+    channel: &str,
+    archives: &[(&str, &Path)],
+    policy_uri: Option<&str>,
+    scheme: SignatureScheme,
 ) -> io::Result<String> {
     if !xcr_sdk::is_current_seed(seed) {
         return Err(io::Error::new(
@@ -311,7 +424,15 @@ pub fn cli_release_archives_sign_with_seed(
         manifest.sign_classical(seed);
         return Ok(manifest.to_manifest_text());
     }
-    let authority = manifest.sign_single(seed);
+    let authority = match scheme {
+        SignatureScheme::HybridSchnorr25519MlDsa65 => manifest.sign_single(seed),
+        SignatureScheme::SlhDsa256s => manifest.sign_single_slh_dsa_256s(seed),
+        other => {
+            return Err(invalid_input(format!(
+                "archive manifest single-signer supports hybrid65 or slh-dsa-256s, not {other:?}"
+            )));
+        }
+    };
     let all_check = contents.iter().all(|(target, bytes)| {
         let expect = xcr_sdk::ArchiveExpectation {
             target,

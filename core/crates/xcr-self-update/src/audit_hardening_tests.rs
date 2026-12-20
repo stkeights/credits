@@ -459,8 +459,10 @@ fn serve_chunk_rate_limits_and_bad_peer_rotation_and_stall_https_fallback() {
         "all requests must rotate away from penalized bad_peer: {reqs:?}"
     );
 
-    // Even after chunk 0 succeeds (assembler has received 1 chunk!), stalling for > 10s still arms
-    // `https_attempted` (preventing 1-chunk trickle eclipse!).
+    // At t = 11s (`[S3-08]`), HTTPS fallback MUST stay suppressed (no 1B-node 10s thundering herd!),
+    // even when 1 chunk succeeded and peers are silent. Once this node's own staggered wave delay
+    // AND randomized stall window expire with zero healthy peers advertising missing chunks,
+    // HTTPS fallback DOES arm (still defeating permanent 1-chunk trickle eclipse!).
     let chunk0 = payload[..NODE_RELEASE_CHUNK_BYTES].to_vec();
     assert_eq!(
         leecher.ingest_p2p_chunk_from(
@@ -477,13 +479,23 @@ fn serve_chunk_rate_limits_and_bad_peer_rotation_and_stall_https_fallback() {
     let dl = leecher.active_download.as_mut().unwrap();
     assert_eq!(dl.assembler.received_chunks(), 1);
     assert_eq!(dl.relay_chunks.len(), 1);
-    dl.last_progress_at = Instant::now() - Duration::from_secs(11);
-    // Point curl at a non-existent binary so no network call occurs; we only assert fallback armed.
+    let started_at = dl.started_at;
+    let progress_at = dl.last_progress_at;
+    let sched = dl.https_schedule;
+    // Point curl at a non-existent binary so no network call occurs; we only assert fallback timing.
     leecher.curl_program = dir.join("no-such-curl").into_os_string();
-    let _ = leecher.poll_swarm_requests(&[]);
+    let _ = leecher.poll_swarm_requests_at(&[], progress_at + Duration::from_secs(11));
+    assert!(
+        !leecher.active_download.as_ref().unwrap().https_attempted,
+        "HTTPS fallback must NOT fire at t = 11s (defeats 1B-node thundering herd)"
+    );
+    let past_wave_and_stall = started_at.max(progress_at)
+        + sched.wave_delay.max(sched.stall_window)
+        + Duration::from_secs(1);
+    let _ = leecher.poll_swarm_requests_at(&[], past_wave_and_stall);
     assert!(
         leecher.active_download.as_ref().unwrap().https_attempted,
-        "HTTPS fallback must trigger on stall even when verified_chunks is non-empty"
+        "HTTPS fallback must trigger once node's staggered wave delay and stall window elapse"
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -1033,6 +1045,831 @@ fn five_gate_authorize_swap_and_install_authorized_executable_enforce_every_prot
             .ready_to_apply(schedule.unlock_unix, &rules, &[])
             .is_none()
     );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Stress Audit `[S3-03]`:
+/// 1. A `founder -> M1` rotation signed with `draft_at_epoch` before Year 10 survives restarts at
+///    Year 10 (`5,256,000`), Year 100 (`52,560,000`), and Year 1,000 (`525,600,000`) without
+///    collapsing back to the expired founder key!
+/// 2. Extending the chain through **70 sequential rotations (`> MAX_RELEASE_POLICY_CHAIN = 64`)**
+///    auto-compacts into `XCR_RELEASE_AUTHORITY_CHECKPOINT_V1` without ever hitting `ChainFull`,
+///    and survives restarts + explicit `compact_and_anchor_authority_chain`!
+#[test]
+fn thousand_year_handover_survives_year10_100_1000_and_over_64_rotations() {
+    let dir = scratch("s3_03_1000_year_handover");
+    let founder_seed = [0xA1; 32];
+    let founder = ReleaseAuthority::single_signer(&founder_seed);
+
+    let year_10 = xcr_release::FOUNDER_RELEASE_KEY_SUNSET_EPOCHS; // 5_256_000
+    let year_100 = year_10 * 10; // 52_560_000
+    let year_1000 = year_10 * 100; // 525_600_000
+
+    let mut node = NodeSwarmUpdater::open(
+        dir.clone(),
+        Address([0x11; 32]),
+        AutoUpdateMode::Eager,
+        founder,
+    );
+
+    // Year 1 (epoch 100): founder -> M1 (`2-of-3` threshold policy) using signed `draft_at_epoch`.
+    let m1_policy = policy(2, &[1, 2, 3]);
+    let mut rot0 = ReleasePolicyRotation::draft_at_epoch(
+        founder,
+        classical(10),
+        m1_policy.clone(),
+        "Year 1 handover founder -> M1",
+        100,
+    )
+    .unwrap();
+    assert!(rot0.sign_as_single_signer(&founder_seed));
+    assert_eq!(node.ingest_policy_rotation(&rot0.to_text(), 100), Ok(true));
+    let m1_head = *node.current_release_authority();
+    assert_ne!(m1_head, founder);
+    assert!(m1_head.is_threshold());
+
+    // Advance compute window to Year 10, restart, and prove M1 survives Year-10 restart!
+    node.record_sealed_epoch_work_tally(EpochReleaseWorkTally::new(year_10, 1_000, vec![]));
+    drop(node);
+    let mut node = NodeSwarmUpdater::open(
+        dir.clone(),
+        Address([0x11; 32]),
+        AutoUpdateMode::Eager,
+        founder,
+    );
+    assert_eq!(
+        *node.current_release_authority(),
+        m1_head,
+        "Year-10 restart must NOT self-lobotomize founder -> M1 back to expired founder key"
+    );
+
+    // Perform 69 MORE sequential threshold rotations (70 total > MAX_RELEASE_POLICY_CHAIN = 64!),
+    // rotating the classical key with distinct seeds across Year 10 -> Year 100 -> Year 1,000.
+    // Every rotation is signed by all 3 members of `m1_policy` (`group_change_threshold(3) == 3`).
+    let mut cur_head = m1_head;
+    for step in 1..=69u64 {
+        let ep = if step < 30 {
+            year_10 + step * 10_000
+        } else if step < 60 {
+            year_100 + (step - 30) * 10_000
+        } else {
+            year_1000 + (step - 60) * 10_000
+        };
+        let next_classical_seed = (10u8).wrapping_add(step as u8);
+        let mut rot = ReleasePolicyRotation::draft_at_epoch(
+            cur_head,
+            classical(next_classical_seed),
+            m1_policy.clone(),
+            &format!("century rotation #{step}"),
+            ep,
+        )
+        .unwrap();
+        let digest = rot.signing_digest();
+        let shares: Vec<_> = [1u8, 2, 3]
+            .iter()
+            .map(|s| {
+                m1_policy
+                    .sign_share(&mut member(*s), digest.as_bytes())
+                    .unwrap()
+            })
+            .collect();
+        let sig = m1_policy.combine_at(&shares, digest.as_bytes(), 3).unwrap();
+        assert!(rot.attach_authority_signature(&sig));
+        assert_eq!(
+            node.ingest_policy_rotation(&rot.to_text(), ep),
+            Ok(true),
+            "rotation #{step} (>64 must auto-compact without ChainFull)"
+        );
+        cur_head = *node.current_release_authority();
+    }
+
+    assert_eq!(node.authority_chain_total_rotations(), 70);
+    assert_eq!(node.authority_chain_checkpoint().compacted_rotations, 6);
+    let year_1000_head = cur_head;
+
+    // Restart at Year 1,000+ (`525,690,000`): checkpointed chain reloads identically!
+    drop(node);
+    let mut reloaded = NodeSwarmUpdater::open(
+        dir.clone(),
+        Address([0x11; 32]),
+        AutoUpdateMode::Eager,
+        founder,
+    );
+    assert_eq!(*reloaded.current_release_authority(), year_1000_head);
+    assert_eq!(reloaded.authority_chain_total_rotations(), 70);
+    assert_eq!(reloaded.authority_chain_checkpoint().compacted_rotations, 6);
+
+    // Explicit `compact_and_anchor_authority_chain` persists anchor seal hash across restart!
+    let anchor = Hash32([0xEE; 32]);
+    let ck = reloaded.compact_and_anchor_authority_chain(anchor);
+    assert_eq!(ck.compacted_rotations, 70);
+    assert_eq!(ck.anchor_seal_hash, Some(anchor));
+    assert!(reloaded.authority_chain_texts().is_empty());
+    drop(reloaded);
+
+    let anchored_reloaded = NodeSwarmUpdater::open(
+        dir.clone(),
+        Address([0x11; 32]),
+        AutoUpdateMode::Eager,
+        founder,
+    );
+    assert_eq!(
+        *anchored_reloaded.current_release_authority(),
+        year_1000_head
+    );
+    assert_eq!(anchored_reloaded.authority_chain_total_rotations(), 70);
+    assert_eq!(
+        anchored_reloaded
+            .authority_chain_checkpoint()
+            .anchor_seal_hash,
+        Some(anchor)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Stress Audits `[S3-03]` & `[S3-04]`:
+/// - `CompactSealedComputeWindow` aggregates simulated **1,000,000,000 equal miners** (`>= 85%`)
+///   with zero 16,384 signer cap, defeats the `0.16%` 16-slot censorship attack, persists in
+///   strictly `< 2 MiB` on disk (`XCRCW02`), and survives restarts intact.
+/// - Both explicit Phase 2 AND automatic `CUSTODIAN_INACTIVITY_SUNSET_EPOCHS` install an explicit
+///   `NodeReleaseManifest::unsigned(...)` once backed by `>= 85%` + grace period, while still
+///   rejecting frozen-Mainnet `protocol_version` mutations even with 100% compute!
+#[test]
+fn phase2_keyholder_free_and_compact_window_1b_miners_under_2mib_with_anti_censorship() {
+    let dir = scratch("s3_04_compact_1b_phase2");
+    let p0 = policy(2, &[1, 2, 3]);
+    let root = ReleaseAuthority::threshold(classical(9), &p0).unwrap();
+    let mainnet_rules = RuleSchedule::for_network(NetworkProfile::Mainnet);
+    let frozen_ver = mainnet_rules.max_known_version();
+    let handover_rules = ReleaseHandoverRules {
+        window_epochs: 120,
+        grace_epochs: 30,
+    };
+
+    let target = other_target();
+    let build_num = xcr_primitives::BUILD_NUMBER + 400;
+    let payload = vec![0x66; 70_000]; // 3 chunks
+    let art = NodeBinaryArtifact::from_binary(target, &payload, None).unwrap();
+    let unsigned_manifest = NodeReleaseManifest::unsigned(
+        format!("1.0.{build_num}.phase2"),
+        build_num,
+        frozen_ver,
+        1,
+        None,
+        0,
+        "1B-miner keyholder-free reproducible build",
+        vec![art.clone()],
+    )
+    .unwrap();
+    assert!(!unsigned_manifest.has_keyholder_signatures());
+    let honest_digest = unsigned_manifest.reproducible_build_hash();
+
+    let mut node = NodeSwarmUpdater::open(
+        dir.clone(),
+        Address([0x22; 32]),
+        AutoUpdateMode::Eager,
+        root,
+    )
+    .with_network(NetworkProfile::Mainnet)
+    .with_handover_rules(handover_rules);
+
+    // Simulate 1,000,000,000 equal miners (`largest_author_work = 1`, `top_six_authors_work = 6`)
+    // PLUS a 0.16%-compute attacker spamming 16 bogus digests (`100_000` work = `0.01%` each).
+    let mut attacker_digests: Vec<(Hash32, u128)> = (1..=16u8)
+        .map(|i| (Hash32([0xD0 + i; 32]), 100_000u128))
+        .collect();
+    // Honest 85% reproducible build backing across 850,000,000 distinct equal miners:
+    attacker_digests.push((honest_digest, 850_000_000u128));
+
+    let base_epoch = xcr_release::CUSTODIAN_INACTIVITY_SUNSET_EPOCHS; // 5 years of custodian silence!
+    for offset in 0..120u64 {
+        let ep = base_epoch + offset;
+        let tally = EpochReleaseWorkTally::with_concentration(
+            ep,
+            1_000_000_000u128,
+            1,
+            6,
+            attacker_digests.clone(),
+        );
+        assert!(node.record_sealed_epoch_work_tally(tally));
+    }
+
+    // Verify 1B-miner compact window size on disk is strictly `< 2 MiB` (`XCRCW02`)!
+    let bin_path = dir.join("releases").join("compact_compute_window.bin");
+    let disk_bytes = fs::read(&bin_path).expect("compact_compute_window.bin must be persisted");
+    assert!(
+        disk_bytes.starts_with(&xcr_release::COMPACT_COMPUTE_WINDOW_MAGIC),
+        "compact window must use XCRCW02 binary format"
+    );
+    assert!(
+        disk_bytes.len() < xcr_release::MAX_COMPACT_COMPUTE_WINDOW_BYTES,
+        "compact window must be strictly < 2 MiB, got {} bytes",
+        disk_bytes.len()
+    );
+
+    // Anti-censorship proof: honest digest evicted the weakest attacker slot and hit 8,500 bps!
+    assert_eq!(node.build_backing_bps(&honest_digest), 8_500);
+    assert!(node.is_build_backed(&honest_digest));
+    assert!(node.compact_compute_window().covers_full_window());
+    assert!(node.compact_compute_window().requires_supermajority());
+
+    // Restart the node and prove the compact compute window & `backed_since` survive cleanly!
+    drop(node);
+    let mut reloaded = NodeSwarmUpdater::open(
+        dir.clone(),
+        Address([0x22; 32]),
+        AutoUpdateMode::Eager,
+        root,
+    )
+    .with_network(NetworkProfile::Mainnet)
+    .with_handover_rules(handover_rules);
+    assert!(reloaded.compact_compute_window().covers_full_window());
+    assert_eq!(reloaded.build_backing_bps(&honest_digest), 8_500);
+    assert!(reloaded.is_build_backed(&honest_digest));
+
+    // Custodian inactivity sunset (`base_epoch + 119 >= CUSTODIAN_INACTIVITY_SUNSET_EPOCHS`)
+    // automatically transitions governance into keyholder-free Phase 2:
+    let ingest_epoch = base_epoch + 119;
+    assert_eq!(
+        reloaded.ingest_manifest(&unsigned_manifest.to_manifest_text(), ingest_epoch),
+        Ok(true),
+        "unsigned Phase-2 manifest backed by >= 85% of 1B miners must be ingested"
+    );
+
+    // Verify chunk assembly works for the unsigned Phase-2 manifest via
+    // `SwarmChunkAssembler::from_installable_node_manifest`!
+    let asm = reloaded
+        .new_chunk_assembler_for(&unsigned_manifest, target, ingest_epoch)
+        .expect("unsigned Phase-2 manifest must construct SwarmChunkAssembler");
+    assert_eq!(asm.total_chunks(), 3);
+
+    // Before grace period elapses: refused with `GracePeriodNotElapsed`.
+    assert_eq!(
+        reloaded.check_release_installable(&unsigned_manifest, ingest_epoch + 10, &mainnet_rules),
+        Err(ReleaseInstallRefused::GracePeriodNotElapsed)
+    );
+
+    // After grace period elapses: passes with `keyholder_free_phase2 == true` and
+    // `custodian_inactivity_sunset_triggered == true`!
+    let ready_epoch = ingest_epoch + handover_rules.grace_epochs;
+    let verdict = reloaded
+        .check_release_installable(&unsigned_manifest, ready_epoch, &mainnet_rules)
+        .expect("unsigned Phase-2 manifest must be installable once grace period elapses");
+    assert!(verdict.supermajority_required);
+    assert!(verdict.keyholder_free_phase2);
+    assert!(verdict.custodian_inactivity_sunset_triggered);
+
+    // Stage & pass safeguards -> `ready_to_apply` succeeds for the unsigned Phase-2 build!
+    let staged = dir.join("staged-unsigned-phase2");
+    fs::write(&staged, &payload).unwrap();
+    reloaded
+        .staged_verified_exes
+        .insert(build_num, staged.clone());
+    reloaded.pass_safeguards_for_test(build_num, ready_epoch);
+    let (applied_path, applied_manifest) = reloaded
+        .ready_to_apply(ready_epoch, &mainnet_rules, &[])
+        .expect("unsigned Phase-2 release must be ready to apply");
+    assert_eq!(applied_path, staged);
+    assert_eq!(applied_manifest.build_number, build_num);
+
+    // Even with 100% compute in keyholder-free Phase 2, Frozen Mainnet Protocol Invariant STILL
+    // rejects any unsigned manifest attempting to mutate `protocol_version`!
+    let bad_proto = NodeReleaseManifest::unsigned(
+        format!("2.0.{}.bad", build_num + 1),
+        build_num + 1,
+        frozen_ver + 1,
+        1,
+        None,
+        0,
+        "illegal protocol bump",
+        vec![art],
+    )
+    .unwrap();
+    assert!(
+        reloaded
+            .ingest_manifest(&bad_proto.to_manifest_text(), ready_epoch)
+            .is_err()
+    );
+    assert_eq!(
+        reloaded.check_release_installable(&bad_proto, ready_epoch, &mainnet_rules),
+        Err(ReleaseInstallRefused::FrozenMainnetProtocolVersionChange)
+    );
+
+    // Full 720-bucket worst-case size check (43,200-epoch production window with 16 active digests
+    // in every bucket): MUST stay strictly `< 2 MiB`!
+    let mut full_prod = CompactSealedComputeWindow::new(ReleaseHandoverRules::PHASE2.window_epochs);
+    for bucket in 0..720u64 {
+        let ep = bucket * 60 + 1;
+        full_prod.observe_epoch(EpochReleaseWorkTally::with_concentration(
+            ep,
+            1_000_000_000u128,
+            1,
+            6,
+            attacker_digests.clone(),
+        ));
+    }
+    let worst_case_bytes = full_prod.to_bytes();
+    assert!(
+        worst_case_bytes.len() < xcr_release::MAX_COMPACT_COMPUTE_WINDOW_BYTES,
+        "720-bucket saturated window must be < 2 MiB, got {} bytes",
+        worst_case_bytes.len()
+    );
+    assert_eq!(
+        CompactSealedComputeWindow::from_bytes(&worst_case_bytes),
+        Some(full_prod)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Stress Audit `[S3-03]` / `[E-04]`: `SLH-DSA-256s` (`29,857 B`) release manifests verify,
+/// ingest, stage, and rotate cleanly through `NodeSwarmUpdater`.
+#[test]
+fn slh_dsa_256s_release_manifest_verifies_and_ingests_in_swarm_updater() {
+    let dir = scratch("s3_03_slh_dsa_256s");
+    let seed = [0xC3; 32];
+    let authority = ReleaseAuthority::single_signer_slh_dsa_256s(&seed);
+    let target = other_target();
+    let payload = vec![0x91; 40_000];
+    let art = NodeBinaryArtifact::from_binary(target, &payload, None).unwrap();
+    let build = xcr_primitives::BUILD_NUMBER + 505;
+    let rules = RuleSchedule::for_network(NetworkProfile::Mainnet);
+
+    let (manifest, signed_auth) = NodeReleaseManifest::sign_slh_dsa_256s(
+        &seed,
+        format!("1.0.{build}.slh"),
+        build,
+        rules.max_known_version(),
+        1,
+        None,
+        0,
+        "SLH-DSA-256s signed release",
+        vec![art],
+    )
+    .expect("SLH-DSA-256s manifest must sign");
+    assert_eq!(signed_auth, authority);
+    assert_eq!(
+        manifest.hybrid_sig.len(),
+        xcr_crypto::SLH_DSA_256S_WIRE_SIG_BYTES
+    );
+
+    let mut updater = NodeSwarmUpdater::open(
+        dir.clone(),
+        Address([0x33; 32]),
+        AutoUpdateMode::StageOnly,
+        authority,
+    )
+    .with_network(NetworkProfile::Mainnet);
+
+    assert_eq!(
+        updater.ingest_manifest(&manifest.to_manifest_text(), 42),
+        Ok(true)
+    );
+    let verdict = updater
+        .check_release_installable(&manifest, 42, &rules)
+        .expect("SLH-DSA-256s manifest must pass check_release_installable");
+    assert!(!verdict.keyholder_free_phase2);
+
+    // Reload across restart preserves the SLH-DSA-256s manifest cleanly!
+    drop(updater);
+    let reloaded = NodeSwarmUpdater::open(
+        dir.clone(),
+        Address([0x33; 32]),
+        AutoUpdateMode::StageOnly,
+        authority,
+    )
+    .with_network(NetworkProfile::Mainnet);
+    assert!(reloaded.latest_manifest_text().is_some());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Stress Audit `[S3-08]`:
+/// 1. Across `10,000` simulated node IDs, **100% (>= 99.9%)** DO NOT trigger HTTPS fallback at
+///    `t = 10s`; Wave-0 canary seeders are ~`0.01%`, and Waves `1..=6` stagger exponentially with
+///    randomized `120s..=900s` stall windows.
+/// 2. Rarest-first chunk selection guided by `SwarmBitfieldWire` requests the rarest missing chunk
+///    FIRST (never sequential `0, 1, 2`), emits `SwarmBitfield` advertisements, handles
+///    `ReleaseChunkNotHeld` immediately without penalizing honest peers, and suppresses HTTPS
+///    fallback even past the node's wave timer while ANY healthy peer advertises needed chunks!
+/// 3. Origin circuit-breaker trips cleanly after `MAX_HTTPS_FALLBACK_ATTEMPTS` consecutive failures.
+#[test]
+fn swarm_chunks_rarest_first_bitfield_and_canary_wave_defeat_1b_https_thundering_herd() {
+    let dir = scratch("s3_08_rarest_first_and_stagger");
+    let release_digest = Hash32([0x5E; 32]);
+    let build = xcr_primitives::BUILD_NUMBER + 600;
+
+    // 1. Simulate 10,000 distinct node IDs at t = 10s (and t = 45s):
+    let mut fired_at_10s = 0usize;
+    let mut wave0_count = 0usize;
+    let mut waves_1_to_6_in_120_900 = 0usize;
+    for i in 0..10_000u32 {
+        let node_id = Address(xcr_crypto::domain_hash("S3_08.NODE", &[&i.to_le_bytes()]).0);
+        let sched = HttpsFallbackSchedule::for_node(&node_id, build, &release_digest);
+        if sched.is_eligible(Duration::from_secs(10), Duration::from_secs(10), false) {
+            fired_at_10s += 1;
+        }
+        if sched.wave_tier == 0 {
+            wave0_count += 1;
+            assert!(
+                sched.stall_window
+                    >= Duration::from_secs(swarm_chunks::HTTPS_CANARY_STALL_MIN_SECS)
+                    && sched.stall_window
+                        <= Duration::from_secs(swarm_chunks::HTTPS_CANARY_STALL_MAX_SECS)
+            );
+        } else {
+            let s = sched.stall_window.as_secs();
+            assert!(
+                (swarm_chunks::HTTPS_STALL_MIN_SECS..=swarm_chunks::HTTPS_STALL_MAX_SECS)
+                    .contains(&s),
+                "non-canary stall window {s}s out of 120..=900s range"
+            );
+            waves_1_to_6_in_120_900 += 1;
+        }
+    }
+    assert_eq!(
+        fired_at_10s, 0,
+        "0% (must be >= 99.9% suppressed) of nodes may hit HTTPS fallback at t = 10s"
+    );
+    assert!(
+        wave0_count <= 10,
+        "Wave-0 canary origin seeders must be ~0.01% (~1/10,000), got {wave0_count}"
+    );
+    assert!(waves_1_to_6_in_120_900 >= 9_990);
+
+    // 2. Rarest-first `SwarmBitfieldWire` selection + `ReleaseChunkNotHeld` + swarm-first suppression:
+    let seed = [0x6E; 32];
+    let authority = ReleaseAuthority::single_signer(&seed);
+    let target = other_target();
+    let payload = vec![0x7B; NODE_RELEASE_CHUNK_BYTES * 8]; // 8 chunks (0..8)
+    let art = NodeBinaryArtifact::from_binary(
+        target,
+        &payload,
+        Some("https://releases.credits.example/node.bin".to_owned()),
+    )
+    .unwrap();
+    let tree = BinaryChunkTree::build(&payload).unwrap();
+    let (manifest, _) = NodeReleaseManifest::sign(
+        &seed,
+        format!("1.0.{build}.0"),
+        build,
+        1,
+        1,
+        None,
+        0,
+        "rarest-first swarm test",
+        vec![art.clone()],
+    )
+    .unwrap();
+
+    let mut leecher = NodeSwarmUpdater::open(
+        dir.join("leecher"),
+        Address([0x44; 32]),
+        AutoUpdateMode::StageOnly,
+        authority,
+    );
+    let t0 = Instant::now();
+    let asm = SwarmChunkAssembler::from_node_manifest(&manifest, &authority, target).unwrap();
+    leecher.active_download =
+        ActiveSwarmDownload::from_assembler(&manifest, target, asm, &Address([0x44; 32]), t0);
+    leecher.curl_program = dir.join("no-such-curl").into_os_string();
+
+    let p1: SocketAddr = "127.0.0.1:22001".parse().unwrap();
+    let p2: SocketAddr = "127.0.0.1:22002".parse().unwrap();
+    let p3: SocketAddr = "127.0.0.1:22003".parse().unwrap();
+
+    // p1, p2, p3 all hold chunks 0..=5 (rarity 3); p2 & p3 hold chunk 6 (rarity 2);
+    // ONLY p3 holds chunk 7 (rarity 1 — the rarest piece!).
+    let make_bf = |chunks: &[u32]| {
+        let mut bf = SwarmBitfieldWire::new(build, target.as_str().to_owned(), 8).unwrap();
+        for &c in chunks {
+            assert!(bf.set_chunk(c));
+        }
+        bf
+    };
+    assert!(leecher.ingest_peer_bitfield(p1, make_bf(&[0, 1, 2, 3, 4, 5])));
+    assert!(leecher.ingest_peer_bitfield(p2, make_bf(&[0, 1, 2, 3, 4, 5, 6])));
+    assert!(leecher.ingest_peer_bitfield(p3, make_bf(&[0, 1, 2, 3, 4, 5, 6, 7])));
+
+    // Even WAY past the node's own staggered wave delay + stall window, HTTPS fallback MUST be
+    // suppressed because healthy peers advertise missing chunks via `SwarmBitfieldWire`!
+    let sched = leecher.active_https_fallback_schedule().unwrap();
+    let far_future = t0 + sched.wave_delay + sched.stall_window + Duration::from_secs(60);
+    let reqs = leecher.poll_swarm_requests_at(&[(p1, build), (p2, build), (p3, build)], far_future);
+    assert!(
+        !leecher.active_download.as_ref().unwrap().https_attempted,
+        "swarm-first suppression must NEVER fire HTTPS while healthy peers advertise missing chunks"
+    );
+
+    // Verify rarest-first order: chunk 7 (rarity 1, MUST go to p3) and chunk 6 (rarity 2, p2/p3)
+    // MUST be requested BEFORE common chunks 0..=5!
+    let chunk_reqs: Vec<(SocketAddr, u32)> = reqs
+        .iter()
+        .filter_map(|(peer, msg)| match msg {
+            P2pMessage::RequestReleaseChunk { chunk_index, .. } => Some((*peer, *chunk_index)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(chunk_reqs.len(), MAX_IN_FLIGHT_SWARM_CHUNKS);
+    assert_eq!(
+        chunk_reqs[0],
+        (p3, 7),
+        "rarest chunk 7 (rarity 1) must be requested FIRST from sole holder p3: {chunk_reqs:?}"
+    );
+    assert_eq!(
+        chunk_reqs[1].1, 6,
+        "second-rarest chunk 6 (rarity 2) must be requested SECOND: {chunk_reqs:?}"
+    );
+    assert!(chunk_reqs[1].0 == p2 || chunk_reqs[1].0 == p3);
+
+    // Handle `ReleaseChunkNotHeld` cleanly: if p2 replies `ReleaseChunkNotHeld` for chunk 6,
+    // the slot frees immediately WITHOUT penalizing p2, and next poll routes chunk 6 to p3!
+    let (p_for_6, _) = chunk_reqs[1];
+    assert!(leecher.ingest_chunk_not_held(p_for_6, build, target.as_str(), 6));
+    assert!(
+        !leecher
+            .active_download
+            .as_ref()
+            .unwrap()
+            .peer_penalties
+            .contains_key(&p_for_6),
+        "ReleaseChunkNotHeld must NOT penalize an honest peer with timeout backoff"
+    );
+    let rerouted =
+        leecher.poll_swarm_requests_at(&[(p1, build), (p2, build), (p3, build)], far_future);
+    let rerouted_6: Vec<SocketAddr> = rerouted
+        .iter()
+        .filter_map(|(peer, msg)| match msg {
+            P2pMessage::RequestReleaseChunk { chunk_index: 6, .. } => Some(*peer),
+            _ => None,
+        })
+        .collect();
+    let other_holder = if p_for_6 == p2 { p3 } else { p2 };
+    assert_eq!(
+        rerouted_6,
+        vec![other_holder],
+        "chunk 6 must immediately re-route to remaining holder"
+    );
+
+    // Receive verified chunk 7 -> local_swarm_bitfield advertises chunk 7 and poll emits SwarmBitfield!
+    let c7_start = 7 * NODE_RELEASE_CHUNK_BYTES;
+    assert_eq!(
+        leecher.ingest_p2p_chunk_from(
+            Some(p3),
+            build,
+            target.as_str(),
+            7,
+            8,
+            payload[c7_start..].to_vec(),
+            tree.prove(7).unwrap(),
+        ),
+        Ok(false)
+    );
+    let local_bf = leecher
+        .local_swarm_bitfield(build, target)
+        .expect("partial downloader must advertise verified chunks via SwarmBitfieldWire");
+    assert!(local_bf.has_chunk(7));
+    assert_eq!(local_bf.have_count(), 1);
+    let next_msgs = leecher.poll_swarm_requests_at(
+        &[(p1, build), (p2, build), (p3, build)],
+        far_future + Duration::from_millis(50),
+    );
+    assert!(
+        next_msgs.iter().any(
+            |(_, m)| matches!(m, P2pMessage::SwarmBitfield { bitfield } if bitfield.has_chunk(7))
+        ),
+        "poll_swarm_requests must advertise local SwarmBitfieldWire to peers"
+    );
+
+    // Verify `serve_chunk_or_not_held` returns `ReleaseChunkData` for chunk 7 and
+    // `ReleaseChunkNotHeld` for chunk 0 (not yet held)!
+    assert!(matches!(
+        leecher.serve_chunk_or_not_held(p1, build, target.as_str(), 7),
+        Some(P2pMessage::ReleaseChunkData { chunk_index: 7, .. })
+    ));
+    assert!(matches!(
+        leecher.serve_chunk_or_not_held(p1, build, target.as_str(), 0),
+        Some(P2pMessage::ReleaseChunkNotHeld { chunk_index: 0, .. })
+    ));
+
+    // 3. Origin circuit-breaker: repeated HTTPS failures apply jittered exponential backoff and
+    //    open the circuit breaker after `MAX_HTTPS_FALLBACK_ATTEMPTS`.
+    let mut breaker_now = far_future + Duration::from_secs(10);
+    for attempt in 1..=swarm_chunks::MAX_HTTPS_FALLBACK_ATTEMPTS {
+        // Poll with no peers so HTTPS fallback runs (fake missing curl binary fails synchronously).
+        let _ = leecher.poll_swarm_requests_at(&[], breaker_now);
+        // Drain worker thread result if `HttpsFetch::start` spawned one.
+        let dl_ref = leecher.active_download.as_ref().unwrap();
+        if dl_ref.https_fetch.is_some() {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while leecher
+                .active_download
+                .as_ref()
+                .unwrap()
+                .https_fetch
+                .is_some()
+            {
+                assert!(Instant::now() < deadline);
+                let _ = leecher.poll_swarm_requests_at(&[], breaker_now);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let dl_after = leecher.active_download.as_ref().unwrap();
+        assert_eq!(dl_after.https_failures, attempt);
+        if attempt < swarm_chunks::MAX_HTTPS_FALLBACK_ATTEMPTS {
+            assert!(!dl_after.https_circuit_open);
+            let next_retry = dl_after
+                .https_next_retry_at
+                .expect("exponential backoff must be armed");
+            assert!(next_retry > breaker_now);
+            breaker_now = next_retry;
+        } else {
+            assert!(
+                dl_after.https_circuit_open,
+                "origin circuit breaker must trip after MAX_HTTPS_FALLBACK_ATTEMPTS"
+            );
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Stress Audit `[HIGH-4]`: `binary_swap.rs` arms the rollback sentinel BEFORE swapping the live
+/// binary, eliminates the `ENOENT` window, sweeps stale Windows `.aside.*` orphans, and recovers
+/// automatically on startup from simulated crashes at EVERY point in the swap sequence!
+#[test]
+fn binary_swap_recovers_cleanly_from_mid_swap_crashes_and_armed_sentinel() {
+    let dir = scratch("high4_binary_swap_crash_recovery");
+    let old_bytes = b"KNOWN-GOOD-PREVIOUS-NODE-BINARY".to_vec();
+    let new_bytes = b"NEW-CANDIDATE-NODE-BINARY-BUILD-999".to_vec();
+    let new_hex = Hash32(xcr_crypto::sha256(&new_bytes)).to_hex();
+
+    // Scenario 1: Simulated mid-swap crash leaving `cur_exe` missing (`ENOENT`) while verified
+    // `<cur_exe>.prev` + `update_boot_prev.sha256` + `<cur_exe>.new` + armed `state=swapping`
+    // sentinel are on disk -> startup recovery restores `old_bytes` with zero `ENOENT` stranding!
+    let s1 = dir.join("s1_enoent_prev");
+    fs::create_dir_all(&s1).unwrap();
+    let exe1 = s1.join("xcr-console.exe");
+    let prev1 = s1.join("xcr-console.exe.prev");
+    let new1 = s1.join("xcr-console.exe.new");
+    let aside1 = s1.join(".xcr-console.exe.aside.deadbeef");
+    fs::write(&prev1, &old_bytes).unwrap();
+    fs::write(&new1, &new_bytes).unwrap();
+    fs::write(&aside1, b"STALE-WINDOWS-ASIDE").unwrap();
+    binary_swap::store_prev_image_hash(&s1, &old_bytes).unwrap();
+    fs::write(
+        s1.join(BOOT_GUARD_FILE),
+        format!("target_build=999\nattempts=0\nstate=swapping\nstaged_sha256={new_hex}\n"),
+    )
+    .unwrap();
+    assert!(!exe1.exists(), "simulated ENOENT mid-swap crash");
+
+    assert!(
+        rollback_unhealthy_boot(&s1, &exe1).unwrap(),
+        "rollback_unhealthy_boot must recover missing cur_exe from verified .prev"
+    );
+    assert_eq!(fs::read(&exe1).unwrap(), old_bytes);
+    assert!(!new1.exists(), "leftover .new must be cleaned up");
+    assert!(
+        !aside1.exists(),
+        "stale Windows .aside.* file must be swept"
+    );
+    assert!(!s1.join(BOOT_GUARD_FILE).exists());
+
+    // Scenario 2: Simulated crash immediately AFTER placing new binary at `cur_exe` while sentinel
+    // still says `state=swapping` (`attempts=0`) -> watchdog is ALREADY armed on disk, counts the
+    // crash, and rolls back to `.prev` after 2 failed boots!
+    let s2 = dir.join("s2_post_swap_swapping_state");
+    fs::create_dir_all(&s2).unwrap();
+    let exe2 = s2.join("xcr-console.exe");
+    let prev2 = s2.join("xcr-console.exe.prev");
+    fs::write(&exe2, &new_bytes).unwrap();
+    fs::write(&prev2, &old_bytes).unwrap();
+    binary_swap::store_prev_image_hash(&s2, &old_bytes).unwrap();
+    fs::write(
+        s2.join(BOOT_GUARD_FILE),
+        format!("target_build=999\nattempts=0\nstate=swapping\nstaged_sha256={new_hex}\n"),
+    )
+    .unwrap();
+    // 1st startup: transitions `state=swapping` -> `state=armed`, attempts=1
+    assert!(!rollback_unhealthy_boot(&s2, &exe2).unwrap());
+    let guard_after_1 = fs::read_to_string(s2.join(BOOT_GUARD_FILE)).unwrap();
+    assert!(guard_after_1.contains("state=armed"), "{guard_after_1}");
+    assert!(guard_after_1.contains("attempts=1"), "{guard_after_1}");
+    // 2nd startup: attempts=2
+    assert!(!rollback_unhealthy_boot(&s2, &exe2).unwrap());
+    // 3rd startup: rolls back cleanly to `old_bytes`!
+    assert!(rollback_unhealthy_boot(&s2, &exe2).unwrap());
+    assert_eq!(fs::read(&exe2).unwrap(), old_bytes);
+
+    // Scenario 3: Simulated crash BEFORE swap (`cur_exe` still holds `old_bytes`, `state=swapping`,
+    // leftover `.new` exists) -> cleans `.new` and sentinel, leaves `old_bytes` untouched!
+    let s3 = dir.join("s3_pre_swap_crash");
+    fs::create_dir_all(&s3).unwrap();
+    let exe3 = s3.join("xcr-console.exe");
+    let new3 = s3.join("xcr-console.exe.new");
+    fs::write(&exe3, &old_bytes).unwrap();
+    fs::write(&new3, &new_bytes).unwrap();
+    binary_swap::store_prev_image_hash(&s3, &old_bytes).unwrap();
+    fs::write(
+        s3.join(BOOT_GUARD_FILE),
+        format!("target_build=999\nattempts=0\nstate=swapping\nstaged_sha256={new_hex}\n"),
+    )
+    .unwrap();
+    assert_eq!(
+        recover_interrupted_swap(&s3, &exe3).unwrap(),
+        SwapRecoveryOutcome::CleanedUnstartedSwap
+    );
+    assert_eq!(fs::read(&exe3).unwrap(), old_bytes);
+    assert!(!new3.exists());
+    assert!(!s3.join(BOOT_GUARD_FILE).exists());
+
+    // Scenario 4: Simulated `ENOENT` crash where `.prev` is absent but verified `.new` matches
+    // `staged_sha256` -> completes staged swap and keeps watchdog armed!
+    let s4 = dir.join("s4_enoent_complete_new");
+    fs::create_dir_all(&s4).unwrap();
+    let exe4 = s4.join("xcr-console.exe");
+    let new4 = s4.join("xcr-console.exe.new");
+    fs::write(&new4, &new_bytes).unwrap();
+    fs::write(
+        s4.join(BOOT_GUARD_FILE),
+        format!("target_build=999\nattempts=0\nstate=swapping\nstaged_sha256={new_hex}\n"),
+    )
+    .unwrap();
+    assert_eq!(
+        recover_interrupted_swap(&s4, &exe4).unwrap(),
+        SwapRecoveryOutcome::CompletedStagedAfterCrash
+    );
+    assert_eq!(fs::read(&exe4).unwrap(), new_bytes);
+    let guard4 = fs::read_to_string(s4.join(BOOT_GUARD_FILE)).unwrap();
+    assert!(guard4.contains("state=armed"), "{guard4}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Stress Audit `[S3-04]`: Legacy on-disk `compute_window.txt` + `compute_window_open.txt` +
+/// `signals/*.log` automatically migrate into `compact_compute_window.bin` (`XCRCW02`) on startup
+/// via `CompactSealedComputeWindow::from_legacy_window`.
+#[test]
+fn legacy_compute_window_migrates_automatically_to_compact_window_on_startup() {
+    let dir = scratch("s3_04_legacy_migration");
+    let p0 = policy(2, &[1, 2, 3]);
+    let root = ReleaseAuthority::threshold(classical(9), &p0).unwrap();
+    let rules = ReleaseHandoverRules {
+        window_epochs: 10,
+        grace_epochs: 5,
+    };
+
+    let mut miners: Vec<Keypair> = (1..=20u8)
+        .map(|s| Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [s; 32]))
+        .collect();
+    let shares: Vec<(Address, u64)> = miners.iter().map(|m| (m.address(), 5)).collect();
+
+    let mut node = NodeSwarmUpdater::open(
+        dir.clone(),
+        Address([0x51; 32]),
+        AutoUpdateMode::Eager,
+        root,
+    )
+    .with_handover_rules(rules);
+    for ep in 1..=10 {
+        node.on_epoch_sealed(ep, &shares, None);
+    }
+    let build_hash = Hash32([0x7A; 32]);
+    let source = Hash32([0x7B; 32]);
+    let toolchain = Hash32([0x7C; 32]);
+    for miner in miners.iter_mut().take(18) {
+        let sig = ReleaseBuildSignal::sign(miner, build_hash, source, toolchain)
+            .unwrap()
+            .to_text();
+        assert_eq!(node.ingest_build_signal(&sig), Ok(true));
+    }
+    drop(node);
+
+    // Delete `compact_compute_window.bin` to simulate upgrading from a pre-S3-04 legacy node
+    // that only had `compute_window.txt` + `compute_window_open.txt` + `signals/*.log` on disk!
+    let compact_path = dir.join("releases").join("compact_compute_window.bin");
+    assert!(compact_path.exists());
+    fs::remove_file(&compact_path).unwrap();
+    assert!(!compact_path.exists());
+
+    let migrated = NodeSwarmUpdater::open(
+        dir.clone(),
+        Address([0x51; 32]),
+        AutoUpdateMode::Eager,
+        root,
+    )
+    .with_handover_rules(rules);
+    assert!(
+        compact_path.exists(),
+        "startup reload must migrate legacy compute window and persist compact_compute_window.bin"
+    );
+    assert!(migrated.compact_compute_window().covers_full_window());
+    assert!(migrated.compact_compute_window().requires_supermajority());
+    assert_eq!(migrated.build_backing_bps(&build_hash), 9_000);
+    assert!(migrated.is_build_backed(&build_hash));
 
     let _ = fs::remove_dir_all(&dir);
 }

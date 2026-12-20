@@ -788,3 +788,309 @@ fn lan_beacon_and_krpc_reject_public_wan_and_special_ip_ranges_node_07_15() {
     assert_eq!(decoded.peers, vec![SocketAddr::V4(good_pub)]);
     assert!(decoded.nodes.is_empty());
 }
+
+#[test]
+fn lan_discovery_handles_wildcards_mainnet_ports_and_signed_xcl2_beacons() {
+    use xcr_crypto::{Keypair, SignatureScheme};
+
+    // 1. `[CRIT-2]` Wildcard binds (`0.0.0.0:port`, `[::]:port`) are eligible for LAN discovery,
+    // while loopback and port 0 are rejected.
+    assert!(is_lan_discovery_bind_eligible(
+        "0.0.0.0:9501".parse().unwrap()
+    ));
+    assert!(is_lan_discovery_bind_eligible("[::]:9501".parse().unwrap()));
+    assert!(is_lan_discovery_bind_eligible(
+        "192.168.1.25:9500".parse().unwrap()
+    ));
+    assert!(!is_lan_discovery_bind_eligible(
+        "127.0.0.1:9501".parse().unwrap()
+    ));
+    assert!(!is_lan_discovery_bind_eligible(
+        "[::1]:9501".parse().unwrap()
+    ));
+    assert!(!is_lan_discovery_bind_eligible(
+        "0.0.0.0:0".parse().unwrap()
+    ));
+
+    // 2. Mainnet LAN discovery covers BOTH canonical Mainnet ports (`9500` & `9501`) plus active port.
+    let mainnet_ports = crate::network_lan_discovery_ports(xcr_consensus::NetworkProfile::Mainnet);
+    assert!(mainnet_ports.contains(&9500));
+    assert!(mainnet_ports.contains(&9501));
+    let with_custom = crate::network_lan_discovery_ports_with_local(
+        xcr_consensus::NetworkProfile::Mainnet,
+        Some(9555),
+    );
+    assert!(with_custom.contains(&9555));
+    assert!(with_custom.contains(&9500));
+    assert!(with_custom.contains(&9501));
+
+    // 3. `LanRendezvousBeacon::bind_for_local_bind` works for `0.0.0.0:9501` and `[::]:9501`.
+    let mut kp_a = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0xa5; 32]);
+    let kp_b = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0xb5; 32]);
+    let beacon_v4 = LanRendezvousBeacon::bind_for_local_bind(
+        "0.0.0.0:9501".parse().unwrap(),
+        "credits-mainnet",
+        1,
+        kp_a.address(),
+        [0x11; 32],
+    )
+    .expect("bind_for_local_bind for 0.0.0.0:9501");
+    assert_eq!(beacon_v4.advertised_p2p_port(), 9501);
+    for resolved in beacon_v4.resolved_local_addrs() {
+        assert!(!resolved.ip().is_unspecified());
+        assert!(!resolved.ip().is_loopback());
+        assert_eq!(resolved.port(), 9501);
+    }
+
+    // 4. Cryptographically signed `XCL2` LAN beacon round-trip over loopback UDP:
+    // authentic peer is discovered; tampered / stale / wrong-chain beacons are rejected!
+    let receiver = LanRendezvousBeacon::bind_custom(
+        "127.0.0.1:0".parse().unwrap(),
+        "127.0.0.1:9".parse().unwrap(),
+        "credits-mainnet",
+        1,
+        kp_b.address(),
+        [0x22; 32],
+        9500,
+    )
+    .unwrap();
+    let rx_target = receiver.local_beacon_addr().unwrap();
+    let sender = LanRendezvousBeacon::bind_custom(
+        "127.0.0.1:0".parse().unwrap(),
+        rx_target,
+        "credits-mainnet",
+        1,
+        kp_a.address(),
+        [0x11; 32],
+        9501,
+    )
+    .unwrap();
+
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    // Unit-check tamper, stale timestamp, and chain-id rejection on `SignedLanRendezvousFrame`:
+    let signed = SignedLanRendezvousFrame::sign(
+        &mut kp_a,
+        "credits-mainnet",
+        1,
+        [0x11; 32],
+        9501,
+        now_unix,
+        42,
+    )
+    .expect("sign XCL2 frame");
+    let wire = signed.encode("credits-mainnet", 1);
+    assert!(
+        SignedLanRendezvousFrame::decode_and_verify(&wire, "credits-mainnet", 1, now_unix)
+            .is_some()
+    );
+    assert!(
+        SignedLanRendezvousFrame::decode_and_verify(&wire, "credits-testnet", 1, now_unix)
+            .is_none(),
+        "wrong chain_id must fail"
+    );
+    assert!(
+        SignedLanRendezvousFrame::decode_and_verify(
+            &wire,
+            "credits-mainnet",
+            1,
+            now_unix + SIGNED_LAN_BEACON_MAX_SKEW_SECS + 5,
+        )
+        .is_none(),
+        "stale timestamp must fail"
+    );
+    let mut tampered = wire.clone();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0x01;
+    assert!(
+        SignedLanRendezvousFrame::decode_and_verify(&tampered, "credits-mainnet", 1, now_unix)
+            .is_none(),
+        "tampered signature must fail"
+    );
+
+    // Live UDP send + `poll_discovered_peers()` returns verified `XCL2` peer!
+    sender
+        .send_signed_beacon(&mut kp_a, now_unix)
+        .expect("send signed XCL2 beacon");
+    let deadline = Instant::now() + Duration::from_millis(250);
+    let mut verified = Vec::new();
+    while Instant::now() < deadline && verified.is_empty() {
+        verified = receiver.poll_discovered_peers();
+        if verified.is_empty() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    assert_eq!(verified.len(), 1);
+    assert_eq!(verified[0].address, kp_a.address());
+    assert_eq!(verified[0].socket_addr.port(), 9501);
+}
+
+#[test]
+fn hole_punch_nonce_survives_minute_boundary_and_circuit_relay_enforces_quotas() {
+    use xcr_wire_protocol::p2p::P2pMessage;
+
+    let introducer = Address::from_bytes([0x01; 32]);
+    let peer_a_addr = Address::from_bytes([0x0a; 32]);
+    let peer_b_addr = Address::from_bytes([0x0b; 32]);
+
+    // 1. `[S3-10]` Minute-boundary rollover test: Peer A generates a probe at `slot_secs = :59`
+    // (1 second before minute boundary), Peer B receives it at `:00` (next minute slot).
+    let t_before_boundary = 1_000 * HOLE_PUNCH_NONCE_SLOT_SECS - 1; // :59
+    let t_after_boundary = 1_000 * HOLE_PUNCH_NONCE_SLOT_SECS; // :00
+    let t_two_slots_later = 1_001 * HOLE_PUNCH_NONCE_SLOT_SECS; // +60s later (expired)
+
+    let nonce_at_59 = derive_slot_hole_punch_nonce(
+        &introducer,
+        &peer_a_addr,
+        &peer_b_addr,
+        t_before_boundary / HOLE_PUNCH_NONCE_SLOT_SECS,
+    );
+    let plan = HolePunchPlan {
+        target_peer: peer_b_addr,
+        target_static_x25519: [0xbb; 32],
+        target_external_addr: "203.0.113.50:51000".parse().unwrap(),
+        session_nonce: nonce_at_59,
+        probe_packets: HolePunchPlan::DEFAULT_STAGGERED_PROBES,
+        retry_spacing_ms: HolePunchPlan::DEFAULT_RETRY_SPACING_MS,
+    };
+    let probe = plan.encode_probe_payload(&peer_a_addr, 0);
+
+    // Must succeed both at `:59` AND across the `:59 -> :00` rollover via `[slot - 1, slot]`!
+    assert_eq!(
+        HolePunchPlan::verify_probe_payload_for_slot_window(
+            &probe,
+            &peer_b_addr,
+            &introducer,
+            &peer_a_addr,
+            t_before_boundary,
+        ),
+        Some((peer_a_addr, nonce_at_59, 0))
+    );
+    assert_eq!(
+        HolePunchPlan::verify_probe_payload_for_slot_window(
+            &probe,
+            &peer_b_addr,
+            &introducer,
+            &peer_a_addr,
+            t_after_boundary,
+        ),
+        Some((peer_a_addr, nonce_at_59, 0))
+    );
+    // Must expire once outside the `[slot - 1, slot]` window!
+    assert!(
+        HolePunchPlan::verify_probe_payload_for_slot_window(
+            &probe,
+            &peer_b_addr,
+            &introducer,
+            &peer_a_addr,
+            t_two_slots_later,
+        )
+        .is_none()
+    );
+
+    // 2. `[S3-10]` Wire `P2pMessage::HolePunchRelay` for cone coordination AND symmetric-NAT
+    // circuit relay under strict per-peer & global 1-second bandwidth quotas!
+    let mut relay = HolePunchRelay::with_circuit_quotas(2_048, 3, 4_096);
+    let sym_a_sock = SocketAddr::from(([198, 51, 101, 10], 42_000));
+    let cone_b_sock = SocketAddr::from(([198, 51, 102, 20], 43_000));
+    let cone_c_sock = SocketAddr::from(([198, 51, 103, 30], 44_000));
+    let peer_c_addr = Address::from_bytes([0x0c; 32]);
+
+    relay.register_peer(
+        PeerDescriptor::new(peer_a_addr, [0xaa; 32], sym_a_sock),
+        NatTopology::SymmetricNatRelayRequired {
+            latest_observed: sym_a_sock,
+        },
+    );
+    relay.register_peer(
+        PeerDescriptor::new(peer_b_addr, [0xbb; 32], cone_b_sock),
+        NatTopology::EndpointIndependentCone {
+            local_bind: "10.0.0.2:9501".parse().unwrap(),
+            external_mapped: cone_b_sock,
+        },
+    );
+    relay.register_peer(
+        PeerDescriptor::new(peer_c_addr, [0xcc; 32], cone_c_sock),
+        NatTopology::EndpointIndependentCone {
+            local_bind: "10.0.0.3:9501".parse().unwrap(),
+            external_mapped: cone_c_sock,
+        },
+    );
+
+    let now = Instant::now();
+
+    // Direct punch between two Cone NAT peers (`B <-> C`) succeeds with `HolePunchCoordinate`!
+    let coord_req = P2pMessage::HolePunchRelay {
+        session_nonce: 777,
+        initiator: peer_b_addr,
+        target: peer_c_addr,
+        initiator_addr: cone_b_sock,
+        is_circuit_data: false,
+        payload: Vec::new(),
+    };
+    let coord = relay.handle_relay_message(peer_b_addr, cone_b_sock, &coord_req, now);
+    assert!(matches!(
+        coord,
+        RelayForwardAction::HolePunchCoordinate { .. }
+    ));
+
+    // Direct punch involving Symmetric NAT (`A -> B`, `is_circuit_data = false`) is denied.
+    let bad_direct = P2pMessage::HolePunchRelay {
+        session_nonce: 778,
+        initiator: peer_a_addr,
+        target: peer_b_addr,
+        initiator_addr: sym_a_sock,
+        is_circuit_data: false,
+        payload: Vec::new(),
+    };
+    assert_eq!(
+        relay.handle_relay_message(peer_a_addr, sym_a_sock, &bad_direct, now),
+        RelayForwardAction::Denied(RelayDenyReason::NotDirectlyPunchable)
+    );
+
+    // Symmetric NAT circuit relay (`is_circuit_data = true`) forwards up to per-peer quota!
+    let circuit_msg = HolePunchRelay::build_circuit_data_message(
+        888,
+        peer_a_addr,
+        peer_b_addr,
+        sym_a_sock,
+        vec![0x5a; 1_000],
+    )
+    .expect("1,000-byte circuit frame");
+    // 1st packet (1,000 B <= 2,048 B): allowed!
+    match relay.handle_relay_message(peer_a_addr, sym_a_sock, &circuit_msg, now) {
+        RelayForwardAction::ForwardCircuitData { to_addr, message } => {
+            assert_eq!(to_addr, cone_b_sock);
+            assert_eq!(*message, circuit_msg);
+        }
+        other => panic!("expected ForwardCircuitData, got {other:?}"),
+    }
+    // 2nd packet (2,000 B <= 2,048 B): allowed!
+    assert!(matches!(
+        relay.handle_relay_message(peer_a_addr, sym_a_sock, &circuit_msg, now),
+        RelayForwardAction::ForwardCircuitData { .. }
+    ));
+    // 3rd packet (3,000 B > 2,048 B per-peer cap): denied with `QuotaExceeded`!
+    assert_eq!(
+        relay.handle_relay_message(peer_a_addr, sym_a_sock, &circuit_msg, now),
+        RelayForwardAction::Denied(RelayDenyReason::QuotaExceeded)
+    );
+    // Spoofed `initiator != authenticated_sender` is denied immediately.
+    assert_eq!(
+        relay.handle_relay_message(peer_b_addr, cone_b_sock, &circuit_msg, now),
+        RelayForwardAction::Denied(RelayDenyReason::InvalidSenderOrMessage)
+    );
+    // After the 1-second quota window rotates, forwarding resumes cleanly!
+    assert!(matches!(
+        relay.handle_relay_message(
+            peer_a_addr,
+            sym_a_sock,
+            &circuit_msg,
+            now + Duration::from_secs(2)
+        ),
+        RelayForwardAction::ForwardCircuitData { .. }
+    ));
+}

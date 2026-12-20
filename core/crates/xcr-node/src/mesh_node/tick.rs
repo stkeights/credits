@@ -79,11 +79,16 @@ impl NodeState {
             other => return Ok(other),
         }
 
+        if self.check_mainnet_cutover_at(current_unix_secs())? {
+            return Ok(Flow::MainnetCutover);
+        }
+
         if let Some(new_exe) = self.maintenance()? {
             return Ok(Flow::UpgradeRestart(new_exe));
         }
 
         self.sign_votes()?;
+        self.flush_log()?;
 
         match self.recv_one()? {
             Some((src, frame)) => self.dispatch_frame(src, frame),
@@ -91,9 +96,47 @@ impl NodeState {
         }
     }
 
-    /// Reads and applies waiting datagrams, bounded to `64` per tick (`H-2`) so heavy inbound
-    /// bursts can never starve seal round timers or maintenance.
+    /// Checks whether `TestnetBeta` has crossed `MAINNET_GENESIS_UNIX` (`2027-01-01T00:00:00Z`)
+    /// with automatic cutover enabled (`[CRIT-1]`). When triggered, flushes WAL, stealth files,
+    /// and `epoch_state.bin` synchronously and stops background pollers before returning `Ok(true)`.
+    pub(super) fn check_mainnet_cutover_at(&mut self, now_unix: u64) -> io::Result<bool> {
+        if !should_cutover_to_mainnet(self.cfg.network, self.auto_cutover_to_mainnet, now_unix) {
+            return Ok(false);
+        }
+        eprintln!(
+            "[CUTOVER] Mainnet genesis reached ({MAINNET_GENESIS_ISO8601}); cleanly flushing TestnetBeta state for Mainnet cutover."
+        );
+        self.btc_poll_stop.store(true, Ordering::Relaxed);
+        let _ = self.ledger.flush_pending_group_commit()?;
+        self.ledger.flush_wal()?;
+        sync_stealth_files(&self.cfg.data_dir);
+        let snap = EpochStateSnapshot::capture(
+            self.active_epoch,
+            self.active_epoch_seed,
+            &self.endurance_pool,
+            self.unsettled_fee_bits,
+            &self.committee,
+            &self.validator_bundles,
+        );
+        let _ = save_epoch_state(&self.cfg.data_dir, &snap);
+        self.saved_epoch_state = Some(snap);
+        Ok(true)
+    }
+
+    /// Reads and applies waiting datagrams, draining EVERY waiting priority committee packet
+    /// first (`endpoint.drain_pending_packets(64)`, `[S3-02]`, `[S3-14]`) so volumetric floods can
+    /// never starve consensus BFT traffic.
     fn drain_waiting_datagrams(&mut self) -> io::Result<Flow> {
+        let prioritized = self.endpoint.drain_pending_packets(64);
+        if !prioritized.is_empty() {
+            for (src, pkt) in prioritized {
+                match self.dispatch_frame(src, pkt.frame)? {
+                    Flow::Continue => {}
+                    other => return Ok(other),
+                }
+            }
+            return Ok(Flow::Continue);
+        }
         for _ in 0..64 {
             if !self.endpoint.has_pending_datagram() {
                 break;
@@ -349,36 +392,55 @@ impl NodeState {
             }
         }
 
+        while let Ok(ponc_res) = self.bp_pool.ponc_done_rx.try_recv() {
+            self.on_verified_ponc_share(ponc_res);
+        }
         self.drain_verified_pool_spends()?;
         self.promote_pending_stealth_gossip();
 
         Ok(())
     }
 
-    /// Flush the write-ahead log every 25 ms, and save the epoch state with it.
+    /// Flushes the batched WAL group-commit buffer every 25 ms (or 256 records / 2 MiB /
+    /// immediately when idle with waiting client receipts, `[S3-05]`), syncs dirty stealth files
+    /// alongside the WAL flush (`[HIGH-3]`), releases waiting `FastPayReceipt`s ONLY after
+    /// `sync_data()` confirms durability, and snapshots epoch state.
     pub(super) fn flush_log(&mut self) -> io::Result<()> {
-        if self.stealth_disk_dirty
-            && self.last_stealth_flush.elapsed() >= Duration::from_millis(500)
-        {
-            self.stealth_disk_dirty = false;
-            self.last_stealth_flush = Instant::now();
-            sync_stealth_files(&self.cfg.data_dir);
-        }
-        // Group-commit WAL durability flush every 25ms (eliminates per-tx fsync bottlenecks):
-        if self.last_wal_flush.elapsed() >= Duration::from_millis(25) {
+        let group_due = self.ledger.should_flush_pending_group_commit(
+            256,
+            2 * 1024 * 1024,
+            Duration::from_millis(25),
+        );
+        let idle_receipts_due =
+            !self.pending_durable_receipts.is_empty() && !self.endpoint.has_pending_datagram();
+        let periodic_due = self.last_wal_flush.elapsed() >= Duration::from_millis(25);
+        if group_due || idle_receipts_due || periodic_due {
             self.last_wal_flush = Instant::now();
-            self.ledger.flush_wal()?;
-            let now_state = EpochStateSnapshot::capture(
-                self.active_epoch,
-                self.active_epoch_seed,
-                &self.endurance_pool,
-                self.unsettled_fee_bits,
-                &self.committee,
-                &self.validator_bundles,
-            );
-            if self.saved_epoch_state.as_ref() != Some(&now_state) {
-                self.epoch_state_writer.save(now_state.clone());
-                self.saved_epoch_state = Some(now_state);
+            if self.stealth_disk_dirty {
+                self.stealth_disk_dirty = false;
+                self.last_stealth_flush = Instant::now();
+                sync_stealth_files(&self.cfg.data_dir);
+            }
+            let _ = self.ledger.flush_pending_group_commit()?;
+            if !self.pending_durable_receipts.is_empty() {
+                let replies = std::mem::take(&mut self.pending_durable_receipts);
+                for (client_addr, reply) in replies {
+                    let _ = self.send_rpc_reply_budgeted(client_addr, &reply);
+                }
+            }
+            if periodic_due {
+                let now_state = EpochStateSnapshot::capture(
+                    self.active_epoch,
+                    self.active_epoch_seed,
+                    &self.endurance_pool,
+                    self.unsettled_fee_bits,
+                    &self.committee,
+                    &self.validator_bundles,
+                );
+                if self.saved_epoch_state.as_ref() != Some(&now_state) {
+                    self.epoch_state_writer.save(now_state.clone());
+                    self.saved_epoch_state = Some(now_state);
+                }
             }
         }
 
@@ -440,6 +502,7 @@ impl NodeState {
             .swarm_updater
             .health_rollback_due_with_peers(self.active_epoch.0, connected.len())
         {
+            let _ = self.ledger.flush_pending_group_commit()?;
             self.ledger.flush_wal()?;
             let previous = self.swarm_updater.roll_back_to_previous(&why)?;
             return Ok(Some(previous));
@@ -465,6 +528,7 @@ impl NodeState {
                 "[self-update] Applying verified release {} (build {}) via P2P swarm...",
                 manifest.version, manifest.build_number
             );
+            let _ = self.ledger.flush_pending_group_commit()?;
             self.ledger.flush_wal()?;
             let snap = EpochStateSnapshot::capture(
                 self.active_epoch,
@@ -515,11 +579,21 @@ impl NodeState {
             &self.last_seal_shares,
         );
         let authors = super::seal_apply::seal_compute_by_author(&self.last_seal_shares);
-        self.swarm_updater.on_epoch_sealed(
+        let total_work: u128 = authors.iter().map(|(_, w)| u128::from(*w)).sum();
+        let mut weights: Vec<u128> = authors.iter().map(|(_, w)| u128::from(*w)).collect();
+        weights.sort_unstable_by(|a, b| b.cmp(a));
+        let largest_author_work = weights.first().copied().unwrap_or(0);
+        let top_six_authors_work: u128 = weights.iter().take(6).copied().sum();
+        let tally = crate::self_update::EpochReleaseWorkTally::with_concentration(
             sealed_epoch.0,
-            &authors,
-            self.ledger.release_keys_retired_at_epoch(),
+            total_work,
+            largest_author_work,
+            top_six_authors_work,
+            Vec::new(),
         );
+        let _ = self
+            .swarm_updater
+            .on_epoch_sealed_with_tally(tally, self.ledger.release_keys_retired_at_epoch());
     }
 
     /// Pays out what has fallen due by `time_unix` in canonical [`xcr_epoch_kernel::DUE_CONTRACT_SWEEP_ORDER`]:
@@ -623,6 +697,7 @@ impl NodeState {
             }
         });
         self.poll_peer_discovery_refresh();
+        self.tend_committee_kademlia_mesh();
         let targets: Vec<SocketAddr> = self.known_targets.iter().copied().collect();
         // H-4: Pace outbound dialing to at most `MAX_DIALS_PER_TICK` peers per maintenance tick,
         // rotating fairly via `self.dial_cursor` so large target sets never burst-flood UDP.

@@ -49,6 +49,71 @@ pub(super) fn prune_spent_stealth_entries(
     memos.retain(|addr, _| unspent(addr));
 }
 
+/// Default maximum number of hot accounts retained in RAM before cold eviction to
+/// `DiskStateStore` (`[S2-EXIST-2]`).
+pub const DEFAULT_MAX_HOT_ACCOUNTS: usize = 250_000;
+
+/// Process-wide default for automatic `TestnetBeta` -> `Mainnet` midnight cutover (`[CRIT-1]`).
+static AUTO_CUTOVER_TO_MAINNET: AtomicBool = AtomicBool::new(true);
+
+/// Overrides the default automatic `TestnetBeta` -> `Mainnet` midnight cutover setting for this
+/// process (`[CRIT-1]`).
+pub fn set_auto_cutover_to_mainnet(enabled: bool) {
+    AUTO_CUTOVER_TO_MAINNET.store(enabled, Ordering::Relaxed);
+}
+
+/// Returns whether automatic `TestnetBeta` -> `Mainnet` midnight cutover is enabled by default
+/// (`true` unless explicitly disabled via [`set_auto_cutover_to_mainnet`] or `XCR_PIN_TESTNET=1`).
+pub fn auto_cutover_to_mainnet_enabled() -> bool {
+    AUTO_CUTOVER_TO_MAINNET.load(Ordering::Relaxed)
+        && std::env::var_os("XCR_PIN_TESTNET").is_none_or(|v| v != "1")
+}
+
+/// Pure predicate deciding whether a running node on `network` should cleanly flush and exit for
+/// the `2027-01-01T00:00:00Z` Mainnet launch cutover at `now_unix` (`[CRIT-1]`).
+pub const fn should_cutover_to_mainnet(
+    network: NetworkProfile,
+    auto_cutover: bool,
+    now_unix: u64,
+) -> bool {
+    matches!(network, NetworkProfile::TestnetBeta)
+        && auto_cutover
+        && now_unix >= MAINNET_GENESIS_UNIX
+}
+
+/// Additive runtime options for [`run_mesh_peer_with_options`] preserving full backwards
+/// compatibility with [`MeshPeerConfig`].
+#[derive(Clone, Debug)]
+pub struct NodeRunOptions {
+    /// Optional reward public key override (e.g., routing rewards into `wallet.xcr`).
+    pub reward_pubkey_override: Option<PublicKey>,
+    /// When `true` on `TestnetBeta`, cleanly flushes WAL/state and exits with
+    /// [`NodeShutdownReason::MainnetCutoverReached`] at `MAINNET_GENESIS_UNIX` (`[CRIT-1]`).
+    pub auto_cutover_to_mainnet: bool,
+    /// Hot account RAM budget before cold accounts spill to `DiskStateStore` (`[S2-EXIST-2]`).
+    pub max_hot_accounts: usize,
+}
+
+impl Default for NodeRunOptions {
+    fn default() -> Self {
+        Self {
+            reward_pubkey_override: None,
+            auto_cutover_to_mainnet: auto_cutover_to_mainnet_enabled(),
+            max_hot_accounts: DEFAULT_MAX_HOT_ACCOUNTS,
+        }
+    }
+}
+
+/// Clean shutdown reason returned by [`run_mesh_peer_with_options`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeShutdownReason {
+    /// Normal operator shutdown (`ShutdownDaemon` RPC or stop signal).
+    Stopped,
+    /// `TestnetBeta` crossed `MAINNET_GENESIS_UNIX` (`2027-01-01T00:00:00Z`) and cleanly flushed
+    /// all state so the supervisor/CLI can launch `node-mainnet` (`[CRIT-1]`).
+    MainnetCutoverReached,
+}
+
 /// Runs a live distributed P2P Credits node (`xcr-headless-node peer`).
 pub fn run_mesh_peer(cfg: MeshPeerConfig) -> io::Result<()> {
     run_mesh_peer_with_reward_pubkey(cfg, None)
@@ -60,7 +125,21 @@ pub fn run_mesh_peer_with_reward_pubkey(
     cfg: MeshPeerConfig,
     reward_pubkey_override: Option<PublicKey>,
 ) -> io::Result<()> {
-    let mut node = build_mesh_node_state(cfg, reward_pubkey_override)?;
+    let opts = NodeRunOptions {
+        reward_pubkey_override,
+        ..NodeRunOptions::default()
+    };
+    let _ = run_mesh_peer_with_options(cfg, opts)?;
+    Ok(())
+}
+
+/// Runs a live distributed P2P Credits node with explicit [`NodeRunOptions`] and returns why the
+/// node stopped ([`NodeShutdownReason`]).
+pub fn run_mesh_peer_with_options(
+    cfg: MeshPeerConfig,
+    opts: NodeRunOptions,
+) -> io::Result<NodeShutdownReason> {
+    let mut node = build_mesh_node_state_with_options(cfg, opts)?;
     // A lone development daemon (`LocalDevnet`, no peers) seals Epoch 0 before answering its
     // first RPC request so callers never observe an unsealed Epoch 0 under heavy CPU load.
     if node.cfg.network == NetworkProfile::LocalDevnet
@@ -93,11 +172,16 @@ pub fn run_mesh_peer_with_reward_pubkey(
                     boot_marked = true;
                 }
             }
-            Flow::Stop => return Ok(()),
+            Flow::Stop => return Ok(NodeShutdownReason::Stopped),
+            Flow::MainnetCutover => {
+                drop(node);
+                return Ok(NodeShutdownReason::MainnetCutoverReached);
+            }
             Flow::UpgradeRestart(new_exe) => {
                 // Drop `node` first so `endpoint` closes `bind_addr` and worker pools stop cleanly!
                 drop(node);
-                return crate::self_update::exec_or_spawn_updated_node(&new_exe);
+                crate::self_update::exec_or_spawn_updated_node(&new_exe)?;
+                return Ok(NodeShutdownReason::Stopped);
             }
         }
     }
@@ -150,12 +234,33 @@ pub(super) fn validate_network_consensus_config(cfg: &MeshPeerConfig) -> io::Res
     }
 }
 
+#[allow(dead_code)]
 pub(super) fn build_mesh_node_state(
     cfg: MeshPeerConfig,
     reward_pubkey_override: Option<PublicKey>,
 ) -> io::Result<NodeState> {
+    build_mesh_node_state_with_options(
+        cfg,
+        NodeRunOptions {
+            reward_pubkey_override,
+            ..NodeRunOptions::default()
+        },
+    )
+}
+
+pub(super) fn build_mesh_node_state_with_options(
+    cfg: MeshPeerConfig,
+    opts: NodeRunOptions,
+) -> io::Result<NodeState> {
+    let reward_pubkey_override = opts.reward_pubkey_override;
+    let auto_cutover_to_mainnet = opts.auto_cutover_to_mainnet;
+    let max_hot_accounts = opts.max_hot_accounts.max(1);
     let mut floor_schedule = validate_network_consensus_config(&cfg)?;
     fs::create_dir_all(&cfg.data_dir)?;
+    // [HIGH-4]: Recover any interrupted binary swap & sweep stale `.aside.*` files on startup.
+    if let Ok(cur_exe) = std::env::current_exe() {
+        let _ = crate::self_update::recover_interrupted_swap(&cfg.data_dir, &cur_exe);
+    }
     check_data_folder_network(&cfg.data_dir, cfg.network)?;
     let identity = load_or_create_node_identity(&cfg.data_dir)?;
     let local_address = identity.address();
@@ -174,7 +279,11 @@ pub(super) fn build_mesh_node_state(
             .with_local_test_activation(EpochId(0), |r| r.edge_relay_rewards = true)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     }
-    let ledger = PersistentLedger::open(&wal_path)?;
+    let ledger = PersistentLedger::open_with_disk_state(
+        &wal_path,
+        cfg.data_dir.join("disk_state"),
+        xcr_wal_store::DiskStateStoreConfig::default(),
+    )?;
     // The money rules (`docs/UPGRADES.md` §12): a ledger holding more than the emission
     // schedule allows is never run on.
     xcr_epoch_kernel::money::check_issued_within_schedule(
@@ -192,10 +301,13 @@ pub(super) fn build_mesh_node_state(
         )
     })?;
     let (mut stealth_announcements, mut stealth_extra_candidates) =
-        load_stealth_announcements_with_extras(&cfg.data_dir);
+        load_stealth_announcements_hot_filtered(&cfg.data_dir, |addr| {
+            ledger.stealth_utxos.get(addr).is_some_and(|a| !a.is_zero())
+        });
     let mut stealth_memos = load_stealth_memos(&cfg.data_dir);
     let mut stealth_v3_meta = load_stealth_v3_meta(&cfg.data_dir);
     prune_spent_stealth_entries(&ledger, &mut stealth_announcements, &mut stealth_memos);
+    let stealth_hot_order: VecDeque<Address> = stealth_announcements.keys().copied().collect();
     stealth_extra_candidates
         .retain(|addr, _| ledger.stealth_utxos.get(addr).is_some_and(|a| !a.is_zero()));
     stealth_v3_meta
@@ -296,6 +408,7 @@ pub(super) fn build_mesh_node_state(
     // local-devnet rehearsal uses a separate easy checkpoint and never this path.
     let mut genesis_proof: Option<GenesisUnlock> = None;
     let mut verified_epoch0_seed: Option<Hash32> = None;
+    let mut btc_genesis_unlock_unix = genesis::load_btc_unlock_unix(&cfg.data_dir);
     let beacon_file = cfg.data_dir.join("genesis_beacon.txt");
     let genesis_headers_file = cfg.data_dir.join("genesis_headers.bin");
     if rehearse
@@ -317,8 +430,10 @@ pub(super) fn build_mesh_node_state(
                 "[GENESIS] devnet rehearsal Epoch 0 unlocked from the rehearsal Bitcoin header chain"
             );
         }
+        let canonical = proof.canonical(&crossing);
+        btc_genesis_unlock_unix = Some(genesis::extract_btc_unlock_unix(&b, &canonical));
         genesis_proof = Some(GenesisUnlock {
-            proof: proof.canonical(&crossing),
+            proof: canonical,
             crossing_hash: crossing.block_hash,
         });
     } else if cfg.network == NetworkProfile::Mainnet
@@ -335,9 +450,11 @@ pub(super) fn build_mesh_node_state(
             active_epoch_seed = epoch0_seed;
         }
         standby_locked = false;
+        let canonical = proof.canonical(&crossing);
+        btc_genesis_unlock_unix = Some(genesis::extract_btc_unlock_unix(&b, &canonical));
         // Kept after `Epoch 0` too, to answer peers that join later.
         genesis_proof = Some(GenesisUnlock {
-            proof: proof.canonical(&crossing),
+            proof: canonical,
             crossing_hash: crossing.block_hash,
         });
     }
@@ -346,10 +463,12 @@ pub(super) fn build_mesh_node_state(
             "[GENESIS] devnet rehearsal standby: Epoch 0 is locked until the rehearsal Bitcoin header chain verifies"
         );
     }
+    let btc_poll_stop = Arc::new(AtomicBool::new(!standby_locked));
     let btc_proof_rx = if standby_locked && MAINNET_BTC_GENESIS_CHECKPOINT.is_some() {
         let (tx, rx) = mpsc::channel::<BitcoinGenesisChainProof>();
+        let stop = Arc::clone(&btc_poll_stop);
         thread::spawn(move || {
-            loop {
+            while !stop.load(Ordering::Relaxed) {
                 if current_unix_secs() >= MAINNET_GENESIS_UNIX
                     && let Some(proof) =
                         crate::btc_genesis_fetch::try_fetch_mainnet_bitcoin_genesis_chain()
@@ -357,7 +476,12 @@ pub(super) fn build_mesh_node_state(
                     let _ = tx.send(proof);
                     break;
                 }
-                thread::sleep(Duration::from_secs(30));
+                for _ in 0..30 {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_secs(1));
+                }
             }
         });
         Some(rx)
@@ -365,22 +489,21 @@ pub(super) fn build_mesh_node_state(
         None
     };
 
-    // `NODE-07`: Do not bind `0.0.0.0:9509` on public Mainnet/Testnet interfaces unless explicitly
-    // bound to a private LAN IP or opted in via `XCR_ENABLE_LAN_DISCOVERY=1`.
+    // [CRIT-2] / [S3-09]: Enable signed LAN rendezvous discovery for both explicit private LAN
+    // binds AND wildcard `0.0.0.0:port` / `[::]:port` binds (never loopback) using
+    // `LanRendezvousBeacon::bind_for_local_bind`.
     let explicit_lan_enable =
         std::env::var_os("XCR_ENABLE_LAN_DISCOVERY").is_some_and(|v| v == "1");
-    let lan_bind_eligible = !cfg.bind_addr.ip().is_loopback()
-        && !cfg.bind_addr.ip().is_unspecified()
-        && xcr_p2p::is_lan_or_loopback_ip(cfg.bind_addr.ip());
+    let lan_bind_eligible = xcr_p2p::is_lan_discovery_bind_eligible(actual_bind);
     let lan_beacon = if cfg.network != NetworkProfile::LocalDevnet
-        && (lan_bind_eligible || (explicit_lan_enable && !cfg.bind_addr.ip().is_loopback()))
+        && (lan_bind_eligible || (explicit_lan_enable && !actual_bind.ip().is_loopback()))
     {
-        LanRendezvousBeacon::bind_multicast(
+        LanRendezvousBeacon::bind_for_local_bind(
+            actual_bind,
             cfg.network.chain_id(),
             cfg.network.run(),
             local_address,
             identity.static_pub(),
-            actual_bind.port(),
         )
         .ok()
     } else {
@@ -479,7 +602,7 @@ pub(super) fn build_mesh_node_state(
     // Pool holds. A node whose ledger is past Epoch 0 with no certified record of the seal that
     // opened its epoch (a data folder from before seals were recorded, or a damaged one) has no
     // committee it can trust and syncs the network's state, checking it from Epoch 0.
-    let seal_chain = seal_chain_store::SealChainStore::open(
+    let mut seal_chain = seal_chain_store::SealChainStore::open(
         &cfg.data_dir,
         cfg.network.chain_domain(),
         cfg.network,
@@ -534,6 +657,27 @@ pub(super) fn build_mesh_node_state(
         rules_now.shielded_lane_capacity as usize,
     );
     let seal_snapshots = seal_snapshot_store::load_seal_snapshots(&cfg.data_dir, active_epoch);
+    // [CRIT-4]: If a crash happened right after `seal_chain.append` + `commit_group` before
+    // `seal_chain_root.bin` was written, recover the non-zero commitment from the matching pinned
+    // seal snapshot (or recompute from the ledger) instead of attesting all-zero `state_root`.
+    if active_epoch > EpochId(0)
+        && seal_chain.last_commitment().is_zero()
+        && let Some(last) = seal_chain.last()
+        && last.header.epoch.0 + 1 == active_epoch.0
+    {
+        let recovered = seal_snapshots
+            .iter()
+            .find(|s| s.epoch == last.header.epoch)
+            .map(|s| s.commitment)
+            .filter(|c| !c.is_zero())
+            .unwrap_or_else(|| {
+                let width = rules.rules_at(active_epoch).state_commitment_width;
+                ledger.state_commitment(width)
+            });
+        if !recovered.is_zero() {
+            seal_chain.note_commitment(&cfg.data_dir, recovered);
+        }
+    }
     let seal_snapshot_writer = seal_snapshot_store::SealSnapshotWriter::spawn(&cfg.data_dir)?;
     // Ids start at a random point, so a restarted node's gossip isn't taken for duplicates.
     let gossip_outbox = GossipOutbox::new(u64::from_le_bytes(
@@ -643,7 +787,13 @@ pub(super) fn build_mesh_node_state(
     let mut relay_book = relay_rewards::RelayBook::new(active_epoch);
     relay_book.seed_peer_reward_addrs(&last_seal_shares);
     let bft_dag = bft_dag_ordering::BftDagCoordinator::load(&cfg.data_dir, active_epoch)?;
+    let stealth_log = stealth_store::StealthIndexedLog::open(&cfg.data_dir, active_epoch)?;
     let peer_admission = new_peer_admission_table(&cfg.seed_peers);
+    let shard_controller = xcr_consensus::sharding::ShardSplitController::new(
+        0,
+        xcr_consensus::sharding::DEFAULT_SHARD_SPLIT_SUSTAINED_EPOCHS,
+    );
+    let active_shard_id = shard_controller.config.shard_for_address(&local_address);
     let mut node = NodeState {
         active_epoch,
         active_epoch_seed,
@@ -658,6 +808,12 @@ pub(super) fn build_mesh_node_state(
         boot_instant,
         bp_pool,
         btc_proof_rx,
+        btc_poll_stop,
+        btc_genesis_unlock_unix,
+        auto_cutover_to_mainnet,
+        max_hot_accounts,
+        shard_controller,
+        active_shard_id,
         bundle_sent_to,
         cfg,
         chain,
@@ -670,6 +826,9 @@ pub(super) fn build_mesh_node_state(
         dial_failures: BTreeMap::new(),
         cookie_requested_at: BTreeMap::new(),
         discovered_candidates: DiscoveredCandidatePool::default(),
+        eclipse_pool: xcr_p2p::EclipseSafeCandidatePool::new(),
+        omr_hints: BTreeMap::new(),
+        omr_hint_order: VecDeque::new(),
         endpoint,
         endurance_pool,
         epoch_start_tx_count,
@@ -752,6 +911,8 @@ pub(super) fn build_mesh_node_state(
         standby_locked,
         stark_pool: PoolStarkVerifierPool::new(),
         stealth_announcements,
+        stealth_hot_order,
+        stealth_log,
         stealth_dir_order,
         stealth_directory,
         stealth_disk_dirty: false,
@@ -769,6 +930,23 @@ pub(super) fn build_mesh_node_state(
         unsettled_fee_bits,
         validator_bundles,
         verified_cache,
+        verified_shares_cache: HashMap::new(),
+        in_flight_ponc_shares: BTreeSet::new(),
+        verified_seal_cache: BTreeMap::new(),
+        kademlia_driver: xcr_p2p::KademliaQueryDriver::new(Some(local_address)),
+        endpoint_store: xcr_p2p::PeerEndpointStore::new(),
+        committee_endpoints: BTreeMap::new(),
+        endpoint_publish_seq: 0,
+        last_endpoint_publish: None,
+        last_kademlia_prune: None,
+        kademlia_bucket_refreshed: [None; 256],
+        last_committee_lookup: Instant::now() - Duration::from_secs(10),
+        hole_punch_relay: xcr_p2p::HolePunchRelay::new(),
+        forwarded_vote_requests: BTreeMap::new(),
+        relayed_vote_origins: BTreeMap::new(),
+        reconcile_retry_cursor: 0,
+        reconcile_sends_last_tick: 0,
+        pending_durable_receipts: Vec::new(),
         vote_cache,
         vote_reissue_guard: BTreeMap::new(),
         vote_queue,

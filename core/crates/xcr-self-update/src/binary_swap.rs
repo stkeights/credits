@@ -43,26 +43,36 @@
 
 use super::*;
 
-/// Checks `<data_dir>/update_boot_guard.txt` at daemon startup: if a newly swapped binary crashed
-/// twice before reaching the healthy mesh loop (`mark_boot_healthy`), automatically restores
-/// `<exe>.prev` and re-execs so a faulty build self-heals without human SSH!
-pub fn check_startup_boot_watchdog(data_dir: &Path) -> io::Result<bool> {
-    rollback_unhealthy_boot(data_dir, &env::current_exe()?)
+/// Outcome of checking for and recovering an interrupted binary swap on startup (`[HIGH-4]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwapRecoveryOutcome {
+    /// No interrupted swap sentinel was active.
+    NoInterruptedSwap,
+    /// A swap crashed before replacing `cur_exe`; leftover `.new` and swap sentinel were cleaned.
+    CleanedUnstartedSwap,
+    /// `cur_exe` was missing (`ENOENT`) after a mid-swap crash and was restored from verified `<exe>.prev`.
+    RestoredPreviousAfterCrash,
+    /// `cur_exe` was missing (`ENOENT`) with no `.prev` and was completed from verified `<exe>.new`
+    /// while keeping the boot watchdog armed.
+    CompletedStagedAfterCrash,
+    /// The swap had already placed the new image at `cur_exe` before crashing; watchdog transitioned
+    /// from `swapping` to `armed`.
+    ArmedCompletedSwap,
 }
 
-/// The same boot watchdog as [`check_startup_boot_watchdog`], for an executable named by
-/// `cur_exe` rather than this process. Two failed startups (`attempts` already at least 2, or
-/// raised to 2 by earlier calls) restore `<cur_exe>.prev` over `cur_exe`.
-pub fn rollback_unhealthy_boot(data_dir: &Path, cur_exe: &Path) -> io::Result<bool> {
-    let guard_path = data_dir.join(BOOT_GUARD_FILE);
-    ensure_not_symlink(&guard_path)?;
-    let raw = match fs::read_to_string(&guard_path) {
-        Ok(raw) => raw,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e),
-    };
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedBootGuard {
+    target_build: u64,
+    attempts: u32,
+    swapping: bool,
+    staged_sha256: Option<String>,
+}
+
+fn parse_boot_guard(raw: &str) -> ParsedBootGuard {
     let mut target_build = 0u64;
     let mut attempts = 0u32;
+    let mut swapping = false;
+    let mut staged_sha256 = None;
     for line in raw.lines() {
         if let Some((k, v)) = line.split_once('=') {
             match k.trim() {
@@ -70,14 +80,196 @@ pub fn rollback_unhealthy_boot(data_dir: &Path, cur_exe: &Path) -> io::Result<bo
                 // `prev_exe=` in `update_boot_guard.txt` is intentionally ignored so an attacker
                 // or corrupted state file can never redirect rollback to an arbitrary path.
                 "attempts" => attempts = v.trim().parse().unwrap_or(0),
+                "state" => swapping = v.trim() == "swapping",
+                "staged_sha256" => {
+                    let h = v.trim();
+                    if h.len() == 64 && xcr_release::decode_hex_32(h).is_some() {
+                        staged_sha256 = Some(h.to_ascii_lowercase());
+                    }
+                }
                 _ => {}
             }
         }
     }
+    ParsedBootGuard {
+        target_build,
+        attempts,
+        swapping,
+        staged_sha256,
+    }
+}
+
+fn format_boot_guard(
+    target_build: u64,
+    attempts: u32,
+    swapping: bool,
+    staged_sha256: Option<&str>,
+) -> String {
+    let state = if swapping { "swapping" } else { "armed" };
+    let mut out = format!("target_build={target_build}\nattempts={attempts}\nstate={state}\n");
+    if let Some(sha) = staged_sha256 {
+        out.push_str(&format!("staged_sha256={sha}\n"));
+    }
+    out
+}
+
+/// Best-effort cleanup of stale `.aside.*` sibling files left behind when Windows replaces a
+/// currently-running `.exe` or `.exe.prev` (`[HIGH-4]`). Never follows symlinks.
+pub fn sweep_stale_aside_files(cur_exe: &Path) {
+    let cur_exe = canonical_node_exe(cur_exe);
+    let Some(parent) = cur_exe.parent() else {
+        return;
+    };
+    let prev_exe = prev_exe_for(&cur_exe);
+    let new_exe = staged_new_exe_for(&cur_exe);
+    let prefixes: Vec<String> = [&cur_exe, &prev_exe, &new_exe]
+        .into_iter()
+        .filter_map(|p| p.file_name().and_then(|n| n.to_str()))
+        .map(|base| format!(".{base}.aside."))
+        .collect();
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_s = name.to_string_lossy();
+        if !prefixes.iter().any(|pref| name_s.starts_with(pref)) {
+            continue;
+        }
+        let path = entry.path();
+        if matches!(regular_file_status(&path), Ok(Some(()))) {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+/// Checks for and recovers any binary swap interrupted by `SIGKILL` or power loss (`[HIGH-4]`).
+///
+/// - If `cur_exe` is missing (`ENOENT`) while an armed sentinel is present, restores verified
+///   `<cur_exe>.prev` (matching `update_boot_prev.sha256`), or promotes verified `<cur_exe>.new`
+///   (matching `staged_sha256`) if `.prev` is absent, eliminating permanent `203/EXEC` stranding.
+/// - If `state=swapping` and `cur_exe` still holds the previous image, removes leftover `.new`
+///   and clears the swap sentinel.
+/// - If `state=swapping` and `cur_exe` already holds the staged image, transitions the sentinel
+///   atomically to `state=armed` so crash-loop rollback remains active.
+pub fn recover_interrupted_swap(
+    data_dir: &Path,
+    cur_exe: &Path,
+) -> io::Result<SwapRecoveryOutcome> {
     let cur_exe = canonical_node_exe(cur_exe);
     let prev_exe = prev_exe_for(&cur_exe);
+    let new_exe = staged_new_exe_for(&cur_exe);
+    let guard_path = data_dir.join(BOOT_GUARD_FILE);
+
+    sweep_stale_aside_files(&cur_exe);
+    ensure_not_symlink(&guard_path)?;
+    let raw = match fs::read_to_string(&guard_path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Ok(SwapRecoveryOutcome::NoInterruptedSwap);
+        }
+        Err(e) => return Err(e),
+    };
+    let guard = parse_boot_guard(&raw);
+    let cur_exists = regular_file_status(&cur_exe)?.is_some();
+
+    if !guard.swapping && cur_exists {
+        return Ok(SwapRecoveryOutcome::NoInterruptedSwap);
+    }
+
+    if !cur_exists {
+        if matches!(regular_file_status(&prev_exe)?, Some(())) {
+            restore_previous_executable(data_dir, &cur_exe)?;
+            let _ = remove_regular_file_if_present(&new_exe);
+            let _ = fs::remove_file(&guard_path);
+            eprintln!(
+                "[self-update] CRASH RECOVERY: live executable missing during interrupted swap of build {}; restored verified {}",
+                guard.target_build,
+                prev_exe.display()
+            );
+            return Ok(SwapRecoveryOutcome::RestoredPreviousAfterCrash);
+        }
+        if matches!(regular_file_status(&new_exe)?, Some(()))
+            && let Some(expected_hex) = guard.staged_sha256.as_deref()
+            && let Some(expected_sha) = xcr_release::decode_hex_32(expected_hex)
+        {
+            verify_regular_file_sha256(&new_exe, &expected_sha)?;
+            place_temp_over_dest(&cur_exe, &new_exe)?;
+            let armed = format_boot_guard(
+                guard.target_build,
+                guard.attempts,
+                false,
+                Some(expected_hex),
+            );
+            write_regular_file_atomically(&guard_path, armed.as_bytes())?;
+            eprintln!(
+                "[self-update] CRASH RECOVERY: completed interrupted swap of build {} from verified {}; boot watchdog armed",
+                guard.target_build,
+                new_exe.display()
+            );
+            return Ok(SwapRecoveryOutcome::CompletedStagedAfterCrash);
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "live executable {} is missing after interrupted swap and no verified .prev or .new image is available",
+                cur_exe.display()
+            ),
+        ));
+    }
+
+    // `cur_exe` exists AND `guard.swapping == true`: determine whether the crash occurred before
+    // or after the live binary rename.
+    let cur_bytes = read_regular_bytes(&cur_exe)?;
+    if verify_stored_prev_image_hash(data_dir, &cur_bytes).is_ok() {
+        let _ = remove_regular_file_if_present(&new_exe);
+        let _ = fs::remove_file(&guard_path);
+        return Ok(SwapRecoveryOutcome::CleanedUnstartedSwap);
+    }
+
+    let _ = remove_regular_file_if_present(&new_exe);
+    let armed = format_boot_guard(
+        guard.target_build,
+        guard.attempts,
+        false,
+        guard.staged_sha256.as_deref(),
+    );
+    write_regular_file_atomically(&guard_path, armed.as_bytes())?;
+    Ok(SwapRecoveryOutcome::ArmedCompletedSwap)
+}
+
+/// Checks `<data_dir>/update_boot_guard.txt` at daemon startup: first recovers any mid-swap crash
+/// (`[HIGH-4]`), and if a newly swapped binary crashed twice before reaching the healthy mesh loop
+/// (`mark_boot_healthy`), automatically restores `<exe>.prev` and re-execs so a faulty build
+/// self-heals without human SSH!
+pub fn check_startup_boot_watchdog(data_dir: &Path) -> io::Result<bool> {
+    rollback_unhealthy_boot(data_dir, &env::current_exe()?)
+}
+
+/// The same boot watchdog as [`check_startup_boot_watchdog`], for an executable named by
+/// `cur_exe` rather than this process. Recovers any interrupted swap (`[HIGH-4]`), and restores
+/// `<cur_exe>.prev` over `cur_exe` once two failed startups have occurred (`attempts >= 2`).
+pub fn rollback_unhealthy_boot(data_dir: &Path, cur_exe: &Path) -> io::Result<bool> {
+    let cur_exe = canonical_node_exe(cur_exe);
+    match recover_interrupted_swap(data_dir, &cur_exe)? {
+        SwapRecoveryOutcome::RestoredPreviousAfterCrash => return Ok(true),
+        SwapRecoveryOutcome::CleanedUnstartedSwap => return Ok(false),
+        SwapRecoveryOutcome::NoInterruptedSwap
+        | SwapRecoveryOutcome::CompletedStagedAfterCrash
+        | SwapRecoveryOutcome::ArmedCompletedSwap => {}
+    }
+
+    let guard_path = data_dir.join(BOOT_GUARD_FILE);
+    ensure_not_symlink(&guard_path)?;
+    let raw = match fs::read_to_string(&guard_path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let guard = parse_boot_guard(&raw);
+    let prev_exe = prev_exe_for(&cur_exe);
     let boot_verdict =
-        crate::trial::evaluate_boot_attempts(attempts, TrialConductPolicy::default());
+        crate::trial::evaluate_boot_attempts(guard.attempts, TrialConductPolicy::default());
     if matches!(
         boot_verdict,
         TrialVerdict::Rollback(TrialRollbackReason::CrashLoop { .. })
@@ -87,7 +279,9 @@ pub fn rollback_unhealthy_boot(data_dir: &Path, cur_exe: &Path) -> io::Result<bo
             Some(()) => {
                 restore_previous_executable(data_dir, &cur_exe)?;
                 eprintln!(
-                    "[self-update] WATCHDOG ROLLBACK: build {target_build} failed startup {attempts} times; restoring {}",
+                    "[self-update] WATCHDOG ROLLBACK: build {} failed startup {} times; restoring {}",
+                    guard.target_build,
+                    guard.attempts,
                     prev_exe.display()
                 );
                 let _ = fs::remove_file(&guard_path);
@@ -95,17 +289,22 @@ pub fn rollback_unhealthy_boot(data_dir: &Path, cur_exe: &Path) -> io::Result<bo
             }
         }
     }
-    let next_raw = format!(
-        "target_build={target_build}\nattempts={}\n",
-        attempts.saturating_add(1)
+    let next_raw = format_boot_guard(
+        guard.target_build,
+        guard.attempts.saturating_add(1),
+        false,
+        guard.staged_sha256.as_deref(),
     );
     write_regular_file_atomically(&guard_path, next_raw.as_bytes())?;
     Ok(false)
 }
 
 /// Clears `update_boot_guard.txt` once the node has replayed its WAL, bound its UDP port, and
-/// entered the healthy mesh event loop.
+/// entered the healthy mesh event loop, and sweeps any stale Windows `.aside.*` swap files.
 pub fn mark_boot_healthy(data_dir: &Path) {
+    if let Ok(cur) = env::current_exe() {
+        sweep_stale_aside_files(&cur);
+    }
     let guard_path = data_dir.join(BOOT_GUARD_FILE);
     if guard_path.exists() {
         let _ = fs::remove_file(&guard_path);
@@ -117,10 +316,13 @@ pub fn mark_boot_healthy(data_dir: &Path) {
 }
 
 pub(super) fn canonical_node_exe(cur: &Path) -> PathBuf {
-    if let (Some(dir), Some(name)) = (cur.parent(), cur.file_name().and_then(|n| n.to_str()))
-        && let Some(stripped) = name.strip_suffix(".prev")
-    {
-        return dir.join(stripped);
+    if let (Some(dir), Some(name)) = (cur.parent(), cur.file_name().and_then(|n| n.to_str())) {
+        if let Some(stripped) = name.strip_suffix(".prev") {
+            return dir.join(stripped);
+        }
+        if let Some(stripped) = name.strip_suffix(".new") {
+            return dir.join(stripped);
+        }
     }
     cur.to_path_buf()
 }
@@ -130,6 +332,14 @@ pub(super) fn prev_exe_for(cur_exe: &Path) -> PathBuf {
         cur_exe.with_extension(format!("{ext}.prev"))
     } else {
         cur_exe.with_extension("prev")
+    }
+}
+
+pub(super) fn staged_new_exe_for(cur_exe: &Path) -> PathBuf {
+    if let Some(ext) = cur_exe.extension().and_then(|e| e.to_str()) {
+        cur_exe.with_extension(format!("{ext}.new"))
+    } else {
+        cur_exe.with_extension("new")
     }
 }
 
@@ -591,10 +801,19 @@ pub fn stage_atomic_binary_swap(
     )
 }
 
-/// Copies `cur_exe` to `<cur_exe>.prev`, writes the SHA-256 of those bytes beside
-/// `update_boot_guard.txt`, replaces the live image with `staged_bytes`, and arms the guard at
-/// `attempts=0` so [`rollback_unhealthy_boot`] can restore the previous bytes after two failed
-/// startups.
+/// Crash-safe atomic executable replacement (`[HIGH-4]`):
+///
+/// 1. Persists `update_boot_prev.sha256` AND a full `sync_all()`'d verified copy of `cur_exe` at
+///    `<cur_exe>.prev` BEFORE modifying `cur_exe` (never leaving `cur_exe` absent while copying).
+/// 2. Stages `staged_bytes` in the same directory with `sync_all()` and verifies exact SHA-256.
+/// 3. Persists and syncs the armed rollback sentinel (`update_boot_guard.txt`, `state=swapping`,
+///    `attempts=0`, `staged_sha256=...`) **BEFORE** swapping the live binary so there is zero
+///    unarmed-watchdog crash window.
+/// 4. On Unix, performs a single atomic `rename(staged_tmp, cur_exe)` syscall (**zero `ENOENT`
+///    window**); on Windows, stages `<cur_exe>.new` and replaces `cur_exe` atomically (moving a
+///    locked running `.exe` aside if needed) so [`recover_interrupted_swap`] can recover cleanly
+///    from a power cut at any instruction.
+/// 5. Transitions `update_boot_guard.txt` atomically to `state=armed`.
 pub fn install_staged_executable(
     cur_exe: &Path,
     staged_bytes: &[u8],
@@ -603,45 +822,89 @@ pub fn install_staged_executable(
 ) -> io::Result<PathBuf> {
     let cur_exe = canonical_node_exe(cur_exe);
     let prev_exe = prev_exe_for(&cur_exe);
+    let new_exe = staged_new_exe_for(&cur_exe);
     let guard_path = data_dir.join(BOOT_GUARD_FILE);
     ensure_not_symlink(&cur_exe)?;
     ensure_not_symlink(&prev_exe)?;
+    ensure_not_symlink(&new_exe)?;
     ensure_not_symlink(&guard_path)?;
     ensure_not_symlink(&data_dir.join(PREV_IMAGE_HASH_FILE))?;
+    sweep_stale_aside_files(&cur_exe);
 
-    // Hash the live bytes before anything is renamed. Rollback refuses a previous image
-    // that does not match this file.
+    // 1. Read and hash the live binary, persist `update_boot_prev.sha256`, and atomically stage
+    //    `<cur_exe>.prev` BEFORE touching `cur_exe` (so `cur_exe` is never removed to create `.prev`
+    //    and a still-running old `.prev` on Windows is safely moved aside instead of failing EACCES).
     fs::create_dir_all(data_dir)?;
     let prev_bytes = read_regular_bytes(&cur_exe)?;
+    let prev_hash = xcr_crypto::sha256(&prev_bytes);
     store_prev_image_hash(data_dir, &prev_bytes)?;
+    let prev_tmp = create_unique_temp_sibling(&prev_exe, true, &prev_bytes)?;
+    if let Err(e) = verify_regular_file_sha256(&prev_tmp, &prev_hash) {
+        let _ = fs::remove_file(&prev_tmp);
+        return Err(e);
+    }
+    place_temp_over_dest(&prev_exe, &prev_tmp)?;
+    verify_regular_file_sha256(&prev_exe, &prev_hash)?;
 
+    // 2. Stage the verified new binary in the same directory with `sync_all()` and check exact SHA-256.
     let expected_staged_hash = xcr_crypto::sha256(staged_bytes);
+    let staged_hex = sha256_hex(staged_bytes);
     let staged_tmp = create_unique_temp_sibling(&cur_exe, true, staged_bytes)?;
     if let Err(e) = verify_regular_file_sha256(&staged_tmp, &expected_staged_hash) {
         let _ = fs::remove_file(&staged_tmp);
         return Err(e);
     }
-    if let Err(e) = ensure_not_symlink(&cur_exe).and_then(|()| ensure_not_symlink(&prev_exe)) {
-        let _ = fs::remove_file(&staged_tmp);
-        return Err(e);
+    #[cfg(not(unix))]
+    {
+        if let Err(e) = place_temp_over_dest(&new_exe, &staged_tmp) {
+            let _ = fs::remove_file(&staged_tmp);
+            return Err(e);
+        }
+        if let Err(e) = verify_regular_file_sha256(&new_exe, &expected_staged_hash) {
+            let _ = fs::remove_file(&new_exe);
+            return Err(e);
+        }
     }
-    if let Err(e) = remove_regular_file_if_present(&prev_exe) {
-        let _ = fs::remove_file(&staged_tmp);
-        return Err(e);
-    }
-    if let Err(e) = fs::rename(&cur_exe, &prev_exe) {
-        let _ = fs::remove_file(&staged_tmp);
-        return Err(e);
-    }
-    if let Err(e) = fs::rename(&staged_tmp, &cur_exe) {
-        let _ = fs::remove_file(&staged_tmp);
-        let _ = fs::rename(&prev_exe, &cur_exe);
-        return Err(e);
-    }
-    sync_parent_dir_best_effort(&cur_exe);
 
-    let guard_txt = format!("target_build={target_build}\nattempts=0\n");
-    write_regular_file_atomically(&guard_path, guard_txt.as_bytes())?;
+    // 3. Arm the rollback sentinel on disk BEFORE replacing `cur_exe` so a crash during or right
+    //    after the swap NEVER leaves an unguarded binary or unbootable `ENOENT` state (`[HIGH-4]`).
+    let swap_guard_txt = format_boot_guard(target_build, 0, true, Some(&staged_hex));
+    if let Err(e) = write_regular_file_atomically(&guard_path, swap_guard_txt.as_bytes()) {
+        #[cfg(unix)]
+        let _ = fs::remove_file(&staged_tmp);
+        #[cfg(not(unix))]
+        let _ = fs::remove_file(&new_exe);
+        return Err(e);
+    }
+
+    // 4. Replace `cur_exe`:
+    //    - Unix: single atomic `rename(staged_tmp, cur_exe)` syscall (ZERO `ENOENT` window!).
+    //    - Windows: `place_temp_over_dest(&cur_exe, &new_exe)` with armed sentinel + verified `.prev`
+    //      & `.new` on disk for crash recovery.
+    #[cfg(unix)]
+    {
+        if let Err(e) = ensure_not_symlink(&cur_exe)
+            .and_then(|()| ensure_not_symlink(&staged_tmp))
+            .and_then(|()| fs::rename(&staged_tmp, &cur_exe))
+        {
+            let _ = fs::remove_file(&staged_tmp);
+            let _ = fs::remove_file(&guard_path);
+            return Err(e);
+        }
+        sync_parent_dir_best_effort(&cur_exe);
+    }
+    #[cfg(not(unix))]
+    {
+        if let Err(e) = place_temp_over_dest(&cur_exe, &new_exe) {
+            let _ = remove_regular_file_if_present(&new_exe);
+            let _ = fs::remove_file(&guard_path);
+            return Err(e);
+        }
+    }
+
+    // 5. Transition the persisted sentinel from `swapping` to `armed` (`attempts=0`).
+    let armed_guard_txt = format_boot_guard(target_build, 0, false, Some(&staged_hex));
+    write_regular_file_atomically(&guard_path, armed_guard_txt.as_bytes())?;
     Ok(cur_exe)
 }
 

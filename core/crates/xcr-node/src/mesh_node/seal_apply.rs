@@ -164,20 +164,77 @@ pub(crate) fn seal_compute_by_author(
     seal_apply_plan::seal_compute_by_author(sealed_shares)
 }
 
-/// Drops contracts that closed long enough before the seal of `sealed_epoch`, and now and then
-/// rewrites the WAL as a snapshot. Done after a seal's records are on disk.
+/// Executes the canonical post-seal hygiene pass (`ArchiveMode::RootOnly` dormant sweep, retired
+/// shielded-pool era nullifier compaction, `epoch_mutated_keys` diff-root drain, zero-miner
+/// eviction, expired finalized-tx pruning, closed-contract pruning) via
+/// [`xcr_ledger_executor::hygiene::run_post_seal_hygiene`].
+///
+/// When `persist_wal_compaction` is `false`, WAL streaming compaction is deferred so callers can
+/// first pin the post-hygiene snapshot and persist `seal_chain_root.bin` + `epoch_state.bin`
+/// (`[CRIT-4]`, `[HIGH-2]`), returning whether durable compaction is required.
+pub(crate) fn tidy_ledger_after_seal_with_hygiene(
+    ledger: &mut PersistentLedger,
+    sealed_epoch: EpochId,
+    seal_time_unix: u64,
+    excluded_accounts: BTreeSet<Address>,
+    persist_wal_compaction: bool,
+) -> bool {
+    let cfg = xcr_ledger_executor::hygiene::PostSealHygieneConfig {
+        excluded_accounts,
+        persist_wal_compaction,
+        ..xcr_ledger_executor::hygiene::PostSealHygieneConfig::default()
+    };
+    let mut needs_compaction = sealed_epoch.0 > 0 && sealed_epoch.0.is_multiple_of(50);
+    match xcr_ledger_executor::hygiene::run_post_seal_hygiene(
+        ledger,
+        sealed_epoch,
+        seal_time_unix,
+        &cfg,
+    ) {
+        Ok(report) => {
+            if report.dormant_accounts_evicted > 0 || !report.compacted_retired_eras.is_empty() {
+                needs_compaction = true;
+            }
+            if persist_wal_compaction
+                && report.compacted_wal_records.is_none()
+                && sealed_epoch.0 > 0
+                && sealed_epoch.0.is_multiple_of(50)
+            {
+                let _ = ledger.compact_checkpoint_streaming();
+            }
+        }
+        Err(e) => {
+            eprintln!(
+                "[hygiene] post-seal hygiene fallback at epoch {}: {e}",
+                sealed_epoch.0
+            );
+            let _ = ledger.prune_closed_contracts(
+                seal_time_unix,
+                seal_apply_plan::CLOSED_CONTRACT_PRUNE_GRACE_SECS,
+            );
+            if persist_wal_compaction && needs_compaction {
+                let _ = ledger.compact_checkpoint_streaming();
+            }
+        }
+    }
+    needs_compaction
+}
+
+/// Drops contracts that closed long enough before the seal of `sealed_epoch`, runs post-seal
+/// hygiene, and rewrites the WAL as a streaming checkpoint when due.
+#[allow(dead_code)]
 pub(crate) fn tidy_ledger_after_seal(
     ledger: &mut PersistentLedger,
     sealed_epoch: EpochId,
     seal_time_unix: u64,
 ) {
-    let _ = ledger.prune_closed_contracts(
+    let _ = tidy_ledger_after_seal_with_hygiene(
+        ledger,
+        sealed_epoch,
         seal_time_unix,
-        seal_apply_plan::CLOSED_CONTRACT_PRUNE_GRACE_SECS,
+        BTreeSet::new(),
+        true,
     );
-    if sealed_epoch.0 > 0 && sealed_epoch.0.is_multiple_of(50) {
-        let _ = ledger.compact_checkpoint();
-    }
 }
 
 /// Applies a seal whose shares were verified by [`verify_seal_shares`] against this same epoch
@@ -262,13 +319,67 @@ pub(crate) fn apply_verified_seal_with_relay(
     epoch_started_at: &mut Instant,
     has_mined_current_epoch: &mut bool,
 ) -> io::Result<()> {
+    apply_verified_seal_with_relay_on_shard(
+        0,
+        rules,
+        sealing_epoch,
+        settled_fees,
+        supply,
+        seal_time_unix,
+        sealed_shares,
+        verified,
+        reserves,
+        relay_context,
+        active_epoch,
+        active_epoch_seed,
+        share_dag,
+        share_meta,
+        unsettled_fee_bits,
+        endurance_pool,
+        ledger,
+        stealth_announcements,
+        data_dir,
+        committee,
+        last_seal_shares,
+        epoch_started_at,
+        has_mined_current_epoch,
+    )
+}
+
+/// [`apply_verified_seal_with_relay`] parameterized by active `shard_id` (`ShardSplitController`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_verified_seal_with_relay_on_shard(
+    shard_id: u16,
+    rules: &mut RuleSchedule,
+    sealing_epoch: EpochId,
+    settled_fees: Amount,
+    supply: SupplyBeforeSeal,
+    seal_time_unix: u64,
+    sealed_shares: &[(ComputeShare, PublicKey, PublicKey)],
+    verified: &VerifiedSeal,
+    reserves: &SealReserves,
+    relay_context: Option<&RelaySealContext>,
+    active_epoch: &mut EpochId,
+    active_epoch_seed: &mut Hash32,
+    share_dag: &mut EpochShareDag,
+    share_meta: &mut BTreeMap<Address, (PublicKey, PublicKey)>,
+    unsettled_fee_bits: &mut i128,
+    endurance_pool: &mut SecurityEndurancePool,
+    ledger: &mut PersistentLedger,
+    stealth_announcements: &mut BTreeMap<Address, StealthAnnouncement>,
+    data_dir: Option<&Path>,
+    committee: &mut Option<QuorumCommittee>,
+    last_seal_shares: &mut Vec<(ComputeShare, PublicKey, PublicKey)>,
+    epoch_started_at: &mut Instant,
+    has_mined_current_epoch: &mut bool,
+) -> io::Result<()> {
     // What the seal leads to, computed through the exact same `seal_header_v2_with_relay_context`
     // entrypoint used by `header_of` so header construction and seal application never diverge
     // (`Boundary Audit P0.3`).
     let proven_miners = proven_miners_of(ledger);
     let header_ctx = SealHeaderContext {
         chain: rules.network().chain_domain(),
-        shard_id: 0,
+        shard_id,
         rules,
         epoch: sealing_epoch,
         epoch_seed: *active_epoch_seed,
@@ -422,7 +533,7 @@ pub(crate) fn apply_verified_seal_with_relay(
 /// Two authors may name the same reward key. The upserts are built before the batch is
 /// applied, so each one has to carry the balance after every earlier payout to that
 /// account. A credit that would overflow the balance rejects the seal.
-#[cfg_attr(not(test), allow(dead_code))]
+#[allow(dead_code)]
 pub(super) fn reward_upserts(
     ledger: &PersistentLedger,
     payouts: &[(Address, Amount, u64)],

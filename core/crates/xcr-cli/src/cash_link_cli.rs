@@ -67,7 +67,8 @@ use xcr_cli::cash_links::{
 use xcr_cli::community::{
     CommunityBook, HeldPaymentView, HeldStatus, held_payment_status, parse_id,
 };
-use xcr_cli::{WalletFile, cli_sidecar_path, load_wallet_seed};
+use xcr_cli::{WalletFile, cli_sidecar_path, load_wallet_seed_zeroizing};
+use xcr_sdk::ZeroizingSeed;
 
 use crate::passphrase_input::{PassphraseInput, ZeroizingBytes, ZeroizingString};
 use crate::{clean_term, clean_term_multiline};
@@ -119,6 +120,7 @@ pub fn main_command(args: &[String]) -> Option<i32> {
 #[derive(Debug)]
 struct Opts {
     node: SocketAddr,
+    node_given: bool,
     wallet: PathBuf,
     /// `wallet`, with how to get its passphrase.
     wallet_file: Option<WalletFile>,
@@ -136,6 +138,7 @@ impl Opts {
     fn parse(args: &[String]) -> Result<Self, String> {
         let mut o = Self {
             node: "127.0.0.1:9400".parse().unwrap(),
+            node_given: false,
             wallet: PathBuf::from("./credit.wallet"),
             wallet_file: None,
             password_stdin: false,
@@ -152,11 +155,12 @@ impl Opts {
         while i < args.len() {
             let flag = args[i].as_str();
             match flag {
-                "--testnet" => {
-                    o.node = xcr_wallet::default_network_node(
-                        xcr_consensus::NetworkProfile::TestnetBeta,
-                    );
+                "--testnet" | "--practice" => {
                     i += 1;
+                    continue;
+                }
+                "--network" if i + 1 < args.len() => {
+                    i += 2;
                     continue;
                 }
                 // The network itself is set from the arguments in `main`.
@@ -176,7 +180,10 @@ impl Opts {
                 .ok_or_else(|| format!("{flag} needs a value"))?
                 .clone();
             match flag {
-                "--node" => o.node = v.parse().map_err(|e| format!("--node: {e}"))?,
+                "--node" => {
+                    o.node_given = true;
+                    o.node = v.parse().map_err(|e| format!("--node: {e}"))?;
+                }
                 "--wallet" => o.wallet = PathBuf::from(v),
                 "--amount" => {
                     o.amount = Some(parse_decimal_xcr(&v).ok_or("--amount takes XCR, e.g. 4.95")?)
@@ -236,12 +243,21 @@ impl Opts {
         Ok(o)
     }
 
-    fn seed(&self) -> Result<[u8; 32], String> {
+    fn resolved_node(&self) -> SocketAddr {
+        crate::session::resolve_node_addr_for_network(
+            xcr_cli::cli_network(),
+            &self.wallet,
+            self.node_given.then_some(self.node),
+            &[],
+        )
+    }
+
+    fn seed(&self) -> Result<ZeroizingSeed, String> {
         let wallet = self
             .wallet_file
             .as_ref()
             .ok_or_else(|| "no wallet".to_owned())?;
-        load_wallet_seed(wallet)
+        load_wallet_seed_zeroizing(wallet)
             .map_err(|e| format!("couldn't open {}: {e}", self.wallet.display()))
     }
 
@@ -304,8 +320,9 @@ fn create(o: &Opts) -> Result<(), String> {
     let expiry_unix = now()
         .checked_add(o.expires_in)
         .ok_or("--expires-in is too long")?;
+    let node = o.resolved_node();
     let made = cash_link_create_with_seed(
-        &seed,
+        seed.as_bytes(),
         gift,
         CashLinkTerms {
             pin: o.pin.as_deref(),
@@ -313,10 +330,10 @@ fn create(o: &Opts) -> Result<(), String> {
             host: &o.host,
             kdf_rounds: o.rounds,
         },
-        o.node,
+        node,
     )
     .map_err(|e| e.to_string())?;
-    CommunityBook::remember_held(&o.book_path(), &seed, &made.record);
+    CommunityBook::remember_held(&o.book_path(), seed.as_bytes(), &made.record);
     println!("Link        : {}", made.url);
     println!("As text     : {}", made.text);
     println!("They receive: {}", made.gift.format_display());
@@ -378,7 +395,7 @@ fn show(o: &Opts) -> Result<(), String> {
         (true, None) => None,
         (_, pin) => Some(pin),
     };
-    let state = cash_link_state(&link, pin, o.node).map_err(|e| e.to_string())?;
+    let state = cash_link_state(&link, pin, o.resolved_node()).map_err(|e| e.to_string())?;
     let note = match (state, pin) {
         (CashLinkState::Funded, None) => " (whether it was claimed shows only with the PIN)",
         (CashLinkState::Funded, Some(_)) if link.pin_required => {
@@ -394,8 +411,9 @@ fn show(o: &Opts) -> Result<(), String> {
 fn claim(o: &Opts) -> Result<(), String> {
     let link = o.link()?;
     let seed = o.seed()?;
-    let got = cash_link_claim_with_seed(&seed, &link, o.pin.as_deref(), o.node)
-        .map_err(|e| e.to_string())?;
+    let got =
+        cash_link_claim_with_seed(seed.as_bytes(), &link, o.pin.as_deref(), o.resolved_node())
+            .map_err(|e| e.to_string())?;
     println!("Received    : {}", got.amount.format_display());
     println!("Into        : {}", got.destination.short_hex());
     println!("Sweep ID    : {}", got.sweep_id);
@@ -405,11 +423,12 @@ fn claim(o: &Opts) -> Result<(), String> {
 /// The cash links this wallet made, newest first, with where each stands.
 fn views(o: &Opts, seed: &[u8; 32]) -> Vec<HeldPaymentView> {
     let me = xcr_sdk::account_keypair(seed).address();
+    let node = o.resolved_node();
     let mut views: Vec<_> = CommunityBook::load(&o.book_path(), seed)
         .held
         .into_iter()
         .map(|record| HeldPaymentView {
-            status: held_payment_status(&record, &me, o.node),
+            status: held_payment_status(&record, &me, node),
             record,
         })
         .collect();
@@ -419,7 +438,7 @@ fn views(o: &Opts, seed: &[u8; 32]) -> Vec<HeldPaymentView> {
 
 fn list(o: &Opts) -> Result<(), String> {
     let seed = o.seed()?;
-    let views = views(o, &seed);
+    let views = views(o, seed.as_bytes());
     if views.is_empty() {
         println!("This wallet has made no cash links.");
     }
@@ -443,14 +462,15 @@ fn list(o: &Opts) -> Result<(), String> {
 
 fn take_back(o: &Opts) -> Result<(), String> {
     let seed = o.seed()?;
+    let node = o.resolved_node();
     if !o.claim_id.trim().is_empty() {
         let id = parse_id(&o.claim_id, "--claim-id").map_err(|e| e.to_string())?;
-        let amount = cash_link_take_back_with_seed(&seed, &id, o.node)?;
+        let amount = cash_link_take_back_with_seed(seed.as_bytes(), &id, node)?;
         println!("Taken back  : {}", amount.format_display());
         return Ok(());
     }
     // No id: every link of this wallet's that expired unclaimed.
-    let due: Vec<_> = views(o, &seed)
+    let due: Vec<_> = views(o, seed.as_bytes())
         .into_iter()
         .filter(|v| cash_link_needs_take_back(v, now()))
         .collect();
@@ -462,7 +482,7 @@ fn take_back(o: &Opts) -> Result<(), String> {
     }
     let mut failed = 0;
     for v in &due {
-        match cash_link_take_back_with_seed(&seed, &v.record.claim_id, o.node) {
+        match cash_link_take_back_with_seed(seed.as_bytes(), &v.record.claim_id, node) {
             Ok(amount) => println!(
                 "Taken back  : {}  ({})",
                 amount.format_display(),

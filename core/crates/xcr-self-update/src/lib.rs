@@ -77,8 +77,12 @@ use xcr_release::verify_binary_chunk;
 use xcr_release::{
     BinaryChunkTree, CanaryWave, NODE_RELEASE_CHUNK_BYTES, NodeBinaryArtifact, NodeReleaseManifest,
     PlatformTarget, ReleaseAuthority, ReleaseAuthorityChain, ReleaseAuthorityPhase,
-    ReleaseHandoverRules, ReleaseSignalTally, SealedComputeWindow,
+    ReleaseHandoverRules, ReleaseSignalTally, SealedComputeWindow, effective_release_phase,
 };
+pub use xcr_release::{
+    CompactSealedComputeWindow, EpochReleaseWorkTally, ReleaseAuthorityCheckpoint,
+};
+pub use xcr_wire_protocol::p2p::SwarmBitfieldWire;
 pub use xcr_wire_protocol::update_machine::{
     ChunkAssemblyError, ChunkIngestStatus, ConductBreachKind, MaySwapBinary,
     NoticePeriodAndRolloutGate, RolloutGateRefused, RolloutSchedule, ShadowReplayEvidence,
@@ -146,6 +150,11 @@ pub use handover::is_release_side_document;
 pub use self_check::*;
 pub use settings::*;
 pub use swarm::*;
+pub use swarm_chunks::{
+    HTTPS_CANARY_STALL_MAX_SECS, HTTPS_CANARY_STALL_MIN_SECS, HTTPS_STALL_MAX_SECS,
+    HTTPS_STALL_MIN_SECS, HTTPS_WAVE_CANARY_SLOT_LIMIT, HttpsFallbackSchedule,
+    MAX_HTTPS_FALLBACK_ATTEMPTS,
+};
 
 #[cfg(test)]
 mod audit_hardening_tests;

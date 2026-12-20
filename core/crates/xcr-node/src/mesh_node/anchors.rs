@@ -55,99 +55,39 @@ use super::*;
 
 /// The anchors a node keeps, in its data folder: `address identity` per line.
 pub const ANCHORS_FILE: &str = "anchors.txt";
-/// Most anchors kept.
-pub(super) const MAX_ANCHORS: usize = 4;
+/// Most anchors kept (`16` distinct `/24` IPv4 or `/56` IPv6 subnets, `[S3-12]`, `[S3-13]`).
+#[allow(dead_code)]
+pub(super) const MAX_ANCHORS: usize = xcr_p2p::DEFAULT_MAX_ANCHORS;
 /// How long an outbound session must have been up, and online, before its peer can become an
 /// anchor.
-pub(super) const ANCHOR_MIN_AGE: Duration = Duration::from_secs(10 * 60);
+#[allow(dead_code)]
+pub(super) const ANCHOR_MIN_AGE: Duration = xcr_p2p::DEFAULT_ANCHOR_MIN_AGE;
 /// How long an anchor may go without a healthy session before it is dropped. Long enough for
 /// a restart of either side; short enough that a peer that has gone away frees its place.
-pub(super) const ANCHOR_GRACE: Duration = Duration::from_secs(30 * 60);
+#[allow(dead_code)]
+pub(super) const ANCHOR_GRACE: Duration = xcr_p2p::DEFAULT_ANCHOR_GRACE;
 
 /// What anchor selection needs to know about one established session.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct SessionView {
-    pub(super) addr: SocketAddr,
-    pub(super) identity: Address,
-    /// This node dialled the peer.
-    pub(super) outbound: bool,
-    /// The peer said `Hello` for this network and run.
-    pub(super) greeted: bool,
-    pub(super) since: Instant,
-    pub(super) last_heard: Instant,
-}
+pub(super) type SessionView = xcr_p2p::AnchorSessionView;
 
-impl SessionView {
-    fn healthy(&self, now: Instant) -> bool {
-        self.greeted && now.saturating_duration_since(self.last_heard) < PEER_ONLINE_WINDOW
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Anchor {
-    pub(super) addr: SocketAddr,
-    pub(super) identity: Address,
-    /// When it last had a healthy session (or when it was loaded).
-    pub(super) last_ok: Instant,
-}
-
-/// Up to [`MAX_ANCHORS`] anchors, in the order they became anchors.
+/// Up to [`MAX_ANCHORS`] (`16`) anchors backed by [`xcr_p2p::DiverseAnchorSet`] (`/24` IPv4 /
+/// `/56` IPv6 diversity, `[S3-12]`, `[S3-13]`).
 #[derive(Clone, Debug, Default)]
 pub(super) struct AnchorSet {
-    anchors: Vec<Anchor>,
-}
-
-/// The network range an anchor counts against: public addresses only, so local test networks
-/// on one machine can still have several.
-fn anchor_range(addr: &SocketAddr) -> Option<[u8; 5]> {
-    xcr_p2p::is_public_ip(&addr.ip()).then(|| xcr_p2p::network_range(&addr.ip()))
+    inner: xcr_p2p::DiverseAnchorSet,
 }
 
 impl AnchorSet {
     /// Reads `text` as written by [`Self::to_text`]. Lines that don't parse, repeats, and
     /// anything past [`MAX_ANCHORS`] are skipped.
     pub(super) fn from_text(text: &str, now: Instant) -> Self {
-        let mut set = Self::default();
-        for line in text.lines() {
-            let mut parts = line.split_whitespace();
-            let (Some(addr), Some(identity), None) = (parts.next(), parts.next(), parts.next())
-            else {
-                continue;
-            };
-            let (Ok(addr), Some(identity)) = (
-                addr.parse::<SocketAddr>(),
-                xcr_primitives::decode_hex_array::<32>(identity),
-            ) else {
-                continue;
-            };
-            let identity = Address::from_bytes(identity);
-            if set.anchors.len() < MAX_ANCHORS
-                && !set
-                    .anchors
-                    .iter()
-                    .any(|a| a.addr == addr || a.identity == identity)
-            {
-                set.anchors.push(Anchor {
-                    addr,
-                    identity,
-                    last_ok: now,
-                });
-            }
+        Self {
+            inner: xcr_p2p::DiverseAnchorSet::from_text(text, now),
         }
-        set
     }
 
     pub(super) fn to_text(&self) -> String {
-        self.anchors
-            .iter()
-            .map(|a| {
-                format!(
-                    "{} {}\n",
-                    a.addr,
-                    xcr_primitives::hex_encode(a.identity.as_bytes())
-                )
-            })
-            .collect()
+        self.inner.to_text()
     }
 
     /// The anchors saved in `data_dir` ([`ANCHORS_FILE`]); none if there is no file.
@@ -166,75 +106,41 @@ impl AnchorSet {
     }
 
     pub(super) fn addrs(&self) -> Vec<SocketAddr> {
-        self.anchors.iter().map(|a| a.addr).collect()
+        self.inner.addrs()
+    }
+
+    #[cfg(test)]
+    pub(super) fn entries(&self) -> &[xcr_p2p::AnchorEntry] {
+        self.inner.entries()
     }
 
     /// Drops the anchor at `addr`, if there is one (the node's own address, say).
     pub(super) fn forget(&mut self, addr: &SocketAddr) {
-        self.anchors.retain(|a| a.addr != *addr);
+        let canon = xcr_p2p::canonical_peer_addr(*addr);
+        if !self.inner.contains(&canon) {
+            return;
+        }
+        let filtered: String = self
+            .inner
+            .entries()
+            .iter()
+            .filter(|a| a.addr != canon)
+            .map(|a| format!("{} {}\n", a.addr, xcr_primitives::hex_encode(&a.identity.0)))
+            .collect();
+        self.inner = xcr_p2p::DiverseAnchorSet::from_text(&filtered, Instant::now());
     }
 
     pub(super) fn contains(&self, addr: &SocketAddr) -> bool {
-        self.anchors.iter().any(|a| a.addr == *addr)
+        self.inner.contains(addr)
     }
 
-    /// Brings the set up to date with the node's sessions. Anchors with a healthy session are
-    /// kept; one whose address now proves another identity, or that has had no healthy session
-    /// for [`ANCHOR_GRACE`], is dropped. Free places go to the longest-standing healthy
-    /// outbound sessions of at least [`ANCHOR_MIN_AGE`], one per public network range.
-    /// Returns the addresses dropped, and whether anything changed.
+    /// Brings the set up to date with the node's sessions via [`xcr_p2p::DiverseAnchorSet`].
     pub(super) fn refresh(
         &mut self,
         sessions: &[SessionView],
         now: Instant,
     ) -> (Vec<SocketAddr>, bool) {
-        let before = self.addrs();
-        let mut dropped = Vec::new();
-        self.anchors.retain_mut(|anchor| {
-            let session = sessions.iter().find(|s| s.addr == anchor.addr);
-            if session.is_some_and(|s| s.identity != anchor.identity) {
-                dropped.push(anchor.addr);
-                return false;
-            }
-            if session.is_some_and(|s| s.healthy(now)) {
-                anchor.last_ok = now;
-            }
-            let keep = now.saturating_duration_since(anchor.last_ok) < ANCHOR_GRACE;
-            if !keep {
-                dropped.push(anchor.addr);
-            }
-            keep
-        });
-
-        let mut candidates: Vec<&SessionView> = sessions
-            .iter()
-            .filter(|s| {
-                s.outbound
-                    && s.healthy(now)
-                    && now.saturating_duration_since(s.since) >= ANCHOR_MIN_AGE
-            })
-            .collect();
-        candidates.sort_by_key(|s| (s.since, s.addr));
-        for s in candidates {
-            if self.anchors.len() >= MAX_ANCHORS {
-                break;
-            }
-            let range = anchor_range(&s.addr);
-            let taken = self.anchors.iter().any(|a| {
-                a.addr == s.addr
-                    || a.identity == s.identity
-                    || (range.is_some() && anchor_range(&a.addr) == range)
-            });
-            if !taken {
-                self.anchors.push(Anchor {
-                    addr: s.addr,
-                    identity: s.identity,
-                    last_ok: now,
-                });
-            }
-        }
-        let changed = self.addrs() != before;
-        (dropped, changed)
+        self.inner.refresh(sessions, now)
     }
 }
 
@@ -311,8 +217,8 @@ mod tests {
                 greeted: false,
                 ..view("1.1.1.1:9500", 3, true, LONG, now)
             },
-            // Good, and two of them share a /16.
-            view("20.1.0.1:9500", 4, true, LONG, now),
+            // Good, and two of them share a /24 (`[S3-12]`, `[S3-13]`).
+            view("20.1.9.1:9500", 4, true, LONG, now),
             view("20.1.9.9:9500", 5, true, LONG + Duration::from_secs(5), now),
             view("30.0.0.1:9500", 6, true, ANCHOR_MIN_AGE, now),
             view("40.0.0.1:9500", 7, true, LONG * 2, now),
@@ -321,7 +227,7 @@ mod tests {
         let mut set = AnchorSet::default();
         let (dropped, changed) = set.refresh(&sessions, now);
         assert!(dropped.is_empty() && changed);
-        // Longest-standing first, one per /16, at most four.
+        // Longest-standing first, one per /24, up to `MAX_ANCHORS` (16).
         assert_eq!(
             set.addrs(),
             vec![
@@ -339,8 +245,8 @@ mod tests {
     fn newcomers_never_displace_a_healthy_anchor() {
         let now = Instant::now() + 4 * LONG;
         let mut set = AnchorSet::default();
-        let first: Vec<SessionView> = (1..=4)
-            .map(|i| view(&format!("{}.0.0.1:9500", 10 * i), i, true, LONG, now))
+        let first: Vec<SessionView> = (1..=MAX_ANCHORS as u8)
+            .map(|i| view(&format!("{}.{}.0.1:9500", 10 + i, i), i, true, LONG, now))
             .collect();
         set.refresh(&first, now);
         let anchors = set.addrs();
@@ -395,8 +301,8 @@ mod tests {
         assert_eq!(dropped, vec![addr("40.0.0.1:9500")]);
         // The new identity's own session has been up long enough, so it may take the place,
         // as itself: the anchor never vouches for anyone but the identity it recorded.
-        assert_eq!(set.anchors.len(), 1);
-        assert_eq!(set.anchors[0].identity, id(99));
+        assert_eq!(set.entries().len(), 1);
+        assert_eq!(set.entries()[0].identity, id(99));
         // A fresh impostor session does not.
         let mut set = AnchorSet::default();
         set.refresh(&[view("40.0.0.1:9500", 7, true, LONG, now)], now);
@@ -420,7 +326,7 @@ mod tests {
         let mut text = set.to_text();
         text.push_str("not an anchor\n40.0.0.1:9500 00\n9.9.9.9:1 zz\n");
         text.push_str(&format!("40.0.0.1:9500 {}\n", "11".repeat(32)));
-        for i in 0..10 {
+        for i in 0..20 {
             text.push_str(&format!(
                 "50.0.{i}.1:9500 {}\n",
                 format!("{:02x}", 20 + i).repeat(32)
@@ -428,10 +334,10 @@ mod tests {
         }
         let later = Instant::now();
         let loaded = AnchorSet::from_text(&text, later);
-        assert_eq!(loaded.anchors.len(), MAX_ANCHORS);
+        assert_eq!(loaded.entries().len(), MAX_ANCHORS);
         assert_eq!(&loaded.addrs()[..2], &set.addrs()[..]);
-        assert_eq!(loaded.anchors[0].identity, id(7));
-        assert!(loaded.anchors.iter().all(|a| a.last_ok == later));
+        assert_eq!(loaded.entries()[0].identity, id(7));
+        assert!(loaded.entries().iter().all(|a| a.last_ok == later));
 
         let dir = std::env::temp_dir().join(format!(
             "xcr-anchors-{}-{:?}",

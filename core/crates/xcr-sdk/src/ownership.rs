@@ -45,8 +45,8 @@
 //! A proof shows control of the key at signing time and nothing else: no balance, no history.
 
 use xcr_crypto::{
-    HYBRID_SIGNATURE_WITH_KEY_BYTES, Keypair, PublicKey, Signature, SignatureScheme,
-    chain_domain_hash,
+    Keypair, MAX_AGILE_SIG_BYTES, PublicKey, SLH_DSA_256S_PK_BYTES, SLH_DSA_256S_SIG_WITH_PK_BYTES,
+    Signature, SignatureScheme, SlhDsa256sPublicKey, chain_domain_hash,
 };
 use xcr_primitives::{Address, ChainDomain};
 
@@ -112,7 +112,8 @@ fn check_challenge(challenge: &str) -> Result<&str, OwnershipError> {
     }
 }
 
-/// Signs an ownership proof for `kp`'s address.
+/// Signs an ownership proof for `kp`'s address (`HybridSchnorr25519MlDsa65`, `HybridMlDsa87`, or
+/// NIST Level-5 `SLH-DSA-256s` `0x07`).
 pub fn prove_ownership(
     chain: &ChainDomain,
     kp: &mut Keypair,
@@ -120,8 +121,17 @@ pub fn prove_ownership(
 ) -> Result<String, OwnershipError> {
     let c = check_challenge(challenge)?;
     let address = kp.address();
+    let scheme = kp.public_key().scheme;
+    if !matches!(
+        scheme,
+        SignatureScheme::HybridSchnorr25519MlDsa65
+            | SignatureScheme::HybridMlDsa87
+            | SignatureScheme::SlhDsa256s
+    ) {
+        return Err(OwnershipError::NotHybridAccount);
+    }
     let sig = kp
-        .sign_publishing_key_bundle(&message(chain, &address, c))
+        .sign_self_contained(&message(chain, &address, c))
         .ok_or(OwnershipError::NotHybridAccount)?
         .to_bytes();
     // version ‖ address (32) ‖ challenge length (u16 LE) ‖ challenge ‖ signature
@@ -180,20 +190,33 @@ pub fn read_ownership_proof(
         .map_err(|_| OwnershipError::Malformed)?
         .to_string();
     let sig_bytes = &rest[clen..];
-    if sig_bytes.len() > HYBRID_SIGNATURE_WITH_KEY_BYTES {
+    if sig_bytes.len() > MAX_AGILE_SIG_BYTES {
         return Err(OwnershipError::Malformed);
     }
     let sig = Signature::from_bytes(sig_bytes).ok_or(OwnershipError::Malformed)?;
-    let Signature::Hybrid {
-        key_bundle: Some(bundle),
-        ..
-    } = &sig
-    else {
-        return Err(OwnershipError::Malformed);
-    };
-    let key = PublicKey {
-        scheme: SignatureScheme::HybridSchnorr25519MlDsa65,
-        merkle_root: bundle.commitment(),
+    let key = match &sig {
+        Signature::Hybrid {
+            key_bundle: Some(bundle),
+            ..
+        } => PublicKey {
+            scheme: SignatureScheme::HybridSchnorr25519MlDsa65,
+            merkle_root: bundle.commitment(),
+        },
+        Signature::Hybrid87 {
+            key_bundle: Some(bundle),
+            ..
+        } => PublicKey {
+            scheme: SignatureScheme::HybridMlDsa87,
+            merkle_root: bundle.commitment(),
+        },
+        Signature::SlhDsa(body) if body.len() == SLH_DSA_256S_SIG_WITH_PK_BYTES => {
+            let pk_bytes: [u8; SLH_DSA_256S_PK_BYTES] = body[..SLH_DSA_256S_PK_BYTES]
+                .try_into()
+                .map_err(|_| OwnershipError::Malformed)?;
+            let pk = SlhDsa256sPublicKey::from_bytes(pk_bytes);
+            PublicKey::from_slh_dsa_256s(&pk)
+        }
+        _ => return Err(OwnershipError::Malformed),
     };
     if key.to_address() != address || !key.verify(&message(chain, &address, &challenge), &sig) {
         return Err(OwnershipError::BadSignature);

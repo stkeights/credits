@@ -8,6 +8,14 @@ privately through [GitHub Security Advisories](https://github.com/xcr-org/xcr-co
 never in a public issue or pull request (see [docs/SECURITY.md](https://github.com/xcr-org/.github/blob/main/docs/SECURITY.md) §5 and
 [docs/GOVERNANCE.md](https://github.com/xcr-org/.github/blob/main/docs/GOVERNANCE.md) §9).
 
+## Required reading before making changes
+
+Before editing any file in `xcr-core` (human contributors and AI coding agents alike), read:
+
+- **[`AGENTS.md`](AGENTS.md)** — `xcr-core` thin-shell runtime rules, mandatory wiring of all 11 §3.4 Sans-I/O drivers, Windows/Linux hardening, and verification commands.
+- **[Coding Standards and Hardening (`docs/CODING_STANDARDS_AND_HARDENING.md`)](https://github.com/xcr-org/.github/blob/main/docs/CODING_STANDARDS_AND_HARDENING.md)** — mandatory defensive-Rust, consensus, cryptographic, end-to-end wiring, and OS security standards.
+- **[Post-Launch Change Boundaries (`docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`)](https://github.com/xcr-org/.github/blob/main/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md)** — read-only `xcr-protocol` consolidation map, `Post-Launch Change Impact` headers, §3.4 Sans-I/O driver wiring rules, and CI/reproducible-build boundaries.
+
 ## How changes are made
 
 [docs/GOVERNANCE.md](https://github.com/xcr-org/.github/blob/main/docs/GOVERNANCE.md) is the full process. In short:
@@ -65,16 +73,18 @@ file and refuses to compile one that has two, or one whose value is not a licenc
 Run the same checks that continuous integration runs, with a stable Rust toolchain (1.88 or later). If you are developing alongside a local `../xcr-protocol` checkout, run `sh scripts/enable-local-patch.sh` (or `.\scripts\enable-local-patch.ps1`) during local iteration and `sh scripts/pin-revs.sh` before opening a pull request:
 
 ```sh
-# 1. Confirm that Cargo.lock lists no third-party crates (only xcr-org/xcr-protocol is permitted)
+# 1. Confirm that Cargo.lock lists no third-party crates (only xcr-org/xcr-protocol is permitted) and passes deny.toml
 grep '^source =' Cargo.lock | grep -v 'xcr-org/xcr-protocol'
+cargo deny check
 
-# 2. Check formatting, run Clippy on all targets with warnings as errors, and run the full test suite
+# 2. Check formatting, run Clippy on all targets with warnings as errors, and run the full test suite (including xcr-claims)
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
+cargo test -p xcr-claims
 cargo test --workspace
 ```
 
-A new rules crate must be listed in `xcr-protocol`'s `crates/contracts/xcr-contracts/tests/layers.rs`, and a new crate in `xcr-core` must be added to the workspace and pass `crates/xcr-claims/tests/workspace.rs` (`unsafe_code` is forbidden everywhere except `xcr-gpu-sys`, scoped dual-stack UDP FFI modules in `xcr-net-socket`, `xcr-secrets`'s `owner_only::windows_acl` module, and `xcr-csprng` in `xcr-protocol`). A change that
+A new rules crate must be listed in `xcr-protocol`'s `crates/contracts/xcr-contracts/tests/layers.rs`, and a new crate in `xcr-core` must be added to the workspace and pass `crates/xcr-claims/tests/workspace.rs` (`unsafe_code` is forbidden everywhere except `xcr-gpu-sys`, scoped `core::arch` SIMD modules in `xcr-crypto-simd`, scoped dual-stack UDP FFI modules in `xcr-net-socket`, `xcr-secrets`'s `owner_only::windows_acl` module, and `xcr-csprng` in `xcr-protocol`). A change that
 alters a message or record format that nodes already exchange or store needs network coordination;
 see [docs/UPGRADES.md](https://github.com/xcr-org/.github/blob/main/docs/UPGRADES.md), section 10.
 

@@ -45,8 +45,9 @@ use std::io;
 
 use xcr_consensus::ProtocolRules;
 use xcr_contracts::consensus_tx::{ConsensusTx, opcodes};
+use xcr_contracts::cross_shard::{CrossShardReceipt, CrossShardReceiptProof};
 use xcr_p2p::NodeRpcResponse;
-use xcr_primitives::{ChainDomain, ShardId};
+use xcr_primitives::{ChainDomain, Hash32, ShardId};
 use xcr_wal_store::PersistentLedger;
 
 pub use xcr_state_transition::consensus_dispatch::{
@@ -103,4 +104,73 @@ pub fn execute_consensus_tx_on_shard(
         })?;
     crate::refresh_receipt_state_root(&mut resp, mutated, ledger);
     Ok((resp, mutated))
+}
+
+/// Verifies and settles an inbound [`CrossShardReceipt`] on `expected_dest_shard` against the
+/// source shard's finalized outbound receipt Merkle root (`[E-07]`), atomically enforcing exact
+/// inbound conservation (`after == before + receipt.amount` for native XCR receipts, or
+/// `after == before` for token receipts).
+pub fn execute_cross_shard_receipt_claim(
+    expected_dest_shard: ShardId,
+    receipt: &CrossShardReceipt,
+    proof: &CrossShardReceiptProof,
+    expected_source_outbound_root: &Hash32,
+    ledger: &mut PersistentLedger,
+    unsettled_fee_bits: &mut i128,
+) -> io::Result<(NodeRpcResponse, bool)> {
+    let fees_before = *unsettled_fee_bits;
+    let records_before = ledger.record_count();
+    let before = crate::conserved_bits(ledger, fees_before).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "conserved supply overflow/underflow before cross-shard receipt claim",
+        )
+    })?;
+    let mut staged_fees = fees_before;
+    let res = ledger.execute_atomic_operation(|staged| {
+        let outcome = xcr_state_transition::consensus_dispatch::execute_cross_shard_receipt_claim(
+            expected_dest_shard,
+            receipt,
+            proof,
+            expected_source_outbound_root,
+            staged,
+        );
+        let (resp, mutated) = crate::contracts::write_outcome(staged, &mut staged_fees, outcome)?;
+        let expected_delta = if mutated && receipt.asset_id == Hash32::ZERO {
+            receipt.amount.bits()
+        } else {
+            0
+        };
+        let expected_after = before.checked_add(expected_delta).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "cross-shard receipt inbound supply overflow",
+            )
+        })?;
+        let after = crate::conserved_bits(staged, staged_fees);
+        if after != Some(expected_after) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "cross-shard receipt conservation violated: before={before}, \
+                     expected_after={expected_after}, after={after:?}"
+                ),
+            ));
+        }
+        Ok((resp, mutated))
+    });
+    match res {
+        Ok((mut resp, mutated)) => {
+            *unsettled_fee_bits = staged_fees;
+            if ledger.record_count() > records_before {
+                ledger.flush_wal()?;
+            }
+            crate::refresh_receipt_state_root(&mut resp, mutated, ledger);
+            Ok((resp, mutated))
+        }
+        Err(e) => {
+            *unsettled_fee_bits = fees_before;
+            Err(e)
+        }
+    }
 }

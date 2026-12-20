@@ -51,6 +51,63 @@ pub const K_BUCKET_STALE_AFTER: Duration = Duration::from_secs(15 * 60);
 /// immediately eligible for eviction when the bucket is full (`H-1`).
 pub const K_BUCKET_MAX_FAILURES: u32 = 3;
 
+/// Default periodic pruning interval for removing dead/stale peers from Kademlia k-buckets (`[S3-09]`).
+pub const K_BUCKET_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Default Kademlia bucket refresh interval (`15` minutes) for stale prefix buckets (`[S3-09]`).
+pub const K_BUCKET_REFRESH_INTERVAL: Duration = Duration::from_secs(15 * 60);
+
+/// Canonical aligned subnet bucket (`[S3-12]`): IPv4 `/24` (including IPv4-mapped IPv6
+/// `::ffff:a.b.c.d`) and IPv6 `/56` (subscriber prefix granularity), eliminating the `/16` vs `/24`
+/// mismatch and ending nation-scale CGNAT and IPv6 `/32` ISP collateral DoS while exempting
+/// loopback and unspecified addresses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SubnetBucket {
+    Loopback,
+    V4Slash24([u8; 3]),
+    V6Slash56([u8; 7]),
+}
+
+impl SubnetBucket {
+    /// Classifies `ip` into its aligned `/24` IPv4 or `/56` IPv6 subnet bucket.
+    #[must_use]
+    pub fn of_ip(ip: IpAddr) -> Self {
+        let canonical = match ip {
+            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => IpAddr::V4(v4),
+                None => IpAddr::V6(v6),
+            },
+            v4 => v4,
+        };
+        if canonical.is_loopback() || canonical.is_unspecified() {
+            return Self::Loopback;
+        }
+        match canonical {
+            IpAddr::V4(v4) => {
+                let o = v4.octets();
+                Self::V4Slash24([o[0], o[1], o[2]])
+            }
+            IpAddr::V6(v6) => {
+                let o = v6.octets();
+                Self::V6Slash56([o[0], o[1], o[2], o[3], o[4], o[5], o[6]])
+            }
+        }
+    }
+
+    /// Classifies `addr` into its aligned `/24` IPv4 or `/56` IPv6 subnet bucket.
+    #[must_use]
+    pub fn of_socket(addr: SocketAddr) -> Self {
+        Self::of_ip(crate::transport::canonical_peer_addr(addr).ip())
+    }
+}
+
+/// Classifies `ip` into its aligned [`SubnetBucket`] (`/24` IPv4 or `/56` IPv6, `[S3-12]`).
+#[inline]
+#[must_use]
+pub fn subnet_bucket(ip: &IpAddr) -> SubnetBucket {
+    SubnetBucket::of_ip(*ip)
+}
+
 pub use xcr_wire_protocol::peer::{PeerDescriptor, decode_socket_addr, encode_socket_addr};
 
 /// Computes the 256-bit Kademlia XOR distance `a ^ b`.
@@ -92,7 +149,7 @@ pub struct KademliaRoutingTable {
     non_empty_buckets: [u64; 4],
 }
 
-/// Maximum public peers sharing the same IPv4 `/16` or IPv6 `/32` subnet in a single Kademlia bucket.
+/// Maximum public peers sharing the same IPv4 `/24` or IPv6 `/56` subnet in a single Kademlia bucket.
 pub const MAX_PUBLIC_PEERS_PER_RANGE_PER_BUCKET: usize = 2;
 
 impl KademliaRoutingTable {
@@ -131,8 +188,8 @@ impl KademliaRoutingTable {
     }
 
     /// Inserts or refreshes `peer` in its corresponding XOR distance bucket at `Instant::now()`,
-    /// enforcing per-bucket subnet diversity (`<= 2` public peers per `/16` IPv4 or `/32` IPv6)
-    /// and evicting the oldest unresponsive/stale contact if the bucket is full (`H-1`).
+    /// enforcing per-bucket subnet diversity (`<= 2` public peers per `/24` IPv4 or `/56` IPv6)
+    /// and evicting the oldest unresponsive/stale contact if the bucket is full (`H-1`, `[S3-12]`).
     pub fn upsert_peer(&mut self, peer: PeerDescriptor) -> bool {
         self.upsert_peer_at(peer, Instant::now())
     }
@@ -148,7 +205,7 @@ impl KademliaRoutingTable {
         };
         let peer_ip = peer.socket_addr.ip();
         let public = is_public_ip(&peer_ip);
-        let peer_range = network_range(&peer_ip);
+        let peer_subnet = subnet_bucket(&peer_ip);
 
         let bucket = &mut self.buckets[idx];
         if let Some(existing_pos) = bucket.iter().position(|e| e.peer.address == peer.address) {
@@ -159,7 +216,7 @@ impl KademliaRoutingTable {
                     .filter(|(i, e)| {
                         *i != existing_pos
                             && is_public_ip(&e.peer.socket_addr.ip())
-                            && network_range(&e.peer.socket_addr.ip()) == peer_range
+                            && subnet_bucket(&e.peer.socket_addr.ip()) == peer_subnet
                     })
                     .count();
                 if others_in_range >= MAX_PUBLIC_PEERS_PER_RANGE_PER_BUCKET {
@@ -181,7 +238,7 @@ impl KademliaRoutingTable {
                 .iter()
                 .filter(|e| {
                     is_public_ip(&e.peer.socket_addr.ip())
-                        && network_range(&e.peer.socket_addr.ip()) == peer_range
+                        && subnet_bucket(&e.peer.socket_addr.ip()) == peer_subnet
                 })
                 .count()
         } else {
@@ -209,7 +266,7 @@ impl KademliaRoutingTable {
                 return true;
             }
             is_public_ip(&entry.peer.socket_addr.ip())
-                && network_range(&entry.peer.socket_addr.ip()) == peer_range
+                && subnet_bucket(&entry.peer.socket_addr.ip()) == peer_subnet
         };
         let victim_pos = bucket
             .iter()
@@ -279,6 +336,134 @@ impl KademliaRoutingTable {
         entry.failed_probes >= K_BUCKET_MAX_FAILURES
     }
 
+    /// Active liveness failure tracking (`[S3-09]`): increments `addr`'s failure count and
+    /// immediately evicts it from its k-bucket once `failed_probes >= K_BUCKET_MAX_FAILURES`,
+    /// returning `true` when the dead peer was pruned.
+    pub fn record_peer_failure_and_prune(&mut self, addr: &Address) -> bool {
+        let Some(idx) = bucket_index(&self.local_address, addr) else {
+            return false;
+        };
+        let bucket = &mut self.buckets[idx];
+        let Some(pos) = bucket.iter().position(|e| &e.peer.address == addr) else {
+            return false;
+        };
+        bucket[pos].failed_probes = bucket[pos].failed_probes.saturating_add(1);
+        if bucket[pos].failed_probes >= K_BUCKET_MAX_FAILURES {
+            bucket.remove(pos);
+            if bucket.is_empty() {
+                self.set_bucket_occupied(idx, false);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Records a dial/keepalive failure by `socket_addr` and immediately evicts any matching
+    /// k-bucket contact that reaches [`K_BUCKET_MAX_FAILURES`] (`[S3-09]`). Returns how many
+    /// dead entries were pruned.
+    pub fn record_socket_failure_and_prune(&mut self, socket_addr: SocketAddr) -> usize {
+        let target = crate::transport::canonical_peer_addr(socket_addr);
+        let mut pruned = 0usize;
+        for (w, mut mask) in self.non_empty_buckets.into_iter().enumerate() {
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let idx = w * 64 + bit;
+                let bucket = &mut self.buckets[idx];
+                let mut i = 0usize;
+                while i < bucket.len() {
+                    if bucket[i].peer.socket_addr == target {
+                        bucket[i].failed_probes = bucket[i].failed_probes.saturating_add(1);
+                        if bucket[i].failed_probes >= K_BUCKET_MAX_FAILURES {
+                            bucket.remove(i);
+                            pruned += 1;
+                            continue;
+                        }
+                    }
+                    i += 1;
+                }
+                if bucket.is_empty() {
+                    self.set_bucket_occupied(idx, false);
+                }
+            }
+        }
+        pruned
+    }
+
+    /// Records either a live response (`responded == true`) or a probe failure (`responded == false`),
+    /// actively pruning dead peers that hit [`K_BUCKET_MAX_FAILURES`] (`[S3-09]`).
+    pub fn record_peer_liveness(&mut self, addr: &Address, responded: bool, now: Instant) -> bool {
+        if responded {
+            self.mark_peer_seen_at(addr, now)
+        } else {
+            self.record_peer_failure_and_prune(addr)
+        }
+    }
+
+    /// Runs [`Self::prune_stale_at`] when at least `interval` has elapsed since `last_prune`,
+    /// updating `last_prune` and returning the number of evicted dead/stale peers (`[S3-09]`).
+    pub fn prune_if_due(
+        &mut self,
+        now: Instant,
+        last_prune: &mut Option<Instant>,
+        interval: Duration,
+    ) -> usize {
+        if last_prune.is_some_and(|t| now.saturating_duration_since(t) < interval) {
+            return 0;
+        }
+        *last_prune = Some(now);
+        self.prune_stale_at(now)
+    }
+
+    /// Returns indices of non-empty buckets that have not been refreshed within `refresh_after`
+    /// (suitable for periodic Kademlia bucket-refresh `FIND_NODE` walks, `[S3-09]`).
+    pub fn stale_buckets_to_refresh(
+        &self,
+        now: Instant,
+        bucket_last_refreshed: &[Option<Instant>; 256],
+        refresh_after: Duration,
+    ) -> Vec<usize> {
+        let mut stale = Vec::new();
+        for (w, &word) in self.non_empty_buckets.iter().enumerate() {
+            let mut mask = word;
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let idx = w * 64 + bit;
+                let needs = bucket_last_refreshed[idx]
+                    .is_none_or(|t| now.saturating_duration_since(t) >= refresh_after);
+                if needs {
+                    stale.push(idx);
+                }
+            }
+        }
+        stale
+    }
+
+    /// Generates a deterministic target [`Address`] guaranteed to fall inside `bucket_idx` (`0..256`)
+    /// relative to `local`, using `entropy` for bits below `bucket_idx`.
+    #[must_use]
+    pub fn random_target_in_bucket(
+        local: &Address,
+        bucket_idx: usize,
+        entropy: &[u8; 32],
+    ) -> Address {
+        let idx = bucket_idx.min(255);
+        let leading_same = 255 - idx;
+        let mut out = local.0;
+        let flip_byte = leading_same / 8;
+        let flip_bit = 7 - (leading_same % 8);
+        // Flip the exact diverging bit at `leading_same`.
+        out[flip_byte] ^= 1u8 << flip_bit;
+        // Randomize all lower-significance bits in `flip_byte` below `flip_bit`.
+        let lower_mask = (1u8 << flip_bit).wrapping_sub(1);
+        out[flip_byte] = (out[flip_byte] & !lower_mask) | (entropy[flip_byte] & lower_mask);
+        // Randomize all subsequent bytes.
+        out[(flip_byte + 1)..32].copy_from_slice(&entropy[(flip_byte + 1)..32]);
+        Address::from_bytes(out)
+    }
+
     /// Explicitly removes `addr` from its bucket.
     pub fn remove_peer(&mut self, addr: &Address) -> bool {
         let Some(idx) = bucket_index(&self.local_address, addr) else {
@@ -298,8 +483,7 @@ impl KademliaRoutingTable {
     /// Removes all stale or unresponsive contacts across non-empty buckets as of `now`.
     pub fn prune_stale_at(&mut self, now: Instant) -> usize {
         let mut removed = 0usize;
-        for w in 0..4 {
-            let mut mask = self.non_empty_buckets[w];
+        for (w, mut mask) in self.non_empty_buckets.into_iter().enumerate() {
             while mask != 0 {
                 let bit = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
@@ -396,8 +580,8 @@ impl KademliaRoutingTable {
 
     pub fn all_peers(&self) -> Vec<PeerDescriptor> {
         let mut out = Vec::with_capacity(self.peer_count());
-        for w in 0..4 {
-            let mut mask = self.non_empty_buckets[w];
+        for (w, &word) in self.non_empty_buckets.iter().enumerate() {
+            let mut mask = word;
             while mask != 0 {
                 let bit = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
@@ -533,8 +717,8 @@ pub fn is_public_ip(ip: &IpAddr) -> bool {
 }
 
 /// Up to `limit` of `peers`, shuffled by `entropy`, taking at most `per_range` from any one
-/// network range ([`network_range`]); `None` takes any number (for local test networks, where
-/// every node shares 127.0.0.1). Duplicates are dropped.
+/// aligned subnet ([`subnet_bucket`]: IPv4 `/24` or IPv6 `/56`, `[S3-12]`); `None` takes any
+/// number (for local test networks, where every node shares 127.0.0.1). Duplicates are dropped.
 pub fn varied_sample(
     peers: &[SocketAddr],
     limit: usize,
@@ -554,17 +738,22 @@ pub fn varied_sample(
         .collect();
     keyed.sort();
     keyed.dedup_by(|a, b| a.1 == b.1);
-    let mut per: BTreeMap<[u8; 5], usize> = BTreeMap::new();
+    let mut per: BTreeMap<SubnetBucket, usize> = BTreeMap::new();
     let mut out = Vec::new();
     for (_, p) in keyed {
         if out.len() >= limit {
             break;
         }
-        let taken = per.entry(network_range(&p.ip())).or_insert(0);
-        if per_range.is_some_and(|cap| *taken >= cap) {
+        let bucket = subnet_bucket(&p.ip());
+        if bucket != SubnetBucket::Loopback {
+            let taken = per.entry(bucket).or_insert(0);
+            if per_range.is_some_and(|cap| *taken >= cap) {
+                continue;
+            }
+            *taken += 1;
+        } else if per_range == Some(0) {
             continue;
         }
-        *taken += 1;
         out.push(p);
     }
     out
@@ -602,7 +791,8 @@ mod tests {
         let local = Address::from_bytes([0x00; 32]);
         let mut public_dht = KademliaRoutingTable::new(local);
 
-        let mut accepted_in_same_slash16 = 0usize;
+        // Same IPv4 /24 (`44.10.1.0/24`) is capped at MAX_PUBLIC_PEERS_PER_RANGE_PER_BUCKET = 2.
+        let mut accepted_in_same_slash24 = 0usize;
         for i in 0..20u8 {
             let mut id = [0u8; 32];
             id[0] = 0x80;
@@ -610,31 +800,56 @@ mod tests {
             let peer = PeerDescriptor::new(
                 Address::from_bytes(id),
                 [i; 32],
-                SocketAddr::from(([203, 0, i, 10 + i], 9501)),
+                SocketAddr::from(([44, 10, 1, 10 + i], 9501)),
             );
             if public_dht.upsert_peer(peer) {
-                accepted_in_same_slash16 += 1;
+                accepted_in_same_slash24 += 1;
             }
         }
         assert_eq!(
-            accepted_in_same_slash16,
+            accepted_in_same_slash24,
             MAX_PUBLIC_PEERS_PER_RANGE_PER_BUCKET
         );
         assert_eq!(public_dht.peer_count(), 2);
 
+        // Distinct IPv4 /24 inside the same /16 (`44.10.2.1`) is NOT collateral-DoSed!
+        let mut other_slash24_id = [0u8; 32];
+        other_slash24_id[0] = 0x80;
+        other_slash24_id[31] = 0xa0;
+        assert!(public_dht.upsert_peer(PeerDescriptor::new(
+            Address::from_bytes(other_slash24_id),
+            [0xa0; 32],
+            SocketAddr::from(([44, 10, 2, 1], 9501)),
+        )));
+        assert_eq!(public_dht.peer_count(), 3);
+
+        // Same IPv6 /56 (`2001:4860:4860:0100::/56`) is capped at 2, while a distinct /56 under the
+        // same ISP /32 (`2001:4860:4860:0200::1`) is admitted without collateral DoS!
         let mut accepted_v6 = 0usize;
         for i in 0..8u8 {
             let mut id = [0u8; 32];
             id[0] = 0xc0;
             id[31] = i;
-            let addr: SocketAddr = format!("[2001:4860:{i}::1]:9501").parse().unwrap();
+            let addr: SocketAddr = format!("[2001:4860:4860:01{i:02x}::1]:9501")
+                .parse()
+                .unwrap();
             let peer = PeerDescriptor::new(Address::from_bytes(id), [0x50 + i; 32], addr);
             if public_dht.upsert_peer(peer) {
                 accepted_v6 += 1;
             }
         }
         assert_eq!(accepted_v6, MAX_PUBLIC_PEERS_PER_RANGE_PER_BUCKET);
-        assert_eq!(public_dht.peer_count(), 4);
+        assert_eq!(public_dht.peer_count(), 5);
+
+        let mut other_v6_slash56_id = [0u8; 32];
+        other_v6_slash56_id[0] = 0xc0;
+        other_v6_slash56_id[31] = 0xb0;
+        assert!(public_dht.upsert_peer(PeerDescriptor::new(
+            Address::from_bytes(other_v6_slash56_id),
+            [0xb0; 32],
+            "[2001:4860:4860:0200::1]:9501".parse().unwrap(),
+        )));
+        assert_eq!(public_dht.peer_count(), 6);
 
         let mut diverse_peer_id = [0u8; 32];
         diverse_peer_id[0] = 0x90;
@@ -645,9 +860,9 @@ mod tests {
         );
         assert!(public_dht.upsert_peer(diverse_peer.clone()));
         let mut hijacked = diverse_peer;
-        hijacked.socket_addr = "203.0.99.99:9501".parse().unwrap();
+        hijacked.socket_addr = "44.10.1.99:9501".parse().unwrap();
         assert!(!public_dht.upsert_peer(hijacked.clone()));
-        hijacked.socket_addr = "[::ffff:203.0.88.88]:9501".parse().unwrap();
+        hijacked.socket_addr = "[::ffff:44.10.1.88]:9501".parse().unwrap();
         assert!(!public_dht.upsert_peer(hijacked));
 
         let mut loopback_dht = KademliaRoutingTable::new(local);

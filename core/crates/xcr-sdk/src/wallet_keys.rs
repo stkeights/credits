@@ -41,14 +41,36 @@
 //!   randomness remain here.
 
 use xcr_consensus::NetworkProfile;
-use xcr_crypto::{Keypair, domain_hash};
-use xcr_primitives::{ChainDomain, Hash32, TransactionKind};
+use xcr_contracts::key_rotation::KeyRecord;
+use xcr_crypto::{Keypair, PublicKey, SignatureScheme, domain_hash, domain_hash_shake256_256};
+use xcr_primitives::{Address, ChainDomain, Hash32, TransactionKind};
 
 pub use xcr_contracts::keys::*;
 pub use xcr_crypto::wallet_derivation::{
     PQ_GUARDIAN_TAG, STEALTH_KEY_TAG, stealth_keypair, stealth_view_key,
 };
+pub use xcr_crypto::{
+    AgileSigError, AgileStoredKey, KemSuiteId, MAX_AGILE_SIG_BYTES, SLH_DSA_256S_WIRE_SIG_BYTES,
+    StealthKeypairV4, StealthMetaAddressV4, StealthOutputV4, StealthViewKeyV4,
+    VersionedKemEnvelope, derive_stealth_output_v4, sign_agile_envelope, verify_agile_signature,
+    verify_agile_signature_bytes,
+};
 pub use xcr_secrets::network_seed::*;
+
+/// Post-lattice NIST Level-5 stateless hash-based account signature scheme (`0x07`, `[S5-E5]`).
+pub const POST_LATTICE_ACCOUNT_SCHEME: SignatureScheme = SignatureScheme::SlhDsa256s;
+
+/// Domain tag for deriving a wallet's `SLH-DSA-256s` (`0x07`) account signing key seed.
+pub const SLH_DSA_256S_ACCOUNT_KEY_TAG: &str = "XCR.WALLET.SLH_DSA_256S_KEY.V1";
+
+/// Domain tag for deriving a wallet's `HybridMlDsa87` (`0x02`) account signing key seed.
+pub const HYBRID87_ACCOUNT_KEY_TAG: &str = "XCR.WALLET.HYBRID87_KEY.V1";
+
+/// Domain tag for deriving a wallet's `SLH-DSA-128s` (`0x03`) account signing key seed.
+pub const SLH_DSA_ACCOUNT_KEY_TAG: &str = "XCR.WALLET.SLH_DSA_128S_KEY.V1";
+
+/// Domain tag for deriving a wallet's Year-80 / Year-150 hardened V4 stealth seed.
+pub const STEALTH_V4_KEY_TAG: &str = "XCR.WALLET.STEALTH_V4_KEY.V1";
 
 /// An unlocked wallet in an app: its master seed and the seed for the network in use
 /// ([`network_seed`]). [`Self::as_bytes`] is the network's seed, so code that signs, receives or
@@ -129,6 +151,188 @@ pub fn random_salt16(tag: &str) -> [u8; 16] {
     let mut s = [0u8; 16];
     s.copy_from_slice(&h[..16]);
     s
+}
+
+/// Derives the 32-byte post-lattice `SLH-DSA-256s` (`0x07`) account secret seed via SHAKE256,
+/// wrapped in a [`crate::ZeroizingSeed`] wiped on drop (`[S5-E5]`).
+pub fn slh_dsa_256s_account_secret(master_seed: &[u8; 32]) -> crate::ZeroizingSeed {
+    let mut derived = domain_hash_shake256_256(SLH_DSA_256S_ACCOUNT_KEY_TAG, &[master_seed]).0;
+    let seed = crate::ZeroizingSeed::new(derived);
+    xcr_secrets::wipe_bytes(&mut derived);
+    seed
+}
+
+/// Derives the wallet's NIST Level-5 post-lattice **`SLH-DSA-256s` (`0x07`)** account keypair
+/// (`[S5-E5]`, `[S1-E04]`).
+pub fn slh_dsa_256s_account_keypair(master_seed: &[u8; 32]) -> Keypair {
+    let seed = slh_dsa_256s_account_secret(master_seed);
+    Keypair::from_seed(SignatureScheme::SlhDsa256s, *seed.as_bytes())
+}
+
+/// Derives the wallet's stateless post-quantum account [`Keypair`] for `scheme`
+/// (`HybridSchnorr25519MlDsa65`, `HybridMlDsa87`, `SlhDsa`, or `SlhDsa256s` `0x07`).
+///
+/// Returns `None` for classical, stateful (`WotsPlusMerkle`), or multisig schemes.
+pub fn account_keypair_for_scheme(
+    master_seed: &[u8; 32],
+    scheme: SignatureScheme,
+) -> Option<Keypair> {
+    match scheme {
+        SignatureScheme::HybridSchnorr25519MlDsa65 => Some(account_keypair(master_seed)),
+        SignatureScheme::SlhDsa256s => Some(slh_dsa_256s_account_keypair(master_seed)),
+        SignatureScheme::HybridMlDsa87 => {
+            let mut derived = domain_hash_shake256_256(HYBRID87_ACCOUNT_KEY_TAG, &[master_seed]).0;
+            let kp = Keypair::from_seed(SignatureScheme::HybridMlDsa87, derived);
+            xcr_secrets::wipe_bytes(&mut derived);
+            Some(kp)
+        }
+        SignatureScheme::SlhDsa => {
+            let mut derived = domain_hash_shake256_256(SLH_DSA_ACCOUNT_KEY_TAG, &[master_seed]).0;
+            let kp = Keypair::from_seed(SignatureScheme::SlhDsa, derived);
+            xcr_secrets::wipe_bytes(&mut derived);
+            Some(kp)
+        }
+        _ => None,
+    }
+}
+
+/// Signs `message` into canonical self-contained suite-agile wire bytes
+/// (`<=` [`MAX_AGILE_SIG_BYTES`], supporting `Hybrid65`, `HybridMlDsa87`, `SlhDsa`, and
+/// `SLH-DSA-256s` `0x07` = `29,857 B`).
+pub fn sign_agile_account_message(
+    kp: &mut Keypair,
+    message: &[u8],
+) -> Result<Vec<u8>, AgileSigError> {
+    sign_agile_envelope(kp, message)
+}
+
+/// Verifies a suite-agile self-contained account signature (`Hybrid65`, `HybridMlDsa87`, `SlhDsa`,
+/// or `SLH-DSA-256s` `0x07`) against `pubkey`.
+pub fn verify_agile_account_message(
+    pubkey: &PublicKey,
+    message: &[u8],
+    sig_bytes: &[u8],
+) -> Result<(), AgileSigError> {
+    verify_agile_signature_bytes(pubkey, message, sig_bytes, None, None)
+}
+
+/// Signs a `FastTransfer` or `BatchFastTransfer` using any stateless post-quantum account
+/// [`Keypair`] (including accounts rotated to `SLH-DSA-256s` `0x07` or `HybridMlDsa87`, `[S5-E5]`).
+pub fn sign_fast_transfer_agile(
+    chain: &ChainDomain,
+    kp: &mut Keypair,
+    kind: &TransactionKind,
+) -> Result<(Hash32, Vec<u8>), AgileSigError> {
+    let tx_id = xcr_consensus::tx_signing_digest(chain, kind);
+    let sig = match kp.public_key().scheme {
+        SignatureScheme::HybridSchnorr25519MlDsa65 | SignatureScheme::HybridMlDsa87 => {
+            let first_spend = matches!(
+                kind,
+                TransactionKind::FastTransfer { nonce: 0, .. }
+                    | TransactionKind::BatchFastTransfer { nonce: 0, .. }
+            );
+            if first_spend {
+                sign_agile_envelope(kp, tx_id.as_bytes())?
+            } else {
+                kp.sign(tx_id.as_bytes()).to_bytes()
+            }
+        }
+        SignatureScheme::SlhDsa | SignatureScheme::SlhDsa256s => {
+            sign_agile_envelope(kp, tx_id.as_bytes())?
+        }
+        _ => return Err(AgileSigError::UnsupportedScheme),
+    };
+    Ok((tx_id, sig))
+}
+
+/// Binds a wallet's persistent on-chain `account_address` to its current active signature scheme
+/// and rotation generation (`[S5-E5]`).
+///
+/// Once an account rotates keys (for example to `SLH-DSA-256s` `0x07`), its on-chain address
+/// stays the hash of its *original* key rather than the new key's derived address. Callers in
+/// `xcr-wallet`, `xcr-cli`, and `xcr-console` use this descriptor so spends, vaults, and cold
+/// signing target `account_address` while signing with [`Self::signing_keypair`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RotatedAccountBinding {
+    pub account_address: Address,
+    pub active_scheme: SignatureScheme,
+    pub generation: u32,
+}
+
+impl RotatedAccountBinding {
+    /// Builds the binding from an account address and its on-chain [`KeyRecord`] (`None` before
+    /// the account has ever rotated).
+    #[inline]
+    pub const fn from_key_record(account_address: Address, record: Option<&KeyRecord>) -> Self {
+        match record {
+            Some(r) => Self {
+                account_address,
+                active_scheme: r.active_pubkey.scheme,
+                generation: r.generation,
+            },
+            None => Self {
+                account_address,
+                active_scheme: ACCOUNT_SCHEME,
+                generation: 0,
+            },
+        }
+    }
+
+    /// Derives the active signing keypair for this binding from `wallet_seed`.
+    pub fn signing_keypair(&self, wallet_seed: &[u8; 32]) -> Option<Keypair> {
+        account_keypair_for_scheme(wallet_seed, self.active_scheme)
+    }
+}
+
+/// Derives the 32-byte Year-80 / Year-150 hardened V4 stealth seed (`XCR.WALLET.STEALTH_V4_KEY.V1`)
+/// wiped on drop (`[S5-E5]`, `[S1-E04]`).
+pub fn stealth_v4_seed(wallet_seed: &[u8; 32]) -> crate::ZeroizingSeed {
+    let mut derived = domain_hash_shake256_256(STEALTH_V4_KEY_TAG, &[wallet_seed]).0;
+    let seed = crate::ZeroizingSeed::new(derived);
+    xcr_secrets::wipe_bytes(&mut derived);
+    seed
+}
+
+/// Derives the wallet's Year-80 / Year-150 hardened [`StealthKeypairV4`] defaulting to
+/// `ML-KEM-1024 + SHAKE256` with a long-term `SLH-DSA-256s` spend root (`[S5-E5]`).
+pub fn stealth_keypair_v4(wallet_seed: &[u8; 32]) -> StealthKeypairV4 {
+    let seed = stealth_v4_seed(wallet_seed);
+    StealthKeypairV4::from_seed(seed.as_bytes())
+}
+
+/// Derives the wallet's [`StealthKeypairV4`] advertising an explicit active [`KemSuiteId`]
+/// (`0x01` ML-KEM-768 or `0x03` ML-KEM-1024).
+pub fn stealth_keypair_v4_with_kem(
+    wallet_seed: &[u8; 32],
+    kem_suite: KemSuiteId,
+) -> Option<StealthKeypairV4> {
+    let seed = stealth_v4_seed(wallet_seed);
+    StealthKeypairV4::from_seed_with_kem_suite(seed.as_bytes(), kem_suite)
+}
+
+/// Derives the watch-only [`StealthViewKeyV4`] (zero spend secrets) matching
+/// [`stealth_keypair_v4`].
+pub fn stealth_view_key_v4(wallet_seed: &[u8; 32]) -> StealthViewKeyV4 {
+    stealth_keypair_v4(wallet_seed).view_key()
+}
+
+/// Sender helper: derives a Year-80 / Year-150 hardened [`StealthOutputV4`] for `recipient` using
+/// fresh OS CSPRNG entropy, returning `(output, kem_shared_secret, memo_key)` wrapped in
+/// [`crate::ZeroizingSeed`]s.
+pub fn derive_stealth_payment_v4(
+    recipient: &StealthMetaAddressV4,
+    ovk_receipt: Option<(&[u8; 32], &[u8])>,
+) -> Option<(StealthOutputV4, crate::ZeroizingSeed, crate::ZeroizingSeed)> {
+    let mut eph_seed = xcr_crypto::os_random_32();
+    let res = derive_stealth_output_v4(recipient, &eph_seed, ovk_receipt);
+    xcr_secrets::wipe_bytes(&mut eph_seed);
+    res.map(|(out, mut kem_ss, mut memo_key)| {
+        let ss_wrap = crate::ZeroizingSeed::new(kem_ss);
+        let mk_wrap = crate::ZeroizingSeed::new(memo_key);
+        xcr_secrets::wipe_bytes(&mut kem_ss);
+        xcr_secrets::wipe_bytes(&mut memo_key);
+        (out, ss_wrap, mk_wrap)
+    })
 }
 
 #[cfg(test)]
@@ -258,6 +462,74 @@ mod tests {
             id1.as_bytes(),
             &sig1,
             sig0.hybrid_key_bundle().unwrap()
+        ));
+    }
+
+    #[test]
+    fn slh_dsa_256s_account_and_stealth_v4_helpers_roundtrip_and_verify() {
+        use xcr_crypto::verify_stealth_claim;
+        use xcr_primitives::{Amount, TransactionKind};
+
+        let seed = [0x88; 32];
+        let mut slh_kp = slh_dsa_256s_account_keypair(&seed);
+        assert_eq!(slh_kp.public_key().scheme, SignatureScheme::SlhDsa256s);
+        assert_eq!(
+            account_keypair_for_scheme(&seed, SignatureScheme::SlhDsa256s)
+                .unwrap()
+                .public_key(),
+            slh_kp.public_key()
+        );
+        assert!(account_keypair_for_scheme(&seed, SignatureScheme::Ed25519).is_none());
+
+        let msg = b"year-2080 post-lattice transfer";
+        let sig_bytes = sign_agile_account_message(&mut slh_kp, msg).unwrap();
+        assert_eq!(sig_bytes.len(), SLH_DSA_256S_WIRE_SIG_BYTES);
+        assert!(sig_bytes.len() <= MAX_AGILE_SIG_BYTES);
+        verify_agile_account_message(&slh_kp.public_key(), msg, &sig_bytes).unwrap();
+        assert!(
+            verify_agile_account_message(&slh_kp.public_key(), b"tampered", &sig_bytes).is_err()
+        );
+
+        // FastTransfer agile signing under SLH-DSA-256s:
+        let kind = TransactionKind::FastTransfer {
+            from: slh_kp.address(),
+            to_stealth: Address::from_bytes([0xbb; 32]),
+            stealth_view_tag: 7,
+            amount: Amount::from_bits(500),
+            fee: Amount::from_bits(10),
+            nonce: 1,
+            commitment: Hash32::from_bytes([0xcc; 32]),
+            innocence_nullifier: None,
+        };
+        let (tx_id, tx_sig) =
+            sign_fast_transfer_agile(&crate::TEST_CHAIN, &mut slh_kp, &kind).unwrap();
+        assert_eq!(tx_sig.len(), SLH_DSA_256S_WIRE_SIG_BYTES);
+        verify_agile_account_message(&slh_kp.public_key(), tx_id.as_bytes(), &tx_sig).unwrap();
+
+        // Stealth V4 derivation, watch-only view-key scanning, and spend-bound SLH-DSA-256s claim!
+        let mut bob_v4 = stealth_keypair_v4(&[0x91; 32]);
+        let bob_meta = bob_v4.meta_address();
+        let meta_roundtrip = StealthMetaAddressV4::from_bytes(&bob_meta.to_bytes()).unwrap();
+        assert_eq!(meta_roundtrip, bob_meta);
+
+        let (output, sender_ss, sender_memo_key) =
+            derive_stealth_payment_v4(&bob_meta, None).unwrap();
+        let out_roundtrip = StealthOutputV4::from_bytes(&output.to_bytes()).unwrap();
+        assert_eq!(out_roundtrip, output);
+
+        let bob_vk = stealth_view_key_v4(&[0x91; 32]);
+        let (vk_ss, vk_memo_key) = bob_vk.scan_and_open_v4(&output).unwrap();
+        assert_eq!(&vk_ss, sender_ss.as_bytes());
+        assert_eq!(&vk_memo_key, sender_memo_key.as_bytes());
+
+        let (recv_ss, _) = bob_v4.scan_and_open_v4(&output).unwrap();
+        let claimant = slh_kp.address();
+        let claim = bob_v4.sign_claim_v4(&crate::TEST_CHAIN, &output, &claimant, &recv_ss);
+        assert!(verify_stealth_claim(
+            &crate::TEST_CHAIN,
+            &output.one_time_address,
+            &claimant,
+            &claim
         ));
     }
 }

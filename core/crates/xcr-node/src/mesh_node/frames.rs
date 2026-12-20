@@ -338,9 +338,12 @@ impl NodeState {
                 } => {
                     let now = Instant::now();
                     if self.p2p_request_budget.allow_request(src, now)
-                        && let Some(reply) =
-                            self.swarm_updater
-                                .serve_chunk(src, build_number, &target, chunk_index)
+                        && let Some(reply) = self.swarm_updater.serve_chunk_or_not_held(
+                            src,
+                            build_number,
+                            &target,
+                            chunk_index,
+                        )
                         && self.p2p_request_budget.allow_response_bytes(
                             src,
                             reply.encoded_size_hint(),
@@ -349,6 +352,37 @@ impl NodeState {
                         )
                     {
                         let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, src, &reply);
+                    }
+                }
+                P2pMessage::SwarmBitfield { bitfield } => {
+                    let _ = self.swarm_updater.ingest_peer_bitfield(src, bitfield);
+                }
+                P2pMessage::ReleaseChunkNotHeld {
+                    build_number,
+                    target,
+                    chunk_index,
+                } => {
+                    if self.swarm_updater.ingest_chunk_not_held(
+                        src,
+                        build_number,
+                        &target,
+                        chunk_index,
+                    ) {
+                        let connected: Vec<(SocketAddr, u64)> = self
+                            .sessions
+                            .iter()
+                            .filter_map(|(&addr, p)| p.hello.map(|(_, _, b)| (addr, b)))
+                            .collect();
+                        for (peer_addr, req_msg) in
+                            self.swarm_updater.poll_swarm_requests(&connected)
+                        {
+                            let _ = send_encrypted(
+                                &mut self.endpoint,
+                                &mut self.sessions,
+                                peer_addr,
+                                &req_msg,
+                            );
+                        }
                     }
                 }
                 P2pMessage::ReleaseChunkData {
@@ -414,11 +448,31 @@ impl NodeState {
                 msg @ P2pMessage::RequestBftDagBatch { .. } => {
                     return self.on_request_bft_dag_batch(src, msg);
                 }
+                msg @ P2pMessage::SyncRangeRequest { .. } => {
+                    return self.on_sync_range_request(src, msg);
+                }
+                msg @ P2pMessage::KademliaFindNode { .. } => {
+                    return self.on_kademlia_find_node(src, msg);
+                }
+                msg @ P2pMessage::KademliaFindNodeReply { .. } => {
+                    return self.on_kademlia_find_node_reply(src, msg);
+                }
+                msg @ P2pMessage::PublishPeerEndpoint { .. } => {
+                    return self.on_publish_peer_endpoint(src, msg);
+                }
+                msg @ P2pMessage::LookupPeerEndpoint { .. } => {
+                    return self.on_lookup_peer_endpoint(src, msg);
+                }
+                msg @ P2pMessage::PeerEndpointRecordReply { .. } => {
+                    return self.on_peer_endpoint_record_reply(src, msg);
+                }
+                msg @ P2pMessage::HolePunchRelay { .. } => {
+                    return self.on_hole_punch_relay(src, msg);
+                }
                 P2pMessage::FinalityCommitCompact { .. }
                 | P2pMessage::ConsensusTxOp { .. }
                 | P2pMessage::EncryptedTxEnvelope { .. }
                 | P2pMessage::CompactBlockAnnounce { .. }
-                | P2pMessage::SyncRangeRequest { .. }
                 | P2pMessage::SyncRangeResponse { .. } => {}
             }
         }

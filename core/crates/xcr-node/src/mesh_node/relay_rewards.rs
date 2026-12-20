@@ -122,12 +122,13 @@ pub(super) struct RelayBook {
     /// Observed confirmation latencies (ms) recorded during `epoch`.
     confirm_samples_ms: Vec<u64>,
     /// Maps a peer's validator address (`session.address`) -> its reward address (`rew_pk.to_address()`),
-    /// populated from `GossipShare` and `last_seal_shares` so receivers credit the peer's exact
-    /// `EdgeRelay` author address without colliding with its CPU share's `keys_named` entry.
+    /// populated from `GossipShare` and `last_seal_shares` with bounded LRU eviction (`[S3-11]`).
     peer_reward_addrs: BTreeMap<Address, Address>,
-    /// Accepted `EdgeRelay` share `(author -> author_pubkey)` in `epoch`, so `share_meta` keeps
-    /// zero-weight relay authors even when `take_peer_share` prunes zero-weight entries on CPU upgrades.
+    /// LRU access order for `peer_reward_addrs` (eliminates permanent saturation at 4,096 peers).
+    peer_reward_lru: VecDeque<Address>,
+    /// Accepted `EdgeRelay` share `(author -> author_pubkey)` in `epoch`, bounded with LRU order.
     relay_share_keys: BTreeMap<Address, PublicKey>,
+    relay_share_key_order: VecDeque<Address>,
     /// Last `receipt_root` published locally as an `EdgeRelay` share & `RelayReceiptBundle` in `epoch`.
     last_published_root: Option<Hash32>,
     /// Last time this node published/re-gossiped its local relay bundle in `epoch`.
@@ -152,7 +153,9 @@ impl RelayBook {
             outbound_ack_counts: BTreeMap::new(),
             confirm_samples_ms: Vec::new(),
             peer_reward_addrs: BTreeMap::new(),
+            peer_reward_lru: VecDeque::new(),
             relay_share_keys: BTreeMap::new(),
+            relay_share_key_order: VecDeque::new(),
             last_published_root: None,
             last_published_at: None,
             seal_bundles: BTreeMap::new(),
@@ -174,6 +177,7 @@ impl RelayBook {
         self.outbound_ack_counts.clear();
         self.confirm_samples_ms.clear();
         self.relay_share_keys.clear();
+        self.relay_share_key_order.clear();
         self.last_published_root = None;
         self.last_published_at = None;
         self.last_requested.clear();
@@ -186,26 +190,59 @@ impl RelayBook {
     ) {
         for (share, _, reward_pk) in shares {
             if !matches!(share.work, WorkProof::EdgeRelay { .. }) {
-                self.peer_reward_addrs
-                    .insert(share.author, relay_author_address(reward_pk));
+                self.note_peer_reward_addr(share.author, *reward_pk);
             }
         }
     }
 
-    /// Records a peer's validator -> reward address mapping from a verified non-relay share.
+    /// Records a peer's validator -> reward address mapping from a verified non-relay share,
+    /// using bounded LRU eviction (`4,096` cap) so the map never permanently saturates (`[S3-11]`).
     pub(super) fn note_peer_reward_addr(&mut self, author: Address, reward_pk: PublicKey) {
-        if self.peer_reward_addrs.len() >= 4_096 && !self.peer_reward_addrs.contains_key(&author) {
+        const MAX_PEER_REWARD_ADDRS: usize = 4_096;
+        let rew = relay_author_address(&reward_pk);
+        if let std::collections::btree_map::Entry::Occupied(mut e) =
+            self.peer_reward_addrs.entry(author)
+        {
+            e.insert(rew);
+            if let Some(pos) = self.peer_reward_lru.iter().position(|a| *a == author) {
+                self.peer_reward_lru.remove(pos);
+            }
+            self.peer_reward_lru.push_back(author);
             return;
         }
-        self.peer_reward_addrs
-            .insert(author, relay_author_address(&reward_pk));
+        while self.peer_reward_addrs.len() >= MAX_PEER_REWARD_ADDRS {
+            if let Some(oldest) = self.peer_reward_lru.pop_front() {
+                self.peer_reward_addrs.remove(&oldest);
+            } else if let Some(&first) = self.peer_reward_addrs.keys().next() {
+                self.peer_reward_addrs.remove(&first);
+            } else {
+                break;
+            }
+        }
+        self.peer_reward_addrs.insert(author, rew);
+        self.peer_reward_lru.push_back(author);
     }
 
-    /// Records an accepted `EdgeRelay` share's `(author, author_pubkey)` for `self.epoch`.
+    /// Records an accepted `EdgeRelay` share's `(author, author_pubkey)` for `self.epoch` with
+    /// FIFO/LRU replacement so high-volume relays are never blocked by early saturation (`[S3-11]`).
     pub(super) fn note_relay_share_key(&mut self, author: Address, author_pk: PublicKey) {
-        if self.relay_share_keys.len() < MAX_BUNDLES_PER_EPOCH {
-            self.relay_share_keys.insert(author, author_pk);
+        if let std::collections::btree_map::Entry::Occupied(mut e) =
+            self.relay_share_keys.entry(author)
+        {
+            e.insert(author_pk);
+            return;
         }
+        while self.relay_share_keys.len() >= MAX_BUNDLES_PER_EPOCH {
+            if let Some(oldest) = self.relay_share_key_order.pop_front() {
+                self.relay_share_keys.remove(&oldest);
+            } else if let Some(&first) = self.relay_share_keys.keys().next() {
+                self.relay_share_keys.remove(&first);
+            } else {
+                break;
+            }
+        }
+        self.relay_share_keys.insert(author, author_pk);
+        self.relay_share_key_order.push_back(author);
     }
 
     /// Re-inserts active `EdgeRelay` authors into `share_meta` after `take_peer_share` (which
@@ -308,7 +345,22 @@ impl RelayBook {
             return Ok(None);
         }
         if self.bundles_by_root.len() >= MAX_BUNDLES_PER_EPOCH {
-            return Err(false);
+            // Evict the bundle with the fewest receipts if this verified bundle carries strictly
+            // more receipts, preventing permanent low-volume saturation (`[S3-11]`).
+            let weakest = self
+                .bundles_by_root
+                .iter()
+                .min_by_key(|(_, recs)| recs.len())
+                .map(|(&(addr, r), recs)| ((addr, r), recs.len()));
+            match weakest {
+                Some((victim_key, victim_len)) if receipts.len() > victim_len => {
+                    self.bundles_by_root.remove(&victim_key);
+                    if self.latest_root_by_relay.get(&victim_key.0) == Some(&victim_key.1) {
+                        self.latest_root_by_relay.remove(&victim_key.0);
+                    }
+                }
+                _ => return Err(false),
+            }
         }
         self.bundles_by_root.insert((relay_node, root), receipts);
         self.latest_root_by_relay.insert(relay_node, root);
@@ -438,8 +490,45 @@ impl NodeState {
         self.seal_chain.bundles.get(receiver).cloned()
     }
 
-    /// Builds a merged map of all known receiver `HybridKeyBundle`s for receipt verification and
-    /// [`RelaySealContext`].
+    /// Collects ONLY the receiver `HybridKeyBundle`s referenced by `receipts` (avoiding `O(|all
+    /// validators|)` whole-map `validator_bundles.clone()` on every incoming bundle, `[S2-HIGH-2]`).
+    fn receiver_bundles_for_receipts(
+        &self,
+        receipts: &[SignedRelayReceipt],
+    ) -> BTreeMap<Address, HybridKeyBundle> {
+        let mut out = BTreeMap::new();
+        for r in receipts {
+            if !out.contains_key(&r.receiver_node)
+                && let Some(bundle) = self.lookup_receiver_bundle(&r.receiver_node)
+            {
+                out.insert(r.receiver_node, bundle);
+            }
+        }
+        out
+    }
+
+    /// Collects ONLY the receiver `HybridKeyBundle`s needed by `commitments` for
+    /// [`RelaySealContext`], eliminating full `validator_bundles` cloning (`[S2-HIGH-2]`).
+    fn receiver_bundles_for_commitments(
+        &self,
+        commitments: &[(Address, u32, Hash32)],
+    ) -> BTreeMap<Address, HybridKeyBundle> {
+        let mut out = BTreeMap::new();
+        for &(relay_node, _, receipt_root) in commitments {
+            if let Some(receipts) = self.relay_book.bundle_for(relay_node, receipt_root) {
+                for r in receipts {
+                    if !out.contains_key(&r.receiver_node)
+                        && let Some(bundle) = self.lookup_receiver_bundle(&r.receiver_node)
+                    {
+                        out.insert(r.receiver_node, bundle);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Builds a merged map of all known receiver `HybridKeyBundle`s.
     pub(super) fn known_receiver_bundles(&self) -> BTreeMap<Address, HybridKeyBundle> {
         let mut out = self.validator_bundles.clone();
         for (addr, bundle) in &self.seal_chain.bundles {
@@ -583,7 +672,7 @@ impl NodeState {
         {
             return Ok(Flow::Continue);
         }
-        let bundles = self.known_receiver_bundles();
+        let bundles = self.receiver_bundles_for_receipts(&receipts);
         match self.relay_book.ingest_verified_bundle(
             &self.chain,
             epoch,
@@ -700,13 +789,13 @@ impl NodeState {
         if self.relay_book.pending_bundles.is_empty() || !self.edge_relay_rewards_active() {
             return;
         }
-        let bundles = self.known_receiver_bundles();
         let pending = std::mem::take(&mut self.relay_book.pending_bundles);
         let mut still_pending = VecDeque::new();
         for (epoch, relay_node, receipts) in pending {
             if epoch != self.active_epoch {
                 continue;
             }
+            let bundles = self.receiver_bundles_for_receipts(&receipts);
             match self.relay_book.ingest_verified_bundle(
                 &self.chain,
                 epoch,
@@ -1003,7 +1092,8 @@ impl NodeState {
         reserves: &SealReserves,
     ) -> Option<RelaySealContext> {
         let active = self.rules.rules_at(epoch).edge_relay_rewards;
-        let receiver_bundles = self.known_receiver_bundles();
+        let commitments = verified.dag.edge_relay_commitments();
+        let receiver_bundles = self.receiver_bundles_for_commitments(&commitments);
         let ctx = build_relay_seal_context(
             active,
             self.chain,
@@ -1388,6 +1478,7 @@ mod tests {
 
         let place = seal_agreement::SealPlace {
             chain,
+            shard_id: 0,
             rules: &rules,
             epoch,
             epoch_seed: seed,

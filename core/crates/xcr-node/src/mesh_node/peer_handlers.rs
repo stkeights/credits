@@ -227,6 +227,9 @@ impl NodeState {
         if protected {
             self.endpoint.set_peer_protected(src, true);
         }
+        if is_committee_member {
+            self.endpoint.set_peer_committee(src, true);
+        }
         self.dial_failures.remove(&src);
 
         // One identity, one socket: drop the previous ones now that this one is in the table.
@@ -281,11 +284,18 @@ impl NodeState {
     /// Exchange LAN/DHT peers and re-gossip this epoch's shares every second.
     pub(super) fn gossip_peers(&mut self) -> io::Result<()> {
         if self.last_peer_gossip.elapsed() >= Duration::from_millis(1_000) {
-            if let Some(ref lan) = self.lan_beacon {
-                let _ = lan.send_beacon();
-                // The beacon MAC is an unkeyed hash and the beacon path has no per-node
-                // key, so the port in the frame is not a dial target. Drain the socket only.
-                let _ = lan.poll_discovered_peers();
+            let now_unix = current_unix_secs();
+            let discovered_lan: Vec<SocketAddr> = if let Some(ref lan) = self.lan_beacon {
+                let _ = lan.send_signed_beacon(self.identity.validator_keypair_mut(), now_unix);
+                lan.poll_verified_lan_peers(now_unix)
+                    .into_iter()
+                    .map(|desc| desc.socket_addr)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if !discovered_lan.is_empty() {
+                self.absorb_resolved_seeds(&discovered_lan);
             }
             if !self.sessions.is_empty() {
                 self.last_peer_gossip = Instant::now();
@@ -379,14 +389,21 @@ impl NodeState {
         Ok(())
     }
 
-    /// A handshake packet: start, answer or complete an encrypted session.
+    /// A handshake packet: start, answer or complete an encrypted session (backwards-compatible
+    /// V3 AND post-lattice agile V4 `SLH-DSA-256s` + versioned KEMs, `[E-04]`).
     pub(super) fn on_handshake(&mut self, src: SocketAddr, frame: WireFrame) -> io::Result<Flow> {
         {
-            let Some(hs) = P2pHandshakePacket::decode(&frame.payload) else {
+            let Some(neg) = xcr_p2p::NegotiatedHandshakePacket::decode(&frame.payload) else {
                 // The 53-byte probe is not a handshake flight. It carries no
                 // return-routability cookie, so it does not authorize dialing `src`.
                 self.remember_probe_source(src, &frame.payload);
                 return Ok(Flow::Continue);
+            };
+            let hs = match neg {
+                xcr_p2p::NegotiatedHandshakePacket::V3(hs) => hs,
+                xcr_p2p::NegotiatedHandshakePacket::V4(v4) => {
+                    return self.on_handshake_v4(src, v4);
+                }
             };
             match hs {
                 P2pHandshakePacket::HolePunchProbe { .. } => {
@@ -540,6 +557,79 @@ impl NodeState {
         Ok(Flow::Continue)
     }
 
+    /// Handles agile Handshake V4 (`SLH-DSA-256s` + versioned KEMs `ML-KEM-768`/`ML-KEM-1024`,
+    /// `[E-04]`) on the same `ChannelTag::P2pHandshake` wire channel alongside V3.
+    fn on_handshake_v4(
+        &mut self,
+        src: SocketAddr,
+        pkt: xcr_p2p::HandshakePacketV4,
+    ) -> io::Result<Flow> {
+        let agile_local = xcr_crypto::AgilePeerIdentity::from_peer_identity(&self.identity);
+        match pkt {
+            xcr_p2p::HandshakePacketV4::Init { cookie, init } => {
+                if !self.endpoint.verify_cookie(src, &cookie) {
+                    return Ok(Flow::Continue);
+                }
+                self.handshake_counter = self.handshake_counter.wrapping_add(1);
+                let ent = domain_hash(
+                    "XCR.MESH.HS_RESP.V1",
+                    &[
+                        &self.handshake_counter.to_le_bytes(),
+                        &xcr_crypto::os_random_32(),
+                    ],
+                )
+                .0;
+                if let Some(resp) = self.inbound_handshakes.on_init_v4(
+                    &agile_local,
+                    src,
+                    &init,
+                    &ent,
+                    Instant::now(),
+                ) {
+                    let payload = xcr_p2p::HandshakePacketV4::Resp(resp).encode();
+                    let _ = self
+                        .endpoint
+                        .send_1rtt_raw(src, ChannelTag::P2pHandshake, &payload);
+                }
+            }
+            xcr_p2p::HandshakePacketV4::InitiatorAuth(auth) => {
+                if let Some((cipher, reply, remote)) =
+                    self.inbound_handshakes
+                        .on_auth_v4(&agile_local, src, &auth, Instant::now())
+                {
+                    let remote_addr = remote.address();
+                    if remote_addr != self.local_address {
+                        self.pending_handshakes.remove(&src);
+                        let peer = EstablishedPeer {
+                            address: remote_addr,
+                            static_x25519: remote.static_pub,
+                            cipher,
+                            last_heard: Instant::now(),
+                            hello: None,
+                            hello_sent: false,
+                            hello_sent_at: Instant::now(),
+                            since: Instant::now(),
+                            outbound: false,
+                        };
+                        if self.admit_established_session(src, peer) {
+                            self.record_peer_seen(remote_addr, Instant::now());
+                            self.bundle_sent_to.remove(&src);
+                            let reply_payload =
+                                xcr_p2p::HandshakePacketV4::ResponderAuth(reply).encode();
+                            let _ = self.endpoint.send_1rtt_raw(
+                                src,
+                                ChannelTag::P2pHandshake,
+                                &reply_payload,
+                            );
+                        }
+                    }
+                }
+            }
+            xcr_p2p::HandshakePacketV4::Resp(_) | xcr_p2p::HandshakePacketV4::ResponderAuth(_) => {}
+        }
+        Ok(Flow::Continue)
+    }
+
     /// Sends our `Hello` on the session with `src`, once per session.
     pub(super) fn send_hello(&mut self, src: SocketAddr) {
         let Some(peer) = self.sessions.get_mut(&src) else {
@@ -624,6 +714,21 @@ impl NodeState {
         }
         // Same network and run: now it may be found, dialled again and synced from.
         let descriptor = PeerDescriptor::new(peer.address, peer.static_x25519, src);
+        let inbound_public = !peer.outbound && xcr_p2p::is_public_ip(&src.ip());
+        if inbound_public {
+            self.nat_detector.record_inbound_reachability(true);
+        }
+        let _ = self.eclipse_pool.mark_tried(src);
+        let peer_topo = if xcr_p2p::is_public_ip(&src.ip()) {
+            xcr_p2p::NatTopology::PublicDirect(src)
+        } else {
+            xcr_p2p::NatTopology::EndpointIndependentCone {
+                local_bind: src,
+                external_mapped: src,
+            }
+        };
+        self.hole_punch_relay
+            .register_peer(descriptor.clone(), peer_topo);
         let dht_addrs: Vec<SocketAddr> = self
             .dht
             .all_peers()
@@ -644,6 +749,16 @@ impl NodeState {
         self.dial_failures.remove(&src);
         self.send_hello(src);
         if first {
+            // Advertise our verified 32 KiB release swarm bitfields (`[S3-10]`, CW4b) so peers
+            // immediately know which chunks we can seed without round-trip probing.
+            for bitfield in self.swarm_updater.local_swarm_bitfields() {
+                let _ = send_encrypted(
+                    &mut self.endpoint,
+                    &mut self.sessions,
+                    src,
+                    &P2pMessage::SwarmBitfield { bitfield },
+                );
+            }
             // Reliably send our hybrid validator key bundle after `Hello` so jitter reordering
             // before `Hello` can never drop a committee member's bundle (`frames.rs` ignores
             // non-`Hello` frames until `Hello` arrives, leaving `ReliableGossip` unacked to retry).
@@ -908,6 +1023,522 @@ impl NodeState {
             let _ = self.endpoint.send_hole_punch_probe(addr, &probe_payload);
         }
         Ok(Flow::Continue)
+    }
+
+    /// Handles an inbound iterative Kademlia `FIND_NODE` RPC (`[S3-02]`, `[S3-09]`).
+    pub(super) fn on_kademlia_find_node(
+        &mut self,
+        src: SocketAddr,
+        msg: P2pMessage,
+    ) -> io::Result<Flow> {
+        let P2pMessage::KademliaFindNode {
+            query_id,
+            target,
+            max_results,
+        } = msg
+        else {
+            unreachable!("dispatched by message type")
+        };
+        let now = Instant::now();
+        if !self.p2p_request_budget.allow_request(src, now) {
+            return Ok(Flow::Continue);
+        }
+        let reply =
+            xcr_p2p::PeerEndpointStore::handle_find_node(query_id, target, max_results, &self.dht);
+        if self
+            .p2p_request_budget
+            .allow_response_bytes(src, reply.encoded_size_hint(), false, now)
+        {
+            let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, src, &reply);
+        }
+        Ok(Flow::Continue)
+    }
+
+    /// Handles an inbound `KademliaFindNodeReply`, advancing iterative `alpha = 3` Kademlia
+    /// lookups and admitting routable peers into candidate discovery (`[S3-02]`, `[S3-09]`).
+    pub(super) fn on_kademlia_find_node_reply(
+        &mut self,
+        src: SocketAddr,
+        msg: P2pMessage,
+    ) -> io::Result<Flow> {
+        let P2pMessage::KademliaFindNodeReply {
+            query_id,
+            closest_peers,
+            ..
+        } = msg
+        else {
+            unreachable!("dispatched by message type")
+        };
+        let Some(responder) = self.sessions.get(&src).map(|p| p.address) else {
+            return Ok(Flow::Continue);
+        };
+        let now = Instant::now();
+        for peer_desc in &closest_peers {
+            self.consider_kademlia_peer_candidate(src, peer_desc.socket_addr, false);
+        }
+        let (next_rpcs, _done) =
+            self.kademlia_driver
+                .on_find_node_reply(query_id, responder, closest_peers, now);
+        self.dispatch_kademlia_rpcs(next_rpcs);
+        Ok(Flow::Continue)
+    }
+
+    /// Stores a cryptographically signed [`PeerEndpointRecord`] published to the local Kademlia
+    /// DHT (`[S3-02]`, `[S3-09]`).
+    pub(super) fn on_publish_peer_endpoint(
+        &mut self,
+        src: SocketAddr,
+        msg: P2pMessage,
+    ) -> io::Result<Flow> {
+        let P2pMessage::PublishPeerEndpoint { record } = msg else {
+            unreachable!("dispatched by message type")
+        };
+        let now = Instant::now();
+        if !self.p2p_request_budget.allow_request(src, now) {
+            return Ok(Flow::Continue);
+        }
+        let target_addr = record.address;
+        if self.endpoint_store.put(record.clone(), now) {
+            // If this record belongs to an active committee member, immediately prioritize dialing
+            // its verified direct endpoint for committee full-mesh convergence (`[S3-02]`).
+            if self
+                .committee
+                .as_ref()
+                .is_some_and(|c| c.get_member(&target_addr).is_some())
+            {
+                self.committee_endpoints.insert(target_addr, record.clone());
+                self.dial_committee_endpoint_record(&record);
+            }
+        }
+        Ok(Flow::Continue)
+    }
+
+    /// Answers an inbound `LookupPeerEndpoint` Kademlia DHT query (`[S3-02]`).
+    pub(super) fn on_lookup_peer_endpoint(
+        &mut self,
+        src: SocketAddr,
+        msg: P2pMessage,
+    ) -> io::Result<Flow> {
+        let P2pMessage::LookupPeerEndpoint { query_id, target } = msg else {
+            unreachable!("dispatched by message type")
+        };
+        let now = Instant::now();
+        if !self.p2p_request_budget.allow_request(src, now) {
+            return Ok(Flow::Continue);
+        }
+        let reply = self
+            .endpoint_store
+            .handle_lookup(query_id, target, &self.dht, now);
+        if self
+            .p2p_request_budget
+            .allow_response_bytes(src, reply.encoded_size_hint(), false, now)
+        {
+            let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, src, &reply);
+        }
+        Ok(Flow::Continue)
+    }
+
+    /// Processes an inbound `PeerEndpointRecordReply`, advancing iterative lookup or dialing a
+    /// resolved committee member directly into priority committee slots (`[S3-02]`).
+    pub(super) fn on_peer_endpoint_record_reply(
+        &mut self,
+        src: SocketAddr,
+        msg: P2pMessage,
+    ) -> io::Result<Flow> {
+        let P2pMessage::PeerEndpointRecordReply {
+            query_id,
+            record,
+            closer_peers,
+            ..
+        } = msg
+        else {
+            unreachable!("dispatched by message type")
+        };
+        let Some(responder) = self.sessions.get(&src).map(|p| p.address) else {
+            return Ok(Flow::Continue);
+        };
+        let now = Instant::now();
+        for peer_desc in &closer_peers {
+            self.consider_kademlia_peer_candidate(src, peer_desc.socket_addr, false);
+        }
+        let (next_rpcs, done) = self.kademlia_driver.on_endpoint_record_reply(
+            query_id,
+            responder,
+            record,
+            closer_peers,
+            now,
+        );
+        self.dispatch_kademlia_rpcs(next_rpcs);
+        if let Some(res) = done
+            && let Some(rec) = res.endpoint_record
+        {
+            self.endpoint_store.put(rec.clone(), now);
+            if self
+                .committee
+                .as_ref()
+                .is_some_and(|c| c.get_member(&rec.address).is_some())
+            {
+                self.committee_endpoints.insert(rec.address, rec.clone());
+                self.dial_committee_endpoint_record(&rec);
+            }
+        }
+        Ok(Flow::Continue)
+    }
+
+    /// Processes an inbound `P2pMessage::HolePunchRelay` (`[S3-09]`, `[S3-10]`): either acts as
+    /// rendezvous/circuit-relay coordinator when `target != self.local_address`, or executes a
+    /// received coordinated hole-punch plan / handles circuit-relayed payload when addressed to us.
+    pub(super) fn on_hole_punch_relay(
+        &mut self,
+        src: SocketAddr,
+        msg: P2pMessage,
+    ) -> io::Result<Flow> {
+        let now = Instant::now();
+        if !self.p2p_request_budget.allow_request(src, now) {
+            return Ok(Flow::Continue);
+        }
+        let Some(sender_addr) = self.sessions.get(&src).map(|p| p.address) else {
+            return Ok(Flow::Continue);
+        };
+        if let P2pMessage::HolePunchRelay {
+            target,
+            is_circuit_data,
+            ref payload,
+            ..
+        } = msg
+            && target == self.local_address
+        {
+            if !is_circuit_data && let Some(plan) = HolePunchPlan::decode(payload) {
+                let canon_target = xcr_p2p::canonical_peer_addr(plan.target_external_addr);
+                if self.endpoint.can_dial(&canon_target) {
+                    self.pending_hole_punch_plans
+                        .insert(canon_target, (plan, now));
+                    let _ = plan.execute_punch(&mut self.endpoint, &self.local_address);
+                }
+            }
+            return Ok(Flow::Continue);
+        }
+
+        match self
+            .hole_punch_relay
+            .handle_relay_message(sender_addr, src, &msg, now)
+        {
+            xcr_p2p::RelayForwardAction::HolePunchCoordinate {
+                to_initiator: (init_sock, init_msg),
+                to_target: (targ_sock, targ_msg),
+            } => {
+                let total = init_msg
+                    .encoded_size_hint()
+                    .saturating_add(targ_msg.encoded_size_hint());
+                if self
+                    .p2p_request_budget
+                    .allow_response_bytes(src, total, false, now)
+                {
+                    let _ = send_encrypted(
+                        &mut self.endpoint,
+                        &mut self.sessions,
+                        init_sock,
+                        &init_msg,
+                    );
+                    let _ = send_encrypted(
+                        &mut self.endpoint,
+                        &mut self.sessions,
+                        targ_sock,
+                        &targ_msg,
+                    );
+                }
+            }
+            xcr_p2p::RelayForwardAction::ForwardCircuitData { to_addr, message } => {
+                if self.p2p_request_budget.allow_response_bytes(
+                    src,
+                    message.encoded_size_hint(),
+                    false,
+                    now,
+                ) {
+                    let _ =
+                        send_encrypted(&mut self.endpoint, &mut self.sessions, to_addr, &message);
+                }
+            }
+            xcr_p2p::RelayForwardAction::Denied(_) => {}
+        }
+        Ok(Flow::Continue)
+    }
+
+    fn consider_kademlia_peer_candidate(
+        &mut self,
+        src: SocketAddr,
+        candidate: SocketAddr,
+        is_committee: bool,
+    ) {
+        let canon = xcr_p2p::canonical_peer_addr(candidate);
+        if canon == self.actual_bind || !self.endpoint.can_dial(&canon) {
+            return;
+        }
+        let ssrf_safe = self.cfg.network == NetworkProfile::LocalDevnet
+            || ((!canon.ip().is_loopback() || src.ip().is_loopback())
+                && (!xcr_p2p::is_public_ip(&src.ip()) || xcr_p2p::is_public_ip(&canon.ip())));
+        if !ssrf_safe {
+            return;
+        }
+        if (is_committee || self.known_targets.len() < MAX_KNOWN_TARGETS)
+            && (is_committee
+                || (peer_subnet_admission_allowed(
+                    canon,
+                    &self.known_targets,
+                    &self.cfg.seed_peers,
+                ) && peer_subnet_admission_allowed(
+                    canon,
+                    self.sessions.keys(),
+                    &self.cfg.seed_peers,
+                )))
+        {
+            self.known_targets.insert(canon);
+        }
+    }
+
+    fn dispatch_kademlia_rpcs(&mut self, rpcs: Vec<xcr_p2p::OutboundKademliaRpc>) {
+        for rpc in rpcs {
+            let sock = xcr_p2p::canonical_peer_addr(rpc.to_peer.socket_addr);
+            if self.sessions.get(&sock).is_some_and(|p| p.hello.is_some()) {
+                let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, sock, &rpc.message);
+            } else if sock != self.actual_bind
+                && self.endpoint.can_dial(&sock)
+                && self.known_targets.len() < MAX_KNOWN_TARGETS
+            {
+                self.known_targets.insert(sock);
+            }
+        }
+    }
+
+    /// Dials a verified committee member's signed [`PeerEndpointRecord`] directly into
+    /// priority-protected committee slots (`[S3-02]`).
+    fn dial_committee_endpoint_record(&mut self, record: &xcr_p2p::PeerEndpointRecord) {
+        if record.address == self.local_address {
+            return;
+        }
+        if self
+            .sessions
+            .values()
+            .any(|p| p.address == record.address && p.hello.is_some())
+        {
+            return;
+        }
+        for &raw_addr in &record.direct_addrs {
+            let addr = xcr_p2p::canonical_peer_addr(raw_addr);
+            if addr == self.actual_bind || !self.endpoint.can_dial(&addr) {
+                continue;
+            }
+            self.endpoint.set_peer_committee(addr, true);
+            self.known_targets.insert(addr);
+            if !self.sessions.contains_key(&addr) && !self.pending_handshakes.contains_key(&addr) {
+                let _ = initiate_handshake(
+                    &mut self.endpoint,
+                    &self.identity,
+                    self.inbound_handshakes.network_id(),
+                    addr,
+                    &mut self.pending_handshakes,
+                    &mut self.handshake_counter,
+                );
+            }
+            break;
+        }
+    }
+
+    /// Publishes this node's signed [`PeerEndpointRecord`] when on the active committee (or every
+    /// 60s), resolves missing committee member endpoints via iterative XCR Kademlia, prunes stale
+    /// K-buckets, and refreshes committee priority queues (`[S3-02]`, `[S3-09]`, `[S3-14]`).
+    pub(super) fn tend_committee_kademlia_mesh(&mut self) {
+        let now = Instant::now();
+        // 1. Poll iterative Kademlia query timeouts & prune unresponsive peers from K-buckets.
+        let (retry_rpcs, finished) = self.kademlia_driver.poll_timeouts(now, &mut self.dht);
+        self.dispatch_kademlia_rpcs(retry_rpcs);
+        for res in finished {
+            if let Some(rec) = res.endpoint_record {
+                self.endpoint_store.put(rec.clone(), now);
+                if self
+                    .committee
+                    .as_ref()
+                    .is_some_and(|c| c.get_member(&rec.address).is_some())
+                {
+                    self.committee_endpoints.insert(rec.address, rec.clone());
+                    self.dial_committee_endpoint_record(&rec);
+                }
+            }
+        }
+        let _ = self.dht.prune_if_due(
+            now,
+            &mut self.last_kademlia_prune,
+            xcr_p2p::K_BUCKET_PRUNE_INTERVAL,
+        );
+        self.endpoint_store.prune_expired(now);
+
+        if self.sessions.is_empty() {
+            return;
+        }
+
+        // 2. Periodically publish our signed `PeerEndpointRecord` so committee peers find us in
+        // O(log N) Kademlia hops.
+        let am_committee = self
+            .committee
+            .as_ref()
+            .is_some_and(|c| c.get_member(&self.local_address).is_some());
+        let publish_interval = if am_committee {
+            Duration::from_secs(15)
+        } else {
+            Duration::from_secs(60)
+        };
+        let publish_due = self
+            .last_endpoint_publish
+            .is_none_or(|t| now.saturating_duration_since(t) >= publish_interval);
+        if publish_due {
+            let mut direct_addrs = Vec::new();
+            let (nat_kind, ext_opt) = match self.nat_detector.classify() {
+                xcr_p2p::NatTopology::PublicDirect(a) => (1u8, Some(a)),
+                xcr_p2p::NatTopology::EndpointIndependentCone {
+                    external_mapped, ..
+                } => (2u8, Some(external_mapped)),
+                xcr_p2p::NatTopology::SymmetricNatRelayRequired { .. } => (3u8, None),
+                xcr_p2p::NatTopology::Unknown => (0u8, None),
+            };
+            if let Some(ext) = ext_opt {
+                let canon = xcr_p2p::canonical_peer_addr(ext);
+                if canon.port() != 0 {
+                    direct_addrs.push(canon);
+                }
+            }
+            if direct_addrs.is_empty() && self.actual_bind.port() != 0 {
+                let canon = xcr_p2p::canonical_peer_addr(self.actual_bind);
+                if self.cfg.network == NetworkProfile::LocalDevnet
+                    || xcr_p2p::is_public_ip(&canon.ip())
+                {
+                    direct_addrs.push(canon);
+                }
+            }
+            let relay_peers: Vec<Address> = self
+                .sessions
+                .iter()
+                .filter(|(sock, p)| {
+                    p.hello.is_some()
+                        && (self.cfg.network == NetworkProfile::LocalDevnet
+                            || xcr_p2p::is_public_ip(&sock.ip()))
+                })
+                .map(|(_, p)| p.address)
+                .take(xcr_wire_protocol::p2p::MAX_PEER_ENDPOINT_RELAYS)
+                .collect();
+            if !direct_addrs.is_empty() || !relay_peers.is_empty() {
+                self.endpoint_publish_seq = self.endpoint_publish_seq.saturating_add(1);
+                let mut record = xcr_p2p::PeerEndpointRecord {
+                    address: self.local_address,
+                    epoch: self.active_epoch,
+                    seq: self.endpoint_publish_seq,
+                    nat_kind,
+                    direct_addrs,
+                    relay_peers,
+                    public_key: self.local_val_pk,
+                    signature: Vec::new(),
+                };
+                if record.sign(self.identity.validator_keypair_mut()) {
+                    self.last_endpoint_publish = Some(now);
+                    self.endpoint_store.put(record.clone(), now);
+                    let targets: Vec<SocketAddr> = self
+                        .dht
+                        .closest_peers(&self.local_address, 8)
+                        .into_iter()
+                        .map(|d| d.socket_addr)
+                        .filter(|s| self.sessions.get(s).is_some_and(|p| p.hello.is_some()))
+                        .collect();
+                    let msg = P2pMessage::PublishPeerEndpoint { record };
+                    if targets.is_empty() {
+                        let fallback: Vec<SocketAddr> = self
+                            .sessions
+                            .iter()
+                            .filter(|(_, p)| p.hello.is_some())
+                            .map(|(&s, _)| s)
+                            .take(4)
+                            .collect();
+                        broadcast_encrypted_to_targets(
+                            &mut self.endpoint,
+                            &mut self.sessions,
+                            &fallback,
+                            &msg,
+                        );
+                    } else {
+                        broadcast_encrypted_to_targets(
+                            &mut self.endpoint,
+                            &mut self.sessions,
+                            &targets,
+                            &msg,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. Look up & dial missing committee members every 2s via Kademlia `LookupPeerEndpoint`
+        // so active committee members converge to a full-mesh directly on priority slots (`[S3-02]`).
+        if now.saturating_duration_since(self.last_committee_lookup) >= Duration::from_secs(2) {
+            self.last_committee_lookup = now;
+            self.sync_committee_transport_priority();
+            let missing_members: Vec<Address> = self
+                .committee
+                .as_ref()
+                .map(|c| {
+                    c.members()
+                        .iter()
+                        .map(|m| m.address)
+                        .filter(|addr| {
+                            *addr != self.local_address
+                                && !self
+                                    .sessions
+                                    .values()
+                                    .any(|p| p.address == *addr && p.hello.is_some())
+                        })
+                        .take(4)
+                        .collect()
+                })
+                .unwrap_or_default();
+            for member in missing_members {
+                if let Some(rec) = self.endpoint_store.get(&member, now).cloned() {
+                    self.committee_endpoints.insert(member, rec.clone());
+                    self.dial_committee_endpoint_record(&rec);
+                    continue;
+                }
+                let mut seeds = self.dht.closest_peers(&member, xcr_p2p::KADEMLIA_K);
+                if seeds.is_empty() {
+                    seeds = self
+                        .sessions
+                        .iter()
+                        .filter(|(_, p)| p.hello.is_some())
+                        .map(|(&sock, p)| PeerDescriptor::new(p.address, p.static_x25519, sock))
+                        .take(xcr_p2p::KADEMLIA_ALPHA)
+                        .collect();
+                }
+                let (_qid, rpcs) = self
+                    .kademlia_driver
+                    .start_lookup_endpoint(member, seeds, now);
+                self.dispatch_kademlia_rpcs(rpcs);
+            }
+
+            // Refresh at most 1 stale Kademlia routing bucket per maintenance cycle (`[S3-09]`).
+            let stale_buckets = self.dht.stale_buckets_to_refresh(
+                now,
+                &self.kademlia_bucket_refreshed,
+                xcr_p2p::K_BUCKET_REFRESH_INTERVAL,
+            );
+            if let Some(&bucket_idx) = stale_buckets.first() {
+                self.kademlia_bucket_refreshed[bucket_idx] = Some(now);
+                let mut target_bytes = self.local_address.0;
+                let byte_pos = bucket_idx / 8;
+                let bit_pos = 7 - (bucket_idx % 8);
+                if byte_pos < 32 {
+                    target_bytes[byte_pos] ^= 1u8 << bit_pos;
+                }
+                let target = Address::from_bytes(target_bytes);
+                let seeds = self.dht.closest_peers(&target, xcr_p2p::KADEMLIA_K);
+                let (_qid, rpcs) = self.kademlia_driver.start_find_node(target, seeds, now);
+                self.dispatch_kademlia_rpcs(rpcs);
+            }
+        }
     }
 }
 

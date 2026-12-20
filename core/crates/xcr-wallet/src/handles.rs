@@ -232,6 +232,12 @@ pub struct HandlePinRecord {
     pub owner_since_epoch: u64,
 }
 
+const HANDLE_PINS_SEG_DOMAIN: &str = "XCR.WALLET.HANDLE_PINS.SEG.V1";
+
+/// Maximum in-memory TOFU handle pins retained in `SEED_HANDLE_PINS` before deterministic LRU
+/// eviction (`[S5-H4]`).
+pub const MAX_SEED_HANDLE_PINS: usize = 4_096;
+
 /// Returns the `<wallet>.handlepins` sidecar path beside `wallet_path`.
 pub fn handle_pins_path(wallet_path: &Path) -> PathBuf {
     let mut name = wallet_path.as_os_str().to_owned();
@@ -239,9 +245,77 @@ pub fn handle_pins_path(wallet_path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Loads all recorded `@handle.xcr` TOFU pins from `<wallet>.handlepins`.
-pub fn load_handle_pins(wallet_path: &Path) -> io::Result<Vec<HandlePinRecord>> {
-    let raw = match xcr_sdk::owner_only::read_owner_only_file(&handle_pins_path(wallet_path)) {
+fn open_handle_pins_store(wallet_path: &Path) -> io::Result<xcr_sdk::SegmentedOwnerOnlyStore> {
+    let cfg = xcr_sdk::SegmentedStoreConfig {
+        domain: HANDLE_PINS_SEG_DOMAIN.to_owned(),
+        ..xcr_sdk::SegmentedStoreConfig::default()
+    };
+    xcr_sdk::SegmentedOwnerOnlyStore::open_with_config(handle_pins_path(wallet_path), cfg)
+}
+
+fn parse_handle_pin_line(
+    raw_line: &str,
+    line_no: usize,
+    active_net: &str,
+) -> io::Result<Option<HandlePinRecord>> {
+    let line = raw_line.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return Ok(None);
+    }
+    let cols: Vec<&str> = line.split('\t').collect();
+    let (net, norm, meta_id_hex, owner_hex, epoch_str) = match cols.as_slice() {
+        [net, norm, mid, own, ep] => (*net, *norm, *mid, *own, *ep),
+        [norm, mid, own, ep] => (active_net, *norm, *mid, *own, *ep),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "malformed <wallet>.handlepins entry on line {}",
+                    line_no + 1
+                ),
+            ));
+        }
+    };
+    let Some(canon) = normalize_xcr_handle(norm) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid handle `{norm}` in <wallet>.handlepins"),
+        ));
+    };
+    if meta_id_hex.len() != 64
+        || !meta_id_hex.bytes().all(|b| b.is_ascii_hexdigit())
+        || owner_hex.len() != 64
+        || !owner_hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid hex digest for `@{canon}.xcr` in <wallet>.handlepins"),
+        ));
+    }
+    let owner_since_epoch = epoch_str.parse::<u64>().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid epoch `{epoch_str}` in <wallet>.handlepins"),
+        )
+    })?;
+    Ok(Some(HandlePinRecord {
+        network: net.to_ascii_lowercase(),
+        normalized_name: canon,
+        stealth_meta_id_hex: meta_id_hex.to_ascii_lowercase(),
+        owner_hex: owner_hex.to_ascii_lowercase(),
+        owner_since_epoch,
+    }))
+}
+
+fn format_handle_pin_record(p: &HandlePinRecord) -> String {
+    format!(
+        "{}\t{}\t{}\t{}\t{}",
+        p.network, p.normalized_name, p.stealth_meta_id_hex, p.owner_hex, p.owner_since_epoch
+    )
+}
+
+fn load_legacy_handle_pins(path: &Path) -> io::Result<Vec<HandlePinRecord>> {
+    let raw = match xcr_sdk::owner_only::read_owner_only_file(path) {
         Ok(b) => b,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
@@ -255,78 +329,73 @@ pub fn load_handle_pins(wallet_path: &Path) -> io::Result<Vec<HandlePinRecord>> 
     let active_net = network_file_name(cli_network());
     let mut pins = Vec::new();
     for (line_no, raw_line) in text.lines().enumerate() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
+        if let Some(rec) = parse_handle_pin_line(raw_line, line_no, active_net)? {
+            pins.push(rec);
         }
-        let cols: Vec<&str> = line.split('\t').collect();
-        let (net, norm, meta_id_hex, owner_hex, epoch_str) = match cols.as_slice() {
-            [net, norm, mid, own, ep] => (*net, *norm, *mid, *own, *ep),
-            [norm, mid, own, ep] => (active_net, *norm, *mid, *own, *ep),
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "malformed <wallet>.handlepins entry on line {}",
-                        line_no + 1
-                    ),
-                ));
-            }
-        };
-        let Some(canon) = normalize_xcr_handle(norm) else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("invalid handle `{norm}` in <wallet>.handlepins"),
-            ));
-        };
-        if meta_id_hex.len() != 64
-            || !meta_id_hex.bytes().all(|b| b.is_ascii_hexdigit())
-            || owner_hex.len() != 64
-            || !owner_hex.bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("invalid hex digest for `@{canon}.xcr` in <wallet>.handlepins"),
-            ));
-        }
-        let owner_since_epoch = epoch_str.parse::<u64>().map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("invalid epoch `{epoch_str}` in <wallet>.handlepins"),
-            )
-        })?;
-        pins.push(HandlePinRecord {
-            network: net.to_ascii_lowercase(),
-            normalized_name: canon,
-            stealth_meta_id_hex: meta_id_hex.to_ascii_lowercase(),
-            owner_hex: owner_hex.to_ascii_lowercase(),
-            owner_since_epoch,
-        });
     }
     Ok(pins)
 }
 
-fn save_handle_pins(wallet_path: &Path, pins: &[HandlePinRecord]) -> io::Result<()> {
-    let mut out = String::with_capacity(pins.len() * 160);
-    for p in pins {
-        out.push_str(&p.network);
-        out.push('\t');
-        out.push_str(&p.normalized_name);
-        out.push('\t');
-        out.push_str(&p.stealth_meta_id_hex);
-        out.push('\t');
-        out.push_str(&p.owner_hex);
-        out.push('\t');
-        out.push_str(&p.owner_since_epoch.to_string());
-        out.push('\n');
+/// Loads all recorded `@handle.xcr` TOFU pins from locked segmented `<wallet>.handlepins`
+/// (`SegmentedOwnerOnlyStore`, `[S5-H4]`), falling back transparently to legacy flat TSV files.
+pub fn load_handle_pins(wallet_path: &Path) -> io::Result<Vec<HandlePinRecord>> {
+    let path = handle_pins_path(wallet_path);
+    if xcr_sdk::EncryptedSegmentedLog::has_segments(&path) {
+        let store = open_handle_pins_store(wallet_path)?;
+        let active_net = network_file_name(cli_network());
+        let mut order: Vec<(String, String)> = Vec::new();
+        let mut latest: std::collections::HashMap<(String, String), HandlePinRecord> =
+            std::collections::HashMap::new();
+        for (line_no, item) in store.iter_records()?.enumerate() {
+            let rec = item?;
+            let line = std::str::from_utf8(&rec.payload).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "<wallet>.handlepins segment contains invalid UTF-8",
+                )
+            })?;
+            if let Some(pin) = parse_handle_pin_line(line, line_no, active_net)? {
+                let key = (pin.network.clone(), pin.normalized_name.clone());
+                if !latest.contains_key(&key) {
+                    order.push(key.clone());
+                }
+                latest.insert(key, pin);
+            }
+        }
+        return Ok(order
+            .into_iter()
+            .filter_map(|k| latest.remove(&k))
+            .collect());
     }
-    xcr_sdk::owner_only::write_owner_only_file(&handle_pins_path(wallet_path), out.as_bytes())
+    load_legacy_handle_pins(&path)
 }
 
-/// Checks an `@handle.xcr` resolution against `<wallet>.handlepins`:
-/// - On first observation, pins `(normalized_name, stealth_meta_id_hex, owner_hex, owner_since_epoch)`.
+fn append_handle_pin_locked(wallet_path: &Path, rec: &HandlePinRecord) -> io::Result<()> {
+    let path = handle_pins_path(wallet_path);
+    let store = open_handle_pins_store(wallet_path)?;
+    if !xcr_sdk::EncryptedSegmentedLog::has_segments(&path) && path.exists() {
+        let legacy = load_legacy_handle_pins(&path)?;
+        let mut lines: Vec<String> = legacy.iter().map(format_handle_pin_record).collect();
+        lines.push(format_handle_pin_record(rec));
+        let refs: Vec<&[u8]> = lines.iter().map(String::as_bytes).collect();
+        store.append_batch(&refs)?;
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        return Ok(());
+    }
+    let line = format_handle_pin_record(rec);
+    let _ = store.append_record(line.as_bytes())?;
+    Ok(())
+}
+
+/// Checks an `@handle.xcr` resolution against locked segmented `<wallet>.handlepins`:
+/// - On first observation, appends `(normalized_name, stealth_meta_id_hex, owner_hex, owner_since_epoch)`
+///   in `O(1)` under an OS file lock (`[S5-H4]`).
 /// - On subsequent observations, refuses with `io::ErrorKind::PermissionDenied` if the resolved
-///   `StealthMetaAddress::id()` differs from the pinned `stealth_meta_id`.
+///   `StealthMetaAddress::id()` or `owner` differs from the pinned values.
 pub(crate) fn check_or_record_handle_tofu_pin(
     wallet_path: &Path,
     normalized_name: &str,
@@ -344,7 +413,20 @@ pub(crate) fn check_or_record_handle_tofu_pin(
     let owner_hex = owner.to_hex();
     let net = network_file_name(cli_network());
 
-    let mut pins = load_handle_pins(wallet_path)?;
+    let lock_path = {
+        let mut p = handle_pins_path(wallet_path).into_os_string();
+        p.push(".tofu.lock");
+        PathBuf::from(p)
+    };
+    if let Some(parent) = lock_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        xcr_sdk::owner_only::create_owner_only_dir(parent)?;
+    }
+    let lock = xcr_sdk::owner_only::open_or_create_lock_file(&lock_path)?;
+    lock.lock()?;
+
+    let pins = load_handle_pins(wallet_path)?;
     if let Some(existing) = pins
         .iter()
         .find(|p| p.network == net && p.normalized_name == normalized_name)
@@ -368,29 +450,85 @@ pub(crate) fn check_or_record_handle_tofu_pin(
         return Ok(());
     }
 
-    pins.push(HandlePinRecord {
+    let rec = HandlePinRecord {
         network: net.to_owned(),
         normalized_name: normalized_name.to_owned(),
         stealth_meta_id_hex: meta_id_hex,
         owner_hex,
         owner_since_epoch,
-    });
-    save_handle_pins(wallet_path, &pins)
+    };
+    append_handle_pin_locked(wallet_path, &rec)
 }
 
-/// Process-lifetime TOFU handle pins for in-memory seed callers (`safe_send`, desktop, mobile)
-/// keyed by `(network, wallet_address, normalized_name)` -> `(stealth_meta_id_hex, owner_hex)`.
-type SeedHandlePinMap = std::collections::BTreeMap<(String, Address, String), (String, String)>;
+type SeedHandlePinKey = (String, Address, String);
 
-static SEED_HANDLE_PINS: std::sync::OnceLock<std::sync::Mutex<SeedHandlePinMap>> =
+/// Deterministic LRU cache bounding `SEED_HANDLE_PINS` to [`MAX_SEED_HANDLE_PINS`] (`4,096`)
+/// entries so long-running exchange/merchant processes never leak memory (`[S5-H4]`).
+#[derive(Default)]
+struct SeedHandlePinLru {
+    tick: u64,
+    capacity: usize,
+    entries: std::collections::HashMap<SeedHandlePinKey, (String, String, u64)>,
+    order: std::collections::BTreeMap<u64, SeedHandlePinKey>,
+}
+
+impl SeedHandlePinLru {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            tick: 0,
+            capacity: capacity.max(1),
+            entries: std::collections::HashMap::new(),
+            order: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn get_and_touch(&mut self, key: &SeedHandlePinKey) -> Option<(String, String)> {
+        let (meta, owner, old_tick) = self.entries.get_mut(key)?;
+        let prev = *old_tick;
+        self.tick = self.tick.saturating_add(1);
+        *old_tick = self.tick;
+        let out = (meta.clone(), owner.clone());
+        self.order.remove(&prev);
+        self.order.insert(self.tick, key.clone());
+        Some(out)
+    }
+
+    fn insert(&mut self, key: SeedHandlePinKey, meta: String, owner: String) {
+        if let Some((_, _, old_tick)) = self.entries.remove(&key) {
+            self.order.remove(&old_tick);
+        }
+        while self.entries.len() >= self.capacity {
+            if let Some((&oldest_tick, _)) = self.order.iter().next() {
+                if let Some(evicted_key) = self.order.remove(&oldest_tick) {
+                    self.entries.remove(&evicted_key);
+                }
+            } else {
+                break;
+            }
+        }
+        self.tick = self.tick.saturating_add(1);
+        self.order.insert(self.tick, key.clone());
+        self.entries.insert(key, (meta, owner, self.tick));
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+static SEED_HANDLE_PINS: std::sync::OnceLock<std::sync::Mutex<SeedHandlePinLru>> =
     std::sync::OnceLock::new();
 
-fn seed_handle_pins() -> &'static std::sync::Mutex<SeedHandlePinMap> {
-    SEED_HANDLE_PINS.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+fn seed_handle_pins() -> &'static std::sync::Mutex<SeedHandlePinLru> {
+    SEED_HANDLE_PINS.get_or_init(|| {
+        std::sync::Mutex::new(SeedHandlePinLru::with_capacity(MAX_SEED_HANDLE_PINS))
+    })
 }
 
 /// Enforces Trust-On-First-Use (`TOFU`) handle pinning for in-memory seed callers (such as
-/// `safe_send`), checking BOTH the resolved `owner` and `StealthMetaAddress::id()`.
+/// `safe_send`), checking BOTH the resolved `owner` and `StealthMetaAddress::id()` with bounded
+/// LRU eviction (`<= MAX_SEED_HANDLE_PINS`, `[S5-H4]`).
 pub(crate) fn check_or_record_seed_handle_tofu_pin(
     seed: &[u8; 32],
     normalized_name: &str,
@@ -412,8 +550,8 @@ pub(crate) fn check_or_record_seed_handle_tofu_pin(
     let mut pins = seed_handle_pins()
         .lock()
         .map_err(|_| io::Error::other("handle pin lock poisoned"))?;
-    if let Some((pinned_meta, pinned_owner)) = pins.get(&key) {
-        if *pinned_meta != meta_id_hex || *pinned_owner != owner_hex {
+    if let Some((pinned_meta, pinned_owner)) = pins.get_and_touch(&key) {
+        if pinned_meta != meta_id_hex || pinned_owner != owner_hex {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!(
@@ -423,7 +561,7 @@ pub(crate) fn check_or_record_seed_handle_tofu_pin(
         }
         return Ok(());
     }
-    pins.insert(key, (meta_id_hex, owner_hex));
+    pins.insert(key, meta_id_hex, owner_hex);
     Ok(())
 }
 
@@ -454,7 +592,8 @@ pub fn approve_seed_handle_key_change(
         .map_err(|_| io::Error::other("handle pin lock poisoned"))?;
     pins.insert(
         (net, wallet_addr, canon),
-        (meta.id().to_hex(), owner.to_hex()),
+        meta.id().to_hex(),
+        owner.to_hex(),
     );
     Ok(())
 }
@@ -512,24 +651,14 @@ pub fn cli_approve_handle_key_change(
     let owner_hex = owner.to_hex();
     let net = network_file_name(cli_network());
 
-    let mut pins = load_handle_pins(wallet_path.path())?;
-    if let Some(existing) = pins
-        .iter_mut()
-        .find(|p| p.network == net && p.normalized_name == canon)
-    {
-        existing.stealth_meta_id_hex = meta_id_hex;
-        existing.owner_hex = owner_hex;
-        existing.owner_since_epoch = owner_since_epoch;
-    } else {
-        pins.push(HandlePinRecord {
-            network: net.to_owned(),
-            normalized_name: canon,
-            stealth_meta_id_hex: meta_id_hex,
-            owner_hex,
-            owner_since_epoch,
-        });
-    }
-    save_handle_pins(wallet_path.path(), &pins)?;
+    let rec = HandlePinRecord {
+        network: net.to_owned(),
+        normalized_name: canon,
+        stealth_meta_id_hex: meta_id_hex,
+        owner_hex,
+        owner_since_epoch,
+    };
+    append_handle_pin_locked(wallet_path.path(), &rec)?;
     Ok(stealth_uri)
 }
 
@@ -935,5 +1064,80 @@ mod tests {
             seen[0].1, seen[1].1,
             "distinct salts must yield distinct tx_ids so released handles can be re-registered"
         );
+    }
+
+    #[test]
+    fn seed_handle_pin_lru_evicts_oldest_and_segmented_handlepins_appends_locked() {
+        // 1. Deterministic LRU cap keeps `SEED_HANDLE_PINS` bounded (`<= MAX_SEED_HANDLE_PINS`).
+        let mut lru = SeedHandlePinLru::with_capacity(3);
+        let addr = Address::from_bytes([0xaa; 32]);
+        lru.insert(
+            ("practice".into(), addr, "a".into()),
+            "m1".into(),
+            "o1".into(),
+        );
+        lru.insert(
+            ("practice".into(), addr, "b".into()),
+            "m2".into(),
+            "o2".into(),
+        );
+        lru.insert(
+            ("practice".into(), addr, "c".into()),
+            "m3".into(),
+            "o3".into(),
+        );
+        // Touch "a" so "b" becomes least recently used.
+        assert_eq!(
+            lru.get_and_touch(&("practice".into(), addr, "a".into())),
+            Some(("m1".into(), "o1".into()))
+        );
+        lru.insert(
+            ("practice".into(), addr, "d".into()),
+            "m4".into(),
+            "o4".into(),
+        );
+        assert_eq!(lru.len(), 3);
+        assert!(
+            lru.get_and_touch(&("practice".into(), addr, "b".into()))
+                .is_none()
+        );
+        assert!(
+            lru.get_and_touch(&("practice".into(), addr, "a".into()))
+                .is_some()
+        );
+
+        // 2. Segmented locked `<wallet>.handlepins` migrates legacy TSV & appends in O(1).
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_handlepins_seg_{}_{}",
+            std::process::id(),
+            xcr_crypto::os_random_32()[0]
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wallet_path = dir.join("shop.wallet");
+        let meta1 = xcr_sdk::stealth_keypair(&[0x11; 32]).meta_address();
+        let meta2 = xcr_sdk::stealth_keypair(&[0x22; 32]).meta_address();
+        let owner = Address::from_bytes([0x33; 32]);
+        let legacy_tsv = format!(
+            "{}\tlegacy\t{}\t{}\t5\n",
+            network_file_name(cli_network()),
+            meta1.id().to_hex(),
+            owner.to_hex()
+        );
+        xcr_sdk::owner_only::write_owner_only_file(
+            &handle_pins_path(&wallet_path),
+            legacy_tsv.as_bytes(),
+        )
+        .unwrap();
+        check_or_record_handle_tofu_pin(&wallet_path, "fresh", &owner, &meta2.to_uri(), 9).unwrap();
+        assert!(xcr_sdk::EncryptedSegmentedLog::has_segments(
+            &handle_pins_path(&wallet_path)
+        ));
+        assert!(!handle_pins_path(&wallet_path).exists());
+        let pins = load_handle_pins(&wallet_path).unwrap();
+        assert_eq!(pins.len(), 2);
+        assert_eq!(pins[0].normalized_name, "legacy");
+        assert_eq!(pins[1].normalized_name, "fresh");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

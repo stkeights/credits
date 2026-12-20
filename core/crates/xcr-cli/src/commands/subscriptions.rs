@@ -39,10 +39,10 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use xcr_cli::{
-    DEFAULT_MANDATE_UNDO_WINDOW_SECS, cli_add_subscription, cli_cancel_recurring_mandate,
-    cli_cancel_subscription, cli_create_recurring_mandate, cli_list_recurring_mandates,
-    cli_list_subscriptions, cli_pull_recurring_mandate, cli_run_due_subscriptions,
-    cli_undo_recurring_mandate_pull,
+    DEFAULT_MANDATE_UNDO_WINDOW_SECS, cli_add_subscription, cli_cancel_recurring_mandate_with_seed,
+    cli_cancel_subscription, cli_create_recurring_mandate_with_seed, cli_list_recurring_mandates,
+    cli_list_subscriptions, cli_pull_recurring_mandate_with_seed, cli_run_due_subscriptions,
+    cli_undo_recurring_mandate_pull_with_seed,
 };
 use xcr_crypto::domain_hash;
 use xcr_p2p::NodeRpcResponse;
@@ -53,6 +53,7 @@ use xcr_sdk::{
 };
 
 use crate::passphrase_input::PassphraseInput;
+use crate::session::{self, CliWalletSession};
 use crate::{CliOpts, clean_term, clean_term_multiline, fail};
 
 /// `xcr-cli sub-add`.
@@ -131,13 +132,7 @@ pub(crate) fn cmd_sub_cancel(opts: &CliOpts) {
 
 /// `xcr-cli sub-run`.
 pub(crate) fn cmd_sub_run(opts: &CliOpts) {
-    let CliOpts {
-        node_addr,
-        wallet_path,
-        now_unix,
-        ..
-    } = opts.clone();
-    match cli_run_due_subscriptions(&wallet_path, now_unix, node_addr) {
+    match opts.call_rpc(|peer| cli_run_due_subscriptions(&opts.wallet_path, opts.now_unix, peer)) {
         Ok(paid) => {
             println!("Executed {} due subscription payment(s):", paid.len());
             for (id, lbl, amt, tid) in paid {
@@ -191,6 +186,8 @@ pub(crate) enum MandateCliAction {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MandateCliCommand {
     pub node_addr: SocketAddr,
+    pub explicit_node: Option<SocketAddr>,
+    pub node_list: Vec<SocketAddr>,
     pub wallet_path: PathBuf,
     pub password_stdin: bool,
     pub action: MandateCliAction,
@@ -206,9 +203,9 @@ impl MandateCliCommand {
         }
 
         let tail = &args[1..];
-        let mut node_addr: SocketAddr = "127.0.0.1:9400".parse().unwrap();
-        let mut use_testnet = false;
-        let mut node_given = false;
+        let mut node_addr: SocketAddr = xcr_wallet::default_network_node(xcr_cli::cli_network());
+        let mut explicit_node: Option<SocketAddr> = None;
+        let mut node_list: Vec<SocketAddr> = Vec::new();
         let mut wallet_path = PathBuf::from("./credit.wallet");
         let mut password_stdin = false;
         let mut undo_secs_opt: Option<u64> = None;
@@ -223,24 +220,45 @@ impl MandateCliCommand {
         let mut i = 0usize;
         while i < tail.len() {
             match tail[i].as_str() {
-                "--testnet" => {
-                    use_testnet = true;
-                    if !node_given {
+                "--testnet" | "--practice" => {
+                    if explicit_node.is_none() {
                         node_addr = xcr_wallet::default_network_node(
                             xcr_consensus::NetworkProfile::TestnetBeta,
                         );
                     }
                     i += 1;
                 }
-                "--devnet" | "--mainnet" => {
-                    use_testnet = false;
+                "--devnet" => {
+                    if explicit_node.is_none() {
+                        node_addr = xcr_wallet::default_network_node(
+                            xcr_consensus::NetworkProfile::LocalDevnet,
+                        );
+                    }
                     i += 1;
+                }
+                "--mainnet" => {
+                    if explicit_node.is_none() {
+                        node_addr = xcr_wallet::default_network_node(
+                            xcr_consensus::NetworkProfile::Mainnet,
+                        );
+                    }
+                    i += 1;
+                }
+                "--network" => {
+                    let val = tail
+                        .get(i + 1)
+                        .ok_or_else(|| String::from("--network requires a value"))?;
+                    let net = session::parse_network_name(val)?;
+                    if explicit_node.is_none() {
+                        node_addr = xcr_wallet::default_network_node(net);
+                    }
+                    i += 2;
                 }
                 "--password-stdin" => {
                     password_stdin = true;
                     i += 1;
                 }
-                flag @ ("--node" | "--wallet" | "--undo-secs" | "--to" | "--amount"
+                flag @ ("--node" | "--nodes" | "--wallet" | "--undo-secs" | "--to" | "--amount"
                 | "--period-secs" | "--expires-unix" | "--mandate-id" | "--address"
                 | "--handle") => {
                     let val = tail
@@ -248,10 +266,24 @@ impl MandateCliCommand {
                         .ok_or_else(|| format!("{flag} requires a value"))?;
                     match flag {
                         "--node" => {
-                            node_given = true;
-                            node_addr = val
+                            let parsed_addr: SocketAddr = val
                                 .parse()
                                 .map_err(|e| format!("invalid --node socket address: {e}"))?;
+                            explicit_node = Some(parsed_addr);
+                            node_addr = parsed_addr;
+                        }
+                        "--nodes" => {
+                            for item in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                                let addr: SocketAddr = item.parse().map_err(|e| {
+                                    format!("invalid --nodes address `{item}`: {e}")
+                                })?;
+                                node_list.push(addr);
+                            }
+                            if let Some(&first) = node_list.first()
+                                && explicit_node.is_none()
+                            {
+                                node_addr = first;
+                            }
                         }
                         "--wallet" => wallet_path = PathBuf::from(val),
                         "--undo-secs" => {
@@ -288,10 +320,6 @@ impl MandateCliCommand {
                     i += 1;
                 }
             }
-        }
-
-        if !node_given && (use_testnet || tail.iter().any(|a| a == "--mainnet")) {
-            node_addr = xcr_cli::cli_wallet_node(&wallet_path);
         }
 
         let check_mandate_hex = |s: &str| -> Result<String, String> {
@@ -424,6 +452,8 @@ impl MandateCliCommand {
 
         Ok(Some(Self {
             node_addr,
+            explicit_node,
+            node_list,
             wallet_path,
             password_stdin,
             action,
@@ -499,16 +529,17 @@ fn run_mandate_cli(parsed: MandateCliCommand) -> Result<(), String> {
         PassphraseInput::Terminal
     };
 
-    let open_checked_wallet =
-        |require_fresh_mainnet_seed: bool| -> Result<xcr_cli::WalletFile, String> {
+    let open_session_unlocked =
+        |require_fresh_mainnet_seed: bool| -> Result<session::UnlockedWalletHandle, String> {
             let wallet = input
                 .wallet(parsed.wallet_path.clone())
                 .map_err(|e| e.to_string())?;
+            let wallet_session = CliWalletSession::new(wallet);
+            let unlocked = wallet_session.unlock().map_err(|e| e.to_string())?;
             if require_fresh_mainnet_seed
                 && xcr_cli::cli_network() == xcr_consensus::NetworkProfile::Mainnet
                 && parsed.wallet_path.exists()
-                && let Ok(chk) = xcr_cli::cli_check_seed(&wallet)
-                && (!chk.current || chk.file_leaks_seed)
+                && (!unlocked.is_current_seed() || unlocked.file_leaks_seed())
             {
                 return Err(format!(
                     "{} was created by an earlier build whose seed or salt may be unsafe on Mainnet; migrate first with `xcr-cli move-wallet --wallet {} --new-wallet <NEW_PATH>`",
@@ -516,8 +547,19 @@ fn run_mandate_cli(parsed: MandateCliCommand) -> Result<(), String> {
                     parsed.wallet_path.display()
                 ));
             }
-            Ok(wallet)
+            Ok(unlocked)
         };
+
+    let call_rpc = |f: &mut dyn FnMut(SocketAddr) -> std::io::Result<NodeRpcResponse>| {
+        session::call_with_peer_failover(
+            xcr_cli::cli_network(),
+            &parsed.wallet_path,
+            parsed.explicit_node,
+            &parsed.node_list,
+            f,
+        )
+        .map(|(_, resp)| resp)
+    };
 
     match parsed.action {
         MandateCliAction::Create {
@@ -527,18 +569,20 @@ fn run_mandate_cli(parsed: MandateCliCommand) -> Result<(), String> {
             expires_unix,
             undo_window_secs,
         } => {
-            let wallet = open_checked_wallet(true)?;
+            let unlocked = open_session_unlocked(true)?;
             let salt = random_mandate_salt("XCR.CLI.MANDATE_CREATE.V1");
-            let resp = cli_create_recurring_mandate(
-                &wallet,
-                &payee,
-                max_amount_per_period,
-                period_secs,
-                expires_unix,
-                undo_window_secs,
-                salt,
-                parsed.node_addr,
-            )
+            let resp = call_rpc(&mut |peer| {
+                cli_create_recurring_mandate_with_seed(
+                    unlocked.network_seed(),
+                    &payee,
+                    max_amount_per_period,
+                    period_secs,
+                    expires_unix,
+                    undo_window_secs,
+                    salt,
+                    peer,
+                )
+            })
             .map_err(|e| format!("mandate-create failed: {e}"))?;
             print_mandate_receipt("mandate-create", "Mandate Create", "Mandate ID", resp)
         }
@@ -546,45 +590,57 @@ fn run_mandate_cli(parsed: MandateCliCommand) -> Result<(), String> {
             mandate_id_hex,
             amount,
         } => {
-            let wallet = open_checked_wallet(true)?;
+            let unlocked = open_session_unlocked(true)?;
             let salt = random_mandate_salt("XCR.CLI.MANDATE_PULL.V1");
-            let resp = cli_pull_recurring_mandate(
-                &wallet,
-                &mandate_id_hex,
-                amount,
-                salt,
-                parsed.node_addr,
-            )
+            let resp = call_rpc(&mut |peer| {
+                cli_pull_recurring_mandate_with_seed(
+                    unlocked.network_seed(),
+                    &mandate_id_hex,
+                    amount,
+                    salt,
+                    peer,
+                )
+            })
             .map_err(|e| format!("mandate-pull failed: {e}"))?;
             print_mandate_receipt("mandate-pull", "Mandate Pull", "Pull ID", resp)
         }
         MandateCliAction::Undo { mandate_id_hex } => {
-            let wallet = open_checked_wallet(true)?;
+            let unlocked = open_session_unlocked(true)?;
             let salt = random_mandate_salt("XCR.CLI.MANDATE_UNDO.V1");
-            let resp =
-                cli_undo_recurring_mandate_pull(&wallet, &mandate_id_hex, salt, parsed.node_addr)
-                    .map_err(|e| format!("mandate-undo failed: {e}"))?;
+            let resp = call_rpc(&mut |peer| {
+                cli_undo_recurring_mandate_pull_with_seed(
+                    unlocked.network_seed(),
+                    &mandate_id_hex,
+                    salt,
+                    peer,
+                )
+            })
+            .map_err(|e| format!("mandate-undo failed: {e}"))?;
             print_mandate_receipt("mandate-undo", "Mandate Undo", "Tx ID", resp)
         }
         MandateCliAction::Cancel { mandate_id_hex } => {
-            let wallet = open_checked_wallet(true)?;
+            let unlocked = open_session_unlocked(true)?;
             let salt = random_mandate_salt("XCR.CLI.MANDATE_CANCEL.V1");
-            let resp =
-                cli_cancel_recurring_mandate(&wallet, &mandate_id_hex, salt, parsed.node_addr)
-                    .map_err(|e| format!("mandate-cancel failed: {e}"))?;
+            let resp = call_rpc(&mut |peer| {
+                cli_cancel_recurring_mandate_with_seed(
+                    unlocked.network_seed(),
+                    &mandate_id_hex,
+                    salt,
+                    peer,
+                )
+            })
+            .map_err(|e| format!("mandate-cancel failed: {e}"))?;
             print_mandate_receipt("mandate-cancel", "Mandate Cancel", "Tx ID", resp)
         }
         MandateCliAction::List { address_or_handle } => {
             let target = match address_or_handle {
                 Some(t) => t,
                 None => {
-                    let wallet = open_checked_wallet(false)?;
-                    let (addr, _) = xcr_cli::cli_export_account_identity(&wallet)
-                        .map_err(|e| format!("mandate-list failed to read wallet Account: {e}"))?;
-                    format_payable_address(&addr)
+                    let unlocked = open_session_unlocked(false)?;
+                    format_payable_address(&unlocked.account_address(&parsed.wallet_path))
                 }
             };
-            let resp = cli_list_recurring_mandates(&target, parsed.node_addr)
+            let resp = call_rpc(&mut |peer| cli_list_recurring_mandates(&target, peer))
                 .map_err(|e| format!("mandate-list failed: {e}"))?;
             match resp {
                 NodeRpcResponse::RecurringMandateList { now_unix, mandates } => {

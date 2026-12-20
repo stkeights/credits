@@ -499,7 +499,7 @@ pub fn list_polls(node_addr: SocketAddr) -> io::Result<(Vec<PollView>, u32)> {
         )
         .collect();
     v.sort_by_key(|p| std::cmp::Reverse(p.deadline_unix));
-    Ok((v, delegates))
+    Ok((v, u32::try_from(delegates).unwrap_or(u32::MAX)))
 }
 
 // ---------------------------------------------------------------------------------------------

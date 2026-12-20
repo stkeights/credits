@@ -42,8 +42,10 @@
 //!   dual-signature rules are compiled into deployed binaries; breaking edits sever trust in future releases.
 
 pub use xcr_wire_protocol::release_wire::{
-    MAX_RELEASE_POLICY_THRESHOLD, OFFICIAL_RELEASE_AUTHORITY_KEY_HEX,
-    OFFICIAL_RELEASE_CLASSICAL_PUBKEY_HEX, ReleaseAuthority,
+    MAX_RELEASE_MULTISIG_SIG_BYTES, MAX_RELEASE_POLICY_SIGNERS, MAX_RELEASE_POLICY_THRESHOLD,
+    MAX_RELEASE_SINGLE_SIG_BYTES, OFFICIAL_RELEASE_AUTHORITY_KEY_HEX,
+    OFFICIAL_RELEASE_CLASSICAL_PUBKEY_HEX, RELEASE_SLH_DSA_256S_KEY_DOMAIN, ReleaseAuthority,
+    derive_agile_release_keypair, derive_slh_dsa_256s_release_keypair,
 };
 
 #[cfg(test)]

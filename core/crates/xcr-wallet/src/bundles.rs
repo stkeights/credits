@@ -41,14 +41,19 @@ use std::net::SocketAddr;
 use crate::node_rpc::rpc_call;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::{Amount, Hash32, MIN_BASE_FEE_BITS};
-use xcr_sdk::{BundleOp, parse_decimal_xcr, sign_bundle};
+use xcr_sdk::bundles::{BundleOpV2, sign_bundle_v2_with_keypair};
+use xcr_sdk::{BundleOp, RotatedAccountBinding, parse_decimal_xcr, sign_bundle};
 
 use crate::helpers::{decode_hex32_cli, invalid_input};
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
 use crate::transfers::cli_resolve_account_address;
-use crate::wallet_file::load_wallet_seed;
+use crate::wallet_file::load_wallet_seed_zeroizing;
 
 /// Parses `--batch "xcr:<to>:<dec>;asset:<aid>:<to>:<units>;buy:<aid>:<units>:<max_price>;sell:<aid>:<units>:<min_price>"`.
+///
+/// Supports full `u128` token prices (`BundleOpV2`, removing the `u64::MAX` 18.44M XCR cap;
+/// `[S5-M1]`) and honors `<wallet>.accountbinding` for rotated accounts (`SLH-DSA-256s` `0x07`,
+/// `[S5-E5]`).
 pub fn cli_execute_bundle(
     wallet_path: &WalletFile,
     spec: &str,
@@ -56,7 +61,7 @@ pub fn cli_execute_bundle(
     salt: [u8; 16],
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let seed = load_wallet_seed(wallet_path)?;
+    let seed = load_wallet_seed_zeroizing(wallet_path)?;
     let mut ops = Vec::new();
     for part in spec.split(';').map(str::trim).filter(|s| !s.is_empty()) {
         let segs: Vec<&str> = part.split(':').collect();
@@ -66,7 +71,7 @@ pub fn cli_execute_bundle(
                 let amt = parse_decimal_xcr(segs[2]).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "invalid xcr batch amount")
                 })?;
-                ops.push(BundleOp::TransferXcr { to, amount: amt });
+                ops.push(BundleOpV2::TransferXcr { to, amount: amt });
             }
             Some("asset") if segs.len() == 4 => {
                 let aid = Hash32::from_bytes(decode_hex32_cli(segs[1]).ok_or_else(|| {
@@ -76,7 +81,7 @@ pub fn cli_execute_bundle(
                 let units: u64 = segs[3].parse().map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidInput, "invalid batch units")
                 })?;
-                ops.push(BundleOp::TransferAsset {
+                ops.push(BundleOpV2::TransferAsset {
                     asset_id: aid,
                     to,
                     units,
@@ -89,10 +94,10 @@ pub fn cli_execute_bundle(
                 let units: u64 = segs[2]
                     .parse()
                     .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid units"))?;
-                let max_p: u64 = segs[3].parse().map_err(|_| {
+                let max_p: u128 = segs[3].parse().map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidInput, "invalid max_price_bits")
                 })?;
-                ops.push(BundleOp::BuyToken {
+                ops.push(BundleOpV2::BuyToken {
                     asset_id: aid,
                     units,
                     max_price_bits: max_p,
@@ -105,10 +110,10 @@ pub fn cli_execute_bundle(
                 let units: u64 = segs[2]
                     .parse()
                     .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid units"))?;
-                let min_p: u64 = segs[3].parse().map_err(|_| {
+                let min_p: u128 = segs[3].parse().map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidInput, "invalid min_price_bits")
                 })?;
-                ops.push(BundleOp::SellToken {
+                ops.push(BundleOpV2::SellToken {
                     asset_id: aid,
                     units,
                     min_price_bits: min_p,
@@ -122,7 +127,17 @@ pub fn cli_execute_bundle(
             }
         }
     }
-    cli_execute_bundle_ops_with_seed(&seed, &ops, max_xcr_debit, salt, node_addr)
+    let genesis_addr = xcr_sdk::account_keypair(seed.as_bytes()).address();
+    let binding = crate::key_change::load_any_rotated_account_binding(wallet_path.path())
+        .unwrap_or_else(|| RotatedAccountBinding::from_key_record(genesis_addr, None));
+    cli_execute_bundle_v2_ops_with_binding(
+        seed.as_bytes(),
+        &binding,
+        &ops,
+        max_xcr_debit,
+        salt,
+        node_addr,
+    )
 }
 
 /// Signs and submits a bundle built in an app: resolves each step's recipient (`@handle`
@@ -189,4 +204,147 @@ pub fn cli_execute_bundle_ops_with_seed(
         },
     )?;
     rpc_call(node_addr, &req, DEFAULT_RPC_TIMEOUT)
+}
+
+/// Signs wide-price [`BundleOpV2`] operations (`u128` token prices, `[S5-M1]`) using `seed`'s
+/// default account key and submits them.
+pub fn cli_execute_bundle_v2_ops_with_seed(
+    seed: &[u8; 32],
+    ops: &[BundleOpV2],
+    max_xcr_debit: Amount,
+    salt: [u8; 16],
+    node_addr: SocketAddr,
+) -> io::Result<NodeRpcResponse> {
+    let from = xcr_sdk::account_keypair(seed).address();
+    let binding = RotatedAccountBinding::from_key_record(from, None);
+    cli_execute_bundle_v2_ops_with_binding(seed, &binding, ops, max_xcr_debit, salt, node_addr)
+}
+
+/// Signs wide-price [`BundleOpV2`] operations (`u128` token prices, `[S5-M1]`) under an explicit
+/// [`RotatedAccountBinding`] (supporting `SLH-DSA-256s` `0x07` rotated accounts, `[S5-E5]`) and
+/// submits them.
+pub fn cli_execute_bundle_v2_ops_with_binding(
+    seed: &[u8; 32],
+    binding: &RotatedAccountBinding,
+    ops: &[BundleOpV2],
+    max_xcr_debit: Amount,
+    salt: [u8; 16],
+    node_addr: SocketAddr,
+) -> io::Result<NodeRpcResponse> {
+    for op in ops {
+        if let BundleOpV2::TransferXcr { to, amount } = op {
+            crate::recipient_shield::gate(
+                seed,
+                &crate::recipient_shield::ShieldTo::address(*to),
+                *amount,
+            )?;
+        }
+    }
+    let mut kp = binding.signing_keypair(seed).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "unsupported bundle signing scheme {:?}",
+                binding.active_scheme
+            ),
+        )
+    })?;
+    let (req, _) = crate::helpers::build_weight_fee_request(
+        MIN_BASE_FEE_BITS,
+        Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS),
+        |fee| {
+            let (sender, sender_pubkey, ops_bytes, batch_id, signature_bytes) =
+                sign_bundle_v2_with_keypair(
+                    &crate::cli_chain(),
+                    binding.account_address,
+                    &mut kp,
+                    ops,
+                    max_xcr_debit,
+                    fee,
+                    salt,
+                )
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            Ok::<_, io::Error>(NodeRpcRequest::ExecuteBundle {
+                batch_id,
+                sender,
+                sender_pubkey,
+                ops_bytes,
+                max_xcr_debit,
+                fee,
+                salt,
+                signature_bytes,
+            })
+        },
+    )?;
+    rpc_call(node_addr, &req, DEFAULT_RPC_TIMEOUT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use xcr_p2p::{ChannelTag, DatagramEndpoint};
+    use xcr_sdk::bundles::decode_bundle_ops_v2;
+
+    #[test]
+    fn bundle_v2_accepts_u128_prices_above_u64_max() {
+        let mut ep = DatagramEndpoint::bind_loopback(0xc601, Duration::from_secs(3)).unwrap();
+        let node_addr = ep.local_addr();
+        let huge_price = u128::from(u64::MAX) + 5_000_000_000_000u128;
+        let aid = Hash32::from_bytes([0xab; 32]);
+        let srv = std::thread::spawn(move || {
+            let (src, pkt) = ep.recv_packet().unwrap();
+            let req = NodeRpcRequest::decode(&pkt.frame.payload).unwrap();
+            let NodeRpcRequest::ExecuteBundle {
+                batch_id,
+                ops_bytes,
+                ..
+            } = req
+            else {
+                panic!("expected ExecuteBundle");
+            };
+            let decoded = decode_bundle_ops_v2(&ops_bytes).expect("valid BundleOpV2 wire");
+            assert_eq!(
+                decoded,
+                vec![BundleOpV2::BuyToken {
+                    asset_id: aid,
+                    units: 10,
+                    max_price_bits: huge_price,
+                }]
+            );
+            let resp = NodeRpcResponse::ContractReceipt {
+                accepted: true,
+                contract_id: batch_id,
+                amount: Amount::ZERO,
+                new_state_root: Hash32::ZERO,
+                message: "ok".into(),
+            };
+            let _ = ep.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_bundle_v2_{}_{}",
+            std::process::id(),
+            xcr_crypto::os_random_32()[0]
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wallet = WalletFile::new(dir.join("trader.wallet"));
+        crate::save_wallet_seed(&wallet, &[0x66; 32]).unwrap();
+        let spec = format!("buy:{}:10:{huge_price}", aid.to_hex());
+        let resp = cli_execute_bundle(
+            &wallet,
+            &spec,
+            Amount::from_credits(50_000_000).unwrap(),
+            [0x12; 16],
+            node_addr,
+        )
+        .unwrap();
+        assert!(matches!(
+            resp,
+            NodeRpcResponse::ContractReceipt { accepted: true, .. }
+        ));
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -44,7 +44,6 @@ use crate::{CliOpts, clean_term, fail};
 /// `xcr-cli poll-create`.
 pub(crate) fn cmd_poll_create(opts: &CliOpts) {
     let CliOpts {
-        node_addr,
         wallet_path,
         sub_label,
         timelock_secs,
@@ -59,15 +58,17 @@ pub(crate) fn cmd_poll_create(opts: &CliOpts) {
         let mut salt = [0u8; 16];
         salt.copy_from_slice(&h[..16]);
         let dl = now_unix.saturating_add(timelock_secs);
-        match cli_create_poll(
-            &wallet_path,
-            &sub_label,
-            &param_key,
-            param_value,
-            dl,
-            salt,
-            node_addr,
-        ) {
+        match opts.call_rpc(|peer| {
+            cli_create_poll(
+                &wallet_path,
+                &sub_label,
+                &param_key,
+                param_value,
+                dl,
+                salt,
+                peer,
+            )
+        }) {
             Ok(NodeRpcResponse::ContractReceipt {
                 accepted,
                 contract_id,
@@ -88,7 +89,6 @@ pub(crate) fn cmd_poll_create(opts: &CliOpts) {
 /// `xcr-cli poll-delegate`.
 pub(crate) fn cmd_poll_delegate(opts: &CliOpts) {
     let CliOpts {
-        node_addr,
         wallet_path,
         recipient,
         ..
@@ -98,7 +98,7 @@ pub(crate) fn cmd_poll_delegate(opts: &CliOpts) {
         let h = domain_hash("XCR.CLI.POLL_DELEGATE.V1", &[&os_ent]).0;
         let mut salt = [0u8; 16];
         salt.copy_from_slice(&h[..16]);
-        match cli_poll_delegate(&wallet_path, &recipient, salt, node_addr) {
+        match opts.call_rpc(|peer| cli_poll_delegate(&wallet_path, &recipient, salt, peer)) {
             Ok(NodeRpcResponse::ContractReceipt {
                 accepted,
                 contract_id,
@@ -119,14 +119,15 @@ pub(crate) fn cmd_poll_delegate(opts: &CliOpts) {
 /// `xcr-cli poll-vote`.
 pub(crate) fn cmd_poll_vote(opts: &CliOpts) {
     let CliOpts {
-        node_addr,
         wallet_path,
         contract_id_hex,
         vote_choice,
         ..
     } = opts.clone();
     {
-        match cli_poll_vote(&wallet_path, &contract_id_hex, &vote_choice, node_addr) {
+        match opts
+            .call_rpc(|peer| cli_poll_vote(&wallet_path, &contract_id_hex, &vote_choice, peer))
+        {
             Ok(NodeRpcResponse::ContractReceipt {
                 accepted,
                 contract_id,
@@ -146,8 +147,7 @@ pub(crate) fn cmd_poll_vote(opts: &CliOpts) {
 
 /// `xcr-cli poll-list`.
 pub(crate) fn cmd_poll_list(opts: &CliOpts) {
-    let CliOpts { node_addr, .. } = opts.clone();
-    match cli_list_polls(node_addr) {
+    match opts.call_rpc(cli_list_polls) {
         Ok((delegates, props)) => {
             println!(
                 "Polls, advisory only ({delegates} active delegate(s), {} poll(s)):",

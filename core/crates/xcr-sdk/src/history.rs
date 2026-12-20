@@ -45,12 +45,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use xcr_crypto::chacha20poly1305::{open_in_place, seal_in_place};
-use xcr_crypto::{ct_eq_slice, domain_hash, os_random_fill};
+use xcr_crypto::chacha20poly1305::open_in_place;
+#[cfg(test)]
+use xcr_crypto::chacha20poly1305::seal_in_place;
+#[cfg(test)]
+use xcr_crypto::os_random_fill;
+use xcr_crypto::{ct_eq_slice, domain_hash};
 use xcr_primitives::Amount;
+use xcr_secrets::EncryptedSegmentedLog;
 
 const HISTORY_MAGIC: [u8; 8] = *b"XCRHIST1";
 const HISTORY_MAGIC_V2: [u8; 8] = *b"XCRHIST2";
+const HISTORY_SEGMENTED_DOMAIN: &str = "XCR.WALLET.HISTORY.SEG.V3";
 
 /// Maximum UTF-8 byte length of a single string field (`kind`, `reference`, `memo`) in an
 /// [`ActivityEntry`]. Enforced on both write and read so `save` can never emit an entry `load`
@@ -95,8 +101,9 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
-/// Most entries kept; the oldest go first. High enough to hold several years of everyday use,
-/// because the log is also the record behind [`tax_csv`].
+/// Legacy monolithic entry cap retained for API compatibility; segmented storage
+/// (`EncryptedSegmentedLog`, `[S5-E7]`, `[S5-C3]`) preserves unlimited tax/audit history across
+/// rolling `4 MiB` owner-only segments without silently draining older records.
 pub const MAX_HISTORY_ENTRIES: usize = 10_000;
 
 /// Single wallet activity event displayed in `xcr-cli history` and the Browser Wallet feed.
@@ -118,25 +125,104 @@ pub struct EncryptedActivityLog {
 }
 
 impl EncryptedActivityLog {
-    /// Loads and authenticates `<wallet>.history` under `master_seed`.
-    ///
-    /// Returns `Ok(Self::default())` **only** when the history file does not exist yet
-    /// (`io::ErrorKind::NotFound`). Any authentication failure (wrong or duress key), file
-    /// corruption, symlink/permission refusal, or I/O error is returned as `Err`, preventing a
-    /// wrong/duress unlock from silently treating an existing wallet's history as empty and
-    /// overwriting it.
-    pub fn load_checked(history_path: &Path, master_seed: &[u8; 32]) -> io::Result<Self> {
+    /// Opens the underlying rolling `4 MiB` AEAD-encrypted segmented log for `history_path`.
+    pub fn open_segmented_log(
+        history_path: &Path,
+        master_seed: &[u8; 32],
+    ) -> io::Result<EncryptedSegmentedLog> {
+        EncryptedSegmentedLog::open(history_path, master_seed, HISTORY_SEGMENTED_DOMAIN)
+    }
+
+    fn load_legacy_monolithic_checked(
+        history_path: &Path,
+        master_seed: &[u8; 32],
+    ) -> io::Result<Option<Vec<ActivityEntry>>> {
         let raw = match xcr_secrets::read_owner_only_file(history_path) {
             Ok(bytes) => bytes,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        Self::decrypt_bytes(&raw, master_seed).ok_or_else(|| {
+        let log = Self::decrypt_bytes(&raw, master_seed).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 "activity history failed decryption or integrity check (wrong wallet key or corrupted file)",
             )
-        })
+        })?;
+        Ok(Some(log.entries))
+    }
+
+    /// Loads and authenticates `<wallet>.history` (both rolling V3 segmented files and any
+    /// unmigrated legacy `XCRHIST1`/`XCRHIST2` file) under `master_seed`.
+    ///
+    /// Returns `Ok(Self::default())` **only** when neither legacy nor segmented history files
+    /// exist yet. Any authentication failure (wrong or duress key), file corruption,
+    /// symlink/permission refusal, or I/O error is returned as `Err`, preventing a wrong/duress
+    /// unlock from silently treating an existing wallet's history as empty and overwriting it.
+    pub fn load_checked(history_path: &Path, master_seed: &[u8; 32]) -> io::Result<Self> {
+        let mut entries =
+            Self::load_legacy_monolithic_checked(history_path, master_seed)?.unwrap_or_default();
+        if EncryptedSegmentedLog::has_segments(history_path) {
+            let seg_log = Self::open_segmented_log(history_path, master_seed)?;
+            for item in seg_log.iter()? {
+                let rec = item?;
+                let entry = decode_activity_entry(&rec.payload).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "corrupted activity entry in segmented history log",
+                    )
+                })?;
+                entries.push(entry);
+            }
+        }
+        Ok(Self { entries })
+    }
+
+    /// Reads up to the `limit` most recent authenticated entries in `O(limit)` I/O without
+    /// loading the entire multi-year history into memory (`[S5-C3]`).
+    pub fn read_tail_checked(
+        history_path: &Path,
+        master_seed: &[u8; 32],
+        limit: usize,
+    ) -> io::Result<Vec<ActivityEntry>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut seg_entries = Vec::new();
+        if EncryptedSegmentedLog::has_segments(history_path) {
+            let seg_log = Self::open_segmented_log(history_path, master_seed)?;
+            for rec in seg_log.read_tail(limit)? {
+                let entry = decode_activity_entry(&rec.payload).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "corrupted activity entry in segmented history log",
+                    )
+                })?;
+                seg_entries.push(entry);
+            }
+        }
+        if seg_entries.len() >= limit {
+            return Ok(seg_entries);
+        }
+        if let Some(mut legacy) = Self::load_legacy_monolithic_checked(history_path, master_seed)? {
+            let need = limit - seg_entries.len();
+            if legacy.len() > need {
+                legacy.drain(0..legacy.len() - need);
+            }
+            legacy.extend(seg_entries);
+            return Ok(legacy);
+        }
+        Ok(seg_entries)
+    }
+
+    /// Counts total authenticated history entries across legacy and segmented storage.
+    pub fn total_entries_checked(history_path: &Path, master_seed: &[u8; 32]) -> io::Result<u64> {
+        let mut total = Self::load_legacy_monolithic_checked(history_path, master_seed)?
+            .map_or(0u64, |v| v.len() as u64);
+        if EncryptedSegmentedLog::has_segments(history_path) {
+            let seg_log = Self::open_segmented_log(history_path, master_seed)?;
+            total = total.saturating_add(seg_log.total_records()?);
+        }
+        Ok(total)
     }
 
     /// Best-effort read-only loader returning an empty log when the file is missing or unreadable
@@ -150,10 +236,27 @@ impl EncryptedActivityLog {
         &self,
         history_path: &Path,
         master_seed: &[u8; 32],
-        nonce: u64,
+        _nonce: u64,
     ) -> io::Result<()> {
-        let sealed = self.encrypt_bytes(master_seed, nonce);
-        xcr_secrets::write_owner_only_file(history_path, &sealed)
+        let seg_log = Self::open_segmented_log(history_path, master_seed)?;
+        let _ = seg_log.compact_with_filter(|_| false)?;
+        let mut encoded: Vec<Vec<u8>> = Vec::with_capacity(self.entries.len());
+        for entry in &self.entries {
+            encoded.push(encode_activity_entry(entry));
+        }
+        let refs: Vec<&[u8]> = encoded.iter().map(Vec::as_slice).collect();
+        let res = seg_log.append_batch(&refs);
+        for buf in &mut encoded {
+            xcr_secrets::wipe_vec(buf);
+        }
+        res?;
+        // Remove any legacy monolithic file now superseded by segmented storage.
+        match fs::remove_file(history_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        Ok(())
     }
 
     pub fn save(&self, history_path: &Path, master_seed: &[u8; 32], nonce: u64) -> io::Result<()> {
@@ -171,33 +274,18 @@ impl EncryptedActivityLog {
         reference: impl Into<String>,
         memo: impl Into<String>,
     ) {
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let kind_s = kind.into();
-        let ref_s = reference.into();
-        let memo_s = memo.into();
-        self.entries.push(ActivityEntry {
-            timestamp_unix: ts,
-            kind: truncate_utf8(&kind_s, MAX_HISTORY_STR_BYTES).to_owned(),
-            amount,
-            reference: truncate_utf8(&ref_s, MAX_HISTORY_STR_BYTES).to_owned(),
-            memo: truncate_utf8(&memo_s, MAX_HISTORY_STR_BYTES).to_owned(),
-        });
-        if self.entries.len() > MAX_HISTORY_ENTRIES {
-            let drain = self.entries.len() - MAX_HISTORY_ENTRIES;
-            self.entries.drain(0..drain);
-        }
+        self.entries
+            .push(make_activity_entry(kind, amount, reference, memo));
     }
 
-    /// Acquires an exclusive OS file lock on `<history_path>.lock`, loads and verifies the
-    /// existing log via [`Self::load_checked`], appends one entry, and atomically re-encrypts
-    /// `<wallet>.history`.
+    /// Acquires an exclusive OS file lock on `<history_path>.lock`, migrates any legacy
+    /// monolithic `XCRHIST1`/`XCRHIST2` file once into rolling `4 MiB` owner-only segments, and
+    /// performs an **`O(1)` authenticated AEAD append** of one entry (`[S5-E7]`, `[S5-C3]`).
     ///
-    /// If `<wallet>.history` already exists and fails AEAD authentication under `master_seed`
-    /// (for instance when unlocked under a duress decoy seed), returns `Err(InvalidData)` and
-    /// **never** overwrites the real wallet's history file.
+    /// Never truncates older tax records at `10,000` entries and never fails above `16 MiB`. If
+    /// existing history fails AEAD authentication under `master_seed` (for instance when unlocked
+    /// under a duress decoy seed), returns `Err(InvalidData)` and **never** overwrites or
+    /// truncates the real wallet's history.
     pub fn try_append_and_persist(
         history_path: &Path,
         master_seed: &[u8; 32],
@@ -210,15 +298,35 @@ impl EncryptedActivityLog {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let _flock = acquire_history_lock(history_path)?;
-        let mut log = Self::load_checked(history_path, master_seed)?;
-        let nonce = (log.entries.len() as u64).wrapping_add(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(1),
-        );
-        log.record_now(kind, amount, reference, memo);
-        log.save_locked(history_path, master_seed, nonce)
+
+        // Check & migrate any legacy monolithic file first (refusing wrong/duress keys before
+        // creating or touching any segment).
+        let legacy = Self::load_legacy_monolithic_checked(history_path, master_seed)?;
+        let seg_log = Self::open_segmented_log(history_path, master_seed)?;
+        if let Some(legacy_entries) = legacy {
+            let mut batch: Vec<Vec<u8>> = Vec::with_capacity(legacy_entries.len());
+            for entry in &legacy_entries {
+                batch.push(encode_activity_entry(entry));
+            }
+            let refs: Vec<&[u8]> = batch.iter().map(Vec::as_slice).collect();
+            let mig_res = seg_log.append_batch(&refs);
+            for buf in &mut batch {
+                xcr_secrets::wipe_vec(buf);
+            }
+            mig_res?;
+            match fs::remove_file(history_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+
+        let new_entry = make_activity_entry(kind, amount, reference, memo);
+        let mut encoded = encode_activity_entry(&new_entry);
+        let append_res = seg_log.append(&encoded);
+        xcr_secrets::wipe_vec(&mut encoded);
+        append_res?;
+        Ok(())
     }
 
     /// Appends one entry and atomically re-encrypts `<wallet>.history` on disk.
@@ -241,6 +349,7 @@ impl EncryptedActivityLog {
         &self.entries
     }
 
+    #[cfg(test)]
     fn encrypt_bytes(&self, master_seed: &[u8; 32], _nonce: u64) -> Vec<u8> {
         let mut pt = Vec::new();
         pt.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
@@ -613,6 +722,57 @@ fn utc_from_unix(t: u64) -> (i64, u32, u32, u32, u32, u32) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     let y = yoe + era * 400 + i64::from(m <= 2);
     (y, m, d, secs / 3_600, secs / 60 % 60, secs % 60)
+}
+
+fn make_activity_entry(
+    kind: impl Into<String>,
+    amount: Amount,
+    reference: impl Into<String>,
+    memo: impl Into<String>,
+) -> ActivityEntry {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let kind_s = kind.into();
+    let ref_s = reference.into();
+    let memo_s = memo.into();
+    ActivityEntry {
+        timestamp_unix: ts,
+        kind: truncate_utf8(&kind_s, MAX_HISTORY_STR_BYTES).to_owned(),
+        amount,
+        reference: truncate_utf8(&ref_s, MAX_HISTORY_STR_BYTES).to_owned(),
+        memo: truncate_utf8(&memo_s, MAX_HISTORY_STR_BYTES).to_owned(),
+    }
+}
+
+fn encode_activity_entry(e: &ActivityEntry) -> Vec<u8> {
+    let mut pt = Vec::with_capacity(24 + e.kind.len() + e.reference.len() + e.memo.len() + 12);
+    pt.extend_from_slice(&e.timestamp_unix.to_le_bytes());
+    pt.extend_from_slice(&e.amount.bits().to_le_bytes());
+    push_str(&mut pt, &e.kind);
+    push_str(&mut pt, &e.reference);
+    push_str(&mut pt, &e.memo);
+    pt
+}
+
+fn decode_activity_entry(bytes: &[u8]) -> Option<ActivityEntry> {
+    let mut pos = 0usize;
+    let timestamp_unix = take_u64(bytes, &mut pos)?;
+    let amount = Amount::from_bits(take_u128(bytes, &mut pos)?);
+    let kind = take_str(bytes, &mut pos)?;
+    let reference = take_str(bytes, &mut pos)?;
+    let memo = take_str(bytes, &mut pos)?;
+    if pos != bytes.len() {
+        return None;
+    }
+    Some(ActivityEntry {
+        timestamp_unix,
+        kind,
+        amount,
+        reference,
+        memo,
+    })
 }
 
 fn push_str(out: &mut Vec<u8>, s: &str) {
@@ -997,6 +1157,62 @@ mod tests {
         }
         let log = EncryptedActivityLog::load_checked(&path, &seed).unwrap();
         assert_eq!(log.entries().len(), 32);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn segmented_history_migrates_legacy_monolithic_and_reads_tail_without_draining() {
+        let seed = [0x65; 32];
+        let path = temp_history("legacy-migrate");
+
+        // Write a legacy monolithic XCRHIST2 file directly.
+        let mut legacy = EncryptedActivityLog::default();
+        legacy.record_now(KIND_RECEIVED, xcr(10), "legacy_tx_0", "from 2027");
+        let legacy_bytes = legacy.encrypt_bytes(&seed, 1);
+        xcr_secrets::write_owner_only_file(&path, &legacy_bytes).unwrap();
+
+        // Wrong key refuses migration and leaves legacy file intact.
+        assert_eq!(
+            EncryptedActivityLog::try_append_and_persist(
+                &path,
+                &[0x66; 32],
+                KIND_SENT,
+                xcr(1),
+                "bad",
+                ""
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(path.exists());
+
+        // Real key migrates legacy entry and appends new entries in O(1) segments.
+        for i in 1..=5u128 {
+            EncryptedActivityLog::try_append_and_persist(
+                &path,
+                &seed,
+                KIND_SENT,
+                Amount::from_bits(i),
+                format!("seg_tx_{i}"),
+                "coffee",
+            )
+            .unwrap();
+        }
+        assert!(!path.exists(), "legacy file removed after migration");
+        assert!(EncryptedSegmentedLog::has_segments(&path));
+        assert_eq!(
+            EncryptedActivityLog::total_entries_checked(&path, &seed).unwrap(),
+            6
+        );
+        let tail = EncryptedActivityLog::read_tail_checked(&path, &seed, 2).unwrap();
+        assert_eq!(tail.len(), 2);
+        assert_eq!(tail[0].reference, "seg_tx_4");
+        assert_eq!(tail[1].reference, "seg_tx_5");
+        let all = EncryptedActivityLog::load_checked(&path, &seed).unwrap();
+        assert_eq!(all.entries().len(), 6);
+        assert_eq!(all.entries()[0].reference, "legacy_tx_0");
+        assert_eq!(all.entries()[5].reference, "seg_tx_5");
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }

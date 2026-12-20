@@ -174,6 +174,21 @@ const EXCEPTIONS: &[(&str, &str, &str)] = &[
         "if pk.to_address() != *addr || directory.insert(*addr, (pk, *w)).is_some() {",
         "validates a committee directory entry's validator node identity, not an account spend key",
     ),
+    (
+        "xcr-node/src/mesh_node/payment_verify.rs",
+        "if job.share.epoch != job.epoch || job.author_pubkey.to_address() != job.share.author {",
+        "a share's author is a validator node identity, not an account spend key",
+    ),
+    (
+        "xcr-node/src/mesh_node.rs",
+        "|| val_pk.to_address() != sh.author",
+        "a seal share's author is a validator node identity, not an account spend key",
+    ),
+    (
+        "xcr-state/src/ledger_apply/pq_pool.rs",
+        "if supplied.to_address() != recipient {",
+        "emergency pool exit binds a brand-new absent recipient account key only after verifying no key_record exists",
+    ),
 ];
 
 fn is_test_source(rel: &str) -> bool {

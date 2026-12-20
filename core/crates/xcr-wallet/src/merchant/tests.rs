@@ -68,11 +68,15 @@ fn receipt_book_round_trips_encrypted() {
         refund_tx: None,
     });
     book.save(&path, &seed).unwrap();
+    let seg0 = dir.join(format!(
+        "{}.seg.000000",
+        path.file_name().unwrap().to_string_lossy()
+    ));
     assert!(
-        xcr_sdk::owner_only::is_owner_only(&path),
-        "receipt book must be written owner-only"
+        xcr_sdk::owner_only::is_owner_only(&seg0),
+        "receipt book segment must be written owner-only"
     );
-    let raw = xcr_sdk::owner_only::read_owner_only_file(&path).unwrap();
+    let raw = xcr_sdk::owner_only::read_owner_only_file(&seg0).unwrap();
     assert!(!raw.windows(5).any(|w| w == b"INV-1"));
     let back = ReceiptBook::load(&path, &seed).unwrap();
     assert_eq!(back.records, book.records);
@@ -84,12 +88,11 @@ fn receipt_book_round_trips_encrypted() {
     let wrong_key_err = ReceiptBook::load(&path, &[0x99; 32]).unwrap_err();
     assert_eq!(wrong_key_err.kind(), io::ErrorKind::InvalidData);
 
-    // Corrupted ciphertext MUST return Err(InvalidData) and refund_receipt MUST refuse
-    // without overwriting the damaged file (H12).
+    // Corrupted segment header authentication MUST return Err(InvalidData) and refund_receipt
+    // MUST refuse without overwriting or truncating the damaged file (H12).
     let mut corrupted = raw.clone();
-    let last = corrupted.len() - 1;
-    corrupted[last] ^= 0xFF;
-    xcr_sdk::owner_only::write_owner_only_file(&path, &corrupted).unwrap();
+    corrupted[30] ^= 0xFF;
+    xcr_sdk::owner_only::write_owner_only_file(&seg0, &corrupted).unwrap();
     let corrupt_err = ReceiptBook::load(&path, &seed).unwrap_err();
     assert_eq!(corrupt_err.kind(), io::ErrorKind::InvalidData);
     let refund_err = refund_receipt(
@@ -106,7 +109,7 @@ fn receipt_book_round_trips_encrypted() {
         "expected corruption propagation, got: {refund_err}"
     );
     assert_eq!(
-        xcr_sdk::owner_only::read_owner_only_file(&path).unwrap(),
+        xcr_sdk::owner_only::read_owner_only_file(&seg0).unwrap(),
         corrupted,
         "corrupted receipt book must never be overwritten with empty state"
     );
@@ -115,6 +118,154 @@ fn receipt_book_round_trips_encrypted() {
     let lock = ReceiptBook::lock_file(&path).unwrap();
     assert!(ReceiptBook::lock_path(&path).exists());
     drop(lock);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn receipt_book_exceeds_16_mib_across_rolling_segments_with_o1_append_and_migrates_legacy() {
+    let dir = std::env::temp_dir().join(format!(
+        "xcr_receipt_book_16mib_{}_{}",
+        std::process::id(),
+        xcr_crypto::os_random_32()[0]
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let seed = [0x54; 32];
+    let path = receipt_book_path(&dir, &seed, "practice");
+    let shop = xcr_sdk::stealth_keypair(&[0x55; 32]);
+    let customer = xcr_sdk::stealth_keypair(&seed);
+    let (output, _) = derive_stealth_output(&shop.meta_address(), &[7; 32]).unwrap();
+    let ret = ReturnAddress::new(&customer.meta_address(), [8; 32], "Refund");
+
+    // 1. Legacy monolithic receipt book loads and auto-migrates on first `append_record`.
+    let legacy_rec = ReceiptRecord {
+        receipt: PaymentReceipt {
+            created_unix: 1,
+            invoice: "LEGACY-0".into(),
+            payment: PaymentEvidence::Private {
+                from: Address([1; 32]),
+                amount: Amount::from_credits(1).unwrap(),
+                fee: fee(),
+                nonce: 0,
+                commitment: Hash32([1; 32]),
+                output: output.clone(),
+            },
+            iso20022: None,
+            travel_rule: None,
+            return_address: ret.clone(),
+        },
+        received_unix: 1,
+        confirmed: true,
+        refunded: Amount::ZERO,
+        refund_tx: None,
+    };
+    let legacy_book = ReceiptBook {
+        records: vec![legacy_rec.clone()],
+    };
+    legacy_book.save_legacy_monolithic(&path, &seed).unwrap();
+    assert!(!xcr_sdk::EncryptedSegmentedLog::has_segments(&path));
+    assert_eq!(ReceiptBook::load(&path, &seed).unwrap().records.len(), 1);
+
+    // 2. Append 10,050 receipts (> 16 MiB total across rolling 4 MiB segments!) via batch + O(1) append.
+    let mut bulk = ReceiptBook {
+        records: Vec::with_capacity(10_050),
+    };
+    bulk.records.push(legacy_rec);
+    for i in 1..10_050u64 {
+        let mut cm = [0u8; 32];
+        cm[..8].copy_from_slice(&i.to_le_bytes());
+        bulk.records.push(ReceiptRecord {
+            receipt: PaymentReceipt {
+                created_unix: 10 + i,
+                invoice: format!("INV-{i:06}-{}", "X".repeat(32)),
+                payment: PaymentEvidence::Private {
+                    from: Address([3; 32]),
+                    amount: Amount::from_bits(1_000 + i as u128),
+                    fee: fee(),
+                    nonce: i,
+                    commitment: Hash32(cm),
+                    output: output.clone(),
+                },
+                iso20022: None,
+                travel_rule: None,
+                return_address: ret.clone(),
+            },
+            received_unix: 10 + i,
+            confirmed: true,
+            refunded: Amount::ZERO,
+            refund_tx: None,
+        });
+    }
+    bulk.save(&path, &seed).unwrap();
+    assert!(
+        !path.exists(),
+        "legacy monolithic file must be removed after migration"
+    );
+
+    // Append one more receipt in O(1) and one O(1) refund delta.
+    let extra = ReceiptRecord {
+        receipt: PaymentReceipt {
+            created_unix: 99_999,
+            invoice: "INV-EXTRA".into(),
+            payment: PaymentEvidence::Private {
+                from: Address([9; 32]),
+                amount: Amount::from_credits(3).unwrap(),
+                fee: fee(),
+                nonce: 99_999,
+                commitment: Hash32([9; 32]),
+                output,
+            },
+            iso20022: None,
+            travel_rule: None,
+            return_address: ret,
+        },
+        received_unix: 99_999,
+        confirmed: true,
+        refunded: Amount::ZERO,
+        refund_tx: None,
+    };
+    let extra_id = ReceiptBook::append_record(&path, &seed, &extra).unwrap();
+    let refund_tx = Hash32([0xee; 32]);
+    ReceiptBook::append_refund(
+        &path,
+        &seed,
+        &extra_id,
+        Amount::from_credits(1).unwrap(),
+        Some(refund_tx),
+    )
+    .unwrap();
+
+    // Verify multiple rolling 4 MiB segments totaling > 16 MiB on disk.
+    let prefix = format!("{}.seg.", path.file_name().unwrap().to_string_lossy());
+    let mut seg_count = 0usize;
+    let mut total_bytes = 0u64;
+    for entry in fs::read_dir(&dir).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(&prefix) {
+            seg_count += 1;
+            total_bytes += entry.metadata().unwrap().len();
+        }
+    }
+    assert!(
+        seg_count >= 5,
+        "expected >= 5 rolling segments, got {seg_count}"
+    );
+    assert!(
+        total_bytes > 16 * 1024 * 1024,
+        "expected > 16 MiB total segmented receipt book, got {total_bytes}"
+    );
+
+    // Direct lookup & full reload both reflect the O(1) append and O(1) refund delta.
+    let found = ReceiptBook::find_in_store(&path, &seed, &extra_id)
+        .unwrap()
+        .expect("extra receipt must be found");
+    assert_eq!(found.refunded, Amount::from_credits(1).unwrap());
+    assert_eq!(found.refund_tx, Some(refund_tx));
+
+    let reloaded = ReceiptBook::load(&path, &seed).unwrap();
+    assert_eq!(reloaded.records.len(), 10_051);
+    assert_eq!(reloaded.id_index().len(), 10_051);
     let _ = fs::remove_dir_all(&dir);
 }
 

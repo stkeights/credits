@@ -209,13 +209,37 @@ fn evict_oldest_bucket<K: Ord + Copy>(map: &mut BTreeMap<K, DualBucket>, cap: us
     }
 }
 
-/// Per-IP and per-subnet (`/16` IPv4 / `/32` IPv6) token-bucket RPC request-rate and
-/// response-bandwidth limiter (`C-5`). Enforced even after return-routability cookie verification;
-/// bypassed ONLY when [`DatagramEndpoint::admin_received_on_loopback`] is `true`.
+/// O(1)-amortized FIFO/ring eviction helper for bounded token-bucket maps (`[S3-12]`).
+fn insert_ring_bounded<'a, K: Ord + Copy>(
+    map: &'a mut BTreeMap<K, DualBucket>,
+    order: &mut VecDeque<K>,
+    key: K,
+    cap: usize,
+    make: impl FnOnce() -> DualBucket,
+) -> &'a mut DualBucket {
+    if !map.contains_key(&key) {
+        while map.len() >= cap {
+            let Some(victim) = order.pop_front() else {
+                break;
+            };
+            map.remove(&victim);
+        }
+        map.insert(key, make());
+        order.push_back(key);
+    }
+    map.get_mut(&key).expect("key inserted above")
+}
+
+/// Per-IP and per-subnet (`/24` IPv4 / `/56` IPv6 via [`xcr_p2p::SubnetBucket`], ending CGNAT /
+/// IPv6 `/32` collateral DoS, `[S3-12]`) token-bucket RPC request-rate and response-bandwidth
+/// limiter (`C-5`). Enforced even after return-routability cookie verification; bypassed ONLY when
+/// [`DatagramEndpoint::admin_received_on_loopback`] is `true`.
 #[derive(Default)]
 pub(super) struct RpcRateLimiter {
     by_ip: BTreeMap<std::net::IpAddr, DualBucket>,
-    by_subnet: BTreeMap<xcr_consensus::IpSubnetBucket, DualBucket>,
+    ip_order: VecDeque<std::net::IpAddr>,
+    by_subnet: BTreeMap<xcr_p2p::SubnetBucket, DualBucket>,
+    subnet_order: VecDeque<xcr_p2p::SubnetBucket>,
 }
 
 impl RpcRateLimiter {
@@ -230,29 +254,30 @@ impl RpcRateLimiter {
         }
         let canon = xcr_p2p::canonical_peer_addr(src);
         let ip_key = rate_limit_ip_key(canon.ip());
-        let subnet_key = xcr_consensus::IpSubnetBucket::of_ip(canon.ip());
+        let subnet_key = xcr_p2p::subnet_bucket(&canon.ip());
 
-        if !self.by_ip.contains_key(&ip_key) && self.by_ip.len() >= MAX_RPC_RATE_BUCKETS {
-            evict_oldest_bucket(&mut self.by_ip, MAX_RPC_RATE_BUCKETS);
-        }
-        if !self.by_subnet.contains_key(&subnet_key) && self.by_subnet.len() >= MAX_RPC_RATE_BUCKETS
-        {
-            evict_oldest_bucket(&mut self.by_subnet, MAX_RPC_RATE_BUCKETS);
-        }
-
-        let ip_b = self.by_ip.entry(ip_key).or_insert_with(|| DualBucket {
-            reqs: TokenBucket::full(RPC_IP_REQ_BURST, now),
-            bytes: TokenBucket::full(RPC_IP_BYTES_BURST, now),
-            touched: now,
-        });
-        let sub_b = self
-            .by_subnet
-            .entry(subnet_key)
-            .or_insert_with(|| DualBucket {
+        let ip_b = insert_ring_bounded(
+            &mut self.by_ip,
+            &mut self.ip_order,
+            ip_key,
+            MAX_RPC_RATE_BUCKETS,
+            || DualBucket {
+                reqs: TokenBucket::full(RPC_IP_REQ_BURST, now),
+                bytes: TokenBucket::full(RPC_IP_BYTES_BURST, now),
+                touched: now,
+            },
+        );
+        let sub_b = insert_ring_bounded(
+            &mut self.by_subnet,
+            &mut self.subnet_order,
+            subnet_key,
+            MAX_RPC_RATE_BUCKETS,
+            || DualBucket {
                 reqs: TokenBucket::full(RPC_SUBNET_REQ_BURST, now),
                 bytes: TokenBucket::full(RPC_SUBNET_BYTES_BURST, now),
                 touched: now,
-            });
+            },
+        );
         ip_b.touched = now;
         sub_b.touched = now;
         if !ip_b
@@ -282,29 +307,30 @@ impl RpcRateLimiter {
         let cost = u64::try_from(response_bytes).unwrap_or(u64::MAX);
         let canon = xcr_p2p::canonical_peer_addr(src);
         let ip_key = rate_limit_ip_key(canon.ip());
-        let subnet_key = xcr_consensus::IpSubnetBucket::of_ip(canon.ip());
+        let subnet_key = xcr_p2p::subnet_bucket(&canon.ip());
 
-        if !self.by_ip.contains_key(&ip_key) && self.by_ip.len() >= MAX_RPC_RATE_BUCKETS {
-            evict_oldest_bucket(&mut self.by_ip, MAX_RPC_RATE_BUCKETS);
-        }
-        if !self.by_subnet.contains_key(&subnet_key) && self.by_subnet.len() >= MAX_RPC_RATE_BUCKETS
-        {
-            evict_oldest_bucket(&mut self.by_subnet, MAX_RPC_RATE_BUCKETS);
-        }
-
-        let ip_b = self.by_ip.entry(ip_key).or_insert_with(|| DualBucket {
-            reqs: TokenBucket::full(RPC_IP_REQ_BURST, now),
-            bytes: TokenBucket::full(RPC_IP_BYTES_BURST, now),
-            touched: now,
-        });
-        let sub_b = self
-            .by_subnet
-            .entry(subnet_key)
-            .or_insert_with(|| DualBucket {
+        let ip_b = insert_ring_bounded(
+            &mut self.by_ip,
+            &mut self.ip_order,
+            ip_key,
+            MAX_RPC_RATE_BUCKETS,
+            || DualBucket {
+                reqs: TokenBucket::full(RPC_IP_REQ_BURST, now),
+                bytes: TokenBucket::full(RPC_IP_BYTES_BURST, now),
+                touched: now,
+            },
+        );
+        let sub_b = insert_ring_bounded(
+            &mut self.by_subnet,
+            &mut self.subnet_order,
+            subnet_key,
+            MAX_RPC_RATE_BUCKETS,
+            || DualBucket {
                 reqs: TokenBucket::full(RPC_SUBNET_REQ_BURST, now),
                 bytes: TokenBucket::full(RPC_SUBNET_BYTES_BURST, now),
                 touched: now,
-            });
+            },
+        );
         ip_b.touched = now;
         sub_b.touched = now;
         if !ip_b

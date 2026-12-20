@@ -14,8 +14,9 @@ use xcr_crypto::{Keypair, MultisigPolicy, SignatureScheme, schnorr_sign, sha256}
 use xcr_primitives::{Address, EpochId, Hash32};
 
 use crate::{
-    ArchiveCheckError, ArchiveExpectation, BinaryChunkTree, CanaryWave, ComputeAttestedRelease,
-    DesktopUpdateManifest, FOUNDER_RELEASE_KEY_SUNSET_EPOCHS, MAX_NODE_RELEASE_BINARY_BYTES,
+    ArchiveCheckError, ArchiveExpectation, BinaryChunkTree, CUSTODIAN_INACTIVITY_SUNSET_EPOCHS,
+    CanaryWave, CompactSealedComputeWindow, ComputeAttestedRelease, DesktopUpdateManifest,
+    EpochReleaseWorkTally, FOUNDER_RELEASE_KEY_SUNSET_EPOCHS, MAX_NODE_RELEASE_BINARY_BYTES,
     MAX_NODE_RELEASE_MANIFEST_BYTES, MAX_RELEASE_ARCHIVES, MAX_RELEASE_POLICY_CHAIN,
     MAX_RELEASE_POLICY_ROTATION_BYTES, MAX_RELEASE_POLICY_THRESHOLD, MAX_TRACKED_RELEASE_BUILDS,
     NODE_RELEASE_CHUNK_BYTES, NodeBinaryArtifact, NodeReleaseManifest, PlatformTarget,
@@ -23,9 +24,9 @@ use crate::{
     ReleaseAuthorityPhase, ReleaseBuildSignal, ReleaseHandoverRules, ReleasePolicyRotation,
     ReleaseProtocol, ReleaseSignalTally, RotationRefused, SealedComputeWindow, SignalRefused,
     UnsignedFormError, build_sha256, chunk_leaf_hash, decode_hex_32, decode_hex_64,
-    derive_hybrid_release_keypair, derive_release_signing_keypair, release_approval_threshold,
-    release_group_change_threshold, unsigned_form, verify_binary_chunk,
-    verify_release_authority_at_epoch,
+    derive_hybrid_release_keypair, derive_release_signing_keypair, effective_release_phase,
+    release_approval_threshold, release_group_change_threshold, unsigned_form, verify_binary_chunk,
+    verify_release_authority_at_epoch, verify_release_authority_at_epoch_with_sunset,
 };
 
 /// The release crate's pre-sign report. `Err` names the decision that came out the wrong way.
@@ -599,15 +600,64 @@ fn authority_epoch(
         "xcr-release.authority an attestation whose author does not match the signature was counted",
         !skipped.verify_compute_supermajority(&weights, 1),
     )?;
+    // In keyholder-free Phase 2 (`[S3-03]`), >= 85% reproducible-build compute backing succeeds
+    // even after founder key sunset and even for an explicit `NodeReleaseManifest::unsigned(...)`.
     decision(
-        "xcr-release.authority a single founder key was accepted in the network phase at the sunset",
-        !verify_release_authority_at_epoch(
+        "xcr-release.authority a keyholder-free network-phase release backed by compute was refused after founder sunset",
+        verify_release_authority_at_epoch(
             FOUNDER_RELEASE_KEY_SUNSET_EPOCHS,
             manifest,
             authority,
             phase,
             Some((&bundle, &weights, 1)),
         ),
+    )?;
+    let unsigned = need(
+        "xcr-release.manifest an unsigned phase-2 manifest was refused",
+        NodeReleaseManifest::unsigned(
+            "1.0.1",
+            8,
+            1,
+            1,
+            None,
+            0,
+            "phase2",
+            vec![node_artifact(b"p2")?],
+        ),
+    )?;
+    let unsigned_hash = unsigned.reproducible_build_hash();
+    let mut compact = CompactSealedComputeWindow::new(2);
+    for ep in 1..=2u64 {
+        compact.observe_epoch(EpochReleaseWorkTally::with_concentration(
+            ep,
+            1_000,
+            1,
+            6,
+            vec![(unsigned_hash, 900)],
+        ));
+    }
+    decision(
+        "xcr-release.authority an unsigned phase-2 manifest backed by compact compute was refused",
+        !unsigned.has_keyholder_signatures()
+            && NodeReleaseManifest::from_manifest_text(&unsigned.to_manifest_text())
+                == Some(unsigned.clone())
+            && verify_release_authority_at_epoch_with_sunset(
+                CUSTODIAN_INACTIVITY_SUNSET_EPOCHS,
+                Some(0),
+                &unsigned,
+                authority,
+                ReleaseAuthorityPhase::Keyholders,
+                None,
+                Some(&compact),
+            )
+            && matches!(
+                effective_release_phase(
+                    ReleaseAuthorityPhase::Keyholders,
+                    CUSTODIAN_INACTIVITY_SUNSET_EPOCHS,
+                    0,
+                ),
+                ReleaseAuthorityPhase::Network { .. }
+            ),
     )?;
 
     let seed = [0x31; 32];

@@ -533,11 +533,15 @@ fn a_phone_with_no_connection_keeps_a_code_to_pass_on() {
     // Read back with the load action, which reads only: the file is not touched.
     let me = xcr_sdk::account_keypair(&relay).address();
     let path = offline_book_path(&relay_dir, &me, "practice");
-    let bytes = fs::read(&path).unwrap();
+    let seg0 = path.with_file_name(format!(
+        "{}.seg.000000",
+        path.file_name().unwrap().to_string_lossy()
+    ));
+    let bytes = fs::read(&seg0).unwrap();
     let mut fresh = OfflineView::default();
     assert_eq!(run(OfflineAction::Load, &c, &mut fresh).unwrap(), "");
     assert_eq!(fresh.outbox, v.outbox);
-    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert_eq!(fs::read(&seg0).unwrap(), bytes);
 
     // Passing it on again counts another try; it is still kept once.
     run(OfflineAction::PassOn { code: code.text }, &c, &mut v).unwrap();

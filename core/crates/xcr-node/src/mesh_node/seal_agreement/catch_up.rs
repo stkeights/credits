@@ -35,7 +35,7 @@
 //! Seals for peers that missed them, and asking for the ones this node missed.
 
 use super::*;
-use xcr_epoch_kernel::seal_chain::{ChainTip, check_seal_link};
+use xcr_epoch_kernel::seal_chain::ChainTip;
 
 impl NodeState {
     /// A peer asks for a seal it missed: the decision and what was decided, if this node still
@@ -299,13 +299,30 @@ impl NodeState {
         let P2pMessage::SealLinkProof { link } = msg else {
             unreachable!("dispatched by message type")
         };
-        if self.standby_locked || self.wan_sync.peer.is_some() {
+        if self.wan_sync.peer.is_some() {
+            return Ok(Flow::Continue);
+        }
+        if self.standby_locked && !self.can_transitively_unlock_now() {
             return Ok(Flow::Continue);
         }
         let Some(link) = seal_chain_store::item_link(link) else {
             return Ok(Flow::Continue);
         };
-        if link.header.epoch < self.active_epoch {
+        // [CRIT-5]: A fresh Mainnet standby node booting in Year 1..1000 without 2026 Bitcoin
+        // headers starts certified chain sync as soon as a peer presents a certified `epoch > 0`
+        // link under the canonical `ChainDomain`.
+        if self.standby_locked {
+            if link.header.epoch > EpochId(0) && !matches!(link.proof, SealProof::Genesis(_)) {
+                self.start_catch_up_sync(src);
+            }
+            return Ok(Flow::Continue);
+        }
+        // [CRIT-3]: Allow self-healing a crashed directory where `credit.wal` advanced to
+        // `active_epoch` without the opening `active_epoch - 1` seal link (`committee == None`).
+        let healing_missing_opening_link = self.committee.is_none()
+            && self.active_epoch > EpochId(0)
+            && link.header.epoch.0 + 1 == self.active_epoch.0;
+        if link.header.epoch < self.active_epoch && !healing_missing_opening_link {
             return Ok(Flow::Continue);
         }
         let tip = if link.header.epoch == EpochId(0) {
@@ -314,16 +331,26 @@ impl NodeState {
             self.seal_chain.tip_before(&link)
         };
         let Some(tip) = tip else {
+            if link.header.epoch > EpochId(0) && self.in_genesis_convergence_window() {
+                self.on_rival_genesis_seal(src, &link.proof);
+            }
             return Ok(Flow::Continue);
         };
         let mut bundles = self.seal_chain.bundles.clone();
         for (address, bundle) in &self.validator_bundles {
             bundles.entry(*address).or_insert_with(|| bundle.clone());
         }
-        if check_seal_link(
+        let expected_pin = if self.cfg.network == NetworkProfile::Mainnet {
+            xcr_epoch_kernel::seal_chain::MAINNET_GENESIS_SEAL_ID
+        } else {
+            None
+        };
+        if xcr_epoch_kernel::seal_chain::check_seal_link_with_genesis_unlock_time(
             &self.chain,
             &self.rules,
             self.cfg.min_quorum_peers,
+            expected_pin,
+            self.btc_genesis_unlock_unix,
             &tip,
             &link,
             &bundles,
@@ -334,7 +361,8 @@ impl NodeState {
             self.start_catch_up_sync(src);
         } else if link.header.epoch > EpochId(0) {
             // It does not follow this node's own seals: if those are only an Epoch 0 that no
-            // certificate has followed, the network may have gone on from another one.
+            // certificate has followed, or inside the Genesis Convergence Window (`[LB-1]`),
+            // check whether the rival chain beats ours.
             self.on_rival_genesis_seal(src, &link.proof);
         }
         Ok(Flow::Continue)

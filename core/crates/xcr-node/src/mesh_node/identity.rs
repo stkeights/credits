@@ -253,6 +253,24 @@ fn active_ledger_pubkey_for_key(ledger: &PersistentLedger, pk: &PublicKey) -> Pu
     }
 }
 
+/// Resolves the ledger account address currently controlled by reward key `pk` (honoring rotated
+/// `key_records` entries before falling back to the unrotated address).
+#[allow(clippy::let_and_return)]
+pub(super) fn reward_account_address_for_pubkey(
+    ledger: &PersistentLedger,
+    pk: &PublicKey,
+) -> Address {
+    if let Some((addr, _)) = ledger
+        .key_records
+        .iter()
+        .find(|(_, rec)| rec.active_pubkey == *pk)
+    {
+        return *addr;
+    }
+    let addr = pk.to_address();
+    addr
+}
+
 fn resolve_target_in_ledger(
     target: &RewardTarget,
     ledger: &PersistentLedger,

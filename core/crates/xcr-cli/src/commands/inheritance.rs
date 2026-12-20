@@ -37,11 +37,14 @@
 use xcr_p2p::NodeRpcResponse;
 use xcr_primitives::Amount;
 
+use crate::session::canonical_network_tag;
 use crate::{CliOpts, clean_term, fail};
 
 pub(crate) fn cmd_legacy_set(opts: &CliOpts) {
-    let seed = xcr_cli::load_wallet_seed(&opts.wallet_path)
+    let unlocked = opts
+        .unlock_wallet()
         .unwrap_or_else(|e| fail(&format!("legacy-set failed loading wallet: {e}")));
+    let seed = unlocked.network_seed();
     let raw_specs = if !opts.legacy_recipients.is_empty() {
         opts.legacy_recipients.join(";")
     } else {
@@ -49,23 +52,21 @@ pub(crate) fn cmd_legacy_set(opts: &CliOpts) {
     };
     let specs = xcr_cli::inheritance::parse_legacy_recipient_specs(&raw_specs)
         .unwrap_or_else(|e| fail(&format!("legacy-set invalid recipients: {e}")));
-    let policy = xcr_cli::inheritance::build_legacy_policy_from_specs(
-        &seed,
-        Some(&opts.wallet_path),
-        &specs,
-        opts.inactivity_epochs,
-        opts.grace_epochs,
-        opts.deeds_recipient_index,
-        opts.node_addr,
-    )
-    .unwrap_or_else(|e| fail(&format!("legacy-set failed building policy: {e}")));
+    let (peer, policy) = opts
+        .call_with_failover(|peer| {
+            xcr_cli::inheritance::build_legacy_policy_from_specs(
+                seed,
+                Some(&opts.wallet_path),
+                &specs,
+                opts.inactivity_epochs,
+                opts.grace_epochs,
+                opts.deeds_recipient_index,
+                peer,
+            )
+        })
+        .unwrap_or_else(|e| fail(&format!("legacy-set failed building policy: {e}")));
     let fee = Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS);
-    match xcr_cli::inheritance::set_legacy_policy_with_seed(
-        &seed,
-        Some(policy),
-        fee,
-        opts.node_addr,
-    ) {
+    match xcr_cli::inheritance::set_legacy_policy_with_seed(seed, Some(policy), fee, peer) {
         Ok(NodeRpcResponse::ContractReceipt {
             accepted,
             contract_id,
@@ -89,93 +90,117 @@ pub(crate) fn cmd_legacy_set(opts: &CliOpts) {
 }
 
 pub(crate) fn cmd_legacy_clear(opts: &CliOpts) {
-    let seed = xcr_cli::load_wallet_seed(&opts.wallet_path)
+    let unlocked = opts
+        .unlock_wallet()
         .unwrap_or_else(|e| fail(&format!("legacy-clear failed loading wallet: {e}")));
     let fee = Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS);
-    match xcr_cli::inheritance::set_legacy_policy_with_seed(&seed, None, fee, opts.node_addr) {
-        Ok(NodeRpcResponse::ContractReceipt {
-            accepted,
-            contract_id,
-            message,
-            ..
-        }) => {
+    match opts.call_with_failover(|peer| {
+        xcr_cli::inheritance::set_legacy_policy_with_seed(unlocked.network_seed(), None, fee, peer)
+    }) {
+        Ok((
+            _peer,
+            NodeRpcResponse::ContractReceipt {
+                accepted,
+                contract_id,
+                message,
+                ..
+            },
+        )) => {
             println!(
                 "Heartbeat Legacy Split Cleared : {accepted} ({})",
                 clean_term(&message)
             );
             println!("Tx ID                          : {contract_id}");
         }
-        Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
+        Ok((_peer, other)) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
         Err(e) => fail(&format!("legacy-clear failed: {e}")),
     }
 }
 
 pub(crate) fn cmd_legacy_ping(opts: &CliOpts) {
-    let seed = xcr_cli::load_wallet_seed(&opts.wallet_path)
+    let unlocked = opts
+        .unlock_wallet()
         .unwrap_or_else(|e| fail(&format!("legacy-ping failed loading wallet: {e}")));
-    match xcr_cli::inheritance::heartbeat_ping_with_seed(&seed, opts.node_addr) {
-        Ok(NodeRpcResponse::ContractReceipt {
-            accepted,
-            contract_id,
-            message,
-            ..
-        }) => {
+    match opts.call_with_failover(|peer| {
+        xcr_cli::inheritance::heartbeat_ping_with_seed(unlocked.network_seed(), peer)
+    }) {
+        Ok((
+            _peer,
+            NodeRpcResponse::ContractReceipt {
+                accepted,
+                contract_id,
+                message,
+                ..
+            },
+        )) => {
             println!("Heartbeat Check-In : {accepted} ({})", clean_term(&message));
             println!("Tx ID              : {contract_id}");
         }
-        Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
+        Ok((_peer, other)) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
         Err(e) => fail(&format!("legacy-ping failed: {e}")),
     }
 }
 
 pub(crate) fn cmd_legacy_cancel_claim(opts: &CliOpts) {
-    let seed = xcr_cli::load_wallet_seed(&opts.wallet_path)
+    let unlocked = opts
+        .unlock_wallet()
         .unwrap_or_else(|e| fail(&format!("legacy-cancel-claim failed loading wallet: {e}")));
+    let seed = unlocked.network_seed();
     let res = if opts.use_guardian {
         let dir = opts
             .wallet_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| std::path::Path::new("."));
-        let net_tag = match xcr_cli::cli_network() {
-            xcr_consensus::NetworkProfile::Mainnet => "mainnet",
-            xcr_consensus::NetworkProfile::TestnetBeta => "practice",
-            xcr_consensus::NetworkProfile::LocalDevnet => "devnet",
-        };
-        let ctx = xcr_cli::payments::PaymentsCtx {
-            seed: Some(seed),
-            node: opts.node_addr,
-            dir,
-            network: net_tag,
-            now_unix: opts.now_unix,
-        };
-        xcr_cli::inheritance::cancel_legacy_claim_with_seed(&seed, Some(&ctx), opts.node_addr)
+        let net_tag = canonical_network_tag(xcr_cli::cli_network());
+        opts.call_with_failover(|peer| {
+            let mut ctx = xcr_cli::payments::PaymentsCtx {
+                seed: Some(*seed),
+                node: peer,
+                dir,
+                network: net_tag,
+                now_unix: opts.now_unix,
+            };
+            let out = xcr_cli::inheritance::cancel_legacy_claim_with_seed(seed, Some(&ctx), peer);
+            if let Some(ref mut s) = ctx.seed {
+                xcr_crypto::zeroize_bytes(s);
+            }
+            out
+        })
     } else {
-        xcr_cli::inheritance::cancel_legacy_claim_with_seed(&seed, None, opts.node_addr)
+        opts.call_with_failover(|peer| {
+            xcr_cli::inheritance::cancel_legacy_claim_with_seed(seed, None, peer)
+        })
     };
     match res {
-        Ok(NodeRpcResponse::ContractReceipt {
-            accepted,
-            contract_id,
-            message,
-            ..
-        }) => {
+        Ok((
+            _peer,
+            NodeRpcResponse::ContractReceipt {
+                accepted,
+                contract_id,
+                message,
+                ..
+            },
+        )) => {
             println!(
                 "Legacy Claim Vetoed : {accepted} ({})",
                 clean_term(&message)
             );
             println!("Tx ID               : {contract_id}");
         }
-        Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
+        Ok((_peer, other)) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
         Err(e) => fail(&format!("legacy-cancel-claim failed: {e}")),
     }
 }
 
 pub(crate) fn cmd_legacy_status(opts: &CliOpts) {
-    let seed = xcr_cli::load_wallet_seed(&opts.wallet_path)
+    let unlocked = opts
+        .unlock_wallet()
         .unwrap_or_else(|e| fail(&format!("legacy-status failed loading wallet: {e}")));
-    match xcr_cli::inheritance::fetch_legacy_owner_status_with_seed(&seed, opts.node_addr) {
-        Ok(st) => {
+    match opts.call_with_failover(|peer| {
+        xcr_cli::inheritance::fetch_legacy_owner_status_with_seed(unlocked.network_seed(), peer)
+    }) {
+        Ok((_peer, st)) => {
             println!("Owner Pocket        : {}", st.owner);
             println!("Active Plan         : {}", st.has_policy);
             println!("Recipients (blinded): {}", st.recipient_count);
@@ -197,12 +222,12 @@ pub(crate) fn cmd_legacy_status(opts: &CliOpts) {
 }
 
 pub(crate) fn cmd_legacy_export_executor_card(opts: &CliOpts) {
-    let seed = xcr_cli::load_wallet_seed(&opts.wallet_path).unwrap_or_else(|e| {
+    let unlocked = opts.unlock_wallet().unwrap_or_else(|e| {
         fail(&format!(
             "legacy-export-executor-card failed loading wallet: {e}"
         ))
     });
-    let (owner, key_uri) = xcr_cli::inheritance::export_executor_card(&seed);
+    let (owner, key_uri) = xcr_cli::inheritance::export_executor_card(unlocked.network_seed());
     println!("=== CREDITS 4.0 SHIELDED POOL EXECUTOR CARD (NO SPEND KEY) ===");
     println!("Owner Account     : {owner}");
     println!("Legacy Sweep Key  : {key_uri}");
@@ -254,18 +279,21 @@ pub(crate) fn cmd_legacy_sweep_pool(opts: &CliOpts) {
 }
 
 pub(crate) fn cmd_legacy_scan(opts: &CliOpts) {
-    let seed = xcr_cli::load_wallet_seed(&opts.wallet_path)
+    let unlocked = opts
+        .unlock_wallet()
         .unwrap_or_else(|e| fail(&format!("legacy-scan failed loading wallet: {e}")));
-    match xcr_cli::inheritance::scan_and_optionally_claim_finalized_legacies_with_seed(
-        &seed,
-        Some(&opts.wallet_path),
-        true,
-        opts.node_addr,
-    ) {
-        Ok(found) if found.is_empty() => {
+    match opts.call_with_failover(|peer| {
+        xcr_cli::inheritance::scan_and_optionally_claim_finalized_legacies_with_seed(
+            unlocked.network_seed(),
+            Some(&opts.wallet_path),
+            true,
+            peer,
+        )
+    }) {
+        Ok((_peer, found)) if found.is_empty() => {
             println!("No finalized Legacy gifts found for this wallet.");
         }
-        Ok(found) => {
+        Ok((_peer, found)) => {
             for item in found {
                 println!(
                     "From {} (finalized epoch {}, share {}.{:02}%):",
@@ -328,13 +356,19 @@ fn describe_estate_stage(stage: xcr_cli::estate_seal::EstateStage) -> String {
 
 /// `xcr-cli estate-seal-split`: the owner's inheritance kit as K-of-N guardian cards.
 pub(crate) fn cmd_estate_seal_split(opts: &CliOpts) {
-    let (_owner, cards) = xcr_cli::estate_seal::cli_estate_seal_split(
-        &opts.wallet_path,
+    let unlocked = opts
+        .unlock_wallet()
+        .unwrap_or_else(|e| fail(&format!("estate-seal-split failed: {e}")));
+    let mut ent = xcr_crypto::os_random_32();
+    let split_res = xcr_cli::estate_seal::split_estate_seal_with_seed(
+        unlocked.network_seed(),
         opts.threshold,
         opts.total_shares,
         &opts.memo,
-    )
-    .unwrap_or_else(|e| fail(&format!("estate-seal-split failed: {e}")));
+        &ent,
+    );
+    xcr_sdk::wipe_bytes(&mut ent);
+    let cards = split_res.unwrap_or_else(|e| fail(&format!("estate-seal-split failed: {e}")));
     let Some(first) = cards.first() else {
         fail("estate-seal-split made no cards");
     };
@@ -353,9 +387,11 @@ pub(crate) fn cmd_estate_seal_split(opts: &CliOpts) {
             "yes"
         }
     );
-    let status = xcr_cli::load_wallet_seed(&opts.wallet_path).and_then(|seed| {
-        xcr_cli::inheritance::fetch_legacy_owner_status_with_seed(&seed, opts.node_addr)
-    });
+    let status = opts
+        .call_with_failover(|peer| {
+            xcr_cli::inheritance::fetch_legacy_owner_status_with_seed(unlocked.network_seed(), peer)
+        })
+        .map(|(_, st)| st);
     match status {
         Ok(st) if st.has_policy => println!(
             "Legacy Plan      : on chain ({} recipient(s))",

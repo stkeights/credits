@@ -40,18 +40,18 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::guardian::authorize_vault_recovery_with_pubkey;
-use crate::node_rpc::rpc_call;
+use crate::node_rpc::{PersistentRpcChannel, rpc_call};
 use crate::payments::PaymentsCtx;
 use crate::pq_wallet::{
     cli_pool_legacy_sweep, export_legacy_sweep_key_with_seed, pool_spending_key,
 };
-use crate::wallet_file::{WalletFile, load_wallet_seed};
+use crate::wallet_file::{WalletFile, load_wallet_seed_zeroizing};
 use crate::{cli_resolve_account_address, cli_sidecar_path, resolve_recipient_destination};
 use xcr_crypto::{PublicKey, SignatureScheme, StealthMetaAddress, os_random_16, os_random_32};
 use xcr_p2p::{
     FinalizedLegacyEntryWire, LegacyCancelClaimWire, LegacyOwnerStatusWire, LegacySetPolicyWire,
-    LegacyStatusQueryWire, MAX_VAULT_OR_LEGACY_SIG_BYTES, NodeRpcRequest, NodeRpcResponse,
-    ProofOfLifeWire,
+    LegacyStatusQueryWire, MAX_FINALIZED_LEGACY_PAGE, MAX_VAULT_OR_LEGACY_SIG_BYTES,
+    NodeRpcRequest, NodeRpcResponse, ProofOfLifeWire,
 };
 use xcr_primitives::{
     Address, Amount, EpochId, Hash32, LEGACY_BPS_TOTAL, LEGACY_POLICY_VERSION_V1,
@@ -339,23 +339,155 @@ pub fn fetch_legacy_owner_status_with_seed(
     }
 }
 
+/// Returns `true` ONLY when `GetFinalizedLegacyByOwner` (tag `250`) failed because a legacy
+/// peer explicitly rejected the tag. Never returns `true` on timeouts.
+fn is_legacy_by_owner_unsupported(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::Unsupported
+        || (e.kind() == io::ErrorKind::InvalidData
+            && e.to_string()
+                .contains("unexpected GetFinalizedLegacyByOwner response"))
+}
+
+/// Fetches finalized legacy estate entries indexed directly by `owner` (`O(1)` paginated lookup
+/// via `NodeRpcRequest::GetFinalizedLegacyByOwner`, tag `250`, full `u64` cursor; `[S5-E4]`).
+///
+/// Kills the global 4,096-estate brick and 15 TB unfiltered scan. Falls back to streaming
+/// `GetFinalizedLegacies` ONLY if talking to a legacy peer that explicitly rejects tag `250`.
+pub fn fetch_finalized_legacy_by_owner(
+    owner: &Address,
+    node: SocketAddr,
+) -> io::Result<Vec<FinalizedLegacyEntryWire>> {
+    let mut ch = PersistentRpcChannel::connect(node)?;
+    let mut cursor = 0u64;
+    let mut matched = Vec::new();
+    let mut first_page = true;
+    let limit = MAX_FINALIZED_LEGACY_PAGE as u32;
+
+    loop {
+        let req = NodeRpcRequest::GetFinalizedLegacyByOwner {
+            owner: *owner,
+            cursor,
+            limit,
+        };
+        let (resp_owner, next_cursor, has_more, entries) = match ch.call(&req, RPC_TIMEOUT) {
+            Ok(NodeRpcResponse::FinalizedLegacyByOwner {
+                owner: resp_owner,
+                next_cursor,
+                has_more,
+                entries,
+                ..
+            }) => (resp_owner, next_cursor, has_more, entries),
+            Ok(NodeRpcResponse::Error(msg)) if first_page => {
+                let err = io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!("GetFinalizedLegacyByOwner unsupported: {msg}"),
+                );
+                if is_legacy_by_owner_unsupported(&err) {
+                    let mut fallback = Vec::new();
+                    stream_finalized_legacies_since_on_channel(&mut ch, 0, |_, page| {
+                        for e in page {
+                            if e.deceased_owner == *owner {
+                                fallback.push(e.clone());
+                            }
+                        }
+                        Ok(())
+                    })?;
+                    return Ok(fallback);
+                }
+                return Err(err);
+            }
+            Ok(_) if first_page => {
+                let mut fallback = Vec::new();
+                stream_finalized_legacies_since_on_channel(&mut ch, 0, |_, page| {
+                    for e in page {
+                        if e.deceased_owner == *owner {
+                            fallback.push(e.clone());
+                        }
+                    }
+                    Ok(())
+                })?;
+                return Ok(fallback);
+            }
+            Ok(other) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unexpected GetFinalizedLegacyByOwner response: {other:?}"),
+                ));
+            }
+            Err(e) if first_page && is_legacy_by_owner_unsupported(&e) => {
+                let mut fallback = Vec::new();
+                stream_finalized_legacies_since_on_channel(&mut ch, 0, |_, page| {
+                    for e in page {
+                        if e.deceased_owner == *owner {
+                            fallback.push(e.clone());
+                        }
+                    }
+                    Ok(())
+                })?;
+                return Ok(fallback);
+            }
+            Err(e) => return Err(e),
+        };
+        first_page = false;
+        if resp_owner != *owner {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "FinalizedLegacyByOwner response owner mismatch",
+            ));
+        }
+        for e in entries {
+            if e.deceased_owner != *owner {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "FinalizedLegacyByOwner entry owner mismatch",
+                ));
+            }
+            matched.push(e);
+        }
+        if !has_more {
+            break;
+        }
+        if next_cursor <= cursor {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "FinalizedLegacyByOwner cursor did not advance",
+            ));
+        }
+        cursor = next_cursor;
+    }
+    Ok(matched)
+}
+
 /// The epoch at which `owner`'s plan finalized, or `None` while it hasn't (or there is no
-/// plan): read from the public list of finalized plans, the only thing a node tells anyone
-/// but the owner.
+/// plan): resolved in `O(1)` via [`fetch_finalized_legacy_by_owner`] (`[S5-E4]`).
 pub fn fetch_finalized_legacy_epoch(owner: &Address, node: SocketAddr) -> io::Result<Option<u64>> {
-    Ok(fetch_finalized_legacies(node)?
+    Ok(fetch_finalized_legacy_by_owner(owner, node)?
         .into_iter()
-        .find(|e| e.deceased_owner == *owner)
+        .next()
         .map(|e| e.finalized_epoch))
 }
 
-/// Every finalized plan `node` lists, a page at a time (at most 4,096).
-fn fetch_finalized_legacies(node: SocketAddr) -> io::Result<Vec<FinalizedLegacyEntryWire>> {
-    let mut all_entries: Vec<FinalizedLegacyEntryWire> = Vec::new();
-    let mut cursor = 0u32;
+/// Streams finalized estates starting from `u64` `start_cursor` via `GetFinalizedLegacies`
+/// without any global 4,096-entry brick or multi-GB full-list buffering (`[S5-E4]`), returning
+/// the final `u64` cursor reached.
+pub fn stream_finalized_legacies_since(
+    node: SocketAddr,
+    start_cursor: u64,
+    on_page: impl FnMut(u64, &[FinalizedLegacyEntryWire]) -> io::Result<()>,
+) -> io::Result<u64> {
+    let mut ch = PersistentRpcChannel::connect(node)?;
+    stream_finalized_legacies_since_on_channel(&mut ch, start_cursor, on_page)
+}
+
+fn stream_finalized_legacies_since_on_channel(
+    ch: &mut PersistentRpcChannel,
+    start_cursor: u64,
+    mut on_page: impl FnMut(u64, &[FinalizedLegacyEntryWire]) -> io::Result<()>,
+) -> io::Result<u64> {
+    let mut cursor = start_cursor;
+    let mut expected_total: Option<u64> = None;
     loop {
-        match rpc_call(
-            node,
+        match ch.call(
             &NodeRpcRequest::GetFinalizedLegacies {
                 start_index: cursor,
             },
@@ -363,18 +495,43 @@ fn fetch_finalized_legacies(node: SocketAddr) -> io::Result<Vec<FinalizedLegacyE
         )? {
             NodeRpcResponse::FinalizedLegacyPage {
                 total_finalized,
+                start_index,
                 entries,
-                ..
             } => {
+                if start_index != cursor {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "FinalizedLegacyPage start_index mismatch",
+                    ));
+                }
+                if let Some(prev_total) = expected_total
+                    && total_finalized < prev_total
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "node shrank total_finalized mid-pagination",
+                    ));
+                }
+                expected_total = Some(total_finalized);
                 if entries.is_empty() {
+                    if cursor < total_finalized {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "FinalizedLegacyPage returned empty page before total_finalized",
+                        ));
+                    }
                     break;
                 }
-                let page_len = entries.len();
-                cursor = cursor.saturating_add(page_len as u32);
-                all_entries.extend(entries);
-                // A page may hold fewer entries than the most a page can (the node also
-                // ends a page at a byte budget), so only the total says when to stop.
-                if cursor >= total_finalized || all_entries.len() >= 4_096 {
+                let page_len = entries.len() as u64;
+                let next_cursor = cursor.checked_add(page_len).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "finalized legacy cursor overflow",
+                    )
+                })?;
+                on_page(cursor, &entries)?;
+                cursor = next_cursor;
+                if cursor >= total_finalized {
                     break;
                 }
             }
@@ -387,7 +544,7 @@ fn fetch_finalized_legacies(node: SocketAddr) -> io::Result<Vec<FinalizedLegacyE
             }
         }
     }
-    Ok(all_entries)
+    Ok(cursor)
 }
 
 /// Sends a zero-fee signed `ProofOfLife` resetting `last_active_epoch` (and cancelling any
@@ -462,33 +619,23 @@ pub struct DiscoveredFinalizedLegacy {
     pub claimed: bool,
 }
 
-/// Pages through **finalized** estates (`GetFinalizedLegacies { start_index }`),
-/// trial-decrypts stealth allocations addressed to `seed`'s `StealthKeypair`, opens any 512-byte
-/// encrypted personal message, and (when `claim_now == true`) claims any unclaimed stealth XCR
-/// directly into `seed`'s Account! A share left to `seed`'s Account address waits in a held
-/// payment while the heirs' claim window is open (`heir_escrow_claim_id`), and is claimed too.
-/// Claiming is how an heir shows they are alive: shares nobody claims within the window go to
-/// the heirs who did (`docs/LONG_TERM_SUSTAINABILITY.md` #19).
-pub fn scan_and_optionally_claim_finalized_legacies_with_seed(
+fn scan_and_claim_finalized_entries(
     seed: &[u8; 32],
     wallet_path_opt: Option<&Path>,
+    entries: &[FinalizedLegacyEntryWire],
     claim_now: bool,
     node: SocketAddr,
-) -> io::Result<Vec<DiscoveredFinalizedLegacy>> {
+    found: &mut Vec<DiscoveredFinalizedLegacy>,
+) {
     let account_kp = xcr_sdk::account_keypair(seed);
     let account_addr = account_kp.address();
     let stealth_kp = xcr_sdk::stealth_keypair(seed);
 
-    let all_entries = fetch_finalized_legacies(node)?;
-
-    let mut found = Vec::new();
-    for entry in &all_entries {
+    for entry in entries {
         for (idx, alloc) in entry.allocations.iter().enumerate() {
             if alloc.kem_ciphertext.is_empty() && alloc.destination == account_addr {
                 let mut claimed_amount = Amount::ZERO;
                 let mut claimed = false;
-                // Each wave in turn, until one that does not exist: one already claimed
-                // answers as done, with nothing more to pay.
                 for wave in 0..MAX_HEIR_ESCROW_WAVES {
                     if !claim_now {
                         break;
@@ -593,7 +740,60 @@ pub fn scan_and_optionally_claim_finalized_legacies_with_seed(
             }
         }
     }
+}
+
+/// `O(1)` targeted heir lookup & claim for a specific `deceased_owner` using
+/// `GetFinalizedLegacyByOwner` (`[S5-E4]`), bypassing global pagination completely.
+pub fn scan_and_optionally_claim_finalized_legacies_for_owner_with_seed(
+    seed: &[u8; 32],
+    wallet_path_opt: Option<&Path>,
+    deceased_owner: &Address,
+    claim_now: bool,
+    node: SocketAddr,
+) -> io::Result<Vec<DiscoveredFinalizedLegacy>> {
+    let entries = fetch_finalized_legacy_by_owner(deceased_owner, node)?;
+    let mut found = Vec::new();
+    scan_and_claim_finalized_entries(seed, wallet_path_opt, &entries, claim_now, node, &mut found);
     Ok(found)
+}
+
+/// Streaming resumable `u64`-cursor variant of
+/// [`scan_and_optionally_claim_finalized_legacies_with_seed`] (`[S5-E4]`): never caps at 4,096
+/// global estates and processes one page at a time without multi-GB buffering, returning
+/// `(next_cursor, discovered)`.
+pub fn scan_and_optionally_claim_finalized_legacies_since_with_seed(
+    seed: &[u8; 32],
+    wallet_path_opt: Option<&Path>,
+    start_cursor: u64,
+    claim_now: bool,
+    node: SocketAddr,
+) -> io::Result<(u64, Vec<DiscoveredFinalizedLegacy>)> {
+    let mut found = Vec::new();
+    let next_cursor = stream_finalized_legacies_since(node, start_cursor, |_, page| {
+        scan_and_claim_finalized_entries(seed, wallet_path_opt, page, claim_now, node, &mut found);
+        Ok(())
+    })?;
+    Ok((next_cursor, found))
+}
+
+/// Pages through **finalized** estates (`GetFinalizedLegacies { start_index: u64 }`) without any
+/// 4,096-entry brick (`[S5-E4]`), trial-decrypts stealth allocations addressed to `seed`'s
+/// `StealthKeypair`, opens any 512-byte encrypted personal message, and (when `claim_now == true`)
+/// claims any unclaimed stealth XCR directly into `seed`'s Account!
+pub fn scan_and_optionally_claim_finalized_legacies_with_seed(
+    seed: &[u8; 32],
+    wallet_path_opt: Option<&Path>,
+    claim_now: bool,
+    node: SocketAddr,
+) -> io::Result<Vec<DiscoveredFinalizedLegacy>> {
+    scan_and_optionally_claim_finalized_legacies_since_with_seed(
+        seed,
+        wallet_path_opt,
+        0,
+        claim_now,
+        node,
+    )
+    .map(|(_, found)| found)
 }
 
 /// Exports `(owner_account_address, xcrlegacy1_...)` so an estate executor or family lawyer can
@@ -757,9 +957,8 @@ pub fn cli_export_presigned_heartbeats(
     count: usize,
     out_path: &Path,
 ) -> io::Result<usize> {
-    let mut seed = load_wallet_seed(wallet_path)?;
-    let mut kp = xcr_sdk::account_keypair(&seed);
-    xcr_sdk::wipe_bytes(&mut seed);
+    let seed = load_wallet_seed_zeroizing(wallet_path)?;
+    let mut kp = xcr_sdk::account_keypair(seed.as_bytes());
 
     let mut salt_seed = os_random_32();
     let batch = build_presigned_heartbeat_batch(
@@ -1052,5 +1251,132 @@ mod tests {
 
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finalized_legacy_by_owner_o1_lookup_and_u64_pagination_past_4096_brick() {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+        use xcr_p2p::{ChannelTag, DatagramEndpoint};
+
+        let target_owner = Address::from_bytes([0xde; 32]);
+        let other_owner = Address::from_bytes([0x11; 32]);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let mut ep = DatagramEndpoint::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            0x7711_0004,
+            Duration::from_millis(100),
+        )
+        .unwrap();
+        let node_addr = ep.local_addr();
+        let srv = std::thread::spawn(move || {
+            let total_global = 4_250u64;
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((src, pkt)) = ep.recv_packet() else {
+                    continue;
+                };
+                let Some(req) = NodeRpcRequest::decode(&pkt.frame.payload) else {
+                    continue;
+                };
+                let resp = match req {
+                    NodeRpcRequest::GetFinalizedLegacyByOwner { owner, cursor, .. } => {
+                        if owner == target_owner && cursor == 0 {
+                            NodeRpcResponse::FinalizedLegacyByOwner {
+                                owner,
+                                total_matching: 1,
+                                next_cursor: 1,
+                                has_more: false,
+                                entries: vec![FinalizedLegacyEntryWire {
+                                    deceased_owner: target_owner,
+                                    finalized_epoch: 987_654,
+                                    pool_owner_commitment: Hash32::ZERO,
+                                    allocations: vec![
+                                        build_direct_legacy_allocation(
+                                            target_owner,
+                                            LEGACY_BPS_TOTAL,
+                                        )
+                                        .unwrap(),
+                                    ],
+                                }],
+                            }
+                        } else {
+                            NodeRpcResponse::FinalizedLegacyByOwner {
+                                owner,
+                                total_matching: 0,
+                                next_cursor: cursor,
+                                has_more: false,
+                                entries: Vec::new(),
+                            }
+                        }
+                    }
+                    NodeRpcRequest::GetFinalizedLegacies { start_index } => {
+                        let remaining = total_global.saturating_sub(start_index);
+                        let take = remaining.min(MAX_FINALIZED_LEGACY_PAGE as u64) as usize;
+                        let entries = (0..take)
+                            .map(|off| {
+                                let idx = start_index + off as u64;
+                                FinalizedLegacyEntryWire {
+                                    deceased_owner: if idx == 4_200 {
+                                        target_owner
+                                    } else {
+                                        other_owner
+                                    },
+                                    finalized_epoch: 10_000 + idx,
+                                    pool_owner_commitment: Hash32::ZERO,
+                                    allocations: vec![
+                                        build_direct_legacy_allocation(
+                                            other_owner,
+                                            LEGACY_BPS_TOTAL,
+                                        )
+                                        .unwrap(),
+                                    ],
+                                }
+                            })
+                            .collect();
+                        NodeRpcResponse::FinalizedLegacyPage {
+                            total_finalized: total_global,
+                            start_index,
+                            entries,
+                        }
+                    }
+                    other => panic!("unexpected RPC: {other:?}"),
+                };
+                let _ = ep.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+            }
+        });
+
+        // 1. O(1) owner lookup finds the finalized epoch directly without scanning 4,250 estates.
+        assert_eq!(
+            fetch_finalized_legacy_epoch(&target_owner, node_addr).unwrap(),
+            Some(987_654)
+        );
+        assert_eq!(
+            fetch_finalized_legacy_epoch(&other_owner, node_addr).unwrap(),
+            None
+        );
+
+        // 2. Global streaming pagination proceeds past 4,096 cleanly (seeing index 4,200!).
+        let mut count = 0u64;
+        let mut saw_4200 = false;
+        let end_cursor = stream_finalized_legacies_since(node_addr, 0, |base, page| {
+            for (off, e) in page.iter().enumerate() {
+                if base + off as u64 == 4_200 && e.deceased_owner == target_owner {
+                    saw_4200 = true;
+                }
+            }
+            count += page.len() as u64;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(end_cursor, 4_250);
+        assert_eq!(count, 4_250);
+        assert!(
+            saw_4200,
+            "entry at index 4,200 (> 4,096) must not be bricked"
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
     }
 }

@@ -32,7 +32,9 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Splitting a packet larger than one datagram into fragments and reassembling it, with per-peer bounds.
+//! Splitting a packet larger than one datagram into fragments and reassembling it, with 3-tier
+//! priority isolation (`Committee` / `Established` / `Unauthenticated`) and per-subnet fairness
+//! (`[S3-07]`, `[S3-12]`, `[E-04]`).
 //!
 //! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
 //! - `[P2P-WIRE-FROZEN]`: The frozen pure `XQF2`/`XQF3` fragment wire codec, replay window, and
@@ -52,6 +54,8 @@ use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
+use crate::kademlia_table::{SubnetBucket, subnet_bucket};
+
 pub use xcr_wire_protocol::MAX_FRAGMENTED_PACKET_BYTES;
 pub(crate) use xcr_wire_protocol::transport_frame::{
     FRAG_AUTH_MAGIC, FRAG_CHUNK_BYTES, FRAG_HEADER_LEN, FRAG_MAGIC, FragReplayWindow,
@@ -59,22 +63,51 @@ pub(crate) use xcr_wire_protocol::transport_frame::{
     is_unicast_peer, verify_authenticated_fragment,
 };
 pub use xcr_wire_protocol::transport_frame::{
-    MAX_DATAGRAM_BYTES, MAX_UNKNOWN_PEER_REASSEMBLIES, can_dial, can_dial_from, can_dial_mode,
-    canonical_peer_addr, wire_peer_addr,
+    MAX_DATAGRAM_BYTES, can_dial, can_dial_from, can_dial_mode, canonical_peer_addr, wire_peer_addr,
 };
 
-/// Scaled in-flight reassembly slot cap for established peers (`4,096`, replacing the legacy `192`
-/// cap so `2,048+` active sessions never thrash each other's multi-fragment consensus messages).
-pub const MAX_KNOWN_PEER_REASSEMBLIES: usize = 4_096;
-/// Global buffered chunk byte budget (`32 MiB`) across all established-peer in-flight assemblies.
-pub const MAX_KNOWN_REASSEMBLY_BYTES: usize = 32 * 1024 * 1024;
-/// Global buffered chunk byte budget (`2 MiB`) across unauthenticated cookie-verified assemblies.
-pub const MAX_UNKNOWN_REASSEMBLY_BYTES: usize = 2 * 1024 * 1024;
+// Compile-time guard ensuring the unified 4 MiB transport packet ceiling (`[E-04]`) is active so
+// full 64-validator `SLH-DSA-256s` committee seals (`~2.36 MiB`) reassemble cleanly.
+const _: () = assert!(MAX_FRAGMENTED_PACKET_BYTES >= 4 * 1024 * 1024);
+
+/// Dedicated reserved reassembly slot cap for active consensus committee members (`1,024`
+/// assemblies; completely isolated from established & unauthenticated traffic, `[S3-07]`).
+pub const MAX_COMMITTEE_REASSEMBLIES: usize = 1_024;
+/// Dedicated reserved buffered chunk byte budget (`16 MiB`) for active committee members — can
+/// NEVER be evicted by non-committee Sybils or unauthenticated floods (`[S3-07]`).
+pub const MAX_COMMITTEE_REASSEMBLY_BYTES: usize = 16 * 1024 * 1024;
+
+/// Scaled in-flight reassembly slot cap for established non-committee peers (`2,048` assemblies).
+pub const MAX_KNOWN_PEER_REASSEMBLIES: usize = 2_048;
+/// Global buffered chunk byte budget (`16 MiB`) across all established non-committee peer
+/// in-flight assemblies (`[S3-07]`).
+pub const MAX_KNOWN_REASSEMBLY_BYTES: usize = 16 * 1024 * 1024;
+
+/// Scaled in-flight reassembly slot cap for unauthenticated cookie-verified handshakes (`1,024`,
+/// eliminating the legacy 65-IP kill switch at `64`, `[S3-07]`).
+pub const MAX_UNKNOWN_PEER_REASSEMBLIES: usize = 1_024;
+/// Global buffered chunk byte budget (`4 MiB`) across unauthenticated cookie-verified assemblies.
+pub const MAX_UNKNOWN_REASSEMBLY_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum concurrent unauthenticated in-flight assemblies admitted from any single non-loopback
+/// `/24` IPv4 or `/56` IPv6 subnet (`[S3-07]`, `[S3-12]`).
+pub const MAX_UNKNOWN_REASSEMBLIES_PER_SUBNET: usize = 4;
 
 #[cfg(test)]
 pub(crate) const MAX_PENDING_REASSEMBLIES: usize = MAX_UNKNOWN_PEER_REASSEMBLIES;
 pub(crate) const REASSEMBLY_TIMEOUT: Duration = Duration::from_secs(5);
 const REASSEMBLY_SWEEP_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Isolation tier selecting which dedicated memory/slot pool a fragment reassembly occupies
+/// (`[S3-07]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReassemblyTier {
+    /// Active BFT committee validator session (`16 MiB` / `1,024` reserved slots).
+    Committee,
+    /// Authenticated non-committee peer session (`16 MiB` / `2,048` slots).
+    Established,
+    /// Unauthenticated cookie-verified handshake / RPC (`4 MiB` / `1,024` slots, `<= 4` per subnet).
+    Unauthenticated,
+}
 
 /// Splits an encoded packet into `XQF3` session-authenticated fragment datagrams (`NODE-04`).
 pub(crate) fn fragment_packet_authenticated(
@@ -158,33 +191,71 @@ pub(crate) struct Reassembly {
 #[derive(Default)]
 pub(super) struct PoolMeta {
     per_peer: HashMap<SocketAddr, VecDeque<u64>>,
+    per_subnet: HashMap<SubnetBucket, VecDeque<(SocketAddr, u64)>>,
     expiry_queue: VecDeque<(Instant, SocketAddr, u64)>,
     total_bytes: usize,
     last_sweep: Option<Instant>,
+    evict_rng: u64,
 }
 
-/// Bounded, per-peer-fair two-pool reassembly of `XQF2`/`XQF3` fragments keyed by `(sender, message id)`.
-///
-/// Known/established peers have a dedicated `4,096`-slot / `32 MiB` pool isolated from the
-/// `64`-slot / `2 MiB` unknown-sender pool, with per-peer quotas (`MAX_PENDING_PER_PEER = 8`) and
-/// O(1) amortized FIFO head-expiry + periodic tombstone compaction (no full-table `.retain()` scan
-/// per fragment).
+impl PoolMeta {
+    fn next_rand(&mut self) -> u64 {
+        if self.evict_rng == 0 {
+            let mut b = [0u8; 8];
+            xcr_crypto::os_random_fill(&mut b);
+            self.evict_rng = u64::from_le_bytes(b) | 1;
+        }
+        let mut s = self.evict_rng;
+        s ^= s >> 12;
+        s ^= s << 25;
+        s ^= s >> 27;
+        self.evict_rng = s;
+        s.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+}
+
+/// Bounded, priority-isolated 3-pool reassembler of `XQF2`/`XQF3` fragments keyed by
+/// `(sender, message id)` (`[S3-07]`):
+/// 1. **`Committee` pool:** dedicated `1,024` slots / `16 MiB` — can NEVER be evicted by
+///    non-committee or unauthenticated traffic.
+/// 2. **`Established` pool (`known_pending`):** `2,048` slots / `16 MiB` for authenticated peers.
+/// 3. **`Unauthenticated` pool (`unknown_pending`):** `1,024` slots / `4 MiB` with strict
+///    `<= 4` per `/24` IPv4 / `/56` IPv6 subnet cap and per-subnet fair random/LRU eviction.
 #[derive(Default)]
 pub(crate) struct Reassembler {
+    pub(super) committee_pending: HashMap<(SocketAddr, u64), Reassembly>,
     pub(super) known_pending: HashMap<(SocketAddr, u64), Reassembly>,
     pub(super) unknown_pending: HashMap<(SocketAddr, u64), Reassembly>,
+    committee_meta: PoolMeta,
     known_meta: PoolMeta,
     unknown_meta: PoolMeta,
 }
 
 impl Reassembler {
-    /// Absorbs one fragment datagram; returns the whole packet once its last fragment arrives.
-    /// Malformed, inconsistent, duplicate and over-limit fragments are ignored. The caller has
-    /// already checked the sender: an authenticated peer, or one that echoed a valid cookie.
+    /// Backwards-compatible wrapper routing `is_known_peer == true` to
+    /// [`ReassemblyTier::Established`] and `false` to [`ReassemblyTier::Unauthenticated`].
+    #[cfg(test)]
     pub(super) fn absorb(
         &mut self,
         src: SocketAddr,
         is_known_peer: bool,
+        datagram: &[u8],
+        now: Instant,
+    ) -> Option<Vec<u8>> {
+        let tier = if is_known_peer {
+            ReassemblyTier::Established
+        } else {
+            ReassemblyTier::Unauthenticated
+        };
+        self.absorb_tiered(src, tier, datagram, now)
+    }
+
+    /// Absorbs one fragment datagram into its strictly isolated [`ReassemblyTier`] pool; returns
+    /// the reassembled packet once its final fragment arrives.
+    pub(super) fn absorb_tiered(
+        &mut self,
+        src: SocketAddr,
+        tier: ReassemblyTier,
         datagram: &[u8],
         now: Instant,
     ) -> Option<Vec<u8>> {
@@ -206,37 +277,56 @@ impl Reassembler {
             return None;
         }
 
-        // O(1) amortized head-expiry of timed-out entries on both pools (no `.retain()` scan per fragment).
+        // O(1) amortized head-expiry of timed-out entries on all 3 isolated pools.
+        Self::expire_stale(&mut self.committee_pending, &mut self.committee_meta, now);
         Self::expire_stale(&mut self.known_pending, &mut self.known_meta, now);
         Self::expire_stale(&mut self.unknown_pending, &mut self.unknown_meta, now);
 
         let key = (src, message_id);
-        let use_known_pool = if self.known_pending.contains_key(&key) {
-            true
+        let active_tier = if self.committee_pending.contains_key(&key) {
+            ReassemblyTier::Committee
+        } else if self.known_pending.contains_key(&key) {
+            ReassemblyTier::Established
         } else if self.unknown_pending.contains_key(&key) {
-            false
+            ReassemblyTier::Unauthenticated
         } else {
-            is_known_peer
+            tier
         };
 
-        let (pool, meta, pool_cap, byte_budget) = if use_known_pool {
-            (
+        let (pool, meta, pool_cap, byte_budget, subnet_cap) = match active_tier {
+            ReassemblyTier::Committee => (
+                &mut self.committee_pending,
+                &mut self.committee_meta,
+                MAX_COMMITTEE_REASSEMBLIES,
+                MAX_COMMITTEE_REASSEMBLY_BYTES,
+                None,
+            ),
+            ReassemblyTier::Established => (
                 &mut self.known_pending,
                 &mut self.known_meta,
                 MAX_KNOWN_PEER_REASSEMBLIES,
                 MAX_KNOWN_REASSEMBLY_BYTES,
-            )
-        } else {
-            (
+                None,
+            ),
+            ReassemblyTier::Unauthenticated => (
                 &mut self.unknown_pending,
                 &mut self.unknown_meta,
                 MAX_UNKNOWN_PEER_REASSEMBLIES,
                 MAX_UNKNOWN_REASSEMBLY_BYTES,
-            )
+                Some(MAX_UNKNOWN_REASSEMBLIES_PER_SUBNET),
+            ),
         };
 
         if !pool.contains_key(&key) {
-            Self::make_room_for_new(pool, meta, src, chunk.len(), pool_cap, byte_budget);
+            Self::make_room_for_new(
+                pool,
+                meta,
+                src,
+                chunk.len(),
+                pool_cap,
+                byte_budget,
+                subnet_cap,
+            );
             if pool.len() >= pool_cap || meta.total_bytes.saturating_add(chunk.len()) > byte_budget
             {
                 return None;
@@ -251,6 +341,10 @@ impl Reassembler {
                 },
             );
             meta.per_peer.entry(src).or_default().push_back(message_id);
+            let sb = subnet_bucket(&src.ip());
+            if sb != SubnetBucket::Loopback {
+                meta.per_subnet.entry(sb).or_default().push_back(key);
+            }
             meta.expiry_queue.push_back((now, src, message_id));
         }
 
@@ -264,7 +358,14 @@ impl Reassembler {
 
         if need_insert {
             if meta.total_bytes.saturating_add(chunk.len()) > byte_budget {
-                Self::free_bytes_excluding(pool, meta, key, chunk.len(), byte_budget);
+                Self::free_bytes_excluding(
+                    pool,
+                    meta,
+                    key,
+                    chunk.len(),
+                    byte_budget,
+                    subnet_cap.is_some(),
+                );
                 if meta.total_bytes.saturating_add(chunk.len()) > byte_budget {
                     return None;
                 }
@@ -292,15 +393,30 @@ impl Reassembler {
         Some(packet)
     }
 
-    /// Removes all in-flight established-peer assemblies for `peer` in `O(MAX_PENDING_PER_PEER)`.
+    /// Removes all in-flight committee and established-peer assemblies for `peer`.
     pub(super) fn remove_peer(&mut self, peer: SocketAddr) {
-        if let Some(ids) = self.known_meta.per_peer.remove(&peer) {
+        Self::remove_peer_from_pool(&mut self.committee_pending, &mut self.committee_meta, peer);
+        Self::remove_peer_from_pool(&mut self.known_pending, &mut self.known_meta, peer);
+    }
+
+    fn remove_peer_from_pool(
+        pool: &mut HashMap<(SocketAddr, u64), Reassembly>,
+        meta: &mut PoolMeta,
+        peer: SocketAddr,
+    ) {
+        if let Some(ids) = meta.per_peer.remove(&peer) {
+            let sb = subnet_bucket(&peer.ip());
             for msg_id in ids {
-                if let Some(removed) = self.known_pending.remove(&(peer, msg_id)) {
-                    self.known_meta.total_bytes = self
-                        .known_meta
-                        .total_bytes
-                        .saturating_sub(removed.stored_bytes);
+                if let Some(removed) = pool.remove(&(peer, msg_id)) {
+                    meta.total_bytes = meta.total_bytes.saturating_sub(removed.stored_bytes);
+                }
+                if sb != SubnetBucket::Loopback
+                    && let Some(sq) = meta.per_subnet.get_mut(&sb)
+                {
+                    sq.retain(|&k| k != (peer, msg_id));
+                    if sq.is_empty() {
+                        meta.per_subnet.remove(&sb);
+                    }
                 }
             }
         }
@@ -319,6 +435,17 @@ impl Reassembler {
             }
             if queue.is_empty() {
                 meta.per_peer.remove(&key.0);
+            }
+        }
+        let sb = subnet_bucket(&key.0.ip());
+        if sb != SubnetBucket::Loopback
+            && let Some(squeue) = meta.per_subnet.get_mut(&sb)
+        {
+            if let Some(pos) = squeue.iter().position(|&k| k == key) {
+                squeue.remove(pos);
+            }
+            if squeue.is_empty() {
+                meta.per_subnet.remove(&sb);
             }
         }
         Some(removed)
@@ -362,9 +489,10 @@ impl Reassembler {
         pool: &mut HashMap<(SocketAddr, u64), Reassembly>,
         meta: &mut PoolMeta,
         exclude: Option<(SocketAddr, u64)>,
+        subnet_fair_random: bool,
     ) -> bool {
-        // Fairness first: if any peer holds more than 1 in-flight assembly, evict the oldest
-        // assembly from the peer holding the most so single-assembly sessions aren't thrashed.
+        // 1. Per-peer fairness: if any peer holds > 1 in-flight assembly, evict the oldest from
+        //    the peer holding the most so single-assembly peers aren't thrashed.
         let heavy_victim = meta
             .per_peer
             .iter()
@@ -386,7 +514,50 @@ impl Reassembler {
             return Self::remove_entry(pool, meta, victim).is_some();
         }
 
-        // Otherwise evict the oldest live entry from the FIFO expiry queue.
+        // 2. Per-subnet fairness on unauthenticated pool (`[S3-07]`): evict from the heaviest
+        //    non-loopback `/24` IPv4 or `/56` IPv6 subnet holding > 1 assembly.
+        if subnet_fair_random {
+            let heavy_subnet_victim = meta
+                .per_subnet
+                .values()
+                .filter_map(|keys| {
+                    if keys.len() <= 1 {
+                        return None;
+                    }
+                    let victim_key = keys.iter().copied().find(|&k| exclude != Some(k))?;
+                    let started = pool.get(&victim_key)?.started;
+                    Some((keys.len(), std::cmp::Reverse(started), victim_key))
+                })
+                .max_by_key(|&(cnt, rev_started, _)| (cnt, rev_started))
+                .map(|(_, _, key)| key);
+            if let Some(victim) = heavy_subnet_victim {
+                return Self::remove_entry(pool, meta, victim).is_some();
+            }
+
+            // Randomized selection among a small oldest-window slice so synchronized botnets
+            // cannot deterministically flush every honest single-flight handshake via FIFO!
+            let mut candidates: Vec<(SocketAddr, u64)> = Vec::with_capacity(16);
+            for &(started, src, msg_id) in meta.expiry_queue.iter() {
+                let key = (src, msg_id);
+                if exclude == Some(key) {
+                    continue;
+                }
+                if pool.get(&key).is_some_and(|r| r.started == started) {
+                    candidates.push(key);
+                    if candidates.len() >= 16 {
+                        break;
+                    }
+                }
+            }
+            if !candidates.is_empty() {
+                let pick = (meta.next_rand() as usize) % candidates.len();
+                if Self::remove_entry(pool, meta, candidates[pick]).is_some() {
+                    return true;
+                }
+            }
+        }
+
+        // 3. Otherwise evict the oldest live entry from the FIFO expiry queue.
         let mut skipped: Vec<(Instant, SocketAddr, u64)> = Vec::new();
         let mut evicted = false;
         while let Some((started, src, msg_id)) = meta.expiry_queue.pop_front() {
@@ -410,7 +581,7 @@ impl Reassembler {
             return true;
         }
 
-        // Fallback if expiry_queue was empty while pool still held an entry.
+        // 4. Fallback if expiry_queue was empty while pool still held an entry.
         if let Some(key) = pool.keys().copied().find(|&k| exclude != Some(k)) {
             return Self::remove_entry(pool, meta, key).is_some();
         }
@@ -424,6 +595,7 @@ impl Reassembler {
         incoming_bytes: usize,
         pool_cap: usize,
         byte_budget: usize,
+        subnet_cap: Option<usize>,
     ) {
         // 1. Enforce strict per-peer quota (`<= MAX_PENDING_PER_PEER = 8`) by evicting only
         //    `src`'s own oldest incomplete assembly.
@@ -442,12 +614,32 @@ impl Reassembler {
             }
         }
 
-        // 2. Enforce global slot cap and global byte budget with per-peer fairness.
+        // 2. Enforce strict per-subnet quota on unauthenticated pool (`<= 4` per `/24` IPv4 or
+        //    `/56` IPv6, loopback exempt) by evicting ONLY from the same subnet (`[S3-07]`).
+        if let Some(cap) = subnet_cap {
+            let sb = subnet_bucket(&src.ip());
+            if sb != SubnetBucket::Loopback {
+                while meta.per_subnet.get(&sb).is_some_and(|q| q.len() >= cap) {
+                    let Some(oldest_key) =
+                        meta.per_subnet.get(&sb).and_then(|q| q.front().copied())
+                    else {
+                        break;
+                    };
+                    if Self::remove_entry(pool, meta, oldest_key).is_none()
+                        && let Some(q) = meta.per_subnet.get_mut(&sb)
+                    {
+                        q.pop_front();
+                    }
+                }
+            }
+        }
+
+        // 3. Enforce global slot cap and global byte budget with per-peer & per-subnet fairness.
         while !pool.is_empty()
             && (pool.len() >= pool_cap
                 || meta.total_bytes.saturating_add(incoming_bytes) > byte_budget)
         {
-            if !Self::evict_one_fair(pool, meta, None) {
+            if !Self::evict_one_fair(pool, meta, None, subnet_cap.is_some()) {
                 break;
             }
         }
@@ -459,9 +651,10 @@ impl Reassembler {
         keep: (SocketAddr, u64),
         incoming_bytes: usize,
         byte_budget: usize,
+        subnet_fair_random: bool,
     ) {
         while meta.total_bytes.saturating_add(incoming_bytes) > byte_budget {
-            if !Self::evict_one_fair(pool, meta, Some(keep)) {
+            if !Self::evict_one_fair(pool, meta, Some(keep), subnet_fair_random) {
                 break;
             }
         }
@@ -469,7 +662,17 @@ impl Reassembler {
 
     #[cfg(test)]
     pub(crate) fn pending_count(&self) -> usize {
-        self.known_pending.len() + self.unknown_pending.len()
+        self.committee_pending.len() + self.known_pending.len() + self.unknown_pending.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_committee_count(&self) -> usize {
+        self.committee_pending.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total_committee_bytes(&self) -> usize {
+        self.committee_meta.total_bytes
     }
 
     #[cfg(test)]
@@ -484,8 +687,10 @@ impl Reassembler {
 
     #[cfg(test)]
     pub(super) fn clear(&mut self) {
+        self.committee_pending.clear();
         self.known_pending.clear();
         self.unknown_pending.clear();
+        self.committee_meta = PoolMeta::default();
         self.known_meta = PoolMeta::default();
         self.unknown_meta = PoolMeta::default();
     }

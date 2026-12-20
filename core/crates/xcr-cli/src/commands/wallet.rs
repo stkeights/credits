@@ -39,50 +39,46 @@ use std::process;
 
 use xcr_cli::{
     cli_combine_shamir_backup, cli_decrypt_wallet_file, cli_encrypt_wallet_file,
-    cli_export_account_identity, cli_export_backup_words, cli_export_century_backup,
     cli_export_watch_descriptor, cli_import_watch_descriptor, cli_init_wallet,
     cli_recover_from_century_backup, cli_recover_from_words, cli_split_shamir_backup,
     cli_watch_audit_report, cli_watch_export_tax_csv,
 };
 use xcr_crypto::domain_hash;
 use xcr_p2p::NodeRpcResponse;
+use xcr_sdk::ZeroizingSeed;
 
 use crate::passphrase_input::{PassphraseInput, ZeroizingString};
+use crate::session;
 use crate::{CliOpts, clean_term, clean_term_multiline, fail};
 
 /// `xcr-cli init-wallet`.
 pub(crate) fn cmd_init_wallet(opts: &CliOpts) {
-    let CliOpts {
-        node_addr,
-        wallet_path,
-        ..
-    } = opts.clone();
-    {
-        let seed = xcr_sdk::new_master_seed();
-        match cli_init_wallet(&wallet_path, seed, node_addr) {
-            Ok((addr, NodeRpcResponse::AccountInfo { balance, nonce, .. })) => {
-                println!("Initialized wallet : {}", wallet_path.display());
-                println!("Pocket Address     : {addr}");
-                println!("Balance            : {}", balance.format_symbolic());
-                println!("Nonce              : {nonce}");
-                if let Ok((_, card)) = cli_export_backup_words(&wallet_path) {
-                    println!("\n24-Word Paper Recovery Sheet (store offline):");
-                    print!("{card}");
-                }
-                if wallet_path.new_file_passphrase().is_some() {
-                    println!(
-                        "\nEncrypted wallet on disk: two-slot XCRENC06, Argon2id 64 MiB (plaintext seed never written)."
-                    );
-                } else {
-                    println!(
-                        "\nThe wallet file is not encrypted. Give it a passphrase with `xcr-cli encrypt-wallet --wallet {}`.",
-                        wallet_path.display()
-                    );
-                }
+    let mut raw_seed = xcr_sdk::new_master_seed();
+    let seed = ZeroizingSeed::new(raw_seed);
+    xcr_sdk::wipe_bytes(&mut raw_seed);
+    let wallet_path = &opts.wallet_path;
+    match opts.call_rpc(|peer| cli_init_wallet(wallet_path, *seed.as_bytes(), peer)) {
+        Ok((addr, NodeRpcResponse::AccountInfo { balance, nonce, .. })) => {
+            println!("Initialized wallet : {}", wallet_path.display());
+            println!("Pocket Address     : {addr}");
+            println!("Balance            : {}", balance.format_symbolic());
+            println!("Nonce              : {nonce}");
+            let card = xcr_sdk::format_backup_card_24(seed.as_bytes());
+            println!("\n24-Word Paper Recovery Sheet (store offline):");
+            print!("{card}");
+            if wallet_path.new_file_passphrase().is_some() {
+                println!(
+                    "\nEncrypted wallet on disk: two-slot XCRENC06, Argon2id 64 MiB (plaintext seed never written)."
+                );
+            } else {
+                println!(
+                    "\nThe wallet file is not encrypted. Give it a passphrase with `xcr-cli encrypt-wallet --wallet {}`.",
+                    wallet_path.display()
+                );
             }
-            Ok((_, other)) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
-            Err(e) => fail(&format!("init-wallet failed: {e}")),
         }
+        Ok((_, other)) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
+        Err(e) => fail(&format!("init-wallet failed: {e}")),
     }
 }
 
@@ -192,10 +188,9 @@ pub(crate) fn cmd_decrypt_wallet(opts: &CliOpts) {
 
 /// `xcr-cli check-seed`.
 pub(crate) fn cmd_check_seed(opts: &CliOpts) {
-    let CliOpts { wallet_path, .. } = opts.clone();
-    match xcr_cli::cli_check_seed(&wallet_path) {
+    match opts.wallet_session.seed_check() {
         Ok(check) => {
-            println!("Wallet  : {}", wallet_path.display());
+            println!("Wallet  : {}", opts.wallet_path.display());
             println!("Address : {}", check.address.short_hex());
             if check.current {
                 println!("Seed    : made by this version (OS randomness). Safe to keep.");
@@ -210,7 +205,7 @@ pub(crate) fn cmd_check_seed(opts: &CliOpts) {
                 }
                 println!(
                     "Fix     : xcr-cli move-wallet --wallet {} --new-wallet <new file>",
-                    wallet_path.display()
+                    opts.wallet_path.display()
                 );
                 process::exit(3);
             }
@@ -221,106 +216,95 @@ pub(crate) fn cmd_check_seed(opts: &CliOpts) {
 
 /// `xcr-cli move-wallet`.
 pub(crate) fn cmd_move_wallet(opts: &CliOpts) {
-    let CliOpts {
-        node_addr,
-        wallet_path,
-        passphrases,
-        new_wallet_path,
-        ..
-    } = opts.clone();
+    let wallet_path = &opts.wallet_path;
+    let Some(ref new_path) = opts.new_wallet_path else {
+        fail("pass `--new-wallet <file>` for the new wallet");
+    };
+    // An existing new file (an interrupted move) is opened with its passphrase. A new one is
+    // sealed with a new passphrase when the old wallet has one (asked for, or the second
+    // `--password-stdin` line), with the given one under `--password-stdin` otherwise, and
+    // left unencrypted when no passphrase is involved at all.
+    let new_wallet = if new_path.exists() {
+        opts.passphrases.other_wallet(new_path.clone())
+    } else if wallet_path.is_file()
+        && xcr_cli::duress_pin::read_wallet_file(wallet_path.path()).is_ok_and(|mut raw| {
+            let enc = xcr_sdk::is_encrypted_wallet_bytes(&raw);
+            xcr_sdk::wipe_vec(&mut raw);
+            enc
+        })
     {
-        let Some(ref new_path) = new_wallet_path else {
-            fail("pass `--new-wallet <file>` for the new wallet");
-        };
-        // An existing new file (an interrupted move) is opened with its passphrase. A new one is
-        // sealed with a new passphrase when the old wallet has one (asked for, or the second
-        // `--password-stdin` line), with the given one under `--password-stdin` otherwise, and
-        // left unencrypted when no passphrase is involved at all.
-        let new_wallet = if new_path.exists() {
-            passphrases.other_wallet(new_path.clone())
-        } else if wallet_path.is_file()
-            && xcr_cli::duress_pin::read_wallet_file(wallet_path.path()).is_ok_and(|mut raw| {
-                let enc = xcr_sdk::is_encrypted_wallet_bytes(&raw);
-                xcr_sdk::wipe_vec(&mut raw);
-                enc
-            })
-        {
-            // Open the old wallet first, so its passphrase is the first one asked for.
-            match xcr_cli::load_master_seed(&wallet_path) {
-                Ok(mut seed) => xcr_sdk::wipe_bytes(&mut seed),
-                Err(e) => fail(&format!("move-wallet failed: {e}")),
+        // Open the old wallet first (cached in session), so its passphrase is asked first.
+        let _ = opts
+            .unlock_wallet()
+            .unwrap_or_else(|e| fail(&format!("move-wallet failed: {e}")));
+        let pass = opts
+            .passphrases
+            .new_passphrase(&new_path.display().to_string())
+            .unwrap_or_else(|e| fail(&format!("move-wallet failed: {e}")));
+        xcr_cli::WalletFile::with_passphrase(new_path.clone(), pass)
+    } else if let Some(given) = wallet_path.new_file_passphrase() {
+        // `--password-stdin` with an unencrypted old wallet: its line seals the new one.
+        xcr_cli::WalletFile::with_passphrase(new_path.clone(), given.into())
+    } else {
+        xcr_cli::WalletFile::new(new_path.clone())
+    };
+    match opts.call_rpc(|peer| xcr_cli::cli_move_wallet(wallet_path, &new_wallet, peer)) {
+        Ok(report) => {
+            println!("New wallet : {}", new_path.display());
+            println!("Address    : {}", report.new_address.short_hex());
+            if let Some(card) = &report.new_words_card {
+                println!("\nNew 24-word recovery sheet. Write it down now and store it offline:");
+                print!("{card}");
+                println!();
             }
-            let pass = passphrases
-                .new_passphrase(&new_path.display().to_string())
-                .unwrap_or_else(|e| fail(&format!("move-wallet failed: {e}")));
-            xcr_cli::WalletFile::with_passphrase(new_path.clone(), pass)
-        } else if let Some(given) = wallet_path.new_file_passphrase() {
-            // `--password-stdin` with an unencrypted old wallet: its line seals the new one.
-            xcr_cli::WalletFile::with_passphrase(new_path.clone(), given.into())
-        } else {
-            xcr_cli::WalletFile::new(new_path.clone())
-        };
-        match xcr_cli::cli_move_wallet(&wallet_path, &new_wallet, node_addr) {
-            Ok(report) => {
-                println!("New wallet : {}", new_path.display());
-                println!("Address    : {}", report.new_address.short_hex());
-                if let Some(card) = &report.new_words_card {
-                    println!(
-                        "\nNew 24-word recovery sheet. Write it down now and store it offline:"
-                    );
-                    print!("{card}");
-                    println!();
-                }
-                if report.moved.is_zero() {
-                    println!("Nothing to move: the old wallet has no spendable balance.");
-                } else {
-                    println!(
-                        "Moved {} to the new wallet's private address. Run `claim-stealth --wallet {}` to collect it.",
-                        report.moved.format_display(),
-                        new_path.display()
-                    );
-                }
+            if report.moved.is_zero() {
+                println!("Nothing to move: the old wallet has no spendable balance.");
+            } else {
                 println!(
-                    "Use the new wallet from now on. Money in a Safety Vault or the private pool must be withdrawn and moved separately."
+                    "Moved {} to the new wallet's private address. Run `claim-stealth --wallet {}` to collect it.",
+                    report.moved.format_display(),
+                    new_path.display()
                 );
             }
-            Err(e) => fail(&format!(
-                "move-wallet failed: {e}. Nothing was lost; run the same command again to retry."
-            )),
+            println!(
+                "Use the new wallet from now on. Money in a Safety Vault or the private pool must be withdrawn and moved separately."
+            );
         }
+        Err(e) => fail(&format!(
+            "move-wallet failed: {e}. Nothing was lost; run the same command again to retry."
+        )),
     }
 }
 
 /// `xcr-cli prove-address`.
 pub(crate) fn cmd_prove_address(opts: &CliOpts) {
-    let CliOpts {
-        wallet_path,
-        challenge_arg,
-        out_path,
-        ..
-    } = opts.clone();
-    match xcr_cli::cli_prove_address(&wallet_path, &challenge_arg) {
-        Ok((address, proof)) => {
-            println!(
-                "Address  : {} ({})",
-                address.short_hex(),
-                xcr_sdk::hex_encode(address.as_bytes())
-            );
-            println!("Challenge: {}", clean_term(challenge_arg.trim()));
-            match &out_path {
-                Some(p) => match std::fs::write(p, format!("{proof}\n")) {
-                    Ok(()) => println!(
-                        "Proof saved to {}. Give that file to the exchange.",
-                        p.display()
-                    ),
-                    Err(e) => fail(&format!("couldn't write {}: {e}", p.display())),
-                },
-                None => println!("Proof (give this to the exchange):\n{proof}"),
-            }
-            println!("It shows you control this address. It reveals no balance or history.");
-        }
-        Err(e) => fail(&format!("prove-address failed: {e}")),
-    };
+    let unlocked = opts
+        .unlock_wallet()
+        .unwrap_or_else(|e| fail(&format!("prove-address failed: {e}")));
+    let proof = xcr_sdk::prove_account_ownership(
+        &xcr_wallet::cli_chain(),
+        unlocked.network_seed(),
+        &opts.challenge_arg,
+    )
+    .unwrap_or_else(|e| fail(&format!("prove-address failed: {e}")));
+    let address = xcr_sdk::account_keypair(unlocked.network_seed()).address();
+    println!(
+        "Address  : {} ({})",
+        address.short_hex(),
+        xcr_sdk::hex_encode(address.as_bytes())
+    );
+    println!("Challenge: {}", clean_term(opts.challenge_arg.trim()));
+    match &opts.out_path {
+        Some(p) => match std::fs::write(p, format!("{proof}\n")) {
+            Ok(()) => println!(
+                "Proof saved to {}. Give that file to the exchange.",
+                p.display()
+            ),
+            Err(e) => fail(&format!("couldn't write {}: {e}", p.display())),
+        },
+        None => println!("Proof (give this to the exchange):\n{proof}"),
+    }
+    println!("It shows you control this address. It reveals no balance or history.");
 }
 
 /// `xcr-cli verify-address-proof`.
@@ -365,16 +349,15 @@ pub(crate) fn cmd_verify_address_proof(opts: &CliOpts) {
 
 /// `xcr-cli backup`.
 pub(crate) fn cmd_backup(opts: &CliOpts) {
-    let CliOpts { wallet_path, .. } = opts.clone();
-    match cli_export_backup_words(&wallet_path) {
-        Ok((phrase, card)) => {
-            println!("Wallet File: {}", wallet_path.display());
-            println!("24-Word Checksummed Paper Recovery Card:\n");
-            print!("{card}");
-            println!("\nSingle-line phrase:\n{phrase}");
-        }
-        Err(e) => fail(&format!("backup failed: {e}")),
-    };
+    let unlocked = opts
+        .unlock_wallet()
+        .unwrap_or_else(|e| fail(&format!("backup failed: {e}")));
+    let phrase = xcr_sdk::encode_mnemonic_24(unlocked.master_seed());
+    let card = xcr_sdk::format_backup_card_24(unlocked.master_seed());
+    println!("Wallet File: {}", opts.wallet_path.display());
+    println!("24-Word Checksummed Paper Recovery Card:\n");
+    print!("{card}");
+    println!("\nSingle-line phrase:\n{phrase}");
 }
 
 /// `xcr-cli recover`.
@@ -395,18 +378,17 @@ pub(crate) fn cmd_recover(opts: &CliOpts) {
 
 /// `xcr-cli century-backup`.
 pub(crate) fn cmd_century_backup(opts: &CliOpts) {
-    let CliOpts { wallet_path, .. } = opts.clone();
-    match cli_export_century_backup(&wallet_path) {
-        Ok((uri, plate)) => {
-            println!("Wallet File: {}", wallet_path.display());
-            println!(
-                "Language-Neutral RS(44, 36) Century Plate (heals up to 8 '???' erasures or 4 errors):\n"
-            );
-            println!("{plate}\n");
-            println!("Single-line URI:\n{uri}");
-        }
-        Err(e) => fail(&format!("century-backup failed: {e}")),
-    }
+    let unlocked = opts
+        .unlock_wallet()
+        .unwrap_or_else(|e| fail(&format!("century-backup failed: {e}")));
+    let uri = xcr_sdk::encode_century_backup_uri(unlocked.master_seed());
+    let plate = xcr_sdk::format_century_backup_plate(unlocked.master_seed());
+    println!("Wallet File: {}", opts.wallet_path.display());
+    println!(
+        "Language-Neutral RS(44, 36) Century Plate (heals up to 8 '???' erasures or 4 errors):\n"
+    );
+    println!("{plate}\n");
+    println!("Single-line URI:\n{uri}");
 }
 
 /// `xcr-cli century-recover`.
@@ -429,15 +411,38 @@ pub(crate) fn cmd_century_recover(opts: &CliOpts) {
 
 /// `xcr-cli account-id`.
 pub(crate) fn cmd_account_id(opts: &CliOpts) {
-    let CliOpts { wallet_path, .. } = opts.clone();
-    match cli_export_account_identity(&wallet_path) {
-        Ok((addr, pk_hex66)) => {
-            println!("Pocket Address : {}", xcr_primitives::Hash32(addr.0));
-            println!("Short Pocket   : {}", addr.short_hex());
-            println!("PubKey (66-hex): {pk_hex66}");
+    if !opts.wallet_path.exists() {
+        let mut raw = xcr_sdk::new_master_seed();
+        let save_res = xcr_wallet::save_wallet_seed(&opts.wallet_path, &raw);
+        xcr_sdk::wipe_bytes(&mut raw);
+        if let Err(e) = save_res {
+            fail(&format!("pocket-id failed: {e}"));
         }
-        Err(e) => fail(&format!("pocket-id failed: {e}")),
-    };
+    }
+    let unlocked = opts
+        .unlock_wallet()
+        .unwrap_or_else(|e| fail(&format!("pocket-id failed: {e}")));
+    let binding = xcr_cli::key_change::load_any_rotated_account_binding(opts.wallet_path.path());
+    let scheme = binding
+        .as_ref()
+        .map_or(xcr_sdk::ACCOUNT_SCHEME, |b| b.active_scheme);
+    let kp = xcr_sdk::account_keypair_for_scheme(unlocked.network_seed(), scheme)
+        .unwrap_or_else(|| xcr_sdk::account_keypair(unlocked.network_seed()));
+    let addr = binding
+        .as_ref()
+        .map_or_else(|| kp.address(), |b| b.account_address);
+    let pk = kp.public_key();
+    let pk_hex66 = format!("{:02x}{}", pk.scheme as u8, pk.merkle_root);
+    println!("Pocket Address : {}", xcr_primitives::Hash32(addr.0));
+    println!("Short Pocket   : {}", addr.short_hex());
+    println!("PubKey (66-hex): {pk_hex66}");
+    if let Some(b) = binding {
+        println!(
+            "Active Scheme  : {} (gen {}, rotated binding)",
+            session::scheme_display_name(b.active_scheme),
+            b.generation
+        );
+    }
 }
 
 // ============================================================================================== //
@@ -472,9 +477,8 @@ pub(crate) fn main_command(args: &[String]) -> Option<i32> {
 }
 
 fn run_watch_cli(cmd: &str, tail: &[String]) -> Result<(), String> {
-    let mut node_addr: std::net::SocketAddr = "127.0.0.1:9400".parse().unwrap();
-    let mut use_testnet = false;
-    let mut node_given = false;
+    let mut explicit_node: Option<std::net::SocketAddr> = None;
+    let mut node_list: Vec<std::net::SocketAddr> = Vec::new();
     let mut wallet_path = PathBuf::from("./credit.wallet");
     let mut handle_hint: Option<String> = None;
     let mut out_path: Option<PathBuf> = None;
@@ -485,33 +489,39 @@ fn run_watch_cli(cmd: &str, tail: &[String]) -> Result<(), String> {
     let mut i = 0usize;
     while i < tail.len() {
         match tail[i].as_str() {
-            "--testnet" => {
-                use_testnet = true;
-                if !node_given {
-                    node_addr = xcr_wallet::default_network_node(
-                        xcr_consensus::NetworkProfile::TestnetBeta,
-                    );
-                }
+            "--testnet" | "--practice" | "--devnet" | "--mainnet" => {
                 i += 1;
             }
-            "--devnet" | "--mainnet" => {
-                use_testnet = false;
-                i += 1;
+            "--network" => {
+                let val = tail
+                    .get(i + 1)
+                    .ok_or_else(|| String::from("--network requires a value"))?;
+                let _ = session::parse_network_name(val)?;
+                i += 2;
             }
             "--password-stdin" => {
                 password_stdin = true;
                 i += 1;
             }
-            flag @ ("--node" | "--wallet" | "--handle" | "--out" | "--viewing-key" | "--code") => {
+            flag @ ("--node" | "--nodes" | "--wallet" | "--handle" | "--out" | "--viewing-key"
+            | "--code") => {
                 let val = tail
                     .get(i + 1)
                     .ok_or_else(|| format!("{flag} requires a value"))?;
                 match flag {
                     "--node" => {
-                        node_given = true;
-                        node_addr = val
-                            .parse()
-                            .map_err(|e| format!("invalid --node socket address: {e}"))?;
+                        explicit_node = Some(
+                            val.parse()
+                                .map_err(|e| format!("invalid --node socket address: {e}"))?,
+                        );
+                    }
+                    "--nodes" => {
+                        for item in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                            let addr: std::net::SocketAddr = item
+                                .parse()
+                                .map_err(|e| format!("invalid --nodes address `{item}`: {e}"))?;
+                            node_list.push(addr);
+                        }
                     }
                     "--wallet" => wallet_path = PathBuf::from(val),
                     "--handle" => handle_hint = Some(val.clone()),
@@ -536,10 +546,6 @@ fn run_watch_cli(cmd: &str, tail: &[String]) -> Result<(), String> {
     } else {
         PassphraseInput::Terminal
     };
-
-    if !node_given && (use_testnet || tail.iter().any(|a| a == "--mainnet")) {
-        node_addr = xcr_cli::cli_wallet_node(&wallet_path);
-    }
 
     match cmd {
         "export-watch-key" => {
@@ -591,8 +597,14 @@ fn run_watch_cli(cmd: &str, tail: &[String]) -> Result<(), String> {
                 .map(PathBuf::from)
                 .or(out_path)
                 .unwrap_or(wallet_path);
-            let report = cli_watch_audit_report(&watch_file, node_addr)
-                .map_err(|e| format!("watch-balance failed: {e}"))?;
+            let (_peer, report) = session::call_with_peer_failover(
+                xcr_cli::cli_network(),
+                &watch_file,
+                explicit_node,
+                &node_list,
+                |peer| cli_watch_audit_report(&watch_file, peer),
+            )
+            .map_err(|e| format!("watch-balance failed: {e}"))?;
             print_watch_audit_report(&watch_file, &report);
             Ok(())
         }
@@ -608,8 +620,14 @@ fn run_watch_cli(cmd: &str, tail: &[String]) -> Result<(), String> {
                 .ok_or_else(|| {
                     String::from("usage: xcr-cli watch-tax-export <watch_file> <out.csv>")
                 })?;
-            let rows = cli_watch_export_tax_csv(&watch_file, &csv_path, node_addr)
-                .map_err(|e| format!("watch-tax-export failed: {e}"))?;
+            let (_peer, rows) = session::call_with_peer_failover(
+                xcr_cli::cli_network(),
+                &watch_file,
+                explicit_node,
+                &node_list,
+                |peer| cli_watch_export_tax_csv(&watch_file, &csv_path, peer),
+            )
+            .map_err(|e| format!("watch-tax-export failed: {e}"))?;
             println!(
                 "Exported {rows} watch-only treasury audit row(s) -> {}",
                 csv_path.display()
@@ -732,7 +750,7 @@ pub(crate) fn cmd_watch_balance(opts: &CliOpts) {
         .out_path
         .as_deref()
         .unwrap_or_else(|| opts.wallet_path.path());
-    match cli_watch_audit_report(watch_file, opts.node_addr) {
+    match opts.call_rpc(|peer| cli_watch_audit_report(watch_file, peer)) {
         Ok(report) => print_watch_audit_report(watch_file, &report),
         Err(e) => fail(&format!("watch-balance failed: {e}")),
     }
@@ -746,7 +764,7 @@ pub(crate) fn cmd_watch_tax_export(opts: &CliOpts) {
             "usage: xcr-cli watch-tax-export <watch_file> <out.csv> (or --wallet <watch_file> --out <out.csv>)",
         );
     };
-    match cli_watch_export_tax_csv(opts.wallet_path.path(), csv_path, opts.node_addr) {
+    match opts.call_rpc(|peer| cli_watch_export_tax_csv(opts.wallet_path.path(), csv_path, peer)) {
         Ok(rows) => println!(
             "Exported {rows} watch-only treasury audit row(s) -> {}",
             csv_path.display()

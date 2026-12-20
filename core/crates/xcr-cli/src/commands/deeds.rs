@@ -223,11 +223,11 @@ pub(crate) fn note_deed_in_journal(
     id: &xcr_primitives::Hash32,
     who: &str,
 ) {
-    if let Ok(seed) = xcr_cli::load_wallet_seed(wallet_path) {
+    if let Ok(seed) = xcr_cli::load_wallet_seed_zeroizing(wallet_path) {
         let note = format!("to {}", who.trim());
         xcr_sdk::journal_record(
             &xcr_cli::cli_sidecar_path(wallet_path, "deeds"),
-            &seed,
+            seed.as_bytes(),
             kind,
             id,
             &note,
@@ -265,9 +265,10 @@ pub(crate) fn cmd_deed_show(opts: &CliOpts) {
                     println!("Content check: DOES NOT match the text you gave.");
                 }
             }
-            if let Ok(seed) = xcr_cli::load_wallet_seed(&opts.wallet_path) {
+            if let Ok(unlocked) = opts.unlock_wallet() {
                 let journal = xcr_cli::cli_sidecar_path(&opts.wallet_path, "deeds");
-                let entries = xcr_sdk::journal_entries_for(&journal, &seed, &d.id);
+                let entries =
+                    xcr_sdk::journal_entries_for(&journal, unlocked.network_seed(), &d.id);
                 if !entries.is_empty() {
                     println!("Your record:");
                     for e in entries {

@@ -427,7 +427,7 @@ impl CommitTracker {
                 let legacy_supply_floor_bps = rules
                     .rules_at(queued.certificate.epoch)
                     .effective_legacy_floor_bps();
-                if !apply_finalized_tx_to_wal(
+                if !apply_finalized_tx_to_wal_buffered(
                     &queued.tx,
                     queued.certificate.epoch,
                     day,
@@ -488,7 +488,7 @@ impl CommitTracker {
             let legacy_supply_floor_bps = rules
                 .rules_at(queued.certificate.epoch)
                 .effective_legacy_floor_bps();
-            if !apply_finalized_tx_to_wal(
+            if !apply_finalized_tx_to_wal_buffered(
                 &queued.tx,
                 queued.certificate.epoch,
                 day,

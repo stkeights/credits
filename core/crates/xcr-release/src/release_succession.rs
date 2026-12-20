@@ -42,10 +42,12 @@
 //!   chain validation are enforced by deployed binaries; incompatible edits break keyholder succession.
 
 pub use xcr_wire_protocol::release_wire::{
-    MAX_RELEASE_POLICY_CHAIN, MAX_RELEASE_POLICY_ROTATION_BYTES,
-    MAX_RELEASE_POLICY_ROTATION_REASON, MIN_RELEASE_POLICY_THRESHOLD,
-    RELEASE_POLICY_ROTATION_FORMAT, ReleaseAuthorityChain, ReleasePolicyRotation, RotationRefused,
-    release_approval_threshold, release_group_change_threshold,
+    MAX_RELEASE_POLICY_CHAIN, MAX_RELEASE_POLICY_REPLAY_ROTATIONS,
+    MAX_RELEASE_POLICY_ROTATION_BYTES, MAX_RELEASE_POLICY_ROTATION_REASON,
+    MIN_RELEASE_POLICY_THRESHOLD, RELEASE_AUTHORITY_CHECKPOINT_FORMAT,
+    RELEASE_POLICY_ROTATION_FORMAT, ReleaseAuthorityChain, ReleaseAuthorityCheckpoint,
+    ReleasePolicyRotation, RotationRefused, release_approval_threshold,
+    release_group_change_threshold,
 };
 
 #[cfg(test)]

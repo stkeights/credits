@@ -121,6 +121,8 @@ impl NodeSwarmUpdater {
             current_rules: rules,
             candidate_rules: None,
             candidate_rule_entries: None,
+            last_authority_activity_epoch: Some(EpochId(self.last_custodian_activity_epoch)),
+            compact_compute_window: Some(&self.compact_compute_window),
         };
         let rollout_gate = self.rollout_gate_for(manifest, active_epoch);
         let shadow_evidence = ShadowReplayEvidence {
