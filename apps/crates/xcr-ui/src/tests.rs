@@ -202,17 +202,17 @@ fn quoted_ratios_match_the_doc() {
         (
             "dark primary on surface",
             contrast(d.primary, d.surface),
-            6.6,
+            6.9,
         ),
         (
             "light text-muted on surface",
             contrast(l.text_muted, l.surface),
-            5.8,
+            7.0,
         ),
         (
             "dark text-muted on surface",
             contrast(d.text_muted, d.surface),
-            7.2,
+            7.3,
         ),
     ] {
         assert!(

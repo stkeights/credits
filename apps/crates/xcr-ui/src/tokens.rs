@@ -164,22 +164,22 @@ pub struct Palette {
 
 /// Light-mode fills that carry white text, used for the earlier `btn*` names in both themes.
 const FILL_BLUE: Color32 = hex(0x0b5eaa);
-const FILL_GREEN: Color32 = hex(0x0e7c4e);
-const FILL_RED: Color32 = hex(0xc8261b);
+const FILL_GREEN: Color32 = hex(0x0c7046);
+const FILL_RED: Color32 = hex(0xbd2319);
 
 impl Palette {
-    /// The light theme.
+    /// The light theme (Mist Pewter: matte low-glare daylight counterpart to Smoked Gunmetal).
     pub const fn light() -> Self {
         let primary = hex(0x0b5eaa);
-        let primary_soft = hex(0xe8f0f9);
-        let bg = hex(0xf4f6fa);
-        let surface = hex(0xffffff);
-        let surface_sunken = hex(0xeef2f8);
-        let border = hex(0xe3e8f0);
-        let text_muted = hex(0x5b6678);
-        let success = hex(0x0e7c4e);
-        let warning = hex(0xa95500);
-        let danger = hex(0xc8261b);
+        let primary_soft = hex(0xdce8f5);
+        let bg = hex(0xe6e9ef);
+        let surface = hex(0xf1f3f6);
+        let surface_sunken = hex(0xdce0e8);
+        let border = hex(0xcfd5df);
+        let text_muted = hex(0x4a5363);
+        let success = hex(0x0c7046);
+        let warning = hex(0x994c00);
+        let danger = hex(0xbd2319);
         Self {
             is_dark: false,
             primary,
@@ -188,19 +188,19 @@ impl Palette {
             on_primary: hex(0xffffff),
             bg,
             surface,
-            surface_raised: hex(0xffffff),
+            surface_raised: hex(0xf7f8fa),
             surface_sunken,
             border,
-            border_strong: hex(0x808b9e),
-            text: hex(0x0f172a),
+            border_strong: hex(0x646f80),
+            text: hex(0x181d26),
             text_muted,
-            text_faint: hex(0x636d7f),
+            text_faint: hex(0x586274),
             success,
-            success_soft: hex(0xe6f4ee),
+            success_soft: hex(0xd9ece3),
             warning,
-            warning_soft: hex(0xfbf0e4),
+            warning_soft: hex(0xf2e4d4),
             danger,
-            danger_soft: hex(0xfbe9e8),
+            danger_soft: hex(0xf3dcdc),
             info: primary,
             info_soft: primary_soft,
             scrim: Color32::from_rgba_premultiplied(0, 0, 0, 102),
@@ -224,15 +224,16 @@ impl Palette {
         }
     }
 
-    /// The dark theme. Surfaces get lighter as they rise; borders replace shadows.
+    /// The dark theme (Smoked Gunmetal: ultra-low-chroma architectural steel-slate).
+    /// Surfaces get lighter as they rise; borders replace shadows.
     pub const fn dark() -> Self {
         let primary = hex(0x4aa8de);
-        let primary_soft = hex(0x12304d);
-        let bg = hex(0x0b1220);
-        let surface = hex(0x121a2b);
-        let surface_sunken = hex(0x0e1626);
-        let border = hex(0x26324a);
-        let text_muted = hex(0x9ba7bd);
+        let primary_soft = hex(0x132738);
+        let bg = hex(0x0c0e11);
+        let surface = hex(0x13161b);
+        let surface_sunken = hex(0x090b0e);
+        let border = hex(0x262b33);
+        let text_muted = hex(0x9da5b4);
         let success = hex(0x34d399);
         let warning = hex(0xfbbf24);
         let danger = hex(0xf87171);
@@ -241,22 +242,22 @@ impl Palette {
             primary,
             primary_hover: hex(0x73bce6),
             primary_soft,
-            on_primary: hex(0x06121f),
+            on_primary: hex(0x06111c),
             bg,
             surface,
-            surface_raised: hex(0x18223a),
+            surface_raised: hex(0x1b1f26),
             surface_sunken,
             border,
-            border_strong: hex(0x616e89),
-            text: hex(0xe7ecf5),
+            border_strong: hex(0x67707e),
+            text: hex(0xedf0f5),
             text_muted,
-            text_faint: hex(0x8794ab),
+            text_faint: hex(0x848d9d),
             success,
-            success_soft: hex(0x0f2e25),
+            success_soft: hex(0x0e2a21),
             warning,
-            warning_soft: hex(0x33280c),
+            warning_soft: hex(0x2e240c),
             danger,
-            danger_soft: hex(0x3a1717),
+            danger_soft: hex(0x361717),
             info: primary,
             info_soft: primary_soft,
             scrim: Color32::from_rgba_premultiplied(0, 0, 0, 140),
