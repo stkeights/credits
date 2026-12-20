@@ -33,13 +33,13 @@ xcr-console self-check             Verify cryptographic & runtime self-checks
 xcr-console release-suite          Recompute pinned wire messages, WAL records & fee splits
 ```
 
-*(Note on `genesis-status`: the documented target Mainnet launch is `1 January 2027, 00:00 UTC`, while current source temporarily holds freeze Wave D early-launch constants `2026-12-09T20:51:22Z` / BTC checkpoint height `979_261` pending final launch-release lock; see [RELEASE_AND_OPERATIONS.md](https://github.com/xcr-org/.github/blob/main/docs/RELEASE_AND_OPERATIONS.md) §5.)*
+*(Note on `genesis-status`: Mainnet Fair-Launch Genesis is `2027-01-01T00:00:00Z` (`MAINNET_GENESIS_UNIX = 1_798_761_600`, chain ID `xcr-mainnet-2027`); see [RELEASE_AND_OPERATIONS.md](https://github.com/xcr-org/.github/blob/main/docs/RELEASE_AND_OPERATIONS.md) §5.)*
 
-Data lives under `CREDITS_HOME` when set (with optional `CREDITS_NODE_DIR` override), otherwise `%LOCALAPPDATA%\Credits` on Windows and `$XDG_DATA_HOME/credits` or `~/.local/share/credits` on Linux (auto-attaching to `/root/testnet-peer` on seed droplets when present).
+Data lives under `CREDITS_HOME` when set (with optional `CREDITS_NODE_DIR` override), otherwise `%LOCALAPPDATA%\Credits` on Windows and `$XDG_DATA_HOME/credits` or `~/.local/share/credits` on Linux — safely validating and auto-attaching to `/root/mainnet-peer` (Mainnet), `/root/testnet-peer` (practice network), or `/var/lib/credits/node` on Linux servers when present and ownership/permission checks pass.
 
 ## Workspace layout
 
-This repository is the console, the node it links, and the protocol rules. `protocol/` is the rules workspace. `core/` is the node, wallet, and network crates. A protocol change is a change in `protocol/`, in this repository.
+This repository (`xcr-console`) holds the 6-crate unified terminal UI, CLI, and server entrypoint workspace. It depends strictly downward on the canonical split repositories [`xcr-protocol`](https://github.com/xcr-org/xcr-protocol) (14 deterministic `#![no_std]` rules, crypto, proof, consensus, ledger, wire, and contract crates) and [`xcr-core`](https://github.com/xcr-org/xcr-core) (node, wallet, executor, P2P, WAL, secrets, SIMD, and release crates), with zero third-party `crates.io` dependencies enforced by `deny.toml`.
 
 Every console crate lives under `crates/` and is named `xcr-console-*`, layered bottom-up (each crate only depends on the ones above it):
 
@@ -52,7 +52,7 @@ Every console crate lives under `crates/` and is named `xcr-console-*`, layered 
 | `xcr-console-ui` | Pure zero-I/O `Wallet` and Compute / Node (`Miner & Node`) tab views plus modal overlay | forbidden |
 | `xcr-console` | The binary: CLI routing, app state, action dispatch, modal state machine, event loop | forbidden |
 
-How those workspaces depend on each other is [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Which GitHub workflow runs which test layer is [docs/testing.md](docs/testing.md). Protocol, economics, and cryptography notes live in the [organisation document library](https://github.com/xcr-org/.github/tree/main/docs). The rules crates are the `protocol/` workspace in this repository.
+How the split workspaces (`xcr-console` → `xcr-core` → `xcr-protocol`) depend on each other is documented in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Which GitHub workflows run verification and release packaging is documented in [docs/testing.md](docs/testing.md). Protocol, economics, and cryptography specifications live in the [organisation document library](https://github.com/xcr-org/.github/tree/main/docs).
 
 ## Build and install from source
 

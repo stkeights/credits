@@ -9,15 +9,18 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use xcr_console_node::{Layout, LiveSnapshot, MAINNET_GENESIS_UNIX, fetch_snapshot};
+use xcr_console_node::{Layout, LiveSnapshot, MAINNET_GENESIS_UNIX, Via, fetch_snapshot};
 use xcr_console_render::{BackdropCache, Canvas, Mode, RainField, ScreenPainter, Tone};
 use xcr_console_sys::{Event, Key, RawSession, is_unsafe_terminal_char};
 use xcr_console_ui::{
-    AppTab, CutoverStatus, DashboardExtras, DialogLine, GuardianDisplayStatus, Identity,
-    ModalInput, ModalView, WalletSecurityStatus, build_dashboard_canvas_with_extras, overlay_modal,
+    AccountBalanceView, AppTab, ConnectionVia, CutoverStatus, DashboardExtras,
+    DashboardSnapshotView, DialogLine, GuardianDisplayStatus, Identity, ModalInput, ModalView,
+    NetworkMetricsView, NodeStatusView, WalletSecurityStatus, build_dashboard_canvas_with_extras,
+    overlay_modal,
 };
 use xcr_console_wallet::{
-    self as wallet_ops, NewWallet, PassiveStealthScan, SignatureScheme, SlotRole, ZeroizingSeed,
+    self as wallet_ops, DevicePairingReceiver, NewWallet, PassiveStealthScan, SignatureScheme,
+    SlotRole, ZeroizingSeed,
 };
 use xcr_sdk::ZeroizingPassphrase;
 use xcr_types::Address;
@@ -25,9 +28,9 @@ use xcr_types::Address;
 use crate::actions::{execute_wallet_action, handle_dashboard_key, receive_lines};
 use crate::modals::{build_modal_view, handle_modal_key};
 use crate::worker::{
-    ActionResult, ActionTx, BOUNDED_SHUTDOWN_WAIT, RenderTelemetry, SharedDashboardState,
-    StopSignal, TELEMETRY_INTERVAL, TelemetrySender, WorkerCmd, map_signature_scheme,
-    refresh_local_wallet_security, spawn_action_worker, spawn_telemetry_worker, telemetry_channel,
+    ActionResult, ActionResultKind, ActionTx, ActionWorker, BOUNDED_SHUTDOWN_WAIT, RenderTelemetry,
+    SharedDashboardState, StopSignal, TELEMETRY_INTERVAL, TelemetrySender, TelemetryWorker,
+    WorkerCmd, map_signature_scheme, refresh_local_wallet_security,
 };
 
 /// Active local 40-FPS render cadence while the user is interacting with the console.
@@ -49,25 +52,18 @@ pub(crate) const IDLE_LOCK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const EVENT_POLL_SIGNAL_SLICE: Duration = Duration::from_millis(50);
 
 /// Sanitizes untrusted RPC, handle, memo, receipt, or error text for single-line terminal/modal
-/// display (`H6`), stripping ANSI/C1 escape sequences (CSI, OSC, DCS, SOS, PM, APC, nF), C0/DEL/C1
-/// controls, Unicode BiDi overrides/isolates/marks, zero-width marks, and Unicode Tag characters.
+/// display (`H6`), delegating directly to the canonical single-pass sanitizer in `xcr-console-sys`
+/// (stripping ANSI/C1 CSI/OSC/DCS/SOS/PM/APC/nF escapes, C0/DEL/C1 controls, Unicode BiDi
+/// overrides/isolates/marks, zero-width marks, and Unicode Tag characters without double-sanitizing).
 pub(crate) fn sanitize_untrusted_text(raw: &str) -> String {
-    let pass1 = wallet_ops::sanitize_terminal_text(raw);
-    xcr_sdk::sanitize_terminal_text(&pass1)
+    xcr_console_sys::sanitize_terminal_text(raw)
 }
 
-/// Sanitizes multi-line text (such as numbered 24-word recovery cards) line-by-line while
-/// preserving explicit line breaks and ASCII column alignment (`H6`).
+/// Sanitizes multi-line text (such as numbered 24-word recovery cards) in a single pass via
+/// `xcr_console_sys::sanitize_terminal_multiline`, preserving explicit line breaks and ASCII
+/// column alignment while closing multi-line OSC/DCS/APC escapes cleanly (`H6`).
 pub(crate) fn sanitize_untrusted_multiline(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for (idx, line) in raw.lines().enumerate() {
-        if idx > 0 {
-            out.push('\n');
-        }
-        let clean = xcr_console_sys::sanitize_terminal_preserve_spaces(line);
-        out.push_str(&xcr_sdk::sanitize_terminal_text(&clean));
-    }
-    out
+    xcr_console_sys::sanitize_terminal_multiline(raw)
 }
 
 /// Current system Unix timestamp in seconds (monotonic fallback `0` if pre-epoch).
@@ -76,6 +72,57 @@ pub(crate) fn current_unix_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Zero-I/O adapter converting a live [`LiveSnapshot`] (`xcr-console-node`) into the pure UI
+/// [`DashboardSnapshotView`] (`xcr-console-ui`).
+pub(crate) struct DashboardSnapshotAdapter<'a>(pub(crate) &'a LiveSnapshot);
+
+impl From<DashboardSnapshotAdapter<'_>> for DashboardSnapshotView {
+    fn from(adapter: DashboardSnapshotAdapter<'_>) -> Self {
+        let snap = adapter.0;
+        DashboardSnapshotView {
+            network_name: snap.network_name.clone(),
+            node_status: NodeStatusView {
+                running: snap.node_status.running,
+                pid: snap.node_status.pid,
+                network: snap.node_status.network.clone(),
+                reward_line: snap.node_status.reward_line.clone(),
+                rpc: snap.node_status.rpc.map(|addr| addr.to_string()),
+            },
+            net: snap.net.map(|n| NetworkMetricsView {
+                epoch: n.epoch,
+                supply_bits: n.supply_bits,
+                burned_bits: n.burned_bits,
+                payments: n.payments,
+                peers: n.peers,
+                miners: n.miners,
+            }),
+            via: snap.via.map(|v| match v {
+                Via::Local => ConnectionVia::Local,
+                Via::Seed => ConnectionVia::Seed,
+            }),
+            account: snap.account.map(|a| AccountBalanceView {
+                found: a.found,
+                bits: a.bits,
+                public_bits: a.public_bits,
+                shielded_bits: a.shielded_bits,
+                pending_stealth_bits: a.pending_stealth_bits,
+            }),
+            log_lines: snap.log_lines.clone(),
+            balance_history: snap.balance_history.clone(),
+            peer_history: snap.peer_history.clone(),
+            readings: snap.readings,
+            session_start_bits: snap.session_start_bits,
+        }
+    }
+}
+
+/// Projects a live [`LiveSnapshot`] (from `xcr-console-node`) into the pure zero-I/O
+/// [`DashboardSnapshotView`] consumed by `xcr-console-ui`, preserving Mainnet shielded-pool,
+/// pending-stealth, and public-account balance breakdowns cleanly.
+pub(crate) fn live_snapshot_to_view(snap: &LiveSnapshot) -> DashboardSnapshotView {
+    DashboardSnapshotView::from(DashboardSnapshotAdapter(snap))
 }
 
 /// Builds zero-I/O [`DashboardExtras`] combining cached [`WalletSecurityStatus`] (`SLH-DSA-256s`
@@ -112,6 +159,7 @@ pub(crate) fn wipe_string(s: &mut String) {
 /// - Intentionally omits `Clone` and redacts `Debug` output.
 pub(crate) struct SecretInputBuf {
     bytes: Vec<u8>,
+    char_len: usize,
     max_chars: usize,
 }
 
@@ -122,6 +170,7 @@ impl SecretInputBuf {
         let cap = byte_capacity.max(256);
         Self {
             bytes: Vec::with_capacity(cap),
+            char_len: 0,
             max_chars,
         }
     }
@@ -146,7 +195,12 @@ impl SecretInputBuf {
         let cap = text.len().max(256);
         let mut bytes = Vec::with_capacity(cap);
         bytes.extend_from_slice(text.as_bytes());
-        Self { bytes, max_chars }
+        let char_len = text.chars().count();
+        Self {
+            bytes,
+            char_len,
+            max_chars,
+        }
     }
 
     pub(crate) fn as_str(&self) -> &str {
@@ -158,7 +212,7 @@ impl SecretInputBuf {
     }
 
     pub(crate) fn char_count(&self) -> usize {
-        self.as_str().chars().count()
+        self.char_len
     }
 
     #[cfg(test)]
@@ -180,16 +234,18 @@ impl SecretInputBuf {
                 if let Some((idx, _)) = self.as_str().char_indices().next_back() {
                     xcr_secrets::zeroize_bytes(&mut self.bytes[idx..]);
                     self.bytes.truncate(idx);
+                    self.char_len = self.char_len.saturating_sub(1);
                 }
                 true
             }
-            Key::Char(ch) if !is_unsafe_terminal_char(ch) && self.char_count() < self.max_chars => {
+            Key::Char(ch) if !is_unsafe_terminal_char(ch) && self.char_len < self.max_chars => {
                 let need = ch.len_utf8();
                 if self.bytes.len().saturating_add(need) <= self.bytes.capacity() {
                     let mut tmp = [0u8; 4];
                     let encoded = ch.encode_utf8(&mut tmp);
                     self.bytes.extend_from_slice(encoded.as_bytes());
                     xcr_secrets::zeroize_bytes(&mut tmp);
+                    self.char_len = self.char_len.saturating_add(1);
                     true
                 } else {
                     false
@@ -206,6 +262,7 @@ impl SecretInputBuf {
         self.bytes.resize(cap, 0);
         xcr_secrets::zeroize_bytes(&mut self.bytes);
         self.bytes.clear();
+        self.char_len = 0;
     }
 
     /// Extracts a trimmed `ZeroizingPassphrase` (single exact-size allocation) and volatile-zeroizes
@@ -537,6 +594,7 @@ pub(crate) enum PendingWalletAction {
     RotatePqKey,
     EscapeKey,
     Guardian,
+    ApproveHandlePin,
 }
 
 /// High-impact cryptographic account mutation awaiting passphrase confirmation via `SecretInputBuf`
@@ -657,12 +715,57 @@ pub(crate) enum ActiveModal {
         error: Option<String>,
         op: SecurityConfirmOp,
     },
+    ApproveHandlePin {
+        pins: Vec<String>,
+        buf: String,
+        error: Option<String>,
+    },
+    PairChoose {
+        has_unlocked: bool,
+    },
+    PairApproveRequest {
+        full_seed: bool,
+        buf: String,
+        error: Option<String>,
+    },
+    PairApproveWords {
+        full_seed: bool,
+        request_uri: String,
+        buf: SecretInputBuf,
+        error: Option<String>,
+    },
+    PairApproveResult {
+        scoped_grant: bool,
+        confirmation_words: String,
+        sender_address: String,
+        bundle_uri: String,
+    },
+    PairReceiveBundle {
+        receiver: Option<Box<DevicePairingReceiver>>,
+        verification_words: String,
+        request_uri: String,
+        buf: SecretInputBuf,
+        error: Option<String>,
+    },
+    PairReceiveConfirm {
+        receiver: Option<Box<DevicePairingReceiver>>,
+        bundle_uri: SecretInputBuf,
+        buf: SecretInputBuf,
+        error: Option<String>,
+    },
+    PairReceivePin {
+        receiver: Option<Box<DevicePairingReceiver>>,
+        bundle_uri: SecretInputBuf,
+        confirm_words: SecretInputBuf,
+        buf: SecretInputBuf,
+        error: Option<String>,
+    },
 }
 
 impl ActiveModal {
     /// Returns `true` for any modal that handles passphrases, PINs, 24-word recovery seeds,
     /// backup verification, wallet creation/restoration, PQ key / escape-key / guardian
-    /// authorization, or private payment details (`H5`).
+    /// authorization, device pairing bundles/SAS, or private payment details (`H5`).
     pub(crate) fn is_sensitive(&self) -> bool {
         matches!(
             self,
@@ -681,22 +784,73 @@ impl ActiveModal {
                 | Self::EscapeKeyRecovery { .. }
                 | Self::StatelessGuardian { .. }
                 | Self::SecurityConfirm { .. }
+                | Self::PairApproveRequest { .. }
+                | Self::PairApproveWords { .. }
+                | Self::PairApproveResult { .. }
+                | Self::PairReceiveBundle { .. }
+                | Self::PairReceiveConfirm { .. }
+                | Self::PairReceivePin { .. }
         )
     }
 
-    fn zeroize_secrets(&mut self) {
+    pub(crate) fn zeroize_secrets(&mut self) {
         match self {
             Self::Unlock { buf, .. }
             | Self::NewPinFirst { buf, .. }
             | Self::NewPinConfirm { buf, .. }
             | Self::RestoreWords { buf, .. }
             | Self::VerifyBackup { buf, .. }
-            | Self::SecurityConfirm { buf, .. } => buf.clear(),
+            | Self::SecurityConfirm { buf, .. }
+            | Self::PairApproveWords { buf, .. } => buf.clear(),
+            Self::PairApproveResult {
+                confirmation_words,
+                bundle_uri,
+                ..
+            } => {
+                wipe_string(confirmation_words);
+                wipe_string(bundle_uri);
+            }
+            Self::PairReceiveBundle {
+                receiver,
+                verification_words,
+                request_uri,
+                buf,
+                ..
+            } => {
+                *receiver = None;
+                wipe_string(verification_words);
+                wipe_string(request_uri);
+                buf.clear();
+            }
+            Self::PairReceiveConfirm {
+                receiver,
+                bundle_uri,
+                buf,
+                ..
+            } => {
+                *receiver = None;
+                bundle_uri.clear();
+                buf.clear();
+            }
+            Self::PairReceivePin {
+                receiver,
+                bundle_uri,
+                confirm_words,
+                buf,
+                ..
+            } => {
+                *receiver = None;
+                bundle_uri.clear();
+                confirm_words.clear();
+                buf.clear();
+            }
             Self::BackupWords { buf, .. }
             | Self::SendMemo { buf, .. }
             | Self::PqKeyRotation { buf, .. }
             | Self::EscapeKeyRecovery { buf, .. }
-            | Self::StatelessGuardian { buf, .. } => wipe_string(buf),
+            | Self::StatelessGuardian { buf, .. }
+            | Self::ApproveHandlePin { buf, .. }
+            | Self::PairApproveRequest { buf, .. } => wipe_string(buf),
             Self::SendConfirm { memo, buf, .. } => {
                 wipe_string(memo);
                 wipe_string(buf);
@@ -793,6 +947,7 @@ pub(crate) fn open_identity_label(
 pub(crate) struct AppState {
     pub(crate) tab: AppTab,
     pub(crate) selected_action: usize,
+    pub(crate) session_epoch: u64,
     pub(crate) session: Option<UnlockedSession>,
     pub(crate) watch_only: bool,
     pub(crate) watch_address: Option<Address>,
@@ -822,6 +977,7 @@ impl AppState {
                 return Self {
                     tab: initial_tab,
                     selected_action: 0,
+                    session_epoch: 0,
                     session: None,
                     watch_only: true,
                     watch_address: Some(addr),
@@ -854,6 +1010,7 @@ impl AppState {
         Self {
             tab: initial_tab,
             selected_action: 0,
+            session_epoch: 0,
             session: None,
             watch_only: false,
             watch_address: None,
@@ -866,6 +1023,13 @@ impl AppState {
             needs_sensitive_wipe: false,
             should_quit: false,
         }
+    }
+
+    /// Monotonically advances the session epoch so any in-flight background job started under a
+    /// previous lock/profile/network state is discarded and zeroized upon arrival.
+    pub(crate) fn bump_session_epoch(&mut self) -> u64 {
+        self.session_epoch = self.session_epoch.saturating_add(1);
+        self.session_epoch
     }
 
     pub(crate) fn is_unlocked(&self) -> bool {
@@ -911,9 +1075,9 @@ impl AppState {
     }
 
     /// Caches the single-Argon2id unlocked `(ZeroizingSeed, SlotRole, stealth_cursor)` session,
-    /// refreshes local `SLH-DSA-256s` / rotated-binding metadata, and notifies the background
-    /// telemetry worker to poll stealth & guardian status with ZERO Argon2id derivations (`C3`,
-    /// `H3`, `[S5-E5]`, `[S5-C4]`).
+    /// refreshes local `SLH-DSA-256s` / rotated-binding metadata, bumps `session_epoch`, and
+    /// notifies the background telemetry worker to poll stealth & guardian status with ZERO
+    /// Argon2id derivations (`C3`, `H3`, `[S5-E5]`, `[S5-C4]`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn unlock_with_session(
         &mut self,
@@ -925,6 +1089,7 @@ impl AppState {
         address: Address,
         cmd_tx: &TelemetrySender,
     ) {
+        let next_epoch = self.bump_session_epoch();
         let label = format_identity_label(layout, payable_addr, role);
         self.who = Identity::Open { text: label };
         self.watch_only = false;
@@ -940,18 +1105,24 @@ impl AppState {
             address,
             stealth_cursor: None,
         });
-        cmd_tx.send(WorkerCmd::ResetWallet(Some(TrackedWallet::Unlocked {
-            address,
-            seed: worker_seed,
-            role,
-            stealth_cursor: None,
-        })));
+        cmd_tx.send(WorkerCmd::ResetWallet {
+            session_epoch: next_epoch,
+            wallet: Some(TrackedWallet::Unlocked {
+                address,
+                seed: worker_seed,
+                role,
+                stealth_cursor: None,
+            }),
+        });
         cmd_tx.send(WorkerCmd::Refresh);
     }
 
-    /// Immediately wipes & drops the cached seed and passphrase, resets security badges, notifies
-    /// the background worker to drop its cached seed, and schedules a sensitive wipe (`C3`, `H5`).
+    /// Immediately wipes & drops the cached seed and passphrase, bumps `session_epoch` so any
+    /// in-flight background job from the prior session is discarded on arrival, resets security
+    /// badges, notifies the background worker to drop its cached seed, and schedules a sensitive
+    /// wipe (`C3`, `H5`).
     pub(crate) fn lock_wallet(&mut self, layout: &Layout, cmd_tx: &TelemetrySender) {
+        let next_epoch = self.bump_session_epoch();
         self.session = None;
         self.wallet_security = WalletSecurityStatus::default();
         self.who = if wallet_ops::has_active_wallet(layout) {
@@ -960,7 +1131,10 @@ impl AppState {
             Identity::Missing
         };
         self.needs_sensitive_wipe = true;
-        cmd_tx.send(WorkerCmd::ResetWallet(None));
+        cmd_tx.send(WorkerCmd::ResetWallet {
+            session_epoch: next_epoch,
+            wallet: None,
+        });
     }
 
     /// Detects an automatic or manual network transition (including the `2027-01-01T00:00:00Z`
@@ -977,6 +1151,7 @@ impl AppState {
             return false;
         }
         self.last_network_name = next_network_name.to_owned();
+        let next_epoch = self.bump_session_epoch();
         if self.watch_only {
             let empty = ZeroizingPassphrase::new(String::new());
             if let Ok((text, addr)) = open_identity_label(layout, &empty) {
@@ -988,11 +1163,15 @@ impl AppState {
                     )),
                     ..WalletSecurityStatus::default()
                 };
-                cmd_tx.send(WorkerCmd::ResetWallet(Some(TrackedWallet::WatchOnly {
-                    address: addr,
-                })));
+                cmd_tx.send(WorkerCmd::ResetWallet {
+                    session_epoch: next_epoch,
+                    wallet: Some(TrackedWallet::WatchOnly { address: addr }),
+                });
             } else {
-                cmd_tx.send(WorkerCmd::ResetWallet(None));
+                cmd_tx.send(WorkerCmd::ResetWallet {
+                    session_epoch: next_epoch,
+                    wallet: None,
+                });
             }
             cmd_tx.send(WorkerCmd::Refresh);
             return true;
@@ -1006,12 +1185,15 @@ impl AppState {
             self.who = Identity::Open { text };
             self.wallet_security =
                 refresh_local_wallet_security(layout, role, &WalletSecurityStatus::default());
-            cmd_tx.send(WorkerCmd::ResetWallet(Some(TrackedWallet::Unlocked {
-                address: addr,
-                seed: seed_clone,
-                role,
-                stealth_cursor: None,
-            })));
+            cmd_tx.send(WorkerCmd::ResetWallet {
+                session_epoch: next_epoch,
+                wallet: Some(TrackedWallet::Unlocked {
+                    address: addr,
+                    seed: seed_clone,
+                    role,
+                    stealth_cursor: None,
+                }),
+            });
             cmd_tx.send(WorkerCmd::Refresh);
             return true;
         }
@@ -1046,18 +1228,63 @@ impl AppState {
         }
     }
 
+    /// Applies a [`RenderTelemetry`] snapshot to `AppState`, returning `true` if UI state changed.
+    ///
+    /// **Stale-epoch guard (`[MEDIUM-1]`):** When `telemetry.wallet_session_epoch != self.session_epoch`
+    /// (for example immediately after an auto-lock, profile switch, or manual `SwitchNetwork` while
+    /// the background telemetry thread is still finishing an earlier tick), masks stale account
+    /// balances AND refuses to merge stale `WalletSecurityStatus` or trigger
+    /// `sync_network_transition`, ensuring stale telemetry can NEVER leak security badges across
+    /// profiles or spuriously revert a manual network switch.
+    pub(crate) fn apply_render_telemetry(
+        &mut self,
+        telemetry: &mut RenderTelemetry,
+        active_layout: &Layout,
+        cmd_tx: &TelemetrySender,
+    ) -> bool {
+        if telemetry.wallet_session_epoch != self.session_epoch {
+            telemetry.snap.account = None;
+            telemetry.snap.balance_history.clear();
+            telemetry.snap.session_start_bits = None;
+            return false;
+        }
+        let mut changed = false;
+        if telemetry.security_revision != self.applied_security_revision {
+            self.merge_background_security(&telemetry.wallet_security, telemetry.security_revision);
+            changed = true;
+        }
+        if telemetry.snap.network_name != self.last_network_name
+            && self.sync_network_transition(active_layout, &telemetry.snap.network_name, cmd_tx)
+        {
+            changed = true;
+        }
+        changed
+    }
+
     /// Applies an [`ActionResult`] delivered from the 16 MiB background action worker back into
     /// the UI state (`[S5-H2]`, `[S5-H5]`, `[S5-E5]`, `[S5-C4]`).
+    ///
+    /// **Stale-session epoch guard:** If `result.session_epoch != self.session_epoch` (e.g. an
+    /// in-flight unlock, scan, or balance job completed after auto-lock, manual lock, profile
+    /// switch, or network change), the result is **immediately discarded and volatile-zeroized**
+    /// so it can NEVER re-unlock a locked session or leak stale data into a switched profile!
     pub(crate) fn apply_action_result(
         &mut self,
-        result: ActionResult,
+        mut result: ActionResult,
         active_layout: &Layout,
         cmd_tx: &TelemetrySender,
         action_tx: &ActionTx,
     ) {
+        if result.session_epoch != self.session_epoch {
+            if result.contains_secrets() {
+                self.mark_sensitive_wipe();
+            }
+            result.zeroize_secrets();
+            return;
+        }
         self.touch_activity();
-        match result {
-            ActionResult::Unlocked {
+        match result.take_kind() {
+            ActionResultKind::Unlocked {
                 layout,
                 pin,
                 after,
@@ -1087,7 +1314,7 @@ impl AppState {
                     }
                 }
             }
-            ActionResult::WalletCreated {
+            ActionResultKind::WalletCreated {
                 layout,
                 pin,
                 outcome,
@@ -1121,7 +1348,7 @@ impl AppState {
                     }
                 }
             }
-            ActionResult::WalletRestored {
+            ActionResultKind::WalletRestored {
                 layout,
                 pin,
                 outcome,
@@ -1163,7 +1390,7 @@ impl AppState {
                     }
                 }
             }
-            ActionResult::BackupVerified { outcome } => {
+            ActionResultKind::BackupVerified { outcome } => {
                 self.mark_sensitive_wipe();
                 match outcome {
                     Ok(report) => {
@@ -1200,7 +1427,71 @@ impl AppState {
                     }
                 }
             }
-            ActionResult::SecurityUpdated {
+            ActionResultKind::HandlePinsLoaded { pins, error } => {
+                self.modal = Some(ActiveModal::ApproveHandlePin {
+                    pins,
+                    buf: String::new(),
+                    error,
+                });
+            }
+            ActionResultKind::PairApproved { outcome } => {
+                self.mark_sensitive_wipe();
+                match outcome {
+                    Ok(approved) => {
+                        self.modal = Some(ActiveModal::PairApproveResult {
+                            scoped_grant: approved.scoped_grant,
+                            confirmation_words: approved.confirmation_words,
+                            sender_address: approved.sender_address,
+                            bundle_uri: approved.bundle_uri,
+                        });
+                    }
+                    Err(err) => {
+                        self.modal = Some(ActiveModal::Message {
+                            title: "Device Pairing Refused".to_owned(),
+                            tone: Tone::Danger,
+                            lines: vec![DialogLine::Text(sanitize_untrusted_text(&err))],
+                        });
+                    }
+                }
+            }
+            ActionResultKind::PairCompleted {
+                layout,
+                pin,
+                outcome,
+            } => {
+                self.mark_sensitive_wipe();
+                match outcome {
+                    Ok((msg, unlocked)) => {
+                        if let Some((seed, role, payable_addr, addr)) = unlocked {
+                            self.unlock_with_session(
+                                &layout,
+                                pin,
+                                seed,
+                                role,
+                                &payable_addr,
+                                addr,
+                                cmd_tx,
+                            );
+                        }
+                        self.modal = Some(ActiveModal::Message {
+                            title: "Device Paired (V2 ML-KEM-768)".to_owned(),
+                            tone: Tone::Success,
+                            lines: vec![DialogLine::Chip(
+                                Tone::Success,
+                                sanitize_untrusted_text(&msg),
+                            )],
+                        });
+                    }
+                    Err(err) => {
+                        self.modal = Some(ActiveModal::Message {
+                            title: "Device Pairing Failed".to_owned(),
+                            tone: Tone::Danger,
+                            lines: vec![DialogLine::Text(sanitize_untrusted_text(&err))],
+                        });
+                    }
+                }
+            }
+            ActionResultKind::SecurityUpdated {
                 modal,
                 escape_registered,
                 escape_signed_only,
@@ -1231,7 +1522,7 @@ impl AppState {
                 }
                 self.modal = Some(modal);
             }
-            ActionResult::ModalReady {
+            ActionResultKind::ModalReady {
                 modal,
                 refresh_telemetry,
                 refresh_security,
@@ -1257,6 +1548,7 @@ impl AppState {
 
     /// Wipes all cached secrets and open modals immediately on TUI exit (`H5`).
     pub(crate) fn clear_sensitive_state(&mut self) {
+        let _ = self.bump_session_epoch();
         self.close_modal();
         self.session = None;
         self.wallet_security = WalletSecurityStatus::default();
@@ -1265,7 +1557,8 @@ impl AppState {
 
     /// Automatically wipes the unlocked seed, passphrase, AND any open sensitive modal (INCLUDING
     /// `BackupWords` — never exempted! `H5`) after `IDLE_LOCK_TIMEOUT` (15 minutes) of inactivity,
-    /// scheduling a framebuffer + input buffer wipe.
+    /// bumping `session_epoch` so in-flight jobs cannot re-unlock the session, and scheduling a
+    /// framebuffer + input buffer wipe.
     pub(crate) fn maybe_auto_lock(
         &mut self,
         layout: &Layout,
@@ -1279,6 +1572,7 @@ impl AppState {
         if now.saturating_duration_since(self.last_activity) < IDLE_LOCK_TIMEOUT {
             return false;
         }
+        let next_epoch = self.bump_session_epoch();
         self.session = None;
         self.wallet_security = WalletSecurityStatus::default();
         self.who = if wallet_ops::has_active_wallet(layout) {
@@ -1287,7 +1581,10 @@ impl AppState {
             Identity::Missing
         };
         self.needs_sensitive_wipe = true;
-        cmd_tx.send(WorkerCmd::ResetWallet(None));
+        cmd_tx.send(WorkerCmd::ResetWallet {
+            session_epoch: next_epoch,
+            wallet: None,
+        });
         let notice = if was_backup_words {
             "Wallet automatically locked after 15 minutes of inactivity; recovery words, seed, and passphrase were wiped from memory and screen buffers. Press [u] to unlock."
         } else {
@@ -1339,9 +1636,8 @@ pub(crate) fn run_tui_with_options(initial_tab: AppTab, opts: TuiOptions) -> Exi
     }
 
     let stop_signal = StopSignal::new();
-    let (cmd_tx, cmd_rx) = telemetry_channel(stop_signal.clone());
-    let (action_tx, action_rx, mut action_guard) = match spawn_action_worker(stop_signal.clone()) {
-        Ok(parts) => parts,
+    let mut action_worker = match ActionWorker::spawn(stop_signal.clone()) {
+        Ok(worker) => worker,
         Err(err) => {
             eprintln!(
                 "Could not spawn 16 MiB background action worker: {}",
@@ -1365,22 +1661,20 @@ pub(crate) fn run_tui_with_options(initial_tab: AppTab, opts: TuiOptions) -> Exi
     let mut app = AppState::new(&layout, initial_tab);
     let initial_watch_addr = app.watch_address;
 
-    let mut telemetry_guard = match spawn_telemetry_worker(
+    let mut telemetry_worker = match TelemetryWorker::spawn(
         layout.clone(),
         initial_watch_addr,
         Arc::clone(&shared),
         Arc::clone(&shared_layout),
-        cmd_rx,
         stop_signal.clone(),
         TELEMETRY_INTERVAL,
     ) {
-        Ok(guard) => guard,
+        Ok(worker) => worker,
         Err(err) => {
             app.clear_sensitive_state();
             let _ = flush_sensitive_wipe(&mut app, None, &mut painter, &mut raw);
-            action_tx.request_stop();
             drop(raw);
-            let _ = action_guard.wait_and_join_bounded(BOUNDED_SHUTDOWN_WAIT);
+            let _ = action_worker.shutdown_bounded(BOUNDED_SHUTDOWN_WAIT);
             eprintln!(
                 "Could not spawn 16 MiB telemetry worker: {}",
                 sanitize_untrusted_text(&err.to_string())
@@ -1388,6 +1682,8 @@ pub(crate) fn run_tui_with_options(initial_tab: AppTab, opts: TuiOptions) -> Exi
             return ExitCode::from(1);
         }
     };
+    let cmd_tx = telemetry_worker.tx().clone();
+    let action_tx = action_worker.tx().clone();
 
     let mut last_tick = Instant::now();
     let mut dirty = true;
@@ -1411,7 +1707,7 @@ pub(crate) fn run_tui_with_options(initial_tab: AppTab, opts: TuiOptions) -> Exi
             .clone();
 
         // Drain completed jobs from the 16 MiB background action worker without blocking rendering.
-        while let Ok(action_res) = action_rx.try_recv() {
+        while let Ok(action_res) = action_worker.try_recv() {
             app.apply_action_result(action_res, &active_layout, &cmd_tx, &action_tx);
             dirty = true;
         }
@@ -1440,23 +1736,17 @@ pub(crate) fn run_tui_with_options(initial_tab: AppTab, opts: TuiOptions) -> Exi
             dirty = true;
         }
 
-        let telemetry = {
+        let mut telemetry = {
             let guard = shared.lock().unwrap_or_else(|p| p.into_inner());
             RenderTelemetry {
                 snap: guard.snapshot.clone_snapshot(),
                 wallet_security: guard.wallet_security.clone(),
                 auto_cutover_armed: guard.auto_cutover_armed,
                 security_revision: guard.security_revision,
+                wallet_session_epoch: guard.wallet_session_epoch,
             }
         };
-
-        if telemetry.security_revision != app.applied_security_revision {
-            app.merge_background_security(&telemetry.wallet_security, telemetry.security_revision);
-            dirty = true;
-        }
-        if telemetry.snap.network_name != app.last_network_name
-            && app.sync_network_transition(&active_layout, &telemetry.snap.network_name, &cmd_tx)
-        {
+        if app.apply_render_telemetry(&mut telemetry, &active_layout, &cmd_tx) {
             dirty = true;
         }
         if telemetry.snap.readings != last_rendered_readings {
@@ -1479,11 +1769,12 @@ pub(crate) fn run_tui_with_options(initial_tab: AppTab, opts: TuiOptions) -> Exi
                 &telemetry.snap.network_name,
                 telemetry.auto_cutover_armed,
             );
+            let snap_view = live_snapshot_to_view(&telemetry.snap);
             let mut canvas = build_dashboard_canvas_with_extras(
                 app.tab,
                 &telemetry.snap.network_name,
                 &app.who,
-                &telemetry.snap,
+                &snap_view,
                 &extras,
                 app.selected_action,
                 cols,
@@ -1535,7 +1826,7 @@ pub(crate) fn run_tui_with_options(initial_tab: AppTab, opts: TuiOptions) -> Exi
                 app.should_quit = true;
                 break;
             }
-            if let Ok(action_res) = action_rx.try_recv() {
+            if let Ok(action_res) = action_worker.try_recv() {
                 app.apply_action_result(action_res, &active_layout, &cmd_tx, &action_tx);
                 dirty = true;
                 break;
@@ -1591,13 +1882,16 @@ pub(crate) fn run_tui_with_options(initial_tab: AppTab, opts: TuiOptions) -> Exi
     app.clear_sensitive_state();
     let _ = flush_sensitive_wipe(&mut app, None, &mut painter, &mut raw);
     stop_signal.request_stop();
-    cmd_tx.send(WorkerCmd::ResetWallet(None));
+    cmd_tx.send(WorkerCmd::ResetWallet {
+        session_epoch: app.session_epoch,
+        wallet: None,
+    });
     cmd_tx.request_stop();
     action_tx.request_stop();
     drop(raw);
 
-    let _ = telemetry_guard.wait_and_join_bounded(BOUNDED_SHUTDOWN_WAIT);
-    let _ = action_guard.wait_and_join_bounded(BOUNDED_SHUTDOWN_WAIT);
+    let _ = telemetry_worker.shutdown_bounded(BOUNDED_SHUTDOWN_WAIT);
+    let _ = action_worker.shutdown_bounded(BOUNDED_SHUTDOWN_WAIT);
 
     if xcr_console_sys::shutdown_requested() {
         println!(
@@ -1637,11 +1931,12 @@ fn run_plain_snapshot(base_layout: &Layout, tab: AppTab) -> ExitCode {
         layout.auto_cutover_to_mainnet(),
     );
     let mut cache = BackdropCache::new();
+    let snap_view = live_snapshot_to_view(&snap);
     let mut canvas = build_dashboard_canvas_with_extras(
         tab,
         &snap.network_name,
         &who,
-        &snap,
+        &snap_view,
         &extras,
         0,
         100,
@@ -1698,6 +1993,7 @@ fn handle_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::worker::telemetry_channel;
     use xcr_console_node::TempLayout;
     use xcr_console_ui::AccountSignatureScheme;
 
@@ -1745,7 +2041,10 @@ mod tests {
         // Drain initial unlock worker commands:
         assert!(matches!(
             rx.try_recv(),
-            Some(WorkerCmd::ResetWallet(Some(TrackedWallet::Unlocked { .. })))
+            Some(WorkerCmd::ResetWallet {
+                wallet: Some(TrackedWallet::Unlocked { .. }),
+                ..
+            })
         ));
         assert!(matches!(rx.try_recv(), Some(WorkerCmd::Refresh)));
         full_state.modal = None;
@@ -1756,7 +2055,10 @@ mod tests {
         assert!(!full_state.is_unlocked());
         assert!(full_state.needs_sensitive_wipe);
         assert!(matches!(full_state.who, Identity::Locked));
-        assert!(matches!(rx.try_recv(), Some(WorkerCmd::ResetWallet(None))));
+        assert!(matches!(
+            rx.try_recv(),
+            Some(WorkerCmd::ResetWallet { wallet: None, .. })
+        ));
     }
 
     #[test]
@@ -1799,7 +2101,10 @@ mod tests {
             app.modal,
             Some(ActiveModal::Message { ref title, .. }) if title == "Session Auto-Locked"
         ));
-        assert!(matches!(rx.try_recv(), Some(WorkerCmd::ResetWallet(None))));
+        assert!(matches!(
+            rx.try_recv(),
+            Some(WorkerCmd::ResetWallet { wallet: None, .. })
+        ));
 
         // Verify flush_sensitive_wipe wipes canvas, painter, and raw session buffers cleanly:
         let mut cache = BackdropCache::new();
@@ -2120,6 +2425,7 @@ mod tests {
         ));
 
         let snap = LiveSnapshot::empty("testnet".to_owned());
+        let snap_view = live_snapshot_to_view(&snap);
         let id = Identity::Open {
             text: format!("@alice.xcr\naddress:{}", "ab12".repeat(16)),
         };
@@ -2128,7 +2434,7 @@ mod tests {
             AppTab::Wallet,
             "testnet",
             &id,
-            &snap,
+            &snap_view,
             &extras,
             0,
             104,
@@ -2147,7 +2453,7 @@ mod tests {
             AppTab::Node,
             "testnet",
             &id,
-            &snap,
+            &snap_view,
             &extras,
             0,
             104,
@@ -2158,5 +2464,225 @@ mod tests {
         .render_full(Mode::Plain, None);
         assert!(node_plain.contains("AUTO-CUTOVER"), "{node_plain}");
         assert!(node_plain.contains("5d 03h 20m"), "{node_plain}");
+    }
+
+    #[test]
+    fn stale_action_result_after_auto_lock_or_manual_lock_is_discarded_and_zeroized() {
+        let tmp = TempLayout::new("state-stale-session-epoch");
+        let pass = "epoch-guard-pass-1";
+        let _w = wallet_ops::create_wallet(&tmp.layout, pass, false).unwrap();
+        let pin = ZeroizingPassphrase::new(pass.to_owned());
+        let (seed, role, payable, addr) =
+            wallet_ops::unlock_active_wallet(&tmp.layout, &pin).unwrap();
+
+        let stop = StopSignal::new();
+        let (cmd_tx, _cmd_rx) = telemetry_channel(stop.clone());
+        let action_worker = ActionWorker::spawn(stop).expect("spawn ActionWorker");
+        let mut app = AppState::new(&tmp.layout, AppTab::Wallet);
+
+        // 1. Unlock job was submitted during session_epoch == 0, then auto-lock / lock bumped epoch:
+        let submitted_epoch = app.session_epoch;
+        app.unlock_with_session(
+            &tmp.layout,
+            pin.clone(),
+            seed.clone(),
+            role,
+            &payable,
+            addr,
+            &cmd_tx,
+        );
+        let unlocked_epoch = app.session_epoch;
+        assert!(unlocked_epoch > submitted_epoch);
+
+        // Auto-lock after 15 minutes increments session_epoch again:
+        let future = app.last_activity + IDLE_LOCK_TIMEOUT + Duration::from_secs(1);
+        assert!(app.maybe_auto_lock(&tmp.layout, future, &cmd_tx));
+        let locked_epoch = app.session_epoch;
+        assert!(locked_epoch > unlocked_epoch);
+        assert!(!app.is_unlocked());
+        assert!(matches!(app.who, Identity::Locked));
+        app.needs_sensitive_wipe = false;
+
+        // An in-flight Unlock ActionResult from `submitted_epoch` arrives AFTER auto-lock:
+        let stale_unlock = ActionResult {
+            session_epoch: submitted_epoch,
+            kind: ActionResultKind::Unlocked {
+                layout: tmp.layout.clone(),
+                pin: pin.clone(),
+                after: PendingWalletAction::Receive,
+                outcome: Ok((seed.clone(), role, payable.clone(), addr)),
+            },
+        };
+        app.apply_action_result(stale_unlock, &tmp.layout, &cmd_tx, action_worker.tx());
+
+        // MUST remain locked, keep the Session Auto-Locked modal, and flag sensitive wipe!
+        assert!(
+            !app.is_unlocked(),
+            "stale unlock result must NEVER re-unlock a locked session"
+        );
+        assert!(matches!(app.who, Identity::Locked));
+        assert!(app.needs_sensitive_wipe);
+        assert!(matches!(
+            app.modal,
+            Some(ActiveModal::Message { ref title, .. }) if title == "Session Auto-Locked"
+        ));
+
+        // 2. A stale non-unlock modal result from `unlocked_epoch` is ALSO discarded:
+        let stale_balance = ActionResult {
+            session_epoch: unlocked_epoch,
+            kind: ActionResultKind::ModalReady {
+                modal: ActiveModal::Message {
+                    title: "Stale Balance".to_owned(),
+                    tone: Tone::Success,
+                    lines: vec![DialogLine::Text("999 XCR".to_owned())],
+                },
+                refresh_telemetry: true,
+                refresh_security: false,
+            },
+        };
+        app.apply_action_result(stale_balance, &tmp.layout, &cmd_tx, action_worker.tx());
+        assert!(matches!(
+            app.modal,
+            Some(ActiveModal::Message { ref title, .. }) if title == "Session Auto-Locked"
+        ));
+
+        // 3. A fresh Unlock ActionResult tagged with the CURRENT `locked_epoch` IS accepted:
+        let fresh_unlock = ActionResult {
+            session_epoch: locked_epoch,
+            kind: ActionResultKind::Unlocked {
+                layout: tmp.layout.clone(),
+                pin,
+                after: PendingWalletAction::None,
+                outcome: Ok((seed, role, payable, addr)),
+            },
+        };
+        app.apply_action_result(fresh_unlock, &tmp.layout, &cmd_tx, action_worker.tx());
+        assert!(app.is_unlocked());
+        assert!(app.session_epoch > locked_epoch);
+        assert!(matches!(app.who, Identity::Open { .. }));
+    }
+
+    #[test]
+    fn sanitize_untrusted_text_and_multiline_delegate_directly_to_xcr_console_sys() {
+        let hostile_single = "\x1b]52;c;pwn\x07Hello\x1b[31m\u{202e}\u{e0041} world\nnext";
+        assert_eq!(
+            sanitize_untrusted_text(hostile_single),
+            xcr_console_sys::sanitize_terminal_text(hostile_single)
+        );
+        assert_eq!(sanitize_untrusted_text(hostile_single), "Hello world next");
+
+        // Multi-line OSC escape across newline MUST be stripped in a single pass without leaking line 2:
+        let hostile_multi = " 1. alpha\x1b]52;c;line1\nline2_hidden\x07  2. beta\n 3. gamma";
+        assert_eq!(
+            sanitize_untrusted_multiline(hostile_multi),
+            xcr_console_sys::sanitize_terminal_multiline(hostile_multi)
+        );
+        let clean_multi = sanitize_untrusted_multiline(hostile_multi);
+        assert!(clean_multi.contains(" 1. alpha  2. beta"), "{clean_multi}");
+        assert!(clean_multi.contains(" 3. gamma"), "{clean_multi}");
+        assert!(!clean_multi.contains("line2_hidden"), "{clean_multi}");
+    }
+
+    #[test]
+    fn stale_epoch_telemetry_neither_poisons_wallet_security_nor_reverts_manual_switch_network() {
+        let tmp = TempLayout::new("state-medium1-stale-telemetry");
+        let pass = "medium1-epoch-pass-1";
+        let _w = wallet_ops::create_wallet(&tmp.layout, pass, false).unwrap();
+        let pin = ZeroizingPassphrase::new(pass.to_owned());
+        let (seed, role, payable, addr) =
+            wallet_ops::unlock_active_wallet(&tmp.layout, &pin).unwrap();
+
+        let (cmd_tx, cmd_rx) = telemetry_channel(StopSignal::new());
+        let mut app = AppState::new(&tmp.layout, AppTab::Wallet);
+        app.unlock_with_session(&tmp.layout, pin, seed, role, &payable, addr, &cmd_tx);
+        while cmd_rx.try_recv().is_some() {}
+
+        let old_epoch = app.session_epoch;
+        // User manually switches network from testnet -> mainnet (bumps session_epoch & updates last_network_name):
+        tmp.layout.set_network_name("mainnet").unwrap();
+        app.last_network_name = "mainnet".to_owned();
+        let new_epoch = app.bump_session_epoch();
+        assert!(new_epoch > old_epoch);
+        app.wallet_security = WalletSecurityStatus::default();
+        app.applied_security_revision = 0;
+
+        // A stale background tick from `old_epoch` arrives carrying the OLD "testnet" network name
+        // and the OLD profile's SLH-DSA-256s / Guardian security status + old balance:
+        let mut stale_snap = LiveSnapshot::empty("testnet".to_owned());
+        stale_snap.account = Some(xcr_console_node::Account {
+            found: true,
+            bits: 5_000_000_000_000,
+            public_bits: 5_000_000_000_000,
+            shielded_bits: 0,
+            pending_stealth_bits: 0,
+        });
+        stale_snap.balance_history.push(5.0);
+        stale_snap.session_start_bits = Some(5_000_000_000_000);
+
+        let mut stale_telemetry = RenderTelemetry {
+            snap: stale_snap,
+            wallet_security: WalletSecurityStatus {
+                signature_scheme: AccountSignatureScheme::SlhDsa256s,
+                key_rotated: true,
+                rotated_account_address: Some("address:stale1234".to_owned()),
+                escape_key_registered: true,
+                escape_signed_only: true,
+                guardian: GuardianDisplayStatus::StatelessSlhDsa256s {
+                    label: Some("stale".to_owned()),
+                },
+            },
+            auto_cutover_armed: true,
+            security_revision: 42,
+            wallet_session_epoch: old_epoch,
+        };
+
+        let changed = app.apply_render_telemetry(&mut stale_telemetry, &tmp.layout, &cmd_tx);
+        assert!(!changed, "stale epoch telemetry must not mutate AppState");
+        assert!(
+            stale_telemetry.snap.account.is_none(),
+            "stale account balance must be masked"
+        );
+        assert!(stale_telemetry.snap.balance_history.is_empty());
+        assert_eq!(
+            app.last_network_name, "mainnet",
+            "stale telemetry must NEVER revert manual SwitchNetwork"
+        );
+        assert_eq!(
+            app.session_epoch, new_epoch,
+            "stale telemetry must NEVER spuriously re-trigger sync_network_transition"
+        );
+        assert_eq!(
+            app.wallet_security,
+            WalletSecurityStatus::default(),
+            "stale telemetry must NEVER poison WalletSecurityStatus"
+        );
+        assert_eq!(app.applied_security_revision, 0);
+        assert!(cmd_rx.try_recv().is_none());
+
+        // Once a fresh tick arrives with `wallet_session_epoch == new_epoch`, security IS merged:
+        let mut fresh_telemetry = RenderTelemetry {
+            snap: LiveSnapshot::empty("mainnet".to_owned()),
+            wallet_security: WalletSecurityStatus {
+                signature_scheme: AccountSignatureScheme::SlhDsa256s,
+                key_rotated: true,
+                rotated_account_address: Some("address:fresh5678".to_owned()),
+                escape_key_registered: false,
+                escape_signed_only: false,
+                guardian: GuardianDisplayStatus::None,
+            },
+            auto_cutover_armed: false,
+            security_revision: 43,
+            wallet_session_epoch: new_epoch,
+        };
+        assert!(app.apply_render_telemetry(&mut fresh_telemetry, &tmp.layout, &cmd_tx));
+        assert_eq!(
+            app.wallet_security.signature_scheme,
+            AccountSignatureScheme::SlhDsa256s
+        );
+        assert_eq!(
+            app.wallet_security.rotated_account_address.as_deref(),
+            Some("address:fresh5678")
+        );
+        assert_eq!(app.applied_security_revision, 43);
     }
 }

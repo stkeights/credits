@@ -6,6 +6,7 @@
 
 mod actions;
 mod cli;
+mod modal_machine;
 mod modals;
 mod state;
 mod worker;

@@ -9,21 +9,26 @@ mod chrome;
 mod modal;
 mod model;
 mod node_tab;
-mod sanitize;
 mod wallet_tab;
 
 pub use modal::{
-    build_escape_key_recovery_modal, build_pq_key_rotation_modal, build_stateless_guardian_modal,
-    overlay_modal,
+    build_approve_handle_pin_modal, build_escape_key_recovery_modal,
+    build_pair_approve_result_modal, build_pair_device_choose_modal, build_pq_key_rotation_modal,
+    build_stateless_guardian_modal, overlay_modal,
 };
 pub use model::{
-    AccountSignatureScheme, AppTab, CutoverStatus, DashboardExtras, DialogLine,
-    GuardianDisplayStatus, Identity, ModalInput, ModalSpec, ModalView, NODE_ACTIONS,
-    WALLET_ACTIONS, WOTS_LOW_LEAVES_WARNING_THRESHOLD, WalletSecurityStatus, action_cols_per_row,
-    actions_for_tab, container_bounds,
+    AccountBalanceView, AccountSignatureScheme, AppTab, ConnectionVia, CutoverStatus,
+    DashboardExtras, DashboardSampleView, DashboardSnapshotView, DialogLine, GuardianDisplayStatus,
+    Identity, MAX_DASHBOARD_HISTORY_SAMPLES, ModalInput, ModalSpec, ModalView, NODE_ACTIONS,
+    NetworkMetricsView, NodeStatusView, START_NODE_HINT, WALLET_ACTIONS,
+    WOTS_LOW_LEAVES_WARNING_THRESHOLD, WalletSecurityStatus, action_cols_per_row, actions_for_tab,
+    container_bounds,
+};
+pub use xcr_console_render::{
+    is_unsafe_terminal_char, sanitize, sanitize_terminal_multiline,
+    sanitize_terminal_preserve_spaces, sanitize_terminal_text,
 };
 
-use xcr_console_node::LiveSnapshot;
 use xcr_console_render::{BackdropCache, Canvas, RainField};
 
 /// Builds the full-screen live dashboard `Canvas` with ZERO disk, network, or subprocess I/O.
@@ -32,7 +37,7 @@ pub fn build_dashboard_canvas(
     tab: AppTab,
     network_name: &str,
     who: &Identity,
-    snap: &LiveSnapshot,
+    snap: &DashboardSnapshotView,
     selected_action: usize,
     cols: usize,
     rows: usize,
@@ -61,7 +66,7 @@ pub fn build_dashboard_canvas_with_extras(
     tab: AppTab,
     network_name: &str,
     who: &Identity,
-    snap: &LiveSnapshot,
+    snap: &DashboardSnapshotView,
     extras: &DashboardExtras,
     selected_action: usize,
     cols: usize,
@@ -105,27 +110,26 @@ pub fn build_dashboard_canvas_with_extras(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use xcr_console_node::{Account, LiveData, Net, NodeStatus, Via};
     use xcr_console_render::{Mode, Tone, str_display_width};
 
     /// Canonical 12-decimal protocol base units (`1 XCR = 10^12 bits`).
     const BITS_PER_CREDIT: u128 = 1_000_000_000_000;
 
-    fn sample_snapshot() -> LiveSnapshot {
-        let mut snap = LiveSnapshot::empty("testnet".to_owned());
+    fn sample_snapshot() -> DashboardSnapshotView {
+        let mut snap = DashboardSnapshotView::empty("testnet");
         // 29,400,000 XCR in 12-decimal bits = 29.4 * 10^18 > u64::MAX (~18.446 * 10^18).
         let supply_bits = 29_400_000u128 * BITS_PER_CREDIT;
         assert!(supply_bits > u128::from(u64::MAX));
-        snap.apply(LiveData {
+        snap.apply_sample(DashboardSampleView {
             network_name: "testnet".to_owned(),
-            node_status: NodeStatus {
+            node_status: NodeStatusView {
                 running: true,
                 pid: Some(4242),
                 network: "testnet".to_owned(),
                 reward_line: "Rewards go to the wallet address:abcd1234.".to_owned(),
-                rpc: Some("127.0.0.1:9502".parse().expect("socket addr")),
+                rpc: Some("127.0.0.1:9502".to_owned()),
             },
-            net: Some(Net {
+            net: Some(NetworkMetricsView {
                 epoch: 1_234,
                 supply_bits,
                 burned_bits: 12_345u128 * BITS_PER_CREDIT,
@@ -133,11 +137,11 @@ mod tests {
                 peers: 12,
                 miners: 7,
             }),
-            via: Some(Via::Local),
-            account: Some(Account {
-                found: true,
-                bits: 1_234u128 * BITS_PER_CREDIT + 560_000_000_000u128,
-            }),
+            via: Some(ConnectionVia::Local),
+            account: Some(AccountBalanceView::public_only(
+                true,
+                1_234u128 * BITS_PER_CREDIT + 560_000_000_000u128,
+            )),
             log_lines: vec![
                 "epoch 1233 finalised in 840ms".to_owned(),
                 "epoch 1234 quorum=12 active_miners=7".to_owned(),
@@ -217,7 +221,7 @@ mod tests {
 
     #[test]
     fn locked_missing_and_offline_states_render_honest_messages() {
-        let snap = LiveSnapshot::empty("testnet".to_owned());
+        let snap = DashboardSnapshotView::empty("testnet");
         let mut cache = BackdropCache::new();
 
         let missing = build_dashboard_canvas(
@@ -396,17 +400,17 @@ mod tests {
         assert!(burned_bits > u128::from(u64::MAX));
         assert!(current_bits > u128::from(u64::MAX));
 
-        let mut snap = LiveSnapshot::empty("mainnet".to_owned());
-        let mk_data = |bits: u128| LiveData {
+        let mut snap = DashboardSnapshotView::empty("mainnet");
+        let mk_data = |bits: u128| DashboardSampleView {
             network_name: "mainnet".to_owned(),
-            node_status: NodeStatus {
+            node_status: NodeStatusView {
                 running: true,
                 pid: Some(777),
                 network: "mainnet".to_owned(),
                 reward_line: "Rewards go to the wallet address:abcd1234.".to_owned(),
-                rpc: Some("127.0.0.1:9502".parse().expect("socket addr")),
+                rpc: Some("127.0.0.1:9502".to_owned()),
             },
-            net: Some(Net {
+            net: Some(NetworkMetricsView {
                 epoch: 5_000,
                 supply_bits,
                 burned_bits,
@@ -414,12 +418,12 @@ mod tests {
                 peers: 24,
                 miners: 11,
             }),
-            via: Some(Via::Local),
-            account: Some(Account { found: true, bits }),
+            via: Some(ConnectionVia::Local),
+            account: Some(AccountBalanceView::public_only(true, bits)),
             log_lines: Vec::new(),
         };
-        snap.apply(mk_data(start_bits));
-        snap.apply(mk_data(current_bits));
+        snap.apply_sample(mk_data(start_bits));
+        snap.apply_sample(mk_data(current_bits));
 
         let id = Identity::Open {
             text: format!("address:{}", "ab12".repeat(16)),
@@ -483,6 +487,7 @@ mod tests {
         let mut snap = sample_snapshot();
         snap.node_status.reward_line =
             "\x1b]52;c;cHdu\x07\u{202e}Rewards to \x1b[31mwallet\x1b[0m\u{e0041}".to_owned();
+        snap.node_status.rpc = Some("\x1b]52;c;pwn\x07\u{202e}127.0.0.1:9502\x1b[31m".to_owned());
         snap.log_lines = vec![
             "\x1bP1;2|dcs-secret\x1b\\\u{2066}peer-connected\u{200b}\u{feff}".to_owned(),
             "\u{009b}31m\u{009d}0;spoofed-title\u{009c}quorum=12\rspoof".to_owned(),
@@ -917,17 +922,17 @@ mod tests {
     fn narrow_80_col_tiles_format_100_billion_xcr_without_magnitude_truncation() {
         let hundred_billion_bits = 100_000_000_000u128 * BITS_PER_CREDIT;
         let treasury_bits = 1_234_567_890u128 * BITS_PER_CREDIT + 120_000_000_000u128;
-        let mut snap = LiveSnapshot::empty("mainnet".to_owned());
-        snap.apply(LiveData {
+        let mut snap = DashboardSnapshotView::empty("mainnet");
+        snap.apply_sample(DashboardSampleView {
             network_name: "mainnet".to_owned(),
-            node_status: NodeStatus {
+            node_status: NodeStatusView {
                 running: true,
                 pid: Some(9001),
                 network: "mainnet".to_owned(),
                 reward_line: "Rewards go to your wallet.".to_owned(),
-                rpc: Some("127.0.0.1:9502".parse().expect("socket addr")),
+                rpc: Some("127.0.0.1:9502".to_owned()),
             },
-            net: Some(Net {
+            net: Some(NetworkMetricsView {
                 epoch: 500_000_000,
                 supply_bits: hundred_billion_bits,
                 burned_bits: treasury_bits,
@@ -935,11 +940,8 @@ mod tests {
                 peers: 64,
                 miners: 1_000,
             }),
-            via: Some(Via::Local),
-            account: Some(Account {
-                found: true,
-                bits: treasury_bits,
-            }),
+            via: Some(ConnectionVia::Local),
+            account: Some(AccountBalanceView::public_only(true, treasury_bits)),
             log_lines: Vec::new(),
         });
         let id = Identity::Open {
@@ -966,5 +968,132 @@ mod tests {
         for line in plain.lines() {
             assert!(str_display_width(line) <= 80, "overflow: {line:?}");
         }
+    }
+
+    #[test]
+    fn reexported_canonical_sanitizer_and_snapshot_history_cap_behave_deterministically() {
+        assert_eq!(
+            sanitize::sanitize_terminal_text("\x1b]52;c;pwn\x07\u{202e}clean\x00!"),
+            "clean!"
+        );
+        assert_eq!(
+            sanitize::sanitize_terminal_multiline("\x1b[31ma\r\nb\tc"),
+            "a\nb c"
+        );
+
+        let mut snap = DashboardSnapshotView::empty("\x1b[31mtestnet\x1b[0m");
+        assert_eq!(snap.network_name, "testnet");
+        assert_eq!(snap.earned_bits(500), 0);
+
+        for i in 0..(MAX_DASHBOARD_HISTORY_SAMPLES + 25) {
+            snap.apply_sample(DashboardSampleView {
+                network_name: "testnet".to_owned(),
+                node_status: NodeStatusView::default(),
+                net: Some(NetworkMetricsView {
+                    epoch: i as u64,
+                    supply_bits: 0,
+                    burned_bits: 0,
+                    payments: 0,
+                    peers: i as u64,
+                    miners: 1,
+                }),
+                via: Some(ConnectionVia::Seed),
+                account: Some(AccountBalanceView::public_only(
+                    true,
+                    (100u128 + i as u128) * BITS_PER_CREDIT,
+                )),
+                log_lines: Vec::new(),
+            });
+        }
+        assert_eq!(snap.peer_history.len(), MAX_DASHBOARD_HISTORY_SAMPLES);
+        assert_eq!(snap.balance_history.len(), MAX_DASHBOARD_HISTORY_SAMPLES);
+        assert_eq!(snap.readings, MAX_DASHBOARD_HISTORY_SAMPLES + 25);
+        assert_eq!(
+            snap.earned_bits(150 * BITS_PER_CREDIT),
+            50 * BITS_PER_CREDIT
+        );
+        assert_eq!(snap.earned_bits(50 * BITS_PER_CREDIT), 0);
+    }
+
+    #[test]
+    fn mainnet_shielded_pool_and_stealth_balances_render_combined_hero_never_zero() {
+        let mut snap = DashboardSnapshotView::empty("mainnet");
+        // Private-by-default Mainnet recipient: public account not yet registered (`found=false,
+        // public_bits=0`), holding 42 XCR in Shielded Pool + 3 XCR pending Stealth V3!
+        snap.apply_sample(DashboardSampleView {
+            network_name: "mainnet".to_owned(),
+            node_status: NodeStatusView {
+                running: true,
+                pid: Some(9001),
+                network: "mainnet".to_owned(),
+                reward_line: "Rewards go to the node's own wallet.".to_owned(),
+                rpc: Some("127.0.0.1:9501".to_owned()),
+            },
+            net: Some(NetworkMetricsView {
+                epoch: 77,
+                supply_bits: 1_000_000 * BITS_PER_CREDIT,
+                burned_bits: 100 * BITS_PER_CREDIT,
+                payments: 500,
+                peers: 8,
+                miners: 4,
+            }),
+            via: Some(ConnectionVia::Local),
+            account: Some(AccountBalanceView::combined(
+                false,
+                0,
+                42 * BITS_PER_CREDIT,
+                3 * BITS_PER_CREDIT,
+            )),
+            log_lines: Vec::new(),
+        });
+
+        let id = Identity::Open {
+            text: format!("@private.xcr\naddress:{}", "ab12".repeat(16)),
+        };
+        let mut cache = BackdropCache::new();
+        let plain = build_dashboard_canvas(
+            AppTab::Wallet,
+            "mainnet",
+            &id,
+            &snap,
+            0,
+            120,
+            34,
+            &mut cache,
+            None,
+        )
+        .render_full(Mode::Plain, None);
+
+        assert!(
+            plain.contains("45.00 XCR"),
+            "Mainnet private hero must show combined 45.00 XCR (never 0 XCR):\n{plain}"
+        );
+        assert!(
+            plain.contains("Shielded 42.00 XCR") && plain.contains("Public 0.00 XCR"),
+            "Hero subline must cleanly break down Shielded vs Public:\n{plain}"
+        );
+        assert!(
+            plain.contains("+3.00 stealth pending"),
+            "Hero subline must show pending stealth:\n{plain}"
+        );
+        assert!(plain.contains("[t] Handle pins"), "{plain}");
+        assert!(plain.contains("[d] Pair device"), "{plain}");
+
+        // Verify pure modal specs for IFR-05 TOFU & IFR-21 V2 Pairing sanitize hostile text:
+        let tofu = build_approve_handle_pin_modal(
+            &["\x1b[31m@alice.xcr epoch=10".to_owned()],
+            "@alice.xcr",
+            None,
+        );
+        assert!(tofu.title.contains("TOFU"));
+        let pair_choose = build_pair_device_choose_modal(true);
+        assert!(pair_choose.title.contains("IFR-21"));
+        let pair_res = build_pair_approve_result_modal(
+            true,
+            "alpha bravo charlie delta echo foxtrot",
+            "address:deadbeef",
+            "xcrpaired2:abc123",
+        );
+        assert!(pair_res.title.contains("Mutual SAS"));
     }
 }

@@ -3,16 +3,16 @@
 
 use xcr_console_render::{
     BORDER_STRONG, Canvas, MUTED, PRIMARY, Rect, SUCCESS, SURFACE, SURFACE_SUNKEN, Span, TEXT,
-    Tone, WHITE, address_span_rows, char_display_width, ellipsize, str_display_width, wrap_words,
+    Tone, WHITE, address_span_rows, char_display_width, ellipsize,
+    sanitize_terminal_multiline as sanitize_display_multiline,
+    sanitize_terminal_preserve_spaces as sanitize_display_preserve_spaces,
+    sanitize_terminal_text as sanitize_display_text, str_display_width, wrap_words,
 };
 
 use crate::chrome::kv_spans;
 use crate::model::{
     DialogLine, GuardianDisplayStatus, ModalSpec, ModalView, WOTS_LOW_LEAVES_WARNING_THRESHOLD,
     WalletSecurityStatus, container_bounds,
-};
-use crate::sanitize::{
-    sanitize_display_multiline, sanitize_display_preserve_spaces, sanitize_display_text,
 };
 
 /// Builds a pre-sanitized modal specification for Post-Lattice `SLH-DSA-256s` (`0x07`) account
@@ -207,6 +207,150 @@ pub fn build_stateless_guardian_modal(
         input_secret: false,
         input_placeholder: "register / rotate-stateless".to_owned(),
         footer_hint: "[Enter] Apply guardian action  ·  [Esc] Cancel".to_owned(),
+    }
+}
+
+/// Builds a pre-sanitized modal specification for `IFR-05` Trust-On-First-Use (TOFU) handle
+/// key-change inspection & explicit approval.
+pub fn build_approve_handle_pin_modal(
+    pins: &[String],
+    input_value: &str,
+    error: Option<&str>,
+) -> ModalSpec {
+    let mut lines = vec![DialogLine::Text(
+        "Credits pins every @handle.xcr receiving stealth key on first use (TOFU). Only approve a key change after out-of-band confirmation."
+            .to_owned(),
+    )];
+    lines.push(DialogLine::Blank);
+    if pins.is_empty() {
+        lines.push(DialogLine::Muted(
+            "No @handle.xcr TOFU key pins recorded yet. Enter a @handle.xcr to fetch & pin its current key."
+                .to_owned(),
+        ));
+    } else {
+        lines.push(DialogLine::Muted(format!(
+            "Recorded TOFU handle pins ({}):",
+            pins.len()
+        )));
+        for pin in pins.iter().take(6) {
+            lines.push(DialogLine::Code(sanitize_display_text(pin)));
+        }
+    }
+    if let Some(err) = error {
+        let clean_err = sanitize_display_text(err);
+        if !clean_err.is_empty() {
+            lines.push(DialogLine::Blank);
+            lines.push(DialogLine::Chip(Tone::Danger, clean_err));
+        }
+    }
+    ModalSpec {
+        title: "TOFU Handle Key Pins (IFR-05)".to_owned(),
+        tone: if error.is_some() {
+            Tone::Danger
+        } else {
+            Tone::Primary
+        },
+        lines,
+        input_label: Some("Approve @handle.xcr".to_owned()),
+        input_value: ModalSpec::sanitized_input_value(input_value),
+        input_secret: false,
+        input_placeholder: "@alice.xcr (explicitly approve updated key)".to_owned(),
+        footer_hint: "[Enter] Approve & update TOFU pin  ·  [Esc] Cancel".to_owned(),
+    }
+}
+
+/// Builds a pre-sanitized modal specification for choosing the `IFR-21` V2 post-quantum
+/// `ML-KEM-768` device pairing role (defaulting strictly to scoped companion grants).
+pub fn build_pair_device_choose_modal(has_unlocked_wallet: bool) -> ModalSpec {
+    let mut lines = vec![
+        DialogLine::Chip(
+            Tone::Primary,
+            "V2 ML-KEM-768 Mutual 6-Word SAS · Scoped Companion Grant Default (25 XCR / 30d)"
+                .to_owned(),
+        ),
+        DialogLine::Blank,
+        DialogLine::Text(
+            "[1] Receive pairing on this device — generates xcrpair2:... & 6 verification words."
+                .to_owned(),
+        ),
+    ];
+    if has_unlocked_wallet {
+        lines.push(DialogLine::Text(
+            "[2] Approve another device (scoped 25 XCR / 30d grant — root seed NOT exposed)."
+                .to_owned(),
+        ));
+        lines.push(DialogLine::Text(
+            "[3] Approve full-seed migration (transfers root master seed — explicit opt-in)."
+                .to_owned(),
+        ));
+    } else {
+        lines.push(DialogLine::Muted(
+            "[2]/[3] Unlock a full spending wallet first to approve pairing another device."
+                .to_owned(),
+        ));
+    }
+    ModalSpec {
+        title: "Pair Device (IFR-21 · V2 ML-KEM-768)".to_owned(),
+        tone: Tone::Primary,
+        lines,
+        input_label: None,
+        input_value: String::new(),
+        input_secret: false,
+        input_placeholder: String::new(),
+        footer_hint: if has_unlocked_wallet {
+            "Press [1] Receive, [2] Approve Scoped, [3] Approve Full Seed  ·  [Esc] Cancel"
+                .to_owned()
+        } else {
+            "Press [1] Receive Pairing  ·  [Esc] Cancel".to_owned()
+        },
+    }
+}
+
+/// Builds a pre-sanitized result modal displaying the approving device's `IFR-21` V2 mutual
+/// 6-word SAS confirmation words, sender address, scoped-grant badge, and `xcrpaired2:...` URI.
+pub fn build_pair_approve_result_modal(
+    scoped_grant: bool,
+    confirmation_words: &str,
+    sender_address: &str,
+    bundle_uri: &str,
+) -> ModalSpec {
+    let (tone, mode_badge) = if scoped_grant {
+        (
+            Tone::Success,
+            "Scoped Companion Grant (25 XCR / 30d · root seed NOT exposed)",
+        )
+    } else {
+        (
+            Tone::Warning,
+            "FULL MASTER SEED MIGRATION (explicit opt-in)",
+        )
+    };
+    ModalSpec {
+        title: "Device Pairing Approved (Mutual SAS)".to_owned(),
+        tone,
+        lines: vec![
+            DialogLine::Chip(tone, mode_badge.to_owned()),
+            DialogLine::Blank,
+            DialogLine::KeyVal(
+                "Mutual SAS".to_owned(),
+                sanitize_display_text(confirmation_words),
+            ),
+            DialogLine::KeyVal(
+                "Sender".to_owned(),
+                sanitize_display_text(sender_address),
+            ),
+            DialogLine::Blank,
+            DialogLine::Muted(
+                "Read the 6 Mutual SAS words aloud to the new device and paste this xcrpaired2:... bundle:"
+                    .to_owned(),
+            ),
+            DialogLine::Code(sanitize_display_text(bundle_uri)),
+        ],
+        input_label: None,
+        input_value: String::new(),
+        input_secret: false,
+        input_placeholder: String::new(),
+        footer_hint: "[Enter / Esc] Close & wipe pairing bundle from screen".to_owned(),
     }
 }
 

@@ -17,14 +17,19 @@ pub use layout::{
     derive_mainnet_cutover_dir,
 };
 pub use lifecycle::{
-    CutoverDaemonInfo, GRACEFUL_SHUTDOWN_TIMEOUT, GRACEFUL_STOP_POLL_INTERVAL, MAX_NODE_LOG_BYTES,
-    MAX_ROTATED_LOG_FILES, NODE_IDENTITY_FILE, NODE_LOCK_FILE, NodeLockGuard, NodeStatus,
+    CutoverDaemonInfo, GRACEFUL_SHUTDOWN_TIMEOUT, GRACEFUL_STOP_POLL_INTERVAL,
+    MAINNET_STAGED_PAY_TO_DOMAIN_FILE, MAINNET_STAGED_PAY_TO_FILE,
+    MAINNET_STAGED_PAY_TO_OWNER_FILE, MAINNET_STAGED_PAY_TO_POLICY_DOMAIN_FILE,
+    MAINNET_STAGED_PAY_TO_POLICY_FILE, MAX_NODE_LOG_BYTES, MAX_ROTATED_LOG_FILES,
+    NODE_IDENTITY_FILE, NODE_LOCK_FILE, NodeLockGuard, NodeStatus, PAY_TO_HANDLE_MIGRATE_FILE,
     PayToCutoverMigration, RotatingNodeLog, SEED_DNS_TIMEOUT, START_NODE, STOP_REQUEST_FILE,
-    detect_cutover_testnet_daemon, is_node_lock_held, local_rpc,
+    detect_cutover_testnet_daemon, format_reward_chain_domain_tag,
+    format_reward_chain_domain_tag_exact, is_node_lock_held, local_rpc,
     migrate_pay_to_for_mainnet_cutover, rotate_log_file_copy_truncate, run_at,
-    run_at_with_stop_flag, run_blocking, seed_peers, select_bind_addr, start_detached,
-    start_detached_at, status, status_at, stop, stop_at, try_acquire_node_lock,
-    verify_existing_node_identity,
+    run_at_with_stop_flag, run_blocking, seed_peers, select_bind_addr, stage_mainnet_pay_to,
+    stage_mainnet_reward_policy, start_detached, start_detached_at, status, status_at, stop,
+    stop_at, try_acquire_node_lock, validate_node_log_file_path, verify_existing_node_identity,
+    verify_reward_chain_domain_tag, verify_staged_mainnet_policy,
 };
 pub use readiness::{ReadinessCheck, ReadinessReport, check_readiness};
 pub use telemetry::{

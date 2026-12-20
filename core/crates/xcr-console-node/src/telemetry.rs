@@ -2,7 +2,6 @@
 //! Background telemetry & sanitized `node.log` polling (`fetch_snapshot`) and rolling sparkline history.
 
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::net::SocketAddr;
 use std::path::Path;
@@ -33,6 +32,7 @@ const SEED_CACHE_DEGRADED_TTL: Duration = Duration::from_secs(30);
 const SEED_CACHE_POPULATED_TTL: Duration = Duration::from_secs(15 * 60);
 const LOG_TAIL_SEEK_BYTES: u64 = 4096;
 const LOG_TAIL_MAX_READ_BYTES: u64 = 8192;
+const LOG_TAIL_MAX_LINES: usize = 256;
 
 /// Where live network figures came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,15 +64,56 @@ impl Net {
     }
 }
 
-/// Live wallet account balance snapshot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Live wallet balance snapshot combining public `Account`, Mainnet shielded pool (`pq_pool`),
+/// and pending Stealth V3 balances so private-by-default Mainnet users never see `0 XCR` in TUI.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Account {
     pub found: bool,
+    /// Combined balance (`public_bits + shielded_bits + pending_stealth_bits`).
     pub bits: u128,
+    /// Transparent public `Account` balance in bits (`10^-12 XCR`).
+    pub public_bits: u128,
+    /// Unspent shielded `pq_pool` balance in bits (`10^-12 XCR`).
+    pub shielded_bits: u128,
+    /// Pending / claimed-settling Stealth V3 balance in bits (`10^-12 XCR`).
+    pub pending_stealth_bits: u128,
 }
 
 impl Account {
-    /// Account balance as a canonical 12-decimal protocol [`Amount`].
+    /// Constructs a public-account-only balance snapshot.
+    pub const fn public_only(found: bool, public_bits: u128) -> Self {
+        let eff = if found { public_bits } else { 0 };
+        Self {
+            found,
+            bits: eff,
+            public_bits: eff,
+            shielded_bits: 0,
+            pending_stealth_bits: 0,
+        }
+    }
+
+    /// Constructs a combined Mainnet-aware balance snapshot across Public Account, Shielded Pool,
+    /// and Pending Stealth balances.
+    pub const fn combined(
+        public_found: bool,
+        public_bits: u128,
+        shielded_bits: u128,
+        pending_stealth_bits: u128,
+    ) -> Self {
+        let eff_public = if public_found { public_bits } else { 0 };
+        let total = eff_public
+            .saturating_add(shielded_bits)
+            .saturating_add(pending_stealth_bits);
+        Self {
+            found: public_found || shielded_bits > 0 || pending_stealth_bits > 0,
+            bits: total,
+            public_bits: eff_public,
+            shielded_bits,
+            pending_stealth_bits,
+        }
+    }
+
+    /// Combined balance as a canonical 12-decimal protocol [`Amount`].
     pub const fn balance(self) -> Amount {
         Amount::from_bits(self.bits)
     }
@@ -96,6 +137,32 @@ pub struct LiveData {
     pub via: Option<Via>,
     pub account: Option<Account>,
     pub log_lines: Vec<String>,
+}
+
+impl LiveData {
+    /// Merges scanned Mainnet shielded-pool (`pq_pool`) and pending Stealth V3 balances into
+    /// `self.account` when connected to a matching local node (`Via::Local`), ensuring private
+    /// balances are always reflected in the combined TUI hero even before a public `Account` is
+    /// activated on-chain.
+    pub fn apply_private_balances(&mut self, shielded_bits: u128, pending_stealth_bits: u128) {
+        if let Some(prev) = self.account {
+            self.account = Some(Account::combined(
+                prev.found
+                    && (prev.public_bits > 0
+                        || (prev.shielded_bits == 0 && prev.pending_stealth_bits == 0)),
+                prev.public_bits,
+                shielded_bits,
+                pending_stealth_bits,
+            ));
+        } else if self.via == Some(Via::Local) && (shielded_bits > 0 || pending_stealth_bits > 0) {
+            self.account = Some(Account::combined(
+                false,
+                0,
+                shielded_bits,
+                pending_stealth_bits,
+            ));
+        }
+    }
 }
 
 /// Accumulated live dashboard state shared lock-briefly between the background worker and UI loop.
@@ -727,10 +794,9 @@ pub fn fetch_snapshot(layout: &Layout, address: Option<&Address>) -> LiveData {
                     },
                     RPC_TIMEOUT,
                 ) {
-                    Ok(NodeRpcResponse::AccountInfo { found, balance, .. }) => Some(Account {
-                        found,
-                        bits: if found { balance.bits() } else { 0 },
-                    }),
+                    Ok(NodeRpcResponse::AccountInfo { found, balance, .. }) => {
+                        Some(Account::public_only(found, balance.bits()))
+                    }
                     _ => None,
                 }
             })
@@ -780,17 +846,25 @@ fn tail_log_from_reader<R: Read + Seek>(
     cleaned[keep_from..].to_vec()
 }
 
-/// Reads at most the trailing 8 KiB (seeking to EOF − 4 KiB first) of `node.log` and returns
-/// the last `max_lines` non-empty lines after stripping ANSI escapes and control/BiDi characters.
+/// Reads at most the trailing 8 KiB (seeking to EOF − 4 KiB first) of `node.log` without
+/// following symlinks or reparse points (`O_NOFOLLOW | O_NONBLOCK` / `FILE_FLAG_OPEN_REPARSE_POINT`)
+/// and returns at most `max_lines.min(LOG_TAIL_MAX_LINES)` non-empty lines after stripping ANSI
+/// escapes and control/BiDi characters.
 pub fn tail_log_lines(layout: &Layout, max_lines: usize) -> Vec<String> {
-    if max_lines == 0 {
+    let capped_lines = max_lines.min(LOG_TAIL_MAX_LINES);
+    if capped_lines == 0 {
         return Vec::new();
     }
-    let Ok(file) = File::open(layout.log_file()) else {
+    let Ok(file) = lifecycle::open_log_read_nofollow(&layout.log_file()) else {
         return Vec::new();
     };
-    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-    tail_log_from_reader(file, len, max_lines)
+    let Ok(meta) = file.metadata() else {
+        return Vec::new();
+    };
+    if !meta.file_type().is_file() {
+        return Vec::new();
+    }
+    tail_log_from_reader(file, meta.len(), capped_lines)
 }
 
 #[cfg(test)]
@@ -801,7 +875,7 @@ mod tests {
     #[test]
     fn log_tail_sanitizes_ansi_escapes_from_log_files() {
         let tmp = TempLayout::new("dash-log-sanitize");
-        let _ = std::fs::create_dir_all(&tmp.layout.root);
+        tmp.layout.ensure_dirs().expect("ensure dirs");
         std::fs::write(
             tmp.layout.log_file(),
             "clean line 1\n\x1b[31mred-injected\x1b[0m line 2\n",
@@ -811,6 +885,58 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0], "clean line 1");
         assert_eq!(lines[1], "red-injected line 2");
+    }
+
+    #[test]
+    fn tail_log_lines_rejects_symlinks_and_directories() {
+        let tmp = TempLayout::new("tail-symlink-reject");
+        tmp.layout.ensure_dirs().expect("ensure dirs");
+        let log_path = tmp.layout.log_file();
+
+        // 1) Directory at `node.log` must return empty:
+        std::fs::create_dir(&log_path).expect("create dir at log_path");
+        assert!(tail_log_lines(&tmp.layout, 8).is_empty());
+        std::fs::remove_dir(&log_path).expect("remove dir");
+
+        // 2) Symlink at `node.log` pointing to a sensitive file must NEVER be read:
+        let secret = tmp.layout.root.join("secret.txt");
+        xcr_secrets::write_owner_only_file(&secret, b"TOP_SECRET_LINE\n").unwrap();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&secret, &log_path).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&secret, &log_path).is_ok();
+        #[cfg(not(any(unix, windows)))]
+        let linked = false;
+
+        if linked {
+            assert!(
+                tail_log_lines(&tmp.layout, 8).is_empty(),
+                "tail_log_lines must reject symlinked node.log"
+            );
+            let _ = std::fs::remove_file(&log_path);
+        }
+
+        // 3) On Windows, unprivileged NTFS directory junction at `node.log` must also be rejected:
+        #[cfg(windows)]
+        {
+            let target_dir = tmp.layout.root.join("junction-target");
+            xcr_secrets::ensure_owner_only_dir(&target_dir).unwrap();
+            let status = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &log_path.to_string_lossy(),
+                    &target_dir.to_string_lossy(),
+                ])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            if status.is_ok_and(|s| s.success()) {
+                assert!(tail_log_lines(&tmp.layout, 8).is_empty());
+                let _ = std::fs::remove_dir(&log_path);
+            }
+        }
     }
 
     #[test]
@@ -834,10 +960,7 @@ mod tests {
         assert_eq!(net.supply().to_string(), "25000000.123456789012 XCR");
         assert_eq!(net.burned().to_string(), "18446744.073709552115 XCR");
 
-        let acc = Account {
-            found: true,
-            bits: big_bits,
-        };
+        let acc = Account::public_only(true, big_bits);
         assert_eq!(acc.balance().to_string(), "25000000.123456789012 XCR");
 
         let mut snap = LiveSnapshot::empty("mainnet".to_owned());
@@ -861,6 +984,24 @@ mod tests {
             "sparkline value must divide by 10^12 (BITS_PER_CREDIT), got {}",
             snap.balance_history[0]
         );
+
+        // Mainnet shielded-only recipient (`GetAccount` returns `found=false`, public=0) still
+        // reports combined `shielded + pending_stealth` balance and never shows 0 XCR:
+        let mut private_data = LiveData {
+            network_name: "mainnet".to_owned(),
+            node_status: snap.node_status.clone(),
+            net: Some(net),
+            via: Some(Via::Local),
+            account: Some(Account::public_only(false, 0)),
+            log_lines: Vec::new(),
+        };
+        private_data.apply_private_balances(42 * BITS_PER_CREDIT, 3 * BITS_PER_CREDIT);
+        let merged = private_data.account.expect("combined private account");
+        assert!(merged.found);
+        assert_eq!(merged.public_bits, 0);
+        assert_eq!(merged.shielded_bits, 42 * BITS_PER_CREDIT);
+        assert_eq!(merged.pending_stealth_bits, 3 * BITS_PER_CREDIT);
+        assert_eq!(merged.bits, 45 * BITS_PER_CREDIT);
     }
 
     #[test]
@@ -940,7 +1081,7 @@ mod tests {
     fn tail_log_lines_is_strictly_bounded_on_large_and_growing_logs() {
         // 1) File on disk much larger than 4 KiB / 8 KiB:
         let tmp = TempLayout::new("tail-bounded");
-        let _ = std::fs::create_dir_all(&tmp.layout.root);
+        tmp.layout.ensure_dirs().expect("ensure dirs");
         let mut big = String::with_capacity(64 * 1024);
         for i in 0..2_000 {
             use std::fmt::Write as _;

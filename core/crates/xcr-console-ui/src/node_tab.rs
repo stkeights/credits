@@ -2,22 +2,23 @@
 //! Miner & Node tab dashboard layout: node status hero banner, stat tiles, computer & network
 //! cards, sanitized `node.log` tail card, and peer/epoch pulse sparkline.
 
-use xcr_console_node::{LiveSnapshot, NodeStatus};
 use xcr_console_render::{
     BLUE, BORDER, Canvas, HERO_MUTED, HERO_TEAL, MUTED, PRIMARY, Rect, SUCCESS, SUCCESS_SOFT,
-    SURFACE, SURFACE_SUNKEN, Span, TEXT, Tile, Tone, WHITE, draw_tile_row, group, sparkline,
-    str_display_width, tile_inner_width,
+    SURFACE, SURFACE_SUNKEN, Span, TEXT, Tile, Tone, WHITE, draw_tile_row, group,
+    sanitize_terminal_text as sanitize_display_text, sparkline, str_display_width,
+    tile_inner_width,
 };
 
 use crate::chrome::{draw_actions_bar, draw_network_card, kv_spans, network_tiles};
-use crate::model::{CutoverStatus, NODE_ACTIONS, action_rows_needed};
-use crate::sanitize::sanitize_display_text;
+use crate::model::{
+    CutoverStatus, DashboardSnapshotView, NODE_ACTIONS, NodeStatusView, action_rows_needed,
+};
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_node_body(
     canvas: &mut Canvas,
     network_name: &str,
-    snap: &LiveSnapshot,
+    snap: &DashboardSnapshotView,
     cutover: &CutoverStatus,
     selected_action: usize,
     cx: usize,
@@ -67,6 +68,9 @@ pub(crate) fn draw_node_body(
             };
             let rpc_txt = status
                 .rpc
+                .as_deref()
+                .map(sanitize_display_text)
+                .filter(|r| !r.is_empty())
                 .map_or_else(|| "RPC inactive ".to_owned(), |r| format!("RPC {r} "));
             (epoch_txt, rpc_txt)
         });
@@ -245,7 +249,7 @@ pub(crate) fn draw_node_body(
     );
 }
 
-fn draw_node_sparkline(canvas: &mut Canvas, rect: Rect, snap: &LiveSnapshot) {
+fn draw_node_sparkline(canvas: &mut Canvas, rect: Rect, snap: &DashboardSnapshotView) {
     let samples = snap.readings.max(1);
     let badge = Span::pill(
         format!(" {samples} sample{} ", if samples == 1 { "" } else { "s" }),
@@ -287,7 +291,7 @@ fn draw_node_sparkline(canvas: &mut Canvas, rect: Rect, snap: &LiveSnapshot) {
     }
 }
 
-fn draw_computer_card(canvas: &mut Canvas, rect: Rect, status: &NodeStatus) {
+fn draw_computer_card(canvas: &mut Canvas, rect: Rect, status: &NodeStatusView) {
     let badge = if status.running {
         Span::chip(Tone::Success, "Earning")
     } else {
@@ -329,10 +333,15 @@ fn draw_computer_card(canvas: &mut Canvas, rect: Rect, status: &NodeStatus) {
         cy += 1;
     }
     if cy < y_limit {
-        let rpc_str = status
+        let clean_rpc = status
             .rpc
-            .map_or_else(|| "inactive".to_owned(), |r| r.to_string());
-        let rpc_fg = if status.rpc.is_some() { PRIMARY } else { MUTED };
+            .as_deref()
+            .map(sanitize_display_text)
+            .filter(|r| !r.is_empty());
+        let (rpc_str, rpc_fg) = match clean_rpc {
+            Some(r) => (r, PRIMARY),
+            None => ("inactive".to_owned(), MUTED),
+        };
         canvas.put_spans(rect.x + 2, cy, inner_w, &kv_spans("RPC", &rpc_str, rpc_fg));
         cy += 1;
     }

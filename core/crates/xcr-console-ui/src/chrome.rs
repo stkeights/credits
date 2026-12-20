@@ -2,15 +2,16 @@
 //! Shared dashboard chrome: segmented top navigation bar, bottom `LIVE` bar, action bar,
 //! and shared `Network` card / stat tiles.
 
-use xcr_console_node::{Net, START_NODE, Via};
 use xcr_console_render::{
     BLUE, BORDER, BORDER_STRONG, Canvas, MUTED, PRIMARY, PRIMARY_SOFT, Rect, Rgb, SURFACE,
     SURFACE_RAISED, SURFACE_SUNKEN, Span, TEAL, TEXT, Tile, Tone, WHITE, amount_compact, group,
-    str_display_width, whole_credits_compact, wrap_words,
+    sanitize_terminal_text as sanitize_display_text, str_display_width, whole_credits_compact,
+    wrap_words,
 };
 
-use crate::model::{AppTab, action_cols_per_row};
-use crate::sanitize::sanitize_display_text;
+use crate::model::{
+    AppTab, ConnectionVia, NetworkMetricsView, START_NODE_HINT, action_cols_per_row,
+};
 
 pub(crate) fn count(v: Option<u64>) -> String {
     v.map_or_else(|| "—".to_owned(), group)
@@ -35,15 +36,15 @@ pub(crate) fn draw_top_bar(
     canvas: &mut Canvas,
     tab: AppTab,
     network_name: &str,
-    via: Option<Via>,
+    via: Option<ConnectionVia>,
     cx: usize,
     cw: usize,
 ) {
     canvas.fill_surface(Rect::new(0, 0, canvas.cols, 1), SURFACE_RAISED, 0.92);
 
     let conn = match via {
-        Some(Via::Local) => Span::chip(Tone::Success, "Local node"),
-        Some(Via::Seed) => Span::chip(Tone::Success, "Public seed"),
+        Some(ConnectionVia::Local) => Span::chip(Tone::Success, "Local node"),
+        Some(ConnectionVia::Seed) => Span::chip(Tone::Success, "Public seed"),
         None => Span::chip(Tone::Warning, "Offline"),
     };
     let clean_net = sanitize_display_text(network_name);
@@ -109,7 +110,7 @@ pub(crate) fn draw_bottom_status_bar(
     canvas.put_spans(cx, y, cw.saturating_sub(right_w + 1), &left);
 }
 
-pub(crate) fn network_tiles(net: Option<Net>, tile_inner_w: usize) -> [Tile; 6] {
+pub(crate) fn network_tiles(net: Option<NetworkMetricsView>, tile_inner_w: usize) -> [Tile; 6] {
     let offline = if net.is_none() { "offline" } else { "" };
     let budget = tile_inner_w.max(6);
     [
@@ -222,13 +223,13 @@ pub(crate) fn draw_network_card(
     canvas: &mut Canvas,
     rect: Rect,
     network_name: &str,
-    net: Option<Net>,
-    via: Option<Via>,
+    net: Option<NetworkMetricsView>,
+    via: Option<ConnectionVia>,
     node_running: bool,
 ) {
     let conn_chip = match via {
-        Some(Via::Local) => Span::chip(Tone::Success, "Via your node"),
-        Some(Via::Seed) => Span::chip(Tone::Success, "Via public seed"),
+        Some(ConnectionVia::Local) => Span::chip(Tone::Success, "Via your node"),
+        Some(ConnectionVia::Seed) => Span::chip(Tone::Success, "Via public seed"),
         None => Span::chip(Tone::Warning, "Unreachable"),
     };
     canvas.draw_card(rect, "Network", Some(&conn_chip), BORDER, SURFACE, 0.88);
@@ -241,8 +242,8 @@ pub(crate) fn draw_network_card(
     let mut cy = rect.y + 1;
     let y_limit = rect.y + 1 + max_rows;
     let status_line = match via {
-        Some(Via::Local) => (Tone::Success, "Connected through your local node"),
-        Some(Via::Seed) => (Tone::Success, "Connected through a public seed"),
+        Some(ConnectionVia::Local) => (Tone::Success, "Connected through your local node"),
+        Some(ConnectionVia::Seed) => (Tone::Success, "Connected through a public seed"),
         None => (Tone::Warning, "Can't reach the network"),
     };
     canvas.put_spans(
@@ -298,7 +299,7 @@ pub(crate) fn draw_network_card(
         let note = if node_running {
             "Waiting for the local node to discover mesh peers."
         } else {
-            START_NODE
+            START_NODE_HINT
         };
         for line in wrap_words(note, inner_w).iter().take(y_limit - cy) {
             canvas.put_str(rect.x + 2, cy, inner_w, line, MUTED, false);

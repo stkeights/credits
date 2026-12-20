@@ -2,11 +2,10 @@
 //! Where the wallet and the node keep their files (`CREDITS_HOME`, `CREDITS_NODE_DIR`,
 //! and automatic `/root/testnet-peer` / `/root/mainnet-peer` detection on cloud seed servers).
 
-use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use xcr_consensus::NetworkProfile;
 
@@ -80,9 +79,19 @@ impl Layout {
         match Self::try_from_env_with(&env_get, temp_dir, cwd) {
             Ok(layout) => layout,
             Err(err) => {
-                let fallback = cwd
-                    .map(|dir| dir.join(".xcr-console"))
-                    .unwrap_or_else(|| temp_dir.join("xcr-console"));
+                let fallback = if let Some(dir) = cwd {
+                    let local = dir.join(".xcr-console");
+                    let _ = xcr_secrets::create_owner_only_dir(&local);
+                    local
+                } else {
+                    // Never fall back to a predictable world-writable `/tmp/xcr-console` path:
+                    // scope strictly by kernel UID (Unix) or user + PID with owner-only creation.
+                    let scope = private_temp_user_scope(&env_get);
+                    let unique =
+                        temp_dir.join(format!("xcr-console-{scope}-pid-{}", std::process::id()));
+                    let _ = xcr_secrets::create_owner_only_dir(&unique);
+                    unique
+                };
                 eprintln!(
                     "[xcr-console] warning: could not resolve standard CREDITS_HOME ({err}); \
                      falling back to {} (set CREDITS_HOME or HOME to override).",
@@ -129,7 +138,7 @@ impl Layout {
     }
 
     pub fn wallet_file(&self) -> PathBuf {
-        if let Some(slug) = self.active_profile()
+        if let Some(slug) = self.read_active_profile_owner_only()
             && slug != "default"
         {
             return self.wallets_dir().join(format!("{slug}.wallet"));
@@ -141,12 +150,20 @@ impl Layout {
         self.root.join("wallets")
     }
 
-    pub fn active_profile_file(&self) -> PathBuf {
+    fn active_profile_file(&self) -> PathBuf {
         self.root.join("active_profile.txt")
     }
 
+    fn read_active_profile_owner_only(&self) -> Option<String> {
+        let raw =
+            xcr_secrets::read_owner_only_file_capped(&self.active_profile_file(), 256).ok()?;
+        let text = String::from_utf8(raw).ok()?;
+        Self::normalize_profile_name(&text)
+    }
+
     /// Normalizes a profile slug or `@handle.xcr` into lowercase `[a-z0-9][a-z0-9_-]{2,23}`,
-    /// stripping an optional leading `@` and trailing `.xcr`.
+    /// stripping an optional leading `@` and trailing `.xcr` and rejecting Windows reserved DOS
+    /// device names (`con`, `prn`, `aux`, `nul`, `com0`..=`com9`, `lpt0`..=`lpt9`, `18 L-05`).
     pub fn normalize_profile_name(raw: &str) -> Option<String> {
         let mut s = raw.trim().to_ascii_lowercase();
         if let Some(stripped) = s.strip_prefix('@') {
@@ -171,76 +188,10 @@ impl Layout {
         {
             return None;
         }
+        if is_windows_reserved_device_name(&s) {
+            return None;
+        }
         Some(s)
-    }
-
-    /// Resolves the wallet file path for `profile` (`"default"` maps to legacy `wallet.xcr`;
-    /// named profiles map to `wallets/<slug>.wallet`).
-    pub fn profile_wallet_file(&self, profile: &str) -> Result<PathBuf, String> {
-        let slug = Self::normalize_profile_name(profile).ok_or_else(|| {
-            "Profile name must be 3 to 24 characters of a-z, 0-9, _, or - (for example @alice.xcr)."
-                .to_owned()
-        })?;
-        if slug == "default" {
-            Ok(self.root.join("wallet.xcr"))
-        } else {
-            Ok(self.wallets_dir().join(format!("{slug}.wallet")))
-        }
-    }
-
-    /// Currently selected profile slug from `active_profile.txt`, if valid.
-    pub fn active_profile(&self) -> Option<String> {
-        let text = fs::read_to_string(self.active_profile_file()).ok()?;
-        Self::normalize_profile_name(&text)
-    }
-
-    /// Selects `Some(profile)` (persisted owner-only in `active_profile.txt`) or clears back to
-    /// the default `wallet.xcr` when `profile` is `None`.
-    pub fn set_active_profile(&self, profile: Option<&str>) -> Result<(), String> {
-        match profile.map(str::trim) {
-            None | Some("") => match fs::remove_file(self.active_profile_file()) {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(e.to_string()),
-            },
-            Some(raw) => {
-                let slug = Self::normalize_profile_name(raw).ok_or_else(|| {
-                    "Profile name must be 3 to 24 characters of a-z, 0-9, _, or - (for example @alice.xcr)."
-                        .to_owned()
-                })?;
-                self.ensure_dirs().map_err(|e| e.to_string())?;
-                xcr_secrets::write_owner_only_file(
-                    &self.active_profile_file(),
-                    format!("{slug}\n").as_bytes(),
-                )
-                .map_err(|e| e.to_string())
-            }
-        }
-    }
-
-    /// Lists available wallet profiles on disk (`"default"` when `wallet.xcr` exists, followed by
-    /// sorted slugs from `wallets/<slug>.wallet`).
-    pub fn list_profiles(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        if self.root.join("wallet.xcr").is_file() {
-            out.push("default".to_owned());
-        }
-        let mut named = BTreeSet::new();
-        if let Ok(entries) = fs::read_dir(self.wallets_dir()) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_file()
-                    && path.extension().and_then(|e| e.to_str()) == Some("wallet")
-                    && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-                    && let Some(slug) = Self::normalize_profile_name(stem)
-                    && slug != "default"
-                {
-                    named.insert(slug);
-                }
-            }
-        }
-        out.extend(named);
-        out
     }
 
     /// Resolves the node data directory for `network_name` (`"mainnet"`, `"testnet"`, or `"devnet"`):
@@ -289,8 +240,20 @@ impl Layout {
         self.node_dir().join("node.lock")
     }
 
+    /// Network-scoped `node.log` path (`<node_dir>/node.log`) so Testnet and Mainnet logs never
+    /// interleave or race across the 2027-01-01 Mainnet cutover (`18 H-03`).
     pub fn log_file(&self) -> PathBuf {
-        self.root.join("node.log")
+        self.node_dir().join("node.log")
+    }
+
+    /// Network-scoped `node.log` path for `network_name`.
+    pub fn log_file_for_network(&self, network_name: &str) -> PathBuf {
+        self.node_dir_for_network(network_name).join("node.log")
+    }
+
+    /// Network-scoped `node.log` path at Unix timestamp `now_unix`.
+    pub fn log_file_at(&self, now_unix: u64) -> PathBuf {
+        self.node_dir_at(now_unix).join("node.log")
     }
 
     pub fn network_file(&self) -> PathBuf {
@@ -464,7 +427,7 @@ impl Layout {
     }
 }
 
-fn network_profile_for_name(name: &str) -> NetworkProfile {
+pub(crate) fn network_profile_for_name(name: &str) -> NetworkProfile {
     match name {
         "mainnet" => NetworkProfile::Mainnet,
         "devnet" => NetworkProfile::LocalDevnet,
@@ -487,30 +450,75 @@ fn resolve_active_network_in_root(root: &Path, now_unix: u64) -> &'static str {
     }
 }
 
+/// Strips trailing `.` (`Component::CurDir`) components so paths like `/srv/node-testnet/.`
+/// normalize cleanly to `/srv/node-testnet` before deriving sibling cutover directories.
+fn strip_trailing_curdir(path: &Path) -> PathBuf {
+    let mut comps: Vec<Component<'_>> = path.components().collect();
+    while comps.len() > 1 && matches!(comps.last(), Some(Component::CurDir)) {
+        comps.pop();
+    }
+    comps.into_iter().collect()
+}
+
+fn paths_refer_to_same_dir(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
 /// Derives the sibling Mainnet node data directory for an explicit `--data-dir` / `CREDITS_NODE_DIR`
 /// override when a `TestnetBeta` node automatically cuts over to Mainnet at `MAINNET_GENESIS_UNIX`.
 ///
-/// Always maps to a distinct directory from a Testnet directory so Mainnet never attempts to open
-/// a Testnet `credit.wal`.
+/// Guarantees `derive_mainnet_cutover_dir(src) != src` (never colliding on already-mainnet or
+/// custom directory names) and falls back to a per-UID private temp directory when `testnet_dir`
+/// is a filesystem root without a writable sibling parent.
 pub fn derive_mainnet_cutover_dir(testnet_dir: &Path) -> PathBuf {
-    let Some(name_os) = testnet_dir.file_name() else {
-        return testnet_dir.join("node-mainnet");
+    let cleaned = strip_trailing_curdir(testnet_dir);
+    let Some(name_os) = cleaned.file_name() else {
+        // Filesystem root (`/` or `C:\`) has no writable sibling parent; use a per-UID private
+        // owner-only temp directory rather than a predictable world-writable path.
+        if cleaned.is_absolute() && cleaned.parent().is_none() {
+            return private_temp_fallback_root().join("node-mainnet");
+        }
+        return cleaned.join("node-mainnet");
     };
     let name = name_os.to_string_lossy();
     let mapped = if name == "node-testnet" {
         "node-mainnet".to_owned()
     } else if name == "testnet-peer" {
         "mainnet-peer".to_owned()
-    } else if let Some(prefix) = name.strip_suffix("-testnet") {
+    } else if let Some(prefix) = name.strip_suffix("-testnet")
+        && !prefix.is_empty()
+    {
         format!("{prefix}-mainnet")
-    } else if let Some(suffix) = name.strip_prefix("testnet-") {
+    } else if let Some(suffix) = name.strip_prefix("testnet-")
+        && !suffix.is_empty()
+    {
         format!("mainnet-{suffix}")
-    } else if name == "node-mainnet" || name == "mainnet-peer" {
-        name.into_owned()
+    } else if name == "node-mainnet" || name == "mainnet-peer" || name.ends_with("-mainnet") {
+        // Never collide `src == dst` when a Testnet node was explicitly pointed at a path already
+        // named `node-mainnet` / `mainnet-peer` / `*-mainnet`.
+        format!("{name}-cutover")
     } else {
         format!("{name}-mainnet")
     };
-    testnet_dir.with_file_name(mapped)
+    let candidate = cleaned.with_file_name(&mapped);
+    if !paths_refer_to_same_dir(&candidate, &cleaned)
+        && !paths_refer_to_same_dir(&candidate, testnet_dir)
+    {
+        return candidate;
+    }
+    let disambiguated = cleaned.with_file_name(format!("{name}-mainnet-cutover"));
+    if !paths_refer_to_same_dir(&disambiguated, &cleaned)
+        && !paths_refer_to_same_dir(&disambiguated, testnet_dir)
+    {
+        return disambiguated;
+    }
+    private_temp_fallback_root().join("node-mainnet-cutover")
 }
 
 /// Returns `true` ONLY when `legacy_dir/network.txt` exists and explicitly matches `network_name`
@@ -561,6 +569,58 @@ fn detect_server_node_dir(root: &Path, now_unix: u64) -> Option<PathBuf> {
     }
 }
 
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    matches!(
+        name,
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com0"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt0"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    )
+}
+
+#[cfg(unix)]
+fn current_effective_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::OnceLock;
+    static CACHED_UID: OnceLock<u32> = OnceLock::new();
+    if let Some(&uid) = CACHED_UID.get() {
+        return Some(uid);
+    }
+    let (reader, _writer) = io::pipe().ok()?;
+    let uid = reader.metadata().ok()?.uid();
+    let _ = CACHED_UID.set(uid);
+    Some(uid)
+}
+
+/// Validates a shared-Linux server node candidate directory (`/var/lib/credits/node`,
+/// `/root/*-peer`) before auto-attaching (`18 H-02`):
+/// 1. Must be a real directory (NEVER a symlink).
+/// 2. On Unix, MUST be owned by the current effective UID and NOT group/world writable
+///    (`mode & 0o022 == 0`), and `bound_port` must likewise be a non-symlink regular file
+///    owned by the current UID and not group/world writable.
+/// 3. `network.txt` MUST exist, MUST NOT be a symlink, and MUST explicitly match `active_net`
+///    (fail closed when `network.txt` is missing or mismatched).
 #[cfg(any(unix, test))]
 fn server_candidate_dir_safe_for_network(path: &Path, active_net: &str) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
@@ -569,11 +629,37 @@ fn server_candidate_dir_safe_for_network(path: &Path, active_net: &str) -> bool 
     if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
         return false;
     }
-    let marker = path.join("network.txt");
-    if marker.exists() {
-        return legacy_node_dir_matches_network(path, active_net);
+    let bp_path = bound_port_file(path);
+    let Ok(bp_meta) = fs::symlink_metadata(&bp_path) else {
+        return false;
+    };
+    if bp_meta.file_type().is_symlink() || !bp_meta.file_type().is_file() {
+        return false;
     }
-    true
+    let marker = path.join("network.txt");
+    let Ok(marker_meta) = fs::symlink_metadata(&marker) else {
+        return false;
+    };
+    if marker_meta.file_type().is_symlink() || !marker_meta.file_type().is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Some(uid) = current_effective_uid() else {
+            return false;
+        };
+        if meta.uid() != uid || (meta.mode() & 0o022) != 0 {
+            return false;
+        }
+        if bp_meta.uid() != uid || (bp_meta.mode() & 0o022) != 0 {
+            return false;
+        }
+        if marker_meta.uid() != uid || (marker_meta.mode() & 0o022) != 0 {
+            return false;
+        }
+    }
+    legacy_node_dir_matches_network(path, active_net)
 }
 
 #[cfg(any(unix, test))]
@@ -623,25 +709,51 @@ fn detect_server_node_dir_candidates_with(
     None
 }
 
-/// Validates and creates (or verifies owner-only) a shared-temp fallback directory
-/// `<temp_root>/credits-<user>`, refusing pre-created symlinks or foreign-owned directories.
-fn validated_temp_fallback_dir(temp_root: &Path, user: &str) -> io::Result<PathBuf> {
-    let dir = temp_root.join(format!("credits-{user}"));
+/// Validates and creates (or verifies owner-only) a per-UID/user private temp fallback directory
+/// `<temp_root>/credits-<scope>`, refusing pre-created symlinks or foreign-owned directories.
+fn validated_temp_fallback_dir(temp_root: &Path, scope: &str) -> io::Result<PathBuf> {
+    let dir = temp_root.join(format!("credits-{scope}"));
     xcr_secrets::create_owner_only_dir(&dir)?;
     Ok(dir)
 }
 
-fn sanitize_fallback_username(env_get: &impl Fn(&str) -> Option<OsString>) -> String {
-    env_get("USER")
-        .or_else(|| env_get("LOGNAME"))
-        .or_else(|| env_get("USERNAME"))
-        .and_then(|u| u.into_string().ok())
-        .filter(|u| {
-            !u.is_empty()
-                && u.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        })
-        .unwrap_or_else(|| "local".to_owned())
+/// Returns an unguessable per-UID (Unix) or per-user/PID (Windows) directory scope component
+/// for private temp fallbacks, never falling back to a shared world-writable `/tmp/credits-local`.
+fn private_temp_user_scope(env_get: &impl Fn(&str) -> Option<OsString>) -> String {
+    #[cfg(unix)]
+    {
+        let _ = env_get;
+        if let Some(uid) = current_effective_uid() {
+            return format!("uid-{uid}");
+        }
+        format!("pid-{}", std::process::id())
+    }
+    #[cfg(not(unix))]
+    {
+        env_get("USERNAME")
+            .or_else(|| env_get("USER"))
+            .or_else(|| env_get("LOGNAME"))
+            .and_then(|u| u.into_string().ok())
+            .filter(|u| {
+                !u.is_empty()
+                    && u.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            })
+            .map(|u| format!("user-{u}"))
+            .unwrap_or_else(|| format!("pid-{}", std::process::id()))
+    }
+}
+
+/// Creates or returns a per-UID/user owner-only temp directory root for emergency fallbacks.
+fn private_temp_fallback_root() -> PathBuf {
+    let temp_dir = std::env::temp_dir();
+    let scope = private_temp_user_scope(&env_nonempty);
+    if let Ok(dir) = validated_temp_fallback_dir(&temp_dir, &scope) {
+        return dir;
+    }
+    let unique = temp_dir.join(format!("credits-{scope}-pid-{}", std::process::id()));
+    let _ = xcr_secrets::create_owner_only_dir(&unique);
+    unique
 }
 
 fn try_default_root_with(
@@ -669,8 +781,8 @@ fn try_default_root_with(
                 .join("share")
                 .join("credits"));
         }
-        let user = sanitize_fallback_username(env_get);
-        if let Ok(dir) = validated_temp_fallback_dir(temp_dir, &user) {
+        let scope = private_temp_user_scope(env_get);
+        if let Ok(dir) = validated_temp_fallback_dir(temp_dir, &scope) {
             return Ok(dir);
         }
         if let Some(cwd_path) = cwd {
@@ -678,7 +790,7 @@ fn try_default_root_with(
             xcr_secrets::create_owner_only_dir(&local_fallback)?;
             return Ok(local_fallback);
         }
-        validated_temp_fallback_dir(temp_dir, &user)
+        validated_temp_fallback_dir(temp_dir, &scope)
     }
     #[cfg(not(windows))]
     {
@@ -691,8 +803,8 @@ fn try_default_root_with(
                 .join("share")
                 .join("credits"));
         }
-        let user = sanitize_fallback_username(env_get);
-        match validated_temp_fallback_dir(temp_dir, &user) {
+        let scope = private_temp_user_scope(env_get);
+        match validated_temp_fallback_dir(temp_dir, &scope) {
             Ok(dir) => Ok(dir),
             Err(temp_err) => {
                 if let Some(cwd_path) = cwd {
@@ -871,20 +983,96 @@ mod tests {
 
         // Even when temp fallback is poisoned by a regular file AND all env vars are unset,
         // `try_from_env_with` falls back to owner-only `<cwd>/.xcr-console`, and `from_env_with`
-        // NEVER panics even when `cwd` is also unavailable:
+        // NEVER panics or falls back to predictable `/tmp/xcr-console` even when `cwd` is `None`:
         let poisoned_temp = tmp.layout.root.join("poisoned-tmp");
         fs::create_dir_all(&poisoned_temp).unwrap();
-        fs::write(poisoned_temp.join("credits-local"), b"poisoned").unwrap();
+        let expected_scope = private_temp_user_scope(&no_env);
+        assert_ne!(
+            expected_scope, "local",
+            "temp scope must be UID/PID-scoped, never shared 'local'"
+        );
+        fs::write(
+            poisoned_temp.join(format!("credits-{expected_scope}")),
+            b"poisoned",
+        )
+        .unwrap();
 
         let cwd_fallback = Layout::try_from_env_with(no_env, &poisoned_temp, Some(&fake_cwd))
             .expect("poisoned temp must fall back cleanly to cwd/.xcr-console");
         assert_eq!(cwd_fallback.root, fake_cwd.join(".xcr-console"));
         assert!(xcr_secrets::is_owner_only(&cwd_fallback.root));
 
-        // Even with BOTH poisoned temp AND no cwd, `from_env_with` still does NOT panic:
+        // Even with BOTH poisoned temp AND no cwd, `from_env_with` uses a private per-UID/PID dir:
         assert!(Layout::try_from_env_with(no_env, &poisoned_temp, None).is_err());
         let emergency = Layout::from_env_with(no_env, &poisoned_temp, None);
-        assert_eq!(emergency.root, poisoned_temp.join("xcr-console"));
+        assert_ne!(
+            emergency.root,
+            poisoned_temp.join("xcr-console"),
+            "emergency fallback must never use predictable shared xcr-console dir"
+        );
+        assert!(emergency.root.starts_with(&poisoned_temp));
+        assert!(xcr_secrets::is_owner_only(&emergency.root));
+    }
+
+    #[test]
+    fn derive_mainnet_cutover_dir_never_collides_with_source_or_uses_predictable_tmp() {
+        // Standard mappings remain clean and distinct:
+        assert_eq!(
+            derive_mainnet_cutover_dir(Path::new("/root/testnet-peer")),
+            PathBuf::from("/root/mainnet-peer")
+        );
+        assert_eq!(
+            derive_mainnet_cutover_dir(Path::new("/var/lib/credits/node-testnet")),
+            PathBuf::from("/var/lib/credits/node-mainnet")
+        );
+        assert_eq!(
+            derive_mainnet_cutover_dir(Path::new("/var/lib/credits/node-testnet/.")),
+            PathBuf::from("/var/lib/credits/node-mainnet")
+        );
+        assert_eq!(
+            derive_mainnet_cutover_dir(Path::new("/srv/testnet-alpha")),
+            PathBuf::from("/srv/mainnet-alpha")
+        );
+
+        // Already-mainnet and custom paths MUST NEVER collide `src == dst`:
+        for src_str in [
+            "/var/lib/credits/node-mainnet",
+            "/root/mainnet-peer",
+            "/srv/custom-mainnet",
+            "/srv/custom-data",
+            "-testnet",
+            "testnet-",
+            ".",
+            "..",
+        ] {
+            let src = Path::new(src_str);
+            let dst = derive_mainnet_cutover_dir(src);
+            assert_ne!(
+                dst, src,
+                "derive_mainnet_cutover_dir({src_str:?}) collided with source directory"
+            );
+        }
+        assert_eq!(
+            derive_mainnet_cutover_dir(Path::new("/var/lib/credits/node-mainnet")),
+            PathBuf::from("/var/lib/credits/node-mainnet-cutover")
+        );
+        assert_eq!(
+            derive_mainnet_cutover_dir(Path::new("/root/mainnet-peer")),
+            PathBuf::from("/root/mainnet-peer-cutover")
+        );
+
+        // Filesystem root falls back to a per-UID/user private temp directory (never `/node-mainnet`
+        // or world-writable `/tmp/xcr-console`):
+        #[cfg(unix)]
+        let fs_root = Path::new("/");
+        #[cfg(windows)]
+        let fs_root = Path::new(r"C:\");
+        let root_dst = derive_mainnet_cutover_dir(fs_root);
+        assert_ne!(root_dst, fs_root);
+        assert!(root_dst.starts_with(std::env::temp_dir()));
+        assert!(root_dst.ends_with("node-mainnet"));
+        let parent = root_dst.parent().expect("private temp parent");
+        assert!(xcr_secrets::is_owner_only(parent));
     }
 
     #[test]
@@ -935,6 +1123,34 @@ mod tests {
             &mut |p| p == server_node,
         );
         assert_eq!(found_wrong_net, None);
+
+        // Missing `network.txt` on server dir MUST also fail closed (`18 H-02`):
+        fs::remove_file(server_node.join("network.txt")).unwrap();
+        let found_missing_net = detect_server_node_dir_candidates_with(
+            &tmp.layout.root,
+            genesis,
+            false,
+            &candidates,
+            &mut |p| p == server_node,
+        );
+        assert_eq!(found_missing_net, None);
+    }
+
+    #[test]
+    fn normalize_profile_name_rejects_windows_reserved_dos_devices() {
+        for reserved in [
+            "con", "PRN", "aux", "nul", "com1", "COM9", "lpt1", "LPT9", "@con.xcr", "@nul.xcr",
+        ] {
+            assert_eq!(
+                Layout::normalize_profile_name(reserved),
+                None,
+                "reserved DOS device name `{reserved}` must be rejected"
+            );
+        }
+        assert_eq!(
+            Layout::normalize_profile_name("console"),
+            Some("console".to_owned())
+        );
     }
 
     #[test]
@@ -953,7 +1169,15 @@ mod tests {
                 .node_dir()
                 .ends_with(format!("node-{}", layout.network_name()))
         );
-        assert!(layout.log_file().ends_with("node.log"));
+        assert_eq!(layout.log_file(), layout.node_dir().join("node.log"));
+        assert_eq!(
+            layout.log_file_at(xcr_consensus::MAINNET_GENESIS_UNIX - 1),
+            layout.root.join("node-testnet").join("node.log")
+        );
+        assert_eq!(
+            layout.log_file_at(xcr_consensus::MAINNET_GENESIS_UNIX),
+            layout.root.join("node-mainnet").join("node.log")
+        );
         layout.clear_pid().unwrap();
         assert_eq!(layout.read_pid(), None);
         layout.clear_pid().unwrap();
@@ -966,9 +1190,7 @@ mod tests {
         layout.ensure_dirs().unwrap();
 
         // Legacy default when no active profile is set:
-        assert_eq!(layout.active_profile(), None);
         assert_eq!(layout.wallet_file(), layout.root.join("wallet.xcr"));
-        assert!(layout.list_profiles().is_empty());
 
         // Normalization strips `@` and `.xcr` and rejects invalid/traversal strings:
         assert_eq!(
@@ -978,42 +1200,20 @@ mod tests {
         assert_eq!(Layout::normalize_profile_name("ab"), None);
         assert_eq!(Layout::normalize_profile_name("../evil"), None);
         assert_eq!(Layout::normalize_profile_name("bad/name"), None);
-        assert!(layout.profile_wallet_file("../evil").is_err());
+        assert_eq!(Layout::normalize_profile_name("con"), None);
 
-        // Switch to `@alice.xcr`:
-        layout.set_active_profile(Some("@Alice.xcr")).unwrap();
-        assert_eq!(layout.active_profile(), Some("alice".to_owned()));
+        // Switch to `@alice.xcr` via owner-only `active_profile.txt`:
+        xcr_secrets::write_owner_only_file(&layout.active_profile_file(), b"alice\n").unwrap();
         assert_eq!(
             layout.wallet_file(),
             layout.wallets_dir().join("alice.wallet")
         );
-        assert_eq!(
-            layout.profile_wallet_file("@Alice.XCR").unwrap(),
-            layout.wallets_dir().join("alice.wallet")
-        );
 
-        // Create legacy `wallet.xcr` and two named profile files and check `list_profiles`:
-        xcr_secrets::write_owner_only_file(&layout.root.join("wallet.xcr"), b"legacy").unwrap();
-        xcr_secrets::write_owner_only_file(&layout.wallets_dir().join("bob.wallet"), b"bob")
-            .unwrap();
-        xcr_secrets::write_owner_only_file(&layout.wallets_dir().join("alice.wallet"), b"alice")
-            .unwrap();
-        assert_eq!(
-            layout.list_profiles(),
-            vec!["default".to_owned(), "alice".to_owned(), "bob".to_owned()]
-        );
-
-        // Switching to `"default"` or `None` routes `wallet_file()` back to legacy `wallet.xcr`:
-        layout.set_active_profile(Some("default")).unwrap();
-        assert_eq!(layout.active_profile(), Some("default".to_owned()));
+        // Switching to `"default"` or removing `active_profile.txt` routes back to legacy `wallet.xcr`:
+        xcr_secrets::write_owner_only_file(&layout.active_profile_file(), b"default\n").unwrap();
         assert_eq!(layout.wallet_file(), layout.root.join("wallet.xcr"));
-        assert_eq!(
-            layout.profile_wallet_file("default").unwrap(),
-            layout.root.join("wallet.xcr")
-        );
 
-        layout.set_active_profile(None).unwrap();
-        assert_eq!(layout.active_profile(), None);
+        fs::remove_file(layout.active_profile_file()).unwrap();
         assert_eq!(layout.wallet_file(), layout.root.join("wallet.xcr"));
     }
 

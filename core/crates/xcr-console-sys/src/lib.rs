@@ -6,15 +6,75 @@
 //! keeping all higher-level rendering, node, wallet, and UI crates `#![forbid(unsafe_code)]`.
 
 mod ansi_input;
-mod sanitize;
+pub mod sanitize;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
 mod win;
 
 pub use sanitize::{
-    is_unsafe_terminal_char, sanitize_terminal_preserve_spaces, sanitize_terminal_text,
+    is_unsafe_terminal_char, sanitize_terminal_multiline, sanitize_terminal_preserve_spaces,
+    sanitize_terminal_text,
 };
+
+/// Default fixed pre-allocated byte limit for interactive passphrase/PIN reads (`18 M-02`):
+/// never reallocates on the heap (avoiding lingering secret chunks) and rejects overflow.
+pub const DEFAULT_SECRET_LINE_CAPACITY: usize = 512;
+
+/// Fixed pre-allocated byte limit for reading large post-quantum pairing/watch URIs (`xcrpaired2:`
+/// scoped companion grants / `SLH-DSA-256s` bundles, `xcrwatch1:`) without heap reallocation
+/// (`18 M-02`).
+pub const MAX_SECRET_BUNDLE_CAPACITY: usize = 128 * 1024;
+
+/// Fixed-capacity RAII-zeroizing byte buffer used by secret line readers (`18 M-02`).
+/// Never reallocates beyond its initial capacity; rejects overflow cleanly and wipes all bytes
+/// (including spare capacity) on `Drop`.
+pub(crate) struct SecretLineBuf {
+    buf: Vec<u8>,
+}
+
+impl SecretLineBuf {
+    pub(crate) fn with_fixed_capacity(cap: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(cap.max(1)),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn try_push(&mut self, b: u8) -> bool {
+        if self.buf.len() >= self.buf.capacity() {
+            return false;
+        }
+        self.buf.push(b);
+        true
+    }
+
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    #[inline]
+    pub(crate) fn try_extend(&mut self, slice: &[u8]) -> bool {
+        if self.buf.len().saturating_add(slice.len()) > self.buf.capacity() {
+            return false;
+        }
+        self.buf.extend_from_slice(slice);
+        true
+    }
+
+    #[inline]
+    pub(crate) fn into_vec(mut self) -> Vec<u8> {
+        core::mem::take(&mut self.buf)
+    }
+}
+
+impl Drop for SecretLineBuf {
+    fn drop(&mut self) {
+        xcr_secrets::wipe_vec(&mut self.buf);
+    }
+}
 
 use std::collections::VecDeque;
 use std::io::{self, IsTerminal, Write};
@@ -23,7 +83,7 @@ use std::sync::{Arc, Condvar, Mutex, Once};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use xcr_sdk::ZeroizingPassphrase;
+use xcr_secrets::ZeroizingPassphrase;
 
 /// OS termination signal or cooperative shutdown reason recorded by the graceful shutdown
 /// subsystem (`S5-C5`).
@@ -422,16 +482,29 @@ impl RawSession {
         }
 
         #[cfg(windows)]
-        let win_state = win::enter_raw_mode();
+        let (win_state, entered) = {
+            let s = win::enter_raw_mode();
+            let ok = s.is_some();
+            (s, ok)
+        };
 
         #[cfg(unix)]
-        let unix_state = unix::enter_raw_mode();
+        let (unix_state, entered) = {
+            let s = unix::enter_raw_mode();
+            let ok = s.is_some();
+            (s, ok)
+        };
 
-        print!("\x1b[?1049h\x1b[2J\x1b[H\x1b[?25l");
-        let _ = io::stdout().flush();
+        #[cfg(not(any(windows, unix)))]
+        let entered = false;
+
+        if entered {
+            print!("\x1b[?1049h\x1b[2J\x1b[H\x1b[?25l");
+            let _ = io::stdout().flush();
+        }
 
         Self {
-            active: true,
+            active: entered,
             queue: VecDeque::with_capacity(32),
             #[cfg(windows)]
             win_state,
@@ -486,8 +559,9 @@ impl RawSession {
 
         #[cfg(unix)]
         {
+            let winch_before = unix::take_sigwinch();
             let cur_size = size();
-            if cur_size != self.last_size {
+            if winch_before || cur_size != self.last_size {
                 self.last_size = cur_size;
                 push_coalesced_resize(&mut self.queue, cur_size.0, cur_size.1);
                 if let Some(ev) = pop_event_wiping(&mut self.queue) {
@@ -499,8 +573,9 @@ impl RawSession {
             } else if !timeout.is_zero() {
                 std::thread::sleep(timeout.min(Duration::from_millis(50)));
             }
+            let winch_after = unix::take_sigwinch();
             let after_size = size();
-            if after_size != self.last_size {
+            if winch_after || after_size != self.last_size {
                 self.last_size = after_size;
                 push_coalesced_resize(&mut self.queue, after_size.0, after_size.1);
             }
@@ -537,13 +612,20 @@ impl Drop for RawSession {
     }
 }
 
-/// Overwrites an `Event` slot in place with a neutral zero-payload variant using `write_volatile`
-/// plus a `SeqCst` compiler fence so `Key::Char(_)` characters cannot linger in `VecDeque` rings.
+/// Overwrites every byte of an `Event` slot (including enum padding bytes, `18 M-01`) with
+/// volatile zeros before installing a neutral `Event::Resize(0, 0)` sentinel plus a `SeqCst`
+/// compiler fence so `Key::Char(_)` characters cannot linger in `VecDeque` rings.
 #[inline]
 pub(crate) fn wipe_event_slot(slot: &mut Event) {
     // SAFETY: `slot` is an exclusively borrowed `&mut Event` (`Copy`, no destructor).
-    // `Event::Resize(0, 0)` writes all-zero payload words across the largest enum variant.
+    // Volatile-zeroing all `size_of::<Event>()` bytes via raw `*mut u8` avoids creating a
+    // reference to uninitialized enum padding while guaranteeing no keystroke bytes remain,
+    // and `write_volatile(slot, Event::Resize(0, 0))` restores a valid discriminant.
     unsafe {
+        let base = (slot as *mut Event).cast::<u8>();
+        for i in 0..core::mem::size_of::<Event>() {
+            core::ptr::write_volatile(base.add(i), 0);
+        }
         core::ptr::write_volatile(slot, Event::Resize(0, 0));
     }
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
@@ -595,26 +677,59 @@ pub(crate) fn push_coalesced_resize(queue: &mut VecDeque<Event>, cols: usize, ro
     }
 }
 
-/// Reads a single passphrase line for non-TUI CLI subcommands (`address` / `balance`) without
-/// spawning `powershell.exe` or `stty`, and without copying secret bytes through `BufReader`.
-/// Echo is suppressed via native console modes and always restored by an RAII guard and
-/// Ctrl-C/signal handlers; temporary byte buffers are wiped before returning.
+/// Reads a single passphrase line (fixed `512`-byte non-reallocating buffer, rejecting overflow,
+/// `18 M-02`) for non-TUI CLI subcommands without spawning `powershell.exe` or `stty`, and
+/// without copying secret bytes through `BufReader`. Echo is suppressed via native console modes
+/// and always restored by an RAII guard and Ctrl-C/signal handlers; temporary byte buffers are
+/// wiped before returning.
 pub fn read_secret_line_plain(prompt: &str) -> Option<ZeroizingPassphrase> {
+    read_secret_line_with_cap(prompt, DEFAULT_SECRET_LINE_CAPACITY)
+}
+
+/// Same as [`read_secret_line_plain`] with an explicit fixed pre-allocated byte capacity (never
+/// reallocating and rejecting lines longer than `max_bytes`, `18 M-02`). Use
+/// [`MAX_SECRET_BUNDLE_CAPACITY`] for large post-quantum URIs (`xcrpaired2:`, `xcrwatch1:`).
+pub fn read_secret_line_with_cap(prompt: &str, max_bytes: usize) -> Option<ZeroizingPassphrase> {
+    let cap = max_bytes.clamp(1, MAX_SECRET_BUNDLE_CAPACITY);
     if !io::stdin().is_terminal() {
         #[cfg(windows)]
-        let raw = win::read_stdin_line()?;
+        let raw = win::read_stdin_line(cap)?;
         #[cfg(unix)]
-        let raw = unix::read_fd0_line()?;
+        let raw = unix::read_fd0_line(cap)?;
         #[cfg(not(any(windows, unix)))]
         let raw = {
-            use std::io::BufRead;
-            let mut buf = Vec::new();
-            match io::stdin().lock().read_until(b'\n', &mut buf) {
-                Ok(0) | Err(_) => {
-                    xcr_secrets::wipe_vec(&mut buf);
-                    return None;
+            use std::io::Read as _;
+            let mut buf = SecretLineBuf::with_fixed_capacity(cap);
+            let mut byte = [0u8; 1];
+            let mut overflowed = false;
+            loop {
+                match io::stdin().read(&mut byte) {
+                    Ok(0) => {
+                        xcr_secrets::zeroize_bytes(&mut byte);
+                        if overflowed || buf.is_empty() {
+                            return None;
+                        }
+                        break buf.into_vec();
+                    }
+                    Ok(_) => {
+                        let b = byte[0];
+                        xcr_secrets::zeroize_bytes(&mut byte);
+                        if b == b'\n' {
+                            if overflowed {
+                                return None;
+                            }
+                            let _ = buf.try_push(b);
+                            break buf.into_vec();
+                        }
+                        if !overflowed && !buf.try_push(b) {
+                            overflowed = true;
+                        }
+                    }
+                    Err(_) => {
+                        xcr_secrets::zeroize_bytes(&mut byte);
+                        return None;
+                    }
                 }
-                Ok(_) => buf,
             }
         };
         return trim_line_zeroizing(raw);
@@ -635,9 +750,9 @@ pub fn read_secret_line_plain(prompt: &str) -> Option<ZeroizingPassphrase> {
     }
 
     #[cfg(windows)]
-    let res = win::read_no_echo_line();
+    let res = win::read_no_echo_line(cap);
     #[cfg(unix)]
-    let res = unix::read_no_echo_line();
+    let res = unix::read_no_echo_line(cap);
     #[cfg(not(any(windows, unix)))]
     let res: Option<Vec<u8>> = None;
 
@@ -763,6 +878,38 @@ pub fn terminate_process(pid: u32) -> bool {
     #[cfg(not(any(windows, unix)))]
     {
         let _ = pid;
+        false
+    }
+}
+
+/// Atomically verifies `pid`'s executable image name matches one of `expected_images` and
+/// terminates it (on Windows, using a single `OpenProcess` handle to eliminate PID-reuse TOCTOU,
+/// `18 M-04`).
+pub fn terminate_process_if_image_matches(pid: u32, expected_images: &[&str]) -> bool {
+    if pid == 0 || expected_images.is_empty() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        win::terminate_process_if_image_matches(pid, expected_images)
+    }
+    #[cfg(unix)]
+    {
+        let Some(image) = unix::process_image_name(pid) else {
+            return false;
+        };
+        let lower = image.to_ascii_lowercase();
+        if !expected_images
+            .iter()
+            .any(|expected| lower == expected.to_ascii_lowercase())
+        {
+            return false;
+        }
+        unix::terminate_process(pid)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (pid, expected_images);
         false
     }
 }
@@ -904,6 +1051,50 @@ mod tests {
         assert_eq!(pass.as_str(), "  correct horse  ");
         let lf = trim_line_zeroizing(b" lead\n".to_vec()).expect("valid utf8");
         assert_eq!(lf.as_str(), " lead");
+    }
+
+    #[test]
+    fn secret_line_buf_enforces_fixed_capacity_without_reallocation_and_rejects_overflow() {
+        let mut buf = SecretLineBuf::with_fixed_capacity(DEFAULT_SECRET_LINE_CAPACITY);
+        let initial_ptr = buf.buf.as_ptr();
+        let initial_cap = buf.buf.capacity();
+        assert_eq!(initial_cap, DEFAULT_SECRET_LINE_CAPACITY);
+        for _ in 0..DEFAULT_SECRET_LINE_CAPACITY {
+            assert!(buf.try_push(b'a'));
+        }
+        assert_eq!(
+            buf.buf.as_ptr(),
+            initial_ptr,
+            "SecretLineBuf must never reallocate"
+        );
+        assert!(
+            !buf.try_push(b'b'),
+            "overflow past 512 bytes must be rejected"
+        );
+        assert!(!buf.try_extend(b"more"));
+        drop(buf);
+    }
+
+    #[test]
+    fn wipe_event_slot_clears_all_raw_slot_bytes_including_padding() {
+        let mut slot = Event::Key(Key::Char('S'));
+        wipe_event_slot(&mut slot);
+        assert_eq!(slot, Event::Resize(0, 0));
+        // Inspect the entire raw byte representation of `Event::Resize(0, 0)` vs the wiped slot
+        // to ensure zero residual bytes of `'S'` (`0x53`) survive anywhere in the struct.
+        let mut raw = [0u8; core::mem::size_of::<Event>()];
+        // SAFETY: `Event` is `Copy`; after `wipe_event_slot` every byte was explicitly written.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                (&raw const slot).cast::<u8>(),
+                raw.as_mut_ptr(),
+                raw.len(),
+            );
+        }
+        assert!(
+            !raw.contains(&b'S'),
+            "residual key byte leaked in Event slot padding: {raw:?}"
+        );
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! Start, stop, and inspect the local Credits node without spawning OS utility subprocesses.
 
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -15,6 +15,7 @@ use xcr_consensus::NetworkProfile;
 use xcr_node::{
     DEFAULT_MAX_HOT_ACCOUNTS, MeshPeerConfig, NodeRunOptions, NodeShutdownReason, RewardTarget,
 };
+use xcr_types::ChainDomain;
 
 use crate::headless;
 use crate::layout::{self, Layout};
@@ -60,6 +61,29 @@ const NODE_IDENTITY_FILE_LEN: usize = 40;
 const PAY_TO_HANDLE_FILE: &str = "pay_to";
 const PAY_TO_OWNER_FILE: &str = "pay_to.owner";
 
+/// Canonical filename for pre-staged Mainnet reward target (`pay_to.pub`) written by Mainnet-aware
+/// wallet setup before Launch-Night cutover (`C-C08`).
+pub const MAINNET_STAGED_PAY_TO_FILE: &str = "mainnet_pay_to.pub";
+
+/// Canonical filename for pre-staged Mainnet owner-signed reward policy (`XCRPOL01`) written by
+/// Mainnet-aware wallet setup before Launch-Night cutover (`C-C08`).
+pub const MAINNET_STAGED_PAY_TO_POLICY_FILE: &str = "mainnet_pay_to.policy";
+
+/// Canonical companion owner metadata for pre-staged Mainnet reward target (`C-C08`).
+pub const MAINNET_STAGED_PAY_TO_OWNER_FILE: &str = "mainnet_pay_to.owner";
+
+/// Explicit `ChainDomain` / network tag file attesting that pre-staged `mainnet_pay_to.pub` (and
+/// companion files) were derived for `NetworkProfile::Mainnet` (`xcr-mainnet-2027`, `C-C08`).
+pub const MAINNET_STAGED_PAY_TO_DOMAIN_FILE: &str = "mainnet_pay_to.domain";
+
+/// Explicit `ChainDomain` / network tag file attesting that pre-staged `mainnet_pay_to.policy`
+/// was signed for `NetworkProfile::Mainnet` (`xcr-mainnet-2027`, `C-C08`).
+pub const MAINNET_STAGED_PAY_TO_POLICY_DOMAIN_FILE: &str = "mainnet_pay_to.policy.domain";
+
+/// Network-neutral handle intent sidecar (`@handle.xcr`) migrated during cutover when no
+/// pre-staged Mainnet key exists, leaving `node-mainnet/pay_to.pub` clean (`C-C08`).
+pub const PAY_TO_HANDLE_MIGRATE_FILE: &str = "pay_to.handle";
+
 /// Persistent exclusive OS kernel lock on `<node_dir>/node.lock`.
 ///
 /// Held for the entire lifetime of any running node (`run_at`, `peer`, `daemon`) or exclusive
@@ -89,6 +113,27 @@ pub fn try_acquire_node_lock(data_dir: &Path) -> Result<NodeLockGuard, String> {
         )),
         Err(fs::TryLockError::Error(e)) => {
             Err(format!("could not lock {}: {e}", lock_path.display()))
+        }
+    }
+}
+
+/// Bounded retry variant of [`try_acquire_node_lock`] used ONLY when a self-update restart
+/// handoff (`update_boot_guard.txt`) is in flight so a newly spawned binary on Windows can wait
+/// briefly for the exiting parent process to close its `node.lock` handle (`20 HIGH-09`).
+pub(crate) fn try_acquire_node_lock_for_upgrade_handoff(
+    data_dir: &Path,
+    max_wait: Duration,
+) -> Result<NodeLockGuard, String> {
+    let deadline = Instant::now() + max_wait;
+    loop {
+        match try_acquire_node_lock(data_dir) {
+            Ok(guard) => return Ok(guard),
+            Err(err) => {
+                if Instant::now() >= deadline {
+                    return Err(err);
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
         }
     }
 }
@@ -155,38 +200,209 @@ impl PayToCutoverMigration {
     }
 }
 
-fn copy_regular_file_if_missing_owner_only(
-    src: &Path,
-    dst: &Path,
-    max_bytes: usize,
-) -> io::Result<bool> {
-    let src_meta = match fs::symlink_metadata(src) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(err) => return Err(err),
-    };
-    if src_meta.file_type().is_symlink() || !src_meta.file_type().is_file() {
+/// Formats the canonical `ChainDomain` / network tag for staged reward files (`C-C08`).
+///
+/// Binds strictly to `network.chain_id()` (which matches `xcr_secrets::network_seed` key
+/// derivation across pre-checkpoint and post-checkpoint builds).
+pub fn format_reward_chain_domain_tag(network: NetworkProfile) -> String {
+    format!("chain_id={}\n", network.chain_id())
+}
+
+/// Formats an exact `ChainDomain` tag committing to both `chain_id` and `genesis_hash` (`C-C08`).
+pub fn format_reward_chain_domain_tag_exact(chain: &ChainDomain) -> String {
+    format!(
+        "chain_id={}\ngenesis_hash={}\n",
+        chain.chain_id,
+        chain.genesis_hash.to_hex()
+    )
+}
+
+/// Verifies a staged reward file's `ChainDomain` / network tag matches `expected` (`C-C08`),
+/// failing closed on missing, malformed, or cross-network tags (such as `TestnetBeta` entering
+/// `Mainnet`).
+pub fn verify_reward_chain_domain_tag(raw: &str, expected: NetworkProfile) -> io::Result<()> {
+    let mut found_chain_id: Option<&str> = None;
+    let mut found_genesis_hash: Option<&str> = None;
+
+    for raw_line in raw.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((key, val)) = line.split_once('=') {
+            let key = key.trim();
+            let val = val.trim();
+            match key {
+                "chain_id" => {
+                    if found_chain_id.is_some() || val.is_empty() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "malformed or duplicate chain_id in reward domain tag",
+                        ));
+                    }
+                    found_chain_id = Some(val);
+                }
+                "genesis_hash" => {
+                    if found_genesis_hash.is_some() || val.is_empty() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "malformed or duplicate genesis_hash in reward domain tag",
+                        ));
+                    }
+                    found_genesis_hash = Some(val);
+                }
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("unknown field '{key}' in reward domain tag"),
+                    ));
+                }
+            }
+        } else if found_chain_id.is_none() && found_genesis_hash.is_none() {
+            found_chain_id = Some(line);
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "malformed reward domain tag",
+            ));
+        }
+    }
+
+    let Some(chain_id) = found_chain_id else {
         return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::InvalidData,
+            "missing chain_id in reward domain tag",
+        ));
+    };
+    if chain_id != expected.chain_id() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
             format!(
-                "refusing to migrate non-regular or symlink reward file {}",
-                src.display()
+                "reward domain tag targets '{chain_id}', refusing migration into '{}'",
+                expected.chain_id()
             ),
         ));
     }
-    if src_meta.len() == 0 {
-        return Ok(false);
+    if let Some(genesis_hex) = found_genesis_hash {
+        let expected_hex = expected.chain_domain().genesis_hash.to_hex();
+        if !genesis_hex.eq_ignore_ascii_case(&expected_hex) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "reward domain tag genesis_hash mismatch for '{}'",
+                    expected.chain_id()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Pre-stages a Mainnet-derived reward target (`mainnet_pay_to.pub` + `mainnet_pay_to.domain` +
+/// optional `mainnet_pay_to.owner`) inside `testnet_dir` so Launch-Night auto-cutover promotes the
+/// true Mainnet wallet key instead of stranding rewards in Testnet keys (`C-C08`).
+pub fn stage_mainnet_pay_to(
+    testnet_dir: &Path,
+    pay_to_bytes: &[u8],
+    owner_line: Option<&str>,
+) -> io::Result<()> {
+    if pay_to_bytes.is_empty()
+        || pay_to_bytes.len() > MAX_PAY_TO_PUB_MIGRATE_BYTES
+        || xcr_node::pay_to_target(pay_to_bytes).is_none()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "pre-staged mainnet_pay_to.pub must be a valid 33-byte public key or @handle.xcr",
+        ));
+    }
+    xcr_secrets::ensure_owner_only_dir(testnet_dir)?;
+    xcr_secrets::write_owner_only_file(
+        &testnet_dir.join(MAINNET_STAGED_PAY_TO_FILE),
+        pay_to_bytes,
+    )?;
+    xcr_secrets::write_owner_only_file(
+        &testnet_dir.join(MAINNET_STAGED_PAY_TO_DOMAIN_FILE),
+        format_reward_chain_domain_tag(NetworkProfile::Mainnet).as_bytes(),
+    )?;
+    if let Some(owner) = owner_line
+        && !owner.trim().is_empty()
+    {
+        xcr_secrets::write_owner_only_file(
+            &testnet_dir.join(MAINNET_STAGED_PAY_TO_OWNER_FILE),
+            owner.as_bytes(),
+        )?;
+    }
+    Ok(())
+}
+
+/// Pre-stages a Mainnet-signed `SignedRewardPolicy` (`mainnet_pay_to.policy` +
+/// `mainnet_pay_to.policy.domain`) inside `testnet_dir` for Launch-Night auto-cutover (`C-C08`).
+pub fn stage_mainnet_reward_policy(
+    testnet_dir: &Path,
+    policy: &xcr_node::SignedRewardPolicy,
+) -> io::Result<()> {
+    if !policy.verify() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to stage invalid SignedRewardPolicy",
+        ));
+    }
+    xcr_secrets::ensure_owner_only_dir(testnet_dir)?;
+    xcr_secrets::write_owner_only_file(
+        &testnet_dir.join(MAINNET_STAGED_PAY_TO_POLICY_FILE),
+        &policy.to_bytes(),
+    )?;
+    xcr_secrets::write_owner_only_file(
+        &testnet_dir.join(MAINNET_STAGED_PAY_TO_POLICY_DOMAIN_FILE),
+        format_reward_chain_domain_tag(NetworkProfile::Mainnet).as_bytes(),
+    )?;
+    Ok(())
+}
+
+/// Verifies BOTH the Mainnet `ChainDomain` tag AND the cryptographic signature of a staged
+/// `XCRPOL01` reward policy before allowing it into `node-mainnet/` (`C-C08`).
+pub fn verify_staged_mainnet_policy(
+    policy_bytes: &[u8],
+    domain_tag: &str,
+) -> io::Result<xcr_node::SignedRewardPolicy> {
+    verify_reward_chain_domain_tag(domain_tag, NetworkProfile::Mainnet)?;
+    xcr_node::SignedRewardPolicy::from_bytes(policy_bytes)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.message()))
+}
+
+fn read_owner_only_if_present(path: &Path, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
+    let src_meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if !is_non_symlink_regular_file(&src_meta) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to read non-regular or symlink reward file {}",
+                path.display()
+            ),
+        ));
     }
     if src_meta.len() > max_bytes as u64 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
                 "reward file {} exceeds {} byte safety cap",
-                src.display(),
+                path.display(),
                 max_bytes
             ),
         ));
     }
+    let bytes = xcr_secrets::read_owner_only_file_capped(path, max_bytes)?;
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(bytes))
+}
+
+fn write_if_missing_owner_only(dst: &Path, bytes: &[u8]) -> io::Result<bool> {
     // NEVER overwrite an existing Mainnet file (including pre-configured Mainnet `pay_to.pub` or
     // `pay_to.policy`, or any pre-existing entry at `dst`).
     match fs::symlink_metadata(dst) {
@@ -194,83 +410,182 @@ fn copy_regular_file_if_missing_owner_only(
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(err),
     }
-
-    let file = fs::File::open(src)?;
-    let mut bytes = Vec::with_capacity((src_meta.len() as usize).min(max_bytes));
-    file.take((max_bytes as u64).saturating_add(1))
-        .read_to_end(&mut bytes)?;
-    if bytes.is_empty() {
-        return Ok(false);
-    }
-    if bytes.len() > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "reward file {} grew beyond {} byte safety cap while reading",
-                src.display(),
-                max_bytes
-            ),
-        ));
-    }
-    // `write_owner_only_file` creates an exclusive owner-only temp file, writes all bytes,
-    // calls `sync_all()`, and atomically renames + syncs the parent directory.
-    xcr_secrets::write_owner_only_file(dst, &bytes)?;
+    xcr_secrets::write_owner_only_file(dst, bytes)?;
     Ok(true)
 }
 
-/// Atomically preserves reward intent (`pay_to.pub`, `pay_to.policy`, and companion `pay_to` /
-/// `pay_to.owner` files) from `testnet_dir` into `mainnet_dir` during automatic Testnet -> Mainnet
-/// cutover (`[HIGH-1]`).
+fn cutover_dirs_same(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+/// Safely promotes pre-staged Mainnet reward configuration into `mainnet_dir` during automatic
+/// Testnet -> Mainnet cutover without EVER copying TestnetBeta-derived keys or policies (`C-C08`).
 ///
-/// - Creates `mainnet_dir` with strict owner-only permissions if needed.
-/// - Writes every migrated file atomically via [`xcr_secrets::write_owner_only_file`] (owner-only
-///   mode/ACL + `sync_all()` + durable rename).
-/// - **NEVER** overwrites an already-existing file in `mainnet_dir`.
-/// - Refuses symlinks and oversized files fail-closed.
+/// - **NEVER** verbatim-copies TestnetBeta `pay_to.pub`, `pay_to.policy`, or `pay_to.owner` into
+///   `mainnet_dir` (which would strand 100% of Mainnet rewards in Testnet-derived keys invisible
+///   to the Mainnet wallet and lock out reassignment via `check_reward_hijack_guard`).
+/// - Promotes pre-staged Mainnet files (`mainnet_pay_to.pub`, `mainnet_pay_to.policy`,
+///   `mainnet_pay_to.owner`) **only** after verifying their `NetworkProfile::Mainnet` `ChainDomain`
+///   attestation (`mainnet_pay_to.domain` / `mainnet_pay_to.policy.domain`) and cryptographic
+///   validity (`SignedRewardPolicy::from_bytes` / `pay_to_target`), failing closed if a staged
+///   file is untagged, TestnetBeta-tagged, symlinked, or corrupt.
+/// - When no pre-staged Mainnet `pay_to.pub` exists, migrates **only** network-neutral
+///   `@handle.xcr` text (`pay_to.handle` / `pay_to`) into `mainnet_dir/pay_to.handle`, leaving
+///   `mainnet_dir/pay_to.pub`, `pay_to.policy`, and `pay_to.owner` clean so the Mainnet wallet
+///   registers its true Mainnet key on first start without hijack-guard lockout.
+/// - **NEVER** overwrites any already-existing file in `mainnet_dir`.
 pub fn migrate_pay_to_for_mainnet_cutover(
     testnet_dir: &Path,
     mainnet_dir: &Path,
 ) -> io::Result<PayToCutoverMigration> {
-    if testnet_dir == mainnet_dir || !testnet_dir.is_dir() {
+    if cutover_dirs_same(testnet_dir, mainnet_dir) || !testnet_dir.is_dir() {
         return Ok(PayToCutoverMigration::default());
     }
     xcr_secrets::ensure_owner_only_dir(mainnet_dir)?;
 
-    let copied_pay_to_pub = copy_regular_file_if_missing_owner_only(
-        &testnet_dir.join(xcr_node::PAY_TO_FILE),
-        &mainnet_dir.join(xcr_node::PAY_TO_FILE),
-        MAX_PAY_TO_PUB_MIGRATE_BYTES,
-    )?;
-    let copied_pay_to_policy = copy_regular_file_if_missing_owner_only(
-        &testnet_dir.join(xcr_node::PAY_TO_POLICY_FILE),
-        &mainnet_dir.join(xcr_node::PAY_TO_POLICY_FILE),
-        MAX_PAY_TO_POLICY_MIGRATE_BYTES,
-    )?;
-    let copied_pay_to_handle = copy_regular_file_if_missing_owner_only(
-        &testnet_dir.join(PAY_TO_HANDLE_FILE),
-        &mainnet_dir.join(PAY_TO_HANDLE_FILE),
-        MAX_PAY_TO_META_MIGRATE_BYTES,
-    )?;
-    let copied_pay_to_owner = copy_regular_file_if_missing_owner_only(
-        &testnet_dir.join(PAY_TO_OWNER_FILE),
-        &mainnet_dir.join(PAY_TO_OWNER_FILE),
-        MAX_PAY_TO_META_MIGRATE_BYTES,
-    )?;
+    let mut result = PayToCutoverMigration::default();
 
-    Ok(PayToCutoverMigration {
-        copied_pay_to_pub,
-        copied_pay_to_policy,
-        copied_pay_to_handle,
-        copied_pay_to_owner,
-    })
+    // 1) Pre-staged Mainnet `mainnet_pay_to.pub` (requires verified Mainnet ChainDomain tag).
+    let staged_pub_path = testnet_dir.join(MAINNET_STAGED_PAY_TO_FILE);
+    if let Some(staged_pub_bytes) =
+        read_owner_only_if_present(&staged_pub_path, MAX_PAY_TO_PUB_MIGRATE_BYTES)?
+    {
+        let domain_bytes = read_owner_only_if_present(
+            &testnet_dir.join(MAINNET_STAGED_PAY_TO_DOMAIN_FILE),
+            MAX_PAY_TO_META_MIGRATE_BYTES,
+        )?
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "refusing to promote {}: missing {} Mainnet ChainDomain attestation",
+                    staged_pub_path.display(),
+                    MAINNET_STAGED_PAY_TO_DOMAIN_FILE
+                ),
+            )
+        })?;
+        let domain_str = std::str::from_utf8(&domain_bytes).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "pre-staged mainnet_pay_to.domain is not valid UTF-8",
+            )
+        })?;
+        verify_reward_chain_domain_tag(domain_str, NetworkProfile::Mainnet)?;
+        if xcr_node::pay_to_target(&staged_pub_bytes).is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "pre-staged {} is neither a 33-byte public key nor a valid @handle.xcr",
+                    staged_pub_path.display()
+                ),
+            ));
+        }
+        result.copied_pay_to_pub = write_if_missing_owner_only(
+            &mainnet_dir.join(xcr_node::PAY_TO_FILE),
+            &staged_pub_bytes,
+        )?;
+
+        if let Some(owner_bytes) = read_owner_only_if_present(
+            &testnet_dir.join(MAINNET_STAGED_PAY_TO_OWNER_FILE),
+            MAX_PAY_TO_META_MIGRATE_BYTES,
+        )? {
+            let _ = std::str::from_utf8(&owner_bytes).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "pre-staged mainnet_pay_to.owner is not valid UTF-8",
+                )
+            })?;
+            result.copied_pay_to_owner =
+                write_if_missing_owner_only(&mainnet_dir.join(PAY_TO_OWNER_FILE), &owner_bytes)?;
+        }
+    }
+
+    // 2) Pre-staged Mainnet `mainnet_pay_to.policy` (requires verified Mainnet ChainDomain tag
+    //    AND valid cryptographic `SignedRewardPolicy` signature).
+    let staged_policy_path = testnet_dir.join(MAINNET_STAGED_PAY_TO_POLICY_FILE);
+    if let Some(staged_policy_bytes) =
+        read_owner_only_if_present(&staged_policy_path, MAX_PAY_TO_POLICY_MIGRATE_BYTES)?
+    {
+        let policy_domain_bytes = match read_owner_only_if_present(
+            &testnet_dir.join(MAINNET_STAGED_PAY_TO_POLICY_DOMAIN_FILE),
+            MAX_PAY_TO_META_MIGRATE_BYTES,
+        )? {
+            Some(bytes) => bytes,
+            None => read_owner_only_if_present(
+                &testnet_dir.join(MAINNET_STAGED_PAY_TO_DOMAIN_FILE),
+                MAX_PAY_TO_META_MIGRATE_BYTES,
+            )?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "refusing to promote {}: missing Mainnet ChainDomain attestation ({} or {})",
+                        staged_policy_path.display(),
+                        MAINNET_STAGED_PAY_TO_POLICY_DOMAIN_FILE,
+                        MAINNET_STAGED_PAY_TO_DOMAIN_FILE
+                    ),
+                )
+            })?,
+        };
+        let policy_domain_str = std::str::from_utf8(&policy_domain_bytes).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "pre-staged Mainnet policy domain tag is not valid UTF-8",
+            )
+        })?;
+        let _verified_policy =
+            verify_staged_mainnet_policy(&staged_policy_bytes, policy_domain_str)?;
+        result.copied_pay_to_policy = write_if_missing_owner_only(
+            &mainnet_dir.join(xcr_node::PAY_TO_POLICY_FILE),
+            &staged_policy_bytes,
+        )?;
+    }
+
+    // 3) If no Mainnet `pay_to.pub` was promoted and none already exists in `mainnet_dir`,
+    //    migrate ONLY network-neutral `@handle.xcr` text (`pay_to.handle` or `pay_to`) into
+    //    `mainnet_dir/pay_to.handle`. NEVER copy TestnetBeta `pay_to.pub`, `pay_to.policy`, or
+    //    `pay_to.owner` into `mainnet_dir`.
+    if !result.copied_pay_to_pub
+        && fs::symlink_metadata(mainnet_dir.join(xcr_node::PAY_TO_FILE)).is_err()
+    {
+        let handle_candidate = match read_owner_only_if_present(
+            &testnet_dir.join(PAY_TO_HANDLE_MIGRATE_FILE),
+            MAX_PAY_TO_META_MIGRATE_BYTES,
+        )? {
+            Some(bytes) => Some(bytes),
+            None => read_owner_only_if_present(
+                &testnet_dir.join(PAY_TO_HANDLE_FILE),
+                MAX_PAY_TO_META_MIGRATE_BYTES,
+            )?,
+        };
+        if let Some(raw_handle) = handle_candidate
+            && let Ok(text) = std::str::from_utf8(&raw_handle)
+            && let Some(RewardTarget::Handle(norm)) = RewardTarget::from_handle(text.trim())
+        {
+            let canonical = format!("@{norm}.xcr\n");
+            result.copied_pay_to_handle = write_if_missing_owner_only(
+                &mainnet_dir.join(PAY_TO_HANDLE_MIGRATE_FILE),
+                canonical.as_bytes(),
+            )?;
+        }
+    }
+
+    Ok(result)
 }
 
 /// Validates an existing `<data_dir>/node_identity.bin` before starting `xcr-node`, failing closed
-/// with an explicit diagnostic if the file is unreadable, symlinked, truncated, zeroed, or corrupt
-/// instead of allowing silent validator identity regeneration (`[MED-1]`).
+/// with an explicit diagnostic if the file is unreadable, symlinked, open to other users,
+/// truncated, zeroed, or corrupt instead of allowing silent validator identity regeneration
+/// (`[MED-1]`).
 ///
 /// Returns `Ok(())` when `node_identity.bin` does not yet exist (first-run fresh directory) or
-/// holds a valid 40-byte `XCRNKEY1` identity record.
+/// holds a valid 40-byte owner-only `XCRNKEY1` identity record.
 pub fn verify_existing_node_identity(data_dir: &Path) -> Result<(), String> {
     let key_path = data_dir.join(NODE_IDENTITY_FILE);
     let meta = match fs::symlink_metadata(&key_path) {
@@ -283,7 +598,7 @@ pub fn verify_existing_node_identity(data_dir: &Path) -> Result<(), String> {
             ));
         }
     };
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    if !is_non_symlink_regular_file(&meta) {
         return Err(format!(
             "refusing to start node: {} is not a regular file (symlink or directory detected). \
              Restore a valid {} file from backup before starting.",
@@ -291,19 +606,20 @@ pub fn verify_existing_node_identity(data_dir: &Path) -> Result<(), String> {
             NODE_IDENTITY_FILE
         ));
     }
-    let raw = fs::read(&key_path).map_err(|err| {
+    let mut raw = xcr_secrets::read_owner_only_file(&key_path).map_err(|err| {
         format!(
-            "refusing to start node: existing node identity {} is unreadable ({err}). \
+            "refusing to start node: existing node identity {} is unreadable or not owner-only ({err}). \
              Fix permissions or restore from backup; refusing silent validator identity replacement.",
             key_path.display()
         )
     })?;
-    xcr_secrets::key_file::NODE_IDENTITY
-        .refuse_newer(&key_path, &raw)
-        .map_err(|err| err.to_string())?;
+    let newer_res = xcr_secrets::key_file::NODE_IDENTITY.refuse_newer(&key_path, &raw);
     let expected_magic = xcr_secrets::key_file::NODE_IDENTITY.magic(1);
     let version_ok = xcr_secrets::key_file::NODE_IDENTITY.version(&raw) == Some(1);
-    let seed_nonzero = raw.len() == NODE_IDENTITY_FILE_LEN && raw[8..40] != [0u8; 32];
+    let raw_len = raw.len();
+    let seed_nonzero = raw_len == NODE_IDENTITY_FILE_LEN && raw[8..40] != [0u8; 32];
+    xcr_secrets::zeroize_bytes(&mut raw);
+    newer_res.map_err(|err| err.to_string())?;
     if !version_ok || !seed_nonzero {
         return Err(format!(
             "refusing to replace corrupt node identity {} (expected {}-byte {} file with non-zero seed, got {} bytes). \
@@ -311,7 +627,7 @@ pub fn verify_existing_node_identity(data_dir: &Path) -> Result<(), String> {
             key_path.display(),
             NODE_IDENTITY_FILE_LEN,
             expected_magic,
-            raw.len(),
+            raw_len,
             key_path.display()
         ));
     }
@@ -389,18 +705,19 @@ pub fn run_at_with_stop_flag(layout: &Layout, stop: Arc<AtomicBool>) -> Result<(
     let mut auto_cutover =
         current_network == NetworkProfile::TestnetBeta && layout.auto_cutover_to_mainnet();
 
-    // If starting directly on Mainnet (e.g., first boot after 2027-01-01), preserve Testnet reward
-    // intent (`pay_to.pub` / `pay_to.policy`) without ever overwriting existing Mainnet files.
+    // If starting directly on Mainnet (e.g., first boot after 2027-01-01), promote only verified
+    // pre-staged Mainnet reward files (or network-neutral handle text) without ever copying
+    // TestnetBeta keys or overwriting existing Mainnet files (`C-C08`).
     if current_network == NetworkProfile::Mainnet && layout.node_dir_override().is_none() {
         let testnet_dir = layout.node_dir_for_network("testnet");
         if testnet_dir != prepared.cfg.mesh.data_dir && testnet_dir.is_dir() {
             let migrated =
                 migrate_pay_to_for_mainnet_cutover(&testnet_dir, &prepared.cfg.mesh.data_dir)
-                    .map_err(|e| format!("failed preserving Testnet pay_to into Mainnet: {e}"))?;
+                    .map_err(|e| format!("failed promoting Mainnet reward routing: {e}"))?;
             if migrated.any_copied() {
                 prepared.reward_line = describe_reward_routing(&prepared.cfg.mesh.data_dir);
                 println!(
-                    "[CUTOVER] Preserved reward routing into {} ({}).",
+                    "[CUTOVER] Promoted Mainnet reward routing into {} ({}).",
                     prepared.cfg.mesh.data_dir.display(),
                     prepared.reward_line
                 );
@@ -447,6 +764,13 @@ pub fn run_at_with_stop_flag(layout: &Layout, stop: Arc<AtomicBool>) -> Result<(
 
         match res? {
             NodeShutdownReason::Stopped => return Ok(()),
+            NodeShutdownReason::UpgradeRestart(new_exe) => {
+                // `node_lock` has already been dropped above so the upgraded binary acquires
+                // `node.lock` cleanly on Windows without handle-teardown contention (`20 HIGH-09`).
+                xcr_node::self_update::exec_or_spawn_updated_node(&new_exe)
+                    .map_err(|e| format!("failed launching upgraded node: {e}"))?;
+                return Ok(());
+            }
             NodeShutdownReason::MainnetCutoverReached => {
                 if xcr_console_sys::sync_shutdown_into(&stop) {
                     return Ok(());
@@ -466,17 +790,18 @@ pub fn run_at_with_stop_flag(layout: &Layout, stop: Arc<AtomicBool>) -> Result<(
                 let migrated = migrate_pay_to_for_mainnet_cutover(&data_dir, &mainnet_dir)
                     .map_err(|e| {
                         format!(
-                            "failed preserving Testnet reward routing from {} into {}: {e}",
+                            "failed promoting Mainnet reward routing from {} into {}: {e}",
                             data_dir.display(),
                             mainnet_dir.display()
                         )
                     })?;
                 if migrated.any_copied() {
                     println!(
-                        "[CUTOVER] Preserved reward routing files into {} (pub={}, policy={}).",
+                        "[CUTOVER] Promoted Mainnet reward routing files into {} (pub={}, policy={}, handle={}).",
                         mainnet_dir.display(),
                         migrated.copied_pay_to_pub,
-                        migrated.copied_pay_to_policy
+                        migrated.copied_pay_to_policy,
+                        migrated.copied_pay_to_handle
                     );
                 }
 
@@ -642,9 +967,10 @@ fn reward_target_line(layout: &Layout) -> String {
     describe_reward_routing(&layout.node_dir())
 }
 
-/// Spawns `xcr-console run` detached. Returns an existing live pid without starting a duplicate.
+/// Spawns `xcr-console run` detached using the same unified server `Layout` as [`stop`] and
+/// [`status`] (`18 H-06`). Returns an existing live pid without starting a duplicate.
 pub fn start_detached(exe: &Path) -> Result<u32, String> {
-    start_detached_at(&Layout::from_env(), exe)
+    start_detached_at(&Layout::from_env().with_live_server_node_dir(), exe)
 }
 
 pub fn start_detached_at(layout: &Layout, exe: &Path) -> Result<u32, String> {
@@ -656,9 +982,9 @@ pub fn start_detached_at(layout: &Layout, exe: &Path) -> Result<u32, String> {
     }
 
     // Across the 2027-01-01 Mainnet cutover, if an older/in-flight Testnet daemon is still running
-    // in `node-testnet/`, hand off cleanly (flushing WAL & releasing port 9501) and preserve
-    // `pay_to.pub` / `pay_to.policy` into `node-mainnet/` before spawning Mainnet (`[CRIT-1]`,
-    // `[HIGH-1]`).
+    // in `node-testnet/`, hand off cleanly (flushing WAL & releasing port 9501) and promote only
+    // verified pre-staged Mainnet reward files (never TestnetBeta keys) into `node-mainnet/`
+    // before spawning Mainnet (`[CRIT-1]`, `C-C08`).
     if layout.node_dir_override().is_none() && layout.network_name() == "mainnet" {
         if let Some(cutover_info) = detect_cutover_testnet_daemon(layout) {
             let _ = stop_node_in_dir(&cutover_info.data_dir)?;
@@ -670,7 +996,7 @@ pub fn start_detached_at(layout: &Layout, exe: &Path) -> Result<u32, String> {
         let testnet_dir = layout.node_dir_for_network("testnet");
         if testnet_dir != active_dir && testnet_dir.is_dir() {
             migrate_pay_to_for_mainnet_cutover(&testnet_dir, &active_dir)
-                .map_err(|e| format!("failed preserving Testnet pay_to into Mainnet: {e}"))?;
+                .map_err(|e| format!("failed promoting Mainnet reward routing: {e}"))?;
         }
     }
 
@@ -691,9 +1017,38 @@ pub fn start_detached_at(layout: &Layout, exe: &Path) -> Result<u32, String> {
         let mut child = child;
         let _ = child.wait();
     });
-    layout.write_pid(pid).map_err(|e| {
-        format!("xcr-console started (pid {pid}) but its pid could not be recorded: {e}")
-    })?;
+    // Avoid PID-clobber race (`18 M-05`): only create `node.pid` atomically (`O_CREAT | O_EXCL`)
+    // when absent, or replace a stale dead PID when `node.lock` is not already held by a winning
+    // concurrent daemon that wrote its own PID.
+    let pid_path = layout.pid_file();
+    let pid_payload = format!("{pid}\n");
+    match xcr_secrets::create_new_owner_only_file(&pid_path) {
+        Ok(mut f) => {
+            use std::io::Write as _;
+            f.write_all(pid_payload.as_bytes()).map_err(|e| {
+                format!("xcr-console started (pid {pid}) but its pid could not be recorded: {e}")
+            })?;
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            if let Some(winner) = live_pid(layout)
+                && winner != pid
+            {
+                return Ok(winner);
+            }
+            if !is_node_lock_held(&active_dir) {
+                layout.write_pid(pid).map_err(|e| {
+                    format!(
+                        "xcr-console started (pid {pid}) but its pid could not be recorded: {e}"
+                    )
+                })?;
+            }
+        }
+        Err(e) => {
+            return Err(format!(
+                "xcr-console started (pid {pid}) but its pid could not be recorded: {e}"
+            ));
+        }
+    }
     Ok(pid)
 }
 
@@ -754,112 +1109,6 @@ fn spawn_detached(exe: &Path, layout: &Layout) -> Result<Child, String> {
 }
 
 #[cfg(unix)]
-const fn unix_o_nofollow() -> Option<i32> {
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        Some(0x0100)
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(
-            target_arch = "arm",
-            target_arch = "aarch64",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        )
-    ))]
-    {
-        Some(0x8000)
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        not(any(
-            target_arch = "arm",
-            target_arch = "aarch64",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        ))
-    ))]
-    {
-        Some(0x20000)
-    }
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-        target_os = "linux",
-        target_os = "android"
-    )))]
-    {
-        None
-    }
-}
-
-#[cfg(unix)]
-const fn unix_o_nonblock() -> Option<i32> {
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        Some(0x0004)
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(target_arch = "mips", target_arch = "mips64")
-    ))]
-    {
-        Some(0x0080)
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(target_arch = "sparc", target_arch = "sparc64")
-    ))]
-    {
-        Some(0x4000)
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_arch = "sparc",
-            target_arch = "sparc64"
-        ))
-    ))]
-    {
-        Some(0x0800)
-    }
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-        target_os = "linux",
-        target_os = "android"
-    )))]
-    {
-        None
-    }
-}
-
-#[cfg(unix)]
 fn current_uid() -> io::Result<u32> {
     use std::os::unix::fs::MetadataExt;
     use std::sync::OnceLock;
@@ -886,49 +1135,207 @@ fn rotated_log_path(path: &Path) -> PathBuf {
     rotated_log_path_for(path, 1)
 }
 
-/// Ensures `path` exists as a regular owner-only file before opening for append (creating it
-/// exclusively via `xcr_secrets::create_new_owner_only_file` when absent so Windows gets an
-/// explicit owner-only DACL as well as Unix `0600`), then opens for append without following
-/// symbolic links.
-fn open_log_handle_nofollow(path: &Path) -> io::Result<fs::File> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+#[cfg(windows)]
+const WIN_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+#[cfg(windows)]
+const WIN_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+fn is_non_symlink_regular_file(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if (meta.file_attributes() & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_non_symlink_dir(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if (meta.file_attributes() & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Verifies `path` has a valid filename and its parent directory (if non-empty) is a real
+/// non-symlink / non-reparse-point owner-only directory so log operations and rotations cannot be
+/// redirected via symlink/directory races or world-writable directories.
+fn verify_log_parent_dir_safe(path: &Path) -> io::Result<()> {
+    if path.file_name().is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a valid log file path", path.display()),
+        ));
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let pmeta = fs::symlink_metadata(parent)?;
+        if !is_non_symlink_dir(&pmeta) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "log parent directory {} is not a real non-symlink directory",
+                    parent.display()
+                ),
+            ));
+        }
+        if !xcr_secrets::is_owner_only(parent) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "log parent directory {} is not restricted to owner-only permissions",
+                    parent.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn unix_nofollow_nonblock_flags() -> Option<i32> {
+    match (
+        xcr_secrets::unix_o_nofollow(),
+        xcr_secrets::unix_o_nonblock(),
+    ) {
+        (Some(nf), Some(nb)) => Some(nf | nb),
+        (Some(nf), None) => Some(nf),
+        (None, Some(nb)) => Some(nb),
+        (None, None) => None,
+    }
+}
+
+/// Opens an existing regular file for reading strictly without following symlinks or reparse
+/// points (verifying file type, non-reparse-point attributes, `(dev, ino)` match, and UID
+/// ownership on Unix). Used by log rotation, `tail_log_lines`, and offline WAL readiness checks.
+pub(crate) fn open_log_read_nofollow(path: &Path) -> io::Result<fs::File> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let pmeta = fs::symlink_metadata(parent)?;
+        if !is_non_symlink_dir(&pmeta) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{} parent is not a real directory", path.display()),
+            ));
+        }
+    }
+    let seen = fs::symlink_metadata(path)?;
+    if !is_non_symlink_regular_file(&seen) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        if let Some(f) = unix_nofollow_nonblock_flags() {
+            opts.custom_flags(f);
+        }
+        let file = opts.open(path)?;
+        let fmeta = file.metadata()?;
+        if !is_non_symlink_regular_file(&fmeta)
+            || (fmeta.dev(), fmeta.ino()) != (seen.dev(), seen.ino())
+            || fmeta.uid() != current_uid()?
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "{} failed no-follow regular-file ownership check",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(file)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let fmeta = file.metadata()?;
+        if !is_non_symlink_regular_file(&fmeta) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!("{} is not a regular file", path.display()),
             ));
         }
-        Ok(_) => {}
+        Ok(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let file = fs::OpenOptions::new().read(true).open(path)?;
+        if !is_non_symlink_regular_file(&file.metadata()?) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{} is not a regular file", path.display()),
+            ));
+        }
+        Ok(file)
+    }
+}
+
+/// Ensures `path` exists as a regular owner-only file inside a verified owner-only parent
+/// directory before opening for append (creating it exclusively via
+/// `xcr_secrets::create_new_owner_only_file` when absent so Windows gets an explicit owner-only
+/// DACL as well as Unix `0600`), then opens for append without following symbolic links or
+/// reparse points.
+fn open_log_handle_nofollow(path: &Path) -> io::Result<fs::File> {
+    verify_log_parent_dir_safe(path)?;
+    let existed_meta = match fs::symlink_metadata(path) {
+        Ok(meta) if !is_non_symlink_regular_file(&meta) => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{} is not a regular file", path.display()),
+            ));
+        }
+        Ok(meta) => Some(meta),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             match xcr_secrets::create_new_owner_only_file(path) {
                 Ok(created) => drop(created),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(e),
             }
+            None
         }
         Err(err) => return Err(err),
-    }
+    };
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
         let mut opts = fs::OpenOptions::new();
-        opts.append(true).create(true).mode(0o600);
-        let flags = match (unix_o_nofollow(), unix_o_nonblock()) {
-            (Some(nf), Some(nb)) => Some(nf | nb),
-            (Some(nf), None) => Some(nf),
-            (None, Some(nb)) => Some(nb),
-            (None, None) => None,
-        };
-        if let Some(f) = flags {
+        opts.append(true).mode(0o600);
+        if let Some(f) = unix_nofollow_nonblock_flags() {
             opts.custom_flags(f);
         }
         let file = opts.open(path)?;
         let meta = file.metadata()?;
-        if !meta.file_type().is_file() {
+        if !is_non_symlink_regular_file(&meta) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!("{} is not a regular file", path.display()),
+            ));
+        }
+        if let Some(seen) = existed_meta
+            && (meta.dev(), meta.ino()) != (seen.dev(), seen.ino())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{} changed while opening", path.display()),
             ));
         }
         if meta.uid() != current_uid()? {
@@ -943,36 +1350,42 @@ fn open_log_handle_nofollow(path: &Path) -> io::Result<fs::File> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let _ = existed_meta;
         let file = fs::OpenOptions::new()
             .append(true)
-            .create(true)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
         let meta = file.metadata()?;
-        if !meta.file_type().is_file() {
+        if !is_non_symlink_regular_file(&meta) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!("{} is not a regular file", path.display()),
+            ));
+        }
+        if !xcr_secrets::is_owner_only(path) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "{} is not restricted to owner-only permissions",
+                    path.display()
+                ),
             ));
         }
         Ok(file)
     }
     #[cfg(not(any(unix, windows)))]
     {
+        let _ = existed_meta;
         if let Ok(meta) = fs::symlink_metadata(path)
-            && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+            && !is_non_symlink_regular_file(&meta)
         {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!("{} is not a regular file", path.display()),
             ));
         }
-        let file = fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(path)?;
-        if !file.metadata()?.file_type().is_file() {
+        let file = fs::OpenOptions::new().append(true).open(path)?;
+        if !is_non_symlink_regular_file(&file.metadata()?) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!("{} is not a regular file", path.display()),
@@ -982,9 +1395,13 @@ fn open_log_handle_nofollow(path: &Path) -> io::Result<fs::File> {
     }
 }
 
-fn open_log_write_nofollow(path: &Path) -> io::Result<fs::File> {
-    let meta = fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+/// Opens an existing log file for read+write without following symlinks/reparse points and
+/// verifies parent safety, file type, `(dev, ino)` consistency, and ownership so copy-truncate
+/// rotation performs stat, copy, and truncate on the exact same verified handle (zero TOCTOU).
+fn open_log_rw_nofollow(path: &Path) -> io::Result<fs::File> {
+    verify_log_parent_dir_safe(path)?;
+    let seen = fs::symlink_metadata(path)?;
+    if !is_non_symlink_regular_file(&seen) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!("{} is not a regular file", path.display()),
@@ -992,37 +1409,55 @@ fn open_log_write_nofollow(path: &Path) -> io::Result<fs::File> {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
         let mut opts = fs::OpenOptions::new();
-        opts.write(true);
-        let flags = match (unix_o_nofollow(), unix_o_nonblock()) {
-            (Some(nf), Some(nb)) => Some(nf | nb),
-            (Some(nf), None) => Some(nf),
-            (None, Some(nb)) => Some(nb),
-            (None, None) => None,
-        };
-        if let Some(f) = flags {
+        opts.read(true).write(true);
+        if let Some(f) = unix_nofollow_nonblock_flags() {
             opts.custom_flags(f);
         }
         let file = opts.open(path)?;
         let fmeta = file.metadata()?;
-        if !fmeta.file_type().is_file() || fmeta.uid() != current_uid()? {
+        if !is_non_symlink_regular_file(&fmeta)
+            || (fmeta.dev(), fmeta.ino()) != (seen.dev(), seen.ino())
+            || fmeta.uid() != current_uid()?
+        {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!("{} is not an owner-only regular file", path.display()),
             ));
         }
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
         Ok(file)
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         let file = fs::OpenOptions::new()
+            .read(true)
             .write(true)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
-        if !file.metadata()?.file_type().is_file() {
+        if !is_non_symlink_regular_file(&file.metadata()?) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{} is not a regular file", path.display()),
+            ));
+        }
+        if !xcr_secrets::is_owner_only(path) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "{} is not restricted to owner-only permissions",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let file = fs::OpenOptions::new().read(true).write(true).open(path)?;
+        if !is_non_symlink_regular_file(&file.metadata()?) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!("{} is not a regular file", path.display()),
@@ -1030,9 +1465,38 @@ fn open_log_write_nofollow(path: &Path) -> io::Result<fs::File> {
         }
         Ok(file)
     }
-    #[cfg(not(any(unix, windows)))]
-    {
-        fs::OpenOptions::new().write(true).open(path)
+}
+
+/// Validates an untrusted `XCR_NODE_LOG_FILE` path before opening, rotating, or truncating it:
+/// - Filename must end with `.log` (case-insensitive) so env overrides can never truncate
+///   `credit.wal`, `wallet.xcr`, `node_identity.bin`, or system files like `/etc/passwd`.
+/// - Parent directory must be a real non-symlink, owner-only directory.
+/// - If the file already exists, it must pass [`open_log_rw_nofollow`] (non-symlink regular file,
+///   not a FIFO/device/directory, owned by the current user with owner-only permissions).
+pub fn validate_node_log_file_path(path: &Path) -> io::Result<()> {
+    let Some(name_str) = path.file_name().and_then(|n| n.to_str()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a valid UTF-8 log filename", path.display()),
+        ));
+    };
+    if !name_str.to_ascii_lowercase().ends_with(".log") {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing non-.log path {} for {NODE_LOG_FILE_ENV}",
+                path.display()
+            ),
+        ));
+    }
+    verify_log_parent_dir_safe(path)?;
+    match fs::symlink_metadata(path) {
+        Ok(_) => {
+            let _verified = open_log_rw_nofollow(path)?;
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
     }
 }
 
@@ -1041,6 +1505,10 @@ fn remove_rotated_slot_safely(slot: &Path) -> io::Result<()> {
         Ok(meta) if meta.file_type().is_dir() => Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!("{} is a directory", slot.display()),
+        )),
+        Ok(meta) if !is_non_symlink_regular_file(&meta) => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} is a symlink or non-regular file", slot.display()),
         )),
         Ok(_) => fs::remove_file(slot),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -1052,6 +1520,7 @@ fn shift_rotated_slots(base: &Path, max_rotated: usize) -> io::Result<()> {
     if max_rotated == 0 {
         return Ok(());
     }
+    verify_log_parent_dir_safe(base)?;
     // Remove oldest slot `.<max_rotated>` first to cap total generations strictly at `max_rotated`.
     let oldest = rotated_log_path_for(base, max_rotated);
     remove_rotated_slot_safely(&oldest)?;
@@ -1061,25 +1530,37 @@ fn shift_rotated_slots(base: &Path, max_rotated: usize) -> io::Result<()> {
         let src = rotated_log_path_for(base, idx);
         let dst = rotated_log_path_for(base, idx + 1);
         match fs::symlink_metadata(&src) {
-            Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+            Ok(meta) if !is_non_symlink_regular_file(&meta) => {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     format!("{} is not a regular file", src.display()),
                 ));
             }
-            Ok(_) => {
+            Ok(meta) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if meta.uid() != current_uid()? {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!("{} belongs to another user", src.display()),
+                        ));
+                    }
+                }
+                let src_len = meta.len();
                 remove_rotated_slot_safely(&dst)?;
-                // On Windows, if a reader temporarily locks an archived slot, tolerate rename error
-                // by removing the source rather than aborting rotation.
                 if let Err(rename_err) = fs::rename(&src, &dst) {
                     #[cfg(windows)]
                     {
                         let _ = rename_err;
-                        let _ = fs::copy(&src, &dst);
+                        let mut reader = open_log_read_nofollow(&src)?;
+                        copy_handle_to_owner_only_slot(&mut reader, &dst, src_len)?;
+                        drop(reader);
                         let _ = fs::remove_file(&src);
                     }
                     #[cfg(not(windows))]
                     {
+                        let _ = src_len;
                         return Err(rename_err);
                     }
                 }
@@ -1091,17 +1572,27 @@ fn shift_rotated_slots(base: &Path, max_rotated: usize) -> io::Result<()> {
     Ok(())
 }
 
-fn copy_log_to_owner_only_slot(src: &Path, dst: &Path, copy_cap: u64) -> io::Result<()> {
-    let mut reader = fs::File::open(src)?;
+fn copy_handle_to_owner_only_slot(
+    reader: &mut fs::File,
+    dst: &Path,
+    copy_cap: u64,
+) -> io::Result<()> {
+    verify_log_parent_dir_safe(dst)?;
+    let mut nonce = [0u8; 8];
+    xcr_crypto::os_random_fill(&mut nonce);
     let mut tmp_name = dst
         .file_name()
         .map(|n| n.to_os_string())
         .unwrap_or_else(|| std::ffi::OsString::from("node.log.1"));
-    tmp_name.push(format!(".{}.rot.tmp", std::process::id()));
+    tmp_name.push(format!(
+        ".{}.{:016x}.rot.tmp",
+        std::process::id(),
+        u64::from_le_bytes(nonce)
+    ));
     let tmp = dst.with_file_name(tmp_name);
-    let _ = fs::remove_file(&tmp);
 
     let mut writer = xcr_secrets::create_new_owner_only_file(&tmp)?;
+    reader.seek(SeekFrom::Start(0))?;
     let mut remaining = copy_cap;
     let mut buf = [0u8; 64 * 1024];
     let copy_res = (|| -> io::Result<()> {
@@ -1123,7 +1614,7 @@ fn copy_log_to_owner_only_slot(src: &Path, dst: &Path, copy_cap: u64) -> io::Res
         return Err(err);
     }
     remove_rotated_slot_safely(dst)?;
-    if let Err(err) = fs::rename(&tmp, dst) {
+    if let Err(err) = xcr_secrets::replace_file_write_through_preserving_acl(&tmp, dst) {
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
@@ -1131,53 +1622,44 @@ fn copy_log_to_owner_only_slot(src: &Path, dst: &Path, copy_cap: u64) -> io::Res
 }
 
 /// Performs copy-truncate rotation on `path` when its size exceeds `max_bytes`:
-/// shifts `node.log.1..max_rotated`, copies `node.log` into an owner-only `node.log.1`, and
-/// truncates `node.log` in place to 0 bytes so open `O_APPEND` / `FILE_APPEND_DATA` child FDs
-/// immediately resume at byte 0 with zero lost descriptors (`[S5-C6]`, `[MED-1]`).
+/// opens `path` once via [`open_log_rw_nofollow`], shifts `node.log.1..max_rotated`, copies from
+/// that verified handle into an owner-only `node.log.1`, and truncates the same handle in place
+/// to 0 bytes so open `O_APPEND` / `FILE_APPEND_DATA` child FDs resume at byte 0 with zero
+/// symlink/ACL TOCTOU (`[S5-C6]`, `[MED-1]`).
 pub fn rotate_log_file_copy_truncate(
     path: &Path,
     max_bytes: u64,
     max_rotated: usize,
 ) -> io::Result<bool> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
+    verify_log_parent_dir_safe(path)?;
+    let mut file = match open_log_rw_nofollow(path) {
+        Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
     };
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("{} is not a regular file", path.display()),
-        ));
-    }
-    let cur_len = meta.len();
+    let cur_len = file.metadata()?.len();
     if cur_len <= max_bytes {
         return Ok(false);
     }
     if max_rotated > 0 {
         shift_rotated_slots(path, max_rotated)?;
         let slot1 = rotated_log_path_for(path, 1);
-        copy_log_to_owner_only_slot(path, &slot1, cur_len)?;
+        copy_handle_to_owner_only_slot(&mut file, &slot1, cur_len)?;
     }
-    let f = open_log_write_nofollow(path)?;
-    f.set_len(0)?;
-    let _ = f.sync_data();
+    file.set_len(0)?;
+    let _ = file.sync_data();
     Ok(true)
 }
 
 fn rotate_log_ring(path: &Path, max_rotated: usize, copy_cap: u64) -> io::Result<()> {
-    let meta = fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("{} is not a regular file", path.display()),
-        ));
-    }
+    verify_log_parent_dir_safe(path)?;
+    let verified = open_log_rw_nofollow(path)?;
+    let cur_len = verified.metadata()?.len();
     if max_rotated == 0 {
-        let f = open_log_write_nofollow(path)?;
-        f.set_len(0)?;
+        verified.set_len(0)?;
         return Ok(());
     }
+    drop(verified);
     shift_rotated_slots(path, max_rotated)?;
     let slot1 = rotated_log_path_for(path, 1);
     remove_rotated_slot_safely(&slot1)?;
@@ -1185,10 +1667,11 @@ fn rotate_log_ring(path: &Path, max_rotated: usize, copy_cap: u64) -> io::Result
         Ok(()) => Ok(()),
         Err(_) => {
             // Windows open-file fallback (`[MED-1]`): if another terminal (`Get-Content -Wait`)
-            // holds `node.log` open for reading, copy into `node.log.1` and truncate in place.
-            copy_log_to_owner_only_slot(path, &slot1, copy_cap.max(meta.len()))?;
-            let f = open_log_write_nofollow(path)?;
-            f.set_len(0)?;
+            // holds `node.log` open for reading, copy from a verified no-follow handle into
+            // owner-only `node.log.1` and truncate that same handle in place.
+            let mut file = open_log_rw_nofollow(path)?;
+            copy_handle_to_owner_only_slot(&mut file, &slot1, copy_cap.max(cur_len))?;
+            file.set_len(0)?;
             Ok(())
         }
     }
@@ -1301,7 +1784,9 @@ impl Write for RotatingNodeLog {
                 self.current_len = reopened.metadata()?.len();
                 self.file = Some(reopened);
             }
-            let file = self.file.as_mut().expect("opened above");
+            let Some(file) = self.file.as_mut() else {
+                return Err(io::Error::other("rotating log handle unavailable"));
+            };
             file.write_all(&remaining[..chunk_len])?;
             self.current_len = self.current_len.saturating_add(chunk_len as u64);
             written_total += chunk_len;
@@ -1371,10 +1856,29 @@ impl Drop for LogRotationMonitorGuard {
 pub(crate) fn start_log_rotation_monitor_from_env_or_path(
     fallback_path: Option<PathBuf>,
 ) -> Option<LogRotationMonitorGuard> {
-    let target = std::env::var_os(NODE_LOG_FILE_ENV)
+    let validated_env = std::env::var_os(NODE_LOG_FILE_ENV)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or(fallback_path)?;
+        .and_then(|env_path| match validate_node_log_file_path(&env_path) {
+            Ok(()) => Some(env_path),
+            Err(err) => {
+                eprintln!(
+                    "[xcr-console] warning: ignoring unsafe {NODE_LOG_FILE_ENV} ({err}); \
+                     refusing to open or truncate untrusted path."
+                );
+                None
+            }
+        });
+    let target = validated_env.or_else(|| {
+        let path = fallback_path?;
+        match validate_node_log_file_path(&path) {
+            Ok(()) => Some(path),
+            Err(err) => {
+                eprintln!("[xcr-console] warning: disabling log rotation for unsafe path ({err})");
+                None
+            }
+        }
+    })?;
     Some(LogRotationMonitorGuard::start(
         target,
         MAX_NODE_LOG_BYTES,
@@ -1639,7 +2143,7 @@ fn stop_node_in_dir(node_dir: &Path) -> Result<String, String> {
         ));
     }
 
-    let terminated = xcr_console_sys::terminate_process(pid);
+    let terminated = xcr_console_sys::terminate_process_if_image_matches(pid, EXPECTED_NODE_IMAGES);
     let _ = fs::remove_file(&stop_marker);
     if terminated || rpc_acked || !node_process_alive(pid) {
         if wait_for_exit(pid, Duration::from_millis(2_000)) {
@@ -1692,7 +2196,7 @@ fn wait_for_graceful_exit_and_unlock(
             && verify_pid_for_termination(pid, node_dir)
         {
             sent_sigterm = true;
-            let _ = xcr_console_sys::terminate_process(pid);
+            let _ = xcr_console_sys::terminate_process_if_image_matches(pid, EXPECTED_NODE_IMAGES);
         }
         let sleep_for = GRACEFUL_STOP_POLL_INTERVAL.min(deadline.saturating_duration_since(now));
         std::thread::sleep(sleep_for);
@@ -1859,6 +2363,19 @@ fn live_pid_in_dir(node_dir: &Path, check_alive: impl Fn(u32) -> bool) -> Option
     None
 }
 
+const EXPECTED_NODE_IMAGES: &[&str] = &[
+    "xcr-console",
+    "xcr-console.exe",
+    "xcr-console-node",
+    "xcr-console-node.exe",
+    "xcr-console-nod",
+    "xcr-tui-node",
+    "xcr-tui-node.exe",
+    "xcr-headless-node",
+    "xcr-headless-node.exe",
+    "xcr-headless-no",
+];
+
 fn is_expected_node_image(name: &str) -> bool {
     let trimmed = name.trim();
     let base = trimmed
@@ -1866,19 +2383,7 @@ fn is_expected_node_image(name: &str) -> bool {
         .next()
         .unwrap_or(trimmed)
         .to_ascii_lowercase();
-    matches!(
-        base.as_str(),
-        "xcr-console"
-            | "xcr-console.exe"
-            | "xcr-console-node"
-            | "xcr-console-node.exe"
-            | "xcr-console-nod"
-            | "xcr-tui-node"
-            | "xcr-tui-node.exe"
-            | "xcr-headless-node"
-            | "xcr-headless-node.exe"
-            | "xcr-headless-no"
-    )
+    EXPECTED_NODE_IMAGES.contains(&base.as_str())
 }
 
 fn node_process_alive(pid: u32) -> bool {
@@ -1893,7 +2398,7 @@ fn parse_proc_cmdline(raw: &[u8]) -> Vec<String> {
         .collect()
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(unix, test))]
 fn paths_equivalent(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
@@ -1904,10 +2409,10 @@ fn paths_equivalent(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Verifies a parsed `/proc/<pid>/cmdline` belongs to a headless node subcommand (`run`, `peer`,
-/// `daemon`) rather than an interactive TUI (`xcr-console`, `--wallet`, `--miner`) or a different
-/// `--data-dir` profile.
-#[cfg(any(target_os = "linux", test))]
+/// Verifies a parsed `/proc/<pid>/cmdline` or `ps -o args=` belongs to a headless node subcommand
+/// (`run`, `peer`, `daemon`) rather than an interactive TUI (`xcr-console`, `--wallet`, `--miner`)
+/// or a different `--data-dir` profile.
+#[cfg(any(unix, test))]
 fn cmdline_matches_node_for_dir(args: &[String], data_dir: &Path) -> bool {
     let Some(exe) = args.first() else {
         return false;
@@ -2003,7 +2508,18 @@ fn proc_cmdline_matches_node_for_dir(pid: u32, data_dir: &Path) -> bool {
     true
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
+fn proc_cmdline_matches_node_for_dir(pid: u32, data_dir: &Path) -> bool {
+    // Tighten non-Linux Unix (`macOS` / `BSD`) PID check via `xcr_console_sys::process_cmdline`
+    // (`ps -o args=`) so interactive TUIs or other `--data-dir` daemons are never signaled (`18 M-04`).
+    let Some(cmdline) = xcr_console_sys::process_cmdline(pid) else {
+        return false;
+    };
+    let args: Vec<String> = cmdline.split_whitespace().map(str::to_owned).collect();
+    cmdline_matches_node_for_dir(&args, data_dir)
+}
+
+#[cfg(not(unix))]
 fn proc_cmdline_matches_node_for_dir(_pid: u32, _data_dir: &Path) -> bool {
     true
 }
@@ -2190,9 +2706,9 @@ mod tests {
             "Rewards go to the node's own wallet."
         );
 
-        fs::write(
-            node_dir.join(xcr_node::PAY_TO_FILE),
-            xcr_node::pay_to_handle_bytes("@alice.xcr").unwrap(),
+        xcr_secrets::write_owner_only_file(
+            &node_dir.join(xcr_node::PAY_TO_FILE),
+            &xcr_node::pay_to_handle_bytes("@alice.xcr").unwrap(),
         )
         .unwrap();
         assert_eq!(
@@ -2376,60 +2892,318 @@ mod tests {
     }
 
     #[test]
-    fn migrate_pay_to_preserves_owner_only_files_and_never_overwrites_existing_mainnet() {
-        let tmp = TempLayout::new("pay-to-cutover");
+    fn c_c08_testnet_pay_to_pub_and_policy_are_never_copied_into_mainnet() {
+        let tmp = TempLayout::new("pay-to-cutover-c-c08-isolate");
         let testnet_dir = tmp.layout.root.join("node-testnet");
         let mainnet_dir = tmp.layout.root.join("node-mainnet");
         xcr_secrets::ensure_owner_only_dir(&testnet_dir).unwrap();
 
-        let pub_bytes = xcr_node::pay_to_handle_bytes("@alice.xcr").unwrap();
-        let policy = xcr_node::SignedRewardPolicy::sign(
-            &[0x44; 32],
+        let master = [0x44u8; 32];
+        let testnet_seed = xcr_secrets::network_seed(&master, NetworkProfile::TestnetBeta);
+        let testnet_pk = xcr_node::SignedRewardPolicy::sign(
+            &testnet_seed,
             1,
             vec![xcr_node::RewardTargetSpec::handle("@alice.xcr", 1).unwrap()],
         )
+        .unwrap()
+        .owner_pubkey;
+        let testnet_pub_bytes = xcr_node::pay_to_bytes(&testnet_pk);
+        let testnet_policy = xcr_node::SignedRewardPolicy::sign(
+            &testnet_seed,
+            1,
+            vec![xcr_node::RewardTargetSpec::pubkey(testnet_pk, 1).unwrap()],
+        )
         .unwrap();
-        xcr_secrets::write_owner_only_file(&testnet_dir.join(xcr_node::PAY_TO_FILE), &pub_bytes)
-            .unwrap();
-        xcr_node::save_reward_policy_to_dir(&testnet_dir, &policy).unwrap();
 
-        // 1) Fresh Mainnet dir receives both `pay_to.pub` and `pay_to.policy` with owner-only perms:
+        xcr_secrets::write_owner_only_file(
+            &testnet_dir.join(xcr_node::PAY_TO_FILE),
+            &testnet_pub_bytes,
+        )
+        .unwrap();
+        xcr_node::save_reward_policy_to_dir(&testnet_dir, &testnet_policy).unwrap();
+        xcr_secrets::write_owner_only_file(
+            &testnet_dir.join(PAY_TO_OWNER_FILE),
+            b"default\taddress:testnet\n",
+        )
+        .unwrap();
+
+        // TestnetBeta `pay_to.pub`, `pay_to.policy`, and `pay_to.owner` MUST NEVER enter Mainnet:
         let migrated = migrate_pay_to_for_mainnet_cutover(&testnet_dir, &mainnet_dir)
-            .expect("migrate pay_to into fresh mainnet dir");
+            .expect("cutover with ordinary testnet files must succeed cleanly");
+        assert!(!migrated.copied_pay_to_pub);
+        assert!(!migrated.copied_pay_to_policy);
+        assert!(!migrated.copied_pay_to_owner);
+        assert!(!migrated.copied_pay_to_handle);
+        assert!(!migrated.any_copied());
+        assert!(
+            !mainnet_dir.join(xcr_node::PAY_TO_FILE).exists(),
+            "TestnetBeta pay_to.pub must NEVER be copied into node-mainnet/"
+        );
+        assert!(
+            !mainnet_dir.join(xcr_node::PAY_TO_POLICY_FILE).exists(),
+            "TestnetBeta pay_to.policy must NEVER be copied into node-mainnet/"
+        );
+        assert!(
+            !mainnet_dir.join(PAY_TO_OWNER_FILE).exists(),
+            "TestnetBeta pay_to.owner must NEVER be copied into node-mainnet/"
+        );
+
+        // When network-neutral `@handle.xcr` text is present and no pre-staged Mainnet key exists,
+        // migrate ONLY `pay_to.handle` while leaving `node-mainnet/pay_to.pub` clean!
+        xcr_secrets::write_owner_only_file(&testnet_dir.join(PAY_TO_HANDLE_FILE), b"@Alice.XCR\n")
+            .unwrap();
+        let handle_migrated = migrate_pay_to_for_mainnet_cutover(&testnet_dir, &mainnet_dir)
+            .expect("network-neutral handle migration");
+        assert!(!handle_migrated.copied_pay_to_pub);
+        assert!(!handle_migrated.copied_pay_to_policy);
+        assert!(!handle_migrated.copied_pay_to_owner);
+        assert!(handle_migrated.copied_pay_to_handle);
+        assert!(!mainnet_dir.join(xcr_node::PAY_TO_FILE).exists());
+        assert_eq!(
+            fs::read_to_string(mainnet_dir.join(PAY_TO_HANDLE_MIGRATE_FILE)).unwrap(),
+            "@alice.xcr\n"
+        );
+    }
+
+    #[test]
+    fn c_c08_prestaged_mainnet_pay_to_and_policy_promote_cleanly_without_overwrite() {
+        let tmp = TempLayout::new("pay-to-cutover-c-c08-staged");
+        let testnet_dir = tmp.layout.root.join("node-testnet");
+        let mainnet_dir = tmp.layout.root.join("node-mainnet");
+        xcr_secrets::ensure_owner_only_dir(&testnet_dir).unwrap();
+
+        let master = [0x55u8; 32];
+        let testnet_seed = xcr_secrets::network_seed(&master, NetworkProfile::TestnetBeta);
+        let mainnet_seed = xcr_secrets::network_seed(&master, NetworkProfile::Mainnet);
+        let testnet_policy = xcr_node::SignedRewardPolicy::sign(
+            &testnet_seed,
+            1,
+            vec![xcr_node::RewardTargetSpec::handle("@testnet_only.xcr", 1).unwrap()],
+        )
+        .unwrap();
+        let mainnet_policy = xcr_node::SignedRewardPolicy::sign(
+            &mainnet_seed,
+            1,
+            vec![xcr_node::RewardTargetSpec::handle("@mainnet_alice.xcr", 1).unwrap()],
+        )
+        .unwrap();
+        let testnet_pk = testnet_policy.owner_pubkey;
+        let mainnet_pk = mainnet_policy.owner_pubkey;
+        assert_ne!(testnet_pk, mainnet_pk);
+
+        // Place TestnetBeta active files AND pre-staged Mainnet files in `node-testnet/`:
+        xcr_secrets::write_owner_only_file(
+            &testnet_dir.join(xcr_node::PAY_TO_FILE),
+            &xcr_node::pay_to_bytes(&testnet_pk),
+        )
+        .unwrap();
+        xcr_node::save_reward_policy_to_dir(&testnet_dir, &testnet_policy).unwrap();
+
+        let mainnet_pub_bytes = xcr_node::pay_to_bytes(&mainnet_pk);
+        stage_mainnet_pay_to(
+            &testnet_dir,
+            &mainnet_pub_bytes,
+            Some("default\tmainnet-owner\n"),
+        )
+        .unwrap();
+        stage_mainnet_reward_policy(&testnet_dir, &mainnet_policy).unwrap();
+
+        let migrated = migrate_pay_to_for_mainnet_cutover(&testnet_dir, &mainnet_dir)
+            .expect("pre-staged Mainnet files must promote cleanly");
         assert!(migrated.copied_pay_to_pub);
         assert!(migrated.copied_pay_to_policy);
-        assert!(migrated.any_copied());
+        assert!(migrated.copied_pay_to_owner);
+        assert!(!migrated.copied_pay_to_handle);
 
         let dst_pub = mainnet_dir.join(xcr_node::PAY_TO_FILE);
         let dst_pol = mainnet_dir.join(xcr_node::PAY_TO_POLICY_FILE);
         assert!(xcr_secrets::is_owner_only(&dst_pub));
         assert!(xcr_secrets::is_owner_only(&dst_pol));
-        assert_eq!(fs::read(&dst_pub).unwrap(), pub_bytes);
+        assert_eq!(fs::read(&dst_pub).unwrap(), mainnet_pub_bytes);
         let loaded_pol = xcr_node::load_reward_policy_from_dir(&mainnet_dir)
             .unwrap()
-            .expect("migrated policy verifies");
-        assert_eq!(loaded_pol.targets.len(), 1);
+            .expect("promoted Mainnet policy verifies");
+        assert_eq!(loaded_pol.owner_pubkey, mainnet_pk);
+        assert_ne!(loaded_pol.owner_pubkey, testnet_pk);
 
-        // 2) Existing Mainnet `pay_to.pub` is NEVER overwritten even if Testnet changes:
+        // Existing Mainnet `pay_to.pub` is NEVER overwritten on subsequent runs:
         let mainnet_custom = xcr_node::pay_to_handle_bytes("@mainnet_boss.xcr").unwrap();
         xcr_secrets::write_owner_only_file(&dst_pub, &mainnet_custom).unwrap();
-        let testnet_other = xcr_node::pay_to_handle_bytes("@testnet_other.xcr").unwrap();
-        xcr_secrets::write_owner_only_file(
-            &testnet_dir.join(xcr_node::PAY_TO_FILE),
-            &testnet_other,
-        )
-        .unwrap();
-
         let second = migrate_pay_to_for_mainnet_cutover(&testnet_dir, &mainnet_dir)
             .expect("second migration is a safe no-op");
         assert!(!second.copied_pay_to_pub);
         assert!(!second.copied_pay_to_policy);
+        assert!(!second.copied_pay_to_owner);
         assert!(!second.any_copied());
         assert_eq!(
             fs::read(&dst_pub).unwrap(),
             mainnet_custom,
             "existing Mainnet pay_to.pub must NEVER be overwritten"
         );
+    }
+
+    #[test]
+    fn c_c08_testnet_tagged_or_untagged_staged_policy_and_pub_are_rejected() {
+        let tmp = TempLayout::new("pay-to-cutover-c-c08-reject");
+        let testnet_dir = tmp.layout.root.join("node-testnet");
+        let mainnet_dir = tmp.layout.root.join("node-mainnet");
+        xcr_secrets::ensure_owner_only_dir(&testnet_dir).unwrap();
+
+        let policy = xcr_node::SignedRewardPolicy::sign(
+            &[0x66u8; 32],
+            1,
+            vec![xcr_node::RewardTargetSpec::handle("@alice.xcr", 1).unwrap()],
+        )
+        .unwrap();
+
+        // 1) TestnetBeta-tagged `mainnet_pay_to.policy` MUST be rejected:
+        xcr_secrets::write_owner_only_file(
+            &testnet_dir.join(MAINNET_STAGED_PAY_TO_POLICY_FILE),
+            &policy.to_bytes(),
+        )
+        .unwrap();
+        xcr_secrets::write_owner_only_file(
+            &testnet_dir.join(MAINNET_STAGED_PAY_TO_POLICY_DOMAIN_FILE),
+            format_reward_chain_domain_tag(NetworkProfile::TestnetBeta).as_bytes(),
+        )
+        .unwrap();
+        let err = migrate_pay_to_for_mainnet_cutover(&testnet_dir, &mainnet_dir).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(!mainnet_dir.join(xcr_node::PAY_TO_POLICY_FILE).exists());
+
+        // 2) Untagged `mainnet_pay_to.policy` MUST be rejected:
+        fs::remove_file(testnet_dir.join(MAINNET_STAGED_PAY_TO_POLICY_DOMAIN_FILE)).unwrap();
+        let err_untagged =
+            migrate_pay_to_for_mainnet_cutover(&testnet_dir, &mainnet_dir).unwrap_err();
+        assert_eq!(err_untagged.kind(), io::ErrorKind::InvalidData);
+        assert!(!mainnet_dir.join(xcr_node::PAY_TO_POLICY_FILE).exists());
+
+        // 3) Direct `verify_staged_mainnet_policy` rejects TestnetBeta & LocalDevnet tags:
+        assert!(
+            verify_staged_mainnet_policy(
+                &policy.to_bytes(),
+                &format_reward_chain_domain_tag(NetworkProfile::TestnetBeta)
+            )
+            .is_err()
+        );
+        assert!(
+            verify_staged_mainnet_policy(
+                &policy.to_bytes(),
+                &format_reward_chain_domain_tag(NetworkProfile::LocalDevnet)
+            )
+            .is_err()
+        );
+        assert!(
+            verify_staged_mainnet_policy(
+                &policy.to_bytes(),
+                &format_reward_chain_domain_tag(NetworkProfile::Mainnet)
+            )
+            .is_ok()
+        );
+        assert!(
+            verify_staged_mainnet_policy(
+                &policy.to_bytes(),
+                &format_reward_chain_domain_tag_exact(&NetworkProfile::Mainnet.chain_domain())
+            )
+            .is_ok()
+        );
+
+        // 4) TestnetBeta-tagged `mainnet_pay_to.pub` MUST be rejected:
+        fs::remove_file(testnet_dir.join(MAINNET_STAGED_PAY_TO_POLICY_FILE)).unwrap();
+        xcr_secrets::write_owner_only_file(
+            &testnet_dir.join(MAINNET_STAGED_PAY_TO_FILE),
+            &xcr_node::pay_to_bytes(&policy.owner_pubkey),
+        )
+        .unwrap();
+        xcr_secrets::write_owner_only_file(
+            &testnet_dir.join(MAINNET_STAGED_PAY_TO_DOMAIN_FILE),
+            format_reward_chain_domain_tag(NetworkProfile::TestnetBeta).as_bytes(),
+        )
+        .unwrap();
+        let err_pub = migrate_pay_to_for_mainnet_cutover(&testnet_dir, &mainnet_dir).unwrap_err();
+        assert_eq!(err_pub.kind(), io::ErrorKind::InvalidData);
+        assert!(!mainnet_dir.join(xcr_node::PAY_TO_FILE).exists());
+    }
+
+    #[test]
+    fn rotating_node_log_and_env_validator_reject_symlinks_and_non_log_paths() {
+        let tmp = TempLayout::new("log-symlink-hardening");
+        tmp.layout.ensure_dirs().unwrap();
+        let node_dir = tmp.layout.node_dir();
+
+        // 1) `validate_node_log_file_path` rejects non-`.log` files (protects `credit.wal`,
+        //    `wallet.xcr`, `node_identity.bin`, `/etc/passwd`, etc. from env-driven truncation):
+        for forbidden in ["credit.wal", "wallet.xcr", "node_identity.bin", "passwd"] {
+            let p = node_dir.join(forbidden);
+            xcr_secrets::write_owner_only_file(&p, b"do-not-truncate").unwrap();
+            let err = validate_node_log_file_path(&p).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::PermissionDenied,
+                "expected PermissionDenied for {forbidden}"
+            );
+            assert_eq!(fs::read(&p).unwrap(), b"do-not-truncate");
+        }
+
+        // Valid `.log` inside owner-only dir is accepted:
+        let ok_log = node_dir.join("node.log");
+        assert!(validate_node_log_file_path(&ok_log).is_ok());
+
+        // 2) Directory masquerading as `.log` is rejected by `RotatingNodeLog`,
+        //    `rotate_log_file_copy_truncate`, and `validate_node_log_file_path`:
+        let dir_log = node_dir.join("dir.log");
+        fs::create_dir(&dir_log).unwrap();
+        assert!(RotatingNodeLog::open(&dir_log, 128, 2).is_err());
+        assert!(rotate_log_file_copy_truncate(&dir_log, 128, 2).is_err());
+        assert!(validate_node_log_file_path(&dir_log).is_err());
+
+        // 3) Symlink / reparse point at `.log` MUST be refused without modifying the target:
+        let victim = node_dir.join("victim.txt");
+        xcr_secrets::write_owner_only_file(&victim, b"sensitive-victim-data-0123456789").unwrap();
+        let link_log = node_dir.join("evil.log");
+        #[cfg(unix)]
+        let link_created = std::os::unix::fs::symlink(&victim, &link_log).is_ok();
+        #[cfg(windows)]
+        let link_created = std::os::windows::fs::symlink_file(&victim, &link_log).is_ok();
+        #[cfg(not(any(unix, windows)))]
+        let link_created = false;
+
+        if link_created {
+            assert!(RotatingNodeLog::open(&link_log, 16, 2).is_err());
+            assert!(rotate_log_file_copy_truncate(&link_log, 16, 2).is_err());
+            assert!(validate_node_log_file_path(&link_log).is_err());
+            assert_eq!(
+                fs::read(&victim).unwrap(),
+                b"sensitive-victim-data-0123456789",
+                "symlink target must never be truncated or modified"
+            );
+        }
+
+        // 4) On Windows, directory junction (`mklink /J`) creates an unprivileged NTFS reparse
+        //    point; verify reparse points are also refused even without symlink privileges:
+        #[cfg(windows)]
+        {
+            let target_dir = node_dir.join("real-target-dir");
+            xcr_secrets::ensure_owner_only_dir(&target_dir).unwrap();
+            let junction_log = node_dir.join("junction.log");
+            let status = Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &junction_log.to_string_lossy(),
+                    &target_dir.to_string_lossy(),
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            if status.is_ok_and(|s| s.success()) {
+                assert!(RotatingNodeLog::open(&junction_log, 16, 2).is_err());
+                assert!(rotate_log_file_copy_truncate(&junction_log, 16, 2).is_err());
+                assert!(validate_node_log_file_path(&junction_log).is_err());
+                let _ = fs::remove_dir(&junction_log);
+            }
+        }
     }
 
     #[test]
@@ -2622,7 +3396,7 @@ mod tests {
         let tmp = TempLayout::new("log-monitor-guard");
         tmp.layout.ensure_dirs().unwrap();
         let log_path = tmp.layout.log_file();
-        fs::write(&log_path, [b'X'; 256]).unwrap();
+        xcr_secrets::write_owner_only_file(&log_path, &[b'X'; 256]).unwrap();
 
         let monitor = LogRotationMonitorGuard::start(
             log_path.clone(),

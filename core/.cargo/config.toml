@@ -4,5 +4,5 @@ include = [
 
 [env]
 # xcr-primitives/build.rs embeds BUILD_NUMBER and the git commit from this
-# directory, including when the node crates are built from core/.
+# workspace root (resolved via XCR_CORE_ROOT).
 XCR_CORE_ROOT = { value = ".", relative = true }

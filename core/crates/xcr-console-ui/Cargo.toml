@@ -12,4 +12,3 @@ workspace = true
 
 [dependencies]
 xcr-console-render.workspace = true
-xcr-console-node.workspace = true

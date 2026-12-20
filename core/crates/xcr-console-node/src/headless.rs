@@ -23,30 +23,30 @@ use xcr_consensus::{
 };
 use xcr_node::{
     AutoUpdateMode, DEFAULT_MAX_HOT_ACCOUNTS, MeshPeerConfig, NodeRunOptions, NodeShutdownReason,
-    auto_cutover_to_mainnet_enabled, check_startup_boot_watchdog, current_ponc_miner_threads,
-    execute_local_self_check, is_gpu_zk_boost_enabled, run_mesh_peer_with_options, run_node_daemon,
-    set_gpu_zk_boost_enabled, set_node_auto_update_mode, set_ponc_miner_threads,
-    should_cutover_to_mainnet,
+    auto_cutover_to_mainnet_enabled, current_ponc_miner_threads, execute_local_self_check,
+    is_gpu_zk_boost_enabled, run_mesh_peer_with_options, run_node_daemon, set_gpu_zk_boost_enabled,
+    set_node_auto_update_mode, set_ponc_miner_threads, should_cutover_to_mainnet,
 };
 use xcr_types::Amount;
+use xcr_wire_protocol::update_abi::{
+    CONSTITUTION_REPORT_FLAG, SELF_CHECK_FLAG, SHADOW_REPLAY_FLAG,
+};
 
 use crate::layout::derive_mainnet_cutover_dir;
 use crate::lifecycle::{
     CooperativeStopGuard, NodeLockGuard, clear_own_pid_in_dir, migrate_pay_to_for_mainnet_cutover,
     start_log_rotation_monitor_from_env_or_path, try_acquire_node_lock,
-    verify_existing_node_identity,
+    try_acquire_node_lock_for_upgrade_handoff, verify_existing_node_identity,
 };
 use crate::wal::{run_compact_wal_cmd, run_repair_wal_cmd};
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) fn start_opencl_gpu_worker() -> Option<String> {
-    xcr_node::start_gpu_worker(
-        Path::new("/proc/self/exe"),
-        &[xcr_gpu_sys::worker::WORKER_COMMAND],
-    )
+    let exe = env::current_exe().ok()?;
+    xcr_node::start_gpu_worker(&exe, &[xcr_gpu_sys::worker::WORKER_COMMAND])
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 pub(crate) fn start_opencl_gpu_worker() -> Option<String> {
     None
 }
@@ -130,7 +130,15 @@ fn configure_runtime_inner(
     }
 
     let node_lock = if acquire_lock {
-        match try_acquire_node_lock(data_dir) {
+        // When an upgrade restart handoff is in flight (`update_boot_guard.txt` present), allow a
+        // brief bounded wait on Windows/Unix for the exiting parent to close its `node.lock` handle
+        // (`20 HIGH-09`), while keeping duplicate startups fail-fast when no guard exists.
+        let lock_res = if data_dir.join("update_boot_guard.txt").exists() {
+            try_acquire_node_lock_for_upgrade_handoff(data_dir, Duration::from_secs(3))
+        } else {
+            try_acquire_node_lock(data_dir)
+        };
+        match lock_res {
             Ok(guard) => Some(guard),
             Err(msg) => return Err((ExitCode::from(1), msg)),
         }
@@ -150,27 +158,17 @@ fn configure_runtime_inner(
     };
     set_node_auto_update_mode(chosen_mode);
 
-    // Capture `current_exe()` BEFORE `check_startup_boot_watchdog` can swap/unlink the running
-    // executable so Linux `/proc/self/exe` never resolves to `"<path> (deleted)"` -> `ENOENT`.
-    let pre_watchdog_exe = env::current_exe().ok();
-
-    match check_startup_boot_watchdog(data_dir) {
+    // Delegate to `check_startup_boot_watchdog_path` (`18 H-01`), which captures the canonical
+    // executable path BEFORE swapping/unlinking `.prev` so Linux `/proc/self/exe` NEVER yields
+    // `"<path> (deleted)"` -> `ENOENT` during rollback re-exec!
+    match xcr_node::self_update::check_startup_boot_watchdog_path(data_dir) {
         Err(err) => {
             return Err((ExitCode::from(1), format!("boot watchdog failed: {err}")));
         }
-        Ok(false) => {}
-        Ok(true) => {
-            let restored_exe = match pre_watchdog_exe.or_else(|| env::current_exe().ok()) {
-                Some(exe) => exe,
-                None => {
-                    return Err((
-                        ExitCode::from(1),
-                        "failed re-launching rolled-back node binary: could not resolve executable path"
-                            .to_owned(),
-                    ));
-                }
-            };
-            // Release `node.lock` before exec/spawn so the rolled-back binary can acquire it immediately.
+        Ok(None) => {}
+        Ok(Some(restored_exe)) => {
+            // Release `node.lock` BEFORE exec/spawn so the rolled-back binary acquires it cleanly
+            // on Windows and Unix (`20 HIGH-09`).
             drop(node_lock);
             match xcr_node::self_update::exec_or_spawn_updated_node(&restored_exe) {
                 Ok(()) => return Err((ExitCode::SUCCESS, String::new())),
@@ -270,20 +268,22 @@ pub fn try_dispatch(first: &str, rest: &[String]) -> Option<ExitCode> {
             println!("xcr-console {}", xcr_types::FULL_VERSION);
             Some(ExitCode::SUCCESS)
         }
-        "--self-check" | "self-check" => Some(match run_on_large_stack(execute_local_self_check) {
-            Ok(Ok(banner)) => {
-                println!("{banner}");
-                ExitCode::SUCCESS
-            }
-            Ok(Err(err)) => {
-                eprintln!("SELF_CHECK_FAILED: {err}");
-                ExitCode::from(1)
-            }
-            Err(err) => {
-                eprintln!("SELF_CHECK_FAILED: {err}");
-                ExitCode::from(1)
-            }
-        }),
+        SELF_CHECK_FLAG | "self-check" => {
+            Some(match run_on_large_stack(execute_local_self_check) {
+                Ok(Ok(banner)) => {
+                    println!("{banner}");
+                    ExitCode::SUCCESS
+                }
+                Ok(Err(err)) => {
+                    eprintln!("SELF_CHECK_FAILED: {err}");
+                    ExitCode::from(1)
+                }
+                Err(err) => {
+                    eprintln!("SELF_CHECK_FAILED: {err}");
+                    ExitCode::from(1)
+                }
+            })
+        }
         "--release-suite" | "release-suite" => Some(
             match run_on_large_stack(xcr_node::self_update::run_release_suite) {
                 Ok(Ok(report)) => {
@@ -300,7 +300,7 @@ pub fn try_dispatch(first: &str, rest: &[String]) -> Option<ExitCode> {
                 }
             },
         ),
-        "--constitution-report" | "constitution-report" => {
+        CONSTITUTION_REPORT_FLAG | "constitution-report" => {
             let challenge = rest.first().map(String::as_str).unwrap_or("");
             Some(
                 match xcr_node::self_update::constitution::print_money_report(challenge) {
@@ -312,7 +312,7 @@ pub fn try_dispatch(first: &str, rest: &[String]) -> Option<ExitCode> {
                 },
             )
         }
-        "--shadow-replay" | "shadow-replay" => {
+        SHADOW_REPLAY_FLAG | "shadow-replay" => {
             let code = xcr_node::self_update::shadow::shadow_replay_command(rest);
             Some(exit_code_from_i32(code))
         }
@@ -646,12 +646,12 @@ pub fn run_peer_with_stop_flag(args: &[String], stop: Arc<AtomicBool>) -> ExitCo
         let mainnet_dir =
             resolve_cutover_mainnet_dir(&active_data_dir, parsed.mainnet_data_dir.as_deref());
         eprintln!(
-            "[CUTOVER] Mainnet genesis ({MAINNET_GENESIS_ISO8601}) already reached; migrating reward routing from {} into {} and launching Mainnet.",
+            "[CUTOVER] Mainnet genesis ({MAINNET_GENESIS_ISO8601}) already reached; promoting pre-staged Mainnet reward routing from {} into {} and launching Mainnet.",
             active_data_dir.display(),
             mainnet_dir.display()
         );
         if let Err(err) = migrate_pay_to_for_mainnet_cutover(&active_data_dir, &mainnet_dir) {
-            eprintln!("xcr-console peer failed preserving Testnet pay_to into Mainnet: {err}");
+            eprintln!("xcr-console peer failed promoting Mainnet reward routing: {err}");
             return ExitCode::from(1);
         }
         active_network = NetworkProfile::Mainnet;
@@ -707,6 +707,18 @@ pub fn run_peer_with_stop_flag(args: &[String], stop: Arc<AtomicBool>) -> ExitCo
 
         match res {
             Ok(NodeShutdownReason::Stopped) => return ExitCode::SUCCESS,
+            Ok(NodeShutdownReason::UpgradeRestart(new_exe)) => {
+                // `node_lock` has already been dropped above so the upgraded process can take
+                // `node.lock` immediately on Windows without a handle-teardown race (`20 HIGH-09`).
+                if let Err(err) = xcr_node::self_update::exec_or_spawn_updated_node(&new_exe) {
+                    eprintln!(
+                        "xcr-console peer failed launching upgraded node {}: {err}",
+                        new_exe.display()
+                    );
+                    return ExitCode::from(1);
+                }
+                return ExitCode::SUCCESS;
+            }
             Ok(NodeShutdownReason::MainnetCutoverReached) => {
                 if xcr_console_sys::sync_shutdown_into(&stop) {
                     return ExitCode::SUCCESS;
@@ -724,16 +736,17 @@ pub fn run_peer_with_stop_flag(args: &[String], stop: Arc<AtomicBool>) -> ExitCo
                     Ok(migrated) => {
                         if migrated.any_copied() {
                             eprintln!(
-                                "[CUTOVER] Preserved reward routing into {} (pay_to.pub={}, pay_to.policy={}).",
+                                "[CUTOVER] Promoted Mainnet reward routing into {} (pay_to.pub={}, pay_to.policy={}, pay_to.handle={}).",
                                 mainnet_dir.display(),
                                 migrated.copied_pay_to_pub,
-                                migrated.copied_pay_to_policy
+                                migrated.copied_pay_to_policy,
+                                migrated.copied_pay_to_handle
                             );
                         }
                     }
                     Err(err) => {
                         eprintln!(
-                            "xcr-console peer failed preserving Testnet pay_to into Mainnet: {err}"
+                            "xcr-console peer failed promoting Mainnet reward routing: {err}"
                         );
                         return ExitCode::from(1);
                     }

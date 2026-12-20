@@ -5,13 +5,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use xcr_consensus::NetworkProfile;
 use xcr_console_node::Layout;
 use xcr_crypto::SignatureScheme;
 use xcr_sdk::{RotatedAccountBinding, SlotRole};
-use xcr_types::Address;
 
-use crate::ops::with_network_lock;
+use crate::session_service::WalletSessionService;
 
 /// Built-in backward-compatible profile name backed by `layout.wallet_file()` (`wallet.xcr`).
 pub const DEFAULT_PROFILE: &str = "default";
@@ -310,14 +308,7 @@ pub fn format_signature_scheme(scheme: SignatureScheme) -> &'static str {
 /// spending profile without running Argon2id (`[S5-E5]`). Returns `None` for unrotated or
 /// watch-only profiles.
 pub fn active_account_binding(layout: &Layout) -> Option<RotatedAccountBinding> {
-    let path = active_wallet_path(layout);
-    if crate::watch_only::is_wallet_path_watch_only(&path) {
-        return None;
-    }
-    let network = layout.network_profile();
-    with_network_lock(network, || {
-        xcr_wallet::key_change::load_any_rotated_account_binding(&path)
-    })
+    WalletSessionService::for_layout(layout).load_account_binding_for_role(SlotRole::Alone)
 }
 
 /// Role-aware variant of [`active_account_binding`] enforcing strict duress decoy isolation (`H3`):
@@ -369,22 +360,4 @@ pub fn active_account_scheme_badge(layout: &Layout, role: SlotRole) -> String {
     } else {
         format_signature_scheme(active_account_scheme_for_role(layout, role)).to_owned()
     }
-}
-
-/// Resolves the on-chain `Account` address for `wallet_path` and `net_seed`, honoring any
-/// persisted `<wallet>.accountbinding` when `!role.is_decoy()` (`[S5-E5]`, `H3`).
-pub(crate) fn resolve_active_account_address(
-    wallet_path: &Path,
-    network: NetworkProfile,
-    net_seed: &[u8; 32],
-    role: SlotRole,
-) -> Address {
-    if !role.is_decoy()
-        && let Some(binding) = with_network_lock(network, || {
-            xcr_wallet::key_change::load_any_rotated_account_binding(wallet_path)
-        })
-    {
-        return binding.account_address;
-    }
-    xcr_sdk::account_keypair(net_seed).address()
 }

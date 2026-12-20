@@ -2,26 +2,27 @@
 //! Wallet tab dashboard layout: balance hero gradient, stat tiles, Wallet & Network cards,
 //! and live balance/pulse sparkline.
 
-use xcr_console_node::LiveSnapshot;
 use xcr_console_render::{
     BLUE, BORDER, Canvas, HERO_MUTED, HERO_TEAL, MUTED, PRIMARY, PRIMARY_SOFT, Rect, SURFACE,
     SURFACE_SUNKEN, Span, TEAL, Tile, Tone, WHITE, address_span_rows, amount, amount_compact,
-    amount_xcr_compact, draw_tile_row, group, sparkline, str_display_width, tile_inner_width,
-    wrap_words,
+    amount_xcr_compact, draw_tile_row, group,
+    sanitize_terminal_multiline as sanitize_display_multiline,
+    sanitize_terminal_text as sanitize_display_text, sparkline, str_display_width,
+    tile_inner_width, wrap_words,
 };
 
 use crate::chrome::{draw_actions_bar, draw_network_card, network_tiles};
 use crate::model::{
-    GuardianDisplayStatus, Identity, WALLET_ACTIONS, WalletSecurityStatus, action_rows_needed,
+    DashboardSnapshotView, GuardianDisplayStatus, Identity, WALLET_ACTIONS, WalletSecurityStatus,
+    action_rows_needed,
 };
-use crate::sanitize::{sanitize_display_multiline, sanitize_display_text};
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_wallet_body(
     canvas: &mut Canvas,
     network_name: &str,
     who: &Identity,
-    snap: &LiveSnapshot,
+    snap: &DashboardSnapshotView,
     security: &WalletSecurityStatus,
     selected_action: usize,
     cx: usize,
@@ -63,8 +64,28 @@ pub(crate) fn draw_wallet_body(
 
     let (hero_headline, hero_sub, bal_tile, earned_tile) = match (who, snap.account) {
         (Identity::Open { .. }, Some(acc)) => {
-            let earned = snap.earned_bits(acc.bits);
-            let sub = if security.guardian.needs_rotation_warning() {
+            let total_bits = acc.effective_total_bits();
+            let earned = snap.earned_bits(total_bits);
+            let sub = if acc.has_private_breakdown() {
+                let mut breakdown = format!(
+                    "Shielded {} XCR · Public {} XCR",
+                    amount(acc.shielded_bits),
+                    amount(acc.public_bits),
+                );
+                if acc.pending_stealth_bits > 0 {
+                    breakdown.push_str(&format!(
+                        " · +{} stealth pending",
+                        amount(acc.pending_stealth_bits)
+                    ));
+                }
+                if security.guardian.needs_rotation_warning() {
+                    breakdown
+                        .push_str(&format!(" · ⚠ {}", security.guardian.compact_badge_label()));
+                } else if earned > 0 {
+                    breakdown.push_str(&format!(" · +{} session", amount(earned)));
+                }
+                breakdown
+            } else if security.guardian.needs_rotation_warning() {
                 let warn = security.guardian.compact_badge_label();
                 if acc.found {
                     format!("+{} XCR earned this session · ⚠ {warn}", amount(earned))
@@ -93,17 +114,24 @@ pub(crate) fn draw_wallet_body(
             } else {
                 "No account registered on-chain yet · ready to receive".to_owned()
             };
+            let bal_sub = if acc.shielded_bits > 0 && acc.public_bits > 0 {
+                "Shielded + Public"
+            } else if acc.shielded_bits > 0 {
+                "Shielded pool"
+            } else if acc.pending_stealth_bits > 0 {
+                "Stealth pending"
+            } else if acc.found {
+                "XCR · ready"
+            } else {
+                "no account yet"
+            };
             (
-                amount_xcr_compact(acc.bits, left_max.max(12)),
+                amount_xcr_compact(total_bits, left_max.max(12)),
                 sub,
                 Tile::new(
                     "Balance",
-                    amount_compact(acc.bits, tile_inner),
-                    if acc.found {
-                        "XCR · ready"
-                    } else {
-                        "no account yet"
-                    },
+                    amount_compact(total_bits, tile_inner),
+                    bal_sub,
                     Tone::Primary,
                 ),
                 Tile::new(
@@ -251,7 +279,12 @@ pub(crate) fn draw_wallet_body(
     );
 }
 
-fn draw_wallet_sparkline(canvas: &mut Canvas, rect: Rect, who: &Identity, snap: &LiveSnapshot) {
+fn draw_wallet_sparkline(
+    canvas: &mut Canvas,
+    rect: Rect,
+    who: &Identity,
+    snap: &DashboardSnapshotView,
+) {
     let samples = snap.readings.max(1);
     let badge = Span::pill(
         format!(" {samples} sample{} ", if samples == 1 { "" } else { "s" }),
@@ -280,7 +313,7 @@ fn draw_wallet_sparkline(canvas: &mut Canvas, rect: Rect, who: &Identity, snap: 
                 (snap.balance_history.first(), snap.balance_history.last())
         {
             let latest_txt = match snap.account {
-                Some(acc) => amount(acc.bits),
+                Some(acc) => amount(acc.effective_total_bits()),
                 None if last.is_finite() => format!("{last:.2}"),
                 None => "—".to_owned(),
             };

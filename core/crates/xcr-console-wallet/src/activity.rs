@@ -14,10 +14,10 @@ use xcr_sdk::{
     ZeroizingSeed,
 };
 use xcr_types::{Amount, BITS_PER_CREDIT};
+use xcr_wallet::stealth::StealthScanOptions;
 
-use crate::ops::{load_stealth_cursor_for_role, open_wallet_for_layout, with_network_lock};
-use crate::passphrase::PIN_REFUSED;
 use crate::profiles::active_wallet_path;
+use crate::session_service::WalletSessionService;
 
 /// Bounded tail window inspected for duplicate `(kind, reference)` suppression on append so
 /// appends remain strictly `O(1)` even when the segmented history holds 100,000+ entries.
@@ -37,10 +37,9 @@ pub struct ActivityLogStats {
 ///
 /// Under a duress decoy PIN (`SlotRole::Decoy`), always returns `Ok(0)` without reading disk.
 pub fn activity_history_count(layout: &Layout, pin: &ZeroizingPassphrase) -> Result<u64, String> {
-    let wallet = open_wallet_for_layout(layout, pin)?;
-    let (master, role) = xcr_wallet::load_master_seed_with_role_zeroizing(&wallet)
-        .map_err(|_| PIN_REFUSED.to_owned())?;
-    activity_history_count_with_seed(layout, &master, role)
+    let session = WalletSessionService::for_layout(layout).unlock(pin)?;
+    let master = ZeroizingSeed::new(*session.master_seed());
+    activity_history_count_with_seed(layout, &master, session.role())
 }
 
 /// Zero-Argon2id cached-session variant of [`activity_history_count`] (`[S5-E7]`, `[S5-C3]`).
@@ -122,10 +121,9 @@ pub fn recent_activity_lines(
     pin: &ZeroizingPassphrase,
     limit: usize,
 ) -> Result<Vec<String>, String> {
-    let wallet = open_wallet_for_layout(layout, pin)?;
-    let (master, role) = xcr_wallet::load_master_seed_with_role_zeroizing(&wallet)
-        .map_err(|_| PIN_REFUSED.to_owned())?;
-    recent_activity_lines_with_seed(layout, &master, role, limit)
+    let session = WalletSessionService::for_layout(layout).unlock(pin)?;
+    let master = ZeroizingSeed::new(*session.master_seed());
+    recent_activity_lines_with_seed(layout, &master, session.role(), limit)
 }
 
 /// Zero-Argon2id cached-session variant of [`recent_activity_lines`], taking a pre-unlocked
@@ -159,20 +157,21 @@ pub fn recent_activity_lines_with_seed(
     let mut lines = Vec::new();
 
     // Best-effort live streaming compact-header scan for unclaimed stealth outputs (with decrypted
-    // memos) when local node is online. Uses explicit cursor so scan-only UI refreshes never freeze
-    // or advance persisted cursors past unclaimed outputs (`[S5-E3]`, `[S5-H6]`).
+    // memos) when local node is online. Delegated through `StealthSyncEngine` on an explicit
+    // `WalletSession` so scan-only UI refreshes honor rotated accounts, enforce `MAX_STEALTH_SCAN_PAGES`,
+    // isolate `SlotRole::Decoy`, and never silently skip unclaimed hits (`[S5-E3]`, `[S5-H6]`).
     if let Ok(addr) = xcr_console_node::local_rpc(layout) {
-        let cursor_owner = xcr_sdk::account_keypair(keys.as_bytes()).address();
-        let from_seq =
-            load_stealth_cursor_for_role(&wallet_path, network, &cursor_owner, addr, role);
-        if let Ok((_scanned, _next_seq, live_matches)) = with_network_lock(network, || {
-            xcr_wallet::stealth::cli_scan_and_claim_stealth_v2_since(
-                keys.as_bytes(),
-                addr,
-                from_seq,
-                false,
-            )
-        }) {
+        let svc = WalletSessionService::new(&wallet_path, network);
+        let mut session = svc.session_from_network_seed(keys.as_bytes(), role, false);
+        let existing_cursor = svc
+            .session_from_network_seed(keys.as_bytes(), role, true)
+            .load_stealth_cursor(addr);
+        let _ = session.save_stealth_cursor(addr, existing_cursor);
+        if let Ok((_scanned, _next_seq, live_matches)) =
+            session
+                .stealth_engine()
+                .scan_and_claim(addr, false, &StealthScanOptions::default())
+        {
             for (one_time_addr, amt, _claimed, _bal, dec_memo) in live_matches.into_iter().rev() {
                 if lines.len() >= limit {
                     break;
@@ -443,6 +442,100 @@ mod tests {
         assert_eq!(
             activity_history_stats_with_seed(layout, &decoy_master, decoy_role).unwrap(),
             ActivityLogStats::default()
+        );
+    }
+
+    #[test]
+    fn recent_activity_uses_rotated_account_address_for_stealth_cursor() {
+        use std::sync::Arc;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        use xcr_p2p::{ChannelTag, DatagramEndpoint, NodeRpcRequest, NodeRpcResponse};
+        use xcr_sdk::RotatedAccountBinding;
+
+        let tmp = TempLayout::new("activity-rotated-cursor");
+        let layout = &tmp.layout;
+        let pass = "rotated-cursor-pass-1";
+        let _w = create_wallet(layout, pass, false).expect("create wallet");
+        let pin = ZeroizingPassphrase::new(pass.to_owned());
+        let (master, role, _, genesis_addr) = unlock_active_wallet(layout, &pin).unwrap();
+        let wallet_path = active_wallet_path(layout);
+        let network = layout.network_profile();
+
+        // Persist a rotated account binding targeting a distinct rotated account address,
+        // and write `.stealthcursor` bound strictly to that rotated account address at seq=77.
+        let rotated_addr = xcr_types::Address::from_bytes([0x9c; 32]);
+        assert_ne!(rotated_addr, genesis_addr);
+        let binding = RotatedAccountBinding {
+            account_address: rotated_addr,
+            active_scheme: xcr_crypto::SignatureScheme::SlhDsa256s,
+            generation: 2,
+        };
+        let mut session = WalletSessionService::new(&wallet_path, network)
+            .session_from_master_seed(&master, role);
+        session
+            .save_account_binding(&binding)
+            .expect("save rotated accountbinding");
+
+        let cursor_path =
+            xcr_wallet::sidecar_path_for_network(&wallet_path, network, "stealthcursor");
+        let cursor_bytes = xcr_crypto::custody_codecs::encode_stealth_cursor(&rotated_addr, 77);
+        xcr_secrets::write_owner_only_file(&cursor_path, &cursor_bytes)
+            .expect("write rotated stealthcursor");
+
+        let mut server =
+            DatagramEndpoint::bind_loopback(0xc6a1, Duration::from_millis(25)).unwrap();
+        let server_addr = server.local_addr();
+        layout.ensure_dirs().unwrap();
+        let _node_lock = xcr_console_node::try_acquire_node_lock(&layout.node_dir()).unwrap();
+        fs::write(
+            xcr_console_node::layout::bound_port_file(&layout.node_dir()),
+            format!("{}\n", server_addr.port()),
+        )
+        .unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let seen_from_seqs = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let seen_bg = Arc::clone(&seen_from_seqs);
+        let srv = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((src, pkt)) = server.recv_packet() else {
+                    continue;
+                };
+                let Some(req) = NodeRpcRequest::decode(&pkt.frame.payload) else {
+                    continue;
+                };
+                let inner = match req {
+                    NodeRpcRequest::WithCookie { inner, .. } => *inner,
+                    other => other,
+                };
+                let resp = match inner {
+                    NodeRpcRequest::GetStealthOutputsSince { from_seq, .. } => {
+                        seen_bg.lock().unwrap().push(from_seq);
+                        NodeRpcResponse::StealthOutputsSince {
+                            outputs: Vec::new(),
+                            next_seq: from_seq,
+                            total_seq: from_seq,
+                            has_more: false,
+                        }
+                    }
+                    _ => NodeRpcResponse::Error("unexpected".to_owned()),
+                };
+                let _ = server.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+            }
+        });
+
+        let _lines = recent_activity_lines_with_seed(layout, &master, role, 10)
+            .expect("recent_activity_lines_with_seed");
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+
+        assert_eq!(
+            *seen_from_seqs.lock().unwrap(),
+            vec![77],
+            "activity stealth scan must resume from rotated account cursor (77), not genesis (0)"
         );
     }
 }

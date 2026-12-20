@@ -12,7 +12,7 @@ use xcr_sdk::ZeroizingPassphrase;
 use crate::state::{
     ActiveModal, AppState, PendingWalletAction, SecretInputBuf, sanitize_untrusted_text,
 };
-use crate::worker::{ActionJob, ActionTx, TelemetrySender, WorkerCmd};
+use crate::worker::{ActionJob, ActionJobKind, ActionTx, TelemetrySender, WorkerCmd};
 
 fn watch_only_blocked_modal(action_label: &str) -> ActiveModal {
     ActiveModal::Message {
@@ -33,15 +33,20 @@ fn watch_only_blocked_modal(action_label: &str) -> ActiveModal {
     }
 }
 
-/// Dispatches an async [`ActionJob`] onto the dedicated 16 MiB background worker thread and
-/// opens a non-blocking [`ActiveModal::Working`] card so the TUI render loop never stalls.
+/// Dispatches an async [`ActionJobKind`] (tagged with `app.session_epoch`) onto the dedicated
+/// 16 MiB background worker thread and opens a non-blocking [`ActiveModal::Working`] card so the
+/// TUI render loop never stalls.
 pub(crate) fn enqueue_working_job(
     app: &mut AppState,
     action_tx: &ActionTx,
     title: &str,
     detail: &str,
-    job: ActionJob,
+    kind: ActionJobKind,
 ) {
+    let job = ActionJob {
+        session_epoch: app.session_epoch,
+        kind,
+    };
     if action_tx.submit(job) {
         app.modal = Some(ActiveModal::Working {
             title: title.to_owned(),
@@ -267,6 +272,25 @@ fn trigger_action_code(
                 action_tx,
             );
         }
+        (AppTab::Wallet, "t") => {
+            if wallet_ops::is_active_profile_watch_only(layout) {
+                app.modal = Some(watch_only_blocked_modal("TOFU Handle Pins"));
+                return;
+            }
+            require_unlocked_or_prompt(
+                PendingWalletAction::ApproveHandlePin,
+                app,
+                layout,
+                cmd_tx,
+                action_tx,
+            );
+        }
+        (AppTab::Wallet, "d") => {
+            app.modal = Some(ActiveModal::PairChoose {
+                has_unlocked: app.is_unlocked()
+                    && !wallet_ops::is_active_profile_watch_only(layout),
+            });
+        }
         (AppTab::Wallet, "u") => {
             if wallet_ops::is_active_profile_watch_only(layout) {
                 app.modal = Some(ActiveModal::Message {
@@ -306,7 +330,10 @@ fn trigger_action_code(
                 action_tx,
                 "Starting Miner & Node",
                 "Launching detached background mesh peer…",
-                ActionJob::StartNode { exe },
+                ActionJobKind::StartNode {
+                    layout: layout.clone(),
+                    exe,
+                },
             );
         }
         (AppTab::Node, "2") => {
@@ -315,7 +342,9 @@ fn trigger_action_code(
                 action_tx,
                 "Stopping Miner & Node",
                 "Sending graceful WAL-flush shutdown to local background node…",
-                ActionJob::StopNode,
+                ActionJobKind::StopNode {
+                    layout: layout.clone(),
+                },
             );
         }
         (AppTab::Node, "3") => {
@@ -386,7 +415,7 @@ pub(crate) fn execute_wallet_action(
                 action_tx,
                 "Receive Credits",
                 "Deriving @handle, compact stealth ID & payable address…",
-                ActionJob::Receive {
+                ActionJobKind::Receive {
                     layout: layout.clone(),
                     is_watch_only,
                     seed,
@@ -418,7 +447,7 @@ pub(crate) fn execute_wallet_action(
                 action_tx,
                 "Miner Rewards Target",
                 "Saving reward public key for your local miner/node…",
-                ActionJob::PayThisWallet {
+                ActionJobKind::PayThisWallet {
                     layout: layout.clone(),
                     pin,
                 },
@@ -447,7 +476,7 @@ pub(crate) fn execute_wallet_action(
                 action_tx,
                 title,
                 detail,
-                ActionJob::History {
+                ActionJobKind::History {
                     layout: layout.clone(),
                     is_watch_only,
                     seed,
@@ -478,7 +507,7 @@ pub(crate) fn execute_wallet_action(
                 action_tx,
                 "Sweep Node Wallet",
                 "Checking node.wallet balance & transferring available funds…",
-                ActionJob::SweepNodeWallet {
+                ActionJobKind::SweepNodeWallet {
                     layout: layout.clone(),
                     pin: session.pin.clone(),
                 },
@@ -524,6 +553,25 @@ pub(crate) fn execute_wallet_action(
                 error: None,
             });
         }
+        PendingWalletAction::ApproveHandlePin => {
+            if is_watch_only {
+                app.modal = Some(watch_only_blocked_modal("TOFU Handle Pins"));
+                return;
+            }
+            let Some(session) = app.session.as_ref() else {
+                return;
+            };
+            enqueue_working_job(
+                app,
+                action_tx,
+                "Loading TOFU Handle Pins",
+                "Reading recorded @handle.xcr pins on 16 MiB worker…",
+                ActionJobKind::LoadHandlePins {
+                    layout: layout.clone(),
+                    pin: session.pin.clone(),
+                },
+            );
+        }
     }
 }
 
@@ -546,8 +594,15 @@ pub(crate) fn receive_lines(info: &ReceiveInfo) -> Vec<DialogLine> {
         lines.push(DialogLine::Code(sanitize_untrusted_text(short_code)));
         lines.push(DialogLine::Blank);
     }
+    if let Some(shielded) = &info.shielded {
+        lines.push(DialogLine::Muted(
+            "Shielded pool address (Mainnet private-by-default receive ID):".to_owned(),
+        ));
+        lines.push(DialogLine::Address(sanitize_untrusted_text(shielded)));
+        lines.push(DialogLine::Blank);
+    }
     lines.push(DialogLine::Muted(
-        "Payable address (first & last 4-char groups highlighted):".to_owned(),
+        "Public Account address (first & last 4-char groups highlighted):".to_owned(),
     ));
     lines.push(DialogLine::Address(sanitize_untrusted_text(&info.address)));
     if info.short_code.is_none()
@@ -582,6 +637,7 @@ mod tests {
         let huge_uri = format!("address/private:{}", "ab".repeat(1200));
         let info = ReceiveInfo {
             address: "address:1234abcd5678ef90".to_owned(),
+            shielded: Some("address/shielded:deadbeef1234".to_owned()),
             stealth: Some(huge_uri.clone()),
             short_code: Some("xcrsid1_ssh_compact_code".to_owned()),
             handle: Some("@sam.xcr (pending auto-claim)".to_owned()),
@@ -594,6 +650,10 @@ mod tests {
         assert!(lines.iter().any(|l| matches!(
             l,
             DialogLine::Code(s) if s == "xcrsid1_ssh_compact_code"
+        )));
+        assert!(lines.iter().any(|l| matches!(
+            l,
+            DialogLine::Address(s) if s == "address/shielded:deadbeef1234"
         )));
         assert!(!lines.iter().any(|l| matches!(
             l,
@@ -633,7 +693,10 @@ mod tests {
 
         assert!(!app.is_unlocked());
         assert!(app.needs_sensitive_wipe);
-        assert!(matches!(rx.try_recv(), Some(WorkerCmd::ResetWallet(None))));
+        assert!(matches!(
+            rx.try_recv(),
+            Some(WorkerCmd::ResetWallet { wallet: None, .. })
+        ));
 
         action_tx.request_stop();
         assert!(action_guard.wait_and_join_bounded(Duration::from_millis(250)));

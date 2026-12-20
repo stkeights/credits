@@ -25,6 +25,7 @@ const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
 const CP_UTF8: u32 = 65001;
 
 const WAIT_OBJECT_0: u32 = 0x0000_0000;
+const WAIT_TIMEOUT: u32 = 0x0000_0102;
 const KEY_EVENT: u16 = 0x0001;
 const WINDOW_BUFFER_SIZE_EVENT: u16 = 0x0004;
 
@@ -35,6 +36,7 @@ const LEFT_CTRL_PRESSED: u32 = 0x0008;
 
 const PROCESS_TERMINATE: u32 = 0x0001;
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+const SYNCHRONIZE: u32 = 0x0010_0000;
 const STILL_ACTIVE: u32 = 259;
 
 const CTRL_C_EVENT: u32 = 0;
@@ -160,10 +162,10 @@ struct InitialConsole {
 
 static INITIAL_CONSOLE: OnceLock<InitialConsole> = OnceLock::new();
 
-/// Captures the untouched Windows console code pages and stdout mode BEFORE `init_console()`
-/// mutates them to UTF-8 + virtual terminal processing.
-pub(crate) fn snapshot_initial_console() {
-    let _ = INITIAL_CONSOLE.get_or_init(|| {
+/// Captures and returns the untouched Windows console code pages and stdout mode BEFORE
+/// `init_console()` mutates them to UTF-8 + virtual terminal processing (zero `.expect()`).
+fn initial_console() -> InitialConsole {
+    *INITIAL_CONSOLE.get_or_init(|| {
         // SAFETY: Read-only queries of process console code pages and stdout mode.
         unsafe {
             let orig_out_cp = GetConsoleOutputCP();
@@ -179,7 +181,12 @@ pub(crate) fn snapshot_initial_console() {
                 orig_out_mode,
             }
         }
-    });
+    })
+}
+
+/// Snapshots the initial Windows console code pages and stdout mode once per process.
+pub(crate) fn snapshot_initial_console() {
+    let _ = initial_console();
 }
 
 /// Atomic saved console state for `SetConsoleCtrlHandler` (`0 = idle`, `1 = updating`, `2 = active`).
@@ -351,7 +358,7 @@ impl Drop for HandleGuard {
 }
 
 pub(crate) fn enable_vt_and_utf8() {
-    snapshot_initial_console();
+    let _ = initial_console();
     // SAFETY: Standard Win32 console calls on process stdout handle; invalid handles are skipped.
     unsafe {
         let _ = SetConsoleOutputCP(CP_UTF8);
@@ -359,11 +366,13 @@ pub(crate) fn enable_vt_and_utf8() {
         let handle = GetStdHandle(STD_OUTPUT_HANDLE);
         if handle != 0 && handle != -1 {
             let mut mode: u32 = 0;
-            if GetConsoleMode(handle, &raw mut mode) != 0 {
-                let _ = SetConsoleMode(
+            if GetConsoleMode(handle, &raw mut mode) != 0
+                && SetConsoleMode(
                     handle,
                     mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING,
-                );
+                ) == 0
+            {
+                let _ = SetConsoleMode(handle, mode | ENABLE_PROCESSED_OUTPUT);
             }
         }
     }
@@ -388,8 +397,7 @@ pub(crate) fn query_size() -> Option<(usize, usize)> {
 }
 
 pub(crate) fn enter_raw_mode() -> Option<SavedConsole> {
-    snapshot_initial_console();
-    let initial = *INITIAL_CONSOLE.get().expect("initialized above");
+    let initial = initial_console();
     // SAFETY: Queries and updates console modes on valid standard handles, preserving the
     // original pre-init modes and code pages so `restore_raw_mode` and `CtrlHandlerGuard` restore them.
     unsafe {
@@ -398,16 +406,21 @@ pub(crate) fn enter_raw_mode() -> Option<SavedConsole> {
             return None;
         }
         let stdout_handle = GetStdHandle(STD_OUTPUT_HANDLE);
+        if stdout_handle == 0 || stdout_handle == -1 {
+            return None;
+        }
         let mut in_mode: u32 = 0;
-        let orig_in_mode = (GetConsoleMode(stdin_handle, &raw mut in_mode) != 0).then_some(in_mode);
+        if GetConsoleMode(stdin_handle, &raw mut in_mode) == 0 {
+            return None;
+        }
+        let orig_in_mode = Some(in_mode);
         let mut out_mode: u32 = 0;
-        let current_out_mode = (stdout_handle != 0
-            && stdout_handle != -1
-            && GetConsoleMode(stdout_handle, &raw mut out_mode) != 0)
-            .then_some(out_mode);
-        let orig_out_mode = initial.orig_out_mode.or(current_out_mode);
+        if GetConsoleMode(stdout_handle, &raw mut out_mode) == 0 {
+            return None;
+        }
+        let orig_out_mode = initial.orig_out_mode.or(Some(out_mode));
 
-        let ctrl_guard = CtrlHandlerGuard::install(
+        let mut ctrl_guard = CtrlHandlerGuard::install(
             stdin_handle,
             orig_in_mode,
             stdout_handle,
@@ -417,21 +430,23 @@ pub(crate) fn enter_raw_mode() -> Option<SavedConsole> {
             true,
         );
 
-        if let Some(orig_in) = orig_in_mode {
-            let raw_in = (orig_in
-                & !(ENABLE_LINE_INPUT
-                    | ENABLE_ECHO_INPUT
-                    | ENABLE_PROCESSED_INPUT
-                    | ENABLE_QUICK_EDIT_MODE))
-                | ENABLE_WINDOW_INPUT
-                | ENABLE_EXTENDED_FLAGS;
-            let _ = SetConsoleMode(stdin_handle, raw_in);
+        let raw_in = (in_mode
+            & !(ENABLE_LINE_INPUT
+                | ENABLE_ECHO_INPUT
+                | ENABLE_PROCESSED_INPUT
+                | ENABLE_QUICK_EDIT_MODE))
+            | ENABLE_WINDOW_INPUT
+            | ENABLE_EXTENDED_FLAGS;
+        if SetConsoleMode(stdin_handle, raw_in) == 0 {
+            ctrl_guard.uninstall();
+            return None;
         }
-        if let Some(cur_out) = current_out_mode {
-            let _ = SetConsoleMode(
-                stdout_handle,
-                cur_out | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING,
-            );
+        if SetConsoleMode(
+            stdout_handle,
+            out_mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+        ) == 0
+        {
+            let _ = SetConsoleMode(stdout_handle, out_mode | ENABLE_PROCESSED_OUTPUT);
         }
         Some(SavedConsole {
             stdin_handle,
@@ -448,7 +463,10 @@ pub(crate) fn enter_raw_mode() -> Option<SavedConsole> {
 pub(crate) fn restore_raw_mode(mut saved: SavedConsole) {
     // SAFETY: Restores the exact pre-init modes and console code pages.
     unsafe {
-        if let Some(mode) = saved.orig_in_mode {
+        if let Some(mode) = saved.orig_in_mode
+            && saved.stdin_handle != 0
+            && saved.stdin_handle != -1
+        {
             let _ = SetConsoleMode(saved.stdin_handle, mode);
         }
         if let Some(mode) = saved.orig_out_mode
@@ -473,6 +491,9 @@ pub(crate) fn poll_console_events(
     high_surrogate: &mut Option<u16>,
     queue: &mut VecDeque<Event>,
 ) {
+    if stdin_handle == 0 || stdin_handle == -1 {
+        return;
+    }
     struct WipeInputRecords([InputRecord; 32]);
     impl Drop for WipeInputRecords {
         fn drop(&mut self) {
@@ -658,16 +679,17 @@ fn decode_record(rec: &InputRecord, high_surrogate: &mut Option<u16>, queue: &mu
     }
 }
 
-/// Reads a single line directly from the Windows stdin handle via `ReadFile` byte-by-byte without
-/// Rust's `StdinLock` `BufReader` buffering.
-pub(crate) fn read_stdin_line() -> Option<Vec<u8>> {
+/// Reads a single line directly from the Windows stdin handle via `ReadFile` byte-by-byte into a
+/// fixed pre-allocated zeroizing buffer (never reallocating and rejecting overflow, `18 M-02`).
+pub(crate) fn read_stdin_line(max_bytes: usize) -> Option<Vec<u8>> {
     // SAFETY: Queries standard input handle and reads byte-by-byte until newline or EOF.
     let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
     if handle == 0 || handle == -1 {
         return None;
     }
-    let mut raw = Vec::with_capacity(64);
+    let mut raw = crate::SecretLineBuf::with_fixed_capacity(max_bytes);
     let mut byte = 0u8;
+    let mut overflowed = false;
     loop {
         let mut read_bytes: u32 = 0;
         let ok = unsafe {
@@ -681,28 +703,35 @@ pub(crate) fn read_stdin_line() -> Option<Vec<u8>> {
         };
         if !ok {
             xcr_secrets::zeroize_bytes(core::slice::from_mut(&mut byte));
-            xcr_secrets::wipe_vec(&mut raw);
             return None;
         }
         if read_bytes == 0 {
             xcr_secrets::zeroize_bytes(core::slice::from_mut(&mut byte));
-            if raw.is_empty() {
+            if overflowed || raw.is_empty() {
                 return None;
             }
-            return Some(raw);
+            return Some(raw.into_vec());
         }
         let b = byte;
         xcr_secrets::zeroize_bytes(core::slice::from_mut(&mut byte));
-        raw.push(b);
-        if b == b'\n' || raw.len() >= 16 * 1024 {
-            return Some(raw);
+        if b == b'\n' {
+            if overflowed {
+                return None;
+            }
+            let _ = raw.try_push(b);
+            return Some(raw.into_vec());
+        }
+        if overflowed {
+            continue;
+        }
+        if !raw.try_push(b) {
+            overflowed = true;
         }
     }
 }
 
-pub(crate) fn read_no_echo_line() -> Option<Vec<u8>> {
-    snapshot_initial_console();
-    let initial = *INITIAL_CONSOLE.get().expect("initialized above");
+pub(crate) fn read_no_echo_line(max_bytes: usize) -> Option<Vec<u8>> {
+    let initial = initial_console();
 
     struct EchoGuard {
         handle: isize,
@@ -752,11 +781,13 @@ pub(crate) fn read_no_echo_line() -> Option<Vec<u8>> {
         }
     };
 
-    // Read directly via `ReadConsoleW` into a wiped stack buffer (avoiding `StdinLock`'s BufReader).
-    let mut raw = Vec::with_capacity(64);
+    // Read directly via `ReadConsoleW` into a fixed pre-allocated zeroizing buffer (avoiding
+    // `StdinLock`'s BufReader and preventing realloc heap leaks, `18 M-02`).
+    let mut raw = crate::SecretLineBuf::with_fixed_capacity(max_bytes);
     let mut wbuf = [0u16; 256];
     let mut pending_hi: Option<u16> = None;
     let mut utf8_tmp = [0u8; 4];
+    let mut overflowed = false;
 
     loop {
         let mut chars_read: u32 = 0;
@@ -774,18 +805,25 @@ pub(crate) fn read_no_echo_line() -> Option<Vec<u8>> {
             xcr_secrets::zeroize_slice(&mut wbuf);
             xcr_secrets::zeroize_bytes(&mut utf8_tmp);
             wipe_option_u16(&mut pending_hi);
-            if raw.is_empty() {
+            // Fail closed on Win32 error or Ctrl-C / shutdown interruption so a partial or
+            // cancelled secret read is never returned as valid input.
+            if !ok || crate::shutdown_requested() || overflowed || raw.is_empty() {
                 return None;
             }
-            return Some(raw);
+            return Some(raw.into_vec());
         }
         let n = (chars_read as usize).min(wbuf.len());
         let mut saw_newline = false;
         for &unit in &wbuf[..n] {
             if unit == u16::from(b'\n') {
-                raw.push(b'\n');
+                if !overflowed {
+                    let _ = raw.try_push(b'\n');
+                }
                 saw_newline = true;
                 break;
+            }
+            if overflowed {
+                continue;
             }
             if (0xD800..=0xDBFF).contains(&unit) {
                 pending_hi = Some(unit);
@@ -796,46 +834,75 @@ pub(crate) fn read_no_echo_line() -> Option<Vec<u8>> {
                     && let Some(Ok(ch)) = char::decode_utf16([hi, unit]).next()
                 {
                     let encoded = ch.encode_utf8(&mut utf8_tmp);
-                    raw.extend_from_slice(encoded.as_bytes());
+                    if !raw.try_extend(encoded.as_bytes()) {
+                        overflowed = true;
+                    }
                 }
             } else {
                 wipe_option_u16(&mut pending_hi);
                 if let Some(ch) = char::from_u32(u32::from(unit)) {
                     let encoded = ch.encode_utf8(&mut utf8_tmp);
-                    raw.extend_from_slice(encoded.as_bytes());
+                    if !raw.try_extend(encoded.as_bytes()) {
+                        overflowed = true;
+                    }
                 }
             }
         }
         xcr_secrets::zeroize_bytes(&mut utf8_tmp);
         xcr_secrets::zeroize_slice(&mut wbuf[..n]);
-        if saw_newline || raw.len() >= 16 * 1024 {
+        if saw_newline {
             wipe_option_u16(&mut pending_hi);
-            return Some(raw);
+            if overflowed {
+                return None;
+            }
+            return Some(raw.into_vec());
         }
     }
 }
 
+/// Checks whether the open process handle `h` is still alive (`18 M-04`).
+/// Prefers `WaitForSingleObject(h, 0) == WAIT_TIMEOUT` when `SYNCHRONIZE` is granted so a process
+/// exiting with code `259` (`STILL_ACTIVE`) is never misclassified as running.
+unsafe fn handle_is_running(h: isize, has_synchronize: bool) -> bool {
+    if has_synchronize {
+        return unsafe { WaitForSingleObject(h, 0) == WAIT_TIMEOUT };
+    }
+    let mut exit_code: u32 = 0;
+    unsafe { GetExitCodeProcess(h, &raw mut exit_code) != 0 && exit_code == STILL_ACTIVE }
+}
+
+unsafe fn query_image_base_name(h: isize) -> Option<String> {
+    let mut buf = [0u16; 1024];
+    let mut cap = buf.len() as u32;
+    if unsafe { QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &raw mut cap) } == 0 || cap == 0
+    {
+        return None;
+    }
+    let used = (cap as usize).min(buf.len());
+    let full = String::from_utf16_lossy(&buf[..used]);
+    let base = full.rsplit(['/', '\\']).next().unwrap_or(&full).trim();
+    (!base.is_empty()).then(|| base.to_owned())
+}
+
 pub(crate) fn process_image_name(pid: u32) -> Option<String> {
-    // SAFETY: Opens `pid` with `PROCESS_QUERY_LIMITED_INFORMATION`, verifies `STILL_ACTIVE`,
+    // SAFETY: Opens `pid` with `PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE` (falling back to
+    // `PROCESS_QUERY_LIMITED_INFORMATION`), verifies liveness via `WaitForSingleObject(h, 0)`,
     // queries the UTF-16 executable path into stack buffer `buf`, and closes `h` via `HandleGuard`.
     unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if h == 0 {
-            return None;
+        let mut has_sync = true;
+        let mut h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid);
+        if h == 0 || h == -1 {
+            has_sync = false;
+            h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h == 0 || h == -1 {
+                return None;
+            }
         }
         let _guard = HandleGuard(h);
-        let mut exit_code: u32 = 0;
-        if GetExitCodeProcess(h, &raw mut exit_code) == 0 || exit_code != STILL_ACTIVE {
+        if !handle_is_running(h, has_sync) {
             return None;
         }
-        let mut buf = [0u16; 1024];
-        let mut cap = buf.len() as u32;
-        if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &raw mut cap) == 0 || cap == 0 {
-            return None;
-        }
-        let full = String::from_utf16_lossy(&buf[..cap as usize]);
-        let base = full.rsplit(['/', '\\']).next().unwrap_or(&full).trim();
-        (!base.is_empty()).then(|| base.to_owned())
+        query_image_base_name(h)
     }
 }
 
@@ -859,10 +926,112 @@ pub(crate) fn terminate_process(pid: u32) -> bool {
     // SAFETY: Opens `pid` with `PROCESS_TERMINATE`, requests termination, and closes `h`.
     unsafe {
         let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
-        if h == 0 {
+        if h == 0 || h == -1 {
             return false;
         }
         let _guard = HandleGuard(h);
         TerminateProcess(h, 0) != 0
+    }
+}
+
+/// Atomically opens `pid` on a single handle with `PROCESS_QUERY_LIMITED_INFORMATION |
+/// PROCESS_TERMINATE | SYNCHRONIZE`, verifies liveness and executable image name on that exact
+/// handle (eliminating PID-reuse TOCTOU, `18 M-04`), and terminates only on a match.
+pub(crate) fn terminate_process_if_image_matches(pid: u32, expected_images: &[&str]) -> bool {
+    // SAFETY: Single `OpenProcess` handle verified via `WaitForSingleObject` +
+    // `QueryFullProcessImageNameW` before calling `TerminateProcess` on the exact same handle.
+    unsafe {
+        let h = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE,
+            0,
+            pid,
+        );
+        if h == 0 || h == -1 {
+            return false;
+        }
+        let _guard = HandleGuard(h);
+        if !handle_is_running(h, true) {
+            return false;
+        }
+        let Some(base) = query_image_base_name(h) else {
+            return false;
+        };
+        let lower = base.to_ascii_lowercase();
+        let matched = expected_images
+            .iter()
+            .any(|expected| lower == expected.to_ascii_lowercase());
+        if !matched {
+            return false;
+        }
+        TerminateProcess(h, 0) != 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poll_console_events_ignores_invalid_handles_safely() {
+        let mut hi = None;
+        let mut q = VecDeque::new();
+        poll_console_events(0, Duration::from_millis(1), &mut hi, &mut q);
+        poll_console_events(-1, Duration::from_millis(1), &mut hi, &mut q);
+        assert!(q.is_empty());
+        assert_eq!(hi, None);
+    }
+
+    #[test]
+    fn decode_record_handles_ctrl_c_arrows_and_utf16_surrogate_pairs() {
+        let mut hi = None;
+        let mut q = VecDeque::new();
+
+        // Ctrl-C via control state + 'C' virtual key:
+        let ctrl_c = InputRecord {
+            event_type: KEY_EVENT,
+            _pad: 0,
+            event: KeyEventRecord {
+                b_key_down: 1,
+                w_repeat_count: 1,
+                w_virtual_key_code: 0x43,
+                w_virtual_scan_code: 0,
+                u_char: 0,
+                dw_control_key_state: LEFT_CTRL_PRESSED,
+            },
+        };
+        decode_record(&ctrl_c, &mut hi, &mut q);
+        assert_eq!(q.pop_front(), Some(Event::Key(Key::CtrlC)));
+
+        // Surrogate pair for `🚀` (U+1F680 = 0xD83D 0xDE80):
+        let hi_rec = InputRecord {
+            event_type: KEY_EVENT,
+            _pad: 0,
+            event: KeyEventRecord {
+                b_key_down: 1,
+                w_repeat_count: 1,
+                w_virtual_key_code: 0,
+                w_virtual_scan_code: 0,
+                u_char: 0xD83D,
+                dw_control_key_state: 0,
+            },
+        };
+        let lo_rec = InputRecord {
+            event_type: KEY_EVENT,
+            _pad: 0,
+            event: KeyEventRecord {
+                b_key_down: 1,
+                w_repeat_count: 1,
+                w_virtual_key_code: 0,
+                w_virtual_scan_code: 0,
+                u_char: 0xDE80,
+                dw_control_key_state: 0,
+            },
+        };
+        decode_record(&hi_rec, &mut hi, &mut q);
+        assert!(q.is_empty());
+        assert_eq!(hi, Some(0xD83D));
+        decode_record(&lo_rec, &mut hi, &mut q);
+        assert_eq!(q.pop_front(), Some(Event::Key(Key::Char('🚀'))));
+        assert_eq!(hi, None);
     }
 }

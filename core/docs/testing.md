@@ -1,19 +1,20 @@
-# What this repository runs
+# What This Repository Runs
 
-The testing standard — claims ledger, wiring, network, attack, and long-horizon layers — lives with the protocol notes in [xcr-core `docs/TESTING.md`](https://github.com/xcr-org/.github/blob/main/docs/TESTING.md).
+The canonical Credits (`XCR`) five-layer testing standard (claims ledger, crate/wiring tests, network harness, attack/fuzzing, and long-horizon simulations) lives in [`.github/docs/TESTING.md`](https://github.com/xcr-org/.github/blob/main/docs/TESTING.md). Protocol and core verification suites (`xcr-claims`, `xcr-testnet`, `xcr-sim`, `xcr-differential`) run in the `xcr-protocol` and `xcr-core` repositories.
 
-GitHub Actions reads workflows only from `.github/workflows` at the root of this repository. The files under `core/.github` are not runs.
+GitHub Actions in `xcr-console` runs two workflows from `.github/workflows/`:
 
-`.github/workflows/protocol.yml` is layers 1 and 2 on every push to `main`: the claims ledger (`cargo test -p xcr-claims`), then the `core/` workspace except `xcr-testnet`, `xcr-sim`, and `xcr-bench-fuzz`. The protocol crates are the `protocol/` workspace. Wiring tests are the node and executor tests inside that `core/` run.
+| Workflow | Trigger | What it verifies |
+| :--- | :--- | :--- |
+| `.github/workflows/ci.yml` | Push (`main`, `release/**`), PR, manual | Toolchain alignment (`rust-toolchain.toml`), 40-hex `contrib/repro/xcr-core.rev` pin, public-IPv4 check, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` across Linux/Windows/macOS, and `cargo deny check` (`supply-chain` zero-third-party-deps job) |
+| `.github/workflows/build.yml` | Tags `v*`, manual | Mainnet readiness gate (`OFFICIAL_RELEASE_AUTHORITY_KEY_HEX` & `MAINNET_BTC_GENESIS_CHECKPOINT`), cross-OS workspace tests, deterministic release builds (`linux-x86_64`, `linux-aarch64`, `macos-arm64`, `windows-x86_64`), live `self-check` / `release-suite` / `genesis-status` verification, SHA-256 checksums, `credits-archives.manifest.unsigned`, and SLSA provenance attestation |
 
-Layers 3–5 run from `.github/workflows/nightly.yml` (16:00 UTC daily, which is 02:00 Australia/Brisbane on the following calendar day, and on demand):
+## Local Verification
 
-| Layer | Every push to `main` | Nightly | Before a release |
-| :--- | :---: | :---: | :---: |
-| 1. Claims ledger | Yes, `protocol.yml` | Not scheduled | Yes, the same job |
-| 2. Crate tests and wiring | Yes, `protocol.yml` | Not scheduled | Yes, the same job |
-| 3. Network tests | | Yes, `nightly.yml` | Yes, `nightly.yml`; chaos soak manual |
-| 4. Attack tests and fuzzing | | Yes, `nightly.yml` | Yes, `nightly.yml`; chaos soak manual |
-| 5. Long-horizon simulations | | Yes, `nightly.yml` | Yes, `nightly.yml` |
+```sh
+cargo fmt --all -- --check
+cargo clippy --offline --workspace --all-targets -- -D warnings
+cargo test --offline --workspace
+```
 
-Job `network` is the launch set (`cargo test -p xcr-testnet --test network -- --test-threads=1`, without `--ignored`). Job `differential` is `cargo test` in `core/tools/differential` (that workspace uses crates.io). Job `sim` is `cargo test -p xcr-sim`. The chaos soak stays manual (`.github/workflows/chaos-launch-soak.yml`). A `v*` tag builds the console (`.github/workflows/build.yml`).
+For local cross-repo iteration against sibling `../xcr-protocol` and `../xcr-core` checkouts, configure `.cargo/local-patch.toml` (gitignored, automatically included by `.cargo/config.toml`).

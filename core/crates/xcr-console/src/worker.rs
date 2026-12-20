@@ -9,7 +9,9 @@
 //!   `SLH-DSA-256s` rotation, `FORS-SHAKE256` escape-key recovery, stateless guardian, and
 //!   node start/stop work off the main TUI render thread.
 
+use std::any::Any;
 use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -23,8 +25,9 @@ use xcr_console_ui::{
     AccountSignatureScheme, DialogLine, GuardianDisplayStatus, WalletSecurityStatus,
 };
 use xcr_console_wallet::{
-    self as wallet_ops, BackupVerification, GuardianStatus, GuardianStatusSummary, NewWallet,
-    ReceiveInfo, SignatureScheme, SlotRole, ZeroizingSeed,
+    self as wallet_ops, ApprovedDevicePairing, BackupVerification, DevicePairingReceiver,
+    GuardianStatus, GuardianStatusSummary, NewWallet, ReceiveInfo, SignatureScheme, SlotRole,
+    ZeroizingSeed,
 };
 use xcr_sdk::ZeroizingPassphrase;
 use xcr_types::Address;
@@ -34,7 +37,7 @@ use crate::actions::receive_lines;
 use crate::modals::payment_result_modal;
 use crate::state::{
     ActiveModal, PASSIVE_SCAN_BASE_INTERVAL, PassivePollScheduler, PendingWalletAction,
-    TrackedWallet, poll_passive_stealth_once, sanitize_untrusted_text,
+    TrackedWallet, poll_passive_stealth_once, sanitize_untrusted_text, wipe_string,
 };
 
 /// Maximum wait slice inside `Condvar::wait_timeout` so OS termination signals (`SIGTERM` /
@@ -127,7 +130,10 @@ impl StopSignal {
 pub(crate) enum WorkerCmd {
     Refresh,
     RefreshSecurity,
-    ResetWallet(Option<TrackedWallet>),
+    ResetWallet {
+        session_epoch: u64,
+        wallet: Option<TrackedWallet>,
+    },
     Stop,
 }
 
@@ -236,6 +242,7 @@ pub(crate) struct SharedDashboardState {
     pub(crate) auto_cutover_armed: bool,
     pub(crate) cutover_testnet_daemon: bool,
     pub(crate) security_revision: u64,
+    pub(crate) wallet_session_epoch: u64,
 }
 
 impl SharedDashboardState {
@@ -246,6 +253,7 @@ impl SharedDashboardState {
             auto_cutover_armed,
             cutover_testnet_daemon: false,
             security_revision: 0,
+            wallet_session_epoch: 0,
         }
     }
 }
@@ -256,6 +264,7 @@ pub(crate) struct RenderTelemetry {
     pub(crate) wallet_security: WalletSecurityStatus,
     pub(crate) auto_cutover_armed: bool,
     pub(crate) security_revision: u64,
+    pub(crate) wallet_session_epoch: u64,
 }
 
 /// Converts a protocol [`SignatureScheme`] into the UI [`AccountSignatureScheme`] badge.
@@ -390,18 +399,26 @@ impl WorkerDone {
         }
         true
     }
+
+    #[cfg(test)]
+    fn is_finished(&self) -> bool {
+        *self.finished.lock().unwrap_or_else(|p| p.into_inner())
+    }
 }
 
-/// Handle owning a background worker thread with bounded `Condvar`-woken shutdown (`[S5-H2]`).
+/// Handle owning a background worker thread with bounded `Condvar`-woken shutdown (`[S5-H2]`)
+/// and RAII `Drop` cleanup so worker threads never leak detached on early exit or test drop.
 pub(crate) struct BoundedWorkerGuard {
     done: Arc<WorkerDone>,
+    stop: Option<StopSignal>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl BoundedWorkerGuard {
-    fn new(done: Arc<WorkerDone>, thread: JoinHandle<()>) -> Self {
+    fn new(done: Arc<WorkerDone>, stop: Option<StopSignal>, thread: JoinHandle<()>) -> Self {
         Self {
             done,
+            stop,
             thread: Some(thread),
         }
     }
@@ -417,6 +434,90 @@ impl BoundedWorkerGuard {
     }
 }
 
+impl Drop for BoundedWorkerGuard {
+    fn drop(&mut self) {
+        if let Some(ref stop) = self.stop {
+            stop.request_stop();
+        }
+        if self.thread.is_some() {
+            let _ = self.wait_and_join_bounded(BOUNDED_SHUTDOWN_WAIT);
+        }
+    }
+}
+
+/// Sanitizes an arbitrary `catch_unwind` panic payload into a single-line terminal-safe diagnostic.
+fn sanitize_panic_payload(payload: Box<dyn Any + Send>) -> String {
+    let raw = if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unexpected internal error".to_owned()
+    };
+    let clean = sanitize_untrusted_text(&raw);
+    if clean.is_empty() {
+        "unexpected internal error".to_owned()
+    } else {
+        clean
+    }
+}
+
+/// RAII handle owning the 16 MiB background telemetry + passive stealth/guardian worker.
+///
+/// Dropping [`TelemetryWorker`] signals stop, wakes the `Condvar` immediately, and joins the
+/// worker thread within [`BOUNDED_SHUTDOWN_WAIT`] so background threads never leak.
+pub(crate) struct TelemetryWorker {
+    tx: TelemetrySender,
+    guard: BoundedWorkerGuard,
+}
+
+impl TelemetryWorker {
+    /// Spawns the 16 MiB background telemetry worker bound to `stop`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn(
+        base_layout: Layout,
+        initial_watch_addr: Option<Address>,
+        shared: Arc<Mutex<SharedDashboardState>>,
+        shared_layout: Arc<Mutex<Layout>>,
+        stop: StopSignal,
+        poll_interval: Duration,
+    ) -> std::io::Result<Self> {
+        let (tx, rx) = telemetry_channel(stop.clone());
+        let guard = spawn_telemetry_worker(
+            base_layout,
+            initial_watch_addr,
+            shared,
+            shared_layout,
+            rx,
+            stop,
+            poll_interval,
+        )?;
+        Ok(Self { tx, guard })
+    }
+
+    pub(crate) fn tx(&self) -> &TelemetrySender {
+        &self.tx
+    }
+
+    /// Explicitly stops and waits up to `max_wait` for clean thread join.
+    pub(crate) fn shutdown_bounded(&mut self, max_wait: Duration) -> bool {
+        self.tx.request_stop();
+        self.guard.wait_and_join_bounded(max_wait)
+    }
+
+    #[cfg(test)]
+    fn done_flag(&self) -> Arc<WorkerDone> {
+        Arc::clone(&self.guard.done)
+    }
+}
+
+impl Drop for TelemetryWorker {
+    fn drop(&mut self) {
+        self.tx.request_stop();
+        let _ = self.guard.wait_and_join_bounded(BOUNDED_SHUTDOWN_WAIT);
+    }
+}
+
 /// Spawns the 16 MiB background telemetry + zero-Argon2id passive stealth/guardian worker.
 pub(crate) fn spawn_telemetry_worker(
     base_layout: Layout,
@@ -429,22 +530,152 @@ pub(crate) fn spawn_telemetry_worker(
 ) -> std::io::Result<BoundedWorkerGuard> {
     let done = WorkerDone::new();
     let done_bg = Arc::clone(&done);
+    let stop_guard = stop.clone();
     let thread = std::thread::Builder::new()
         .name("xcr-console-telemetry".to_owned())
         .stack_size(CONSOLE_WORKER_STACK_BYTES)
         .spawn(move || {
-            run_telemetry_loop(
-                base_layout,
-                initial_watch_addr,
-                shared,
-                shared_layout,
-                cmd_rx,
-                stop,
-                poll_interval,
-            );
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                run_telemetry_loop(
+                    base_layout,
+                    initial_watch_addr,
+                    shared,
+                    shared_layout,
+                    cmd_rx,
+                    stop,
+                    poll_interval,
+                );
+            }));
             done_bg.mark_finished();
         })?;
-    Ok(BoundedWorkerGuard::new(done, thread))
+    Ok(BoundedWorkerGuard::new(done, Some(stop_guard), thread))
+}
+
+struct TelemetryLoopState {
+    worker_layout: Layout,
+    tracked_wallet: Option<TrackedWallet>,
+    wallet_session_epoch: u64,
+    passive_scheduler: PassivePollScheduler,
+    security_dirty: bool,
+    last_security_poll: Option<Instant>,
+    cached_security: WalletSecurityStatus,
+    pool_dirty: bool,
+    last_pool_poll: Option<Instant>,
+    cached_shielded_bits: u128,
+    cached_pending_stealth_bits: u128,
+}
+
+fn run_telemetry_tick(
+    state: &mut TelemetryLoopState,
+    shared: &Arc<Mutex<SharedDashboardState>>,
+    stop: &StopSignal,
+) {
+    if stop.is_stopped() {
+        return;
+    }
+    let now = Instant::now();
+
+    // 1. Passive stealth polling using ONLY cached `ZeroizingSeed` (zero Argon2id).
+    if let Some(ref mut tracked) = state.tracked_wallet
+        && let Some(Ok(scan)) = poll_passive_stealth_once(
+            &state.worker_layout,
+            tracked,
+            &mut state.passive_scheduler,
+            now,
+        )
+    {
+        state.cached_pending_stealth_bits = scan.pending_bits;
+        if scan.settled_bits > 0 || scan.scanned > 0 {
+            state.pool_dirty = true;
+        }
+    }
+    if stop.is_stopped() {
+        return;
+    }
+
+    // 1b. Incremental Mainnet shielded-pool (`pq_pool`) scan using ONLY cached `ZeroizingSeed`
+    //     and encrypted `.poolcache` (zero Argon2id) so private-by-default Mainnet users always
+    //     see their real combined balance in the TUI hero (never `0 XCR`).
+    let pool_due = state.pool_dirty
+        || state
+            .last_pool_poll
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= PASSIVE_SCAN_BASE_INTERVAL);
+    if pool_due {
+        if let Some(TrackedWallet::Unlocked { seed, role, .. }) = state.tracked_wallet.as_ref() {
+            if let Some(bits) =
+                wallet_ops::scan_shielded_pool_bits_with_seed(&state.worker_layout, seed, *role)
+            {
+                state.cached_shielded_bits = bits;
+            }
+        } else {
+            state.cached_shielded_bits = 0;
+            state.cached_pending_stealth_bits = 0;
+        }
+        state.pool_dirty = false;
+        state.last_pool_poll = Some(now);
+    }
+    if stop.is_stopped() {
+        return;
+    }
+
+    // 2. Refresh WalletSecurityStatus (SLH-DSA-256s scheme, rotated binding, Guardian status)
+    //    off the UI thread (zero Argon2id!).
+    let security_due = state.security_dirty
+        || state
+            .last_security_poll
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= PASSIVE_SCAN_BASE_INTERVAL);
+    let mut security_updated = false;
+    if security_due {
+        let prev_sec = {
+            let guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+            guard.wallet_security.clone()
+        };
+        state.cached_security = match state.tracked_wallet.as_ref() {
+            Some(TrackedWallet::Unlocked { seed, role, .. }) => {
+                poll_wallet_security_with_seed(&state.worker_layout, seed, *role, &prev_sec)
+            }
+            Some(TrackedWallet::WatchOnly { .. }) => WalletSecurityStatus {
+                signature_scheme: map_signature_scheme(wallet_ops::active_account_scheme(
+                    &state.worker_layout,
+                )),
+                ..WalletSecurityStatus::default()
+            },
+            None => WalletSecurityStatus::default(),
+        };
+        state.security_dirty = false;
+        state.last_security_poll = Some(now);
+        security_updated = true;
+    }
+    if stop.is_stopped() {
+        return;
+    }
+
+    // 3. Auto-cutover & Testnet daemon check + live telemetry snapshot (merging Shielded Pool
+    //    and Pending Stealth into `data.account` whenever unlocked on a matching local node).
+    let auto_cutover_armed = state.worker_layout.auto_cutover_to_mainnet();
+    let cutover_testnet_daemon =
+        xcr_console_node::detect_cutover_testnet_daemon(&state.worker_layout).is_some();
+    let tracked_addr = state.tracked_wallet.as_ref().map(TrackedWallet::address);
+    let mut data = fetch_snapshot(&state.worker_layout, tracked_addr);
+    if matches!(state.tracked_wallet, Some(TrackedWallet::Unlocked { .. }))
+        && data.network_name == state.worker_layout.network_name()
+    {
+        data.apply_private_balances(
+            state.cached_shielded_bits,
+            state.cached_pending_stealth_bits,
+        );
+    }
+    {
+        let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+        guard.snapshot.apply(data);
+        guard.auto_cutover_armed = auto_cutover_armed;
+        guard.cutover_testnet_daemon = cutover_testnet_daemon;
+        guard.wallet_session_epoch = state.wallet_session_epoch;
+        if security_updated {
+            guard.wallet_security = state.cached_security.clone();
+            guard.security_revision = guard.security_revision.saturating_add(1);
+        }
+    }
 }
 
 fn run_telemetry_loop(
@@ -463,143 +694,102 @@ fn run_telemetry_loop(
         *guard = worker_layout.clone();
     }
 
-    let mut tracked_wallet: Option<TrackedWallet> =
-        initial_watch_addr.map(|address| TrackedWallet::WatchOnly { address });
-    let mut passive_scheduler = PassivePollScheduler::new(Instant::now());
-    let mut security_dirty = true;
-    let mut last_security_poll: Option<Instant> = None;
-    let mut cached_security = WalletSecurityStatus::default();
+    let mut state = TelemetryLoopState {
+        worker_layout,
+        tracked_wallet: initial_watch_addr.map(|address| TrackedWallet::WatchOnly { address }),
+        wallet_session_epoch: 0,
+        passive_scheduler: PassivePollScheduler::new(Instant::now()),
+        security_dirty: true,
+        last_security_poll: None,
+        cached_security: WalletSecurityStatus::default(),
+        pool_dirty: true,
+        last_pool_poll: None,
+        cached_shielded_bits: 0,
+        cached_pending_stealth_bits: 0,
+    };
 
     loop {
         if stop.is_stopped() {
             break;
         }
-        let now = Instant::now();
 
-        // 1. Passive stealth polling using ONLY cached `ZeroizingSeed` (zero Argon2id).
-        if let Some(ref mut tracked) = tracked_wallet {
-            let _ = poll_passive_stealth_once(&worker_layout, tracked, &mut passive_scheduler, now);
-        }
-        if stop.is_stopped() {
-            break;
-        }
-
-        // 2. Refresh WalletSecurityStatus (SLH-DSA-256s scheme, rotated binding, Guardian status)
-        //    off the UI thread (zero Argon2id!).
-        let security_due = security_dirty
-            || last_security_poll.is_none_or(|prev| {
-                now.saturating_duration_since(prev) >= PASSIVE_SCAN_BASE_INTERVAL
-            });
-        let mut security_updated = false;
-        if security_due {
-            let prev_sec = {
-                let guard = shared.lock().unwrap_or_else(|p| p.into_inner());
-                guard.wallet_security.clone()
-            };
-            cached_security = match tracked_wallet.as_ref() {
-                Some(TrackedWallet::Unlocked { seed, role, .. }) => {
-                    poll_wallet_security_with_seed(&worker_layout, seed, *role, &prev_sec)
-                }
-                Some(TrackedWallet::WatchOnly { .. }) => WalletSecurityStatus {
-                    signature_scheme: map_signature_scheme(wallet_ops::active_account_scheme(
-                        &worker_layout,
-                    )),
-                    ..WalletSecurityStatus::default()
-                },
-                None => WalletSecurityStatus::default(),
-            };
-            security_dirty = false;
-            last_security_poll = Some(now);
-            security_updated = true;
-        }
-        if stop.is_stopped() {
-            break;
-        }
-
-        // 3. Auto-cutover & Testnet daemon check + live telemetry snapshot.
-        let auto_cutover_armed = worker_layout.auto_cutover_to_mainnet();
-        let cutover_testnet_daemon =
-            xcr_console_node::detect_cutover_testnet_daemon(&worker_layout).is_some();
-        let tracked_addr = tracked_wallet.as_ref().map(TrackedWallet::address);
-        let data = fetch_snapshot(&worker_layout, tracked_addr);
-        {
-            let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
-            guard.snapshot.apply(data);
-            guard.auto_cutover_armed = auto_cutover_armed;
-            guard.cutover_testnet_daemon = cutover_testnet_daemon;
-            if security_updated {
-                guard.wallet_security = cached_security.clone();
-                guard.security_revision = guard.security_revision.saturating_add(1);
-            }
-        }
+        // Catch any panic inside one telemetry tick so the worker stays alive without wedging TUI!
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            run_telemetry_tick(&mut state, &shared, &stop);
+        }));
 
         // 4. Sleep on Condvar; wakes in < 1ms on Refresh / ResetWallet / Stop / request_stop().
         if let Some(cmd) = cmd_rx.wait_cmd(poll_interval)
-            && !apply_telemetry_cmd(
-                cmd,
-                &mut tracked_wallet,
-                &mut passive_scheduler,
-                &mut security_dirty,
-                &shared,
-            )
+            && !apply_telemetry_cmd(cmd, &mut state, &shared)
         {
             break;
         }
         while let Some(extra) = cmd_rx.try_recv() {
-            if !apply_telemetry_cmd(
-                extra,
-                &mut tracked_wallet,
-                &mut passive_scheduler,
-                &mut security_dirty,
-                &shared,
-            ) {
-                drop(tracked_wallet);
+            if !apply_telemetry_cmd(extra, &mut state, &shared) {
+                drop(state.tracked_wallet);
                 return;
             }
         }
     }
 
     // Explicitly drop & zeroize any cached seed before returning.
-    drop(tracked_wallet);
+    drop(state.tracked_wallet);
 }
 
 fn apply_telemetry_cmd(
     cmd: WorkerCmd,
-    tracked_wallet: &mut Option<TrackedWallet>,
-    passive_scheduler: &mut PassivePollScheduler,
-    security_dirty: &mut bool,
+    state: &mut TelemetryLoopState,
     shared: &Arc<Mutex<SharedDashboardState>>,
 ) -> bool {
     match cmd {
         WorkerCmd::Stop => false,
         WorkerCmd::Refresh => {
-            passive_scheduler.reset_now(Instant::now());
-            *security_dirty = true;
+            state.passive_scheduler.reset_now(Instant::now());
+            state.security_dirty = true;
+            state.pool_dirty = true;
             true
         }
         WorkerCmd::RefreshSecurity => {
-            *security_dirty = true;
+            state.security_dirty = true;
             true
         }
-        WorkerCmd::ResetWallet(wallet_state) => {
-            let is_none = wallet_state.is_none();
-            *tracked_wallet = wallet_state;
-            passive_scheduler.reset_now(Instant::now());
-            *security_dirty = true;
+        WorkerCmd::ResetWallet {
+            session_epoch,
+            wallet,
+        } => {
+            state.tracked_wallet = wallet;
+            state.wallet_session_epoch = session_epoch;
+            state.passive_scheduler.reset_now(Instant::now());
+            state.security_dirty = true;
+            state.pool_dirty = true;
+            state.cached_shielded_bits = 0;
+            state.cached_pending_stealth_bits = 0;
             let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
             guard.snapshot.reset_wallet_tracking();
-            if is_none {
-                guard.wallet_security = WalletSecurityStatus::default();
-                guard.security_revision = guard.security_revision.saturating_add(1);
-            }
+            // Do NOT stamp `guard.wallet_session_epoch = session_epoch` until `run_telemetry_tick`
+            // publishes the refreshed snapshot + security atomically, preventing a narrow race
+            // window where the old `network_name` / `wallet_security` could appear under the new
+            // `session_epoch` right after a manual `SwitchNetwork` or profile switch.
+            guard.wallet_security = WalletSecurityStatus::default();
+            guard.security_revision = guard.security_revision.saturating_add(1);
             true
         }
     }
 }
 
+/// Monotonic session-epoch-tagged job executed on the dedicated 16 MiB background action worker.
+///
+/// Tagging every job with `session_epoch` ensures results from in-flight jobs started before a
+/// wallet lock, auto-lock, profile switch, or wallet reset are immediately discarded and zeroized
+/// rather than re-unlocking or polluting the newer session.
+pub(crate) struct ActionJob {
+    pub(crate) session_epoch: u64,
+    pub(crate) kind: ActionJobKind,
+}
+
 /// Blocking wallet, PQ cryptography, or node lifecycle job executed on the dedicated 16 MiB
 /// background action worker thread (`[S5-H2]`, `[S5-H5]`).
-pub(crate) enum ActionJob {
+pub(crate) enum ActionJobKind {
     Unlock {
         layout: Layout,
         pin: ZeroizingPassphrase,
@@ -648,6 +838,33 @@ pub(crate) enum ActionJob {
         recipient: String,
         amount: String,
         memo: ZeroizingPassphrase,
+        allow_public: bool,
+        direct_stealth: bool,
+    },
+    LoadHandlePins {
+        layout: Layout,
+        pin: ZeroizingPassphrase,
+    },
+    ApproveHandlePin {
+        layout: Layout,
+        pin: ZeroizingPassphrase,
+        handle: String,
+    },
+    PairApprove {
+        layout: Layout,
+        pin: ZeroizingPassphrase,
+        request_uri: String,
+        six_words: ZeroizingPassphrase,
+        full_seed: bool,
+    },
+    PairComplete {
+        layout: Layout,
+        receiver: Box<DevicePairingReceiver>,
+        bundle_uri: ZeroizingPassphrase,
+        confirm_words: ZeroizingPassphrase,
+        expected_sender: Option<String>,
+        desired_profile: Option<String>,
+        pin: ZeroizingPassphrase,
     },
     RotatePqKey {
         layout: Layout,
@@ -668,17 +885,99 @@ pub(crate) enum ActionJob {
         pin: ZeroizingPassphrase,
     },
     StartNode {
+        layout: Layout,
         exe: Result<PathBuf, String>,
     },
-    StopNode,
+    StopNode {
+        layout: Layout,
+    },
+    #[cfg(test)]
+    TestPanic(String),
 }
 
 /// Pre-unlocked wallet identity bundle returned from the 16 MiB background action worker.
 pub(crate) type UnlockedIdentity = (ZeroizingSeed, SlotRole, String, Address);
 
-/// Outcome returned from the 16 MiB background action worker over an `mpsc` channel back to the
-/// non-blocking main TUI render loop.
-pub(crate) enum ActionResult {
+/// Monotonic session-epoch-tagged outcome returned from the 16 MiB background action worker over
+/// an `mpsc` channel back to the non-blocking main TUI render loop.
+pub(crate) struct ActionResult {
+    pub(crate) session_epoch: u64,
+    pub(crate) kind: ActionResultKind,
+}
+
+impl ActionResult {
+    /// Returns `true` if this result carries sensitive cryptographic material, passphrases,
+    /// recovery words, pairing bundles, or unlocked wallet identities.
+    pub(crate) fn contains_secrets(&self) -> bool {
+        match &self.kind {
+            ActionResultKind::Unlocked { .. }
+            | ActionResultKind::WalletCreated { .. }
+            | ActionResultKind::WalletRestored { .. }
+            | ActionResultKind::BackupVerified { .. }
+            | ActionResultKind::PairApproved { .. }
+            | ActionResultKind::PairCompleted { .. }
+            | ActionResultKind::SecurityUpdated { .. } => true,
+            ActionResultKind::ModalReady { modal, .. } => modal.is_sensitive(),
+            ActionResultKind::HandlePinsLoaded { .. } => false,
+        }
+    }
+
+    /// Moves the payload out of this [`ActionResult`], leaving an empty non-secret placeholder
+    /// so [`Drop`] remains a safe no-op after the result has been accepted by the matching epoch.
+    pub(crate) fn take_kind(&mut self) -> ActionResultKind {
+        std::mem::replace(
+            &mut self.kind,
+            ActionResultKind::HandlePinsLoaded {
+                pins: Vec::new(),
+                error: None,
+            },
+        )
+    }
+
+    /// Explicitly volatile-zeroizes all secret buffers owned by this result (used when discarding
+    /// stale results whose `session_epoch != app.session_epoch` and on `Drop`).
+    pub(crate) fn zeroize_secrets(&mut self) {
+        match &mut self.kind {
+            ActionResultKind::Unlocked { outcome, .. } => {
+                if let Ok((_, _, payable, _)) = outcome {
+                    wipe_string(payable);
+                }
+                *outcome = Err(String::new());
+            }
+            ActionResultKind::WalletCreated { outcome, .. } => {
+                *outcome = Err(String::new());
+            }
+            ActionResultKind::WalletRestored { outcome, .. } => {
+                *outcome = Err(String::new());
+            }
+            ActionResultKind::PairApproved { outcome } => {
+                if let Ok(approved) = outcome {
+                    wipe_string(&mut approved.bundle_uri);
+                    wipe_string(&mut approved.confirmation_words);
+                }
+                *outcome = Err(String::new());
+            }
+            ActionResultKind::PairCompleted { outcome, .. } => {
+                *outcome = Err(String::new());
+            }
+            ActionResultKind::SecurityUpdated { modal, .. }
+            | ActionResultKind::ModalReady { modal, .. } => {
+                modal.zeroize_secrets();
+            }
+            ActionResultKind::BackupVerified { .. } | ActionResultKind::HandlePinsLoaded { .. } => {
+            }
+        }
+    }
+}
+
+impl Drop for ActionResult {
+    fn drop(&mut self) {
+        self.zeroize_secrets();
+    }
+}
+
+/// Outcome payload carried inside [`ActionResult`].
+pub(crate) enum ActionResultKind {
     Unlocked {
         layout: Layout,
         pin: ZeroizingPassphrase,
@@ -697,6 +996,18 @@ pub(crate) enum ActionResult {
     },
     BackupVerified {
         outcome: Result<BackupVerification, String>,
+    },
+    HandlePinsLoaded {
+        pins: Vec<String>,
+        error: Option<String>,
+    },
+    PairApproved {
+        outcome: Result<ApprovedDevicePairing, String>,
+    },
+    PairCompleted {
+        layout: Layout,
+        pin: ZeroizingPassphrase,
+        outcome: Result<(String, Option<UnlockedIdentity>), String>,
     },
     SecurityUpdated {
         modal: ActiveModal,
@@ -746,6 +1057,58 @@ impl ActionTx {
     }
 }
 
+/// RAII handle owning the dedicated 16 MiB background action worker thread.
+///
+/// Dropping [`ActionWorker`] closes its command queue, sets its atomic stop signal, wakes the
+/// `Condvar` immediately, and joins the worker thread cleanly within [`BOUNDED_SHUTDOWN_WAIT`].
+pub(crate) struct ActionWorker {
+    tx: ActionTx,
+    rx: Receiver<ActionResult>,
+    guard: BoundedWorkerGuard,
+}
+
+impl ActionWorker {
+    /// Spawns the dedicated 16 MiB background action worker thread bound to `stop`.
+    pub(crate) fn spawn(stop: StopSignal) -> std::io::Result<Self> {
+        let (tx, rx, guard) = spawn_action_worker(stop)?;
+        Ok(Self { tx, rx, guard })
+    }
+
+    pub(crate) fn tx(&self) -> &ActionTx {
+        &self.tx
+    }
+
+    pub(crate) fn try_recv(&self) -> Result<ActionResult, mpsc::TryRecvError> {
+        self.rx.try_recv()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recv_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<ActionResult, mpsc::RecvTimeoutError> {
+        self.rx.recv_timeout(timeout)
+    }
+
+    /// Explicitly stops and waits up to `max_wait` for clean thread join.
+    pub(crate) fn shutdown_bounded(&mut self, max_wait: Duration) -> bool {
+        self.tx.request_stop();
+        self.guard.wait_and_join_bounded(max_wait)
+    }
+
+    #[cfg(test)]
+    fn done_flag(&self) -> Arc<WorkerDone> {
+        Arc::clone(&self.guard.done)
+    }
+}
+
+impl Drop for ActionWorker {
+    fn drop(&mut self) {
+        self.tx.request_stop();
+        let _ = self.guard.wait_and_join_bounded(BOUNDED_SHUTDOWN_WAIT);
+    }
+}
+
 /// Spawns the dedicated 16 MiB background action worker thread (`[S5-H2]`, `[S5-H5]`).
 pub(crate) fn spawn_action_worker(
     stop: StopSignal,
@@ -764,16 +1127,22 @@ pub(crate) fn spawn_action_worker(
     };
     let done = WorkerDone::new();
     let done_bg = Arc::clone(&done);
-    let stop_bg = stop;
+    let stop_bg = stop.clone();
 
     let thread = std::thread::Builder::new()
         .name("xcr-console-actions".to_owned())
         .stack_size(CONSOLE_WORKER_STACK_BYTES)
         .spawn(move || {
-            run_action_worker_loop(queue, res_tx, stop_bg);
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                run_action_worker_loop(queue, res_tx, stop_bg);
+            }));
             done_bg.mark_finished();
         })?;
-    Ok((tx, res_rx, BoundedWorkerGuard::new(done, thread)))
+    Ok((
+        tx,
+        res_rx,
+        BoundedWorkerGuard::new(done, Some(stop), thread),
+    ))
 }
 
 fn run_action_worker_loop(
@@ -804,7 +1173,27 @@ fn run_action_worker_loop(
         if stop.is_stopped() {
             break;
         }
-        let result = execute_action_job(job);
+        let session_epoch = job.session_epoch;
+        let result = match catch_unwind(AssertUnwindSafe(|| execute_action_job(job))) {
+            Ok(res) => res,
+            Err(payload) => {
+                let detail = sanitize_panic_payload(payload);
+                ActionResult {
+                    session_epoch,
+                    kind: ActionResultKind::ModalReady {
+                        modal: ActiveModal::Message {
+                            title: "Action Failed".to_owned(),
+                            tone: Tone::Danger,
+                            lines: vec![DialogLine::Text(format!(
+                                "Background action aborted cleanly: {detail}"
+                            ))],
+                        },
+                        refresh_telemetry: false,
+                        refresh_security: false,
+                    },
+                }
+            }
+        };
         if res_tx.send(result).is_err() {
             break;
         }
@@ -812,17 +1201,26 @@ fn run_action_worker_loop(
 }
 
 pub(crate) fn execute_action_job(job: ActionJob) -> ActionResult {
+    let session_epoch = job.session_epoch;
+    let kind = execute_action_job_kind(job.kind);
+    ActionResult {
+        session_epoch,
+        kind,
+    }
+}
+
+fn execute_action_job_kind(job: ActionJobKind) -> ActionResultKind {
     match job {
-        ActionJob::Unlock { layout, pin, after } => {
+        ActionJobKind::Unlock { layout, pin, after } => {
             let outcome = wallet_ops::unlock_active_wallet(&layout, &pin);
-            ActionResult::Unlocked {
+            ActionResultKind::Unlocked {
                 layout,
                 pin,
                 after,
                 outcome,
             }
         }
-        ActionJob::Receive {
+        ActionJobKind::Receive {
             layout,
             is_watch_only,
             seed,
@@ -848,13 +1246,13 @@ pub(crate) fn execute_action_job(job: ActionJob) -> ActionResult {
                     lines: vec![DialogLine::Text(sanitize_untrusted_text(&err))],
                 },
             };
-            ActionResult::ModalReady {
+            ActionResultKind::ModalReady {
                 modal,
                 refresh_telemetry: false,
                 refresh_security: false,
             }
         }
-        ActionJob::PayThisWallet { layout, pin } => {
+        ActionJobKind::PayThisWallet { layout, pin } => {
             let res = wallet_ops::pay_this_wallet(&layout, &pin);
             let modal = match res {
                 Ok(line) => ActiveModal::Message {
@@ -871,13 +1269,13 @@ pub(crate) fn execute_action_job(job: ActionJob) -> ActionResult {
                     lines: vec![DialogLine::Text(sanitize_untrusted_text(&err))],
                 },
             };
-            ActionResult::ModalReady {
+            ActionResultKind::ModalReady {
                 modal,
                 refresh_telemetry: true,
                 refresh_security: false,
             }
         }
-        ActionJob::History {
+        ActionJobKind::History {
             layout,
             is_watch_only,
             seed,
@@ -952,13 +1350,13 @@ pub(crate) fn execute_action_job(job: ActionJob) -> ActionResult {
                     )],
                 }
             };
-            ActionResult::ModalReady {
+            ActionResultKind::ModalReady {
                 modal,
                 refresh_telemetry: false,
                 refresh_security: false,
             }
         }
-        ActionJob::SweepNodeWallet { layout, pin } => {
+        ActionJobKind::SweepNodeWallet { layout, pin } => {
             let res = wallet_ops::sweep_node_wallet(&layout, &pin);
             let modal = match res {
                 Ok(msg) => {
@@ -980,21 +1378,21 @@ pub(crate) fn execute_action_job(job: ActionJob) -> ActionResult {
                     lines: vec![DialogLine::Text(sanitize_untrusted_text(&err))],
                 },
             };
-            ActionResult::ModalReady {
+            ActionResultKind::ModalReady {
                 modal,
                 refresh_telemetry: true,
                 refresh_security: false,
             }
         }
-        ActionJob::VerifyBackup {
+        ActionJobKind::VerifyBackup {
             layout,
             pin,
             phrase,
         } => {
             let outcome = wallet_ops::verify_backup_dry_run(&layout, pin.as_ref(), phrase.as_str());
-            ActionResult::BackupVerified { outcome }
+            ActionResultKind::BackupVerified { outcome }
         }
-        ActionJob::RestoreWallet {
+        ActionJobKind::RestoreWallet {
             layout,
             words,
             pin,
@@ -1007,13 +1405,13 @@ pub(crate) fn execute_action_job(job: ActionJob) -> ActionResult {
                         (info, unlocked)
                     },
                 );
-            ActionResult::WalletRestored {
+            ActionResultKind::WalletRestored {
                 layout,
                 pin,
                 outcome,
             }
         }
-        ActionJob::CreateWallet {
+        ActionJobKind::CreateWallet {
             layout,
             desired_handle,
             pin,
@@ -1033,27 +1431,150 @@ pub(crate) fn execute_action_job(job: ActionJob) -> ActionResult {
                 let unlocked = wallet_ops::unlock_active_wallet(&layout, &pin).ok();
                 (created, unlocked)
             });
-            ActionResult::WalletCreated {
+            ActionResultKind::WalletCreated {
                 layout,
                 pin,
                 outcome,
             }
         }
-        ActionJob::SendPayment {
+        ActionJobKind::SendPayment {
             layout,
             pin,
             recipient,
             amount,
             memo,
+            allow_public,
+            direct_stealth,
         } => {
-            let res = wallet_ops::send_payment(&layout, &pin, &recipient, &amount, memo.as_str());
-            ActionResult::ModalReady {
+            let res = if direct_stealth {
+                wallet_ops::send_direct_stealth_payment(
+                    &layout,
+                    &pin,
+                    &recipient,
+                    &amount,
+                    memo.as_str(),
+                )
+            } else {
+                wallet_ops::send_payment_with_choice(
+                    &layout,
+                    &pin,
+                    &recipient,
+                    &amount,
+                    memo.as_str(),
+                    allow_public,
+                )
+            };
+            ActionResultKind::ModalReady {
                 modal: payment_result_modal(res),
                 refresh_telemetry: true,
                 refresh_security: false,
             }
         }
-        ActionJob::RotatePqKey { layout, pin } => {
+        ActionJobKind::LoadHandlePins { layout, pin } => {
+            match wallet_ops::list_handle_pins(&layout, &pin) {
+                Ok(records) => {
+                    let pins = records
+                        .into_iter()
+                        .map(|p| {
+                            format!(
+                                "[{}] @{}.xcr · epoch {} · owner={}…",
+                                sanitize_untrusted_text(&p.network),
+                                sanitize_untrusted_text(&p.normalized_name),
+                                p.owner_since_epoch,
+                                sanitize_untrusted_text(
+                                    &p.owner_hex.chars().take(12).collect::<String>()
+                                ),
+                            )
+                        })
+                        .collect();
+                    ActionResultKind::HandlePinsLoaded { pins, error: None }
+                }
+                Err(err) => ActionResultKind::HandlePinsLoaded {
+                    pins: Vec::new(),
+                    error: Some(sanitize_untrusted_text(&err)),
+                },
+            }
+        }
+        ActionJobKind::ApproveHandlePin {
+            layout,
+            pin,
+            handle,
+        } => {
+            let modal = match wallet_ops::approve_handle_pin(&layout, &pin, &handle) {
+                Ok(msg) => ActiveModal::Message {
+                    title: "TOFU Handle Pin Approved".to_owned(),
+                    tone: Tone::Success,
+                    lines: vec![DialogLine::Chip(
+                        Tone::Success,
+                        sanitize_untrusted_text(&msg),
+                    )],
+                },
+                Err(err) => ActiveModal::Message {
+                    title: "Handle Pin Approval Failed".to_owned(),
+                    tone: Tone::Danger,
+                    lines: vec![DialogLine::Text(sanitize_untrusted_text(&err))],
+                },
+            };
+            ActionResultKind::ModalReady {
+                modal,
+                refresh_telemetry: false,
+                refresh_security: false,
+            }
+        }
+        ActionJobKind::PairApprove {
+            layout,
+            pin,
+            request_uri,
+            six_words,
+            full_seed,
+        } => {
+            let outcome = if full_seed {
+                wallet_ops::approve_device_pairing_full_seed_for_active_wallet(
+                    &layout,
+                    &pin,
+                    &request_uri,
+                    six_words.as_str(),
+                )
+            } else {
+                wallet_ops::approve_device_pairing_for_active_wallet(
+                    &layout,
+                    &pin,
+                    &request_uri,
+                    six_words.as_str(),
+                )
+            };
+            ActionResultKind::PairApproved { outcome }
+        }
+        ActionJobKind::PairComplete {
+            layout,
+            receiver,
+            bundle_uri,
+            confirm_words,
+            expected_sender,
+            desired_profile,
+            pin,
+        } => {
+            let outcome = wallet_ops::complete_device_pairing_into_profile(
+                &layout,
+                *receiver,
+                bundle_uri.as_str(),
+                confirm_words.as_str(),
+                expected_sender.as_deref(),
+                desired_profile.as_deref(),
+                pin.as_str(),
+                false,
+            )
+            .map(|msg| {
+                let unlocked = wallet_ops::unlock_active_wallet(&layout, &pin).ok();
+                (msg, unlocked)
+            });
+            ActionResultKind::PairCompleted {
+                layout,
+                pin,
+                outcome,
+            }
+        }
+        ActionJobKind::RotatePqKey { layout, pin } => {
             let res = wallet_ops::rotate_account_to_slh_dsa_256s(&layout, &pin, None);
             let (modal, ok) = match res {
                 Ok(msg) => {
@@ -1083,7 +1604,7 @@ pub(crate) fn execute_action_job(job: ActionJob) -> ActionResult {
                     false,
                 ),
             };
-            ActionResult::SecurityUpdated {
+            ActionResultKind::SecurityUpdated {
                 modal,
                 escape_registered: None,
                 escape_signed_only: None,
@@ -1091,7 +1612,7 @@ pub(crate) fn execute_action_job(job: ActionJob) -> ActionResult {
                 refresh_security: true,
             }
         }
-        ActionJob::RegisterEscapeKey {
+        ActionJobKind::RegisterEscapeKey {
             layout,
             pin,
             escape_signed_only,
@@ -1118,7 +1639,7 @@ pub(crate) fn execute_action_job(job: ActionJob) -> ActionResult {
                     false,
                 ),
             };
-            ActionResult::SecurityUpdated {
+            ActionResultKind::SecurityUpdated {
                 modal,
                 escape_registered: ok.then_some(true),
                 escape_signed_only: ok.then_some(escape_signed_only),
@@ -1126,7 +1647,7 @@ pub(crate) fn execute_action_job(job: ActionJob) -> ActionResult {
                 refresh_security: true,
             }
         }
-        ActionJob::RotateWithEscapeKey {
+        ActionJobKind::RotateWithEscapeKey {
             layout,
             pin,
             scheme,
@@ -1160,7 +1681,7 @@ pub(crate) fn execute_action_job(job: ActionJob) -> ActionResult {
                     false,
                 ),
             };
-            ActionResult::SecurityUpdated {
+            ActionResultKind::SecurityUpdated {
                 modal,
                 escape_registered: None,
                 escape_signed_only: None,
@@ -1168,7 +1689,7 @@ pub(crate) fn execute_action_job(job: ActionJob) -> ActionResult {
                 refresh_security: true,
             }
         }
-        ActionJob::RegisterStatelessGuardian { layout, pin } => {
+        ActionJobKind::RegisterStatelessGuardian { layout, pin } => {
             let res = wallet_ops::register_stateless_guardian(
                 &layout,
                 &pin,
@@ -1199,7 +1720,7 @@ pub(crate) fn execute_action_job(job: ActionJob) -> ActionResult {
                     false,
                 ),
             };
-            ActionResult::SecurityUpdated {
+            ActionResultKind::SecurityUpdated {
                 modal,
                 escape_registered: None,
                 escape_signed_only: None,
@@ -1207,9 +1728,9 @@ pub(crate) fn execute_action_job(job: ActionJob) -> ActionResult {
                 refresh_security: true,
             }
         }
-        ActionJob::StartNode { exe } => {
+        ActionJobKind::StartNode { layout, exe } => {
             let msg = match exe {
-                Ok(path) => xcr_console_node::start_detached(&path).map(|pid| {
+                Ok(path) => xcr_console_node::start_detached_at(&layout, &path).map(|pid| {
                     format!(
                         "Miner & node running in background (pid {pid}). Closing this window leaves it earning."
                     )
@@ -1231,14 +1752,14 @@ pub(crate) fn execute_action_job(job: ActionJob) -> ActionResult {
                     lines: vec![DialogLine::Text(sanitize_untrusted_text(&err))],
                 },
             };
-            ActionResult::ModalReady {
+            ActionResultKind::ModalReady {
                 modal,
                 refresh_telemetry: true,
                 refresh_security: false,
             }
         }
-        ActionJob::StopNode => {
-            let res = xcr_console_node::stop();
+        ActionJobKind::StopNode { layout } => {
+            let res = xcr_console_node::stop_at(&layout);
             let modal = match res {
                 Ok(text) => ActiveModal::Message {
                     title: "Miner & Node Stopped".to_owned(),
@@ -1251,11 +1772,15 @@ pub(crate) fn execute_action_job(job: ActionJob) -> ActionResult {
                     lines: vec![DialogLine::Text(sanitize_untrusted_text(&err))],
                 },
             };
-            ActionResult::ModalReady {
+            ActionResultKind::ModalReady {
                 modal,
                 refresh_telemetry: true,
                 refresh_security: false,
             }
+        }
+        #[cfg(test)]
+        ActionJobKind::TestPanic(msg) => {
+            panic!("{msg}");
         }
     }
 }
@@ -1306,7 +1831,7 @@ mod tests {
 
         let t0 = Instant::now();
         tx.request_stop();
-        let mut guard = BoundedWorkerGuard::new(done, handle);
+        let mut guard = BoundedWorkerGuard::new(done, Some(stop), handle);
         let exited_cleanly = guard.wait_and_join_bounded(Duration::from_millis(250));
         let elapsed = t0.elapsed();
 
@@ -1364,15 +1889,22 @@ mod tests {
         assert_eq!(stack_probe.1, 0);
 
         // Dispatch real Unlock job off the main thread and verify ActionResult returns via mpsc:
-        assert!(action_tx.submit(ActionJob::Unlock {
-            layout: tmp.layout.clone(),
-            pin: ZeroizingPassphrase::new(pass.to_owned()),
-            after: PendingWalletAction::None,
+        assert!(action_tx.submit(ActionJob {
+            session_epoch: 7,
+            kind: ActionJobKind::Unlock {
+                layout: tmp.layout.clone(),
+                pin: ZeroizingPassphrase::new(pass.to_owned()),
+                after: PendingWalletAction::None,
+            },
         }));
         let res = result_rx
             .recv_timeout(Duration::from_secs(15))
             .expect("receive unlock ActionResult");
-        assert!(matches!(res, ActionResult::Unlocked { outcome: Ok(_), .. }));
+        assert_eq!(res.session_epoch, 7);
+        assert!(matches!(
+            res.kind,
+            ActionResultKind::Unlocked { outcome: Ok(_), .. }
+        ));
 
         // Shutdown action worker in < 250ms:
         let t0 = Instant::now();
@@ -1382,6 +1914,113 @@ mod tests {
             t0.elapsed() < Duration::from_millis(250),
             "action worker shutdown took {:?}",
             t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn action_worker_catches_panic_surfaces_sanitized_error_and_keeps_processing_jobs() {
+        let tmp = TempLayout::new("worker-catch-unwind");
+        let pass = "worker-panic-recover-1";
+        let _w = wallet_ops::create_wallet(&tmp.layout, pass, false).expect("create wallet");
+
+        let worker = ActionWorker::spawn(StopSignal::new()).expect("spawn ActionWorker");
+        assert!(worker.tx().submit(ActionJob {
+            session_epoch: 11,
+            kind: ActionJobKind::TestPanic("\x1b]52;c;pwn\x07boom\u{202e}panic".to_owned(),),
+        }));
+        let panicked = worker
+            .recv_timeout(Duration::from_secs(5))
+            .expect("panic must surface sanitized ActionResult");
+        assert_eq!(panicked.session_epoch, 11);
+        match &panicked.kind {
+            ActionResultKind::ModalReady {
+                modal: ActiveModal::Message { title, tone, lines },
+                ..
+            } => {
+                assert_eq!(title, "Action Failed");
+                assert_eq!(*tone, Tone::Danger);
+                let Some(DialogLine::Text(body)) = lines.first() else {
+                    panic!("expected Text error line");
+                };
+                assert!(body.contains("boompanic"), "body={body}");
+                assert!(!body.contains('\x1b'));
+                assert!(!body.contains('\u{202e}'));
+            }
+            _ => panic!("expected sanitized ModalReady error"),
+        }
+
+        // Subsequent job on the EXACT same ActionWorker succeeds cleanly (channel not wedged!):
+        assert!(worker.tx().submit(ActionJob {
+            session_epoch: 12,
+            kind: ActionJobKind::Unlock {
+                layout: tmp.layout.clone(),
+                pin: ZeroizingPassphrase::new(pass.to_owned()),
+                after: PendingWalletAction::None,
+            },
+        }));
+        let next = worker
+            .recv_timeout(Duration::from_secs(15))
+            .expect("subsequent job must succeed after caught panic");
+        assert_eq!(next.session_epoch, 12);
+        assert!(matches!(
+            next.kind,
+            ActionResultKind::Unlocked { outcome: Ok(_), .. }
+        ));
+    }
+
+    #[test]
+    fn action_and_telemetry_workers_stop_and_join_cleanly_on_raii_drop() {
+        let tmp = TempLayout::new("worker-raii-drop");
+        let action_done = {
+            let worker = ActionWorker::spawn(StopSignal::new()).expect("spawn ActionWorker");
+            let done = worker.done_flag();
+            assert!(!done.is_finished());
+            // Drop without manually calling shutdown_bounded or request_stop:
+            drop(worker);
+            done
+        };
+        assert!(
+            action_done.is_finished(),
+            "ActionWorker RAII Drop must stop and join its thread cleanly"
+        );
+
+        let telemetry_done = {
+            // Use `devnet` so initial tick does not probe remote testnet seed nodes.
+            tmp.layout.set_network_name("devnet").expect("set devnet");
+            let shared = Arc::new(Mutex::new(SharedDashboardState::new(
+                "devnet".to_owned(),
+                false,
+            )));
+            let shared_layout = Arc::new(Mutex::new(tmp.layout.clone()));
+            let worker = TelemetryWorker::spawn(
+                tmp.layout.clone(),
+                None,
+                Arc::clone(&shared),
+                shared_layout,
+                StopSignal::new(),
+                Duration::from_secs(60),
+            )
+            .expect("spawn TelemetryWorker");
+            let done = worker.done_flag();
+            // Wait until the initial tick completes and the worker enters its 60s Condvar wait:
+            let wait_start = Instant::now();
+            while shared.lock().unwrap().snapshot.readings == 0
+                && wait_start.elapsed() < Duration::from_secs(2)
+            {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let t0 = Instant::now();
+            drop(worker);
+            assert!(
+                t0.elapsed() < Duration::from_millis(400),
+                "TelemetryWorker RAII Drop must wake Condvar fast, took {:?}",
+                t0.elapsed()
+            );
+            done
+        };
+        assert!(
+            telemetry_done.is_finished(),
+            "TelemetryWorker RAII Drop must stop and join its thread cleanly"
         );
     }
 

@@ -21,5 +21,7 @@ xcr-console-node.workspace = true
 xcr-console-wallet.workspace = true
 xcr-console-ui.workspace = true
 xcr-types.workspace = true
+xcr-crypto.workspace = true
+xcr-crypto-simd.workspace = true
 xcr-secrets.workspace = true
 xcr-sdk.workspace = true

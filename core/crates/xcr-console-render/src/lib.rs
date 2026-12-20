@@ -11,6 +11,11 @@ mod format;
 mod painter;
 mod palette;
 
+pub use xcr_console_sys::{
+    is_unsafe_terminal_char, sanitize, sanitize_terminal_multiline,
+    sanitize_terminal_preserve_spaces, sanitize_terminal_text,
+};
+
 pub use backdrop::{BackdropCache, RainField};
 pub use canvas::{
     Canvas, Cell, Rect, Span, WIDE_CONTINUATION, char_display_width, str_display_width,

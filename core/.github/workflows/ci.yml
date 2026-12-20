@@ -33,15 +33,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Configure private xcr-org git authentication
-        shell: bash
-        env:
-          ORG_TOKEN: ${{ secrets.XCR_ORG_CHECKOUT_TOKEN }}
-        run: |
-          if [ -n "$ORG_TOKEN" ]; then
-            git config --global "url.https://x-access-token:${ORG_TOKEN}@github.com/xcr-org/.insteadOf" "https://github.com/xcr-org/"
-          fi
-
       - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-12-04
         with:
@@ -50,6 +41,20 @@ jobs:
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Fetch locked Cargo dependencies (ephemeral auth)
+        shell: bash
+        env:
+          ORG_TOKEN: ${{ secrets.XCR_ORG_CHECKOUT_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -n "${ORG_TOKEN:-}" ]; then
+            auth_b64="$(printf 'x-access-token:%s' "$ORG_TOKEN" | base64 | tr -d '\r\n')"
+            export GIT_CONFIG_COUNT=1
+            export GIT_CONFIG_KEY_0="http.https://github.com/xcr-org/.extraheader"
+            export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth_b64}"
+          fi
+          cargo fetch --locked
 
       - name: Verify toolchain alignment and repro pin hygiene
         if: matrix.os == 'ubuntu-22.04'
@@ -66,15 +71,18 @@ jobs:
           if not m or m.group(1) != want_rust:
               sys.exit(f"::error::rust-toolchain.toml channel does not match RUST_TOOLCHAIN={want_rust}")
 
-          rev_path = Path("contrib/repro/xcr-core.rev")
-          rev_lines = [
-              re.sub(r"#.*$", "", line).strip()
-              for line in rev_path.read_text(encoding="utf-8").splitlines()
-          ]
-          rev_lines = [l for l in rev_lines if l]
-          if len(rev_lines) != 1 or not re.fullmatch(r"[0-9a-f]{40}", rev_lines[0]):
-              got = rev_lines[0] if rev_lines else "<empty>"
-              sys.exit(f"::error::contrib/repro/xcr-core.rev must pin a 40-hex commit SHA (never HEAD); got '{got}'")
+          for rev_file in ("contrib/repro/xcr-core.rev", "contrib/repro/xcr-protocol.rev"):
+              rev_path = Path(rev_file)
+              if not rev_path.is_file():
+                  sys.exit(f"::error::Missing {rev_file}")
+              rev_lines = [
+                  re.sub(r"#.*$", "", line).strip()
+                  for line in rev_path.read_text(encoding="utf-8").splitlines()
+              ]
+              rev_lines = [l for l in rev_lines if l]
+              if len(rev_lines) != 1 or not re.fullmatch(r"[0-9a-f]{40}", rev_lines[0]):
+                  got = rev_lines[0] if rev_lines else "<empty>"
+                  sys.exit(f"::error::{rev_file} must pin a 40-hex commit SHA (never HEAD); got '{got}'")
 
           ipv4_re = re.compile(r"(?<![0-9.])(\d{1,3}(?:\.\d{1,3}){3})(?![0-9.])")
           hits = []
@@ -89,7 +97,7 @@ jobs:
                           hits.append(f"{path}:{lineno}: {match.group(1)}")
           if hits:
               sys.exit("::error::Hardcoded public IPv4 address(es) found: " + ", ".join(hits))
-          print("Toolchain, contrib/repro/xcr-core.rev, and public-IPv4 checks passed.")
+          print("Toolchain, contrib/repro/{xcr-core,xcr-protocol}.rev, and public-IPv4 checks passed.")
           PY
 
       - name: Check formatting
@@ -98,7 +106,99 @@ jobs:
 
       - name: Run Clippy
         if: matrix.os == 'ubuntu-22.04'
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 
       - name: Run workspace tests
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --offline
+
+  supply-chain:
+    name: Dependency audit (cargo-deny)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Fetch locked workspace dependencies (ephemeral auth)
+        shell: bash
+        env:
+          ORG_TOKEN: ${{ secrets.XCR_ORG_CHECKOUT_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -n "${ORG_TOKEN:-}" ]; then
+            auth_b64="$(printf 'x-access-token:%s' "$ORG_TOKEN" | base64 | tr -d '\r\n')"
+            export GIT_CONFIG_COUNT=1
+            export GIT_CONFIG_KEY_0="http.https://github.com/xcr-org/.extraheader"
+            export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth_b64}"
+          fi
+          cargo fetch --locked
+
+      - name: Run cargo-deny check (zero third-party crates)
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check advisories bans licenses sources
+          arguments: --locked
+
+  mainnet-readiness-advisory:
+    name: Mainnet readiness & xcr-claims advisory check
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-12-04
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - name: Check pinned Mainnet readiness & xcr-claims ledger (warning-only on PRs/branches)
+        shell: bash
+        env:
+          ORG_TOKEN: ${{ secrets.XCR_ORG_CHECKOUT_TOKEN }}
+        run: |
+          set -euo pipefail
+          PROTO_SHA="$(sed -e 's/#.*//' -e 's/[[:space:]]//g' contrib/repro/xcr-protocol.rev | grep -v '^$' | head -n 1)"
+          CORE_SHA="$(sed -e 's/#.*//' -e 's/[[:space:]]//g' contrib/repro/xcr-core.rev | grep -v '^$' | head -n 1)"
+          GATE_DIR="${RUNNER_TEMP}/ci-mainnet-readiness"
+          rm -rf "$GATE_DIR"
+          mkdir -p "$GATE_DIR"
+
+          (
+            if [ -n "${ORG_TOKEN:-}" ]; then
+              auth_b64="$(printf 'x-access-token:%s' "$ORG_TOKEN" | base64 | tr -d '\r\n')"
+              export GIT_CONFIG_COUNT=1
+              export GIT_CONFIG_KEY_0="http.https://github.com/xcr-org/.extraheader"
+              export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth_b64}"
+            fi
+
+            git init -q "$GATE_DIR/xcr-protocol"
+            git -C "$GATE_DIR/xcr-protocol" remote add origin https://github.com/xcr-org/xcr-protocol.git
+            git -C "$GATE_DIR/xcr-protocol" fetch --depth 1 origin "$PROTO_SHA"
+            git -C "$GATE_DIR/xcr-protocol" checkout -q --detach FETCH_HEAD
+
+            git init -q "$GATE_DIR/xcr-core"
+            git -C "$GATE_DIR/xcr-core" remote add origin https://github.com/xcr-org/xcr-core.git
+            git -C "$GATE_DIR/xcr-core" fetch --depth 1 origin "$CORE_SHA"
+            git -C "$GATE_DIR/xcr-core" checkout -q --detach FETCH_HEAD
+
+            git init -q "$GATE_DIR/.github"
+            git -C "$GATE_DIR/.github" remote add origin https://github.com/xcr-org/.github.git
+            git -C "$GATE_DIR/.github" fetch --depth 1 origin HEAD
+            git -C "$GATE_DIR/.github" checkout -q --detach FETCH_HEAD
+
+            cargo fetch --manifest-path "$GATE_DIR/xcr-core/Cargo.toml" --locked
+          )
+          unset ORG_TOKEN
+
+          if ! XCR_ORG_DOCS="$GATE_DIR/.github" cargo run \
+              --manifest-path "$GATE_DIR/xcr-core/Cargo.toml" --locked --offline \
+              -q -p xcr-claims -- report --require-launch; then
+            echo "::warning title=Mainnet launch claims advisory::xcr-claims reported open launch readiness items on pinned xcr-core (${CORE_SHA}). Release tags (non-testnet) will fail closed in build.yml until all launch blockers clear."
+          else
+            echo "xcr-claims launch readiness report passed with zero blockers."
+          fi

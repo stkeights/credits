@@ -11,7 +11,8 @@ pub mod ops;
 pub mod passphrase;
 pub mod policy_and_pairing;
 pub mod profiles;
-mod rpc_fast;
+pub mod protocols;
+pub mod session_service;
 pub mod watch_only;
 
 pub use activity::{
@@ -21,25 +22,32 @@ pub use activity::{
 pub use backup_verify::{BackupVerification, verify_backup_dry_run};
 pub use ops::{
     ACCOUNT_LATER, DEFAULT_TX_FEE, GuardianStatusSummary, MAINNET_ACCOUNT_NOTE, NewWallet,
-    PassiveStealthScan, ReceiveInfo, account_identity, account_identity_with_role,
-    authorize_stateless_guardian, balance_line, balance_line_passive,
-    balance_line_passive_with_seed, balance_line_with_seed, consolidate_shielded_notes_batched,
-    create_profile_wallet, create_wallet, emergency_exit_pool_note, fetch_light_client_checkpoint,
-    format_exact_xcr, guardian_status_summary, guardian_status_summary_with_seed, pay_this_wallet,
-    pay_this_wallet_with_override, reannounce_stealth_output, reannounce_stealth_output_at,
-    receive_address, receive_address_with_seed, register_escape_key_shake256,
-    register_stateless_guardian, reset_active_stealth_cursor, restore_wallet,
-    revive_retired_era_note, rotate_account_to_slh_dsa_256s, rotate_account_with_escape_key,
+    PassiveStealthScan, ReceiveInfo, SPONSOR_VOUCHER_PREFIX, SponsoredFeeVoucherWire,
+    account_identity, account_identity_with_role, approve_handle_pin, authorize_stateless_guardian,
+    balance_line, balance_line_passive, balance_line_passive_with_seed, balance_line_with_seed,
+    consolidate_shielded_notes_batched, corroborate_handle_peers, create_profile_wallet,
+    create_wallet, emergency_exit_pool_note, export_presigned_heartbeats,
+    fetch_light_client_checkpoint, format_exact_xcr, guardian_status_summary,
+    guardian_status_summary_with_seed, issue_fee_sponsorship_voucher, list_handle_pins,
+    pay_this_wallet, pay_this_wallet_with_override, reannounce_stealth_output,
+    reannounce_stealth_output_at, receive_address, receive_address_with_seed,
+    register_escape_key_shake256, register_stateless_guardian, replace_escape_key,
+    reset_active_stealth_cursor, restore_wallet, revive_retired_era_note,
+    rotate_account_to_slh_dsa_256s, rotate_account_with_escape_key,
     scan_and_claim_passive_with_seed, scan_and_claim_stealth_with_options,
-    scan_shielded_pool_with_options, send_compact_payment_for_account, send_payment,
-    set_active_wallet_birthday_epoch, stealth_address_v4, stealth_address_v4_with_seed,
-    stealth_view_key_v4, summarize_guardian_status, sweep_node_wallet, sync_account_binding,
-    sync_light_client_checkpoint, sync_light_client_checkpoint_at, unlock_active_wallet,
-    wallet_birthday_epoch, watch_and_mine_handle,
+    scan_shielded_pool_bits_with_seed, scan_shielded_pool_with_options,
+    send_compact_payment_for_account, send_payment, send_payment_with_choice,
+    set_active_wallet_birthday_epoch, sponsored_register_account, sponsored_register_handle,
+    stealth_address_v4, stealth_address_v4_with_seed, stealth_view_key_v4,
+    submit_due_presigned_heartbeat, summarize_guardian_status, sweep_node_wallet,
+    sync_account_binding, sync_light_client_checkpoint, sync_light_client_checkpoint_at,
+    unlock_active_wallet, verify_fee_sponsorship_voucher, wallet_birthday_epoch,
+    watch_and_mine_handle,
 };
 pub use passphrase::{MIN_PASSPHRASE_CHARS, PIN_REFUSED, parse_pin, parse_unlock_secret};
 pub use policy_and_pairing::{
-    approve_device_pairing_for_active_wallet, cancel_stuck_nonce,
+    ApprovedDevicePairing, DevicePairingReceiver, approve_device_pairing_for_active_wallet,
+    approve_device_pairing_full_seed_for_active_wallet, cancel_stuck_nonce,
     complete_device_pairing_into_profile, parse_reward_split_spec, send_batch_payment_csv,
     send_direct_stealth_payment, set_reward_split_policy,
 };
@@ -49,13 +57,23 @@ pub use profiles::{
     active_handle_badge, active_handle_badge_for_role, active_profile_name, active_wallet_path,
     format_signature_scheme, has_active_wallet, list_wallet_profiles, switch_wallet_profile,
 };
+pub use protocols::{
+    HolderTallySummary, accept_swap_offer, build_holder_signal, cancel_swap_offer,
+    fiat_escrow_buyer_sign, fiat_escrow_inspect, fiat_escrow_lock, fiat_escrow_release,
+    get_fee_market, get_locality_bridge_status, get_state_commitment, get_transport_locators,
+    get_work_credit_rate, holder_tally, offline_accept, offline_list, offline_pay, offline_refresh,
+    offline_relay_sign, offline_relay_submit, offline_set_aside, parse_emergency_exit_request_text,
+    parse_revival_request_text, parse_tagged_pubkey_hex, post_swap_offer,
+    resolve_mediator_pubkey_for_network, submit_holder_signal, submit_locality_bridge_commit,
+};
+pub use session_service::WalletSessionService;
 pub use watch_only::{
     MAX_WATCH_HANDLE_BYTES, WATCH_ONLY_CHECKSUM_DOMAIN, WATCH_ONLY_FILE_MAGIC,
-    WATCH_ONLY_URI_PREFIX, WATCH_ONLY_URI_VERSION, WatchOnlyDescriptor,
+    WATCH_ONLY_URI_PREFIX, WATCH_ONLY_URI_VERSION, WatchOnlyDescriptor, WatchOnlyProofSummary,
     export_active_watch_descriptor, export_watch_only_tax_csv,
     export_watch_only_tax_csv_with_options, import_watch_only_profile,
     is_active_profile_watch_only, is_profile_watch_only, watch_only_audit_lines,
-    watch_only_audit_lines_with_options,
+    watch_only_audit_lines_with_options, watch_only_proof_summary_with_options,
 };
 pub use xcr_console_sys::sanitize_terminal_text;
 pub use xcr_crypto::SignatureScheme;

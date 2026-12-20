@@ -5,6 +5,9 @@
 //! `light-sync`, `stealth-v4`, `reannounce-stealth`, `birthday`, and all
 //! `xcr-headless-node`-compatible server/self-update hooks including `peer --stay-on-testnet`).
 
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -12,8 +15,11 @@ use std::time::Duration;
 
 use xcr_console_node::{Layout, MAINNET_GENESIS_ISO8601, MAINNET_GENESIS_UNIX};
 use xcr_console_ui::{AppTab, CutoverStatus};
-use xcr_console_wallet::{self as wallet_ops, MobileLightClient, ReceiveInfo, SignatureScheme};
-use xcr_types::Hash32;
+use xcr_console_wallet::{
+    self as wallet_ops, MobileLightClient, PoolScanOptions, ReceiveInfo, SignatureScheme,
+    StealthScanOptions,
+};
+use xcr_types::{Amount, Hash32};
 
 use crate::state::{
     TuiOptions, current_unix_secs, run_tui_with_options, sanitize_untrusted_multiline,
@@ -22,6 +28,10 @@ use crate::state::{
 
 /// Upper bound (`64 KiB`) on raw hex-decoded payloads accepted by `reannounce-stealth`.
 const MAX_REANNOUNCE_PAYLOAD_BYTES: usize = 64 * 1024;
+/// Upper bound (`1 MiB`) on local manifest / nullifier list files read by CLI subcommands.
+const MAX_CLI_MANIFEST_FILE_BYTES: u64 = 1024 * 1024;
+/// Upper bound (`512 KiB`) on serialized PQ-128 holder-consent signal files or hex payloads.
+const MAX_HOLDER_SIGNAL_BYTES: usize = 512 * 1024;
 
 fn usage_text() -> String {
     format!(
@@ -39,39 +49,116 @@ Desktop & CLI commands:
   status              Print \"running pid=N\" or \"stopped\"
   run                 Run the miner/node in the foreground (used by start)
   network [mode]      Show or switch network (auto | testnet-pinned | testnet | mainnet | devnet | --stay-on-testnet)
-  address             Print @handle.xcr, compact xcrsid1_... stealth ID, and payable address
-  balance             Scan/auto-claim incoming stealth outputs & print wallet balance
+  address             Print @handle.xcr, xcrsid1_..., address/shielded:..., and public address:...
+  balance             Scan shielded pool & stealth outputs & print wallet balance
+  send [--public] <to> <amt> [memo]
+                      Send privately (address/shielded:..., @handle.xcr, xcrsid1_...) or publicly (--public)
+  send-compact <to> <amt> [memo]
+                      Send compact u128 stealth transfer under active rotated account binding
   history [limit]     Print recent encrypted wallet activity, segmented stats & stealth memos
   verify-backup [-]   Verify 24 recovery words or RS(44,36) plate in RAM (zero disk writes)
   mine-to <@handle>   Configure zero-secret watch-only mining to @handle.xcr
+  pay-this-wallet [--force]
+                      Point local miner rewards to the active wallet (--force overrides existing owner)
   reward-split <csv>  Owner-sign node reward split (e.g. @alice.xcr=50,@bob.xcr=50)
   sweep-node-wallet   Sweep available node.wallet mining balance into your active wallet
   profiles            List wallet profiles on this machine
   profile use <name>  Switch active wallet profile (e.g. default or @sam.xcr)
   profile new [@name] Create & switch to a new handle-first wallet profile
   export-watch-key    Export xcrwatch1:... watch-only descriptor for cold-treasury auditing
-  import-watch-key <profile> [uri|-]  Import xcrwatch1:... into a zero-seed .wallet.watch profile
-  watch-audit [--csv <path>]  Audit watched Account + Stealth treasury & decrypted memos
-  pair-receive [@h]   Pair this computer from an existing wallet via ML-KEM-768 6-word code
-  pair-approve <uri>  Approve a new computer's xcrpair1:... request after checking 6 words
+  import-watch-key <profile> [-]      Import xcrwatch1:... via hidden prompt or stdin ('-')
+  watch-audit [--csv <path>]  Audit watched Account + Stealth treasury & proved balances
+  pair-receive [@h] [--sender <address:...>]
+                      Pair this device via mutually-authenticated V2 ML-KEM-768 6-word SAS
+  pair-approve [--full-seed] <xcrpair2:...> [-]
+                      Approve a V2 pairing request (default: scoped grant; --full-seed for root migration)
+  handle-pins         List recorded @handle.xcr TOFU key pins for the active wallet
+  approve-handle-pin <@handle.xcr>
+                      Explicitly approve an out-of-band verified @handle.xcr key change (TOFU)
+  corroborate-handle <@handle.xcr> <peer1> <peer2> [...]
+                      Cross-check @handle.xcr across >=2 peers to detect equivocation
+  sponsor-fee <beneficiary> <max_fee_xcr> [valid_secs]
+                      Issue a canonical xcrsponsor1:... IFR-06 fee-sponsorship voucher
+  verify-sponsor <xcrsponsor1:...>
+                      Verify a signed fee-sponsorship voucher against active chain & clock
+  sponsor-register-account <voucher> [--daily-limit <xcr>]
+                      Open a zero-balance account using an IFR-06 sponsor voucher (RPC 221)
+  sponsor-register-handle <@handle.xcr> <voucher> [--fee <xcr>]
+                      Register @handle.xcr with fees paid by an IFR-06 sponsor voucher (RPC 222)
+  heartbeat-schedule <first_epoch> <interval_epochs> <count> <out_path>
+                      Export zero-secret XCRHBS01 watch-only pre-signed heartbeat schedule
+  heartbeat-submit <schedule_path>
+                      Submit due ProofOfLife from an XCRHBS01 schedule (watch-only, zero keys)
   batch-pay <csv>     Pay 1..=8 recipients under 1 hybrid signature (@a.xcr=2.5,@b.xcr=1.0)
   stealth-pay <to> <amt>  Spend a StealthUtxo directly to stealth in 1 RTT (no public Account)
   cancel-nonce        Clear/advance a stuck fast-path nonce lock
   readiness           Run Launch-Night pre-flight check (UDP, clock, pay_to, WAL, authority)
 
-Post-Lattice Security, Guardian & 1,000-Year Sync commands:
+Shielded Pool Maintenance, Post-Lattice Security, Guardian & 1,000-Year Sync commands:
+  scan-pool [--birthday-epoch <N>] [--start-index <N>] [--shard-hints <csv>]
+                      Scan shielded pool notes with birthday-epoch and shard-hint options
+  consolidate-pool [--target-max <N>] [--batch-size <N>]
+                      Consolidate fragmented unspent shielded-pool notes in parallel waves
+  revive-pool-note <manifest_file> [--position <N>] [--active-era <N>] [--to <uri>] [--memo <text>]
+                      Prove & submit retired-era shielded note revival
+  emergency-exit-pool <manifest_file> [--position <N>] [--amount <xcr>] [--to <address>]
+                      Prove & submit Suite 0x03 emergency shielded-pool exit
   rotate-pq [--target <profile>]      Rotate active account to FIPS 205 SLH-DSA-256s (0x07)
+  sync-account-binding                Sync on-chain rotated account binding & active signing scheme
   escape-rotate [--register|--register-escape-only|--scheme <slh-dsa-256s|hybrid>|--target <profile>]
                                       Register FORS-SHAKE256 escape key or rotate via escape key
+  replace-escape-key <new_profile> [--sha256]
+                                      Replace active account's FORS escape key (RPC 216, C-30)
   guardian-stateless [status|register|rotate]
                                       Inspect or register/rotate Stateless SLH-DSA-256s Guardian
+  authorize-stateless-guardian [--hex] <message>
+                                      Sign vault recovery/cancel authorization with stateless guardian
   light-sync [--from <ep>] [--to <ep>] [--committee-root <64-hex>]
                                       Verify O(1) Suite 0x04 recursive STARK light-client sync
   stealth-v4                          Print Year-80+ V4 stealth address (ML-KEM-1024+SLH-DSA-256s)
+  stealth-view-key                    Inspect watch-only V4 stealth view key metadata (zero spend keys)
+  scan-stealth-options [--birthday-epoch <N>] [--view-tag <u8>] [--pq-view-tag <u8>] [--page-size <N>] [--claim]
+                                      Stream compact stealth headers with optional filters & claiming
+  reset-stealth-cursor                Reset stealth scan cursor for the active profile
   reannounce-stealth <out_hex> [memo_hex]
                                       Re-announce a V3 stealth output and confirm AckStealthAnnounce
   birthday [show | set <ep> [note_idx]]
                                       Inspect or set wallet birthday epoch for fast recovery scans
+
+Atomic Swaps, 2-of-3 Fiat Escrow (`IFR-15`), Offline Allowances (`OFFLINE.md`),
+Constitutional Holder Consent (`UPGRADES.md §12`), & Stage-2 Node RPCs (`235–240`):
+  post-swap-offer <xcr> <asset> <amt> [timelock_secs]
+                                      Post cross-chain HTLC atomic swap offer (saves secret owner-only)
+  accept-swap-offer <offer_id_64hex>  Accept an active on-chain atomic swap offer (RPC 217)
+  cancel-swap-offer <offer_id_64hex>  Cancel your active on-chain atomic swap offer (RPC 218)
+  fiat-escrow-lock <buyer_pk_66hex> <trade_xcr> [--bond <xcr>] [--mediator <66hex>] [--label <text>]
+                                      Lock 2-of-3 CredScript fiat escrow vault (--mediator required on Mainnet)
+  fiat-escrow-inspect <xcrfiat1_...>  Inspect & verify a 2-of-3 fiat escrow ticket for active network
+  fiat-escrow-buyer-sign <xcrfiat1_...>
+                                      Buyer: sign happy-path payout for a verified fiat escrow ticket
+  fiat-escrow-release <xcrfiat1_...> <buyer_cosig_hex>
+                                      Seller: verify buyer co-sig and release 2-of-3 fiat escrow
+  offline-set-aside <xcr> [days]      Lock XCR into an offline allowance (1, 3, 7, or 30 days)
+  offline-pay <to> <xcr>              Sign an xcroffline1_... payment offline (zero network)
+  offline-accept <xcroffline1_...|->  Verify & accept an incoming offline payment
+  offline-list                        List local offline allowances, receipts & relay outbox
+  offline-refresh                     Sync offline allowances, claims & relay outbox with node
+  offline-relay-sign <to> <xcr>       Sign an xcrrelay1_... payment offline for store-and-forward
+  offline-relay-submit <code|->       Verify & submit an xcrrelay1_.../xcroffline1_... payment (no wallet)
+  build-holder-signal <version> <yes|no> [--position <N>] [--out <path>] [--spent-nullifiers-file <path>]
+                                      Prove PQ-128 constitutional holder-consent signal
+  submit-holder-signal <--file <path> | --hex <hex> | <hex>>
+                                      Submit a sealed holder-consent signal to local node (RPC 219)
+  holder-tally <--version <N> | --proposal-id <64-hex> | <version_or_64hex>>
+                                      Query constitutional holder-consent tally (RPC 220)
+  fee-market                          Query elastic fee-market lane floors (RPC 237)
+  work-credit-rate                    Query work-per-credit EMA rate & latest epoch totals (RPC 235)
+  state-commitment                    Query active epoch versioned state commitment (RPC 236)
+  transport-locators [node_address]   Query signed transport locator records (RPC 238)
+  submit-locality-bridge --source-zone <u32> --target-zone <u32> --epoch <u64> --amount <xcr> [--claimable <xcr>] --state-root <64hex> [--locator-hex <hex>]
+                                      Submit admin-authenticated cross-zone bridge commit (RPC 239)
+  locality-bridge-status <nullifier_64hex>
+                                      Query cross-zone locality bridge delivery status (RPC 240)
 
 Headless server, P2P Canary self-update & maintenance commands:
   peer [flags]        Join a network as a full server node (--testnet, --stay-on-testnet, --mainnet, --bind, --data-dir, ...)
@@ -497,7 +584,8 @@ pub fn console_main() -> ExitCode {
                     return ExitCode::from(1);
                 }
             };
-            match xcr_console_node::start_detached(&exe) {
+            let layout = Layout::from_env().with_live_server_node_dir();
+            match xcr_console_node::start_detached_at(&layout, &exe) {
                 Ok(pid) => {
                     println!("running pid={pid}");
                     ExitCode::SUCCESS
@@ -569,6 +657,108 @@ pub fn console_main() -> ExitCode {
             }
             cli_print_balance()
         }
+        Some("send" | "pay") => {
+            let rest: Vec<&str> = args.collect();
+            let Ok(parsed) = parse_send_args(&rest) else {
+                return print_usage();
+            };
+            cli_send(&parsed)
+        }
+        Some("send-compact") => {
+            let (Some(to), Some(amt)) = (args.next(), args.next()) else {
+                return print_usage();
+            };
+            let memo = args.next().unwrap_or("");
+            if args.next().is_some() {
+                return print_usage();
+            }
+            cli_send_compact(to, amt, memo)
+        }
+        Some("pay-this-wallet") => {
+            let force = match args.next() {
+                None => false,
+                Some("--force") if args.next().is_none() => true,
+                _ => return print_usage(),
+            };
+            cli_pay_this_wallet(force)
+        }
+        Some("handle-pins") => {
+            if args.next().is_some() {
+                return print_usage();
+            }
+            cli_handle_pins()
+        }
+        Some("approve-handle-pin" | "approve-handle") => {
+            let Some(handle) = args.next() else {
+                return print_usage();
+            };
+            if args.next().is_some() {
+                return print_usage();
+            }
+            cli_approve_handle_pin(handle)
+        }
+        Some("corroborate-handle") => {
+            let Some(handle) = args.next() else {
+                return print_usage();
+            };
+            let peers: Vec<&str> = args.collect();
+            if peers.len() < 2 {
+                return print_usage();
+            }
+            cli_corroborate_handle(handle, &peers)
+        }
+        Some("sponsor-fee") => {
+            let (Some(beneficiary), Some(max_fee)) = (args.next(), args.next()) else {
+                return print_usage();
+            };
+            let valid_secs = match args.next() {
+                None => 3_600u64,
+                Some(raw) => match raw.parse::<u64>() {
+                    Ok(s) if s > 0 && args.next().is_none() => s,
+                    _ => return print_usage(),
+                },
+            };
+            cli_sponsor_fee(beneficiary, max_fee, valid_secs)
+        }
+        Some("verify-sponsor") => {
+            let Some(voucher) = args.next() else {
+                return print_usage();
+            };
+            if args.next().is_some() {
+                return print_usage();
+            }
+            cli_verify_sponsor(voucher)
+        }
+        Some("sponsor-register-account") => {
+            let rest: Vec<&str> = args.collect();
+            let Ok(parsed) = parse_sponsor_register_account_args(&rest) else {
+                return print_usage();
+            };
+            cli_sponsor_register_account(&parsed)
+        }
+        Some("sponsor-register-handle") => {
+            let rest: Vec<&str> = args.collect();
+            let Ok(parsed) = parse_sponsor_register_handle_args(&rest) else {
+                return print_usage();
+            };
+            cli_sponsor_register_handle(&parsed)
+        }
+        Some("heartbeat-schedule") => {
+            let rest: Vec<&str> = args.collect();
+            let Ok(parsed) = parse_heartbeat_schedule_args(&rest) else {
+                return print_usage();
+            };
+            cli_heartbeat_schedule(&parsed)
+        }
+        Some("heartbeat-submit") => {
+            let Some(path) = args.next() else {
+                return print_usage();
+            };
+            if args.next().is_some() {
+                return print_usage();
+            }
+            cli_heartbeat_submit(path)
+        }
         Some("history") => {
             let limit = match args.next() {
                 None => 20usize,
@@ -612,18 +802,18 @@ pub fn console_main() -> ExitCode {
             cli_readiness()
         }
         Some("pair-receive") => {
-            let desired_handle = args.next();
-            if args.next().is_some() {
-                return print_usage();
-            }
-            cli_pair_receive(desired_handle)
-        }
-        Some("pair-approve") => {
-            let Some(req_uri) = args.next() else {
+            let rest: Vec<&str> = args.collect();
+            let Ok(opts) = parse_pair_receive_args(&rest) else {
                 return print_usage();
             };
-            let words: Vec<&str> = args.collect();
-            cli_pair_approve(req_uri, &words)
+            cli_pair_receive(&opts)
+        }
+        Some("pair-approve") => {
+            let rest: Vec<&str> = args.collect();
+            let Ok(opts) = parse_pair_approve_args(&rest) else {
+                return print_usage();
+            };
+            cli_pair_approve(&opts)
         }
         Some("batch-pay") => {
             let Some(csv) = args.next() else {
@@ -718,12 +908,46 @@ pub fn console_main() -> ExitCode {
             };
             cli_watch_audit(csv_path)
         }
-        Some("rotate-pq") => {
+        Some("scan-pool") => {
+            let rest: Vec<&str> = args.collect();
+            let Ok(opts) = parse_scan_pool_args(&rest) else {
+                return print_usage();
+            };
+            cli_scan_pool(&opts)
+        }
+        Some("consolidate-pool") => {
+            let rest: Vec<&str> = args.collect();
+            let Ok(opts) = parse_consolidate_pool_args(&rest) else {
+                return print_usage();
+            };
+            cli_consolidate_pool(&opts)
+        }
+        Some("revive-pool-note" | "revive-era") => {
+            let rest: Vec<&str> = args.collect();
+            let Ok(opts) = parse_revive_pool_note_args(&rest) else {
+                return print_usage();
+            };
+            cli_revive_pool_note(&opts)
+        }
+        Some("emergency-exit-pool" | "emergency-exit") => {
+            let rest: Vec<&str> = args.collect();
+            let Ok(opts) = parse_emergency_exit_pool_args(&rest) else {
+                return print_usage();
+            };
+            cli_emergency_exit_pool(&opts)
+        }
+        Some("rotate-pq" | "rotate-slh-dsa") => {
             let rest: Vec<&str> = args.collect();
             let Ok(opts) = parse_rotate_pq_args(&rest) else {
                 return print_usage();
             };
             cli_rotate_pq(&opts)
+        }
+        Some("sync-account-binding") => {
+            if args.next().is_some() {
+                return print_usage();
+            }
+            cli_sync_account_binding()
         }
         Some("escape-rotate") => {
             let rest: Vec<&str> = args.collect();
@@ -732,12 +956,26 @@ pub fn console_main() -> ExitCode {
             };
             cli_escape_rotate(&action)
         }
-        Some("guardian-stateless") => {
+        Some("replace-escape-key") => {
+            let rest: Vec<&str> = args.collect();
+            let Ok(opts) = parse_replace_escape_key_args(&rest) else {
+                return print_usage();
+            };
+            cli_replace_escape_key(&opts)
+        }
+        Some("guardian-stateless" | "stateless-guardian") => {
             let rest: Vec<&str> = args.collect();
             let Ok(action) = parse_guardian_stateless_args(&rest) else {
                 return print_usage();
             };
             cli_guardian_stateless(action)
+        }
+        Some("authorize-stateless-guardian") => {
+            let rest: Vec<&str> = args.collect();
+            let Ok(msg_bytes) = parse_authorize_guardian_args(&rest) else {
+                return print_usage();
+            };
+            cli_authorize_stateless_guardian(&msg_bytes)
         }
         Some("light-sync") => {
             let rest: Vec<&str> = args.collect();
@@ -752,6 +990,25 @@ pub fn console_main() -> ExitCode {
             }
             cli_stealth_v4()
         }
+        Some("stealth-view-key") => {
+            if args.next().is_some() {
+                return print_usage();
+            }
+            cli_stealth_view_key()
+        }
+        Some("scan-stealth-options") => {
+            let rest: Vec<&str> = args.collect();
+            let Ok(opts) = parse_scan_stealth_options_args(&rest) else {
+                return print_usage();
+            };
+            cli_scan_stealth_options(&opts)
+        }
+        Some("reset-stealth-cursor") => {
+            if args.next().is_some() {
+                return print_usage();
+            }
+            cli_reset_stealth_cursor()
+        }
         Some("reannounce-stealth") => {
             let rest: Vec<&str> = args.collect();
             let Ok(parsed) = parse_reannounce_stealth_args(&rest) else {
@@ -765,6 +1022,184 @@ pub fn console_main() -> ExitCode {
                 return print_usage();
             };
             cli_birthday(action)
+        }
+        Some("post-swap-offer") => {
+            let rest: Vec<&str> = args.collect();
+            let Ok(opts) = parse_post_swap_offer_args(&rest) else {
+                return print_usage();
+            };
+            cli_post_swap_offer(&opts)
+        }
+        Some("accept-swap-offer") => {
+            let Some(offer_id) = args.next() else {
+                return print_usage();
+            };
+            if args.next().is_some() {
+                return print_usage();
+            }
+            cli_accept_swap_offer(offer_id)
+        }
+        Some("cancel-swap-offer") => {
+            let Some(offer_id) = args.next() else {
+                return print_usage();
+            };
+            if args.next().is_some() {
+                return print_usage();
+            }
+            cli_cancel_swap_offer(offer_id)
+        }
+        Some("fiat-escrow-lock") => {
+            let rest: Vec<&str> = args.collect();
+            let Ok(opts) = parse_fiat_escrow_lock_args(&rest) else {
+                return print_usage();
+            };
+            cli_fiat_escrow_lock(&opts)
+        }
+        Some("fiat-escrow-inspect") => {
+            let Some(ticket) = args.next() else {
+                return print_usage();
+            };
+            if args.next().is_some() {
+                return print_usage();
+            }
+            cli_fiat_escrow_inspect(ticket)
+        }
+        Some("fiat-escrow-buyer-sign") => {
+            let Some(ticket) = args.next() else {
+                return print_usage();
+            };
+            if args.next().is_some() {
+                return print_usage();
+            }
+            cli_fiat_escrow_buyer_sign(ticket)
+        }
+        Some("fiat-escrow-release") => {
+            let (Some(ticket), Some(cosig_hex)) = (args.next(), args.next()) else {
+                return print_usage();
+            };
+            if args.next().is_some() {
+                return print_usage();
+            }
+            cli_fiat_escrow_release(ticket, cosig_hex)
+        }
+        Some("offline-set-aside") => {
+            let Some(amount) = args.next() else {
+                return print_usage();
+            };
+            let days = match args.next() {
+                None => 7u64,
+                Some(raw) => match raw.parse::<u64>() {
+                    Ok(d) if matches!(d, 1 | 3 | 7 | 30) && args.next().is_none() => d,
+                    _ => return print_usage(),
+                },
+            };
+            cli_offline_set_aside(amount, days)
+        }
+        Some("offline-pay") => {
+            let (Some(to), Some(amount)) = (args.next(), args.next()) else {
+                return print_usage();
+            };
+            if args.next().is_some() {
+                return print_usage();
+            }
+            cli_offline_pay(to, amount)
+        }
+        Some("offline-accept") => {
+            let code_arg = args.next();
+            if args.next().is_some() {
+                return print_usage();
+            }
+            cli_offline_accept(code_arg)
+        }
+        Some("offline-list") => {
+            if args.next().is_some() {
+                return print_usage();
+            }
+            cli_offline_list()
+        }
+        Some("offline-refresh") => {
+            if args.next().is_some() {
+                return print_usage();
+            }
+            cli_offline_refresh()
+        }
+        Some("offline-relay-sign") => {
+            let (Some(to), Some(amount)) = (args.next(), args.next()) else {
+                return print_usage();
+            };
+            if args.next().is_some() {
+                return print_usage();
+            }
+            cli_offline_relay_sign(to, amount)
+        }
+        Some("offline-relay-submit") => {
+            let code_arg = args.next();
+            if args.next().is_some() {
+                return print_usage();
+            }
+            cli_offline_relay_submit(code_arg)
+        }
+        Some("build-holder-signal" | "holder-signal") => {
+            let rest: Vec<&str> = args.collect();
+            let Ok(opts) = parse_build_holder_signal_args(&rest) else {
+                return print_usage();
+            };
+            cli_build_holder_signal(&opts)
+        }
+        Some("submit-holder-signal") => {
+            let rest: Vec<&str> = args.collect();
+            let Ok(opts) = parse_submit_holder_signal_args(&rest) else {
+                return print_usage();
+            };
+            cli_submit_holder_signal(&opts)
+        }
+        Some("holder-tally") => {
+            let rest: Vec<&str> = args.collect();
+            let Ok(opts) = parse_holder_tally_args(&rest) else {
+                return print_usage();
+            };
+            cli_holder_tally(&opts)
+        }
+        Some("fee-market") => {
+            if args.next().is_some() {
+                return print_usage();
+            }
+            cli_fee_market()
+        }
+        Some("work-credit-rate") => {
+            if args.next().is_some() {
+                return print_usage();
+            }
+            cli_work_credit_rate()
+        }
+        Some("state-commitment") => {
+            if args.next().is_some() {
+                return print_usage();
+            }
+            cli_state_commitment()
+        }
+        Some("transport-locators") => {
+            let node_filter = args.next();
+            if args.next().is_some() {
+                return print_usage();
+            }
+            cli_transport_locators(node_filter)
+        }
+        Some("submit-locality-bridge") => {
+            let rest: Vec<&str> = args.collect();
+            let Ok(opts) = parse_submit_locality_bridge_args(&rest) else {
+                return print_usage();
+            };
+            cli_submit_locality_bridge(&opts)
+        }
+        Some("locality-bridge-status") => {
+            let Some(nf_hex) = args.next() else {
+                return print_usage();
+            };
+            if args.next().is_some() {
+                return print_usage();
+            }
+            cli_locality_bridge_status(nf_hex)
         }
         Some("-h" | "--help" | "help") => {
             println!("{}", usage_text());
@@ -786,6 +1221,9 @@ pub(crate) fn format_cli_address_lines(info: &ReceiveInfo) -> Vec<String> {
     }
     if let Some(short_code) = &info.short_code {
         out.push(sanitize_untrusted_text(short_code));
+    }
+    if let Some(shielded) = &info.shielded {
+        out.push(sanitize_untrusted_text(shielded));
     }
     out.push(sanitize_untrusted_text(&info.address));
     if let Some(stealth) = &info.stealth {
@@ -1077,25 +1515,16 @@ fn cli_guardian_stateless(action: GuardianCliAction) -> ExitCode {
         Err(code) => return code,
     };
     match action {
-        GuardianCliAction::Status => {
-            let (seed, role, _, _) = match wallet_ops::unlock_active_wallet(&layout, &secret) {
-                Ok(unlocked) => unlocked,
-                Err(err) => {
-                    eprintln!("{}", sanitize_untrusted_text(&err));
-                    return ExitCode::from(1);
-                }
-            };
-            match wallet_ops::guardian_status_summary_with_seed(&layout, &seed, role) {
-                Ok(summary) => {
-                    println!("{}", sanitize_untrusted_text(&summary.summary));
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("{}", sanitize_untrusted_text(&err));
-                    ExitCode::from(1)
-                }
+        GuardianCliAction::Status => match wallet_ops::guardian_status_summary(&layout, &secret) {
+            Ok(summary) => {
+                println!("{}", sanitize_untrusted_text(&summary.summary));
+                ExitCode::SUCCESS
             }
-        }
+            Err(err) => {
+                eprintln!("{}", sanitize_untrusted_text(&err));
+                ExitCode::from(1)
+            }
+        },
         GuardianCliAction::RegisterOrRotate => {
             match wallet_ops::register_stateless_guardian(
                 &layout,
@@ -1227,16 +1656,16 @@ fn cli_stealth_v4() -> ExitCode {
         Ok(s) => s,
         Err(code) => return code,
     };
-    let (seed, _role, _, _) = match wallet_ops::unlock_active_wallet(&layout, &secret) {
-        Ok(unlocked) => unlocked,
+    match wallet_ops::stealth_address_v4(&layout, &secret) {
+        Ok((_meta, uri)) => {
+            println!("{}", sanitize_untrusted_text(&uri));
+            ExitCode::SUCCESS
+        }
         Err(err) => {
             eprintln!("{}", sanitize_untrusted_text(&err));
-            return ExitCode::from(1);
+            ExitCode::from(1)
         }
-    };
-    let (_meta, uri) = wallet_ops::stealth_address_v4_with_seed(&layout, &seed);
-    println!("{}", sanitize_untrusted_text(&uri));
-    ExitCode::SUCCESS
+    }
 }
 
 fn cli_reannounce_stealth(args: ReannounceStealthCliArgs) -> ExitCode {
@@ -1298,6 +1727,14 @@ fn cli_birthday(action: BirthdayCliAction) -> ExitCode {
 }
 
 fn cli_verify_backup(trailing_args: &[&str]) -> ExitCode {
+    // `[MEDIUM-4]` / `[LOW-1]`: Fail closed before prompting if secrets were passed via CLI argv.
+    if !(trailing_args.is_empty() || trailing_args == ["-"]) {
+        eprintln!(
+            "Refused: passing recovery words or backup plates on the command line exposes secrets in shell history and process listings. Omit them for a hidden prompt or pass '-' to read from stdin."
+        );
+        return ExitCode::from(1);
+    }
+
     let layout = Layout::from_env();
     let secret_opt = if wallet_ops::has_active_wallet(&layout)
         && !wallet_ops::is_active_profile_watch_only(&layout)
@@ -1310,18 +1747,11 @@ fn cli_verify_backup(trailing_args: &[&str]) -> ExitCode {
         None
     };
 
-    let backup_phrase = if trailing_args.is_empty() || trailing_args == ["-"] {
-        let Some(input) = xcr_console_sys::read_secret_line_plain(
-            "24 recovery words or RS(44,36) Century Backup plate: ",
-        ) else {
-            return ExitCode::from(1);
-        };
-        input
-    } else {
-        eprintln!(
-            "Warning: passing recovery words on the command line exposes them in shell history and process listings. Omit them or pass '-' to read via hidden prompt/stdin."
-        );
-        xcr_sdk::ZeroizingPassphrase::new(trailing_args.join(" "))
+    let Some(backup_phrase) = xcr_console_sys::read_secret_line_with_cap(
+        "24 recovery words or RS(44,36) Century Backup plate: ",
+        xcr_console_sys::MAX_SECRET_BUNDLE_CAPACITY,
+    ) else {
+        return ExitCode::from(1);
     };
 
     match wallet_ops::verify_backup_dry_run(&layout, secret_opt.as_ref(), backup_phrase.as_str()) {
@@ -1391,9 +1821,372 @@ fn cli_readiness() -> ExitCode {
     }
 }
 
-fn cli_pair_receive(desired_handle: Option<&str>) -> ExitCode {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SendCliArgs {
+    pub(crate) to: String,
+    pub(crate) amount: String,
+    pub(crate) memo: String,
+    pub(crate) allow_public: bool,
+    pub(crate) sponsor_voucher: Option<String>,
+}
+
+pub(crate) fn parse_send_args(args: &[&str]) -> Result<SendCliArgs, ()> {
+    let mut allow_public = false;
+    let mut sponsor_voucher: Option<String> = None;
+    let mut pos: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--public" => {
+                allow_public = true;
+                i += 1;
+            }
+            "--sponsor" => {
+                let Some(&v) = args.get(i + 1) else {
+                    return Err(());
+                };
+                if v.trim().is_empty() || sponsor_voucher.is_some() {
+                    return Err(());
+                }
+                sponsor_voucher = Some(v.trim().to_owned());
+                i += 2;
+            }
+            arg if arg.starts_with("--sponsor=") => {
+                let v = arg.trim_start_matches("--sponsor=").trim();
+                if v.is_empty() || sponsor_voucher.is_some() {
+                    return Err(());
+                }
+                sponsor_voucher = Some(v.to_owned());
+                i += 1;
+            }
+            other if other.starts_with("--") => return Err(()),
+            other => {
+                pos.push(other);
+                i += 1;
+            }
+        }
+    }
+    if !(2..=3).contains(&pos.len()) {
+        return Err(());
+    }
+    Ok(SendCliArgs {
+        to: pos[0].to_owned(),
+        amount: pos[1].to_owned(),
+        memo: pos.get(2).copied().unwrap_or("").to_owned(),
+        allow_public,
+        sponsor_voucher,
+    })
+}
+
+fn cli_send(parsed: &SendCliArgs) -> ExitCode {
+    // IFR-06: NEVER silently verify-and-discard a `--sponsor` voucher on `send`.
+    // Sponsored vouchers fund zero-balance account / @handle onboarding via RPC 221 & 222.
+    if parsed.sponsor_voucher.is_some() {
+        eprintln!(
+            "Refused: IFR-06 fee-sponsorship vouchers (`xcrsponsor1:...`) sponsor zero-balance account and @handle onboarding, not arbitrary `send` transfers.\n\
+             Use `xcr-console sponsor-register-account <voucher>` (RPC 221) or `xcr-console sponsor-register-handle <@handle.xcr> <voucher>` (RPC 222), or omit `--sponsor` to send normally."
+        );
+        return ExitCode::from(2);
+    }
+    let layout = Layout::from_env().with_live_server_node_dir();
+    let secret = match prompt_unlock_active(&layout) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let res = if parsed.allow_public {
+        wallet_ops::send_payment_with_choice(
+            &layout,
+            &secret,
+            &parsed.to,
+            &parsed.amount,
+            &parsed.memo,
+            true,
+        )
+    } else {
+        wallet_ops::send_payment(&layout, &secret, &parsed.to, &parsed.amount, &parsed.memo)
+    };
+    match res {
+        Ok(msg) => {
+            println!("{}", sanitize_untrusted_text(&msg));
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", sanitize_untrusted_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cli_handle_pins() -> ExitCode {
     let layout = Layout::from_env();
-    let receiver = xcr_sdk::DevicePairingReceiver::new();
+    let secret = match prompt_unlock_active(&layout) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    match wallet_ops::list_handle_pins(&layout, &secret) {
+        Ok(pins) if pins.is_empty() => {
+            println!("No @handle.xcr TOFU key pins recorded yet.");
+            ExitCode::SUCCESS
+        }
+        Ok(pins) => {
+            for p in pins {
+                println!(
+                    "{}\t@{}.xcr\towner={}\tmeta={}\tepoch={}",
+                    sanitize_untrusted_text(&p.network),
+                    sanitize_untrusted_text(&p.normalized_name),
+                    sanitize_untrusted_text(&p.owner_hex),
+                    sanitize_untrusted_text(&p.stealth_meta_id_hex),
+                    p.owner_since_epoch
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", sanitize_untrusted_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cli_approve_handle_pin(raw_handle: &str) -> ExitCode {
+    let layout = Layout::from_env().with_live_server_node_dir();
+    let secret = match prompt_unlock_active(&layout) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    match wallet_ops::approve_handle_pin(&layout, &secret, raw_handle) {
+        Ok(msg) => {
+            println!("{}", sanitize_untrusted_text(&msg));
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", sanitize_untrusted_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cli_corroborate_handle(raw_handle: &str, peer_specs: &[&str]) -> ExitCode {
+    let layout = Layout::from_env();
+    let mut peers = Vec::with_capacity(peer_specs.len());
+    for spec in peer_specs {
+        match spec.trim().parse::<std::net::SocketAddr>() {
+            Ok(addr) => peers.push(addr),
+            Err(_) => {
+                eprintln!(
+                    "Invalid peer SocketAddr '{}' (expected host:port, e.g. 127.0.0.1:9501).",
+                    sanitize_untrusted_text(spec)
+                );
+                return ExitCode::from(2);
+            }
+        }
+    }
+    match wallet_ops::corroborate_handle_peers(&layout, raw_handle, &peers) {
+        Ok(msg) => {
+            println!("{}", sanitize_untrusted_text(&msg));
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", sanitize_untrusted_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cli_sponsor_fee(beneficiary: &str, max_fee: &str, valid_secs: u64) -> ExitCode {
+    let layout = Layout::from_env().with_live_server_node_dir();
+    let secret = match prompt_unlock_active(&layout) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    match wallet_ops::issue_fee_sponsorship_voucher(
+        &layout,
+        &secret,
+        beneficiary,
+        max_fee,
+        valid_secs,
+    ) {
+        Ok(voucher) => {
+            println!("{}", sanitize_untrusted_text(&voucher));
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", sanitize_untrusted_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cli_verify_sponsor(voucher_uri: &str) -> ExitCode {
+    let layout = Layout::from_env();
+    match wallet_ops::verify_fee_sponsorship_voucher(&layout, voucher_uri) {
+        Ok(v) => {
+            println!(
+                "VALID sponsor={} beneficiary={} max_fee={} expires={}",
+                xcr_sdk::format_payable_address(&v.sponsor),
+                xcr_sdk::format_payable_address(&v.beneficiary),
+                wallet_ops::format_exact_xcr(Amount::from_bits(v.max_fee_bits)),
+                v.expires_unix
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", sanitize_untrusted_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HeartbeatScheduleCliArgs {
+    pub(crate) first_epoch: u64,
+    pub(crate) interval_epochs: u64,
+    pub(crate) count: usize,
+    pub(crate) out_path: String,
+}
+
+pub(crate) fn parse_heartbeat_schedule_args(args: &[&str]) -> Result<HeartbeatScheduleCliArgs, ()> {
+    if args.len() != 4 {
+        return Err(());
+    }
+    let first_epoch = args[0].parse::<u64>().map_err(|_| ())?;
+    let interval_epochs = args[1].parse::<u64>().map_err(|_| ())?;
+    let count = args[2].parse::<usize>().map_err(|_| ())?;
+    let out_path = args[3].trim();
+    if interval_epochs < 60 || !(1..=120).contains(&count) || out_path.is_empty() {
+        return Err(());
+    }
+    Ok(HeartbeatScheduleCliArgs {
+        first_epoch,
+        interval_epochs,
+        count,
+        out_path: out_path.to_owned(),
+    })
+}
+
+fn cli_heartbeat_schedule(parsed: &HeartbeatScheduleCliArgs) -> ExitCode {
+    let layout = Layout::from_env();
+    let secret = match prompt_unlock_active(&layout) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    match wallet_ops::export_presigned_heartbeats(
+        &layout,
+        &secret,
+        parsed.first_epoch,
+        parsed.interval_epochs,
+        parsed.count,
+        std::path::Path::new(&parsed.out_path),
+    ) {
+        Ok(n) => {
+            println!(
+                "Exported {n} pre-signed watch-only XCRHBS01 heartbeat(s) to {} (0 secret keys in file).",
+                sanitize_untrusted_text(&parsed.out_path)
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", sanitize_untrusted_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cli_heartbeat_submit(schedule_path: &str) -> ExitCode {
+    let layout = Layout::from_env().with_live_server_node_dir();
+    match wallet_ops::submit_due_presigned_heartbeat(&layout, std::path::Path::new(schedule_path)) {
+        Ok(msg) => {
+            println!("{}", sanitize_untrusted_text(&msg));
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", sanitize_untrusted_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PairReceiveCliOpts {
+    pub(crate) desired_handle: Option<String>,
+    pub(crate) expected_sender: Option<String>,
+}
+
+pub(crate) fn parse_pair_receive_args(args: &[&str]) -> Result<PairReceiveCliOpts, ()> {
+    let mut desired_handle: Option<String> = None;
+    let mut expected_sender: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--sender" => {
+                let Some(&s) = args.get(i + 1) else {
+                    return Err(());
+                };
+                if s.trim().is_empty() || expected_sender.is_some() {
+                    return Err(());
+                }
+                expected_sender = Some(s.trim().to_owned());
+                i += 2;
+            }
+            arg if arg.starts_with("--sender=") => {
+                let s = arg.trim_start_matches("--sender=").trim();
+                if s.is_empty() || expected_sender.is_some() {
+                    return Err(());
+                }
+                expected_sender = Some(s.to_owned());
+                i += 1;
+            }
+            other if other.starts_with("--") => return Err(()),
+            other => {
+                if desired_handle.is_some() {
+                    return Err(());
+                }
+                desired_handle = Some(other.to_owned());
+                i += 1;
+            }
+        }
+    }
+    Ok(PairReceiveCliOpts {
+        desired_handle,
+        expected_sender,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PairApproveCliOpts {
+    pub(crate) request_uri: String,
+    pub(crate) full_seed: bool,
+    pub(crate) trailing_words: Vec<String>,
+}
+
+pub(crate) fn parse_pair_approve_args(args: &[&str]) -> Result<PairApproveCliOpts, ()> {
+    let mut full_seed = false;
+    let mut rest: Vec<&str> = Vec::new();
+    for &arg in args {
+        if arg == "--full-seed" {
+            full_seed = true;
+        } else if arg.starts_with("--") {
+            return Err(());
+        } else {
+            rest.push(arg);
+        }
+    }
+    let Some(&req_uri) = rest.first() else {
+        return Err(());
+    };
+    if req_uri.trim().is_empty() {
+        return Err(());
+    }
+    Ok(PairApproveCliOpts {
+        request_uri: req_uri.to_owned(),
+        full_seed,
+        trailing_words: rest[1..].iter().map(|s| (*s).to_owned()).collect(),
+    })
+}
+
+fn cli_pair_receive(opts: &PairReceiveCliOpts) -> ExitCode {
+    let layout = Layout::from_env();
+    let receiver = wallet_ops::DevicePairingReceiver::new();
     println!("1. Confirm these 6 verification words on your existing wallet device:");
     println!(
         "   {}",
@@ -1401,12 +2194,19 @@ fn cli_pair_receive(desired_handle: Option<&str>) -> ExitCode {
     );
     println!("2. Run `xcr-console pair-approve <request>` on your existing device with:");
     println!("   {}", sanitize_untrusted_text(&receiver.request_uri()));
-    let Some(bundle) = xcr_console_sys::read_secret_line_plain("3. Paste xcrpaired1:... bundle: ")
-    else {
+    let Some(bundle) = xcr_console_sys::read_secret_line_with_cap(
+        "3. Paste xcrpaired2:... bundle: ",
+        xcr_console_sys::MAX_SECRET_BUNDLE_CAPACITY,
+    ) else {
+        return ExitCode::from(1);
+    };
+    let Some(confirm_words) = xcr_console_sys::read_secret_line_plain(
+        "4. Enter the 6 confirmation words (mutual SAS) shown on the approving device: ",
+    ) else {
         return ExitCode::from(1);
     };
     let Some(first) =
-        xcr_console_sys::read_secret_line_plain("4. Choose local passphrase (8+ chars): ")
+        xcr_console_sys::read_secret_line_plain("5. Choose local passphrase (8+ chars): ")
     else {
         return ExitCode::from(1);
     };
@@ -1414,7 +2214,7 @@ fn cli_pair_receive(desired_handle: Option<&str>) -> ExitCode {
         eprintln!("{}", sanitize_untrusted_text(&err));
         return ExitCode::from(1);
     }
-    let Some(second) = xcr_console_sys::read_secret_line_plain("5. Confirm local passphrase: ")
+    let Some(second) = xcr_console_sys::read_secret_line_plain("6. Confirm local passphrase: ")
     else {
         return ExitCode::from(1);
     };
@@ -1424,9 +2224,11 @@ fn cli_pair_receive(desired_handle: Option<&str>) -> ExitCode {
     }
     match wallet_ops::complete_device_pairing_into_profile(
         &layout,
-        &receiver,
+        receiver,
         bundle.as_str(),
-        desired_handle,
+        confirm_words.as_str(),
+        opts.expected_sender.as_deref(),
+        opts.desired_handle.as_deref(),
         first.as_str(),
         false,
     ) {
@@ -1441,33 +2243,59 @@ fn cli_pair_receive(desired_handle: Option<&str>) -> ExitCode {
     }
 }
 
-fn cli_pair_approve(req_uri: &str, trailing_words: &[&str]) -> ExitCode {
+fn cli_pair_approve(opts: &PairApproveCliOpts) -> ExitCode {
+    // `[MEDIUM-4]` / `[LOW-1]`: Fail closed before prompting if 6-word SAS was passed via CLI argv.
+    if !(opts.trailing_words.is_empty()
+        || (opts.trailing_words.len() == 1 && opts.trailing_words[0] == "-"))
+    {
+        eprintln!(
+            "Refused: passing pairing verification words on the command line exposes them in shell history and process listings. Omit them for a hidden prompt or pass '-' to read from stdin."
+        );
+        return ExitCode::from(1);
+    }
+
     let layout = Layout::from_env();
     let secret = match prompt_unlock_active(&layout) {
         Ok(s) => s,
         Err(code) => return code,
     };
-    let six_words = if trailing_words.is_empty() || trailing_words == ["-"] {
-        let Some(input) =
-            xcr_console_sys::read_secret_line_plain("Enter the 6 words shown on the new device: ")
-        else {
-            return ExitCode::from(1);
-        };
-        input
-    } else {
-        eprintln!(
-            "Warning: passing pairing verification words on the command line exposes them in shell history and process listings. Omit them or pass '-' to read via hidden prompt/stdin."
-        );
-        xcr_sdk::ZeroizingPassphrase::new(trailing_words.join(" "))
+    let Some(six_words) =
+        xcr_console_sys::read_secret_line_plain("Enter the 6 words shown on the new device: ")
+    else {
+        return ExitCode::from(1);
     };
-    match wallet_ops::approve_device_pairing_for_active_wallet(
-        &layout,
-        &secret,
-        req_uri,
-        six_words.as_str(),
-    ) {
-        Ok(bundle) => {
-            println!("{}", sanitize_untrusted_text(&bundle));
+    let res = if opts.full_seed {
+        wallet_ops::approve_device_pairing_full_seed_for_active_wallet(
+            &layout,
+            &secret,
+            &opts.request_uri,
+            six_words.as_str(),
+        )
+    } else {
+        wallet_ops::approve_device_pairing_for_active_wallet(
+            &layout,
+            &secret,
+            &opts.request_uri,
+            six_words.as_str(),
+        )
+    };
+    match res {
+        Ok(approved) => {
+            let mode = if approved.scoped_grant {
+                "scoped companion grant (25 XCR / 30d limit)"
+            } else {
+                "FULL MASTER SEED MIGRATION (--full-seed)"
+            };
+            println!("Mode:               {mode}");
+            println!(
+                "Sender address:     {}",
+                sanitize_untrusted_text(&approved.sender_address)
+            );
+            println!(
+                "Confirmation words: {}",
+                sanitize_untrusted_text(&approved.confirmation_words)
+            );
+            println!("{}", sanitize_untrusted_text(&approved.bundle_uri));
             ExitCode::SUCCESS
         }
         Err(err) => {
@@ -1664,22 +2492,20 @@ fn cli_export_watch_key() -> ExitCode {
 }
 
 fn cli_import_watch_key(profile_name: &str, uri_arg: Option<&str>) -> ExitCode {
+    // `[MEDIUM-4]` / `[LOW-1]`: Fail closed if `xcrwatch1:...` view-key URI was passed via CLI argv.
+    if !matches!(uri_arg, None | Some("-")) {
+        eprintln!(
+            "Refused: passing xcrwatch1:... on the command line exposes your stealth view key in shell history and process listings. Omit it for a hidden prompt or pass '-' to read from stdin."
+        );
+        return ExitCode::from(1);
+    }
+
     let layout = Layout::from_env();
-    let uri = match uri_arg {
-        None | Some("-") => {
-            let Some(input) =
-                xcr_console_sys::read_secret_line_plain("Watch-only descriptor (xcrwatch1:...): ")
-            else {
-                return ExitCode::from(1);
-            };
-            input
-        }
-        Some(raw) => {
-            eprintln!(
-                "Warning: passing xcrwatch1:... on the command line exposes your stealth view key in shell history and process listings. Omit it or pass '-' to read via hidden prompt/stdin."
-            );
-            xcr_sdk::ZeroizingPassphrase::new(raw.to_owned())
-        }
+    let Some(uri) = xcr_console_sys::read_secret_line_with_cap(
+        "Watch-only descriptor (xcrwatch1:...): ",
+        xcr_console_sys::MAX_SECRET_BUNDLE_CAPACITY,
+    ) else {
+        return ExitCode::from(1);
     };
     match wallet_ops::import_watch_only_profile(&layout, profile_name, uri.as_str()) {
         Ok(summary) => {
@@ -1734,6 +2560,2086 @@ fn cli_watch_audit(csv_path: Option<&str>) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Reads up to `max_bytes` from a local file without risking unbounded memory growth on hostile
+/// files or FIFOs.
+fn read_bounded_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let f = File::open(path).map_err(|e| {
+        format!(
+            "Could not open '{}': {}",
+            sanitize_untrusted_text(&path.display().to_string()),
+            sanitize_untrusted_text(&e.to_string())
+        )
+    })?;
+    let mut buf = Vec::new();
+    let mut handle = f.take(max_bytes.saturating_add(1));
+    handle
+        .read_to_end(&mut buf)
+        .map_err(|e| sanitize_untrusted_text(&e.to_string()))?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(format!(
+            "File '{}' exceeds the maximum allowed size of {} bytes.",
+            sanitize_untrusted_text(&path.display().to_string()),
+            max_bytes
+        ));
+    }
+    Ok(buf)
+}
+
+fn read_bounded_utf8_file(path: &Path, max_bytes: u64) -> Result<String, String> {
+    let bytes = read_bounded_file(path, max_bytes)?;
+    String::from_utf8(bytes).map_err(|_| {
+        format!(
+            "File '{}' is not valid UTF-8.",
+            sanitize_untrusted_text(&path.display().to_string())
+        )
+    })
+}
+
+fn parse_spent_nullifiers_file(path: &Path) -> Result<Vec<[u8; 32]>, String> {
+    let text = read_bounded_utf8_file(path, MAX_CLI_MANIFEST_FILE_BYTES)?;
+    let mut out = Vec::new();
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let arr = xcr_sdk::hex_decode_array::<32>(line).ok_or_else(|| {
+            format!(
+                "Invalid 64-hex pool nullifier at line {} of '{}'.",
+                idx + 1,
+                sanitize_untrusted_text(&path.display().to_string())
+            )
+        })?;
+        out.push(arr);
+    }
+    Ok(out)
+}
+
+// ============================================================================================== //
+// IFR-06 Sponsored Onboarding, Rotated Account & Escape Key Replacement (`C-30`)                 //
+// ============================================================================================== //
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SponsorRegisterAccountCliOpts {
+    pub(crate) voucher: String,
+    pub(crate) daily_limit: Option<String>,
+}
+
+pub(crate) fn parse_sponsor_register_account_args(
+    args: &[&str],
+) -> Result<SponsorRegisterAccountCliOpts, ()> {
+    let mut voucher: Option<String> = None;
+    let mut daily_limit: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--daily-limit" if i + 1 < args.len() => {
+                let v = args[i + 1].trim();
+                if v.is_empty() || daily_limit.is_some() {
+                    return Err(());
+                }
+                daily_limit = Some(v.to_owned());
+                i += 2;
+            }
+            arg if arg.starts_with("--daily-limit=") => {
+                let v = arg.trim_start_matches("--daily-limit=").trim();
+                if v.is_empty() || daily_limit.is_some() {
+                    return Err(());
+                }
+                daily_limit = Some(v.to_owned());
+                i += 1;
+            }
+            other if other.starts_with("--") => return Err(()),
+            pos => {
+                if pos.trim().is_empty() || voucher.is_some() {
+                    return Err(());
+                }
+                voucher = Some(pos.trim().to_owned());
+                i += 1;
+            }
+        }
+    }
+    Ok(SponsorRegisterAccountCliOpts {
+        voucher: voucher.ok_or(())?,
+        daily_limit,
+    })
+}
+
+fn cli_sponsor_register_account(opts: &SponsorRegisterAccountCliOpts) -> ExitCode {
+    let layout = Layout::from_env().with_live_server_node_dir();
+    let secret = match prompt_unlock_active(&layout) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    match wallet_ops::sponsored_register_account(
+        &layout,
+        &secret,
+        &opts.voucher,
+        opts.daily_limit.as_deref(),
+    ) {
+        Ok(msg) => {
+            println!("{}", sanitize_untrusted_text(&msg));
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", sanitize_untrusted_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SponsorRegisterHandleCliOpts {
+    pub(crate) handle: String,
+    pub(crate) voucher: String,
+    pub(crate) fee_override: Option<String>,
+}
+
+pub(crate) fn parse_sponsor_register_handle_args(
+    args: &[&str],
+) -> Result<SponsorRegisterHandleCliOpts, ()> {
+    let mut pos: Vec<&str> = Vec::new();
+    let mut fee_override: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--fee" if i + 1 < args.len() => {
+                let v = args[i + 1].trim();
+                if v.is_empty() || fee_override.is_some() {
+                    return Err(());
+                }
+                fee_override = Some(v.to_owned());
+                i += 2;
+            }
+            arg if arg.starts_with("--fee=") => {
+                let v = arg.trim_start_matches("--fee=").trim();
+                if v.is_empty() || fee_override.is_some() {
+                    return Err(());
+                }
+                fee_override = Some(v.to_owned());
+                i += 1;
+            }
+            other if other.starts_with("--") => return Err(()),
+            val => {
+                if val.trim().is_empty() {
+                    return Err(());
+                }
+                pos.push(val.trim());
+                i += 1;
+            }
+        }
+    }
+    if pos.len() != 2 {
+        return Err(());
+    }
+    Ok(SponsorRegisterHandleCliOpts {
+        handle: pos[0].to_owned(),
+        voucher: pos[1].to_owned(),
+        fee_override,
+    })
+}
+
+fn cli_sponsor_register_handle(opts: &SponsorRegisterHandleCliOpts) -> ExitCode {
+    let layout = Layout::from_env().with_live_server_node_dir();
+    let secret = match prompt_unlock_active(&layout) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    match wallet_ops::sponsored_register_handle(
+        &layout,
+        &secret,
+        &opts.handle,
+        &opts.voucher,
+        opts.fee_override.as_deref(),
+    ) {
+        Ok(msg) => {
+            println!("{}", sanitize_untrusted_text(&msg));
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", sanitize_untrusted_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cli_send_compact(to: &str, amt: &str, memo: &str) -> ExitCode {
+    let layout = Layout::from_env().with_live_server_node_dir();
+    let secret = match prompt_unlock_active(&layout) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let binding = match wallet_ops::sync_account_binding(&layout, &secret) {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("{}", sanitize_untrusted_text(&err));
+            return ExitCode::from(1);
+        }
+    };
+    match wallet_ops::send_compact_payment_for_account(&layout, &secret, &binding, to, amt, memo) {
+        Ok(msg) => {
+            println!("{}", sanitize_untrusted_text(&msg));
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", sanitize_untrusted_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cli_pay_this_wallet(force: bool) -> ExitCode {
+    let layout = Layout::from_env().with_live_server_node_dir();
+    let secret = if wallet_ops::is_active_profile_watch_only(&layout) {
+        xcr_sdk::ZeroizingPassphrase::new(String::new())
+    } else {
+        match prompt_unlock_active(&layout) {
+            Ok(s) => s,
+            Err(code) => return code,
+        }
+    };
+    match wallet_ops::pay_this_wallet_with_override(&layout, &secret, force) {
+        Ok(msg) => {
+            println!("{}", sanitize_untrusted_text(&msg));
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", sanitize_untrusted_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cli_sync_account_binding() -> ExitCode {
+    let layout = Layout::from_env().with_live_server_node_dir();
+    let secret = match prompt_unlock_active(&layout) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    match wallet_ops::sync_account_binding(&layout, &secret) {
+        Ok(binding) => {
+            println!(
+                "Account address: {}",
+                xcr_sdk::format_payable_address(&binding.account_address)
+            );
+            println!(
+                "Active scheme:   {}",
+                sanitize_untrusted_text(wallet_ops::format_signature_scheme(binding.active_scheme))
+            );
+            println!("Rotated:         {}", binding.generation > 0);
+            println!("Generation:      {}", binding.generation);
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", sanitize_untrusted_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReplaceEscapeKeyCliOpts {
+    pub(crate) new_profile: String,
+    pub(crate) use_shake256: bool,
+}
+
+pub(crate) fn parse_replace_escape_key_args(args: &[&str]) -> Result<ReplaceEscapeKeyCliOpts, ()> {
+    let mut new_profile: Option<String> = None;
+    let mut use_shake256 = true;
+    for &arg in args {
+        match arg {
+            "--sha256" => use_shake256 = false,
+            "--shake256" => use_shake256 = true,
+            other if other.starts_with("--") => return Err(()),
+            prof => {
+                if prof.trim().is_empty() || new_profile.is_some() {
+                    return Err(());
+                }
+                new_profile = Some(prof.trim().to_owned());
+            }
+        }
+    }
+    Ok(ReplaceEscapeKeyCliOpts {
+        new_profile: new_profile.ok_or(())?,
+        use_shake256,
+    })
+}
+
+fn cli_replace_escape_key(opts: &ReplaceEscapeKeyCliOpts) -> ExitCode {
+    let layout = Layout::from_env().with_live_server_node_dir();
+    let secret = match prompt_unlock_active(&layout) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let prompt = format!(
+        "New escape-key profile '{}' passphrase or PIN: ",
+        sanitize_untrusted_text(&opts.new_profile)
+    );
+    let Some(new_pin) = xcr_console_sys::read_secret_line_plain(&prompt) else {
+        return ExitCode::from(1);
+    };
+    match wallet_ops::replace_escape_key(
+        &layout,
+        &secret,
+        &opts.new_profile,
+        &new_pin,
+        opts.use_shake256,
+    ) {
+        Ok(msg) => {
+            println!("{}", sanitize_untrusted_text(&msg));
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", sanitize_untrusted_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
+// ============================================================================================== //
+// Shielded Pool Maintenance, Stateless Guardian Auth & Stealth V4 CLI Commands                   //
+// ============================================================================================== //
+
+pub(crate) fn parse_scan_pool_args(args: &[&str]) -> Result<PoolScanOptions, ()> {
+    let mut opts = PoolScanOptions::standard();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--birthday-epoch" if i + 1 < args.len() => {
+                opts.birthday_epoch = Some(args[i + 1].parse::<u64>().map_err(|_| ())?);
+                i += 2;
+            }
+            arg if arg.starts_with("--birthday-epoch=") => {
+                opts.birthday_epoch = Some(
+                    arg.trim_start_matches("--birthday-epoch=")
+                        .parse::<u64>()
+                        .map_err(|_| ())?,
+                );
+                i += 1;
+            }
+            "--start-index" if i + 1 < args.len() => {
+                opts.birthday_start_index = Some(args[i + 1].parse::<u64>().map_err(|_| ())?);
+                i += 2;
+            }
+            arg if arg.starts_with("--start-index=") => {
+                opts.birthday_start_index = Some(
+                    arg.trim_start_matches("--start-index=")
+                        .parse::<u64>()
+                        .map_err(|_| ())?,
+                );
+                i += 1;
+            }
+            "--shard-hints" if i + 1 < args.len() => {
+                let hints = parse_shard_hints_csv(args[i + 1])?;
+                opts.shard_hints = Some(hints);
+                i += 2;
+            }
+            arg if arg.starts_with("--shard-hints=") => {
+                let hints = parse_shard_hints_csv(arg.trim_start_matches("--shard-hints="))?;
+                opts.shard_hints = Some(hints);
+                i += 1;
+            }
+            _ => return Err(()),
+        }
+    }
+    Ok(opts)
+}
+
+fn parse_shard_hints_csv(csv: &str) -> Result<Vec<u16>, ()> {
+    let mut hints = Vec::new();
+    for raw in csv.split(',') {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let val = trimmed.parse::<u16>().map_err(|_| ())?;
+        hints.push(val);
+    }
+    if hints.is_empty() {
+        return Err(());
+    }
+    Ok(hints)
+}
+
+fn cli_scan_pool(opts: &PoolScanOptions) -> ExitCode {
+    let layout = Layout::from_env().with_live_server_node_dir();
+    let secret = match prompt_unlock_active(&layout) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    match wallet_ops::scan_shielded_pool_with_options(&layout, &secret, opts) {
+        Ok(view) => {
+            let unspent_bits = view.unspent_value();
+            let unspent_notes = view
+                .notes
+                .iter()
+                .filter(|(_, _, s)| *s == Some(false))
+                .count();
+            println!(
+                "Shielded Pool Balance: {} ({unspent_notes} unspent / {} total owned notes; global pool={})",
+                wallet_ops::format_exact_xcr(Amount::from_bits(unspent_bits)),
+                view.notes.len(),
+                wallet_ops::format_exact_xcr(view.pool_balance)
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", sanitize_untrusted_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ConsolidatePoolCliOpts {
+    pub(crate) target_max_notes: usize,
+    pub(crate) batch_size: usize,
+}
+
+pub(crate) fn parse_consolidate_pool_args(args: &[&str]) -> Result<ConsolidatePoolCliOpts, ()> {
+    let mut target_max_notes = 4usize;
+    let mut batch_size = 16usize;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--target-max" if i + 1 < args.len() => {
+                target_max_notes = args[i + 1].parse::<usize>().map_err(|_| ())?;
+                i += 2;
+            }
+            arg if arg.starts_with("--target-max=") => {
+                target_max_notes = arg
+                    .trim_start_matches("--target-max=")
+                    .parse::<usize>()
+                    .map_err(|_| ())?;
+                i += 1;
+            }
+            "--batch-size" if i + 1 < args.len() => {
+                batch_size = args[i + 1].parse::<usize>().map_err(|_| ())?;
+                i += 2;
+            }
+            arg if arg.starts_with("--batch-size=") => {
+                batch_size = arg
+                    .trim_start_matches("--batch-size=")
+                    .parse::<usize>()
+                    .map_err(|_| ())?;
+                i += 1;
+            }
+            _ => return Err(()),
+        }
+    }
+    if target_max_notes == 0 || batch_size == 0 || batch_size > 256 {
+        return Err(());
+    }
+    Ok(ConsolidatePoolCliOpts {
+        target_max_notes,
+        batch_size,
+    })
+}
+
+fn cli_consolidate_pool(opts: &ConsolidatePoolCliOpts) -> ExitCode {
+    let layout = Layout::from_env().with_live_server_node_dir();
+    let secret = match prompt_unlock_active(&layout) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    match wallet_ops::consolidate_shielded_notes_batched(
+        &layout,
+        &secret,
+        opts.target_max_notes,
+        opts.batch_size,
+    ) {
+        Ok((view, report)) => {
+            println!(
+                "Shielded pool consolidated: waves={} txs={} notes_merged={} remaining_unspent={} balance={}",
+                report.waves,
+                report.transactions_submitted,
+                report.notes_merged,
+                report.remaining_unspent_notes,
+                wallet_ops::format_exact_xcr(Amount::from_bits(view.unspent_value()))
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", sanitize_untrusted_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RevivePoolNoteCliOpts {
+    pub(crate) manifest_path: String,
+    pub(crate) position: Option<u64>,
+    pub(crate) active_era: Option<u32>,
+    pub(crate) recipient: Option<String>,
+    pub(crate) memo: Option<String>,
+}
+
+pub(crate) fn parse_revive_pool_note_args(args: &[&str]) -> Result<RevivePoolNoteCliOpts, ()> {
+    let mut manifest_path: Option<String> = None;
+    let mut position: Option<u64> = None;
+    let mut active_era: Option<u32> = None;
+    let mut recipient: Option<String> = None;
+    let mut memo: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--position" if i + 1 < args.len() => {
+                position = Some(args[i + 1].parse::<u64>().map_err(|_| ())?);
+                i += 2;
+            }
+            arg if arg.starts_with("--position=") => {
+                position = Some(
+                    arg.trim_start_matches("--position=")
+                        .parse::<u64>()
+                        .map_err(|_| ())?,
+                );
+                i += 1;
+            }
+            "--active-era" if i + 1 < args.len() => {
+                active_era = Some(args[i + 1].parse::<u32>().map_err(|_| ())?);
+                i += 2;
+            }
+            arg if arg.starts_with("--active-era=") => {
+                active_era = Some(
+                    arg.trim_start_matches("--active-era=")
+                        .parse::<u32>()
+                        .map_err(|_| ())?,
+                );
+                i += 1;
+            }
+            "--to" if i + 1 < args.len() => {
+                let v = args[i + 1].trim();
+                if v.is_empty() {
+                    return Err(());
+                }
+                recipient = Some(v.to_owned());
+                i += 2;
+            }
+            arg if arg.starts_with("--to=") => {
+                let v = arg.trim_start_matches("--to=").trim();
+                if v.is_empty() {
+                    return Err(());
+                }
+                recipient = Some(v.to_owned());
+                i += 1;
+            }
+            "--memo" if i + 1 < args.len() => {
+                memo = Some(args[i + 1].to_owned());
+                i += 2;
+            }
+            arg if arg.starts_with("--memo=") => {
+                memo = Some(arg.trim_start_matches("--memo=").to_owned());
+                i += 1;
+            }
+            other if other.starts_with("--") => return Err(()),
+            pos => {
+                if pos.trim().is_empty() || manifest_path.is_some() {
+                    return Err(());
+                }
+                manifest_path = Some(pos.trim().to_owned());
+                i += 1;
+            }
+        }
+    }
+    Ok(RevivePoolNoteCliOpts {
+        manifest_path: manifest_path.ok_or(())?,
+        position,
+        active_era,
+        recipient,
+        memo,
+    })
+}
+
+fn cli_revive_pool_note(opts: &RevivePoolNoteCliOpts) -> ExitCode {
+    let text =
+        match read_bounded_utf8_file(Path::new(&opts.manifest_path), MAX_CLI_MANIFEST_FILE_BYTES) {
+            Ok(t) => t,
+            Err(err) => {
+                eprintln!("{}", sanitize_untrusted_text(&err));
+                return ExitCode::from(1);
+            }
+        };
+    let req = match wallet_ops::parse_revival_request_text(
+        &text,
+        opts.position,
+        opts.active_era,
+        opts.recipient.as_deref(),
+        opts.memo.as_deref(),
+    ) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("{}", sanitize_untrusted_text(&err));
+            return ExitCode::from(2);
+        }
+    };
+    let layout = Layout::from_env().with_live_server_node_dir();
+    let secret = match prompt_unlock_active(&layout) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    match wallet_ops::revive_retired_era_note(&layout, &secret, &req) {
+        Ok(msg) => {
+            println!("{}", sanitize_untrusted_text(&msg));
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", sanitize_untrusted_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EmergencyExitPoolCliOpts {
+    pub(crate) manifest_path: String,
+    pub(crate) position: Option<u64>,
+    pub(crate) amount_xcr: Option<String>,
+    pub(crate) recipient: Option<String>,
+}
+
+pub(crate) fn parse_emergency_exit_pool_args(
+    args: &[&str],
+) -> Result<EmergencyExitPoolCliOpts, ()> {
+    let mut manifest_path: Option<String> = None;
+    let mut position: Option<u64> = None;
+    let mut amount_xcr: Option<String> = None;
+    let mut recipient: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--position" if i + 1 < args.len() => {
+                position = Some(args[i + 1].parse::<u64>().map_err(|_| ())?);
+                i += 2;
+            }
+            arg if arg.starts_with("--position=") => {
+                position = Some(
+                    arg.trim_start_matches("--position=")
+                        .parse::<u64>()
+                        .map_err(|_| ())?,
+                );
+                i += 1;
+            }
+            "--amount" if i + 1 < args.len() => {
+                let v = args[i + 1].trim();
+                if v.is_empty() {
+                    return Err(());
+                }
+                amount_xcr = Some(v.to_owned());
+                i += 2;
+            }
+            arg if arg.starts_with("--amount=") => {
+                let v = arg.trim_start_matches("--amount=").trim();
+                if v.is_empty() {
+                    return Err(());
+                }
+                amount_xcr = Some(v.to_owned());
+                i += 1;
+            }
+            "--to" if i + 1 < args.len() => {
+                let v = args[i + 1].trim();
+                if v.is_empty() {
+                    return Err(());
+                }
+                recipient = Some(v.to_owned());
+                i += 2;
+            }
+            arg if arg.starts_with("--to=") => {
+                let v = arg.trim_start_matches("--to=").trim();
+                if v.is_empty() {
+                    return Err(());
+                }
+                recipient = Some(v.to_owned());
+                i += 1;
+            }
+            other if other.starts_with("--") => return Err(()),
+            pos => {
+                if pos.trim().is_empty() || manifest_path.is_some() {
+                    return Err(());
+                }
+                manifest_path = Some(pos.trim().to_owned());
+                i += 1;
+            }
+        }
+    }
+    Ok(EmergencyExitPoolCliOpts {
+        manifest_path: manifest_path.ok_or(())?,
+        position,
+        amount_xcr,
+        recipient,
+    })
+}
+
+fn cli_emergency_exit_pool(opts: &EmergencyExitPoolCliOpts) -> ExitCode {
+    let text =
+        match read_bounded_utf8_file(Path::new(&opts.manifest_path), MAX_CLI_MANIFEST_FILE_BYTES) {
+            Ok(t) => t,
+            Err(err) => {
+                eprintln!("{}", sanitize_untrusted_text(&err));
+                return ExitCode::from(1);
+            }
+        };
+    let req = match wallet_ops::parse_emergency_exit_request_text(
+        &text,
+        opts.position,
+        opts.amount_xcr.as_deref(),
+        opts.recipient.as_deref(),
+    ) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("{}", sanitize_untrusted_text(&err));
+            return ExitCode::from(2);
+        }
+    };
+    let layout = Layout::from_env().with_live_server_node_dir();
+    let secret = match prompt_unlock_active(&layout) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    match wallet_ops::emergency_exit_pool_note(&layout, &secret, &req) {
+        Ok(msg) => {
+            println!("{}", sanitize_untrusted_text(&msg));
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", sanitize_untrusted_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
+pub(crate) fn parse_authorize_guardian_args(args: &[&str]) -> Result<Vec<u8>, ()> {
+    match args {
+        ["--hex", raw] => {
+            let bytes = decode_hex_bytes(raw, MAX_REANNOUNCE_PAYLOAD_BYTES).ok_or(())?;
+            if bytes.is_empty() {
+                return Err(());
+            }
+            Ok(bytes)
+        }
+        [msg] if !msg.starts_with("--") && !msg.is_empty() => Ok(msg.as_bytes().to_vec()),
+        _ => Err(()),
+    }
+}
+
+fn cli_authorize_stateless_guardian(message: &[u8]) -> ExitCode {
+    let layout = Layout::from_env().with_live_server_node_dir();
+    let secret = match prompt_unlock_active(&layout) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    match wallet_ops::authorize_stateless_guardian(&layout, &secret, message) {
+        Ok((pk, sig)) => {
+            let mut tagged_pk = [0u8; 33];
+            tagged_pk[0] = pk.scheme as u8;
+            tagged_pk[1..].copy_from_slice(pk.merkle_root.as_bytes());
+            let sig_bytes = sig.to_bytes();
+            println!(
+                "Guardian scheme: {}",
+                sanitize_untrusted_text(wallet_ops::format_signature_scheme(pk.scheme))
+            );
+            println!("Guardian pubkey: {}", xcr_sdk::hex_encode(&tagged_pk));
+            println!("Signature hex:   {}", xcr_sdk::hex_encode(&sig_bytes));
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", sanitize_untrusted_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cli_stealth_view_key() -> ExitCode {
+    let layout = Layout::from_env();
+    let secret = match prompt_unlock_active(&layout) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    match wallet_ops::stealth_view_key_v4(&layout, &secret) {
+        Ok(vk) => {
+            let meta = vk.meta_address();
+            let uri = xcr_sdk::format_private_address(&meta.to_bytes());
+            println!("V4 scan pubkey:   {}", xcr_sdk::hex_encode(&meta.scan_pub));
+            println!("V4 spend pubkey:  {}", xcr_sdk::hex_encode(&meta.spend_pub));
+            println!(
+                "V4 pq spend root: {}",
+                xcr_sdk::hex_encode(&meta.pq_spend_root)
+            );
+            println!("V4 stealth URI:   {}", sanitize_untrusted_text(&uri));
+            println!("(Watch-only V4 view key derived in memory; zero spend secrets exposed.)");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", sanitize_untrusted_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ScanStealthCliOpts {
+    pub(crate) options: StealthScanOptions,
+    pub(crate) claim_matches: bool,
+}
+
+pub(crate) fn parse_scan_stealth_options_args(args: &[&str]) -> Result<ScanStealthCliOpts, ()> {
+    let mut options = StealthScanOptions::default();
+    let mut claim_matches = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--claim" => {
+                claim_matches = true;
+                i += 1;
+            }
+            "--birthday-epoch" if i + 1 < args.len() => {
+                options.birthday_epoch = Some(args[i + 1].parse::<u64>().map_err(|_| ())?);
+                i += 2;
+            }
+            arg if arg.starts_with("--birthday-epoch=") => {
+                options.birthday_epoch = Some(
+                    arg.trim_start_matches("--birthday-epoch=")
+                        .parse::<u64>()
+                        .map_err(|_| ())?,
+                );
+                i += 1;
+            }
+            "--view-tag" if i + 1 < args.len() => {
+                options.view_tag_filter = Some(args[i + 1].parse::<u8>().map_err(|_| ())?);
+                i += 2;
+            }
+            arg if arg.starts_with("--view-tag=") => {
+                options.view_tag_filter = Some(
+                    arg.trim_start_matches("--view-tag=")
+                        .parse::<u8>()
+                        .map_err(|_| ())?,
+                );
+                i += 1;
+            }
+            "--pq-view-tag" if i + 1 < args.len() => {
+                options.pq_view_tag_filter = Some(args[i + 1].parse::<u8>().map_err(|_| ())?);
+                i += 2;
+            }
+            arg if arg.starts_with("--pq-view-tag=") => {
+                options.pq_view_tag_filter = Some(
+                    arg.trim_start_matches("--pq-view-tag=")
+                        .parse::<u8>()
+                        .map_err(|_| ())?,
+                );
+                i += 1;
+            }
+            "--page-size" if i + 1 < args.len() => {
+                let ps = args[i + 1].parse::<u32>().map_err(|_| ())?;
+                if ps == 0 {
+                    return Err(());
+                }
+                options.max_headers_per_page = ps;
+                i += 2;
+            }
+            arg if arg.starts_with("--page-size=") => {
+                let ps = arg
+                    .trim_start_matches("--page-size=")
+                    .parse::<u32>()
+                    .map_err(|_| ())?;
+                if ps == 0 {
+                    return Err(());
+                }
+                options.max_headers_per_page = ps;
+                i += 1;
+            }
+            _ => return Err(()),
+        }
+    }
+    Ok(ScanStealthCliOpts {
+        options,
+        claim_matches,
+    })
+}
+
+fn cli_scan_stealth_options(opts: &ScanStealthCliOpts) -> ExitCode {
+    let layout = Layout::from_env().with_live_server_node_dir();
+    let secret = match prompt_unlock_active(&layout) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    match wallet_ops::scan_and_claim_stealth_with_options(
+        &layout,
+        &secret,
+        opts.claim_matches,
+        &opts.options,
+    ) {
+        Ok(scan) => {
+            println!(
+                "Scanned {} stealth header(s) (next_seq={}): settled={} pending={}",
+                scan.scanned,
+                scan.next_seq,
+                wallet_ops::format_exact_xcr(Amount::from_bits(scan.settled_bits)),
+                wallet_ops::format_exact_xcr(Amount::from_bits(scan.pending_bits))
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", sanitize_untrusted_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cli_reset_stealth_cursor() -> ExitCode {
+    let layout = Layout::from_env();
+    let role = if wallet_ops::is_active_profile_watch_only(&layout) {
+        wallet_ops::SlotRole::Alone
+    } else {
+        let secret = match prompt_unlock_active(&layout) {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        match wallet_ops::unlock_active_wallet(&layout, &secret) {
+            Ok((_, role, _, _)) => role,
+            Err(err) => {
+                eprintln!("{}", sanitize_untrusted_text(&err));
+                return ExitCode::from(1);
+            }
+        }
+    };
+    match wallet_ops::reset_active_stealth_cursor(&layout, role) {
+        Ok(()) => {
+            println!("Stealth scan cursor reset for the active wallet profile.");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", sanitize_untrusted_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
+// ============================================================================================== //
+// `IFR-15`: Cross-Chain Atomic Swaps & 2-of-3 Fiat Escrow                                        //
+// ============================================================================================== //
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PostSwapOfferCliOpts {
+    pub(crate) xcr_amount: String,
+    pub(crate) counter_asset: String,
+    pub(crate) counter_amount: String,
+    pub(crate) timelock_secs: u64,
+}
+
+pub(crate) fn parse_post_swap_offer_args(args: &[&str]) -> Result<PostSwapOfferCliOpts, ()> {
+    if !(3..=4).contains(&args.len()) {
+        return Err(());
+    }
+    let timelock_secs = match args.get(3) {
+        None => 21_600u64,
+        Some(raw) => {
+            let secs = raw.parse::<u64>().map_err(|_| ())?;
+            if secs == 0 {
+                return Err(());
+            }
+            secs
+        }
+    };
+    if args[0].trim().is_empty() || args[1].trim().is_empty() || args[2].trim().is_empty() {
+        return Err(());
+    }
+    Ok(PostSwapOfferCliOpts {
+        xcr_amount: args[0].trim().to_owned(),
+        counter_asset: args[1].trim().to_owned(),
+        counter_amount: args[2].trim().to_owned(),
+        timelock_secs,
+    })
+}
+
+fn cli_post_swap_offer(opts: &PostSwapOfferCliOpts) -> ExitCode {
+    let layout = Layout::from_env().with_live_server_node_dir();
+    let secret = match prompt_unlock_active(&layout) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    match wallet_ops::post_swap_offer(
+        &layout,
+        &secret,
+        &opts.xcr_amount,
+        &opts.counter_asset,
+        &opts.counter_amount,
+        opts.timelock_secs,
+    ) {
+        Ok(msg) => {
+            println!("{}", sanitize_untrusted_text(&msg));
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", sanitize_untrusted_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cli_accept_swap_offer(offer_id_hex: &str) -> ExitCode {
+    let layout = Layout::from_env().with_live_server_node_dir();
+    let secret = match prompt_unlock_active(&layout) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    match wallet_ops::accept_swap_offer(&layout, &secret, offer_id_hex) {
+        Ok(msg) => {
+            println!("{}", sanitize_untrusted_text(&msg));
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", sanitize_untrusted_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cli_cancel_swap_offer(offer_id_hex: &str) -> ExitCode {
+    let layout = Layout::from_env().with_live_server_node_dir();
+    let secret = match prompt_unlock_active(&layout) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    match wallet_ops::cancel_swap_offer(&layout, &secret, offer_id_hex) {
+        Ok(msg) => {
+            println!("{}", sanitize_untrusted_text(&msg));
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", sanitize_untrusted_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FiatEscrowLockCliOpts {
+    pub(crate) buyer_pubkey_hex: String,
+    pub(crate) trade_xcr: String,
+    pub(crate) bond_xcr: Option<String>,
+    pub(crate) mediator_pubkey_hex: Option<String>,
+    pub(crate) fiat_label: String,
+}
+
+pub(crate) fn parse_fiat_escrow_lock_args(args: &[&str]) -> Result<FiatEscrowLockCliOpts, ()> {
+    let mut pos: Vec<&str> = Vec::new();
+    let mut bond_xcr: Option<String> = None;
+    let mut mediator_pubkey_hex: Option<String> = None;
+    let mut fiat_label = "FIAT".to_owned();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--bond" if i + 1 < args.len() => {
+                let v = args[i + 1].trim();
+                if v.is_empty() {
+                    return Err(());
+                }
+                bond_xcr = Some(v.to_owned());
+                i += 2;
+            }
+            arg if arg.starts_with("--bond=") => {
+                let v = arg.trim_start_matches("--bond=").trim();
+                if v.is_empty() {
+                    return Err(());
+                }
+                bond_xcr = Some(v.to_owned());
+                i += 1;
+            }
+            "--mediator" if i + 1 < args.len() => {
+                let v = args[i + 1].trim();
+                if v.is_empty() {
+                    return Err(());
+                }
+                mediator_pubkey_hex = Some(v.to_owned());
+                i += 2;
+            }
+            arg if arg.starts_with("--mediator=") => {
+                let v = arg.trim_start_matches("--mediator=").trim();
+                if v.is_empty() {
+                    return Err(());
+                }
+                mediator_pubkey_hex = Some(v.to_owned());
+                i += 1;
+            }
+            "--label" if i + 1 < args.len() => {
+                fiat_label = args[i + 1].trim().to_owned();
+                i += 2;
+            }
+            arg if arg.starts_with("--label=") => {
+                fiat_label = arg.trim_start_matches("--label=").trim().to_owned();
+                i += 1;
+            }
+            other if other.starts_with("--") => return Err(()),
+            val => {
+                pos.push(val.trim());
+                i += 1;
+            }
+        }
+    }
+    if pos.len() != 2 || pos[0].is_empty() || pos[1].is_empty() {
+        return Err(());
+    }
+    Ok(FiatEscrowLockCliOpts {
+        buyer_pubkey_hex: pos[0].to_owned(),
+        trade_xcr: pos[1].to_owned(),
+        bond_xcr,
+        mediator_pubkey_hex,
+        fiat_label,
+    })
+}
+
+fn cli_fiat_escrow_lock(opts: &FiatEscrowLockCliOpts) -> ExitCode {
+    let layout = Layout::from_env().with_live_server_node_dir();
+    let secret = match prompt_unlock_active(&layout) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    match wallet_ops::fiat_escrow_lock(
+        &layout,
+        &secret,
+        &opts.buyer_pubkey_hex,
+        &opts.trade_xcr,
+        opts.bond_xcr.as_deref(),
+        opts.mediator_pubkey_hex.as_deref(),
+        &opts.fiat_label,
+    ) {
+        Ok((escrow, ticket, summary)) => {
+            println!("{}", sanitize_untrusted_text(&summary));
+            println!("Vault ID:     {}", escrow.vault_id.to_hex());
+            println!(
+                "Trade XCR:    {}",
+                wallet_ops::format_exact_xcr(escrow.trade_xcr)
+            );
+            println!(
+                "Seller Bond:  {}",
+                wallet_ops::format_exact_xcr(escrow.seller_bond_xcr)
+            );
+            println!("Ticket:       {}", sanitize_untrusted_text(&ticket));
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", sanitize_untrusted_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cli_fiat_escrow_inspect(ticket: &str) -> ExitCode {
+    let layout = Layout::from_env();
+    match wallet_ops::fiat_escrow_inspect(&layout, ticket) {
+        Ok(escrow) => {
+            println!("Vault ID:     {}", escrow.vault_id.to_hex());
+            println!(
+                "Seller:       {}",
+                xcr_sdk::format_payable_address(&escrow.seller_address)
+            );
+            println!(
+                "Buyer:        {}",
+                xcr_sdk::format_payable_address(&escrow.buyer_address)
+            );
+            println!(
+                "Mediator:     {} ({})",
+                xcr_sdk::format_payable_address(&escrow.mediator_pubkey.to_address()),
+                sanitize_untrusted_text(wallet_ops::format_signature_scheme(
+                    escrow.mediator_pubkey.scheme
+                ))
+            );
+            println!(
+                "Trade XCR:    {}",
+                wallet_ops::format_exact_xcr(escrow.trade_xcr)
+            );
+            println!(
+                "Seller Bond:  {}",
+                wallet_ops::format_exact_xcr(escrow.seller_bond_xcr)
+            );
+            println!(
+                "Fiat label:   {}",
+                sanitize_untrusted_text(&escrow.fiat_label)
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", sanitize_untrusted_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cli_fiat_escrow_buyer_sign(ticket: &str) -> ExitCode {
+    let layout = Layout::from_env();
+    let secret = match prompt_unlock_active(&layout) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    match wallet_ops::fiat_escrow_buyer_sign(&layout, &secret, ticket) {
+        Ok((vault_id, sig_hex)) => {
+            println!("Vault ID:     {}", vault_id.to_hex());
+            println!("Buyer co-sig: {}", sanitize_untrusted_text(&sig_hex));
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", sanitize_untrusted_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cli_fiat_escrow_release(ticket: &str, buyer_cosig_hex: &str) -> ExitCode {
+    let layout = Layout::from_env().with_live_server_node_dir();
+    let secret = match prompt_unlock_active(&layout) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    match wallet_ops::fiat_escrow_release(&layout, &secret, ticket, buyer_cosig_hex) {
+        Ok(msg) => {
+            println!("{}", sanitize_untrusted_text(&msg));
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", sanitize_untrusted_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
+// ============================================================================================== //
+// `OFFLINE.md`: Offline Allowances & Relayed Payments                                            //
+// ============================================================================================== //
+
+fn cli_offline_set_aside(amount: &str, days: u64) -> ExitCode {
+    let layout = Layout::from_env().with_live_server_node_dir();
+    let secret = match prompt_unlock_active(&layout) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    match wallet_ops::offline_set_aside(&layout, &secret, amount, days) {
+        Ok((msg, view)) => {
+            println!("{}", sanitize_untrusted_text(&msg));
+            println!("Active allowances: {}", view.allowances.len());
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", sanitize_untrusted_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cli_offline_pay(to: &str, amount: &str) -> ExitCode {
+    let layout = Layout::from_env();
+    let secret = match prompt_unlock_active(&layout) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    match wallet_ops::offline_pay(&layout, &secret, to, amount) {
+        Ok((msg, view)) => {
+            println!("{}", sanitize_untrusted_text(&msg));
+            if let Some(code) = view.outgoing {
+                println!("Payment ID: {}", code.id.to_hex());
+                println!("Code:       {}", sanitize_untrusted_text(&code.text));
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", sanitize_untrusted_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cli_offline_accept(code_arg: Option<&str>) -> ExitCode {
+    let layout = Layout::from_env().with_live_server_node_dir();
+    let secret = match prompt_unlock_active(&layout) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let code = match code_arg {
+        None | Some("-") => {
+            let Some(input) = xcr_console_sys::read_secret_line_with_cap(
+                "Offline payment code (xcroffline1_...): ",
+                xcr_console_sys::MAX_SECRET_BUNDLE_CAPACITY,
+            ) else {
+                return ExitCode::from(1);
+            };
+            input
+        }
+        Some(raw) => xcr_sdk::ZeroizingPassphrase::new(raw.to_owned()),
+    };
+    match wallet_ops::offline_accept(&layout, &secret, code.as_str()) {
+        Ok((msg, _view)) => {
+            println!("{}", sanitize_untrusted_text(&msg));
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", sanitize_untrusted_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cli_offline_list() -> ExitCode {
+    let layout = Layout::from_env();
+    let secret = match prompt_unlock_active(&layout) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    match wallet_ops::offline_list(&layout, &secret) {
+        Ok(view) => {
+            let now = current_unix_secs();
+            println!(
+                "Spendable offline now: {} (accept limit: {})",
+                wallet_ops::format_exact_xcr(view.can_spend_offline(now)),
+                wallet_ops::format_exact_xcr(view.accept_limit)
+            );
+            println!("Allowances ({}):", view.allowances.len());
+            for a in &view.allowances {
+                println!(
+                    "  id={} amount={} spent={} left={} payments={}",
+                    a.id.to_hex(),
+                    wallet_ops::format_exact_xcr(a.amount),
+                    wallet_ops::format_exact_xcr(a.spent),
+                    wallet_ops::format_exact_xcr(a.left()),
+                    a.payments
+                );
+            }
+            println!("Received offline ({}):", view.received.len());
+            for r in &view.received {
+                println!(
+                    "  id={} from={} amount={} status={}",
+                    r.payment_id.to_hex(),
+                    xcr_sdk::format_payable_address(&r.from),
+                    wallet_ops::format_exact_xcr(r.amount),
+                    sanitize_untrusted_text(&r.status.label())
+                );
+            }
+            println!("Relay outbox ({}):", view.outbox.len());
+            for o in &view.outbox {
+                println!(
+                    "  tx={} to={} amount={} status={}",
+                    o.tx_id.to_hex(),
+                    xcr_sdk::format_payable_address(&o.to),
+                    wallet_ops::format_exact_xcr(o.amount),
+                    sanitize_untrusted_text(&o.status.label())
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", sanitize_untrusted_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cli_offline_refresh() -> ExitCode {
+    let layout = Layout::from_env().with_live_server_node_dir();
+    let secret = match prompt_unlock_active(&layout) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    match wallet_ops::offline_refresh(&layout, &secret) {
+        Ok((msg, view)) => {
+            println!("{}", sanitize_untrusted_text(&msg));
+            println!(
+                "Online={} allowances={} received={} outbox={}",
+                view.online,
+                view.allowances.len(),
+                view.received.len(),
+                view.outbox.len()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", sanitize_untrusted_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cli_offline_relay_sign(to: &str, amount: &str) -> ExitCode {
+    let layout = Layout::from_env();
+    let secret = match prompt_unlock_active(&layout) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    match wallet_ops::offline_relay_sign(&layout, &secret, to, amount) {
+        Ok((msg, view)) => {
+            println!("{}", sanitize_untrusted_text(&msg));
+            if let Some(code) = view.relay_code {
+                println!("Tx ID: {}", code.id.to_hex());
+                println!("Code:  {}", sanitize_untrusted_text(&code.text));
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", sanitize_untrusted_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cli_offline_relay_submit(code_arg: Option<&str>) -> ExitCode {
+    let layout = Layout::from_env().with_live_server_node_dir();
+    let code = match code_arg {
+        None | Some("-") => {
+            let Some(input) = xcr_console_sys::read_secret_line_with_cap(
+                "Relayed payment code (xcrrelay1_... or xcroffline1_...): ",
+                xcr_console_sys::MAX_SECRET_BUNDLE_CAPACITY,
+            ) else {
+                return ExitCode::from(1);
+            };
+            input
+        }
+        Some(raw) => xcr_sdk::ZeroizingPassphrase::new(raw.to_owned()),
+    };
+    match wallet_ops::offline_relay_submit(&layout, code.as_str()) {
+        Ok(msg) => {
+            println!("{}", sanitize_untrusted_text(&msg));
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", sanitize_untrusted_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
+// ============================================================================================== //
+// `UPGRADES.md §12`: Constitutional Holder Consent                                               //
+// ============================================================================================== //
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BuildHolderSignalCliOpts {
+    pub(crate) version: u16,
+    pub(crate) choice: String,
+    pub(crate) note_position: Option<u64>,
+    pub(crate) out_path: Option<String>,
+    pub(crate) spent_nullifiers_file: Option<String>,
+}
+
+pub(crate) fn parse_build_holder_signal_args(
+    args: &[&str],
+) -> Result<BuildHolderSignalCliOpts, ()> {
+    let mut pos: Vec<&str> = Vec::new();
+    let mut note_position: Option<u64> = None;
+    let mut out_path: Option<String> = None;
+    let mut spent_nullifiers_file: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--position" if i + 1 < args.len() => {
+                note_position = Some(args[i + 1].parse::<u64>().map_err(|_| ())?);
+                i += 2;
+            }
+            arg if arg.starts_with("--position=") => {
+                note_position = Some(
+                    arg.trim_start_matches("--position=")
+                        .parse::<u64>()
+                        .map_err(|_| ())?,
+                );
+                i += 1;
+            }
+            "--out" if i + 1 < args.len() => {
+                let v = args[i + 1].trim();
+                if v.is_empty() {
+                    return Err(());
+                }
+                out_path = Some(v.to_owned());
+                i += 2;
+            }
+            arg if arg.starts_with("--out=") => {
+                let v = arg.trim_start_matches("--out=").trim();
+                if v.is_empty() {
+                    return Err(());
+                }
+                out_path = Some(v.to_owned());
+                i += 1;
+            }
+            "--spent-nullifiers-file" if i + 1 < args.len() => {
+                let v = args[i + 1].trim();
+                if v.is_empty() {
+                    return Err(());
+                }
+                spent_nullifiers_file = Some(v.to_owned());
+                i += 2;
+            }
+            arg if arg.starts_with("--spent-nullifiers-file=") => {
+                let v = arg.trim_start_matches("--spent-nullifiers-file=").trim();
+                if v.is_empty() {
+                    return Err(());
+                }
+                spent_nullifiers_file = Some(v.to_owned());
+                i += 1;
+            }
+            other if other.starts_with("--") => return Err(()),
+            val => {
+                pos.push(val.trim());
+                i += 1;
+            }
+        }
+    }
+    if pos.len() != 2 {
+        return Err(());
+    }
+    let version = pos[0].parse::<u16>().map_err(|_| ())?;
+    if version == 0 {
+        return Err(());
+    }
+    let choice_norm = pos[1].to_ascii_lowercase();
+    if !matches!(
+        choice_norm.as_str(),
+        "yes" | "no" | "1" | "0" | "accept" | "refuse" | "veto"
+    ) {
+        return Err(());
+    }
+    Ok(BuildHolderSignalCliOpts {
+        version,
+        choice: choice_norm,
+        note_position,
+        out_path,
+        spent_nullifiers_file,
+    })
+}
+
+fn cli_build_holder_signal(opts: &BuildHolderSignalCliOpts) -> ExitCode {
+    let spent_nullifiers = match opts.spent_nullifiers_file.as_deref() {
+        Some(path) => match parse_spent_nullifiers_file(Path::new(path)) {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("{}", sanitize_untrusted_text(&err));
+                return ExitCode::from(2);
+            }
+        },
+        None => Vec::new(),
+    };
+    let layout = Layout::from_env().with_live_server_node_dir();
+    let secret = match prompt_unlock_active(&layout) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    match wallet_ops::build_holder_signal(
+        &layout,
+        &secret,
+        opts.version,
+        &opts.choice,
+        opts.note_position,
+        &spent_nullifiers,
+    ) {
+        Ok(built) => {
+            println!("Proposal ID:      {}", built.proposal_id.to_hex());
+            println!("Version:          v{}", built.version);
+            println!("Note position:    {}", built.note_position);
+            println!(
+                "Note weight:      {}",
+                wallet_ops::format_exact_xcr(Amount::from_bits(built.note_value_bits))
+            );
+            println!("Signal nullifier: {}", built.signal_nullifier.to_hex());
+            println!("Signal bytes:     {} B", built.signal_bytes.len());
+            if let Some(ref out_path) = opts.out_path {
+                if let Err(err) =
+                    xcr_secrets::write_owner_only_file(Path::new(out_path), &built.signal_bytes)
+                {
+                    eprintln!("{}", sanitize_untrusted_text(&err.to_string()));
+                    return ExitCode::from(1);
+                }
+                println!(
+                    "Saved sealed signal to {}",
+                    sanitize_untrusted_text(out_path)
+                );
+            } else {
+                println!(
+                    "Signal hex:       {}",
+                    xcr_sdk::hex_encode(&built.signal_bytes)
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", sanitize_untrusted_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SubmitHolderSignalInput {
+    File(String),
+    HexBytes(Vec<u8>),
+}
+
+pub(crate) fn parse_submit_holder_signal_args(
+    args: &[&str],
+) -> Result<SubmitHolderSignalInput, ()> {
+    match args {
+        ["--file", path] if !path.trim().is_empty() => {
+            Ok(SubmitHolderSignalInput::File(path.trim().to_owned()))
+        }
+        [single] if single.starts_with("--file=") => {
+            let path = single.trim_start_matches("--file=").trim();
+            if path.is_empty() {
+                return Err(());
+            }
+            Ok(SubmitHolderSignalInput::File(path.to_owned()))
+        }
+        ["--hex", raw] => {
+            let bytes = decode_hex_bytes(raw, MAX_HOLDER_SIGNAL_BYTES).ok_or(())?;
+            if bytes.is_empty() {
+                return Err(());
+            }
+            Ok(SubmitHolderSignalInput::HexBytes(bytes))
+        }
+        [single] if single.starts_with("--hex=") => {
+            let raw = single.trim_start_matches("--hex=");
+            let bytes = decode_hex_bytes(raw, MAX_HOLDER_SIGNAL_BYTES).ok_or(())?;
+            if bytes.is_empty() {
+                return Err(());
+            }
+            Ok(SubmitHolderSignalInput::HexBytes(bytes))
+        }
+        [raw] if !raw.starts_with("--") => {
+            let bytes = decode_hex_bytes(raw, MAX_HOLDER_SIGNAL_BYTES).ok_or(())?;
+            if bytes.is_empty() {
+                return Err(());
+            }
+            Ok(SubmitHolderSignalInput::HexBytes(bytes))
+        }
+        _ => Err(()),
+    }
+}
+
+fn cli_submit_holder_signal(input: &SubmitHolderSignalInput) -> ExitCode {
+    let signal_bytes = match input {
+        SubmitHolderSignalInput::HexBytes(bytes) => bytes.clone(),
+        SubmitHolderSignalInput::File(path) => {
+            match read_bounded_file(Path::new(path), MAX_HOLDER_SIGNAL_BYTES as u64) {
+                Ok(raw) => {
+                    if let Ok(text) = std::str::from_utf8(&raw)
+                        && let Some(decoded) = decode_hex_bytes(text, MAX_HOLDER_SIGNAL_BYTES)
+                        && !decoded.is_empty()
+                    {
+                        decoded
+                    } else {
+                        raw
+                    }
+                }
+                Err(err) => {
+                    eprintln!("{}", sanitize_untrusted_text(&err));
+                    return ExitCode::from(1);
+                }
+            }
+        }
+    };
+    let layout = Layout::from_env().with_live_server_node_dir();
+    match wallet_ops::submit_holder_signal(&layout, signal_bytes) {
+        Ok(msg) => {
+            println!("{}", sanitize_untrusted_text(&msg));
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", sanitize_untrusted_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HolderTallyCliOpts {
+    pub(crate) version: Option<u16>,
+    pub(crate) proposal_id: Option<Hash32>,
+}
+
+pub(crate) fn parse_holder_tally_args(args: &[&str]) -> Result<HolderTallyCliOpts, ()> {
+    match args {
+        ["--version", v] => {
+            let ver = v.parse::<u16>().map_err(|_| ())?;
+            if ver == 0 {
+                return Err(());
+            }
+            Ok(HolderTallyCliOpts {
+                version: Some(ver),
+                proposal_id: None,
+            })
+        }
+        [single] if single.starts_with("--version=") => {
+            let ver = single
+                .trim_start_matches("--version=")
+                .parse::<u16>()
+                .map_err(|_| ())?;
+            if ver == 0 {
+                return Err(());
+            }
+            Ok(HolderTallyCliOpts {
+                version: Some(ver),
+                proposal_id: None,
+            })
+        }
+        ["--proposal-id", hex] => {
+            let arr = xcr_sdk::hex_decode_array::<32>(hex.trim()).ok_or(())?;
+            Ok(HolderTallyCliOpts {
+                version: None,
+                proposal_id: Some(Hash32::from_bytes(arr)),
+            })
+        }
+        [single] if single.starts_with("--proposal-id=") => {
+            let arr =
+                xcr_sdk::hex_decode_array::<32>(single.trim_start_matches("--proposal-id=").trim())
+                    .ok_or(())?;
+            Ok(HolderTallyCliOpts {
+                version: None,
+                proposal_id: Some(Hash32::from_bytes(arr)),
+            })
+        }
+        [pos] if !pos.starts_with("--") => {
+            if let Ok(ver) = pos.parse::<u16>()
+                && ver > 0
+            {
+                return Ok(HolderTallyCliOpts {
+                    version: Some(ver),
+                    proposal_id: None,
+                });
+            }
+            let arr = xcr_sdk::hex_decode_array::<32>(pos.trim()).ok_or(())?;
+            Ok(HolderTallyCliOpts {
+                version: None,
+                proposal_id: Some(Hash32::from_bytes(arr)),
+            })
+        }
+        _ => Err(()),
+    }
+}
+
+fn cli_holder_tally(opts: &HolderTallyCliOpts) -> ExitCode {
+    let layout = Layout::from_env().with_live_server_node_dir();
+    match wallet_ops::holder_tally(&layout, opts.version, opts.proposal_id) {
+        Ok(tally) => {
+            if !tally.found {
+                println!(
+                    "No constitutional holder-consent tally found for proposal {}.",
+                    tally.proposal_id.to_hex()
+                );
+                return ExitCode::SUCCESS;
+            }
+            println!("Proposal ID:       {}", tally.proposal_id.to_hex());
+            println!("Version:           v{}", tally.version);
+            println!("Signals:           {}", tally.signal_count);
+            println!(
+                "Shielded YES:      {}",
+                wallet_ops::format_exact_xcr(Amount::from_bits(tally.yes_weight))
+            );
+            println!(
+                "Shielded NO:       {}",
+                wallet_ops::format_exact_xcr(Amount::from_bits(tally.no_weight))
+            );
+            println!(
+                "Pool snapshot:     {}",
+                wallet_ops::format_exact_xcr(Amount::from_bits(tally.pool_value_at_snapshot))
+            );
+            println!(
+                "Transparent YES:   {}",
+                wallet_ops::format_exact_xcr(Amount::from_bits(tally.transparent_yes_weight))
+            );
+            println!(
+                "Transparent NO:    {}",
+                wallet_ops::format_exact_xcr(Amount::from_bits(tally.transparent_no_weight))
+            );
+            if let Some(sup) = tally.snapshot_transparent_supply {
+                println!(
+                    "Transparent snap:  {}",
+                    wallet_ops::format_exact_xcr(Amount::from_bits(sup))
+                );
+            }
+            println!(
+                "Refusal threshold: {}",
+                if tally.refuses {
+                    "REFUSED (constitutional veto active)"
+                } else {
+                    "NOT REFUSED"
+                }
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", sanitize_untrusted_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
+// ============================================================================================== //
+// Stage-2 Node RPCs (`235–240`)                                                                  //
+// ============================================================================================== //
+
+fn cli_fee_market() -> ExitCode {
+    let layout = Layout::from_env().with_live_server_node_dir();
+    match wallet_ops::get_fee_market(&layout) {
+        Ok(fm) => {
+            println!("Epoch:            {}", fm.epoch.0);
+            println!("Elastic active:   {}", fm.elastic_active);
+            println!(
+                "Fast-pay floor:   {}",
+                wallet_ops::format_exact_xcr(fm.fast_pay_min_fee)
+            );
+            println!(
+                "Contract floor:   {}",
+                wallet_ops::format_exact_xcr(fm.contract_min_fee)
+            );
+            println!(
+                "Shielded floor:   {}",
+                wallet_ops::format_exact_xcr(fm.pool_min_fee)
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", sanitize_untrusted_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cli_work_credit_rate() -> ExitCode {
+    let layout = Layout::from_env().with_live_server_node_dir();
+    match wallet_ops::get_work_credit_rate(&layout) {
+        Ok(rate) => {
+            println!("Epoch:              {}", rate.epoch.0);
+            println!("Work/XCR EMA (u):   {}", rate.work_per_credit_micros_ema);
+            println!("Last verified work: {}", rate.last_verified_work);
+            println!(
+                "Last distributed:   {}",
+                wallet_ops::format_exact_xcr(rate.last_distributed)
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", sanitize_untrusted_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cli_state_commitment() -> ExitCode {
+    let layout = Layout::from_env().with_live_server_node_dir();
+    match wallet_ops::get_state_commitment(&layout) {
+        Ok(sc) => {
+            println!("Epoch:            {}", sc.epoch.0);
+            println!("Commitment bytes: {} B", sc.commitment_bytes.len());
+            println!(
+                "Commitment hex:   {}",
+                xcr_sdk::hex_encode(&sc.commitment_bytes)
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", sanitize_untrusted_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cli_transport_locators(node_filter: Option<&str>) -> ExitCode {
+    let layout = Layout::from_env().with_live_server_node_dir();
+    match wallet_ops::get_transport_locators(&layout, node_filter) {
+        Ok(records) if records.is_empty() => {
+            println!("No signed transport locator records returned.");
+            ExitCode::SUCCESS
+        }
+        Ok(records) => {
+            println!("Signed transport locator records ({}):", records.len());
+            for (idx, rec) in records.iter().enumerate() {
+                println!("  [{}] {} B  {}", idx, rec.len(), xcr_sdk::hex_encode(rec));
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", sanitize_untrusted_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SubmitLocalityBridgeCliOpts {
+    pub(crate) source_zone_id: u32,
+    pub(crate) target_zone_id: u32,
+    pub(crate) source_epoch: u64,
+    pub(crate) burned_xcr: String,
+    pub(crate) claimable_xcr: Option<String>,
+    pub(crate) state_root_hex: String,
+    pub(crate) locator_bytes: Vec<u8>,
+}
+
+pub(crate) fn parse_submit_locality_bridge_args(
+    args: &[&str],
+) -> Result<SubmitLocalityBridgeCliOpts, ()> {
+    let mut source_zone_id: Option<u32> = None;
+    let mut target_zone_id: Option<u32> = None;
+    let mut source_epoch: Option<u64> = None;
+    let mut burned_xcr: Option<String> = None;
+    let mut claimable_xcr: Option<String> = None;
+    let mut state_root_hex: Option<String> = None;
+    let mut locator_bytes: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--source-zone" if i + 1 < args.len() => {
+                source_zone_id = Some(args[i + 1].parse::<u32>().map_err(|_| ())?);
+                i += 2;
+            }
+            arg if arg.starts_with("--source-zone=") => {
+                source_zone_id = Some(
+                    arg.trim_start_matches("--source-zone=")
+                        .parse::<u32>()
+                        .map_err(|_| ())?,
+                );
+                i += 1;
+            }
+            "--target-zone" if i + 1 < args.len() => {
+                target_zone_id = Some(args[i + 1].parse::<u32>().map_err(|_| ())?);
+                i += 2;
+            }
+            arg if arg.starts_with("--target-zone=") => {
+                target_zone_id = Some(
+                    arg.trim_start_matches("--target-zone=")
+                        .parse::<u32>()
+                        .map_err(|_| ())?,
+                );
+                i += 1;
+            }
+            "--epoch" if i + 1 < args.len() => {
+                source_epoch = Some(args[i + 1].parse::<u64>().map_err(|_| ())?);
+                i += 2;
+            }
+            arg if arg.starts_with("--epoch=") => {
+                source_epoch = Some(
+                    arg.trim_start_matches("--epoch=")
+                        .parse::<u64>()
+                        .map_err(|_| ())?,
+                );
+                i += 1;
+            }
+            "--amount" if i + 1 < args.len() => {
+                let v = args[i + 1].trim();
+                if v.is_empty() {
+                    return Err(());
+                }
+                burned_xcr = Some(v.to_owned());
+                i += 2;
+            }
+            arg if arg.starts_with("--amount=") => {
+                let v = arg.trim_start_matches("--amount=").trim();
+                if v.is_empty() {
+                    return Err(());
+                }
+                burned_xcr = Some(v.to_owned());
+                i += 1;
+            }
+            "--claimable" if i + 1 < args.len() => {
+                let v = args[i + 1].trim();
+                if v.is_empty() {
+                    return Err(());
+                }
+                claimable_xcr = Some(v.to_owned());
+                i += 2;
+            }
+            arg if arg.starts_with("--claimable=") => {
+                let v = arg.trim_start_matches("--claimable=").trim();
+                if v.is_empty() {
+                    return Err(());
+                }
+                claimable_xcr = Some(v.to_owned());
+                i += 1;
+            }
+            "--state-root" if i + 1 < args.len() => {
+                let v = args[i + 1].trim();
+                if xcr_sdk::hex_decode_array::<32>(v).is_none() {
+                    return Err(());
+                }
+                state_root_hex = Some(v.to_owned());
+                i += 2;
+            }
+            arg if arg.starts_with("--state-root=") => {
+                let v = arg.trim_start_matches("--state-root=").trim();
+                if xcr_sdk::hex_decode_array::<32>(v).is_none() {
+                    return Err(());
+                }
+                state_root_hex = Some(v.to_owned());
+                i += 1;
+            }
+            "--locator-hex" if i + 1 < args.len() => {
+                locator_bytes =
+                    decode_hex_bytes(args[i + 1], MAX_REANNOUNCE_PAYLOAD_BYTES).ok_or(())?;
+                i += 2;
+            }
+            arg if arg.starts_with("--locator-hex=") => {
+                locator_bytes = decode_hex_bytes(
+                    arg.trim_start_matches("--locator-hex="),
+                    MAX_REANNOUNCE_PAYLOAD_BYTES,
+                )
+                .ok_or(())?;
+                i += 1;
+            }
+            _ => return Err(()),
+        }
+    }
+    Ok(SubmitLocalityBridgeCliOpts {
+        source_zone_id: source_zone_id.ok_or(())?,
+        target_zone_id: target_zone_id.ok_or(())?,
+        source_epoch: source_epoch.ok_or(())?,
+        burned_xcr: burned_xcr.ok_or(())?,
+        claimable_xcr,
+        state_root_hex: state_root_hex.ok_or(())?,
+        locator_bytes,
+    })
+}
+
+fn cli_submit_locality_bridge(opts: &SubmitLocalityBridgeCliOpts) -> ExitCode {
+    let layout = Layout::from_env().with_live_server_node_dir();
+    match wallet_ops::submit_locality_bridge_commit(
+        &layout,
+        opts.source_zone_id,
+        opts.target_zone_id,
+        opts.source_epoch,
+        &opts.burned_xcr,
+        opts.claimable_xcr.as_deref(),
+        &opts.state_root_hex,
+        opts.locator_bytes.clone(),
+    ) {
+        Ok(st) => {
+            println!("Accepted:        {}", st.accepted);
+            println!("Nullifier:       {}", st.nullifier.to_hex());
+            println!("Pending outbox:  {}", st.pending_outbox);
+            println!("Delivered count: {}", st.delivered_count);
+            println!("Message:         {}", sanitize_untrusted_text(&st.message));
+            if st.accepted {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        Err(err) => {
+            eprintln!("{}", sanitize_untrusted_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cli_locality_bridge_status(nullifier_hex: &str) -> ExitCode {
+    let layout = Layout::from_env().with_live_server_node_dir();
+    match wallet_ops::get_locality_bridge_status(&layout, nullifier_hex) {
+        Ok(st) => {
+            println!("Accepted:        {}", st.accepted);
+            println!("Nullifier:       {}", st.nullifier.to_hex());
+            println!("Pending outbox:  {}", st.pending_outbox);
+            println!("Delivered count: {}", st.delivered_count);
+            println!("Message:         {}", sanitize_untrusted_text(&st.message));
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", sanitize_untrusted_text(&err));
+            ExitCode::from(1)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1743,6 +4649,7 @@ mod tests {
     fn cli_address_lines_surface_handle_and_compact_short_code_prominently() {
         let info = ReceiveInfo {
             address: "address:abcd1234".to_owned(),
+            shielded: Some("address/shielded:deadbeef".to_owned()),
             stealth: Some("address/private:long_ml_kem_768_uri".to_owned()),
             short_code: Some("xcrsid1_compact_ssh_code".to_owned()),
             handle: Some("@sam.xcr (pending auto-claim)".to_owned()),
@@ -1750,8 +4657,9 @@ mod tests {
         let lines = format_cli_address_lines(&info);
         assert_eq!(lines[0], "Handle: @sam.xcr (pending auto-claim)");
         assert_eq!(lines[1], "xcrsid1_compact_ssh_code");
-        assert_eq!(lines[2], "address:abcd1234");
-        assert_eq!(lines[3], "address/private:long_ml_kem_768_uri");
+        assert_eq!(lines[2], "address/shielded:deadbeef");
+        assert_eq!(lines[3], "address:abcd1234");
+        assert_eq!(lines[4], "address/private:long_ml_kem_768_uri");
     }
 
     #[test]
@@ -1974,20 +4882,378 @@ mod tests {
         );
         assert!(parse_birthday_args(&["set", "not-a-num"]).is_err());
 
-        // 8. Usage text documents `stealth-v4`, `light-sync`, `rotate-pq`, `escape-rotate`,
-        //    `guardian-stateless`, `reannounce-stealth`, `network`, and `peer --stay-on-testnet`:
+        // 8. Wave D2b CLI parsers (`send`, `pair-approve`, `pair-receive`, `heartbeat-schedule`):
+        assert_eq!(
+            parse_send_args(&[
+                "--public",
+                "--sponsor",
+                "xcrsponsor1:abc",
+                "address:1234",
+                "2.5",
+                "memo"
+            ]),
+            Ok(SendCliArgs {
+                to: "address:1234".to_owned(),
+                amount: "2.5".to_owned(),
+                memo: "memo".to_owned(),
+                allow_public: true,
+                sponsor_voucher: Some("xcrsponsor1:abc".to_owned()),
+            })
+        );
+        assert!(parse_send_args(&["only-one-arg"]).is_err());
+        assert_eq!(
+            parse_pair_approve_args(&["--full-seed", "xcrpair2:abc", "-"]),
+            Ok(PairApproveCliOpts {
+                request_uri: "xcrpair2:abc".to_owned(),
+                full_seed: true,
+                trailing_words: vec!["-".to_owned()],
+            })
+        );
+        assert_eq!(
+            parse_pair_receive_args(&["@sam.xcr", "--sender=address:1234"]),
+            Ok(PairReceiveCliOpts {
+                desired_handle: Some("@sam.xcr".to_owned()),
+                expected_sender: Some("address:1234".to_owned()),
+            })
+        );
+        assert_eq!(
+            parse_heartbeat_schedule_args(&["1000", "1440", "12", "schedule.hbs"]),
+            Ok(HeartbeatScheduleCliArgs {
+                first_epoch: 1000,
+                interval_epochs: 1440,
+                count: 12,
+                out_path: "schedule.hbs".to_owned(),
+            })
+        );
+        assert!(parse_heartbeat_schedule_args(&["1000", "59", "12", "schedule.hbs"]).is_err());
+
+        // 9. Usage text documents all wired commands:
         let usage = usage_text();
         for needle in [
             "network [mode]",
+            "send [--public] <to> <amt> [memo]",
+            "send-compact <to> <amt> [memo]",
+            "pay-this-wallet [--force]",
+            "handle-pins",
+            "approve-handle-pin",
+            "corroborate-handle",
+            "sponsor-fee",
+            "verify-sponsor",
+            "sponsor-register-account",
+            "sponsor-register-handle",
+            "heartbeat-schedule",
+            "heartbeat-submit",
+            "pair-approve [--full-seed]",
+            "scan-pool",
+            "consolidate-pool",
+            "revive-pool-note",
+            "emergency-exit-pool",
             "rotate-pq",
+            "sync-account-binding",
             "escape-rotate",
+            "replace-escape-key",
             "guardian-stateless",
+            "authorize-stateless-guardian",
             "light-sync",
             "stealth-v4",
+            "stealth-view-key",
+            "scan-stealth-options",
+            "reset-stealth-cursor",
             "reannounce-stealth",
+            "post-swap-offer",
+            "accept-swap-offer",
+            "cancel-swap-offer",
+            "fiat-escrow-lock",
+            "fiat-escrow-inspect",
+            "fiat-escrow-buyer-sign",
+            "fiat-escrow-release",
+            "offline-set-aside",
+            "offline-pay",
+            "offline-accept",
+            "offline-list",
+            "offline-refresh",
+            "offline-relay-sign",
+            "offline-relay-submit",
+            "build-holder-signal",
+            "submit-holder-signal",
+            "holder-tally",
+            "fee-market",
+            "work-credit-rate",
+            "state-commitment",
+            "transport-locators",
+            "submit-locality-bridge",
+            "locality-bridge-status",
             "--stay-on-testnet",
         ] {
             assert!(usage.contains(needle), "usage missing `{needle}`:\n{usage}");
         }
+    }
+
+    #[test]
+    fn send_with_sponsor_flag_fails_closed_instead_of_discarding_voucher() {
+        let parsed = parse_send_args(&[
+            "--sponsor",
+            "xcrsponsor1:dummyvoucher",
+            "address:1234",
+            "1.0",
+        ])
+        .expect("parse send --sponsor");
+        // Must immediately fail closed with usage/refusal code 2 without prompting or sending!
+        assert_eq!(cli_send(&parsed), ExitCode::from(2));
+    }
+
+    #[test]
+    fn cli_secret_bearing_commands_fail_closed_when_secrets_passed_via_argv() {
+        // `[MEDIUM-4]` / `[LOW-1]`: All three secret-bearing CLI commands MUST fail closed
+        // (`ExitCode::from(1)`) without prompting when secrets are supplied on CLI argv:
+        assert_eq!(
+            cli_verify_backup(&["alpha", "beta", "gamma"]),
+            ExitCode::from(1)
+        );
+        assert_eq!(
+            cli_import_watch_key("cold", Some("xcrwatch1:deadbeef")),
+            ExitCode::from(1)
+        );
+        let pair_opts = parse_pair_approve_args(&[
+            "xcrpair2:abc",
+            "one",
+            "two",
+            "three",
+            "four",
+            "five",
+            "six",
+        ])
+        .expect("parse pair-approve args");
+        assert_eq!(cli_pair_approve(&pair_opts), ExitCode::from(1));
+
+        // Stdin sentinel `"-"` remains accepted by the parser:
+        let stdin_opts = parse_pair_approve_args(&["xcrpair2:abc", "-"]).unwrap();
+        assert_eq!(stdin_opts.trailing_words, vec!["-".to_owned()]);
+    }
+
+    #[test]
+    fn all_new_cli_command_parsers_validate_and_reject_malformed_inputs() {
+        assert_eq!(
+            parse_sponsor_register_account_args(&["xcrsponsor1:abc", "--daily-limit", "500"]),
+            Ok(SponsorRegisterAccountCliOpts {
+                voucher: "xcrsponsor1:abc".to_owned(),
+                daily_limit: Some("500".to_owned()),
+            })
+        );
+        assert!(parse_sponsor_register_account_args(&[]).is_err());
+
+        assert_eq!(
+            parse_sponsor_register_handle_args(&["@sam.xcr", "xcrsponsor1:abc", "--fee=0.05"]),
+            Ok(SponsorRegisterHandleCliOpts {
+                handle: "@sam.xcr".to_owned(),
+                voucher: "xcrsponsor1:abc".to_owned(),
+                fee_override: Some("0.05".to_owned()),
+            })
+        );
+        assert!(parse_sponsor_register_handle_args(&["@sam.xcr"]).is_err());
+
+        assert_eq!(
+            parse_replace_escape_key_args(&["@backup.xcr", "--sha256"]),
+            Ok(ReplaceEscapeKeyCliOpts {
+                new_profile: "@backup.xcr".to_owned(),
+                use_shake256: false,
+            })
+        );
+        assert_eq!(
+            parse_replace_escape_key_args(&["@backup.xcr"]),
+            Ok(ReplaceEscapeKeyCliOpts {
+                new_profile: "@backup.xcr".to_owned(),
+                use_shake256: true,
+            })
+        );
+        assert!(parse_replace_escape_key_args(&[]).is_err());
+
+        assert_eq!(
+            parse_scan_pool_args(&[
+                "--birthday-epoch",
+                "1200",
+                "--start-index=42",
+                "--shard-hints",
+                "1,3,7"
+            ]),
+            Ok(PoolScanOptions {
+                birthday_epoch: Some(1200),
+                birthday_start_index: Some(42),
+                shard_hints: Some(vec![1, 3, 7]),
+                include_v3_pq_notes: true,
+            })
+        );
+        assert!(parse_scan_pool_args(&["--shard-hints", ""]).is_err());
+
+        assert_eq!(
+            parse_consolidate_pool_args(&["--target-max", "2", "--batch-size=32"]),
+            Ok(ConsolidatePoolCliOpts {
+                target_max_notes: 2,
+                batch_size: 32,
+            })
+        );
+        assert!(parse_consolidate_pool_args(&["--batch-size", "0"]).is_err());
+
+        assert_eq!(
+            parse_revive_pool_note_args(&[
+                "revive.txt",
+                "--position=9",
+                "--active-era",
+                "2",
+                "--memo",
+                "era2"
+            ]),
+            Ok(RevivePoolNoteCliOpts {
+                manifest_path: "revive.txt".to_owned(),
+                position: Some(9),
+                active_era: Some(2),
+                recipient: None,
+                memo: Some("era2".to_owned()),
+            })
+        );
+        assert!(parse_revive_pool_note_args(&[]).is_err());
+
+        assert_eq!(
+            parse_emergency_exit_pool_args(&["exit.txt", "--position", "5", "--amount=10.5"]),
+            Ok(EmergencyExitPoolCliOpts {
+                manifest_path: "exit.txt".to_owned(),
+                position: Some(5),
+                amount_xcr: Some("10.5".to_owned()),
+                recipient: None,
+            })
+        );
+        assert!(parse_emergency_exit_pool_args(&[]).is_err());
+
+        assert_eq!(
+            parse_authorize_guardian_args(&["--hex", "deadbeef"]),
+            Ok(vec![0xde, 0xad, 0xbe, 0xef])
+        );
+        assert_eq!(
+            parse_authorize_guardian_args(&["recover-vault"]),
+            Ok(b"recover-vault".to_vec())
+        );
+        assert!(parse_authorize_guardian_args(&["--hex", "zz"]).is_err());
+
+        assert_eq!(
+            parse_scan_stealth_options_args(&[
+                "--birthday-epoch=100",
+                "--view-tag",
+                "7",
+                "--pq-view-tag=9",
+                "--page-size",
+                "64",
+                "--claim"
+            ]),
+            Ok(ScanStealthCliOpts {
+                options: StealthScanOptions {
+                    birthday_epoch: Some(100),
+                    view_tag_filter: Some(7),
+                    pq_view_tag_filter: Some(9),
+                    max_headers_per_page: 64,
+                },
+                claim_matches: true,
+            })
+        );
+        assert!(parse_scan_stealth_options_args(&["--page-size", "0"]).is_err());
+
+        assert_eq!(
+            parse_post_swap_offer_args(&["25.0", "BTC", "0.005", "3600"]),
+            Ok(PostSwapOfferCliOpts {
+                xcr_amount: "25.0".to_owned(),
+                counter_asset: "BTC".to_owned(),
+                counter_amount: "0.005".to_owned(),
+                timelock_secs: 3600,
+            })
+        );
+        assert!(parse_post_swap_offer_args(&["25.0", "BTC", "0.005", "0"]).is_err());
+
+        let buyer_hex = format!("04{}", "11".repeat(32));
+        let med_hex = format!("04{}", "22".repeat(32));
+        assert_eq!(
+            parse_fiat_escrow_lock_args(&[
+                &buyer_hex,
+                "50.0",
+                "--bond",
+                "5.0",
+                "--mediator",
+                &med_hex,
+                "--label=USD:Wise"
+            ]),
+            Ok(FiatEscrowLockCliOpts {
+                buyer_pubkey_hex: buyer_hex,
+                trade_xcr: "50.0".to_owned(),
+                bond_xcr: Some("5.0".to_owned()),
+                mediator_pubkey_hex: Some(med_hex),
+                fiat_label: "USD:Wise".to_owned(),
+            })
+        );
+        assert!(parse_fiat_escrow_lock_args(&["only-one"]).is_err());
+
+        assert_eq!(
+            parse_build_holder_signal_args(&["2", "yes", "--position", "4", "--out=sig.bin"]),
+            Ok(BuildHolderSignalCliOpts {
+                version: 2,
+                choice: "yes".to_owned(),
+                note_position: Some(4),
+                out_path: Some("sig.bin".to_owned()),
+                spent_nullifiers_file: None,
+            })
+        );
+        assert!(parse_build_holder_signal_args(&["0", "yes"]).is_err());
+        assert!(parse_build_holder_signal_args(&["2", "maybe"]).is_err());
+
+        assert_eq!(
+            parse_submit_holder_signal_args(&["--file", "sig.bin"]),
+            Ok(SubmitHolderSignalInput::File("sig.bin".to_owned()))
+        );
+        assert_eq!(
+            parse_submit_holder_signal_args(&["--hex=aabb"]),
+            Ok(SubmitHolderSignalInput::HexBytes(vec![0xaa, 0xbb]))
+        );
+        assert!(parse_submit_holder_signal_args(&["--hex", ""]).is_err());
+
+        let pid_hex = "cd".repeat(32);
+        assert_eq!(
+            parse_holder_tally_args(&["--version", "3"]),
+            Ok(HolderTallyCliOpts {
+                version: Some(3),
+                proposal_id: None,
+            })
+        );
+        assert_eq!(
+            parse_holder_tally_args(&["--proposal-id", &pid_hex]),
+            Ok(HolderTallyCliOpts {
+                version: None,
+                proposal_id: Some(Hash32::from_bytes([0xcd; 32])),
+            })
+        );
+        assert!(parse_holder_tally_args(&["0"]).is_err());
+
+        let root_hex = "ab".repeat(32);
+        assert_eq!(
+            parse_submit_locality_bridge_args(&[
+                "--source-zone",
+                "1",
+                "--target-zone=2",
+                "--epoch",
+                "500",
+                "--amount",
+                "10.0",
+                "--claimable=9.5",
+                "--state-root",
+                &root_hex,
+                "--locator-hex=cafe"
+            ]),
+            Ok(SubmitLocalityBridgeCliOpts {
+                source_zone_id: 1,
+                target_zone_id: 2,
+                source_epoch: 500,
+                burned_xcr: "10.0".to_owned(),
+                claimable_xcr: Some("9.5".to_owned()),
+                state_root_hex: root_hex,
+                locator_bytes: vec![0xca, 0xfe],
+            })
+        );
+        assert!(parse_submit_locality_bridge_args(&["--source-zone", "1"]).is_err());
     }
 }

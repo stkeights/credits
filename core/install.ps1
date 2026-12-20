@@ -54,7 +54,20 @@ function Stop-InstalledNode {
         } catch {
             # Continue even if the node is already stopped.
         }
-        Start-Sleep -Milliseconds 300
+        $resolvedExe = [System.IO.Path]::GetFullPath($ExePath)
+        for ($attempt = 0; $attempt -lt 60; $attempt++) {
+            $running = @(Get-Process -Name 'xcr-console' -ErrorAction SilentlyContinue | Where-Object {
+                try {
+                    $_.Path -and ([System.IO.Path]::GetFullPath($_.Path).Equals($resolvedExe, [System.StringComparison]::OrdinalIgnoreCase))
+                } catch {
+                    $false
+                }
+            })
+            if ($running.Count -eq 0) {
+                break
+            }
+            Start-Sleep -Milliseconds 100
+        }
     }
 }
 
@@ -130,7 +143,16 @@ if (-not (Test-Path -LiteralPath $ResolvedPrefix)) {
 }
 
 Stop-InstalledNode -ExePath $TargetExe
-Copy-Item -LiteralPath $BuiltExe -Destination $TargetExe -Force
+$TempExe = "$TargetExe.new.$PID"
+try {
+    Copy-Item -LiteralPath $BuiltExe -Destination $TempExe -Force
+    Move-Item -LiteralPath $TempExe -Destination $TargetExe -Force
+} catch {
+    if (Test-Path -LiteralPath $TempExe) {
+        Remove-Item -LiteralPath $TempExe -Force -ErrorAction SilentlyContinue
+    }
+    throw
+}
 
 $envKey = Get-Item -LiteralPath 'HKCU:\Environment'
 $opts = [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames

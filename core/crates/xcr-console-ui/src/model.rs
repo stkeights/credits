@@ -1,13 +1,219 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Shared UI view-model types, tab definitions, action items, and responsive container geometry.
 
-use xcr_console_render::{Tone, format_countdown, format_utc_timestamp};
-
-use crate::sanitize::{sanitize_display_preserve_spaces, sanitize_display_text};
+use xcr_console_render::{
+    Tone, format_countdown, format_utc_timestamp,
+    sanitize_terminal_preserve_spaces as sanitize_display_preserve_spaces,
+    sanitize_terminal_text as sanitize_display_text,
+};
 
 /// Remaining WOTS+ guardian one-time signature count below which the UI displays a prominent
 /// proactive rotation warning (`S5-C4`).
 pub const WOTS_LOW_LEAVES_WARNING_THRESHOLD: u32 = 100;
+
+/// Shown on the Network card when the local node is not running.
+pub const START_NODE_HINT: &str =
+    "Miner/node is not running. Switch to Miner / Node [Tab] and press [1] Start.";
+
+/// Maximum rolling history samples kept in [`DashboardSnapshotView`] sparkline rings.
+pub const MAX_DASHBOARD_HISTORY_SAMPLES: usize = 160;
+
+/// Canonical 12-decimal protocol base units per credit (`1 XCR = 10^12 bits`), used solely for
+/// floating-point sparkline plotting in [`DashboardSnapshotView::apply_sample`].
+const SPARKLINE_BITS_PER_CREDIT: f64 = 1_000_000_000_000.0;
+
+/// Telemetry connection source displayed in the top navigation bar and Network card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectionVia {
+    Local,
+    Seed,
+}
+
+/// Pure zero-I/O network-wide consensus telemetry view model.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NetworkMetricsView {
+    pub epoch: u64,
+    pub supply_bits: u128,
+    pub burned_bits: u128,
+    pub payments: u64,
+    pub peers: u64,
+    pub miners: u64,
+}
+
+/// Pure zero-I/O wallet balance view model combining public `Account`, Mainnet shielded pool
+/// (`pq_pool`), and pending Stealth V3 balances so private-by-default Mainnet users never see
+/// `0 XCR` in TUI.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AccountBalanceView {
+    pub found: bool,
+    /// Combined balance (`public_bits + shielded_bits + pending_stealth_bits`).
+    pub bits: u128,
+    /// Transparent public `Account` balance in bits.
+    pub public_bits: u128,
+    /// Shielded `pq_pool` unspent balance in bits.
+    pub shielded_bits: u128,
+    /// Pending / claimed-settling Stealth V3 balance in bits.
+    pub pending_stealth_bits: u128,
+}
+
+impl AccountBalanceView {
+    /// Constructs a public-only balance view.
+    #[inline]
+    pub const fn public_only(found: bool, public_bits: u128) -> Self {
+        let eff = if found { public_bits } else { 0 };
+        Self {
+            found,
+            bits: eff,
+            public_bits: eff,
+            shielded_bits: 0,
+            pending_stealth_bits: 0,
+        }
+    }
+
+    /// Constructs a combined Mainnet-aware balance view (`Public + Shielded Pool + Pending Stealth`).
+    #[inline]
+    pub const fn combined(
+        public_found: bool,
+        public_bits: u128,
+        shielded_bits: u128,
+        pending_stealth_bits: u128,
+    ) -> Self {
+        let eff_public = if public_found { public_bits } else { 0 };
+        let total = eff_public
+            .saturating_add(shielded_bits)
+            .saturating_add(pending_stealth_bits);
+        Self {
+            found: public_found || shielded_bits > 0 || pending_stealth_bits > 0,
+            bits: total,
+            public_bits: eff_public,
+            shielded_bits,
+            pending_stealth_bits,
+        }
+    }
+
+    /// Returns `true` when shielded pool or pending stealth funds contribute to the balance.
+    #[inline]
+    pub const fn has_private_breakdown(self) -> bool {
+        self.shielded_bits > 0 || self.pending_stealth_bits > 0
+    }
+
+    /// Effective combined balance in bits (always `>= public_bits + shielded_bits + pending_stealth_bits`).
+    #[inline]
+    pub const fn effective_total_bits(self) -> u128 {
+        let summed = self
+            .public_bits
+            .saturating_add(self.shielded_bits)
+            .saturating_add(self.pending_stealth_bits);
+        if summed > self.bits {
+            summed
+        } else {
+            self.bits
+        }
+    }
+}
+
+/// Pure zero-I/O local node lifecycle status view model (zero OS socket or filesystem types).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NodeStatusView {
+    pub running: bool,
+    pub pid: Option<u32>,
+    pub network: String,
+    pub reward_line: String,
+    pub rpc: Option<String>,
+}
+
+/// Single telemetry poll sample applied to a [`DashboardSnapshotView`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DashboardSampleView {
+    pub network_name: String,
+    pub node_status: NodeStatusView,
+    pub net: Option<NetworkMetricsView>,
+    pub via: Option<ConnectionVia>,
+    pub account: Option<AccountBalanceView>,
+    pub log_lines: Vec<String>,
+}
+
+/// Pure zero-I/O accumulated dashboard telemetry snapshot consumed by
+/// [`crate::build_dashboard_canvas`] and [`crate::build_dashboard_canvas_with_extras`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DashboardSnapshotView {
+    pub network_name: String,
+    pub node_status: NodeStatusView,
+    pub net: Option<NetworkMetricsView>,
+    pub via: Option<ConnectionVia>,
+    pub account: Option<AccountBalanceView>,
+    pub log_lines: Vec<String>,
+    pub balance_history: Vec<f64>,
+    pub peer_history: Vec<f64>,
+    pub readings: usize,
+    pub session_start_bits: Option<u128>,
+}
+
+impl DashboardSnapshotView {
+    /// Creates an empty offline snapshot for `network_name` (sanitized for terminal display).
+    pub fn empty(network_name: impl Into<String>) -> Self {
+        let clean_net = sanitize_display_text(&network_name.into());
+        Self {
+            node_status: NodeStatusView {
+                running: false,
+                pid: None,
+                network: clean_net.clone(),
+                reward_line: "Rewards go to the node's own wallet.".to_owned(),
+                rpc: None,
+            },
+            network_name: clean_net,
+            net: None,
+            via: None,
+            account: None,
+            log_lines: Vec::new(),
+            balance_history: Vec::new(),
+            peer_history: Vec::new(),
+            readings: 0,
+            session_start_bits: None,
+        }
+    }
+
+    /// Applies one telemetry sample in-memory and updates rolling sparkline histories (zero I/O).
+    pub fn apply_sample(&mut self, data: DashboardSampleView) {
+        self.readings = self.readings.saturating_add(1);
+        self.network_name = data.network_name;
+        self.node_status = data.node_status;
+        self.net = data.net;
+        self.via = data.via;
+        self.account = data.account;
+        self.log_lines = data.log_lines;
+
+        let peer_sample = match data.net {
+            Some(n) => n.peers as f64,
+            None => 0.0,
+        };
+        push_history_capped(&mut self.peer_history, peer_sample);
+
+        if let Some(acc) = data.account {
+            let _ = self.session_start_bits.get_or_insert(acc.bits);
+            push_history_capped(
+                &mut self.balance_history,
+                (acc.bits as f64) / SPARKLINE_BITS_PER_CREDIT,
+            );
+        }
+    }
+
+    /// Returns saturating session earnings in `bits` since the first balance reading.
+    #[inline]
+    pub const fn earned_bits(&self, current_bits: u128) -> u128 {
+        match self.session_start_bits {
+            Some(start) => current_bits.saturating_sub(start),
+            None => 0,
+        }
+    }
+}
+
+fn push_history_capped(buf: &mut Vec<f64>, val: f64) {
+    if buf.len() >= MAX_DASHBOARD_HISTORY_SAMPLES {
+        buf.remove(0);
+    }
+    buf.push(val);
+}
 
 /// Active top-level dashboard tab (`Wallet` or `Node`), switchable live with `[Tab]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +245,8 @@ pub const WALLET_ACTIONS: &[(&str, &str)] = &[
     ("k", "Rotate PQ key"),
     ("e", "Escape key"),
     ("g", "Guardian"),
+    ("t", "Handle pins"),
+    ("d", "Pair device"),
     ("u", "Unlock/Lock"),
     ("r", "Refresh"),
     ("q", "Quit"),

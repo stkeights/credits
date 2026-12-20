@@ -25,14 +25,12 @@ use xcr_sdk::watch_only as sdk_watch;
 use xcr_types::{Address, Amount, BITS_PER_CREDIT};
 use xcr_wallet::stealth::StealthScanOptions;
 
-use crate::ops::{open_wallet_for_layout, with_network_lock};
-use crate::passphrase::PIN_REFUSED;
 use crate::profiles::{
     active_profile_name, active_wallet_path, normalize_profile_slug, profile_wallet_path,
     read_claimed_handle_norm_for_role, read_pending_handle_norm_for_role,
     read_wallet_handle_display, write_active_profile,
 };
-use crate::rpc_fast::rpc_call_bounded_patience;
+use crate::session_service::WalletSessionService;
 
 /// Canonical URI prefix for watch-only cold-treasury descriptors (`xcrwatch1:<hex>`).
 pub const WATCH_ONLY_URI_PREFIX: &str = sdk_watch::WATCH_ONLY_URI_PREFIX;
@@ -43,8 +41,13 @@ pub const WATCH_ONLY_URI_VERSION: u8 = sdk_watch::WATCH_ONLY_URI_VERSION;
 /// Domain-separation tag for the 4-byte `xcrwatch1:` integrity checksum.
 pub const WATCH_ONLY_CHECKSUM_DOMAIN: &str = sdk_watch::WATCH_ONLY_CHECKSUM_TAG;
 
-/// On-disk header magic for `<wallet_path>.watch` watch-only profile sidecars.
-pub const WATCH_ONLY_FILE_MAGIC: &str = "XCRWCH01";
+/// On-disk header magic for `<wallet_path>.watch` watch-only profile sidecars (delegated to
+/// `xcr_contracts::watch_uri::WATCH_ONLY_FILE_MAGIC`, `BI-M01`).
+pub const WATCH_ONLY_FILE_MAGIC: &str =
+    match core::str::from_utf8(&xcr_contracts::watch_uri::WATCH_ONLY_FILE_MAGIC) {
+        Ok(s) => s,
+        Err(_) => unreachable!(),
+    };
 
 /// Maximum UTF-8 byte length of the optional handle hint inside an `xcrwatch1:` descriptor.
 pub const MAX_WATCH_HANDLE_BYTES: usize = sdk_watch::MAX_WATCH_HANDLE_BYTES;
@@ -224,18 +227,33 @@ pub fn export_active_watch_descriptor(layout: &Layout, passphrase: &str) -> Resu
         );
     }
     let pin = ZeroizingPassphrase::new(passphrase.to_owned());
-    let wallet = open_wallet_for_layout(layout, &pin)?;
-    let (master, role) = xcr_wallet::load_master_seed_with_role_zeroizing(&wallet)
-        .map_err(|_| PIN_REFUSED.to_owned())?;
-    let network = layout.network_profile();
-    let net_seed = xcr_sdk::wallet_keys::network_seed_zeroizing(master.as_bytes(), network);
+    let svc = WalletSessionService::for_layout(layout);
+    let session = svc.unlock(&pin)?;
+    let role = session.role();
 
-    let handle = read_claimed_handle_norm_for_role(wallet.path(), role)
-        .or_else(|| read_pending_handle_norm_for_role(wallet.path(), role));
+    let handle = read_claimed_handle_norm_for_role(svc.wallet_path(), role)
+        .or_else(|| read_pending_handle_norm_for_role(svc.wallet_path(), role));
+    let active_addr = session.account_address();
 
     let sdk_desc =
-        sdk_watch::WatchOnlyDescriptor::from_master_seed(net_seed.as_bytes(), handle.as_deref());
-    WatchOnlyDescriptor::from(sdk_desc).to_uri()
+        sdk_watch::WatchOnlyDescriptor::from_master_seed(session.network_seed(), handle.as_deref());
+    if sdk_desc.account_pubkey.to_address() != active_addr {
+        return Err(
+            "Cannot export watch-only descriptor for a cross-wallet rotated account: this seed's genesis public key does not match the bound persistent account address. Export from the original account wallet or re-bind in-place."
+                .to_owned(),
+        );
+    }
+    if let Some(ref h) = sdk_desc.handle_hint
+        && h.chars().any(is_unsafe_terminal_char)
+    {
+        return Err(
+            "Watch-only descriptor handle cannot contain control or BiDi characters.".to_owned(),
+        );
+    }
+    let uri = sdk_desc.encode_uri();
+    // Fail closed if the serialized descriptor would ever fail `from_uri` on import (`[MEDIUM-5]`).
+    let _ = WatchOnlyDescriptor::from_uri(&uri)?;
+    Ok(uri)
 }
 
 /// Validates `descriptor_uri`, refuses to overwrite any existing full spending `.wallet` file for
@@ -273,7 +291,7 @@ pub fn import_watch_only_profile(
 
     let meta = desc.stealth_view_key.meta_address();
     if let Ok(node_addr) = xcr_console_node::local_rpc(layout) {
-        let _ = rpc_call_bounded_patience(
+        let _ = WalletSessionService::rpc_call_bounded(
             node_addr,
             &NodeRpcRequest::PublishStealthAddress {
                 meta_bytes: meta.to_bytes(),
@@ -310,7 +328,23 @@ struct TreasuryAuditSnapshot {
     account_balance: Amount,
     stealth_balance: Amount,
     total_balance: Amount,
+    account_balance_proved: bool,
+    stealth_outputs_proved: bool,
+    proved_total_balance: Amount,
     matched_outputs: Vec<WatchedStealthUtxo>,
+}
+
+/// Public cryptographic-proof breakdown returned by [`watch_only_audit_report_with_options`]
+/// (`18 H-04`), surfacing Squad C7's `WatchAuditReport` verification flags directly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WatchOnlyProofSummary {
+    pub account_balance: Amount,
+    pub unspent_stealth_balance: Amount,
+    pub total_balance: Amount,
+    pub account_balance_proved: bool,
+    pub stealth_outputs_proved: bool,
+    pub proved_total_balance: Amount,
+    pub matched_output_count: usize,
 }
 
 /// Accumulates watched `StealthUtxo` amounts and `account_balance` using checked `u128` arithmetic
@@ -347,7 +381,7 @@ fn collect_watch_only_snapshot_with_options(
     // S5-E3: Delegate to streaming compact stealth header scanning (`GetStealthHeadersSince` ->
     // `GetStealthAnnouncementsBySeq`) via `cli_watch_audit_report_with_options` so cold-treasury
     // audits run in O(1) RAM with zero 64-batch / 16.77M truncation and full remote Merkle proofs.
-    let report = with_network_lock(layout.network_profile(), || {
+    let report = WalletSessionService::run_legacy_cli_for_network(layout.network_profile(), || {
         xcr_wallet::watch_only::cli_watch_audit_report_with_options(&watch_path, node_addr, options)
     })
     .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
@@ -372,10 +406,16 @@ fn collect_watch_only_snapshot_with_options(
         });
     }
 
-    let (stealth_balance, total_balance) = sum_watched_balances(
+    let (stealth_balance, _) = sum_watched_balances(
         report.account_balance,
         matched_outputs.iter().map(|item| item.amount),
     )?;
+    // Preserve Squad C7's exact security semantics (`16 H-01`, `18 H-04`):
+    // - On remote non-loopback nodes, `report.account_balance_proved == true`,
+    //   `report.stealth_outputs_proved == false`, and `report.total_balance == report.proved_total_balance`
+    //   (never inflating the proved total with unproved remote stealth hints).
+    // - On a trusted local loopback node, `report.total_balance == account + stealth`.
+    let total_balance = report.total_balance;
 
     Ok(TreasuryAuditSnapshot {
         profile,
@@ -385,7 +425,29 @@ fn collect_watch_only_snapshot_with_options(
         account_balance: report.account_balance,
         stealth_balance,
         total_balance,
+        account_balance_proved: report.account_balance_proved,
+        stealth_outputs_proved: report.stealth_outputs_proved,
+        proved_total_balance: report.proved_total_balance,
         matched_outputs,
+    })
+}
+
+/// Runs a watch-only audit and returns the structured [`WatchOnlyProofSummary`] exposing
+/// `account_balance_proved`, `stealth_outputs_proved`, and `proved_total_balance` (`18 H-04`).
+pub fn watch_only_proof_summary_with_options(
+    layout: &Layout,
+    node_addr: SocketAddr,
+    options: &StealthScanOptions,
+) -> Result<WatchOnlyProofSummary, String> {
+    let snap = collect_watch_only_snapshot_with_options(layout, node_addr, options)?;
+    Ok(WatchOnlyProofSummary {
+        account_balance: snap.account_balance,
+        unspent_stealth_balance: snap.stealth_balance,
+        total_balance: snap.total_balance,
+        account_balance_proved: snap.account_balance_proved,
+        stealth_outputs_proved: snap.stealth_outputs_proved,
+        proved_total_balance: snap.proved_total_balance,
+        matched_output_count: snap.matched_outputs.len(),
     })
 }
 
@@ -398,12 +460,25 @@ pub(crate) fn watch_only_balance_line(
         node_addr,
         &StealthScanOptions::default(),
     )?;
-    Ok(format!(
-        "[WATCH-ONLY] {} (Account: {} + Stealth: {})",
-        format_exact_xcr(snap.total_balance),
-        format_exact_xcr(snap.account_balance),
-        format_exact_xcr(snap.stealth_balance)
-    ))
+    Ok(format_watch_only_balance_line(&snap))
+}
+
+fn format_watch_only_balance_line(snap: &TreasuryAuditSnapshot) -> String {
+    if snap.account_balance_proved && !snap.stealth_outputs_proved {
+        format!(
+            "[WATCH-ONLY] {} proved (Account: {} [Merkle-proved] + unproved Stealth hint: {})",
+            format_exact_xcr(snap.proved_total_balance),
+            format_exact_xcr(snap.account_balance),
+            format_exact_xcr(snap.stealth_balance)
+        )
+    } else {
+        format!(
+            "[WATCH-ONLY] {} (Account: {} + Stealth: {})",
+            format_exact_xcr(snap.total_balance),
+            format_exact_xcr(snap.account_balance),
+            format_exact_xcr(snap.stealth_balance)
+        )
+    }
 }
 
 /// Loads `<active_wallet_path>.watch`, queries live `Account` balance, streams compact stealth
@@ -456,13 +531,29 @@ pub fn watch_only_audit_lines_with_options(
             format_exact_xcr(Amount::ZERO)
         )
     };
+    let acct_proof_tag = if snap.account_balance_proved {
+        "Merkle-proved"
+    } else {
+        "local node"
+    };
+    let stealth_proof_tag = if snap.stealth_outputs_proved {
+        "proved"
+    } else if snap.account_balance_proved {
+        "unproved remote hint"
+    } else {
+        "local node"
+    };
     lines.push(sanitize_terminal_text(&format!(
-        "Account balance:  {acct_note}"
+        "Account balance:  {acct_note} [{acct_proof_tag}]"
     )));
     lines.push(sanitize_terminal_text(&format!(
-        "Stealth balance:  {} ({} unspent output(s))",
+        "Stealth balance:  {} ({} unspent output(s), {stealth_proof_tag})",
         format_exact_xcr(snap.stealth_balance),
         snap.matched_outputs.len()
+    )));
+    lines.push(sanitize_terminal_text(&format!(
+        "Proved balance:   {}",
+        format_exact_xcr(snap.proved_total_balance)
     )));
     lines.push(sanitize_terminal_text(&format!(
         "Total treasury:   {}",
@@ -578,7 +669,10 @@ pub fn export_watch_only_tax_csv_with_options(
     }
 
     let summary_memo = format!(
-        "Account + {} unspent stealth output(s)",
+        "proved={} (account_proved={}, stealth_proved={}); Account + {} unspent stealth output(s)",
+        format_decimal_12(snap.proved_total_balance),
+        snap.account_balance_proved,
+        snap.stealth_outputs_proved,
         snap.matched_outputs.len()
     );
     append_csv_row(
@@ -654,9 +748,7 @@ mod tests {
     use xcr_sdk::{hex_decode, hex_encode};
     use xcr_types::Hash32;
 
-    use crate::ops::{
-        balance_line, create_profile_wallet, receive_address, send_payment, with_network_lock,
-    };
+    use crate::ops::{balance_line, create_profile_wallet, receive_address, send_payment};
     use crate::profiles::{has_active_wallet, list_wallet_profiles, switch_wallet_profile};
 
     #[test]
@@ -696,10 +788,11 @@ mod tests {
         // Compare `StealthViewKey::meta_address()` bit-for-bit against `cli_stealth_address` & `receive_address`:
         let wallet_file =
             xcr_wallet::WalletFile::with_passphrase(active_wallet_path(layout), pin.clone());
-        let (cli_acct_addr, cli_stealth_uri) = with_network_lock(layout.network_profile(), || {
-            xcr_wallet::cli_stealth_address(&wallet_file)
-        })
-        .expect("cli_stealth_address");
+        let (cli_acct_addr, cli_stealth_uri) =
+            WalletSessionService::run_legacy_cli_for_network(layout.network_profile(), || {
+                xcr_wallet::cli_stealth_address(&wallet_file)
+            })
+            .expect("cli_stealth_address");
 
         let view_meta = decoded.stealth_view_key.meta_address();
         assert_eq!(decoded.account_address, cli_acct_addr);
@@ -950,6 +1043,44 @@ mod tests {
         assert_eq!(
             bal,
             "[WATCH-ONLY] 125.500000000000 XCR (Account: 100.000000000000 XCR + Stealth: 25.500000000000 XCR)"
+        );
+
+        let proof_summary = watch_only_proof_summary_with_options(
+            watch_layout,
+            server_addr,
+            &StealthScanOptions::default(),
+        )
+        .expect("watch_only_proof_summary");
+        // Local loopback node does not run remote Merkle light proofs (`account_balance_proved == false`),
+        // while still reporting the full local `total_balance` (`16 H-01`, `18 H-04`).
+        assert!(!proof_summary.account_balance_proved);
+        assert!(!proof_summary.stealth_outputs_proved);
+        assert_eq!(proof_summary.proved_total_balance, Amount::ZERO);
+        assert_eq!(
+            proof_summary.total_balance,
+            Amount::from_bits(125 * BITS_PER_CREDIT + BITS_PER_CREDIT / 2)
+        );
+
+        // Verify formatting clearly distinguishes unproved remote stealth hints (`18 H-04`):
+        let unproved_snap = TreasuryAuditSnapshot {
+            profile: "remote".to_owned(),
+            descriptor: WatchOnlyDescriptor::from_uri(&descriptor_uri).unwrap(),
+            handle_display: None,
+            account_found: true,
+            account_balance: Amount::from_credits(100).unwrap(),
+            stealth_balance: Amount::from_credits(50).unwrap(),
+            total_balance: Amount::from_credits(100).unwrap(),
+            account_balance_proved: true,
+            stealth_outputs_proved: false,
+            proved_total_balance: Amount::from_credits(100).unwrap(),
+            matched_outputs: Vec::new(),
+        };
+        let remote_line = format_watch_only_balance_line(&unproved_snap);
+        assert!(
+            remote_line.contains("100.000000000000 XCR proved")
+                && remote_line.contains("Merkle-proved")
+                && remote_line.contains("unproved Stealth hint: 50.000000000000 XCR"),
+            "remote_line={remote_line}"
         );
 
         let audit = watch_only_audit_lines(watch_layout, server_addr).expect("watch_only_audit");
@@ -1267,5 +1398,83 @@ mod tests {
             joined.contains("Q4 Treasury Settlement"),
             "audit=\n{joined}"
         );
+    }
+
+    #[test]
+    fn export_active_watch_descriptor_respects_rotated_account_binding_and_isolates_decoy() {
+        let tmp = TempLayout::new("watch-rotated-binding");
+        let layout = &tmp.layout;
+        let real_pass = "watch-rotated-real-1";
+        let decoy_pass = "watch-rotated-decoy-9";
+
+        let _created =
+            create_profile_wallet(layout, Some("@rotatedvault.xcr"), real_pass, false).unwrap();
+        let wallet_path = active_wallet_path(layout);
+        let network = layout.network_profile();
+
+        // Install a duress decoy slot on the same wallet file:
+        let mut decoy_raw = xcr_sdk::new_master_seed();
+        let decoy_words = xcr_sdk::encode_mnemonic_24(&decoy_raw);
+        xcr_secrets::zeroize_bytes(&mut decoy_raw);
+        xcr_wallet::duress_pin::set_duress_pin(
+            &wallet_path,
+            real_pass,
+            decoy_pass,
+            Some(&decoy_words),
+        )
+        .expect("install duress decoy");
+
+        // 1. In-place SLH-DSA-256s rotation (`account_address == genesis_addr`) exports a valid,
+        //    self-verifying `xcrwatch1:...` descriptor that round-trips cleanly through `from_uri`:
+        let mut session = WalletSessionService::new(&wallet_path, network)
+            .unlock(&ZeroizingPassphrase::new(real_pass.to_owned()))
+            .expect("unlock primary");
+        let genesis_addr = xcr_sdk::account_keypair(session.network_seed()).address();
+        let in_place_binding = xcr_sdk::RotatedAccountBinding {
+            account_address: genesis_addr,
+            active_scheme: xcr_crypto::SignatureScheme::SlhDsa256s,
+            generation: 1,
+        };
+        session
+            .save_account_binding(&in_place_binding)
+            .expect("save in-place rotated accountbinding");
+
+        let uri = export_active_watch_descriptor(layout, real_pass)
+            .expect("in-place rotated wallet must export valid watch descriptor");
+        let decoded = WatchOnlyDescriptor::from_uri(&uri)
+            .expect("in-place rotated watch descriptor must pass from_uri verification");
+        assert_eq!(decoded.account_address, genesis_addr);
+        assert_eq!(decoded.account_pubkey.to_address(), genesis_addr);
+        assert_eq!(decoded.handle.as_deref(), Some("rotatedvault"));
+
+        // 2. Cross-wallet rotation (`account_address != genesis_addr`) MUST fail closed instead of
+        //    emitting an un-importable `xcrwatch1:...` URI (`[MEDIUM-5]`):
+        let cross_wallet_addr = Address::from_bytes([0xab; 32]);
+        assert_ne!(cross_wallet_addr, genesis_addr);
+        let cross_binding = xcr_sdk::RotatedAccountBinding {
+            account_address: cross_wallet_addr,
+            active_scheme: xcr_crypto::SignatureScheme::SlhDsa256s,
+            generation: 3,
+        };
+        session
+            .save_account_binding(&cross_binding)
+            .expect("save cross-wallet rotated accountbinding");
+        let cross_err = export_active_watch_descriptor(layout, real_pass).expect_err(
+            "cross-wallet rotated account must fail closed instead of emitting un-importable URI",
+        );
+        assert!(
+            cross_err.contains("cross-wallet rotated"),
+            "err={cross_err}"
+        );
+
+        // 3. Decoy session must IGNORE the real wallet's `.accountbinding` and export its own
+        //    valid, importable address without leaking the real handle:
+        let decoy_uri = export_active_watch_descriptor(layout, decoy_pass)
+            .expect("export decoy watch descriptor");
+        let decoy_decoded = WatchOnlyDescriptor::from_uri(&decoy_uri)
+            .expect("decoy xcrwatch1 URI must decode cleanly");
+        assert_ne!(decoy_decoded.account_address, cross_wallet_addr);
+        assert_ne!(decoy_decoded.account_address, genesis_addr);
+        assert_eq!(decoy_decoded.handle, None);
     }
 }

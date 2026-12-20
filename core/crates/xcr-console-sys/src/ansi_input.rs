@@ -217,14 +217,19 @@ fn parse_stream(bytes: &[u8], flush: bool, out: &mut VecDeque<Event>) -> usize {
                 Err(err) => {
                     let valid_len = err.valid_up_to();
                     if valid_len > 0 {
-                        if let Ok(valid) = std::str::from_utf8(&bytes[i..i + valid_len]) {
-                            for ch in valid.chars() {
-                                if ch >= ' ' && !ch.is_control() {
-                                    out.push_back(Event::Key(Key::Char(ch)));
-                                }
+                        // Consume ONLY the first UTF-8 scalar so subsequent control bytes
+                        // (`Ctrl-C`, `\r`, `\n`, `\x08`, `\x7f`, `\x1b[...`) are dispatched
+                        // properly by the outer loop (`18 M-03`).
+                        if let Ok(valid) = std::str::from_utf8(&bytes[i..i + valid_len])
+                            && let Some(ch) = valid.chars().next()
+                        {
+                            if ch >= ' ' && !ch.is_control() {
+                                out.push_back(Event::Key(Key::Char(ch)));
                             }
+                            i += ch.len_utf8();
+                        } else {
+                            i += 1;
                         }
-                        i += valid_len;
                     } else if err.error_len().is_none() && !flush {
                         // Incomplete trailing multi-byte UTF-8 sequence: wait for next read.
                         return i;
@@ -332,5 +337,38 @@ mod tests {
         dec.push_bytes(b"\x1b", &mut q);
         assert!(dec.has_pending());
         drop(dec);
+    }
+
+    #[test]
+    fn split_utf8_trailing_bytes_do_not_swallow_preceding_controls_or_ansi_escapes() {
+        let mut dec = UnixInputDecoder::new();
+        let mut q = VecDeque::new();
+
+        // Printable 'a', followed by Up-arrow escape, followed by incomplete UTF-8 lead bytes:
+        dec.push_bytes(b"a\x1b[A\xe2\x88", &mut q);
+        assert_eq!(q.pop_front(), Some(Event::Key(Key::Char('a'))));
+        assert_eq!(q.pop_front(), Some(Event::Key(Key::Up)));
+        assert!(q.is_empty());
+        assert!(dec.has_pending());
+
+        // Complete the trailing UTF-8 char `∀`:
+        dec.push_bytes(b"\x80", &mut q);
+        assert_eq!(q.pop_front(), Some(Event::Key(Key::Char('∀'))));
+        assert!(q.is_empty());
+
+        // Printable chars + Backspace + Enter + Ctrl-C + incomplete UTF-8 sequence:
+        dec.push_bytes(b"hi\x7f\r\x03\xe2\x88", &mut q);
+        let got: Vec<Event> = q.drain(..).collect();
+        assert_eq!(
+            got,
+            vec![
+                Event::Key(Key::Char('h')),
+                Event::Key(Key::Char('i')),
+                Event::Key(Key::Backspace),
+                Event::Key(Key::Enter),
+                Event::Key(Key::CtrlC),
+            ]
+        );
+        assert!(dec.has_pending());
     }
 }

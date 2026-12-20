@@ -14,4 +14,3 @@ unsafe_code = "allow"
 
 [dependencies]
 xcr-secrets.workspace = true
-xcr-sdk.workspace = true

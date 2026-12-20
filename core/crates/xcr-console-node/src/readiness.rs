@@ -2,7 +2,6 @@
 //! Launch-Night pre-flight readiness checks (`check_readiness`) for a local Credits node.
 
 use std::fmt::Write as _;
-use std::fs::File;
 use std::io::{self, BufReader, Read};
 use std::net::SocketAddr;
 use std::path::Path;
@@ -13,15 +12,17 @@ use xcr_consensus::{
 };
 use xcr_console_sys::sanitize_terminal_text;
 use xcr_p2p::{DatagramEndpoint, NodeRpcRequest, NodeRpcResponse, rpc_call};
-use xcr_wal_store::{MAX_WAL_PAYLOAD_LEN, WAL_MAGIC, WalRecord, record_checksum_16};
+use xcr_wal_store::WAL_MAGIC;
 
-use crate::layout::Layout;
+use crate::layout::{Layout, network_profile_for_name};
 use crate::lifecycle::{describe_reward_routing, select_bind_addr, status_at};
 
 /// `2026-01-01T00:00:00Z` Unix timestamp floor for local UTC clock sanity.
 const MIN_SANE_UTC_UNIX_2026: u64 = 1_767_225_600;
-const WAL_FRAME_HEADER_BYTES: usize = 13;
-const WAL_FRAME_CHECKSUM_BYTES: usize = 16;
+/// Maximum allowed local clock skew (backward OR forward) relative to a reference UTC source (`18 H-03`).
+pub const MAX_CLOCK_SKEW_SECS: u64 = 5;
+/// Upper sanity cap (`2150-01-01T00:00:00Z`) to catch broken far-future system clocks (`18 H-03`).
+const MAX_SANE_UTC_UNIX_2150: u64 = 5_680_281_600;
 
 /// Result of one pre-flight check in [`ReadinessReport`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,19 +70,31 @@ pub fn check_readiness(layout: &Layout) -> ReadinessReport {
     check_readiness_at(layout, now_unix)
 }
 
+/// Checks whether `local_unix` is within [`MAX_CLOCK_SKEW_SECS`] (`5 s`) backward AND forward of
+/// `reference_unix` (`18 H-03`), returning `Err(abs_diff_secs)` when out of tolerance.
+pub fn check_clock_skew_secs(local_unix: u64, reference_unix: u64) -> Result<(), u64> {
+    let diff = local_unix.abs_diff(reference_unix);
+    if diff <= MAX_CLOCK_SKEW_SECS {
+        Ok(())
+    } else {
+        Err(diff)
+    }
+}
+
 fn check_readiness_at(layout: &Layout, now_unix: u64) -> ReadinessReport {
-    let network_name = layout.network_name();
-    let network = layout.network_profile();
+    let network_name = layout.network_name_at(now_unix);
+    let network = network_profile_for_name(&network_name);
+    let node_dir = layout.node_dir_at(now_unix);
     let node_status = status_at(layout);
 
     let checks = vec![
-        check_directory_permissions(layout),
-        check_reward_routing(layout, network),
+        check_directory_permissions(layout, &node_dir),
+        check_reward_routing(&node_dir, network),
         check_release_authority(network),
         check_udp_and_rpc(&node_status, network),
-        check_system_clock(now_unix, network, &layout.node_dir()),
+        check_system_clock(now_unix, network, &node_dir),
         check_wal_health_with_rpc(
-            &layout.node_dir().join("credit.wal"),
+            &node_dir.join("credit.wal"),
             node_status.running,
             node_status.rpc,
         ),
@@ -94,9 +107,8 @@ fn check_readiness_at(layout: &Layout, now_unix: u64) -> ReadinessReport {
     }
 }
 
-fn check_directory_permissions(layout: &Layout) -> ReadinessCheck {
+fn check_directory_permissions(layout: &Layout, node_dir: &Path) -> ReadinessCheck {
     const LABEL: &str = "Directory permissions";
-    let node_dir = layout.node_dir();
     if !layout.root.exists() || !node_dir.exists() {
         return ReadinessCheck {
             label: LABEL,
@@ -116,7 +128,7 @@ fn check_directory_permissions(layout: &Layout) -> ReadinessCheck {
             ),
         };
     }
-    if !xcr_secrets::is_owner_only(&node_dir) {
+    if !xcr_secrets::is_owner_only(node_dir) {
         return ReadinessCheck {
             label: LABEL,
             ok: false,
@@ -127,15 +139,29 @@ fn check_directory_permissions(layout: &Layout) -> ReadinessCheck {
         };
     }
     let wallets_dir = layout.wallets_dir();
-    if wallets_dir.exists() && !xcr_secrets::is_owner_only(&wallets_dir) {
-        return ReadinessCheck {
-            label: LABEL,
-            ok: false,
-            detail: format!(
-                "{} is readable by other local users.",
-                wallets_dir.display()
-            ),
-        };
+    if wallets_dir.exists() {
+        if !xcr_secrets::is_owner_only(&wallets_dir) {
+            return ReadinessCheck {
+                label: LABEL,
+                ok: false,
+                detail: format!(
+                    "{} is readable by other local users.",
+                    wallets_dir.display()
+                ),
+            };
+        }
+        if let Ok(entries) = std::fs::read_dir(&wallets_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() && !xcr_secrets::is_owner_only(&p) {
+                    return ReadinessCheck {
+                        label: LABEL,
+                        ok: false,
+                        detail: format!("{} is readable by other local users.", p.display()),
+                    };
+                }
+            }
+        }
     }
     let wallet_file = layout.wallet_file();
     if wallet_file.exists() && !xcr_secrets::is_owner_only(&wallet_file) {
@@ -148,6 +174,19 @@ fn check_directory_permissions(layout: &Layout) -> ReadinessCheck {
             ),
         };
     }
+    for sensitive in [
+        node_dir.join("node.wallet"),
+        node_dir.join("admin.cookie"),
+        node_dir.join(crate::lifecycle::NODE_IDENTITY_FILE),
+    ] {
+        if sensitive.exists() && !xcr_secrets::is_owner_only(&sensitive) {
+            return ReadinessCheck {
+                label: LABEL,
+                ok: false,
+                detail: format!("{} is readable by other local users.", sensitive.display()),
+            };
+        }
+    }
     ReadinessCheck {
         label: LABEL,
         ok: true,
@@ -155,16 +194,15 @@ fn check_directory_permissions(layout: &Layout) -> ReadinessCheck {
     }
 }
 
-fn check_reward_routing(layout: &Layout, network: NetworkProfile) -> ReadinessCheck {
+fn check_reward_routing(node_dir: &Path, network: NetworkProfile) -> ReadinessCheck {
     const LABEL: &str = "Reward routing";
-    let node_dir = layout.node_dir();
     let policy_path = node_dir.join(xcr_node::PAY_TO_POLICY_FILE);
     if policy_path.exists() {
-        return match xcr_node::load_reward_policy_from_dir(&node_dir) {
+        return match xcr_node::load_reward_policy_from_dir(node_dir) {
             Ok(Some(_)) => ReadinessCheck {
                 label: LABEL,
                 ok: true,
-                detail: describe_reward_routing(&node_dir),
+                detail: describe_reward_routing(node_dir),
             },
             Ok(None) => ReadinessCheck {
                 label: LABEL,
@@ -178,11 +216,11 @@ fn check_reward_routing(layout: &Layout, network: NetworkProfile) -> ReadinessCh
             },
         };
     }
-    if xcr_node::read_pay_to_target(&node_dir).is_some() {
+    if xcr_node::read_pay_to_target(node_dir).is_some() {
         return ReadinessCheck {
             label: LABEL,
             ok: true,
-            detail: describe_reward_routing(&node_dir),
+            detail: describe_reward_routing(node_dir),
         };
     }
     if node_dir.join(xcr_node::PAY_TO_FILE).exists() {
@@ -311,6 +349,15 @@ fn check_udp_and_rpc(
 }
 
 fn check_system_clock(now_unix: u64, network: NetworkProfile, node_dir: &Path) -> ReadinessCheck {
+    check_system_clock_with_reference(now_unix, None, network, node_dir)
+}
+
+fn check_system_clock_with_reference(
+    now_unix: u64,
+    reference_unix: Option<u64>,
+    network: NetworkProfile,
+    node_dir: &Path,
+) -> ReadinessCheck {
     const LABEL: &str = "System UTC clock";
     if now_unix < MIN_SANE_UTC_UNIX_2026 {
         return ReadinessCheck {
@@ -318,6 +365,31 @@ fn check_system_clock(now_unix: u64, network: NetworkProfile, node_dir: &Path) -
             ok: false,
             detail: format!(
                 "System UTC clock ({now_unix}s) is behind 2026-01-01; synchronize system time via NTP."
+            ),
+        };
+    }
+    if now_unix > MAX_SANE_UTC_UNIX_2150 {
+        return ReadinessCheck {
+            label: LABEL,
+            ok: false,
+            detail: format!(
+                "System UTC clock ({now_unix}s) is unrealistically far in the future; synchronize system time via NTP."
+            ),
+        };
+    }
+    if let Some(ref_unix) = reference_unix
+        && let Err(skew) = check_clock_skew_secs(now_unix, ref_unix)
+    {
+        let dir = if now_unix > ref_unix {
+            "ahead of"
+        } else {
+            "behind"
+        };
+        return ReadinessCheck {
+            label: LABEL,
+            ok: false,
+            detail: format!(
+                "System UTC clock is {skew}s {dir} reference UTC (exceeds ±{MAX_CLOCK_SKEW_SECS}s consensus tolerance); synchronize via NTP."
             ),
         };
     }
@@ -380,61 +452,94 @@ fn check_wal_health(wal_path: &Path, node_running: bool) -> ReadinessCheck {
     check_wal_health_with_rpc(wal_path, node_running, None)
 }
 
+/// Streams and cryptographically verifies an offline `XCRWAL02` file from byte 0 in O(1) RAM by
+/// delegating strictly to [`xcr_wal_store::verify_wal_file_streaming`] (symlink refusal, header,
+/// framing, MAC checksum, sequence monotonicity, and record decoding).
+fn verify_wal_file_offline_streaming(wal_path: &Path) -> Result<(u64, u64), String> {
+    xcr_wal_store::verify_wal_file_streaming(wal_path)
+        .map(|summary| (summary.verified_records, summary.valid_end_offset))
+        .map_err(|err| {
+            format!(
+                "credit.wal verification failed ({err}); run `xcr-console repair-wal` or restore from backup."
+            )
+        })
+}
+
 fn check_wal_health_with_rpc(
     wal_path: &Path,
     node_running: bool,
     live_rpc: Option<SocketAddr>,
 ) -> ReadinessCheck {
     const LABEL: &str = "Ledger WAL health";
-    if !wal_path.exists() {
-        return ReadinessCheck {
-            label: LABEL,
-            ok: true,
-            detail: "No credit.wal yet (fresh data folder; created on first node start)."
-                .to_owned(),
-        };
-    }
-    let file = match File::open(wal_path) {
-        Ok(f) => f,
+    match std::fs::symlink_metadata(wal_path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+            return ReadinessCheck {
+                label: LABEL,
+                ok: false,
+                detail: "credit.wal is a symlink or non-regular file (refusing to read)."
+                    .to_owned(),
+            };
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return ReadinessCheck {
+                label: LABEL,
+                ok: true,
+                detail: "No credit.wal yet (fresh data folder; created on first node start)."
+                    .to_owned(),
+            };
+        }
         Err(err) => {
             return ReadinessCheck {
                 label: LABEL,
                 ok: false,
-                detail: format!("Could not open credit.wal: {err}"),
+                detail: format!("Could not inspect credit.wal: {err}"),
             };
         }
-    };
-    let file_len = match file.metadata() {
-        Ok(m) => m.len(),
-        Err(err) => {
-            return ReadinessCheck {
-                label: LABEL,
-                ok: false,
-                detail: format!("Could not stat credit.wal: {err}"),
-            };
-        }
-    };
-    if file_len < WAL_MAGIC.len() as u64 {
-        return ReadinessCheck {
-            label: LABEL,
-            ok: false,
-            detail: format!("credit.wal is truncated ({file_len} bytes < 8-byte XCRWAL02 header)."),
-        };
-    }
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
-    let mut magic = [0u8; 8];
-    if read_exact_or_eof(&mut reader, &mut magic).ok() != Some(8) || magic != WAL_MAGIC {
-        return ReadinessCheck {
-            label: LABEL,
-            ok: false,
-            detail: "credit.wal has an invalid XCRWAL02 header magic.".to_owned(),
-        };
     }
 
     // While a node is live, avoid linearly decoding the entire growing `credit.wal` from byte 0
     // (which causes mid-write tail false alarms and multi-minute stalls at large WAL sizes):
-    // verify the header + non-zero size in O(1) and query live RPC telemetry when available.
+    // verify the header + non-zero size in O(1) via no-follow open and query live RPC telemetry.
     if node_running {
+        let file = match crate::lifecycle::open_log_read_nofollow(wal_path) {
+            Ok(f) => f,
+            Err(err) => {
+                return ReadinessCheck {
+                    label: LABEL,
+                    ok: false,
+                    detail: format!("Could not safely open credit.wal: {err}"),
+                };
+            }
+        };
+        let file_len = match file.metadata() {
+            Ok(m) => m.len(),
+            Err(err) => {
+                return ReadinessCheck {
+                    label: LABEL,
+                    ok: false,
+                    detail: format!("Could not stat credit.wal: {err}"),
+                };
+            }
+        };
+        if file_len < WAL_MAGIC.len() as u64 {
+            return ReadinessCheck {
+                label: LABEL,
+                ok: false,
+                detail: format!(
+                    "credit.wal is truncated ({file_len} bytes < 8-byte XCRWAL02 header)."
+                ),
+            };
+        }
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
+        let mut magic = [0u8; 8];
+        if read_exact_or_eof(&mut reader, &mut magic).ok() != Some(8) || magic != WAL_MAGIC {
+            return ReadinessCheck {
+                label: LABEL,
+                ok: false,
+                detail: "credit.wal has an invalid XCRWAL02 header magic.".to_owned(),
+            };
+        }
         if let Some(rpc_addr) = live_rpc
             && let Ok(NodeRpcResponse::NetworkTelemetry {
                 epoch,
@@ -464,101 +569,17 @@ fn check_wal_health_with_rpc(
         };
     }
 
-    let mut offset = WAL_MAGIC.len() as u64;
-    let mut expected_seq = 1u64;
-    let mut verified_records = 0u64;
-    let mut hdr = [0u8; WAL_FRAME_HEADER_BYTES];
-    let mut checksum = [0u8; WAL_FRAME_CHECKSUM_BYTES];
-    let mut payload = Vec::with_capacity(512);
-    let min_frame = (WAL_FRAME_HEADER_BYTES + WAL_FRAME_CHECKSUM_BYTES) as u64;
-
-    while offset < file_len {
-        let got_hdr = match read_exact_or_eof(&mut reader, &mut hdr) {
-            Ok(n) => n,
-            Err(err) => {
-                return ReadinessCheck {
-                    label: LABEL,
-                    ok: false,
-                    detail: format!("Read error in credit.wal at byte offset {offset}: {err}"),
-                };
-            }
-        };
-        if got_hdr < WAL_FRAME_HEADER_BYTES {
-            return ReadinessCheck {
-                label: LABEL,
-                ok: false,
-                detail: format!(
-                    "credit.wal has a torn trailing frame header at byte offset {offset} ({verified_records} intact records before it)."
-                ),
-            };
-        }
-        let seq = u64::from_le_bytes(hdr[0..8].try_into().unwrap_or([0; 8]));
-        let payload_len = u32::from_le_bytes(hdr[8..12].try_into().unwrap_or([0; 4])) as usize;
-        let tag = hdr[12];
-        if payload_len > MAX_WAL_PAYLOAD_LEN {
-            return ReadinessCheck {
-                label: LABEL,
-                ok: false,
-                detail: format!(
-                    "credit.wal frame at byte offset {offset} exceeds maximum payload size ({payload_len} bytes)."
-                ),
-            };
-        }
-        if offset + min_frame + payload_len as u64 > file_len {
-            return ReadinessCheck {
-                label: LABEL,
-                ok: false,
-                detail: format!(
-                    "credit.wal has an incomplete trailing frame at byte offset {offset} ({verified_records} intact records before it)."
-                ),
-            };
-        }
-        payload.resize(payload_len, 0);
-        if read_exact_or_eof(&mut reader, &mut payload).ok() != Some(payload_len)
-            || read_exact_or_eof(&mut reader, &mut checksum).ok() != Some(WAL_FRAME_CHECKSUM_BYTES)
-        {
-            return ReadinessCheck {
-                label: LABEL,
-                ok: false,
-                detail: format!("credit.wal truncated inside frame at byte offset {offset}."),
-            };
-        }
-        if checksum != record_checksum_16(seq, tag, &payload) {
-            return ReadinessCheck {
-                label: LABEL,
-                ok: false,
-                detail: format!(
-                    "credit.wal checksum mismatch at byte offset {offset} (seq {seq}); run `xcr-console repair-wal` or restore from backup."
-                ),
-            };
-        }
-        if seq != expected_seq {
-            return ReadinessCheck {
-                label: LABEL,
-                ok: false,
-                detail: format!(
-                    "credit.wal sequence gap at byte offset {offset} (expected seq {expected_seq}, found {seq})."
-                ),
-            };
-        }
-        if WalRecord::decode(tag, &payload).is_none() {
-            return ReadinessCheck {
-                label: LABEL,
-                ok: false,
-                detail: format!(
-                    "credit.wal record seq {seq} (tag {tag}) at byte offset {offset} could not be decoded by this build."
-                ),
-            };
-        }
-        offset += min_frame + payload_len as u64;
-        expected_seq += 1;
-        verified_records += 1;
-    }
-
-    ReadinessCheck {
-        label: LABEL,
-        ok: true,
-        detail: format!("credit.wal verified ({verified_records} records, {file_len} bytes)."),
+    match verify_wal_file_offline_streaming(wal_path) {
+        Ok((verified_records, file_len)) => ReadinessCheck {
+            label: LABEL,
+            ok: true,
+            detail: format!("credit.wal verified ({verified_records} records, {file_len} bytes)."),
+        },
+        Err(detail) => ReadinessCheck {
+            label: LABEL,
+            ok: false,
+            detail,
+        },
     }
 }
 
@@ -569,7 +590,7 @@ mod tests {
     use super::*;
     use crate::layout::TempLayout;
     use xcr_node::{NodeAmount, NodeEpochId};
-    use xcr_wal_store::PersistentLedger;
+    use xcr_wal_store::{PersistentLedger, WalRecord};
 
     #[test]
     fn check_readiness_passes_on_prepared_testnet_and_formats_plain_output() {
@@ -747,5 +768,81 @@ mod tests {
         fs::write(&bad_wal, b"NOTMAGIC12345678").unwrap();
         let bad_live = check_wal_health(&bad_wal, true);
         assert!(!bad_live.ok);
+    }
+
+    #[test]
+    fn clock_skew_and_readiness_at_respect_both_directions_and_2027_cutover() {
+        let ref_unix = xcr_consensus::MAINNET_GENESIS_UNIX - 3_600;
+        assert_eq!(check_clock_skew_secs(ref_unix, ref_unix), Ok(()));
+        assert_eq!(check_clock_skew_secs(ref_unix - 5, ref_unix), Ok(()));
+        assert_eq!(check_clock_skew_secs(ref_unix + 5, ref_unix), Ok(()));
+        assert_eq!(check_clock_skew_secs(ref_unix - 6, ref_unix), Err(6));
+        assert_eq!(check_clock_skew_secs(ref_unix + 6, ref_unix), Err(6));
+
+        let tmp = TempLayout::new("readiness-clock-skew");
+        let node_dir = tmp.layout.node_dir();
+        let ahead = check_system_clock_with_reference(
+            ref_unix + 12,
+            Some(ref_unix),
+            NetworkProfile::TestnetBeta,
+            &node_dir,
+        );
+        assert!(!ahead.ok);
+        assert!(ahead.detail.contains("ahead of"));
+        let behind = check_system_clock_with_reference(
+            ref_unix - 12,
+            Some(ref_unix),
+            NetworkProfile::TestnetBeta,
+            &node_dir,
+        );
+        assert!(!behind.ok);
+        assert!(behind.detail.contains("behind"));
+
+        // `check_readiness_at` MUST evaluate `network_name_at(now_unix)` deterministically across
+        // 2027-01-01T00:00:00Z instead of reading wall clock:
+        let pre = check_readiness_at(&tmp.layout, xcr_consensus::MAINNET_GENESIS_UNIX - 1);
+        let at = check_readiness_at(&tmp.layout, xcr_consensus::MAINNET_GENESIS_UNIX);
+        assert_eq!(pre.network, "testnet");
+        assert_eq!(at.network, "mainnet");
+    }
+
+    #[test]
+    fn check_wal_health_rejects_non_regular_files_and_symlinks() {
+        let tmp = TempLayout::new("readiness-wal-symlink");
+        tmp.layout.ensure_dirs().unwrap();
+        let wal_path = tmp.layout.node_dir().join("credit.wal");
+
+        fs::create_dir(&wal_path).unwrap();
+        let dir_check = check_wal_health(&wal_path, false);
+        assert!(!dir_check.ok);
+        assert!(dir_check.detail.contains("symlink or non-regular"));
+        fs::remove_dir(&wal_path).unwrap();
+
+        let real_wal = tmp.layout.root.join("other.wal");
+        {
+            let mut ledger = PersistentLedger::open(&real_wal).unwrap();
+            ledger
+                .append(WalRecord::RecordEpochSettlement {
+                    epoch: NodeEpochId(0),
+                    minted_emission: NodeAmount::from_credits(10).unwrap(),
+                    worker_fees: NodeAmount::ZERO,
+                    burned_fees: NodeAmount::ZERO,
+                    payouts: Vec::new(),
+                })
+                .unwrap();
+        }
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&real_wal, &wal_path).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&real_wal, &wal_path).is_ok();
+        #[cfg(not(any(unix, windows)))]
+        let linked = false;
+
+        if linked {
+            let link_offline = check_wal_health(&wal_path, false);
+            assert!(!link_offline.ok);
+            let link_live = check_wal_health(&wal_path, true);
+            assert!(!link_live.ok);
+        }
     }
 }
