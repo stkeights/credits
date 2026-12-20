@@ -37,14 +37,16 @@
 use crate::wallet_file::WalletFile;
 use std::io;
 
+use xcr_contracts::keys::MULTISIG_SHARE_PREFIX;
 use xcr_sdk::{
     ColdReview, LocalHandleBook, MultisigShare, multisig_combine_cold_transfer,
-    multisig_sign_cold_request, policy_from_uri, policy_to_uri,
+    multisig_sign_cold_request, multisig_sign_cold_request_allow_unchecked, policy_from_uri,
+    policy_to_uri,
 };
 
 use crate::cold_signing::{account_key_hex, parse_watch_pubkey_hex, read_cold_request};
 use crate::helpers::{csv_items, invalid_input};
-use crate::wallet_file::{cli_sidecar_path, load_wallet_seed};
+use crate::wallet_file::{cli_sidecar_path, load_wallet_seed_with_role_zeroizing};
 
 /// Builds a k-of-n multisig account from members' 66-hex hybrid account keys (from
 /// `export-pubkey`). Returns the `xcrmsig1_` policy, the account's 66-hex watch-only key and
@@ -73,9 +75,12 @@ pub fn cli_multisig_create(
     ))
 }
 
-/// Checks and signs a cold request (`xcrunsigned2_`, or `xcrunsigned1_` with the recipient not
-/// checked; whole or as QR parts) from a multisig account as one member, the wallet with
-/// `seed`. Returns the review for the member's screen and the `xcrshare1_` share.
+/// Checks and signs a cold request (`xcrunsigned2_`, whole or as QR parts) from a multisig
+/// account as one member, the wallet with `seed`. Returns the review for the member's screen and
+/// the `xcrmsigshare1_` share (`MULTISIG_SHARE_PREFIX`).
+///
+/// Refuses legacy unchecked `xcrunsigned1_` requests by default (`16 H-03`); use
+/// [`cli_multisig_sign_with_seed_allow_unchecked`] only with explicit user override.
 pub fn cli_multisig_sign_with_seed(
     seed: &[u8; 32],
     policy_uri: &str,
@@ -90,19 +95,61 @@ pub fn cli_multisig_sign_with_seed(
         .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))
 }
 
-/// [`cli_multisig_sign_with_seed`] for the wallet at `wallet_path`, with its saved contacts.
+/// Explicit opt-in variant of [`cli_multisig_sign_with_seed`] permitting legacy unchecked
+/// `xcrunsigned1_` requests (`16 H-03`).
+pub fn cli_multisig_sign_with_seed_allow_unchecked(
+    seed: &[u8; 32],
+    policy_uri: &str,
+    request_text: &str,
+    contacts: Option<&LocalHandleBook>,
+) -> io::Result<(ColdReview, String)> {
+    let policy =
+        policy_from_uri(policy_uri).ok_or_else(|| invalid_input("invalid xcrmsig1_ policy"))?;
+    let request = read_cold_request(request_text)?;
+    multisig_sign_cold_request_allow_unchecked(
+        &crate::cli_chain(),
+        &policy,
+        seed,
+        &request,
+        contacts,
+    )
+    .map(|(review, share)| (review, share.to_uri()))
+    .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))
+}
+
+/// [`cli_multisig_sign_with_seed`] for the wallet at `wallet_path`, with its saved contacts
+/// (isolated from real contacts during decoy sessions).
 pub fn cli_multisig_review_and_sign(
     wallet_path: &WalletFile,
     policy_uri: &str,
     request_text: &str,
 ) -> io::Result<(ColdReview, String)> {
-    let seed = load_wallet_seed(wallet_path)?;
-    let contacts = LocalHandleBook::load(&cli_sidecar_path(wallet_path, "aliases"));
-    cli_multisig_sign_with_seed(&seed, policy_uri, request_text, Some(&contacts))
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let contacts = (!role.is_decoy())
+        .then(|| LocalHandleBook::load(&cli_sidecar_path(wallet_path, "aliases")));
+    cli_multisig_sign_with_seed(seed.as_bytes(), policy_uri, request_text, contacts.as_ref())
+}
+
+/// Explicit opt-in variant of [`cli_multisig_review_and_sign`] permitting legacy unchecked
+/// `xcrunsigned1_` requests (`16 H-03`).
+pub fn cli_multisig_review_and_sign_allow_unchecked(
+    wallet_path: &WalletFile,
+    policy_uri: &str,
+    request_text: &str,
+) -> io::Result<(ColdReview, String)> {
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let contacts = (!role.is_decoy())
+        .then(|| LocalHandleBook::load(&cli_sidecar_path(wallet_path, "aliases")));
+    cli_multisig_sign_with_seed_allow_unchecked(
+        seed.as_bytes(),
+        policy_uri,
+        request_text,
+        contacts.as_ref(),
+    )
 }
 
 /// Signs a cold request from a multisig account as one member (this wallet) and returns the
-/// `xcrshare1_` share ([`cli_multisig_review_and_sign`] also returns the review).
+/// `xcrmsigshare1_` share ([`cli_multisig_review_and_sign`] also returns the review).
 pub fn cli_multisig_sign(
     wallet_path: &WalletFile,
     policy_uri: &str,
@@ -111,8 +158,18 @@ pub fn cli_multisig_sign(
     cli_multisig_review_and_sign(wallet_path, policy_uri, unsigned_uri).map(|(_, share)| share)
 }
 
-/// Combines members' `xcrshare1_` signatures into the `xcrsigned2_` reply to a cold request
-/// (`xcrunsigned2_` or `xcrunsigned1_`, whole or as QR parts).
+/// Explicit opt-in variant of [`cli_multisig_sign`] permitting legacy `xcrunsigned1_` (`16 H-03`).
+pub fn cli_multisig_sign_allow_unchecked(
+    wallet_path: &WalletFile,
+    policy_uri: &str,
+    unsigned_uri: &str,
+) -> io::Result<String> {
+    cli_multisig_review_and_sign_allow_unchecked(wallet_path, policy_uri, unsigned_uri)
+        .map(|(_, share)| share)
+}
+
+/// Combines members' `xcrmsigshare1_` (or legacy `xcrshare1_`) signatures into the `xcrsigned2_`
+/// reply to a cold request (`xcrunsigned2_` or `xcrunsigned1_`, whole or as QR parts).
 pub fn cli_multisig_combine(
     policy_uri: &str,
     shares_csv: &str,
@@ -126,8 +183,11 @@ pub fn cli_multisig_combine(
         .ok_or_else(|| invalid_input("not a cold transfer request"))?;
     let shares = csv_items(shares_csv)
         .map(|uri| {
-            MultisigShare::from_uri(uri)
-                .ok_or_else(|| invalid_input("invalid xcrshare1_ signature"))
+            MultisigShare::from_uri(uri).ok_or_else(|| {
+                invalid_input(format!(
+                    "invalid {MULTISIG_SHARE_PREFIX} multisig signature share"
+                ))
+            })
         })
         .collect::<io::Result<Vec<_>>>()?;
     multisig_combine_cold_transfer(&crate::cli_chain(), &policy, unsigned, &shares)

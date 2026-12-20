@@ -249,9 +249,23 @@ impl RpcRateLimiter {
         now: Instant,
         strict_loopback: bool,
     ) -> bool {
+        self.allow_request_with_cost(src, 1, now, strict_loopback)
+    }
+
+    /// Weighted RPC token-bucket check (`NODE-M6`): charges `cost` tokens against both per-IP and
+    /// per-subnet buckets so expensive synchronous RPCs (Merkle proofs, disk scans, contract
+    /// dry-runs) cannot exhaust the single-threaded event loop at the lightweight-read rate.
+    pub(super) fn allow_request_with_cost(
+        &mut self,
+        src: SocketAddr,
+        cost: u64,
+        now: Instant,
+        strict_loopback: bool,
+    ) -> bool {
         if strict_loopback {
             return true;
         }
+        let cost = cost.max(1);
         let canon = xcr_p2p::canonical_peer_addr(src);
         let ip_key = rate_limit_ip_key(canon.ip());
         let subnet_key = xcr_p2p::subnet_bucket(&canon.ip());
@@ -282,15 +296,15 @@ impl RpcRateLimiter {
         sub_b.touched = now;
         if !ip_b
             .reqs
-            .can_take(1, RPC_IP_REQ_BURST, RPC_IP_REQ_PER_SEC, now)
+            .can_take(cost, RPC_IP_REQ_BURST, RPC_IP_REQ_PER_SEC, now)
             || !sub_b
                 .reqs
-                .can_take(1, RPC_SUBNET_REQ_BURST, RPC_SUBNET_REQ_PER_SEC, now)
+                .can_take(cost, RPC_SUBNET_REQ_BURST, RPC_SUBNET_REQ_PER_SEC, now)
         {
             return false;
         }
-        ip_b.reqs.take(1);
-        sub_b.reqs.take(1);
+        ip_b.reqs.take(cost);
+        sub_b.reqs.take(cost);
         true
     }
 

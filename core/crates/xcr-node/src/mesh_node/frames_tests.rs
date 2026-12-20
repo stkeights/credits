@@ -85,7 +85,7 @@ fn live_mesh_nodes_reconcile_missing_shares_and_contract_ops_via_salted_sketches
         None,
     )
     .unwrap();
-    let bind_a = node_a.actual_bind;
+    let bind_a = node_a.peers.actual_bind;
 
     let mut node_b = build_mesh_node_state(
         MeshPeerConfig {
@@ -100,7 +100,7 @@ fn live_mesh_nodes_reconcile_missing_shares_and_contract_ops_via_salted_sketches
         None,
     )
     .unwrap();
-    let bind_b = node_b.actual_bind;
+    let bind_b = node_b.peers.actual_bind;
 
     // Drive handshake + Hello until both nodes have an authenticated session:
     let deadline = Instant::now() + Duration::from_secs(12);
@@ -108,10 +108,12 @@ fn live_mesh_nodes_reconcile_missing_shares_and_contract_ops_via_salted_sketches
         let _ = node_a.step().unwrap();
         let _ = node_b.step().unwrap();
         let a_ready = node_a
+            .peers
             .sessions
             .get(&bind_b)
             .is_some_and(|p| p.hello.is_some());
         let b_ready = node_b
+            .peers
             .sessions
             .get(&bind_a)
             .is_some_and(|p| p.hello.is_some());
@@ -121,10 +123,12 @@ fn live_mesh_nodes_reconcile_missing_shares_and_contract_ops_via_salted_sketches
     }
     assert!(
         node_a
+            .peers
             .sessions
             .get(&bind_b)
             .is_some_and(|p| p.hello.is_some())
             && node_b
+                .peers
                 .sessions
                 .get(&bind_a)
                 .is_some_and(|p| p.hello.is_some()),
@@ -132,7 +136,7 @@ fn live_mesh_nodes_reconcile_missing_shares_and_contract_ops_via_salted_sketches
     );
 
     // Seed Node A with a valid Registration contract op that Node B does not yet hold:
-    let chain = node_a.chain;
+    let chain = node_a.config.chain;
     let limit = Amount::from_credits(25).unwrap();
     let (reg_addr, reg_pk, reg_sig) =
         xcr_contracts::account_registration::sign_account_registration(
@@ -150,17 +154,17 @@ fn live_mesh_nodes_reconcile_missing_shares_and_contract_ops_via_salted_sketches
     };
     let encoded_op = reg_req.encode();
     let op_id = xcr_p2p::contract_op_id(&encoded_op);
-    assert!(node_b.contract_ops.missing(&[op_id]) == vec![op_id]);
+    assert!(node_b.settlement.contract_ops.missing(&[op_id]) == vec![op_id]);
 
     // Seed Node A with a valid Epoch-0 PoNC share from a distinct miner author (so neither
     // Node A's nor Node B's live background miner can supersede `share_id` mid-reconciliation),
     // while clearing Node B's Share-DAG so Node B must recover BOTH the share and the contract op
     // solely via salted sketches!
     let miner_c = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x66; 32]);
-    let r0 = node_a.rules.rules_at(node_a.active_epoch);
+    let r0 = node_a.config.rules.rules_at(node_a.consensus.active_epoch);
     let share_c = ComputeShare::mine_cpu_share(
-        node_a.active_epoch,
-        &node_a.active_epoch_seed,
+        node_a.consensus.active_epoch,
+        &node_a.consensus.active_epoch_seed,
         miner_c.address(),
         None,
         Vec::new(),
@@ -169,14 +173,21 @@ fn live_mesh_nodes_reconcile_missing_shares_and_contract_ops_via_salted_sketches
         &r0.ponc_vm,
     );
     let share_id = share_c.id;
-    assert_eq!(node_a.share_dag.upsert_best_cpu_share(share_c), Ok(true));
-    node_a.share_meta.insert(
+    assert_eq!(
+        node_a.consensus.share_dag.upsert_best_cpu_share(share_c),
+        Ok(true)
+    );
+    node_a.consensus.share_meta.insert(
         miner_c.address(),
         (miner_c.public_key(), miner_c.public_key()),
     );
-    node_b.share_dag = new_share_dag(&node_b.rules, node_b.active_epoch, node_b.active_epoch_seed);
-    node_b.share_meta.clear();
-    assert!(node_b.share_dag.shares().is_empty());
+    node_b.consensus.share_dag = new_share_dag(
+        &node_b.config.rules,
+        node_b.consensus.active_epoch,
+        node_b.consensus.active_epoch_seed,
+    );
+    node_b.consensus.share_meta.clear();
+    assert!(node_b.consensus.share_dag.shares().is_empty());
 
     // Insert the held op directly into Node A's `contract_ops` without eager broadcast:
     let _ = node_a
@@ -192,36 +203,40 @@ fn live_mesh_nodes_reconcile_missing_shares_and_contract_ops_via_salted_sketches
     for _ in 0..8 {
         let _ = node_b.step().unwrap();
     }
-    node_b.contract_ops = contract_ops::ContractOps::default();
-    node_b.share_dag = new_share_dag(&node_b.rules, node_b.active_epoch, node_b.active_epoch_seed);
-    node_b.share_meta.clear();
+    node_b.settlement.contract_ops = contract_ops::ContractOps::default();
+    node_b.consensus.share_dag = new_share_dag(
+        &node_b.config.rules,
+        node_b.consensus.active_epoch,
+        node_b.consensus.active_epoch_seed,
+    );
+    node_b.consensus.share_meta.clear();
 
     let share_sketch = xcr_p2p::build_sketch(
-        &node_a.local_address,
-        &node_b.local_address,
+        &node_a.identity.local_address,
+        &node_b.identity.local_address,
         xcr_p2p::GOSSIP_SKETCH_KIND_SHARES,
-        node_a.active_epoch,
+        node_a.consensus.active_epoch,
         101,
         &[share_id],
     );
     let op_sketch = xcr_p2p::build_sketch(
-        &node_a.local_address,
-        &node_b.local_address,
+        &node_a.identity.local_address,
+        &node_b.identity.local_address,
         xcr_p2p::GOSSIP_SKETCH_KIND_CONTRACT_OPS,
-        node_a.active_epoch,
+        node_a.consensus.active_epoch,
         102,
         &[op_id],
     );
     send_encrypted(
-        &mut node_a.endpoint,
-        &mut node_a.sessions,
+        &mut node_a.peers.endpoint,
+        &mut node_a.peers.sessions,
         bind_b,
         &share_sketch,
     )
     .unwrap();
     send_encrypted(
-        &mut node_a.endpoint,
-        &mut node_a.sessions,
+        &mut node_a.peers.endpoint,
+        &mut node_a.peers.sessions,
         bind_b,
         &op_sketch,
     )
@@ -231,19 +246,29 @@ fn live_mesh_nodes_reconcile_missing_shares_and_contract_ops_via_salted_sketches
     while Instant::now() < recon_deadline {
         let _ = node_b.step().unwrap();
         let _ = node_a.step().unwrap();
-        let got_share = node_b.share_dag.shares().iter().any(|s| s.id == share_id);
-        let got_op = node_b.contract_ops.missing(&[op_id]).is_empty();
+        let got_share = node_b
+            .consensus
+            .share_dag
+            .shares()
+            .iter()
+            .any(|s| s.id == share_id);
+        let got_op = node_b.settlement.contract_ops.missing(&[op_id]).is_empty();
         if got_share && got_op {
             break;
         }
     }
 
     assert!(
-        node_b.share_dag.shares().iter().any(|s| s.id == share_id),
+        node_b
+            .consensus
+            .share_dag
+            .shares()
+            .iter()
+            .any(|s| s.id == share_id),
         "Node B must recover missing PoNC share via RequestSketchMissing"
     );
     assert!(
-        node_b.contract_ops.missing(&[op_id]).is_empty(),
+        node_b.settlement.contract_ops.missing(&[op_id]).is_empty(),
         "Node B must recover missing ContractOp via RequestSketchMissing"
     );
 

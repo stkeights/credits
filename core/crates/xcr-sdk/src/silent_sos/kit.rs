@@ -86,10 +86,6 @@ pub struct SosKit {
     pub min_transfer: Amount,
 }
 
-pub(super) fn kit_key(seed: &[u8; 32]) -> [u8; 32] {
-    domain_hash("XCR.SOS.KIT_KEY.V1", &[seed]).0
-}
-
 /// A kit file's worth of random bytes: what a wallet with no guardians keeps in its place.
 pub fn sos_cover_bytes() -> Vec<u8> {
     let mut out = vec![0u8; SOS_KIT_FILE_LEN];
@@ -177,29 +173,9 @@ impl SosKit {
     /// whatever it holds. `entropy` must be fresh random bytes.
     pub fn seal(&self, seed: &[u8; 32], entropy: [u8; 32]) -> Vec<u8> {
         let mut plain = self.encode();
-        debug_assert!(plain.len() + 4 <= KIT_BODY_LEN);
-        // The unused tail is filled from the entropy rather than zeros; it is encrypted either
-        // way, this just leaves nothing predictable under the cipher.
-        let mut body = Vec::with_capacity(KIT_BODY_LEN);
-        body.extend_from_slice(&(plain.len() as u32).to_le_bytes());
-        body.extend_from_slice(&plain);
+        let out = proto::try_seal_sos_kit_bytes(seed, &plain, entropy)
+            .expect("SosKit with <= MAX_SOS_GUARDIANS fits inside SOS_KIT_FILE_LEN");
         xcr_secrets::wipe_vec(&mut plain);
-        let mut block = 0u32;
-        while body.len() < KIT_BODY_LEN {
-            let fill = domain_hash("XCR.SOS.KIT_FILL.V1", &[&entropy, &block.to_le_bytes()]).0;
-            let need = (KIT_BODY_LEN - body.len()).min(fill.len());
-            body.extend_from_slice(&fill[..need]);
-            block += 1;
-        }
-        let nonce_src = domain_hash("XCR.SOS.KIT_NONCE.V1", &[&entropy]).0;
-        let nonce: [u8; 12] = nonce_src[..12].try_into().expect("12 bytes");
-        let mut k = kit_key(seed);
-        let tag = seal_in_place(&k, &nonce, KIT_AAD, &mut body);
-        xcr_secrets::wipe_bytes(&mut k);
-        let mut out = Vec::with_capacity(SOS_KIT_FILE_LEN);
-        out.extend_from_slice(&nonce);
-        out.extend_from_slice(&body);
-        out.extend_from_slice(&tag);
         debug_assert_eq!(out.len(), SOS_KIT_FILE_LEN);
         out
     }
@@ -217,30 +193,9 @@ impl SosKit {
         if raw.len() != SOS_KIT_FILE_LEN {
             return Err(KitOpenError::WrongLength);
         }
-        let nonce: [u8; 12] = raw[..12]
-            .try_into()
-            .map_err(|_| KitOpenError::WrongLength)?;
-        let tag: [u8; 16] = raw[SOS_KIT_FILE_LEN - 16..]
-            .try_into()
-            .map_err(|_| KitOpenError::WrongLength)?;
-        let mut body = raw[12..SOS_KIT_FILE_LEN - 16].to_vec();
-        let mut k = kit_key(seed);
-        let ok = open_in_place(&k, &nonce, KIT_AAD, &mut body, &tag);
-        xcr_secrets::wipe_bytes(&mut k);
-        if !ok {
-            xcr_secrets::wipe_vec(&mut body);
-            return Err(KitOpenError::WrongKey);
-        }
-        let res = (|| {
-            let len = u32::from_le_bytes(body[..4].try_into().map_err(|_| KitOpenError::Malformed)?)
-                as usize;
-            let Some(plain) = body.get(4..4usize.checked_add(len).ok_or(KitOpenError::Malformed)?)
-            else {
-                return Err(KitOpenError::Malformed);
-            };
-            Self::decode(plain).ok_or(KitOpenError::Malformed)
-        })();
-        xcr_secrets::wipe_vec(&mut body);
+        let mut plain = proto::open_sos_kit_bytes(seed, raw).ok_or(KitOpenError::WrongKey)?;
+        let res = Self::decode(&plain).ok_or(KitOpenError::Malformed);
+        xcr_secrets::wipe_vec(&mut plain);
         res
     }
 }

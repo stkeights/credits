@@ -32,8 +32,8 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Pins Mainnet upgrade weight: 85%/30d legitimacy and RecursiveZk class disabled at genesis
-//! (`[E-01]`) while capped at `MAINNET_MAX_ZK_WORK_SHARE_BPS`.
+//! Pins Mainnet upgrade weight: 85%/30d legitimacy and RecursiveZk class enabled at genesis
+//! (`[E-01]`) with `CanonicalZkFoldVerifier` and capped at `MAINNET_MAX_ZK_WORK_SHARE_BPS`.
 
 use xcr_consensus::{
     AUTHORS_TO_HALF, DEFAULT_ACTIVATION_GRACE_EPOCHS, DEFAULT_SIGNALING_WINDOW_EPOCHS,
@@ -47,7 +47,7 @@ fn mainnet_upgrade_weight_and_recursive_zk_class_are_pinned() {
     assert!(mainnet_recursive_zk_class_is_capped());
     let main = RuleSchedule::for_network(NetworkProfile::Mainnet);
     let rules = main.rules_at(EpochId(0));
-    assert!(!rules.recursive_zk_fold_enabled);
+    assert!(rules.recursive_zk_fold_enabled);
     assert_eq!(rules.max_zk_work_share_bps, MAINNET_MAX_ZK_WORK_SHARE_BPS);
     assert_eq!(SUPERMAJORITY_COMPUTE_BPS, 8_500);
     assert_eq!(DEFAULT_SIGNALING_WINDOW_EPOCHS, 43_200);

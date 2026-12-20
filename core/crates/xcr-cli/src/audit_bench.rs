@@ -186,7 +186,9 @@ pub fn run_adversarial_attack_suite(nodes: &[SocketAddr]) -> io::Result<bool> {
         ));
     }
     let primary = nodes[0];
-    let far_peer = *nodes.last().unwrap();
+    let far_peer = *nodes
+        .last()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no target nodes"))?;
     let run_nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -250,8 +252,12 @@ pub fn run_adversarial_attack_suite(nodes: &[SocketAddr]) -> io::Result<bool> {
         rpc_call(far_peer, &req_b, BENCH_RPC_TIMEOUT)
     });
 
-    let res_a = h_a.join().unwrap();
-    let res_b = h_b.join().unwrap();
+    let res_a = h_a
+        .join()
+        .map_err(|_| io::Error::other("attack thread A panicked"))?;
+    let res_b = h_b
+        .join()
+        .map_err(|_| io::Error::other("attack thread B panicked"))?;
     let acc_a = matches!(
         res_a,
         Ok(NodeRpcResponse::FastPayReceipt { accepted: true, .. })
@@ -614,6 +620,7 @@ pub fn run_tps_benchmark(nodes: &[SocketAddr], total_txs: usize, streams: usize)
     let worker_count = cpu_threads.min(total_txs).max(1);
     let built_parts: Mutex<Vec<(usize, u64, PrebuiltTx)>> =
         Mutex::new(Vec::with_capacity(total_txs));
+    let build_err: Mutex<Option<io::Error>> = Mutex::new(None);
 
     thread::scope(|s| {
         for _ in 0..worker_count {
@@ -622,6 +629,7 @@ pub fn run_tps_benchmark(nodes: &[SocketAddr], total_txs: usize, streams: usize)
             let meta_ref = &bench_recipient_meta;
             let cursor = &next_tx_idx;
             let out_ref = &built_parts;
+            let err_ref = &build_err;
             s.spawn(move || {
                 let mut local_built = Vec::with_capacity((total_txs / worker_count) + 2);
                 let mut cached_wallet: Option<(usize, Keypair)> = None;
@@ -636,40 +644,48 @@ pub fn run_tps_benchmark(nodes: &[SocketAddr], total_txs: usize, streams: usize)
                     let kp = match &mut cached_wallet {
                         Some((cw, kp)) if *cw == w => kp,
                         slot => {
-                            *slot = Some((
-                                w,
-                                // The same hybrid key the wallet registered with.
-                                xcr_sdk::account_keypair(&master),
-                            ));
-                            &mut slot.as_mut().unwrap().1
+                            let (_, kp) = slot.insert((w, xcr_sdk::account_keypair(&master)));
+                            kp
                         }
                     };
                     let chips = 2 + (nonce % 5); // 0.02..0.06 XCR
                     let mut tag_buf = [0u8; 16];
                     tag_buf[0..8].copy_from_slice(&(w as u64).to_le_bytes());
                     tag_buf[8..16].copy_from_slice(&nonce.to_le_bytes());
-                    let req = build_signed_bp_tx_to_meta(
-                        kp,
-                        &master,
-                        nonce,
-                        meta_ref,
-                        &tag_buf,
-                        Amount::from_chips(u128::from(chips)).unwrap(),
-                        fee,
-                    )
-                    .expect("valid bench Bulletproof");
+                    let Some(amt) = Amount::from_chips(u128::from(chips)) else {
+                        *err_ref.lock().unwrap_or_else(|e| e.into_inner()) = Some(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "amount overflow",
+                        ));
+                        break;
+                    };
+                    let req = match build_signed_bp_tx_to_meta(
+                        kp, &master, nonce, meta_ref, &tag_buf, amt, fee,
+                    ) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            *err_ref.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
+                            break;
+                        }
+                    };
                     local_built.push((w, nonce, PrebuiltTx { req }));
                 }
                 if !local_built.is_empty() {
-                    out_ref.lock().unwrap().extend(local_built);
+                    out_ref
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .extend(local_built);
                 }
             });
         }
     });
+    if let Some(err) = build_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        return Err(err);
+    }
     let prove_secs = prove_started.elapsed().as_secs_f64();
     let prove_tps = (total_txs as f64) / prove_secs.max(0.001);
 
-    let mut all_built = built_parts.into_inner().unwrap();
+    let mut all_built = built_parts.into_inner().unwrap_or_else(|e| e.into_inner());
     all_built.sort_unstable_by_key(|&(w, nonce, _)| (w, nonce));
     let mut ordered_queues: Vec<Vec<PrebuiltTx>> = per_stream_counts
         .iter()
@@ -704,8 +720,14 @@ pub fn run_tps_benchmark(nodes: &[SocketAddr], total_txs: usize, streams: usize)
             s.spawn(move || {
                 let mut local_lats = Vec::with_capacity(txs.len());
                 let mut local_rtts = Vec::with_capacity(txs.len());
-                let mut channel =
-                    PersistentRpcChannel::connect(target).expect("bind persistent RPC channel");
+                let mut channel = match PersistentRpcChannel::connect(target) {
+                    Ok(c) => c,
+                    Err(_) => {
+                        rej.fetch_add(txs.len(), Ordering::Relaxed);
+                        bar.wait();
+                        return;
+                    }
+                };
                 bar.wait();
                 for item in txs {
                     let t0 = Instant::now();
@@ -730,8 +752,12 @@ pub fn run_tps_benchmark(nodes: &[SocketAddr], total_txs: usize, streams: usize)
                         }
                     }
                 }
-                lats.lock().unwrap().extend(local_lats);
-                rtts.lock().unwrap().extend(local_rtts);
+                lats.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend(local_lats);
+                rtts.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend(local_rtts);
             });
         }
     });
@@ -742,21 +768,28 @@ pub fn run_tps_benchmark(nodes: &[SocketAddr], total_txs: usize, streams: usize)
 
     let percentiles = |samples: &mut Vec<u64>| {
         samples.sort_unstable();
-        if samples.is_empty() {
+        let Some(&last) = samples.last() else {
             return (0, 0, 0, 0, 0);
-        }
+        };
         let sum: u64 = samples.iter().sum();
         (
             samples[0],
             samples[samples.len() / 2],
             sum / (samples.len() as u64),
             samples[(samples.len() * 95) / 100],
-            *samples.last().unwrap(),
+            last,
         )
     };
-    let (min_ms, p50_ms, avg_ms, p95_ms, max_ms) =
-        percentiles(&mut latencies_ms.lock().unwrap().clone());
-    let mut rtt_samples = round_trips_ms.lock().unwrap().clone();
+    let (min_ms, p50_ms, avg_ms, p95_ms, max_ms) = percentiles(
+        &mut latencies_ms
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone(),
+    );
+    let mut rtt_samples = round_trips_ms
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let slow = rtt_samples.iter().filter(|&&ms| ms >= 250).count();
     let (rmin, rp50, ravg, rp95, rmax) = percentiles(&mut rtt_samples);
 

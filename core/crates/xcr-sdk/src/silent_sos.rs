@@ -85,13 +85,14 @@
 
 use core::fmt;
 
-use xcr_crypto::chacha20poly1305::{open_in_place, seal_in_place};
+use xcr_crypto::custody_codecs as proto;
 use xcr_crypto::{
-    Keypair, MAX_STEALTH_MEMO_BYTES, PublicKey, STEALTH_KEM_CT_BYTES, STEALTH_META_ADDRESS_BYTES,
-    SignatureScheme, StealthKeypair, StealthMetaAddress, StealthOutput, ct_eq_slice,
-    derive_stealth_output_with_memo_key, domain_hash, os_random_fill,
+    Keypair, MAX_STEALTH_MEMO_BYTES, PublicKey, STEALTH_META_ADDRESS_BYTES, SignatureScheme,
+    StealthKeypair, StealthMetaAddress, ct_eq_slice, os_random_fill,
 };
 use xcr_primitives::{Address, Amount, Hash32};
+
+pub use xcr_crypto::custody_codecs::{SOS_KIT_FILE_LEN, SOS_PACK_PREFIX};
 
 use crate::multipart_qr::{b64url_decode, b64url_encode};
 use crate::vault::{sign_vault_owner, vault_emergency_cancel_digest, verify_owner_sig};
@@ -102,8 +103,6 @@ pub const SOS_MESSAGE_BYTES: usize = 48;
 pub const SOS_MEMO_CHARS: usize = MAX_STEALTH_MEMO_BYTES;
 /// Most guardians one wallet can enrol.
 pub const MAX_SOS_GUARDIANS: usize = 5;
-/// Size of the owner's kit file, whether it holds guardians or random bytes.
-pub const SOS_KIT_FILE_LEN: usize = 8_192;
 /// Cancellations signed for a guardian unless the owner asks for another number.
 pub const DEFAULT_SOS_TICKETS: u16 = 8;
 /// Most cancellations one pack carries (each is a signature of about 5 KB).
@@ -116,18 +115,11 @@ pub const MAX_SOS_LABEL_BYTES: usize = 32;
 pub const SOS_FRESHNESS_SECS: u64 = 7 * 86_400;
 /// How far ahead of the guardian's clock an SOS may be dated.
 pub const SOS_CLOCK_SLACK_SECS: u64 = 600;
-/// What a guardian pack's text starts with.
-pub const SOS_PACK_PREFIX: &str = "xcrsos1_";
 
 const MESSAGE_VERSION: u8 = 1;
 const PACK_VERSION: u8 = 1;
 const KIT_VERSION: u8 = 1;
 const BOOK_VERSION: u8 = 1;
-const KIT_AAD: &[u8] = b"XCR.SOS.KIT.V1";
-const PACK_AAD: &[u8] = b"XCR.SOS.PACK.V1";
-const BOOK_AAD: &[u8] = b"XCR.SOS.GUARD_BOOK.V1";
-/// Sealed kit: nonce (12), body, tag (16).
-const KIT_BODY_LEN: usize = SOS_KIT_FILE_LEN - 28;
 /// Most alerts a book keeps once they are too old to matter.
 const MAX_OLD_ALERTS: usize = 64;
 /// Most refused notes a guardian's book remembers, so as not to report them again.

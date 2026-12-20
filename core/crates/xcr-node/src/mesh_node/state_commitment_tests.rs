@@ -50,27 +50,31 @@ fn certify_and_seal_epoch(
     time_unix: u64,
     expected_width: DigestWidth,
 ) -> (SealLink, StateCommitment) {
-    let epoch = node.active_epoch;
-    let r = *node.rules.rules_at(epoch);
+    let epoch = node.consensus.active_epoch;
+    let r = *node.config.rules.rules_at(epoch);
     assert_eq!(r.state_commitment_width, expected_width);
 
     let sh = ComputeShare::mine_cpu_share_with_signals(
         epoch,
-        &node.active_epoch_seed,
-        node.local_address,
-        own_share_reward(&r, &node.local_reward_pk),
+        &node.consensus.active_epoch_seed,
+        node.identity.local_address,
+        own_share_reward(&r, &node.identity.local_reward_pk),
         Vec::new(),
         0,
-        node.rules.share_signal_bits_at(epoch),
+        node.config.rules.share_signal_bits_at(epoch),
         r.min_cpu_zero_bits,
         &r.ponc_vm,
     );
-    let shares = vec![(sh, node.local_val_pk, node.local_reward_pk)];
+    let shares = vec![(
+        sh,
+        node.identity.local_val_pk,
+        node.identity.local_reward_pk,
+    )];
     let verified = verify_seal_shares(
-        &node.rules,
+        &node.config.rules,
         epoch,
-        &node.active_epoch_seed,
-        &node.last_seal_shares,
+        &node.consensus.active_epoch_seed,
+        &node.consensus.last_seal_shares,
         &shares,
     )
     .unwrap();
@@ -85,32 +89,36 @@ fn certify_and_seal_epoch(
         &verified,
         None,
     );
-    let seal_id = seal_header_id(&node.chain, &header);
+    let seal_id = seal_header_id(&node.config.chain, &header);
 
     let proof = if epoch == EpochId(0) {
         SealProof::Genesis(shares.clone())
     } else {
-        let mut comm = node.committee.clone().expect("committee for epoch >= 1");
-        comm.attach_key_bundle(node.identity.validator_key_bundle());
+        let mut comm = node
+            .consensus
+            .committee
+            .clone()
+            .expect("committee for epoch >= 1");
+        comm.attach_key_bundle(node.identity.identity.validator_key_bundle());
         let mut engine = SealEngine::new(
-            node.chain,
+            node.config.chain,
             comm,
-            &node.active_epoch_seed,
-            Some(node.local_address),
+            &node.consensus.active_epoch_seed,
+            Some(node.identity.local_address),
             SealTimeouts::default(),
         )
         .unwrap()
         .with_clock_policy(r.median_seal_clock)
         .with_commitment_width(expected_width);
-        let state_root = node.seal_chain.last_root();
+        let state_root = node.durability.seal_chain.last_root();
         let reported_unix = r.median_seal_clock.then_some(time_unix);
         let wide_commitment = if expected_width == DigestWidth::Bits256 {
             None
         } else {
-            Some(node.seal_chain.last_commitment())
+            Some(node.durability.seal_chain.last_commitment())
         };
         let signing_bytes = seal_vote_signing_bytes(
-            &node.chain,
+            &node.config.chain,
             epoch,
             0,
             SealVoteKind::Precommit,
@@ -126,7 +134,7 @@ fn certify_and_seal_epoch(
             kind: SealVoteKind::Precommit,
             seal_id: Some(seal_id),
             state_root,
-            validator: node.local_address,
+            validator: node.identity.local_address,
             signature: sig,
             reported_unix,
             wide_state_commitment: wide_commitment,
@@ -162,7 +170,7 @@ fn certify_and_seal_epoch(
         link.clone(),
     )
     .unwrap();
-    let pinned_commitment = node.seal_chain.last_commitment();
+    let pinned_commitment = node.durability.seal_chain.last_commitment();
     (link, pinned_commitment)
 }
 
@@ -215,8 +223,8 @@ fn wide_state_commitments_widen_256_384_512_without_wal_migration_and_reject_dow
         None,
     )
     .unwrap();
-    let chain = node.chain;
-    let epoch0_seed = node.epoch0_seed;
+    let chain = node.config.chain;
+    let epoch0_seed = node.consensus.epoch0_seed;
     let base_time = 1_800_000_000u64;
 
     // Epoch 0: GetStateCommitment returns V1_256 (33 bytes, tag 1).
@@ -226,6 +234,7 @@ fn wide_state_commitments_widen_256_384_512_without_wal_migration_and_reject_dow
         NodeRpcResponse::StateCommitmentInfo {
             epoch: EpochId(0),
             commitment_bytes: node
+                .durability
                 .ledger
                 .state_commitment(DigestWidth::Bits256)
                 .to_bytes(),
@@ -242,12 +251,17 @@ fn wide_state_commitments_widen_256_384_512_without_wal_migration_and_reject_dow
     // Seal Epoch 0 -> opens Epoch 1 (Bits384 active): snapshot after Seal 0 is pinned at 384 bits!
     let (link0, snap0_commitment_384) =
         certify_and_seal_epoch(&mut node, base_time + 60, DigestWidth::Bits256);
-    assert_eq!(node.active_epoch, EpochId(1));
+    assert_eq!(node.consensus.active_epoch, EpochId(1));
     assert_eq!(snap0_commitment_384.digest_width(), DigestWidth::Bits384);
+    let root_bytes_384 = fs::read(dir.join("seal_chain_root.bin")).unwrap();
     assert_eq!(
-        fs::read(dir.join("seal_chain_root.bin")).unwrap().len(),
-        57,
-        "V2_384 seal_chain_root.bin must be 8 + 49 = 57 bytes"
+        root_bytes_384.len(),
+        98,
+        "V2_384 authenticated XCRSCR02 seal_chain_root.bin must be 8 + 1 + 8 + 49 + 32 = 98 bytes"
+    );
+    assert_eq!(
+        xcr_state::disk_formats::decode_seal_chain_root_strict(&root_bytes_384).unwrap(),
+        (EpochId(0), snap0_commitment_384)
     );
 
     // Reopening `SealChainStore` recovers exact 384-bit commitment.
@@ -262,7 +276,10 @@ fn wide_state_commitments_widen_256_384_512_without_wal_migration_and_reject_dow
 
     // GetStateCommitment at Epoch 1 returns V2_384 (49 bytes, tag 2).
     let rpc1 = rpc_round_trip(&mut node, &NodeRpcRequest::GetStateCommitment);
-    let expected_ledger_384 = node.ledger.state_commitment(DigestWidth::Bits384);
+    let expected_ledger_384 = node
+        .durability
+        .ledger
+        .state_commitment(DigestWidth::Bits384);
     assert_eq!(
         rpc1,
         NodeRpcResponse::StateCommitmentInfo {
@@ -281,19 +298,24 @@ fn wide_state_commitments_widen_256_384_512_without_wal_migration_and_reject_dow
     // Seal Epoch 1 (384-bit precommit attesting `snap0_commitment_384`) -> opens Epoch 2 (Bits512 active)!
     let (link1, snap1_commitment_512) =
         certify_and_seal_epoch(&mut node, base_time + 120, DigestWidth::Bits384);
-    assert_eq!(node.active_epoch, EpochId(2));
+    assert_eq!(node.consensus.active_epoch, EpochId(2));
     assert_eq!(snap1_commitment_512.digest_width(), DigestWidth::Bits512);
+    let root_bytes_512 = fs::read(dir.join("seal_chain_root.bin")).unwrap();
     assert_eq!(
-        fs::read(dir.join("seal_chain_root.bin")).unwrap().len(),
-        73,
-        "V3_512 seal_chain_root.bin must be 8 + 65 = 73 bytes"
+        root_bytes_512.len(),
+        114,
+        "V3_512 authenticated XCRSCR02 seal_chain_root.bin must be 8 + 1 + 8 + 65 + 32 = 114 bytes"
+    );
+    assert_eq!(
+        xcr_state::disk_formats::decode_seal_chain_root_strict(&root_bytes_512).unwrap(),
+        (EpochId(1), snap1_commitment_512)
     );
 
     // Verify Epoch 1's certificate attests `snap0_commitment_384`, rejects 256-bit downgrade & bit flip!
     let mut bundles = BTreeMap::new();
     bundles.insert(
-        node.local_address,
-        node.identity.validator_key_bundle().clone(),
+        node.identity.local_address,
+        node.identity.identity.validator_key_bundle().clone(),
     );
     let trusted = [ChainTip::genesis(epoch0_seed)];
     let links_01 = vec![link0.clone(), link1.clone()];
@@ -348,7 +370,10 @@ fn wide_state_commitments_widen_256_384_512_without_wal_migration_and_reject_dow
 
     // GetStateCommitment at Epoch 2 returns V3_512 (65 bytes, tag 3).
     let rpc2 = rpc_round_trip(&mut node, &NodeRpcRequest::GetStateCommitment);
-    let expected_ledger_512 = node.ledger.state_commitment(DigestWidth::Bits512);
+    let expected_ledger_512 = node
+        .durability
+        .ledger
+        .state_commitment(DigestWidth::Bits512);
     assert_eq!(
         rpc2,
         NodeRpcResponse::StateCommitmentInfo {
@@ -422,7 +447,7 @@ fn wide_state_commitments_widen_256_384_512_without_wal_migration_and_reject_dow
     );
 
     // Flush snapshot writer and verify wide snapshots reload cleanly from `seal_snapshots/`.
-    node.seal_snapshot_writer.finish();
+    node.durability.seal_snapshot_writer.finish();
     let loaded_snaps = seal_snapshot_store::load_seal_snapshots(&dir, EpochId(3));
     assert!(
         loaded_snaps
@@ -433,10 +458,20 @@ fn wide_state_commitments_widen_256_384_512_without_wal_migration_and_reject_dow
 
     // Zero WAL migration: reopen + `compact_checkpoint()` preserves identical 256/384/512-bit
     // commitments, and a 1-bit balance mutation changes all three widths!
-    let c256_before = node.ledger.state_commitment(DigestWidth::Bits256);
-    let c384_before = node.ledger.state_commitment(DigestWidth::Bits384);
-    let c512_before = node.ledger.state_commitment(DigestWidth::Bits512);
-    node.ledger.compact_checkpoint().unwrap();
+    let c256_before = node
+        .durability
+        .ledger
+        .state_commitment(DigestWidth::Bits256);
+    let c384_before = node
+        .durability
+        .ledger
+        .state_commitment(DigestWidth::Bits384);
+    let c512_before = node
+        .durability
+        .ledger
+        .state_commitment(DigestWidth::Bits512);
+    node.durability.ledger.compact_checkpoint().unwrap();
+    drop(node);
     let wal_path = dir.join("credit.wal");
     let mut reopened = PersistentLedger::open(&wal_path).unwrap();
     assert_eq!(reopened.state_commitment(DigestWidth::Bits256), c256_before);
@@ -456,6 +491,5 @@ fn wide_state_commitments_widen_256_384_512_without_wal_migration_and_reject_dow
     assert_ne!(reopened.state_commitment(DigestWidth::Bits512), c512_before);
 
     drop(reopened);
-    drop(node);
     let _ = fs::remove_dir_all(&dir);
 }

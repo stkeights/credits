@@ -41,12 +41,13 @@ use std::net::SocketAddr;
 use crate::node_rpc::rpc_call;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::{Amount, Hash32};
-use xcr_sdk::{DigitalCheque, sign_check_cancel, sign_check_cash};
+use xcr_sdk::cheques::{DigitalCheque, check_cancel_digest, check_cash_digest};
 
-use crate::helpers::decode_hex32_cli;
+use crate::handles::handle_pins_anchor_for_role;
+use crate::helpers::{active_account_for_role, decode_hex32_cli};
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
-use crate::transfers::cli_resolve_account_address;
-use crate::wallet_file::load_wallet_seed;
+use crate::transfers::cli_resolve_account_address_for_wallet;
+use crate::wallet_file::load_wallet_seed_with_role_zeroizing;
 
 pub fn cli_check_issue(
     wallet_path: &WalletFile,
@@ -56,16 +57,20 @@ pub fn cli_check_issue(
     salt: [u8; 16],
     node_addr: SocketAddr,
 ) -> io::Result<(Hash32, String)> {
-    let seed = load_wallet_seed(wallet_path)?;
-    let payee = cli_resolve_account_address(payee_str, node_addr)?;
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let pin_anchor = handle_pins_anchor_for_role(wallet_path.path(), role);
+    let payee =
+        cli_resolve_account_address_for_wallet(Some(pin_anchor.as_path()), payee_str, node_addr)?;
     crate::recipient_shield::gate(
-        &seed,
+        seed.as_bytes(),
         &crate::recipient_shield::ShieldTo::both(payee_str, payee),
         max_amount,
     )?;
-    let chk = DigitalCheque::issue(
+    let (drawer, mut kp) = active_account_for_role(wallet_path.path(), seed.as_bytes(), role);
+    let chk = DigitalCheque::issue_with_keypair(
         &crate::cli_chain(),
-        &seed,
+        drawer,
+        &mut kp,
         payee,
         max_amount,
         expiry_unix,
@@ -81,13 +86,20 @@ pub fn cli_check_cash(
     actual_amount: Amount,
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let seed = load_wallet_seed(payee_wallet)?;
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(payee_wallet)?;
     let chk = DigitalCheque::from_uri(&crate::cli_chain(), check_uri).ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "invalid xcrcheck1_ check URI")
     })?;
-    let (actor_pubkey, actor_signature_bytes) =
-        sign_check_cash(&crate::cli_chain(), &seed, &chk, actual_amount)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    if actual_amount.is_zero() || actual_amount > chk.max_amount {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "actual_amount must be in 1..=max_amount",
+        ));
+    }
+    let (_, mut kp) = active_account_for_role(payee_wallet.path(), seed.as_bytes(), role);
+    let actor_pubkey = kp.public_key();
+    let digest = check_cash_digest(&crate::cli_chain(), &chk.check_id, actual_amount);
+    let actor_signature_bytes = xcr_sdk::sign_self_contained(&mut kp, digest.as_bytes());
     rpc_call(
         node_addr,
         &NodeRpcRequest::CashOrCancelCheck {
@@ -107,12 +119,14 @@ pub fn cli_check_cancel(
     check_uri: &str,
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let seed = load_wallet_seed(drawer_wallet)?;
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(drawer_wallet)?;
     let chk = DigitalCheque::from_uri(&crate::cli_chain(), check_uri).ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "invalid xcrcheck1_ check URI")
     })?;
-    let (_, actor_pubkey, actor_signature_bytes) =
-        sign_check_cancel(&crate::cli_chain(), &seed, &chk.check_id);
+    let (_, mut kp) = active_account_for_role(drawer_wallet.path(), seed.as_bytes(), role);
+    let actor_pubkey = kp.public_key();
+    let digest = check_cancel_digest(&crate::cli_chain(), &chk.check_id);
+    let actor_signature_bytes = xcr_sdk::sign_self_contained(&mut kp, digest.as_bytes());
     rpc_call(
         node_addr,
         &NodeRpcRequest::CashOrCancelCheck {

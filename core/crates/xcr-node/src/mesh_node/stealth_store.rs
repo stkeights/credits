@@ -62,9 +62,28 @@ const STEALTH_HEADER_INDEX_BYTES: usize = xcr_p2p::rpc::CompactStealthHeaderWire
 /// Bounded hot in-RAM stealth announcement cache size (`65,536` entries; disk log is unbounded,
 /// `[S2-CRIT-2]`).
 pub(super) const MAX_HOT_STEALTH_CACHE: usize = 65_536;
+/// Maximum `(one_time_address -> seq)` direct lookup index entries retained in RAM (`512,000`
+/// entries ≈ ~20 MiB worst-case), giving `O(1)` disk-seek lookups and zero-I/O `O(1)` negative
+/// rejection for unannounced stealth UTXOs (`RB3-HIGH-03`).
+const MAX_STEALTH_ADDR_INDEX: usize = 512_000;
+/// Hard cap on disk fallback seeks performed during a single `GetStealthOutputs*` RPC request so
+/// an attacker cannot stall the main event loop (`RB3-HIGH-03`).
+pub(super) const MAX_STEALTH_DISK_LOOKUPS_PER_RPC: usize = 64;
 
 /// Extra candidate announcements (`#2..=#4`) per `one_time_address`: `(announcement, encrypted_memo)`.
 pub(super) type StealthExtraCandidates = BTreeMap<Address, Vec<(StealthAnnouncement, Vec<u8>)>>;
+/// Derives a distinct deterministic PQ view tag for `stealth_headers.idx` (`Item 12`):
+/// binds to the PQ ML-KEM ciphertext (and V3 Carrot `janus_tag` when present) so PQ scanning
+/// never collapses onto the classical X25519 `view_tag` byte.
+pub(super) fn derive_pq_view_tag(kem_ciphertext: &[u8], janus_tag: Option<&[u8; 16]>) -> u8 {
+    if let Some(jt) = janus_tag
+        && *jt != [0u8; 16]
+    {
+        return jt[0];
+    }
+    xcr_crypto::sha3_256(kem_ciphertext)[0]
+}
+
 /// Decoded stealth announcement record `(one_time_address, ephemeral_pub, view_tag, kem_ct)`.
 pub(super) type StealthAnnouncementRecord = (Address, [u8; 32], u8, Vec<u8>);
 
@@ -178,10 +197,11 @@ pub(super) fn sync_stealth_header_index_with_outputs(
         for rec in read_buf[..want_bytes].as_chunks::<STEALTH_RECORD_BYTES>().0 {
             let short_digest = [rec[0], rec[1]];
             let view_tag = rec[64];
+            let pq_view_tag = derive_pq_view_tag(&rec[65..], None);
             let hdr = xcr_p2p::rpc::CompactStealthHeaderWire {
                 seq: idx_records,
                 view_tag,
-                pq_view_tag: view_tag,
+                pq_view_tag,
                 epoch_hint: default_epoch_hint,
                 short_digest,
             };
@@ -196,21 +216,104 @@ pub(super) fn sync_stealth_header_index_with_outputs(
 
 /// Disk-indexed stealth announcement log (`stealth_outputs_v2.bin` + 16-byte `stealth_headers.idx`)
 /// supporting billions of stealth outputs over 1,000 years with `O(1)` seek, `O(log N)` birthday
-/// epoch lookup, and zero `32,768` blackout cap (`[S2-CRIT-2]`, `[HIGH-3]`, `[S5-E3]`).
+/// epoch lookup, `O(1)` indexed address lookup (zero linear disk scans on unannounced UTXOs,
+/// `RB3-HIGH-03`), and zero `32,768` blackout cap (`[S2-CRIT-2]`, `[HIGH-3]`, `[S5-E3]`).
 #[derive(Clone, Debug)]
 pub(super) struct StealthIndexedLog {
     data_dir: PathBuf,
     total_seq: u64,
+    /// Bounded `O(1)` `one_time_address -> latest seq` index populated from `stealth_outputs_v2.bin`
+    /// on open and updated on every append (`RB3-HIGH-03`).
+    addr_index: HashMap<Address, u64>,
+    /// FIFO eviction queue bounding `addr_index` at `MAX_STEALTH_ADDR_INDEX`.
+    addr_index_order: VecDeque<Address>,
+    /// Number of sequential `stealth_outputs_v2.bin` records already absorbed into `addr_index`.
+    indexed_up_to_seq: u64,
+    #[cfg(test)]
+    pub(super) disk_lookup_count: Arc<AtomicUsize>,
 }
 
 impl StealthIndexedLog {
     pub(super) fn open(data_dir: &Path, active_epoch: EpochId) -> io::Result<Self> {
         let epoch_hint = active_epoch.0.min(u64::from(u32::MAX)) as u32;
         let total_seq = sync_stealth_header_index_with_outputs(data_dir, epoch_hint)?;
-        Ok(Self {
+        let mut log = Self {
             data_dir: data_dir.to_path_buf(),
             total_seq,
-        })
+            addr_index: HashMap::new(),
+            addr_index_order: VecDeque::new(),
+            indexed_up_to_seq: 0,
+            #[cfg(test)]
+            disk_lookup_count: Arc::new(AtomicUsize::new(0)),
+        };
+        log.index_output_records_from(total_seq.saturating_sub(MAX_STEALTH_ADDR_INDEX as u64))?;
+        Ok(log)
+    }
+
+    fn insert_addr_index(&mut self, addr: Address, seq: u64) {
+        if let Some(existing) = self.addr_index.get_mut(&addr) {
+            *existing = seq;
+            return;
+        }
+        while self.addr_index.len() >= MAX_STEALTH_ADDR_INDEX {
+            let Some(oldest) = self.addr_index_order.pop_front() else {
+                break;
+            };
+            self.addr_index.remove(&oldest);
+        }
+        self.addr_index.insert(addr, seq);
+        self.addr_index_order.push_back(addr);
+    }
+
+    /// Streams `[start_seq..self.total_seq)` from `stealth_outputs_v2.bin` into `self.addr_index`
+    /// in bounded 256-record chunks (`O(1)` scratch RAM).
+    fn index_output_records_from(&mut self, start_seq: u64) -> io::Result<()> {
+        if start_seq >= self.total_seq {
+            self.indexed_up_to_seq = self.total_seq;
+            return Ok(());
+        }
+        let path = self.data_dir.join(STEALTH_OUTPUTS_FILE);
+        let mut f = match fs::File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.indexed_up_to_seq = self.total_seq;
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        f.seek(SeekFrom::Start(start_seq * STEALTH_RECORD_BYTES as u64))?;
+        const BATCH_RECS: usize = 256;
+        let mut buf = vec![0u8; BATCH_RECS * STEALTH_RECORD_BYTES];
+        let mut seq = start_seq;
+        while seq < self.total_seq {
+            let want = ((self.total_seq - seq) as usize).min(BATCH_RECS);
+            let want_bytes = want * STEALTH_RECORD_BYTES;
+            if f.read_exact(&mut buf[..want_bytes]).is_err() {
+                break;
+            }
+            for rec in buf[..want_bytes].as_chunks::<STEALTH_RECORD_BYTES>().0 {
+                let mut addr_bytes = [0u8; 32];
+                addr_bytes.copy_from_slice(&rec[..32]);
+                self.insert_addr_index(Address::from_bytes(addr_bytes), seq);
+                seq += 1;
+            }
+        }
+        self.indexed_up_to_seq = seq;
+        Ok(())
+    }
+
+    /// Indexes any out-of-band appends written directly to `stealth_outputs_v2.bin` (e.g., estate
+    /// or legacy distributions persisted via `xcr_ledger_executor::append_stealth_announcements_batch_nosync`).
+    pub(super) fn sync_out_of_band_appends(&mut self, active_epoch: EpochId) -> io::Result<()> {
+        let epoch_hint = active_epoch.0.min(u64::from(u32::MAX)) as u32;
+        self.total_seq = sync_stealth_header_index_with_outputs(&self.data_dir, epoch_hint)?;
+        if self.indexed_up_to_seq < self.total_seq {
+            let from = self
+                .indexed_up_to_seq
+                .max(self.total_seq.saturating_sub(MAX_STEALTH_ADDR_INDEX as u64));
+            self.index_output_records_from(from)?;
+        }
+        Ok(())
     }
 
     #[allow(dead_code)]
@@ -230,8 +333,15 @@ impl StealthIndexedLog {
         epoch_hint: u32,
     ) -> io::Result<u64> {
         // Catch up any out-of-band appends (e.g., estate splits writing directly via
-        // `xcr_ledger_executor::append_stealth_announcement`) so seq numbers stay strictly aligned.
+        // `xcr_ledger_executor::append_stealth_announcement`) so seq numbers and `addr_index`
+        // stay strictly aligned.
         self.total_seq = sync_stealth_header_index_with_outputs(&self.data_dir, epoch_hint)?;
+        if self.indexed_up_to_seq < self.total_seq {
+            let from = self
+                .indexed_up_to_seq
+                .max(self.total_seq.saturating_sub(MAX_STEALTH_ADDR_INDEX as u64));
+            let _ = self.index_output_records_from(from);
+        }
         xcr_ledger_executor::append_stealth_announcement_nosync(
             &self.data_dir,
             one_time_address,
@@ -258,6 +368,8 @@ impl StealthIndexedLog {
         let mut idx_file = opts.open(&idx_path)?;
         idx_file.write_all(&encode_compact_header(&hdr))?;
         self.total_seq = seq.saturating_add(1);
+        self.insert_addr_index(*one_time_address, seq);
+        self.indexed_up_to_seq = self.total_seq;
         Ok(seq)
     }
 
@@ -351,27 +463,62 @@ impl StealthIndexedLog {
         }
         Ok(Some((Address::from_bytes(addr), eph, view_tag, kem_ct)))
     }
+
+    /// `O(1)` indexed disk fallback lookup for a live unspent `target` stealth UTXO whose
+    /// announcement was evicted from the bounded `MAX_HOT_STEALTH_CACHE` (`65,536`) RAM cache
+    /// (`Item 12`, `RB3-HIGH-03`).
+    ///
+    /// Performs **ZERO** disk I/O for unannounced UTXOs (`addr_index` miss returns `None` in
+    /// `O(1)` RAM) and at most **ONE** direct `O(1)` seek into `stealth_outputs_v2.bin` on hit,
+    /// completely eliminating linear `stealth_headers.idx` scans on the main event loop.
+    pub(super) fn lookup_announcement_on_disk(
+        &self,
+        target: &Address,
+    ) -> Option<StealthAnnouncement> {
+        let &seq = self.addr_index.get(target)?;
+        #[cfg(test)]
+        self.disk_lookup_count.fetch_add(1, Ordering::Relaxed);
+        if let Ok(Some((addr, eph, vt, ct))) = self.read_announcement_by_seq(seq)
+            && addr == *target
+        {
+            return Some((eph, vt, ct));
+        }
+        None
+    }
 }
 
 /// Paginated unclaimed V3 stealth outputs emitting `(one_time_address, amount, ephemeral_pub,
 /// view_tag, encrypted_memo, kem_ciphertext, janus_tag, out_ciphertext)` for all `1..=4`
-/// candidates per funded `one_time_address`.
-pub(super) fn stealth_output_page_v3_with_candidates(
+/// candidates per funded `one_time_address`, falling back to `O(1)`-indexed `stealth_log` on disk
+/// (capped at [`MAX_STEALTH_DISK_LOOKUPS_PER_RPC`] per request, `RB3-HIGH-03`) whenever an
+/// unspent UTXO was evicted beyond `MAX_HOT_STEALTH_CACHE` (`Item 12`).
+pub(super) fn stealth_output_page_v3_with_candidates_and_disk(
     ledger: &PersistentLedger,
     announcements: &BTreeMap<Address, StealthAnnouncement>,
     extra_candidates: &StealthExtraCandidates,
     memos: &BTreeMap<Address, Vec<u8>>,
     v3_meta: &StealthV3Meta,
+    stealth_log: Option<&StealthIndexedLog>,
     after: Option<Address>,
 ) -> Vec<xcr_p2p::StealthOutputRecordV3> {
     use std::ops::Bound;
     let from = after.map_or(Bound::Unbounded, Bound::Excluded);
     let mut out = Vec::with_capacity(xcr_p2p::STEALTH_OUTPUTS_PER_PAGE);
+    let mut disk_lookups = 0usize;
     for (&addr, &amt) in ledger.stealth_utxos.range((from, Bound::Unbounded)) {
         if amt.is_zero() {
             continue;
         }
-        let Some((eph, vt, kem_ct)) = announcements.get(&addr) else {
+        let disk_fallback;
+        let (eph, vt, kem_ct) = if let Some((e, v, ct)) = announcements.get(&addr) {
+            (*e, *v, ct.as_slice())
+        } else if disk_lookups < MAX_STEALTH_DISK_LOOKUPS_PER_RPC
+            && let Some(found) = stealth_log.and_then(|log| log.lookup_announcement_on_disk(&addr))
+        {
+            disk_lookups += 1;
+            disk_fallback = found;
+            (disk_fallback.0, disk_fallback.1, disk_fallback.2.as_slice())
+        } else {
             continue;
         };
         let extras = extra_candidates.get(&addr).map_or(&[][..], Vec::as_slice);
@@ -381,16 +528,16 @@ pub(super) fn stealth_output_page_v3_with_candidates(
         }
         let primary_memo = memos.get(&addr).cloned().unwrap_or_default();
         let (janus_tag, out_ct) = v3_meta
-            .get(&(addr, stealth_v3_meta_key(eph, *vt, kem_ct)))
+            .get(&(addr, stealth_v3_meta_key(&eph, vt, kem_ct)))
             .cloned()
             .unwrap_or(([0u8; 16], Vec::new()));
         out.push((
             addr,
             amt,
-            *eph,
-            *vt,
+            eph,
+            vt,
             primary_memo,
-            kem_ct.clone(),
+            kem_ct.to_vec(),
             janus_tag,
             out_ct,
         ));
@@ -419,6 +566,26 @@ pub(super) fn stealth_output_page_v3_with_candidates(
     out
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn stealth_output_page_v3_with_candidates(
+    ledger: &PersistentLedger,
+    announcements: &BTreeMap<Address, StealthAnnouncement>,
+    extra_candidates: &StealthExtraCandidates,
+    memos: &BTreeMap<Address, Vec<u8>>,
+    v3_meta: &StealthV3Meta,
+    after: Option<Address>,
+) -> Vec<xcr_p2p::StealthOutputRecordV3> {
+    stealth_output_page_v3_with_candidates_and_disk(
+        ledger,
+        announcements,
+        extra_candidates,
+        memos,
+        v3_meta,
+        None,
+        after,
+    )
+}
+
 /// One page of unclaimed stealth outputs, in address order, starting after `after` (or from the
 /// first). At most `STEALTH_OUTPUTS_PER_PAGE`, about 80 KB.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -433,22 +600,34 @@ pub(super) fn stealth_output_page(
 }
 
 /// Paginated unclaimed stealth outputs emitting all `1..=4` distinct candidate announcements per
-/// funded `one_time_address` without splitting an address across page boundaries (`NODE-03`).
-pub(super) fn stealth_output_page_with_candidates(
+/// funded `one_time_address`, falling back to `stealth_log` on disk past `MAX_HOT_STEALTH_CACHE`
+/// (`NODE-03`, `Item 12`).
+pub(super) fn stealth_output_page_with_candidates_and_disk(
     ledger: &PersistentLedger,
     announcements: &BTreeMap<Address, StealthAnnouncement>,
     extra_candidates: &StealthExtraCandidates,
     memos: &BTreeMap<Address, Vec<u8>>,
+    stealth_log: Option<&StealthIndexedLog>,
     after: Option<Address>,
 ) -> Vec<xcr_p2p::StealthOutputRecordV2> {
     use std::ops::Bound;
     let from = after.map_or(Bound::Unbounded, Bound::Excluded);
     let mut out = Vec::with_capacity(xcr_p2p::STEALTH_OUTPUTS_PER_PAGE);
+    let mut disk_lookups = 0usize;
     for (&addr, &amt) in ledger.stealth_utxos.range((from, Bound::Unbounded)) {
         if amt.is_zero() {
             continue;
         }
-        let Some((eph, vt, kem_ct)) = announcements.get(&addr) else {
+        let disk_fallback;
+        let (eph, vt, kem_ct) = if let Some((e, v, ct)) = announcements.get(&addr) {
+            (*e, *v, ct.as_slice())
+        } else if disk_lookups < MAX_STEALTH_DISK_LOOKUPS_PER_RPC
+            && let Some(found) = stealth_log.and_then(|log| log.lookup_announcement_on_disk(&addr))
+        {
+            disk_lookups += 1;
+            disk_fallback = found;
+            (disk_fallback.0, disk_fallback.1, disk_fallback.2.as_slice())
+        } else {
             continue;
         };
         let extras = extra_candidates.get(&addr).map_or(&[][..], Vec::as_slice);
@@ -457,7 +636,7 @@ pub(super) fn stealth_output_page_with_candidates(
             break;
         }
         let primary_memo = memos.get(&addr).cloned().unwrap_or_default();
-        out.push((addr, amt, *eph, *vt, primary_memo, kem_ct.clone()));
+        out.push((addr, amt, eph, vt, primary_memo, kem_ct.to_vec()));
         for ((ex_eph, ex_vt, ex_ct), ex_memo) in
             extras.iter().take(MAX_STEALTH_CANDIDATES_PER_UTXO - 1)
         {
@@ -468,6 +647,24 @@ pub(super) fn stealth_output_page_with_candidates(
         }
     }
     out
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn stealth_output_page_with_candidates(
+    ledger: &PersistentLedger,
+    announcements: &BTreeMap<Address, StealthAnnouncement>,
+    extra_candidates: &StealthExtraCandidates,
+    memos: &BTreeMap<Address, Vec<u8>>,
+    after: Option<Address>,
+) -> Vec<xcr_p2p::StealthOutputRecordV2> {
+    stealth_output_page_with_candidates_and_disk(
+        ledger,
+        announcements,
+        extra_candidates,
+        memos,
+        None,
+        after,
+    )
 }
 
 #[allow(dead_code)]
@@ -631,33 +828,28 @@ pub(crate) fn accept_stealth_address_ordered(
     let path = data_dir.join(STEALTH_DIRECTORY_FILE);
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
         let _ = f.write_all(meta_bytes);
-        if let Ok(meta) = f.metadata() {
-            let live_bytes = directory.len().saturating_mul(STEALTH_META_ADDRESS_BYTES);
-            if (meta.len() as usize) > live_bytes.saturating_mul(2) {
-                drop(f);
-                compact_stealth_directory(data_dir, directory);
-            }
-        }
     }
     Some((id, true))
 }
 
 /// Flushes pending writes on `stealth_outputs_v2.bin`, `stealth_headers.idx`, `stealth_memos.bin`,
-/// `stealth_v3_meta.bin`, and `stealth_directory.bin` (`NODE-03`, `NODE-17`, `[HIGH-3]`).
-pub(super) fn sync_stealth_files(data_dir: &Path) {
-    if let Err(err) = xcr_ledger_executor::sync_stealth_announcements_file(data_dir) {
-        eprintln!("[stealth] failed to sync stealth announcements file: {err}");
-    }
+/// `stealth_v3_meta.bin`, and `stealth_directory.bin`, propagating every durability / `sync_data`
+/// error fail-closed (`NODE-03`, `NODE-17`, `[HIGH-3]`, `RB3-HIGH-01`).
+pub(super) fn sync_stealth_files(data_dir: &Path) -> io::Result<()> {
+    xcr_ledger_executor::sync_stealth_announcements_file(data_dir)?;
     for name in [
         STEALTH_HEADERS_INDEX_FILE,
         STEALTH_DIRECTORY_FILE,
         STEALTH_MEMOS_FILE,
         STEALTH_V3_META_FILE,
     ] {
-        if let Ok(f) = fs::OpenOptions::new().write(true).open(data_dir.join(name)) {
-            let _ = f.sync_data();
+        match fs::OpenOptions::new().write(true).open(data_dir.join(name)) {
+            Ok(f) => f.sync_data()?,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
         }
     }
+    Ok(())
 }
 
 /// Computes the exact clean byte prefix of `stealth_memos.bin` before any torn frame (`[HIGH-3]`).

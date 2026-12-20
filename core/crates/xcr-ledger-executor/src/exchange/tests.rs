@@ -524,12 +524,13 @@ fn order_book_handles_lanes_atomic_deeds_and_polls_end_to_end() {
         *xcr_consensus::RuleSchedule::for_network(xcr_consensus::NetworkProfile::Mainnet)
             .rules_at(xcr_primitives::EpochId(0));
     let fees_before = unsettled_fees;
-    let (main_resp, main_mut) = execute_exchange_rpc_with_rules(
+    let (main_resp, main_mut) = execute_exchange_rpc_at(
         &crate::test_chain(),
         &poll,
         &mut ledger,
         &mut unsettled_fees,
         &mainnet_rules,
+        1_800_000_000,
     )
     .unwrap();
     assert!(!main_mut && !ledger.polls.contains_key(&pid));

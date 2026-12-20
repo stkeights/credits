@@ -41,11 +41,14 @@ use std::net::SocketAddr;
 use crate::node_rpc::rpc_call;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
-use xcr_sdk::{LimitedKeyGrant, sign_covered_fee, sign_limited_key_revoke};
+use xcr_sdk::fee_sponsorship::covered_fee_digest;
+use xcr_sdk::session_keys::{LimitedKeyGrant, limited_key_revoke_digest};
 
+use crate::handles::handle_pins_anchor_for_role;
+use crate::helpers::active_account_for_role;
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
-use crate::transfers::cli_resolve_account_address;
-use crate::wallet_file::load_wallet_seed;
+use crate::transfers::{cli_resolve_account_address, cli_resolve_account_address_for_wallet};
+use crate::wallet_file::load_wallet_seed_with_role_zeroizing;
 
 pub fn cli_issue_limited_key(
     wallet_path: &WalletFile,
@@ -55,11 +58,12 @@ pub fn cli_issue_limited_key(
     entropy: [u8; 32],
     node_addr: SocketAddr,
 ) -> io::Result<(Hash32, String)> {
-    let seed = load_wallet_seed(wallet_path)?;
+    let (seed_z, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let pin_anchor = handle_pins_anchor_for_role(wallet_path.path(), role);
     let allowed = match allowed_recipient_opt {
-        Some(s) if !s.trim().is_empty() && s != "merchant-default" => {
-            Some(cli_resolve_account_address(s, node_addr)?)
-        }
+        Some(s) if !s.trim().is_empty() && s != "merchant-default" => Some(
+            cli_resolve_account_address_for_wallet(Some(pin_anchor.as_path()), s, node_addr)?,
+        ),
         _ => None,
     };
     // A limited key lets its holder spend up to the cap: the shield judges it as a payment
@@ -68,16 +72,36 @@ pub fn cli_issue_limited_key(
         crate::recipient_shield::ShieldTo::nobody,
         crate::recipient_shield::ShieldTo::address,
     );
-    crate::recipient_shield::gate(&seed, &shield_to, max_spend)?;
-    let grant = LimitedKeyGrant::issue(
-        &crate::cli_chain(),
-        &seed,
+    crate::recipient_shield::gate(seed_z.as_bytes(), &shield_to, max_spend)?;
+    let chain = crate::cli_chain();
+    let mut grant = LimitedKeyGrant::issue(
+        &chain,
+        seed_z.as_bytes(),
         max_spend,
         allowed,
         expiry_unix,
         entropy,
     )
     .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let (active_owner, mut active_kp) =
+        active_account_for_role(wallet_path.path(), seed_z.as_bytes(), role);
+    let active_pk = active_kp.public_key();
+    if active_owner != grant.owner || active_pk != grant.owner_pubkey {
+        grant.owner = active_owner;
+        grant.owner_pubkey = active_pk;
+        grant.session_id = LimitedKeyGrant::compute_id(
+            &chain,
+            &grant.owner,
+            &grant.owner_pubkey,
+            &grant.session_pubkey,
+            max_spend,
+            allowed.as_ref(),
+            expiry_unix,
+            &grant.salt,
+        );
+        grant.owner_signature_bytes =
+            xcr_sdk::sign_self_contained(&mut active_kp, grant.session_id.as_bytes());
+    }
     Ok((grant.session_id, grant.to_uri()))
 }
 
@@ -95,22 +119,37 @@ pub fn cli_session_spend(
             "invalid xcrlimitkey1_ limited key URI",
         )
     })?;
-    let recipient = cli_resolve_account_address(recipient_str, node_addr)?;
-    let sponsor_seed = match sponsor_wallet {
-        Some(sp_path) => Some(load_wallet_seed(sp_path)?),
-        None => None,
+    let (mut sponsor_account, sponsor_anchor) = match sponsor_wallet {
+        Some(sp_path) => {
+            let (s, role) = load_wallet_seed_with_role_zeroizing(sp_path)?;
+            let pair = active_account_for_role(sp_path.path(), s.as_bytes(), role);
+            (
+                Some(pair),
+                Some(handle_pins_anchor_for_role(sp_path.path(), role)),
+            )
+        }
+        None => (None, None),
+    };
+    let recipient = match sponsor_anchor.as_deref() {
+        Some(anchor) => {
+            cli_resolve_account_address_for_wallet(Some(anchor), recipient_str, node_addr)?
+        }
+        None => cli_resolve_account_address(recipient_str, node_addr)?,
     };
     let grant_bytes = grant.public_grant().to_bytes();
+    let chain = crate::cli_chain();
     let (req, _) = crate::helpers::build_weight_fee_request(
         MIN_BASE_FEE_BITS,
         Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS),
         |fee| {
             let (spend_id, actor_signature_bytes) = grant
-                .sign_session_spend(&crate::cli_chain(), recipient, amount, fee, spend_salt)
+                .sign_session_spend(&chain, recipient, amount, fee, spend_salt)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-            let sponsor = sponsor_seed
-                .as_ref()
-                .map(|sp_seed| sign_covered_fee(&crate::cli_chain(), sp_seed, &spend_id, fee));
+            let sponsor = sponsor_account.as_mut().map(|(sp_addr, sp_kp)| {
+                let digest = covered_fee_digest(&chain, &spend_id, fee);
+                let sig = xcr_sdk::sign_self_contained(sp_kp, digest.as_bytes());
+                (*sp_addr, sp_kp.public_key(), sig)
+            });
             Ok::<_, io::Error>(NodeRpcRequest::ExecuteLimitedKey {
                 is_revoke: false,
                 grant_bytes: grant_bytes.clone(),
@@ -134,15 +173,17 @@ pub fn cli_session_revoke(
     session_uri: &str,
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let seed = load_wallet_seed(owner_wallet)?;
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(owner_wallet)?;
     let grant = LimitedKeyGrant::from_uri(&crate::cli_chain(), session_uri).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             "invalid xcrlimitkey1_ limited key URI",
         )
     })?;
-    let (_, actor_pubkey, actor_signature_bytes) =
-        sign_limited_key_revoke(&crate::cli_chain(), &seed, &grant.session_id);
+    let (_, mut kp) = active_account_for_role(owner_wallet.path(), seed.as_bytes(), role);
+    let actor_pubkey = kp.public_key();
+    let digest = limited_key_revoke_digest(&crate::cli_chain(), &grant.session_id);
+    let actor_signature_bytes = xcr_sdk::sign_self_contained(&mut kp, digest.as_bytes());
     rpc_call(
         node_addr,
         &NodeRpcRequest::ExecuteLimitedKey {

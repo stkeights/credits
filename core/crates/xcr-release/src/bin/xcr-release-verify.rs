@@ -232,22 +232,32 @@ fn run_archives(args: &Args, authority: &ReleaseAuthority) -> Result<String, (u8
     ))
 }
 
-/// `desktop-X.Y.N` names version `X.Y.N` (the manifest's version may add `.<commit>`) and build
-/// `N`.
+/// `desktop-X.Y.N` strictly matches `^desktop-[0-9]+\.[0-9]+\.[0-9]+$` (pure ASCII digits,
+/// rejecting signs such as `desktop-+0.6.42` that Rust's `str::parse::<u64>()` otherwise accepts)
+/// and names version `X.Y.N` (the manifest's version may add `.<commit>`) and build `N` (`SC-MED-05`).
 fn desktop_tag_matches(tag: &str, manifest: &DesktopUpdateManifest) -> bool {
     let Some(numbers) = tag.strip_prefix("desktop-") else {
         return false;
     };
     let parts: Vec<&str> = numbers.split('.').collect();
-    if parts.len() != 3 || parts.iter().any(|p| p.parse::<u64>().is_err()) {
+    if parts.len() != 3
+        || parts.iter().any(|p| {
+            p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) || p.parse::<u64>().is_err()
+        })
+    {
         return false;
     }
     let build_matches = parts[2].parse::<u64>().ok() == Some(manifest.build_number);
     let version = manifest.version.as_str();
     let version_matches = version == numbers
-        || version
-            .strip_prefix(numbers)
-            .is_some_and(|rest| rest.starts_with('.') && rest.len() > 1);
+        || version.strip_prefix(numbers).is_some_and(|rest| {
+            rest.strip_prefix('.').is_some_and(|suffix| {
+                !suffix.is_empty()
+                    && suffix
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            })
+        });
     build_matches && version_matches
 }
 

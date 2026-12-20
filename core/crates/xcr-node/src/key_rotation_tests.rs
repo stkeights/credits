@@ -41,15 +41,16 @@ use std::collections::BTreeMap;
 use xcr_consensus::{KeyRotationRules, NetworkProfile, ProtocolRules, RuleSchedule};
 use xcr_contracts::deposit_filter::deposit_filter_digest;
 use xcr_contracts::key_rotation::{
-    KeyRecord, escape_keypair, key_record_commitment, sign_escape_root_register, sign_key_rotation,
+    KeyRecord, escape_keypair, key_record_commitment, sign_key_rotation,
     sign_key_rotation_with_escape,
 };
 use xcr_contracts::keys::{account_keypair, sign_self_contained};
 use xcr_crypto::{PublicKey, SignatureScheme};
-use xcr_p2p::{EscapeKeyRegistrationWire, KeyRotationWire, NodeRpcRequest, NodeRpcResponse};
+use xcr_p2p::{KeyRotationWire, NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::{
     AccountState, Address, Amount, ChainDomain, EpochId, Hash32, MIN_BASE_FEE_BITS,
 };
+use xcr_state_transition::key_rotation::sign_escape_root_register_with_pop;
 use xcr_wal_store::{PersistentLedger, StoredLegacyState, StoredOnchainHandle, WalRecord};
 
 const OLD: [u8; 32] = [0x11; 32];
@@ -122,13 +123,14 @@ impl Node {
 
     /// Runs any other contract request: `(accepted, mutated, message)`.
     fn contract(&mut self, req: &NodeRpcRequest, rules: &ProtocolRules) -> (bool, bool, String) {
-        let (resp, mutated) = crate::contracts::execute_contract_rpc_with_rules(
+        let (resp, mutated) = crate::contracts::execute_contract_rpc_at(
             &crate::test_chain(),
             req,
             &mut self.ledger,
             &mut BTreeMap::new(),
             &mut self.fees,
             rules,
+            1_000,
         )
         .unwrap();
         receipt(resp, mutated)
@@ -170,18 +172,11 @@ fn rotation(
 
 fn escape_registration(chain: &ChainDomain, escape_signed_only: bool) -> NodeRpcRequest {
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
-    let escape = escape_keypair(&OLD).public_key();
-    let (account, pubkey, tx_id, sig) =
-        sign_escape_root_register(chain, &OLD, &escape, fee, escape_signed_only);
-    NodeRpcRequest::RegisterEscapeKey(EscapeKeyRegistrationWire {
-        tx_id,
-        account,
-        pubkey,
-        escape_root: escape.root,
-        fee,
-        escape_signed_only,
-        sig,
-    })
+    let mut escape = escape_keypair(&OLD);
+    let wire =
+        sign_escape_root_register_with_pop(chain, &OLD, &mut escape, fee, escape_signed_only)
+            .expect("sign escape registration with FORS PoP");
+    NodeRpcRequest::RegisterEscapeKey(wire)
 }
 
 /// A deposit filter for `owner`, signed by the wallet seed `signer` (whatever account its key

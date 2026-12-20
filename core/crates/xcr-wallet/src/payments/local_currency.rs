@@ -134,7 +134,13 @@ pub(super) fn pay_local_currency(
 ) -> Result<String, String> {
     let seed = need_seed(ctx)?;
     let inv = read_local_invoice(link)?;
-    let recipient = cli_resolve_account_address(&inv.recipient, ctx.node).map_err(|_| {
+    let recipient = crate::transfers::cli_resolve_account_address_for_seed(
+        seed.as_bytes(),
+        None,
+        &inv.recipient,
+        ctx.node,
+    )
+    .map_err(|_| {
         format!(
             "Couldn't find `{}` on the network. A local-currency invoice is paid to a public address or an @handle.",
             inv.recipient
@@ -146,36 +152,41 @@ pub(super) fn pay_local_currency(
         max_xcr,
     )
     .map_err(|e| e.to_string())?;
-    let fee = Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS);
     let salt = xcr_sdk::random_salt16("XCR.WALLET.LOCAL_CURRENCY.V1");
     let feed_id = inv.feed_id();
-    let (payer, payer_pubkey, tx_id, signature_bytes) = xcr_sdk::sign_local_currency_payment(
-        &crate::cli_chain(),
-        seed.as_bytes(),
-        &recipient,
-        &feed_id,
-        inv.fiat_cents,
-        max_xcr,
-        fee,
-        salt,
-    )
-    .map_err(str::to_owned)?;
-    let res = rpc_call(
-        ctx.node,
-        &NodeRpcRequest::LocalCurrencyPayment {
-            tx_id,
-            payer,
-            payer_pubkey,
-            recipient,
-            feed_id,
-            fiat_cents: inv.fiat_cents,
-            max_xcr_spend: max_xcr,
-            fee,
-            salt,
-            signature_bytes,
+    let (payer, mut kp) = crate::helpers::active_account_for_seed(seed.as_bytes());
+    let payer_pubkey = kp.public_key();
+    let chain = crate::cli_chain();
+    let (req, _) = crate::helpers::build_weight_fee_request(
+        xcr_primitives::MIN_BASE_FEE_BITS,
+        Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS),
+        |fee| {
+            let tx_id = xcr_sdk::fiat_indexed_pay::local_currency_pay_digest(
+                &chain,
+                &payer,
+                &recipient,
+                &feed_id,
+                inv.fiat_cents,
+                max_xcr,
+                fee,
+                &salt,
+            );
+            let signature_bytes = xcr_sdk::sign_self_contained(&mut kp, tx_id.as_bytes());
+            Ok::<_, String>(NodeRpcRequest::LocalCurrencyPayment {
+                tx_id,
+                payer,
+                payer_pubkey,
+                recipient,
+                feed_id: feed_id.clone(),
+                fiat_cents: inv.fiat_cents,
+                max_xcr_spend: max_xcr,
+                fee,
+                salt,
+                signature_bytes,
+            })
         },
-        RPC_TIMEOUT,
-    );
+    )?;
+    let res = rpc_call(ctx.node, &req, RPC_TIMEOUT);
     match receipt(res) {
         Ok((_, paid, _)) => Ok(format!(
             "Paid {} ({}) to {}.",

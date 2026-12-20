@@ -45,17 +45,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use xcr_crypto::chacha20poly1305::open_in_place;
 #[cfg(test)]
-use xcr_crypto::chacha20poly1305::seal_in_place;
+use xcr_crypto::custody_codecs::try_seal_history_v2;
+use xcr_crypto::custody_codecs::{
+    HISTORY_MAGIC_V1 as HISTORY_MAGIC, HISTORY_MAGIC_V2, open_history_envelope,
+};
 #[cfg(test)]
 use xcr_crypto::os_random_fill;
-use xcr_crypto::{ct_eq_slice, domain_hash};
 use xcr_primitives::Amount;
 use xcr_secrets::EncryptedSegmentedLog;
 
-const HISTORY_MAGIC: [u8; 8] = *b"XCRHIST1";
-const HISTORY_MAGIC_V2: [u8; 8] = *b"XCRHIST2";
 const HISTORY_SEGMENTED_DOMAIN: &str = "XCR.WALLET.HISTORY.SEG.V3";
 
 /// Maximum UTF-8 byte length of a single string field (`kind`, `reference`, `memo`) in an
@@ -361,70 +360,22 @@ impl EncryptedActivityLog {
             push_str(&mut pt, &e.memo);
         }
 
-        let mut key = domain_hash("XCR.WALLET.HISTORY_KEY.V2", &[master_seed]).0;
         let mut nonce = [0u8; 12];
-        os_random_fill(&mut nonce);
-        let tag = seal_in_place(&key, &nonce, &HISTORY_MAGIC_V2, &mut pt);
-        xcr_secrets::wipe_bytes(&mut key);
-
-        let mut out = Vec::with_capacity(8 + 12 + pt.len() + 16);
-        out.extend_from_slice(&HISTORY_MAGIC_V2);
-        out.extend_from_slice(&nonce);
-        out.extend_from_slice(&pt);
-        out.extend_from_slice(&tag);
+        let out = loop {
+            os_random_fill(&mut nonce);
+            if let Some(sealed) = try_seal_history_v2(master_seed, &pt, nonce) {
+                break sealed;
+            }
+        };
         xcr_secrets::wipe_vec(&mut pt);
         out
     }
 
     fn decrypt_bytes(raw: &[u8], master_seed: &[u8; 32]) -> Option<Self> {
-        let mut pt = if raw.starts_with(&HISTORY_MAGIC_V2) {
-            if raw.len() < 8 + 12 + 4 + 16 {
-                return None;
-            }
-            let nonce: [u8; 12] = raw[8..20].try_into().ok()?;
-            let ct_end = raw.len() - 16;
-            let tag: [u8; 16] = raw[ct_end..].try_into().ok()?;
-            let mut key = domain_hash("XCR.WALLET.HISTORY_KEY.V2", &[master_seed]).0;
-            let mut buf = raw[20..ct_end].to_vec();
-            let ok = open_in_place(&key, &nonce, &HISTORY_MAGIC_V2, &mut buf, &tag);
-            xcr_secrets::wipe_bytes(&mut key);
-            if !ok {
-                xcr_secrets::wipe_vec(&mut buf);
-                return None;
-            }
-            buf
-        } else if raw.starts_with(&HISTORY_MAGIC) {
-            if raw.len() < 36 {
-                return None;
-            }
-            let nb = &raw[8..16];
-            let ct_end = raw.len() - 16;
-            let ct = &raw[16..ct_end];
-            let tag = &raw[ct_end..];
-
-            let mut key = domain_hash("XCR.WALLET.HISTORY_KEY.V1", &[master_seed]).0;
-            let expected_mac =
-                domain_hash("XCR.WALLET.HISTORY_MAC.V1", &[&key, &HISTORY_MAGIC, nb, ct]).0;
-            if !ct_eq_slice(tag, &expected_mac[..16]) {
-                xcr_secrets::wipe_bytes(&mut key);
-                return None;
-            }
-
-            let mut buf = vec![0u8; ct.len()];
-            for (blk_idx, chunk) in ct.chunks(32).enumerate() {
-                let blk = (blk_idx as u64).to_le_bytes();
-                let mut ks = domain_hash("XCR.WALLET.HISTORY_KS.V1", &[&key, nb, &blk]).0;
-                let base = blk_idx * 32;
-                for (i, &b) in chunk.iter().enumerate() {
-                    buf[base + i] = b ^ ks[i];
-                }
-                xcr_secrets::wipe_bytes(&mut ks);
-            }
-            xcr_secrets::wipe_bytes(&mut key);
-            buf
-        } else {
+        if !(raw.starts_with(&HISTORY_MAGIC_V2) || raw.starts_with(&HISTORY_MAGIC)) {
             return None;
-        };
+        }
+        let mut pt = open_history_envelope(master_seed, raw)?;
 
         let parsed = (|| {
             let mut pos = 0usize;

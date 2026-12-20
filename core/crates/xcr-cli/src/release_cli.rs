@@ -500,7 +500,7 @@ fn threshold_authority(
 }
 
 /// Signs the manifest at `manifest_path` as one member of the release policy, with the release
-/// wallet at `wallet_path`. Returns a description of what was signed and the `xcrshare1_` reply
+/// wallet at `wallet_path`. Returns a description of what was signed and the `xcrmsigshare1_` reply
 /// to send to whoever combines the signatures.
 pub fn cli_release_cosign(
     wallet_path: &WalletFile,
@@ -564,7 +564,7 @@ pub fn cli_release_cosign_with_seed(
     Ok((manifest.describe(), share.to_uri()))
 }
 
-/// Combines members' `xcrshare1_` replies into the release policy's signature and returns the
+/// Combines members' `xcrmsigshare1_` replies into the release policy's signature and returns the
 /// finished manifest text. Fails unless the finished manifest verifies under the policy's
 /// authority.
 pub fn cli_release_combine(
@@ -581,8 +581,12 @@ pub fn cli_release_combine(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|uri| {
-            let share = MultisigShare::from_uri(uri)
-                .ok_or_else(|| invalid_input("invalid xcrshare1_ signature"))?;
+            let share = MultisigShare::from_uri(uri).ok_or_else(|| {
+                invalid_input(format!(
+                    "invalid {} signature",
+                    xcr_sdk::MULTISIG_SHARE_PREFIX
+                ))
+            })?;
             if share.tx_id != digest {
                 return Err(refused(
                     "a signature is for a different manifest or a different release policy",

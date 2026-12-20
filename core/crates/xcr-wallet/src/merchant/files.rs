@@ -142,7 +142,7 @@ fn decode_receipt_seg_refund(body: &[u8]) -> Option<(Hash32, Amount, Option<Hash
 }
 
 pub(super) fn wallet_tag(seed: &[u8; 32]) -> String {
-    xcr_sdk::account_keypair(seed).address().short_hex()
+    crate::helpers::active_account_for_seed(seed).0.short_hex()
 }
 
 /// Where the apps keep a wallet's own travel-rule details.
@@ -480,28 +480,48 @@ impl ReceiptBook {
         Ok(count)
     }
 
-    /// Writes the receipt book across rolling `4 MiB` owner-only AEAD segments (supporting
-    /// arbitrarily large books well beyond `16 MiB`; `[S5-E7]`, `[S5-C3]`) and removes any
-    /// superseded legacy monolithic file.
+    /// Crash-safely writes the receipt book across rolling `4 MiB` owner-only AEAD segments
+    /// (supporting arbitrarily large books well beyond `16 MiB`; `[S5-E7]`, `[S5-C3]`) without
+    /// EVER truncating the existing generation to zero bytes before the replacement records are
+    /// durably fsynced on disk, then removes any superseded legacy monolithic file.
+    ///
+    /// Protocol (atomic non-overlapping generation-manifest swap):
+    /// 1. When `self.records` is non-empty, durably append all canonical `RECEIPT_SEG_ADD` records
+    ///    first (`append_batch` fsyncs every written segment), recording their exact monotonic
+    ///    sequence numbers `written_seqs`.
+    /// 2. If prior records existed, invoke `compact_with_filter` keeping ONLY `written_seqs`, which
+    ///    writes fresh non-overlapping segment IDs, fsyncs them + parent dir, atomically swaps
+    ///    `.seg.idx` via `xcr_secrets::write_owner_only_file` (temp + fsync + write-through rename),
+    ///    and ONLY THEN unlinks superseded old segments.
+    /// 3. If `self.records` is empty, atomically swap to an empty generation manifest via
+    ///    `compact_with_filter(|_| false)`.
     pub fn save(&self, path: &Path, seed: &[u8; 32]) -> io::Result<()> {
         let chain = crate::cli_chain();
+        let had_existing_segments = xcr_sdk::EncryptedSegmentedLog::has_segments(path);
         let log = Self::open_segmented(path, seed)?;
-        let _ = log.compact_with_filter(|_| false)?;
         let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(self.records.len());
         for r in &self.records {
             let id = r.receipt.id(&chain);
             payloads.push(encode_receipt_seg_add(&id, r));
         }
         let refs: Vec<&[u8]> = payloads.iter().map(Vec::as_slice).collect();
-        let res = if refs.is_empty() {
-            Ok(Vec::new())
+        let write_res: io::Result<()> = if refs.is_empty() {
+            if had_existing_segments {
+                let _ = log.compact_with_filter(|_| false)?;
+            }
+            Ok(())
         } else {
-            log.append_batch(&refs)
+            let written_seqs = log.append_batch(&refs)?;
+            if had_existing_segments {
+                let keep_set: std::collections::BTreeSet<u64> = written_seqs.into_iter().collect();
+                let _ = log.compact_with_filter(|rec| keep_set.contains(&rec.seq))?;
+            }
+            Ok(())
         };
         for p in &mut payloads {
             xcr_sdk::zeroize_vec(p);
         }
-        res?;
+        write_res?;
         match fs::remove_file(path) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -565,5 +585,69 @@ impl ReceiptBook {
             .iter()
             .filter(|r| !invoice.is_empty() && r.receipt.invoice == invoice)
             .max_by_key(|r| r.received_unix)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xcr_sdk::payment_receipts::{PaymentEvidence, PaymentReceipt, ReturnAddress};
+
+    #[test]
+    fn receipt_book_save_atomically_replaces_without_zero_record_truncation() {
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_receipt_book_atomic_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("receipts.xcr");
+        let seed = [0x61; 32];
+        let to = crate::helpers::active_account_for_seed(&seed).0;
+        let customer = xcr_sdk::stealth_keypair(&seed);
+        let mk_rec = |inv: &str, amt_bits: u128, ts: u64| ReceiptRecord {
+            receipt: PaymentReceipt {
+                created_unix: ts,
+                invoice: inv.to_owned(),
+                payment: PaymentEvidence::Public {
+                    from: to,
+                    to,
+                    amount: Amount::from_bits(amt_bits),
+                    tx_id: Hash32(xcr_crypto::sha256(inv.as_bytes())),
+                },
+                iso20022: None,
+                travel_rule: None,
+                return_address: ReturnAddress::new(&customer.meta_address(), [2; 32], "Refund"),
+            },
+            received_unix: ts,
+            confirmed: true,
+            refunded: Amount::ZERO,
+            refund_tx: None,
+        };
+
+        let mut book = ReceiptBook {
+            records: vec![mk_rec("INV-1", 10_000, 100), mk_rec("INV-2", 20_000, 200)],
+        };
+        book.save(&path, &seed).unwrap();
+        let reloaded1 = ReceiptBook::load(&path, &seed).unwrap();
+        assert_eq!(reloaded1.records.len(), 2);
+        assert!(reloaded1.find_invoice("INV-1").is_some());
+        assert!(reloaded1.find_invoice("INV-2").is_some());
+
+        // Overwrite with updated records (simulating refund update + new receipt): must atomically
+        // append new generation then swap manifest without ever wiping to 0 records first.
+        book.records[0].refunded = Amount::from_bits(5_000);
+        book.records.push(mk_rec("INV-3", 30_000, 300));
+        book.save(&path, &seed).unwrap();
+        let reloaded2 = ReceiptBook::load(&path, &seed).unwrap();
+        assert_eq!(reloaded2.records.len(), 3);
+        assert_eq!(
+            reloaded2.find_invoice("INV-1").unwrap().refunded,
+            Amount::from_bits(5_000)
+        );
+        assert!(reloaded2.find_invoice("INV-3").is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

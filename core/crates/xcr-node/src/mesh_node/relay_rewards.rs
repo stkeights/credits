@@ -77,6 +77,8 @@ use super::*;
 
 /// Maximum verified relay bundles cached per epoch across distinct `(relay_node, receipt_root)`.
 const MAX_BUNDLES_PER_EPOCH: usize = 256;
+/// Maximum verified bundles cached simultaneously per individual relay author (`11 HIGH-02`).
+const MAX_BUNDLES_PER_RELAY: usize = 2;
 /// Maximum unverified bundles buffered while waiting for receiver `ValidatorKeyBundle`s.
 const MAX_PENDING_BUNDLES: usize = 32;
 /// Maximum confirmation latency samples kept per epoch for median `confirm_ms`.
@@ -109,6 +111,9 @@ pub(super) struct RelayBook {
     earned_keys: BTreeSet<(Address, RelayTrafficKind, Hash32)>,
     /// Verified bundles heard for `epoch`, indexed by `(relay_node, receipt_root)`.
     bundles_by_root: BTreeMap<(Address, Hash32), Vec<SignedRelayReceipt>>,
+    /// `(relay_node, receipt_root)` pairs referenced by a pending/active seal proposal that MUST
+    /// NEVER be evicted under bundle flood (`11 HIGH-02`).
+    seal_referenced_roots: BTreeSet<(Address, Hash32)>,
     /// Latest verified bundle root heard per `relay_node` in `epoch`.
     latest_root_by_relay: BTreeMap<Address, Hash32>,
     /// Unverified bundles waiting for a missing receiver `ValidatorKeyBundle`.
@@ -147,6 +152,7 @@ impl RelayBook {
             earned_receipts: Vec::new(),
             earned_keys: BTreeSet::new(),
             bundles_by_root: BTreeMap::new(),
+            seal_referenced_roots: BTreeSet::new(),
             latest_root_by_relay: BTreeMap::new(),
             pending_bundles: VecDeque::new(),
             seen_inbound_packets: BTreeSet::new(),
@@ -171,6 +177,7 @@ impl RelayBook {
         self.earned_receipts.clear();
         self.earned_keys.clear();
         self.bundles_by_root.clear();
+        self.seal_referenced_roots.clear();
         self.latest_root_by_relay.clear();
         self.pending_bundles.clear();
         self.seen_inbound_packets.clear();
@@ -319,6 +326,14 @@ impl RelayBook {
         true
     }
 
+    /// Marks `(relay_node, receipt_root)` entries referenced by an active/proposed seal so they
+    /// are strictly protected from eviction under bundle flood (`11 HIGH-02`).
+    pub(super) fn mark_seal_referenced(&mut self, entries: &[(Address, u32, Hash32)]) {
+        for &(relay_node, _, root) in entries {
+            self.seal_referenced_roots.insert((relay_node, root));
+        }
+    }
+
     /// Verifies and stores a `RelayReceiptBundle` for `(epoch, relay_node)` using `bundles` to
     /// authenticate every `receiver_node`.
     ///
@@ -344,12 +359,35 @@ impl RelayBook {
         if self.bundles_by_root.contains_key(&(relay_node, root)) {
             return Ok(None);
         }
+        // Per-relay author cap (`11 HIGH-02`): keep at most `MAX_BUNDLES_PER_RELAY` (`2`) cached
+        // bundles per relay author, NEVER evicting seal-referenced roots!
+        let author_keys: Vec<(Address, Hash32)> = self
+            .bundles_by_root
+            .keys()
+            .filter(|(addr, _)| *addr == relay_node)
+            .copied()
+            .collect();
+        if author_keys.len() >= MAX_BUNDLES_PER_RELAY {
+            let victim = author_keys
+                .iter()
+                .filter(|k| !self.seal_referenced_roots.contains(*k))
+                .min_by_key(|k| self.bundles_by_root.get(*k).map_or(0, Vec::len))
+                .copied();
+            let Some(victim_key) = victim else {
+                return Err(false);
+            };
+            self.bundles_by_root.remove(&victim_key);
+            if self.latest_root_by_relay.get(&victim_key.0) == Some(&victim_key.1) {
+                self.latest_root_by_relay.remove(&victim_key.0);
+            }
+        }
         if self.bundles_by_root.len() >= MAX_BUNDLES_PER_EPOCH {
-            // Evict the bundle with the fewest receipts if this verified bundle carries strictly
-            // more receipts, preventing permanent low-volume saturation (`[S3-11]`).
+            // Evict the weakest UNPROTECTED bundle if this verified bundle carries strictly more
+            // receipts, preventing permanent low-volume saturation (`[S3-11]`, `11 HIGH-02`).
             let weakest = self
                 .bundles_by_root
                 .iter()
+                .filter(|(k, _)| !self.seal_referenced_roots.contains(*k))
                 .min_by_key(|(_, recs)| recs.len())
                 .map(|(&(addr, r), recs)| ((addr, r), recs.len()));
             match weakest {
@@ -433,9 +471,12 @@ impl RelayBook {
 }
 
 impl NodeState {
-    /// Whether `ProtocolRules::edge_relay_rewards` is active in `self.active_epoch`.
+    /// Whether `ProtocolRules::edge_relay_rewards` is active in `self.consensus.active_epoch`.
     pub(super) fn edge_relay_rewards_active(&self) -> bool {
-        self.rules.rules_at(self.active_epoch).edge_relay_rewards
+        self.config
+            .rules
+            .rules_at(self.consensus.active_epoch)
+            .edge_relay_rewards
     }
 
     /// This node's canonical `EdgeRelay` share author & public key (`(author, author_pk)`).
@@ -445,25 +486,31 @@ impl NodeState {
     /// (`author = local_address`, `reward_pk = local_reward_pk`) in `keys_named`, while both
     /// payouts land in the same `local_reward_pk.to_address()` reward account.
     pub(super) fn local_relay_identity(&self) -> (Address, PublicKey) {
-        if self.local_reward_pk != self.local_val_pk {
+        if self.identity.local_reward_pk != self.identity.local_val_pk {
             (
-                relay_author_address(&self.local_reward_pk),
-                self.local_reward_pk,
+                relay_author_address(&self.identity.local_reward_pk),
+                self.identity.local_reward_pk,
             )
         } else {
-            (self.local_address, self.local_val_pk)
+            (self.identity.local_address, self.identity.local_val_pk)
         }
     }
 
     /// Resolves the `EdgeRelay` author address for established peer `src` (`peer_val_addr`).
     fn resolve_peer_relay_addr(&self, peer_val_addr: Address) -> Address {
-        if let Some(&(_, rew_pk)) = self.share_meta.get(&peer_val_addr) {
+        if let Some(&(_, rew_pk)) = self.consensus.share_meta.get(&peer_val_addr) {
             return relay_author_address(&rew_pk);
         }
-        if let Some(&rew_addr) = self.relay_book.peer_reward_addrs.get(&peer_val_addr) {
+        if let Some(&rew_addr) = self
+            .consensus
+            .relay_book
+            .peer_reward_addrs
+            .get(&peer_val_addr)
+        {
             return rew_addr;
         }
         if let Some((_, _, rew_pk)) = self
+            .consensus
             .last_seal_shares
             .iter()
             .find(|(sh, _, _)| sh.author == peer_val_addr)
@@ -476,18 +523,23 @@ impl NodeState {
     /// Looks up a validator's [`HybridKeyBundle`] across live `validator_bundles`, `committee`,
     /// `committee_history`, and `seal_chain`.
     fn lookup_receiver_bundle(&self, receiver: &Address) -> Option<HybridKeyBundle> {
-        if let Some(b) = self.validator_bundles.get(receiver) {
+        if let Some(b) = self.consensus.validator_bundles.get(receiver) {
             return Some(b.clone());
         }
-        if let Some(b) = self.committee.as_ref().and_then(|c| c.key_bundle(receiver)) {
+        if let Some(b) = self
+            .consensus
+            .committee
+            .as_ref()
+            .and_then(|c| c.key_bundle(receiver))
+        {
             return Some(b.clone());
         }
-        for c in &self.committee_history {
+        for c in &self.consensus.committee_history {
             if let Some(b) = c.key_bundle(receiver) {
                 return Some(b.clone());
             }
         }
-        self.seal_chain.bundles.get(receiver).cloned()
+        self.durability.seal_chain.bundles.get(receiver).cloned()
     }
 
     /// Collects ONLY the receiver `HybridKeyBundle`s referenced by `receipts` (avoiding `O(|all
@@ -515,7 +567,11 @@ impl NodeState {
     ) -> BTreeMap<Address, HybridKeyBundle> {
         let mut out = BTreeMap::new();
         for &(relay_node, _, receipt_root) in commitments {
-            if let Some(receipts) = self.relay_book.bundle_for(relay_node, receipt_root) {
+            if let Some(receipts) = self
+                .consensus
+                .relay_book
+                .bundle_for(relay_node, receipt_root)
+            {
                 for r in receipts {
                     if !out.contains_key(&r.receiver_node)
                         && let Some(bundle) = self.lookup_receiver_bundle(&r.receiver_node)
@@ -530,11 +586,11 @@ impl NodeState {
 
     /// Builds a merged map of all known receiver `HybridKeyBundle`s.
     pub(super) fn known_receiver_bundles(&self) -> BTreeMap<Address, HybridKeyBundle> {
-        let mut out = self.validator_bundles.clone();
-        for (addr, bundle) in &self.seal_chain.bundles {
+        let mut out = self.consensus.validator_bundles.clone();
+        for (addr, bundle) in &self.durability.seal_chain.bundles {
             out.entry(*addr).or_insert_with(|| bundle.clone());
         }
-        if let Some(c) = &self.committee {
+        if let Some(c) = &self.consensus.committee {
             for m in c.members() {
                 if let Some(b) = c.key_bundle(&m.address) {
                     out.entry(m.address).or_insert_with(|| b.clone());
@@ -553,19 +609,20 @@ impl NodeState {
         tag_byte: u8,
         item_digest: &Hash32,
     ) {
-        if self.standby_locked
-            || self.active_epoch == EpochId(0)
+        if self.consensus.standby_locked
+            || self.consensus.active_epoch == EpochId(0)
             || !self.edge_relay_rewards_active()
         {
             return;
         }
-        let Some(comm) = &self.committee else {
+        let Some(comm) = &self.consensus.committee else {
             return;
         };
-        if comm.get_member(&self.local_address).is_none() {
+        if comm.get_member(&self.identity.local_address).is_none() {
             return;
         }
         let Some(peer_val_addr) = self
+            .peers
             .sessions
             .get(&src)
             .filter(|p| p.hello.is_some())
@@ -573,36 +630,37 @@ impl NodeState {
         else {
             return;
         };
-        if peer_val_addr == self.local_address {
+        if peer_val_addr == self.identity.local_address {
             return;
         }
         let peer_relay_addr = self.resolve_peer_relay_addr(peer_val_addr);
         let (local_relay_addr, _) = self.local_relay_identity();
-        if peer_relay_addr == self.local_address || peer_relay_addr == local_relay_addr {
+        if peer_relay_addr == self.identity.local_address || peer_relay_addr == local_relay_addr {
             return;
         }
         let packet_digest = relay_packet_digest(tag_byte, item_digest);
-        if !self
-            .relay_book
-            .claim_outbound_ack_slot(peer_relay_addr, traffic_kind, packet_digest)
-        {
+        if !self.consensus.relay_book.claim_outbound_ack_slot(
+            peer_relay_addr,
+            traffic_kind,
+            packet_digest,
+        ) {
             return;
         }
-        let chain = self.chain;
-        let epoch = self.active_epoch;
+        let chain = self.config.chain;
+        let epoch = self.consensus.active_epoch;
         let Some(receipt) = SignedRelayReceipt::sign_with_hybrid(
             chain,
             epoch,
             peer_relay_addr,
             traffic_kind,
             packet_digest,
-            self.identity.validator_keypair_mut(),
+            self.identity.identity.validator_keypair_mut(),
         ) else {
             return;
         };
         let _ = send_encrypted(
-            &mut self.endpoint,
-            &mut self.sessions,
+            &mut self.peers.endpoint,
+            &mut self.peers.sessions,
             src,
             &P2pMessage::RelayAckReceipt { receipt },
         );
@@ -618,10 +676,10 @@ impl NodeState {
         let P2pMessage::RelayAckReceipt { receipt } = msg else {
             unreachable!("dispatched by message type")
         };
-        if self.standby_locked
-            || self.active_epoch == EpochId(0)
+        if self.consensus.standby_locked
+            || self.consensus.active_epoch == EpochId(0)
             || !self.edge_relay_rewards_active()
-            || receipt.epoch != self.active_epoch
+            || receipt.epoch != self.consensus.active_epoch
         {
             return Ok(Flow::Continue);
         }
@@ -632,6 +690,7 @@ impl NodeState {
         // Only credit receipts from current committee members (guaranteed eligible PoNC receivers
         // on every validator, preventing non-mining Sybils from poisoning our `receipt_root`).
         let is_eligible_receiver = self
+            .consensus
             .committee
             .as_ref()
             .is_some_and(|c| c.get_member(&receipt.receiver_node).is_some());
@@ -641,10 +700,10 @@ impl NodeState {
         let Some(bundle) = self.lookup_receiver_bundle(&receipt.receiver_node) else {
             return Ok(Flow::Continue);
         };
-        if !receipt.verify_with_bundle(&self.chain, self.active_epoch, &bundle) {
+        if !receipt.verify_with_bundle(&self.config.chain, self.consensus.active_epoch, &bundle) {
             return Ok(Flow::Continue);
         }
-        if self.relay_book.record_earned_receipt(receipt) {
+        if self.consensus.relay_book.record_earned_receipt(receipt) {
             self.maybe_publish_local_relay_bundle(false);
         }
         Ok(Flow::Continue)
@@ -666,24 +725,29 @@ impl NodeState {
         else {
             unreachable!("dispatched by message type")
         };
-        if self.standby_locked
-            || !self.rules.rules_at(epoch).edge_relay_rewards
-            || epoch != self.active_epoch
+        if self.consensus.standby_locked
+            || !self.config.rules.rules_at(epoch).edge_relay_rewards
+            || epoch != self.consensus.active_epoch
         {
             return Ok(Flow::Continue);
         }
         let bundles = self.receiver_bundles_for_receipts(&receipts);
-        match self.relay_book.ingest_verified_bundle(
-            &self.chain,
+        match self.consensus.relay_book.ingest_verified_bundle(
+            &self.config.chain,
             epoch,
             relay_node,
             receipts.clone(),
             &bundles,
         ) {
-            Ok(Some(_root)) => {
+            Ok(Some(root)) => {
+                self.consensus.share_dag.register_verified_relay_bundle(
+                    relay_node,
+                    root,
+                    receipts.len() as u32,
+                );
                 broadcast_encrypted(
-                    &mut self.endpoint,
-                    &mut self.sessions,
+                    &mut self.peers.endpoint,
+                    &mut self.peers.sessions,
                     Some(src),
                     &P2pMessage::RelayReceiptBundle {
                         epoch,
@@ -694,7 +758,8 @@ impl NodeState {
             }
             Ok(None) => {}
             Err(true) => {
-                self.relay_book
+                self.consensus
+                    .relay_book
                     .buffer_pending_bundle(epoch, relay_node, receipts);
             }
             Err(false) => {}
@@ -717,24 +782,27 @@ impl NodeState {
             unreachable!("dispatched by message type")
         };
         let now = Instant::now();
-        if self.standby_locked
-            || !self.rules.rules_at(epoch).edge_relay_rewards
-            || !self.p2p_request_budget.allow_request(src, now)
+        if self.consensus.standby_locked
+            || !self.config.rules.rules_at(epoch).edge_relay_rewards
+            || !self.peers.p2p_request_budget.allow_request(src, now)
         {
             return Ok(Flow::Continue);
         }
         let to_send: Vec<(Address, Vec<SignedRelayReceipt>)> = if let Some(saved) = self
+            .consensus
             .relay_book
             .seal_bundles
             .get(&(epoch, receipt_bundle_digest))
         {
             saved.clone()
-        } else if epoch == self.active_epoch {
-            self.relay_book
+        } else if epoch == self.consensus.active_epoch {
+            self.consensus
+                .relay_book
                 .latest_root_by_relay
                 .iter()
                 .filter_map(|(&relay_node, &root)| {
-                    self.relay_book
+                    self.consensus
+                        .relay_book
                         .bundles_by_root
                         .get(&(relay_node, root))
                         .map(|r| (relay_node, r.clone()))
@@ -753,7 +821,7 @@ impl NodeState {
                     && let Some(bundle) = self.lookup_receiver_bundle(&r.receiver_node)
                 {
                     let msg = P2pMessage::ValidatorKeyBundle { bundle };
-                    if !self.p2p_request_budget.allow_response_bytes(
+                    if !self.peers.p2p_request_budget.allow_response_bytes(
                         src,
                         msg.encoded_size_hint(),
                         false,
@@ -761,7 +829,12 @@ impl NodeState {
                     ) {
                         return Ok(Flow::Continue);
                     }
-                    let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, src, &msg);
+                    let _ = send_encrypted(
+                        &mut self.peers.endpoint,
+                        &mut self.peers.sessions,
+                        src,
+                        &msg,
+                    );
                 }
             }
         }
@@ -771,7 +844,7 @@ impl NodeState {
                 relay_node,
                 receipts,
             };
-            if !self.p2p_request_budget.allow_response_bytes(
+            if !self.peers.p2p_request_budget.allow_response_bytes(
                 src,
                 msg.encoded_size_hint(),
                 false,
@@ -779,34 +852,45 @@ impl NodeState {
             ) {
                 break;
             }
-            let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, src, &msg);
+            let _ = send_encrypted(
+                &mut self.peers.endpoint,
+                &mut self.peers.sessions,
+                src,
+                &msg,
+            );
         }
         Ok(Flow::Continue)
     }
 
     /// Re-checks any pending `RelayReceiptBundle`s that were waiting on receiver `ValidatorKeyBundle`s.
     pub(super) fn retry_pending_relay_bundles(&mut self) {
-        if self.relay_book.pending_bundles.is_empty() || !self.edge_relay_rewards_active() {
+        if self.consensus.relay_book.pending_bundles.is_empty() || !self.edge_relay_rewards_active()
+        {
             return;
         }
-        let pending = std::mem::take(&mut self.relay_book.pending_bundles);
+        let pending = std::mem::take(&mut self.consensus.relay_book.pending_bundles);
         let mut still_pending = VecDeque::new();
         for (epoch, relay_node, receipts) in pending {
-            if epoch != self.active_epoch {
+            if epoch != self.consensus.active_epoch {
                 continue;
             }
             let bundles = self.receiver_bundles_for_receipts(&receipts);
-            match self.relay_book.ingest_verified_bundle(
-                &self.chain,
+            match self.consensus.relay_book.ingest_verified_bundle(
+                &self.config.chain,
                 epoch,
                 relay_node,
                 receipts.clone(),
                 &bundles,
             ) {
-                Ok(Some(_)) => {
+                Ok(Some(root)) => {
+                    self.consensus.share_dag.register_verified_relay_bundle(
+                        relay_node,
+                        root,
+                        receipts.len() as u32,
+                    );
                     broadcast_encrypted(
-                        &mut self.endpoint,
-                        &mut self.sessions,
+                        &mut self.peers.endpoint,
+                        &mut self.peers.sessions,
                         None,
                         &P2pMessage::RelayReceiptBundle {
                             epoch,
@@ -819,83 +903,106 @@ impl NodeState {
                 Err(true) => still_pending.push_back((epoch, relay_node, receipts)),
             }
         }
-        self.relay_book.pending_bundles = still_pending;
+        self.consensus.relay_book.pending_bundles = still_pending;
     }
 
     /// Publishes (or updates) this node's local `EdgeRelay` share and gossips its matching
     /// `RelayReceiptBundle` once it has verified receipts from at least `min_distinct_relay_peers`.
     pub(super) fn maybe_publish_local_relay_bundle(&mut self, force: bool) {
-        if self.standby_locked
-            || self.awaiting_initial_sync
-            || self.wan_sync.peer.is_some()
-            || self.active_epoch == EpochId(0)
+        if self.consensus.standby_locked
+            || self.peers.awaiting_initial_sync
+            || self.peers.wan_sync.peer.is_some()
+            || self.consensus.active_epoch == EpochId(0)
             || !self.edge_relay_rewards_active()
-            || self.committee.is_none()
-            || self.relay_book.earned_receipts.is_empty()
+            || self.consensus.committee.is_none()
+            || self.consensus.relay_book.earned_receipts.is_empty()
         {
             return;
         }
         let now = Instant::now();
         if !force
             && self
+                .consensus
                 .relay_book
                 .last_published_at
                 .is_some_and(|t| now.saturating_duration_since(t) < RELAY_PUBLISH_INTERVAL)
         {
             return;
         }
-        let epoch = self.active_epoch;
+        let epoch = self.consensus.active_epoch;
         let (local_relay_addr, local_relay_pk) = self.local_relay_identity();
-        let selected =
-            select_publishable_bundle(epoch, local_relay_addr, &self.relay_book.earned_receipts);
+        let selected = select_publishable_bundle(
+            epoch,
+            local_relay_addr,
+            &self.consensus.relay_book.earned_receipts,
+        );
         if selected.is_empty() {
             return;
         }
         let distinct_receivers: BTreeSet<Address> =
             selected.iter().map(|r| r.receiver_node).collect();
-        if distinct_receivers.len() < min_distinct_relay_peers(self.cfg.network) {
+        if distinct_receivers.len() < min_distinct_relay_peers(self.config.cfg.network) {
             return;
         }
         let receipt_root = compute_receipt_root(epoch, local_relay_addr, &selected);
         if receipt_root == Hash32::ZERO {
             return;
         }
-        if self.relay_book.last_published_root == Some(receipt_root) {
+        if self.consensus.relay_book.last_published_root == Some(receipt_root) {
             return;
         }
-        let Some(relay_share) = ComputeShare::new_edge_relay_share(
+        let pow_bits = self.consensus.share_dag.effective_edge_relay_pow_bits();
+        let Some(relay_share) = ComputeShare::mine_edge_relay_share(
             epoch,
+            &self.consensus.active_epoch_seed,
             local_relay_addr,
             Vec::new(),
             selected.len() as u32,
             receipt_root,
+            pow_bits,
         ) else {
             return;
         };
+        // Register the verified local receipt commitment and relay reward address on `share_dag`
+        // BEFORE admission so `check_edge_relay_auth` accepts nodes whose `node.wallet` reward
+        // address differs from their validator CPU share author (`CLAIM-MINE-02`).
+        self.consensus.share_dag.register_verified_relay_bundle(
+            local_relay_addr,
+            receipt_root,
+            selected.len() as u32,
+        );
+        self.consensus
+            .share_dag
+            .add_eligible_edge_relay(local_relay_addr);
         if self
+            .consensus
             .share_dag
             .upsert_best_edge_relay_share(relay_share.clone())
             != Ok(true)
         {
             return;
         }
-        self.relay_book
+        self.consensus
+            .relay_book
             .note_relay_share_key(local_relay_addr, local_relay_pk);
-        self.share_meta
+        self.consensus
+            .share_meta
             .insert(local_relay_addr, (local_relay_pk, local_relay_pk));
-        self.relay_book
+        self.consensus
+            .relay_book
             .bundles_by_root
             .insert((local_relay_addr, receipt_root), selected.clone());
-        self.relay_book
+        self.consensus
+            .relay_book
             .latest_root_by_relay
             .insert(local_relay_addr, receipt_root);
-        self.relay_book.last_published_root = Some(receipt_root);
-        self.relay_book.last_published_at = Some(now);
+        self.consensus.relay_book.last_published_root = Some(receipt_root);
+        self.consensus.relay_book.last_published_at = Some(now);
 
         // Broadcast bundle FIRST so peers hold the receipts when the share & seal arrive.
         broadcast_encrypted(
-            &mut self.endpoint,
-            &mut self.sessions,
+            &mut self.peers.endpoint,
+            &mut self.peers.sessions,
             None,
             &P2pMessage::RelayReceiptBundle {
                 epoch,
@@ -932,12 +1039,14 @@ impl NodeState {
         shares: &mut Vec<(ComputeShare, PublicKey, PublicKey)>,
     ) -> SealRelayRef {
         self.maybe_publish_local_relay_bundle(true);
-        self.relay_book
-            .restore_relay_share_meta(&self.share_dag, &mut self.share_meta);
+        self.consensus
+            .relay_book
+            .restore_relay_share_meta(&self.consensus.share_dag, &mut self.consensus.share_meta);
         shares.retain(|(sh, _, _)| match sh.work {
             WorkProof::EdgeRelay { receipt_root, .. } => {
                 receipt_root != Hash32::ZERO
                     && self
+                        .consensus
                         .relay_book
                         .bundle_for(sh.author, receipt_root)
                         .is_some()
@@ -954,24 +1063,31 @@ impl NodeState {
                 _ => None,
             })
             .collect();
-        let relay_ref =
-            build_seal_relay_ref(epoch, &commitments, self.relay_book.epoch_confirm_ms());
+        let relay_ref = build_seal_relay_ref(
+            epoch,
+            &commitments,
+            self.consensus.relay_book.epoch_confirm_ms(),
+        );
         let mut to_broadcast = Vec::with_capacity(commitments.len());
         for &(relay_node, _, receipt_root) in &commitments {
-            if let Some(receipts) = self.relay_book.bundle_for(relay_node, receipt_root) {
+            if let Some(receipts) = self
+                .consensus
+                .relay_book
+                .bundle_for(relay_node, receipt_root)
+            {
                 to_broadcast.push((relay_node, receipts.to_vec()));
             }
         }
         if !to_broadcast.is_empty() {
-            self.relay_book.remember_seal_bundles(
+            self.consensus.relay_book.remember_seal_bundles(
                 epoch,
                 relay_ref.receipt_bundle_digest,
                 to_broadcast.clone(),
             );
             for (relay_node, receipts) in to_broadcast {
                 broadcast_encrypted(
-                    &mut self.endpoint,
-                    &mut self.sessions,
+                    &mut self.peers.endpoint,
+                    &mut self.peers.sessions,
                     None,
                     &P2pMessage::RelayReceiptBundle {
                         epoch,
@@ -994,6 +1110,7 @@ impl NodeState {
         let now = Instant::now();
         let key = (epoch, receipt_bundle_digest);
         if self
+            .consensus
             .relay_book
             .last_requested
             .get(&key)
@@ -1001,16 +1118,26 @@ impl NodeState {
         {
             return;
         }
-        self.relay_book.last_requested.insert(key, now);
+        self.consensus.relay_book.last_requested.insert(key, now);
         let req = P2pMessage::RequestRelayReceipts {
             epoch,
             receipt_bundle_digest,
         };
         match from {
             Some(peer) => {
-                let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, peer, &req);
+                let _ = send_encrypted(
+                    &mut self.peers.endpoint,
+                    &mut self.peers.sessions,
+                    peer,
+                    &req,
+                );
             }
-            None => broadcast_encrypted(&mut self.endpoint, &mut self.sessions, None, &req),
+            None => broadcast_encrypted(
+                &mut self.peers.endpoint,
+                &mut self.peers.sessions,
+                None,
+                &req,
+            ),
         }
     }
 
@@ -1026,13 +1153,13 @@ impl NodeState {
         reserves: &SealReserves,
         from: Option<SocketAddr>,
     ) -> Option<Verdict> {
-        let active = self.rules.rules_at(epoch).edge_relay_rewards;
+        let active = self.config.rules.rules_at(epoch).edge_relay_rewards;
         let mut verdict = judge_seal_relay_commitments(
             active,
             epoch,
             commitments,
             reserves,
-            &self.relay_book.bundles_by_root,
+            &self.consensus.relay_book.bundles_by_root,
         );
         if verdict == Some(Verdict::AwaitingOps) {
             self.retry_pending_relay_bundles();
@@ -1041,7 +1168,7 @@ impl NodeState {
                 epoch,
                 commitments,
                 reserves,
-                &self.relay_book.bundles_by_root,
+                &self.consensus.relay_book.bundles_by_root,
             );
             if verdict == Some(Verdict::AwaitingOps)
                 && let Some(relay_ref) = reserves.relay
@@ -1061,7 +1188,7 @@ impl NodeState {
         reserves: &SealReserves,
         from: Option<SocketAddr>,
     ) -> bool {
-        if !self.rules.rules_at(epoch).edge_relay_rewards {
+        if !self.config.rules.rules_at(epoch).edge_relay_rewards {
             return false;
         }
         let Some(relay_ref) = reserves.relay else {
@@ -1073,6 +1200,7 @@ impl NodeState {
         }
         self.retry_pending_relay_bundles();
         if self
+            .consensus
             .relay_book
             .collect_receipts_for_commitments(&commitments)
             .is_some()
@@ -1091,15 +1219,15 @@ impl NodeState {
         verified: &VerifiedSeal,
         reserves: &SealReserves,
     ) -> Option<RelaySealContext> {
-        let active = self.rules.rules_at(epoch).edge_relay_rewards;
+        let active = self.config.rules.rules_at(epoch).edge_relay_rewards;
         let commitments = verified.dag.edge_relay_commitments();
         let receiver_bundles = self.receiver_bundles_for_commitments(&commitments);
         let ctx = build_relay_seal_context(
             active,
-            self.chain,
+            self.config.chain,
             verified,
             reserves,
-            &self.relay_book.bundles_by_root,
+            &self.consensus.relay_book.bundles_by_root,
             receiver_bundles,
         )?;
         if let Some(relay_ref) = reserves.relay {
@@ -1107,11 +1235,15 @@ impl NodeState {
             if !commitments.is_empty() {
                 let mut bundles = Vec::with_capacity(commitments.len());
                 for &(relay_node, _, receipt_root) in &commitments {
-                    if let Some(r) = self.relay_book.bundle_for(relay_node, receipt_root) {
+                    if let Some(r) = self
+                        .consensus
+                        .relay_book
+                        .bundle_for(relay_node, receipt_root)
+                    {
                         bundles.push((relay_node, r.to_vec()));
                     }
                 }
-                self.relay_book.remember_seal_bundles(
+                self.consensus.relay_book.remember_seal_bundles(
                     epoch,
                     relay_ref.receipt_bundle_digest,
                     bundles,
@@ -1436,14 +1568,16 @@ mod tests {
             1,
             &r1.ponc_vm,
         );
-        let relay_share = ComputeShare::new_edge_relay_share(
+        let relay_share = ComputeShare::mine_edge_relay_share(
             epoch,
+            &seed,
             relay_addr,
             vec![cpu_share.id],
             receipts.len() as u32,
             receipt_root,
+            xcr_ponc::EDGE_RELAY_POW_MIN_ZERO_BITS,
         )
-        .expect("valid edge relay share");
+        .expect("valid authenticated edge relay share");
 
         let shares = vec![
             (cpu_share, worker_pk, worker_pk),

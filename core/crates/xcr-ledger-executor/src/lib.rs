@@ -50,41 +50,68 @@
 pub mod account_ops;
 pub mod amm_pools;
 pub use xcr_p2p::btc_genesis_fetch;
-pub mod burn_receipts;
 pub mod cancellable_sends;
 pub mod consensus_dispatch;
 pub mod contracts;
-pub mod cosigner_cancel;
-pub mod deposit_filter;
-pub mod drops;
+pub mod custody;
 pub mod exchange;
+pub mod executor;
 pub mod extension_rollup;
-pub mod family;
-pub mod fee_market;
-pub mod free_transfers;
 pub mod genesis_unlock;
-pub mod guardian;
-pub mod held_payments;
 pub mod hygiene;
 pub mod inheritance;
-pub mod oracle_feeds;
+pub mod onboarding;
 pub mod polls;
 pub mod pq_pool;
 pub mod restricted_keys;
 pub mod stealth_store;
 pub mod vault;
 
+// Backwards-compatible module namespace re-exports preserved for `xcr-node`, `xcr-sim`,
+// `xcr-testnet`, and `xcr-claims` while shallow pass-through files stay consolidated into
+// `onboarding`, `custody`, `polls`, and `amm_pools`.
+pub use amm_pools::{fee_market, oracle_feeds};
+pub use custody::{cosigner_cancel, family, guardian};
+pub use onboarding::{burn_receipts, drops, free_transfers, held_payments};
+pub use polls::deposit_filter;
+
+pub use exchange::{
+    SignedBatchAuctionOrder, batch_auction_order_digest, execute_signed_batch_auction_clear,
+};
+pub use executor::{
+    ExecutedRpcOutcome, LedgerExecutor, RpcExecutionEnv, agent_quota_policy_epoch_salt,
+    batch_auction_commit_id, batch_auction_reveal_nullifier, decode_archive_inclusion_proof,
+    decode_batch_auction_order, decode_da_2d_cell_samples, decode_multisig_escape_shares,
+    decode_salted_agent_quota_policy, decode_signed_batch_auction_order,
+    encode_archive_inclusion_proof, encode_da_2d_cell_samples, encode_multisig_escape_shares,
+    encode_salted_agent_quota_policy, encode_signed_batch_auction_order,
+    execute_claim_htlc_btc_spv, execute_persisted_agent_quota_spend_rpc,
+    execute_revive_archived_account, execute_upsert_agent_quota_policy,
+    execute_upsert_agent_quota_policy_at_epoch, is_stage2_rpc_request,
+};
 pub use held_payments::refund_expired_held_payments;
+pub use hygiene::{
+    ConsensusExcludedAccounts, PostSealHygieneConfig, PostSealHygieneReport,
+    archive_dormant_root_only_batches, archive_dormant_root_only_consensus,
+    has_eligible_retired_pool_eras, run_post_seal_hygiene, run_post_seal_hygiene_consensus,
+    tidy_ledger_after_seal_consensus_only,
+};
 #[cfg(test)]
 pub use polls::execute_polls_rpc;
-pub use polls::{execute_polls_rpc_at, execute_polls_rpc_with_rules};
+#[allow(deprecated)]
+pub use polls::execute_polls_rpc_with_rules;
+pub use polls::{
+    execute_holder_consent_rpc, execute_holder_signal_with_snapshot, execute_polls_rpc_at,
+    holder_proposal_id_for_version, is_holder_consent_request,
+};
 pub use stealth_store::{
-    IndexedStealthAnnouncement, MAX_STEALTH_OUTPUTS_SINCE_PER_PAGE, STEALTH_OUTPUTS_FILE,
-    STEALTH_RECORD_BYTES, StealthAnnouncement, StealthAnnouncementLog, StealthOutputsPage,
-    append_stealth_announcement, append_stealth_announcement_nosync,
-    append_stealth_announcements_batch, append_stealth_announcements_batch_nosync,
-    clamp_stealth_outputs_since_max_items, is_valid_stealth_announcement,
-    rewrite_stealth_announcements_durably, stealth_outputs_since, sync_stealth_announcements_file,
+    IndexedStealthAnnouncement, MAX_STEALTH_OUTPUTS_SINCE_PER_PAGE,
+    MAX_STEALTH_SCAN_RECORDS_PER_QUERY, STEALTH_OUTPUTS_FILE, STEALTH_RECORD_BYTES,
+    StealthAnnouncement, StealthAnnouncementLog, StealthOutputsPage, append_stealth_announcement,
+    append_stealth_announcement_nosync, append_stealth_announcements_batch,
+    append_stealth_announcements_batch_nosync, clamp_stealth_outputs_since_max_items,
+    is_valid_stealth_announcement, rewrite_stealth_announcements_durably, stealth_outputs_since,
+    stealth_outputs_since_bounded, stealth_outputs_since_indexed, sync_stealth_announcements_file,
 };
 
 #[cfg(test)]
@@ -92,8 +119,9 @@ use xcr_consensus::{NetworkProfile, ProtocolRules, RuleSchedule};
 use xcr_state::LedgerState;
 use xcr_wal_store::PersistentLedger;
 
-/// [`execute_pools_rpc_with_rules`] under the local devnet's genesis rules, for tests.
+/// [`execute_pools_rpc_at`] under the local devnet's genesis rules, for tests.
 #[cfg(test)]
+#[allow(deprecated)]
 pub fn execute_pools_rpc(
     req: &xcr_p2p::NodeRpcRequest,
     ledger: &mut PersistentLedger,
@@ -108,6 +136,10 @@ pub fn execute_pools_rpc(
     )
 }
 
+#[deprecated(
+    since = "0.5.8",
+    note = "reads wall-clock SystemTime::now(); pass deterministic seal time via execute_pools_rpc_at(..., now_unix) instead (BI-M05)"
+)]
 pub fn execute_pools_rpc_with_rules(
     chain: &xcr_primitives::ChainDomain,
     req: &xcr_p2p::NodeRpcRequest,
@@ -157,8 +189,9 @@ pub(crate) fn is_pools_request(req: &xcr_p2p::NodeRpcRequest) -> bool {
     amm_pools::is_amm_pool_request(req) || oracle_feeds::is_oracle_feed_request(req)
 }
 
-/// [`execute_onboarding_rpc_with_rules`] under the local devnet's genesis rules, for tests.
+/// [`execute_onboarding_rpc_at`] under the local devnet's genesis rules, for tests.
 #[cfg(test)]
+#[allow(deprecated)]
 pub fn execute_onboarding_rpc(
     req: &xcr_p2p::NodeRpcRequest,
     ledger: &mut PersistentLedger,
@@ -173,6 +206,10 @@ pub fn execute_onboarding_rpc(
     )
 }
 
+#[deprecated(
+    since = "0.5.8",
+    note = "reads wall-clock SystemTime::now(); pass deterministic seal time via execute_onboarding_rpc_at(..., now_unix) instead (BI-M05)"
+)]
 pub fn execute_onboarding_rpc_with_rules(
     chain: &xcr_primitives::ChainDomain,
     req: &xcr_p2p::NodeRpcRequest,
@@ -303,20 +340,21 @@ pub fn conserved_bits(ledger: &LedgerState, unsettled_fee_bits: i128) -> Option<
     ledger.conserved_supply_bits_with_unsettled(unsettled_fee_bits)
 }
 
-/// Runs the contract operation `op` atomically inside [`PersistentLedger::execute_atomic_operation`],
-/// enforcing bit-for-bit monetary conservation in **both debug and release builds** (WAL Audit C-5).
+/// Runs the contract operation `op` atomically inside
+/// [`PersistentLedger::execute_atomic_operation_synced`], enforcing bit-for-bit monetary
+/// conservation in **both debug and release builds** (WAL Audit C-5) AND rolling back both
+/// `LedgerState` and `*unsettled_fee_bits` if `sync_data()` (`fsync`) fails (`13 H-05`).
 ///
-/// If `op` fails OR violates [`conserved_bits`] (or overflows `conserved_supply_bits_with_unsettled`),
-/// all staged ledger mutations are rolled back without touching `credit.wal`, `*unsettled_fee_bits`
-/// is restored to its pre-call value, and an explicit [`std::io::ErrorKind::InvalidData`] error is
-/// returned.
+/// If `op` fails, violates [`conserved_bits`] (or overflows `conserved_supply_bits_with_unsettled`),
+/// or encounters a WAL write/fsync failure, all staged ledger mutations are rolled back without
+/// leaving memory/disk split-brain, `*unsettled_fee_bits` is restored to its pre-call value, and
+/// an explicit error is returned.
 pub fn conserving<T>(
     ledger: &mut PersistentLedger,
     unsettled_fee_bits: &mut i128,
     op: impl FnOnce(&mut PersistentLedger, &mut i128) -> std::io::Result<T>,
 ) -> std::io::Result<T> {
     let fees_before = *unsettled_fee_bits;
-    let records_before = ledger.record_count();
     let before = conserved_bits(ledger, fees_before).ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -324,7 +362,11 @@ pub fn conserving<T>(
         )
     })?;
     let mut staged_fees = fees_before;
-    let res = ledger.execute_atomic_operation(|staged| {
+    // Commit and `sync_data()` inside ONE atomic stage boundary (`13 H-05`): if WAL write or
+    // `fsync` fails, `execute_atomic_operation_synced` truncates the WAL and rolls back
+    // `LedgerState` via `LedgerUndoLog` BEFORE returning `Err`, and `*unsettled_fee_bits` is
+    // never updated on error.
+    let res = ledger.execute_atomic_operation_synced(|staged| {
         let out = op(staged, &mut staged_fees)?;
         let after = conserved_bits(staged, staged_fees);
         if after != Some(before) {
@@ -341,12 +383,6 @@ pub fn conserving<T>(
     match res {
         Ok(out) => {
             *unsettled_fee_bits = staged_fees;
-            // Only flush when records actually committed outside a dry-run/outer-staged-op
-            // (`execute_atomic_operation` does not advance `record_count()` while nested inside
-            // `dry_run_operation`, and inside `begin_group()` `unflushed_count` remains 0).
-            if ledger.record_count() > records_before {
-                ledger.flush_wal()?;
-            }
             Ok(out)
         }
         Err(e) => {
@@ -621,3 +657,5 @@ pub(crate) fn test_chain() -> xcr_primitives::ChainDomain {
 mod audit_hardening_tests;
 #[cfg(test)]
 mod cw1_protocol_wiring_tests;
+#[cfg(test)]
+mod executor_stage2_tests;

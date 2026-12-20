@@ -67,8 +67,9 @@ use xcr_wal_store::WalRecord;
 
 pub use xcr_state_transition::script_vaults::covenant_oracle_price_bits;
 
-/// [`execute_contract_rpc_with_rules`] under the local devnet's genesis rules, for tests.
+/// [`execute_contract_rpc_at`] under the local devnet's genesis rules, for tests.
 #[cfg(test)]
+#[allow(deprecated)]
 pub fn execute_contract_rpc(
     req: &NodeRpcRequest,
     ledger: &mut PersistentLedger,
@@ -87,6 +88,10 @@ pub fn execute_contract_rpc(
 
 /// Applies a contract RPC under `rules` (the rules in force at the node's current epoch).
 /// Returns `(response, newly_mutated)`.
+#[deprecated(
+    since = "0.5.8",
+    note = "reads wall-clock SystemTime::now(); pass deterministic seal time via execute_contract_rpc_at(..., now_unix) instead (BI-M05)"
+)]
 pub fn execute_contract_rpc_with_rules(
     chain: &ChainDomain,
     req: &NodeRpcRequest,
@@ -161,9 +166,10 @@ fn execute_contract_rpc_unchecked(
     )
 }
 
-/// Single-path contract dispatch mirroring `xcr_state_transition::tx_driver::execute_contract_op_into_wal`:
-/// evaluates `req` via `xcr_state_transition::execute` and commits any emitted `Vec<WalRecord>`
-/// atomically through `PersistentLedger::append_batch` (`xcr_state::wal_engine::WalEngine`).
+/// Live §3.4 Sans-I/O contract dispatch delegating directly to
+/// [`xcr_state_transition::tx_driver::execute_contract_op_into_wal`] (`BI-H07`): evaluates `req`
+/// via `xcr_state_transition::execute` and commits any emitted `Vec<WalRecord>` atomically through
+/// `PersistentLedger::with_engine_and_sink` (`xcr_state::wal_engine::WalEngine`).
 pub(crate) fn execute_from_state_transition(
     chain: &ChainDomain,
     req: &NodeRpcRequest,
@@ -172,18 +178,88 @@ pub(crate) fn execute_from_state_transition(
     rules: &ProtocolRules,
     now_unix: u64,
 ) -> io::Result<Option<(NodeRpcResponse, bool)>> {
-    let Some(outcome) = xcr_state_transition::execute(
-        chain,
-        req,
-        ledger,
-        &xcr_state_transition::Ctx::new(rules, now_unix),
-    ) else {
-        return Ok(None);
+    // `RB1-CRIT-04`: Promote any cold-evicted accounts referenced by `req` BEFORE calling
+    // `execute_contract_op_into_wal`, which evaluates `xcr_state_transition::execute` directly
+    // against `engine.state().accounts` bypassing `PersistentLedger::append_batch`.
+    let promoted = crate::executor::promote_cold_accounts_for_rpc(chain, ledger, req)?;
+    let ctx = xcr_state_transition::Ctx::new(rules, now_unix);
+    let sync_now = !ledger.engine().has_open_stage() && !ledger.engine().has_open_group();
+    let executed = match ledger.with_engine_and_sink(|engine, sink| {
+        xcr_state_transition::tx_driver::execute_contract_op_into_wal(
+            engine, sink, chain, req, &ctx, sync_now,
+        )
+    }) {
+        Ok(executed) => executed,
+        Err(xcr_state_transition::tx_driver::ContractOpExecError::UnhandledRequest) => {
+            return Ok(None);
+        }
+        Err(xcr_state_transition::tx_driver::ContractOpExecError::Wal(err)) => {
+            let off_seal_hint = match req {
+                NodeRpcRequest::FreeDailyTransfer {
+                    sender, utc_day, ..
+                } => ledger.seal_clock.and_then(|c| {
+                    (*utc_day != c.day).then_some(xcr_wal_store::FreeTransferOffSealDay {
+                        sender: *sender,
+                        day: *utc_day,
+                        seal_day: c.day,
+                    })
+                }),
+                _ => None,
+            };
+            return Err(ledger.map_wal_engine_error_with_hint(err, off_seal_hint));
+        }
     };
-    write_outcome(ledger, unsettled_fee_bits, outcome).map(Some)
+    // If any promoted cold account was removed from hot RAM (e.g. archived) by this op while no
+    // outer stage/group is open, tombstone it in `DiskStateStore` so it can never resurrect.
+    if executed.mutated
+        && !promoted.is_empty()
+        && !ledger.engine().has_open_stage()
+        && !ledger.engine().has_open_group()
+    {
+        let removed: Vec<xcr_primitives::Address> = promoted
+            .into_iter()
+            .filter(|addr| !ledger.accounts.contains_key(addr))
+            .collect();
+        if !removed.is_empty() {
+            let _ = ledger.tombstone_cold_accounts(&removed)?;
+        }
+    }
+    let mut next_fees = *unsettled_fee_bits;
+    for split in &executed.fees {
+        crate::try_add_unsettled_fee(&mut next_fees, split)?;
+    }
+    *unsettled_fee_bits = next_fees;
+    Ok(Some((
+        clamp_wire_response(executed.response),
+        executed.mutated,
+    )))
 }
 
-mod cheques;
+/// Live §3.4 Sans-I/O contract dispatch delegating directly to
+/// [`xcr_state_transition::tx_driver::execute_contract_op_into_wal`] (`BI-H07`), wrapped in
+/// release-enforced bit-for-bit monetary conservation and post-commit state-root refresh.
+pub(crate) fn execute_contract_op_conserving(
+    chain: &ChainDomain,
+    req: &NodeRpcRequest,
+    ledger: &mut PersistentLedger,
+    unsettled_fee_bits: &mut i128,
+    rules: &ProtocolRules,
+    now_unix: u64,
+) -> io::Result<(NodeRpcResponse, bool)> {
+    let (mut resp, mutated) =
+        crate::conserving(ledger, unsettled_fee_bits, |ledger, unsettled_fee_bits| {
+            execute_from_state_transition(chain, req, ledger, unsettled_fee_bits, rules, now_unix)?
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "request not handled by execute_contract_op_into_wal",
+                    )
+                })
+        })?;
+    crate::refresh_receipt_state_root(&mut resp, mutated, ledger);
+    Ok((resp, mutated))
+}
+
 pub mod swaps;
 
 pub use xcr_state_transition::session_keys::limited_key_states;
@@ -201,6 +277,16 @@ pub fn execute_spend_script_vault_with_oracle_price(
     rules: &ProtocolRules,
     now_unix: u64,
 ) -> io::Result<(NodeRpcResponse, bool)> {
+    if oracle_price_override.is_none() && matches!(req, NodeRpcRequest::SpendScriptVault { .. }) {
+        return execute_contract_op_conserving(
+            chain,
+            req,
+            ledger,
+            unsettled_fee_bits,
+            rules,
+            now_unix,
+        );
+    }
     let (mut resp, mutated) =
         crate::conserving(ledger, unsettled_fee_bits, |ledger, unsettled_fee_bits| {
             let ctx = xcr_state_transition::Ctx::new(rules, now_unix);
@@ -211,7 +297,7 @@ pub fn execute_spend_script_vault_with_oracle_price(
                 &ctx,
                 oracle_price_override,
             );
-            write_outcome(ledger, unsettled_fee_bits, outcome)
+            commit_outcome_into_wal(ledger, unsettled_fee_bits, outcome)
         })?;
     crate::refresh_receipt_state_root(&mut resp, mutated, ledger);
     Ok((resp, mutated))
@@ -241,7 +327,7 @@ pub fn execute_dtn_offline_voucher(
                 ledger,
                 &ctx,
             );
-            write_outcome(ledger, unsettled_fee_bits, outcome)
+            commit_outcome_into_wal(ledger, unsettled_fee_bits, outcome)
         })?;
     crate::refresh_receipt_state_root(&mut resp, mutated, ledger);
     Ok((resp, mutated))
@@ -293,12 +379,16 @@ pub(crate) fn clamp_wire_response(resp: NodeRpcResponse) -> NodeRpcResponse {
     }
 }
 
-/// Carries out what a sealed operation decided, matching the indivisible batch semantics of
-/// `xcr_state_transition::tx_driver::execute_contract_op_into_wal`: commits all `change.records`
-/// atomically via `PersistentLedger::append_batch` (`xcr_state::wal_engine::WalEngine`), updates
-/// `unsettled_fee_bits` only after the WAL batch succeeds, and replies with the post-commit state
-/// root. Returns `(response, newly_mutated)`.
-pub(crate) fn write_outcome(
+/// Single canonical WAL commit helper for extra-parameterized [`xcr_state_transition::Outcome`]
+/// transitions whose parameters extend beyond `xcr_state_transition::execute` (`epoch`, `network`,
+/// `ConsensusTx`, `MultidimensionalFeeMarket`, `PoolCurve`, etc.).
+///
+/// Mirrors [`xcr_state_transition::tx_driver::execute_contract_op_into_wal`] identically:
+/// validates `unsettled_fee_bits` bounds first, commits all `change.records` indivisibly through
+/// `PersistentLedger::append_batch` (`xcr_state::wal_engine::WalEngine::validate_and_append_batch`),
+/// updates `unsettled_fee_bits` only after the WAL batch succeeds, and replies with the
+/// post-commit state root. Returns `(response, newly_mutated)`.
+pub(crate) fn commit_outcome_into_wal(
     ledger: &mut PersistentLedger,
     unsettled_fee_bits: &mut i128,
     outcome: xcr_state_transition::Outcome,

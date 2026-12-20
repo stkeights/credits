@@ -40,14 +40,115 @@
 //! - `[CUSTODY-STORAGE-FROZEN]`: On-disk `credit.wal` frame header, checksum, and torn-write
 //!   layout must stay backwards-readable so existing node logs replay cleanly across upgrades.
 
-use std::io;
-use std::io::{Read, Write};
+use std::convert::Infallible;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::Path;
 
 use crate::wal_record::WalRecord;
 use xcr_state::disk_formats::{DiskFormatError, encode_wal_record_frame_into};
+use xcr_state::{WalFrameStreamVerifier, WalStreamError, WalStreamSummary};
 
 pub use xcr_state::wal_header::*;
+
+/// Fixed streaming read buffer size (`64 KiB`) used by [`verify_wal_file_streaming`] so
+/// verifying multi-GB `XCRWAL02` files uses strictly `O(1)` RAM.
+const WAL_STREAM_VERIFY_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Opens `path` read-only without following symbolic links or Windows reparse points, refusing
+/// non-regular files and Unix TOCTOU symlink swaps.
+fn open_wal_read_nofollow(path: &Path) -> io::Result<File> {
+    let pre_meta = fs::symlink_metadata(path)?;
+    if pre_meta.file_type().is_symlink() || !pre_meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to verify WAL through symbolic link or non-regular file {}",
+                path.display()
+            ),
+        ));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut flags = 0i32;
+        if let Some(nofollow) = xcr_secrets::owner_only::unix_o_nofollow() {
+            flags |= nofollow;
+        }
+        if let Some(nonblock) = xcr_secrets::owner_only::unix_o_nonblock() {
+            flags |= nonblock;
+        }
+        if flags != 0 {
+            opts.custom_flags(flags);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT (0x0020_0000): refuse following symlinks/junctions.
+        opts.custom_flags(0x0020_0000);
+    }
+    let file = opts.open(path)?;
+    let opened = file.metadata()?;
+    if !opened.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("WAL path {} is not a regular file", path.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let seen = fs::symlink_metadata(path)?;
+        if seen.file_type().is_symlink() || (opened.dev(), opened.ino()) != (seen.dev(), seen.ino())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "WAL path {} changed or became a symlink while opening",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    Ok(file)
+}
+
+fn map_wal_stream_error(path: &Path, err: WalStreamError<Infallible>) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("WAL {}: {err}", path.display()),
+    )
+}
+
+/// Streams and cryptographically verifies an `XCRWAL02` file from byte 0 to EOF in fixed
+/// `64 KiB` chunks through [`xcr_state::WalFrameStreamVerifier`] (`O(1)` memory, zero full-file
+/// RAM load).
+///
+/// Refuses symbolic links / non-regular files, invalid headers, torn trailing frames, sequence
+/// gaps, retired or unknown tags, undecodable payloads, and mid-file MAC/length corruption.
+pub fn verify_wal_file_streaming(path: &Path) -> io::Result<WalStreamSummary> {
+    let mut file = open_wal_read_nofollow(path)?;
+    let mut verifier = WalFrameStreamVerifier::new();
+    let mut chunk = vec![0u8; WAL_STREAM_VERIFY_CHUNK_BYTES];
+    loop {
+        match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                verifier
+                    .feed::<Infallible>(&chunk[..n], |_offset, _seq, _tag, _rec| Ok(()))
+                    .map_err(|err| map_wal_stream_error(path, err))?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    verifier
+        .finish::<Infallible>()
+        .map_err(|err| map_wal_stream_error(path, err))
+}
 
 pub(crate) fn read_exact_or_torn(reader: &mut impl Read, mut dst: &mut [u8]) -> io::Result<bool> {
     while !dst.is_empty() {
@@ -125,5 +226,126 @@ impl WalFrame for WalRecord {
             ),
             DiskFormatError::InvalidData(why) => io::Error::new(io::ErrorKind::InvalidData, why),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ledger::PersistentLedger;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use xcr_crypto::{Keypair, SignatureScheme};
+    use xcr_primitives::{AccountState, Amount, EpochId};
+
+    static DIR_COUNTER: AtomicUsize = AtomicUsize::new(1);
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let n = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let p = std::env::temp_dir().join(format!(
+                "xcr_wal_stream_verify_{tag}_{}_{n}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn verify_wal_file_streaming_accepts_clean_multi_chunk_wal_and_rejects_torn_and_mid_file_damage()
+     {
+        let dir = TempDir::new("stream");
+        let wal = dir.0.join("credit.wal");
+
+        // 1. Clean empty WAL (header only) verifies with 0 records and valid_end_offset == 8.
+        {
+            let _ledger = PersistentLedger::open(&wal).unwrap();
+        }
+        let empty = verify_wal_file_streaming(&wal).unwrap();
+        assert_eq!(empty.verified_records, 0);
+        assert_eq!(empty.valid_end_offset, 8);
+        assert_eq!(empty.next_seq, 1);
+
+        // 2. Write enough records to exceed 2× `WAL_STREAM_VERIFY_CHUNK_BYTES` (> 128 KiB) so
+        //    frames straddle chunk boundaries!
+        let expected_records = {
+            let mut ledger = PersistentLedger::open(&wal).unwrap();
+            for i in 0..800u32 {
+                let mut seed = [0u8; 32];
+                seed[..4].copy_from_slice(&i.to_le_bytes());
+                let kp = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, seed);
+                ledger
+                    .append_nosync(WalRecord::UpsertAccount {
+                        address: kp.address(),
+                        public_key: kp.public_key(),
+                        state: AccountState::new(
+                            Amount::from_bits(u128::from(i) + 1),
+                            Amount::ZERO,
+                        ),
+                    })
+                    .unwrap();
+            }
+            ledger
+                .append(WalRecord::OpenSeal {
+                    epoch: EpochId(1),
+                    time_unix: 1_798_761_660,
+                })
+                .unwrap();
+            ledger.record_count() - 1
+        };
+        let clean_bytes = fs::read(&wal).unwrap();
+        assert!(
+            clean_bytes.len() > WAL_STREAM_VERIFY_CHUNK_BYTES,
+            "expected multi-chunk WAL (> 64 KiB), got {} bytes",
+            clean_bytes.len()
+        );
+        let summary = verify_wal_file_streaming(&wal).unwrap();
+        assert_eq!(summary.verified_records, expected_records);
+        assert_eq!(summary.valid_end_offset, clean_bytes.len() as u64);
+        assert_eq!(summary.next_seq, expected_records + 1);
+
+        // 3. Torn trailing frame (truncated last 5 bytes) MUST fail closed (`InvalidData`).
+        let torn_path = dir.0.join("torn.wal");
+        fs::write(&torn_path, &clean_bytes[..clean_bytes.len() - 5]).unwrap();
+        let torn_err = verify_wal_file_streaming(&torn_path).unwrap_err();
+        assert_eq!(torn_err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            torn_err.to_string().contains("torn trailing"),
+            "unexpected torn error: {torn_err}"
+        );
+
+        // 4. Mid-file corruption (1-bit flip inside record #10) MUST fail closed (`InvalidData`).
+        let mid_bad_path = dir.0.join("mid_bad.wal");
+        let mut mid_bad = clean_bytes.clone();
+        mid_bad[500] ^= 0x01;
+        fs::write(&mid_bad_path, &mid_bad).unwrap();
+        let mid_err = verify_wal_file_streaming(&mid_bad_path).unwrap_err();
+        assert_eq!(mid_err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            mid_err.to_string().contains("checksum mismatch")
+                || mid_err.to_string().contains("payload")
+                || mid_err.to_string().contains("sequence"),
+            "unexpected mid-file error: {mid_err}"
+        );
+
+        // 5. Invalid header magic MUST fail closed.
+        let bad_magic_path = dir.0.join("bad_magic.wal");
+        let mut bad_magic = clean_bytes;
+        bad_magic[0] ^= 0xFF;
+        fs::write(&bad_magic_path, &bad_magic).unwrap();
+        let magic_err = verify_wal_file_streaming(&bad_magic_path).unwrap_err();
+        assert_eq!(magic_err.kind(), io::ErrorKind::InvalidData);
+
+        // 6. Directory (non-regular file) MUST be rejected with InvalidInput.
+        let dir_err = verify_wal_file_streaming(&dir.0).unwrap_err();
+        assert_eq!(dir_err.kind(), io::ErrorKind::InvalidInput);
     }
 }

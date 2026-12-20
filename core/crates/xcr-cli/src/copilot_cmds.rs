@@ -528,8 +528,12 @@ pub(crate) fn cmd_copilot_status(opts: &CliOpts) {
         let (unlocked, _) = open(opts);
         unlocked.account_address(opts.wallet_path.path())
     } else {
-        xcr_cli::cli_resolve_account_address(to, opts.node_addr)
-            .unwrap_or_else(|e| fail(&format!("copilot-status: {e}")))
+        xcr_cli::cli_resolve_account_address_for_wallet(
+            Some(opts.wallet_path.path()),
+            to,
+            opts.node_addr,
+        )
+        .unwrap_or_else(|e| fail(&format!("copilot-status: {e}")))
     };
     match copilot_status(&owner, opts.node_addr) {
         Ok(status) => {
@@ -559,8 +563,12 @@ pub(crate) fn cmd_copilot_cancel(opts: &CliOpts) {
             )
         })
     } else {
-        xcr_cli::cli_resolve_account_address(to, opts.node_addr)
-            .unwrap_or_else(|e| fail(&format!("copilot-cancel: {e}")))
+        xcr_cli::cli_resolve_account_address_for_wallet(
+            Some(opts.wallet_path.path()),
+            to,
+            opts.node_addr,
+        )
+        .unwrap_or_else(|e| fail(&format!("copilot-cancel: {e}")))
     };
     match copilot_cancel(seed, &send_id, &sender, opts.node_addr) {
         Ok(message) => println!("Cancelled      : {}", clean_term(&message)),

@@ -78,12 +78,16 @@
 //! keeps. Reading files aside, it touches nothing outside its arguments; sending, scanning and
 //! cancelling live in `xcr_wallet::co_pilot`.
 
+#[cfg(test)]
 use std::fs;
 use std::io;
 use std::path::Path;
 
 use xcr_consensus::{CancelWindowRules, NetworkProfile};
-use xcr_crypto::{PublicKey, SignatureScheme, ct_eq_slice, domain_hash, os_random_fill};
+use xcr_crypto::custody_codecs::{
+    derive_copilot_undo_token, open_copilot_book_envelope, seal_copilot_book_v2,
+};
+use xcr_crypto::{PublicKey, SignatureScheme, ct_eq_slice};
 use xcr_primitives::{Address, Amount, Hash32};
 
 use crate::address_check::{KnownRecipient, RecipientCheck, canonical_address, check_recipient};

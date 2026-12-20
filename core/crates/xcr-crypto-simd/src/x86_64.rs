@@ -40,16 +40,17 @@
 
 use core::arch::x86_64::{
     __m128i, __m256i, _mm_add_epi32, _mm_alignr_epi8, _mm_blend_epi16, _mm_loadu_si128,
-    _mm_or_si128, _mm_set_epi64x, _mm_set1_epi32, _mm_setr_epi32, _mm_sha256msg1_epu32,
-    _mm_sha256msg2_epu32, _mm_sha256rnds2_epu32, _mm_shuffle_epi8, _mm_shuffle_epi32,
-    _mm_slli_epi32, _mm_srli_epi32, _mm_storeu_si128, _mm_unpackhi_epi32, _mm_unpackhi_epi64,
-    _mm_unpacklo_epi32, _mm_unpacklo_epi64, _mm_xor_si128, _mm256_add_epi32, _mm256_andnot_si256,
-    _mm256_castsi256_si128, _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_or_si256,
-    _mm256_set1_epi32, _mm256_setr_epi8, _mm256_setr_epi32, _mm256_setr_epi64x,
-    _mm256_shuffle_epi8, _mm256_slli_epi32, _mm256_srli_epi32, _mm256_storeu_si256,
-    _mm256_unpackhi_epi32, _mm256_unpackhi_epi64, _mm256_unpacklo_epi32, _mm256_unpacklo_epi64,
-    _mm256_xor_si256,
+    _mm_or_si128, _mm_set_epi64x, _mm_set1_epi32, _mm_setr_epi32, _mm_setzero_si128,
+    _mm_sha256msg1_epu32, _mm_sha256msg2_epu32, _mm_sha256rnds2_epu32, _mm_shuffle_epi8,
+    _mm_shuffle_epi32, _mm_slli_epi32, _mm_srli_epi32, _mm_storeu_si128, _mm_unpackhi_epi32,
+    _mm_unpackhi_epi64, _mm_unpacklo_epi32, _mm_unpacklo_epi64, _mm_xor_si128, _mm256_add_epi32,
+    _mm256_andnot_si256, _mm256_castsi256_si128, _mm256_extracti128_si256, _mm256_loadu_si256,
+    _mm256_or_si256, _mm256_set1_epi32, _mm256_setr_epi8, _mm256_setr_epi32, _mm256_setr_epi64x,
+    _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_slli_epi32, _mm256_srli_epi32,
+    _mm256_storeu_si256, _mm256_unpackhi_epi32, _mm256_unpackhi_epi64, _mm256_unpacklo_epi32,
+    _mm256_unpacklo_epi64, _mm256_xor_si256,
 };
+use core::sync::atomic::{Ordering, compiler_fence};
 
 use xcr_crypto::backend::{CryptoBackend, ScalarBackend};
 use xcr_crypto::zeroize::{zeroize_bytes, zeroize_slice};
@@ -100,11 +101,32 @@ fn parse_key_nonce(key: &[u8; 32], nonce: &[u8; 12]) -> ([u32; 8], [u32; 3]) {
 }
 
 #[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn zeroize_m256i_slice(slice: &mut [__m256i]) {
+    let zero = _mm256_setzero_si256();
+    for slot in slice.iter_mut() {
+        // SAFETY: `slot` is a valid, aligned, mutable reference to `__m256i`.
+        unsafe { core::ptr::write_volatile(slot, zero) };
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+#[inline]
 #[target_feature(enable = "sse2")]
-fn xor_store_16(dst: &mut [u8], keystream: __m128i) {
-    debug_assert!(dst.len() >= 16);
+unsafe fn zeroize_m128i_slice(slice: &mut [__m128i]) {
+    let zero = _mm_setzero_si128();
+    for slot in slice.iter_mut() {
+        // SAFETY: `slot` is a valid, aligned, mutable reference to `__m128i`.
+        unsafe { core::ptr::write_volatile(slot, zero) };
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+#[inline]
+#[target_feature(enable = "sse2")]
+fn xor_store_16(dst: &mut [u8; 16], keystream: __m128i) {
     let ptr = dst.as_mut_ptr().cast::<__m128i>();
-    // SAFETY: `dst` has at least 16 valid bytes; unaligned load/store require no alignment.
+    // SAFETY: `dst` is exactly 16 valid bytes; unaligned load/store require no alignment.
     let plain = unsafe { _mm_loadu_si128(ptr) };
     let out = _mm_xor_si128(plain, keystream);
     // SAFETY: `ptr` points to 16 writable bytes within `dst`.
@@ -118,6 +140,13 @@ unsafe fn chacha20_xor_avx2_inner(
     nonce: &[u8; 12],
     data: &mut [u8],
 ) {
+    // Short-circuit before expanding 512 bytes of key material onto the stack for small buffers.
+    if data.len() < 512 {
+        // SAFETY: SSE2 is a prerequisite of AVX2 and baseline on `x86_64`.
+        unsafe { chacha20_xor_sse2_inner(key, counter, nonce, data) };
+        return;
+    }
+
     let (mut k, mut n) = parse_key_nonce(key, nonce);
 
     let rot16 = _mm256_setr_epi8(
@@ -166,10 +195,12 @@ unsafe fn chacha20_xor_avx2_inner(
         }};
     }
 
+    let mut x = [_mm256_setzero_si256(); 16];
+    let mut s = [_mm256_setzero_si256(); 4];
     let (chunks, rest) = data.as_chunks_mut::<512>();
     for chunk in chunks {
         init[12] = _mm256_add_epi32(_mm256_set1_epi32(counter as i32), lane_offsets);
-        let mut x = init;
+        x = init;
 
         for _ in 0..10 {
             qr!(x, 0, 4, 8, 12);
@@ -187,6 +218,7 @@ unsafe fn chacha20_xor_avx2_inner(
         }
 
         // Transpose each group of 4 words across the 8 blocks and XOR directly into `chunk`.
+        let lanes = chunk.as_chunks_mut::<16>().0;
         for g in 0..4 {
             let r0 = x[4 * g];
             let r1 = x[4 * g + 1];
@@ -198,17 +230,17 @@ unsafe fn chacha20_xor_avx2_inner(
             let t2 = _mm256_unpacklo_epi32(r2, r3);
             let t3 = _mm256_unpackhi_epi32(r2, r3);
 
-            let s = [
+            s = [
                 _mm256_unpacklo_epi64(t0, t2),
                 _mm256_unpackhi_epi64(t0, t2),
                 _mm256_unpacklo_epi64(t1, t3),
                 _mm256_unpackhi_epi64(t1, t3),
             ];
 
-            for (b, vec) in s.into_iter().enumerate() {
-                xor_store_16(&mut chunk[b * 64 + g * 16..], _mm256_castsi256_si128(vec));
+            for (b, &vec) in s.iter().enumerate() {
+                xor_store_16(&mut lanes[b * 4 + g], _mm256_castsi256_si128(vec));
                 xor_store_16(
-                    &mut chunk[(b + 4) * 64 + g * 16..],
+                    &mut lanes[(b + 4) * 4 + g],
                     _mm256_extracti128_si256::<1>(vec),
                 );
             }
@@ -217,6 +249,14 @@ unsafe fn chacha20_xor_avx2_inner(
         // Safe against overflow: `check_chacha20_counter` verified total blocks fit in `u32`,
         // so wrapping can only happen when `rest` is empty after this chunk.
         counter = counter.wrapping_add(8);
+    }
+
+    // Wipe stack-spilled key (`init`) and keystream (`x`, `s`) arrays before returning (`14 M-02`).
+    // SAFETY: AVX2 is enabled on the enclosing function.
+    unsafe {
+        zeroize_m256i_slice(&mut s);
+        zeroize_m256i_slice(&mut x);
+        zeroize_m256i_slice(&mut init);
     }
 
     if !rest.is_empty() {
@@ -232,6 +272,12 @@ unsafe fn chacha20_xor_sse2_inner(
     nonce: &[u8; 12],
     data: &mut [u8],
 ) {
+    // Short-circuit before expanding 256 bytes of key material onto the stack for small buffers.
+    if data.len() < 256 {
+        ScalarBackend.chacha20_xor(key, counter, nonce, data);
+        return;
+    }
+
     let (mut k, mut n) = parse_key_nonce(key, nonce);
     let lane_offsets = _mm_setr_epi32(0, 1, 2, 3);
 
@@ -273,10 +319,12 @@ unsafe fn chacha20_xor_sse2_inner(
         }};
     }
 
+    let mut x = [_mm_setzero_si128(); 16];
+    let mut s = [_mm_setzero_si128(); 4];
     let (chunks, rest) = data.as_chunks_mut::<256>();
     for chunk in chunks {
         init[12] = _mm_add_epi32(_mm_set1_epi32(counter as i32), lane_offsets);
-        let mut x = init;
+        x = init;
 
         for _ in 0..10 {
             qr!(x, 0, 4, 8, 12);
@@ -293,6 +341,7 @@ unsafe fn chacha20_xor_sse2_inner(
             x[i] = _mm_add_epi32(x[i], init[i]);
         }
 
+        let lanes = chunk.as_chunks_mut::<16>().0;
         for g in 0..4 {
             let r0 = x[4 * g];
             let r1 = x[4 * g + 1];
@@ -304,19 +353,27 @@ unsafe fn chacha20_xor_sse2_inner(
             let t2 = _mm_unpacklo_epi32(r2, r3);
             let t3 = _mm_unpackhi_epi32(r2, r3);
 
-            let s = [
+            s = [
                 _mm_unpacklo_epi64(t0, t2),
                 _mm_unpackhi_epi64(t0, t2),
                 _mm_unpacklo_epi64(t1, t3),
                 _mm_unpackhi_epi64(t1, t3),
             ];
 
-            for (b, vec) in s.into_iter().enumerate() {
-                xor_store_16(&mut chunk[b * 64 + g * 16..], vec);
+            for (b, &vec) in s.iter().enumerate() {
+                xor_store_16(&mut lanes[b * 4 + g], vec);
             }
         }
 
         counter = counter.wrapping_add(4);
+    }
+
+    // Wipe stack-spilled key (`init`) and keystream (`x`, `s`) arrays before returning (`14 M-02`).
+    // SAFETY: SSE2 is enabled on the enclosing function.
+    unsafe {
+        zeroize_m128i_slice(&mut s);
+        zeroize_m128i_slice(&mut x);
+        zeroize_m128i_slice(&mut init);
     }
 
     if !rest.is_empty() {
@@ -451,10 +508,12 @@ unsafe fn sha256_shani_inner(data: &[u8]) -> [u8; 32] {
 
 #[inline]
 #[target_feature(enable = "sha,sse4.1,ssse3")]
-fn load_k4(offset: usize) -> __m128i {
-    debug_assert!(offset + 4 <= SHA256_K.len());
-    // SAFETY: `SHA256_K` has 64 `u32` elements and `offset + 4 <= 64`.
-    unsafe { _mm_loadu_si128(SHA256_K.as_ptr().add(offset).cast()) }
+fn load_k4<const OFFSET: usize>() -> __m128i {
+    const {
+        assert!(OFFSET + 4 <= SHA256_K.len());
+    }
+    // SAFETY: `SHA256_K` has 64 `u32` elements and `OFFSET + 4 <= 64` is verified at compile time.
+    unsafe { _mm_loadu_si128(SHA256_K.as_ptr().add(OFFSET).cast()) }
 }
 
 #[target_feature(enable = "sha,sse4.1,ssse3")]
@@ -485,7 +544,7 @@ unsafe fn sha256_compress_shani(state: &mut [u32; 8], block: &[u8; 64]) {
 
     macro_rules! rounds4 {
         ($msg_vec:expr, $k_off:expr) => {{
-            let mut msg = _mm_add_epi32($msg_vec, load_k4($k_off));
+            let mut msg = _mm_add_epi32($msg_vec, load_k4::<$k_off>());
             state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
             msg = _mm_shuffle_epi32::<0x0E>(msg);
             state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
@@ -615,6 +674,8 @@ unsafe fn load4_u64(ptr: *const u64) -> __m256i {
 
 #[target_feature(enable = "avx2")]
 unsafe fn keccak_f1600_avx2_inner(a: &mut [u64; 25]) {
+    let mut c = [0u64; 4];
+    let mut rows = [_mm256_setzero_si256(); 5];
     for rc in KECCAK_RC {
         // θ: vectorize columns 0..4 across the 5 rows; keep column 4 scalar.
         let base_ptr = a.as_ptr();
@@ -629,7 +690,6 @@ unsafe fn keccak_f1600_avx2_inner(a: &mut [u64; 25]) {
             _mm256_xor_si256(_mm256_xor_si256(r0, r1), _mm256_xor_si256(r2, r3)),
             r4,
         );
-        let mut c = [0u64; 4];
         // SAFETY: `c` is a 32-byte stack array.
         unsafe { _mm256_storeu_si256(c.as_mut_ptr().cast(), c_vec) };
         let c4 = a[4] ^ a[9] ^ a[14] ^ a[19] ^ a[24];
@@ -642,8 +702,8 @@ unsafe fn keccak_f1600_avx2_inner(a: &mut [u64; 25]) {
         );
         let d4 = c[3] ^ c[0].rotate_left(1);
 
-        let rows = [r0, r1, r2, r3, r4];
-        for (y, row) in rows.into_iter().enumerate() {
+        rows = [r0, r1, r2, r3, r4];
+        for (y, &row) in rows.iter().enumerate() {
             let off = y * 5;
             // SAFETY: `off + 4 <= 24 < 25`.
             unsafe {
@@ -684,4 +744,7 @@ unsafe fn keccak_f1600_avx2_inner(a: &mut [u64; 25]) {
         // ι
         a[0] ^= rc;
     }
+    zeroize_slice(&mut c);
+    // SAFETY: AVX2 is enabled on the enclosing function.
+    unsafe { zeroize_m256i_slice(&mut rows) };
 }

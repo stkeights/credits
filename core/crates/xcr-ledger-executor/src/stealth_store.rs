@@ -49,7 +49,10 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-use xcr_crypto::STEALTH_KEM_CT_BYTES;
+use xcr_crypto::custody_codecs::{
+    STEALTH_OUTPUT_V2_RECORD_BYTES, decode_stealth_output_v2_record,
+    encode_stealth_output_v2_record_into,
+};
 pub use xcr_crypto::is_valid_stealth_announcement;
 use xcr_primitives::Address;
 pub use xcr_wire_protocol::rpc::{
@@ -59,16 +62,22 @@ pub use xcr_wire_protocol::rpc::{
 /// A stealth output announcement: `(ephemeral_pub, view_tag, kem_ciphertext)`.
 pub type StealthAnnouncement = ([u8; 32], u8, Vec<u8>);
 
-/// On-disk announcement record: `one_time_address (32) || ephemeral_pub (32) || view_tag (1) ||
-/// ML-KEM-768 ciphertext (1,088)`.
-pub const STEALTH_RECORD_BYTES: usize = 65 + STEALTH_KEM_CT_BYTES;
+/// On-disk announcement record (`1,153` bytes, delegated to `xcr-crypto`):
+/// `one_time_address (32) || ephemeral_pub (32) || view_tag (1) || ML-KEM-768 ciphertext (1,088)`.
+pub const STEALTH_RECORD_BYTES: usize = STEALTH_OUTPUT_V2_RECORD_BYTES;
 
 /// Hybrid stealth announcements. Earlier builds wrote a shorter record to a different file.
 pub const STEALTH_OUTPUTS_FILE: &str = "stealth_outputs_v2.bin";
 
 /// Number of fixed-size stealth records buffered per streaming disk read in
-/// [`stealth_outputs_since`].
+/// [`stealth_outputs_since_bounded`].
 const DISK_SCAN_BATCH_RECORDS: usize = 64;
+
+/// Maximum raw records scanned from disk during a single [`stealth_outputs_since`] RPC call
+/// (`13 H-08` / `NODE-H2`: bounds per-request disk I/O to `<= ~4.5 MiB` even when a client supplies
+/// a rare or absent `view_tag_filter`, returning `has_more = true` with a monotonically advancing
+/// `next_seq` cursor instead of performing an unbounded full-file linear scan).
+pub const MAX_STEALTH_SCAN_RECORDS_PER_QUERY: usize = 4_096;
 
 /// A stealth announcement stamped with its append-only monotonic sequence number `seq`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -97,6 +106,9 @@ pub struct StealthOutputsPage {
 pub struct StealthAnnouncementLog {
     entries: Vec<IndexedStealthAnnouncement>,
     by_view_tag: Box<[Vec<u64>; 256]>,
+    /// Total fixed-size on-disk records already ingested by [`Self::open_from_dir`] /
+    /// [`Self::sync_from_dir`], allowing `O(delta)` incremental tail synchronization.
+    disk_records_scanned: u64,
 }
 
 impl Default for StealthAnnouncementLog {
@@ -116,6 +128,7 @@ impl StealthAnnouncementLog {
         Self {
             entries: Vec::new(),
             by_view_tag,
+            disk_records_scanned: 0,
         }
     }
 
@@ -123,25 +136,55 @@ impl StealthAnnouncementLog {
     /// append order with no `32,768`-entry cap, refusing symlinks.
     pub fn open_from_dir(data_dir: &Path) -> io::Result<Self> {
         let mut log = Self::new();
+        let _ = log.sync_from_dir(data_dir)?;
+        Ok(log)
+    }
+
+    /// Incrementally synchronizes any newly appended records from
+    /// `<data_dir>/stealth_outputs_v2.bin` into this in-memory 256-bucket index (`13 H-08`),
+    /// returning the number of newly indexed valid announcements.
+    ///
+    /// If the backing file was rewritten shorter than `disk_records_scanned`, rebuilds cleanly from
+    /// offset `0`.
+    pub fn sync_from_dir(&mut self, data_dir: &Path) -> io::Result<usize> {
         let Some(mut file) = open_stealth_outputs_for_read(data_dir)? else {
-            return Ok(log);
+            return Ok(0);
         };
         let raw_len = file.metadata()?.len();
-        let clean_records = raw_len / STEALTH_RECORD_BYTES as u64;
+        let rec_len = STEALTH_RECORD_BYTES as u64;
+        let clean_records = raw_len / rec_len;
+        if clean_records < self.disk_records_scanned {
+            *self = Self::new();
+        }
+        if clean_records == self.disk_records_scanned {
+            return Ok(0);
+        }
+        let start_seq = self.disk_records_scanned;
+        let start_offset = start_seq.checked_mul(rec_len).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "stealth log disk cursor overflow",
+            )
+        })?;
+        file.seek(SeekFrom::Start(start_offset))?;
+
         let mut buf = vec![0u8; DISK_SCAN_BATCH_RECORDS * STEALTH_RECORD_BYTES];
-        let mut seq = 0u64;
+        let mut seq = start_seq;
+        let mut added = 0usize;
         while seq < clean_records {
             let want_recs = ((clean_records - seq) as usize).min(DISK_SCAN_BATCH_RECORDS);
             let want_bytes = want_recs * STEALTH_RECORD_BYTES;
             file.read_exact(&mut buf[..want_bytes])?;
             for rec in buf[..want_bytes].as_chunks::<STEALTH_RECORD_BYTES>().0 {
                 if let Some((addr, eph, vt, ct)) = decode_stealth_record(rec) {
-                    log.push_with_seq(seq, addr, eph, vt, ct);
+                    self.push_with_seq(seq, addr, eph, vt, ct);
+                    added += 1;
                 }
                 seq += 1;
             }
         }
-        Ok(log)
+        self.disk_records_scanned = clean_records;
+        Ok(added)
     }
 
     /// Appends one validated announcement and returns its monotonic `seq`, or `None` if invalid.
@@ -190,6 +233,7 @@ impl StealthAnnouncementLog {
         self.entries
             .last()
             .map_or(0, |last| last.seq.saturating_add(1))
+            .max(self.disk_records_scanned)
     }
 
     /// Number of valid announcements stored in this log.
@@ -287,67 +331,15 @@ impl StealthAnnouncementLog {
     }
 }
 
-/// Platform `O_NOFOLLOW` flag on Unix to prevent symlink TOCTOU races without `unsafe`.
-#[cfg(unix)]
-const fn unix_o_nofollow() -> Option<i32> {
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        Some(0x0100)
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(target_arch = "arm", target_arch = "aarch64")
-    ))]
-    {
-        Some(0x10000)
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(target_arch = "powerpc", target_arch = "powerpc64")
-    ))]
-    {
-        Some(0x100000)
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        not(any(
-            target_arch = "arm",
-            target_arch = "aarch64",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        ))
-    ))]
-    {
-        Some(0x20000)
-    }
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-        target_os = "linux",
-        target_os = "android"
-    )))]
-    {
-        None
-    }
-}
-
 #[cfg(windows)]
 const WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
 fn apply_nofollow(opts: &mut OpenOptions) {
+    // Delegate exclusively to canonical `xcr_secrets::owner_only::unix_o_nofollow()` (`C-26a`):
+    // avoids divergent Linux ARM/ARM64 (`O_DIRECT` = 0x10000 vs `O_NOFOLLOW` = 0x8000) and
+    // PowerPC (`__O_SYNC` = 0x100000 vs `O_NOFOLLOW` = 0x8000) bugs.
     #[cfg(unix)]
-    if let Some(nofollow) = unix_o_nofollow() {
+    if let Some(nofollow) = xcr_secrets::owner_only::unix_o_nofollow() {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(nofollow);
     }
@@ -460,33 +452,23 @@ fn encode_stealth_record_into(
     kem_ciphertext: &[u8],
     out: &mut Vec<u8>,
 ) -> io::Result<()> {
-    if !is_valid_stealth_announcement(ephemeral_pub, kem_ciphertext) {
+    if !encode_stealth_output_v2_record_into(
+        one_time_address,
+        ephemeral_pub,
+        view_tag,
+        kem_ciphertext,
+        out,
+    ) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "invalid stealth announcement (non-canonical/low-order X25519 key or bad ML-KEM-768 ciphertext length)",
         ));
     }
-    out.extend_from_slice(one_time_address.as_bytes());
-    out.extend_from_slice(ephemeral_pub);
-    out.push(view_tag);
-    out.extend_from_slice(kem_ciphertext);
     Ok(())
 }
 
 fn decode_stealth_record(rec: &[u8]) -> Option<(Address, [u8; 32], u8, Vec<u8>)> {
-    if rec.len() != STEALTH_RECORD_BYTES {
-        return None;
-    }
-    let mut addr_bytes = [0u8; 32];
-    addr_bytes.copy_from_slice(&rec[..32]);
-    let mut eph = [0u8; 32];
-    eph.copy_from_slice(&rec[32..64]);
-    let vt = rec[64];
-    let ct = &rec[65..];
-    if !is_valid_stealth_announcement(&eph, ct) {
-        return None;
-    }
-    Some((Address::from_bytes(addr_bytes), eph, vt, ct.to_vec()))
+    decode_stealth_output_v2_record(rec)
 }
 
 fn write_batch_internal(
@@ -511,16 +493,16 @@ fn write_batch_internal(
         file.seek(SeekFrom::End(0))?;
     }
     let first_seq = clean_len / rec_len;
-    if let Err(e) = file.write_all(&buf) {
+    let write_res = file
+        .write_all(&buf)
+        .and_then(|()| if sync_now { file.sync_data() } else { Ok(()) });
+    if let Err(e) = write_res {
+        // Roll back unsynced / partial records on either `write_all` or `sync_data` failure
+        // (`13 L-01`) so failed batches never leak uncommitted announcements on disk.
         let _ = file.set_len(clean_len);
         return Err(e);
     }
-    if sync_now {
-        file.sync_data()?;
-        if created {
-            xcr_durable_fs::sync_parent_dir(&data_dir.join(STEALTH_OUTPUTS_FILE))?;
-        }
-    } else if created {
+    if created {
         xcr_durable_fs::sync_parent_dir(&data_dir.join(STEALTH_OUTPUTS_FILE))?;
     }
     Ok(Some(first_seq))
@@ -618,9 +600,22 @@ pub fn rewrite_stealth_announcements_durably(
     xcr_durable_fs::replace_file_durably(&path, &buf)
 }
 
+/// Serves a chronological page from a pre-indexed [`StealthAnnouncementLog`] in `O(log N + page)`
+/// via the 256-bucket `view_tag` secondary index (`13 H-08`).
+pub fn stealth_outputs_since_indexed(
+    log: &StealthAnnouncementLog,
+    from_seq: u64,
+    view_tag_filter: Option<u8>,
+    max_items: u16,
+    is_live: impl FnMut(&Address) -> bool,
+) -> StealthOutputsPage {
+    log.query_since(from_seq, view_tag_filter, max_items, is_live)
+}
+
 /// Streams a chronological page directly from `<data_dir>/stealth_outputs_v2.bin` starting at
 /// `from_seq` (`O(page)` seek via `from_seq * STEALTH_RECORD_BYTES`, with zero `32,768`-output
-/// truncation cap).
+/// truncation cap and a hard per-call scan budget of [`MAX_STEALTH_SCAN_RECORDS_PER_QUERY`]
+/// records to prevent unbounded full-file linear scan DoS, `13 H-08`).
 ///
 /// Serves `NodeRpcRequest::GetStealthOutputsSince` (`tag 246`) ->
 /// `NodeRpcResponse::StealthOutputsSince` (`tag 149`).
@@ -629,6 +624,28 @@ pub fn stealth_outputs_since(
     from_seq: u64,
     view_tag_filter: Option<u8>,
     max_items: u16,
+    is_live: impl FnMut(&Address) -> bool,
+) -> io::Result<StealthOutputsPage> {
+    stealth_outputs_since_bounded(
+        data_dir,
+        from_seq,
+        view_tag_filter,
+        max_items,
+        MAX_STEALTH_SCAN_RECORDS_PER_QUERY,
+        is_live,
+    )
+}
+
+/// Like [`stealth_outputs_since`], enforcing an explicit `max_scan_records` per-call disk scan
+/// budget (`13 H-08`). If the scan budget is exhausted before `total_seq`, returns `has_more = true`
+/// with `next_seq` advanced past every already-inspected record so callers make strict monotonic
+/// progress without skipping any live matching output.
+pub fn stealth_outputs_since_bounded(
+    data_dir: &Path,
+    from_seq: u64,
+    view_tag_filter: Option<u8>,
+    max_items: u16,
+    max_scan_records: usize,
     mut is_live: impl FnMut(&Address) -> bool,
 ) -> io::Result<StealthOutputsPage> {
     let Some(mut file) = open_stealth_outputs_for_read(data_dir)? else {
@@ -659,19 +676,30 @@ pub fn stealth_outputs_since(
     })?;
     file.seek(SeekFrom::Start(start_offset))?;
 
+    let scan_budget = max_scan_records.max(1);
     let mut items = Vec::with_capacity(limit);
     let mut next_seq = from_seq;
     let mut has_more = false;
     let mut buf = vec![0u8; DISK_SCAN_BATCH_RECORDS * STEALTH_RECORD_BYTES];
     let mut seq = from_seq;
+    let mut scanned = 0usize;
 
     'scan: while seq < total_seq {
-        let want_recs = ((total_seq - seq) as usize).min(DISK_SCAN_BATCH_RECORDS);
+        let budget_left = scan_budget.saturating_sub(scanned);
+        if budget_left == 0 {
+            has_more = true;
+            next_seq = seq;
+            break 'scan;
+        }
+        let want_recs = ((total_seq - seq) as usize)
+            .min(DISK_SCAN_BATCH_RECORDS)
+            .min(budget_left);
         let want_bytes = want_recs * STEALTH_RECORD_BYTES;
         file.read_exact(&mut buf[..want_bytes])?;
         for rec in buf[..want_bytes].as_chunks::<STEALTH_RECORD_BYTES>().0 {
             let cur_seq = seq;
             seq += 1;
+            scanned += 1;
             if let Some(vt) = view_tag_filter
                 && rec[64] != vt
             {

@@ -106,10 +106,22 @@ plain() {
   esac
 }
 plain "$CHANNEL" || { echo "error: XCR_CHANNEL '$CHANNEL' is not a channel name" >&2; exit 2; }
+CHANNEL="$(printf '%s' "$CHANNEL" | tr '[:upper:]' '[:lower:]')"
+case "$CHANNEL" in
+  testnet | mainnet) ;;
+  *) echo "error: XCR_CHANNEL '$CHANNEL' must be testnet or mainnet" >&2; exit 2 ;;
+esac
 if [ -n "$TAG" ] && ! plain "$TAG"; then
   echo "error: XCR_VERSION '$TAG' is not a tag" >&2
   exit 2
 fi
+
+# True ONLY for canonical testnet release tags (^v[0-9]+\.[0-9]+\.[0-9]+-testnet([.-][0-9A-Za-z]+)?$).
+# Never uses loose substring matching so spoofed tags like `v1.0.0-not-testnet` cannot
+# bypass Mainnet signature enforcement (`SC-HIGH-01`).
+is_testnet_tag() {
+  printf '%s\n' "$1" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+-testnet([.-][0-9A-Za-z]+)?$'
+}
 
 fetch() {
   case "$1" in
@@ -254,7 +266,7 @@ if [ "$PINNED" = 1 ]; then
   echo "==> Checking it against the signed manifest..."
   # Mainnet accepts a pinned launch key. A k-of-n policy, once pinned, does not.
   MAINNET_RELEASE=0
-  case "$RESOLVED_TAG" in *testnet*) ;; *) MAINNET_RELEASE=1 ;; esac
+  if ! is_testnet_tag "$RESOLVED_TAG"; then MAINNET_RELEASE=1; fi
   if [ "$CHANNEL" = mainnet ]; then MAINNET_RELEASE=1; fi
   if [ "$MAINNET_RELEASE" = 1 ]; then set -- "$@" --mainnet; fi
   if ! "$VERIFIER" "${TMP_DIR}/manifest" --target "$TARGET_LABEL" "$@" --archive "${TMP_DIR}/${ARCHIVE}" \
@@ -302,7 +314,7 @@ else
       ;;
   esac
   if [ "$CHANNEL" = mainnet ]; then refuse_unsigned_mainnet "channel mainnet"; fi
-  case "$TAG" in "" | *testnet*) ;; *) refuse_unsigned_mainnet "updated version $TAG" ;; esac
+  if [ -n "$TAG" ] && ! is_testnet_tag "$TAG"; then refuse_unsigned_mainnet "updated version $TAG"; fi
   if [ -n "$TAG" ]; then
     require_immutable_tag "$TAG" "XCR_VERSION"
   elif [ -z "${XCR_RELEASE_URL:-}" ] || release_url_is_branch; then
@@ -320,16 +332,13 @@ else
     RESOLVED_TAG="$(sed -n 's/^tag=//p' "${TMP_DIR}/manifest" | head -n1)"
   fi
   plain "$RESOLVED_TAG" || { echo "error: couldn't find an updated version to install; set XCR_VERSION to an immutable tag matching ^v[0-9].*" >&2; exit 1; }
-  case "$RESOLVED_TAG" in *testnet*) ;; *) refuse_unsigned_mainnet "release $RESOLVED_TAG" ;; esac
+  if ! is_testnet_tag "$RESOLVED_TAG"; then refuse_unsigned_mainnet "release $RESOLVED_TAG"; fi
   require_immutable_tag "$RESOLVED_TAG" "updated version"
-  # Testnet only. A tag without "testnet" was refused above and is not checked with this file.
-  case "$RESOLVED_TAG" in
-    *testnet*) ;;
-    *)
-      echo "error: refusing to trust a .sha256 file as the only check for ${RESOLVED_TAG}. A non-testnet archive requires <archive>.hybrid-sig. Nothing was installed." >&2
-      exit 1
-      ;;
-  esac
+  # Testnet only. Any non-canonical testnet tag was refused above and is never checked via .sha256.
+  if ! is_testnet_tag "$RESOLVED_TAG"; then
+    echo "error: refusing to trust a .sha256 file as the only check for ${RESOLVED_TAG}. A non-testnet archive requires <archive>.hybrid-sig. Nothing was installed." >&2
+    exit 1
+  fi
   ARCHIVE="credits-${RESOLVED_TAG}-${TARGET_LABEL}.tar.gz"
   BASE_URL="$(release_base "$RESOLVED_TAG")"
   echo "==> Downloading ${ARCHIVE} and its SHA-256 checksum (updated version ${RESOLVED_TAG})..."
@@ -345,9 +354,18 @@ fi
 STAGE="${ARCHIVE%.tar.gz}"
 
 mkdir -p "$INSTALL_DIR"
-tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$TMP_DIR"
-if [ ! -f "${TMP_DIR}/${STAGE}/xcr-cli" ]; then
-  echo "error: ${ARCHIVE} has no ${STAGE}/xcr-cli; nothing was installed" >&2
+# Inspect tar entries before extraction to defeat tar-slip (`..`, absolute paths, symlinks/hardlinks).
+if tar -tzf "${TMP_DIR}/${ARCHIVE}" | grep -Eq '(^/|^\.\.$|^\.\./|/\.\./|/\.\.$)'; then
+  echo "error: ${ARCHIVE} contains unsafe path entries; nothing was installed" >&2
+  exit 1
+fi
+if tar -tvzf "${TMP_DIR}/${ARCHIVE}" | grep -Eq '^[lh]'; then
+  echo "error: ${ARCHIVE} contains symlink or hardlink entries; nothing was installed" >&2
+  exit 1
+fi
+tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$TMP_DIR" "${STAGE}/xcr-cli"
+if [ ! -f "${TMP_DIR}/${STAGE}/xcr-cli" ] || [ -L "${TMP_DIR}/${STAGE}/xcr-cli" ]; then
+  echo "error: ${ARCHIVE} has no regular ${STAGE}/xcr-cli; nothing was installed" >&2
   exit 1
 fi
 for bin in xcr-cli; do

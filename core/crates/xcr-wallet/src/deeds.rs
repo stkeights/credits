@@ -37,13 +37,17 @@
 use std::io;
 use std::net::SocketAddr;
 
-use crate::helpers::decode_hex32_cli;
+use crate::helpers::{
+    active_account_for_role, active_account_for_seed, build_weight_fee_request, decode_hex32_cli,
+};
 use crate::node_rpc::{DEFAULT_RPC_TIMEOUT, rpc_call};
-use crate::transfers::cli_resolve_account_address;
-use crate::wallet_file::{WalletFile, load_wallet_seed};
+use crate::transfers::cli_resolve_account_address_for_seed;
+use crate::wallet_file::{
+    WalletFile, load_wallet_seed_with_role_zeroizing, load_wallet_seed_zeroizing,
+};
 use xcr_p2p::{DeedWireRecord, EndorsementWireRecord, NodeRpcRequest, NodeRpcResponse};
-use xcr_primitives::{Address, Amount, Hash32};
-use xcr_sdk::{deed_content_hash, sign_deed_issue, sign_deed_transfer};
+use xcr_primitives::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
+use xcr_sdk::deeds::{deed_content_hash, deed_issue_digest, deed_transfer_digest};
 
 /// A deed as the chain holds it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -116,38 +120,47 @@ pub fn issue_deed_with_seed(
     salt: [u8; 16],
     node: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let recipient = cli_resolve_account_address(recipient, node)?;
+    let col = collection.trim();
+    let ttl = title.trim();
+    if !(1..=24).contains(&col.len()) || !(1..=48).contains(&ttl.len()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "collection must be 1..=24 bytes and title 1..=48 bytes",
+        ));
+    }
+    let recipient = cli_resolve_account_address_for_seed(seed, None, recipient, node)?;
     let content_hash = deed_content_hash(content);
-    let fee = deed_fee();
-    let (actor, actor_pubkey, deed_id, signature_bytes) = sign_deed_issue(
-        &crate::cli_chain(),
-        seed,
-        &recipient,
-        collection,
-        title,
-        content_hash,
-        fee,
-        salt,
-    )
-    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    rpc_call(
-        node,
-        &NodeRpcRequest::IssueOrTransferDeed {
+    let (actor, mut kp) = active_account_for_seed(seed);
+    let actor_pubkey = kp.public_key();
+    let chain = crate::cli_chain();
+    let (req, _) = build_weight_fee_request(MIN_BASE_FEE_BITS, deed_fee(), |fee| {
+        let deed_id = deed_issue_digest(
+            &chain,
+            &actor,
+            &recipient,
+            col,
+            ttl,
+            &content_hash,
+            fee,
+            &salt,
+        );
+        let signature_bytes = xcr_sdk::sign_self_contained(&mut kp, deed_id.as_bytes());
+        Ok::<_, io::Error>(NodeRpcRequest::IssueOrTransferDeed {
             is_transfer: false,
             tx_id: deed_id,
             deed_id,
             actor,
             actor_pubkey,
             recipient,
-            collection: collection.trim().to_owned(),
-            title: title.trim().to_owned(),
+            collection: col.to_owned(),
+            title: ttl.to_owned(),
             content_hash,
             fee,
             salt,
             signature_bytes,
-        },
-        DEFAULT_RPC_TIMEOUT,
-    )
+        })
+    })?;
+    rpc_call(node, &req, DEFAULT_RPC_TIMEOUT)
 }
 
 /// Sends a deed this wallet holds to `recipient`.
@@ -158,13 +171,14 @@ pub fn send_deed_with_seed(
     salt: [u8; 16],
     node: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let recipient = cli_resolve_account_address(recipient, node)?;
-    let fee = deed_fee();
-    let (actor, actor_pubkey, tx_id, signature_bytes) =
-        sign_deed_transfer(&crate::cli_chain(), seed, &deed_id, &recipient, fee, salt);
-    rpc_call(
-        node,
-        &NodeRpcRequest::IssueOrTransferDeed {
+    let recipient = cli_resolve_account_address_for_seed(seed, None, recipient, node)?;
+    let (actor, mut kp) = active_account_for_seed(seed);
+    let actor_pubkey = kp.public_key();
+    let chain = crate::cli_chain();
+    let (req, _) = build_weight_fee_request(MIN_BASE_FEE_BITS, deed_fee(), |fee| {
+        let tx_id = deed_transfer_digest(&chain, &deed_id, &actor, &recipient, fee, &salt);
+        let signature_bytes = xcr_sdk::sign_self_contained(&mut kp, tx_id.as_bytes());
+        Ok::<_, io::Error>(NodeRpcRequest::IssueOrTransferDeed {
             is_transfer: true,
             tx_id,
             deed_id,
@@ -177,9 +191,9 @@ pub fn send_deed_with_seed(
             fee,
             salt,
             signature_bytes,
-        },
-        DEFAULT_RPC_TIMEOUT,
-    )
+        })
+    })?;
+    rpc_call(node, &req, DEFAULT_RPC_TIMEOUT)
 }
 
 pub fn cli_issue_deed(
@@ -191,9 +205,9 @@ pub fn cli_issue_deed(
     salt: [u8; 16],
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let seed = load_wallet_seed(wallet_path)?;
+    let seed = load_wallet_seed_zeroizing(wallet_path)?;
     issue_deed_with_seed(
-        &seed,
+        seed.as_bytes(),
         recipient_str,
         collection,
         title,
@@ -210,11 +224,11 @@ pub fn cli_transfer_deed(
     salt: [u8; 16],
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let seed = load_wallet_seed(wallet_path)?;
+    let seed = load_wallet_seed_zeroizing(wallet_path)?;
     let deed_id = Hash32::from_bytes(decode_hex32_cli(deed_hex).ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "deed-id must be 64 hex chars")
     })?);
-    send_deed_with_seed(&seed, deed_id, recipient_str, salt, node_addr)
+    send_deed_with_seed(seed.as_bytes(), deed_id, recipient_str, salt, node_addr)
 }
 
 pub fn cli_list_deeds_and_endorsements(
@@ -222,9 +236,9 @@ pub fn cli_list_deeds_and_endorsements(
     node_addr: SocketAddr,
 ) -> io::Result<(Vec<DeedWireRecord>, Vec<EndorsementWireRecord>)> {
     let owner = wallet_opt.and_then(|p| {
-        load_wallet_seed(p)
+        load_wallet_seed_with_role_zeroizing(p)
             .ok()
-            .map(|s| xcr_sdk::account_keypair(&s).address())
+            .map(|(s, role)| active_account_for_role(p.path(), s.as_bytes(), role).0)
     });
     match rpc_call(
         node_addr,

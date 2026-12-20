@@ -191,7 +191,7 @@ pub fn refresh_community(
     epoch: u64,
     node_addr: SocketAddr,
 ) -> CommunitySnapshot {
-    let me = xcr_sdk::account_keypair(seed).address();
+    let (me, _) = crate::helpers::active_account_for_seed(seed);
     let book = CommunityBook::load(book_path, seed);
     let mut errors = Vec::new();
     let pledges = list_group_pledges(node_addr).unwrap_or_else(|e| {

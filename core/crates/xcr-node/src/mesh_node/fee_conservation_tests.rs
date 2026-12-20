@@ -158,17 +158,18 @@ fn every_fee_is_burned_once_and_the_rest_paid_out_by_the_seal_to_the_bit() {
         salt: [0u8; 16],
         signature_bytes,
     };
+    let exec =
+        xcr_ledger_executor::LedgerExecutor::new(crate::test_chain(), NetworkProfile::LocalDevnet);
     let (_, mutated, _) = run_contract_request(
-        &crate::test_chain(),
+        &exec,
+        None,
         &register,
         &mut l,
         &mut BTreeMap::new(),
         None,
         &mut fees,
-        &mut BTreeMap::new(),
         EpochId(0),
         &crate::test_genesis_rules(),
-        NetworkProfile::LocalDevnet,
         None,
         SEAL_TIME,
     )
@@ -187,16 +188,15 @@ fn every_fee_is_burned_once_and_the_rest_paid_out_by_the_seal_to_the_bit() {
     let rules = crate::test_genesis_rules();
     let run = |l: &mut PersistentLedger, fees: &mut i128, req: &NodeRpcRequest| {
         let (_, mutated, _) = run_contract_request(
-            &crate::test_chain(),
+            &exec,
+            None,
             req,
             l,
             &mut BTreeMap::new(),
             None,
             fees,
-            &mut BTreeMap::new(),
             EpochId(0),
             &rules,
-            NetworkProfile::LocalDevnet,
             None,
             SEAL_TIME,
         )

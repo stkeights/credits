@@ -68,26 +68,41 @@ use xcr_crypto::zeroize::zeroize_slice;
 #[allow(unsafe_code)]
 mod x86_64;
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[allow(unsafe_code)]
 mod aarch64;
 
 /// ChaCha20 constant words `"expand 32-byte k"` (RFC 8439 §2.3).
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little")
+))]
 pub(crate) const CHACHA20_SIGMA: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574];
+
+/// Returns `true` iff `len` bytes starting at RFC 8439 32-bit block `counter` fit without
+/// overflowing `u32::MAX`, computed in `u64` so 32-bit targets (`wasm32`, `armv7`, `i686`) never
+/// overflow `usize` when `counter == 0` (`14 H-04`).
+#[inline]
+pub(crate) const fn chacha20_counter_fits(counter: u32, len: u64) -> bool {
+    let blocks = len.div_ceil(64);
+    blocks <= (u32::MAX - counter) as u64 + 1
+}
 
 /// Matches [`ScalarBackend::chacha20_xor`]'s overflow check (RFC 8439 32-bit block counter).
 #[inline]
 pub(crate) fn check_chacha20_counter(counter: u32, len: usize) {
-    let blocks = len.div_ceil(64);
+    let len_u64 = u64::try_from(len).unwrap_or(u64::MAX);
     assert!(
-        blocks <= (u32::MAX - counter) as usize + 1,
+        chacha20_counter_fits(counter, len_u64),
         "ChaCha20 block counter overflow"
     );
 }
 
 /// Reads a little-endian `u32` starting at `bytes[0..4]`.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little")
+))]
 #[inline(always)]
 pub(crate) fn read_le_u32(bytes: &[u8]) -> u32 {
     u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
@@ -154,7 +169,7 @@ impl SimdCapabilities {
                 sha2_neon: false,
             }
         }
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         {
             Self {
                 sha_ni: false,
@@ -165,7 +180,10 @@ impl SimdCapabilities {
                 sha2_neon: std::arch::is_aarch64_feature_detected!("sha2"),
             }
         }
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(not(any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_endian = "little")
+        )))]
         {
             Self::default()
         }
@@ -246,7 +264,7 @@ impl SimdBackend {
                 (false, false) => "x86_64-sse2",
             }
         }
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         {
             if self.caps.neon {
                 "aarch64-neon"
@@ -254,7 +272,10 @@ impl SimdBackend {
                 "scalar"
             }
         }
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(not(any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_endian = "little")
+        )))]
         {
             "scalar"
         }
@@ -305,7 +326,7 @@ impl CryptoBackend for SimdBackend {
                 x86_64::chacha20_xor_sse2(key, counter, nonce, data);
                 return;
             }
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
             if self.caps.neon && aarch64::chacha20_xor_neon(key, counter, nonce, data) {
                 return;
             }
@@ -634,7 +655,52 @@ mod tests {
         );
     }
 
-    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn chacha20_counter_bounds_never_overflow_on_32bit_targets_h04() {
+        // On 32-bit targets `usize::MAX == u32::MAX`; `counter == 0` must NEVER overflow.
+        assert!(chacha20_counter_fits(0, 0));
+        assert!(chacha20_counter_fits(0, 1));
+        assert!(chacha20_counter_fits(0, 64));
+        assert!(chacha20_counter_fits(0, u64::from(u32::MAX)));
+        let max_bytes_from_zero = (u64::from(u32::MAX) + 1) * 64;
+        assert!(chacha20_counter_fits(0, max_bytes_from_zero));
+        assert!(!chacha20_counter_fits(0, max_bytes_from_zero + 1));
+        assert!(chacha20_counter_fits(u32::MAX, 0));
+        assert!(chacha20_counter_fits(u32::MAX, 64));
+        assert!(!chacha20_counter_fits(u32::MAX, 65));
+        assert!(chacha20_counter_fits(u32::MAX - 7, 512));
+        assert!(!chacha20_counter_fits(u32::MAX - 7, 513));
+
+        // Direct call at counter 0 must succeed cleanly.
+        check_chacha20_counter(0, 0);
+        check_chacha20_counter(0, 1345);
+    }
+
+    #[test]
+    fn multi_chunk_avx2_sse2_scalar_handoff_and_high_counters_match_scalar() {
+        let backend = SimdBackend::detect();
+        let key = [0x4du8; 32];
+        let nonce = [0x91u8; 12];
+        // 1345 = 2*512 (multi-chunk AVX2) + 256 (SSE2) + 65 (scalar tail).
+        let mut base = vec![0u8; 1345 + 16];
+        for (i, b) in base.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(31).wrapping_add(7);
+        }
+        for counter in [0u32, 1, 0x7fff_fffc, u32::MAX - 21] {
+            for offset in [0usize, 1, 3, 7, 15] {
+                let mut actual = base[offset..offset + 1345].to_vec();
+                let mut expected = actual.clone();
+                backend.chacha20_xor(&key, counter, &nonce, &mut actual);
+                ScalarBackend.chacha20_xor(&key, counter, &nonce, &mut expected);
+                assert_eq!(
+                    actual, expected,
+                    "multi-chunk handoff mismatch counter={counter:#x} offset={offset}"
+                );
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     #[test]
     fn individual_aarch64_neon_path_matches_scalar() {
         let caps = SimdCapabilities::detect();
@@ -691,7 +757,7 @@ mod tests {
                         "#[cfg(target_arch = \"x86_64\")]\n{allow_attr}\nmod x86_64;"
                     )));
                     assert!(text.contains(&format!(
-                        "#[cfg(target_arch = \"aarch64\")]\n{allow_attr}\nmod aarch64;"
+                        "#[cfg(all(target_arch = \"aarch64\", target_endian = \"little\"))]\n{allow_attr}\nmod aarch64;"
                     )));
                     assert!(
                         !text.contains(unsafe_block),

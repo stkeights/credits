@@ -93,12 +93,17 @@ fn acquire_key_lock(lock_path: &Path) -> io::Result<KeyLockGuard> {
     Ok(KeyLockGuard { file })
 }
 
+/// Upper bound on a `wots-<hex>.leaf` counter file read from disk (`256` bytes).
+const MAX_LEAF_COUNTER_FILE_BYTES: usize = 256;
+
 /// Durable OS-locked file sink backing [`WotsLeafGuard::reserve_leaf`].
 ///
 /// Holding a shared reference to [`KeyLockGuard`] ensures the encoded `XCR_WOTS_NEXT_LEAF_V1`
 /// counter bytes are written atomically, `fsync`ed, and durably renamed only while the per-key OS
-/// exclusive lock is held.
+/// exclusive lock is held, with strict `key_root` binding and on-disk compare-and-swap against
+/// monotonic rollback (`C-30a` / `16 C-03`).
 struct LockedFileLeafSink<'a> {
+    expected_key_root: Hash32,
     counter_path: &'a Path,
     _file_lock: &'a KeyLockGuard,
 }
@@ -107,6 +112,38 @@ impl DurableWotsLeafSink for LockedFileLeafSink<'_> {
     type Error = io::Error;
 
     fn persist_next_leaf_bytes(&mut self, encoded_counter: &[u8]) -> Result<(), Self::Error> {
+        xcr_secrets::owner_only::write_owner_only_file(self.counter_path, encoded_counter)
+    }
+
+    fn persist_monotonic_leaf_bytes(
+        &mut self,
+        key_root: Hash32,
+        expected_prev_leaf: u32,
+        next_leaf: u32,
+        encoded_counter: &[u8],
+    ) -> Result<(), Self::Error> {
+        if key_root != self.expected_key_root {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "WOTS+ leaf sink key_root mismatch (refusing cross-key reservation)",
+            ));
+        }
+        if next_leaf != expected_prev_leaf.saturating_add(1) || next_leaf > WOTS_MAX_SIGNATURES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "non-monotonic WOTS+ leaf counter transition refused",
+            ));
+        }
+        let on_disk = read_guard(self.counter_path, self.expected_key_root)?;
+        if on_disk.next_leaf() != expected_prev_leaf {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "WOTS+ leaf counter CAS mismatch: expected {expected_prev_leaf} on disk, found {}",
+                    on_disk.next_leaf()
+                ),
+            ));
+        }
         xcr_secrets::owner_only::write_owner_only_file(self.counter_path, encoded_counter)
     }
 }
@@ -151,7 +188,7 @@ impl FileLeafStore {
                 format!("WOTS+ leaf counter {} already exists", path.display()),
             ));
         }
-        let guard = WotsLeafGuard::new(0, WOTS_MAX_SIGNATURES);
+        let guard = WotsLeafGuard::new_for_key(*key_root, 0);
         let encoded = format_wots_leaf_counter(guard.next_leaf()).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -159,6 +196,7 @@ impl FileLeafStore {
             )
         })?;
         let mut sink = LockedFileLeafSink {
+            expected_key_root: *key_root,
             counter_path: &path,
             _file_lock: &file_lock,
         };
@@ -167,12 +205,52 @@ impl FileLeafStore {
 
     /// Returns the next unused leaf for `key_root` without reserving it.
     pub fn next_unused_leaf(&self, key_root: &Hash32) -> io::Result<u32> {
-        Ok(read_guard(&self.counter_path(key_root))?.next_leaf())
+        Ok(read_guard(&self.counter_path(key_root), *key_root)?.next_leaf())
     }
 
     /// One-time signatures left for `key_root`.
     pub fn remaining_signatures(&self, key_root: &Hash32) -> io::Result<u32> {
-        Ok(read_guard(&self.counter_path(key_root))?.remaining())
+        Ok(read_guard(&self.counter_path(key_root), *key_root)?.remaining())
+    }
+
+    /// Monotonically fast-forwards `key_root`'s durable counter to at least `min_next_leaf`
+    /// (clamped to [`WOTS_MAX_SIGNATURES`]) without ever rewinding a higher on-disk counter
+    /// (`C-30a` / `16 C-03`).
+    ///
+    /// Used after restoring a synced wallet folder or checking on-chain leaf usage so a stale
+    /// backup copy can never reuse an already-spent WOTS+ one-time leaf.
+    pub fn advance_at_least(&self, key_root: &Hash32, min_next_leaf: u32) -> io::Result<u32> {
+        let _proc_guard = PROCESS_LEAF_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _file_lock = acquire_key_lock(&self.lock_path(key_root))?;
+        let path = self.counter_path(key_root);
+        let current = read_guard(&path, *key_root)?.next_leaf();
+        let target = min_next_leaf.min(WOTS_MAX_SIGNATURES);
+        if target <= current {
+            return Ok(current);
+        }
+        let encoded = format_wots_leaf_counter(target).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "target WOTS+ leaf counter exceeds maximum",
+            )
+        })?;
+        xcr_secrets::owner_only::write_owner_only_file(&path, encoded.as_bytes())?;
+        Ok(target)
+    }
+
+    /// Reconciles `key_root`'s local durable leaf counter against the highest WOTS+ leaf index
+    /// observed on chain (`highest_used_leaf`), advancing monotonically to
+    /// `highest_used_leaf + 1` (capped at [`WOTS_MAX_SIGNATURES`]) and never rewinding.
+    pub fn reconcile_on_chain_leaf(
+        &self,
+        key_root: &Hash32,
+        highest_used_leaf: Option<u32>,
+    ) -> io::Result<u32> {
+        let min_next = match highest_used_leaf {
+            Some(used) => used.saturating_add(1).min(WOTS_MAX_SIGNATURES),
+            None => 0,
+        };
+        self.advance_at_least(key_root, min_next)
     }
 
     fn reserve(&self, key_root: &Hash32) -> io::Result<u32> {
@@ -180,10 +258,11 @@ impl FileLeafStore {
         let file_lock = acquire_key_lock(&self.lock_path(key_root))?;
         let path = self.counter_path(key_root);
         let mut sink = LockedFileLeafSink {
+            expected_key_root: *key_root,
             counter_path: &path,
             _file_lock: &file_lock,
         };
-        reserve_locked(&path, &mut sink)
+        reserve_locked(&path, *key_root, &mut sink)
     }
 
     #[cfg(test)]
@@ -193,7 +272,7 @@ impl FileLeafStore {
     {
         let _proc_guard = PROCESS_LEAF_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _file_lock = acquire_key_lock(&self.lock_path(key_root))?;
-        reserve_locked(&self.counter_path(key_root), sink)
+        reserve_locked(&self.counter_path(key_root), *key_root, sink)
     }
 }
 
@@ -213,28 +292,34 @@ impl OneTimeLeafStore for FileLeafStore {
     }
 }
 
-fn reserve_locked<S>(path: &Path, sink: &mut S) -> io::Result<u32>
+fn reserve_locked<S>(path: &Path, key_root: Hash32, sink: &mut S) -> io::Result<u32>
 where
     S: DurableWotsLeafSink<Error = io::Error>,
 {
-    let mut guard = read_guard(path)?;
+    let mut guard = read_guard(path, key_root)?;
     match guard.reserve_leaf(sink) {
-        Ok(reserved) => Ok(reserved.index()),
+        Ok(reserved) => {
+            debug_assert_eq!(reserved.key_root(), key_root);
+            Ok(reserved.into_index())
+        }
         Err(WotsLeafError::Exhausted) => Ok(WOTS_MAX_SIGNATURES),
         Err(WotsLeafError::PersistFailed(err)) => Err(err),
     }
 }
 
-fn read_guard(path: &Path) -> io::Result<WotsLeafGuard> {
-    let bytes = fs::read(path)?;
+fn read_guard(path: &Path, key_root: Hash32) -> io::Result<WotsLeafGuard> {
+    let bytes =
+        xcr_secrets::owner_only::read_owner_only_file_capped(path, MAX_LEAF_COUNTER_FILE_BYTES)?;
     // A record a newer version wrote is refused, never reset: it may count leaves already used.
     xcr_secrets::key_file::WOTS_LEAF_COUNTER.refuse_newer(path, &bytes)?;
-    WotsLeafGuard::from_persisted_bytes(&bytes, WOTS_MAX_SIGNATURES).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("malformed WOTS+ leaf counter file {}", path.display()),
-        )
-    })
+    WotsLeafGuard::from_persisted_bytes_for_key(key_root, &bytes, WOTS_MAX_SIGNATURES).ok_or_else(
+        || {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("malformed WOTS+ leaf counter file {}", path.display()),
+            )
+        },
+    )
 }
 
 #[cfg(test)]
@@ -517,6 +602,61 @@ mod tests {
             fs::read_to_string(&counter_path).unwrap(),
             format!("{LEAF_FILE_MAGIC} 2\n")
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn key_root_mismatch_cas_rollback_oversized_file_and_on_chain_reconciliation() {
+        let dir = scratch_dir("wots-c30a-hardening");
+        let root_a = Hash32([0x1A; 32]);
+        let root_b = Hash32([0x2B; 32]);
+        let mut store = FileLeafStore::open(&dir).unwrap();
+        store.register_new_key(&root_a).unwrap();
+        assert_eq!(store.reserve_next_leaf(&root_a), Ok(0));
+
+        // 1. Key-root mismatch and stale CAS rollback are refused by LockedFileLeafSink.
+        {
+            let lock = acquire_key_lock(&store.lock_path(&root_a)).unwrap();
+            let path = store.counter_path(&root_a);
+            let mut sink = LockedFileLeafSink {
+                expected_key_root: root_a,
+                counter_path: &path,
+                _file_lock: &lock,
+            };
+            // Cross-key guard attempting to write to root_a's sink is refused.
+            let mut wrong_guard = WotsLeafGuard::new_for_key(root_b, 1);
+            let err = wrong_guard.reserve_leaf(&mut sink).unwrap_err();
+            assert!(
+                matches!(err, WotsLeafError::PersistFailed(e) if e.kind() == io::ErrorKind::InvalidInput)
+            );
+
+            // Stale expected_prev_leaf (0 instead of on-disk 1) is refused by CAS check.
+            let err = sink
+                .persist_monotonic_leaf_bytes(root_a, 0, 1, b"XCR_WOTS_NEXT_LEAF_V1 1\n")
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+        assert_eq!(store.next_unused_leaf(&root_a).unwrap(), 1);
+
+        // 2. Machine/backup-clone reconciliation fast-forwards monotonically and NEVER rewinds.
+        assert_eq!(
+            store.reconcile_on_chain_leaf(&root_a, Some(41)).unwrap(),
+            42
+        );
+        assert_eq!(store.next_unused_leaf(&root_a).unwrap(), 42);
+        assert_eq!(store.reserve_next_leaf(&root_a), Ok(42));
+        assert_eq!(store.next_unused_leaf(&root_a).unwrap(), 43);
+        // Attempting to reconcile with an older leaf or advance_at_least below 43 NEVER rewinds.
+        assert_eq!(store.reconcile_on_chain_leaf(&root_a, Some(5)).unwrap(), 43);
+        assert_eq!(store.advance_at_least(&root_a, 0).unwrap(), 43);
+        assert_eq!(store.next_unused_leaf(&root_a).unwrap(), 43);
+
+        // 3. Oversized counter file (> 256 B) is refused by capped owner-only reader.
+        let path = store.counter_path(&root_a);
+        let bloat = vec![b' '; MAX_LEAF_COUNTER_FILE_BYTES + 64];
+        xcr_secrets::owner_only::write_owner_only_file(&path, &bloat).unwrap();
+        assert!(store.next_unused_leaf(&root_a).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

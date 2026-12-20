@@ -39,11 +39,12 @@
 //! writes the codes a command produces to a file instead of the terminal.
 
 use std::fs;
+use std::path::{Path, PathBuf};
 
 use xcr_cli::group_tabs::{
     Imported, SettleOutcome, TabView, add_expense, create_group, describe_entry, entry_summary,
-    export_tab, group_tab_book_path, import_codes, invite_code, join_group, list_tabs,
-    read_code_argument, settle_tab, settlement_fee, view_tab,
+    export_tab, import_codes, invite_code, join_group, list_tabs, read_code_argument, settle_tab,
+    settlement_fee, view_tab,
 };
 use xcr_primitives::Amount;
 use xcr_sdk::group_tabs::{Group, Recorded, SettlementMethod, SignedExpense};
@@ -51,17 +52,43 @@ use xcr_sdk::group_tabs::{Group, Recorded, SettlementMethod, SignedExpense};
 use super::{CliOpts, clean_term, fail};
 use crate::session::UnlockedWalletHandle;
 
-fn open(opts: &CliOpts) -> (UnlockedWalletHandle, std::path::PathBuf) {
+/// Role-scoped group-tabs book path (`RB2-H03`): routes `SlotRole::Decoy` into its isolated
+/// `SidecarScope::Decoy` scratch path so a duress PIN never hits an AEAD mismatch on the primary
+/// wallet's `.grouptabs` sidecar.
+pub(crate) fn scoped_group_tab_book_path(
+    wallet_path: &Path,
+    net_seed: &[u8; 32],
+    role: xcr_sdk::SlotRole,
+    network: xcr_consensus::NetworkProfile,
+) -> PathBuf {
+    xcr_cli::SidecarScope::for_role(wallet_path, net_seed, role).resolve_path(
+        wallet_path,
+        network,
+        xcr_cli::SidecarKind::GroupTabs,
+    )
+}
+
+fn open(opts: &CliOpts) -> (UnlockedWalletHandle, PathBuf) {
     let unlocked = opts
         .unlock_wallet()
         .unwrap_or_else(|e| fail(&format!("could not open the wallet: {e}")));
-    (unlocked, group_tab_book_path(&opts.wallet_path))
+    let book = scoped_group_tab_book_path(
+        opts.wallet_path.path(),
+        unlocked.network_seed(),
+        unlocked.role(),
+        xcr_cli::cli_network(),
+    );
+    (unlocked, book)
 }
 
-/// The name this wallet goes by in a group: `--as`, or its short address.
-fn my_name(opts: &CliOpts, seed: &[u8; 32]) -> String {
+/// The name this wallet goes by in a group: `--as`, or its active canonical short address
+/// (honoring rotated `SLH-DSA-256s` `.accountbinding` for primary sessions and isolating decoys,
+/// `RB2-M05`).
+fn my_name(opts: &CliOpts, unlocked: &UnlockedWalletHandle) -> String {
     if opts.member_name.trim().is_empty() {
-        xcr_sdk::account_keypair(seed).address().short_hex()
+        unlocked
+            .account_address(opts.wallet_path.path())
+            .short_hex()
     } else {
         opts.member_name.clone()
     }
@@ -117,7 +144,7 @@ fn print_group(group: &Group) {
 pub(crate) fn cmd_group_tab_create(opts: &CliOpts) {
     let (unlocked, book) = open(opts);
     let seed = unlocked.network_seed();
-    let name = my_name(opts, seed);
+    let name = my_name(opts, &unlocked);
     match create_group(&book, seed, &opts.group_name, &name, opts.now_unix) {
         Ok(group) => {
             print_group(&group);
@@ -134,7 +161,7 @@ pub(crate) fn cmd_group_tab_create(opts: &CliOpts) {
 pub(crate) fn cmd_group_tab_join(opts: &CliOpts) {
     let (unlocked, book) = open(opts);
     let seed = unlocked.network_seed();
-    let name = my_name(opts, seed);
+    let name = my_name(opts, &unlocked);
     let code = read_code_argument(&opts.code_arg)
         .unwrap_or_else(|e| fail(&format!("could not read --code: {e}")));
     match join_group(&book, seed, &code, &name) {
@@ -199,7 +226,7 @@ pub(crate) fn cmd_group_tab_add(opts: &CliOpts) {
         Ok(entry) => {
             println!("Entry ID       : {}", entry.id());
             println!("Paid           : {}", amount.format_display());
-            print_waiting(opts, seed, &entry);
+            print_waiting(&book, seed, &entry);
             emit(opts, "Entry", &[entry.to_code()]);
             println!(
                 "Send the entry to everyone who shares it: xcr-cli group-tab-sign --code <entry>"
@@ -209,9 +236,8 @@ pub(crate) fn cmd_group_tab_add(opts: &CliOpts) {
     }
 }
 
-fn print_waiting(opts: &CliOpts, seed: &[u8; 32], entry: &SignedExpense) {
-    let book = group_tab_book_path(&opts.wallet_path);
-    let Ok(view) = view_tab(&book, seed, &entry.expense.group_id.to_hex()) else {
+fn print_waiting(book: &Path, seed: &[u8; 32], entry: &SignedExpense) {
+    let Ok(view) = view_tab(book, seed, &entry.expense.group_id.to_hex()) else {
         return;
     };
     let missing = entry.missing_signers().unwrap_or_default();
@@ -226,10 +252,10 @@ fn print_waiting(opts: &CliOpts, seed: &[u8; 32], entry: &SignedExpense) {
 
 fn print_imported(
     opts: &CliOpts,
+    book: &Path,
     seed: &[u8; 32],
     results: &[Result<Imported, xcr_sdk::TabError>],
 ) {
-    let book = group_tab_book_path(&opts.wallet_path);
     let mut to_send = Vec::new();
     let mut refused = 0usize;
     for result in results {
@@ -248,7 +274,7 @@ fn print_imported(
                 countersignature,
                 awaiting_payment,
             }) => {
-                let summary = entry_summary(&book, seed, group, entry).unwrap_or_default();
+                let summary = entry_summary(book, seed, group, entry).unwrap_or_default();
                 let state = match (recorded, complete) {
                     (_, true) => "complete",
                     (Recorded::Unchanged, false) => "already here, still waiting for signatures",
@@ -303,7 +329,7 @@ fn import(opts: &CliOpts, sign: bool, what: &str) {
     // Signing a payment to this wallet first looks its Bundle up on the node.
     let node = sign.then_some(opts.node_addr);
     match import_codes(&book, seed, &text, sign, node) {
-        Ok(results) => print_imported(opts, seed, &results),
+        Ok(results) => print_imported(opts, &book, seed, &results),
         Err(e) => fail(&format!("{what} failed: {e}")),
     }
 }
@@ -429,5 +455,69 @@ pub(crate) fn cmd_group_tab_settle(opts: &CliOpts) {
             );
         }
         Err(e) => fail(&format!("group-tab-settle failed: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xcr_consensus::NetworkProfile;
+
+    #[test]
+    fn rb2_h03_decoy_group_tabs_uses_isolated_book_and_never_fails_on_primary_aead() {
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_cli_rb2_h03_gtab_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        xcr_secrets::create_owner_only_dir(&dir).unwrap();
+        let wallet_path = dir.join("tabs.wallet");
+
+        let real_seed = [0x31u8; 32];
+        let decoy_seed = [0x62u8; 32];
+
+        let primary_book = scoped_group_tab_book_path(
+            &wallet_path,
+            &real_seed,
+            xcr_sdk::SlotRole::Guarded,
+            NetworkProfile::Mainnet,
+        );
+        let decoy_book = scoped_group_tab_book_path(
+            &wallet_path,
+            &decoy_seed,
+            xcr_sdk::SlotRole::Decoy,
+            NetworkProfile::Mainnet,
+        );
+        assert_ne!(
+            primary_book, decoy_book,
+            "RB2-H03: decoy .grouptabs path MUST NOT collide with primary"
+        );
+
+        // Primary wallet creates an AEAD-sealed group tab at `primary_book`.
+        create_group(
+            &primary_book,
+            &real_seed,
+            "Secret Trip",
+            "Alice",
+            1_800_000_000,
+        )
+        .unwrap();
+        assert_eq!(list_tabs(&primary_book, &real_seed).unwrap().len(), 1);
+
+        // Opening the primary book with the decoy seed WOULD fail with AEAD mismatch,
+        // proving why un-scoped `group_tab_book_path` blew cover!
+        assert!(list_tabs(&primary_book, &decoy_seed).is_err());
+
+        // Under `scoped_group_tab_book_path`, decoy PIN sees an empty isolated book cleanly
+        // and can create its own cover group without touching primary `.grouptabs`!
+        let _ = fs::remove_file(&decoy_book);
+        assert!(list_tabs(&decoy_book, &decoy_seed).unwrap().is_empty());
+        create_group(&decoy_book, &decoy_seed, "Lunch", "Bob", 1_800_000_100).unwrap();
+        assert_eq!(list_tabs(&decoy_book, &decoy_seed).unwrap().len(), 1);
+        assert_eq!(list_tabs(&primary_book, &real_seed).unwrap().len(), 1);
+
+        let _ = fs::remove_file(&decoy_book);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

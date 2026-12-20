@@ -147,8 +147,9 @@ impl OfflineBook {
     pub(super) fn load(path: &Path, seed: &[u8; 32]) -> BookLoad {
         if !xcr_sdk::EncryptedSegmentedLog::has_segments(path) {
             match fs::metadata(path) {
-                Err(_) => return BookLoad::Fresh,
-                Ok(m) if m.len() == 0 => return BookLoad::Fresh,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return BookLoad::Fresh,
+                Err(_) => return BookLoad::Unreadable,
+                Ok(m) if m.len() == 0 => return BookLoad::Unreadable,
                 Ok(_) => {}
             }
         }
@@ -183,17 +184,19 @@ impl OfflineBook {
                     b.sent.push(s);
                 }
                 K_RECEIVED => {
-                    if let Some(payment) = OfflinePayment::from_text(&e.reference) {
-                        b.received.push(ReceivedRecord {
-                            payment,
-                            status: e.memo.clone(),
-                        });
-                    }
+                    let Some(payment) = OfflinePayment::from_text(&e.reference) else {
+                        return BookLoad::Unreadable;
+                    };
+                    b.received.push(ReceivedRecord {
+                        payment,
+                        status: e.memo.clone(),
+                    });
                 }
                 K_OUTBOX => {
-                    if let Some(o) = parse_outbox(&e.reference, &e.memo, e.amount, version)
-                        && !b.outbox.iter().any(|x| x.tx_id == o.tx_id)
-                    {
+                    let Some(o) = parse_outbox(&e.reference, &e.memo, e.amount, version) else {
+                        return BookLoad::Unreadable;
+                    };
+                    if !b.outbox.iter().any(|x| x.tx_id == o.tx_id) {
                         b.outbox.push(o);
                     }
                 }
@@ -284,8 +287,9 @@ impl OfflineBook {
         }
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
+            && !parent.exists()
         {
-            fs::create_dir_all(parent)?;
+            xcr_sdk::owner_only::create_owner_only_dir(parent)?;
         }
         // A fresh random nonce for every save. The key stream depends only on the key and the
         // nonce, so two versions of the record saved with the same nonce (it is often saved more
@@ -364,4 +368,38 @@ pub(super) fn parse_outbox(
         tries,
         next_try_unix,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offline_book_load_returns_fresh_only_on_not_found_and_fails_closed_on_zero_byte_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_h10_offline_book_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let seed = [0x77; 32];
+
+        // 1. Missing file -> `BookLoad::Fresh` (`16 H-10`).
+        let missing = dir.join("missing.off");
+        assert!(matches!(
+            OfflineBook::load(&missing, &seed),
+            BookLoad::Fresh
+        ));
+
+        // 2. Unexpected 0-byte truncated file -> `BookLoad::Unreadable` (NEVER silently Fresh!).
+        let truncated = dir.join("truncated.off");
+        fs::write(&truncated, []).unwrap();
+        assert!(matches!(
+            OfflineBook::load(&truncated, &seed),
+            BookLoad::Unreadable
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

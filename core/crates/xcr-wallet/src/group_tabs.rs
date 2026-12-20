@@ -74,7 +74,7 @@ use xcr_sdk::group_tabs::{
     SettlementPlan, SettlementTransfer, SignedExpense, Split, TabError, join_code_parts,
     settlement_bundles,
 };
-use xcr_sdk::{account_keypair, parse_decimal_xcr, random_salt16};
+use xcr_sdk::{parse_decimal_xcr, random_salt16};
 
 use crate::DEFAULT_RPC_TIMEOUT;
 use crate::community::{is_on_chain, receipt_result};
@@ -121,7 +121,7 @@ pub fn create_group(
     now_unix: u64,
 ) -> io::Result<Group> {
     let mut book = GroupTabBook::load(book_path, seed)?;
-    let me = account_keypair(seed).address();
+    let (me, _) = crate::helpers::active_account_for_seed(seed);
     let salt = random_salt16("XCR.GROUP_TAB.SALT.V1");
     let group = Group::create(name, me, my_name, now_unix, salt).map_err(refused)?;
     book.add_group(&group).map_err(refused)?;
@@ -151,7 +151,7 @@ pub fn join_group(
         // The members of a group new to this device aren't news about a group it had.
         added = 0;
     }
-    let me = account_keypair(seed).address();
+    let (me, _) = crate::helpers::active_account_for_seed(seed);
     let tab = book
         .tab_mut(&invited.id)
         .ok_or_else(|| refused(TabError::NoSuchGroup))?;
@@ -189,7 +189,10 @@ pub fn parse_split(group: &Group, spec: &str) -> io::Result<Split> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect();
-    if items.iter().any(|i| i.contains(':')) {
+    if items
+        .iter()
+        .any(|i| i.strip_prefix("address:").unwrap_or(i).contains(':'))
+    {
         let mut shares = Vec::with_capacity(items.len());
         for item in items {
             let (who, amount) = item
@@ -225,7 +228,7 @@ pub fn add_expense(
     let tab = book
         .tab_mut(&id)
         .ok_or_else(|| refused(TabError::NoSuchGroup))?;
-    let me = account_keypair(seed).address();
+    let (me, _) = crate::helpers::active_account_for_seed(seed);
     if !tab.group.is_member(&me) {
         return Err(refused(TabError::NotAMember(me)));
     }
@@ -288,7 +291,7 @@ fn import_one(
     if code.starts_with(GROUP_EXPENSE_PREFIX) {
         let entry = SignedExpense::from_code(code)?;
         let group = entry.expense.group_id;
-        let me = account_keypair(seed).address();
+        let (me, _) = crate::helpers::active_account_for_seed(seed);
         // A payment to this wallet: its Bundle, as the payer signed it, must pay this wallet
         // exactly what the entry says, or the entry is refused. It is confirmed only once that
         // Bundle is on chain (a Bundle is all-or-nothing, so then the payment was made).
@@ -504,7 +507,7 @@ fn pending_of(tab: &GroupTab, me: &Address) -> Vec<PendingEntry> {
 pub fn view_tab(book_path: &Path, seed: &[u8; 32], group: &str) -> io::Result<TabView> {
     let book = GroupTabBook::load(book_path, seed)?;
     let tab = tab_of(&book, group)?;
-    let me = account_keypair(seed).address();
+    let (me, _) = crate::helpers::active_account_for_seed(seed);
     let ledger = tab.ledger().map_err(refused)?;
     let plan = ledger.settlement().map_err(refused)?;
     let my_bundles = settlement_bundles(&plan.transfers)
@@ -526,7 +529,7 @@ pub fn view_tab(book_path: &Path, seed: &[u8; 32], group: &str) -> io::Result<Ta
 /// Every group on this device: its roster and this wallet's net position in it.
 pub fn list_tabs(book_path: &Path, seed: &[u8; 32]) -> io::Result<Vec<(Group, i128)>> {
     let book = GroupTabBook::load(book_path, seed)?;
-    let me = account_keypair(seed).address();
+    let (me, _) = crate::helpers::active_account_for_seed(seed);
     book.tabs
         .iter()
         .map(|tab| {
@@ -585,7 +588,7 @@ pub fn settle_tab(
 ) -> io::Result<SettleOutcome> {
     let mut book = GroupTabBook::load(book_path, seed)?;
     let group_id = book.resolve(group).map_err(refused)?;
-    let me = account_keypair(seed).address();
+    let (me, _) = crate::helpers::active_account_for_seed(seed);
 
     // First settle what earlier calls left behind: payments this wallet recorded that the
     // recipient hasn't confirmed.
@@ -740,7 +743,7 @@ mod tests {
         }
 
         fn address(&self) -> Address {
-            account_keypair(&self.seed).address()
+            xcr_sdk::account_keypair(&self.seed).address()
         }
 
         fn import(&self, text: &str, sign: bool) -> Vec<Result<Imported, TabError>> {

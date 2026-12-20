@@ -205,9 +205,15 @@ else
     f="$FILES/credits-$TAG-windows-x86_64.tar.gz"
     [ -f "$f" ] || die "the updated version has no credits-$TAG-windows-x86_64.tar.gz"
     mkdir -p "$WORK/win"
+    if tar -tzf "$f" | grep -Eq '(^/|^\.\.$|^\.\./|/\.\./|/\.\.$)'; then
+        die "the Windows archive contains unsafe path entries"
+    fi
+    if tar -tvzf "$f" | grep -Eq '^[lh]'; then
+        die "the Windows archive contains symlink or hardlink entries"
+    fi
     tar -xzf "$f" -C "$WORK/win"
     for exe in xcr-cli.exe; do
-        [ -f "$WORK/win/credits-$TAG-windows-x86_64/$exe" ] || die "the Windows archive has no $exe"
+        [ -f "$WORK/win/credits-$TAG-windows-x86_64/$exe" ] && [ ! -L "$WORK/win/credits-$TAG-windows-x86_64/$exe" ] || die "the Windows archive has no regular $exe"
         check "$WORK/win/credits-$TAG-windows-x86_64/$exe" "windows-x86_64/$exe" strip
     done
     f="$FILES/xcr-release-verify-windows-x86_64.exe"

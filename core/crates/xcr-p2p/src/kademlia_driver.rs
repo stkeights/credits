@@ -9,9 +9,10 @@
 //! hops time out.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use xcr_primitives::Address;
+use xcr_primitives::{Address, EpochId};
 use xcr_wire_protocol::p2p::{P2pMessage, PeerEndpointRecord};
 
 use crate::kademlia_table::{
@@ -37,21 +38,35 @@ pub const PEER_ENDPOINT_RECORD_TTL: Duration = Duration::from_secs(30 * 60);
 /// Maximum stored endpoint records advertising a direct address inside any single non-loopback
 /// `/24` IPv4 or `/56` IPv6 subnet (`[S3-09]`, `[S3-12]`).
 pub const MAX_ENDPOINT_RECORDS_PER_SUBNET: usize = 16;
+/// Maximum stored endpoint records referencing any single relay peer address.
+pub const MAX_ENDPOINT_RECORDS_PER_RELAY_PEER: usize = 16;
+/// Global cap on relay-only endpoint records (no `direct_addrs`) so relay-only records cannot
+/// eclipse direct validator records.
+pub const MAX_RELAY_ONLY_ENDPOINT_RECORDS: usize = 512;
+/// Maximum trailing epoch age permitted for stored [`PeerEndpointRecord`]s once `current_epoch`
+/// is set (`record.epoch + 4 >= current_epoch`).
+pub const MAX_ENDPOINT_RECORD_EPOCH_LAG: u64 = 4;
+/// Maximum forward epoch lead permitted for stored [`PeerEndpointRecord`]s once `current_epoch`
+/// is set (`record.epoch <= current_epoch + 2`).
+pub const MAX_ENDPOINT_RECORD_EPOCH_LEAD: u64 = 2;
 
 #[derive(Clone, Debug)]
 struct StoredEndpointRecord {
     record: PeerEndpointRecord,
     stored_at: Instant,
+    sender_subnet: Option<SubnetBucket>,
 }
 
 /// Bounded local Kademlia DHT storage for cryptographically signed [`PeerEndpointRecord`]s with
-/// signature verification, monotonic `(epoch, seq)` replay defense, TTL expiry, and per-subnet
-/// spam caps (`[S3-02]`, `[S3-09]`, `[S3-12]`).
+/// signature verification, monotonic `(epoch, seq)` replay defense, epoch freshness enforcement,
+/// TTL expiry, and per-subnet/per-relay spam caps across direct, multi-addr, and relay-only
+/// records (`[S3-02]`, `[S3-09]`, `[S3-12]`).
 #[derive(Clone, Debug)]
 pub struct PeerEndpointStore {
     records: BTreeMap<Address, StoredEndpointRecord>,
     max_records: usize,
     ttl: Duration,
+    current_epoch: Option<EpochId>,
 }
 
 impl Default for PeerEndpointStore {
@@ -72,7 +87,39 @@ impl PeerEndpointStore {
             records: BTreeMap::new(),
             max_records: max_records.max(1),
             ttl: ttl.max(Duration::from_secs(1)),
+            current_epoch: None,
         }
+    }
+
+    /// Sets the local node's current consensus epoch and prunes any stored endpoint records that
+    /// are now stale beyond [`MAX_ENDPOINT_RECORD_EPOCH_LAG`].
+    pub fn set_current_epoch(&mut self, epoch: EpochId) {
+        self.current_epoch = Some(epoch);
+        self.records
+            .retain(|_, entry| Self::epoch_is_fresh(entry.record.epoch, epoch));
+    }
+
+    /// Current consensus epoch configured for freshness checks, if any.
+    #[inline]
+    #[must_use]
+    pub const fn current_epoch(&self) -> Option<EpochId> {
+        self.current_epoch
+    }
+
+    #[inline]
+    pub(crate) const fn epoch_is_fresh(record_epoch: EpochId, current_epoch: EpochId) -> bool {
+        let min_epoch = current_epoch
+            .0
+            .saturating_sub(MAX_ENDPOINT_RECORD_EPOCH_LAG);
+        let max_epoch = current_epoch
+            .0
+            .saturating_add(MAX_ENDPOINT_RECORD_EPOCH_LEAD);
+        record_epoch.0 >= min_epoch && record_epoch.0 <= max_epoch
+    }
+
+    #[inline]
+    fn max_relay_only_records(&self) -> usize {
+        (self.max_records / 4).clamp(1, MAX_RELAY_ONLY_ENDPOINT_RECORDS)
     }
 
     #[inline]
@@ -87,32 +134,81 @@ impl PeerEndpointStore {
         self.records.is_empty()
     }
 
-    /// Removes all records older than `self.ttl` as of `now`, returning how many expired.
+    /// Removes all records older than `self.ttl` as of `now` (or stale relative to
+    /// `self.current_epoch`), returning how many expired.
     pub fn prune_expired(&mut self, now: Instant) -> usize {
         let before = self.records.len();
         let ttl = self.ttl;
-        self.records
-            .retain(|_, entry| now.saturating_duration_since(entry.stored_at) < ttl);
+        let cur_epoch = self.current_epoch;
+        self.records.retain(|_, entry| {
+            now.saturating_duration_since(entry.stored_at) < ttl
+                && cur_epoch.is_none_or(|cur| Self::epoch_is_fresh(entry.record.epoch, cur))
+        });
         before.saturating_sub(self.records.len())
     }
 
     /// Verifies and stores a signed [`PeerEndpointRecord`], enforcing:
     /// 1. Full agile PQ signature + `public_key.to_address() == address` verification (`record.verify()`).
-    /// 2. At least one valid routable direct address OR at least one relay peer, and all direct
-    ///    addresses must have non-zero ports and routable IPs.
-    /// 3. Strictly newer `(epoch, seq)` than any unexpired stored record for the same `address`.
-    /// 4. Per-subnet cap (`<= 16` records per non-loopback `/24` IPv4 or `/56` IPv6).
-    /// 5. Bounded total capacity (`max_records`) evicting the oldest record on pressure.
-    pub fn put(&mut self, mut record: PeerEndpointRecord, now: Instant) -> bool {
+    /// 2. At least one valid routable direct address OR at least one non-self relay peer, and all
+    ///    direct addresses must have non-zero ports and routable IPs.
+    /// 3. Epoch freshness when [`Self::set_current_epoch`] is configured (`[cur - 4, cur + 2]`).
+    /// 4. Strictly newer `(epoch, seq)` than any unexpired stored record for the same `address`.
+    /// 5. Per-subnet cap (`<= 16` records per non-loopback `/24` IPv4 or `/56` IPv6) enforced
+    ///    across EVERY address in `direct_addrs` (preventing multi-addr bypasses) AND per-relay
+    ///    / global relay-only caps (preventing relay-only eclipsing).
+    /// 6. Bounded total capacity (`max_records`) evicting relay-only records before direct records.
+    pub fn put(&mut self, record: PeerEndpointRecord, now: Instant) -> bool {
+        self.put_from(record, None, now)
+    }
+
+    /// Like [`Self::put`], explicitly validating `record.epoch` against `current_epoch` (and
+    /// advancing the store's tracked `current_epoch` if `current_epoch` is newer).
+    pub fn put_at_epoch(
+        &mut self,
+        record: PeerEndpointRecord,
+        current_epoch: EpochId,
+        now: Instant,
+    ) -> bool {
+        if self.current_epoch.is_none_or(|cur| current_epoch.0 > cur.0) {
+            self.set_current_epoch(current_epoch);
+        }
+        if !Self::epoch_is_fresh(record.epoch, current_epoch) {
+            return false;
+        }
+        self.put_from(record, None, now)
+    }
+
+    /// Like [`Self::put`], additionally accounting for the transport `sender_addr` subnet when
+    /// enforcing per-subnet caps on relay-only submissions.
+    pub fn put_from(
+        &mut self,
+        mut record: PeerEndpointRecord,
+        sender_addr: Option<SocketAddr>,
+        now: Instant,
+    ) -> bool {
         if record.direct_addrs.is_empty() && record.relay_peers.is_empty() {
             return false;
         }
+        if let Some(cur) = self.current_epoch
+            && !Self::epoch_is_fresh(record.epoch, cur)
+        {
+            return false;
+        }
+        if record.relay_peers.contains(&record.address) {
+            return false;
+        }
+        let mut record_subnets: BTreeSet<SubnetBucket> = BTreeSet::new();
         for addr in &mut record.direct_addrs {
             *addr = crate::canonical_peer_addr(*addr);
             if addr.port() == 0 || !is_routable_dht_ip(&addr.ip()) {
                 return false;
             }
+            let sb = subnet_bucket(&addr.ip());
+            if sb != SubnetBucket::Loopback {
+                record_subnets.insert(sb);
+            }
         }
+        let unique_relays: BTreeSet<Address> = record.relay_peers.iter().copied().collect();
         if !record.verify() {
             return false;
         }
@@ -124,34 +220,98 @@ impl PeerEndpointStore {
             if new_ver <= old_ver {
                 return false;
             }
-        } else {
-            // Check per-subnet cap for newly inserted records advertising a direct non-loopback IP.
-            if let Some(first_direct) = record.direct_addrs.first() {
-                let sb = subnet_bucket(&first_direct.ip());
-                if sb != SubnetBucket::Loopback {
-                    let same_subnet = self
-                        .records
-                        .values()
-                        .filter(|e| {
-                            e.record
-                                .direct_addrs
-                                .first()
-                                .is_some_and(|a| subnet_bucket(&a.ip()) == sb)
-                        })
-                        .count();
-                    if same_subnet >= MAX_ENDPOINT_RECORDS_PER_SUBNET {
-                        return false;
-                    }
-                }
+        }
+        let is_update = self.records.contains_key(&record.address);
+
+        // Enforce per-subnet cap across EVERY non-loopback subnet in `direct_addrs` (both new
+        // inserts and updates adding new subnets), counting any other stored record advertising
+        // that subnet anywhere in its `direct_addrs`.
+        for sb in &record_subnets {
+            let same_subnet = self
+                .records
+                .iter()
+                .filter(|(addr, entry)| {
+                    **addr != record.address
+                        && entry
+                            .record
+                            .direct_addrs
+                            .iter()
+                            .any(|a| subnet_bucket(&a.ip()) == *sb)
+                })
+                .count();
+            if same_subnet >= MAX_ENDPOINT_RECORDS_PER_SUBNET {
+                return false;
             }
-            if self.records.len() >= self.max_records
-                && let Some(oldest_key) = self
+        }
+
+        // Enforce per-relay-peer cap across every referenced relay peer.
+        for relay in &unique_relays {
+            let same_relay = self
+                .records
+                .iter()
+                .filter(|(addr, entry)| {
+                    **addr != record.address && entry.record.relay_peers.contains(relay)
+                })
+                .count();
+            if same_relay >= MAX_ENDPOINT_RECORDS_PER_RELAY_PEER {
+                return false;
+            }
+        }
+
+        let sender_subnet = sender_addr
+            .map(|sa| subnet_bucket(&crate::canonical_peer_addr(sa).ip()))
+            .filter(|sb| *sb != SubnetBucket::Loopback);
+
+        // Enforce dedicated global and per-sender-subnet caps on relay-only records so attackers
+        // cannot omit `direct_addrs` to bypass subnet limits and eclipse the store.
+        let is_relay_only = record.direct_addrs.is_empty();
+        if is_relay_only {
+            let relay_only_others = self
+                .records
+                .iter()
+                .filter(|(addr, entry)| {
+                    **addr != record.address && entry.record.direct_addrs.is_empty()
+                })
+                .count();
+            if relay_only_others >= self.max_relay_only_records() {
+                return false;
+            }
+            if let Some(sb) = sender_subnet {
+                let same_sender_sub = self
                     .records
                     .iter()
+                    .filter(|(addr, entry)| {
+                        **addr != record.address
+                            && entry.record.direct_addrs.is_empty()
+                            && entry.sender_subnet == Some(sb)
+                    })
+                    .count();
+                if same_sender_sub >= MAX_ENDPOINT_RECORDS_PER_SUBNET {
+                    return false;
+                }
+            }
+        }
+
+        if !is_update && self.records.len() >= self.max_records {
+            // When admitting a direct record, prefer evicting the oldest relay-only record first.
+            let evict_key = if !is_relay_only {
+                self.records
+                    .iter()
+                    .filter(|(_, e)| e.record.direct_addrs.is_empty())
+                    .min_by_key(|(_, e)| e.stored_at)
+                    .or_else(|| self.records.iter().min_by_key(|(_, e)| e.stored_at))
+                    .map(|(k, _)| *k)
+            } else {
+                self.records
+                    .iter()
+                    .filter(|(_, e)| e.record.direct_addrs.is_empty())
                     .min_by_key(|(_, e)| e.stored_at)
                     .map(|(k, _)| *k)
-            {
+            };
+            if let Some(oldest_key) = evict_key {
                 self.records.remove(&oldest_key);
+            } else {
+                return false;
             }
         }
 
@@ -160,16 +320,22 @@ impl PeerEndpointStore {
             StoredEndpointRecord {
                 record,
                 stored_at: now,
+                sender_subnet,
             },
         );
         true
     }
 
-    /// Retrieves a fresh (unexpired) signed [`PeerEndpointRecord`] for `target`.
+    /// Retrieves a fresh (unexpired and within epoch freshness window) signed [`PeerEndpointRecord`]
+    /// for `target`.
     #[must_use]
     pub fn get(&self, target: &Address, now: Instant) -> Option<&PeerEndpointRecord> {
         let entry = self.records.get(target)?;
-        (now.saturating_duration_since(entry.stored_at) < self.ttl).then_some(&entry.record)
+        let time_fresh = now.saturating_duration_since(entry.stored_at) < self.ttl;
+        let epoch_fresh = self
+            .current_epoch
+            .is_none_or(|cur| Self::epoch_is_fresh(entry.record.epoch, cur));
+        (time_fresh && epoch_fresh).then_some(&entry.record)
     }
 
     /// Builds a [`P2pMessage::KademliaFindNodeReply`] answering an inbound `KademliaFindNode`.
@@ -401,6 +567,7 @@ pub struct KademliaQueryDriver {
     active: HashMap<u64, ActiveQuery>,
     hop_timeout: Duration,
     query_timeout: Duration,
+    current_epoch: Option<EpochId>,
 }
 
 impl Default for KademliaQueryDriver {
@@ -421,7 +588,22 @@ impl KademliaQueryDriver {
             active: HashMap::new(),
             hop_timeout: KADEMLIA_HOP_TIMEOUT,
             query_timeout: KADEMLIA_QUERY_TIMEOUT,
+            current_epoch: None,
         }
+    }
+
+    /// Configures the local consensus epoch used to enforce [`PeerEndpointRecord`] freshness
+    /// (`[current_epoch - 4, current_epoch + 2]`) during iterative `LookupPeerEndpoint` queries
+    /// (`RB2-M03`).
+    pub fn set_current_epoch(&mut self, epoch: EpochId) {
+        self.current_epoch = Some(epoch);
+    }
+
+    /// Current consensus epoch configured for `LookupPeerEndpoint` freshness enforcement, if any.
+    #[inline]
+    #[must_use]
+    pub const fn current_epoch(&self) -> Option<EpochId> {
+        self.current_epoch
     }
 
     #[must_use]
@@ -537,9 +719,11 @@ impl KademliaQueryDriver {
         (outbound, None)
     }
 
-    /// Feeds an inbound `PeerEndpointRecordReply` from `responder`. If `record` is `Some` and
-    /// passes cryptographic verification for `query.target`, terminates immediately with the
-    /// verified [`PeerEndpointRecord`]; otherwise advances the iterative `alpha = 3` lookup.
+    /// Feeds an inbound `PeerEndpointRecordReply` from `responder`. If `record` is `Some`,
+    /// satisfies the configured `current_epoch` freshness window (`[cur - 4, cur + 2]`, `RB2-M03`),
+    /// and passes cryptographic verification for `query.target`, terminates immediately with the
+    /// verified [`PeerEndpointRecord`]; stale or unverified records are ignored and the iterative
+    /// `alpha = 3` lookup continues toward closer peers.
     pub fn on_endpoint_record_reply(
         &mut self,
         query_id: u64,
@@ -561,8 +745,10 @@ impl KademliaQueryDriver {
             return (Vec::new(), None);
         }
         cand.state = CandidateState::Responded;
+        let current_epoch = self.current_epoch;
         if let Some(rec) = record
             && rec.address == query.target
+            && current_epoch.is_none_or(|cur| PeerEndpointStore::epoch_is_fresh(rec.epoch, cur))
             && rec.verify()
         {
             let done = self
@@ -583,6 +769,23 @@ impl KademliaQueryDriver {
             return (Vec::new(), Some(done));
         }
         (outbound, None)
+    }
+
+    /// Epoch-explicit variant of [`Self::on_endpoint_record_reply`], advancing `current_epoch`
+    /// monotonically and enforcing `[current_epoch - 4, current_epoch + 2]` freshness (`RB2-M03`).
+    pub fn on_endpoint_record_reply_at_epoch(
+        &mut self,
+        query_id: u64,
+        responder: Address,
+        record: Option<PeerEndpointRecord>,
+        closer_peers: Vec<PeerDescriptor>,
+        current_epoch: EpochId,
+        now: Instant,
+    ) -> (Vec<OutboundKademliaRpc>, Option<KademliaQueryResult>) {
+        if self.current_epoch.is_none_or(|cur| current_epoch.0 > cur.0) {
+            self.set_current_epoch(current_epoch);
+        }
+        self.on_endpoint_record_reply(query_id, responder, record, closer_peers, now)
     }
 
     /// Expires timed-out hops (actively calling `table.record_peer_failure_and_prune` so dead
@@ -927,5 +1130,209 @@ mod tests {
         assert!(store.get(&rec_slh.address, t_expired).is_none());
         assert_eq!(store.prune_expired(t_expired), 2);
         assert!(store.is_empty());
+    }
+
+    #[test]
+    fn peer_endpoint_store_enforces_multi_addr_relay_only_caps_and_epoch_freshness() {
+        let mut store = PeerEndpointStore::with_limits(64, Duration::from_secs(300));
+        let t0 = Instant::now();
+        store.set_current_epoch(EpochId(20));
+
+        // 1. Epoch freshness: stale (< 20 - 4 = 16) and far-future (> 20 + 2 = 22) are rejected!
+        let stale = make_signed_record(
+            [0x01; 32],
+            SignatureScheme::HybridSchnorr25519MlDsa65,
+            15,
+            1,
+            "198.51.100.1:9501".parse().unwrap(),
+        );
+        assert!(!store.put(stale, t0), "stale epoch record must be rejected");
+        let far_future = make_signed_record(
+            [0x02; 32],
+            SignatureScheme::HybridSchnorr25519MlDsa65,
+            23,
+            1,
+            "198.51.100.2:9501".parse().unwrap(),
+        );
+        assert!(
+            !store.put(far_future, t0),
+            "far-future epoch record must be rejected"
+        );
+        let fresh = make_signed_record(
+            [0x03; 32],
+            SignatureScheme::HybridSchnorr25519MlDsa65,
+            20,
+            1,
+            "198.51.100.3:9501".parse().unwrap(),
+        );
+        assert!(store.put(fresh.clone(), t0));
+
+        // 2. Multi-addr subnet bypass defense: fill `203.0.113.0/24` to
+        //    `MAX_ENDPOINT_RECORDS_PER_SUBNET` (`16`) using records whose SECOND address is in
+        //    `203.0.113.0/24` and first address is in a distinct `/24`. The 17th record MUST fail!
+        for i in 0..MAX_ENDPOINT_RECORDS_PER_SUBNET {
+            let mut seed = [0x40; 32];
+            seed[0] = i as u8;
+            let mut kp = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, seed);
+            let mut rec = PeerEndpointRecord {
+                address: kp.address(),
+                epoch: EpochId(20),
+                seq: 1,
+                nat_kind: 1,
+                direct_addrs: vec![
+                    SocketAddr::from(([198, 51, (i + 10) as u8, 1], 9501)),
+                    SocketAddr::from(([203, 0, 113, (i + 1) as u8], 9501)),
+                ],
+                relay_peers: Vec::new(),
+                public_key: kp.public_key(),
+                signature: Vec::new(),
+            };
+            assert!(rec.sign(&mut kp));
+            assert!(store.put(rec, t0));
+        }
+        let mut bypass_kp =
+            Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x99; 32]);
+        let mut bypass_rec = PeerEndpointRecord {
+            address: bypass_kp.address(),
+            epoch: EpochId(20),
+            seq: 1,
+            nat_kind: 1,
+            direct_addrs: vec![
+                "198.51.200.1:9501".parse().unwrap(),
+                "203.0.113.200:9501".parse().unwrap(),
+            ],
+            relay_peers: Vec::new(),
+            public_key: bypass_kp.public_key(),
+            signature: Vec::new(),
+        };
+        assert!(bypass_rec.sign(&mut bypass_kp));
+        assert!(
+            !store.put(bypass_rec, t0),
+            "multi-addr secondary IP in saturated /24 MUST be rejected"
+        );
+
+        // 3. Relay-only eclipse defense: store has `max_records = 64` -> `max_relay_only = 16`.
+        //    Even across distinct relay peers and sender subnets, relay-only records are capped at
+        //    `16` and can NEVER evict direct validator records (`fresh`)!
+        let mut relay_accepted = 0usize;
+        for i in 0..32u8 {
+            let mut seed = [0x70; 32];
+            seed[0] = i;
+            let mut kp = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, seed);
+            let mut relay_addr = [0u8; 32];
+            relay_addr[0] = 0x80;
+            relay_addr[1] = i;
+            let mut rec = PeerEndpointRecord {
+                address: kp.address(),
+                epoch: EpochId(20),
+                seq: 1,
+                nat_kind: 3,
+                direct_addrs: Vec::new(),
+                relay_peers: vec![Address::from_bytes(relay_addr)],
+                public_key: kp.public_key(),
+                signature: Vec::new(),
+            };
+            assert!(rec.sign(&mut kp));
+            let sender_sock = SocketAddr::from(([192, 0, 2, i + 1], 9501));
+            if store.put_from(rec, Some(sender_sock), t0) {
+                relay_accepted += 1;
+            }
+        }
+        assert_eq!(
+            relay_accepted, 16,
+            "relay-only records must be capped and cannot fill/eclipse the endpoint store"
+        );
+        assert_eq!(store.get(&fresh.address, t0), Some(&fresh));
+
+        // 4. Advancing `current_epoch` past `epoch + MAX_ENDPOINT_RECORD_EPOCH_LAG` automatically
+        //    invalidates and prunes stale epoch-20 records!
+        store.set_current_epoch(EpochId(25));
+        assert!(store.get(&fresh.address, t0).is_none());
+        assert!(store.is_empty());
+    }
+
+    #[test]
+    fn rb2_m03_kademlia_lookup_ignores_stale_epoch_zero_and_far_future_records() {
+        let t0 = Instant::now();
+        let target_seed = [0x88; 32];
+        let stale_epoch0 = make_signed_record(
+            target_seed,
+            SignatureScheme::HybridSchnorr25519MlDsa65,
+            0,
+            1,
+            "198.51.100.5:9501".parse().unwrap(),
+        );
+        let far_future = make_signed_record(
+            target_seed,
+            SignatureScheme::HybridSchnorr25519MlDsa65,
+            30,
+            2,
+            "198.51.100.6:9501".parse().unwrap(),
+        );
+        let fresh_epoch20 = make_signed_record(
+            target_seed,
+            SignatureScheme::HybridSchnorr25519MlDsa65,
+            20,
+            3,
+            "203.0.113.50:9501".parse().unwrap(),
+        );
+        assert_eq!(stale_epoch0.address, fresh_epoch20.address);
+
+        let mut driver = KademliaQueryDriver::new(None);
+        driver.set_current_epoch(EpochId(20));
+        assert_eq!(driver.current_epoch(), Some(EpochId(20)));
+
+        let evil_peer_1 = make_peer(0x50, 1, 40, 1);
+        let evil_peer_2 = make_peer(0x50, 2, 41, 1);
+        let honest_peer = make_peer(0x50, 3, 42, 1);
+
+        let (qid, rpcs) = driver.start_lookup_endpoint(
+            fresh_epoch20.address,
+            vec![evil_peer_1.clone(), evil_peer_2.clone()],
+            t0,
+        );
+        assert_eq!(rpcs.len(), 2);
+
+        // Hop 1 returns a validly signed STALE Epoch-0 record (e.g. eclipsing to a retired IP)
+        // plus a referral to `honest_peer`. Must NOT terminate early!
+        let (next1, done1) = driver.on_endpoint_record_reply(
+            qid,
+            evil_peer_1.address,
+            Some(stale_epoch0),
+            vec![honest_peer.clone()],
+            t0 + Duration::from_millis(20),
+        );
+        assert!(
+            done1.is_none(),
+            "stale Epoch-0 record MUST NOT terminate LookupPeerEndpoint early"
+        );
+        assert_eq!(next1.len(), 1);
+        assert_eq!(next1[0].to_peer.address, honest_peer.address);
+        assert_eq!(driver.active_query_count(), 1);
+
+        // Hop 2 returns a validly signed FAR-FUTURE Epoch-30 record — must also be ignored!
+        let (next2, done2) = driver.on_endpoint_record_reply(
+            qid,
+            evil_peer_2.address,
+            Some(far_future),
+            Vec::new(),
+            t0 + Duration::from_millis(30),
+        );
+        assert!(done2.is_none());
+        assert!(next2.is_empty());
+        assert_eq!(driver.active_query_count(), 1);
+
+        // Honest hop returns the fresh Epoch-20 record — lookup resolves and terminates cleanly!
+        let (next3, done3) = driver.on_endpoint_record_reply(
+            qid,
+            honest_peer.address,
+            Some(fresh_epoch20.clone()),
+            Vec::new(),
+            t0 + Duration::from_millis(40),
+        );
+        assert!(next3.is_empty());
+        let res = done3.expect("fresh Epoch-20 record must complete LookupPeerEndpoint");
+        assert_eq!(res.endpoint_record, Some(fresh_epoch20));
+        assert_eq!(driver.active_query_count(), 0);
     }
 }

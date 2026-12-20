@@ -81,63 +81,27 @@ fn parent_of(path: &Path) -> &Path {
     }
 }
 
-/// Platform `O_NOFOLLOW` flag for `OpenOptionsExt::custom_flags` on Unix.
-#[cfg(unix)]
-const fn unix_o_nofollow() -> Option<i32> {
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        Some(0x0100)
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(
-            target_arch = "arm",
-            target_arch = "aarch64",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        )
-    ))]
-    {
-        Some(0x8000)
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        not(any(
-            target_arch = "arm",
-            target_arch = "aarch64",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        ))
-    ))]
-    {
-        Some(0x20000)
-    }
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-        target_os = "linux",
-        target_os = "android"
-    )))]
-    {
-        None
-    }
+/// Returns the Linux/Android `O_NOFOLLOW` open flag for a Rust `target_arch` name (`13 C-03`).
+///
+/// Verified against Linux kernel `include/uapi/asm-generic/fcntl.h` (`0o400000` = `0x20000`) and
+/// architecture-specific `arch/*/include/uapi/asm/fcntl.h` headers:
+/// - `arm`, `aarch64`, `powerpc`, `powerpc64`, `m68k`: `0o100000` = `0x8000`
+///   (`0x10000` is `O_DIRECT` on ARM/ARM64; `0x100000` is `__O_SYNC` on PowerPC).
+/// - `x86`, `x86_64`, `riscv32`, `riscv64`, `s390x`, `mips`, `mips64`, `sparc`, `sparc64`,
+///   `loongarch64`: `0o400000` = `0x20000`.
+pub fn linux_o_nofollow_for_arch(arch: &str) -> Option<i32> {
+    xcr_durable_fs::linux_o_nofollow_for_arch(arch)
 }
+
+/// Canonical platform `O_NOFOLLOW` flag for `OpenOptionsExt::custom_flags` on Unix (`13 C-03`,
+/// `14 M-07`), re-exported from [`xcr_durable_fs::unix_o_nofollow`].
+#[cfg(unix)]
+pub use xcr_durable_fs::unix_o_nofollow;
 
 /// Platform `O_NONBLOCK` flag for `OpenOptionsExt::custom_flags` on Unix so opening a path that
 /// was raced with a FIFO never hangs.
 #[cfg(unix)]
-const fn unix_o_nonblock() -> Option<i32> {
+pub const fn unix_o_nonblock() -> Option<i32> {
     #[cfg(any(
         target_os = "macos",
         target_os = "ios",
@@ -149,9 +113,13 @@ const fn unix_o_nonblock() -> Option<i32> {
     {
         Some(0x0004)
     }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(target_arch = "mips", target_arch = "mips64")
+    #[cfg(any(
+        target_os = "illumos",
+        target_os = "solaris",
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(target_arch = "mips", target_arch = "mips64")
+        )
     ))]
     {
         Some(0x0080)
@@ -165,12 +133,19 @@ const fn unix_o_nonblock() -> Option<i32> {
     }
     #[cfg(all(
         any(target_os = "linux", target_os = "android"),
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_arch = "sparc",
-            target_arch = "sparc64"
-        ))
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "riscv32",
+            target_arch = "riscv64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "s390x",
+            target_arch = "m68k",
+            target_arch = "loongarch64"
+        )
     ))]
     {
         Some(0x0800)
@@ -182,8 +157,28 @@ const fn unix_o_nonblock() -> Option<i32> {
         target_os = "openbsd",
         target_os = "netbsd",
         target_os = "dragonfly",
-        target_os = "linux",
-        target_os = "android"
+        target_os = "illumos",
+        target_os = "solaris",
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "sparc",
+                target_arch = "sparc64",
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "arm",
+                target_arch = "aarch64",
+                target_arch = "riscv32",
+                target_arch = "riscv64",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "s390x",
+                target_arch = "m68k",
+                target_arch = "loongarch64"
+            )
+        )
     )))]
     {
         None
@@ -211,6 +206,26 @@ fn is_shared_or_root_dir(dir: &Path) -> bool {
         if let Some(val) = std::env::var_os(var)
             && Path::new(&val) == dir
         {
+            return true;
+        }
+    }
+    #[cfg(unix)]
+    {
+        if matches!(
+            dir.to_str(),
+            Some(
+                "/tmp"
+                    | "/var"
+                    | "/var/tmp"
+                    | "/var/lib"
+                    | "/etc"
+                    | "/opt"
+                    | "/usr"
+                    | "/srv"
+                    | "/home"
+                    | "/Users"
+            )
+        ) {
             return true;
         }
     }
@@ -242,8 +257,16 @@ fn create_missing_owner_only_ancestors(dir: &Path) -> io::Result<()> {
     }
     match fs::symlink_metadata(dir) {
         Ok(meta) => {
-            if meta.file_type().is_dir() || (meta.file_type().is_symlink() && dir.is_dir()) {
+            if meta.file_type().is_dir() {
                 return Ok(());
+            }
+            if meta.file_type().is_symlink() {
+                if is_shared_or_root_dir(dir)
+                    && fs::metadata(dir).is_ok_and(|target| target.is_dir())
+                {
+                    return Ok(());
+                }
+                return Err(refuse(dir, "is a symbolic link"));
             }
             return Err(refuse(dir, "is not a directory"));
         }
@@ -257,7 +280,7 @@ fn create_missing_owner_only_ancestors(dir: &Path) -> io::Result<()> {
     }
     match create_single_owner_only_dir(dir) {
         Ok(()) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => verify_or_harden_existing_dir(dir),
         Err(e) => Err(e),
     }
 }
@@ -401,24 +424,49 @@ fn restrict_own_dir(dir: &Path) -> io::Result<()> {
 #[cfg(windows)]
 fn restrict_own_dir(dir: &Path) -> io::Result<()> {
     use std::os::windows::fs::OpenOptionsExt;
+    let flags = windows_acl::FILE_FLAG_BACKUP_SEMANTICS | windows_acl::FILE_FLAG_OPEN_REPARSE_POINT;
     let handle = OpenOptions::new()
+        .access_mode(
+            windows_acl::FILE_READ_ATTRIBUTES | windows_acl::READ_CONTROL | windows_acl::WRITE_DAC,
+        )
+        .custom_flags(flags)
+        .open(dir)?;
+    let handle_meta = handle.metadata()?;
+    if handle_meta.file_type().is_symlink()
+        || windows_acl::is_reparse_point(&handle_meta)
+        || !handle_meta.file_type().is_dir()
+    {
+        return Err(refuse(dir, "is not a directory"));
+    }
+    if !windows_acl::is_ours(&handle)? {
+        return Err(refuse(dir, "belongs to another user"));
+    }
+    if windows_acl::is_owned_by_current_user(&handle)? {
+        return windows_acl::protect_dir_dacl_only(&handle);
+    }
+    drop(handle);
+    // Elevated Administrator case where the default owner is `BUILTIN\Administrators`: request
+    // `WRITE_OWNER` only when ownership actually needs to change to this user's SID.
+    let owner_handle = OpenOptions::new()
         .access_mode(
             windows_acl::FILE_READ_ATTRIBUTES
                 | windows_acl::READ_CONTROL
                 | windows_acl::WRITE_DAC
                 | windows_acl::WRITE_OWNER,
         )
-        .custom_flags(
-            windows_acl::FILE_FLAG_BACKUP_SEMANTICS | windows_acl::FILE_FLAG_OPEN_REPARSE_POINT,
-        )
+        .custom_flags(flags)
         .open(dir)?;
-    if !handle.metadata()?.file_type().is_dir() {
+    let owner_meta = owner_handle.metadata()?;
+    if owner_meta.file_type().is_symlink()
+        || windows_acl::is_reparse_point(&owner_meta)
+        || !owner_meta.file_type().is_dir()
+    {
         return Err(refuse(dir, "is not a directory"));
     }
-    if !windows_acl::is_ours(&handle)? {
+    if !windows_acl::is_ours(&owner_handle)? {
         return Err(refuse(dir, "belongs to another user"));
     }
-    windows_acl::protect_dir(&handle)
+    windows_acl::protect_dir(&owner_handle)
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -426,17 +474,35 @@ fn restrict_own_dir(dir: &Path) -> io::Result<()> {
     Err(refuse(dir, "cannot be made private on this platform"))
 }
 
+/// Atomically replaces `dst` with `tmp` with write-through power-loss durability while preserving
+/// owner-only permissions/ACLs:
+/// - **Windows:** uses `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` +
+///   protected owner-only DACL enforcement + `FlushFileBuffers` + parent-dir sync.
+/// - **Unix / other:** delegates to [`xcr_durable_fs::rename_durably`] (`rename` + parent-dir
+///   `fsync`).
+pub fn replace_file_write_through_preserving_acl(tmp: &Path, dst: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        windows_acl::replace_file_write_through_preserving_acl(tmp, dst)
+    }
+    #[cfg(not(windows))]
+    {
+        xcr_durable_fs::rename_durably(tmp, dst)
+    }
+}
+
 /// Writes `contents` to `path` so that the secret is never readable by another user, not even
 /// for a moment, and never lands in a file someone else prepared.
 ///
 /// Missing folders are created private ([`create_owner_only_dir`]). The bytes go into a new
 /// file beside `path`, created exclusively and private in the call that creates it (`0600` on
-/// Unix, a protected owner-only access-control list on Windows), which is then renamed over
-/// `path` and the folder synced ([`xcr_durable_fs::rename_durably`]). Creating exclusively means
-/// an existing file is never opened, so nothing written here can end up in a file another user
-/// owns or holds open, or behind a link they planted; the rename replaces whatever was at
-/// `path` (a link included) instead of writing through it. A reader sees the old file or the
-/// complete new one, never a part.
+/// Unix, a protected owner-only access-control list on Windows), which is then atomically
+/// replaced over `path` with write-through durability
+/// ([`replace_file_write_through_preserving_acl`]). Creating exclusively means an existing file
+/// is never opened, so nothing written here can end up in a file another user owns or holds open,
+/// or behind a link they planted; the rename replaces whatever was at `path` (a link included)
+/// instead of writing through it. A reader sees the old file or the complete new one, never a
+/// part.
 pub fn write_owner_only_file(path: &Path, contents: &[u8]) -> io::Result<()> {
     let name = path
         .file_name()
@@ -445,7 +511,7 @@ pub fn write_owner_only_file(path: &Path, contents: &[u8]) -> io::Result<()> {
     if let Some(explicit_parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         if !is_shared_or_root_dir(explicit_parent) {
             create_owner_only_dir(explicit_parent)?;
-        } else if !explicit_parent.is_dir() {
+        } else if fs::metadata(explicit_parent).map_or(true, |m| !m.is_dir()) {
             return Err(refuse(explicit_parent, "is not a directory"));
         }
     }
@@ -483,9 +549,9 @@ pub fn write_owner_only_file(path: &Path, contents: &[u8]) -> io::Result<()> {
 
     let written = (|| {
         f.write_all(contents)?;
-        f.sync_all()?;
+        xcr_durable_fs::sync_file_strict(&f)?;
         drop(f);
-        xcr_durable_fs::rename_durably(&tmp, path)
+        replace_file_write_through_preserving_acl(&tmp, path)
     })();
     if written.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -494,7 +560,8 @@ pub fn write_owner_only_file(path: &Path, contents: &[u8]) -> io::Result<()> {
 }
 
 /// Opens (or creates owner-only if missing) a persistent regular lock file for kernel OS locking
-/// (`File::lock`), refusing symbolic links and non-regular files.
+/// (`File::lock`), refusing symbolic links, non-regular files, and files owned by or accessible
+/// to other users (`14 H-03`: enforces Unix `0600` + owner UID and Windows owner + protected DACL).
 ///
 /// The returned handle uses standard shared open mode so concurrent threads/processes can open
 /// the same persistent lock inode and serialize via OS kernel file locks (`File::lock`).
@@ -505,26 +572,21 @@ pub fn open_or_create_lock_file(path: &Path) -> io::Result<File> {
     if let Some(explicit_parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         if !is_shared_or_root_dir(explicit_parent) {
             create_owner_only_dir(explicit_parent)?;
-        } else if !explicit_parent.is_dir() {
+        } else if fs::metadata(explicit_parent).map_or(true, |m| !m.is_dir()) {
             return Err(refuse(explicit_parent, "is not a directory"));
         }
     }
 
-    if let Err(e) = fs::symlink_metadata(path) {
-        if e.kind() == io::ErrorKind::NotFound {
-            match create_new_owner_only_file(path) {
-                Ok(created) => drop(created),
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(err) => return Err(err),
-            }
-        } else {
-            return Err(e);
-        }
+    // Attempt exclusive owner-only creation directly without a racy `symlink_metadata` pre-check.
+    match create_new_owner_only_file(path) {
+        Ok(created) => drop(created),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err),
     }
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
         let seen = fs::symlink_metadata(path)?;
         if seen.file_type().is_symlink() || !seen.file_type().is_file() {
             return Err(refuse(path, "is not a regular file"));
@@ -545,6 +607,9 @@ pub fn open_or_create_lock_file(path: &Path) -> io::Result<File> {
         if opened.uid() != current_uid()? {
             return Err(refuse(path, "belongs to another user"));
         }
+        if opened.permissions().mode() & 0o077 != 0 {
+            return Err(refuse(path, "is open to other users"));
+        }
         Ok(f)
     }
 
@@ -561,8 +626,18 @@ pub fn open_or_create_lock_file(path: &Path) -> io::Result<File> {
                 .open(path)
             {
                 Ok(f) => {
-                    if !f.metadata()?.file_type().is_file() {
+                    let meta = f.metadata()?;
+                    if meta.file_type().is_symlink()
+                        || windows_acl::is_reparse_point(&meta)
+                        || !meta.file_type().is_file()
+                    {
                         return Err(refuse(path, "is not a regular file"));
+                    }
+                    if !windows_acl::is_owner_only(&f)? {
+                        return Err(refuse(
+                            path,
+                            "is open to other users or belongs to another user",
+                        ));
                     }
                     return Ok(f);
                 }
@@ -631,13 +706,20 @@ pub fn read_owner_only_file(path: &Path) -> io::Result<Vec<u8>> {
     read_owner_only_file_capped(path, DEFAULT_MAX_OWNER_ONLY_FILE_BYTES)
 }
 
-/// Like [`read_owner_only_file`], enforcing an explicit maximum byte cap (`max_bytes`) via a
-/// bounded stream read so an unexpectedly huge file cannot exhaust memory.
-pub fn read_owner_only_file_capped(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
-    let f = open_private_file(path)?;
+/// Reads up to `max_bytes` from an already-opened regular file handle, pre-allocating to avoid
+/// heap-reallocation secret copies and wiping `out` on any read error or size-cap violation.
+fn read_file_capped_zeroizing(f: File, path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
     let limit = (max_bytes as u64).saturating_add(1);
-    let mut out = Vec::new();
-    f.take(limit).read_to_end(&mut out)?;
+    let prealloc = f
+        .metadata()
+        .ok()
+        .map(|m| usize::try_from(m.len().min(limit)).unwrap_or(max_bytes))
+        .unwrap_or(0);
+    let mut out = Vec::with_capacity(prealloc);
+    if let Err(e) = f.take(limit).read_to_end(&mut out) {
+        crate::wipe_vec(&mut out);
+        return Err(e);
+    }
     if out.len() > max_bytes {
         crate::wipe_vec(&mut out);
         return Err(io::Error::new(
@@ -649,6 +731,60 @@ pub fn read_owner_only_file_capped(path: &Path, max_bytes: usize) -> io::Result<
         ));
     }
     Ok(out)
+}
+
+/// Like [`read_owner_only_file`], enforcing an explicit maximum byte cap (`max_bytes`) via a
+/// bounded stream read so an unexpectedly huge file cannot exhaust memory. Pre-sizes the buffer
+/// to eliminate reallocation secret leaks and wipes partial reads on any error (`14 M-09`).
+pub fn read_owner_only_file_capped(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+    let f = open_private_file(path)?;
+    read_file_capped_zeroizing(f, path, max_bytes)
+}
+
+/// Reads up to `max_bytes` from a regular file at `path` without following symlinks (refusing
+/// symlinks, FIFOs, and directories) and wipes the buffer on any error or oversize.
+///
+/// Used solely when reading legacy pre-migration key files (which may not yet have `0600` /
+/// protected Windows ACLs before migration upgrades them to owner-only).
+pub(crate) fn read_regular_file_capped_nofollow(
+    path: &Path,
+    max_bytes: usize,
+) -> io::Result<Vec<u8>> {
+    let seen = fs::symlink_metadata(path)?;
+    if seen.file_type().is_symlink() || !seen.file_type().is_file() {
+        return Err(refuse(path, "is not a regular file"));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Some(flags) = unix_private_open_flags() {
+            opts.custom_flags(flags);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(windows_acl::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let f = opts.open(path)?;
+    let opened = f.metadata()?;
+    if opened.file_type().is_symlink() || !opened.file_type().is_file() {
+        return Err(refuse(path, "is not a regular file"));
+    }
+    #[cfg(windows)]
+    if windows_acl::is_reparse_point(&opened) {
+        return Err(refuse(path, "is a reparse point"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (opened.dev(), opened.ino()) != (seen.dev(), seen.ino()) {
+            return Err(refuse(path, "changed while it was being opened"));
+        }
+    }
+    read_file_capped_zeroizing(f, path, max_bytes)
 }
 
 #[cfg(unix)]
@@ -670,8 +806,12 @@ pub(crate) fn open_private_file_rw(path: &Path) -> io::Result<File> {
     }
     let f = opts.open(path)?;
     let opened = f.metadata()?;
-    if !opened.file_type().is_file() {
+    if opened.file_type().is_symlink() || !opened.file_type().is_file() {
         return Err(refuse(path, "is not a regular file"));
+    }
+    #[cfg(windows)]
+    if windows_acl::is_reparse_point(&opened) {
+        return Err(refuse(path, "is a reparse point"));
     }
     if (opened.dev(), opened.ino()) != (seen.dev(), seen.ino()) {
         return Err(refuse(path, "changed while it was being opened"));
@@ -699,8 +839,12 @@ fn open_private_file(path: &Path) -> io::Result<File> {
     }
     let f = opts.open(path)?;
     let opened = f.metadata()?;
-    if !opened.file_type().is_file() {
+    if opened.file_type().is_symlink() || !opened.file_type().is_file() {
         return Err(refuse(path, "is not a regular file"));
+    }
+    #[cfg(windows)]
+    if windows_acl::is_reparse_point(&opened) {
+        return Err(refuse(path, "is a reparse point"));
     }
     // The path named a regular file a moment ago; this is that same file, not a link or another
     // file put in its place since.
@@ -729,7 +873,11 @@ pub(crate) fn open_private_file_rw(path: &Path) -> io::Result<File> {
         .write(true)
         .custom_flags(windows_acl::FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
-    if !f.metadata()?.file_type().is_file() {
+    let meta = f.metadata()?;
+    if meta.file_type().is_symlink()
+        || windows_acl::is_reparse_point(&meta)
+        || !meta.file_type().is_file()
+    {
         return Err(refuse(path, "is not a regular file"));
     }
     if !windows_acl::is_owner_only(&f)? {
@@ -749,7 +897,11 @@ fn open_private_file(path: &Path) -> io::Result<File> {
         .read(true)
         .custom_flags(windows_acl::FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
-    if !f.metadata()?.file_type().is_file() {
+    let meta = f.metadata()?;
+    if meta.file_type().is_symlink()
+        || windows_acl::is_reparse_point(&meta)
+        || !meta.file_type().is_file()
+    {
         return Err(refuse(path, "is not a regular file"));
     }
     if !windows_acl::is_owner_only(&f)? {
@@ -809,8 +961,12 @@ fn meta_is_owner_only(path: &Path, meta: &fs::Metadata) -> io::Result<bool> {
         .access_mode(windows_acl::FILE_READ_ATTRIBUTES | windows_acl::READ_CONTROL)
         .custom_flags(flags)
         .open(path)?;
-    let kind = f.metadata()?.file_type();
-    if !(kind.is_file() || kind.is_dir()) {
+    let opened = f.metadata()?;
+    let kind = opened.file_type();
+    if kind.is_symlink()
+        || windows_acl::is_reparse_point(&opened)
+        || !(kind.is_file() || kind.is_dir())
+    {
         return Ok(false);
     }
     windows_acl::is_owner_only(&f)
@@ -1036,6 +1192,162 @@ mod tests {
 
         let err = open_or_create_lock_file(&dir).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn canonical_o_nofollow_table_matches_linux_uapi_c3() {
+        for arch in ["arm", "aarch64", "powerpc", "powerpc64", "m68k"] {
+            assert_eq!(linux_o_nofollow_for_arch(arch), Some(0x8000), "{arch}");
+        }
+        for arch in [
+            "x86",
+            "x86_64",
+            "riscv32",
+            "riscv64",
+            "s390x",
+            "mips",
+            "mips64",
+            "sparc",
+            "sparc64",
+            "loongarch64",
+        ] {
+            assert_eq!(linux_o_nofollow_for_arch(arch), Some(0x20000), "{arch}");
+        }
+        assert_eq!(linux_o_nofollow_for_arch("alpha"), None);
+        assert_eq!(linux_o_nofollow_for_arch("parisc"), None);
+        assert_eq!(linux_o_nofollow_for_arch("unknown"), None);
+    }
+
+    #[test]
+    fn lock_file_rejects_loose_permissions_and_write_through_replace_preserves_acl() {
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_owner_only_h03_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        create_owner_only_dir(&dir).unwrap();
+
+        // A freshly created lockfile succeeds and is owner-only.
+        let lock = dir.join("guardian.lock");
+        let f1 = open_or_create_lock_file(&lock).unwrap();
+        assert!(is_owner_only(&lock));
+        f1.lock().unwrap();
+        let f2 = open_or_create_lock_file(&lock).unwrap();
+        assert!(f2.try_lock().is_err());
+        f1.unlock().unwrap();
+        drop(f2);
+        drop(f1);
+
+        // Pre-existing loose lockfile (inherited Windows ACL or Unix 0644) MUST be refused.
+        let loose_lock = dir.join("loose.lock");
+        plain_file(&loose_lock, b"");
+        #[cfg(windows)]
+        {
+            // Inside an owner-only parent dir, a freshly created file inherits the parent's
+            // owner-only ACEs unless it lives in a non-protected parent dir; create the loose
+            // lockfile directly under `temp_dir` (which has inherited shared ACLs).
+            let shared_loose = std::env::temp_dir().join(format!(
+                "xcr_loose_lock_{}_{:?}.lock",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = fs::remove_file(&shared_loose);
+            fs::write(&shared_loose, b"").unwrap();
+            assert!(!is_owner_only(&shared_loose));
+            let err = open_or_create_lock_file(&shared_loose).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+            let _ = fs::remove_file(&shared_loose);
+        }
+        #[cfg(unix)]
+        {
+            let err = open_or_create_lock_file(&loose_lock).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        }
+
+        // `replace_file_write_through_preserving_acl` atomically replaces even a read-only target,
+        // preserves owner-only ACLs, and leaves destination untouched on missing tmp.
+        let target = dir.join("wots.leaf");
+        write_owner_only_file(&target, b"leaf=1\n").unwrap();
+        assert!(is_owner_only(&target));
+        let mut perms = fs::metadata(&target).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&target, perms).unwrap();
+
+        let err = replace_file_write_through_preserving_acl(&dir.join("missing.tmp"), &target)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert_eq!(read_owner_only_file(&target).unwrap(), b"leaf=1\n");
+
+        let tmp = dir.join("wots.leaf.new");
+        {
+            let mut tf = create_new_owner_only_file(&tmp).unwrap();
+            tf.write_all(b"leaf=2\n").unwrap();
+            xcr_durable_fs::sync_file_strict(&tf).unwrap();
+        }
+        replace_file_write_through_preserving_acl(&tmp, &target).unwrap();
+        assert!(!tmp.exists());
+        assert!(is_owner_only(&target));
+        assert_eq!(read_owner_only_file(&target).unwrap(), b"leaf=2\n");
+
+        // Replacing with a loose temp file (non-protected inherited ACL on Windows) must still
+        // tighten `target` to a verified protected owner-only ACL, and replacing a directory must
+        // fail closed.
+        #[cfg(windows)]
+        {
+            let loose_tmp = std::env::temp_dir().join(format!(
+                "xcr_loose_tmp_{}_{:?}.tmp",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = fs::remove_file(&loose_tmp);
+            fs::write(&loose_tmp, b"leaf=3\n").unwrap();
+            assert!(!is_owner_only(&loose_tmp));
+            replace_file_write_through_preserving_acl(&loose_tmp, &target).unwrap();
+            assert!(!loose_tmp.exists());
+            assert!(is_owner_only(&target));
+            assert_eq!(read_owner_only_file(&target).unwrap(), b"leaf=3\n");
+
+            let bad_dir_target = dir.join("subdir_target");
+            create_owner_only_dir(&bad_dir_target).unwrap();
+            let tmp2 = dir.join("dir_replace.tmp");
+            write_owner_only_file(&tmp2, b"x").unwrap();
+            let err =
+                replace_file_write_through_preserving_acl(&tmp2, &bad_dir_target).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::IsADirectory);
+            let _ = fs::remove_file(&tmp2);
+
+            // RB1-LOW-03: `tmp` DACL MUST be tightened strictly BEFORE `MoveFileExW`.
+            // Lock `target` exclusively so `MoveFileExW` fails; `loose_tmp_locked` must ALREADY
+            // carry a protected owner-only DACL before the move attempt.
+            use std::os::windows::fs::OpenOptionsExt;
+            let loose_tmp_locked = std::env::temp_dir().join(format!(
+                "xcr_loose_tmp_before_move_{}_{:?}.tmp",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = fs::remove_file(&loose_tmp_locked);
+            fs::write(&loose_tmp_locked, b"leaf=4\n").unwrap();
+            assert!(!is_owner_only(&loose_tmp_locked));
+            let lock_guard = OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&target)
+                .unwrap();
+            assert!(
+                replace_file_write_through_preserving_acl(&loose_tmp_locked, &target).is_err(),
+                "MoveFileExW must fail while destination is exclusively locked"
+            );
+            drop(lock_guard);
+            assert!(
+                is_owner_only(&loose_tmp_locked),
+                "tmp DACL must be tightened strictly BEFORE MoveFileExW"
+            );
+            assert_eq!(read_owner_only_file(&target).unwrap(), b"leaf=3\n");
+            let _ = fs::remove_file(&loose_tmp_locked);
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 

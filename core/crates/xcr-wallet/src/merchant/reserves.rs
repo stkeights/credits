@@ -62,8 +62,19 @@ pub struct BuiltReserves {
     pub assets_total: Amount,
 }
 
+fn fetch_live_epoch(node: SocketAddr) -> Result<u64, String> {
+    match rpc_call(node, &NodeRpcRequest::GetStatus, RPC_TIMEOUT) {
+        Ok(NodeRpcResponse::Status { epoch, .. })
+        | Ok(NodeRpcResponse::NetworkTelemetry { epoch, .. }) => Ok(epoch.0),
+        Ok(NodeRpcResponse::Error(e)) => Err(e),
+        Ok(other) => Err(format!("unexpected GetStatus reply: {other:?}")),
+        Err(e) => Err(net_err(&e)),
+    }
+}
+
 /// Builds a reserves report from a liabilities list (`customer id,balance` lines) and the
-/// wallets holding the reserves, reading their balances from `node`.
+/// wallets holding the reserves, reading their balances and live finalized epoch from `node`
+/// (`STARK-H03`).
 pub fn build_reserves(
     label: &str,
     liabilities_csv: &str,
@@ -72,6 +83,7 @@ pub fn build_reserves(
     now_unix: u64,
     node: SocketAddr,
 ) -> Result<BuiltReserves, String> {
+    let live_epoch = fetch_live_epoch(node)?;
     let liabilities = parse_liabilities_csv(liabilities_csv).map_err(|e| e.to_string())?;
     let mut liab_entropy = xcr_crypto::os_random_32();
     let set_res = commit_liabilities(label, now_unix, &liabilities, pad_to, liab_entropy);
@@ -79,7 +91,7 @@ pub fn build_reserves(
     let set = set_res.map_err(|e| e.to_string())?;
     let mut funded = Vec::with_capacity(wallets.len());
     for seed in wallets {
-        let addr = xcr_sdk::account_keypair(seed).address();
+        let (addr, _) = crate::helpers::active_account_for_seed(seed);
         match account_balance(&addr, node) {
             Ok(bal) => funded.push((*seed, bal)),
             Err(e) => {
@@ -91,7 +103,8 @@ pub fn build_reserves(
         }
     }
     let mut rep_entropy = xcr_crypto::os_random_32();
-    let report_res = ReservesReport::build(&crate::cli_chain(), &set, &funded, rep_entropy);
+    let report_res =
+        ReservesReport::build_at_epoch(&crate::cli_chain(), &set, &funded, live_epoch, rep_entropy);
     xcr_sdk::wipe_bytes(&mut rep_entropy);
     for (s, _) in &mut funded {
         xcr_sdk::wipe_bytes(s);
@@ -110,19 +123,19 @@ pub fn build_reserves(
     })
 }
 
-/// Reads a report from an `http://` address, a file, or the text itself.
+/// Reads a report from an `https://` address (or loopback on devnet), a file, or the text itself.
 pub fn load_reserves_report(source: &str) -> Result<ReservesReport, String> {
     let s = source.trim();
     let text = if s.starts_with(RESERVES_REPORT_PREFIX) {
         s.to_owned()
     } else if s.starts_with("http://") || s.starts_with("https://") {
-        xcr_sdk::http_client::require_https_for_non_loopback(s).map_err(|e| e.to_string())?;
+        crate::wallet_http::require_safe_url(s).map_err(|e| e.to_string())?;
         match http_request_limited(
             "GET",
             s,
             None,
-            Duration::from_secs(30),
             MAX_RESERVES_FETCH_BYTES,
+            Duration::from_secs(30),
         ) {
             Ok((200, body)) => body,
             Ok((code, _)) => return Err(format!("The exchange's server answered {code}.")),
@@ -132,24 +145,71 @@ pub fn load_reserves_report(source: &str) -> Result<ReservesReport, String> {
         fs::read_to_string(s).map_err(|e| format!("Couldn't read {s}: {e}"))?
     } else {
         return Err(String::from(
-            "Paste the exchange's reserves address (http://…), a report file, or the report itself (xcrreserves1_…).",
+            "Paste the exchange's reserves address (https://…), a report file, or the report itself (xcrreserves1_…).",
         ));
     };
     ReservesReport::from_text(&text).map_err(|e| e.to_string())
 }
 
-/// Checks a report, reading the accounts' balances from `node`, and with `entry` (an
-/// `xcrreserve1_` code) that this customer's balance is in it.
-///
-/// An entry is only ever checked against what the customer says about themselves:
-/// `customer_id` is how the exchange knows them (their account email or number) and
-/// `expected_balance` the least they are owed. Both are required with an entry, so one entry
-/// can't be handed to many customers ([`xcr_sdk::reserves::check_entry`]).
+/// Maximum age in epochs (`1,440` × 60s = 24 hours) accepted by [`check_reserves`] so a report
+/// signed seconds before an epoch boundary does not spuriously fail verification while still
+/// rejecting future-epoch or stale replayed solvency proofs.
+const MAX_RESERVES_REPORT_AGE_EPOCHS: u64 = 1_440;
+
+/// Checks a report against the node's live finalized epoch with mandatory 120-bit PQ-128 V3
+/// soundness (`STARK-H03`), reading the accounts' balances from `node`, and with `entry` (an
+/// `xcrreserve1_` code) verifying that this customer's balance is in it.
 pub fn check_reserves(
     report: &str,
     entry: &str,
     customer_id: &str,
     expected_balance: Option<Amount>,
+    node: SocketAddr,
+) -> Result<ReservesCheck, String> {
+    let live_epoch = fetch_live_epoch(node)?;
+    let parsed_report = load_reserves_report(report)?;
+    let report_epoch = parsed_report
+        .solvency_epoch()
+        .ok_or_else(|| "That isn't a reserves report or entry, or it's damaged.".to_owned())?;
+    if report_epoch > live_epoch
+        || live_epoch.saturating_sub(report_epoch) > MAX_RESERVES_REPORT_AGE_EPOCHS
+    {
+        return Ok(ReservesCheck {
+            ok: false,
+            label: parsed_report.label.clone(),
+            as_of_unix: parsed_report.as_of_unix,
+            entries: parsed_report.entry_count(),
+            asset_total: parsed_report.asset_total().unwrap_or(Amount::ZERO),
+            asset_total_now: Amount::ZERO,
+            addresses: parsed_report
+                .assets
+                .iter()
+                .map(|a| a.address.short_hex())
+                .collect(),
+            your_balance: None,
+            message: format!(
+                "Reserves proof epoch {report_epoch} is outside the accepted window for live epoch {live_epoch}."
+            ),
+        });
+    }
+    check_reserves_at_epoch(
+        report,
+        entry,
+        customer_id,
+        expected_balance,
+        Some(report_epoch),
+        node,
+    )
+}
+
+/// Checks a reserves report pinning `expected_epoch` (when `Some`) and enforcing 120-bit PQ-128 V3
+/// STARK verification (`require_pq128 = true`, `STARK-H03`).
+pub fn check_reserves_at_epoch(
+    report: &str,
+    entry: &str,
+    customer_id: &str,
+    expected_balance: Option<Amount>,
+    expected_epoch: Option<u64>,
     node: SocketAddr,
 ) -> Result<ReservesCheck, String> {
     let report = load_reserves_report(report)?;
@@ -181,12 +241,22 @@ pub fn check_reserves(
         your_balance: None,
         message,
     };
-    let summary = match verify_reserves(&crate::cli_chain(), &report, &mut |a| {
-        account_balance(a, node)
-    }) {
+    let summary = match verify_reserves_at_epoch(
+        &crate::cli_chain(),
+        &report,
+        expected_epoch,
+        true,
+        &mut |a| account_balance(a, node),
+    ) {
         Ok(s) => s,
         Err(e) => return Ok(fail(e.to_string())),
     };
+    if summary.is_legacy_v2 {
+        return Ok(fail(
+            "Refusing legacy 60-bit V2 reserves proof; 120-bit PQ-128 V3 proof is required."
+                .to_owned(),
+        ));
+    }
     if let Some((e, id, expected)) = &entry
         && let Err(err) = check_entry(&report, e, id, *expected)
     {

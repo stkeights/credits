@@ -54,12 +54,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use xcr_consensus::{NetworkProfile, RuleSchedule};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::{Address, Amount, EpochId, Hash32};
-use xcr_sdk::{EncryptedActivityLog, PaymentRequestUri, sign_parallel_lane_pay};
+use xcr_sdk::{EncryptedActivityLog, PaymentRequestUri};
 use xcr_stark_circuits::pool_tx::SHIELDED_ADDRESS_PREFIX;
 
 use crate::node_rpc::{DEFAULT_RPC_TIMEOUT, rpc_call};
 use crate::pq_wallet::{
-    build_spend_tx, cli_pool_scan, cli_pool_shield, consolidate_until_covered, submit,
+    build_pool_tx_with_weight_fee, build_spend_tx, cli_pool_base_fee_bits,
+    cli_pool_min_fee_bits_for_len, cli_pool_scan, cli_pool_shield, consolidate_until_covered,
+    submit,
 };
 use crate::wallet_file::load_wallet_seed_with_role_zeroizing;
 use crate::{
@@ -408,8 +410,12 @@ fn pay_public_account_direct(
     }
 
     // All daily free transfers are used (or the transfer dips into the last 1.000000 XCR):
-    // settle directly between Accounts on lane 1 paying the fee.
-    let owner = xcr_sdk::account_keypair(seed).address();
+    // settle directly between Accounts on lane 1 paying the fee (honoring rotated account binding,
+    // `C-30b`).
+    let (owner, mut kp, _) = crate::key_change::active_account_for_wallet(
+        record_history.then_some(wallet_path.path()),
+        seed,
+    );
     let NodeRpcResponse::LaneAndDeedSnapshot { next_lane_seq, .. } = rpc_call(
         node_addr,
         &NodeRpcRequest::GetDeedsAndEndorsements {
@@ -425,16 +431,18 @@ fn pay_public_account_direct(
         ));
     };
     let lane_fee = Amount::from_bits(fee.bits().max(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS));
-    let (sender, sender_pubkey, tx_id, signature_bytes) = sign_parallel_lane_pay(
+    let tx_id = xcr_contracts::lanes::parallel_lane_pay_digest(
         &crate::cli_chain(),
-        seed,
+        &owner,
         &target_addr,
         1,
         next_lane_seq,
         amount,
         lane_fee,
-    )
-    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    );
+    let signature_bytes = xcr_contracts::keys::sign_self_contained(&mut kp, tx_id.as_bytes());
+    let sender = owner;
+    let sender_pubkey = kp.public_key();
     let lane_resp = rpc_call(
         node_addr,
         &NodeRpcRequest::ParallelLanePay {
@@ -516,7 +524,9 @@ pub fn cli_pay(
             });
         }
         let started = Instant::now();
-        let answer = crate::cli_send_bulletproof_payment_with_memo(
+        // Default public stealth payments to compact 0-range-proof fast-pay (`IFR-11`), saving
+        // 672 B per packet, skipping client Bulletproof CPU, and supporting arbitrary `u128` sums.
+        let answer = crate::cli_send_compact_fast_payment_with_memo(
             wallet_path,
             to.as_bytes(),
             amount,
@@ -550,7 +560,12 @@ pub fn cli_pay(
             "auto-shield",
         );
     }
-    let need = amount.bits().saturating_add(fee.bits());
+    let base_fee_bits = cli_pool_base_fee_bits(node_addr);
+    let est_fee_bits = fee
+        .bits()
+        .max(cli_pool_min_fee_bits_for_len(96 * 1024, base_fee_bits));
+    let est_fee = Amount::from_bits(est_fee_bits);
+    let need = amount.bits().saturating_add(est_fee_bits);
     let have = cli_pool_scan(wallet_path, node_addr)?.unspent_value();
     if have < need {
         return Err(io::Error::new(
@@ -564,14 +579,16 @@ pub fn cli_pay(
             ),
         ));
     }
-    let view = consolidate_until_covered(wallet_path, need, fee, node_addr)?;
-    let tx = build_spend_tx(
-        wallet_path,
-        &view,
-        Some((to, amount, memo.as_bytes())),
-        None,
-        fee,
-    )?;
+    let view = consolidate_until_covered(wallet_path, need, est_fee, node_addr)?;
+    let tx = build_pool_tx_with_weight_fee(base_fee_bits, fee, |eff_fee| {
+        build_spend_tx(
+            wallet_path,
+            &view,
+            Some((to, amount, memo.as_bytes())),
+            None,
+            eff_fee,
+        )
+    })?;
     let started = Instant::now();
     let answer = submit(node_addr, &tx)?;
     if let NodeRpcResponse::ContractReceipt {

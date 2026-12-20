@@ -408,11 +408,9 @@ impl PoolSpendBook {
     }
 }
 
-/// Applies the pool spends a seal for `epoch` lists, before its contract operations: releases
-/// first, then each listed spend in order, every one checked again against the anchors as they
-/// stood before the seal. Spends of one nullifier that more than one valid listed spend uses
-/// are not applied; their nullifiers are frozen. `lookup` gives each listed transaction, which
-/// the caller has made sure it holds. Every node that applies the seal does exactly the same.
+/// Applies the pool spends a seal for `epoch` lists, before its contract operations, through
+/// `xcr-protocol`'s sole §3.4 pool-spend WAL driver
+/// [`xcr_state_transition::tx_driver::apply_sealed_pool_spends_into_wal`] (`BI-H07`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_seal_pool_spends(
     chain: &ChainDomain,
@@ -426,18 +424,23 @@ pub(crate) fn apply_seal_pool_spends(
     rules: &ProtocolRules,
 ) -> io::Result<PoolSpendOutcomes> {
     crate::conserving(ledger, unsettled_fee_bits, |ledger, unsettled_fee_bits| {
-        let applied = xcr_state_transition::pool_spends::apply_sealed_pool_spends(
-            chain, epoch, list, lookup, ledger, rules,
-        )
-        .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "corrupted pq_pool_frontier in ledger",
+        let res = ledger.with_engine_and_sink(|engine, sink| {
+            xcr_state_transition::tx_driver::apply_sealed_pool_spends_into_wal(
+                engine, sink, chain, epoch, list, lookup, rules, false,
             )
-        })?;
-        for rec in applied.records {
-            ledger.append_nosync(rec)?;
-        }
+        });
+        let applied = match res {
+            Ok(committed) => committed,
+            Err(xcr_state_transition::tx_driver::SealedPoolSpendApplyError::CorruptFrontier(_)) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "corrupted pq_pool_frontier in ledger",
+                ));
+            }
+            Err(xcr_state_transition::tx_driver::SealedPoolSpendApplyError::Wal(err)) => {
+                return Err(ledger.map_wal_engine_error_with_hint(err, None));
+            }
+        };
         for split in applied.fees {
             crate::add_unsettled_fee(unsettled_fee_bits, &split);
         }
@@ -447,6 +450,7 @@ pub(crate) fn apply_seal_pool_spends(
 
 /// After a seal, records the note-tree root as the newest anchor and drops the oldest beyond
 /// [`POOL_ANCHOR_WINDOW`].
+#[cfg(test)]
 pub(crate) fn record_seal_anchor(ledger: &mut PersistentLedger) -> io::Result<()> {
     let rec = xcr_state_transition::pool_spends::record_seal_anchor(ledger).map_err(|_| {
         io::Error::new(

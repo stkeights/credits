@@ -45,10 +45,11 @@
 //! a share is made from it, so a lying worker cannot earn anything the work did not.
 
 use std::ffi::OsString;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin};
 
 use xcr_gpu_sys::worker::{
-    PROTOCOL_VERSION, SearchRequest, WorkerMessage, read_message, write_message,
+    PROTOCOL_VERSION, SearchRequest, WorkerMessage, configure_worker_command, read_message,
+    write_message,
 };
 
 use super::*;
@@ -122,19 +123,7 @@ impl WorkerProcess {
         args: &[OsString],
         timeout: Duration,
     ) -> Result<(Self, String), String> {
-        let mut cmd = Command::new(program);
-        cmd.args(args)
-            .env_clear()
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        for key in GPU_WORKER_ENV {
-            if let Some(value) = std::env::var_os(key) {
-                cmd.env(key, value);
-            }
-        }
-        #[cfg(unix)]
-        cmd.current_dir("/");
+        let mut cmd = configure_worker_command(program, args, GPU_WORKER_ENV);
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("cannot start {}: {e}", program.display()))?;
@@ -532,10 +521,10 @@ impl BackgroundGpuZkPool {
 
 impl Drop for BackgroundGpuZkPool {
     fn drop(&mut self) {
-        if let Ok(mut g) = self.state.lock() {
-            g.stop_all = true;
-            g.enabled = false;
-        }
+        let mut g = lock_or_recover(&self.state);
+        g.stop_all = true;
+        g.enabled = false;
+        drop(g);
         GPU_ZK_EVALS_PER_SEC.store(0, Ordering::Relaxed);
     }
 }

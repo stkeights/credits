@@ -49,7 +49,7 @@ use xcr_bulletproofs::{BulletproofRange64, ConfidentialTransferProof, Iso20022Me
 use xcr_consensus::{
     BftDagEngine, DagVertex, FastPathEngine, FinalityCertificate, ProposalState, QuorumCommittee,
     ShardConfig, ShardedFastPathCluster, UpgradeGovernanceEngine, WorkPerCreditEma,
-    assign_validators_to_shards, tx_signing_digest,
+    tx_signing_digest,
 };
 use xcr_crypto::{Keypair, Scalar, Signature, SignatureScheme, domain_hash};
 use xcr_p2p::{ChannelTag, DatagramEndpoint};
@@ -293,13 +293,20 @@ pub fn run_genesis_simulation() -> GenesisSimulationSummary {
     );
 
     // 5. Curve25519 Pedersen Confidential Transfer Proof + AOS Zero-Knowledge Range Proofs!
-    let spend_amount = Amount::from_chips(495).expect("4.95 XCR");
     let fee_amount = Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS * 50); // 0.000500 XCR
-    let change_amount = alice_earned
-        .checked_sub(spend_amount)
-        .unwrap()
+    let available_spend = alice_earned
         .checked_sub(fee_amount)
-        .unwrap();
+        .expect("epoch 0 payout covers fee");
+    let spend_amount = Amount::from_chips(495)
+        .expect("4.95 XCR")
+        .min(Amount::from_bits(available_spend.bits() / 2));
+    assert!(
+        !spend_amount.is_zero(),
+        "epoch 0 payout must fund non-zero spend"
+    );
+    let change_amount = available_spend
+        .checked_sub(spend_amount)
+        .expect("epoch 0 payout covers spend + fee");
     let input_blind = Scalar::hash_from_parts("XCR.DEMO.IN_BLIND", &[b"epoch0-payout"]);
     let ct_proof = ConfidentialTransferProof::create(
         &[(alice_earned, input_blind)],
@@ -489,14 +496,13 @@ pub fn run_genesis_simulation() -> GenesisSimulationSummary {
 
     let credchip_status = alice.credchip_status(merchant_zk_verified, true);
 
-    // 10. Stage-2 Horizontal 4-Shard Multi-Core Parallel Wave + Mobile Light-Client Verification!
-    let shard_cfg = ShardConfig::new(2).expect("4 shards");
-    let shard_committees = assign_validators_to_shards(
+    // 10. Stage-2 Horizontal Shard Multi-Core Parallel Wave + Mobile Light-Client Verification!
+    let requested_shard_cfg = ShardConfig::new(2).expect("4 shards");
+    let (shard_cfg, shard_committees) = xcr_consensus::sharding::partition_safe(
         EpochId(1),
         &epoch0_seed,
         fast_engine.committee.members(),
-        shard_cfg,
-        4,
+        requested_shard_cfg,
     );
     let mut shard_signers: Vec<Vec<(Address, Keypair)>> = shard_committees
         .iter()

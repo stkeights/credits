@@ -49,7 +49,7 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use xcr_crypto::{Sha256, sha256};
+use xcr_crypto::{Sha256, SinglePartDomainHasher, sha256};
 use xcr_state::disk_formats::{
     WAL_SCRUB_MAC_DOMAIN, compute_raid6_stripe_pq, heal_raid6_stripe_dual,
     heal_raid6_stripe_single_p, heal_raid6_stripe_single_q,
@@ -76,17 +76,6 @@ pub fn parity_sidecar_path(wal_path: &Path) -> PathBuf {
     let mut os = wal_path.as_os_str().to_os_string();
     os.push(".parity");
     PathBuf::from(os)
-}
-
-/// Initializes a streaming SHA-256 hasher identical to `domain_hash(domain, &[body])` for a single
-/// `body_len`-byte payload without buffering `body` in RAM.
-fn init_single_part_domain_hash(domain: &str, body_len: u64) -> Sha256 {
-    let mut hasher = Sha256::new();
-    hasher.update(&(domain.len() as u32).to_le_bytes());
-    hasher.update(domain.as_bytes());
-    hasher.update(&1u32.to_le_bytes());
-    hasher.update(&body_len.to_le_bytes());
-    hasher
 }
 
 /// Computes the exact SHA-256 digest of the first `len` bytes of `file` using a `64 KiB` buffer.
@@ -212,9 +201,10 @@ fn read_and_verify_parity_header(sidecar_file: &mut File) -> io::Result<Streamed
     };
 
     let body_end = sidecar_len - SIDECAR_MAC_BYTES;
-    // Stream-verify the domain-separated MAC over `[0 .. body_end)` in 64 KiB chunks.
+    // Stream-verify the domain-separated MAC over `[0 .. body_end)` in 64 KiB chunks via
+    // `xcr_crypto::SinglePartDomainHasher` (BI-M02).
     sidecar_file.seek(SeekFrom::Start(0))?;
-    let mut mac_hasher = init_single_part_domain_hash(WAL_SCRUB_MAC_DOMAIN, body_end);
+    let mut mac_hasher = SinglePartDomainHasher::new(WAL_SCRUB_MAC_DOMAIN, body_end);
     let mut buf = vec![0u8; STRIPE_BYTES];
     let mut remaining = body_end;
     while remaining > 0 {
@@ -225,7 +215,7 @@ fn read_and_verify_parity_header(sidecar_file: &mut File) -> io::Result<Streamed
     }
     let mut stored_mac = [0u8; 32];
     sidecar_file.read_exact(&mut stored_mac)?;
-    if mac_hasher.finalize() != stored_mac {
+    if mac_hasher.finalize().map(|h| h.0) != Some(stored_mac) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "WAL parity sidecar failed SHA-256 authentication",
@@ -276,7 +266,7 @@ pub fn write_wal_parity_sidecar(wal_path: &Path) -> io::Result<()> {
     let (tmp_file, tmp_path) = xcr_durable_fs::open_unique_sibling_tmp(&sidecar)?;
     let write_res: io::Result<()> = (|| {
         let mut writer = BufWriter::with_capacity(STRIPE_BYTES, tmp_file);
-        let mut mac_hasher = init_single_part_domain_hash(WAL_SCRUB_MAC_DOMAIN, expected_body_len);
+        let mut mac_hasher = SinglePartDomainHasher::new(WAL_SCRUB_MAC_DOMAIN, expected_body_len);
         let mut written = 0u64;
         let mut write_hashed = |bytes: &[u8]| -> io::Result<()> {
             writer.write_all(bytes)?;
@@ -310,8 +300,10 @@ pub fn write_wal_parity_sidecar(wal_path: &Path) -> io::Result<()> {
             write_hashed(&q)?;
         }
         debug_assert_eq!(written, expected_body_len);
-        let tag = mac_hasher.finalize();
-        writer.write_all(&tag)?;
+        let tag = mac_hasher
+            .finalize()
+            .ok_or_else(|| io::Error::other("WAL parity sidecar MAC byte-count mismatch"))?;
+        writer.write_all(&tag.0)?;
         writer.flush()?;
         writer.into_inner().map_err(|e| e.into_error())?.sync_all()
     })();

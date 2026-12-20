@@ -340,6 +340,29 @@ fn guardian_dir_for(parsed: &GuardianCliArgs) -> PathBuf {
     })
 }
 
+/// Role-scoped guardian directory (`RB2-H03`): routes `SlotRole::Decoy` sessions through
+/// `SidecarScope::for_role` so duress PINs NEVER read, mutate, or leak the primary wallet's
+/// guardian key directory during `status` or legacy WOTS+ `register`.
+pub(crate) fn guardian_dir_for_role(
+    parsed: &GuardianCliArgs,
+    wallet_path: &Path,
+    net_seed: &[u8; 32],
+    role: xcr_sdk::SlotRole,
+    network: xcr_consensus::NetworkProfile,
+) -> PathBuf {
+    if role.is_decoy() {
+        let dir = xcr_cli::SidecarScope::for_role(wallet_path, net_seed, role).resolve_path(
+            wallet_path,
+            network,
+            xcr_cli::SidecarKind::GuardianDir,
+        );
+        let _ = xcr_secrets::create_owner_only_dir(&dir);
+        dir
+    } else {
+        guardian_dir_for(parsed)
+    }
+}
+
 fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -405,7 +428,6 @@ fn execute_guardian_cli(parsed: GuardianCliArgs) -> Result<(), String> {
             ));
         }
     }
-    let dir = guardian_dir_for(&parsed);
     let net_tag = canonical_network_tag(network);
     let now = now_unix();
 
@@ -413,6 +435,13 @@ fn execute_guardian_cli(parsed: GuardianCliArgs) -> Result<(), String> {
         GuardianSubcommand::Help => Ok(()),
         GuardianSubcommand::Status => {
             let unlocked = session.unlock().map_err(|e| e.to_string())?;
+            let scoped_dir = guardian_dir_for_role(
+                &parsed,
+                wallet.path(),
+                unlocked.network_seed(),
+                unlocked.role(),
+                network,
+            );
             let owner = unlocked.account_address(wallet.path());
             let mut view = GuardianView::default();
             let (_peer, _) = call_with_peer_failover(
@@ -424,7 +453,7 @@ fn execute_guardian_cli(parsed: GuardianCliArgs) -> Result<(), String> {
                     let mut ctx = PaymentsCtx {
                         seed: Some(*unlocked.network_seed()),
                         node: peer,
-                        dir: &dir,
+                        dir: &scoped_dir,
                         network: net_tag,
                         now_unix: now,
                     };
@@ -448,18 +477,33 @@ fn execute_guardian_cli(parsed: GuardianCliArgs) -> Result<(), String> {
         }
         GuardianSubcommand::Register { stateless, scheme } => {
             if stateless {
+                let unlocked = session.unlock().map_err(|e| e.to_string())?;
+                let scoped_dir = guardian_dir_for_role(
+                    &parsed,
+                    wallet.path(),
+                    unlocked.network_seed(),
+                    unlocked.role(),
+                    network,
+                );
                 let (_peer, msg) = call_with_peer_failover(
                     network,
                     wallet.path(),
                     parsed.explicit_node,
                     &parsed.explicit_nodes,
-                    |peer| cli_register_stateless_guardian(&wallet, &dir, scheme, now, peer),
+                    |peer| cli_register_stateless_guardian(&wallet, &scoped_dir, scheme, now, peer),
                 )
                 .map_err(|e| e.to_string())?;
                 println!("Guardian Scheme : {}", scheme_display_name(scheme));
                 println!("Result          : {}", clean_term(&msg));
             } else {
                 let unlocked = session.unlock().map_err(|e| e.to_string())?;
+                let scoped_dir = guardian_dir_for_role(
+                    &parsed,
+                    wallet.path(),
+                    unlocked.network_seed(),
+                    unlocked.role(),
+                    network,
+                );
                 let mut view = GuardianView::default();
                 let (_peer, msg) = call_with_peer_failover(
                     network,
@@ -470,11 +514,11 @@ fn execute_guardian_cli(parsed: GuardianCliArgs) -> Result<(), String> {
                         let mut ctx = PaymentsCtx {
                             seed: Some(*unlocked.network_seed()),
                             node: peer,
-                            dir: &dir,
+                            dir: &scoped_dir,
                             network: net_tag,
                             now_unix: now,
                         };
-                        let res = run(GuardianAction::RegisterFresh, &ctx, &mut view)
+                        let res = run(GuardianAction::RegisterLegacyWots, &ctx, &mut view)
                             .map_err(io::Error::other);
                         if let Some(ref mut s) = ctx.seed {
                             xcr_crypto::zeroize_bytes(s);
@@ -489,26 +533,51 @@ fn execute_guardian_cli(parsed: GuardianCliArgs) -> Result<(), String> {
             Ok(())
         }
         GuardianSubcommand::Rotate { scheme } => {
+            let unlocked = session.unlock().map_err(|e| e.to_string())?;
+            let scoped_dir = guardian_dir_for_role(
+                &parsed,
+                wallet.path(),
+                unlocked.network_seed(),
+                unlocked.role(),
+                network,
+            );
             let (_peer, msg) = call_with_peer_failover(
                 network,
                 wallet.path(),
                 parsed.explicit_node,
                 &parsed.explicit_nodes,
-                |peer| cli_register_stateless_guardian(&wallet, &dir, scheme, now, peer),
+                |peer| cli_register_stateless_guardian(&wallet, &scoped_dir, scheme, now, peer),
             )
             .map_err(|e| e.to_string())?;
             println!("Guardian Scheme : {}", scheme_display_name(scheme));
             println!("Result          : {}", clean_term(&msg));
             Ok(())
         }
-        GuardianSubcommand::Authorize { stateless, message } => {
+        GuardianSubcommand::Authorize {
+            stateless,
+            ref message,
+        } => {
+            let unlocked = session.unlock().map_err(|e| e.to_string())?;
+            let scoped_dir = guardian_dir_for_role(
+                &parsed,
+                wallet.path(),
+                unlocked.network_seed(),
+                unlocked.role(),
+                network,
+            );
             let (_peer, (pk, sig)) = call_with_peer_failover(
                 network,
                 wallet.path(),
                 parsed.explicit_node,
                 &parsed.explicit_nodes,
                 |peer| {
-                    cli_authorize_stateless_guardian(&wallet, &dir, message.as_bytes(), now, peer)
+                    cli_authorize_stateless_guardian(
+                        &wallet,
+                        &scoped_dir,
+                        message.as_bytes(),
+                        now,
+                        peer,
+                    )
                 },
             )
             .map_err(|e| e.to_string())?;
@@ -596,6 +665,17 @@ mod tests {
             .unwrap()
             .is_err()
         );
+        // `--legacy-wots` explicitly selects legacy stateful WOTS+ registration (stateless == false):
+        let legacy = GuardianCliArgs::parse(&vec_args(&["guardian", "register", "--legacy-wots"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            legacy.action,
+            GuardianSubcommand::Register {
+                stateless: false,
+                scheme: SignatureScheme::SlhDsa256s,
+            }
+        );
         // Unrelated command passes through:
         assert!(GuardianCliArgs::parse(&vec_args(&["balance"])).is_none());
     }
@@ -623,5 +703,55 @@ mod tests {
         let ok_lines = format_guardian_status_lines(&stateless, wp).join("\n");
         assert!(!ok_lines.contains("WARNING"), "{ok_lines}");
         assert!(ok_lines.contains("unlimited 1,000-year"), "{ok_lines}");
+    }
+
+    #[test]
+    fn rb2_h03_decoy_guardian_dir_uses_isolated_sidecar_scope_and_never_touches_primary() {
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_cli_rb2_h03_guard_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        xcr_secrets::create_owner_only_dir(&dir).unwrap();
+        let wallet_path = dir.join("vault.wallet");
+        let parsed = GuardianCliArgs::parse(&vec_args(&[
+            "guardian",
+            "status",
+            "--wallet",
+            wallet_path.to_str().unwrap(),
+            "--data-dir",
+            dir.to_str().unwrap(),
+        ]))
+        .unwrap()
+        .unwrap();
+
+        let real_seed = [0x41u8; 32];
+        let decoy_seed = [0x82u8; 32];
+        let primary_dir = guardian_dir_for_role(
+            &parsed,
+            &wallet_path,
+            &real_seed,
+            xcr_sdk::SlotRole::Guarded,
+            xcr_consensus::NetworkProfile::Mainnet,
+        );
+        let decoy_dir = guardian_dir_for_role(
+            &parsed,
+            &wallet_path,
+            &decoy_seed,
+            xcr_sdk::SlotRole::Decoy,
+            xcr_consensus::NetworkProfile::Mainnet,
+        );
+        assert_eq!(primary_dir, dir);
+        assert_ne!(
+            decoy_dir, primary_dir,
+            "RB2-H03: decoy guardian status/register MUST NOT touch primary guardian dir"
+        );
+        assert!(
+            !decoy_dir.starts_with(&dir),
+            "RB2-H03: decoy guardian dir must reside in isolated temp scratch, not inside primary dir"
+        );
+        let _ = std::fs::remove_dir_all(&decoy_dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

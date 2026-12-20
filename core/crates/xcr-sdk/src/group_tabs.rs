@@ -112,6 +112,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+#[cfg(test)]
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -149,11 +150,11 @@ pub const MAX_GROUP_ENTRIES: usize = 10_000;
 /// payments exactly. Above this it falls back to greedy pairing.
 pub const EXACT_SETTLEMENT_MAX_MEMBERS: usize = 16;
 
-const GROUP_ID_DOMAIN: &str = "XCR.GROUP_TAB.GROUP.V1";
-const EXPENSE_DOMAIN: &str = "XCR.GROUP_TAB.EXPENSE.V1";
-const STATE_DOMAIN: &str = "XCR.GROUP_TAB.STATE.V1";
-const BUNDLE_SALT_DOMAIN: &str = "XCR.GROUP_TAB.BUNDLE_SALT.V1";
-const BOOK_MAGIC: &[u8; 8] = b"XCRGTAB1";
+const GROUP_ID_DOMAIN: &str = xcr_crypto::custody_codecs::GROUP_TAB_GROUP_DOMAIN;
+const EXPENSE_DOMAIN: &str = xcr_crypto::custody_codecs::GROUP_TAB_EXPENSE_DOMAIN;
+const STATE_DOMAIN: &str = xcr_crypto::custody_codecs::GROUP_TAB_STATE_DOMAIN;
+const BUNDLE_SALT_DOMAIN: &str = xcr_crypto::custody_codecs::GROUP_TAB_BUNDLE_SALT_DOMAIN;
+const BOOK_MAGIC: &[u8; 8] = &xcr_crypto::custody_codecs::GROUP_TAB_BOOK_MAGIC;
 const BOOK_PURPOSE: &str = "group-tabs";
 const FORMAT_VERSION: u8 = 2;
 

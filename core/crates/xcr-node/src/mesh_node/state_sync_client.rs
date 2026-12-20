@@ -43,12 +43,238 @@
 use std::borrow::Cow;
 
 use super::*;
-use xcr_epoch_kernel::seal_chain::{ChainTip, backs_rival_genesis, check_seal_link};
-use xcr_wal_store::{DiskSnapshotHandle, DiskStateStore};
+use xcr_epoch_kernel::seal_chain::{
+    ChainTip, EpochWorkWitness, backs_rival_genesis, check_seal_link, check_seal_link_with_clock,
+};
+use xcr_epoch_kernel::snapshot_commitment::{
+    MAX_SNAPSHOT_PAGE_PROOF_DEPTH, SnapshotPageManifest, SnapshotPageProof,
+    compute_snapshot_page_hash, verify_snapshot_page_proof,
+};
+use xcr_wal_store::{DiskSnapshotHandle, DiskStateStore, TempStagingDiskStateStore};
 use xcr_wire_protocol::sync_machine::{
     DEFAULT_MAX_SYNC_TOTAL_BYTES, DEFAULT_SYNC_RETRY_INTERVAL_MS, DEFAULT_SYNC_STALL_TIMEOUT_MS,
-    sync_item_covered_by_digest,
+    MAX_SYNC_PAGE_BYTES as MTU_SYNC_PAGE_BYTES, SyncAbortReason, SyncAction as MachineSyncAction,
+    SyncTarget as MachineSyncTarget, WanSyncConfig, WanSyncMachine, sync_item_covered_by_digest,
 };
+
+/// Non-critical `SyncItem::Unrecognized` extension tag carrying a per-page [`SnapshotPageProof`]
+/// (`[C-25]`) so peers verify each incoming page via [`InFlightWanSync::verify_page_with_proof`]
+/// immediately on arrival while remaining 100% wire-compatible with `P2pMessage::SyncChunkResponse`.
+const SYNC_PAGE_PROOF_EXT_TAG: u8 = 240;
+const SYNC_PAGE_PROOF_EXT_SUBMAGIC: [u8; 3] = *b"PMP";
+/// Non-critical `SyncItem::Unrecognized` extension tag carrying a convergence-window certified
+/// [`EpochWorkWitness`] (`RB3-CRIT-05`) so disjoint zero-seed islands compare genuine cumulative
+/// witnessed PoNC work across all certified epochs inside the Genesis Convergence Window.
+const SYNC_WORK_WITNESS_EXT_TAG: u8 = 241;
+const SYNC_WORK_WITNESS_EXT_SUBMAGIC: [u8; 3] = *b"CWW";
+const MAX_SYNC_WORK_WITNESSES: usize =
+    xcr_consensus::MAINNET_GENESIS_CONVERGENCE_EPOCHS as usize + 4;
+
+/// Encodes `(epoch, witness)` into a wire-compatible non-critical `SyncItem::Unrecognized` item
+/// reusing canonical `SyncItem::SealBody` framing (`RB3-CRIT-05`).
+pub(super) fn encode_work_witness_item(epoch: EpochId, witness: &EpochWorkWitness) -> SyncItem {
+    let mut body = Vec::with_capacity(256);
+    body.push(SYNC_WORK_WITNESS_EXT_TAG);
+    body.extend_from_slice(&SYNC_WORK_WITNESS_EXT_SUBMAGIC);
+    match witness.trailing_fee_ems_after_bits {
+        Some(bits) => {
+            body.push(1);
+            body.extend_from_slice(&bits.to_le_bytes());
+        }
+        None => body.push(0),
+    }
+    match witness.prev_difficulty_q8 {
+        Some(q8) => {
+            body.push(1);
+            body.extend_from_slice(&q8.to_le_bytes());
+        }
+        None => body.push(0),
+    }
+    body.extend_from_slice(&witness.silent_intervals.to_le_bytes());
+    SyncItem::SealBody {
+        epoch,
+        ops: witness.ops.clone(),
+        reserves: witness.reserves.clone(),
+        settled_fees: witness.settled_fees,
+        shares: witness.shares.clone(),
+    }
+    .encode_into(&mut body);
+    SyncItem::SealBody {
+        epoch: EpochId(0),
+        ops: Vec::new(),
+        reserves: SealReserves::default(),
+        settled_fees: Amount::ZERO,
+        shares: witness.prev_seal_shares.clone(),
+    }
+    .encode_into(&mut body);
+    SyncItem::Unrecognized {
+        critical: false,
+        body,
+    }
+}
+
+/// Decodes a non-critical convergence-window [`EpochWorkWitness`] extension item (`RB3-CRIT-05`).
+pub(super) fn decode_work_witness_item(body: &[u8]) -> Option<(EpochId, EpochWorkWitness)> {
+    if body.len() < 4
+        || body[0] != SYNC_WORK_WITNESS_EXT_TAG
+        || body[1..4] != SYNC_WORK_WITNESS_EXT_SUBMAGIC
+    {
+        return None;
+    }
+    let mut at = 4usize;
+    let trailing_fee_ems_after_bits = match *body.get(at)? {
+        0 => {
+            at += 1;
+            None
+        }
+        1 => {
+            at += 1;
+            let raw: [u8; 16] = body.get(at..at + 16)?.try_into().ok()?;
+            at += 16;
+            Some(u128::from_le_bytes(raw))
+        }
+        _ => return None,
+    };
+    let prev_difficulty_q8 = match *body.get(at)? {
+        0 => {
+            at += 1;
+            None
+        }
+        1 => {
+            at += 1;
+            let raw: [u8; 4] = body.get(at..at + 4)?.try_into().ok()?;
+            at += 4;
+            Some(u32::from_le_bytes(raw))
+        }
+        _ => return None,
+    };
+    let silent_raw: [u8; 8] = body.get(at..at + 8)?.try_into().ok()?;
+    at += 8;
+    let silent_intervals = u64::from_le_bytes(silent_raw);
+    let SyncItem::SealBody {
+        epoch,
+        ops,
+        reserves,
+        settled_fees,
+        shares,
+    } = SyncItem::decode_from(body, &mut at)?
+    else {
+        return None;
+    };
+    let SyncItem::SealBody {
+        shares: prev_seal_shares,
+        ..
+    } = SyncItem::decode_from(body, &mut at)?
+    else {
+        return None;
+    };
+    if at != body.len() {
+        return None;
+    }
+    Some((
+        epoch,
+        EpochWorkWitness {
+            ops,
+            reserves,
+            settled_fees,
+            shares,
+            trailing_fee_ems_after_bits,
+            prev_difficulty_q8,
+            prev_seal_shares,
+            silent_intervals,
+        },
+    ))
+}
+
+/// Encodes `(manifest_root, proof)` as a non-critical `SyncItem::Unrecognized` trailing proof item
+/// (`[C-25]`).
+pub(super) fn encode_page_proof_item(
+    manifest_root: &Hash32,
+    proof: &SnapshotPageProof,
+) -> Option<SyncItem> {
+    if proof.siblings.len() > MAX_SNAPSHOT_PAGE_PROOF_DEPTH {
+        return None;
+    }
+    let mut body = Vec::with_capacity(4 + 32 + 8 + 8 + 1 + proof.siblings.len() * 32);
+    body.push(SYNC_PAGE_PROOF_EXT_TAG);
+    body.extend_from_slice(&SYNC_PAGE_PROOF_EXT_SUBMAGIC);
+    body.extend_from_slice(manifest_root.as_bytes());
+    body.extend_from_slice(&proof.page_count.to_le_bytes());
+    body.extend_from_slice(&proof.page_index.to_le_bytes());
+    body.push(proof.siblings.len() as u8);
+    for sib in &proof.siblings {
+        body.extend_from_slice(sib.as_bytes());
+    }
+    Some(SyncItem::Unrecognized {
+        critical: false,
+        body,
+    })
+}
+
+/// Strips and decodes a trailing non-critical per-page [`SnapshotPageProof`] extension item from
+/// `items`, failing closed on malformed proof bodies (`[C-25]`).
+pub(super) fn extract_page_proof_item(
+    items: &mut Vec<SyncItem>,
+) -> Result<Option<(Hash32, SnapshotPageProof)>, &'static str> {
+    let is_proof_item = matches!(
+        items.last(),
+        Some(SyncItem::Unrecognized {
+            critical: false,
+            body,
+        }) if body.len() >= 4
+            && body[0] == SYNC_PAGE_PROOF_EXT_TAG
+            && body[1..4] == SYNC_PAGE_PROOF_EXT_SUBMAGIC
+    );
+    if !is_proof_item {
+        return Ok(None);
+    }
+    let Some(SyncItem::Unrecognized { body, .. }) = items.pop() else {
+        return Ok(None);
+    };
+    const HEADER_LEN: usize = 4 + 32 + 8 + 8 + 1;
+    if body.len() < HEADER_LEN {
+        return Err("truncated snapshot page proof extension");
+    }
+    let root_bytes: [u8; 32] = body[4..36]
+        .try_into()
+        .map_err(|_| "malformed snapshot page proof root")?;
+    let page_count = u64::from_le_bytes(
+        body[36..44]
+            .try_into()
+            .map_err(|_| "malformed snapshot page proof count")?,
+    );
+    let page_index = u64::from_le_bytes(
+        body[44..52]
+            .try_into()
+            .map_err(|_| "malformed snapshot page proof index")?,
+    );
+    let sib_count = usize::from(body[52]);
+    if sib_count > MAX_SNAPSHOT_PAGE_PROOF_DEPTH {
+        return Err("snapshot page proof exceeds maximum depth");
+    }
+    let expected_len = HEADER_LEN
+        .checked_add(sib_count.saturating_mul(32))
+        .ok_or("snapshot page proof length overflow")?;
+    if body.len() != expected_len {
+        return Err("snapshot page proof length mismatch");
+    }
+    let mut siblings = Vec::with_capacity(sib_count);
+    for i in 0..sib_count {
+        let start = HEADER_LEN + i * 32;
+        let sib: [u8; 32] = body[start..start + 32]
+            .try_into()
+            .map_err(|_| "malformed snapshot page proof sibling")?;
+        siblings.push(Hash32::from_bytes(sib));
+    }
+    Ok(Some((
+        Hash32::from_bytes(root_bytes),
+        SnapshotPageProof {
+            page_count,
+            page_index,
+            siblings,
+        },
+    )))
+}
 
 /// Staging SST key prefix for synced stealth UTXOs (`b"sync_utxo:" || addr[32]`).
 pub(super) const STAGING_UTXO_PREFIX: &[u8] = b"sync_utxo:";
@@ -66,6 +292,62 @@ pub(super) type SyncedSealBody = (
     Amount,
     Vec<(ComputeShare, PublicKey, PublicKey)>,
 );
+
+/// Synced V3 stealth output sidecar carried via `SyncItem::StealthOutputV3` (`C-10`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SyncedStealthOutputV3 {
+    pub(super) one_time_address: Address,
+    pub(super) kem_ciphertext: Vec<u8>,
+    pub(super) ephemeral_x25519: [u8; 32],
+    pub(super) view_tag: u8,
+    pub(super) memo_encrypted: Vec<u8>,
+    pub(super) janus_tag: [u8; 16],
+    pub(super) out_ciphertext: Vec<u8>,
+    pub(super) epoch: EpochId,
+}
+
+/// Owns either a caller-provided shared [`DiskStateStore`] (unit tests) or an RAII
+/// [`TempStagingDiskStateStore`] that closes handles and deletes `sync_stage_sst/` automatically
+/// on drop / abort (`C-C01`).
+pub(super) enum StagingStoreHandle {
+    #[cfg_attr(not(test), allow(dead_code))]
+    Shared(Arc<DiskStateStore>),
+    Temp(Box<TempStagingDiskStateStore>),
+}
+
+impl StagingStoreHandle {
+    pub(super) fn as_store(&self) -> Option<&DiskStateStore> {
+        match self {
+            Self::Shared(s) => Some(s.as_ref()),
+            Self::Temp(t) => t.store(),
+        }
+    }
+
+    pub(super) fn ingest_staging_ssts(&self, paths: &[PathBuf]) -> io::Result<usize> {
+        let Some(store) = self.as_store() else {
+            return Err(io::Error::other("staging state store unavailable"));
+        };
+        store.ingest_staging_ssts(paths)
+    }
+
+    pub(super) fn for_each_range<F>(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        f: F,
+    ) -> io::Result<u64>
+    where
+        F: FnMut(&[u8], &[u8]) -> io::Result<bool>,
+    {
+        let Some(store) = self.as_store() else {
+            return Err(io::Error::other("staging state store unavailable"));
+        };
+        store.for_each_range(start, end, f)
+    }
+}
+
+/// Maximum `SyncItem::StealthOutputV3` sidecar announcements absorbed during one catch-up sync (`C-10`).
+pub(super) const MAX_SYNC_STEALTH_V3_ITEMS: usize = MAX_HOT_STEALTH_CACHE;
 
 #[derive(Default)]
 pub(super) struct InFlightWanSync {
@@ -98,6 +380,39 @@ pub(super) struct InFlightWanSync {
     pub(super) mirror_cursor: usize,
     /// Expected page-0 digest so mirror peers are admitted only when their page 0 is bit-identical.
     pub(super) page0_digest: Option<Hash32>,
+    /// Per-page peer assignment for multi-peer mirror fetching (`C-25` / `NODE-C3`): unsolicited
+    /// mirror pages not assigned to `src` are dropped, and corruption attribution blames the
+    /// guilty mirror peer rather than an honest final-page peer.
+    pub(super) page_assignee: BTreeMap<u64, SocketAddr>,
+    /// Actual peer that delivered each absorbed page (`C-25` / `NODE-C3`).
+    #[allow(dead_code)]
+    pub(super) page_deliverer: BTreeMap<u64, SocketAddr>,
+    /// Distinct peers that delivered at least one absorbed page during this sync session.
+    pub(super) contributors: BTreeSet<SocketAddr>,
+    /// Whether mirror peering is suppressed for this session (e.g., clean retry on primary after a
+    /// corrupted multi-peer mirror sync, `C-25`).
+    pub(super) disable_mirrors: bool,
+    /// Optional verified [`SnapshotPageManifest`] Merkle root for immediate per-page verification
+    /// (`C-25`).
+    pub(super) page_manifest_root: Option<Hash32>,
+    /// Optional local [`SnapshotPageManifest`] when known from a peer manifest/checkpoint (`C-25`).
+    pub(super) page_manifest: Option<SnapshotPageManifest>,
+    /// Per-page hashes computed immediately as each page arrives (`compute_snapshot_page_hash`).
+    pub(super) page_hashes: BTreeMap<u64, Hash32>,
+    /// Live Sans-I/O [`WanSyncMachine`] driver tracking canonical cursor/retry/stall transitions
+    /// (`BI-H07` / `C-25`).
+    pub(super) sync_machine: WanSyncMachine,
+    /// Optional explicit pinned [`MachineSyncTarget`] (real epoch, expected state root, and
+    /// expected items digest) verified strictly by [`Self::sync_machine`].
+    pub(super) pinned_sync_target: Option<MachineSyncTarget>,
+    /// Most recent abort reason emitted by [`Self::sync_machine`], if any.
+    pub(super) last_machine_abort: Option<SyncAbortReason>,
+    /// Whether `sync_machine` has continuously tracked every in-order page from page 0.
+    pub(super) sync_machine_exact_stream: bool,
+    /// Monotonic start instant anchoring `WanSyncMachine` millisecond ticks.
+    pub(super) started_at: Option<Instant>,
+    /// Synced V3 stealth outputs (preserving `janus_tag` + `out_ciphertext` across catch-up, `C-10`).
+    pub(super) stealth_outputs_v3: Vec<SyncedStealthOutputV3>,
     /// Bytes of sync items kept for this snapshot, whether applied or still waiting.
     /// See [`MAX_UNCERTIFIED_SYNC_BYTES`].
     pub(super) held_bytes: usize,
@@ -116,6 +431,15 @@ pub(super) struct InFlightWanSync {
     /// Validator addresses whose `ValidatorKeyBundle` wire bytes have already been credited once
     /// (preventing duplicate-bundle spam from bypassing the unverified budget).
     pub(super) credited_bundle_addrs: BTreeSet<Address>,
+    /// Epochs whose `SealLink`s have already been cryptographically verified and credited, used to
+    /// credit accompanying convergence-window `EpochWorkWitness` wire bytes (`RB5-HIGH-01`).
+    pub(super) verified_link_epochs: BTreeSet<EpochId>,
+    /// Framed wire length of first-seen convergence `EpochWorkWitness` items awaiting verification
+    /// of their corresponding `SealLink` (`RB5-HIGH-01`).
+    pub(super) unverified_work_witness_bytes: BTreeMap<EpochId, usize>,
+    /// Epochs whose convergence `EpochWorkWitness` wire bytes have already been credited once
+    /// (`RB5-HIGH-01`).
+    pub(super) credited_work_witness_epochs: BTreeSet<EpochId>,
     /// Number of leading entries in [`Self::links`] already cryptographically verified (or
     /// matched against a locally trusted seal).
     pub(super) verified_links: usize,
@@ -151,6 +475,9 @@ pub(super) struct InFlightWanSync {
     pub(super) miner_balances: BTreeMap<Address, Amount>,
     /// The chain of seals from Epoch 0 through the seal after the snapshot's.
     pub(super) links: Vec<SealLink>,
+    /// Certified convergence-window [`EpochWorkWitness`] entries carried with the snapshot
+    /// (`RB3-CRIT-05`).
+    pub(super) work_witnesses: BTreeMap<EpochId, EpochWorkWitness>,
     pub(super) seal_body: Option<SyncedSealBody>,
     /// Tag of the first critical item the peer sent that this release doesn't know.
     pub(super) unrecognized_critical_tag: Option<u8>,
@@ -161,10 +488,11 @@ pub(super) struct InFlightWanSync {
     pub(super) saw_state_item: bool,
     /// Preserved account arrival order for `AccountIndexRegistry` ID fidelity on adoption.
     pub(super) account_order: Vec<Address>,
-    /// Optional disk-backed staging [`DiskStateStore`] receiving verified sync chunks as
+    /// Optional disk-backed staging [`StagingStoreHandle`] receiving verified sync chunks as
     /// immutable `XCRSST02` SSTables so total synced state can exceed RAM without ever hitting
-    /// an `OverLimit` cap (`[S2-EXIST-3]`).
-    pub(super) staging_store: Option<Arc<DiskStateStore>>,
+    /// an `OverLimit` cap (`[S2-EXIST-3]`), with RAII directory cleanup via
+    /// [`TempStagingDiskStateStore`] (`C-C01`).
+    pub(super) staging_store: Option<StagingStoreHandle>,
     /// Immutable staging SSTable paths written during this sync session.
     pub(super) staged_sst_paths: Vec<PathBuf>,
     /// Monotonic counter for staging SSTable IDs.
@@ -173,6 +501,12 @@ pub(super) struct InFlightWanSync {
     pub(super) staging_flush_threshold_bytes: usize,
     /// Cumulative verified item bytes already flushed from RAM onto staging SSTs on disk.
     pub(super) staged_bytes_flushed: u64,
+    /// Actual on-disk SSTable bytes written into `sync_stage_sst` during this sync session (`C-25`).
+    pub(super) staged_disk_bytes: u64,
+    /// Hard byte cap on total disk bytes allowed in `sync_stage_sst` (`0` = [`MAX_STAGED_SYNC_DISK_BYTES`]).
+    pub(super) max_staged_disk_bytes: u64,
+    /// Hard cap on total state records allowed in `sync_stage_sst` (`0` = [`MAX_STAGED_SYNC_RECORDS`]).
+    pub(super) max_staged_records: u64,
     /// Number of state records flushed into staging SSTs during this sync session.
     pub(super) staged_records_count: u64,
     /// Current in-RAM byte estimate of absorbed accounts/utxos/nullifiers/txs eligible for flush.
@@ -180,52 +514,283 @@ pub(super) struct InFlightWanSync {
 }
 
 impl InFlightWanSync {
+    fn build_sync_machine(target: MachineSyncTarget, now_ms: u64) -> WanSyncMachine {
+        let mut sync_machine = WanSyncMachine::new(WanSyncConfig {
+            max_chunk_bytes: MTU_SYNC_PAGE_BYTES,
+            max_pages: MAX_SYNC_PAGES,
+            max_total_bytes: MAX_IN_FLIGHT_UNVERIFIED_RAM_BYTES,
+            retry_interval_ms: DEFAULT_SYNC_RETRY_INTERVAL_MS,
+            stall_timeout_ms: DEFAULT_SYNC_STALL_TIMEOUT_MS,
+            ..WanSyncConfig::default()
+        });
+        let _ = sync_machine.start(target, now_ms);
+        sync_machine
+    }
+
+    fn current_machine_target(&self) -> MachineSyncTarget {
+        if let Some(pinned) = self.pinned_sync_target {
+            return pinned;
+        }
+        let observed_root = self
+            .links
+            .last()
+            .map_or(Hash32::ZERO, |l| l.header.state_root);
+        MachineSyncTarget {
+            target_epoch: self.active_epoch,
+            expected_state_root: observed_root,
+            expected_items_digest: self.digest,
+        }
+    }
+
+    fn elapsed_ms_at(&self, now: Instant) -> u64 {
+        self.started_at.map_or(0, |s| {
+            u64::try_from(now.saturating_duration_since(s).as_millis()).unwrap_or(u64::MAX)
+        })
+    }
+
     /// Starts syncing from `peer`. The caller sends the first request (page 0 of a new
     /// snapshot), which this records as in flight.
     pub(super) fn begin(&mut self, peer: SocketAddr) {
+        self.begin_with_mirror_mode(peer, false);
+    }
+
+    /// Starts syncing from `peer`, optionally suppressing mirror peering (e.g., on retry after a
+    /// mirror-tainted sync failure, `C-25`).
+    pub(super) fn begin_with_mirror_mode(&mut self, peer: SocketAddr, disable_mirrors: bool) {
+        self.cleanup_staged_ssts();
         let now = Instant::now();
+        let target = MachineSyncTarget {
+            target_epoch: EpochId(0),
+            expected_state_root: Hash32::ZERO,
+            expected_items_digest: Hash32::ZERO,
+        };
+        let sync_machine = Self::build_sync_machine(target, 0);
         *self = Self {
             peer: Some(peer),
             last_progress_at: Some(now),
+            started_at: Some(now),
             requested: BTreeMap::from([(0, now)]),
+            page_assignee: BTreeMap::from([(0, peer)]),
+            disable_mirrors,
+            sync_machine,
+            sync_machine_exact_stream: true,
+            max_staged_disk_bytes: MAX_STAGED_SYNC_DISK_BYTES,
+            max_staged_records: MAX_STAGED_SYNC_RECORDS,
             ..Self::default()
         };
+    }
+
+    /// Pins a concrete [`MachineSyncTarget`] (`target_epoch`, `expected_state_root`,
+    /// `expected_items_digest`) onto [`Self::sync_machine`] so any mismatch aborts immediately.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn set_sync_target(&mut self, target: MachineSyncTarget, now: Instant) {
+        self.pinned_sync_target = Some(target);
+        let now_ms = self.elapsed_ms_at(now);
+        self.sync_machine = Self::build_sync_machine(target, now_ms);
+        self.sync_machine_exact_stream = true;
+    }
+
+    /// Refreshes [`Self::sync_machine`]'s progress clock and target metadata when a verified
+    /// multi-KiB page (`> 1,200 B`, fragmented over UDP) genuinely advances catch-up progress so
+    /// [`Self::poll_sync_machine_tick`] tracks real stalls without false-aborting healthy 48 KiB
+    /// page streams.
+    pub(super) fn note_verified_large_page_progress(&mut self, now: Instant) {
+        if self.sync_machine_exact_stream {
+            return;
+        }
+        let now_ms = self.elapsed_ms_at(now);
+        let target = self.current_machine_target();
+        self.sync_machine = Self::build_sync_machine(target, now_ms);
+    }
+
+    /// Evaluates the underlying Sans-I/O [`WanSyncMachine`] stall/retry tick at `now` (`BI-H07`).
+    pub(super) fn poll_sync_machine_tick(&mut self, now: Instant) -> Option<MachineSyncAction> {
+        let start = self.started_at?;
+        let elapsed_ms =
+            u64::try_from(now.saturating_duration_since(start).as_millis()).unwrap_or(u64::MAX);
+        let action = self.sync_machine.on_tick(elapsed_ms);
+        if let Some(MachineSyncAction::Abort { reason }) = action {
+            self.last_machine_abort = Some(reason);
+        }
+        action
+    }
+
+    /// Verifies a page's items immediately against a pinned [`SnapshotPageManifest`] root using a
+    /// [`SnapshotPageProof`] (`C-25`).
+    pub(super) fn verify_page_with_proof(
+        &self,
+        page_index: u64,
+        items: &[SyncItem],
+        proof: &SnapshotPageProof,
+    ) -> bool {
+        let Some(root) = self.page_manifest_root else {
+            return false;
+        };
+        verify_snapshot_page_proof(&root, page_index, items, proof)
+    }
+
+    /// Verifies that every received page `0..total_pages` reconstructs [`Self::page_manifest_root`]
+    /// when a manifest root was pinned (`C-25`), preventing proof omission on later pages.
+    pub(super) fn verify_completed_page_manifest(&self) -> bool {
+        let Some(expected_root) = self.page_manifest_root else {
+            return true;
+        };
+        let Ok(total) = usize::try_from(self.total_pages) else {
+            return false;
+        };
+        if total == 0 || self.page_hashes.len() != total {
+            return false;
+        }
+        let mut hashes = Vec::with_capacity(total);
+        for idx in 0..self.total_pages {
+            let Some(&h) = self.page_hashes.get(&idx) else {
+                return false;
+            };
+            hashes.push(h);
+        }
+        SnapshotPageManifest::from_page_hashes(hashes).root() == expected_root
+    }
+
+    /// Effective hard disk cap for `sync_stage_sst` (`C-25`).
+    pub(super) fn effective_max_staged_disk_bytes(&self) -> u64 {
+        if self.max_staged_disk_bytes == 0 {
+            MAX_STAGED_SYNC_DISK_BYTES
+        } else {
+            self.max_staged_disk_bytes
+        }
+    }
+
+    /// Effective hard record count cap for `sync_stage_sst` (`C-25`).
+    pub(super) fn effective_max_staged_records(&self) -> u64 {
+        if self.max_staged_records == 0 {
+            MAX_STAGED_SYNC_RECORDS
+        } else {
+            self.max_staged_records
+        }
+    }
+
+    /// Removes all staged `XCRSST02` files written for this in-flight sync and drops the staging
+    /// store handle so aborted/rejected syncs never leave junk on disk (`C-25`).
+    pub(super) fn cleanup_staged_ssts(&mut self) {
+        self.staging_store = None;
+        for old_sst in self.staged_sst_paths.drain(..) {
+            let _ = fs::remove_file(old_sst);
+        }
+        self.staged_disk_bytes = 0;
+        self.staged_bytes_flushed = 0;
+        self.staged_records_count = 0;
+    }
+
+    /// Mirror peers (strictly excluding `self.peer`) that delivered at least one absorbed page
+    /// during this sync (`C-25` / `NODE-C3`).
+    pub(super) fn mirror_contributors(&self) -> Vec<SocketAddr> {
+        self.contributors
+            .iter()
+            .copied()
+            .filter(|addr| Some(*addr) != self.peer)
+            .collect()
     }
 
     /// Starts over on snapshot `snapshot_id`, dropping everything gathered so far. Every
     /// item must come from one snapshot, or the joiner could miss or repeat state.
     pub(super) fn restart_on_snapshot(&mut self, snapshot_id: u64, total_pages: u64) {
-        let (peer, progress, staging_store, flush_threshold) = (
+        let (
+            peer,
+            progress,
+            started_at,
+            disable_mirrors,
+            staging_store,
+            flush_threshold,
+            pinned_sync_target,
+            max_staged_disk_bytes,
+            max_staged_records,
+        ) = (
             self.peer,
             self.last_progress_at,
-            self.staging_store.clone(),
+            self.started_at,
+            self.disable_mirrors,
+            self.staging_store.take(),
             self.staging_flush_threshold_bytes,
+            self.pinned_sync_target,
+            self.effective_max_staged_disk_bytes(),
+            self.effective_max_staged_records(),
         );
         for old_sst in self.staged_sst_paths.drain(..) {
             let _ = fs::remove_file(old_sst);
         }
+        let target = pinned_sync_target.unwrap_or(MachineSyncTarget {
+            target_epoch: EpochId(0),
+            expected_state_root: Hash32::ZERO,
+            expected_items_digest: Hash32::ZERO,
+        });
+        let now_ms = started_at.map_or(0, |s| {
+            u64::try_from(Instant::now().saturating_duration_since(s).as_millis())
+                .unwrap_or(u64::MAX)
+        });
+        let sync_machine = Self::build_sync_machine(target, now_ms);
         *self = Self {
             peer,
             snapshot_id,
             total_pages,
             next_request: 1,
             last_progress_at: progress,
+            started_at,
+            disable_mirrors,
+            sync_machine,
+            pinned_sync_target,
+            sync_machine_exact_stream: true,
             staging_store,
             staging_flush_threshold_bytes: flush_threshold,
+            max_staged_disk_bytes,
+            max_staged_records,
             ..Self::default()
         };
     }
 
     /// Attaches a disk-backed staging [`DiskStateStore`] so verified state records stream onto
     /// immutable `XCRSST02` SSTables whenever in-flight RAM reaches `flush_threshold_bytes`
-    /// (`[S2-EXIST-3]`).
+    /// (`[S2-EXIST-3]`), bounded strictly by [`MAX_STAGED_SYNC_DISK_BYTES`] (`[C-25]`).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn attach_staging_store(
         &mut self,
         store: Arc<DiskStateStore>,
         flush_threshold_bytes: usize,
     ) {
-        self.staging_store = Some(store);
+        self.attach_staging_store_with_cap(
+            store,
+            flush_threshold_bytes,
+            MAX_STAGED_SYNC_DISK_BYTES,
+            MAX_STAGED_SYNC_RECORDS,
+        );
+    }
+
+    /// Attaches an RAII [`TempStagingDiskStateStore`] so `sync_stage_sst/` is guaranteed to be
+    /// removed cleanly on abort, error, or drop (`C-C01`).
+    pub(super) fn attach_temp_staging_store(
+        &mut self,
+        store: TempStagingDiskStateStore,
+        flush_threshold_bytes: usize,
+    ) {
+        self.staging_store = Some(StagingStoreHandle::Temp(Box::new(store)));
         self.staging_flush_threshold_bytes = flush_threshold_bytes.max(4 * 1024);
+        self.max_staged_disk_bytes = MAX_STAGED_SYNC_DISK_BYTES;
+        self.max_staged_records = MAX_STAGED_SYNC_RECORDS;
+    }
+
+    /// [`Self::attach_staging_store`] with explicit staging disk-byte and record caps so tests can
+    /// prove exact fail-closed enforcement without writing hundreds of megabytes (`[C-25]`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn attach_staging_store_with_cap(
+        &mut self,
+        store: Arc<DiskStateStore>,
+        flush_threshold_bytes: usize,
+        max_staged_disk_bytes: u64,
+        max_staged_records: u64,
+    ) {
+        self.staging_store = Some(StagingStoreHandle::Shared(store));
+        self.staging_flush_threshold_bytes = flush_threshold_bytes.max(4 * 1024);
+        self.max_staged_disk_bytes = max_staged_disk_bytes.max(1);
+        self.max_staged_records = max_staged_records.max(1);
     }
 
     /// Current un-flushed RAM bytes held for this in-flight sync (`[S2-EXIST-3]`).
@@ -236,20 +801,38 @@ impl InFlightWanSync {
 
     /// Streams verified absorbed state maps (`accounts`, `stealth_utxos`, `spent_nullifiers`,
     /// `finalized_txs`) straight into an immutable staging `XCRSST02` SSTable on disk and clears
-    /// those RAM maps so `in_flight_ram_bytes()` stays strictly bounded (`[S2-EXIST-3]`).
+    /// those RAM maps so `in_flight_ram_bytes()` stays strictly bounded (`[S2-EXIST-3]`), while
+    /// enforcing [`Self::effective_max_staged_disk_bytes`] and
+    /// [`Self::effective_max_staged_records`] (`[C-25]`).
     pub(super) fn flush_verified_records_to_staging_sst(&mut self) -> io::Result<usize> {
-        let Some(store) = self.staging_store.as_ref().cloned() else {
-            return Ok(0);
-        };
         if !self.chain_verified {
             return Ok(0);
         }
-        let mut records: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(
-            self.accounts.len()
-                + self.stealth_utxos.len()
-                + self.spent_nullifiers.len()
-                + self.finalized_txs.len(),
-        );
+        if self
+            .staging_store
+            .as_ref()
+            .and_then(StagingStoreHandle::as_store)
+            .is_none()
+        {
+            return Ok(0);
+        }
+        let max_disk_bytes = self.effective_max_staged_disk_bytes();
+        let max_records = self.effective_max_staged_records();
+        let pending_records = (self.accounts.len()
+            + self.stealth_utxos.len()
+            + self.spent_nullifiers.len()
+            + self.finalized_txs.len()) as u64;
+        if pending_records == 0 {
+            return Ok(0);
+        }
+        if self.staged_records_count.saturating_add(pending_records) > max_records {
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                "staged sync record count exceeds MAX_STAGED_SYNC_RECORDS",
+            ));
+        }
+        let mut records: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(pending_records as usize);
+        let mut raw_kv_bytes = 0u64;
         for (address, stored) in std::mem::take(&mut self.accounts) {
             let mut key = Vec::with_capacity(5 + 32);
             key.extend_from_slice(xcr_wal_store::COLD_ACCOUNT_PREFIX);
@@ -261,34 +844,61 @@ impl InFlightWanSync {
             };
             let mut val = Vec::with_capacity(256);
             let _tag = rec.encode_payload_into(&mut val);
+            raw_kv_bytes = raw_kv_bytes.saturating_add((key.len() + val.len()) as u64);
             records.push((key, val));
         }
         for (address, amount) in std::mem::take(&mut self.stealth_utxos) {
             let mut key = Vec::with_capacity(STAGING_UTXO_PREFIX.len() + 32);
             key.extend_from_slice(STAGING_UTXO_PREFIX);
             key.extend_from_slice(address.as_bytes());
-            records.push((key, amount.bits().to_le_bytes().to_vec()));
+            let val = amount.bits().to_le_bytes().to_vec();
+            raw_kv_bytes = raw_kv_bytes.saturating_add((key.len() + val.len()) as u64);
+            records.push((key, val));
         }
         for nf in std::mem::take(&mut self.spent_nullifiers) {
             let mut key = Vec::with_capacity(STAGING_NULLIFIER_PREFIX.len() + 32);
             key.extend_from_slice(STAGING_NULLIFIER_PREFIX);
             key.extend_from_slice(nf.as_bytes());
+            raw_kv_bytes = raw_kv_bytes.saturating_add(key.len() as u64);
             records.push((key, Vec::new()));
         }
         for tx_id in std::mem::take(&mut self.finalized_txs) {
             let mut key = Vec::with_capacity(STAGING_TX_PREFIX.len() + 32);
             key.extend_from_slice(STAGING_TX_PREFIX);
             key.extend_from_slice(tx_id.as_bytes());
+            raw_kv_bytes = raw_kv_bytes.saturating_add(key.len() as u64);
             records.push((key, Vec::new()));
         }
-        if records.is_empty() {
-            return Ok(0);
+        if self.staged_disk_bytes.saturating_add(raw_kv_bytes) > max_disk_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                "staged sync disk bytes exceed MAX_STAGED_SYNC_DISK_BYTES",
+            ));
         }
         records.sort_by(|a, b| a.0.cmp(&b.0));
         let count = records.len();
         self.next_staging_id = self.next_staging_id.saturating_add(1);
         let staging_id = self.next_staging_id;
+        let Some(store) = self
+            .staging_store
+            .as_ref()
+            .and_then(StagingStoreHandle::as_store)
+        else {
+            return Ok(0);
+        };
         if let Some(info) = store.write_verified_sync_chunk_to_staging_sst(staging_id, records)? {
+            let actual_file_bytes = fs::metadata(&info.path)
+                .map(|m| m.len())
+                .unwrap_or(raw_kv_bytes)
+                .max(raw_kv_bytes);
+            if self.staged_disk_bytes.saturating_add(actual_file_bytes) > max_disk_bytes {
+                let _ = fs::remove_file(&info.path);
+                return Err(io::Error::new(
+                    io::ErrorKind::FileTooLarge,
+                    "staged sync SSTable size exceeds MAX_STAGED_SYNC_DISK_BYTES",
+                ));
+            }
+            self.staged_disk_bytes = self.staged_disk_bytes.saturating_add(actual_file_bytes);
             self.staged_sst_paths.push(info.path);
             self.staged_records_count = self.staged_records_count.saturating_add(count as u64);
             self.staged_bytes_flushed = self
@@ -371,18 +981,27 @@ impl InFlightWanSync {
         )
     }
 
-    /// `u64`-indexed core page ingestion (`C-3`).
+    /// `u64`-indexed core page ingestion (`C-3`, `C-25`, `BI-H07`).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn accept_bounded_u64(
         &mut self,
         snapshot_id: u64,
         page: u64,
         total_pages: u64,
-        items: Vec<SyncItem>,
+        mut items: Vec<SyncItem>,
         now: Instant,
         max_pages: u64,
         max_bytes: usize,
     ) -> SyncProgress {
+        // Strip and validate any trailing non-critical per-page `SnapshotPageProof` (`C-25`)
+        // BEFORE hashing or absorbing items so tampered pages fail closed immediately.
+        let attached_proof = match extract_page_proof_item(&mut items) {
+            Ok(opt) => opt,
+            Err(_) => {
+                self.cleanup_staged_ssts();
+                return SyncProgress::OverLimit;
+            }
+        };
         // A page with nothing in it is not a snapshot. Honest pages always carry at least
         // one item (`paginate_sync_items` only opens a page for an item).
         if items.is_empty() {
@@ -401,7 +1020,11 @@ impl InFlightWanSync {
             if snapshot_id == 0 || page != 0 {
                 return SyncProgress::Ignored;
             }
-            if total_pages == 0 || total_pages > max_pages || page_bytes > max_bytes {
+            if total_pages == 0
+                || total_pages > max_pages
+                || page_bytes > max_bytes
+                || (page_bytes as u64) > self.effective_max_staged_disk_bytes()
+            {
                 return SyncProgress::OverLimit;
             }
             let p0_digest = Self::page_items_digest(&items);
@@ -414,35 +1037,123 @@ impl InFlightWanSync {
         {
             return SyncProgress::Ignored;
         } else {
-            let over_budget = if self.chain_verified {
-                // Once the quorum seal-link chain is verified, enforce the byte cap strictly on
-                // **in-flight RAM buffers** (never cumulative bytes already flushed to staging
-                // SSTables on disk), eliminating the 16 GiB total-state abort (`[S2-EXIST-3]`).
+            let over_ram_budget = if self.chain_verified {
+                // Once the quorum seal-link chain is verified, enforce `max_bytes` strictly on
+                // **in-flight RAM buffers** while bounding total staged disk bytes separately by
+                // `MAX_STAGED_SYNC_DISK_BYTES` (`C-25`, `[S2-EXIST-3]`).
                 self.in_flight_ram_bytes().saturating_add(page_bytes) > max_bytes
             } else {
                 self.unverified_bytes().saturating_add(page_bytes) > max_bytes
             };
-            if over_budget {
+            let prospective_disk = self
+                .staged_disk_bytes
+                .max(self.staged_bytes_flushed)
+                .saturating_add(self.flushable_ram_bytes as u64)
+                .saturating_add(page_bytes as u64);
+            if over_ram_budget || prospective_disk > self.effective_max_staged_disk_bytes() {
+                self.cleanup_staged_ssts();
                 return SyncProgress::OverLimit;
             }
         }
+        // Immediate per-page Merkle inclusion verification (`C-25`): whenever a peer attaches a
+        // `SnapshotPageProof` (or a manifest root/table is pinned), verify `verify_page_with_proof`
+        // BEFORE buffering or absorbing ANY item into RAM or staging SSTs!
+        if let Some((manifest_root, proof)) = attached_proof {
+            if proof.page_count != self.total_pages || proof.page_index != page {
+                self.cleanup_staged_ssts();
+                return SyncProgress::OverLimit;
+            }
+            if let Some(pinned_root) = self.page_manifest_root {
+                if pinned_root != manifest_root {
+                    self.cleanup_staged_ssts();
+                    return SyncProgress::OverLimit;
+                }
+            } else if page == 0 {
+                self.page_manifest_root = Some(manifest_root);
+            } else {
+                self.cleanup_staged_ssts();
+                return SyncProgress::OverLimit;
+            }
+            if !self.verify_page_with_proof(page, &items, &proof) {
+                self.cleanup_staged_ssts();
+                return SyncProgress::OverLimit;
+            }
+        }
+        if let Some(manifest) = &self.page_manifest
+            && !manifest.verify_page(page, &items)
+        {
+            self.cleanup_staged_ssts();
+            return SyncProgress::OverLimit;
+        }
+        let page_hash = compute_snapshot_page_hash(page, &items);
         self.held_bytes = self.held_bytes.saturating_add(page_bytes);
+        self.page_hashes.insert(page, page_hash);
         self.requested.remove(&page);
+        self.page_assignee.remove(&page);
         self.received.insert(page, items);
+        let elapsed_ms = self.elapsed_ms_at(now);
         while let Some(items) = self.received.remove(&self.next_apply) {
+            let cur_page = self.next_apply;
+            let cur_bytes = items
+                .iter()
+                .fold(0usize, |n, item| n.saturating_add(item.framed_len()));
+            // Drive live `WanSyncMachine::on_chunk(...)` strictly in cursor order and honor EVERY
+            // returned `SyncAction` (zero discarded `let _ =` errors!).
+            if self.sync_machine_exact_stream && cur_bytes <= MTU_SYNC_PAGE_BYTES {
+                match self.sync_machine.on_chunk(
+                    self.snapshot_id,
+                    cur_page,
+                    self.total_pages,
+                    items.clone(),
+                    elapsed_ms,
+                ) {
+                    Some(MachineSyncAction::Abort { reason }) => {
+                        self.last_machine_abort = Some(reason);
+                        match reason {
+                            SyncAbortReason::UnrecognizedCriticalItem(tag) => {
+                                self.unrecognized_critical_tag.get_or_insert(tag);
+                            }
+                            SyncAbortReason::EpochMismatch { .. }
+                            | SyncAbortReason::StateRootMismatch { .. }
+                            | SyncAbortReason::ItemsDigestMismatch { .. }
+                                if self.pinned_sync_target.is_none() =>
+                            {
+                                // Exploratory catch-up without a pre-pinned digest: certificate
+                                // verification in `adopt_certified_snapshot_at` proves the real
+                                // target commitment once all pages are in.
+                            }
+                            _ => {
+                                self.cleanup_staged_ssts();
+                                return SyncProgress::OverLimit;
+                            }
+                        }
+                    }
+                    Some(MachineSyncAction::RequestChunk { .. })
+                    | Some(MachineSyncAction::Complete { .. })
+                    | None => {}
+                }
+            } else {
+                self.sync_machine_exact_stream = false;
+            }
             self.absorb(items);
             self.next_apply += 1;
         }
         if self.chain_verified
             && self.staging_store.is_some()
             && self.flushable_ram_bytes >= self.staging_flush_threshold_bytes
+            && self.flush_verified_records_to_staging_sst().is_err()
         {
-            let _ = self.flush_verified_records_to_staging_sst();
+            self.cleanup_staged_ssts();
+            return SyncProgress::OverLimit;
         }
         if !replacing {
             self.last_progress_at = Some(now);
         }
         if self.next_apply >= self.total_pages {
+            if !self.verify_completed_page_manifest() {
+                self.cleanup_staged_ssts();
+                return SyncProgress::OverLimit;
+            }
             if let Some(digest) = self.items_digest.take() {
                 let (d256, d384, d512) = digest.finish();
                 self.digest = d256;
@@ -513,8 +1224,10 @@ impl InFlightWanSync {
             return Vec::new();
         };
         let mut out = Vec::new();
-        // Probe up to 3 additional ready peers when the snapshot spans more than one window.
-        if self.chain_verified
+        // Probe up to 3 additional ready peers when the snapshot spans more than one window
+        // (suppressed if `self.disable_mirrors` is set after a mirror-tainted retry, `C-25`).
+        if !self.disable_mirrors
+            && self.chain_verified
             && self.page0_digest.is_some()
             && self.total_pages > SYNC_PAGE_WINDOW as u64
             && self.mirror_peers.len() + self.mirror_probes.len() < 3
@@ -541,8 +1254,10 @@ impl InFlightWanSync {
         }
         let mut pool: Vec<(SocketAddr, u64)> = Vec::with_capacity(1 + self.mirror_peers.len());
         pool.push((primary, self.snapshot_id));
-        for (&peer, &sid) in &self.mirror_peers {
-            pool.push((peer, sid));
+        if !self.disable_mirrors {
+            for (&peer, &sid) in &self.mirror_peers {
+                pool.push((peer, sid));
+            }
         }
         let base_msgs = self.requests_due(now);
         for msg in base_msgs {
@@ -550,6 +1265,7 @@ impl InFlightWanSync {
                 let idx = self.mirror_cursor % pool.len();
                 self.mirror_cursor = self.mirror_cursor.wrapping_add(1);
                 let (target_peer, target_sid) = pool[idx];
+                self.page_assignee.insert(page, target_peer);
                 out.push((
                     target_peer,
                     P2pMessage::SyncChunkRequest {
@@ -576,6 +1292,13 @@ impl InFlightWanSync {
             self.verified_link_bytes = self.verified_link_bytes.saturating_add(len);
         }
         if let Some(link) = self.links.get(link_idx) {
+            let link_epoch = link.header.epoch;
+            self.verified_link_epochs.insert(link_epoch);
+            if let Some(wit_len) = self.unverified_work_witness_bytes.remove(&link_epoch)
+                && self.credited_work_witness_epochs.insert(link_epoch)
+            {
+                self.verified_link_bytes = self.verified_link_bytes.saturating_add(wit_len);
+            }
             for (addr, _, _) in &link.next_committee {
                 self.elected_verified_addrs.insert(*addr);
                 if let Some(bundle_len) = self.unverified_bundle_bytes.remove(addr)
@@ -595,12 +1318,72 @@ impl InFlightWanSync {
     /// has not arrived yet (preserving backward compatibility with peers that send bundles after
     /// links), leaving those bytes counted against [`MAX_PRE_CERT_SYNC_BYTES`]. Returns `Err` if
     /// a link with all required bundles fails verification or forks an applied seal.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn verify_pending_links<F>(
         &mut self,
         chain: &ChainDomain,
         rules: &RuleSchedule,
         min_quorum_peers: usize,
+        trusted: &[ChainTip],
+        provisional_own: Option<&QuorumCommittee>,
+        local_link_at: F,
+    ) -> Result<usize, &'static str>
+    where
+        F: Fn(EpochId) -> Option<SealLink>,
+    {
+        self.verify_pending_links_inner(
+            chain,
+            rules,
+            min_quorum_peers,
+            None,
+            None,
+            None,
+            trusted,
+            provisional_own,
+            local_link_at,
+        )
+    }
+
+    /// Wall-clock- and operational-pin-bound [`Self::verify_pending_links`] (`C-C05`, `P-C02`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn verify_pending_links_with_clock<F>(
+        &mut self,
+        chain: &ChainDomain,
+        rules: &RuleSchedule,
+        min_quorum_peers: usize,
+        expected_genesis_seal_id: Option<Hash32>,
+        btc_genesis_unlock_unix: Option<u64>,
+        now_unix: u64,
+        trusted: &[ChainTip],
+        provisional_own: Option<&QuorumCommittee>,
+        local_link_at: F,
+    ) -> Result<usize, &'static str>
+    where
+        F: Fn(EpochId) -> Option<SealLink>,
+    {
+        self.verify_pending_links_inner(
+            chain,
+            rules,
+            min_quorum_peers,
+            expected_genesis_seal_id,
+            btc_genesis_unlock_unix,
+            Some(now_unix),
+            trusted,
+            provisional_own,
+            local_link_at,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_pending_links_inner<F>(
+        &mut self,
+        chain: &ChainDomain,
+        rules: &RuleSchedule,
+        min_quorum_peers: usize,
+        expected_genesis_seal_id: Option<Hash32>,
+        btc_genesis_unlock_unix: Option<u64>,
+        now_unix: Option<u64>,
         trusted: &[ChainTip],
         provisional_own: Option<&QuorumCommittee>,
         local_link_at: F,
@@ -666,14 +1449,27 @@ impl InFlightWanSync {
                 break;
             }
 
-            let next_tip = check_seal_link(
-                chain,
-                rules,
-                min_quorum_peers,
-                base_tip,
-                link,
-                &self.validator_bundles,
-            )
+            let next_tip = match now_unix {
+                Some(now) => check_seal_link_with_clock(
+                    chain,
+                    rules,
+                    min_quorum_peers,
+                    expected_genesis_seal_id,
+                    btc_genesis_unlock_unix,
+                    now,
+                    base_tip,
+                    link,
+                    &self.validator_bundles,
+                ),
+                None => check_seal_link(
+                    chain,
+                    rules,
+                    min_quorum_peers,
+                    base_tip,
+                    link,
+                    &self.validator_bundles,
+                ),
+            }
             .map_err(|rejected| rejected.0)?;
 
             if self.verified_links == 0 && trusted.len() == 1 && trusted[0].next_epoch == EpochId(0)
@@ -709,10 +1505,13 @@ impl InFlightWanSync {
             .get_or_insert_with(MultiWidthSnapshotDigest::new);
         for item in items {
             let item_len = item.framed_len();
-            if sync_item_covered_by_digest(&item) || matches!(item, SyncItem::KeyBundle { .. }) {
+            let covered_state_item = sync_item_covered_by_digest(&item);
+            if covered_state_item || matches!(item, SyncItem::KeyBundle { .. }) {
                 self.saw_state_item = true;
             }
-            digest.add(&item);
+            if covered_state_item {
+                digest.add(&item);
+            }
             match item {
                 SyncItem::Header {
                     active_epoch: ae,
@@ -766,14 +1565,53 @@ impl InFlightWanSync {
                 }
                 SyncItem::ValidatorKeyBundle(bundle) => {
                     let addr = seal_chain_store::bundle_address(&bundle);
-                    self.validator_bundles.insert(addr, bundle);
-                    if self.elected_verified_addrs.contains(&addr)
-                        && self.credited_bundle_addrs.insert(addr)
+                    // C-25: Strictly bound `validator_bundles` at `MAX_VALIDATOR_BUNDLES_CACHE`
+                    // and refuse unattested bundles once the seal-link chain is verified.
+                    let allowed_post_verify =
+                        !self.chain_verified || self.elected_verified_addrs.contains(&addr);
+                    if allowed_post_verify
+                        && (self.validator_bundles.contains_key(&addr)
+                            || self.validator_bundles.len() < MAX_VALIDATOR_BUNDLES)
                     {
-                        self.verified_link_bytes =
-                            self.verified_link_bytes.saturating_add(item_len);
-                    } else if !self.credited_bundle_addrs.contains(&addr) {
-                        self.unverified_bundle_bytes.entry(addr).or_insert(item_len);
+                        self.validator_bundles.insert(addr, bundle);
+                        if self.elected_verified_addrs.contains(&addr)
+                            && self.credited_bundle_addrs.insert(addr)
+                        {
+                            self.verified_link_bytes =
+                                self.verified_link_bytes.saturating_add(item_len);
+                        } else if !self.credited_bundle_addrs.contains(&addr) {
+                            self.unverified_bundle_bytes.entry(addr).or_insert(item_len);
+                        }
+                    }
+                }
+                SyncItem::StealthOutputV3 {
+                    one_time_address,
+                    kem_ciphertext,
+                    ephemeral_x25519,
+                    view_tag,
+                    memo_encrypted,
+                    janus_tag,
+                    out_ciphertext,
+                    epoch,
+                } => {
+                    if self.stealth_outputs_v3.len() < MAX_SYNC_STEALTH_V3_ITEMS
+                        && xcr_ledger_executor::is_valid_stealth_announcement(
+                            &ephemeral_x25519,
+                            &kem_ciphertext,
+                        )
+                        && memo_encrypted.len() <= xcr_crypto::MAX_SEALED_STEALTH_MEMO_BYTES
+                        && out_ciphertext.len() <= xcr_crypto::MAX_STEALTH_OUT_CIPHERTEXT_BYTES
+                    {
+                        self.stealth_outputs_v3.push(SyncedStealthOutputV3 {
+                            one_time_address,
+                            kem_ciphertext,
+                            ephemeral_x25519,
+                            view_tag,
+                            memo_encrypted,
+                            janus_tag,
+                            out_ciphertext,
+                            epoch,
+                        });
                     }
                 }
                 SyncItem::ContractRecord(rec) => self.contract_records.push(rec),
@@ -806,10 +1644,30 @@ impl InFlightWanSync {
                     self.unrecognized_critical_tag
                         .get_or_insert(body.first().copied().unwrap_or(0));
                 }
-                // Optional data from a newer release: safe to go without.
+                // Optional data from a newer release (including convergence-window
+                // `EpochWorkWitness` extension records, `RB3-CRIT-05` / `RB5-HIGH-01`): safe to go
+                // without; credit wire bytes against `MAX_PRE_CERT_SYNC_BYTES` once the
+                // corresponding convergence `SealLink` verifies.
                 SyncItem::Unrecognized {
-                    critical: false, ..
-                } => {}
+                    critical: false,
+                    body,
+                } => {
+                    if self.work_witnesses.len() < MAX_SYNC_WORK_WITNESSES
+                        && let Some((ep, witness)) = decode_work_witness_item(&body)
+                    {
+                        self.work_witnesses.insert(ep, witness);
+                        if self.verified_link_epochs.contains(&ep)
+                            && self.credited_work_witness_epochs.insert(ep)
+                        {
+                            self.verified_link_bytes =
+                                self.verified_link_bytes.saturating_add(item_len);
+                        } else if !self.credited_work_witness_epochs.contains(&ep) {
+                            self.unverified_work_witness_bytes
+                                .entry(ep)
+                                .or_insert(item_len);
+                        }
+                    }
+                }
             }
         }
     }
@@ -878,9 +1736,17 @@ pub(super) const SYNC_PAGE_WINDOW: usize = 16;
 /// Most pages one catch-up snapshot may name (`u64::MAX / 2` post-cert / `16,777,216` pre-cert
 /// default; widened to `u64` for 1B-account state while rejecting `u32::MAX` unverified claims).
 pub(super) const MAX_SYNC_PAGES: u64 = 16_777_216;
-/// Strict cap on **in-flight unverified RAM buffers** (`64 MiB`, `[S2-EXIST-3]`) once the peer's
-/// seal-link quorum chain is verified and verified chunks stream to disk staging SSTables.
-pub(super) const MAX_IN_FLIGHT_UNVERIFIED_RAM_BYTES: usize = 64 * 1024 * 1024;
+/// Strict cap on **in-flight unverified RAM buffers** (`16 MiB`, `[C-25]` / `[S2-EXIST-3]`) once
+/// the peer's seal-link quorum chain is verified and verified chunks stream to disk staging
+/// SSTables (never 16 GiB!).
+pub(super) const MAX_IN_FLIGHT_UNVERIFIED_RAM_BYTES: usize = 16 * 1024 * 1024;
+/// Hard cap on total disk bytes staged in `sync_stage_sst` during one catch-up sync (`256 MiB`,
+/// `[C-25]`): prevents a malicious peer replaying public `SealLink`s from filling local disks with
+/// gigabytes of unverified junk before certificate adoption.
+pub(super) const MAX_STAGED_SYNC_DISK_BYTES: u64 = 256 * 1024 * 1024;
+/// Hard cap on total records staged in `sync_stage_sst` (`1,000,000` records, `[C-25]`) so
+/// rehydration memory stays strictly bounded prior to WAL adoption.
+pub(super) const MAX_STAGED_SYNC_RECORDS: u64 = 1_000_000;
 /// Default in-flight RAM flush threshold (`4 MiB`) triggering a verified staging SST write.
 pub(super) const DEFAULT_STAGING_FLUSH_THRESHOLD_BYTES: usize = 4 * 1024 * 1024;
 /// Legacy constant preserved for test call-sites; live sync enforces
@@ -897,29 +1763,49 @@ pub(super) const SYNC_STALL_TIMEOUT: Duration =
     Duration::from_millis(DEFAULT_SYNC_STALL_TIMEOUT_MS);
 
 /// A catch-up snapshot split into pages once, backed either by an immutable on-disk `XCRSNP01`
-/// [`DiskSnapshotHandle`] (`O(1)` RAM, `[S2-EXIST-4]`) or an in-memory item slice for unit tests.
+/// [`DiskSnapshotHandle`] (`O(1)` RAM, `[S2-EXIST-4]`) or an in-memory item slice for unit tests,
+/// together with its canonical [`SnapshotPageManifest`] for per-page Merkle proofs (`[C-25]`).
 pub(super) enum SyncPages {
     InMemory {
         items: Vec<SyncItem>,
         starts: Vec<u64>,
+        manifest: SnapshotPageManifest,
     },
     DiskBacked {
         handle: DiskSnapshotHandle,
         cleanup_on_drop: bool,
+        manifest: SnapshotPageManifest,
     },
 }
 
 impl SyncPages {
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn new(items: Vec<SyncItem>) -> Self {
         let starts = paginate_sync_items(&items);
-        Self::InMemory { items, starts }
+        let page_count = starts.len().saturating_sub(1);
+        let mut page_hashes = Vec::with_capacity(page_count);
+        for p in 0..page_count {
+            let from = starts[p] as usize;
+            let to = starts[p + 1] as usize;
+            let slice = items.get(from..to).unwrap_or(&[]);
+            page_hashes.push(compute_snapshot_page_hash(p as u64, slice));
+        }
+        let manifest = SnapshotPageManifest::from_page_hashes(page_hashes);
+        Self::InMemory {
+            items,
+            starts,
+            manifest,
+        }
     }
 
-    pub(super) fn from_disk_handle(handle: DiskSnapshotHandle, cleanup_on_drop: bool) -> Self {
+    pub(super) fn from_disk_handle_with_manifest(
+        handle: DiskSnapshotHandle,
+        cleanup_on_drop: bool,
+        manifest: SnapshotPageManifest,
+    ) -> Self {
         Self::DiskBacked {
             handle,
             cleanup_on_drop,
+            manifest,
         }
     }
 
@@ -930,9 +1816,23 @@ impl SyncPages {
         }
     }
 
+    pub(super) fn manifest_root(&self) -> Hash32 {
+        match self {
+            Self::InMemory { manifest, .. } | Self::DiskBacked { manifest, .. } => manifest.root(),
+        }
+    }
+
+    pub(super) fn page_proof(&self, page: u64) -> Option<SnapshotPageProof> {
+        match self {
+            Self::InMemory { manifest, .. } | Self::DiskBacked { manifest, .. } => {
+                manifest.prove_page(page)
+            }
+        }
+    }
+
     pub(super) fn page(&self, page: u64) -> Option<Cow<'_, [SyncItem]>> {
         match self {
-            Self::InMemory { items, starts } => {
+            Self::InMemory { items, starts, .. } => {
                 let p = usize::try_from(page).ok()?;
                 let (from, to) = (*starts.get(p)?, *starts.get(p + 1)?);
                 items.get(from as usize..to as usize).map(Cow::Borrowed)
@@ -952,6 +1852,7 @@ impl Drop for SyncPages {
         if let Self::DiskBacked {
             handle,
             cleanup_on_drop: true,
+            ..
         } = self
         {
             let _ = fs::remove_file(handle.path());

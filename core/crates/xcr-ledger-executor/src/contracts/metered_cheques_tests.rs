@@ -57,6 +57,10 @@ const T0: u64 = 1_900_000_000;
 const EXPIRY: u64 = T0 + 3_600;
 const FEE: u128 = MIN_BASE_FEE_BITS;
 
+fn weighted_fee(req: &NodeRpcRequest) -> u128 {
+    xcr_state_transition::consensus_dispatch::weight_scaled_fee(req, FEE).bits()
+}
+
 fn xcr(credits: u128) -> Amount {
     Amount::from_credits(credits).unwrap()
 }
@@ -223,14 +227,16 @@ fn a_cash_within_the_reading_pays_the_payee_and_the_drawer_pays_the_fee() {
     // Bob takes 7.5 XCR of the 8 the meter shows.
     let amount = Amount::from_chips(750).unwrap();
     let supply = l.circulating_supply;
-    let (ok, msg, mutated) = run(&mut l, &cash(&chk, &reading, amount, &BOB), T0);
+    let req = cash(&chk, &reading, amount, &BOB);
+    let wfee = weighted_fee(&req);
+    let (ok, msg, mutated) = run(&mut l, &req, T0);
     assert!(ok && mutated, "{msg}");
     assert!(msg.contains("metered cheque cashed"), "{msg}");
-    assert_eq!(balance(&l, &ALICE), xcr(50).bits() - amount.bits() - FEE);
+    assert_eq!(balance(&l, &ALICE), xcr(50).bits() - amount.bits() - wfee);
     assert_eq!(balance(&l, &BOB), xcr(10).bits() + amount.bits());
     assert!(l.spent_nullifiers.contains(&chk.check_id));
-    // The burned part of the fee leaves the supply, exactly as for a plain cheque.
-    let burned = FeeSplit::compute(Amount::from_bits(FEE)).burned;
+    // The burned part of the weight-scaled fee leaves the supply, exactly as for a plain cheque.
+    let burned = FeeSplit::compute(Amount::from_bits(wfee)).burned;
     assert_eq!(l.circulating_supply, supply.checked_sub(burned).unwrap());
     done(path);
 }
@@ -503,10 +509,12 @@ fn a_cheque_the_drawer_cancelled_cannot_be_cashed() {
     for other in [BOB, MALLORY] {
         refused(&mut l, &cancel(&chk, &other), T0, "can cancel it");
     }
-    let (ok, msg, mutated) = run(&mut l, &cancel(&chk, &ALICE), T0);
+    let cancel_req = cancel(&chk, &ALICE);
+    let cancel_fee = weighted_fee(&cancel_req);
+    let (ok, msg, mutated) = run(&mut l, &cancel_req, T0);
     assert!(ok && mutated, "{msg}");
-    // A cancel costs the drawer the network's minimum fee.
-    assert_eq!(balance(&l, &ALICE), xcr(50).bits() - FEE);
+    // A cancel costs the drawer the network's weight-scaled minimum fee.
+    assert_eq!(balance(&l, &ALICE), xcr(50).bits() - cancel_fee);
     assert!(l.spent_nullifiers.contains(&chk.check_id));
     refused(
         &mut l,
@@ -549,7 +557,10 @@ fn a_cashed_cheque_cannot_be_cashed_again_or_cancelled() {
         T0 + 3,
         "already cashed or cancelled",
     );
-    assert_eq!(balance(&l, &ALICE), xcr(50).bits() - xcr(5).bits() - FEE);
+    assert_eq!(
+        balance(&l, &ALICE),
+        xcr(50).bits() - xcr(5).bits() - weighted_fee(&request)
+    );
     assert_eq!(balance(&l, &BOB), xcr(15).bits());
     done(path);
 }
@@ -608,7 +619,9 @@ fn a_cheque_bounces_when_the_account_is_short_and_stays_good_for_later() {
         "insufficient balance",
     );
     assert!(!l.spent_nullifiers.contains(&chk.check_id));
-    let most = Amount::from_bits(xcr(50).bits() - FEE);
+    let probe_req = cash(&chk, &reading, xcr(1), &BOB);
+    let wfee = weighted_fee(&probe_req);
+    let most = Amount::from_bits(xcr(50).bits() - wfee);
     let (ok, msg, _) = run(&mut l, &cash(&chk, &reading, most, &BOB), T0);
     assert!(ok, "{msg}");
     assert_eq!(balance(&l, &ALICE), 0);
@@ -636,9 +649,11 @@ fn a_cheque_to_oneself_costs_the_fee_and_moves_nothing_else() {
     let (mut l, path) = ledger("self");
     let chk = cheque_to(&ALICE, xcr(20), 7);
     let reading = reading_by(&METER, &chk, xcr(8));
-    let (ok, msg, _) = run(&mut l, &cash(&chk, &reading, xcr(8), &ALICE), T0);
+    let self_req = cash(&chk, &reading, xcr(8), &ALICE);
+    let wfee = weighted_fee(&self_req);
+    let (ok, msg, _) = run(&mut l, &self_req, T0);
     assert!(ok, "{msg}");
-    assert_eq!(balance(&l, &ALICE), xcr(50).bits() - FEE);
+    assert_eq!(balance(&l, &ALICE), xcr(50).bits() - wfee);
     done(path);
 }
 

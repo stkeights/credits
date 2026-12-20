@@ -37,7 +37,6 @@
 use xcr_cli::{cli_drop_claim, cli_drop_create, cli_drop_reclaim};
 use xcr_crypto::domain_hash;
 use xcr_p2p::NodeRpcResponse;
-use xcr_primitives::Amount;
 
 use crate::{CliOpts, clean_term, fail};
 
@@ -46,25 +45,23 @@ pub(crate) fn cmd_drop_create(opts: &CliOpts) {
     let CliOpts {
         node_addr,
         wallet_path,
-        amount_override,
-        chips,
         split_ways,
         timelock_secs,
         now_unix,
         ..
     } = opts.clone();
-    let resolved_amount = || -> Amount {
-        amount_override
-            .unwrap_or_else(|| Amount::from_chips(chips).unwrap_or_else(|| fail("amount overflow")))
-    };
     {
+        let ways = u16::try_from(split_ways)
+            .ok()
+            .filter(|&w| w >= 1)
+            .unwrap_or_else(|| fail("drop-create failed: --ways must be between 1 and 65535"));
         let os_ent = xcr_crypto::os_random_32();
         let sec = domain_hash("XCR.CLI.DROP_SECRET.V1", &[&os_ent]).0;
         let exp = now_unix.saturating_add(timelock_secs);
         match cli_drop_create(
             &wallet_path,
-            resolved_amount(),
-            split_ways as u16,
+            opts.require_amount(),
+            ways,
             sec,
             exp,
             node_addr,

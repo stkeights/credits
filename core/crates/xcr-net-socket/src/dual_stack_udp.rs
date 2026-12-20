@@ -180,35 +180,90 @@ pub fn resolve_local_lan_addrs(bind_addr: SocketAddr) -> Vec<SocketAddr> {
         .collect()
 }
 
+/// Whether this target supports clearing `IPV6_V6ONLY = 0` on wildcard `[::]` UDP sockets so a
+/// single socket accepts both native IPv6 and IPv4-mapped (`::ffff:a.b.c.d`) datagrams.
+#[inline]
+pub const fn supports_dual_stack_ipv6_udp() -> bool {
+    imp::SUPPORTS_DUAL_STACK_IPV6
+}
+
+/// Returns `true` iff the given Rust `target_arch` uses the generic Linux socket ABI constants
+/// (`AF_INET6 = 10`, `SOL_SOCKET = 1`, `SO_SNDBUF = 7`, `SO_RCVBUF = 8`, `SOCK_CLOEXEC = 0o2000000`).
+///
+/// Architectures with divergent Linux kernel socket ABIs (`mips`, `mips64`, `sparc`, `sparc64`,
+/// `alpha`, `parisc`, `m68k`) are explicitly excluded so we never pass mismatched `setsockopt`
+/// numbers to the kernel.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn linux_uses_generic_socket_abi(arch: &str) -> bool {
+    matches!(
+        arch,
+        "x86"
+            | "x86_64"
+            | "arm"
+            | "aarch64"
+            | "riscv32"
+            | "riscv64"
+            | "powerpc"
+            | "powerpc64"
+            | "s390x"
+            | "loongarch64"
+    )
+}
+
 /// Binds a UDP socket at `bind_addr`, clearing `IPV6_V6ONLY` before `bind` when `bind_addr` is
 /// IPv6 so `[::]` accepts and sends both native IPv6 and IPv4-mapped (`::ffff:a.b.c.d`) datagrams,
-/// and applies best-effort [`configure_udp_buffers`] sizing.
+/// applying Windows `SO_EXCLUSIVEADDRUSE` + `SIO_UDP_CONNRESET = FALSE` hardening, and applying
+/// best-effort [`configure_udp_buffers`] sizing.
+///
+/// On platforms that cannot clear `IPV6_V6ONLY` (such as OpenBSD or NetBSD), binding a wildcard
+/// `[::]` address returns [`io::ErrorKind::Unsupported`] rather than silently returning an
+/// IPv6-only socket.
 pub fn bind_dual_stack_udp(bind_addr: SocketAddr) -> io::Result<UdpSocket> {
     let sock = match bind_addr {
-        SocketAddr::V4(_) => UdpSocket::bind(bind_addr)?,
+        SocketAddr::V4(v4) => imp::bind_v4(v4)?,
         SocketAddr::V6(v6) => imp::bind_v6(v6)?,
     };
     configure_udp_buffers(&sock);
     Ok(sock)
 }
 
+/// Like [`bind_dual_stack_udp`], also returning a boolean indicating whether dual-stack IPv4+IPv6
+/// reception (`IPV6_V6ONLY = 0`) is active on the bound socket.
+pub fn bind_dual_stack_udp_with_status(bind_addr: SocketAddr) -> io::Result<(UdpSocket, bool)> {
+    let sock = bind_dual_stack_udp(bind_addr)?;
+    let dual_stack = bind_addr.is_ipv6() && supports_dual_stack_ipv6_udp();
+    Ok((sock, dual_stack))
+}
+
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod imp {
+    use std::ffi::c_void;
     use std::io;
-    use std::net::{SocketAddrV6, UdpSocket};
+    use std::net::{SocketAddrV4, SocketAddrV6, UdpSocket};
     use std::os::windows::io::{AsRawSocket, FromRawSocket, OwnedSocket, RawSocket};
-    use std::sync::OnceLock;
+    use std::sync::Mutex;
+
+    pub(super) const SUPPORTS_DUAL_STACK_IPV6: bool = true;
 
     const WINSOCK_VERSION_2_2: u16 = 0x0202;
+    const AF_INET: i32 = 2;
     const AF_INET6: i32 = 23;
     const SOCK_DGRAM: i32 = 2;
     const IPPROTO_UDP: i32 = 17;
     const IPPROTO_IPV6: i32 = 41;
     const IPV6_V6ONLY: i32 = 27;
     const SOL_SOCKET: i32 = 0xffff;
+    /// Winsock2 `SO_EXCLUSIVEADDRUSE = (int)(~SO_REUSEADDR) = !0x0004 = -5` (`0xFFFF_FFFB`).
+    /// Prevents another unprivileged local Windows user from binding a more-specific loopback
+    /// address (`127.0.0.1:<port>` / `[::1]:<port>`) alongside a wildcard node socket.
+    const SO_EXCLUSIVEADDRUSE: i32 = !0x0004;
     const SO_SNDBUF: i32 = 0x1001;
     const SO_RCVBUF: i32 = 0x1002;
+    /// Winsock2 `SIO_UDP_CONNRESET = IOC_IN | IOC_VENDOR | 12` (`0x9800_000C`).
+    /// Disabling prevents ICMP Port Unreachable from a closed peer from returning `WSAECONNRESET`
+    /// and poisoning subsequent UDP `recv_from` calls.
+    const SIO_UDP_CONNRESET: u32 = 0x9800_000c;
     const WSA_FLAG_OVERLAPPED: u32 = 0x01;
     const WSA_FLAG_NO_HANDLE_INHERIT: u32 = 0x80;
     const INVALID_SOCKET: usize = usize::MAX;
@@ -246,6 +301,16 @@ mod imp {
     const _: () = assert!(core::mem::size_of::<WsaData>() == 400);
 
     #[repr(C)]
+    pub(super) struct SockAddrIn {
+        pub(super) sin_family: u16,
+        pub(super) sin_port: u16,
+        pub(super) sin_addr: [u8; 4],
+        pub(super) sin_zero: [u8; 8],
+    }
+
+    const _: () = assert!(core::mem::size_of::<SockAddrIn>() == 16);
+
+    #[repr(C)]
     pub(super) struct SockAddrIn6 {
         pub(super) sin6_family: u16,
         pub(super) sin6_port: u16,
@@ -259,30 +324,109 @@ mod imp {
     #[link(name = "ws2_32")]
     unsafe extern "system" {
         fn WSAStartup(version_requested: u16, wsa_data: *mut WsaData) -> i32;
+        fn WSAGetLastError() -> i32;
         fn WSASocketW(
             af: i32,
             socket_type: i32,
             protocol: i32,
-            protocol_info: *const core::ffi::c_void,
+            protocol_info: *const c_void,
             group: u32,
             flags: u32,
         ) -> usize;
         fn setsockopt(s: usize, level: i32, optname: i32, optval: *const u8, optlen: i32) -> i32;
-        fn bind(s: usize, name: *const SockAddrIn6, namelen: i32) -> i32;
+        fn getsockopt(s: usize, level: i32, optname: i32, optval: *mut u8, optlen: *mut i32)
+        -> i32;
+        fn WSAIoctl(
+            s: usize,
+            io_control_code: u32,
+            in_buffer: *const c_void,
+            in_buffer_len: u32,
+            out_buffer: *mut c_void,
+            out_buffer_len: u32,
+            bytes_returned: *mut u32,
+            overlapped: *mut c_void,
+            completion_routine: *mut c_void,
+        ) -> i32;
+        fn bind(s: usize, name: *const c_void, namelen: i32) -> i32;
     }
 
-    /// Initialises Winsock 2.2 once per process without opening any ephemeral socket.
+    #[inline]
+    fn wsa_last_error() -> io::Error {
+        // SAFETY: `WSAGetLastError` reads the calling thread's last Winsock error code with no
+        // pointer arguments or preconditions.
+        io::Error::from_raw_os_error(unsafe { WSAGetLastError() })
+    }
+
+    /// Initialises Winsock 2.2 once per process without caching transient failures.
     fn ensure_winsock() -> io::Result<()> {
-        static INIT: OnceLock<Result<(), i32>> = OnceLock::new();
-        match *INIT.get_or_init(|| {
-            let mut data = core::mem::MaybeUninit::<WsaData>::zeroed();
-            // SAFETY: `data` points to writable, properly aligned storage for `WSADATA`;
-            // `WSAStartup` returns 0 on success or a Winsock error code directly on failure.
-            let rc = unsafe { WSAStartup(WINSOCK_VERSION_2_2, data.as_mut_ptr()) };
-            if rc == 0 { Ok(()) } else { Err(rc) }
-        }) {
-            Ok(()) => Ok(()),
-            Err(code) => Err(io::Error::from_raw_os_error(code)),
+        static INIT: Mutex<bool> = Mutex::new(false);
+        let mut ready = INIT.lock().unwrap_or_else(|e| e.into_inner());
+        if *ready {
+            return Ok(());
+        }
+        let mut data = core::mem::MaybeUninit::<WsaData>::zeroed();
+        // SAFETY: `data` points to writable, properly aligned storage for `WSADATA`;
+        // `WSAStartup` returns 0 on success or a Winsock error code directly on failure.
+        let rc = unsafe { WSAStartup(WINSOCK_VERSION_2_2, data.as_mut_ptr()) };
+        if rc == 0 {
+            *ready = true;
+            Ok(())
+        } else {
+            Err(io::Error::from_raw_os_error(rc))
+        }
+    }
+
+    fn apply_windows_udp_hardening(raw_sock: usize) -> io::Result<()> {
+        // 1. Set `SO_EXCLUSIVEADDRUSE = 1` BEFORE `bind()` so no local process can steal loopback
+        //    traffic by binding a specific `127.0.0.1:<port>` / `[::1]:<port>` alongside wildcard.
+        let enable: i32 = 1;
+        // SAFETY: `raw_sock` is a live Winsock handle owned by the caller's `OwnedSocket`, and
+        // `enable` is a valid 4-byte `BOOL` (`TRUE`).
+        let excl_rc = unsafe {
+            setsockopt(
+                raw_sock,
+                SOL_SOCKET,
+                SO_EXCLUSIVEADDRUSE,
+                (&raw const enable).cast::<u8>(),
+                core::mem::size_of::<i32>() as i32,
+            )
+        };
+        if excl_rc != 0 {
+            return Err(wsa_last_error());
+        }
+
+        // 2. Disable `SIO_UDP_CONNRESET` (`FALSE`) so ICMP Port Unreachable from dead peers does
+        //    not surface as `WSAECONNRESET` on unrelated `recv_from` calls.
+        let disable: i32 = 0;
+        let mut bytes_returned: u32 = 0;
+        // SAFETY: `raw_sock` is a live Winsock handle; `disable` is a valid 4-byte `BOOL` input
+        // buffer, output buffer is unused (null / 0), `bytes_returned` is a valid writable `u32`,
+        // and synchronous invocation passes null overlapped / completion routine pointers.
+        let ioctl_rc = unsafe {
+            WSAIoctl(
+                raw_sock,
+                SIO_UDP_CONNRESET,
+                (&raw const disable).cast::<c_void>(),
+                core::mem::size_of::<i32>() as u32,
+                core::ptr::null_mut(),
+                0,
+                &raw mut bytes_returned,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            )
+        };
+        if ioctl_rc != 0 {
+            return Err(wsa_last_error());
+        }
+        Ok(())
+    }
+
+    pub(super) fn raw_sockaddr_in(v4: SocketAddrV4) -> SockAddrIn {
+        SockAddrIn {
+            sin_family: AF_INET as u16,
+            sin_port: v4.port().to_be(),
+            sin_addr: v4.ip().octets(),
+            sin_zero: [0; 8],
         }
     }
 
@@ -296,6 +440,52 @@ mod imp {
             sin6_addr: v6.ip().octets(),
             sin6_scope_id: v6.scope_id(),
         }
+    }
+
+    pub(super) fn bind_v4(v4: SocketAddrV4) -> io::Result<UdpSocket> {
+        ensure_winsock()?;
+        // SAFETY: Winsock 2.2 is initialised above; null `protocol_info` and group 0 create a
+        // standard overlapped, non-inheritable UDP/IPv4 socket matching `std`.
+        let raw_sock = unsafe {
+            WSASocketW(
+                AF_INET,
+                SOCK_DGRAM,
+                IPPROTO_UDP,
+                core::ptr::null(),
+                0,
+                WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT,
+            )
+        };
+        if raw_sock == INVALID_SOCKET {
+            return Err(wsa_last_error());
+        }
+        // SAFETY: `raw_sock` was just created by `WSASocketW` and is owned exclusively here.
+        // Wrapping immediately in `OwnedSocket` guarantees `closesocket` runs on any early error.
+        let owned = unsafe { OwnedSocket::from_raw_socket(raw_sock as RawSocket) };
+
+        apply_windows_udp_hardening(raw_sock)?;
+
+        let addr = raw_sockaddr_in(v4);
+        // SAFETY: `raw_sock` is live via `owned`, and `addr` is a 16-byte `SOCKADDR_IN`.
+        let bind_rc = unsafe {
+            bind(
+                raw_sock,
+                (&raw const addr).cast::<c_void>(),
+                core::mem::size_of::<SockAddrIn>() as i32,
+            )
+        };
+        if bind_rc != 0 {
+            return Err(wsa_last_error());
+        }
+
+        let sock = UdpSocket::from(owned);
+        if !exclusive_addr_use_flag(&sock)? {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "kernel did not enable SO_EXCLUSIVEADDRUSE on Windows IPv4 UDP socket",
+            ));
+        }
+        Ok(sock)
     }
 
     pub(super) fn bind_v6(v6: SocketAddrV6) -> io::Result<UdpSocket> {
@@ -313,7 +503,7 @@ mod imp {
             )
         };
         if raw_sock == INVALID_SOCKET {
-            return Err(io::Error::last_os_error());
+            return Err(wsa_last_error());
         }
         // SAFETY: `raw_sock` was just created by `WSASocketW` and is owned exclusively here.
         // Wrapping immediately in `OwnedSocket` guarantees `closesocket` runs on any early error.
@@ -331,23 +521,38 @@ mod imp {
             )
         };
         if opt_rc != 0 {
-            return Err(io::Error::last_os_error());
+            return Err(wsa_last_error());
         }
+
+        apply_windows_udp_hardening(raw_sock)?;
 
         let addr = raw_sockaddr_in6(v6);
         // SAFETY: `raw_sock` is live via `owned`, and `addr` is a 28-byte `SOCKADDR_IN6`.
         let bind_rc = unsafe {
             bind(
                 raw_sock,
-                &raw const addr,
+                (&raw const addr).cast::<c_void>(),
                 core::mem::size_of::<SockAddrIn6>() as i32,
             )
         };
         if bind_rc != 0 {
-            return Err(io::Error::last_os_error());
+            return Err(wsa_last_error());
         }
 
-        Ok(UdpSocket::from(owned))
+        let sock = UdpSocket::from(owned);
+        if !exclusive_addr_use_flag(&sock)? {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "kernel did not enable SO_EXCLUSIVEADDRUSE on Windows IPv6 UDP socket",
+            ));
+        }
+        if ipv6_only_flag(&sock)? {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "kernel refused to clear IPV6_V6ONLY for dual-stack IPv6 UDP socket",
+            ));
+        }
+        Ok(sock)
     }
 
     pub(super) fn configure_buffers(sock: &UdpSocket) {
@@ -374,17 +579,6 @@ mod imp {
 
     #[cfg(test)]
     pub(super) fn socket_buffer_sizes(sock: &UdpSocket) -> io::Result<(usize, usize)> {
-        #[link(name = "ws2_32")]
-        unsafe extern "system" {
-            fn getsockopt(
-                s: usize,
-                level: i32,
-                optname: i32,
-                optval: *mut u8,
-                optlen: *mut i32,
-            ) -> i32;
-        }
-
         let raw = sock.as_raw_socket() as usize;
         let read_opt = |opt: i32| -> io::Result<usize> {
             let mut val: i32 = 0;
@@ -400,26 +594,20 @@ mod imp {
                 )
             };
             if rc != 0 {
-                return Err(io::Error::last_os_error());
+                return Err(wsa_last_error());
+            }
+            if len <= 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "getsockopt returned empty buffer size option",
+                ));
             }
             Ok(usize::try_from(val).unwrap_or(0))
         };
         Ok((read_opt(SO_RCVBUF)?, read_opt(SO_SNDBUF)?))
     }
 
-    #[cfg(test)]
     pub(super) fn ipv6_only_flag(sock: &UdpSocket) -> io::Result<bool> {
-        #[link(name = "ws2_32")]
-        unsafe extern "system" {
-            fn getsockopt(
-                s: usize,
-                level: i32,
-                optname: i32,
-                optval: *mut u8,
-                optlen: *mut i32,
-            ) -> i32;
-        }
-
         let mut val: i32 = 0;
         let mut len = core::mem::size_of::<i32>() as i32;
         // SAFETY: `sock` owns a valid Winsock handle; `val` and `len` are writable 4-byte locals.
@@ -435,7 +623,38 @@ mod imp {
             )
         };
         if rc != 0 {
-            return Err(io::Error::last_os_error());
+            return Err(wsa_last_error());
+        }
+        if len <= 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "getsockopt(IPV6_V6ONLY) returned empty option buffer",
+            ));
+        }
+        Ok(val != 0)
+    }
+
+    pub(super) fn exclusive_addr_use_flag(sock: &UdpSocket) -> io::Result<bool> {
+        let mut val: i32 = 0;
+        let mut len = core::mem::size_of::<i32>() as i32;
+        // SAFETY: `sock` owns a valid Winsock handle; `val` and `len` are writable 4-byte locals.
+        let rc = unsafe {
+            getsockopt(
+                sock.as_raw_socket() as usize,
+                SOL_SOCKET,
+                SO_EXCLUSIVEADDRUSE,
+                (&raw mut val).cast::<u8>(),
+                &raw mut len,
+            )
+        };
+        if rc != 0 {
+            return Err(wsa_last_error());
+        }
+        if len <= 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "getsockopt(SO_EXCLUSIVEADDRUSE) returned empty option buffer",
+            ));
         }
         Ok(val != 0)
     }
@@ -458,7 +677,7 @@ mod imp {
         // SAFETY: `sock` owns a valid socket handle and `raw` is a writable 28-byte `SOCKADDR_IN6`.
         let rc = unsafe { getsockname(sock.as_raw_socket() as usize, &raw mut raw, &raw mut len) };
         if rc != 0 {
-            return Err(io::Error::last_os_error());
+            return Err(wsa_last_error());
         }
         assert_eq!(len as usize, core::mem::size_of::<SockAddrIn6>());
         // SAFETY: Every field of `SockAddrIn6` (`u16`, `u16`, `u32`, `[u8; 16]`, `u32`, no padding)
@@ -469,18 +688,26 @@ mod imp {
 
 #[cfg(all(
     any(target_os = "linux", target_os = "android"),
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_arch = "sparc",
-        target_arch = "sparc64"
-    ))
+    any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "riscv32",
+        target_arch = "riscv64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "s390x",
+        target_arch = "loongarch64"
+    )
 ))]
 #[allow(unsafe_code)]
 mod imp {
     use std::io;
-    use std::net::{SocketAddrV6, UdpSocket};
+    use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    pub(super) const SUPPORTS_DUAL_STACK_IPV6: bool = true;
 
     const AF_INET6: i32 = 10;
     const SOCK_DGRAM: i32 = 2;
@@ -512,7 +739,18 @@ mod imp {
             optval: *const core::ffi::c_void,
             optlen: u32,
         ) -> i32;
+        fn getsockopt(
+            fd: i32,
+            level: i32,
+            optname: i32,
+            optval: *mut core::ffi::c_void,
+            optlen: *mut u32,
+        ) -> i32;
         fn bind(fd: i32, addr: *const SockAddrIn6, addrlen: u32) -> i32;
+    }
+
+    pub(super) fn bind_v4(v4: SocketAddrV4) -> io::Result<UdpSocket> {
+        UdpSocket::bind(SocketAddr::V4(v4))
     }
 
     pub(super) fn raw_sockaddr_in6(v6: SocketAddrV6) -> SockAddrIn6 {
@@ -563,7 +801,14 @@ mod imp {
             return Err(io::Error::last_os_error());
         }
 
-        Ok(UdpSocket::from(owned))
+        let sock = UdpSocket::from(owned);
+        if ipv6_only_flag(&sock)? {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "kernel refused to clear IPV6_V6ONLY for dual-stack IPv6 UDP socket",
+            ));
+        }
+        Ok(sock)
     }
 
     pub(super) fn configure_buffers(sock: &UdpSocket) {
@@ -590,16 +835,6 @@ mod imp {
 
     #[cfg(test)]
     pub(super) fn socket_buffer_sizes(sock: &UdpSocket) -> io::Result<(usize, usize)> {
-        unsafe extern "C" {
-            fn getsockopt(
-                fd: i32,
-                level: i32,
-                optname: i32,
-                optval: *mut core::ffi::c_void,
-                optlen: *mut u32,
-            ) -> i32;
-        }
-
         let fd = sock.as_raw_fd();
         let read_opt = |opt: i32| -> io::Result<usize> {
             let mut val: i32 = 0;
@@ -617,23 +852,18 @@ mod imp {
             if rc != 0 {
                 return Err(io::Error::last_os_error());
             }
+            if len as usize != core::mem::size_of::<i32>() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "getsockopt returned unexpected option length",
+                ));
+            }
             Ok(usize::try_from(val).unwrap_or(0))
         };
         Ok((read_opt(SO_RCVBUF)?, read_opt(SO_SNDBUF)?))
     }
 
-    #[cfg(test)]
     pub(super) fn ipv6_only_flag(sock: &UdpSocket) -> io::Result<bool> {
-        unsafe extern "C" {
-            fn getsockopt(
-                fd: i32,
-                level: i32,
-                optname: i32,
-                optval: *mut core::ffi::c_void,
-                optlen: *mut u32,
-            ) -> i32;
-        }
-
         let mut val: i32 = -1;
         let mut len = core::mem::size_of::<i32>() as u32;
         // SAFETY: `sock` owns a valid fd; `val` and `len` are writable 4-byte locals.
@@ -648,6 +878,12 @@ mod imp {
         };
         if rc != 0 {
             return Err(io::Error::last_os_error());
+        }
+        if len as usize != core::mem::size_of::<i32>() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "getsockopt(IPV6_V6ONLY) returned unexpected option length",
+            ));
         }
         Ok(val != 0)
     }
@@ -688,13 +924,17 @@ mod imp {
 #[allow(unsafe_code)]
 mod imp {
     use std::io;
-    use std::net::{SocketAddrV6, UdpSocket};
+    use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    pub(super) const SUPPORTS_DUAL_STACK_IPV6: bool = true;
 
     #[cfg(not(target_os = "freebsd"))]
     const AF_INET6: i32 = 30;
     #[cfg(target_os = "freebsd")]
     const AF_INET6: i32 = 28;
+    #[cfg(target_os = "freebsd")]
+    const SOCK_CLOEXEC: i32 = 0x1000_0000;
 
     const SOCK_DGRAM: i32 = 2;
     const IPPROTO_UDP: i32 = 17;
@@ -703,7 +943,9 @@ mod imp {
     const SOL_SOCKET: i32 = 0xffff;
     const SO_SNDBUF: i32 = 0x1001;
     const SO_RCVBUF: i32 = 0x1002;
+    #[cfg(not(target_os = "freebsd"))]
     const F_SETFD: i32 = 2;
+    #[cfg(not(target_os = "freebsd"))]
     const FD_CLOEXEC: i32 = 1;
 
     #[repr(C)]
@@ -720,6 +962,7 @@ mod imp {
 
     unsafe extern "C" {
         fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
+        #[cfg(not(target_os = "freebsd"))]
         fn fcntl(fd: i32, cmd: i32, ...) -> i32;
         fn setsockopt(
             fd: i32,
@@ -728,7 +971,18 @@ mod imp {
             optval: *const core::ffi::c_void,
             optlen: u32,
         ) -> i32;
+        fn getsockopt(
+            fd: i32,
+            level: i32,
+            optname: i32,
+            optval: *mut core::ffi::c_void,
+            optlen: *mut u32,
+        ) -> i32;
         fn bind(fd: i32, addr: *const SockAddrIn6, addrlen: u32) -> i32;
+    }
+
+    pub(super) fn bind_v4(v4: SocketAddrV4) -> io::Result<UdpSocket> {
+        UdpSocket::bind(SocketAddr::V4(v4))
     }
 
     pub(super) fn raw_sockaddr_in6(v6: SocketAddrV6) -> SockAddrIn6 {
@@ -743,8 +997,12 @@ mod imp {
     }
 
     pub(super) fn bind_v6(v6: SocketAddrV6) -> io::Result<UdpSocket> {
-        // SAFETY: Standard Darwin/BSD `socket` syscall.
-        let fd = unsafe { socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP) };
+        #[cfg(target_os = "freebsd")]
+        let sock_type = SOCK_DGRAM | SOCK_CLOEXEC;
+        #[cfg(not(target_os = "freebsd"))]
+        let sock_type = SOCK_DGRAM;
+        // SAFETY: Standard Darwin/BSD `socket` syscall (atomic `SOCK_CLOEXEC` on FreeBSD).
+        let fd = unsafe { socket(AF_INET6, sock_type, IPPROTO_UDP) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -752,9 +1010,12 @@ mod imp {
         // closes it automatically if any option or `bind` call below fails.
         let owned = unsafe { OwnedFd::from_raw_fd(fd) };
 
-        // SAFETY: `fd` is live via `owned`; sets close-on-exec matching `std` and `socket2`.
-        if unsafe { fcntl(fd, F_SETFD, FD_CLOEXEC) } == -1 {
-            return Err(io::Error::last_os_error());
+        #[cfg(not(target_os = "freebsd"))]
+        {
+            // SAFETY: `fd` is live via `owned`; sets close-on-exec matching `std` and `socket2`.
+            if unsafe { fcntl(fd, F_SETFD, FD_CLOEXEC) } == -1 {
+                return Err(io::Error::last_os_error());
+            }
         }
 
         let zero: i32 = 0;
@@ -785,7 +1046,14 @@ mod imp {
             return Err(io::Error::last_os_error());
         }
 
-        Ok(UdpSocket::from(owned))
+        let sock = UdpSocket::from(owned);
+        if ipv6_only_flag(&sock)? {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "kernel refused to clear IPV6_V6ONLY for dual-stack IPv6 UDP socket",
+            ));
+        }
+        Ok(sock)
     }
 
     pub(super) fn configure_buffers(sock: &UdpSocket) {
@@ -812,16 +1080,6 @@ mod imp {
 
     #[cfg(test)]
     pub(super) fn socket_buffer_sizes(sock: &UdpSocket) -> io::Result<(usize, usize)> {
-        unsafe extern "C" {
-            fn getsockopt(
-                fd: i32,
-                level: i32,
-                optname: i32,
-                optval: *mut core::ffi::c_void,
-                optlen: *mut u32,
-            ) -> i32;
-        }
-
         let fd = sock.as_raw_fd();
         let read_opt = |opt: i32| -> io::Result<usize> {
             let mut val: i32 = 0;
@@ -839,23 +1097,18 @@ mod imp {
             if rc != 0 {
                 return Err(io::Error::last_os_error());
             }
+            if len as usize != core::mem::size_of::<i32>() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "getsockopt returned unexpected option length",
+                ));
+            }
             Ok(usize::try_from(val).unwrap_or(0))
         };
         Ok((read_opt(SO_RCVBUF)?, read_opt(SO_SNDBUF)?))
     }
 
-    #[cfg(test)]
     pub(super) fn ipv6_only_flag(sock: &UdpSocket) -> io::Result<bool> {
-        unsafe extern "C" {
-            fn getsockopt(
-                fd: i32,
-                level: i32,
-                optname: i32,
-                optval: *mut core::ffi::c_void,
-                optlen: *mut u32,
-            ) -> i32;
-        }
-
         let mut val: i32 = -1;
         let mut len = core::mem::size_of::<i32>() as u32;
         // SAFETY: `sock` owns a valid fd; `val` and `len` are writable 4-byte locals.
@@ -870,6 +1123,12 @@ mod imp {
         };
         if rc != 0 {
             return Err(io::Error::last_os_error());
+        }
+        if len as usize != core::mem::size_of::<i32>() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "getsockopt(IPV6_V6ONLY) returned unexpected option length",
+            ));
         }
         Ok(val != 0)
     }
@@ -900,31 +1159,50 @@ mod imp {
     }
 }
 
-#[cfg(all(
-    unix,
-    not(any(
-        all(
-            any(target_os = "linux", target_os = "android"),
-            not(any(
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_arch = "sparc",
-                target_arch = "sparc64"
-            ))
-        ),
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "tvos",
-        target_os = "watchos",
-        target_os = "visionos",
-        target_os = "freebsd"
-    ))
-))]
+#[cfg(not(any(
+    windows,
+    all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "riscv32",
+            target_arch = "riscv64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "s390x",
+            target_arch = "loongarch64"
+        )
+    ),
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "watchos",
+    target_os = "visionos",
+    target_os = "freebsd"
+)))]
 mod imp {
     use std::io;
-    use std::net::{SocketAddr, SocketAddrV6, UdpSocket};
+    use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
+
+    pub(super) const SUPPORTS_DUAL_STACK_IPV6: bool = false;
+
+    pub(super) fn bind_v4(v4: SocketAddrV4) -> io::Result<UdpSocket> {
+        UdpSocket::bind(SocketAddr::V4(v4))
+    }
 
     pub(super) fn bind_v6(v6: SocketAddrV6) -> io::Result<UdpSocket> {
+        // Platforms without verified `IPV6_V6ONLY = 0` support (e.g. OpenBSD where dual-stack
+        // IPv4-mapped IPv6 is disallowed by kernel policy, NetBSD, or non-generic Linux arches)
+        // must NOT silently return a v6-only socket when the caller requests wildcard `[::]`.
+        if v6.ip().is_unspecified() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "dual-stack wildcard [::] UDP socket (IPV6_V6ONLY = 0) is unsupported on this platform; bind explicit IPv4 or IPv6 addresses separately",
+            ));
+        }
         UdpSocket::bind(SocketAddr::V6(v6))
     }
 
@@ -936,7 +1214,10 @@ mod tests {
     use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6, UdpSocket};
     use std::time::Duration;
 
-    use super::{bind_dual_stack_udp, imp};
+    use super::{
+        bind_dual_stack_udp, bind_dual_stack_udp_with_status, imp, linux_uses_generic_socket_abi,
+        supports_dual_stack_ipv6_udp,
+    };
 
     #[test]
     fn dual_stack_ipv6_udp_clears_v6only_and_preserves_datagrams_byte_for_byte() {
@@ -954,12 +1235,18 @@ mod tests {
             windows,
             all(
                 any(target_os = "linux", target_os = "android"),
-                not(any(
-                    target_arch = "mips",
-                    target_arch = "mips64",
-                    target_arch = "sparc",
-                    target_arch = "sparc64"
-                ))
+                any(
+                    target_arch = "x86",
+                    target_arch = "x86_64",
+                    target_arch = "arm",
+                    target_arch = "aarch64",
+                    target_arch = "riscv32",
+                    target_arch = "riscv64",
+                    target_arch = "powerpc",
+                    target_arch = "powerpc64",
+                    target_arch = "s390x",
+                    target_arch = "loongarch64"
+                )
             ),
             target_os = "macos",
             target_os = "ios",
@@ -1010,12 +1297,18 @@ mod tests {
         windows,
         all(
             any(target_os = "linux", target_os = "android"),
-            not(any(
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_arch = "sparc",
-                target_arch = "sparc64"
-            ))
+            any(
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "arm",
+                target_arch = "aarch64",
+                target_arch = "riscv32",
+                target_arch = "riscv64",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "s390x",
+                target_arch = "loongarch64"
+            )
         ),
         target_os = "macos",
         target_os = "ios",
@@ -1053,12 +1346,18 @@ mod tests {
         windows,
         all(
             any(target_os = "linux", target_os = "android"),
-            not(any(
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_arch = "sparc",
-                target_arch = "sparc64"
-            ))
+            any(
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "arm",
+                target_arch = "aarch64",
+                target_arch = "riscv32",
+                target_arch = "riscv64",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "s390x",
+                target_arch = "loongarch64"
+            )
         ),
         target_os = "macos",
         target_os = "ios",
@@ -1089,6 +1388,109 @@ mod tests {
                 snd6 >= 1024 * 1024,
                 "expected v6 SO_SNDBUF >= 1 MiB, got {snd6}"
             );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_udp_sets_exclusive_addr_use_and_blocks_loopback_hijack() {
+        // Wildcard IPv4 bind must set SO_EXCLUSIVEADDRUSE and block a competing 127.0.0.1:<port> bind.
+        let wild_v4 = bind_dual_stack_udp("0.0.0.0:0".parse().unwrap()).unwrap();
+        assert!(
+            imp::exclusive_addr_use_flag(&wild_v4).expect("getsockopt SO_EXCLUSIVEADDRUSE v4"),
+            "SO_EXCLUSIVEADDRUSE must be enabled on Windows IPv4 UDP sockets"
+        );
+        let port4 = wild_v4.local_addr().unwrap().port();
+        let hijack4 = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], port4)));
+        assert!(
+            hijack4.is_err(),
+            "loopback 127.0.0.1:{port4} bind must fail while 0.0.0.0:{port4} holds SO_EXCLUSIVEADDRUSE"
+        );
+
+        // Wildcard IPv6 dual-stack bind must also set SO_EXCLUSIVEADDRUSE and block [::1]:<port>
+        // and 127.0.0.1:<port> hijacking.
+        if let Ok(wild_v6) = bind_dual_stack_udp("[::]:0".parse().unwrap()) {
+            assert!(
+                imp::exclusive_addr_use_flag(&wild_v6).expect("getsockopt SO_EXCLUSIVEADDRUSE v6"),
+                "SO_EXCLUSIVEADDRUSE must be enabled on Windows IPv6 UDP sockets"
+            );
+            let port6 = wild_v6.local_addr().unwrap().port();
+            assert!(
+                UdpSocket::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, port6))).is_err(),
+                "[::1]:{port6} bind must fail while [::]:{port6} holds SO_EXCLUSIVEADDRUSE"
+            );
+            assert!(
+                UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], port6))).is_err(),
+                "127.0.0.1:{port6} bind must fail while dual-stack [::]:{port6} holds SO_EXCLUSIVEADDRUSE"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_udp_suppresses_sio_udp_connreset_on_closed_peer() {
+        // Reserve and immediately release an ephemeral loopback port so it is closed.
+        let closed_port = {
+            let tmp = UdpSocket::bind("127.0.0.1:0").unwrap();
+            tmp.local_addr().unwrap().port()
+        };
+        let sock = bind_dual_stack_udp("127.0.0.1:0".parse().unwrap()).unwrap();
+        sock.set_read_timeout(Some(Duration::from_millis(60)))
+            .unwrap();
+        let closed_target = SocketAddr::from(([127, 0, 0, 1], closed_port));
+        sock.send_to(b"probe-closed-port", closed_target).unwrap();
+
+        let mut buf = [0u8; 64];
+        let err = sock.recv_from(&mut buf).unwrap_err();
+        assert_ne!(
+            err.kind(),
+            std::io::ErrorKind::ConnectionReset,
+            "SIO_UDP_CONNRESET = FALSE must prevent ICMP Port Unreachable from returning ConnectionReset"
+        );
+        assert!(
+            matches!(
+                err.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ),
+            "expected TimedOut/WouldBlock after suppressing SIO_UDP_CONNRESET, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn linux_arch_allowlist_excludes_divergent_abis_and_status_reports_dual_stack() {
+        for generic in [
+            "x86",
+            "x86_64",
+            "arm",
+            "aarch64",
+            "riscv32",
+            "riscv64",
+            "powerpc",
+            "powerpc64",
+            "s390x",
+            "loongarch64",
+        ] {
+            assert!(
+                linux_uses_generic_socket_abi(generic),
+                "expected {generic} in generic Linux socket ABI allowlist"
+            );
+        }
+        for divergent in [
+            "alpha", "parisc", "m68k", "mips", "mips64", "sparc", "sparc64",
+        ] {
+            assert!(
+                !linux_uses_generic_socket_abi(divergent),
+                "divergent Linux socket ABI arch {divergent} must be excluded from generic constants"
+            );
+        }
+
+        let (_v4_sock, v4_dual) =
+            bind_dual_stack_udp_with_status("127.0.0.1:0".parse().unwrap()).unwrap();
+        assert!(!v4_dual, "IPv4 socket must report dual_stack = false");
+
+        if let Ok((_v6_sock, v6_dual)) = bind_dual_stack_udp_with_status("[::]:0".parse().unwrap())
+        {
+            assert_eq!(v6_dual, supports_dual_stack_ipv6_udp());
         }
     }
 
@@ -1161,6 +1563,93 @@ mod tests {
             assert_eq!(a.port(), 9501);
             assert!(!a.ip().is_unspecified());
             assert!(!a.ip().is_loopback());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_loopback_admin_sockets_enforce_exclusive_addr_use_and_resist_hijack() {
+        let lo4 = bind_dual_stack_udp("127.0.0.1:0".parse().unwrap()).unwrap();
+        assert!(
+            imp::exclusive_addr_use_flag(&lo4).expect("getsockopt SO_EXCLUSIVEADDRUSE lo4"),
+            "SO_EXCLUSIVEADDRUSE must be enabled on Windows loopback IPv4 sockets"
+        );
+        let port4 = lo4.local_addr().unwrap().port();
+        assert!(
+            UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], port4))).is_err(),
+            "competing 127.0.0.1:{port4} bind must fail"
+        );
+        assert!(
+            bind_dual_stack_udp(SocketAddr::from(([0, 0, 0, 0], port4))).is_err(),
+            "competing exclusive 0.0.0.0:{port4} bind must fail while 127.0.0.1:{port4} holds SO_EXCLUSIVEADDRUSE"
+        );
+        // Even if an unprivileged peer binds default `0.0.0.0:port4` on non-loopback interfaces,
+        // loopback datagrams addressed to `127.0.0.1:port4` must still route strictly to `lo4`.
+        if let Ok(wild_other) = UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], port4))) {
+            lo4.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            wild_other
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .unwrap();
+            let sender = bind_dual_stack_udp("127.0.0.1:0".parse().unwrap()).unwrap();
+            sender
+                .send_to(b"admin-only", SocketAddr::from(([127, 0, 0, 1], port4)))
+                .unwrap();
+            let mut buf = [0u8; 32];
+            let (n, _) = lo4.recv_from(&mut buf).expect("lo4 must receive loopback");
+            assert_eq!(&buf[..n], b"admin-only");
+            assert!(
+                wild_other.recv_from(&mut buf).is_err(),
+                "wildcard socket must not intercept loopback admin traffic"
+            );
+        }
+
+        if let Ok(lo6) = bind_dual_stack_udp("[::1]:0".parse().unwrap()) {
+            assert!(
+                imp::exclusive_addr_use_flag(&lo6).expect("getsockopt SO_EXCLUSIVEADDRUSE lo6"),
+                "SO_EXCLUSIVEADDRUSE must be enabled on Windows loopback IPv6 sockets"
+            );
+            assert!(
+                !imp::ipv6_only_flag(&lo6).expect("getsockopt IPV6_V6ONLY lo6"),
+                "IPV6_V6ONLY must remain 0 on bound IPv6 UDP sockets"
+            );
+            let port6 = lo6.local_addr().unwrap().port();
+            assert!(
+                UdpSocket::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, port6))).is_err(),
+                "competing [::1]:{port6} bind must fail"
+            );
+            assert!(
+                bind_dual_stack_udp(SocketAddr::from((Ipv6Addr::UNSPECIFIED, port6))).is_err(),
+                "competing exclusive [::]:{port6} bind must fail while [::1]:{port6} holds SO_EXCLUSIVEADDRUSE"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_binds_release_handles_cleanly_without_leaking_or_panicking() {
+        let occupied = bind_dual_stack_udp("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = occupied.local_addr().unwrap();
+        for _ in 0..64 {
+            let err = bind_dual_stack_udp(addr).unwrap_err();
+            assert!(
+                matches!(
+                    err.kind(),
+                    std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+                ),
+                "unexpected bind conflict error: {err:?}"
+            );
+        }
+        if let Ok(occupied_v6) = bind_dual_stack_udp("[::1]:0".parse().unwrap()) {
+            let addr6 = occupied_v6.local_addr().unwrap();
+            for _ in 0..64 {
+                let err = bind_dual_stack_udp(addr6).unwrap_err();
+                assert!(
+                    matches!(
+                        err.kind(),
+                        std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+                    ),
+                    "unexpected IPv6 bind conflict error: {err:?}"
+                );
+            }
         }
     }
 }

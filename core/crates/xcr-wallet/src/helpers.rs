@@ -35,38 +35,43 @@
 //! Small parsing helpers shared by the wallet modules.
 
 use std::io;
+use std::path::Path;
 
+use xcr_crypto::Keypair;
 use xcr_p2p::NodeRpcRequest;
-use xcr_primitives::{Amount, MIN_BASE_FEE_BITS};
-use xcr_sdk::hex_decode_array;
+use xcr_primitives::{Address, Amount, MIN_BASE_FEE_BITS};
+use xcr_sdk::{SlotRole, hex_decode_array};
+
+/// Resolves the active post-quantum signing account for `(wallet_path, seed, role)`, honoring any
+/// rotated `XCRABND1` `.accountbinding` (`SLH-DSA-256s` `0x07`, `HybridMlDsa87`, `SlhDsa`, or
+/// Genesis `Hybrid65`) while strictly isolating `SlotRole::Decoy` sessions.
+pub(crate) fn active_account_for_role(
+    wallet_path: &Path,
+    seed: &[u8; 32],
+    role: SlotRole,
+) -> (Address, Keypair) {
+    let (addr, kp, _) = crate::key_change::active_account_for_wallet(
+        (!role.is_decoy()).then_some(wallet_path),
+        seed,
+    );
+    (addr, kp)
+}
+
+/// Resolves the active post-quantum signing account for a raw network `seed`, honoring any
+/// registered primary wallet `.accountbinding` (and falling back cleanly to Genesis `Hybrid65`).
+pub(crate) fn active_account_for_seed(seed: &[u8; 32]) -> (Address, Keypair) {
+    let (addr, kp, _) = crate::key_change::resolve_active_account_for_seed(seed);
+    (addr, kp)
+}
 
 /// Baseline weight-scaled fee (`12 * MIN_BASE_FEE_BITS`) covering standard single-signature
 /// hybrid contract requests (`~5.5 KB` = `11` 512-byte weight units at Epoch 0).
 pub(crate) const HYBRID_CONTRACT_OP_FEE_BITS: u128 = MIN_BASE_FEE_BITS * 12;
 
-/// Computes the exact weight-scaled minimum fee (`SR-19`) for `req` at `base_fee_bits`,
-/// matching `xcr_state_transition::minimum_fee_for_weight`.
+/// Computes the exact weight-scaled minimum fee (`SR-19`, `BI-H06`) for `req` at `base_fee_bits`
+/// by delegating 100% to `xcr-protocol`'s canonical `xcr_state_transition::consensus_dispatch::weight_scaled_fee`.
 pub(crate) fn weight_scaled_fee(base_fee_bits: u128, req: &NodeRpcRequest) -> Amount {
-    let units: u64 = match req {
-        NodeRpcRequest::CancelOrder { .. }
-        | NodeRpcRequest::ReleaseHandle { .. }
-        | NodeRpcRequest::ClosePayChannel { .. }
-        | NodeRpcRequest::ClosePayChannelSubBit { .. }
-        | NodeRpcRequest::ReclaimPayChannel { .. }
-        | NodeRpcRequest::CloseOfflineAllowance { .. }
-        | NodeRpcRequest::ReclaimDrop { .. }
-        | NodeRpcRequest::RefundHtlc { .. }
-        | NodeRpcRequest::ClaimOrReclaimHeldPayment { .. }
-        | NodeRpcRequest::UndoOrCancelRecurringMandate {
-            is_cancel: true, ..
-        } => 1,
-        NodeRpcRequest::PqPoolTransact { .. } => (req.encoded_size_hint().max(1) as u64)
-            .div_ceil(512)
-            .max(1)
-            .saturating_add(8),
-        _ => (req.encoded_size_hint().max(1) as u64).div_ceil(512).max(1),
-    };
-    Amount::from_bits(base_fee_bits.saturating_mul(u128::from(units)))
+    xcr_state_transition::consensus_dispatch::weight_scaled_fee(req, base_fee_bits)
 }
 
 /// Builds and signs a contract `NodeRpcRequest` with a fee guaranteed to satisfy

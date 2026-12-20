@@ -214,7 +214,7 @@ impl HttpsFallbackSchedule {
     }
 }
 
-fn chunk_tie_key(selection_seed: &Hash32, chunk_index: u32) -> u64 {
+pub(super) fn compute_chunk_tie_key(selection_seed: &Hash32, chunk_index: u32) -> u64 {
     let h = xcr_crypto::domain_hash(
         "XCR.SWARM.RAREST_TIE.V1",
         &[selection_seed.as_bytes(), &chunk_index.to_le_bytes()],
@@ -467,13 +467,25 @@ impl NodeSwarmUpdater {
             return Ok(false);
         }
         let now = Instant::now();
-        let tracked_peer = dl.in_flight.remove(&chunk_index).map(|(p, _)| p);
+        let tracked_peer = dl.in_flight.get(&chunk_index).map(|&(p, _)| p);
+        let matches_in_flight = from_peer.is_none() || from_peer == tracked_peer;
         match dl
             .assembler
             .ingest_chunk(chunk_index, chunk_bytes.clone(), &merkle_proof)
         {
-            Err(ChunkAssemblyError::DuplicateChunk(_)) => Ok(false),
+            Err(ChunkAssemblyError::DuplicateChunk(_)) => {
+                if matches_in_flight {
+                    dl.in_flight.remove(&chunk_index);
+                }
+                Ok(false)
+            }
             Err(e) => {
+                // Only clear the in-flight slot if the corrupted chunk came from the tracked peer
+                // (or an unspecified peer) so unsolicited rogue packets cannot cancel honest
+                // in-flight requests (`SC-HIGH-05`).
+                if matches_in_flight {
+                    dl.in_flight.remove(&chunk_index);
+                }
                 if let Some(bad_peer) = from_peer.or(tracked_peer) {
                     penalize_chunk_peer(
                         &mut dl.peer_penalties,
@@ -487,6 +499,7 @@ impl NodeSwarmUpdater {
                 ))
             }
             Ok(ChunkIngestStatus::Accepted { .. }) => {
+                dl.in_flight.remove(&chunk_index);
                 dl.last_progress_at = now;
                 dl.relay_chunks
                     .insert(chunk_index, (chunk_bytes, merkle_proof));
@@ -503,6 +516,7 @@ impl NodeSwarmUpdater {
                 Ok(false)
             }
             Ok(ChunkIngestStatus::Complete) => {
+                dl.in_flight.remove(&chunk_index);
                 dl.last_progress_at = now;
                 let finished = self.active_download.take().unwrap();
                 let assembled = finished
@@ -609,6 +623,8 @@ impl NodeSwarmUpdater {
             Ok(PreflightSuccess {
                 first_new_rule,
                 self_check_stdout,
+                constitution_challenge,
+                own_constitution_report_lines,
                 constitution_report_lines,
             }) => {
                 // Re-verify `tmp_path` SHA-256 immediately before placing it at `final_path`
@@ -627,12 +643,19 @@ impl NodeSwarmUpdater {
                     let _ = fs::remove_file(&tmp_path);
                     return Err(e.to_string());
                 }
-                self.record_first_new_rule_epoch(build_number, first_new_rule);
-                self.record_preflight_evidence(
+                if let Err(e) = self.record_preflight_evidence(
                     build_number,
                     self_check_stdout,
+                    constitution_challenge,
+                    own_constitution_report_lines,
                     constitution_report_lines,
-                );
+                ) {
+                    let _ = fs::remove_file(&final_path);
+                    return Err(format!(
+                        "failed persisting pre-flight verification evidence for build {build_number}: {e}"
+                    ));
+                }
+                self.record_first_new_rule_epoch(build_number, first_new_rule);
                 if !self
                     .verified_assemblers
                     .contains_key(&(build_number, target))
@@ -726,7 +749,8 @@ impl NodeSwarmUpdater {
                 .first_seen_epoch
                 .get(&build_number)
                 .copied()
-                .unwrap_or(0);
+                .unwrap_or_else(|| self.current_authority_eval_epoch());
+            let expected_version = self.manifests.get(&build_number).map(|m| m.version.clone());
             let challenge = super::constitution::fresh_challenge();
             let expected_sha256 = art.sha256;
             let (tx, receiver) = mpsc::sync_channel(1);
@@ -734,30 +758,40 @@ impl NodeSwarmUpdater {
             thread::Builder::new()
                 .name("xcr-update-preflight".to_owned())
                 .spawn(move || {
-                    let outcome = super::self_check::run_preflight_self_check_banner(&worker_tmp_path)
-                        .and_then(|(reported, self_check_stdout)| {
-                            if reported == build_number {
-                                Ok(self_check_stdout)
-                            } else {
-                                Err(format!(
-                                    "the binary reports build {reported}, its manifest says {build_number}"
-                                ))
-                            }
+                    let outcome = super::self_check::run_preflight_self_check_banner(
+                        &worker_tmp_path,
+                    )
+                    .and_then(|(reported_ver, reported_build, self_check_stdout)| {
+                        if reported_build != build_number {
+                            return Err(format!(
+                                "the binary reports build {reported_build}, its manifest says {build_number}"
+                            ));
+                        }
+                        if let Some(want_ver) = expected_version.as_deref()
+                            && reported_ver != want_ver
+                        {
+                            return Err(format!(
+                                "the binary reports version {reported_ver}, its manifest says {want_ver}"
+                            ));
+                        }
+                        Ok(self_check_stdout)
+                    })
+                    .and_then(|self_check_stdout| {
+                        super::constitution::run_constitution_check_with_evidence(
+                            &worker_tmp_path,
+                            network,
+                            first_seen,
+                            challenge,
+                        )
+                        .map(|ev| PreflightSuccess {
+                            first_new_rule: ev.first_new_rule,
+                            self_check_stdout,
+                            constitution_challenge: challenge,
+                            own_constitution_report_lines: ev.own_lines,
+                            constitution_report_lines: ev.candidate_lines,
                         })
-                        .and_then(|self_check_stdout| {
-                            super::constitution::run_constitution_check_with_evidence(
-                                &worker_tmp_path,
-                                network,
-                                first_seen,
-                                challenge,
-                            )
-                            .map(|(first_new_rule, constitution_report_lines)| PreflightSuccess {
-                                first_new_rule,
-                                self_check_stdout,
-                                constitution_report_lines,
-                            })
-                            .map_err(|why| format!("money-rule check: {why}"))
-                        });
+                        .map_err(|why| format!("money-rule check: {why}"))
+                    });
                     let _ = tx.send(PreflightJobResult {
                         build_number,
                         target,
@@ -1298,12 +1332,7 @@ impl NodeSwarmUpdater {
                 .map(|(peer, _)| *peer)
                 .collect();
             if !holders.is_empty() {
-                rarest_candidates.push((
-                    holders.len(),
-                    chunk_tie_key(&dl.selection_seed, idx),
-                    idx,
-                    holders,
-                ));
+                rarest_candidates.push((holders.len(), dl.chunk_tie_key(idx), idx, holders));
             }
         }
         rarest_candidates.sort_unstable_by_key(|(rarity, tie, idx, _)| (*rarity, *tie, *idx));
@@ -1365,7 +1394,7 @@ impl NodeSwarmUpdater {
         let mut randomized_missing: Vec<(u64, u32)> = missing
             .into_iter()
             .filter(|idx| !dl.in_flight.contains_key(idx))
-            .map(|idx| (chunk_tie_key(&dl.selection_seed, idx), idx))
+            .map(|idx| (dl.chunk_tie_key(idx), idx))
             .collect();
         randomized_missing.sort_unstable_by_key(|&(tie, idx)| (tie, idx));
 

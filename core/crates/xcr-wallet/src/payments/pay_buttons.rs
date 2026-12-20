@@ -95,7 +95,7 @@ pub(super) fn open_pay_button(source: &str) -> Result<OpenedPayButton, String> {
             .ok_or_else(not_one);
     }
     if s.starts_with("http://") || s.starts_with("https://") {
-        xcr_sdk::http_client::require_https_for_non_loopback(s).map_err(|e| e.to_string())?;
+        crate::wallet_http::require_safe_url(s).map_err(|e| e.to_string())?;
         let host = s
             .split_once("://")
             .map_or(s, |(_, r)| r)
@@ -104,7 +104,7 @@ pub(super) fn open_pay_button(source: &str) -> Result<OpenedPayButton, String> {
             .unwrap_or_default()
             .to_owned();
         let (status, body) =
-            xcr_sdk::http_client::http_request("GET", s, None, PAY_BUTTON_HTTP_TIMEOUT)
+            crate::wallet_http::http_request("GET", s, None, PAY_BUTTON_HTTP_TIMEOUT)
                 .map_err(|e| format!("Couldn't open the pay button: {e}"))?;
         if status != 200 {
             return Err(format!("The website answered {status}."));

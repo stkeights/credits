@@ -694,7 +694,7 @@ fn staged_executable_rolls_back_to_the_previous_bytes_after_two_failed_boots() {
     let previous = b"PREVIOUS-NODE-BYTES".to_vec();
     fs::write(&exe, &previous).unwrap();
     let candidate = b"CANDIDATE-NODE-BYTES";
-    super::install_staged_executable(&exe, candidate, &dir, 9_001).unwrap();
+    super::install_staged_executable_for_test(&exe, candidate, &dir, 9_001).unwrap();
     assert_eq!(fs::read(&exe).unwrap(), candidate);
     assert_eq!(fs::read(dir.join("node.exe.prev")).unwrap(), previous);
     assert!(
@@ -779,7 +779,7 @@ fn rollback_restores_previous_bytes_only_when_the_stored_hash_matches() {
     let previous = b"PREVIOUS-NODE-BYTES".to_vec();
     let candidate = b"CANDIDATE-NODE-BYTES";
     fs::write(&exe, &previous).unwrap();
-    super::install_staged_executable(&exe, candidate, &dir, 42).unwrap();
+    super::install_staged_executable_for_test(&exe, candidate, &dir, 42).unwrap();
     assert_eq!(
         fs::read_to_string(dir.join(super::PREV_IMAGE_HASH_FILE))
             .unwrap()
@@ -804,7 +804,7 @@ fn rollback_keeps_the_live_image_when_the_previous_hash_does_not_match() {
     let exe = dir.join("node.exe");
     fs::write(&exe, b"PREVIOUS-NODE-BYTES").unwrap();
     let candidate = b"CANDIDATE-NODE-BYTES";
-    super::install_staged_executable(&exe, candidate, &dir, 42).unwrap();
+    super::install_staged_executable_for_test(&exe, candidate, &dir, 42).unwrap();
     fs::write(dir.join("node.exe.prev"), b"TAMPERED-PREVIOUS").unwrap();
     fs::write(
         dir.join(super::BOOT_GUARD_FILE),
@@ -849,7 +849,8 @@ fn rollback_refuses_a_non_regular_previous_image_and_keeps_the_live_bytes() {
     let exe = dir.join("node.exe");
     fs::write(&exe, b"LIVE-NODE-BYTES").unwrap();
     fs::create_dir(dir.join("node.exe.prev")).unwrap();
-    let err = super::install_staged_executable(&exe, b"NEW-NODE-BYTES", &dir, 3).unwrap_err();
+    let err =
+        super::install_staged_executable_for_test(&exe, b"NEW-NODE-BYTES", &dir, 3).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     assert_eq!(fs::read(&exe).unwrap(), b"LIVE-NODE-BYTES");
     fs::write(

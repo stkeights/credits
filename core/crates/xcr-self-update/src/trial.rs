@@ -219,7 +219,16 @@ fn unix_opened_secret(pid: u32) -> bool {
 
 #[cfg(windows)]
 fn windows_has_socket(pid: u32) -> bool {
-    let Ok(out) = Command::new("netstat").args(["-ano"]).output() else {
+    let netstat = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(|root| {
+            let mut p = std::path::PathBuf::from(root);
+            p.push("System32");
+            p.push("netstat.exe");
+            p
+        })
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows\System32\netstat.exe"));
+    let Ok(out) = Command::new(netstat).args(["-ano"]).output() else {
         return false;
     };
     let text = String::from_utf8_lossy(&out.stdout);

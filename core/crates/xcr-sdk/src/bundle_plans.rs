@@ -45,6 +45,7 @@
 
 use xcr_primitives::{Address, Amount, Hash32, group_thousands};
 
+use crate::bundles::BundleOpV2;
 use crate::payment_plans::{ask_cost, bid_fill, slip};
 use crate::{BookLevel, BundleOp, LimitOrder};
 
@@ -70,14 +71,14 @@ pub enum BundleStep {
         asset_id: Hash32,
         ticker: String,
         units: u64,
-        max_price_bits: u64,
+        max_price_bits: u128,
     },
     /// Sell exactly `units`, accepting at least `min_price_bits` XCR bits per unit.
     Sell {
         asset_id: Hash32,
         ticker: String,
         units: u64,
-        min_price_bits: u64,
+        min_price_bits: u128,
     },
 }
 
@@ -90,7 +91,45 @@ impl BundleStep {
         }
     }
 
-    /// The signed form, once the recipient (if any) is resolved to `to`.
+    /// The wide `u128`-price signed form ([`BundleOpV2`]), once the recipient (if any) is resolved.
+    pub fn to_op_v2(&self, to: Option<Address>) -> Option<BundleOpV2> {
+        Some(match self {
+            Self::PayXcr { amount, .. } => BundleOpV2::TransferXcr {
+                to: to?,
+                amount: *amount,
+            },
+            Self::SendToken {
+                asset_id, units, ..
+            } => BundleOpV2::TransferAsset {
+                asset_id: *asset_id,
+                to: to?,
+                units: *units,
+            },
+            Self::Buy {
+                asset_id,
+                units,
+                max_price_bits,
+                ..
+            } => BundleOpV2::BuyToken {
+                asset_id: *asset_id,
+                units: *units,
+                max_price_bits: *max_price_bits,
+            },
+            Self::Sell {
+                asset_id,
+                units,
+                min_price_bits,
+                ..
+            } => BundleOpV2::SellToken {
+                asset_id: *asset_id,
+                units: *units,
+                min_price_bits: *min_price_bits,
+            },
+        })
+    }
+
+    /// The legacy V1 signed form (`BundleOp`), returning `None` if a price exceeds `u64::MAX`.
+    /// Prefer [`Self::to_op_v2`] so wide `u128` prices never truncate.
     pub fn to_op(&self, to: Option<Address>) -> Option<BundleOp> {
         Some(match self {
             Self::PayXcr { amount, .. } => BundleOp::TransferXcr {
@@ -112,7 +151,7 @@ impl BundleStep {
             } => BundleOp::BuyToken {
                 asset_id: *asset_id,
                 units: *units,
-                max_price_bits: *max_price_bits,
+                max_price_bits: u64::try_from(*max_price_bits).ok()?,
             },
             Self::Sell {
                 asset_id,
@@ -122,7 +161,7 @@ impl BundleStep {
             } => BundleOp::SellToken {
                 asset_id: *asset_id,
                 units: *units,
-                min_price_bits: *min_price_bits,
+                min_price_bits: u64::try_from(*min_price_bits).ok()?,
             },
         })
     }
@@ -131,7 +170,7 @@ impl BundleStep {
     /// most 0.52 XCR each".
     pub fn describe(&self) -> String {
         let units = |u: u64, t: &str| format!("{} {t}", group_thousands(u128::from(u)));
-        let xcr = |b: u64| Amount::from_bits(u128::from(b)).format_display();
+        let xcr = |b: u128| Amount::from_bits(b).format_display();
         match self {
             Self::PayXcr { to, amount } => format!("Pay {} to {to}", amount.format_display()),
             Self::SendToken {
@@ -165,19 +204,19 @@ impl BundleStep {
 }
 
 /// Highest price to sign for buying `units` now: the dearest ask it needs, plus room.
-/// `None` if the book can't fill it.
-pub fn buy_price_limit(asks: &[BookLevel], units: u64, slippage_bps: u64) -> Option<u64> {
+/// `None` if the book can't fill it or the price overflows `u128`.
+pub fn buy_price_limit(asks: &[BookLevel], units: u64, slippage_bps: u64) -> Option<u128> {
     let (_, worst) = ask_cost(asks, units)?;
-    let room = (u128::from(worst) * slip(slippage_bps)).div_ceil(10_000);
-    u64::try_from(u128::from(worst) + room).ok()
+    let room = worst.checked_mul(slip(slippage_bps))?.div_ceil(10_000);
+    worst.checked_add(room)
 }
 
 /// Lowest price to accept for selling `units` now: the lowest bid it needs, less room.
 /// `None` if the book can't take it.
-pub fn sell_price_limit(bids: &[BookLevel], units: u64, slippage_bps: u64) -> Option<u64> {
+pub fn sell_price_limit(bids: &[BookLevel], units: u64, slippage_bps: u64) -> Option<u128> {
     let (_, worst) = bid_fill(bids, units)?;
-    let room = (u128::from(worst) * slip(slippage_bps)) / 10_000;
-    Some((u128::from(worst) - room).max(1) as u64)
+    let room = (worst.saturating_mul(slip(slippage_bps))) / 10_000;
+    Some(worst.saturating_sub(room).max(1))
 }
 
 /// Why a bundle can't be sent as built. `step` counts from 1, as the review lists them.
@@ -285,7 +324,7 @@ pub fn check_bundle(
                 if *units == 0 || *max_price_bits == 0 {
                     return Err(BundleProblem::EmptyStep { step });
                 }
-                let budget = LimitOrder::checked_quote_bits(*units, u128::from(*max_price_bits))
+                let budget = LimitOrder::checked_quote_bits(*units, *max_price_bits)
                     .ok_or(BundleProblem::TooLarge { step })?;
                 let have = held.entry(*asset_id).or_default();
                 *have = have.saturating_add(*units);
@@ -301,7 +340,7 @@ pub fn check_bundle(
                     return Err(BundleProblem::EmptyStep { step });
                 }
                 spend_token(asset_id, *units, ticker)?;
-                let least = LimitOrder::checked_quote_bits(*units, u128::from(*min_price_bits))
+                let least = LimitOrder::checked_quote_bits(*units, *min_price_bits)
                     .ok_or(BundleProblem::TooLarge { step })?;
                 (0, least)
             }
@@ -482,7 +521,7 @@ mod tests {
         Hash32([b; 32])
     }
 
-    fn buy(units: u64, price: u64) -> BundleStep {
+    fn buy(units: u64, price: u128) -> BundleStep {
         BundleStep::Buy {
             asset_id: aid(1),
             ticker: "USDX".into(),
@@ -491,7 +530,7 @@ mod tests {
         }
     }
 
-    fn sell(units: u64, price: u64) -> BundleStep {
+    fn sell(units: u64, price: u128) -> BundleStep {
         BundleStep::Sell {
             asset_id: aid(1),
             ticker: "USDX".into(),
@@ -640,5 +679,16 @@ mod tests {
             "Buy 10 USDX, paying at most 0.52 XCR each"
         );
         assert_eq!(pay.describe(), "Pay 0.000000000005 XCR to @maya");
+        let wide_price = u128::from(u64::MAX) + 1_000_000_000_000u128;
+        let wide_buy = buy(2, wide_price);
+        assert!(wide_buy.to_op(None).is_none());
+        assert_eq!(
+            wide_buy.to_op_v2(None),
+            Some(BundleOpV2::BuyToken {
+                asset_id: aid(1),
+                units: 2,
+                max_price_bits: wide_price,
+            })
+        );
     }
 }

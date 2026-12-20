@@ -118,8 +118,15 @@ impl ShamirShare {
         self.to_proto().to_uri()
     }
 
+    /// Parses a canonical authenticated `xcrshare1_` URI (rejects unauthenticated legacy shares).
     pub fn from_uri(uri: &str) -> Result<Self, ShamirError> {
         proto::ShamirShare::from_uri(uri).map(Self::from)
+    }
+
+    /// Explicit opt-in legacy parser accepting historical 32-byte unauthenticated `xcrshare1_`
+    /// shares (`mac_share == None`).
+    pub fn from_uri_legacy(uri: &str) -> Result<Self, ShamirError> {
+        proto::ShamirShare::from_uri_legacy(uri).map(Self::from)
     }
 
     /// Formats a printable Guardian Card containing both the URI and 24-word evaluation table.
@@ -143,10 +150,21 @@ pub fn split_secret_shamir(
         .map(|shares| shares.into_iter().map(ShamirShare::from).collect())
 }
 
-/// Reconstructs the 32-byte master seed from at least `threshold` distinct `ShamirShare`s.
+/// Reconstructs the 32-byte master seed from at least `threshold` distinct authenticated
+/// `ShamirShare`s (refusing unauthenticated legacy shares lacking `mac_share`).
 pub fn combine_secret_shamir(shares: &[ShamirShare]) -> Result<ZeroizingSeed, ShamirError> {
     let proto_shares: Vec<proto::ShamirShare> = shares.iter().map(ShamirShare::to_proto).collect();
     proto::combine_secret_shamir(&proto_shares)
+}
+
+/// Explicit opt-in reconstruction for unauthenticated shares (`mac_share == None`), intended for
+/// callers where an outer AEAD tag authenticates the reconstructed key (such as
+/// [`crate::estate_seal`]) or for historical backup recovery.
+pub fn combine_secret_shamir_legacy_unauthenticated(
+    shares: &[ShamirShare],
+) -> Result<ZeroizingSeed, ShamirError> {
+    let proto_shares: Vec<proto::ShamirShare> = shares.iter().map(ShamirShare::to_proto).collect();
+    proto::combine_secret_shamir_legacy_unauthenticated(&proto_shares)
 }
 
 #[cfg(test)]
@@ -232,13 +250,27 @@ mod tests {
             Some(ShamirError::DuplicateShareIndex(1))
         );
 
-        // Legacy 32-byte URI (without mac_share) still round-trips cleanly:
+        // Legacy 32-byte URI (without mac_share) is refused by default hardened `from_uri` and
+        // `combine_secret_shamir`, and recovers only via explicit `_legacy` opt-in methods:
         let mut legacy0 = shares[0].clone();
         let mut legacy1 = shares[1].clone();
         legacy0.mac_share = None;
         legacy1.mac_share = None;
-        let l0 = ShamirShare::from_uri(&legacy0.to_uri()).unwrap();
-        let l1 = ShamirShare::from_uri(&legacy1.to_uri()).unwrap();
-        assert_eq!(combine_secret_shamir(&[l0, l1]).unwrap().as_bytes(), &seed);
+        assert_eq!(
+            ShamirShare::from_uri(&legacy0.to_uri()).err(),
+            Some(ShamirError::UnauthenticatedShare)
+        );
+        let l0 = ShamirShare::from_uri_legacy(&legacy0.to_uri()).unwrap();
+        let l1 = ShamirShare::from_uri_legacy(&legacy1.to_uri()).unwrap();
+        assert_eq!(
+            combine_secret_shamir(&[l0.clone(), l1.clone()]).err(),
+            Some(ShamirError::UnauthenticatedShare)
+        );
+        assert_eq!(
+            combine_secret_shamir_legacy_unauthenticated(&[l0, l1])
+                .unwrap()
+                .as_bytes(),
+            &seed
+        );
     }
 }

@@ -49,12 +49,14 @@ pub(super) fn build_fee_cover_request(
     if amount.is_zero() {
         return Err("Enter an amount.".into());
     }
-    let recipient = cli_resolve_account_address(to, ctx.node).map_err(|_| {
-        format!(
-            "Couldn't find `{}` on the network. A covered-fee payment goes to a public address (address:…) or an @handle.",
-            to.trim()
-        )
-    })?;
+    let recipient =
+        crate::transfers::cli_resolve_account_address_for_seed(seed, None, to, ctx.node)
+            .map_err(|_| {
+            format!(
+                "Couldn't find `{}` on the network. A covered-fee payment goes to a public address (address:…) or an @handle.",
+                to.trim()
+            )
+        })?;
     crate::recipient_shield::gate(
         seed,
         &crate::recipient_shield::ShieldTo::both(to, recipient),
@@ -95,9 +97,17 @@ pub struct CoveredLink {
 
 /// Reads a covered-fee payment link. `Err` says what's wrong, in words for the screen.
 pub fn read_covered_link(link: &str) -> Result<CoveredLink, String> {
+    read_covered_link_with_policy(link, crate::wallet_http::HttpPolicy::for_active_network())
+}
+
+/// Like [`read_covered_link`], with an explicit [`crate::wallet_http::HttpPolicy`].
+pub fn read_covered_link_with_policy(
+    link: &str,
+    policy: crate::wallet_http::HttpPolicy,
+) -> Result<CoveredLink, String> {
     let url = fee_cover_url(link)
         .ok_or_else(|| String::from("This link doesn't offer to cover the fee."))?;
-    xcr_sdk::http_client::require_https_for_non_loopback(&url).map_err(|e| e.to_string())?;
+    crate::wallet_http::validate_url(&url, policy).map_err(|e| e.to_string())?;
     let parsed = xcr_sdk::parse_recipient(link).map_err(|e| e.to_string())?;
     if !matches!(
         parsed.recipient,
@@ -136,7 +146,7 @@ pub(super) fn pay_with_covered_fee(
     let seed = need_seed(ctx)?;
     let url = fee_cover_url(link)
         .ok_or_else(|| String::from("This link doesn't offer to cover the fee."))?;
-    xcr_sdk::http_client::require_https_for_non_loopback(&url).map_err(|e| e.to_string())?;
+    crate::wallet_http::require_safe_url(&url).map_err(|e| e.to_string())?;
     let invoice = xcr_sdk::merchant_checkout::link_param(link, "inv")
         .or_else(|| xcr_sdk::merchant_checkout::link_param(link, "invoice"))
         .unwrap_or_default();
@@ -149,7 +159,7 @@ pub(super) fn pay_with_covered_fee(
         &invoice,
     )?;
     let (status, body) =
-        xcr_sdk::http_client::http_request("POST", &url, Some(&req.to_code()), COVER_HTTP_TIMEOUT)
+        crate::wallet_http::http_request("POST", &url, Some(&req.to_code()), COVER_HTTP_TIMEOUT)
             .map_err(|e| format!("Couldn't reach the shop: {e}"))?;
     let msg = json_string_field(&body, "message")
         .or_else(|| json_string_field(&body, "error"))
@@ -178,7 +188,11 @@ pub fn cover_fee_with_seed(
     let spend_id = req.spend_id(&crate::cli_chain());
     let grant_bytes = req.grant.to_bytes();
     let fee = req.fee_cap;
-    let sponsor = xcr_sdk::sign_covered_fee(&crate::cli_chain(), coverer_seed, &spend_id, fee);
+    let (sp_addr, mut sp_kp) = crate::helpers::active_account_for_seed(coverer_seed);
+    let sp_digest =
+        xcr_sdk::fee_sponsorship::covered_fee_digest(&crate::cli_chain(), &spend_id, fee);
+    let sp_sig = xcr_sdk::sign_self_contained(&mut sp_kp, sp_digest.as_bytes());
+    let sponsor = (sp_addr, sp_kp.public_key(), sp_sig);
     let rpc_req = NodeRpcRequest::ExecuteLimitedKey {
         is_revoke: false,
         grant_bytes,

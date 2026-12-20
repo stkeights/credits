@@ -48,10 +48,11 @@ use xcr_wal_store::pq_nullifier_key;
 
 pub(super) const FEE: u64 = 10;
 
-/// The rules the pool tests run under: the genesis rules with the tests' minimum fee.
+/// The rules the pool tests run under: the genesis rules with weight-scaled base-fee disabled so
+/// synthetic 100–1,000 bit notes paying `FEE = 10` bits exercise proof/replay/era consensus logic.
 pub(super) fn rules() -> ProtocolRules {
     ProtocolRules {
-        min_base_fee_bits: u128::from(FEE),
+        min_base_fee_bits: 0,
         ..crate::test_genesis_rules()
     }
 }
@@ -243,7 +244,16 @@ pub(super) fn book(w: &PoolWorld, member: usize) -> PoolSpendBook {
 /// What a member does with a vote request: check, hold, and vote if its book allows.
 pub(super) fn member_votes(w: &PoolWorld, book: &mut PoolSpendBook, spend: &PoolSpend) -> bool {
     let anchors = w.ledger.pq_pool_fast.anchors.clone();
-    if check_spend(&chain(), spend, &w.ledger, u128::from(FEE), &anchors, true).is_err() {
+    if check_spend(
+        &chain(),
+        spend,
+        &w.ledger,
+        rules().min_base_fee_bits,
+        &anchors,
+        true,
+    )
+    .is_err()
+    {
         return false;
     }
     book.hold(spend.clone(), EPOCH);
@@ -316,7 +326,7 @@ fn a_certified_pool_spend_is_final_and_the_seal_applies_it() {
     // The proposer (the fourth member) holds the spend and lists it; every voter accepts.
     books[3].hold(spend.clone(), EPOCH);
     books[3].certify(spend.id, cert.clone());
-    let list = books[3].build_list(&c, EPOCH, &w.ledger, u128::from(FEE));
+    let list = books[3].build_list(&c, EPOCH, &w.ledger, rules().min_base_fee_bits);
     assert_eq!(list.spends, vec![spend.id]);
     for b in books.iter().take(3) {
         assert_eq!(
@@ -414,7 +424,7 @@ fn a_conflicting_second_spend_is_refused() {
             &chain(),
             &second,
             &w.ledger,
-            u128::from(FEE),
+            rules().min_base_fee_bits,
             &anchors,
             true
         ),
@@ -468,7 +478,7 @@ fn a_seal_that_omits_a_certified_spend_is_refused_and_the_spend_still_applies() 
     );
     // The next proposer, which holds every voted spend, lists it, and the seal applies it.
     books[1].hold(other.clone(), EPOCH);
-    let list = books[1].build_list(&c, EPOCH, &w.ledger, u128::from(FEE));
+    let list = books[1].build_list(&c, EPOCH, &w.ledger, rules().min_base_fee_bits);
     assert!(list.spends.contains(&spend.id) && list.spends.contains(&other.id));
     for b in books.iter_mut().take(3) {
         b.hold(other.clone(), EPOCH);

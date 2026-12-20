@@ -54,24 +54,40 @@ use std::sync::Mutex;
 use super::*;
 use xcr_consensus::HandoverCertificate;
 use xcr_epoch_kernel::seal_chain::{
-    ChainTip, SealLink, SealProof, checkpoint_interval, is_checkpoint,
+    ChainTip, EpochWorkWitness, SealLink, SealProof, checkpoint_interval, is_checkpoint,
 };
 pub(super) use xcr_epoch_kernel::snapshot_commitment::{bundle_address, item_link, link_item};
 pub(super) use xcr_state::disk_formats::SEAL_CHAIN_FILE;
 use xcr_state::disk_formats::{
     SEAL_CHAIN_ENTRY_HANDOVER, SEAL_CHAIN_ENTRY_LINK, SEAL_CHAIN_ENTRY_NONE, SEAL_CHAIN_MAGIC,
-    SEAL_CHAIN_ROOT_FILE, decode_seal_chain_record, decode_seal_chain_root, encode_seal_chain_root,
+    SEAL_CHAIN_ROOT_FILE, VALIDATOR_BUNDLES_FILE, decode_seal_chain_record, decode_seal_chain_root,
+    decode_validator_bundles_envelope, encode_seal_chain_root, encode_validator_bundles_envelope,
 };
 use xcr_wal_store::{
     RecursiveCheckpointAnchorRecord, SEAL_INDEX_FILE_NAME, SealChainRecordKind,
     SegmentedSealChainConfig, SegmentedSealChainLog, SegmentedSealChainStats,
 };
+use xcr_wire_protocol::release_wire::{
+    CHECKPOINT_SEAL_EXT_MAGIC, FOUNDER_RELEASE_KEY_SUNSET_EPOCHS, PRE_SUNSET_ROTATION_EXT_MAGIC,
+    PreSunsetAnchor, ReleaseAuthorityCheckpoint,
+};
+
+/// Durable sidecar inside `seal_chain_seg/` preserving BFT-certified `(prev_link, anchor_link)`
+/// pairs whose headers commit to a pre-sunset founder rotation (`XCRP`) or compacted release
+/// authority checkpoint (`XCRC`), surviving Year-10+ interior seal pruning (`RB3-HIGH-05`).
+const RELEASE_AUTHORITY_ANCHORS_FILE: &str = "release_authority_anchors.bin";
+const RELEASE_AUTHORITY_ANCHORS_MAGIC: [u8; 8] = *b"XCRRAA01";
+const MAX_PRESERVED_RELEASE_ANCHORS: usize = 16;
+
+/// Durable bounded sidecar inside `seal_chain_seg/` persisting verified Genesis Convergence Window
+/// [`EpochWorkWitness`] entries across node restarts (`RB5-HIGH-01`). Automatically pruned and
+/// deleted once `active_epoch > genesis_convergence_epochs`.
+const CONVERGENCE_WITNESSES_FILE: &str = "convergence_witnesses.bin";
+const CONVERGENCE_WITNESSES_MAGIC: [u8; 8] = *b"XCRCWW01";
+const MAX_CONVERGENCE_WITNESSES_FILE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Subdirectory holding the append-only, segmented, indexed seal-chain store (`[S2-EXIST-5]`).
 pub(super) const SEAL_CHAIN_SEG_DIR: &str = "seal_chain_seg";
-/// Validator key-bundle sidecar file inside [`SEAL_CHAIN_SEG_DIR`].
-const VALIDATOR_BUNDLES_FILE: &str = "validator_bundles.bin";
-const VALIDATOR_BUNDLES_MAGIC: [u8; 8] = *b"XCRSCB01";
 
 /// Segmented record payload flag: record payload ends with an attached pending `HandoverCertificate`
 /// (used only during the short `RECENT_SEALS_KEPT` window before the checkpoint's proof upgrades
@@ -120,6 +136,111 @@ pub(super) struct SealChainStore {
     pub(super) bundles: BTreeMap<Address, HybridKeyBundle>,
     /// The commitment this node attested for the state it held right after the last seal.
     last_commitment: xcr_primitives::StateCommitment,
+    /// Verified [`EpochWorkWitness`] entries retained for certified epochs inside the Genesis
+    /// Convergence Window (`1..=genesis_convergence_epochs`, at most 60 entries) so
+    /// `replace_chain_if_better_with_witnesses_at` scores true cumulative witnessed PoNC work
+    /// (`RB3-CRIT-05`).
+    convergence_witnesses: BTreeMap<EpochId, EpochWorkWitness>,
+    /// Preserved `(prev_link, anchor_link)` pairs carrying `XCRP` (`PreSunsetAnchor`) or `XCRC`
+    /// (`ReleaseAuthorityCheckpoint`) extensions so Year-10+ restarts retain rotated release
+    /// authority even after interior seals behind handovers are pruned (`RB3-HIGH-05`).
+    preserved_release_anchors: Vec<(SealLink, SealLink)>,
+}
+
+fn link_has_release_authority_ext(link: &SealLink) -> bool {
+    matches!(link.proof, SealProof::Certified(_))
+        && link
+            .header
+            .extensions
+            .windows(36)
+            .any(|w| w[..4] == PRE_SUNSET_ROTATION_EXT_MAGIC || w[..4] == CHECKPOINT_SEAL_EXT_MAGIC)
+}
+
+fn encode_preserved_release_anchors(pairs: &[(SealLink, SealLink)]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(12 + pairs.len() * 512);
+    out.extend_from_slice(&RELEASE_AUTHORITY_ANCHORS_MAGIC);
+    out.extend_from_slice(&(pairs.len().min(MAX_PRESERVED_RELEASE_ANCHORS) as u32).to_le_bytes());
+    for (prev, anchor) in pairs.iter().take(MAX_PRESERVED_RELEASE_ANCHORS) {
+        link_item(prev).encode_into(&mut out);
+        link_item(anchor).encode_into(&mut out);
+    }
+    out
+}
+
+fn decode_preserved_release_anchors(bytes: &[u8]) -> Option<Vec<(SealLink, SealLink)>> {
+    if bytes.get(..RELEASE_AUTHORITY_ANCHORS_MAGIC.len())
+        != Some(&RELEASE_AUTHORITY_ANCHORS_MAGIC[..])
+    {
+        return None;
+    }
+    let mut at = RELEASE_AUTHORITY_ANCHORS_MAGIC.len();
+    let count = u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?) as usize;
+    at += 4;
+    if count > MAX_PRESERVED_RELEASE_ANCHORS {
+        return None;
+    }
+    let mut pairs = Vec::with_capacity(count);
+    for _ in 0..count {
+        let prev = item_link(SyncItem::decode_from(bytes, &mut at)?)?;
+        let anchor = item_link(SyncItem::decode_from(bytes, &mut at)?)?;
+        if prev.header.epoch.0.checked_add(1) == Some(anchor.header.epoch.0)
+            && link_has_release_authority_ext(&anchor)
+        {
+            pairs.push((prev, anchor));
+        }
+    }
+    if at != bytes.len() {
+        return None;
+    }
+    Some(pairs)
+}
+
+fn encode_convergence_witnesses(witnesses: &BTreeMap<EpochId, EpochWorkWitness>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(12 + witnesses.len() * 512);
+    out.extend_from_slice(&CONVERGENCE_WITNESSES_MAGIC);
+    out.extend_from_slice(&(witnesses.len() as u32).to_le_bytes());
+    for (&ep, witness) in witnesses {
+        let SyncItem::Unrecognized { body, .. } =
+            super::state_sync_client::encode_work_witness_item(ep, witness)
+        else {
+            continue;
+        };
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&body);
+    }
+    out
+}
+
+fn decode_convergence_witnesses(
+    bytes: &[u8],
+    max_window_epochs: u64,
+) -> Option<BTreeMap<EpochId, EpochWorkWitness>> {
+    if bytes.len() < 12
+        || bytes.len() > MAX_CONVERGENCE_WITNESSES_FILE_BYTES
+        || bytes[..8] != CONVERGENCE_WITNESSES_MAGIC
+    {
+        return None;
+    }
+    let count = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
+    if count > (max_window_epochs as usize).saturating_add(1) {
+        return None;
+    }
+    let mut at = 12usize;
+    let mut out = BTreeMap::new();
+    for _ in 0..count {
+        let len = u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?) as usize;
+        at += 4;
+        let body = bytes.get(at..at.checked_add(len)?)?;
+        at += len;
+        let (ep, witness) = super::state_sync_client::decode_work_witness_item(body)?;
+        if ep > EpochId(0) && ep.0 <= max_window_epochs {
+            out.insert(ep, witness);
+        }
+    }
+    if at != bytes.len() {
+        return None;
+    }
+    Some(out)
 }
 
 /// Legacy `seal_chain.bin` record classification (used only for one-time read migration).
@@ -207,34 +328,20 @@ fn decode_seg_link_payload(
 }
 
 fn encode_bundles_file(bundles: &BTreeMap<Address, HybridKeyBundle>) -> Vec<u8> {
-    let mut out = Vec::with_capacity(12 + bundles.len() * 256);
-    out.extend_from_slice(&VALIDATOR_BUNDLES_MAGIC);
-    out.extend_from_slice(&(bundles.len() as u32).to_le_bytes());
+    let mut encoded_bundles = Vec::with_capacity(bundles.len() * 256);
     for bundle in bundles.values() {
-        SyncItem::ValidatorKeyBundle(bundle.clone()).encode_into(&mut out);
+        SyncItem::ValidatorKeyBundle(bundle.clone()).encode_into(&mut encoded_bundles);
     }
-    let checksum = xcr_crypto::sha3_256(&out);
-    out.extend_from_slice(&checksum);
-    out
+    encode_validator_bundles_envelope(bundles.len() as u32, &encoded_bundles)
 }
 
 fn decode_bundles_file(bytes: &[u8]) -> Option<BTreeMap<Address, HybridKeyBundle>> {
-    if bytes.len() < 8 + 4 + 32 {
-        return None;
-    }
-    let body_len = bytes.len() - 32;
-    if bytes[body_len..] != xcr_crypto::sha3_256(&bytes[..body_len]) {
-        return None;
-    }
-    let body = &bytes[..body_len];
-    if body.get(..8) != Some(&VALIDATOR_BUNDLES_MAGIC) {
-        return None;
-    }
-    let count = u32::from_le_bytes(body[8..12].try_into().ok()?) as usize;
+    let (count_u32, body) = decode_validator_bundles_envelope(bytes).ok()?;
+    let count = count_u32 as usize;
     if count > MAX_STORED_VALIDATOR_BUNDLES.saturating_mul(4) {
         return None;
     }
-    let mut at = 12usize;
+    let mut at = 0usize;
     let mut map = BTreeMap::new();
     for _ in 0..count {
         let SyncItem::ValidatorKeyBundle(bundle) = SyncItem::decode_from(body, &mut at)? else {
@@ -399,6 +506,32 @@ impl SealChainStore {
             }
         }
 
+        let preserved_release_anchors = match fs::read(seg_dir.join(RELEASE_AUTHORITY_ANCHORS_FILE))
+        {
+            Ok(raw) => decode_preserved_release_anchors(&raw).unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+
+        // [RB5-HIGH-01]: Load persisted Genesis Convergence Window `EpochWorkWitness`es when still
+        // inside the convergence window, truncating any tail `>= active_epoch`; delete the sidecar
+        // once `active_epoch > genesis_convergence_epochs`.
+        let conv_window = network.genesis_convergence_epochs();
+        let conv_path = seg_dir.join(CONVERGENCE_WITNESSES_FILE);
+        let mut convergence_witnesses = BTreeMap::new();
+        let mut conv_dirty = false;
+        if conv_window == 0 || active_epoch.0 > conv_window {
+            let _ = fs::remove_file(&conv_path);
+        } else if let Ok(raw) = fs::read(&conv_path)
+            && let Some(mut loaded) = decode_convergence_witnesses(&raw, conv_window)
+        {
+            let before = loaded.len();
+            loaded.retain(|&ep, _| ep > EpochId(0) && ep < active_epoch && ep.0 <= conv_window);
+            if loaded.len() != before {
+                conv_dirty = true;
+            }
+            convergence_witnesses = loaded;
+        }
+
         let mut store = Self {
             seg_dir,
             chain,
@@ -409,13 +542,213 @@ impl SealChainStore {
             handover_epochs,
             bundles,
             last_commitment: xcr_primitives::StateCommitment::v1(Hash32::ZERO),
+            convergence_witnesses,
+            preserved_release_anchors,
         };
+        if conv_dirty {
+            store.persist_convergence_witnesses();
+        }
         if let Some((epoch, commitment)) = load_last_commitment(data_dir)
             && store.last().is_some_and(|l| l.header.epoch == epoch)
         {
             store.last_commitment = commitment;
         }
         Ok(store)
+    }
+
+    fn persist_convergence_witnesses(&self) {
+        let path = self.seg_dir.join(CONVERGENCE_WITNESSES_FILE);
+        if self.convergence_witnesses.is_empty() {
+            let _ = fs::remove_file(&path);
+            return;
+        }
+        let encoded = encode_convergence_witnesses(&self.convergence_witnesses);
+        if encoded.len() <= MAX_CONVERGENCE_WITNESSES_FILE_BYTES {
+            let _ = xcr_durable_fs::replace_file_durably(&path, &encoded);
+        }
+    }
+
+    /// Records a verified [`EpochWorkWitness`] for a certified epoch inside the Genesis
+    /// Convergence Window and persists it durably so restarts keep convergence-window proof
+    /// of cumulative PoNC work (`RB3-CRIT-05`, `RB5-HIGH-01`).
+    pub(super) fn record_convergence_witness(&mut self, epoch: EpochId, witness: EpochWorkWitness) {
+        let window = self.network.genesis_convergence_epochs();
+        if epoch == EpochId(0) || window == 0 || epoch.0 > window {
+            return;
+        }
+        self.convergence_witnesses.insert(epoch, witness);
+        while self.convergence_witnesses.len() > window as usize {
+            let Some(&oldest) = self.convergence_witnesses.keys().next() else {
+                break;
+            };
+            self.convergence_witnesses.remove(&oldest);
+        }
+        self.persist_convergence_witnesses();
+    }
+
+    /// Borrows retained verified [`EpochWorkWitness`] entries for convergence-window certified
+    /// epochs (`RB3-CRIT-05`).
+    pub(super) fn convergence_witnesses(&self) -> &BTreeMap<EpochId, EpochWorkWitness> {
+        &self.convergence_witnesses
+    }
+
+    /// Persists a verified `(prev_link, anchor_link)` pair carrying `XCRP` / `XCRC` release
+    /// authority extensions so Year-10+ restarts survive interior seal pruning (`RB3-HIGH-05`).
+    fn preserve_release_authority_anchor(&mut self, prev: SealLink, anchor: SealLink) {
+        if prev.header.epoch.0.checked_add(1) != Some(anchor.header.epoch.0)
+            || !link_has_release_authority_ext(&anchor)
+        {
+            return;
+        }
+        if self
+            .preserved_release_anchors
+            .iter()
+            .any(|(_, existing)| existing.header.epoch == anchor.header.epoch)
+        {
+            return;
+        }
+        if self.preserved_release_anchors.len() >= MAX_PRESERVED_RELEASE_ANCHORS {
+            self.preserved_release_anchors.remove(0);
+        }
+        self.preserved_release_anchors.push((prev, anchor));
+        let encoded = encode_preserved_release_anchors(&self.preserved_release_anchors);
+        let _ = xcr_durable_fs::replace_file_durably(
+            &self.seg_dir.join(RELEASE_AUTHORITY_ANCHORS_FILE),
+            &encoded,
+        );
+    }
+
+    fn committee_with_bundles(
+        &self,
+        prev_link: &SealLink,
+        extra_bundles: &BTreeMap<Address, HybridKeyBundle>,
+    ) -> QuorumCommittee {
+        let mut committee = prev_link.elected_committee();
+        for member in committee.members_missing_key_bundles() {
+            if let Some(bundle) = self
+                .bundles
+                .get(&member)
+                .or_else(|| extra_bundles.get(&member))
+            {
+                committee.attach_key_bundle(bundle);
+            }
+        }
+        committee
+    }
+
+    /// Locates the latest BFT-certified pre-sunset [`PreSunsetAnchor`] (`XCRP` extension at
+    /// `epoch < FOUNDER_RELEASE_KEY_SUNSET_EPOCHS`) and its certifying [`QuorumCommittee`] from
+    /// retained `seal_chain` links or preserved Year-10+ anchor pairs (`RB3-HIGH-05`).
+    pub(super) fn find_pre_sunset_anchor(
+        &self,
+        extra_bundles: &BTreeMap<Address, HybridKeyBundle>,
+    ) -> Option<(PreSunsetAnchor, QuorumCommittee)> {
+        let check_pair =
+            |prev: &SealLink, link: &SealLink| -> Option<(PreSunsetAnchor, QuorumCommittee)> {
+                if link.header.epoch.0 == 0
+                    || link.header.epoch.0 >= FOUNDER_RELEASE_KEY_SUNSET_EPOCHS
+                    || prev.header.epoch.0.checked_add(1) != Some(link.header.epoch.0)
+                {
+                    return None;
+                }
+                let SealProof::Certified(cert) = &link.proof else {
+                    return None;
+                };
+                if !link
+                    .header
+                    .extensions
+                    .windows(36)
+                    .any(|w| w[..4] == PRE_SUNSET_ROTATION_EXT_MAGIC)
+                {
+                    return None;
+                }
+                let committee = self.committee_with_bundles(prev, extra_bundles);
+                let seal_id = PreSunsetAnchor::seal_header_id(&self.chain, &link.header);
+                if cert.epoch == link.header.epoch
+                    && cert.seal_id == seal_id
+                    && cert.verify(&self.chain, &committee)
+                {
+                    Some((
+                        PreSunsetAnchor {
+                            header: link.header.clone(),
+                            certificate: cert.clone(),
+                        },
+                        committee,
+                    ))
+                } else {
+                    None
+                }
+            };
+
+        // 1. Check live retained links first (anchored directly in `seal_chain`).
+        for ep in self.retained_epochs().into_iter().rev() {
+            if ep == 0 || ep >= FOUNDER_RELEASE_KEY_SUNSET_EPOCHS {
+                continue;
+            }
+            if let (Some(link), Some(prev)) = (self.get(EpochId(ep)), self.get(EpochId(ep - 1)))
+                && let Some(found) = check_pair(&prev, &link)
+            {
+                return Some(found);
+            }
+        }
+        // 2. Fallback to preserved certified pairs captured before interior seal pruning.
+        for (prev, link) in self.preserved_release_anchors.iter().rev() {
+            if let Some(found) = check_pair(prev, link) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    /// Locates the BFT-certified `(SealHeader, SealCertificate, QuorumCommittee)` committing to
+    /// `checkpoint_digest` (`XCRC` extension) for `NodeSwarmUpdater::open_with_sealed_checkpoint`
+    /// (`RB3-HIGH-05`).
+    pub(super) fn find_sealed_authority_checkpoint(
+        &self,
+        extra_bundles: &BTreeMap<Address, HybridKeyBundle>,
+        checkpoint_digest: &Hash32,
+    ) -> Option<(SealHeader, xcr_consensus::SealCertificate, QuorumCommittee)> {
+        let check_pair = |prev: &SealLink, link: &SealLink| {
+            if prev.header.epoch.0.checked_add(1) != Some(link.header.epoch.0) {
+                return None;
+            }
+            let SealProof::Certified(cert) = &link.proof else {
+                return None;
+            };
+            if !ReleaseAuthorityCheckpoint::header_commits_checkpoint(
+                &link.header,
+                checkpoint_digest,
+            ) {
+                return None;
+            }
+            let committee = self.committee_with_bundles(prev, extra_bundles);
+            let seal_id = PreSunsetAnchor::seal_header_id(&self.chain, &link.header);
+            if cert.epoch == link.header.epoch
+                && cert.seal_id == seal_id
+                && cert.verify(&self.chain, &committee)
+            {
+                Some((link.header.clone(), cert.clone(), committee))
+            } else {
+                None
+            }
+        };
+
+        for ep in self.retained_epochs().into_iter().rev() {
+            if ep == 0 {
+                continue;
+            }
+            if let (Some(link), Some(prev)) = (self.get(EpochId(ep)), self.get(EpochId(ep - 1)))
+                && let Some(found) = check_pair(&prev, &link)
+            {
+                return Some(found);
+            }
+        }
+        for (prev, link) in self.preserved_release_anchors.iter().rev() {
+            if let Some(found) = check_pair(prev, link) {
+                return Some(found);
+            }
+        }
+        None
     }
 
     fn interval(&self) -> u64 {
@@ -431,7 +764,7 @@ impl SealChainStore {
         }
     }
 
-    fn persist_bundles(&self) -> io::Result<()> {
+    pub(super) fn persist_bundles(&self) -> io::Result<()> {
         let encoded = encode_bundles_file(&self.bundles);
         xcr_durable_fs::replace_file_durably(&self.seg_dir.join(VALIDATOR_BUNDLES_FILE), &encoded)
     }
@@ -568,6 +901,11 @@ impl SealChainStore {
     /// The id of the last seal recorded (zero before Epoch 0 is sealed).
     pub(super) fn last_seal_id(&self, chain: &ChainDomain) -> Hash32 {
         self.last().map_or(Hash32::ZERO, |link| link.seal_id(chain))
+    }
+
+    /// Computes the canonical seal ID of `link` under this store's [`ChainDomain`].
+    pub(super) fn last_seal_id_raw(&self, link: &SealLink) -> Hash32 {
+        link.seal_id(&self.chain)
     }
 
     /// The 256-bit root projection this node attested for the state it held right after the last
@@ -779,6 +1117,23 @@ impl SealChainStore {
         }
 
         let mut bundles_changed = false;
+        // [RB5-HIGH-02]: Preserve any `XCRP`/`XCRC` certified release authority anchor AND capture
+        // all certifying `prev.next_committee` validator bundles BEFORE `bound_validator_bundles()`
+        // runs so Year-10+ validator churn can never evict the certifying committee's bundles!
+        if epoch > 0
+            && link_has_release_authority_ext(&link)
+            && let Some(prev) = self.get(EpochId(epoch - 1))
+        {
+            for (address, _, _) in &prev.next_committee {
+                if !self.bundles.contains_key(address)
+                    && let Some(bundle) = validator_bundles.get(address)
+                {
+                    self.bundles.insert(*address, bundle.clone());
+                    bundles_changed = true;
+                }
+            }
+            self.preserve_release_authority_anchor(prev, link.clone());
+        }
         for (address, _, _) in &link.next_committee {
             if !self.bundles.contains_key(address)
                 && let Some(bundle) = validator_bundles.get(address)
@@ -801,6 +1156,15 @@ impl SealChainStore {
         self.hot_links.insert(epoch, link);
         self.trim_hot_links();
         self.prune();
+        // [RB5-HIGH-01]: Prune/delete convergence witnesses once `active_epoch` (`epoch + 1`)
+        // leaves the Genesis Convergence Window.
+        let conv_window = self.network.genesis_convergence_epochs();
+        if conv_window > 0 && epoch.saturating_add(1) > conv_window {
+            if !self.convergence_witnesses.is_empty() {
+                self.convergence_witnesses.clear();
+            }
+            let _ = fs::remove_file(self.seg_dir.join(CONVERGENCE_WITNESSES_FILE));
+        }
         Ok(())
     }
 
@@ -819,6 +1183,12 @@ impl SealChainStore {
         }
         self.hot_links.retain(|&ep, _| ep < active_epoch.0);
         self.handover_epochs.retain(|&ep| ep < active_epoch.0);
+        let before_cw = self.convergence_witnesses.len();
+        self.convergence_witnesses
+            .retain(|&ep, _| ep < active_epoch);
+        if self.convergence_witnesses.len() != before_cw {
+            self.persist_convergence_witnesses();
+        }
         if self.hot_links.is_empty()
             && let Some(last_ep) = self.seg_log.lock().ok().and_then(|g| g.last_epoch())
             && let Some((link, _)) = self.load_record_from_seg(last_ep)
@@ -962,7 +1332,7 @@ impl SealChainStore {
         }
     }
 
-    fn bound_validator_bundles(&mut self) {
+    pub(super) fn bound_validator_bundles(&mut self) {
         if self.bundles.len() <= MAX_STORED_VALIDATOR_BUNDLES {
             return;
         }
@@ -974,6 +1344,14 @@ impl SealChainStore {
         }
         for link in self.hot_links.values() {
             for (addr, _, _) in &link.next_committee {
+                keep.insert(*addr);
+            }
+        }
+        // [RB5-HIGH-02]: Pin all certifying committee members for preserved Year-10+ release
+        // authority anchors so validator churn beyond `MAX_STORED_VALIDATOR_BUNDLES` never evicts
+        // their hybrid bundles.
+        for (prev, _) in &self.preserved_release_anchors {
+            for (addr, _, _) in &prev.next_committee {
                 keep.insert(*addr);
             }
         }
@@ -1109,9 +1487,34 @@ impl SealChainStore {
                 .entry(*address)
                 .or_insert_with(|| bundle.clone());
         }
+        // [RB3-HIGH-05] / [RB5-HIGH-02]: Preserve any `XCRP`/`XCRC` certified release authority
+        // anchor links adopted via sync BEFORE `bound_validator_bundles()` and `prune()` run so
+        // their certifying committee bundles are pinned and never evicted!
+        let anchor_epochs: Vec<u64> = self
+            .hot_links
+            .iter()
+            .filter(|&(&ep, link)| ep > 0 && link_has_release_authority_ext(link))
+            .map(|(&ep, _)| ep)
+            .collect();
+        for ep in anchor_epochs {
+            if let (Some(prev), Some(anchor)) = (self.get(EpochId(ep - 1)), self.get(EpochId(ep))) {
+                self.preserve_release_authority_anchor(prev, anchor);
+            }
+        }
         self.bound_validator_bundles();
         self.persist_bundles()?;
         self.prune();
+        let conv_window = self.network.genesis_convergence_epochs();
+        if conv_window > 0
+            && self
+                .last()
+                .is_some_and(|l| l.header.epoch.0.saturating_add(1) > conv_window)
+        {
+            if !self.convergence_witnesses.is_empty() {
+                self.convergence_witnesses.clear();
+            }
+            let _ = fs::remove_file(self.seg_dir.join(CONVERGENCE_WITNESSES_FILE));
+        }
         self.note_commitment(data_dir, commitment);
         Ok(())
     }

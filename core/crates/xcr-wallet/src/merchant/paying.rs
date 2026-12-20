@@ -75,13 +75,23 @@ pub struct ReceiptLink {
     pub public_account: bool,
 }
 
-/// Reads a payment link (or a bare address) for its receipt parameters.
+/// Reads a payment link (or a bare address) for its receipt parameters under the active network's
+/// SSRF & HTTPS policy ([`crate::wallet_http::HttpPolicy::for_active_network`]).
 pub fn read_receipt_link(to: &str) -> Result<ReceiptLink, String> {
+    read_receipt_link_with_policy(to, crate::wallet_http::HttpPolicy::for_active_network())
+}
+
+/// Like [`read_receipt_link`], with an explicit [`crate::wallet_http::HttpPolicy`] (e.g.
+/// [`crate::wallet_http::HttpPolicy::allow_loopback`] for explicit local-dev merchant testing).
+pub fn read_receipt_link_with_policy(
+    to: &str,
+    policy: crate::wallet_http::HttpPolicy,
+) -> Result<ReceiptLink, String> {
     let t = to.trim();
     let parsed = parse_recipient(t).map_err(|e| e.to_string())?;
     let post_to = receipt_url(t);
     if let Some(ref url) = post_to {
-        xcr_sdk::http_client::require_https_for_non_loopback(url).map_err(|e| e.to_string())?;
+        crate::wallet_http::validate_url(url, policy).map_err(|e| e.to_string())?;
     }
     let (invoice, memo) = match PaymentRequestUri::parse(t) {
         Some(req) => (
@@ -138,10 +148,17 @@ pub fn pay_with_receipt(
         p.memo.trim().to_owned()
     };
 
-    // Work out who the receipt is sealed to before any money moves.
-    let me = xcr_sdk::account_keypair(seed).address();
+    // Work out who the receipt is sealed to (with TOFU handle pinning) and preflight the remote
+    // receipt endpoint BEFORE any money moves (`16 H-02`, `16 H-09`).
+    let http_policy = crate::wallet_http::HttpPolicy::for_active_network();
+    if let Some(ref url) = link.post_to {
+        crate::wallet_http::preflight_endpoint(url, http_policy, HTTP_TIMEOUT).map_err(|e| {
+            format!("Refusing to pay before merchant receipt endpoint is reachable: {e}")
+        })?;
+    }
+    let (me, _, _) = crate::key_change::resolve_active_account_for_seed(seed);
     let explicit_key = receipt_key(p.to)
-        .map(|k| resolve_meta(&k, node))
+        .map(|k| resolve_meta_for_seed(seed, &k, node))
         .transpose()?;
     let (payee_meta, account) = if link.public_account {
         if let Some(why) =
@@ -149,11 +166,19 @@ pub fn pay_with_receipt(
         {
             return Err(why);
         }
-        let account =
-            cli_resolve_account_address(&link.recipient, node).map_err(|e| net_err(&e))?;
+        let account = crate::transfers::cli_resolve_account_address_for_seed(
+            seed,
+            None,
+            &link.recipient,
+            node,
+        )
+        .map_err(|e| net_err(&e))?;
         (None, Some(account))
     } else {
-        (Some(resolve_meta(&link.recipient, node)?), None)
+        (
+            Some(resolve_meta_for_seed(seed, &link.recipient, node)?),
+            None,
+        )
     };
     let seal_to = explicit_key
         .or_else(|| payee_meta.clone())
@@ -207,10 +232,10 @@ pub fn pay_with_receipt(
             posted: false,
         });
     };
-    if let Err(e) = xcr_sdk::http_client::require_https_for_non_loopback(&url) {
+    if let Err(e) = crate::wallet_http::validate_url(&url, http_policy) {
         return Ok(PaidWithReceipt {
             message: format!(
-                "Paid {shown}, but refused to post receipt over insecure HTTP ({e}). Copy it and send it to them."
+                "Paid {shown}, but refused to post receipt over unsafe URL ({e}). Copy it and send it to them."
             ),
             tx_id,
             amount,
@@ -251,7 +276,28 @@ pub fn pay_with_receipt(
     }
 }
 
-/// Resolves a private address, short code or `@handle` to the address it names.
+/// Resolves a private address, short code or `@handle` with TOFU handle pinning bound to `seed`
+/// (`16 H-02`).
+pub(super) fn resolve_meta_for_seed(
+    seed: &[u8; 32],
+    text: &str,
+    node: SocketAddr,
+) -> Result<StealthMetaAddress, String> {
+    crate::transfers::resolve_recipient_destination_for_seed(seed, None, text.trim(), node)
+        .map(|(meta, _, _)| meta)
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::InvalidInput
+                || e.kind() == io::ErrorKind::PermissionDenied
+            {
+                e.to_string()
+            } else {
+                net_err(&e)
+            }
+        })
+}
+
+/// Resolves a private address, short code or `@handle` with TOFU handle pinning (`16 H-02`).
+#[allow(dead_code)]
 pub(super) fn resolve_meta(text: &str, node: SocketAddr) -> Result<StealthMetaAddress, String> {
     let mut lookup = |name: &str| lookup_onchain_handle(name, node);
     xcr_sdk::resolve_stealth_target_for_network(
@@ -305,8 +351,7 @@ pub(super) fn submit_private(
     amount: Amount,
     node: SocketAddr,
 ) -> Result<PaymentEvidence, String> {
-    let mut kp = xcr_sdk::account_keypair(seed);
-    let from = kp.address();
+    let (from, mut kp, _) = crate::key_change::resolve_active_account_for_seed(seed);
     let nonce = match rpc_call(
         node,
         &NodeRpcRequest::GetAccount { address: from },
@@ -352,7 +397,8 @@ pub(super) fn submit_private(
         commitment,
         innocence_nullifier: None,
     };
-    let (id, sig) = xcr_sdk::sign_fast_transfer(&crate::cli_chain(), &mut kp, &kind);
+    let (id, sig) = xcr_sdk::sign_fast_transfer_agile(&crate::cli_chain(), &mut kp, &kind)
+        .map_err(|e| format!("Couldn't sign the payment: {e:?}"))?;
     let resp = rpc_call(
         node,
         &NodeRpcRequest::SubmitBulletproofFastPay {
@@ -363,21 +409,25 @@ pub(super) fn submit_private(
         RPC_TIMEOUT,
     )
     .map_err(|e| net_err(&e))?;
-    match resp {
-        NodeRpcResponse::FastPayReceipt { accepted: true, .. } => {}
+    let tx_id = match resp {
+        NodeRpcResponse::FastPayReceipt {
+            accepted: true,
+            tx_id,
+            ..
+        } => tx_id,
         NodeRpcResponse::FastPayReceipt { message, .. } => {
             return Err(format!("The network refused the payment: {message}"));
         }
         other => return Err(format!("Unexpected reply from the network: {other:?}")),
-    }
-    let _ = rpc_call(
+    };
+    crate::transfers::announce_stealth_output_with_retry(
         node,
-        &NodeRpcRequest::AnnounceStealthOutputV3 {
-            output_bytes: output.to_bytes(),
-            encrypted_memo: sealed_memo,
-        },
-        Duration::from_millis(2_500),
-    );
+        output.to_bytes(),
+        sealed_memo,
+        tx_id,
+        output.one_time_address,
+    )
+    .map_err(|e| net_err(&e))?;
     Ok(PaymentEvidence::Private {
         from,
         amount,
@@ -404,7 +454,7 @@ pub(super) fn pay_public(
             ..
         }) => Ok(PaymentEvidence::Public {
             tx_id: contract_id,
-            from: xcr_sdk::account_keypair(seed).address(),
+            from: crate::key_change::resolve_active_account_for_seed(seed).0,
             to: *to,
             amount,
         }),

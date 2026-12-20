@@ -68,6 +68,20 @@ fn bundle(kp: &mut Keypair) -> HybridKeyBundle {
 }
 
 fn open_account(ledger: &mut PersistentLedger, address: Address, key: PublicKey, balance: Amount) {
+    let next_epoch = if ledger.settled_any {
+        EpochId(ledger.latest_epoch.0.saturating_add(1))
+    } else {
+        EpochId(0)
+    };
+    ledger
+        .append(WalRecord::RecordEpochSettlement {
+            epoch: next_epoch,
+            minted_emission: balance,
+            worker_fees: Amount::ZERO,
+            burned_fees: Amount::ZERO,
+            payouts: Vec::new(),
+        })
+        .unwrap();
     ledger
         .append(WalRecord::UpsertAccount {
             address,

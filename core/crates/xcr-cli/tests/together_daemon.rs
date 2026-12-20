@@ -333,7 +333,7 @@ fn together_features_on_a_real_daemon() {
     let (receipt, resp) = burn_with_seed(
         &alice_seed,
         None,
-        u64::try_from(xcr(1).bits()).unwrap(),
+        xcr(1).bits(),
         "for the commons",
         [8; 16],
         node,

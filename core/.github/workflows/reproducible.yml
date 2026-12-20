@@ -57,19 +57,18 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Configure private xcr-org git authentication
+      - name: Checkout the rules
         shell: bash
         env:
           ORG_TOKEN: ${{ secrets.XCR_ORG_CHECKOUT_TOKEN }}
         run: |
-          if [ -n "$ORG_TOKEN" ]; then
-            git config --global "url.https://x-access-token:${ORG_TOKEN}@github.com/xcr-org/.insteadOf" "https://github.com/xcr-org/"
-          fi
-
-      - name: Checkout the rules
-        shell: bash
-        run: |
           set -eu
+          if [ -n "${ORG_TOKEN:-}" ]; then
+            auth_b64="$(printf 'x-access-token:%s' "$ORG_TOKEN" | base64 | tr -d '\r\n')"
+            export GIT_CONFIG_COUNT=1
+            export GIT_CONFIG_KEY_0="http.https://github.com/xcr-org/.extraheader"
+            export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth_b64}"
+          fi
           rev="$(sed -e 's/#.*//' -e 's/[[:space:]]//g' contrib/repro/xcr-immutable.rev | grep -v '^$' | head -n 1)"
           if [[ "$rev" =~ ^[0-9a-f]{40}$ ]]; then
             git init ../xcr-immutable

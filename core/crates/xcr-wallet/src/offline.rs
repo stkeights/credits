@@ -79,15 +79,17 @@ use xcr_sdk::multipart_qr::{
 use xcr_sdk::offline_allowance::{
     MAX_OFFLINE_PAY_WINDOW_SECS, MIN_OFFLINE_PAY_WINDOW_SECS, OFFLINE_CLOCK_SLACK_SECS,
     OFFLINE_PAYMENT_PREFIX, OfflineAllowanceTerms, OfflinePayment, OfflineRefusal,
-    check_offline_payment, sign_allowance_open, sign_offline_payment,
+    check_offline_payment,
 };
+#[cfg(test)]
+use xcr_sdk::offline_allowance::{sign_allowance_open, sign_offline_payment};
 use xcr_sdk::{
-    PaymentRequestUri, hex_decode_array, hex_encode, parallel_lane_pay_digest,
-    sign_parallel_lane_pay, verify_lane_sig,
+    PaymentRequestUri, hex_decode_array, hex_encode, parallel_lane_pay_digest, verify_lane_sig,
 };
 
-/// Prefix of a relayed payment's code.
-pub const RELAY_PREFIX: &str = "xcrrelay1_";
+/// Prefix of a relayed payment's code, delegated to `xcr-protocol`'s canonical
+/// [`xcr_contracts::gateway_interop::RELAY_ENVELOPE_PREFIX`] (`BI-M02`).
+pub const RELAY_PREFIX: &str = xcr_contracts::gateway_interop::RELAY_ENVELOPE_PREFIX;
 
 /// Highest payment lane a relayed payment may use.
 const MAX_LANE_ID: u32 = 10_000;

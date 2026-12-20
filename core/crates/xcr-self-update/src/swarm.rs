@@ -118,6 +118,8 @@ pub(super) struct SeededArtifact {
 pub(super) struct PreflightSuccess {
     pub(super) first_new_rule: Option<u64>,
     pub(super) self_check_stdout: String,
+    pub(super) constitution_challenge: Hash32,
+    pub(super) own_constitution_report_lines: Vec<String>,
     pub(super) constitution_report_lines: Vec<String>,
 }
 
@@ -175,6 +177,9 @@ pub(super) struct ActiveSwarmDownload {
     pub(super) chunks_since_last_bitfield_broadcast: u32,
     /// Per-download randomized tie-breaking seed so nodes select distinct pieces first.
     pub(super) selection_seed: Hash32,
+    /// Precomputed per-chunk tie-breaking keys (`XCR.SWARM.RAREST_TIE.V1`) cached once per
+    /// download so hot `poll_swarm_requests_at` ticks never recompute SHAKE256 hashes per chunk.
+    pub(super) chunk_tie_keys: Vec<u64>,
     /// Deterministic staggered canary-wave & randomized stall-window HTTPS fallback schedule (`[S3-08]`).
     pub(super) https_schedule: super::swarm_chunks::HttpsFallbackSchedule,
     pub(super) https_attempted: bool,
@@ -217,6 +222,10 @@ impl ActiveSwarmDownload {
                 &entropy,
             ],
         );
+        let total_chunks = assembler.total_chunks();
+        let chunk_tie_keys: Vec<u64> = (0..total_chunks)
+            .map(|idx| super::swarm_chunks::compute_chunk_tie_key(&selection_seed, idx))
+            .collect();
         Some(Self {
             build_number: manifest.build_number,
             target,
@@ -234,6 +243,7 @@ impl ActiveSwarmDownload {
             last_bitfield_broadcast_at: now,
             chunks_since_last_bitfield_broadcast: 0,
             selection_seed,
+            chunk_tie_keys,
             https_schedule,
             https_attempted: false,
             https_failures: 0,
@@ -242,6 +252,17 @@ impl ActiveSwarmDownload {
             https_fetch: None,
             peer_cursor: 0,
         })
+    }
+
+    /// Returns the cached randomized tie-breaking key for `chunk_index` in `O(1)`.
+    #[inline]
+    pub(super) fn chunk_tie_key(&self, chunk_index: u32) -> u64 {
+        self.chunk_tie_keys
+            .get(chunk_index as usize)
+            .copied()
+            .unwrap_or_else(|| {
+                super::swarm_chunks::compute_chunk_tie_key(&self.selection_seed, chunk_index)
+            })
     }
 
     /// Initializes an active swarm download backed by `xcr-protocol`'s [`SwarmChunkAssembler`].
@@ -257,6 +278,9 @@ impl ActiveSwarmDownload {
         Self::from_assembler(manifest, target, assembler, &Address([0u8; 32]), now)
     }
 }
+
+/// File storing the epoch when a build's manifest was first observed on this node (`SC-MED-01`).
+const FIRST_SEEN_EPOCH_FILE: &str = "first_seen_epoch.txt";
 
 /// Why an updater opened with [`NodeSwarmUpdater::open_refusing`] turned a release down.
 pub(super) const REFUSING_RELEASES: &str = "refused release document: this Mainnet build has no \
@@ -284,12 +308,18 @@ pub struct NodeSwarmUpdater {
     /// `true` once the caller feeds per-epoch [`EpochReleaseWorkTally`] records via
     /// [`Self::record_sealed_epoch_work_tally`] / [`Self::on_epoch_sealed_with_tally`].
     pub(super) prefer_work_tallies: bool,
+    /// `true` once a tally carried explicit in-tally digests, addressless synthetic totals, or
+    /// >128-author overflow so `ingest_build_signal` preserves those compact tallies verbatim.
+    pub(super) has_external_compact_tallies: bool,
     /// Snapshot before the most recent legacy `on_epoch_sealed` observation so callers that invoke
     /// both `on_epoch_sealed` and `record_sealed_epoch_work_tally` for the same epoch upgrade
     /// cleanly without duplicate-epoch rejection.
     pub(super) compact_before_last_legacy: Option<(u64, CompactSealedComputeWindow)>,
     /// Who signalled for which reproducible build.
     pub(super) signals: ReleaseSignalTally,
+    /// Active `(signed_digest, build_hash)` per verified off-chain signal author, kept in lockstep
+    /// with `signals` so per-epoch tallies seamlessly credit off-chain miner signals (`C-C04`).
+    pub(super) signer_active_signal: BTreeMap<Address, (Hash32, Hash32)>,
     /// Number of signals persisted per tracked digest log (bounded by `MAX_SIGNERS_PER_RELEASE_DIGEST`).
     pub(super) persisted_signal_counts: BTreeMap<Hash32, usize>,
     /// The epoch each build was first seen backed by 85% of compute, in both phases.
@@ -339,11 +369,54 @@ impl NodeSwarmUpdater {
         mode: AutoUpdateMode,
         authority: ReleaseAuthority,
     ) -> Self {
+        Self::open_with_pre_sunset_anchor(data_dir, local_address, mode, authority, None)
+    }
+
+    /// Opens the updater while supplying an optional BFT-certified [`PreSunsetAnchor`] required to
+    /// verify persisted founder-key rotations after `FOUNDER_RELEASE_KEY_SUNSET_EPOCHS` (`P-C05`).
+    pub fn open_with_pre_sunset_anchor(
+        data_dir: PathBuf,
+        local_address: Address,
+        mode: AutoUpdateMode,
+        authority: ReleaseAuthority,
+        pre_sunset_anchor: Option<(
+            &PreSunsetAnchor,
+            &xcr_primitives::ChainDomain,
+            &xcr_consensus::QuorumCommittee,
+        )>,
+    ) -> Self {
         let mut updater = Self::unloaded(data_dir, local_address, mode, authority);
-        updater.load_release_authority_state();
+        updater.load_release_authority_state_with_anchor(pre_sunset_anchor);
         updater.reload_persisted_releases();
         updater.load_safeguard_state();
         updater
+    }
+
+    /// Opens the updater by verifying a persisted (possibly pruned) [`ReleaseAuthorityCheckpoint`]
+    /// against an on-chain finalized [`xcr_wire_protocol::p2p::SealHeader`] +
+    /// [`xcr_consensus::SealCertificate`] (`P-C05`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_sealed_checkpoint(
+        data_dir: PathBuf,
+        local_address: Address,
+        mode: AutoUpdateMode,
+        authority: ReleaseAuthority,
+        seal_header: &xcr_wire_protocol::p2p::SealHeader,
+        seal_cert: &xcr_consensus::SealCertificate,
+        chain_domain: &xcr_primitives::ChainDomain,
+        committee: &xcr_consensus::QuorumCommittee,
+    ) -> Result<Self, xcr_release::RotationRefused> {
+        let mut updater = Self::unloaded(data_dir, local_address, mode, authority);
+        updater.load_release_authority_state_with_anchor(None);
+        updater.reload_authority_chain_from_sealed_checkpoint(
+            seal_header,
+            seal_cert,
+            chain_domain,
+            committee,
+        )?;
+        updater.reload_persisted_releases();
+        updater.load_safeguard_state();
+        Ok(updater)
     }
 
     /// An updater holding nothing from `<data_dir>/releases` yet.
@@ -366,8 +439,10 @@ impl NodeSwarmUpdater {
                 ReleaseHandoverRules::PHASE2.window_epochs,
             ),
             prefer_work_tallies: false,
+            has_external_compact_tallies: false,
             compact_before_last_legacy: None,
             signals: ReleaseSignalTally::default(),
+            signer_active_signal: BTreeMap::new(),
             persisted_signal_counts: BTreeMap::new(),
             backed_since: BTreeMap::new(),
             last_custodian_activity_epoch: 0,
@@ -382,7 +457,7 @@ impl NodeSwarmUpdater {
             active_download: None,
             pending_preflight: None,
             chunk_serve_limiter: Mutex::new(ChunkServeRateLimiter::new()),
-            curl_program: "curl".into(),
+            curl_program: crate::https_fallback::default_curl_program(),
             https_pinned_ip_override: None,
             refuses_releases: false,
             safeguards: super::safeguards::Safeguards::new(),
@@ -480,6 +555,7 @@ impl NodeSwarmUpdater {
             return;
         };
         let epoch = self.current_authority_eval_epoch();
+        let rolled_back = self.rolled_back_builds();
         let mut valid_builds: BTreeMap<u64, (PathBuf, NodeReleaseManifest)> = BTreeMap::new();
         for entry in entries.flatten() {
             let dir = entry.path();
@@ -503,7 +579,7 @@ impl NodeSwarmUpdater {
                 continue;
             }
             let b = manifest.build_number;
-            if dir.join("rejected.txt").exists() {
+            if dir.join("rejected.txt").exists() || rolled_back.contains(&b) {
                 self.rejected_builds.insert(b);
                 prune_cached_binaries_in_dir(&dir);
                 continue;
@@ -521,8 +597,22 @@ impl NodeSwarmUpdater {
 
         // Only load binary bytes for the top `MAX_CACHED_BUILDS` (2) builds that actually have
         // verified binary files on disk, pruning older cached binaries immediately.
+        // Do NOT admit binaries into `staged_verified_exes` here — `load_safeguard_state` admits
+        // a binary only after verifying its persisted `--self-check` and `--constitution-report`
+        // evidence (`SC-CRIT-01`).
         let mut loaded_binary_builds = 0usize;
         for (b, (dir, manifest)) in valid_builds.into_iter().rev() {
+            let first_seen_path = dir.join(FIRST_SEEN_EPOCH_FILE);
+            let persisted_seen = if crate::binary_swap::ensure_not_symlink(&first_seen_path).is_ok()
+            {
+                fs::read_to_string(&first_seen_path)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+            } else {
+                None
+            };
+            self.first_seen_epoch
+                .insert(b, persisted_seen.unwrap_or(epoch));
             if loaded_binary_builds < MAX_CACHED_BUILDS {
                 let mut loaded_any = false;
                 for (&target, art) in &manifest.artifacts {
@@ -541,12 +631,6 @@ impl NodeSwarmUpdater {
                         }
                         self.seeded_binaries
                             .insert((b, target), SeededArtifact { bytes, tree });
-                        if self.mode != AutoUpdateMode::Off
-                            && Some(target) == PlatformTarget::current()
-                            && b > self.current_build
-                        {
-                            self.staged_verified_exes.insert(b, bin_path);
-                        }
                         loaded_any = true;
                     }
                 }
@@ -588,8 +672,9 @@ impl NodeSwarmUpdater {
     }
 
     /// Scalable 1B-node equivalent of [`Self::on_epoch_sealed`]: advances rollout health,
-    /// adopts ledger Phase-2 retirement if recorded, and records `tally` directly into
-    /// [`CompactSealedComputeWindow`] (`[S3-04]`).
+    /// adopts ledger Phase-2 retirement if recorded, populates active miner eligibility in
+    /// `compute_window` whenever `tally.author_works` is present, and records `tally` directly
+    /// into [`CompactSealedComputeWindow`] (`[S3-04]`, `C-C04`).
     pub fn on_epoch_sealed_with_tally(
         &mut self,
         tally: EpochReleaseWorkTally,
@@ -601,6 +686,129 @@ impl NodeSwarmUpdater {
         }
         self.adopt_ledger_handover(ledger_retired_at);
         self.record_sealed_epoch_work_tally(tally)
+    }
+
+    /// Single-call seal notification for live consensus nodes (`xcr-node/src/mesh_node/tick.rs`):
+    /// aggregates verified epoch seal shares via [`EpochReleaseWorkTally::with_author_works`],
+    /// populates active miner eligibility for off-chain `ReleaseBuildSignal` ingestion, merges
+    /// per-share `release_digest` + `extra_digest_work` + active off-chain miner signals without
+    /// double-counting, advances rollout health, and adopts `ledger_retired_at` (`C-C04`).
+    pub fn on_epoch_sealed_from_shares<I>(
+        &mut self,
+        epoch: u64,
+        shares: I,
+        extra_digest_work: &[(Hash32, u128)],
+        ledger_retired_at: Option<u64>,
+    ) -> bool
+    where
+        I: IntoIterator<Item = SealedShareWork>,
+    {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum AuthorEpochDigest {
+            Single(Hash32),
+            Equivocated,
+        }
+
+        let mut total_work = 0u128;
+        let mut by_author: BTreeMap<Address, u128> = BTreeMap::new();
+        let mut author_explicit_work: BTreeMap<Address, u128> = BTreeMap::new();
+        let mut author_unspecified_work: BTreeMap<Address, u128> = BTreeMap::new();
+        let mut author_digest: BTreeMap<Address, AuthorEpochDigest> = BTreeMap::new();
+        let mut by_digest: BTreeMap<Hash32, u128> = BTreeMap::new();
+        let mut has_explicit_digests = false;
+
+        for share in shares {
+            if share.weight == 0 {
+                continue;
+            }
+            let w = u128::from(share.weight);
+            total_work = total_work.saturating_add(w);
+            let author_entry = by_author.entry(share.author).or_default();
+            *author_entry = author_entry.saturating_add(w);
+
+            if let Some(digest) = share.release_digest
+                && digest != Hash32::ZERO
+            {
+                has_explicit_digests = true;
+                let explicit_entry = author_explicit_work.entry(share.author).or_default();
+                *explicit_entry = explicit_entry.saturating_add(w);
+                match author_digest.get(&share.author).copied() {
+                    None => {
+                        author_digest.insert(share.author, AuthorEpochDigest::Single(digest));
+                    }
+                    Some(AuthorEpochDigest::Single(prev)) if prev == digest => {}
+                    Some(_) => {
+                        // `RB2-L04`: Single miner signaled two distinct release digests in the
+                        // same epoch — disqualify its digest vote for this epoch so one miner can
+                        // NEVER count weight toward two distinct digests in the same epoch.
+                        author_digest.insert(share.author, AuthorEpochDigest::Equivocated);
+                    }
+                }
+            } else {
+                let unspec_entry = author_unspecified_work.entry(share.author).or_default();
+                *unspec_entry = unspec_entry.saturating_add(w);
+            }
+        }
+
+        for (&author, &author_total_w) in &by_author {
+            match author_digest.get(&author).copied() {
+                Some(AuthorEpochDigest::Equivocated) => {
+                    // Equivocating miner receives zero release-digest credit in this epoch.
+                }
+                Some(AuthorEpochDigest::Single(digest)) => {
+                    let mut credited = author_explicit_work.get(&author).copied().unwrap_or(0);
+                    // Only credit unspecified shares from the same author if their off-chain
+                    // signal agrees with their explicit share digest (never toward a 2nd digest).
+                    if let Some(&(_, offchain_hash)) = self.signer_active_signal.get(&author)
+                        && offchain_hash == digest
+                    {
+                        credited = credited.saturating_add(
+                            author_unspecified_work.get(&author).copied().unwrap_or(0),
+                        );
+                    }
+                    let entry = by_digest.entry(digest).or_default();
+                    *entry = entry.saturating_add(credited.min(author_total_w));
+                }
+                None => {
+                    if let Some(&(_, build_hash)) = self.signer_active_signal.get(&author)
+                        && build_hash != Hash32::ZERO
+                    {
+                        let entry = by_digest.entry(build_hash).or_default();
+                        *entry = entry.saturating_add(author_total_w);
+                    }
+                }
+            }
+        }
+
+        let mut allocated_total: u128 = by_digest
+            .values()
+            .copied()
+            .fold(0u128, u128::saturating_add);
+        for &(digest, work) in extra_digest_work {
+            if digest == Hash32::ZERO || work == 0 {
+                continue;
+            }
+            has_explicit_digests = true;
+            let current = by_digest.get(&digest).copied().unwrap_or(0);
+            let remaining = total_work.saturating_sub(allocated_total);
+            let additional = work.min(total_work).saturating_sub(current).min(remaining);
+            if additional > 0 {
+                by_digest.insert(digest, current.saturating_add(additional));
+                allocated_total = allocated_total.saturating_add(additional);
+            }
+        }
+
+        let author_works: Vec<(Address, u128)> = by_author.into_iter().collect();
+        let digests: Vec<(Hash32, u128)> = by_digest.into_iter().collect();
+        let tally =
+            EpochReleaseWorkTally::with_author_works(epoch, total_work, author_works, 0, digests);
+
+        self.note_seal_for_health();
+        for count in self.epochs_sealed_since_seen.values_mut() {
+            *count = count.saturating_add(1);
+        }
+        self.adopt_ledger_handover(ledger_retired_at);
+        self.record_sealed_epoch_work_tally_inner(tally, has_explicit_digests, false)
     }
 
     /// Verifies and records a signed `NodeReleaseManifest`. Returns `Ok(true)` the first time this
@@ -657,6 +865,10 @@ impl NodeSwarmUpdater {
             self.note_custodian_activity(active_epoch);
         }
         let build = manifest.build_number;
+        let rolled_back = self.rolled_back_builds().contains(&build);
+        if rolled_back {
+            self.rejected_builds.insert(build);
+        }
         let is_new = !self.manifests.contains_key(&build);
         if is_new {
             let dir = self.build_dir(build);
@@ -665,14 +877,18 @@ impl NodeSwarmUpdater {
                 &dir.join("manifest.txt"),
                 manifest.to_manifest_text().as_bytes(),
             );
+            let _ = crate::binary_swap::write_regular_file_atomically(
+                &dir.join(FIRST_SEEN_EPOCH_FILE),
+                active_epoch.to_string().as_bytes(),
+            );
             self.first_seen_epoch.insert(build, active_epoch);
             self.epochs_sealed_since_seen.insert(build, 0);
         }
         self.manifests.insert(build, manifest.clone());
 
         // Start a swarm download if this build is newer than ours, newer than any staged build,
-        // not already running background preflight, not rejected, and carries an artifact for our
-        // compile-time OS/CPU target!
+        // not already running background preflight, not rejected or rolled back, and carries an
+        // artifact for our compile-time OS/CPU target!
         let preflight_active_for_build = self
             .pending_preflight
             .as_ref()
@@ -681,6 +897,7 @@ impl NodeSwarmUpdater {
             && build > self.current_build
             && !self.staged_verified_exes.contains_key(&build)
             && !self.rejected_builds.contains(&build)
+            && !rolled_back
             && !preflight_active_for_build
             && let Some(my_target) = PlatformTarget::current()
             && manifest.artifacts.contains_key(&my_target)

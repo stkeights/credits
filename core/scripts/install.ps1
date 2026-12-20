@@ -1,4 +1,4 @@
-## ============================================================================================== ##
+﻿## ============================================================================================== ##
 ##                          ..::-----::..                                                         ##
 ##                    ..::--=============--::..                     CREDITS (XCR)                 ##
 ##              ..::--=========================--::..               ----------------------------- ##
@@ -83,6 +83,11 @@ $VerifierSha256 = ""
 
 # A tag, channel or file name is letters, digits, '.', '_' and '-' only.
 function Test-Plain([string]$Name) { return $Name -cmatch '^[A-Za-z0-9_][A-Za-z0-9._-]*$' }
+# True ONLY for canonical testnet release tags (^v[0-9]+\.[0-9]+\.[0-9]+-testnet([.-][0-9A-Za-z]+)?$).
+# Rejects loose substring spoofing such as `v1.0.0-not-testnet` (`SC-HIGH-01`).
+function Test-TestnetTag([string]$Name) {
+    return $Name -cmatch '^v[0-9]+\.[0-9]+\.[0-9]+-testnet([.-][0-9A-Za-z]+)?$'
+}
 # An immutable release tag matches ^v[0-9].* and is not a branch name.
 function Test-ImmutableTag([string]$Name) {
     return ($Name -cmatch '^v[0-9]') -and ($Name -cne "main") -and ($Name -cne "master") -and ($Name -cne "HEAD")
@@ -97,16 +102,47 @@ function Test-ReleaseUrlIsBranch {
     return ($Url -like "*/release-channels/*") -or ($Url -like "*refs/heads/main*") -or ($Url -like "*refs/heads/master*") -or ($Url -like "*refs/heads/HEAD*")
 }
 if (-not (Test-Plain $Channel)) { throw "XCR_CHANNEL '$Channel' is not a channel name" }
+$Channel = $Channel.ToLowerInvariant()
+if ($Channel -cne "testnet" -and $Channel -cne "mainnet") {
+    throw "XCR_CHANNEL '$Channel' must be 'testnet' or 'mainnet'"
+}
 if ($Tag -and -not (Test-Plain $Tag)) { throw "XCR_VERSION '$Tag' is not a tag" }
 
 function Get-Url([string]$Url, [string]$OutFile) {
     if ($Url.StartsWith("file://")) {
         Copy-Item -Force ([Uri]$Url).LocalPath $OutFile
-    } elseif ($Url.StartsWith("https://")) {
-        Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile $OutFile
-    } else {
-        throw "Refusing non-HTTPS download URL: $Url"
+        return
     }
+    $Current = $Url
+    for ($Hop = 0; $Hop -le 5; $Hop++) {
+        if (-not $Current.StartsWith("https://")) {
+            throw "Refusing non-HTTPS download URL: $Current"
+        }
+        $Req = [System.Net.HttpWebRequest]::Create($Current)
+        $Req.AllowAutoRedirect = $false
+        $Req.Timeout = 30000
+        $Req.ReadWriteTimeout = 30000
+        $Req.UserAgent = "Credits-Installer/1.0"
+        $Resp = $Req.GetResponse()
+        try {
+            $Code = [int]$Resp.StatusCode
+            if ($Code -ge 300 -and $Code -lt 400) {
+                $Loc = $Resp.Headers["Location"]
+                if (-not $Loc) { throw "Redirect from $Current missing Location header" }
+                $Current = ([Uri]::new([Uri]$Current, $Loc)).AbsoluteUri
+                continue
+            }
+            $InStream = $Resp.GetResponseStream()
+            try {
+                $OutStream = [System.IO.File]::Create($OutFile)
+                try { $InStream.CopyTo($OutStream) } finally { $OutStream.Dispose() }
+            } finally { $InStream.Dispose() }
+            return
+        } finally {
+            $Resp.Close()
+        }
+    }
+    throw "Too many HTTPS redirects fetching $Url"
 }
 function Get-Sha256([string]$Path) { return (Get-FileHash -Algorithm SHA256 -Path $Path).Hash.ToLowerInvariant() }
 function Get-ReleaseBase([string]$ReleaseTag) {
@@ -162,13 +198,13 @@ try {
         Write-Host "==> Downloading $Archive..."
         Get-Url "$(Get-ReleaseBase $ResolvedTag)/$Archive" $ArchivePath
         # Mainnet accepts a pinned launch key. A k-of-n policy, once pinned, does not.
-        $Mainnet = if ($Channel -eq "mainnet" -or $ResolvedTag -notlike "*testnet*") { @("--mainnet") } else { @() }
+        $Mainnet = if ($Channel -ceq "mainnet" -or -not (Test-TestnetTag $ResolvedTag)) { @("--mainnet") } else { @() }
         & $Verifier $Manifest --target $Target @Expect --archive $ArchivePath @Mainnet @Keys | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "$Archive doesn't match the signed manifest; nothing was installed." }
         # Non-testnet archives publish <archive>.hybrid-sig beside the archive. The signed manifest
         # above is what xcr-release-verify checks. When the detached file is there, the same verifier
         # and the same pinned keys must accept it. A missing file is not a pass on a sibling .sha256.
-        if ($Channel -eq "mainnet" -or $ResolvedTag -notlike "*testnet*") {
+        if ($Channel -ceq "mainnet" -or -not (Test-TestnetTag $ResolvedTag)) {
             $SigPath = "$ArchivePath.hybrid-sig"
             $GotSig = $false
             try {
@@ -199,7 +235,7 @@ try {
             throw "XCR_VERSION '$Tag' is a branch name. Release installs require an immutable tag matching ^v[0-9].* . Nothing was installed."
         }
         if ($Channel -eq "mainnet") { Stop-UnsignedMainnet "Channel mainnet" }
-        if ($Tag -and $Tag -notlike "*testnet*") { Stop-UnsignedMainnet "Updated version $Tag" }
+        if ($Tag -and -not (Test-TestnetTag $Tag)) { Stop-UnsignedMainnet "Updated version $Tag" }
         if ($Tag) {
             Assert-ImmutableTag $Tag "XCR_VERSION"
         } elseif ((-not $env:XCR_RELEASE_URL) -or (Test-ReleaseUrlIsBranch)) {
@@ -216,7 +252,7 @@ try {
             } catch {}
         }
         if (-not (Test-Plain $ResolvedTag)) { throw "Couldn't find an updated version to install; set XCR_VERSION to an immutable tag matching ^v[0-9].* ." }
-        if ($ResolvedTag -notlike "*testnet*") { Stop-UnsignedMainnet "Release $ResolvedTag" }
+        if (-not (Test-TestnetTag $ResolvedTag)) { Stop-UnsignedMainnet "Release $ResolvedTag" }
         Assert-ImmutableTag $ResolvedTag "Release"
         # Testnet only. A tag without "testnet" was refused above and is not checked with this file.
         $Archive     = "credits-$ResolvedTag-$Target.tar.gz"
@@ -236,9 +272,26 @@ try {
     $Stage = $Archive -replace '\.tar\.gz$', ''
 
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-    & tar.exe -xzf $ArchivePath -C $TmpDir
-    if (-not (Test-Path (Join-Path (Join-Path $TmpDir $Stage) "xcr-cli.exe"))) {
-        throw "$Archive has no $Stage\xcr-cli.exe; nothing was installed."
+    $TarEntries = & tar.exe -tzf $ArchivePath
+    if ($LASTEXITCODE -ne 0) { throw "Failed to inspect archive $Archive; nothing was installed." }
+    foreach ($Entry in $TarEntries) {
+        $Norm = $Entry.Replace('\', '/')
+        if ($Norm.StartsWith('/') -or $Norm -match '^[A-Za-z]:' -or $Norm -eq '..' -or $Norm.StartsWith('../') -or $Norm.EndsWith('/..') -or $Norm.Contains('/../')) {
+            throw "$Archive contains unsafe path entry '$Entry'; nothing was installed."
+        }
+    }
+    $TarVerbose = & tar.exe -tvzf $ArchivePath
+    if ($LASTEXITCODE -ne 0) { throw "Failed to verify archive entries of $Archive; nothing was installed." }
+    foreach ($Line in $TarVerbose) {
+        if ($Line -match '^[lh]') {
+            throw "$Archive contains symlink or hardlink entry; nothing was installed."
+        }
+    }
+    & tar.exe -xzf $ArchivePath -C $TmpDir "$Stage/xcr-cli.exe"
+    if ($LASTEXITCODE -ne 0) { throw "Failed to extract $Archive; nothing was installed." }
+    $ExtractedBin = Join-Path (Join-Path $TmpDir $Stage) "xcr-cli.exe"
+    if (-not (Test-Path -LiteralPath $ExtractedBin) -or ((Get-Item -LiteralPath $ExtractedBin).Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+        throw "$Archive has no regular $Stage\xcr-cli.exe; nothing was installed."
     }
     foreach ($bin in @("xcr-cli.exe")) {
         $SrcBin = Join-Path (Join-Path $TmpDir $Stage) $bin

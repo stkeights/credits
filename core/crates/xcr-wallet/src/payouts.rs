@@ -37,7 +37,6 @@
 use crate::wallet_file::WalletFile;
 use std::io;
 use std::net::SocketAddr;
-use std::time::Duration;
 
 use crate::node_rpc::PersistentRpcChannel;
 use crate::node_rpc::rpc_call;
@@ -52,7 +51,7 @@ use xcr_sdk::{EncryptedActivityLog, PaymentRequestUri, parse_decimal_xcr};
 
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
 use crate::stealth::cli_stealth_address;
-use crate::transfers::resolve_recipient_destination;
+use crate::transfers::resolve_recipient_destination_for_seed;
 use crate::wallet_file::{cli_sidecar_path, load_wallet_seed_with_role_zeroizing};
 
 /// Splits a single multi-payout leg `dest:amount_xcr[:memo]` without breaking on the scheme colon
@@ -112,8 +111,10 @@ pub fn cli_send_multi_payout(
     }
 
     let (master, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
-    let mut kp = xcr_sdk::account_keypair(master.as_bytes());
-    let from = kp.address();
+    let (from, mut kp, _) = crate::key_change::active_account_for_wallet(
+        (!role.is_decoy()).then_some(wallet_path.path()),
+        master.as_bytes(),
+    );
 
     let NodeRpcResponse::AccountInfo {
         found: true,
@@ -156,7 +157,12 @@ pub fn cli_send_multi_payout(
     let targets = legs
         .iter()
         .map(|(dest, amt, note)| {
-            let (meta, _, _) = resolve_recipient_destination(sidecar_wallet, dest, node_addr)?;
+            let (meta, _, _) = resolve_recipient_destination_for_seed(
+                master.as_bytes(),
+                sidecar_wallet,
+                dest,
+                node_addr,
+            )?;
             Ok((dest.clone(), meta, *amt, note.clone()))
         })
         .collect::<io::Result<Vec<_>>>()?;
@@ -179,12 +185,12 @@ pub fn cli_send_multi_payout(
     }
 
     // Prove all N `672B` Bulletproofs in parallel across CPU cores!
-    let proved: Vec<_> = std::thread::scope(|s| {
+    let proved: Vec<_> = std::thread::scope(|s| -> io::Result<Vec<_>> {
         let mut handles = Vec::with_capacity(targets.len());
         for (idx, (dest, meta, amt, note)) in targets.into_iter().enumerate() {
             let seq_nonce = base_nonce + idx as u64;
             let m_copy = xcr_sdk::ZeroizingSeed::new(*master.as_bytes());
-            handles.push(s.spawn(move || {
+            handles.push(s.spawn(move || -> io::Result<_> {
                 // Same domain as a batch output. Fresh OS entropy so a replacement at this
                 // account nonce is not the same ephemeral. The recipient scans `ephemeral_pub`.
                 let mut os_ent = os_random_32();
@@ -202,8 +208,12 @@ pub fn cli_send_multi_payout(
                 // Recipients were parsed (and their ML-KEM keys checked) above.
                 let derived = derive_stealth_output_with_memo_key(&meta, &eph_seed);
                 zeroize_bytes(&mut eph_seed);
-                let (stealth_out, mut stealth_tweak, mut memo_key) =
-                    derived.expect("validated recipient meta-address");
+                let (stealth_out, mut stealth_tweak, mut memo_key) = derived.ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "recipient stealth address has an invalid key",
+                    )
+                })?;
                 zeroize_bytes(&mut stealth_tweak);
                 // From the per-output memo key, never from the published `stealth_tweak` (XCR-07).
                 let gamma = Scalar::hash_from_parts(
@@ -212,11 +222,15 @@ pub fn cli_send_multi_payout(
                 );
                 let mut bp_seed =
                     domain_hash("XCR.CLI.BP_SEED.V2", &[&memo_key, &seq_nonce.to_le_bytes()]).0;
-                let (vc, bp) = BulletproofRange64::prove(amt, gamma, 64, &bp_seed).unwrap();
+                let bp_res = BulletproofRange64::prove(amt, gamma, 64, &bp_seed);
                 zeroize_bytes(&mut bp_seed);
+                let (vc, bp) = bp_res.ok_or_else(|| {
+                    zeroize_bytes(&mut memo_key);
+                    io::Error::other("Bulletproof prove failed")
+                })?;
                 let enc_memo = seal_stealth_memo(&memo_key, &note);
                 zeroize_bytes(&mut memo_key);
-                (
+                Ok((
                     dest,
                     amt,
                     note,
@@ -225,12 +239,25 @@ pub fn cli_send_multi_payout(
                     vc.to_bytes(),
                     bp.to_bytes(),
                     enc_memo,
-                )
+                ))
             }));
         }
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
+        let mut out = Vec::with_capacity(handles.len());
+        for h in handles {
+            let item = h
+                .join()
+                .map_err(|_| io::Error::other("parallel Bulletproof worker panicked"))??;
+            out.push(item);
+        }
+        Ok(out)
+    })?;
 
+    let outbox_path = crate::wallet_file::cli_sidecar_path_for_role(
+        wallet_path.path(),
+        master.as_bytes(),
+        role,
+        "stealthoutbox",
+    );
     let mut ch = PersistentRpcChannel::connect(node_addr)?;
     let mut receipts = Vec::with_capacity(proved.len());
     for (dest, amt, note, seq_nonce, stealth_out, vc_bytes, bp_bytes, enc_memo) in proved {
@@ -245,7 +272,30 @@ pub fn cli_send_multi_payout(
             commitment: commitment_hash,
             innocence_nullifier: None,
         };
-        let (tx_id, sig_bytes) = xcr_sdk::sign_fast_transfer(&crate::cli_chain(), &mut kp, &kind);
+        let (tx_id, sig_bytes) =
+            xcr_sdk::sign_fast_transfer_agile(&crate::cli_chain(), &mut kp, &kind).map_err(
+                |e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("agile FastTransfer signing failed: {e:?}"),
+                    )
+                },
+            )?;
+        let output_bytes = stealth_out.to_bytes();
+
+        // Durably journal the pending `AnnounceStealthOutputV3` BEFORE submitting
+        // `SubmitBulletproofFastPay` so no payout leg can ever strand stealth funds on crash!
+        crate::stealth_sync_engine::record_pending_stealth_announcement(
+            &outbox_path,
+            master.as_bytes(),
+            crate::stealth_sync_engine::PendingStealthAnnouncement {
+                tx_id,
+                one_time_address: stealth_out.one_time_address,
+                output_bytes: output_bytes.clone(),
+                encrypted_memo: enc_memo.clone(),
+            },
+        )?;
+
         let resp = ch.call(
             &NodeRpcRequest::SubmitBulletproofFastPay {
                 tx: Transaction::new(tx_id, kind, sig_bytes),
@@ -261,13 +311,6 @@ pub fn cli_send_multi_payout(
                 finality_latency_ms,
                 ..
             } => {
-                let _ = ch.call(
-                    &NodeRpcRequest::AnnounceStealthOutputV3 {
-                        output_bytes: stealth_out.to_bytes(),
-                        encrypted_memo: enc_memo,
-                    },
-                    Duration::from_millis(2_500),
-                );
                 if !role.is_decoy() {
                     EncryptedActivityLog::append_and_persist(
                         &cli_sidecar_path(wallet_path, "history"),
@@ -282,9 +325,28 @@ pub fn cli_send_multi_payout(
                     master.as_bytes(),
                     &crate::recipient_shield::ShieldTo::text(&dest),
                 );
+                // NEVER drop `AnnounceStealthOutputV3` failures silently: retry with explicit
+                // `AckStealthAnnounce` confirmation and leave journaled on disk if retries fail!
+                crate::transfers::announce_stealth_output_with_retry(
+                    node_addr,
+                    output_bytes,
+                    enc_memo,
+                    tx_id,
+                    stealth_out.one_time_address,
+                )?;
+                let _ = crate::stealth_sync_engine::remove_pending_stealth_announcement(
+                    &outbox_path,
+                    master.as_bytes(),
+                    &stealth_out.one_time_address,
+                );
                 receipts.push((dest, amt, tx_id, finality_latency_ms));
             }
             NodeRpcResponse::FastPayReceipt { message, .. } => {
+                let _ = crate::stealth_sync_engine::remove_pending_stealth_announcement(
+                    &outbox_path,
+                    master.as_bytes(),
+                    &stealth_out.one_time_address,
+                );
                 return Err(io::Error::other(format!(
                     "batch leg `{dest}` rejected: {message}"
                 )));
@@ -330,4 +392,118 @@ pub fn cli_split_bill_invoices(
         out.push((idx, amt, uri));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+    use xcr_p2p::{ChannelTag, DatagramEndpoint};
+
+    #[test]
+    fn multi_payout_journals_stealth_announcement_before_submit_and_never_drops_announce_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_payout_journal_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wallet = WalletFile::new(dir.join("sender.wallet"));
+        crate::save_wallet_seed(&wallet, &xcr_sdk::new_master_seed()).unwrap();
+        let recipient_uri = xcr_sdk::stealth_keypair(&[0x55; 32])
+            .meta_address()
+            .to_uri();
+
+        let mut ep = DatagramEndpoint::bind_loopback(0xc781, Duration::from_millis(100)).unwrap();
+        let node_addr = ep.local_addr();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let allow_announce = Arc::new(AtomicBool::new(false));
+        let allow_bg = Arc::clone(&allow_announce);
+        let saw_announce = Arc::new(AtomicUsize::new(0));
+        let saw_bg = Arc::clone(&saw_announce);
+        let srv = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((src, pkt)) = ep.recv_packet() else {
+                    continue;
+                };
+                let Some(req) = NodeRpcRequest::decode(&pkt.frame.payload) else {
+                    continue;
+                };
+                let resp = match req {
+                    NodeRpcRequest::GetAccount { .. } => NodeRpcResponse::AccountInfo {
+                        found: true,
+                        balance: Amount::from_credits(100).unwrap(),
+                        nonce: 0,
+                        daily_limit: Amount::from_credits(1_000).unwrap(),
+                    },
+                    NodeRpcRequest::SubmitBulletproofFastPay { tx, .. } => {
+                        NodeRpcResponse::FastPayReceipt {
+                            accepted: true,
+                            tx_id: tx.id,
+                            finality_latency_ms: 25,
+                            fee_worker: Amount::ZERO,
+                            fee_burned: Amount::ZERO,
+                            new_state_root: Hash32::ZERO,
+                            message: "accepted".into(),
+                        }
+                    }
+                    NodeRpcRequest::AnnounceStealthOutputV3 { .. } => {
+                        if allow_bg.load(Ordering::Relaxed) {
+                            saw_bg.fetch_add(1, Ordering::Relaxed);
+                            NodeRpcResponse::AckStealthAnnounce
+                        } else {
+                            NodeRpcResponse::Error("transient relay overload".into())
+                        }
+                    }
+                    other => panic!("unexpected RPC: {other:?}"),
+                };
+                let _ = ep.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+            }
+        });
+
+        // 1. Payout with failing `AnnounceStealthOutputV3` MUST return Err (NOT silently drop!)
+        //    AND leave the pending announcement durably journaled on disk in `.stealthoutbox`!
+        let spec = format!("{recipient_uri}:1.50:Payroll");
+        let err = cli_send_multi_payout(&wallet, &spec, node_addr).unwrap_err();
+        assert!(
+            err.to_string().contains("AnnounceStealthOutputV3 failed"),
+            "expected explicit announce error, got: {err}"
+        );
+        let outbox = cli_sidecar_path(&wallet, "stealthoutbox");
+        let seed = crate::load_wallet_seed_zeroizing(&wallet).unwrap();
+        let pending = crate::stealth_sync_engine::load_pending_stealth_announcements(
+            &outbox,
+            seed.as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            pending.len(),
+            1,
+            "failed announcement MUST remain durably journaled for replay"
+        );
+
+        // 2. Once node recovers, `cli_replay_pending_stealth_announcements` confirms and prunes it!
+        allow_announce.store(true, Ordering::Relaxed);
+        let replayed =
+            crate::transfers::cli_replay_pending_stealth_announcements(&wallet, node_addr).unwrap();
+        assert_eq!(replayed, 1);
+        assert_eq!(saw_announce.load(Ordering::Relaxed), 1);
+        assert!(
+            crate::stealth_sync_engine::load_pending_stealth_announcements(
+                &outbox,
+                seed.as_bytes()
+            )
+            .unwrap()
+            .is_empty(),
+            "confirmed announcement must be pruned from outbox"
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

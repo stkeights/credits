@@ -65,7 +65,7 @@ fn sha256_hex(data: &[u8]) -> String {
     xcr_codec::hex::hex_encode(&xcr_crypto::sha256(data))
 }
 
-/// A tiny PE32+ file as `contrib/repro` leaves a built `.exe`: zero checksum, no signature.
+/// A tiny valid PE32+ file as `contrib/repro` leaves a built `.exe`: zero checksum, no signature.
 fn built_exe(fill: u8) -> Vec<u8> {
     let mut b = vec![fill; 0x400];
     b[..64].fill(0);
@@ -73,22 +73,46 @@ fn built_exe(fill: u8) -> Vec<u8> {
     b[60..64].copy_from_slice(&0x80u32.to_le_bytes());
     b[0x80..0x200].fill(0);
     b[0x80..0x84].copy_from_slice(b"PE\0\0");
+    let opt_size: u16 = 112 + 16 * 8;
+    b[0x80 + 6..0x80 + 8].copy_from_slice(&1u16.to_le_bytes());
+    b[0x80 + 20..0x80 + 22].copy_from_slice(&opt_size.to_le_bytes());
     let opt = 0x80 + 24;
     b[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+    b[opt + 60..opt + 64].copy_from_slice(&0x200u32.to_le_bytes());
     b[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
+    let sec = opt + usize::from(opt_size);
+    b[sec..sec + 5].copy_from_slice(b".text");
+    b[sec + 16..sec + 20].copy_from_slice(&0x200u32.to_le_bytes());
+    b[sec + 20..sec + 24].copy_from_slice(&0x200u32.to_le_bytes());
     b
 }
 
-/// What Authenticode signing does to it.
+/// What Authenticode signing does to it: updates checksum and appends a valid 8-byte-aligned
+/// `WIN_CERTIFICATE` PKCS#7 DER `SEQUENCE` table.
 fn signed(exe: &[u8]) -> Vec<u8> {
     let mut b = exe.to_vec();
     let opt = 0x80 + 24;
     b[opt + 64..opt + 68].copy_from_slice(&0xBEEFu32.to_le_bytes());
     let offset = b.len() as u32;
-    b.extend_from_slice(&[0x5A; 999]);
+    let body_len: usize = 988;
+    let mut der = vec![
+        0x30u8,
+        0x82,
+        ((body_len >> 8) & 0xff) as u8,
+        (body_len & 0xff) as u8,
+    ];
+    der.resize(der.len() + body_len, 0x5A);
+    let dw_length = (8 + der.len()) as u32;
+    let mut cert = Vec::new();
+    cert.extend_from_slice(&dw_length.to_le_bytes());
+    cert.extend_from_slice(&0x0200u16.to_le_bytes());
+    cert.extend_from_slice(&0x0002u16.to_le_bytes());
+    cert.extend_from_slice(&der);
+    cert.resize(cert.len().next_multiple_of(8), 0);
+    b.extend_from_slice(&cert);
     let entry = opt + 112 + 4 * 8;
     b[entry..entry + 4].copy_from_slice(&offset.to_le_bytes());
-    b[entry + 4..entry + 8].copy_from_slice(&999u32.to_le_bytes());
+    b[entry + 4..entry + 8].copy_from_slice(&(cert.len() as u32).to_le_bytes());
     b
 }
 

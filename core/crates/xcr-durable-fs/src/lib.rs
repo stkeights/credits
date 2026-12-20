@@ -105,8 +105,7 @@ fn random_tmp_suffix() -> String {
 ///   (`0x10000` is `O_DIRECT` on ARM/ARM64; `0x100000` is `__O_SYNC` on PowerPC).
 /// - `x86`, `x86_64`, `riscv32`, `riscv64`, `s390x`, `mips`, `mips64`, `sparc`, `sparc64`,
 ///   `loongarch64`: `0o400000` = `0x20000`.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn linux_o_nofollow_for_arch(arch: &str) -> Option<i32> {
+pub fn linux_o_nofollow_for_arch(arch: &str) -> Option<i32> {
     match arch {
         "arm" | "aarch64" | "powerpc" | "powerpc64" | "m68k" => Some(0x8000),
         "x86" | "x86_64" | "riscv32" | "riscv64" | "s390x" | "mips" | "mips64" | "sparc"
@@ -118,7 +117,7 @@ pub(crate) fn linux_o_nofollow_for_arch(arch: &str) -> Option<i32> {
 /// Platform `O_NOFOLLOW` flag for `OpenOptionsExt::custom_flags` on Unix (`M-3`, `WAL Audit C-3`),
 /// avoiding any TOCTOU window between `symlink_metadata` and `open` without adding external crates.
 #[cfg(unix)]
-const fn unix_o_nofollow() -> Option<i32> {
+pub const fn unix_o_nofollow() -> Option<i32> {
     #[cfg(any(
         target_os = "macos",
         target_os = "ios",
@@ -144,23 +143,27 @@ const fn unix_o_nofollow() -> Option<i32> {
         // Linux `arch/{arm,arm64,powerpc,m68k}/include/uapi/asm/fcntl.h`: `#define O_NOFOLLOW 0100000` (octal).
         Some(0x8000)
     }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(
-            target_arch = "x86",
-            target_arch = "x86_64",
-            target_arch = "riscv32",
-            target_arch = "riscv64",
-            target_arch = "s390x",
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_arch = "sparc",
-            target_arch = "sparc64",
-            target_arch = "loongarch64"
+    #[cfg(any(
+        target_os = "illumos",
+        target_os = "solaris",
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "riscv32",
+                target_arch = "riscv64",
+                target_arch = "s390x",
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "sparc",
+                target_arch = "sparc64",
+                target_arch = "loongarch64"
+            )
         )
     ))]
     {
-        // Linux `uapi/asm-generic/fcntl.h` & `arch/{mips,sparc}`: `#define O_NOFOLLOW 00400000` (octal).
+        // Linux `uapi/asm-generic/fcntl.h` & `arch/{mips,sparc}`, and illumos/Solaris: `#define O_NOFOLLOW 0x20000`.
         Some(0x20000)
     }
     #[cfg(not(any(
@@ -170,6 +173,8 @@ const fn unix_o_nofollow() -> Option<i32> {
         target_os = "openbsd",
         target_os = "netbsd",
         target_os = "dragonfly",
+        target_os = "illumos",
+        target_os = "solaris",
         all(
             any(target_os = "linux", target_os = "android"),
             any(
@@ -197,6 +202,10 @@ const fn unix_o_nofollow() -> Option<i32> {
 }
 
 #[cfg(windows)]
+const WIN_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+#[cfg(windows)]
+const WIN_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+#[cfg(windows)]
 const WIN_FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 #[cfg(windows)]
 const WIN_FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
@@ -207,44 +216,149 @@ const WIN_FILE_GENERIC_READ: u32 = 0x0012_0089;
 #[cfg(windows)]
 const WIN_FILE_GENERIC_WRITE: u32 = 0x0012_0116;
 
-/// Writes `bytes` to `path` (created, or truncated if it exists) and `fsync`s it before
-/// returning, so a rename that follows never publishes a file whose contents are not yet on
-/// disk. Refuses to follow an existing symbolic link at `path`.
-pub fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
     {
+        use std::os::windows::fs::MetadataExt;
+        if (meta.file_attributes() & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn ensure_opened_regular_file(file: &fs::File, context: &str) -> io::Result<()> {
+    let meta = file.metadata()?;
+    if is_symlink_or_reparse(&meta) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "refusing to write through symbolic link",
+            format!("{context} opened handle is a symbolic link or reparse point"),
+        ));
+    }
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{context} opened handle is not a regular file"),
+        ));
+    }
+    Ok(())
+}
+
+/// Strictly `fsync`s (`File::sync_all`) an open file handle to stable media without swallowing any
+/// OS error.
+pub fn sync_file_strict(file: &fs::File) -> io::Result<()> {
+    file.sync_all()
+}
+
+/// Strictly `fsync`s the regular file at `path` without following symbolic links, rejecting
+/// symlinks and non-regular files and propagating every OS flush error.
+pub fn sync_path_strict(path: &Path) -> io::Result<()> {
+    let seen = fs::symlink_metadata(path)?;
+    if is_symlink_or_reparse(&seen) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to sync through symbolic link",
+        ));
+    }
+    if !seen.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "sync_path_strict path is not a regular file",
         ));
     }
     let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
-    if let Some(nofollow) = unix_o_nofollow() {
+    {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(nofollow);
+        opts.read(true);
+        if let Some(nofollow) = unix_o_nofollow() {
+            opts.custom_flags(nofollow);
+        }
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        opts.custom_flags(WIN_FILE_FLAG_WRITE_THROUGH);
+        // `FlushFileBuffers` on Windows requires write access on regular file handles.
+        opts.write(true)
+            .share_mode(WIN_FILE_SHARE_ALL)
+            .custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT | WIN_FILE_FLAG_WRITE_THROUGH);
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        opts.read(true);
+    }
+    let f = opts.open(path)?;
+    ensure_opened_regular_file(&f, "sync_path_strict")?;
+    sync_file_strict(&f)
+}
+
+/// Writes `bytes` to `path` (created, or truncated if it exists) and `fsync`s it before
+/// returning, so a rename that follows never publishes a file whose contents are not yet on
+/// disk. Refuses to follow an existing symbolic link or reparse point at `path` (verified both
+/// before and after opening the handle, before truncating or writing), and creates new files with
+/// mode `0600` on Unix so there is no default-umask exposure window.
+pub fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refusing to write through symbolic link",
+                ));
+            }
+            if meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::IsADirectory,
+                    "cannot write to a directory",
+                ));
+            }
+            if !meta.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "write_synced path is not a regular file",
+                ));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut opts = OpenOptions::new();
+    // Open without `truncate(true)` so a TOCTOU-swapped reparse point or non-regular file is
+    // rejected post-open before any length change or write occurs.
+    opts.write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        if let Some(nofollow) = unix_o_nofollow() {
+            opts.custom_flags(nofollow);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT | WIN_FILE_FLAG_WRITE_THROUGH);
     }
     let mut f = opts.open(path)?;
+    ensure_opened_regular_file(&f, "write_synced")?;
+    f.set_len(0)?;
     f.write_all(bytes)?;
-    f.sync_all()
+    sync_file_strict(&f)
 }
 
 /// Appends `bytes` to `path` (creating it if absent) with write-through + `sync_all()` durability
-/// (and `sync_parent_dir` when newly created), refusing symbolic links (`[HIGH-4]`).
+/// (and `sync_parent_dir` when newly created), refusing symbolic links, reparse points, and
+/// non-regular files both before and after opening (`[HIGH-4]`, `RB1-HIGH-02`).
 ///
 /// Designed for append-only crash-safety journals (such as anti-equivocation vote logs) where
 /// directory-rename metadata is avoided per write.
 pub fn append_synced_write_through(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let existed = match fs::symlink_metadata(path) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() {
+            if is_symlink_or_reparse(&meta) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "refusing to append through symbolic link",
@@ -256,6 +370,12 @@ pub fn append_synced_write_through(path: &Path, bytes: &[u8]) -> io::Result<()> 
                     "cannot append to a directory",
                 ));
             }
+            if !meta.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "append_synced_write_through path is not a regular file",
+                ));
+            }
             true
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => false,
@@ -264,23 +384,96 @@ pub fn append_synced_write_through(path: &Path, bytes: &[u8]) -> io::Result<()> 
     let mut opts = OpenOptions::new();
     opts.append(true).create(true);
     #[cfg(unix)]
-    if let Some(nofollow) = unix_o_nofollow() {
+    {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(nofollow);
+        opts.mode(0o600);
+        if let Some(nofollow) = unix_o_nofollow() {
+            opts.custom_flags(nofollow);
+        }
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        opts.custom_flags(WIN_FILE_FLAG_WRITE_THROUGH);
+        opts.custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT | WIN_FILE_FLAG_WRITE_THROUGH);
     }
     let mut f = opts.open(path)?;
+    ensure_opened_regular_file(&f, "append_synced_write_through")?;
     f.write_all(bytes)?;
-    f.sync_all()?;
+    sync_file_strict(&f)?;
     drop(f);
     if !existed {
         sync_parent_dir(path)?;
     }
     Ok(())
+}
+
+#[cfg(windows)]
+const WIN_ERROR_ACCESS_DENIED: i32 = 5;
+#[cfg(windows)]
+const WIN_ERROR_SHARING_VIOLATION: i32 = 32;
+#[cfg(windows)]
+const WIN_ERROR_ALREADY_EXISTS: i32 = 183;
+
+/// Flushes a regular source file to stable media *before* renaming it over a destination so a
+/// power cut immediately after the rename cannot expose unflushed extents (`[HIGH-4]`).
+///
+/// Directories and symbolic links are left untouched (`rename_durably` is also used to move
+/// directories aside). On Windows, opening a read-only or currently-mapped file (such as an
+/// already-committed running image) with write access may fail at open time; any actual flush
+/// error on an opened handle is strictly propagated.
+fn sync_source_before_rename(from: &Path, from_meta: &fs::Metadata) -> io::Result<()> {
+    if !from_meta.is_file() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        if let Some(nofollow) = unix_o_nofollow() {
+            opts.custom_flags(nofollow);
+        }
+        match opts.open(from) {
+            Ok(f) => {
+                if f.metadata()?.is_file() {
+                    sync_file_strict(&f)?;
+                }
+                Ok(())
+            }
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        match OpenOptions::new()
+            .write(true)
+            .share_mode(WIN_FILE_SHARE_ALL)
+            .custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT | WIN_FILE_FLAG_WRITE_THROUGH)
+            .open(from)
+        {
+            Ok(f) => {
+                if f.metadata()?.is_file() {
+                    sync_file_strict(&f)?;
+                }
+                Ok(())
+            }
+            Err(e)
+                if (e.kind() == io::ErrorKind::PermissionDenied
+                    && from_meta.permissions().readonly())
+                    || e.raw_os_error() == Some(WIN_ERROR_SHARING_VIOLATION) =>
+            {
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = from;
+        Ok(())
+    }
 }
 
 /// On Windows, reopens a regular file at `path` after a rename and calls `sync_all()`
@@ -296,31 +489,300 @@ fn sync_renamed_target_windows(path: &Path) -> io::Result<()> {
     match OpenOptions::new()
         .write(true)
         .share_mode(WIN_FILE_SHARE_ALL)
-        .custom_flags(WIN_FILE_FLAG_WRITE_THROUGH)
+        .custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT | WIN_FILE_FLAG_WRITE_THROUGH)
         .open(path)
     {
-        Ok(f) => f.sync_all(),
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied && meta.permissions().readonly() => {
-            // Read-only destination cannot be opened for write; fall back to parent dir sync.
+        Ok(f) => {
+            if f.metadata()?.is_file() {
+                sync_file_strict(&f)?;
+            }
+            Ok(())
+        }
+        Err(e)
+            if (e.kind() == io::ErrorKind::PermissionDenied && meta.permissions().readonly())
+                || e.raw_os_error() == Some(WIN_ERROR_SHARING_VIOLATION) =>
+        {
+            // Read-only or externally mapped destination cannot be opened for write; fall back
+            // to parent directory sync.
             Ok(())
         }
         Err(e) => Err(e),
     }
 }
 
-/// Renames `from` over `to`, then makes the rename itself durable by flushing the renamed target
-/// file's NTFS metadata transaction on Windows and `fsync`ing the folder that holds `to`
-/// ([`sync_parent_dir`]).
+#[cfg(windows)]
+const WIN_RENAME_RETRY_BACKOFF_MS: &[u64] = &[5, 10, 20, 40];
+
+#[cfg(windows)]
+fn is_windows_transient_rename_lock(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(WIN_ERROR_ACCESS_DENIED | WIN_ERROR_SHARING_VIOLATION)
+    ) || err.kind() == io::ErrorKind::PermissionDenied
+}
+
+#[cfg(windows)]
+fn is_windows_replaceable_rename_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
+    ) || matches!(
+        err.raw_os_error(),
+        Some(WIN_ERROR_ACCESS_DENIED | WIN_ERROR_SHARING_VIOLATION | WIN_ERROR_ALREADY_EXISTS)
+    )
+}
+
+/// Allocates an unpredictable `.{base}.aside.<32-hex>` sibling path next to `dest`, matching
+/// `xcr-self-update`'s stale-aside sweep prefix so a moved-aside running Windows executable is
+/// cleaned automatically on next startup if it cannot be unlinked immediately.
+#[cfg(windows)]
+fn unique_sibling_aside_path(dest: &Path) -> io::Result<PathBuf> {
+    let parent = parent_dir_or_dot(dest);
+    let mut prefix = std::ffi::OsString::from(".");
+    if let Some(base) = dest.file_name() {
+        prefix.push(base);
+    } else {
+        prefix.push("file");
+    }
+    prefix.push(".aside.");
+    for _ in 0..16 {
+        let mut name = prefix.clone();
+        name.push(random_tmp_suffix());
+        let candidate = parent.join(name);
+        match fs::symlink_metadata(&candidate) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(candidate),
+            Ok(_) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to allocate unique aside sibling path after 16 attempts",
+    ))
+}
+
+/// Windows move-aside helper used exclusively by [`rename_running_executable_durably`] when direct
+/// `fs::rename(from, to)` cannot overwrite a currently-running executable holding an active
+/// `SEC_IMAGE` mapping (or on a volume returning `ERROR_ALREADY_EXISTS`). Moves `to` to a unique
+/// `.{base}.aside.<hex>` sibling, moves `from` into `to`, and restores `aside -> to` if placing
+/// `from` fails.
+#[cfg(windows)]
+fn rename_via_aside_windows(from: &Path, to: &Path) -> io::Result<PathBuf> {
+    let aside = unique_sibling_aside_path(to)?;
+    fs::rename(to, &aside)?;
+    if let Err(place_err) = fs::rename(from, to) {
+        if let Err(restore_err) = fs::rename(&aside, to) {
+            return Err(io::Error::new(
+                place_err.kind(),
+                format!(
+                    "failed to replace {} ({place_err}) and failed to restore moved-aside destination {}: {restore_err}",
+                    to.display(),
+                    aside.display()
+                ),
+            ));
+        }
+        return Err(place_err);
+    }
+    Ok(aside)
+}
+
+fn parent_dir_or_dot(path: &Path) -> &Path {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    }
+}
+
+/// Atomically renames `from` over `to`, then makes the rename itself durable by flushing `from`
+/// before the swap, flushing the renamed target file's NTFS metadata transaction on Windows, and
+/// `fsync`ing the folder that holds `to` ([`sync_parent_dir`], plus `from`'s folder on
+/// cross-directory moves).
 ///
-/// `from` must already be `fsync`ed (see [`write_synced`]); this function makes the rename and
-/// folder entry durable. If the rename fails, nothing has changed. If it succeeds but durability
-/// flushing fails, the error is returned even though the new file is already in place, so the
-/// caller learns that it may not survive a power cut.
+/// `from` should already be `fsync`ed (see [`write_synced`] and [`sync_file_strict`]); if `from`
+/// is a regular file, this function additionally flushes `from` before moving it so unflushed
+/// extents are never published. On Windows, if `to` exists as a read-only regular file, its
+/// `readonly` attribute is cleared before atomic replacement and restored if the rename fails —
+/// `to` is never deleted or moved aside before replacement. Transient `ERROR_SHARING_VIOLATION` /
+/// `ERROR_ACCESS_DENIED` errors are retried briefly with short backoff before failing closed while
+/// leaving `to` intact (`RB1-HIGH-02`).
+///
+/// For replacing a currently-running Windows executable image (`SEC_IMAGE`), use
+/// [`rename_running_executable_durably`] explicitly instead.
 pub fn rename_durably(from: &Path, to: &Path) -> io::Result<()> {
-    fs::rename(from, to)?;
+    let to_meta = match fs::symlink_metadata(to) {
+        Ok(meta) => {
+            if meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::IsADirectory,
+                    "cannot replace a directory with a file",
+                ));
+            }
+            Some(meta)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+
+    // Inspect and flush `from` BEFORE mutating `to` (e.g. clearing Windows `readonly`) so a
+    // missing or inaccessible source never alters an existing destination.
+    let from_meta = fs::symlink_metadata(from)?;
+    sync_source_before_rename(from, &from_meta)?;
+
+    let cross_dir = parent_dir_or_dot(from) != parent_dir_or_dot(to);
+
     #[cfg(windows)]
-    sync_renamed_target_windows(to)?;
-    sync_parent_dir(to)
+    {
+        let mut cleared_readonly = false;
+        if let Some(ref meta) = to_meta
+            && meta.is_file()
+        {
+            let mut perms = meta.permissions();
+            if perms.readonly() {
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                fs::set_permissions(to, perms)?;
+                cleared_readonly = true;
+            }
+        }
+        let restore_readonly = |cleared: bool| {
+            if cleared && let Ok(meta) = fs::symlink_metadata(to) {
+                let mut perms = meta.permissions();
+                perms.set_readonly(true);
+                let _ = fs::set_permissions(to, perms);
+            }
+        };
+
+        let mut rename_res = fs::rename(from, to);
+        if let Err(ref err) = rename_res
+            && is_windows_transient_rename_lock(err)
+        {
+            for &delay_ms in WIN_RENAME_RETRY_BACKOFF_MS {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                rename_res = fs::rename(from, to);
+                match rename_res {
+                    Ok(()) => break,
+                    Err(ref retry_err) if is_windows_transient_rename_lock(retry_err) => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+        if let Err(replace_err) = rename_res {
+            restore_readonly(cleared_readonly);
+            return Err(replace_err);
+        }
+
+        sync_renamed_target_windows(to)?;
+        sync_parent_dir(to)?;
+        if cross_dir {
+            sync_parent_dir(from)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = to_meta;
+        fs::rename(from, to)?;
+        sync_parent_dir(to)?;
+        if cross_dir {
+            sync_parent_dir(from)?;
+        }
+        Ok(())
+    }
+}
+
+/// Replaces a currently-running executable `to` with `from` durably (`RB1-HIGH-02`).
+///
+/// On Unix, POSIX `rename(2)` atomically replaces a running executable's directory entry while the
+/// kernel retains the mapped inode, so this delegates directly to [`rename_durably`].
+///
+/// On Windows, NTFS refuses to overwrite a mapped running `.exe` (`SEC_IMAGE`) in place. When
+/// direct `fs::rename(from, to)` fails with a Windows replaceable rename error
+/// (`ERROR_ACCESS_DENIED` / `ERROR_SHARING_VIOLATION` / `ERROR_ALREADY_EXISTS`), this moves `to`
+/// to a unique `.{base}.aside.<hex>` sibling, moves `from` into `to` (restoring `aside -> to` on
+/// any failure), flushes `to` and its parent directory, and unlinks the moved-aside sibling
+/// best-effort. Because a mid-swap power loss between the two Windows renames can leave `to`
+/// temporarily absent, callers MUST ONLY use this for executable self-updates protected by a
+/// persistent pre-swap recovery journal (`xcr-self-update/src/binary_swap.rs`), NEVER for WAL,
+/// state, or secret files.
+pub fn rename_running_executable_durably(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        rename_durably(from, to)
+    }
+    #[cfg(windows)]
+    {
+        let to_meta = match fs::symlink_metadata(to) {
+            Ok(meta) => {
+                if meta.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::IsADirectory,
+                        "cannot replace a directory with a file",
+                    ));
+                }
+                Some(meta)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+
+        let from_meta = fs::symlink_metadata(from)?;
+        sync_source_before_rename(from, &from_meta)?;
+
+        let cross_dir = parent_dir_or_dot(from) != parent_dir_or_dot(to);
+        let to_is_regular = to_meta.as_ref().is_some_and(fs::Metadata::is_file);
+        let mut cleared_readonly = false;
+        if let Some(ref meta) = to_meta
+            && meta.is_file()
+        {
+            let mut perms = meta.permissions();
+            if perms.readonly() {
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                fs::set_permissions(to, perms)?;
+                cleared_readonly = true;
+            }
+        }
+        let restore_readonly = |cleared: bool| {
+            if cleared && let Ok(meta) = fs::symlink_metadata(to) {
+                let mut perms = meta.permissions();
+                perms.set_readonly(true);
+                let _ = fs::set_permissions(to, perms);
+            }
+        };
+
+        let moved_aside = match fs::rename(from, to) {
+            Ok(()) => None,
+            Err(replace_err) => {
+                if from_meta.is_file()
+                    && to_is_regular
+                    && from != to
+                    && is_windows_replaceable_rename_error(&replace_err)
+                {
+                    match rename_via_aside_windows(from, to) {
+                        Ok(aside) => Some(aside),
+                        Err(aside_err) => {
+                            restore_readonly(cleared_readonly);
+                            return Err(aside_err);
+                        }
+                    }
+                } else {
+                    restore_readonly(cleared_readonly);
+                    return Err(replace_err);
+                }
+            }
+        };
+
+        sync_renamed_target_windows(to)?;
+        sync_parent_dir(to)?;
+        if cross_dir {
+            sync_parent_dir(from)?;
+        }
+        if let Some(aside) = moved_aside {
+            let _ = fs::remove_file(&aside);
+        }
+        Ok(())
+    }
 }
 
 /// Unpredictable sibling temporary path `<path>.tmp.<32-hex>` so local attackers cannot
@@ -333,8 +795,11 @@ pub fn unique_sibling_tmp_path(path: &Path) -> PathBuf {
 }
 
 /// Exclusively creates (`create_new(true)`) a uniquely named sibling temporary file next to
-/// `path`, preserving existing permissions when `path` already exists and defaulting to `0600`
+/// `path`, preserving existing Unix mode bits when `path` already exists and defaulting to `0600`
 /// on Unix so newly created files have no default-umask exposure window.
+///
+/// On Windows, `readonly` is intentionally NOT copied onto the temporary handle before writing
+/// and renaming (avoiding self-inflicted `PermissionDenied` during atomic replace).
 ///
 /// Never opens, truncates, or depends on a predictable `<path>.tmp` filename (`WAL Audit M-4`),
 /// so pre-created symlinks, files, or directories at `<path>.tmp` cannot hijack or DoS atomic
@@ -349,7 +814,8 @@ pub fn open_unique_sibling_tmp(path: &Path) -> io::Result<(fs::File, PathBuf)> {
             "cannot replace a directory with a file",
         ));
     }
-    // Preserve permissions only when `path` is already a regular file (never follow symlinks).
+    // Preserve Unix permissions only when `path` is already a regular file (never follow symlinks).
+    #[cfg(unix)]
     let existing_perms = dest_meta
         .as_ref()
         .filter(|m| m.is_file())
@@ -370,10 +836,11 @@ pub fn open_unique_sibling_tmp(path: &Path) -> io::Result<(fs::File, PathBuf)> {
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
-            opts.custom_flags(WIN_FILE_FLAG_WRITE_THROUGH);
+            opts.custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT | WIN_FILE_FLAG_WRITE_THROUGH);
         }
         match opts.open(&tmp) {
             Ok(f) => {
+                #[cfg(unix)]
                 if let Some(perms) = existing_perms
                     && let Err(e) = f.set_permissions(perms)
                 {
@@ -394,15 +861,18 @@ pub fn open_unique_sibling_tmp(path: &Path) -> io::Result<(fs::File, PathBuf)> {
 }
 
 /// Replaces `path` with `bytes` crash-safely: writes an exclusive `<path>.tmp.<random>` file,
-/// `fsync`s it, renames it over `path` and `fsync`s the folder. After a crash, `path` holds
-/// either the old contents or the new ones, never a mix. If writing or renaming fails, the
-/// temporary file is removed.
+/// `fsync`s it ([`sync_file_strict`]), atomically renames it over `path` ([`rename_durably`]),
+/// and `fsync`s the folder. After a crash, `path` holds either the old contents or the new ones,
+/// never a mix and never missing. If writing or renaming fails, the temporary file is removed.
 ///
-/// If `path` already exists, the new file gets its permissions before any byte is written, so
-/// a file its owner restricted (say to `0600`) is not widened by being replaced.
+/// On Unix, if `path` already exists, the new file gets its mode bits before any byte is written,
+/// so a file its owner restricted (say to `0600`) is not widened by being replaced. On Windows,
+/// if `path` is marked `readonly`, that flag is cleared before atomic replacement and restored if
+/// the rename fails. For secret/WOTS+ files requiring Windows protected owner-only DACL
+/// preservation across replacement, use `xcr_secrets::write_owner_only_file`.
 pub fn replace_file_durably(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let (mut f, tmp) = open_unique_sibling_tmp(path)?;
-    let written = f.write_all(bytes).and_then(|()| f.sync_all());
+    let written = f.write_all(bytes).and_then(|()| sync_file_strict(&f));
     drop(f);
     if let Err(e) = written {
         let _ = fs::remove_file(&tmp);
@@ -726,6 +1196,223 @@ mod tests {
             unix_o_nofollow(),
             linux_o_nofollow_for_arch(std::env::consts::ARCH)
         );
+    }
+
+    #[test]
+    fn replace_file_durably_handles_readonly_destination_and_preserves_on_failed_rename() {
+        let dir = scratch("readonly_replace");
+        let dst = dir.join("readonly.dat");
+        fs::write(&dst, b"initial").unwrap();
+        let mut perms = fs::metadata(&dst).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&dst, perms).unwrap();
+
+        // Failed rename must leave the read-only destination intact (never missing) and still readonly.
+        let err = rename_durably(&dir.join("does-not-exist.tmp"), &dst).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert_eq!(fs::read(&dst).unwrap(), b"initial");
+        assert!(fs::metadata(&dst).unwrap().permissions().readonly());
+
+        // Durable replacement clears Windows readonly cleanly and publishes new bytes atomically.
+        replace_file_durably(&dst, b"updated-readonly").unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"updated-readonly");
+
+        // Strict file/path sync succeeds on regular files and rejects directories/missing files.
+        let f = fs::File::open(&dst).unwrap();
+        #[cfg(unix)]
+        sync_file_strict(&f).unwrap();
+        drop(f);
+        sync_path_strict(&dst).unwrap();
+        assert_eq!(
+            sync_path_strict(&dir).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            sync_path_strict(&dir.join("missing.bin"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+
+        #[cfg(windows)]
+        {
+            if let Ok(meta) = fs::metadata(&dst) {
+                let mut p = meta.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                p.set_readonly(false);
+                let _ = fs::set_permissions(&dst, p);
+            }
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rename_durably_atomically_replaces_existing_file_and_across_dirs() {
+        let dir = scratch("rename_replace_existing");
+        let src = dir.join("node.exe.new");
+        let dst = dir.join("node.exe");
+
+        // Replace an existing regular destination file without failing with AlreadyExists.
+        fs::write(&dst, b"old-binary-v1").unwrap();
+        fs::write(&src, b"new-binary-v2").unwrap();
+        rename_durably(&src, &dst).unwrap();
+        assert!(!src.exists(), "source must be moved away");
+        assert_eq!(fs::read(&dst).unwrap(), b"new-binary-v2");
+        let names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("node.exe")]);
+
+        // Cross-directory durable replacement syncs both parent directories and leaves dst intact.
+        let sub = dir.join("staging");
+        fs::create_dir(&sub).unwrap();
+        let staged = sub.join("node.exe.v3");
+        write_synced(&staged, b"new-binary-v3").unwrap();
+        rename_durably(&staged, &dst).unwrap();
+        assert!(!staged.exists());
+        assert_eq!(fs::read(&dst).unwrap(), b"new-binary-v3");
+
+        // Directory destination is rejected while preserving both source and directory contents.
+        let keep_src = dir.join("keep-src.bin");
+        fs::write(&keep_src, b"keep-src").unwrap();
+        let inner = sub.join("stay.bin");
+        fs::write(&inner, b"stay").unwrap();
+        assert_eq!(
+            rename_durably(&keep_src, &sub).unwrap_err().kind(),
+            io::ErrorKind::IsADirectory
+        );
+        assert_eq!(fs::read(&keep_src).unwrap(), b"keep-src");
+        assert_eq!(fs::read(&inner).unwrap(), b"stay");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rename_durably_preserves_locked_target_and_exe_swap_handles_share_delete_rb1_high_02() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = scratch("win_locked_replace_rb1_high_02");
+        let dst = dir.join("credit.wal");
+        let src = dir.join("credit.wal.new");
+
+        // 1. Generic `rename_durably` MUST fail closed and preserve `dst` (with zero `.aside.*`
+        //    sibling created!) when `dst` is locked without delete/write sharing or held with
+        //    `FILE_SHARE_READ | FILE_SHARE_DELETE`.
+        fs::write(&dst, b"wal-v1").unwrap();
+        write_synced(&src, b"wal-v2").unwrap();
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+
+        let read_only_lock = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&dst)
+            .unwrap();
+        assert!(
+            rename_durably(&src, &dst).is_err(),
+            "generic rename_durably must fail closed on locked destination without moving it aside"
+        );
+        drop(read_only_lock);
+        assert_eq!(fs::read(&dst).unwrap(), b"wal-v1");
+        assert_eq!(fs::read(&src).unwrap(), b"wal-v2");
+        for entry in fs::read_dir(&dir).unwrap() {
+            let name = entry.unwrap().file_name();
+            assert!(
+                !name.to_string_lossy().contains(".aside."),
+                "generic rename_durably must never create non-atomic .aside sibling: {name:?}"
+            );
+        }
+
+        // Also verify hard-locked destination (`share_mode(0)`) preserves both `dst` and `src`.
+        let hard_lock = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&dst)
+            .unwrap();
+        assert!(rename_durably(&src, &dst).is_err());
+        drop(hard_lock);
+        assert_eq!(fs::read(&dst).unwrap(), b"wal-v1");
+        assert_eq!(fs::read(&src).unwrap(), b"wal-v2");
+
+        // 2. Explicit `rename_running_executable_durably` handles a locked running executable
+        //    held open with `FILE_SHARE_READ | FILE_SHARE_DELETE` (no write share).
+        let exe_dst = dir.join("xcr-node.exe");
+        let exe_src = dir.join("xcr-node.exe.new");
+        fs::write(&exe_dst, b"running-exe-v1").unwrap();
+        write_synced(&exe_src, b"updated-exe-v2").unwrap();
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .open(&exe_dst)
+            .unwrap();
+        rename_running_executable_durably(&exe_src, &exe_dst).unwrap();
+        assert!(!exe_src.exists());
+        assert_eq!(fs::read(&exe_dst).unwrap(), b"updated-exe-v2");
+        drop(held);
+
+        // Hard-locked executable (no FILE_SHARE_DELETE): fails closed and preserves both files.
+        let exe_src3 = dir.join("xcr-node.exe.v3");
+        write_synced(&exe_src3, b"updated-exe-v3").unwrap();
+        let hard_exe_lock = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&exe_dst)
+            .unwrap();
+        assert!(rename_running_executable_durably(&exe_src3, &exe_dst).is_err());
+        drop(hard_exe_lock);
+        assert_eq!(fs::read(&exe_dst).unwrap(), b"updated-exe-v2");
+        assert_eq!(fs::read(&exe_src3).unwrap(), b"updated-exe-v3");
+
+        // 3. Move-aside helper directly: verifies `.{base}.aside.<hex>` naming + atomic rollback
+        //    when placing the replacement fails after moving `exe_dst` aside.
+        let aside = rename_via_aside_windows(&exe_src3, &exe_dst).unwrap();
+        assert!(
+            aside
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".xcr-node.exe.aside.")
+        );
+        assert_eq!(fs::read(&exe_dst).unwrap(), b"updated-exe-v3");
+        assert_eq!(fs::read(&aside).unwrap(), b"updated-exe-v2");
+        fs::remove_file(&aside).unwrap();
+
+        let missing = dir.join("never-created.new");
+        let err = rename_via_aside_windows(&missing, &exe_dst).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert_eq!(
+            fs::read(&exe_dst).unwrap(),
+            b"updated-exe-v3",
+            "destination must be restored intact if placement fails after move-aside"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn write_synced_and_append_reject_directories_and_preserve_regular_writes_rb1_high_02() {
+        let dir = scratch("write_append_regular_check");
+        assert_eq!(
+            write_synced(&dir, b"nope").unwrap_err().kind(),
+            io::ErrorKind::IsADirectory
+        );
+        assert_eq!(
+            append_synced_write_through(&dir, b"nope")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::IsADirectory
+        );
+        let file = dir.join("regular.bin");
+        write_synced(&file, b"longer-initial-payload").unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"longer-initial-payload");
+        // Re-writing shorter content must truncate cleanly after post-open regular-file check.
+        write_synced(&file, b"short").unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"short");
+        append_synced_write_through(&file, b"-tail").unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"short-tail");
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
 

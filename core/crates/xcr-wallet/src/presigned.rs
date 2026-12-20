@@ -39,15 +39,16 @@ use std::io;
 use std::net::SocketAddr;
 
 use crate::node_rpc::rpc_call;
-use xcr_crypto::{Keypair, PublicKey, SignatureScheme};
+use xcr_crypto::{PublicKey, SignatureScheme};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::{Amount, Hash32};
 use xcr_sdk::{PresignedTransfer, PresignedTransferV2, hex_decode, hex_encode};
 
+use crate::handles::handle_pins_anchor_for_role;
 use crate::helpers::decode_hex33_cli;
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
-use crate::transfers::cli_resolve_account_address;
-use crate::wallet_file::load_wallet_seed;
+use crate::transfers::cli_resolve_account_address_for_wallet;
+use crate::wallet_file::load_wallet_seed_with_role_zeroizing;
 
 /// Prepares a pre-signed transfer (`xcrpresigned1_...`) on its own payment lane.
 pub fn cli_presigned_prepare(
@@ -57,10 +58,17 @@ pub fn cli_presigned_prepare(
     amount: Amount,
     node_addr: SocketAddr,
 ) -> io::Result<String> {
-    let seed = load_wallet_seed(wallet_path)?;
-    let sk = xcr_sdk::account_secret(&seed);
-    let sender = Keypair::from_seed(xcr_sdk::ACCOUNT_SCHEME, sk).address();
-    let recipient = cli_resolve_account_address(recipient_str, node_addr)?;
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let (sender, _, _) = crate::key_change::active_account_for_wallet(
+        (!role.is_decoy()).then_some(wallet_path.path()),
+        seed.as_bytes(),
+    );
+    let pin_anchor = handle_pins_anchor_for_role(wallet_path.path(), role);
+    let recipient = cli_resolve_account_address_for_wallet(
+        Some(pin_anchor.as_path()),
+        recipient_str,
+        node_addr,
+    )?;
     let NodeRpcResponse::LaneAndDeedSnapshot { next_lane_seq, .. } = rpc_call(
         node_addr,
         &NodeRpcRequest::GetDeedsAndEndorsements {
@@ -94,9 +102,17 @@ pub fn cli_presigned_prepare_not_before(
     not_before_unix: u64,
     node_addr: SocketAddr,
 ) -> io::Result<String> {
-    let seed = load_wallet_seed(wallet_path)?;
-    let sender = xcr_sdk::account_keypair(&seed).address();
-    let recipient = cli_resolve_account_address(recipient_str, node_addr)?;
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let (sender, _, _) = crate::key_change::active_account_for_wallet(
+        (!role.is_decoy()).then_some(wallet_path.path()),
+        seed.as_bytes(),
+    );
+    let pin_anchor = handle_pins_anchor_for_role(wallet_path.path(), role);
+    let recipient = cli_resolve_account_address_for_wallet(
+        Some(pin_anchor.as_path()),
+        recipient_str,
+        node_addr,
+    )?;
     let NodeRpcResponse::LaneAndDeedSnapshot { next_lane_seq, .. } = rpc_call(
         node_addr,
         &NodeRpcRequest::GetDeedsAndEndorsements {
@@ -126,17 +142,28 @@ pub fn cli_presigned_sign_offline(
     wallet_path: &WalletFile,
     presigned_uri: &str,
 ) -> io::Result<String> {
-    let seed = load_wallet_seed(wallet_path)?;
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let (active_sender, mut active_kp, _) = crate::key_change::active_account_for_wallet(
+        (!role.is_decoy()).then_some(wallet_path.path()),
+        seed.as_bytes(),
+    );
     if let Some(req) = PresignedTransferV2::from_uri(presigned_uri) {
         // Signing is what authorises the payment; anyone can broadcast it afterwards.
         crate::recipient_shield::gate(
-            &seed,
+            seed.as_bytes(),
             &crate::recipient_shield::ShieldTo::address(req.recipient),
             req.amount,
         )?;
-        let (pk, signature_bytes) = req
-            .sign_offline(&crate::cli_chain(), &seed)
-            .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))?;
+        let (pk, signature_bytes) = if active_sender == req.sender {
+            let sig = xcr_sdk::sign_self_contained(
+                &mut active_kp,
+                req.signing_digest(&crate::cli_chain()).as_bytes(),
+            );
+            (active_kp.public_key(), sig)
+        } else {
+            req.sign_offline(&crate::cli_chain(), seed.as_bytes())
+                .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))?
+        };
         return Ok(format!(
             "{:02x}{}:{}",
             pk.scheme as u8,
@@ -152,13 +179,20 @@ pub fn cli_presigned_sign_offline(
     })?;
     // Signing is what authorises the payment; anyone can broadcast it afterwards.
     crate::recipient_shield::gate(
-        &seed,
+        seed.as_bytes(),
         &crate::recipient_shield::ShieldTo::address(req.recipient),
         req.amount,
     )?;
-    let (pk, signature_bytes) = req
-        .sign_offline(&crate::cli_chain(), &seed)
-        .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))?;
+    let (pk, signature_bytes) = if active_sender == req.sender {
+        let sig = xcr_sdk::sign_self_contained(
+            &mut active_kp,
+            req.signing_digest(&crate::cli_chain()).as_bytes(),
+        );
+        (active_kp.public_key(), sig)
+    } else {
+        req.sign_offline(&crate::cli_chain(), seed.as_bytes())
+            .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))?
+    };
     let sig_hex = hex_encode(&signature_bytes);
     Ok(format!(
         "{:02x}{}:{}",
@@ -200,7 +234,7 @@ pub fn cli_presigned_broadcast(
         merkle_root: Hash32::from_bytes(pk_raw[1..33].try_into().unwrap()),
     };
     let signature_bytes = hex_decode(sig_hex)
-        .filter(|b| !b.is_empty() && b.len() <= xcr_crypto::HYBRID_SIGNATURE_WITH_KEY_BYTES)
+        .filter(|b| !b.is_empty() && b.len() <= xcr_crypto::MAX_AGILE_SIG_BYTES)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "sig must be valid hex"))?;
     let request = match (v1, v2) {
         (_, Some(req)) => NodeRpcRequest::ParallelLanePayV2 {

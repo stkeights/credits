@@ -87,30 +87,45 @@ pub(super) fn set_aside(s: &mut Session<'_>, amount: Amount, days: u64) -> Resul
         amount,
     )
     .map_err(|e| e.to_string())?;
-    let fee = Amount::from_bits(s.rules.min_base_fee_bits.saturating_mul(12));
+    let base_fee = s
+        .rules
+        .min_base_fee_bits
+        .max(xcr_primitives::MIN_BASE_FEE_BITS);
     let salt = xcr_sdk::random_salt16("XCR.OFFLINE.SALT.V1");
-    let (terms, sig) = sign_allowance_open(
-        &crate::cli_chain(),
-        &s.seed,
-        amount,
-        s.ctx.now_unix + secs,
-        fee,
-        salt,
-    );
-    let res = rpc_call(
-        s.ctx.node,
-        &NodeRpcRequest::OpenOfflineAllowance {
-            allowance_id: terms.id(&crate::cli_chain()),
-            owner: terms.owner,
-            owner_pubkey: terms.owner_pubkey,
-            amount,
-            pay_until_unix: terms.pay_until_unix,
-            fee,
-            salt,
-            signature_bytes: sig,
+    let (owner, mut kp) = crate::helpers::active_account_for_seed(&s.seed);
+    let owner_pubkey = kp.public_key();
+    let chain = crate::cli_chain();
+    let pay_until_unix = s.ctx.now_unix + secs;
+    let mut terms_out = None;
+    let (req, _) = crate::helpers::build_weight_fee_request(
+        base_fee,
+        Amount::from_bits(base_fee.saturating_mul(12)),
+        |fee| {
+            let terms = OfflineAllowanceTerms {
+                owner,
+                owner_pubkey,
+                amount,
+                pay_until_unix,
+                fee,
+                salt,
+            };
+            let allowance_id = terms.id(&chain);
+            let signature_bytes = xcr_sdk::sign_self_contained(&mut kp, allowance_id.as_bytes());
+            terms_out = Some(terms);
+            Ok::<_, String>(NodeRpcRequest::OpenOfflineAllowance {
+                allowance_id,
+                owner,
+                owner_pubkey,
+                amount,
+                pay_until_unix,
+                fee,
+                salt,
+                signature_bytes,
+            })
         },
-        RPC_TIMEOUT,
-    );
+    )?;
+    let terms = terms_out.ok_or_else(|| String::from("Couldn't sign offline allowance."))?;
+    let res = rpc_call(s.ctx.node, &req, RPC_TIMEOUT);
     match res {
         Ok(NodeRpcResponse::ContractReceipt { accepted: true, .. }) => {}
         Ok(NodeRpcResponse::ContractReceipt { message, .. }) => return Err(message),
@@ -180,17 +195,23 @@ pub(super) fn make_payment(
     };
     let id = terms.id(&crate::cli_chain());
     let (counter, slice_start) = s.book.position(&id);
-    let p = sign_offline_payment(
-        &crate::cli_chain(),
-        &s.seed,
-        &terms,
+    let (owner, mut kp) = crate::helpers::active_account_for_seed(&s.seed);
+    if owner != terms.owner {
+        return Err("Couldn't sign: this allowance belongs to another wallet.".into());
+    }
+    let mut p = xcr_sdk::offline_allowance::OfflinePayment {
+        terms,
         counter,
         slice_start,
         amount,
-        &recipient,
-        now,
-    )
-    .map_err(|e| format!("Couldn't sign: {e}."))?;
+        recipient,
+        made_unix: now,
+        sig: Vec::new(),
+    };
+    if !p.is_within_allowance() {
+        return Err("Couldn't sign: not enough left in this allowance.".into());
+    }
+    p.sig = xcr_sdk::sign_self_contained(&mut kp, p.payment_id(&crate::cli_chain()).as_bytes());
     // Save the new position before the payment leaves this phone.
     s.book.sent.push(SentRecord {
         allowance_id: id,

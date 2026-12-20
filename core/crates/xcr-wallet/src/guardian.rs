@@ -51,13 +51,15 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::node_rpc::rpc_call;
-use crate::wallet_file::{WalletFile, load_wallet_seed_zeroizing};
+use crate::vault_session::{SidecarKind, SidecarScope};
+use crate::wallet_file::{WalletFile, load_wallet_seed_with_role_zeroizing};
 use xcr_crypto::{PublicKey, Signature, SignatureScheme};
 use xcr_p2p::{GuardianRegistrationWire, NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::Address;
 use xcr_sdk::FileLeafStore;
 use xcr_sdk::guardian_keys::{
-    DeviceGuardianKey, GuardianRecord, StatelessGuardianKey, sign_guardian_registration,
+    DeviceGuardianKey, GuardianRecord, StatelessGuardianKey,
+    sign_guardian_registration_with_keypair,
 };
 
 use crate::payments::PaymentsCtx;
@@ -87,6 +89,9 @@ pub enum GuardianAction {
     /// current guardian stays in force during the 24-hour overlap window (zero unprotected gap;
     /// `[S5-C4]`).
     RotateProactive,
+    /// Explicitly register a legacy stateful WOTS+ guardian key (`DeviceGuardianKey`) backed by
+    /// [`FileLeafStore`] (`C-30a`, for operators opting into `--legacy-wots`).
+    RegisterLegacyWots,
 }
 
 impl GuardianAction {
@@ -98,6 +103,7 @@ impl GuardianAction {
                 Some("Registering a stateless post-quantum guardian key…")
             }
             Self::RotateProactive => Some("Proactively rotating guardian key (zero-gap)…"),
+            Self::RegisterLegacyWots => Some("Registering a legacy WOTS+ guardian key…"),
         }
     }
 
@@ -190,7 +196,7 @@ pub fn run(
     let seed = ctx
         .seed
         .ok_or_else(|| String::from("Unlock your wallet first."))?;
-    let owner = xcr_sdk::account_keypair(&seed).address();
+    let (owner, _, _) = crate::key_change::resolve_active_account_for_seed(&seed);
     match action {
         GuardianAction::Refresh => {
             let record = fetch_record(ctx.node, &owner)?;
@@ -198,7 +204,9 @@ pub fn run(
             Ok(String::new())
         }
         GuardianAction::RegisterFresh => {
-            let msg = register_fresh(ctx, &seed, &owner)?;
+            // `C-30a`: Default fresh guardian registration to stateless PQ `StatelessGuardianKey`
+            // (`SLH-DSA-256s` `0x07`) with unlimited 1,000-year signing and zero WOTS+ leaf exhaustion.
+            let msg = register_stateless_guardian(ctx, &seed, &owner, SignatureScheme::SlhDsa256s)?;
             if let Ok(record) = fetch_record(ctx.node, &owner) {
                 *view = describe(ctx, &owner, record);
             }
@@ -213,6 +221,13 @@ pub fn run(
         }
         GuardianAction::RotateProactive => {
             let msg = register_stateless_guardian(ctx, &seed, &owner, SignatureScheme::SlhDsa256s)?;
+            if let Ok(record) = fetch_record(ctx.node, &owner) {
+                *view = describe(ctx, &owner, record);
+            }
+            Ok(msg)
+        }
+        GuardianAction::RegisterLegacyWots => {
+            let msg = register_legacy_wots_guardian(ctx, &seed, &owner)?;
             if let Ok(record) = fetch_record(ctx.node, &owner) {
                 *view = describe(ctx, &owner, record);
             }
@@ -411,11 +426,18 @@ pub fn register_stateless_guardian(
     key.save(&dir)
         .map_err(|e| format!("Couldn't save the stateless guardian key: {e}"))?;
 
-    let mut account_kp = xcr_sdk::account_keypair(seed);
+    let (active_owner, mut account_kp, _) =
+        crate::key_change::resolve_active_account_for_seed(seed);
+    let signing_owner = if active_owner == *owner {
+        active_owner
+    } else {
+        account_kp = xcr_sdk::account_keypair(seed);
+        *owner
+    };
     let reg = key
         .plan_registration_with_keypair(
             &crate::cli_chain(),
-            owner,
+            &signing_owner,
             &mut account_kp,
             record.as_ref(),
             ctx.now_unix,
@@ -451,6 +473,9 @@ pub fn register_stateless_guardian(
 /// CLI/wallet helper registering (or proactively rotating) a stateless post-quantum guardian key
 /// (`StatelessGuardianKey`, defaulting to `SignatureScheme::SlhDsa256s` `0x07` when chosen by
 /// caller; `[S5-C4]`).
+///
+/// Enforces `SlotRole::Decoy` isolation via [`SidecarScope`] so duress unlocks NEVER read the
+/// primary wallet's `.accountbinding` or write into the primary wallet's guardian directory.
 pub fn cli_register_stateless_guardian(
     wallet_path: &WalletFile,
     dir: &Path,
@@ -458,15 +483,26 @@ pub fn cli_register_stateless_guardian(
     now_unix: u64,
     node: SocketAddr,
 ) -> io::Result<String> {
-    let seed = load_wallet_seed_zeroizing(wallet_path)?;
-    let owner = crate::key_change::load_any_rotated_account_binding(wallet_path.path())
-        .map(|b| b.account_address)
-        .unwrap_or_else(|| xcr_sdk::account_keypair(seed.as_bytes()).address());
-    let net_tag = crate::wallet_file::network_file_name(crate::cli_network());
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let (owner, _, _) = crate::key_change::active_account_for_wallet(
+        (!role.is_decoy()).then_some(wallet_path.path()),
+        seed.as_bytes(),
+    );
+    let network = crate::cli_network();
+    let scoped_dir: PathBuf = if role.is_decoy() {
+        SidecarScope::for_role(wallet_path.path(), seed.as_bytes(), role).resolve_path(
+            wallet_path.path(),
+            network,
+            SidecarKind::GuardianDir,
+        )
+    } else {
+        dir.to_path_buf()
+    };
+    let net_tag = crate::wallet_file::network_file_name(network);
     let mut ctx = PaymentsCtx {
         seed: Some(*seed.as_bytes()),
         node,
-        dir,
+        dir: &scoped_dir,
         network: net_tag,
         now_unix,
     };
@@ -480,6 +516,9 @@ pub fn cli_register_stateless_guardian(
 
 /// CLI/wallet helper signing a vault recovery or emergency cancel authorization using the active
 /// guardian key (preferring stateless [`StatelessGuardianKey`] with zero leaf state; `[S5-C4]`).
+///
+/// Enforces `SlotRole::Decoy` isolation via [`SidecarScope`] so duress unlocks NEVER read or
+/// mutate the primary wallet's guardian key files or leaf store.
 pub fn cli_authorize_stateless_guardian(
     wallet_path: &WalletFile,
     dir: &Path,
@@ -487,12 +526,22 @@ pub fn cli_authorize_stateless_guardian(
     now_unix: u64,
     node: SocketAddr,
 ) -> io::Result<(PublicKey, Signature)> {
-    let seed = load_wallet_seed_zeroizing(wallet_path)?;
-    let net_tag = crate::wallet_file::network_file_name(crate::cli_network());
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let network = crate::cli_network();
+    let scoped_dir: PathBuf = if role.is_decoy() {
+        SidecarScope::for_role(wallet_path.path(), seed.as_bytes(), role).resolve_path(
+            wallet_path.path(),
+            network,
+            SidecarKind::GuardianDir,
+        )
+    } else {
+        dir.to_path_buf()
+    };
+    let net_tag = crate::wallet_file::network_file_name(network);
     let mut ctx = PaymentsCtx {
         seed: Some(*seed.as_bytes()),
         node,
-        dir,
+        dir: &scoped_dir,
         network: net_tag,
         now_unix,
     };
@@ -503,7 +552,23 @@ pub fn cli_authorize_stateless_guardian(
     res
 }
 
-fn register_fresh(
+/// Reconciles a legacy stateful WOTS+ guardian key's local [`FileLeafStore`] counter against
+/// the highest WOTS+ leaf index observed on chain (`C-30a`), advancing monotonically without ever
+/// rewinding a higher local counter.
+pub fn reconcile_guardian_wots_leaf_store(
+    ctx: &PaymentsCtx<'_>,
+    owner: &Address,
+    key_root: &xcr_primitives::Hash32,
+    highest_used_leaf: Option<u32>,
+) -> io::Result<u32> {
+    let leaves = FileLeafStore::open(leaves_dir(ctx, owner))?;
+    leaves.reconcile_on_chain_leaf(key_root, highest_used_leaf)
+}
+
+/// Explicitly registers a legacy stateful WOTS+ guardian key (`DeviceGuardianKey`) backed by
+/// [`FileLeafStore`]. New registrations should prefer [`GuardianAction::RegisterFresh`] /
+/// [`register_stateless_guardian`] (`SLH-DSA-256s`).
+pub fn register_legacy_wots_guardian(
     ctx: &PaymentsCtx<'_>,
     seed: &[u8; 32],
     owner: &Address,
@@ -537,7 +602,20 @@ fn register_fresh(
     };
 
     let start = GuardianRecord::start_time_for(record.as_ref(), ctx.now_unix);
-    let reg = sign_guardian_registration(&crate::cli_chain(), seed, generation, key.root, start);
+    let (active_owner, mut account_kp, _) =
+        crate::key_change::resolve_active_account_for_seed(seed);
+    if active_owner != *owner {
+        account_kp = xcr_sdk::account_keypair(seed);
+    }
+    let reg = sign_guardian_registration_with_keypair(
+        &crate::cli_chain(),
+        *owner,
+        &mut account_kp,
+        generation,
+        key.root,
+        start,
+    )
+    .map_err(|e| format!("Couldn't sign legacy WOTS+ guardian registration: {e}"))?;
     let req = NodeRpcRequest::RegisterGuardianKey(GuardianRegistrationWire {
         tx_id: reg.tx_id,
         owner: reg.owner,
@@ -563,6 +641,37 @@ fn register_fresh(
     }
 }
 
+/// Queries on-chain vault activity via `GetVaultState` (`C-30a`) to establish a conservative
+/// lower bound on legacy WOTS+ guardian leaves already consumed by cancelled/completed vault
+/// withdrawals so a stale local [`FileLeafStore`] never reuses a WOTS+ leaf index.
+fn fetch_onchain_guardian_highest_used_leaf(
+    node: SocketAddr,
+    owner: &Address,
+) -> Result<Option<u32>, String> {
+    match rpc_call(
+        node,
+        &NodeRpcRequest::GetVaultState { owner: *owner },
+        RPC_TIMEOUT,
+    ) {
+        Ok(NodeRpcResponse::VaultInfo(info)) => {
+            let historical = info
+                .next_withdrawal_id
+                .saturating_sub(1)
+                .saturating_sub(info.pending.len() as u64);
+            Ok(historical
+                .checked_sub(1)
+                .map(|idx| u32::try_from(idx).unwrap_or(u32::MAX)))
+        }
+        Ok(NodeRpcResponse::Error(m)) => Err(format!(
+            "Could not reconcile WOTS+ guardian leaf counter with node ({m})."
+        )),
+        Ok(other) => Err(format!(
+            "Unexpected reply while reconciling WOTS+ guardian leaf counter: {other:?}"
+        )),
+        Err(e) => Err(net_err(&e)),
+    }
+}
+
 /// Signs a vault recovery or emergency cancel authorization with the guardian key in force,
 /// returning `(guardian_public_key, signature)`. Prefers stateless post-quantum guardian keys
 /// ([`StatelessGuardianKey`], unlimited signatures, zero leaf counter; `[S5-C4]`), falling back
@@ -574,7 +683,7 @@ pub fn authorize_vault_recovery_with_pubkey(
     let seed = ctx
         .seed
         .ok_or_else(|| String::from("Unlock your wallet first."))?;
-    let owner = xcr_sdk::account_keypair(&seed).address();
+    let (owner, _, _) = crate::key_change::resolve_active_account_for_seed(&seed);
     let record = fetch_record(ctx.node, &owner)?
         .ok_or_else(|| String::from("This wallet has no guardian key on the network."))?;
     let root = record
@@ -600,7 +709,8 @@ pub fn authorize_vault_recovery_with_pubkey(
         return Ok((skey.public_key(), sig));
     }
 
-    // 2. Legacy stateful WOTS+ guardian key (durably reserves one leaf first).
+    // 2. Legacy stateful WOTS+ guardian key (reconcile against on-chain vault state, then
+    //    durably reserve one leaf before signing).
     let key = device_keys(ctx, &owner)
         .into_iter()
         .find(|k| k.root == root)
@@ -609,7 +719,11 @@ pub fn authorize_vault_recovery_with_pubkey(
                 "The guardian key in force was made on another device. Register a fresh one here.",
             )
         })?;
+    let onchain_highest_used = fetch_onchain_guardian_highest_used_leaf(ctx.node, &owner)?;
     let mut leaves = FileLeafStore::open(leaves_dir(ctx, &owner)).map_err(|e| e.to_string())?;
+    let _ = leaves
+        .reconcile_on_chain_leaf(&key.root, onchain_highest_used)
+        .map_err(|e| format!("Could not verify WOTS+ guardian leaf counter: {e}"))?;
     let sig = key
         .authorize(&seed, &owner, message, &mut leaves)
         .map_err(|e| format!("The guardian key can't sign: {e:?}"))?;
@@ -776,6 +890,137 @@ mod tests {
             b"overlap-auth",
             &sig_overlap
         ));
+
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_wots_guardian_registers_and_reconciles_live_onchain_leaf_counter() {
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_legacy_wots_guardian_{}_{}",
+            std::process::id(),
+            xcr_crypto::os_random_32()[0]
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let seed = [0x6c; 32];
+        let owner = xcr_sdk::account_keypair(&seed).address();
+        let stored: Arc<Mutex<Option<GuardianRecord>>> = Arc::new(Mutex::new(None));
+        let stored_bg = Arc::clone(&stored);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let mut ep = DatagramEndpoint::bind_loopback(0xc503, Duration::from_millis(100)).unwrap();
+        let node_addr = ep.local_addr();
+        let srv = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((src, pkt)) = ep.recv_packet() else {
+                    continue;
+                };
+                let Some(req) = NodeRpcRequest::decode(&pkt.frame.payload) else {
+                    continue;
+                };
+                let resp = match req {
+                    NodeRpcRequest::GetGuardianKey { owner } => {
+                        let guard = stored_bg.lock().unwrap();
+                        let wire = match &*guard {
+                            Some(r) => GuardianKeyWire {
+                                owner,
+                                registered: true,
+                                generation: r.generation,
+                                root: r.root,
+                                active_from_unix: r.active_from_unix,
+                                previous_root: r.previous_root,
+                            },
+                            None => GuardianKeyWire {
+                                owner,
+                                registered: false,
+                                generation: 0,
+                                root: Hash32::ZERO,
+                                active_from_unix: 0,
+                                previous_root: Hash32::ZERO,
+                            },
+                        };
+                        NodeRpcResponse::GuardianKeyRecord(wire)
+                    }
+                    NodeRpcRequest::RegisterGuardianKey(reg) => {
+                        let mut guard = stored_bg.lock().unwrap();
+                        let next = GuardianRecord::after_registration(
+                            guard.as_ref(),
+                            reg.generation,
+                            reg.new_root,
+                            reg.active_from_unix,
+                        )
+                        .expect("valid legacy WOTS+ registration");
+                        *guard = Some(next);
+                        NodeRpcResponse::ContractReceipt {
+                            accepted: true,
+                            contract_id: reg.tx_id,
+                            amount: xcr_primitives::Amount::ZERO,
+                            new_state_root: Hash32::ZERO,
+                            message: "legacy guardian registered".into(),
+                        }
+                    }
+                    NodeRpcRequest::GetVaultState { owner } => {
+                        // Simulate 4 historical withdrawals already cancelled/completed on chain
+                        // (`next_withdrawal_id = 5`, `pending = []` -> highest_used_leaf = Some(3),
+                        // so reconciled next_unused_leaf must jump to >= 4!).
+                        NodeRpcResponse::VaultInfo(xcr_p2p::VaultInfoWire {
+                            owner,
+                            balance: xcr_primitives::Amount::from_credits(100).unwrap(),
+                            timelock_ms: 86_400_000,
+                            now_ms: 1_800_000_000_000,
+                            has_active_guardian: true,
+                            pending: Vec::new(),
+                            next_withdrawal_id: 5,
+                        })
+                    }
+                    other => panic!("unexpected legacy guardian RPC: {other:?}"),
+                };
+                let _ = ep.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+            }
+        });
+
+        let now = 1_800_000_000u64;
+        let ctx = PaymentsCtx {
+            seed: Some(seed),
+            node: node_addr,
+            dir: &dir,
+            network: "practice",
+            now_unix: now,
+        };
+        let mut view = GuardianView::default();
+
+        // 1. `GuardianAction::RegisterLegacyWots` registers a stateful WOTS+ guardian (NOT SLH-DSA).
+        let msg = run(GuardianAction::RegisterLegacyWots, &ctx, &mut view).unwrap();
+        assert!(msg.contains("Guardian key registered"));
+        assert!(stateless_keys(&ctx, &owner).is_empty());
+        let wots_keys = device_keys(&ctx, &owner);
+        assert_eq!(wots_keys.len(), 1);
+        let root = wots_keys[0].root;
+        assert_eq!(
+            FileLeafStore::open(leaves_dir(&ctx, &owner))
+                .unwrap()
+                .next_unused_leaf(&root)
+                .unwrap(),
+            0
+        );
+
+        // 2. Signing reconciles against live `GetVaultState` (4 historical vault withdrawals ->
+        //    fast-forwards local counter from 0 to 4, then consumes leaf 4 -> next_unused == 5!).
+        let (pk, sig) = authorize_vault_recovery_with_pubkey(&ctx, b"cancel-vault-5").unwrap();
+        assert_eq!(pk.scheme, SignatureScheme::WotsPlusMerkle);
+        assert!(pk.verify(b"cancel-vault-5", &sig));
+        let next_after = FileLeafStore::open(leaves_dir(&ctx, &owner))
+            .unwrap()
+            .next_unused_leaf(&root)
+            .unwrap();
+        assert_eq!(
+            next_after, 5,
+            "live on-chain leaf reconciliation must jump past leaves 0..=3 before signing leaf 4"
+        );
 
         stop.store(true, Ordering::Relaxed);
         srv.join().unwrap();

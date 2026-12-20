@@ -97,7 +97,7 @@ pub(super) fn load_issued_keys(
     seed: &[u8; 32],
     ask_network: bool,
 ) -> Vec<IssuedKey> {
-    let owner = xcr_sdk::account_keypair(seed).address();
+    let (owner, _, _) = crate::key_change::resolve_active_account_for_seed(seed);
     let mut keys: Vec<IssuedKey> =
         read_issued_keys(&issued_keys_path(ctx.dir, &owner, ctx.network))
             .into_iter()
@@ -158,12 +158,20 @@ pub(super) fn issue_limited_key(
     let allowed = if recipient.trim().is_empty() {
         None
     } else {
-        Some(cli_resolve_account_address(recipient, ctx.node).map_err(|_| {
-            format!(
-                "Couldn't find `{}` on the network. A limited key pays a public address (address:…) or an @handle.",
-                recipient.trim()
+        Some(
+            crate::transfers::cli_resolve_account_address_for_seed(
+                seed.as_bytes(),
+                None,
+                recipient,
+                ctx.node,
             )
-        })?)
+            .map_err(|_| {
+                format!(
+                    "Couldn't find `{}` on the network. A limited key pays a public address (address:…) or an @handle.",
+                    recipient.trim()
+                )
+            })?,
+        )
     };
     // A limited key lets its holder spend up to the cap: the shield judges it as a payment
     // of the cap to the one recipient it allows, or to nobody in particular.
@@ -208,15 +216,16 @@ pub(super) fn revoke_limited_key(
     session_id: Hash32,
 ) -> Result<String, String> {
     let seed = need_seed(ctx)?;
-    let owner = xcr_sdk::account_keypair(seed.as_bytes()).address();
+    let (owner, mut kp) = crate::helpers::active_account_for_seed(seed.as_bytes());
     let Some((label, grant)) = read_issued_keys(&issued_keys_path(ctx.dir, &owner, ctx.network))
         .into_iter()
         .find(|(_, g)| g.session_id == session_id)
     else {
         return Err("This wallet didn't issue that key.".into());
     };
-    let (_, actor_pubkey, actor_signature_bytes) =
-        sign_limited_key_revoke(&crate::cli_chain(), seed.as_bytes(), &session_id);
+    let actor_pubkey = kp.public_key();
+    let digest = xcr_sdk::session_keys::limited_key_revoke_digest(&crate::cli_chain(), &session_id);
+    let actor_signature_bytes = xcr_sdk::sign_self_contained(&mut kp, digest.as_bytes());
     let res = rpc_call(
         ctx.node,
         &NodeRpcRequest::ExecuteLimitedKey {

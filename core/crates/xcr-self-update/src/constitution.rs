@@ -57,7 +57,10 @@ use xcr_epoch_kernel::constitution::{
 };
 use xcr_wire_protocol::update_abi::{
     CONSTITUTION_REPORT_END, CONSTITUTION_REPORT_FLAG, has_constitution_report_end,
+    verify_constitution_report_evidence,
 };
+
+pub use xcr_wire_protocol::update_abi::check_frozen_mainnet_constitution_report;
 
 /// How long a release may take to answer the challenge.
 const REPORT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -249,48 +252,6 @@ pub(super) fn fresh_challenge() -> Hash32 {
     Hash32(xcr_crypto::os_random_32())
 }
 
-/// Enforces the **Frozen Mainnet Protocol Invariant** on a candidate `--constitution-report`:
-/// on [`NetworkProfile::Mainnet`], the candidate's `rules mainnet` / `rule mainnet ...` lines
-/// MUST match the running node's canonical Mainnet report identically (no added or mutated rule
-/// entries and no `PauseModule` entries).
-pub fn check_frozen_mainnet_constitution_report(
-    own: &[String],
-    theirs: &[String],
-    network: NetworkProfile,
-) -> Result<(), String> {
-    if network != NetworkProfile::Mainnet {
-        return Ok(());
-    }
-    let is_mainnet_rule =
-        |l: &&String| l.starts_with("rules mainnet") || l.starts_with("rule mainnet ");
-    let own_rules: Vec<&str> = own
-        .iter()
-        .filter(is_mainnet_rule)
-        .map(String::as_str)
-        .collect();
-    let their_rules: Vec<&str> = theirs
-        .iter()
-        .filter(is_mainnet_rule)
-        .map(String::as_str)
-        .collect();
-    if their_rules != own_rules {
-        return Err(
-            "frozen mainnet protocol: candidate release adds or mutates Mainnet RuleSchedule or pause entries"
-                .to_owned(),
-        );
-    }
-    if theirs.iter().any(|l| {
-        let lower = l.to_ascii_lowercase();
-        lower.starts_with("rule mainnet ") && lower.contains("pause")
-    }) {
-        return Err(
-            "frozen mainnet protocol: candidate release contains a Mainnet PauseModule entry"
-                .to_owned(),
-        );
-    }
-    Ok(())
-}
-
 /// Checks the release at `staged_bin` against the money rules (see the module docs), on
 /// `network`, for a release this node first saw at `first_seen_epoch`.
 pub fn run_constitution_check(
@@ -311,17 +272,24 @@ pub(super) fn run_constitution_check_with_challenge(
     challenge: Hash32,
 ) -> Result<Option<u64>, String> {
     run_constitution_check_with_evidence(staged_bin, network, first_seen_epoch, challenge)
-        .map(|(first_new_rule, _)| first_new_rule)
+        .map(|ev| ev.first_new_rule)
 }
 
-/// Runs the `--constitution-report` verification and returns `(first_new_rule_epoch, report_lines)`
-/// so the verified report lines can be forwarded to `authorize_binary_swap` (Gate 5).
+/// Verified `--constitution-report` evidence returned by [`run_constitution_check_with_evidence`].
+pub(super) struct ConstitutionCheckEvidence {
+    pub(super) first_new_rule: Option<u64>,
+    pub(super) own_lines: Vec<String>,
+    pub(super) candidate_lines: Vec<String>,
+}
+
+/// Runs the `--constitution-report` verification and returns [`ConstitutionCheckEvidence`] so the
+/// verified report lines and challenge can be forwarded to `authorize_binary_swap` (Gate 5).
 pub(super) fn run_constitution_check_with_evidence(
     staged_bin: &Path,
     network: NetworkProfile,
     first_seen_epoch: u64,
     challenge: Hash32,
-) -> Result<(Option<u64>, Vec<String>), String> {
+) -> Result<ConstitutionCheckEvidence, String> {
     verify_pool_turnstile_guards().map_err(|e| format!("money rules broken: {e}"))?;
     let hex = xcr_primitives::hex_encode(challenge.as_bytes());
     let printed = run_bounded(
@@ -336,7 +304,8 @@ pub(super) fn run_constitution_check_with_evidence(
     let own = node_money_report(&challenge);
     check_successor_report(&own, &theirs, network, first_seen_epoch)
         .map_err(|violation| format!("money rules broken: {violation}"))?;
-    check_frozen_mainnet_constitution_report(&own, &theirs, network)?;
+    verify_constitution_report_evidence(&own, &theirs, &challenge, network)
+        .map_err(|err| format!("money rules broken: {err}"))?;
     let first_new_rule =
         xcr_epoch_kernel::constitution::first_new_rule_epoch(&own, &theirs, network);
     if network == NetworkProfile::Mainnet && first_new_rule.is_some() {
@@ -345,7 +314,11 @@ pub(super) fn run_constitution_check_with_evidence(
                 .to_owned(),
         );
     }
-    Ok((first_new_rule, theirs))
+    Ok(ConstitutionCheckEvidence {
+        first_new_rule,
+        own_lines: own,
+        candidate_lines: theirs,
+    })
 }
 
 #[cfg(test)]

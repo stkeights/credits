@@ -40,10 +40,6 @@
 
 use super::*;
 
-/// Non-`P2pMessage` envelope prefix (`0xfe` is outside `P2pMessage` tags `1..=81`) used to carry
-/// encrypted `StealthAddressLookup` replies over an established Noise P2P session (`M-3`).
-pub(super) const ENCRYPTED_STEALTH_LOOKUP_PREFIX: &[u8; 6] = b"\xfeXCRSL";
-
 /// Whether a packet of `payload_len` bytes from an address that no session opens may make this
 /// node handshake with that address again: only an address it already knows (`known`), whose
 /// session (if any, last heard at `last_heard`) has been silent for [`REHANDSHAKE_SILENCE`],
@@ -79,39 +75,60 @@ impl NodeState {
         frame: &WireFrame,
     ) {
         let now = Instant::now();
-        let last_heard = self.sessions.get(&src).map(|peer| peer.last_heard);
-        let asked_at = self.rehandshake_at.get(&src).copied();
+        let last_heard = self.peers.sessions.get(&src).map(|peer| peer.last_heard);
+        let asked_at = self.peers.rehandshake_at.get(&src).copied();
+        let canon_src = xcr_p2p::canonical_peer_addr(src);
+        let pending_total = self
+            .peers
+            .pending_handshakes
+            .len()
+            .saturating_add(self.peers.pending_handshakes_v4.len());
         if !should_rehandshake(
             now,
             frame.payload.len(),
-            self.known_targets.contains(&src),
+            self.peers.known_targets.contains(&src),
             last_heard,
             asked_at,
-        ) || self.pending_handshakes.contains_key(&src)
-            || self.pending_handshakes.len() >= 64
+        ) || self.peers.pending_handshakes.contains_key(&src)
+            || self.peers.pending_handshakes_v4.contains_key(&canon_src)
+            || pending_total >= 64
         {
             return;
         }
-        self.rehandshake_at
+        self.peers
+            .rehandshake_at
             .retain(|_, at| now.saturating_duration_since(*at) < REHANDSHAKE_EVERY);
-        self.rehandshake_at.insert(src, now);
-        let _ = initiate_handshake(
-            &mut self.endpoint,
-            &self.identity,
-            self.inbound_handshakes.network_id(),
-            src,
-            &mut self.pending_handshakes,
-            &mut self.handshake_counter,
-        );
+        self.peers.rehandshake_at.insert(src, now);
+        // [RB3-MED-02]: Honor `prefer_handshake_v4` on re-handshake rather than silently
+        // downgrading V4 peers to V3.
+        if self.identity.prefer_handshake_v4 {
+            let _ = initiate_handshake_v4(
+                &mut self.peers.endpoint,
+                &self.identity.agile_identity,
+                self.peers.inbound_handshakes.network_id(),
+                canon_src,
+                &mut self.peers.pending_handshakes_v4,
+                &mut self.peers.handshake_counter,
+            );
+        } else {
+            let _ = initiate_handshake(
+                &mut self.peers.endpoint,
+                &self.identity.identity,
+                self.peers.inbound_handshakes.network_id(),
+                src,
+                &mut self.peers.pending_handshakes,
+                &mut self.peers.handshake_counter,
+            );
+        }
     }
 
     /// An encrypted packet from a peer: decrypt it and handle the message inside.
     pub(super) fn on_mesh_frame(&mut self, src: SocketAddr, frame: WireFrame) -> io::Result<Flow> {
         {
             let Some((peer_addr, plaintext, heard_at)) =
-                self.sessions.get_mut(&src).and_then(|peer| {
-                    let plain = peer.cipher.open(&frame.payload)?;
+                self.peers.sessions.get_mut(&src).and_then(|peer| {
                     let now = Instant::now();
+                    let plain = peer.session.open(&frame.payload, now).ok()?;
                     peer.last_heard = now;
                     Some((peer.address, plain, now))
                 })
@@ -121,11 +138,15 @@ impl NodeState {
             };
             self.record_peer_seen(peer_addr, heard_at);
             let Some(msg) = P2pMessage::decode(&plaintext) else {
-                // M-3: Encrypted `StealthAddressLookup` reply sent on the established P2P session.
-                if self.sessions.get(&src).is_some_and(|p| p.hello.is_some())
-                    && let Some(rest) = plaintext.strip_prefix(ENCRYPTED_STEALTH_LOOKUP_PREFIX)
-                    && let Some(NodeRpcResponse::StealthAddressLookup { id, meta_bytes }) =
-                        NodeRpcResponse::decode(rest)
+                // M-3 / BI-H02: Encrypted `StealthAddressLookup` reply sent on the established
+                // Noise session, decoded via canonical `xcr_wire_protocol::p2p`.
+                if self
+                    .peers
+                    .sessions
+                    .get(&src)
+                    .is_some_and(|p| p.hello.is_some())
+                    && let Some((id, meta_bytes)) =
+                        xcr_p2p::p2p::decode_encrypted_stealth_lookup_reply(&plaintext)
                 {
                     self.ingest_peer_stealth_address_lookup(id, meta_bytes);
                 }
@@ -135,19 +156,23 @@ impl NodeState {
             // on: a node still on an earlier run of the practice network shares the handshake, not
             // the chain. Its reliable gossip isn't acknowledged either, so it is sent again later.
             if !matches!(msg, P2pMessage::Hello { .. })
-                && !self.sessions.get(&src).is_some_and(|p| p.hello.is_some())
+                && !self
+                    .peers
+                    .sessions
+                    .get(&src)
+                    .is_some_and(|p| p.hello.is_some())
             {
                 return Ok(Flow::Continue);
             }
             let msg = match msg {
                 P2pMessage::ReliableGossip { id, payload } => {
                     let _ = send_encrypted(
-                        &mut self.endpoint,
-                        &mut self.sessions,
+                        &mut self.peers.endpoint,
+                        &mut self.peers.sessions,
                         src,
                         &P2pMessage::GossipAck { id },
                     );
-                    if !self.gossip_outbox.first_delivery(src, id) {
+                    if !self.peers.gossip_outbox.first_delivery(src, id) {
                         return Ok(Flow::Continue);
                     }
                     match P2pMessage::decode(&payload) {
@@ -157,7 +182,7 @@ impl NodeState {
                     }
                 }
                 P2pMessage::GossipAck { id } => {
-                    self.gossip_outbox.acked(src, id);
+                    self.peers.gossip_outbox.acked(src, id);
                     return Ok(Flow::Continue);
                 }
                 other => other,
@@ -169,20 +194,24 @@ impl NodeState {
                 msg @ P2pMessage::Hello { .. } => return self.on_hello(src, msg),
                 P2pMessage::DiscoverPing { target } => {
                     let now = Instant::now();
-                    if self.p2p_request_budget.allow_request(src, now) {
-                        let closest = self.dht.closest_peers(&target, 16);
+                    if self.peers.p2p_request_budget.allow_request(src, now) {
+                        let closest = self.peers.dht.closest_peers(&target, 16);
                         let pong = P2pMessage::DiscoverPong {
                             observed_caller_addr: src,
                             closest_peers: closest,
                         };
-                        if self.p2p_request_budget.allow_response_bytes(
+                        if self.peers.p2p_request_budget.allow_response_bytes(
                             src,
                             pong.encoded_size_hint(),
                             false,
                             now,
                         ) {
-                            let _ =
-                                send_encrypted(&mut self.endpoint, &mut self.sessions, src, &pong);
+                            let _ = send_encrypted(
+                                &mut self.peers.endpoint,
+                                &mut self.peers.sessions,
+                                src,
+                                &pong,
+                            );
                         }
                     }
                 }
@@ -231,31 +260,27 @@ impl NodeState {
                 }
                 P2pMessage::RequestStealthAddress { id } => {
                     let now = Instant::now();
-                    if self.p2p_request_budget.allow_request(src, now)
-                        && let Some(meta_bytes) = self.stealth_directory.get(&id).cloned()
-                    {
-                        let encoded_reply =
-                            NodeRpcResponse::StealthAddressLookup { id, meta_bytes }.encode();
-                        let mut framed = Vec::with_capacity(
-                            ENCRYPTED_STEALTH_LOOKUP_PREFIX.len() + encoded_reply.len(),
-                        );
-                        framed.extend_from_slice(ENCRYPTED_STEALTH_LOOKUP_PREFIX);
-                        framed.extend_from_slice(&encoded_reply);
-                        if self.p2p_request_budget.allow_response_bytes(
+                    if self.peers.p2p_request_budget.allow_request(src, now)
+                        && let Some(meta_bytes) =
+                            self.durability.stealth_directory.get(&id).cloned()
+                        && let Ok(framed) =
+                            xcr_p2p::p2p::encode_encrypted_stealth_lookup_reply(id, &meta_bytes)
+                        && self.peers.p2p_request_budget.allow_response_bytes(
                             src,
                             framed.len(),
                             false,
                             now,
-                        ) && let Some(peer) = self.sessions.get_mut(&src)
-                        {
-                            // M-3: Always encrypt stealth lookup replies over the established Noise session.
-                            let sealed = peer.cipher.seal(&framed);
-                            let _ = self.endpoint.send_1rtt_raw(
-                                src,
-                                ChannelTag::P2pEncryptedMesh,
-                                &sealed,
-                            );
-                        }
+                        )
+                        && let Some(peer) = self.peers.sessions.get_mut(&src)
+                        && let Ok(sealed) = peer.session.seal(&framed, now)
+                    {
+                        // M-3 / BI-H02: Always encrypt stealth lookup replies over the established
+                        // `xcr_p2p::Session` using canonical `xcr_wire_protocol::p2p` framing.
+                        let _ = self.peers.endpoint.send_1rtt_raw(
+                            src,
+                            ChannelTag::P2pEncryptedMesh,
+                            &sealed,
+                        );
                     }
                 }
                 msg @ P2pMessage::ValidatorKeyBundle { .. } => {
@@ -283,6 +308,12 @@ impl NodeState {
                 msg @ P2pMessage::GossipStealthOutputV2 { .. } => {
                     return self.on_gossip_stealth_output_v2(src, msg);
                 }
+                msg @ P2pMessage::GossipStealthOutputV3 { .. } => {
+                    return self.on_gossip_stealth_output_v3(src, msg);
+                }
+                msg @ P2pMessage::GossipHolderSignal { .. } => {
+                    return self.on_gossip_holder_signal(src, msg);
+                }
                 msg @ P2pMessage::RequestStealthFunding { .. } => {
                     return self.on_request_stealth_funding(src, msg);
                 }
@@ -304,31 +335,34 @@ impl NodeState {
                 }
                 P2pMessage::RequestGenesisProof => self.on_request_genesis_proof(src),
                 P2pMessage::AnnounceNodeRelease { manifest_text } => {
-                    // A manifest, a replacement release policy or a build signal.
-                    if let Ok(true) = self
-                        .swarm_updater
-                        .ingest_release_document(&manifest_text, self.active_epoch.0)
-                    {
-                        broadcast_reliable(
-                            &mut self.endpoint,
-                            &mut self.sessions,
-                            &mut self.gossip_outbox,
-                            Some(src),
-                            &P2pMessage::AnnounceNodeRelease { manifest_text },
-                        );
+                    // 15 SC-HIGH-05 / NODE-M5: Rate-limit inbound release document signature
+                    // checks per peer and penalize invalid/forged release documents.
+                    let now = Instant::now();
+                    if !self.allow_release_announce(src, now) {
+                        return Ok(Flow::Continue);
                     }
-                    let connected: Vec<(SocketAddr, u64)> = self
-                        .sessions
-                        .iter()
-                        .filter_map(|(&addr, p)| p.hello.map(|(_, _, b)| (addr, b)))
-                        .collect();
-                    for (peer_addr, req_msg) in self.swarm_updater.poll_swarm_requests(&connected) {
-                        let _ = send_encrypted(
-                            &mut self.endpoint,
-                            &mut self.sessions,
-                            peer_addr,
-                            &req_msg,
-                        );
+                    match self
+                        .updater
+                        .swarm_updater
+                        .ingest_release_document(&manifest_text, self.consensus.active_epoch.0)
+                    {
+                        Ok(true) => {
+                            broadcast_reliable(
+                                &mut self.peers.endpoint,
+                                &mut self.peers.sessions,
+                                &mut self.peers.gossip_outbox,
+                                Some(src),
+                                &P2pMessage::AnnounceNodeRelease { manifest_text },
+                            );
+                        }
+                        Ok(false) => {}
+                        Err(_) => {
+                            self.record_peer_misbehavior(src, 2);
+                            return Ok(Flow::Continue);
+                        }
+                    }
+                    if self.updater.swarm_updater.latest_manifest_text().is_some() {
+                        self.poll_swarm_update_requests();
                     }
                 }
                 P2pMessage::RequestReleaseChunk {
@@ -337,52 +371,47 @@ impl NodeState {
                     chunk_index,
                 } => {
                     let now = Instant::now();
-                    if self.p2p_request_budget.allow_request(src, now)
-                        && let Some(reply) = self.swarm_updater.serve_chunk_or_not_held(
+                    if self.peers.p2p_request_budget.allow_request(src, now)
+                        && let Some(reply) = self.updater.swarm_updater.serve_chunk_or_not_held(
                             src,
                             build_number,
                             &target,
                             chunk_index,
                         )
-                        && self.p2p_request_budget.allow_response_bytes(
+                        && self.peers.p2p_request_budget.allow_response_bytes(
                             src,
                             reply.encoded_size_hint(),
                             false,
                             now,
                         )
                     {
-                        let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, src, &reply);
+                        let _ = send_encrypted(
+                            &mut self.peers.endpoint,
+                            &mut self.peers.sessions,
+                            src,
+                            &reply,
+                        );
                     }
                 }
                 P2pMessage::SwarmBitfield { bitfield } => {
-                    let _ = self.swarm_updater.ingest_peer_bitfield(src, bitfield);
+                    let _ = self
+                        .updater
+                        .swarm_updater
+                        .ingest_peer_bitfield(src, bitfield);
                 }
                 P2pMessage::ReleaseChunkNotHeld {
                     build_number,
                     target,
                     chunk_index,
                 } => {
-                    if self.swarm_updater.ingest_chunk_not_held(
+                    if self.updater.swarm_updater.ingest_chunk_not_held(
                         src,
                         build_number,
                         &target,
                         chunk_index,
-                    ) {
-                        let connected: Vec<(SocketAddr, u64)> = self
-                            .sessions
-                            .iter()
-                            .filter_map(|(&addr, p)| p.hello.map(|(_, _, b)| (addr, b)))
-                            .collect();
-                        for (peer_addr, req_msg) in
-                            self.swarm_updater.poll_swarm_requests(&connected)
-                        {
-                            let _ = send_encrypted(
-                                &mut self.endpoint,
-                                &mut self.sessions,
-                                peer_addr,
-                                &req_msg,
-                            );
-                        }
+                    ) && self.updater.swarm_updater.latest_manifest_text().is_some()
+                    {
+                        self.poll_swarm_update_requests();
                     }
                 }
                 P2pMessage::ReleaseChunkData {
@@ -393,35 +422,43 @@ impl NodeState {
                     chunk_bytes,
                     merkle_proof,
                 } => {
-                    let _ = self.swarm_updater.ingest_p2p_chunk_from(
-                        Some(src),
-                        build_number,
-                        &target,
-                        chunk_index,
-                        total_chunks,
-                        chunk_bytes,
-                        merkle_proof,
-                    );
-                    let connected: Vec<(SocketAddr, u64)> = self
-                        .sessions
-                        .iter()
-                        .filter_map(|(&addr, p)| p.hello.map(|(_, _, b)| (addr, b)))
-                        .collect();
-                    for (peer_addr, req_msg) in self.swarm_updater.poll_swarm_requests(&connected) {
-                        let _ = send_encrypted(
-                            &mut self.endpoint,
-                            &mut self.sessions,
-                            peer_addr,
-                            &req_msg,
-                        );
+                    // 15 SC-HIGH-05 / NODE-M5: Drop unsolicited release chunks when no release
+                    // manifest is tracked and rate-limit / penalize invalid Merkle proofs.
+                    let now = Instant::now();
+                    if self.updater.swarm_updater.latest_manifest_text().is_none()
+                        || !self.peers.p2p_request_budget.allow_request(src, now)
+                    {
+                        return Ok(Flow::Continue);
                     }
+                    if self
+                        .updater
+                        .swarm_updater
+                        .ingest_p2p_chunk_from(
+                            Some(src),
+                            build_number,
+                            &target,
+                            chunk_index,
+                            total_chunks,
+                            chunk_bytes,
+                            merkle_proof,
+                        )
+                        .is_err()
+                    {
+                        self.record_peer_misbehavior(src, 2);
+                        return Ok(Flow::Continue);
+                    }
+                    self.poll_swarm_update_requests();
                 }
                 P2pMessage::AnnounceTransportLocators { record_bytes } => {
-                    if self.alt_transports.handle_announce_locators(&record_bytes) {
+                    if self
+                        .peers
+                        .alt_transports
+                        .handle_announce_locators(&record_bytes)
+                    {
                         broadcast_reliable(
-                            &mut self.endpoint,
-                            &mut self.sessions,
-                            &mut self.gossip_outbox,
+                            &mut self.peers.endpoint,
+                            &mut self.peers.sessions,
+                            &mut self.peers.gossip_outbox,
                             Some(src),
                             &P2pMessage::AnnounceTransportLocators { record_bytes },
                         );
@@ -469,12 +506,572 @@ impl NodeState {
                 msg @ P2pMessage::HolePunchRelay { .. } => {
                     return self.on_hole_punch_relay(src, msg);
                 }
-                P2pMessage::FinalityCommitCompact { .. }
-                | P2pMessage::ConsensusTxOp { .. }
-                | P2pMessage::EncryptedTxEnvelope { .. }
-                | P2pMessage::CompactBlockAnnounce { .. }
-                | P2pMessage::SyncRangeResponse { .. } => {}
+                msg @ P2pMessage::ConsensusTxOp { .. } => {
+                    return self.on_consensus_tx_op(src, msg);
+                }
+                msg @ P2pMessage::EncryptedTxEnvelope { .. } => {
+                    return self.on_encrypted_tx_envelope(src, msg);
+                }
+                msg @ P2pMessage::CompactBlockAnnounce { .. } => {
+                    return self.on_compact_block_announce(src, msg);
+                }
+                msg @ P2pMessage::SyncRangeResponse { .. } => {
+                    return self.on_sync_range_response(src, msg);
+                }
+                msg @ P2pMessage::FinalityCommitCompact { .. } => {
+                    return self.on_finality_commit_compact(src, msg);
+                }
+                msg @ P2pMessage::GossipZkFoldBatchProof { .. } => {
+                    return self.on_gossip_zk_fold_batch_proof(src, msg);
+                }
+                msg @ P2pMessage::RequestZkFoldBatchProof { .. } => {
+                    return self.on_request_zk_fold_batch_proof(src, msg);
+                }
+                msg @ P2pMessage::GossipDa2DCellSample { .. } => {
+                    return self.on_gossip_da2d_cell_sample(src, msg);
+                }
             }
+        }
+        Ok(Flow::Continue)
+    }
+
+    fn allow_release_announce(&mut self, src: SocketAddr, now: Instant) -> bool {
+        const MAX_RELEASE_ANNOUNCES_PER_MIN: u32 = 4;
+        let canon = xcr_p2p::canonical_peer_addr(src);
+        self.peers.release_announce_limits.retain(|_, (since, _)| {
+            now.saturating_duration_since(*since) < Duration::from_secs(60)
+        });
+        if !self.peers.release_announce_limits.contains_key(&canon)
+            && self.peers.release_announce_limits.len() >= MAX_ESTABLISHED_SESSIONS
+            && let Some(oldest) = self
+                .peers
+                .release_announce_limits
+                .iter()
+                .min_by_key(|(_, (since, _))| *since)
+                .map(|(&k, _)| k)
+        {
+            self.peers.release_announce_limits.remove(&oldest);
+        }
+        let entry = self
+            .peers
+            .release_announce_limits
+            .entry(canon)
+            .or_insert((now, 0));
+        if entry.1 >= MAX_RELEASE_ANNOUNCES_PER_MIN {
+            return false;
+        }
+        entry.1 += 1;
+        true
+    }
+
+    fn poll_swarm_update_requests(&mut self) {
+        let connected: Vec<(SocketAddr, u64)> = self
+            .peers
+            .sessions
+            .iter()
+            .filter_map(|(&addr, p)| p.hello.map(|(_, _, b)| (addr, b)))
+            .collect();
+        for (peer_addr, req_msg) in self.updater.swarm_updater.poll_swarm_requests(&connected) {
+            let _ = send_encrypted(
+                &mut self.peers.endpoint,
+                &mut self.peers.sessions,
+                peer_addr,
+                &req_msg,
+            );
+        }
+    }
+
+    /// Handles [`P2pMessage::GossipHolderSignal`] (`tag 91`): validates the canonical holder
+    /// consent signal, admits it into the sealed contract-op pipeline, and relays newly admitted
+    /// signals across the mesh.
+    pub(super) fn on_gossip_holder_signal(
+        &mut self,
+        src: SocketAddr,
+        msg: P2pMessage,
+    ) -> io::Result<Flow> {
+        let P2pMessage::GossipHolderSignal { signal_bytes } = msg else {
+            unreachable!("dispatched by message type")
+        };
+        let now = Instant::now();
+        if self.consensus.standby_locked
+            || signal_bytes.is_empty()
+            || !self.peers.p2p_request_budget.allow_request(src, now)
+        {
+            return Ok(Flow::Continue);
+        }
+        if xcr_consensus::holder_consent::decode_holder_signal_op(&signal_bytes).is_none() {
+            self.record_peer_misbehavior(src, 1);
+            return Ok(Flow::Continue);
+        }
+        let req = NodeRpcRequest::SubmitHolderSignal {
+            signal_bytes: signal_bytes.clone(),
+        };
+        let Ok(encoded_rpc) = req.try_encode() else {
+            return Ok(Flow::Continue);
+        };
+        #[allow(deprecated)]
+        let op_id = xcr_p2p::rpc::contract_op_id(&encoded_rpc);
+        let already_held = self.settlement.contract_ops.contains_held(&op_id);
+        #[allow(deprecated)]
+        let flow = self.on_contract_op(src, P2pMessage::ContractOp { encoded_rpc })?;
+        if !already_held && self.settlement.contract_ops.contains_held(&op_id) {
+            broadcast_reliable(
+                &mut self.peers.endpoint,
+                &mut self.peers.sessions,
+                &mut self.peers.gossip_outbox,
+                Some(src),
+                &P2pMessage::GossipHolderSignal { signal_bytes },
+            );
+        }
+        Ok(flow)
+    }
+
+    /// Handles [`P2pMessage::GossipZkFoldBatchProof`] (`tag 92`): verifies the proof's epoch,
+    /// seed, `C-01` bound `prev_state_root`, and Suite-`0x02` STARK before caching and relaying.
+    pub(super) fn on_gossip_zk_fold_batch_proof(
+        &mut self,
+        src: SocketAddr,
+        msg: P2pMessage,
+    ) -> io::Result<Flow> {
+        const MAX_ZK_BATCH_PROOFS: usize = 64;
+        let P2pMessage::GossipZkFoldBatchProof { proof } = msg else {
+            unreachable!("dispatched by message type")
+        };
+        let now = Instant::now();
+        if self.consensus.standby_locked || !self.peers.p2p_request_budget.allow_request(src, now) {
+            return Ok(Flow::Continue);
+        }
+        let digest = proof.transcript_digest();
+        if self.consensus.zk_batch_proofs.contains_key(&digest) {
+            return Ok(Flow::Continue);
+        }
+        if proof.epoch != self.consensus.active_epoch
+            || proof.epoch_seed != self.consensus.active_epoch_seed
+            || proof.tx_batch_root == Hash32::ZERO
+            || proof.prev_state_root == Hash32::ZERO
+            || self
+                .expected_zk_prev_state_root()
+                .is_some_and(|expected| proof.prev_state_root != expected)
+        {
+            self.record_peer_misbehavior(src, 1);
+            return Ok(Flow::Continue);
+        }
+        if !proof.verify() {
+            self.record_peer_misbehavior(src, 2);
+            return Ok(Flow::Continue);
+        }
+        if self.consensus.zk_batch_proofs.len() >= MAX_ZK_BATCH_PROOFS
+            && let Some(oldest) = self.consensus.zk_batch_proofs.keys().next().copied()
+        {
+            self.consensus.zk_batch_proofs.remove(&oldest);
+        }
+        self.consensus.zk_batch_proofs.insert(digest, proof.clone());
+        broadcast_reliable(
+            &mut self.peers.endpoint,
+            &mut self.peers.sessions,
+            &mut self.peers.gossip_outbox,
+            Some(src),
+            &P2pMessage::GossipZkFoldBatchProof { proof },
+        );
+        Ok(Flow::Continue)
+    }
+
+    /// Handles [`P2pMessage::RequestZkFoldBatchProof`] (`tag 93`): serves a cached verified ZK
+    /// fold batch proof matching `(epoch, proof_digest)` under the per-peer response budget.
+    pub(super) fn on_request_zk_fold_batch_proof(
+        &mut self,
+        src: SocketAddr,
+        msg: P2pMessage,
+    ) -> io::Result<Flow> {
+        let P2pMessage::RequestZkFoldBatchProof {
+            epoch,
+            proof_digest,
+        } = msg
+        else {
+            unreachable!("dispatched by message type")
+        };
+        let now = Instant::now();
+        if self.consensus.standby_locked || !self.peers.p2p_request_budget.allow_request(src, now) {
+            return Ok(Flow::Continue);
+        }
+        if let Some(proof) = self.consensus.zk_batch_proofs.get(&proof_digest).cloned()
+            && proof.epoch == epoch
+        {
+            let reply = P2pMessage::GossipZkFoldBatchProof { proof };
+            if self.peers.p2p_request_budget.allow_response_bytes(
+                src,
+                reply.encoded_size_hint(),
+                false,
+                now,
+            ) {
+                let _ = send_encrypted(
+                    &mut self.peers.endpoint,
+                    &mut self.peers.sessions,
+                    src,
+                    &reply,
+                );
+            }
+        }
+        Ok(Flow::Continue)
+    }
+
+    /// Handles [`P2pMessage::GossipDa2DCellSample`] (`tag 94`): validates 2D Cauchy RS Merkle cell
+    /// samples against `(commitment, matrix_k)`, caches bounded samples, and relays novel verified
+    /// samples across the mesh.
+    pub(super) fn on_gossip_da2d_cell_sample(
+        &mut self,
+        src: SocketAddr,
+        msg: P2pMessage,
+    ) -> io::Result<Flow> {
+        const MAX_DA_COMMITMENTS: usize = 64;
+        const MAX_DA_SAMPLES_PER_COMMITMENT: usize = 64;
+        let P2pMessage::GossipDa2DCellSample {
+            commitment,
+            matrix_k,
+            sample_bytes,
+        } = msg
+        else {
+            unreachable!("dispatched by message type")
+        };
+        let now = Instant::now();
+        if self.consensus.standby_locked || !self.peers.p2p_request_budget.allow_request(src, now) {
+            return Ok(Flow::Continue);
+        }
+        let k = usize::from(matrix_k);
+        if commitment == Hash32::ZERO
+            || k == 0
+            || k > xcr_wire_protocol::shred::MAX_DA_2D_K
+            || sample_bytes.is_empty()
+            || sample_bytes.len() > xcr_p2p::p2p::MAX_DA_2D_CELL_SAMPLE_WIRE_BYTES
+        {
+            self.record_peer_misbehavior(src, 1);
+            return Ok(Flow::Continue);
+        }
+        let Some(samples) = xcr_ledger_executor::decode_da_2d_cell_samples(&sample_bytes) else {
+            self.record_peer_misbehavior(src, 1);
+            return Ok(Flow::Continue);
+        };
+        if samples.is_empty()
+            || !samples
+                .iter()
+                .all(|sample| sample.verify(commitment.as_bytes(), k))
+        {
+            self.record_peer_misbehavior(src, 2);
+            return Ok(Flow::Continue);
+        }
+        if !self.consensus.da_cell_samples.contains_key(&commitment)
+            && self.consensus.da_cell_samples.len() >= MAX_DA_COMMITMENTS
+            && let Some(oldest) = self.consensus.da_cell_samples.keys().next().copied()
+        {
+            self.consensus.da_cell_samples.remove(&oldest);
+        }
+        let bucket = self
+            .consensus
+            .da_cell_samples
+            .entry(commitment)
+            .or_default();
+        // [RB3-MED-04]: Stop forwarding once `bucket` is full (`MAX_DA_SAMPLES_PER_COMMITMENT`)
+        // so a 65th sample can never bypass dedup to infinitely amplify `broadcast_reliable`.
+        if bucket.len() >= MAX_DA_SAMPLES_PER_COMMITMENT || bucket.contains(&sample_bytes) {
+            return Ok(Flow::Continue);
+        }
+        bucket.push(sample_bytes.clone());
+        broadcast_reliable(
+            &mut self.peers.endpoint,
+            &mut self.peers.sessions,
+            &mut self.peers.gossip_outbox,
+            Some(src),
+            &P2pMessage::GossipDa2DCellSample {
+                commitment,
+                matrix_k,
+                sample_bytes,
+            },
+        );
+        Ok(Flow::Continue)
+    }
+
+    /// Handles Stage-2 [`P2pMessage::ConsensusTxOp`] (`tag 76`): validates envelope domain,
+    /// expiry, optional outer authentication, dry-runs the FULL [`ConsensusTx`] envelope
+    /// (preserving `builder_tip`, `access_list`, and `paymaster_voucher` through
+    /// `xcr_ledger_executor::consensus_dispatch::execute_consensus_tx_on_shard`), admits the full
+    /// envelope keyed by `consensus_tx_op_id`, and relays newly admitted envelopes across the mesh.
+    pub(super) fn on_consensus_tx_op(
+        &mut self,
+        src: SocketAddr,
+        msg: P2pMessage,
+    ) -> io::Result<Flow> {
+        let P2pMessage::ConsensusTxOp { tx } = msg else {
+            unreachable!("dispatched by message type")
+        };
+        let now = Instant::now();
+        if self.consensus.standby_locked || !self.peers.p2p_request_budget.allow_request(src, now) {
+            return Ok(Flow::Continue);
+        }
+        let Some(op_id) = xcr_p2p::rpc::consensus_tx_op_id(&self.config.chain, &tx) else {
+            self.record_peer_misbehavior(src, 1);
+            return Ok(Flow::Continue);
+        };
+        if self.settlement.contract_ops.contains_held(&op_id) {
+            if self.peers.private_relay.cancel(&op_id) {
+                self.drive_bft_dag();
+            }
+            return Ok(Flow::Continue);
+        }
+        let Some(ctx) = xcr_contracts::consensus_tx::ConsensusTx::decode(&tx) else {
+            self.record_peer_misbehavior(src, 1);
+            return Ok(Flow::Continue);
+        };
+        let expected_chain =
+            xcr_contracts::consensus_tx::consensus_chain_id_hash(&self.config.chain);
+        if ctx.chain_id_hash != expected_chain
+            || ctx.shard_id != self.consensus.active_shard_id
+            || ctx.expiry_epoch < self.consensus.active_epoch
+        {
+            self.record_peer_misbehavior(src, 1);
+            return Ok(Flow::Continue);
+        }
+        let Some(inner_opt) = contract_ops::validate_consensus_tx_payload(&ctx) else {
+            return Ok(Flow::Continue);
+        };
+        if !self.admin_received_on_loopback(src)
+            && matches!(
+                inner_opt,
+                Some(
+                    NodeRpcRequest::RegisterAccount { .. }
+                        | NodeRpcRequest::SponsoredRegisterAccount { .. }
+                )
+            )
+            && !account_registration_allowed(src.ip(), now)
+        {
+            return Ok(Flow::Continue);
+        }
+        match ctx.outer_auth() {
+            Ok(Some(_auth)) => {
+                let expected_payer = match &inner_opt {
+                    Some(req) => xcr_state_transition::epoch_ordering::explicit_operation_spenders(
+                        &self.config.chain,
+                        req,
+                        &self.durability.ledger,
+                    )
+                    .into_iter()
+                    .next(),
+                    None if ctx.opcode == xcr_contracts::bundles::OP_ATOMIC_BUNDLE => {
+                        xcr_state_transition::bundles::decode_atomic_bundle_payload(&ctx.payload)
+                            .map(|(bundle, _, _)| bundle.sender)
+                    }
+                    None if ctx.opcode
+                        == xcr_contracts::consensus_tx::opcodes::OP_VERIFY_EXTENSION_BATCH =>
+                    {
+                        xcr_state_transition::extension_rollup::decode_extension_batch_payload(
+                            &ctx.payload,
+                        )
+                        .and_then(|(sub, _)| {
+                            self.durability
+                                .ledger
+                                .extensions
+                                .get(&sub.extension_id)
+                                .map(|e| e.owner)
+                        })
+                    }
+                    None => None,
+                };
+                let Some(expected_payer) = expected_payer else {
+                    self.record_peer_misbehavior(src, 1);
+                    return Ok(Flow::Continue);
+                };
+                if !ctx.verify_outer_auth_in(
+                    &*self.durability.ledger,
+                    &self.config.chain,
+                    &expected_payer,
+                ) {
+                    self.record_peer_misbehavior(src, 2);
+                    return Ok(Flow::Continue);
+                }
+            }
+            Ok(None) => {}
+            Err(_) => {
+                self.record_peer_misbehavior(src, 1);
+                return Ok(Flow::Continue);
+            }
+        }
+        let wrapped_req = NodeRpcRequest::SubmitConsensusTx {
+            tx_bytes: tx.clone(),
+        };
+        let eligible = matches!(
+            self.check_contract_op(&wrapped_req, tx.len()),
+            Ok(contract_ops::OpCheck::WouldRun { .. })
+        );
+        if eligible {
+            self.settlement.contract_ops.drop_receipt(&op_id);
+            self.maybe_issue_relay_ack(src, xcr_ponc::RelayTrafficKind::ContractOp, 5, &op_id);
+        }
+        if self.settlement.contract_ops.admit_consensus_tx(
+            op_id,
+            tx.clone(),
+            &ctx.payload,
+            eligible,
+            now,
+        ) && eligible
+        {
+            self.broadcast_contract_op_gossip(Some(src), &P2pMessage::ConsensusTxOp { tx });
+            self.drive_bft_dag();
+        }
+        Ok(Flow::Continue)
+    }
+
+    /// Handles Stage-2 [`P2pMessage::EncryptedTxEnvelope`] (`tag 77`): validates mode, commitment
+    /// hash, ciphertext bounds, and minimum bond fee; if a `CommitReveal` ciphertext reveals a
+    /// canonical `ConsensusTx` matching `commit_hash`, routes it into [`Self::on_consensus_tx_op`].
+    pub(super) fn on_encrypted_tx_envelope(
+        &mut self,
+        src: SocketAddr,
+        msg: P2pMessage,
+    ) -> io::Result<Flow> {
+        let P2pMessage::EncryptedTxEnvelope { envelope } = msg else {
+            unreachable!("dispatched by message type")
+        };
+        let now = Instant::now();
+        if self.consensus.standby_locked || !self.peers.p2p_request_budget.allow_request(src, now) {
+            return Ok(Flow::Continue);
+        }
+        if !xcr_contracts::consensus_tx::EncryptedEnvelope::is_valid_mode(envelope.mode)
+            || envelope.commit_hash == Hash32::ZERO
+            || envelope.ciphertext.is_empty()
+            || envelope.ciphertext.len()
+                > xcr_contracts::consensus_tx::MAX_ENCRYPTED_CIPHERTEXT_BYTES
+            || envelope.bond_fee.is_zero()
+        {
+            self.record_peer_misbehavior(src, 1);
+            return Ok(Flow::Continue);
+        }
+        if envelope.mode == xcr_contracts::consensus_tx::MODE_COMMIT_REVEAL
+            && let Some(ctx) =
+                xcr_contracts::consensus_tx::ConsensusTx::decode(&envelope.ciphertext)
+            && ctx.try_tx_id(&self.config.chain).ok() == Some(envelope.commit_hash)
+        {
+            return self.on_consensus_tx_op(
+                src,
+                P2pMessage::ConsensusTxOp {
+                    tx: envelope.ciphertext,
+                },
+            );
+        }
+        Ok(Flow::Continue)
+    }
+
+    /// Handles Stage-2 [`P2pMessage::CompactBlockAnnounce`] (`tag 78`): validates bounds and
+    /// triggers epoch seal catch-up when a peer announces a newer or missing sealed epoch.
+    pub(super) fn on_compact_block_announce(
+        &mut self,
+        src: SocketAddr,
+        msg: P2pMessage,
+    ) -> io::Result<Flow> {
+        let P2pMessage::CompactBlockAnnounce {
+            epoch,
+            seal_id,
+            nonce: _,
+            short_ids,
+        } = msg
+        else {
+            unreachable!("dispatched by message type")
+        };
+        let now = Instant::now();
+        if self.consensus.standby_locked || !self.peers.p2p_request_budget.allow_request(src, now) {
+            return Ok(Flow::Continue);
+        }
+        if seal_id == Hash32::ZERO || short_ids.len() > xcr_p2p::p2p::MAX_COMPACT_BLOCK_SHORT_IDS {
+            self.record_peer_misbehavior(src, 1);
+            return Ok(Flow::Continue);
+        }
+        if epoch > self.consensus.active_epoch && self.peers.wan_sync.peer.is_none() {
+            self.catch_up_with(src, epoch);
+        } else if epoch == self.consensus.active_epoch
+            && self.durability.seal_chain.get(epoch).is_none()
+            && self.peers.wan_sync.peer.is_none()
+        {
+            let _ = send_encrypted(
+                &mut self.peers.endpoint,
+                &mut self.peers.sessions,
+                src,
+                &P2pMessage::RequestSeal { epoch, seal_id },
+            );
+        }
+        Ok(Flow::Continue)
+    }
+
+    /// Handles Stage-2 [`P2pMessage::SyncRangeResponse`] (`tag 80`): validates header bounds and
+    /// penalizes malformed or oversized unsolicited Merkle-range responses.
+    pub(super) fn on_sync_range_response(
+        &mut self,
+        src: SocketAddr,
+        msg: P2pMessage,
+    ) -> io::Result<Flow> {
+        let P2pMessage::SyncRangeResponse {
+            root,
+            items,
+            boundary_proof,
+            has_more: _,
+        } = msg
+        else {
+            unreachable!("dispatched by message type")
+        };
+        let now = Instant::now();
+        if !self.peers.p2p_request_budget.allow_request(src, now) {
+            return Ok(Flow::Continue);
+        }
+        if root == Hash32::ZERO
+            || items.len() > xcr_p2p::p2p::MAX_SYNC_RANGE_ITEMS
+            || boundary_proof.len() > xcr_p2p::p2p::MAX_SYNC_BOUNDARY_PROOF_BYTES
+        {
+            self.record_peer_misbehavior(src, 1);
+            return Ok(Flow::Continue);
+        }
+        // Range-sync responses are only applied when verified against an expected state root;
+        // full verified snap-sync pulls via `WanSyncMachine` (`SyncChunkResponse`).
+        if self.peers.wan_sync.peer.is_none() && !items.is_empty() {
+            self.record_peer_misbehavior(src, 1);
+        }
+        Ok(Flow::Continue)
+    }
+
+    /// Handles Stage-2 [`P2pMessage::FinalityCommitCompact`] (`tag 81`): validates canonical
+    /// transaction digest and Merkle depth, and pulls the full certified [`P2pMessage::FinalityCommit`]
+    /// from `src` when `tx.id` is not yet finalized locally.
+    pub(super) fn on_finality_commit_compact(
+        &mut self,
+        src: SocketAddr,
+        msg: P2pMessage,
+    ) -> io::Result<Flow> {
+        let P2pMessage::FinalityCommitCompact {
+            tx,
+            fee_worker: _,
+            fee_burned: _,
+            batch_id,
+            merkle_proof,
+        } = msg
+        else {
+            unreachable!("dispatched by message type")
+        };
+        let now = Instant::now();
+        if self.consensus.standby_locked || !self.peers.p2p_request_budget.allow_request(src, now) {
+            return Ok(Flow::Continue);
+        }
+        if batch_id == Hash32::ZERO
+            || merkle_proof.len() > xcr_p2p::p2p::MAX_COMPACT_FINALITY_PROOF_DEPTH
+            || tx.id != tx_signing_digest(&self.config.chain, &tx.kind)
+        {
+            self.record_peer_misbehavior(src, 1);
+            return Ok(Flow::Continue);
+        }
+        if !self.durability.ledger.finalized_txs.contains(&tx.id) {
+            let _ = send_encrypted(
+                &mut self.peers.endpoint,
+                &mut self.peers.sessions,
+                src,
+                &P2pMessage::RequestCommits {
+                    missing_tx_ids: vec![tx.id],
+                },
+            );
         }
         Ok(Flow::Continue)
     }

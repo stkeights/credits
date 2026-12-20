@@ -16,13 +16,21 @@ xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git" }
 xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git" }
 xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git" }
 xcr-contracts = { git = "https://github.com/xcr-org/xcr-protocol.git" }
+xcr-wire-protocol = { git = "https://github.com/xcr-org/xcr-protocol.git" }
 xcr-gpu-sys = { path = "../xcr-gpu-sys" }
+xcr-net-socket = { path = "../xcr-net-socket" }
 xcr-node = { path = "../xcr-node" }
 xcr-p2p = { path = "../xcr-p2p" }
+xcr-release = { path = "../xcr-release" }
+xcr-sdk = { path = "../xcr-sdk" }
+xcr-secrets = { path = "../xcr-secrets" }
 xcr-wallet = { path = "../xcr-wallet" }
 
 [dev-dependencies]
+xcr-epoch-kernel = { git = "https://github.com/xcr-org/xcr-protocol.git" }
 xcr-ponc = { git = "https://github.com/xcr-org/xcr-protocol.git" }
+xcr-state = { git = "https://github.com/xcr-org/xcr-protocol.git" }
+xcr-state-transition = { git = "https://github.com/xcr-org/xcr-protocol.git" }
 xcr-wal-store = { path = "../xcr-wal-store" }
 
 

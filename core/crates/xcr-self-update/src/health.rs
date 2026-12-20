@@ -384,6 +384,32 @@ fn format_rolled_back_entries(entries: &BTreeMap<u64, RollbackRecord>) -> String
     out
 }
 
+/// Durably records `build` as permanently rolled back in `<data_dir>/releases/rolled_back.txt`
+/// and writes `<data_dir>/releases/build-<build>/rejected.txt` so boot crash-loop rollback can
+/// never enter an infinite crash-rollback-reinstall loop (`SC-CRIT-02`).
+pub(crate) fn record_boot_crash_rollback(data_dir: &Path, build: u64) -> io::Result<()> {
+    if build == 0 {
+        return Ok(());
+    }
+    let releases_dir = data_dir.join("releases");
+    fs::create_dir_all(&releases_dir)?;
+    let rolled_back_path = releases_dir.join(ROLLED_BACK_FILE);
+    crate::binary_swap::ensure_not_symlink(&rolled_back_path)?;
+    let existing = fs::read_to_string(&rolled_back_path).unwrap_or_default();
+    let mut entries = parse_rolled_back_entries(&existing);
+    entries.insert(build, RollbackRecord::Permanent);
+    let formatted = format_rolled_back_entries(&entries);
+    crate::binary_swap::write_regular_file_atomically(&rolled_back_path, formatted.as_bytes())?;
+
+    let build_dir = releases_dir.join(format!("build-{build}"));
+    fs::create_dir_all(&build_dir)?;
+    let rejected_path = build_dir.join("rejected.txt");
+    crate::binary_swap::write_regular_file_atomically(
+        &rejected_path,
+        b"rolled back after boot crash loop\n",
+    )
+}
+
 impl NodeSwarmUpdater {
     fn watch_path(&self) -> PathBuf {
         self.releases_dir().join(WATCH_FILE)
@@ -545,6 +571,17 @@ impl NodeSwarmUpdater {
     /// swap time. Symlinks and other non-regular files are refused.
     pub fn roll_back_to_previous(&mut self, why: &str) -> io::Result<PathBuf> {
         let cur_exe = canonical_node_exe(&env::current_exe()?);
+        self.roll_back_executable_to_previous(&cur_exe, why)
+    }
+
+    /// Same as [`Self::roll_back_to_previous`] targeting an explicitly captured executable path
+    /// `cur_exe` (already resolved BEFORE any unlink/rename step, AGENTS.md §5.6).
+    pub(crate) fn roll_back_executable_to_previous(
+        &mut self,
+        cur_exe: &Path,
+        why: &str,
+    ) -> io::Result<PathBuf> {
+        let cur_exe = canonical_node_exe(cur_exe);
         let restored = restore_previous_executable(&self.data_dir, &cur_exe).map_err(|e| {
             if e.kind() == io::ErrorKind::NotFound {
                 let prev_exe = prev_exe_for(&cur_exe);

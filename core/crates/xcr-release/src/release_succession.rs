@@ -42,12 +42,12 @@
 //!   chain validation are enforced by deployed binaries; incompatible edits break keyholder succession.
 
 pub use xcr_wire_protocol::release_wire::{
-    MAX_RELEASE_POLICY_CHAIN, MAX_RELEASE_POLICY_REPLAY_ROTATIONS,
+    CHECKPOINT_SEAL_EXT_MAGIC, MAX_RELEASE_POLICY_CHAIN, MAX_RELEASE_POLICY_REPLAY_ROTATIONS,
     MAX_RELEASE_POLICY_ROTATION_BYTES, MAX_RELEASE_POLICY_ROTATION_REASON,
-    MIN_RELEASE_POLICY_THRESHOLD, RELEASE_AUTHORITY_CHECKPOINT_FORMAT,
-    RELEASE_POLICY_ROTATION_FORMAT, ReleaseAuthorityChain, ReleaseAuthorityCheckpoint,
-    ReleasePolicyRotation, RotationRefused, release_approval_threshold,
-    release_group_change_threshold,
+    MIN_RELEASE_POLICY_THRESHOLD, PRE_SUNSET_ROTATION_EXT_MAGIC, PreSunsetAnchor,
+    RELEASE_AUTHORITY_CHECKPOINT_FORMAT, RELEASE_POLICY_ROTATION_FORMAT, ReleaseAuthorityChain,
+    ReleaseAuthorityCheckpoint, ReleasePolicyRotation, RotationRefused, release_approval_threshold,
+    release_group_change_threshold, verify_authority_chain_at_epoch,
 };
 
 #[cfg(test)]
@@ -210,5 +210,73 @@ mod tests {
         let mut chain = ReleaseAuthorityChain::new(root);
         assert_eq!(chain.extend(rotation, 10), Ok(true));
         assert_eq!(chain.head().classical_pubkey(), &classical(8));
+    }
+
+    #[test]
+    fn verified_checkpoint_preserves_revoked_authorities_and_rejects_tampering() {
+        let p1 = policy(2, &[1, 2, 3]);
+        let p2 = policy(2, &[1, 2, 4]);
+        let root = ReleaseAuthority::threshold(classical(7), &p1).unwrap();
+        let mut rot1 =
+            ReleasePolicyRotation::draft_at_epoch(root, classical(8), p2.clone(), "rot1", 50)
+                .unwrap();
+        signed_by(&mut rot1, &p1, &[1, 2, 3]);
+        let mut chain = ReleaseAuthorityChain::new(root);
+        assert_eq!(chain.extend(rot1, 50), Ok(true));
+        let head = *chain.head();
+
+        let ck = chain.compact_and_anchor(xcr_primitives::Hash32([0x55; 32]));
+        let digest = ck.checkpoint_digest();
+        let mut header = xcr_wire_protocol::p2p::SealHeader {
+            epoch: xcr_primitives::EpochId(50),
+            ..Default::default()
+        };
+        assert!(ck.append_to_seal_header(&mut header));
+        assert!(ReleaseAuthorityCheckpoint::header_commits_checkpoint(
+            &header, &digest
+        ));
+
+        let chain_domain = xcr_primitives::ChainDomain::new(
+            "xcr-release-test",
+            xcr_primitives::Hash32([0x11; 32]),
+        );
+        let seal_id = PreSunsetAnchor::seal_header_id(&chain_domain, &header);
+        let pruned = ck.pruned_for_seal_anchor(seal_id);
+        // Unverified pruned checkpoint without seal/digest fails closed.
+        assert!(
+            ReleaseAuthorityChain::try_from_verified_checkpoint(
+                pruned.clone(),
+                &root,
+                Some(xcr_primitives::EpochId(50)),
+                None,
+            )
+            .is_err()
+        );
+        // Verified against trusted on-chain checkpoint digest succeeds and keeps revoked root.
+        let mut restored = ReleaseAuthorityChain::try_from_trusted_checkpoint_digest(
+            pruned.clone(),
+            &root,
+            &digest,
+        )
+        .expect("verified pruned checkpoint must restore");
+        assert_eq!(restored.head(), &head);
+        assert!(restored.has_seen_authority(&root));
+
+        // Rotating back to revoked `root` fails closed with `Reused`.
+        let mut replay_root =
+            ReleasePolicyRotation::draft_at_epoch(head, classical(7), p1, "replay", 60).unwrap();
+        signed_by(&mut replay_root, &p2, &[1, 2, 4]);
+        assert_eq!(
+            restored.extend(replay_root, 60),
+            Err(RotationRefused::Reused)
+        );
+
+        // Tampering with `seen_authority_hashes` fails closed with `UnverifiedCheckpoint`.
+        let mut tampered = pruned;
+        tampered.seen_authority_hashes.remove(0);
+        assert_eq!(
+            ReleaseAuthorityChain::try_from_trusted_checkpoint_digest(tampered, &root, &digest),
+            Err(RotationRefused::UnverifiedCheckpoint)
+        );
     }
 }

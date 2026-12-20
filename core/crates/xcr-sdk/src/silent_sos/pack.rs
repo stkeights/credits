@@ -99,7 +99,7 @@ impl CancelTicket {
 /// What an owner gives one guardian at enrolment: which vault, the secret their messages are
 /// authenticated with, and the signed cancellations. Sealed to the guardian's private address,
 /// so it can travel by any means.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct GuardianPack {
     /// What the owner calls themself, for the guardian's list.
     pub owner_label: String,
@@ -109,6 +109,24 @@ pub struct GuardianPack {
     pub key: [u8; 32],
     pub tickets: Vec<CancelTicket>,
     pub created_unix: u64,
+}
+
+impl core::fmt::Debug for GuardianPack {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("GuardianPack")
+            .field("owner_label", &self.owner_label)
+            .field("owner_pubkey", &self.owner_pubkey)
+            .field("key", &"[redacted]")
+            .field("tickets", &self.tickets.len())
+            .field("created_unix", &self.created_unix)
+            .finish()
+    }
+}
+
+impl Drop for GuardianPack {
+    fn drop(&mut self) {
+        xcr_secrets::wipe_bytes(&mut self.key);
+    }
 }
 
 impl GuardianPack {
@@ -188,90 +206,31 @@ impl GuardianPack {
     /// Seals the pack to the guardian's private address and returns it as text
     /// ([`SOS_PACK_PREFIX`] and url-safe base64). `entropy` must be fresh random bytes.
     pub fn seal(&self, to: &StealthMetaAddress, entropy: [u8; 32]) -> Result<String, SosError> {
-        let eph = domain_hash("XCR.SOS.PACK_EPHEMERAL.V1", &[&entropy]).0;
-        let (output, _, memo_key) =
-            derive_stealth_output_with_memo_key(to, &eph).ok_or(SosError::BadAddress)?;
-        let key = domain_hash("XCR.SOS.PACK_KEY.V1", &[&memo_key]).0;
-        let nonce_src = domain_hash("XCR.SOS.PACK_NONCE.V1", &[&entropy]).0;
-        let nonce: [u8; 12] = nonce_src[..12].try_into().expect("12 bytes");
         let mut body = self.encode();
-        let tag = seal_in_place(&key, &nonce, PACK_AAD, &mut body);
-
-        let mut raw = Vec::with_capacity(
-            32 + 1
-                + 16
-                + 32
-                + STEALTH_KEM_CT_BYTES
-                + 2
-                + output.out_ciphertext.len()
-                + 28
-                + body.len(),
-        );
-        raw.extend_from_slice(&output.ephemeral_pub);
-        raw.push(output.view_tag);
-        raw.extend_from_slice(&output.janus_tag);
-        raw.extend_from_slice(output.one_time_address.as_bytes());
-        raw.extend_from_slice(&output.kem_ciphertext);
-        let out_ct_len = u16::try_from(output.out_ciphertext.len()).unwrap_or(u16::MAX);
-        raw.extend_from_slice(&out_ct_len.to_le_bytes());
-        raw.extend_from_slice(&output.out_ciphertext);
-        raw.extend_from_slice(&nonce);
-        raw.extend_from_slice(&body);
-        raw.extend_from_slice(&tag);
-        Ok(format!("{SOS_PACK_PREFIX}{}", b64url_encode(&raw)))
+        let res = proto::seal_sos_pack_text(to, &body, entropy).ok_or(SosError::BadAddress);
+        xcr_secrets::wipe_vec(&mut body);
+        res
     }
 
     /// Opens a pack sealed to `guardian`'s private address and checks every cancellation in it
-    /// is signed by the vault's own key.
+    /// is signed by the vault's own key and has distinct withdrawal ids.
     pub fn open(
         chain: &ChainDomain,
         code: &str,
         guardian: &StealthKeypair,
     ) -> Result<Self, SosError> {
-        let text = code
-            .trim()
-            .strip_prefix(SOS_PACK_PREFIX)
-            .ok_or(SosError::Malformed)?;
-        let raw = b64url_decode(text).ok_or(SosError::Malformed)?;
-        let mut r = Reader::new(&raw);
-        let head = (|| {
-            let ephemeral_pub = r.arr()?;
-            let view_tag = r.u8()?;
-            let janus_tag = r.arr()?;
-            let one_time_address = Address(r.arr()?);
-            let kem_ciphertext = r.take(STEALTH_KEM_CT_BYTES)?.to_vec();
-            let out_ct_len = usize::from(r.u16()?);
-            if out_ct_len > xcr_crypto::MAX_STEALTH_OUT_CIPHERTEXT_BYTES {
-                return None;
-            }
-            let out_ciphertext = r.take(out_ct_len)?.to_vec();
-            Some(StealthOutput {
-                ephemeral_pub,
-                view_tag,
-                janus_tag,
-                one_time_address,
-                kem_ciphertext,
-                out_ciphertext,
-            })
-        })()
-        .ok_or(SosError::Malformed)?;
-        let nonce: [u8; 12] = r.arr().ok_or(SosError::Malformed)?;
-        let rest = r.rest();
-        if rest.len() < 16 {
-            return Err(SosError::Malformed);
-        }
-        let (ct, tag) = rest.split_at(rest.len() - 16);
-        let tag: [u8; 16] = tag.try_into().expect("16 bytes");
-        let (_, memo_key) = guardian
-            .scan_and_open_with_memo_key(&head)
-            .ok_or(SosError::Malformed)?;
-        let key = domain_hash("XCR.SOS.PACK_KEY.V1", &[&memo_key]).0;
-        let mut body = ct.to_vec();
-        if !open_in_place(&key, &nonce, PACK_AAD, &mut body, &tag) {
-            return Err(SosError::Malformed);
-        }
-        let pack = Self::decode(&body).ok_or(SosError::Malformed)?;
+        let mut body = proto::open_sos_pack_text(guardian, code).ok_or(SosError::Malformed)?;
+        let decoded = Self::decode(&body);
+        xcr_secrets::wipe_vec(&mut body);
+        let pack = decoded.ok_or(SosError::Malformed)?;
         check_label(&pack.owner_label).map_err(|_| SosError::Malformed)?;
+        // Reject duplicate withdrawal_id tickets in a pack (`L-01`).
+        let mut seen_ids = std::collections::BTreeSet::new();
+        for t in &pack.tickets {
+            if !seen_ids.insert(t.withdrawal_id) {
+                return Err(SosError::Malformed);
+            }
+        }
         if pack.owner_pubkey.scheme != SignatureScheme::HybridSchnorr25519MlDsa65
             || !pack
                 .tickets

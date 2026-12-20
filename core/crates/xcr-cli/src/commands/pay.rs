@@ -42,8 +42,9 @@ use xcr_cli::key_change::load_any_rotated_account_binding;
 use xcr_cli::pq_wallet::consolidate_notes_batched;
 use xcr_cli::private_default::{AutoShield, PayChoice, PayRoute, cli_auto_shield, cli_pay};
 use xcr_cli::{
-    cli_claim_bearer_voucher, cli_create_bearer_voucher, cli_create_invoice_qr,
-    cli_send_compact_fast_payment_for_account, cli_send_stealth_payment_u128,
+    cli_cancel_pending_nonce, cli_claim_bearer_voucher, cli_create_bearer_voucher,
+    cli_create_invoice_qr, cli_send_compact_fast_payment_for_account,
+    cli_send_stealth_payment_u128, pay_http402_resource,
 };
 use xcr_crypto::{SignatureScheme, domain_hash};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
@@ -161,14 +162,18 @@ pub(crate) fn cmd_pay(opts: &CliOpts) {
         if let Some(amt) = amount_override {
             return amt;
         }
-        if !chips_given
-            && xcr_sdk::PaymentRequestUri::parse(&recipient)
-                .and_then(|req| req.amount)
-                .is_some_and(|a| !a.is_zero())
+        if chips_given {
+            return Amount::from_chips(chips).unwrap_or_else(|| fail("amount overflow"));
+        }
+        if xcr_sdk::PaymentRequestUri::parse(&recipient)
+            .and_then(|req| req.amount)
+            .is_some_and(|a| !a.is_zero())
         {
             return Amount::ZERO;
         }
-        Amount::from_chips(chips).unwrap_or_else(|| fail("amount overflow"))
+        fail(
+            "pay requires `--amount <XCR>` (or `--chips <N>`, or a payment request URI with an embedded amount)",
+        )
     };
     {
         let amount = resolved_amount();
@@ -315,20 +320,14 @@ pub(crate) fn cmd_pay(opts: &CliOpts) {
 
 /// `xcr-cli invoice`.
 pub(crate) fn cmd_invoice(opts: &CliOpts) {
+    let amount = opts.require_amount();
     let CliOpts {
         wallet_path,
-        amount_override,
-        chips,
         memo,
         invoice_id,
         ..
     } = opts.clone();
-    let resolved_amount = || -> Amount {
-        amount_override
-            .unwrap_or_else(|| Amount::from_chips(chips).unwrap_or_else(|| fail("amount overflow")))
-    };
     {
-        let amount = resolved_amount();
         match opts.call_with_failover(|peer| {
             cli_create_invoice_qr(&wallet_path, amount, &invoice_id, &memo, peer)
         }) {
@@ -350,19 +349,11 @@ pub(crate) fn cmd_invoice(opts: &CliOpts) {
 
 /// `xcr-cli voucher-create`.
 pub(crate) fn cmd_voucher_create(opts: &CliOpts) {
+    let amount = opts.require_amount();
     let CliOpts {
-        wallet_path,
-        amount_override,
-        chips,
-        memo,
-        ..
+        wallet_path, memo, ..
     } = opts.clone();
-    let resolved_amount = || -> Amount {
-        amount_override
-            .unwrap_or_else(|| Amount::from_chips(chips).unwrap_or_else(|| fail("amount overflow")))
-    };
     {
-        let amount = resolved_amount();
         let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
         let os_ent = xcr_crypto::os_random_32();
         let ent = domain_hash("XCR.CLI.VOUCHER_ENT.V1", &[&os_ent]).0;
@@ -388,7 +379,10 @@ pub(crate) fn cmd_voucher_create(opts: &CliOpts) {
                 println!("Claim Link  : {uri}\n");
                 println!("{qr}");
             }
-            Ok((_, (_, _, other))) => fail(&format!("voucher lock rejected: {other:?}")),
+            Ok((_, (_, _, other))) => fail(&format!(
+                "voucher lock rejected: {}",
+                clean_term(&format!("{other:?}"))
+            )),
             Err(e) => fail(&format!("voucher-create failed: {e}")),
         }
     }
@@ -438,10 +432,79 @@ pub(crate) fn cmd_voucher_claim(opts: &CliOpts) {
                 }
             }
             Ok((_, (_, _, NodeRpcResponse::StealthClaimReceipt { message, .. }))) => {
-                fail(&format!("voucher claim rejected: {message}"))
+                fail(&format!("voucher claim rejected: {}", clean_term(&message)))
             }
-            Ok((_, (_, _, other))) => fail(&format!("unexpected reply: {other:?}")),
+            Ok((_, (_, _, other))) => fail(&format!(
+                "unexpected reply: {}",
+                clean_term(&format!("{other:?}"))
+            )),
             Err(e) => fail(&format!("voucher-claim failed: {e}")),
         }
+    }
+}
+
+/// `xcr-cli cancel-pending-nonce` (`IFR-14`): submits a 0-output priority self-cancel
+/// (`>= 2x MIN_BASE_FEE_BITS`) to clear a stalled/uncertified pending `(from, nonce)`.
+pub(crate) fn cmd_cancel_pending_nonce(opts: &CliOpts) {
+    let fee_override = opts.amount_override;
+    match opts.call_rpc(|peer| cli_cancel_pending_nonce(&opts.wallet_path, fee_override, peer)) {
+        Ok(NodeRpcResponse::FastPayReceipt {
+            accepted,
+            tx_id,
+            finality_latency_ms,
+            fee_worker,
+            fee_burned,
+            new_state_root,
+            message,
+        }) => {
+            println!("Nonce Cancelled : {accepted} ({})", clean_term(&message));
+            println!("Tx ID           : {tx_id}");
+            println!("Finality        : {finality_latency_ms} ms");
+            println!("Fee Split       : worker={fee_worker} | burned={fee_burned}");
+            println!("WAL State Root  : {new_state_root}");
+            if !accepted {
+                process::exit(1);
+            }
+        }
+        Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
+        Err(e) => fail(&format!("cancel-pending-nonce failed: {e}")),
+    }
+}
+
+/// `xcr-cli http402-pay --url <HTTPS_URL> [--amount <MAX_XCR>]`: fetches an HTTP 402
+/// `Payment Required` challenge, enforces the optional `--amount` max cap, pays on-chain via
+/// `xcr-wallet`, and retries the resource with `Authorization: Credits ...`.
+pub(crate) fn cmd_http402_pay(opts: &CliOpts) {
+    let url = if !opts.url_arg.trim().is_empty() {
+        opts.url_arg.trim()
+    } else if opts.recipient_given && !opts.recipient.trim().is_empty() {
+        opts.recipient.trim()
+    } else {
+        fail("http402-pay requires `--url <https://...>` (with optional `--amount <MAX_XCR>` cap)")
+    };
+    let timeout = Duration::from_secs(15);
+    match opts.call_rpc(|peer| {
+        pay_http402_resource(&opts.wallet_path, url, opts.amount_override, peer, timeout)
+    }) {
+        Ok(paid) => {
+            println!("HTTP Status      : {}", paid.status);
+            println!(
+                "Challenge Amount : {}",
+                paid.challenge.amount.format_symbolic()
+            );
+            println!("Challenge ID     : {}", paid.challenge.challenge_id);
+            println!(
+                "Resource         : {}",
+                clean_term(&paid.challenge.resource)
+            );
+            println!("Payment Tx ID    : {}", paid.tx_id);
+            if !paid.body.trim().is_empty() {
+                println!(
+                    "Response Body    :\n{}",
+                    crate::clean_term_multiline(&paid.body)
+                );
+            }
+        }
+        Err(e) => fail(&format!("http402-pay failed: {e}")),
     }
 }

@@ -64,14 +64,14 @@ pub fn execute_post_swap_offer(
     rules: &ProtocolRules,
     now_unix: u64,
 ) -> io::Result<(NodeRpcResponse, bool)> {
-    let (mut resp, mutated) =
-        crate::conserving(ledger, unsettled_fee_bits, |ledger, unsettled_fee_bits| {
-            let ctx = xcr_state_transition::Ctx::new(rules, now_unix);
-            let outcome = xcr_state_transition::atomic_swap_offers::post(chain, req, ledger, &ctx);
-            crate::contracts::write_outcome(ledger, unsettled_fee_bits, outcome)
-        })?;
-    crate::refresh_receipt_state_root(&mut resp, mutated, ledger);
-    Ok((resp, mutated))
+    crate::contracts::execute_contract_op_conserving(
+        chain,
+        req,
+        ledger,
+        unsettled_fee_bits,
+        rules,
+        now_unix,
+    )
 }
 
 /// Validates, escrows, and persists a signed [`AtomicSwapOffer`] via
@@ -99,9 +99,9 @@ pub fn execute_create_swap_offer(
                 ledger,
                 &ctx,
             );
-            crate::contracts::write_outcome(ledger, unsettled_fee_bits, outcome)
+            crate::contracts::commit_outcome_into_wal(ledger, unsettled_fee_bits, outcome)
         })?;
-    if mutated {
+    if mutated && !ledger.engine().has_open_stage() {
         *board = staged_board;
     }
     crate::refresh_receipt_state_root(&mut resp, mutated, ledger);
@@ -139,9 +139,9 @@ pub fn execute_accept_swap_offer(
                 ledger,
                 &ctx,
             );
-            crate::contracts::write_outcome(ledger, unsettled_fee_bits, outcome)
+            crate::contracts::commit_outcome_into_wal(ledger, unsettled_fee_bits, outcome)
         })?;
-    if mutated {
+    if mutated && !ledger.engine().has_open_stage() {
         *board = staged_board;
     }
     crate::refresh_receipt_state_root(&mut resp, mutated, ledger);
@@ -179,11 +179,70 @@ pub fn execute_cancel_swap_offer(
                 ledger,
                 &ctx,
             );
-            crate::contracts::write_outcome(ledger, unsettled_fee_bits, outcome)
+            crate::contracts::commit_outcome_into_wal(ledger, unsettled_fee_bits, outcome)
         })?;
-    if mutated {
+    if mutated && !ledger.engine().has_open_stage() {
         *board = staged_board;
     }
     crate::refresh_receipt_state_root(&mut resp, mutated, ledger);
     Ok((resp, mutated))
+}
+
+/// Executes [`NodeRpcRequest::AcceptSwapOffer`] directly against canonical on-chain
+/// `ledger.swap_offers` (`C-18`) under release-enforced bit-for-bit monetary conservation.
+pub fn execute_accept_swap_offer_rpc(
+    chain: &ChainDomain,
+    req: &NodeRpcRequest,
+    ledger: &mut PersistentLedger,
+    unsettled_fee_bits: &mut i128,
+    rules: &ProtocolRules,
+    now_unix: u64,
+) -> io::Result<(NodeRpcResponse, bool)> {
+    crate::contracts::execute_contract_op_conserving(
+        chain,
+        req,
+        ledger,
+        unsettled_fee_bits,
+        rules,
+        now_unix,
+    )
+}
+
+/// Executes [`NodeRpcRequest::CancelSwapOffer`] directly against canonical on-chain
+/// `ledger.swap_offers` (`C-18`) under release-enforced bit-for-bit monetary conservation.
+pub fn execute_cancel_swap_offer_rpc(
+    chain: &ChainDomain,
+    req: &NodeRpcRequest,
+    ledger: &mut PersistentLedger,
+    unsettled_fee_bits: &mut i128,
+    rules: &ProtocolRules,
+    now_unix: u64,
+) -> io::Result<(NodeRpcResponse, bool)> {
+    crate::contracts::execute_contract_op_conserving(
+        chain,
+        req,
+        ledger,
+        unsettled_fee_bits,
+        rules,
+        now_unix,
+    )
+}
+
+/// Deterministically sweeps up to `MAX_SWEEP_ITEMS_PER_SEAL` expired escrowed swap offers at
+/// `now_unix` (`C-18`), refunding makers atomically under bit-for-bit conservation and returning
+/// the number of WAL records applied.
+pub fn sweep_expired_swap_offers(
+    ledger: &mut PersistentLedger,
+    unsettled_fee_bits: &mut i128,
+    now_unix: u64,
+) -> io::Result<usize> {
+    crate::conserving(ledger, unsettled_fee_bits, |ledger, _fees| {
+        let records =
+            xcr_state_transition::atomic_swap_offers::sweep_expired_swap_offers(ledger, now_unix);
+        let count = records.len();
+        if count > 0 {
+            ledger.append_batch(records)?;
+        }
+        Ok(count)
+    })
 }

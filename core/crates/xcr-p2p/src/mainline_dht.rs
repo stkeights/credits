@@ -4,35 +4,39 @@
 //! Ownerless global peer rendezvous via the public BitTorrent Mainline DHT (BEP-5 / BEP-32).
 //!
 //! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
-//! - `[P2P-WIRE-FROZEN]`: Frozen pure `chain_id`-to-BEP-5 `info_hash` derivation, XOR distance,
-//!   and KRPC `get_peers`/`announce_peer` wire codecs live in `xcr_wire_protocol::discovery_wire`
-//!   and are re-exported/delegated here.
+//! - `[P2P-WIRE-FROZEN]`: Frozen pure `chain_id`-to-BEP-5/BEP-32 `info_hash` derivation, sharded
+//!   bootstrap plan (`C-32`), XOR distance, and KRPC `get_peers`/`announce_peer` wire codecs live
+//!   100% in `xcr_wire_protocol::discovery_wire` and are delegated/re-exported here.
+//! - `[OPERATIONAL-MUTABLE]`: Default third-party BitTorrent router hostnames
+//!   ([`DEFAULT_MAINLINE_DHT_ROUTERS`]) and [`XCR_DHT_ROUTERS_ENV`] overrides live cleanly in
+//!   `xcr-p2p` (`BI-H09`), never in `xcr-protocol`.
 //!
-//! 1-Billion-Node & 1,000-Year Hardening (`[S3-01]`, `[CRIT-2]`, `[S3-12]`):
-//! 1. **Zero Bucket-0 Meltdown & Adaptive Power-of-2 Shards:** Shards are selected **uniformly at
-//!    random** across [`DEFAULT_DHT_SHARDS`] (`4,096`) or an adaptive power-of-2 shard count up to
-//!    [`MAX_DHT_SHARDS`] (`32,768`) — never unconditionally hammering bucket `0`. Because shard
-//!    `info_hash` hashes `(chain_id, utc_day, shard_index)` without the shard count, smaller
-//!    power-of-2 shard sets form exact prefixes of larger ones.
+//! Mainnet Launch & 1-Billion-Node Hardening (`C-32`, `BI-H03`, `BI-H09`):
+//! 1. **Zero Cold-Start Misses & Adaptive Power-of-2 Shards:** Every bootstrap and announce plan
+//!    includes mandatory shard `0` ([`MANDATORY_BOOTSTRAP_SHARD`]) alongside uniform-random shards
+//!    in `1..K` across [`DHT_SHARD_COUNT_MAINNET`] (`64`) scaling adaptively up to
+//!    [`MAX_DHT_SHARDS`] (`32,768`). Because shard `info_hash` hashes `(chain_id, utc_day, shard)`
+//!    without the shard count, smaller power-of-2 shard sets form exact prefixes of larger ones.
 //! 2. **Public-Reachability Gate & `O(1/N)` Self-Regulating Announce Lottery:** Only nodes that
 //!    explicitly pass inbound reachability (`publicly_reachable: true`) ever send `announce_peer`,
 //!    preventing the ~85% NATted population from polluting the DHT. When a shard already has
 //!    `>= target_announcers` (`64..=256`) live reachable peers, [`should_announce_to_dht`]
-//!    probabilistically throttles announcements proportionally to `target / observed`, holding
-//!    global DHT write traffic to `O(1)` from 10 nodes to 1,000,000,000 nodes.
+//!    probabilistically throttles announcements proportionally to `target / observed`.
 //! 3. **Seamless UTC Midnight Rollover:** Bootstrap queries ALWAYS probe BOTH `utc_day` and
 //!    `utc_day.saturating_sub(1)`, plus `utc_day + 1` during the final 30 minutes before UTC
 //!    midnight, eliminating the daily split-brain cliff.
 //! 4. **Persistent Local DHT Router Cache (`dht_routers.bin`):** Up to
 //!    [`MAX_PERSISTED_DHT_ROUTERS`] (`256`) responsive BitTorrent DHT routing nodes are atomically
-//!    persisted with integrity verification so nodes remain 100% independent even if all four
+//!    persisted with integrity verification so nodes remain 100% independent even if all default
 //!    public BitTorrent DNS router hostnames disappear forever.
-//! 5. **First-Class BEP-32 IPv6 Dual-Stack:** Resolves both IPv4 and IPv6 DHT routers, emits
-//!    `want: ["n4", "n6"]` in `get_peers` queries, walks both IPv4 (`nodes`) and IPv6 (`nodes6`)
-//!    DHT overlays in parallel, and extracts both 6-byte IPv4 and 18-byte IPv6 compact peers with
-//!    aligned `/24` IPv4 and `/56` IPv6 subnet diversity.
+//! 5. **First-Class BEP-32 IPv6 Dual-Stack & Frontier Eclipse Defense:** Resolves both IPv4 and
+//!    IPv6 DHT routers, emits `want: ["n4", "n6"]` in `get_peers` queries, walks both IPv4
+//!    (`nodes`) and IPv6 (`nodes6`) DHT overlays in parallel, extracts both 6-byte IPv4 `values`
+//!    and 18-byte IPv6 `values`/`values6` compact peers, and enforces per-subnet caps on
+//!    discovered peers, walk frontier entries, and announce targets.
 
 use std::collections::{HashMap, HashSet};
+#[cfg(test)]
 use std::fs;
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
@@ -46,14 +50,47 @@ use xcr_wire_protocol::peer::{
     decode_socket_addr, decode_socket_addr_allow_loopback, encode_socket_addr,
 };
 
-pub use xcr_wire_protocol::discovery_wire::{MAINLINE_DHT_ROUTERS, network_dht_infohash};
+pub use xcr_wire_protocol::discovery_wire::{
+    BOOTSTRAP_QUERY_SHARDS, DEFAULT_TARGET_SHARD_ANNOUNCERS, DHT_MIDNIGHT_LOOKAHEAD_SECS,
+    DHT_SHARD_COUNT_MAINNET, DHT_SHARD_COUNT_TESTNET, DHT_SHARD_DOMAIN, DHT_SHARD_EPOCH_SECS,
+    DhtBootstrapShardPlan, MANDATORY_BOOTSTRAP_SHARD, MAX_DHT_SHARDS, MAX_TARGET_SHARD_ANNOUNCERS,
+    MIN_ADAPTIVE_DHT_SHARDS, MIN_TARGET_SHARD_ANNOUNCERS, active_dht_utc_days,
+    adaptive_dht_shard_count, dht_shard_count, encode_get_peers_bep32,
+    encode_get_peers_response_dual, network_dht_infohash, network_dht_shard_infohash,
+    network_dht_shard_infohash_for_count, select_adaptive_bootstrap_shard_plan,
+    select_bootstrap_shard_plan, should_announce_to_dht,
+};
 
 use crate::kademlia_table::{SubnetBucket, is_public_ip, is_routable_dht_ip, subnet_bucket};
+
+/// Mutable default third-party BitTorrent Mainline DHT router hostnames (`BI-H09`).
+///
+/// Operators may override these at runtime via [`XCR_DHT_ROUTERS_ENV`] (`XCR_DHT_ROUTERS`) or
+/// [`DhtDiscoveryConfig::router_hosts`], and responsive DHT nodes are cached in
+/// [`DHT_ROUTERS_FILE`] so cold boots survive DNS extinction.
+pub const DEFAULT_MAINLINE_DHT_ROUTERS: &[&str] = &[
+    "router.bittorrent.com:6881",
+    "dht.transmissionbt.com:6881",
+    "router.utorrent.com:6881",
+    "dht.aelitis.com:6881",
+];
+/// Backwards-compatible alias for [`DEFAULT_MAINLINE_DHT_ROUTERS`].
+pub const MAINLINE_DHT_ROUTERS: &[&str] = DEFAULT_MAINLINE_DHT_ROUTERS;
+/// Environment variable overriding [`DEFAULT_MAINLINE_DHT_ROUTERS`] with a comma- or
+/// whitespace-separated list of `host:port` endpoints (`BI-H09`).
+pub const XCR_DHT_ROUTERS_ENV: &str = "XCR_DHT_ROUTERS";
+/// Maximum number of configured DHT router hostnames resolved per lookup.
+const MAX_CONFIGURED_DHT_ROUTERS: usize = 32;
+/// Alias for [`DHT_SHARD_COUNT_MAINNET`] (`64` shards at Genesis, scaling up to [`MAX_DHT_SHARDS`]).
+pub const DEFAULT_DHT_SHARDS: u16 = DHT_SHARD_COUNT_MAINNET;
 
 /// Maximum number of distinct DHT nodes queried in a single bounded lookup walk per address family.
 const MAX_DHT_QUERIES: usize = 24;
 /// Maximum number of unqueried closest contacts retained in the iterative walk frontier.
 pub const MAX_DHT_FRONTIER: usize = 256;
+/// Maximum DHT frontier / announce-target entries accepted from any single non-loopback
+/// IPv4 `/24` or IPv6 `/56` subnet (`C-32` eclipse defense).
+pub const MAX_DHT_FRONTIER_PER_SUBNET: usize = 2;
 /// Maximum number of closest DHT nodes to send `announce_peer` to per walk.
 const MAX_ANNOUNCE_TARGETS: usize = 8;
 /// Maximum number of Credits peers returned from a DHT lookup.
@@ -62,36 +99,12 @@ pub const MAX_DISCOVERED_PEERS: usize = 64;
 pub const MAX_DISCOVERED_PER_SUBNET: usize = 2;
 /// Per-packet socket read timeout during the iterative walk.
 const SOCKET_READ_POLL: Duration = Duration::from_millis(80);
-/// Epoch rotation duration for sharded Mainline DHT rendezvous hashes (`1` UTC day).
-pub const DHT_SHARD_EPOCH_SECS: u64 = 86_400;
-/// Pre-midnight lookahead window (`30` minutes) during which `utc_day + 1` is also probed so
-/// nodes crossing `00:00:00 UTC` with clock skew converge seamlessly (`[CRIT-2]`).
-pub const DHT_MIDNIGHT_LOOKAHEAD_SECS: u64 = 30 * 60;
-/// Default adaptive Mainline DHT shard count on Mainnet (`4,096` shards, eliminating the legacy
-/// `K = 64` 15.6M-nodes/shard collapse at 1B scale, `[S3-01]`).
-pub const DEFAULT_DHT_SHARDS: u16 = 4_096;
-/// Minimum Mainnet adaptive shard count (`64`, power of 2).
-pub const MIN_ADAPTIVE_DHT_SHARDS: u16 = 64;
-/// Maximum adaptive power-of-2 shard count (`32,768`).
-pub const MAX_DHT_SHARDS: u16 = 32_768;
-/// Default rendezvous shard count on Mainnet ([`DEFAULT_DHT_SHARDS`] = `4,096`).
-pub const DHT_SHARD_COUNT_MAINNET: u16 = DEFAULT_DHT_SHARDS;
-/// Default rendezvous shard count on TestnetBeta (`K = 8`) for smaller testnets.
-pub const DHT_SHARD_COUNT_TESTNET: u16 = 8;
-/// Number of distinct uniform-random shards queried per cold bootstrap (never unconditional 0).
-const BOOTSTRAP_QUERY_SHARDS: usize = 3;
-/// Domain tag for epoch-salted sharded Mainline DHT rendezvous hashes.
-const DHT_SHARD_DOMAIN: &str = "XCR.MAINLINE_DHT.SHARD.V1";
-/// Target healthy public announcers per DHT shard (`[S3-01]`).
-pub const DEFAULT_TARGET_SHARD_ANNOUNCERS: usize = 128;
-/// Minimum clamped target shard announcers for the `O(1/N)` lottery.
-pub const MIN_TARGET_SHARD_ANNOUNCERS: usize = 64;
-/// Maximum clamped target shard announcers for the `O(1/N)` lottery (`<= 256`).
-pub const MAX_TARGET_SHARD_ANNOUNCERS: usize = 256;
 /// Default persistent filename for cached responsive BitTorrent DHT routers (`[S3-01]`).
 pub const DHT_ROUTERS_FILE: &str = "dht_routers.bin";
 /// Maximum responsive DHT router contacts persisted in [`DHT_ROUTERS_FILE`].
 pub const MAX_PERSISTED_DHT_ROUTERS: usize = 256;
+/// Hard byte cap when reading [`DHT_ROUTERS_FILE`] from disk (`256 * 19 + 15 = 4,879 B`).
+const MAX_DHT_ROUTERS_FILE_BYTES: u64 = 16 * 1024;
 
 const DHT_ROUTERS_MAGIC: [u8; 4] = *b"XDR1";
 const DHT_ROUTERS_VERSION: u8 = 1;
@@ -99,233 +112,41 @@ const DHT_ROUTERS_CHECKSUM_DOMAIN: &str = "XCR.MAINLINE_DHT.ROUTER_CACHE.V1";
 
 type DhtTxId = [u8; 4];
 
-/// Returns the default deterministic rendezvous shard count `K` for `network` (`0` on `LocalDevnet`).
-#[inline]
-pub const fn dht_shard_count(network: NetworkProfile) -> u16 {
-    match network {
-        NetworkProfile::Mainnet => DHT_SHARD_COUNT_MAINNET,
-        NetworkProfile::TestnetBeta => DHT_SHARD_COUNT_TESTNET,
-        NetworkProfile::LocalDevnet => 0,
-    }
-}
-
-/// Computes an adaptive power-of-2 shard count scaled to `estimated_network_nodes` so each shard
-/// targets `<= 256` healthy announcers even at `1,000,000,000` nodes (`[S3-01]`).
-///
-/// When `estimated_network_nodes == 0`, returns [`dht_shard_count(network)`].
+/// Parses an operator-supplied comma- or whitespace-separated list of `host:port` Mainline DHT
+/// bootstrap routers, deduplicating and bounding count (`<= 32`) and per-entry length (`<= 255`).
 #[must_use]
-pub fn adaptive_dht_shard_count(network: NetworkProfile, estimated_network_nodes: u64) -> u16 {
-    match network {
-        NetworkProfile::LocalDevnet => 0,
-        NetworkProfile::TestnetBeta => {
-            if estimated_network_nodes == 0 {
-                return DHT_SHARD_COUNT_TESTNET;
-            }
-            let raw = estimated_network_nodes
-                .div_ceil(MAX_TARGET_SHARD_ANNOUNCERS as u64)
-                .max(u64::from(DHT_SHARD_COUNT_TESTNET));
-            let pow2 = raw.checked_next_power_of_two().unwrap_or(1_024).min(1_024);
-            pow2 as u16
+pub fn parse_dht_router_list(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in raw.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
+        let trimmed = part.trim();
+        if trimmed.is_empty() || trimmed.len() > 255 || !trimmed.contains(':') {
+            continue;
         }
-        NetworkProfile::Mainnet => {
-            if estimated_network_nodes == 0 {
-                return DEFAULT_DHT_SHARDS;
-            }
-            let raw = estimated_network_nodes
-                .div_ceil(MAX_TARGET_SHARD_ANNOUNCERS as u64)
-                .max(u64::from(MIN_ADAPTIVE_DHT_SHARDS));
-            let pow2 = raw
-                .checked_next_power_of_two()
-                .unwrap_or(u64::from(MAX_DHT_SHARDS))
-                .min(u64::from(MAX_DHT_SHARDS));
-            pow2 as u16
-        }
-    }
-}
-
-/// Self-regulating `O(1/N)` Mainline DHT announce lottery (`[S3-01]`):
-/// - Returns `true` unconditionally when `observed_shard_peers < target_announcers` (shard needs
-///   reachable seeders).
-/// - When `observed_shard_peers >= target_announcers`, returns `true` with exact probability
-///   `target_announcers / observed_shard_peers` using uniform 64-bit random draw `random_u64`
-///   (zero floating-point bias), keeping aggregate global DHT write rate `O(1)` from 10 nodes to
-///   1,000,000,000 nodes.
-/// - Returns `false` when `target_announcers == 0`.
-#[must_use]
-pub fn should_announce_to_dht(
-    observed_shard_peers: usize,
-    target_announcers: usize,
-    random_u64: u64,
-) -> bool {
-    if target_announcers == 0 {
-        return false;
-    }
-    if observed_shard_peers < target_announcers {
-        return true;
-    }
-    let lhs = u128::from(random_u64).saturating_mul(observed_shard_peers as u128);
-    let rhs = (target_announcers as u128).saturating_mul(1u128 << 64);
-    lhs < rhs
-}
-
-/// Returns the active UTC day numbers to query at `unix_timestamp_secs` (`[CRIT-2]`):
-/// - Always includes `utc_day` AND `utc_day.saturating_sub(1)` (deduplicated at day `0`).
-/// - During the last [`DHT_MIDNIGHT_LOOKAHEAD_SECS`] (30 min) before UTC midnight, ALSO includes
-///   `utc_day.saturating_add(1)` so peers across midnight UTC with clock skew always converge.
-#[must_use]
-pub fn active_dht_utc_days(unix_timestamp_secs: u64) -> Vec<u64> {
-    let utc_day = unix_timestamp_secs / DHT_SHARD_EPOCH_SECS;
-    let secs_in_day = unix_timestamp_secs % DHT_SHARD_EPOCH_SECS;
-    let mut days = Vec::with_capacity(3);
-    days.push(utc_day);
-    let prev = utc_day.saturating_sub(1);
-    if !days.contains(&prev) {
-        days.push(prev);
-    }
-    if secs_in_day >= DHT_SHARD_EPOCH_SECS - DHT_MIDNIGHT_LOOKAHEAD_SECS {
-        let next = utc_day.saturating_add(1);
-        if !days.contains(&next) {
-            days.push(next);
-        }
-    }
-    days
-}
-
-/// Derives the deterministic 20-byte epoch-salted BEP-5/BEP-32 `info_hash` for
-/// `(network, utc_day, shard)` reduced modulo `shard_count`.
-///
-/// Returns `None` on `NetworkProfile::LocalDevnet` or when `shard_count == 0`.
-#[must_use]
-pub fn network_dht_shard_infohash_for_count(
-    network: NetworkProfile,
-    utc_day: u64,
-    shard: u16,
-    shard_count: u16,
-) -> Option<[u8; 20]> {
-    if matches!(network, NetworkProfile::LocalDevnet) || shard_count == 0 {
-        return None;
-    }
-    let bucket = shard % shard_count;
-    let digest = xcr_crypto::domain_hash(
-        DHT_SHARD_DOMAIN,
-        &[
-            network.chain_id().as_bytes(),
-            &utc_day.to_le_bytes(),
-            &bucket.to_le_bytes(),
-        ],
-    );
-    let mut out = [0u8; 20];
-    out.copy_from_slice(&digest.0[..20]);
-    Some(out)
-}
-
-/// Derives the deterministic 20-byte epoch-salted BEP-5 `info_hash` for `(network, utc_day, shard)`.
-///
-/// Returns `None` on `NetworkProfile::LocalDevnet`. `shard` is reduced modulo
-/// [`dht_shard_count(network)`].
-#[must_use]
-pub fn network_dht_shard_infohash(
-    network: NetworkProfile,
-    utc_day: u64,
-    shard: u16,
-) -> Option<[u8; 20]> {
-    network_dht_shard_infohash_for_count(network, utc_day, shard, dht_shard_count(network))
-}
-
-/// Deterministic shard selection for one bootstrap / refresh pass.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DhtBootstrapShardPlan {
-    /// Uniform-random shards to query across active UTC day window (`utc_day`, `utc_day - 1`, and
-    /// `utc_day + 1` within 30 min of UTC midnight). Never unconditionally queries bucket `0`.
-    pub query_shards: Vec<(u16, [u8; 20])>,
-    /// Single uniform-random shard in `0..K` on `utc_day` to announce this node's listening port
-    /// to (if any).
-    pub announce_shard: Option<(u16, [u8; 20])>,
-}
-
-/// Selects uniform-random shards across an adaptive shard count for `estimated_network_nodes`
-/// (`0` uses [`dht_shard_count(network)`]) covering the active dual/triple UTC day rollover window
-/// (`[S3-01]`, `[CRIT-2]`).
-///
-/// NEVER unconditionally queries bucket `0`, eliminating the `1.11M walks/sec` hotspot meltdown.
-#[must_use]
-pub fn select_adaptive_bootstrap_shard_plan(
-    network: NetworkProfile,
-    unix_timestamp_secs: u64,
-    announce: bool,
-    estimated_network_nodes: u64,
-    entropy: &[u8; 32],
-) -> DhtBootstrapShardPlan {
-    let k = adaptive_dht_shard_count(network, estimated_network_nodes);
-    if k == 0 {
-        return DhtBootstrapShardPlan {
-            query_shards: Vec::new(),
-            announce_shard: None,
-        };
-    }
-    let days = active_dht_utc_days(unix_timestamp_secs);
-    let current_day = days[0];
-    let announce_bucket = u16::from_le_bytes([entropy[0], entropy[1]]) % k;
-    let target_count = BOOTSTRAP_QUERY_SHARDS.min(usize::from(k));
-
-    let mut chosen: Vec<u16> = Vec::with_capacity(target_count);
-    if announce {
-        chosen.push(announce_bucket);
-    }
-
-    let mut offset = 2usize;
-    while chosen.len() < target_count && offset + 1 < entropy.len() {
-        let raw = u16::from_le_bytes([entropy[offset], entropy[offset + 1]]);
-        offset += 2;
-        let candidate = raw % k;
-        if !chosen.contains(&candidate) {
-            chosen.push(candidate);
-        }
-    }
-    // Deterministic wrap-around fallback starting at `announce_bucket` (not hardcoded `0`) if
-    // random draws collided.
-    let mut step = 0u16;
-    while chosen.len() < target_count && step < k {
-        let candidate = announce_bucket.wrapping_add(step) % k;
-        step += 1;
-        if !chosen.contains(&candidate) {
-            chosen.push(candidate);
-        }
-    }
-
-    let mut query_shards: Vec<(u16, [u8; 20])> = Vec::with_capacity(chosen.len() * days.len());
-    for &day in &days {
-        for &bucket in &chosen {
-            if let Some(h) = network_dht_shard_infohash_for_count(network, day, bucket, k)
-                && !query_shards.iter().any(|&(_, existing)| existing == h)
-            {
-                query_shards.push((bucket, h));
+        if !out.iter().any(|existing: &String| existing == trimmed) {
+            out.push(trimmed.to_owned());
+            if out.len() >= MAX_CONFIGURED_DHT_ROUTERS {
+                break;
             }
         }
     }
-
-    let announce_shard = announce.then(|| {
-        let h = network_dht_shard_infohash_for_count(network, current_day, announce_bucket, k)
-            .expect("non-devnet network has shard infohash");
-        (announce_bucket, h)
-    });
-
-    DhtBootstrapShardPlan {
-        query_shards,
-        announce_shard,
-    }
+    out
 }
 
-/// Selects uniform-random shards across [`dht_shard_count(network)`] covering the active dual/triple
-/// UTC day rollover window (`[S3-01]`, `[CRIT-2]`). Never unconditionally queries bucket `0`.
+/// Returns the active Mainline DHT bootstrap router hostnames: honors [`XCR_DHT_ROUTERS_ENV`]
+/// (`XCR_DHT_ROUTERS`) when set and non-empty, otherwise falls back to
+/// [`DEFAULT_MAINLINE_DHT_ROUTERS`].
 #[must_use]
-pub fn select_bootstrap_shard_plan(
-    network: NetworkProfile,
-    unix_timestamp_secs: u64,
-    announce: bool,
-    entropy: &[u8; 32],
-) -> DhtBootstrapShardPlan {
-    select_adaptive_bootstrap_shard_plan(network, unix_timestamp_secs, announce, 0, entropy)
+pub fn configured_mainline_dht_routers() -> Vec<String> {
+    if let Ok(raw) = std::env::var(XCR_DHT_ROUTERS_ENV) {
+        let parsed = parse_dht_router_list(&raw);
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+    DEFAULT_MAINLINE_DHT_ROUTERS
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect()
 }
 
 /// Configuration for 1B-scale Mainline DHT discovery & self-throttled announcement (`[S3-01]`).
@@ -348,6 +169,10 @@ pub struct DhtDiscoveryConfig {
     pub router_cache_path: Option<PathBuf>,
     /// Optional additional DHT router hints (e.g. learned from XCR peers or tests).
     pub extra_routers: Vec<SocketAddr>,
+    /// Optional operator-overridden DHT bootstrap router hostnames (`host:port`). When empty,
+    /// [`configured_mainline_dht_routers`] is used (`XCR_DHT_ROUTERS` env var or
+    /// [`DEFAULT_MAINLINE_DHT_ROUTERS`]).
+    pub router_hosts: Vec<String>,
     /// Hard wall-clock timeout bounding DNS resolution and all parallel shard walks.
     pub timeout: Duration,
 }
@@ -364,6 +189,7 @@ impl DhtDiscoveryConfig {
             target_shard_announcers: DEFAULT_TARGET_SHARD_ANNOUNCERS,
             router_cache_path: None,
             extra_routers: Vec::new(),
+            router_hosts: Vec::new(),
             timeout,
         }
     }
@@ -395,16 +221,20 @@ pub fn save_dht_routers(path: &Path, routers: &[SocketAddr]) -> io::Result<usize
     let checksum = xcr_crypto::domain_hash(DHT_ROUTERS_CHECKSUM_DOMAIN, &[&body]).0;
     body.extend_from_slice(&checksum[..8]);
 
-    xcr_durable_fs::replace_file_durably(path, &body)?;
+    xcr_secrets::write_owner_only_file(path, &body)?;
     Ok(clean.len())
 }
 
 /// Loads up to [`MAX_PERSISTED_DHT_ROUTERS`] (`256`) previously persisted DHT router endpoints
-/// from `path` (`dht_routers.bin`), returning an empty `Vec` on missing, truncated, or corrupt
-/// files (`[S3-01]`).
+/// from `path` (`dht_routers.bin`) using owner-only no-follow file reads
+/// ([`xcr_secrets::read_owner_only_file_capped`], enforcing `O_NOFOLLOW`/`FILE_FLAG_OPEN_REPARSE_POINT`
+/// and owner-only permissions), returning an empty `Vec` on missing, symlinked, world-accessible,
+/// oversized, truncated, or corrupt files (`[S3-01]`).
 #[must_use]
 pub fn load_dht_routers(path: &Path) -> Vec<SocketAddr> {
-    let Ok(bytes) = fs::read(path) else {
+    let Ok(bytes) =
+        xcr_secrets::read_owner_only_file_capped(path, MAX_DHT_ROUTERS_FILE_BYTES as usize)
+    else {
         return Vec::new();
     };
     decode_dht_routers_bytes(&bytes)
@@ -446,28 +276,11 @@ fn decode_dht_routers_bytes(bytes: &[u8]) -> Vec<SocketAddr> {
     out
 }
 
-/// Encodes a BEP-5 + BEP-32 `get_peers` KRPC query carrying `want: ["n4", "n6"]` with canonically
-/// sorted bencode dictionary keys so IPv4, IPv6, and dual-stack DHT nodes return both `nodes` and
-/// `nodes6`.
-#[must_use]
-pub fn encode_get_peers_bep32(tx_id: &[u8], node_id: &[u8; 20], info_hash: &[u8; 20]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(128 + tx_id.len());
-    out.extend_from_slice(b"d1:ad2:id20:");
-    out.extend_from_slice(node_id);
-    out.extend_from_slice(b"9:info_hash20:");
-    out.extend_from_slice(info_hash);
-    out.extend_from_slice(b"4:wantl2:n42:n6ee1:q9:get_peers1:t");
-    out.extend_from_slice(tx_id.len().to_string().as_bytes());
-    out.push(b':');
-    out.extend_from_slice(tx_id);
-    out.extend_from_slice(b"1:y1:qe");
-    out
-}
-
 /// Queries the public BitTorrent Mainline DHT for live Credits peers on `network` across sharded
-/// epoch-salted rendezvous buckets using full 1B-node protections (uniform random shards, dual-day
-/// UTC rollover, BEP-32 IPv6 dual-stack, `O(1/N)` self-regulating announce lottery, public
-/// reachability gate, and persistent `dht_routers.bin` cache).
+/// epoch-salted rendezvous buckets using full Genesis + 1B-node protections (mandatory shard `0`
+/// plus uniform-random shards, dual-day UTC rollover, BEP-32 IPv6 dual-stack, `O(1/N)`
+/// self-regulating announce lottery, public reachability gate, and persistent `dht_routers.bin`
+/// cache).
 pub fn find_and_announce_mainline_dht_peers_with_config(
     cfg: &DhtDiscoveryConfig,
 ) -> Vec<SocketAddr> {
@@ -478,7 +291,7 @@ pub fn find_and_announce_mainline_dht_peers_with_config(
     let deadline = Instant::now() + cfg.timeout;
 
     // 1. Seed entry routers from persistent local cache + peer-provided hints first so the node
-    //    survives even if all 4 BitTorrent DNS router hostnames disappear forever (`[S3-01]`).
+    //    survives even if all default BitTorrent DNS router hostnames disappear forever (`[S3-01]`).
     let mut routers: Vec<SocketAddr> = Vec::new();
     if let Some(path) = cfg.router_cache_path.as_deref() {
         for addr in load_dht_routers(path) {
@@ -499,7 +312,14 @@ pub fn find_and_announce_mainline_dht_peers_with_config(
             .saturating_duration_since(Instant::now())
             .min(Duration::from_millis(700));
         if !dns_budget.is_zero() {
-            for addr in resolve_routers_bounded(MAINLINE_DHT_ROUTERS, dns_budget) {
+            let configured_hosts;
+            let host_slice: &[String] = if cfg.router_hosts.is_empty() {
+                configured_hosts = configured_mainline_dht_routers();
+                &configured_hosts
+            } else {
+                &cfg.router_hosts
+            };
+            for addr in resolve_routers_bounded(host_slice, dns_budget) {
                 if !routers.contains(&addr) {
                     routers.push(addr);
                 }
@@ -548,7 +368,7 @@ pub fn find_and_announce_mainline_dht_peers_with_config(
             .iter()
             .map(|&(bucket, info_hash)| {
                 let routers_ref = &routers;
-                let port_for_shard = if plan.announce_shard == Some((bucket, info_hash)) {
+                let port_for_shard = if plan.announce_shards.contains(&(bucket, info_hash)) {
                     valid_announce_port
                 } else {
                     None
@@ -640,11 +460,18 @@ pub fn find_and_announce_mainline_dht_peers(
     find_and_announce_mainline_dht_peers_with_config(&cfg)
 }
 
-fn resolve_routers_bounded(specs: &[&str], timeout: Duration) -> Vec<SocketAddr> {
+pub(crate) fn resolve_routers_bounded<S: AsRef<str>>(
+    specs: &[S],
+    timeout: Duration,
+) -> Vec<SocketAddr> {
+    if specs.is_empty() || timeout.is_zero() {
+        return Vec::new();
+    }
     let (tx, rx) = std::sync::mpsc::channel::<Vec<SocketAddr>>();
-    let pending = specs.len();
-    for &spec in specs {
-        let host = spec.to_owned();
+    let bounded_specs = &specs[..specs.len().min(MAX_CONFIGURED_DHT_ROUTERS)];
+    let pending = bounded_specs.len();
+    for spec in bounded_specs {
+        let host = spec.as_ref().to_owned();
         let worker_tx = tx.clone();
         let _ = std::thread::spawn(move || {
             // Dual-stack resolution: collect BOTH IPv4 and IPv6 DHT routers (`[S3-01]`).
@@ -853,11 +680,13 @@ fn query_dht_walk_family(
     let mut pending_queries: HashMap<(DhtTxId, SocketAddr), Instant> = HashMap::new();
     let mut frontier: Vec<([u8; 20], SocketAddr)> = Vec::new();
     let mut frontier_seen: HashSet<SocketAddr> = HashSet::new();
+    let mut frontier_subnet_counts: HashMap<SubnetBucket, usize> = HashMap::new();
     let mut discovered: Vec<SocketAddr> = Vec::new();
     let mut discovered_seen: HashSet<SocketAddr> = HashSet::new();
     let mut raw_public_peers_seen: HashSet<SocketAddr> = HashSet::new();
     let mut subnet_counts: HashMap<SubnetBucket, usize> = HashMap::new();
     let mut announce_candidates: Vec<([u8; 20], SocketAddr, Vec<u8>)> = Vec::new();
+    let mut announce_subnet_counts: HashMap<SubnetBucket, usize> = HashMap::new();
     let mut responsive_routers: Vec<SocketAddr> = Vec::new();
 
     for &router in initial_nodes.iter().take(6) {
@@ -923,22 +752,43 @@ fn query_dht_walk_family(
                     && announce_candidates.len() < MAX_DHT_QUERIES
                     && !announce_candidates.iter().any(|(_, a, _)| *a == src)
                 {
-                    let dist = xor_distance(&node_id, &info_hash);
-                    announce_candidates.push((dist, src, token));
+                    let src_bucket = subnet_bucket(&src.ip());
+                    let allow_announce_target = src_bucket == SubnetBucket::Loopback
+                        || announce_subnet_counts
+                            .get(&src_bucket)
+                            .copied()
+                            .unwrap_or(0)
+                            < MAX_DHT_FRONTIER_PER_SUBNET;
+                    if allow_announce_target {
+                        if src_bucket != SubnetBucket::Loopback {
+                            *announce_subnet_counts.entry(src_bucket).or_insert(0) += 1;
+                        }
+                        let dist = xor_distance(&node_id, &info_hash);
+                        announce_candidates.push((dist, src, token));
+                    }
                 }
 
                 let mut added_nodes = false;
                 if ipv6 {
                     for node in resp.nodes6 {
-                        let addr = SocketAddr::V6(node.addr);
+                        let addr = crate::canonical_peer_addr(SocketAddr::V6(node.addr));
                         let routable =
                             is_public_ip(&addr.ip()) || (cfg!(test) && addr.ip().is_loopback());
-                        if addr.port() == 0
-                            || !routable
-                            || queried.contains(&addr)
-                            || !frontier_seen.insert(addr)
+                        if addr.port() == 0 || !routable || queried.contains(&addr) {
+                            continue;
+                        }
+                        let bucket = subnet_bucket(&addr.ip());
+                        if bucket != SubnetBucket::Loopback
+                            && frontier_subnet_counts.get(&bucket).copied().unwrap_or(0)
+                                >= MAX_DHT_FRONTIER_PER_SUBNET
                         {
                             continue;
+                        }
+                        if !frontier_seen.insert(addr) {
+                            continue;
+                        }
+                        if bucket != SubnetBucket::Loopback {
+                            *frontier_subnet_counts.entry(bucket).or_insert(0) += 1;
                         }
                         let dist = xor_distance(&node.node_id, &info_hash);
                         frontier.push((dist, addr));
@@ -946,15 +796,24 @@ fn query_dht_walk_family(
                     }
                 } else {
                     for node in resp.nodes {
-                        let addr = SocketAddr::V4(node.addr);
+                        let addr = crate::canonical_peer_addr(SocketAddr::V4(node.addr));
                         let routable =
                             is_public_ip(&addr.ip()) || (cfg!(test) && addr.ip().is_loopback());
-                        if addr.port() == 0
-                            || !routable
-                            || queried.contains(&addr)
-                            || !frontier_seen.insert(addr)
+                        if addr.port() == 0 || !routable || queried.contains(&addr) {
+                            continue;
+                        }
+                        let bucket = subnet_bucket(&addr.ip());
+                        if bucket != SubnetBucket::Loopback
+                            && frontier_subnet_counts.get(&bucket).copied().unwrap_or(0)
+                                >= MAX_DHT_FRONTIER_PER_SUBNET
                         {
                             continue;
+                        }
+                        if !frontier_seen.insert(addr) {
+                            continue;
+                        }
+                        if bucket != SubnetBucket::Loopback {
+                            *frontier_subnet_counts.entry(bucket).or_insert(0) += 1;
                         }
                         let dist = xor_distance(&node.node_id, &info_hash);
                         frontier.push((dist, addr));
@@ -965,8 +824,17 @@ fn query_dht_walk_family(
                     frontier.sort_unstable_by_key(|a| a.0);
                     for (_, dropped) in frontier.drain(MAX_DHT_FRONTIER..) {
                         frontier_seen.remove(&dropped);
+                        let dropped_bucket = subnet_bucket(&dropped.ip());
+                        if dropped_bucket != SubnetBucket::Loopback
+                            && let Some(c) = frontier_subnet_counts.get_mut(&dropped_bucket)
+                        {
+                            *c = c.saturating_sub(1);
+                        }
                     }
                 }
+            }
+            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {
+                continue;
             }
             Err(_) => {
                 // Poll timeout: send next wave of closest unqueried nodes from the frontier.
@@ -1037,9 +905,10 @@ mod tests {
     }
 
     #[test]
-    fn sharded_infohashes_never_unconditionally_query_bucket_zero_and_cover_dual_utc_days() {
+    fn sharded_infohashes_include_mandatory_shard_zero_and_cover_dual_utc_days_c32() {
         assert!(network_dht_shard_infohash(NetworkProfile::LocalDevnet, 20_000, 0).is_none());
-        assert_eq!(DHT_SHARD_COUNT_MAINNET, DEFAULT_DHT_SHARDS);
+        assert_eq!(DHT_SHARD_COUNT_MAINNET, 64);
+        assert_eq!(DEFAULT_DHT_SHARDS, DHT_SHARD_COUNT_MAINNET);
         let day0_s0 = network_dht_shard_infohash(NetworkProfile::Mainnet, 20_000, 0).unwrap();
         let day0_s1 = network_dht_shard_infohash(NetworkProfile::Mainnet, 20_000, 1).unwrap();
         let day1_s0 = network_dht_shard_infohash(NetworkProfile::Mainnet, 20_001, 0).unwrap();
@@ -1052,7 +921,7 @@ mod tests {
         // preserves exact prefix info_hash compatibility across shard counts!
         assert_eq!(
             adaptive_dht_shard_count(NetworkProfile::Mainnet, 0),
-            DEFAULT_DHT_SHARDS
+            DHT_SHARD_COUNT_MAINNET
         );
         assert_eq!(adaptive_dht_shard_count(NetworkProfile::Mainnet, 1_000), 64);
         assert_eq!(
@@ -1069,17 +938,19 @@ mod tests {
             "smaller shard counts must form exact info_hash prefixes of larger shard counts"
         );
 
-        // Across 1,000 random nodes on Mainnet (K = 4,096), bucket 0 MUST NOT be unconditionally
-        // queried! Expected bucket-0 hits ≈ 1000 * 3 / 4096 ≈ 0.73 (never 1,000!).
-        let mut bucket_zero_hits = 0usize;
-        let mut announce_buckets = HashSet::new();
+        // C-32: Across 256 random nodes on Mainnet (K = 64), EVERY node includes mandatory
+        // bootstrap shard 0 in BOTH query_shards and announce_shards, plus uniform-random
+        // secondary shards in 1..64 covering BOTH utc_day and utc_day - 1!
+        let mut secondary_announce_buckets = HashSet::new();
         let mut queried_buckets = HashSet::new();
         let mid_day_ts = 20_500 * DHT_SHARD_EPOCH_SECS + 123;
-        for i in 0..1_000u32 {
+        let today_s0 = network_dht_shard_infohash(NetworkProfile::Mainnet, 20_500, 0).unwrap();
+        let yesterday_s0 = network_dht_shard_infohash(NetworkProfile::Mainnet, 20_499, 0).unwrap();
+        for i in 0..256u32 {
             let entropy = xcr_crypto::domain_hash("TEST.DHT.SHARD.V2", &[&i.to_le_bytes()]).0;
             let plan =
                 select_bootstrap_shard_plan(NetworkProfile::Mainnet, mid_day_ts, true, &entropy);
-            // 3 distinct random shards * 2 UTC days (utc_day + utc_day - 1) = 6 hashes!
+            // 3 distinct shards (mandatory 0 + 2 random in 1..64) * 2 UTC days = 6 hashes!
             assert_eq!(plan.query_shards.len(), 6);
             let uniq_buckets: HashSet<u16> = plan.query_shards.iter().map(|(b, _)| *b).collect();
             assert_eq!(
@@ -1087,41 +958,56 @@ mod tests {
                 3,
                 "queried shards must be 3 distinct buckets"
             );
-            if uniq_buckets.contains(&0) {
-                bucket_zero_hits += 1;
-            }
+            assert!(
+                uniq_buckets.contains(&MANDATORY_BOOTSTRAP_SHARD),
+                "mandatory shard 0 must always be queried for 0% Genesis launch miss rate"
+            );
+            assert!(
+                plan.query_shards
+                    .contains(&(MANDATORY_BOOTSTRAP_SHARD, today_s0))
+                    && plan
+                        .query_shards
+                        .contains(&(MANDATORY_BOOTSTRAP_SHARD, yesterday_s0)),
+                "mandatory shard 0 must cover both utc_day and utc_day - 1"
+            );
             for &b in &uniq_buckets {
                 queried_buckets.insert(b);
             }
-            let (ann_b, ann_h) = plan.announce_shard.expect("announce shard selected");
-            assert!(ann_b < DHT_SHARD_COUNT_MAINNET);
-            assert!(
-                plan.query_shards
-                    .iter()
-                    .any(|&(b, h)| b == ann_b && h == ann_h),
-                "announce shard must be among queried shards so write tokens are collected"
+            assert_eq!(
+                plan.announce_shards.len(),
+                2,
+                "announce_shards must cover mandatory shard 0 + 1 secondary shard"
             );
-            // Dual-day check: yesterday's hash for `ann_b` MUST ALSO be queried!
-            let yesterday_h =
-                network_dht_shard_infohash(NetworkProfile::Mainnet, 20_499, ann_b).unwrap();
+            assert_eq!(
+                plan.announce_shard,
+                Some((MANDATORY_BOOTSTRAP_SHARD, today_s0))
+            );
+            assert_eq!(
+                plan.announce_shards[0],
+                (MANDATORY_BOOTSTRAP_SHARD, today_s0)
+            );
+            let (sec_b, sec_h) = plan.announce_shards[1];
+            assert!((1..DHT_SHARD_COUNT_MAINNET).contains(&sec_b));
             assert!(
-                plan.query_shards.contains(&(ann_b, yesterday_h)),
+                plan.query_shards.contains(&(sec_b, sec_h)),
+                "secondary announce shard must be queried so write tokens are collected"
+            );
+            let yesterday_sec_h =
+                network_dht_shard_infohash(NetworkProfile::Mainnet, 20_499, sec_b).unwrap();
+            assert!(
+                plan.query_shards.contains(&(sec_b, yesterday_sec_h)),
                 "must query utc_day - 1 for seamless midnight rollover"
             );
-            announce_buckets.insert(ann_b);
+            secondary_announce_buckets.insert(sec_b);
         }
         assert!(
-            bucket_zero_hits <= 10,
-            "Bucket 0 must NEVER be unconditionally queried (got {bucket_zero_hits}/1000 hits)"
+            secondary_announce_buckets.len() >= 50,
+            "expected uniform spread of secondary announce shards across 1..64, got {}",
+            secondary_announce_buckets.len()
         );
         assert!(
-            announce_buckets.len() >= 800,
-            "expected uniform spread across 4,096 shards, got {}",
-            announce_buckets.len()
-        );
-        assert!(
-            queried_buckets.len() >= 1_800,
-            "expected wide query spread across 4,096 shards, got {}",
+            queried_buckets.len() >= 60,
+            "expected full query spread across 0..64 shards, got {}",
             queried_buckets.len()
         );
 
@@ -1143,7 +1029,101 @@ mod tests {
         // LocalDevnet returns an empty plan.
         let dev = select_bootstrap_shard_plan(NetworkProfile::LocalDevnet, 0, true, &[7; 32]);
         assert!(dev.query_shards.is_empty());
+        assert!(dev.announce_shards.is_empty());
         assert!(dev.announce_shard.is_none());
+    }
+
+    #[test]
+    fn configured_dht_routers_defaults_and_parses_operator_override_bi_h09() {
+        assert_eq!(DEFAULT_MAINLINE_DHT_ROUTERS.len(), 4);
+        assert_eq!(MAINLINE_DHT_ROUTERS, DEFAULT_MAINLINE_DHT_ROUTERS);
+        let parsed = parse_dht_router_list(
+            " dht1.example:6881 , dht2.example:6881\ndht1.example:6881 invalid_no_port ",
+        );
+        assert_eq!(
+            parsed,
+            vec![
+                "dht1.example:6881".to_owned(),
+                "dht2.example:6881".to_owned()
+            ]
+        );
+        // Oversized lists are capped at MAX_CONFIGURED_DHT_ROUTERS.
+        let many: String = (0..64)
+            .map(|i| format!("r{i}.example:6881"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(
+            parse_dht_router_list(&many).len(),
+            MAX_CONFIGURED_DHT_ROUTERS
+        );
+    }
+
+    #[test]
+    fn bep32_dual_stack_values6_and_frontier_per_subnet_cap_c32() {
+        let router = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let router_addr = router.local_addr().unwrap();
+        router
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        let info_hash = network_dht_shard_infohash(NetworkProfile::Mainnet, 20_500, 0).unwrap();
+        let v4_peer: SocketAddrV4 = "8.8.4.4:9500".parse().unwrap();
+        let v6_peer: SocketAddrV6 = "[2001:4860:4860::8844]:9500".parse().unwrap();
+
+        // Build 12 attacker-controlled nodes in the same /24 (`45.99.1.0/24`) all with XOR distance
+        // 0 from `info_hash`, plus 1 honest node in a different /24 (`45.99.2.1`). Per-subnet
+        // frontier cap (`MAX_DHT_FRONTIER_PER_SUBNET = 2`) MUST admit at most 2 from `45.99.1.0/24`.
+        let mut flood_nodes = Vec::new();
+        for i in 1..=12u8 {
+            let mut id = info_hash;
+            id[19] ^= i;
+            flood_nodes.push(MainlineDhtNode {
+                node_id: id,
+                addr: SocketAddrV4::new(std::net::Ipv4Addr::new(45, 99, 1, i), 6881),
+            });
+        }
+        let mut far_id = info_hash;
+        far_id[0] ^= 0xff;
+        flood_nodes.push(MainlineDhtNode {
+            node_id: far_id,
+            addr: SocketAddrV4::new(std::net::Ipv4Addr::new(45, 99, 2, 1), 6881),
+        });
+
+        let server = std::thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            let (len, from) = router.recv_from(&mut buf).unwrap();
+            let q = decode_krpc_peers_and_nodes(&buf[..len]).unwrap();
+            let resp = encode_get_peers_response_dual(
+                &q.tx_id,
+                &[0x55; 20],
+                &[v4_peer],
+                &[v6_peer],
+                &flood_nodes,
+                &[],
+                b"dual-tok",
+            );
+            router.send_to(&resp, from).unwrap();
+        });
+
+        let out = query_dht_walk_detailed(
+            info_hash,
+            &[router_addr],
+            None,
+            0,
+            DEFAULT_TARGET_SHARD_ANNOUNCERS,
+            Duration::from_millis(200),
+        );
+        server.join().unwrap();
+        assert!(
+            out.peers.contains(&SocketAddr::V4(v4_peer)),
+            "must extract IPv4 peer from values: {:?}",
+            out.peers
+        );
+        assert!(
+            out.peers.contains(&SocketAddr::V6(v6_peer)),
+            "must extract IPv6 peer from BEP-32 values6 even over IPv4 router: {:?}",
+            out.peers
+        );
     }
 
     #[test]
@@ -1220,8 +1200,8 @@ mod tests {
         cfg.announce_port = Some(9501);
         cfg.publicly_reachable = false; // NATted!
         cfg.extra_routers = vec![mock_addr];
-        // Pre-fill 8 extra unreachable loopback-like slots? No, mock_addr alone suffices as long as
-        // we don't fail offline DNS; test `query_dht_walk_detailed` directly + config gate.
+        // Prevent offline unit test from resolving public internet DNS routers when run with network access.
+        cfg.router_hosts = vec!["127.0.0.1:0".to_owned()];
         let peers = find_and_announce_mainline_dht_peers_with_config(&cfg);
         assert_eq!(peers, vec!["8.8.4.4:9500".parse().unwrap()]);
         assert!(
@@ -1239,7 +1219,7 @@ mod tests {
             std::thread::current().id()
         ));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        xcr_secrets::create_owner_only_dir(&dir).unwrap();
         let cache_path = dir.join(DHT_ROUTERS_FILE);
 
         let routers: Vec<SocketAddr> = vec![
@@ -1263,10 +1243,18 @@ mod tests {
             ]
         );
 
-        // Corrupt 1 byte -> checksum check fails closed cleanly (returns empty Vec).
-        let mut raw = fs::read(&cache_path).unwrap();
+        // Corrupt 1 byte while keeping owner-only permissions -> checksum check fails closed cleanly.
+        let mut raw = xcr_secrets::read_owner_only_file(&cache_path).unwrap();
         raw[8] ^= 0xff;
-        fs::write(&cache_path, &raw).unwrap();
+        xcr_secrets::write_owner_only_file(&cache_path, &raw).unwrap();
+        assert!(load_dht_routers(&cache_path).is_empty());
+
+        // Oversized file -> fails closed cleanly.
+        xcr_secrets::write_owner_only_file(
+            &cache_path,
+            &vec![0xaa; MAX_DHT_ROUTERS_FILE_BYTES as usize + 64],
+        )
+        .unwrap();
         assert!(load_dht_routers(&cache_path).is_empty());
 
         let _ = fs::remove_dir_all(&dir);

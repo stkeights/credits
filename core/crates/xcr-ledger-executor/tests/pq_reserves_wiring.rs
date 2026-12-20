@@ -363,7 +363,7 @@ fn pure_pq_stark_proof_of_reserves_verifies_against_live_ledger_and_rejects_forg
     let mut hot_kp = xcr_sdk::account_keypair(&hot_seed);
     let pool_owner = SpendingKey::from_seed(&[0x77; 32]);
     let drain = u64::try_from(xcr(10).bits()).unwrap();
-    let fee = u64::try_from(MIN_BASE_FEE_BITS).unwrap();
+    let fee = u64::try_from(MIN_BASE_FEE_BITS.saturating_mul(256)).unwrap();
     let note_out =
         create_note(&pool_owner.tagged_address(), drain - fee, b"", &[0x78; 32]).unwrap();
     let deposit = Deposit {

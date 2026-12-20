@@ -32,85 +32,72 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Post-Quantum **`ML-KEM-768` Peer-to-Peer Device Pairing** (`IFR-21`).
+//! Mutually-Authenticated Post-Quantum **`ML-KEM-768` Device Pairing V2** (`xcrpair2:` /
+//! `xcrpaired2:`, fixing `C-29a` active MITM seed injection).
 //!
-//! Pairs a user's existing logged-in device with a new device (phone or desktop) without typing a
-//! 24-word recovery phrase and without trusting any relay server:
-//! 1. The new device generates a fresh ephemeral `ML-KEM-768` keypair ([`DevicePairingReceiver`]),
-//!    displays a **6-word human verification code** (`66 bits`) derived from
-//!    `domain_hash("XCR.PAIRING.WORDS.V1", &[&encaps_key_bytes])`, and presents `xcrpair1:<hex>`.
-//! 2. The existing device scans `xcrpair1:...`, prompts the owner to confirm or enter the 6 words
-//!    shown on the new device, verifies them in **constant time** (blocking active MITM key
-//!    substitution), encapsulates a post-quantum shared secret via `ML-KEM-768`, and seals
-//!    `(master_seed, handle_hint)` with `ChaCha20-Poly1305` bound to the pairing transcript
-//!    (`xcrpaired1:<hex>`).
-//! 3. The new device decapsulates, verifies the AEAD tag, extracts `(master_seed, handle_hint)`,
-//!    and immediately zeroizes its ephemeral `ML-KEM-768` secret key and intermediate buffers.
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[INTEROP-FROZEN]`: All cryptographic transcript hashing, `ML-KEM-768` encapsulation,
+//!   66-bit mutual confirmation SAS derivation, sender PQ signature authentication, and AEAD
+//!   framing delegate directly to `xcr-protocol` (`xcr_crypto::custody_codecs`).
+//!
+//! Protocol overview (3 mutual-authentication gates):
+//! 1. The new device generates a fresh single-use ephemeral `ML-KEM-768` session
+//!    ([`DevicePairingReceiver`]), displays its **6-word request verification code** (`66 bits`,
+//!    `XCR.PAIRING.WORDS.V2`), and presents `xcrpair2:<hex>`.
+//! 2. The existing logged-in device verifies the 6 request words in constant time (blocking MITM
+//!    key substitution), encapsulates via `ML-KEM-768`, derives a **6-word mutual confirmation
+//!    SAS** (`66 bits`, `XCR.PAIRING.CONFIRM_SAS.V2`) bound to `(ek, kem_ct, sender_pk, kind)`,
+//!    signs the transcript + SAS with its PQ account key (`Hybrid65` / `Hybrid87` / `SLH-DSA-256s`),
+//!    and AEAD-seals the payload into `xcrpaired2:<hex>`.
+//!    - By default ([`approve_device_pairing`] / [`approve_device_pairing_with_grant`]), only a
+//!      revocable scoped device sub-key (`PairingPayload::ScopedDeviceGrant`) is transferred.
+//!    - Full root-seed migration requires explicit opt-in ([`approve_device_pairing_full_seed`]).
+//! 3. The new device consumes [`DevicePairingReceiver`] by value on [`DevicePairingReceiver::complete`],
+//!    verifying the 6-word mutual confirmation SAS shown on the approving device, the AEAD tag,
+//!    the sender's self-contained PQ signature, and optional sender address pinning before
+//!    returning [`CompletedPairingV2`]. Legacy unauthenticated `xcrpair1:` / `xcrpaired1:` URIs
+//!    are explicitly rejected.
 
-use std::sync::Mutex;
+use xcr_crypto::custody_codecs as proto;
+use xcr_crypto::{Keypair, ZeroizingSeed};
+use xcr_primitives::Address;
 
-use xcr_crypto::chacha20poly1305::{open_in_place, seal_in_place};
-use xcr_crypto::{
-    ML_KEM_768, MlKemDecapsulationKey, ct_eq_slice, domain_hash, os_random_fill, zeroize_bytes,
+pub use xcr_crypto::custody_codecs::{
+    ApprovedPairingBundleV2, CompletedPairingV2, DevicePairingError, DevicePairingSessionV2,
+    MAX_PAIRING_GRANT_BYTES, MAX_PAIRING_HANDLE_HINT_BYTES, PAIRING_BUNDLE_PREFIX_V1,
+    PAIRING_BUNDLE_PREFIX_V2, PAIRING_REQUEST_PREFIX_V1, PAIRING_REQUEST_PREFIX_V2,
+    PAIRING_WORD_COUNT, PairingPayload, approve_device_pairing_v2, ct_eq_pairing_indices,
+    derive_pairing_word_indices_v2,
 };
 
-use crate::hex::{hex_decode, hex_encode};
 use crate::mnemonic::{lookup_word, word_at};
+use crate::session_keys::LimitedKeyGrant;
 
-/// URI prefix for a new device's ephemeral `ML-KEM-768` pairing request.
-pub const PAIRING_REQUEST_PREFIX: &str = "xcrpair1:";
+/// Canonical V2 URI prefix for a new device's ephemeral `ML-KEM-768` pairing request (`xcrpair2:`).
+pub const PAIRING_REQUEST_PREFIX: &str = PAIRING_REQUEST_PREFIX_V2;
 
-/// URI prefix for an approved, transcript-bound `ML-KEM-768` + `ChaCha20-Poly1305` pairing bundle.
-pub const PAIRING_BUNDLE_PREFIX: &str = "xcrpaired1:";
+/// Canonical V2 URI prefix for a mutually-authenticated pairing bundle (`xcrpaired2:`).
+pub const PAIRING_BUNDLE_PREFIX: &str = PAIRING_BUNDLE_PREFIX_V2;
 
-/// Number of 11-bit words in the human MITM-verification code (`6 * 11 = 66 bits`).
-pub const PAIRING_WORD_COUNT: usize = 6;
-
-/// Maximum UTF-8 byte length of an optional `@handle.xcr` hint carried in a pairing bundle.
-pub const MAX_PAIRING_HANDLE_HINT_BYTES: usize = 64;
-
-const MIN_PLAIN_LEN: usize = 32 + 1 + 2;
-
-fn derive_pairing_word_indices(encaps_key_bytes: &[u8]) -> [u16; PAIRING_WORD_COUNT] {
-    let digest = domain_hash("XCR.PAIRING.WORDS.V1", &[encaps_key_bytes]).0;
-    let mut out = [0u16; PAIRING_WORD_COUNT];
-    for (w_idx, slot) in out.iter_mut().enumerate() {
-        let bit_pos = w_idx * 11;
-        let mut val = 0u16;
-        for b in 0..11usize {
-            let cur = bit_pos + b;
-            let bit = (digest[cur >> 3] >> (7 - (cur & 7))) & 1;
-            val = (val << 1) | u16::from(bit);
-        }
-        *slot = val;
-    }
-    out
-}
-
-fn indices_to_le_bytes(indices: &[u16; PAIRING_WORD_COUNT]) -> [u8; PAIRING_WORD_COUNT * 2] {
-    let mut buf = [0u8; PAIRING_WORD_COUNT * 2];
-    for (i, &w) in indices.iter().enumerate() {
-        buf[i * 2..i * 2 + 2].copy_from_slice(&w.to_le_bytes());
-    }
-    buf
-}
-
-/// Derives the deterministic 6-word human verification code from an `ML-KEM-768` encapsulation key.
-pub fn derive_pairing_verification_words(encaps_key_bytes: &[u8]) -> String {
-    derive_pairing_word_indices(encaps_key_bytes)
-        .into_iter()
+/// Formats six 11-bit BIP-39 wordlist indices as a space-separated 6-word pairing code.
+#[must_use]
+pub fn format_pairing_words(indices: &[u16; PAIRING_WORD_COUNT]) -> String {
+    indices
+        .iter()
+        .copied()
         .map(word_at)
         .collect::<Vec<_>>()
         .join(" ")
 }
 
-/// Parses `expected_six_words` and compares its 6 word indices in constant time against
-/// `domain_hash("XCR.PAIRING.WORDS.V1", &[encaps_key_bytes])`.
-pub fn verify_pairing_words_ct(encaps_key_bytes: &[u8], expected_six_words: &str) -> bool {
+/// Parses a space-, comma-, or hyphen-separated 6-word BIP-39 pairing code into its 11-bit
+/// wordlist indices (constant-work scan across all tokens).
+#[must_use]
+pub fn parse_pairing_words(words: &str) -> Option<[u16; PAIRING_WORD_COUNT]> {
     let mut parsed = [0u16; PAIRING_WORD_COUNT];
     let mut count = 0usize;
     let mut all_valid = 1u8;
-    for tok in expected_six_words
+    for tok in words
         .split(|c: char| c.is_whitespace() || c == ',' || c == '-')
         .filter(|t| !t.is_empty())
     {
@@ -123,25 +110,68 @@ pub fn verify_pairing_words_ct(encaps_key_bytes: &[u8], expected_six_words: &str
         count += 1;
     }
     if count != PAIRING_WORD_COUNT || all_valid == 0 {
-        return false;
+        return None;
     }
-    let expected = derive_pairing_word_indices(encaps_key_bytes);
-    let actual_bytes = indices_to_le_bytes(&parsed);
-    let expected_bytes = indices_to_le_bytes(&expected);
-    ct_eq_slice(&actual_bytes, &expected_bytes)
+    Some(parsed)
 }
 
-/// Ephemeral post-quantum `ML-KEM-768` pairing receiver held in memory on the new device.
+/// Derives the deterministic V2 6-word human verification code from an `ML-KEM-768` encapsulation
+/// key (`XCR.PAIRING.WORDS.V2`).
+#[must_use]
+pub fn derive_pairing_verification_words(encaps_key_bytes: &[u8]) -> String {
+    format_pairing_words(&derive_pairing_word_indices_v2(encaps_key_bytes))
+}
+
+/// Parses `expected_six_words` and compares its 6 word indices in constant time against
+/// `XCR.PAIRING.WORDS.V2`.
+#[must_use]
+pub fn verify_pairing_words_ct(encaps_key_bytes: &[u8], expected_six_words: &str) -> bool {
+    let Some(parsed) = parse_pairing_words(expected_six_words) else {
+        return false;
+    };
+    let expected = derive_pairing_word_indices_v2(encaps_key_bytes);
+    ct_eq_pairing_indices(&parsed, &expected)
+}
+
+/// Result returned on the approving device after sealing a mutually-authenticated V2 bundle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApprovedPairingResult {
+    /// Encoded `xcrpaired2:<hex>` URI to transfer to the new device.
+    pub bundle_uri: String,
+    /// Space-separated 6-word (`66-bit`) mutual confirmation SAS that MUST be displayed on the
+    /// approving device and entered/confirmed on the receiving device before importing (`C-29a`).
+    pub confirmation_words: String,
+    /// Raw 11-bit indices corresponding to [`Self::confirmation_words`].
+    pub confirmation_sas: [u16; PAIRING_WORD_COUNT],
+}
+
+impl From<ApprovedPairingBundleV2> for ApprovedPairingResult {
+    fn from(bundle: ApprovedPairingBundleV2) -> Self {
+        let confirmation_words = format_pairing_words(&bundle.confirmation_sas);
+        Self {
+            bundle_uri: bundle.bundle_uri,
+            confirmation_words,
+            confirmation_sas: bundle.confirmation_sas,
+        }
+    }
+}
+
+/// Single-use ephemeral post-quantum `ML-KEM-768` pairing receiver held on the new device.
+///
+/// Consumed by value on [`Self::complete`] so the ephemeral decapsulation key is erased at
+/// compile time after a single completion attempt (and automatically zeroized on drop if abandoned).
 pub struct DevicePairingReceiver {
-    encaps_key: Vec<u8>,
-    decaps_key: Mutex<Option<MlKemDecapsulationKey>>,
+    session: DevicePairingSessionV2,
     six_words: String,
 }
 
 impl core::fmt::Debug for DevicePairingReceiver {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("DevicePairingReceiver")
-            .field("encaps_key_len", &self.encaps_key.len())
+            .field(
+                "encaps_key_len",
+                &self.session.encapsulation_key_bytes().len(),
+            )
             .field("six_words", &self.six_words)
             .finish_non_exhaustive()
     }
@@ -154,196 +184,177 @@ impl Default for DevicePairingReceiver {
 }
 
 impl DevicePairingReceiver {
-    /// Generates a fresh ephemeral `ML-KEM-768` keypair from operating-system randomness and
-    /// derives its 6-word human verification code.
+    /// Generates a fresh ephemeral `ML-KEM-768` V2 pairing session from OS CSPRNG.
+    #[must_use]
     pub fn new() -> Self {
-        let (encaps_key, decaps_key) = ML_KEM_768.keygen();
-        let six_words = derive_pairing_verification_words(&encaps_key);
-        Self {
-            encaps_key,
-            decaps_key: Mutex::new(Some(decaps_key)),
-            six_words,
-        }
+        let session = DevicePairingSessionV2::new();
+        let six_words = format_pairing_words(session.request_word_indices());
+        Self { session, six_words }
     }
 
     /// Deterministic constructor from explicit 32-byte `(d, z)` `ML-KEM-768` keygen seeds.
+    #[must_use]
     pub fn from_keygen_seeds(d: &[u8; 32], z: &[u8; 32]) -> Self {
-        let (encaps_key, decaps_key) = ML_KEM_768.keygen_internal(d, z);
-        let six_words = derive_pairing_verification_words(&encaps_key);
-        Self {
-            encaps_key,
-            decaps_key: Mutex::new(Some(decaps_key)),
-            six_words,
-        }
+        let session = DevicePairingSessionV2::from_keygen_seeds(d, z);
+        let six_words = format_pairing_words(session.request_word_indices());
+        Self { session, six_words }
     }
 
     /// Raw 1,184-byte `ML-KEM-768` encapsulation public key.
+    #[must_use]
     pub fn encapsulation_key_bytes(&self) -> &[u8] {
-        &self.encaps_key
+        self.session.encapsulation_key_bytes()
+    }
+
+    /// Raw 11-bit indices of the 6-word request verification code.
+    #[must_use]
+    pub const fn verification_word_indices(&self) -> &[u16; PAIRING_WORD_COUNT] {
+        self.session.request_word_indices()
     }
 
     /// Space-separated 6-word human verification code shown on the new device's screen.
+    #[must_use]
     pub fn verification_words(&self) -> &str {
         &self.six_words
     }
 
-    /// Serializes the compact pairing request URI (`xcrpair1:<hex>`).
+    /// Serializes the V2 pairing request URI (`xcrpair2:<hex>`).
+    #[must_use]
     pub fn request_uri(&self) -> String {
-        format!("{PAIRING_REQUEST_PREFIX}{}", hex_encode(&self.encaps_key))
+        self.session.request_uri()
     }
 
-    /// Decapsulates and opens an `xcrpaired1:...` bundle from the existing device, zeroizing all
-    /// ephemeral secrets (including this receiver's `ML-KEM-768` decapsulation key on success).
-    pub fn complete(&self, bundle_uri: &str) -> Result<([u8; 32], Option<String>), &'static str> {
-        let hex_body = bundle_uri
-            .trim()
-            .strip_prefix(PAIRING_BUNDLE_PREFIX)
-            .ok_or("invalid pairing bundle prefix (expected `xcrpaired1:...`)")?;
-        let wire = hex_decode(hex_body).ok_or("malformed hex in `xcrpaired1:...` bundle")?;
-        let ct_len = ML_KEM_768.ciphertext_bytes;
-        let min_wire_len = ct_len + 12 + MIN_PLAIN_LEN + 16;
-        let max_wire_len = ct_len + 12 + MIN_PLAIN_LEN + MAX_PAIRING_HANDLE_HINT_BYTES + 16;
-        if wire.len() < min_wire_len || wire.len() > max_wire_len {
-            return Err("invalid `xcrpaired1:...` bundle length");
+    /// Completes mutually-authenticated V2 pairing on the new device, consuming `self` so the
+    /// ephemeral `ML-KEM-768` secret key is immediately zeroized on return.
+    ///
+    /// Enforces:
+    /// 1. Strict V2 prefix (`xcrpaired2:`), explicitly rejecting legacy unauthenticated `xcrpaired1:`.
+    /// 2. Constant-time verification of the 6-word `expected_confirmation_words` (`66-bit` SAS)
+    ///    shown on the approving device's screen (blocks rogue bundle injection even by an attacker
+    ///    who intercepted `xcrpair2:`).
+    /// 3. Transcript-bound ChaCha20-Poly1305 AEAD verification + sender PQ signature verification
+    ///    (+ optional `expected_sender_address` pinning).
+    pub fn complete(
+        self,
+        bundle_uri: &str,
+        expected_confirmation_words: &str,
+        expected_sender_address: Option<&Address>,
+    ) -> Result<CompletedPairingV2, DevicePairingError> {
+        if bundle_uri.trim().starts_with(PAIRING_BUNDLE_PREFIX_V1) {
+            return Err(DevicePairingError::InvalidBundlePrefix);
         }
-
-        let kem_ct = &wire[..ct_len];
-        let nonce: [u8; 12] = wire[ct_len..ct_len + 12].try_into().expect("12-byte nonce");
-        let tag_offset = wire.len() - 16;
-        let tag: [u8; 16] = wire[tag_offset..].try_into().expect("16-byte tag");
-        let mut pt = wire[ct_len + 12..tag_offset].to_vec();
-
-        let mut dk_guard = self
-            .decaps_key
-            .lock()
-            .map_err(|_| "pairing receiver state lock poisoned")?;
-        let dk = dk_guard
-            .as_ref()
-            .ok_or("pairing session already completed and ephemeral key zeroized")?;
-
-        let mut shared_secret = match ML_KEM_768.decapsulate(dk, kem_ct) {
-            Ok(s) => s,
-            Err(_) => {
-                zeroize_bytes(&mut pt);
-                return Err("ML-KEM-768 decapsulation failed");
-            }
-        };
-
-        let transcript = domain_hash("XCR.PAIRING.TRANSCRIPT.V1", &[&self.encaps_key, kem_ct]).0;
-        let mut aead_key = domain_hash("XCR.PAIRING.AEAD_KEY.V1", &[&shared_secret, &transcript]).0;
-        zeroize_bytes(&mut shared_secret);
-
-        let opened = open_in_place(&aead_key, &nonce, &transcript, &mut pt, &tag);
-        zeroize_bytes(&mut aead_key);
-        if !opened {
-            zeroize_bytes(&mut pt);
-            return Err(
-                "pairing bundle AEAD authentication failed (tampered ciphertext or wrong key)",
-            );
-        }
-
-        let mut master_seed = [0u8; 32];
-        master_seed.copy_from_slice(&pt[..32]);
-        let has_hint = pt[32];
-        let hint_len = u16::from_le_bytes([pt[33], pt[34]]) as usize;
-        let parsed_hint = match has_hint {
-            0 if hint_len == 0 && pt.len() == MIN_PLAIN_LEN => Ok(None),
-            1 if hint_len > 0
-                && hint_len <= MAX_PAIRING_HANDLE_HINT_BYTES
-                && pt.len() == MIN_PLAIN_LEN + hint_len =>
-            {
-                core::str::from_utf8(&pt[MIN_PLAIN_LEN..])
-                    .map(|s| Some(s.to_owned()))
-                    .map_err(|_| "pairing bundle handle hint is not valid UTF-8")
-            }
-            _ => Err("malformed pairing bundle payload framing"),
-        };
-        zeroize_bytes(&mut pt);
-
-        match parsed_hint {
-            Ok(hint) => {
-                // Dropping the `MlKemDecapsulationKey` wipes its secret key bytes via `Drop`.
-                *dk_guard = None;
-                Ok((master_seed, hint))
-            }
-            Err(e) => {
-                zeroize_bytes(&mut master_seed);
-                Err(e)
-            }
-        }
+        let expected_sas = parse_pairing_words(expected_confirmation_words)
+            .ok_or(DevicePairingError::ConfirmationSasMismatch)?;
+        self.session
+            .complete(bundle_uri, &expected_sas, expected_sender_address)
     }
 }
 
-/// Run on the existing logged-in device: parses `request_uri` (`xcrpair1:...`), recomputes and
-/// verifies `expected_six_words` in constant time to prevent MITM key substitution, encapsulates a
-/// post-quantum shared secret via `ML-KEM-768`, and AEAD-seals `(master_seed, handle_hint)` bound
-/// to the pairing transcript (`xcrpaired1:...`).
+/// **Recommended default (`C-29a`):** approves a V2 `xcrpair2:` request by issuing a revocable
+/// scoped device sub-key payload (`PairingPayload::ScopedDeviceGrant`), never exposing the root
+/// `master_seed`.
 pub fn approve_device_pairing(
     request_uri: &str,
     expected_six_words: &str,
+    sender_keypair: &mut Keypair,
+    device_subkey_seed: ZeroizingSeed,
+    grant_bytes: Vec<u8>,
+    handle_hint: Option<&str>,
+) -> Result<ApprovedPairingResult, DevicePairingError> {
+    if request_uri.trim().starts_with(PAIRING_REQUEST_PREFIX_V1) {
+        return Err(DevicePairingError::InvalidRequestPrefix);
+    }
+    let expected_indices =
+        parse_pairing_words(expected_six_words).ok_or(DevicePairingError::RequestWordsMismatch)?;
+    let payload = PairingPayload::ScopedDeviceGrant {
+        device_subkey_seed,
+        grant_bytes,
+    };
+    let bundle = proto::approve_device_pairing_v2(
+        request_uri,
+        &expected_indices,
+        sender_keypair,
+        &payload,
+        handle_hint,
+    )?;
+    Ok(ApprovedPairingResult::from(bundle))
+}
+
+/// Convenience wrapper over [`approve_device_pairing`] that serializes an owner-signed
+/// [`LimitedKeyGrant`] (`xcrlimitkey1_...`) as the scoped device-grant payload.
+pub fn approve_device_pairing_with_grant(
+    request_uri: &str,
+    expected_six_words: &str,
+    sender_keypair: &mut Keypair,
+    device_subkey_seed: ZeroizingSeed,
+    grant: &LimitedKeyGrant,
+    handle_hint: Option<&str>,
+) -> Result<ApprovedPairingResult, DevicePairingError> {
+    let grant_bytes = grant.to_uri().into_bytes();
+    approve_device_pairing(
+        request_uri,
+        expected_six_words,
+        sender_keypair,
+        device_subkey_seed,
+        grant_bytes,
+        handle_hint,
+    )
+}
+
+/// **Explicit full-authority migration:** approves a V2 `xcrpair2:` request transferring the root
+/// `master_seed` (`PairingPayload::FullMasterSeed`). Must only be invoked after explicit user
+/// confirmation for full wallet replacement rather than companion-device pairing.
+pub fn approve_device_pairing_full_seed(
+    request_uri: &str,
+    expected_six_words: &str,
+    sender_keypair: &mut Keypair,
     master_seed: &[u8; 32],
     handle_hint: Option<&str>,
-) -> Result<String, &'static str> {
-    let hex_body = request_uri
-        .trim()
-        .strip_prefix(PAIRING_REQUEST_PREFIX)
-        .ok_or("invalid pairing request prefix (expected `xcrpair1:...`)")?;
-    let ek = hex_decode(hex_body).ok_or("malformed hex in `xcrpair1:...` request")?;
-    if ek.len() != ML_KEM_768.encapsulation_key_bytes || !ML_KEM_768.check_encapsulation_key(&ek) {
-        return Err("invalid ML-KEM-768 encapsulation key in `xcrpair1:...` request");
+) -> Result<ApprovedPairingResult, DevicePairingError> {
+    if request_uri.trim().starts_with(PAIRING_REQUEST_PREFIX_V1) {
+        return Err(DevicePairingError::InvalidRequestPrefix);
     }
-
-    if !verify_pairing_words_ct(&ek, expected_six_words) {
-        return Err(
-            "SECURITY ALERT: 6-word pairing verification code mismatch; refusing possible MITM key substitution",
-        );
-    }
-
-    let clean_hint = match handle_hint.map(str::trim).filter(|h| !h.is_empty()) {
-        Some(h) if h.len() > MAX_PAIRING_HANDLE_HINT_BYTES => {
-            return Err("handle hint exceeds 64 bytes");
-        }
-        other => other,
-    };
-
-    let (mut shared_secret, kem_ct) = ML_KEM_768
-        .encapsulate(&ek)
-        .map_err(|_| "ML-KEM-768 encapsulation failed")?;
-    let transcript = domain_hash("XCR.PAIRING.TRANSCRIPT.V1", &[&ek, &kem_ct]).0;
-    let mut aead_key = domain_hash("XCR.PAIRING.AEAD_KEY.V1", &[&shared_secret, &transcript]).0;
-    zeroize_bytes(&mut shared_secret);
-
-    let hint_bytes = clean_hint.map_or(&[][..], str::as_bytes);
-    let mut pt = Vec::with_capacity(MIN_PLAIN_LEN + hint_bytes.len());
-    pt.extend_from_slice(master_seed);
-    pt.push(u8::from(clean_hint.is_some()));
-    pt.extend_from_slice(&(hint_bytes.len() as u16).to_le_bytes());
-    pt.extend_from_slice(hint_bytes);
-
-    let mut nonce = [0u8; 12];
-    os_random_fill(&mut nonce);
-    let tag = seal_in_place(&aead_key, &nonce, &transcript, &mut pt);
-    zeroize_bytes(&mut aead_key);
-
-    let mut wire = Vec::with_capacity(kem_ct.len() + 12 + pt.len() + 16);
-    wire.extend_from_slice(&kem_ct);
-    wire.extend_from_slice(&nonce);
-    wire.extend_from_slice(&pt);
-    wire.extend_from_slice(&tag);
-    zeroize_bytes(&mut pt);
-
-    Ok(format!("{PAIRING_BUNDLE_PREFIX}{}", hex_encode(&wire)))
+    let expected_indices =
+        parse_pairing_words(expected_six_words).ok_or(DevicePairingError::RequestWordsMismatch)?;
+    let payload = PairingPayload::FullMasterSeed(ZeroizingSeed::new(*master_seed));
+    let bundle = proto::approve_device_pairing_v2(
+        request_uri,
+        &expected_indices,
+        sender_keypair,
+        &payload,
+        handle_hint,
+    )?;
+    Ok(ApprovedPairingResult::from(bundle))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hex::{hex_decode, hex_encode};
+    use crate::wallet_keys::account_keypair;
+    use xcr_crypto::ML_KEM_768;
+    use xcr_primitives::Amount;
 
     #[test]
-    fn pq_ml_kem_768_device_pairing_roundtrip_mitm_rejection_and_tamper_rejection() {
+    fn pq_ml_kem_768_v2_scoped_grant_default_mutual_auth_and_mitm_rejection() {
+        let sender_master = [0xA7u8; 32];
+        let mut sender_kp = account_keypair(&sender_master);
+        let sender_addr = sender_kp.address();
+        let subkey_seed_raw = [0x5Cu8; 32];
+
+        let grant = LimitedKeyGrant::issue(
+            &crate::TEST_CHAIN,
+            &sender_master,
+            Amount::from_credits(25).unwrap(),
+            None,
+            1_900_000_000,
+            [0x33; 32],
+        )
+        .unwrap();
+
         let receiver = DevicePairingReceiver::new();
         let req_uri = receiver.request_uri();
-        assert!(req_uri.starts_with(PAIRING_REQUEST_PREFIX));
+        assert!(req_uri.starts_with(PAIRING_REQUEST_PREFIX_V2));
 
         let words = receiver.verification_words().to_owned();
         assert_eq!(words.split_whitespace().count(), PAIRING_WORD_COUNT);
@@ -352,59 +363,205 @@ mod tests {
             &words.to_ascii_uppercase()
         ));
 
-        let master_seed = [0xA7u8; 32];
-
-        // 1. MITM substitutes their own ML-KEM-768 key in `xcrpair1:...` while the owner checks
-        // the new device's real 6 words -> rejected in constant time before encrypting the seed!
-        let mitm_receiver = DevicePairingReceiver::from_keygen_seeds(&[0x11; 32], &[0x22; 32]);
-        let mitm_err = approve_device_pairing(
-            &mitm_receiver.request_uri(),
-            &words,
-            &master_seed,
-            Some("@alice.xcr"),
-        )
-        .unwrap_err();
-        assert!(mitm_err.contains("SECURITY ALERT"));
-
-        // Wrong word count or unknown word also rejected cleanly:
-        assert!(approve_device_pairing(&req_uri, "amber anchor apex", &master_seed, None).is_err());
-        assert!(
-            approve_device_pairing(
-                &req_uri,
-                "notaword amber anchor apex april arbor",
-                &master_seed,
-                None
-            )
-            .is_err()
+        // 1. Legacy V1 `xcrpair1:` requests and `xcrpaired1:` bundles are strictly rejected.
+        let v1_req = format!(
+            "{PAIRING_REQUEST_PREFIX_V1}{}",
+            hex_encode(receiver.encapsulation_key_bytes())
+        );
+        assert_eq!(
+            approve_device_pairing_with_grant(
+                &v1_req,
+                &words,
+                &mut sender_kp,
+                ZeroizingSeed::new(subkey_seed_raw),
+                &grant,
+                Some("@alice.xcr"),
+            ),
+            Err(DevicePairingError::InvalidRequestPrefix)
         );
 
-        // 2. Honest approval produces `xcrpaired1:...`:
-        let bundle_uri =
-            approve_device_pairing(&req_uri, &words, &master_seed, Some("@alice.xcr")).unwrap();
-        assert!(bundle_uri.starts_with(PAIRING_BUNDLE_PREFIX));
-        // Raw master seed hex must never appear in plaintext inside the bundle URI:
-        assert!(!bundle_uri.contains(&hex_encode(&master_seed)));
+        // 2. MITM substitutes their own ML-KEM-768 key -> rejected in constant time!
+        let mitm_receiver = DevicePairingReceiver::from_keygen_seeds(&[0x11; 32], &[0x22; 32]);
+        assert_eq!(
+            approve_device_pairing_with_grant(
+                &mitm_receiver.request_uri(),
+                &words,
+                &mut sender_kp,
+                ZeroizingSeed::new(subkey_seed_raw),
+                &grant,
+                Some("@alice.xcr"),
+            ),
+            Err(DevicePairingError::RequestWordsMismatch)
+        );
 
-        // 3. Ciphertext / KEM ciphertext / AEAD tag tampering is rejected:
-        let hex_body = bundle_uri.strip_prefix(PAIRING_BUNDLE_PREFIX).unwrap();
+        // 3. Honest approval produces `xcrpaired2:...` + 6-word mutual confirmation SAS.
+        let approved = approve_device_pairing_with_grant(
+            &req_uri,
+            &words,
+            &mut sender_kp,
+            ZeroizingSeed::new(subkey_seed_raw),
+            &grant,
+            Some("@alice.xcr"),
+        )
+        .unwrap();
+        assert!(approved.bundle_uri.starts_with(PAIRING_BUNDLE_PREFIX_V2));
+        assert!(!approved.bundle_uri.contains(&hex_encode(&subkey_seed_raw)));
+        assert_eq!(
+            approved.confirmation_words.split_whitespace().count(),
+            PAIRING_WORD_COUNT
+        );
+
+        // 4. Active MITM rogue bundle injection (C-29a): attacker sees public `xcrpair2:`,
+        //    signs their OWN bundle with attacker's key, and injects it to receiver while the
+        //    victim enters the honest approving device's 6-word confirmation SAS -> REJECTED!
+        let mut attacker_kp = account_keypair(&[0xEE; 32]);
+        let attacker_receiver = DevicePairingReceiver::from_keygen_seeds(&[0x41; 32], &[0x42; 32]);
+        let attacker_req = attacker_receiver.request_uri();
+        let attacker_words = attacker_receiver.verification_words().to_owned();
+        let honest_bundle = approve_device_pairing_with_grant(
+            &attacker_req,
+            &attacker_words,
+            &mut sender_kp,
+            ZeroizingSeed::new(subkey_seed_raw),
+            &grant,
+            None,
+        )
+        .unwrap();
+        let rogue_bundle = approve_device_pairing_full_seed(
+            &attacker_req,
+            &attacker_words,
+            &mut attacker_kp,
+            &[0xDE; 32],
+            Some("@attacker.xcr"),
+        )
+        .unwrap();
+        assert_ne!(
+            honest_bundle.confirmation_words,
+            rogue_bundle.confirmation_words
+        );
+        // Receiver entering the honest device's confirmation SAS rejects the rogue bundle!
+        let err = attacker_receiver
+            .complete(
+                &rogue_bundle.bundle_uri,
+                &honest_bundle.confirmation_words,
+                Some(&sender_addr),
+            )
+            .err();
+        assert!(matches!(
+            err,
+            Some(
+                DevicePairingError::UnexpectedSender | DevicePairingError::ConfirmationSasMismatch
+            )
+        ));
+
+        // Even WITHOUT expected_sender_address pinning, ConfirmationSasMismatch STILL blocks
+        // rogue bundle injection!
+        let r_unpinned = DevicePairingReceiver::from_keygen_seeds(&[0x41; 32], &[0x42; 32]);
+        assert_eq!(
+            r_unpinned
+                .complete(
+                    &rogue_bundle.bundle_uri,
+                    &honest_bundle.confirmation_words,
+                    None
+                )
+                .err(),
+            Some(DevicePairingError::ConfirmationSasMismatch)
+        );
+
+        // Legacy V1 bundle URI is rejected cleanly before decapsulation.
+        let r_v1 = DevicePairingReceiver::from_keygen_seeds(&[0x41; 32], &[0x42; 32]);
+        assert_eq!(
+            r_v1.complete(
+                "xcrpaired1_deadbeef",
+                &honest_bundle.confirmation_words,
+                None
+            )
+            .err(),
+            Some(DevicePairingError::InvalidBundlePrefix)
+        );
+
+        // 5. Honest receiver completes mutually-authenticated V2 pairing and receives the
+        //    scoped device sub-key + LimitedKeyGrant (NOT the root master_seed).
+        let completed = receiver
+            .complete(
+                &approved.bundle_uri,
+                &approved.confirmation_words,
+                Some(&sender_addr),
+            )
+            .unwrap();
+        assert_eq!(completed.sender_address, sender_addr);
+        assert_eq!(completed.handle_hint.as_deref(), Some("@alice.xcr"));
+        match &completed.payload {
+            PairingPayload::ScopedDeviceGrant {
+                device_subkey_seed,
+                grant_bytes,
+            } => {
+                assert_eq!(device_subkey_seed.as_bytes(), &subkey_seed_raw);
+                let uri = std::str::from_utf8(grant_bytes).unwrap();
+                let parsed_grant = LimitedKeyGrant::from_uri(&crate::TEST_CHAIN, uri).unwrap();
+                assert_eq!(parsed_grant.session_id, grant.session_id);
+            }
+            PairingPayload::FullMasterSeed(_) => panic!("default pairing must be scoped grant"),
+        }
+    }
+
+    #[test]
+    fn pq_v2_full_seed_opt_in_and_ciphertext_tampering_rejection() {
+        let master_seed = [0x91u8; 32];
+        let mut sender_kp = account_keypair(&master_seed);
+        let receiver_ok = DevicePairingReceiver::from_keygen_seeds(&[0x51; 32], &[0x52; 32]);
+        let req_uri = receiver_ok.request_uri();
+        let words = receiver_ok.verification_words().to_owned();
+
+        let approved = approve_device_pairing_full_seed(
+            &req_uri,
+            &words,
+            &mut sender_kp,
+            &master_seed,
+            Some("@bob.xcr"),
+        )
+        .unwrap();
+
+        // Flip a bit in the ML-KEM-768 ciphertext -> rejected.
+        let hex_body = approved
+            .bundle_uri
+            .strip_prefix(PAIRING_BUNDLE_PREFIX_V2)
+            .unwrap();
         let mut raw_wire = hex_decode(hex_body).unwrap();
-        // Flip a bit in the ML-KEM-768 ciphertext (implicit rejection derives a different AEAD key):
         raw_wire[10] ^= 0x01;
-        let tampered_kem = format!("{PAIRING_BUNDLE_PREFIX}{}", hex_encode(&raw_wire));
-        assert!(receiver.complete(&tampered_kem).is_err());
+        let tampered_kem = format!("{PAIRING_BUNDLE_PREFIX_V2}{}", hex_encode(&raw_wire));
+        let r_kem = DevicePairingReceiver::from_keygen_seeds(&[0x51; 32], &[0x52; 32]);
+        assert!(
+            r_kem
+                .complete(&tampered_kem, &approved.confirmation_words, None)
+                .is_err()
+        );
 
-        // Flip a bit in the AEAD encrypted seed payload:
+        // Flip a bit in the AEAD ciphertext -> rejected.
         raw_wire[10] ^= 0x01;
-        let ct_pos = ML_KEM_768.ciphertext_bytes + 12 + 5;
+        let ct_pos = ML_KEM_768.ciphertext_bytes + 1 + 32 + 1 + 12 + 5;
         raw_wire[ct_pos] ^= 0x80;
-        let tampered_aead = format!("{PAIRING_BUNDLE_PREFIX}{}", hex_encode(&raw_wire));
-        assert!(receiver.complete(&tampered_aead).is_err());
+        let tampered_aead = format!("{PAIRING_BUNDLE_PREFIX_V2}{}", hex_encode(&raw_wire));
+        let r_aead = DevicePairingReceiver::from_keygen_seeds(&[0x51; 32], &[0x52; 32]);
+        assert_eq!(
+            r_aead
+                .complete(&tampered_aead, &approved.confirmation_words, None)
+                .err(),
+            Some(DevicePairingError::AuthenticationFailed)
+        );
 
-        // 4. Valid bundle decapsulates, authenticates, returns exact `(master_seed, handle_hint)`,
-        // and wipes the receiver's ephemeral decapsulation key so replay is impossible:
-        let (recovered_seed, recovered_hint) = receiver.complete(&bundle_uri).unwrap();
-        assert_eq!(recovered_seed, master_seed);
-        assert_eq!(recovered_hint.as_deref(), Some("@alice.xcr"));
-        assert!(receiver.complete(&bundle_uri).is_err());
+        // Untampered bundle succeeds.
+        let completed = receiver_ok
+            .complete(
+                &approved.bundle_uri,
+                &approved.confirmation_words,
+                Some(&sender_kp.address()),
+            )
+            .unwrap();
+        assert_eq!(completed.handle_hint.as_deref(), Some("@bob.xcr"));
+        match &completed.payload {
+            PairingPayload::FullMasterSeed(seed) => assert_eq!(seed.as_bytes(), &master_seed),
+            PairingPayload::ScopedDeviceGrant { .. } => panic!("expected FullMasterSeed"),
+        }
     }
 }

@@ -57,10 +57,10 @@ use std::net::SocketAddr;
 
 use crate::node_rpc::rpc_call;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
-use xcr_primitives::{Address, Amount, Hash32};
+use xcr_primitives::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::{
-    CashLink, CashLinkError, held_payment_claim_digest, sign_cash_link_claim,
-    sign_cash_link_create, sign_cash_link_sweep_with_expiry,
+    CashLink, CashLinkError, cash_link_address, derive_cash_link_seed, held_payment_claim_digest,
+    held_payment_create_digest, sign_cash_link_claim, sign_cash_link_sweep_with_expiry,
 };
 
 use crate::DEFAULT_RPC_TIMEOUT;
@@ -68,6 +68,7 @@ use crate::community::{
     HeldPaymentRecord, HeldPaymentView, HeldStatus, is_on_chain, receipt_result,
 };
 use crate::held_payments::cli_held_payment_claim_with_seed;
+use crate::helpers::{active_account_for_seed, build_weight_fee_request};
 
 /// Sidecar extension of the file where `xcr-cli` keeps the cash links a wallet made
 /// ([`crate::community::CommunityBook`], held payments only, no link secrets).
@@ -124,53 +125,73 @@ pub fn cash_link_create_with_seed(
     // Two independent draws: the held payment's salt goes on chain, the secret must not be
     // derivable from it.
     // A cash link pays whoever holds the link and its PIN.
+    if gift.is_zero() {
+        return Err(invalid(CashLinkError::BadAmount));
+    }
     crate::recipient_shield::gate(seed, &crate::recipient_shield::ShieldTo::nobody(), gift)?;
     let secret = xcr_crypto::os_random_32();
     let salt = xcr_crypto::os_random_16();
-    let signed = sign_cash_link_create(
-        &crate::cli_chain(),
-        seed,
+    let sweep_fee = fee();
+    let held = gift
+        .checked_add(sweep_fee)
+        .ok_or_else(|| invalid(CashLinkError::BadAmount))?;
+    let claim_seed =
+        derive_cash_link_seed(&secret, terms.pin, terms.kdf_rounds).map_err(invalid)?;
+    let one_time_address = cash_link_address(&claim_seed);
+    let (sender, mut kp) = active_account_for_seed(seed);
+    let sender_pubkey = kp.public_key();
+    let chain = crate::cli_chain();
+    let mut claim_id = Hash32::ZERO;
+    let (req, eff_fee) = build_weight_fee_request(MIN_BASE_FEE_BITS, sweep_fee, |f| {
+        let cid = held_payment_create_digest(
+            &chain,
+            &sender,
+            &one_time_address,
+            held,
+            terms.expiry_unix,
+            f,
+            &salt,
+        );
+        claim_id = cid;
+        let signature_bytes = xcr_sdk::sign_self_contained(&mut kp, cid.as_bytes());
+        Ok::<_, io::Error>(NodeRpcRequest::CreateHeldPayment {
+            claim_id: cid,
+            sender,
+            sender_pubkey,
+            recipient: one_time_address,
+            amount: held,
+            expiry_unix: terms.expiry_unix,
+            fee: f,
+            salt,
+            signature_bytes,
+        })
+    })?;
+    let link = CashLink {
         secret,
-        terms.pin,
-        gift,
-        terms.expiry_unix,
-        fee(),
-        salt,
-        terms.kdf_rounds,
-    )
-    .map_err(invalid)?;
+        claim_id,
+        sender,
+        amount: held,
+        expiry_unix: terms.expiry_unix,
+        pin_required: terms.pin.is_some(),
+        kdf_rounds: terms.kdf_rounds,
+    };
     // Before any money moves: a host that cannot be put in a URL is refused here.
-    let url = signed.link.to_url(terms.host).map_err(invalid)?;
-    let text = signed.link.to_text();
-    let total_cost = signed
-        .link
+    let url = link.to_url(terms.host).map_err(invalid)?;
+    let text = link.to_text();
+    let total_cost = link
         .amount
-        .checked_add(signed.fee)
+        .checked_add(eff_fee)
         .ok_or_else(|| invalid("amount overflow"))?;
-    let resp = rpc_call(
-        node_addr,
-        &NodeRpcRequest::CreateHeldPayment {
-            claim_id: signed.link.claim_id,
-            sender: signed.link.sender,
-            sender_pubkey: signed.sender_pubkey,
-            recipient: signed.one_time_address,
-            amount: signed.link.amount,
-            expiry_unix: signed.link.expiry_unix,
-            fee: signed.fee,
-            salt: signed.salt,
-            signature_bytes: signed.signature_bytes.clone(),
-        },
-        DEFAULT_RPC_TIMEOUT,
-    );
+    let resp = rpc_call(node_addr, &req, DEFAULT_RPC_TIMEOUT);
     receipt_result(resp).map_err(|why| io::Error::other(format!("the node refused: {why}")))?;
     Ok(CreatedCashLink {
         record: HeldPaymentRecord {
-            claim_id: signed.link.claim_id,
-            recipient: signed.one_time_address,
-            amount: signed.link.amount,
-            expiry_unix: signed.link.expiry_unix,
+            claim_id: link.claim_id,
+            recipient: one_time_address,
+            amount: link.amount,
+            expiry_unix: link.expiry_unix,
         },
-        link: signed.link,
+        link,
         url,
         text,
         gift,
@@ -357,12 +378,34 @@ pub fn cash_link_claim_with_seed(
     let node = |e: io::Error| CashLinkClaimError::Node(e.to_string());
     let claim_seed = link.claim_seed(pin)?;
     let one_time = xcr_sdk::cash_link_address(&claim_seed);
-    let destination = xcr_sdk::account_keypair(wallet_seed).address();
+    let (destination, _, _) = crate::key_change::resolve_active_account_for_seed(wallet_seed);
 
-    // Step 1: the one-time account claims the link's held payment, unless it already has.
+    // Step 1: validate `link.expiry_unix` against trusted clock & protocol expiry bounds BEFORE
+    // claiming into the one-time account so a sender-forged expiry can never strand funds (`16 H-08`).
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let max_allowed_expiry =
+        now_unix.saturating_add(xcr_state_transition::MAX_CONTRACT_EXPIRY_SECS);
     let one_time_claim = held_payment_claim_digest(&crate::cli_chain(), &link.claim_id, &one_time);
     let claimed_before = is_on_chain(&one_time_claim, node_addr).map_err(node)?;
     if !claimed_before {
+        let Some(candidate_sweep_expiry) = link
+            .expiry_unix
+            .checked_add(xcr_sdk::CASH_LINK_SWEEP_GRACE_SECS)
+        else {
+            return Err(CashLinkClaimError::Node(
+                "cash link expiry_unix overflows safe sweep window".to_owned(),
+            ));
+        };
+        if link.expiry_unix == 0 || link.expiry_unix <= now_unix {
+            return Err(CashLinkClaimError::TakenBack);
+        }
+        if candidate_sweep_expiry > max_allowed_expiry {
+            return Err(CashLinkClaimError::Node(
+                "cash link expiry_unix exceeds protocol maximum contract expiry".to_owned(),
+            ));
+        }
         let claim = sign_cash_link_claim(&crate::cli_chain(), &claim_seed, &link.claim_id);
         let resp = rpc_call(
             node_addr,
@@ -389,9 +432,14 @@ pub fn cash_link_claim_with_seed(
         // Just claimed, and it was not even worth the fee of moving it on.
         return Err(CashLinkError::NothingToSweep.into());
     }
-    let sweep_expiry = link
+    let trusted_fallback_expiry = now_unix.saturating_add(xcr_sdk::CASH_LINK_SWEEP_GRACE_SECS);
+    let sweep_expiry = match link
         .expiry_unix
-        .saturating_add(xcr_sdk::CASH_LINK_SWEEP_GRACE_SECS);
+        .checked_add(xcr_sdk::CASH_LINK_SWEEP_GRACE_SECS)
+    {
+        Some(exp) if exp > now_unix && exp <= max_allowed_expiry => exp,
+        _ => trusted_fallback_expiry,
+    };
     let sweep = sign_cash_link_sweep_with_expiry(
         &crate::cli_chain(),
         &claim_seed,

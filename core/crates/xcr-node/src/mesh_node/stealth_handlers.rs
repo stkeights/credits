@@ -41,12 +41,16 @@ use super::*;
 /// until `one_time_address` holds a non-zero balance on-chain.
 const MAX_PENDING_GOSSIP_STEALTH: usize = 128;
 const PENDING_GOSSIP_STEALTH_TTL: Duration = Duration::from_secs(30);
+/// Hard upper bound on V3 `(one_time_address, candidate_key)` metadata entries kept in RAM / disk
+/// (`NODE-H3`), preventing unbounded `stealth_v3_meta.bin` growth.
+const MAX_STEALTH_V3_META_ENTRIES: usize = MAX_HOT_STEALTH_CACHE * MAX_STEALTH_CANDIDATES_PER_UTXO;
 
 impl NodeState {
     /// Whether `one_time_address` holds a non-zero stealth UTXO balance on-chain or matches a
     /// verified in-flight fast transfer being voted on (`NODE-03`).
     pub(super) fn is_funded_or_inflight_stealth(&self, one_time_address: &Address) -> bool {
         if self
+            .durability
             .ledger
             .stealth_utxos
             .get(one_time_address)
@@ -54,7 +58,8 @@ impl NodeState {
         {
             return true;
         }
-        self.pending_votes
+        self.settlement
+            .pending_votes
             .values()
             .any(|p| tx_funds_stealth_output(&p.tx, one_time_address))
     }
@@ -74,18 +79,28 @@ impl NodeState {
         {
             return false;
         }
-        if let Some(first) = self.stealth_announcements.get(&one_time_address) {
+        if let Some(first) = self.durability.stealth_announcements.get(&one_time_address) {
             if first.0 == ephemeral_pub && first.1 == view_tag && first.2 == kem_ciphertext {
-                if !encrypted_memo.is_empty() && !self.stealth_memos.contains_key(&one_time_address)
+                if !encrypted_memo.is_empty()
+                    && !self
+                        .durability
+                        .stealth_memos
+                        .contains_key(&one_time_address)
                 {
-                    append_stealth_memo(&self.cfg.data_dir, &one_time_address, encrypted_memo);
-                    self.stealth_memos
+                    append_stealth_memo(
+                        &self.config.cfg.data_dir,
+                        &one_time_address,
+                        encrypted_memo,
+                    );
+                    self.durability
+                        .stealth_memos
                         .insert(one_time_address, encrypted_memo.to_vec());
-                    self.stealth_disk_dirty = true;
+                    self.durability.stealth_disk_dirty = true;
                 }
                 return false;
             }
             let extras = self
+                .durability
                 .stealth_extra_candidates
                 .entry(one_time_address)
                 .or_default();
@@ -104,46 +119,55 @@ impl NodeState {
             // [S2-CRIT-2]: NEVER drop announcements at 32,768! Evict the oldest entry from the
             // bounded hot RAM cache while preserving ALL records durably in `stealth_outputs_v2.bin`
             // + `stealth_headers.idx`.
-            while self.stealth_announcements.len() >= MAX_HOT_STEALTH_CACHE {
+            while self.durability.stealth_announcements.len() >= MAX_HOT_STEALTH_CACHE {
                 let victim = self
+                    .durability
                     .stealth_hot_order
                     .pop_front()
-                    .or_else(|| self.stealth_announcements.keys().next().copied());
+                    .or_else(|| self.durability.stealth_announcements.keys().next().copied());
                 let Some(evict_addr) = victim else {
                     break;
                 };
-                self.stealth_announcements.remove(&evict_addr);
-                self.stealth_extra_candidates.remove(&evict_addr);
+                self.durability.stealth_announcements.remove(&evict_addr);
+                self.durability.stealth_extra_candidates.remove(&evict_addr);
             }
-            self.stealth_announcements.insert(
+            self.durability.stealth_announcements.insert(
                 one_time_address,
                 (ephemeral_pub, view_tag, kem_ciphertext.to_vec()),
             );
-            self.stealth_hot_order.push_back(one_time_address);
+            self.durability
+                .stealth_hot_order
+                .push_back(one_time_address);
             if !encrypted_memo.is_empty() {
-                append_stealth_memo(&self.cfg.data_dir, &one_time_address, encrypted_memo);
-                self.stealth_memos
+                append_stealth_memo(&self.config.cfg.data_dir, &one_time_address, encrypted_memo);
+                self.durability
+                    .stealth_memos
                     .insert(one_time_address, encrypted_memo.to_vec());
             }
         }
-        let epoch_hint = self.active_epoch.0.min(u64::from(u32::MAX)) as u32;
-        if let Err(err) = self.stealth_log.append_record(
+        let epoch_hint = self.consensus.active_epoch.0.min(u64::from(u32::MAX)) as u32;
+        let pq_view_tag = derive_pq_view_tag(kem_ciphertext, None);
+        if let Err(err) = self.durability.stealth_log.append_record(
             &one_time_address,
             &ephemeral_pub,
             view_tag,
             kem_ciphertext,
-            view_tag,
+            pq_view_tag,
             epoch_hint,
         ) {
             eprintln!("[stealth] failed to append stealth announcement: {err}");
         } else {
-            self.stealth_disk_dirty = true;
+            self.durability.stealth_disk_dirty = true;
         }
         true
     }
 
     /// Stores a V3 stealth output announcement along with its PQ Carrot `janus_tag` and optional
-    /// `out_ciphertext` so V3 queries round-trip them faithfully.
+    /// `out_ciphertext` so V3 queries round-trip them faithfully (`C-10`).
+    ///
+    /// Enforces write-once immutability per `(one_time_address, candidate_key)` and bounds total
+    /// `stealth_v3_meta` entries (`NODE-H3`) so unauthenticated callers can never overwrite a live
+    /// recipient's `janus_tag`/`out_ciphertext` or append unboundedly to `stealth_v3_meta.bin`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn record_funded_stealth_announcement_v3(
         &mut self,
@@ -166,12 +190,14 @@ impl NodeState {
             kem_ciphertext,
         );
         let candidate_present = self
+            .durability
             .stealth_announcements
             .get(&one_time_address)
             .is_some_and(|first| {
                 first.0 == ephemeral_pub && first.1 == view_tag && first.2 == kem_ciphertext
             })
             || self
+                .durability
                 .stealth_extra_candidates
                 .get(&one_time_address)
                 .is_some_and(|extras| {
@@ -179,64 +205,115 @@ impl NodeState {
                         *e == ephemeral_pub && *v == view_tag && c.as_slice() == kem_ciphertext
                     })
                 });
+        let mut v3_meta_added = false;
         if candidate_present {
             let key = stealth_v3_meta_key(&ephemeral_pub, view_tag, kem_ciphertext);
-            let value = (janus_tag, out_ciphertext.to_vec());
             let entry_key = (one_time_address, key);
-            if self.stealth_v3_meta.get(&entry_key) != Some(&value) {
-                append_stealth_v3_meta(
-                    &self.cfg.data_dir,
-                    &one_time_address,
-                    &key,
-                    &janus_tag,
-                    out_ciphertext,
-                );
-                self.stealth_v3_meta.insert(entry_key, value);
-                self.stealth_disk_dirty = true;
+            // NODE-H3: Write-once immutability — NEVER overwrite existing V3 metadata for a live
+            // `(one_time_address, candidate_key)`.
+            if !self.durability.stealth_v3_meta.contains_key(&entry_key) {
+                if self.durability.stealth_v3_meta.len() >= MAX_STEALTH_V3_META_ENTRIES {
+                    self.durability.stealth_v3_meta.retain(|(addr, _), _| {
+                        self.durability
+                            .ledger
+                            .stealth_utxos
+                            .get(addr)
+                            .is_some_and(|amt| !amt.is_zero())
+                    });
+                }
+                if self.durability.stealth_v3_meta.len() < MAX_STEALTH_V3_META_ENTRIES {
+                    append_stealth_v3_meta(
+                        &self.config.cfg.data_dir,
+                        &one_time_address,
+                        &key,
+                        &janus_tag,
+                        out_ciphertext,
+                    );
+                    self.durability
+                        .stealth_v3_meta
+                        .insert(entry_key, (janus_tag, out_ciphertext.to_vec()));
+                    self.durability.stealth_disk_dirty = true;
+                    v3_meta_added = true;
+                }
             }
         }
-        newly_stored
+        newly_stored || v3_meta_added
     }
 
     /// Promotes any short-TTL pending P2P gossip announcements whose `one_time_address` has now
-    /// landed on-chain (`NODE-03`).
+    /// landed on-chain (`NODE-03`), preserving V3 `janus_tag` + `out_ciphertext` metadata (`C-10`).
     pub(super) fn promote_pending_stealth_gossip(&mut self) {
-        if self.pending_stealth_gossip.is_empty() {
+        if self.durability.pending_stealth_gossip.is_empty() {
             return;
         }
         let now = Instant::now();
-        let mut keep = VecDeque::with_capacity(self.pending_stealth_gossip.len());
-        let drained: Vec<_> = self.pending_stealth_gossip.drain(..).collect();
-        for (addr, (eph, vt, ct), memo, seen_at) in drained {
-            if now.saturating_duration_since(seen_at) >= PENDING_GOSSIP_STEALTH_TTL {
+        let mut keep = VecDeque::with_capacity(self.durability.pending_stealth_gossip.len());
+        let drained: Vec<_> = self.durability.pending_stealth_gossip.drain(..).collect();
+        for entry in drained {
+            if now.saturating_duration_since(entry.received_at) >= PENDING_GOSSIP_STEALTH_TTL {
                 continue;
             }
             if self
+                .durability
                 .ledger
                 .stealth_utxos
-                .get(&addr)
+                .get(&entry.one_time_address)
                 .is_some_and(|a| !a.is_zero())
             {
-                if self.record_funded_stealth_announcement(addr, eph, vt, &memo, &ct) {
+                let (eph, vt, ct) = entry.announcement;
+                if let Some((janus_tag, out_ciphertext, epoch)) = entry.v3_meta {
+                    if self.record_funded_stealth_announcement_v3(
+                        entry.one_time_address,
+                        eph,
+                        vt,
+                        &entry.memo,
+                        &ct,
+                        janus_tag,
+                        &out_ciphertext,
+                    ) {
+                        broadcast_reliable(
+                            &mut self.peers.endpoint,
+                            &mut self.peers.sessions,
+                            &mut self.peers.gossip_outbox,
+                            None,
+                            &P2pMessage::GossipStealthOutputV3 {
+                                one_time_address: entry.one_time_address,
+                                kem_ciphertext: ct,
+                                ephemeral_x25519: eph,
+                                view_tag: vt,
+                                memo_encrypted: entry.memo,
+                                janus_tag,
+                                out_ciphertext,
+                                epoch,
+                            },
+                        );
+                    }
+                } else if self.record_funded_stealth_announcement(
+                    entry.one_time_address,
+                    eph,
+                    vt,
+                    &entry.memo,
+                    &ct,
+                ) {
                     broadcast_reliable(
-                        &mut self.endpoint,
-                        &mut self.sessions,
-                        &mut self.gossip_outbox,
+                        &mut self.peers.endpoint,
+                        &mut self.peers.sessions,
+                        &mut self.peers.gossip_outbox,
                         None,
                         &P2pMessage::GossipStealthOutputV2 {
-                            one_time_address: addr,
+                            one_time_address: entry.one_time_address,
                             ephemeral_pub: eph,
                             view_tag: vt,
-                            encrypted_memo: memo,
+                            encrypted_memo: entry.memo,
                             kem_ciphertext: ct,
                         },
                     );
                 }
             } else {
-                keep.push_back((addr, (eph, vt, ct), memo, seen_at));
+                keep.push_back(entry);
             }
         }
-        self.pending_stealth_gossip = keep;
+        self.durability.pending_stealth_gossip = keep;
     }
 
     pub(super) fn on_gossip_stealth_output(
@@ -256,6 +333,9 @@ impl NodeState {
         if !xcr_ledger_executor::is_valid_stealth_announcement(&ephemeral_pub, &kem_ciphertext) {
             return Ok(Flow::Continue);
         }
+        let mut gossip_id = stealth_v3_meta_key(&ephemeral_pub, view_tag, &kem_ciphertext);
+        gossip_id.0[0] ^= 0x01;
+        self.peers.private_relay.cancel(&gossip_id);
         if self.is_funded_or_inflight_stealth(&one_time_address) {
             if self.record_funded_stealth_announcement(
                 one_time_address,
@@ -265,9 +345,9 @@ impl NodeState {
                 &kem_ciphertext,
             ) {
                 broadcast_reliable(
-                    &mut self.endpoint,
-                    &mut self.sessions,
-                    &mut self.gossip_outbox,
+                    &mut self.peers.endpoint,
+                    &mut self.peers.sessions,
+                    &mut self.peers.gossip_outbox,
                     Some(src),
                     &P2pMessage::GossipStealthOutput {
                         one_time_address,
@@ -278,15 +358,18 @@ impl NodeState {
                 );
             }
         } else {
-            if self.pending_stealth_gossip.len() >= MAX_PENDING_GOSSIP_STEALTH {
-                self.pending_stealth_gossip.pop_front();
+            if self.durability.pending_stealth_gossip.len() >= MAX_PENDING_GOSSIP_STEALTH {
+                self.durability.pending_stealth_gossip.pop_front();
             }
-            self.pending_stealth_gossip.push_back((
-                one_time_address,
-                (ephemeral_pub, view_tag, kem_ciphertext),
-                Vec::new(),
-                Instant::now(),
-            ));
+            self.durability
+                .pending_stealth_gossip
+                .push_back(PendingStealthGossip {
+                    one_time_address,
+                    announcement: (ephemeral_pub, view_tag, kem_ciphertext),
+                    memo: Vec::new(),
+                    v3_meta: None,
+                    received_at: Instant::now(),
+                });
         }
         Ok(Flow::Continue)
     }
@@ -311,6 +394,8 @@ impl NodeState {
         {
             return Ok(Flow::Continue);
         }
+        let gossip_id = stealth_v3_meta_key(&ephemeral_pub, view_tag, &kem_ciphertext);
+        self.peers.private_relay.cancel(&gossip_id);
         if self.is_funded_or_inflight_stealth(&one_time_address) {
             if self.record_funded_stealth_announcement(
                 one_time_address,
@@ -320,9 +405,9 @@ impl NodeState {
                 &kem_ciphertext,
             ) {
                 broadcast_reliable(
-                    &mut self.endpoint,
-                    &mut self.sessions,
-                    &mut self.gossip_outbox,
+                    &mut self.peers.endpoint,
+                    &mut self.peers.sessions,
+                    &mut self.peers.gossip_outbox,
                     Some(src),
                     &P2pMessage::GossipStealthOutputV2 {
                         one_time_address,
@@ -334,15 +419,91 @@ impl NodeState {
                 );
             }
         } else {
-            if self.pending_stealth_gossip.len() >= MAX_PENDING_GOSSIP_STEALTH {
-                self.pending_stealth_gossip.pop_front();
+            if self.durability.pending_stealth_gossip.len() >= MAX_PENDING_GOSSIP_STEALTH {
+                self.durability.pending_stealth_gossip.pop_front();
             }
-            self.pending_stealth_gossip.push_back((
+            self.durability
+                .pending_stealth_gossip
+                .push_back(PendingStealthGossip {
+                    one_time_address,
+                    announcement: (ephemeral_pub, view_tag, kem_ciphertext),
+                    memo: encrypted_memo,
+                    v3_meta: None,
+                    received_at: Instant::now(),
+                });
+        }
+        Ok(Flow::Continue)
+    }
+
+    /// Handles full V3 stealth output gossip (`tag 90`, `C-10`), preserving `janus_tag` and
+    /// `out_ciphertext` across peers while enforcing write-once immutability (`NODE-H3`) and
+    /// cancelling any local Dandelion++ fallback (`NODE-H5`).
+    pub(super) fn on_gossip_stealth_output_v3(
+        &mut self,
+        src: SocketAddr,
+        msg: P2pMessage,
+    ) -> io::Result<Flow> {
+        let P2pMessage::GossipStealthOutputV3 {
+            one_time_address,
+            kem_ciphertext,
+            ephemeral_x25519,
+            view_tag,
+            memo_encrypted,
+            janus_tag,
+            out_ciphertext,
+            epoch,
+        } = msg
+        else {
+            unreachable!("dispatched by message type")
+        };
+        if !xcr_ledger_executor::is_valid_stealth_announcement(&ephemeral_x25519, &kem_ciphertext)
+            || memo_encrypted.len() > xcr_crypto::MAX_SEALED_STEALTH_MEMO_BYTES
+            || out_ciphertext.len() > xcr_crypto::MAX_STEALTH_OUT_CIPHERTEXT_BYTES
+        {
+            return Ok(Flow::Continue);
+        }
+        let gossip_id = stealth_v3_meta_key(&ephemeral_x25519, view_tag, &kem_ciphertext);
+        self.peers.private_relay.cancel(&gossip_id);
+        if self.is_funded_or_inflight_stealth(&one_time_address) {
+            if self.record_funded_stealth_announcement_v3(
                 one_time_address,
-                (ephemeral_pub, view_tag, kem_ciphertext),
-                encrypted_memo,
-                Instant::now(),
-            ));
+                ephemeral_x25519,
+                view_tag,
+                &memo_encrypted,
+                &kem_ciphertext,
+                janus_tag,
+                &out_ciphertext,
+            ) {
+                broadcast_reliable(
+                    &mut self.peers.endpoint,
+                    &mut self.peers.sessions,
+                    &mut self.peers.gossip_outbox,
+                    Some(src),
+                    &P2pMessage::GossipStealthOutputV3 {
+                        one_time_address,
+                        kem_ciphertext,
+                        ephemeral_x25519,
+                        view_tag,
+                        memo_encrypted,
+                        janus_tag,
+                        out_ciphertext,
+                        epoch,
+                    },
+                );
+            }
+        } else {
+            if self.durability.pending_stealth_gossip.len() >= MAX_PENDING_GOSSIP_STEALTH {
+                self.durability.pending_stealth_gossip.pop_front();
+            }
+            self.durability
+                .pending_stealth_gossip
+                .push_back(PendingStealthGossip {
+                    one_time_address,
+                    announcement: (ephemeral_x25519, view_tag, kem_ciphertext),
+                    memo: memo_encrypted,
+                    v3_meta: Some((janus_tag, out_ciphertext, epoch)),
+                    received_at: Instant::now(),
+                });
         }
         Ok(Flow::Continue)
     }
@@ -370,16 +531,21 @@ impl NodeState {
                 &kem_ciphertext,
             )
         {
-            // [HIGH-3]: Flush stealth announcement durably before replying AckStealthAnnounce.
-            sync_stealth_files(&self.cfg.data_dir);
-            self.stealth_disk_dirty = false;
-            self.last_stealth_flush = Instant::now();
-            broadcast_reliable(
-                &mut self.endpoint,
-                &mut self.sessions,
-                &mut self.gossip_outbox,
-                None,
-                &P2pMessage::GossipStealthOutput {
+            // [HIGH-3] / [RB3-HIGH-01]: Flush WAL strictly BEFORE syncing stealth sidecars,
+            // failing closed on any WAL or `sync_data()` error rather than acking unsynced files.
+            let ready_receipts = self
+                .durability
+                .flush_wal_before_stealth(&self.config.cfg.data_dir, true)?;
+            for (client_addr, reply) in ready_receipts {
+                let _ = self.send_rpc_reply_budgeted(client_addr, &reply);
+            }
+            // [NODE-H5]: Route legacy V1 stealth announcements through Dandelion++ single-hop
+            // private relay rather than immediate mesh broadcast.
+            let mut gossip_id = stealth_v3_meta_key(&ephemeral_pub, view_tag, &kem_ciphertext);
+            gossip_id.0[0] ^= 0x01;
+            self.relay_local_gossip(
+                gossip_id,
+                P2pMessage::GossipStealthOutput {
                     one_time_address,
                     ephemeral_pub,
                     view_tag,
@@ -400,12 +566,28 @@ impl NodeState {
             unreachable!("dispatched by message type")
         };
         let mut outputs = Vec::new();
-        for (&addr, &amt) in &self.ledger.stealth_utxos {
-            if !amt.is_zero()
-                && let Some((eph, vt, kem_ct)) = self.stealth_announcements.get(&addr)
-            {
-                outputs.push((addr, amt, *eph, *vt, kem_ct.clone()));
-                if let Some(extras) = self.stealth_extra_candidates.get(&addr) {
+        let mut disk_lookups = 0usize;
+        for (&addr, &amt) in &self.durability.ledger.stealth_utxos {
+            if amt.is_zero() {
+                continue;
+            }
+            let found = if let Some(hit) = self.durability.stealth_announcements.get(&addr) {
+                Some(hit.clone())
+            } else if disk_lookups < MAX_STEALTH_DISK_LOOKUPS_PER_RPC {
+                let disk_hit = self
+                    .durability
+                    .stealth_log
+                    .lookup_announcement_on_disk(&addr);
+                if disk_hit.is_some() {
+                    disk_lookups += 1;
+                }
+                disk_hit
+            } else {
+                None
+            };
+            if let Some((eph, vt, kem_ct)) = found {
+                outputs.push((addr, amt, eph, vt, kem_ct));
+                if let Some(extras) = self.durability.stealth_extra_candidates.get(&addr) {
                     for ((ex_eph, ex_vt, ex_ct), _) in extras {
                         if outputs.len() >= 32 {
                             break;
@@ -446,16 +628,19 @@ impl NodeState {
                 &kem_ciphertext,
             )
         {
-            // [HIGH-3]: Flush stealth announcement + memo durably before replying.
-            sync_stealth_files(&self.cfg.data_dir);
-            self.stealth_disk_dirty = false;
-            self.last_stealth_flush = Instant::now();
-            broadcast_reliable(
-                &mut self.endpoint,
-                &mut self.sessions,
-                &mut self.gossip_outbox,
-                None,
-                &P2pMessage::GossipStealthOutputV2 {
+            // [HIGH-3] / [RB3-HIGH-01]: Flush WAL strictly BEFORE syncing stealth sidecars.
+            let ready_receipts = self
+                .durability
+                .flush_wal_before_stealth(&self.config.cfg.data_dir, true)?;
+            for (client_addr, reply) in ready_receipts {
+                let _ = self.send_rpc_reply_budgeted(client_addr, &reply);
+            }
+            // [NODE-H5]: Route legacy V2 stealth announcements (and optional V1 compat echo)
+            // through Dandelion++ single-hop private relay with distinct relay IDs.
+            let v2_gossip_id = stealth_v3_meta_key(&ephemeral_pub, view_tag, &kem_ciphertext);
+            self.relay_local_gossip(
+                v2_gossip_id,
+                P2pMessage::GossipStealthOutputV2 {
                     one_time_address,
                     ephemeral_pub,
                     view_tag,
@@ -464,12 +649,11 @@ impl NodeState {
                 },
             );
             if encrypted_memo.is_empty() {
-                broadcast_reliable(
-                    &mut self.endpoint,
-                    &mut self.sessions,
-                    &mut self.gossip_outbox,
-                    None,
-                    &P2pMessage::GossipStealthOutput {
+                let mut v1_gossip_id = v2_gossip_id;
+                v1_gossip_id.0[0] ^= 0x01;
+                self.relay_local_gossip(
+                    v1_gossip_id,
+                    P2pMessage::GossipStealthOutput {
                         one_time_address,
                         ephemeral_pub,
                         view_tag,
@@ -497,14 +681,14 @@ impl NodeState {
         let Some(out) = xcr_crypto::StealthOutput::from_bytes(&output_bytes) else {
             let _ = self.send_rpc_reply_budgeted(
                 src,
-                &NodeRpcResponse::Error("invalid V3 stealth output".to_owned()),
+                &NodeRpcResponse::error_clamped("invalid V3 stealth output"),
             );
             return Ok(Flow::Continue);
         };
         if encrypted_memo.len() > xcr_crypto::MAX_SEALED_STEALTH_MEMO_BYTES {
             let _ = self.send_rpc_reply_budgeted(
                 src,
-                &NodeRpcResponse::Error("stealth memo exceeds V3 limit".to_owned()),
+                &NodeRpcResponse::error_clamped("stealth memo exceeds V3 limit"),
             );
             return Ok(Flow::Continue);
         }
@@ -519,21 +703,28 @@ impl NodeState {
                 &out.out_ciphertext,
             )
         {
-            // [HIGH-3]: Flush stealth announcement + memo + v3 meta durably before replying.
-            sync_stealth_files(&self.cfg.data_dir);
-            self.stealth_disk_dirty = false;
-            self.last_stealth_flush = Instant::now();
-            broadcast_reliable(
-                &mut self.endpoint,
-                &mut self.sessions,
-                &mut self.gossip_outbox,
-                None,
-                &P2pMessage::GossipStealthOutputV2 {
+            // [HIGH-3] / [RB3-HIGH-01]: Flush WAL strictly BEFORE syncing stealth sidecars.
+            let ready_receipts = self
+                .durability
+                .flush_wal_before_stealth(&self.config.cfg.data_dir, true)?;
+            for (client_addr, reply) in ready_receipts {
+                let _ = self.send_rpc_reply_budgeted(client_addr, &reply);
+            }
+            // [C-10] + [NODE-H5]: Broadcast full V3 stealth output (preserving `janus_tag` &
+            // `out_ciphertext`) via Dandelion++ single-hop private relay.
+            let gossip_id =
+                stealth_v3_meta_key(&out.ephemeral_pub, out.view_tag, &out.kem_ciphertext);
+            self.relay_local_gossip(
+                gossip_id,
+                P2pMessage::GossipStealthOutputV3 {
                     one_time_address: out.one_time_address,
-                    ephemeral_pub: out.ephemeral_pub,
-                    view_tag: out.view_tag,
-                    encrypted_memo,
                     kem_ciphertext: out.kem_ciphertext,
+                    ephemeral_x25519: out.ephemeral_pub,
+                    view_tag: out.view_tag,
+                    memo_encrypted: encrypted_memo,
+                    janus_tag: out.janus_tag,
+                    out_ciphertext: out.out_ciphertext,
+                    epoch: self.consensus.active_epoch,
                 },
             );
         }
@@ -549,31 +740,30 @@ impl NodeState {
         let NodeRpcRequest::PublishStealthAddress { meta_bytes } = req else {
             unreachable!("dispatched by message type")
         };
-        if !self.endpoint.admin_received_on_loopback(src)
+        if !self.admin_received_on_loopback(src)
             && !stealth_publish_allowed(src.ip(), Instant::now())
         {
             let _ = self.send_rpc_reply_budgeted(
                 src,
-                &NodeRpcResponse::Error(
-                    "too many stealth address publications from this IP; try again shortly"
-                        .to_owned(),
+                &NodeRpcResponse::error_clamped(
+                    "too many stealth address publications from this IP; try again shortly",
                 ),
             );
             return Ok(Flow::Continue);
         }
         let resp = match accept_stealth_address_ordered(
-            &mut self.stealth_directory,
-            &mut self.stealth_dir_order,
-            &self.cfg.data_dir,
+            &mut self.durability.stealth_directory,
+            &mut self.durability.stealth_dir_order,
+            &self.config.cfg.data_dir,
             &meta_bytes,
         ) {
             Some((id, newly_added)) => {
                 if newly_added {
-                    self.stealth_disk_dirty = true;
+                    self.durability.stealth_disk_dirty = true;
                 }
                 NodeRpcResponse::StealthAddressPublished { id }
             }
-            None => NodeRpcResponse::Error("not a valid stealth address".to_owned()),
+            None => NodeRpcResponse::error_clamped("not a valid stealth address"),
         };
         let _ = self.send_rpc_reply_budgeted(src, &resp);
         Ok(Flow::Continue)
@@ -588,18 +778,26 @@ impl NodeState {
             unreachable!("dispatched by message type")
         };
         {
-            let meta_bytes = self.stealth_directory.get(&id).cloned().unwrap_or_default();
+            let meta_bytes = self
+                .durability
+                .stealth_directory
+                .get(&id)
+                .cloned()
+                .unwrap_or_default();
             if meta_bytes.is_empty() {
                 // Not here yet: ask peers (at most every 5 s per id); the wallet retries.
-                self.stealth_id_requests
+                self.durability
+                    .stealth_id_requests
                     .retain(|_, t| t.elapsed() < Duration::from_secs(5));
-                if !self.stealth_id_requests.contains_key(&id)
-                    && self.stealth_id_requests.len() < 1_024
+                if !self.durability.stealth_id_requests.contains_key(&id)
+                    && self.durability.stealth_id_requests.len() < 1_024
                 {
-                    self.stealth_id_requests.insert(id, Instant::now());
+                    self.durability
+                        .stealth_id_requests
+                        .insert(id, Instant::now());
                     broadcast_encrypted(
-                        &mut self.endpoint,
-                        &mut self.sessions,
+                        &mut self.peers.endpoint,
+                        &mut self.peers.sessions,
                         None,
                         &P2pMessage::RequestStealthAddress { id },
                     );
@@ -616,9 +814,10 @@ impl NodeState {
     /// Absorbs a verified, content-addressed `StealthAddressLookup` reply received from an
     /// established peer over its encrypted Noise session (`M-3`).
     pub(super) fn ingest_peer_stealth_address_lookup(&mut self, id: Hash32, meta_bytes: Vec<u8>) {
-        self.stealth_id_requests
+        self.durability
+            .stealth_id_requests
             .retain(|_, t| t.elapsed() < Duration::from_secs(5));
-        if meta_bytes.is_empty() || !self.stealth_id_requests.contains_key(&id) {
+        if meta_bytes.is_empty() || !self.durability.stealth_id_requests.contains_key(&id) {
             return;
         }
         let Some(meta) = xcr_crypto::StealthMetaAddress::from_bytes(&meta_bytes) else {
@@ -628,15 +827,15 @@ impl NodeState {
             return;
         }
         if let Some((_, newly_added)) = accept_stealth_address_ordered(
-            &mut self.stealth_directory,
-            &mut self.stealth_dir_order,
-            &self.cfg.data_dir,
+            &mut self.durability.stealth_directory,
+            &mut self.durability.stealth_dir_order,
+            &self.config.cfg.data_dir,
             &meta_bytes,
         ) {
             if newly_added {
-                self.stealth_disk_dirty = true;
+                self.durability.stealth_disk_dirty = true;
             }
-            self.stealth_id_requests.remove(&id);
+            self.durability.stealth_id_requests.remove(&id);
         }
     }
 
@@ -647,7 +846,7 @@ impl NodeState {
         src: SocketAddr,
         frame: WireFrame,
     ) -> io::Result<Flow> {
-        if !self.endpoint.admin_received_on_loopback(src) || self.sessions.contains_key(&src) {
+        if !self.admin_received_on_loopback(src) || self.peers.sessions.contains_key(&src) {
             return Ok(Flow::Continue);
         }
         let Some(NodeRpcResponse::StealthAddressLookup { id, meta_bytes }) =
@@ -674,11 +873,12 @@ impl NodeState {
                 NodeRpcRequest::GetStealthOutputsAfter { after } => Some(after),
                 _ => None,
             };
-            let outputs = stealth_output_page_with_candidates(
-                &self.ledger,
-                &self.stealth_announcements,
-                &self.stealth_extra_candidates,
-                &self.stealth_memos,
+            let outputs = stealth_output_page_with_candidates_and_disk(
+                &self.durability.ledger,
+                &self.durability.stealth_announcements,
+                &self.durability.stealth_extra_candidates,
+                &self.durability.stealth_memos,
+                Some(&self.durability.stealth_log),
                 after,
             );
             let _ =
@@ -701,12 +901,13 @@ impl NodeState {
             NodeRpcRequest::GetStealthOutputsV3After { after } => Some(after),
             _ => None,
         };
-        let outputs = stealth_output_page_v3_with_candidates(
-            &self.ledger,
-            &self.stealth_announcements,
-            &self.stealth_extra_candidates,
-            &self.stealth_memos,
-            &self.stealth_v3_meta,
+        let outputs = stealth_output_page_v3_with_candidates_and_disk(
+            &self.durability.ledger,
+            &self.durability.stealth_announcements,
+            &self.durability.stealth_extra_candidates,
+            &self.durability.stealth_memos,
+            &self.durability.stealth_v3_meta,
+            Some(&self.durability.stealth_log),
             after,
         );
         let _ = self.send_rpc_reply_budgeted(src, &NodeRpcResponse::StealthOutputsV3 { outputs });
@@ -741,11 +942,11 @@ impl NodeState {
         max_items: u16,
     ) -> NodeRpcResponse {
         stealth_outputs_since_response(
-            &self.cfg.data_dir,
-            &self.ledger,
-            &self.stealth_extra_candidates,
-            &self.stealth_memos,
-            &self.stealth_v3_meta,
+            &self.config.cfg.data_dir,
+            &self.durability.ledger,
+            &self.durability.stealth_extra_candidates,
+            &self.durability.stealth_memos,
+            &self.durability.stealth_v3_meta,
             from_seq,
             view_tag_filter,
             max_items,
@@ -778,19 +979,21 @@ impl NodeState {
         limit: u32,
         birthday_epoch: Option<u64>,
     ) -> NodeRpcResponse {
-        match self
-            .stealth_log
-            .headers_since(since_seq, limit, birthday_epoch, self.active_epoch)
-        {
+        match self.durability.stealth_log.headers_since(
+            since_seq,
+            limit,
+            birthday_epoch,
+            self.consensus.active_epoch,
+        ) {
             Ok((headers, next_seq, total_seq, has_more)) => NodeRpcResponse::StealthHeadersSince {
                 headers,
                 next_seq,
                 total_seq,
                 has_more,
             },
-            Err(err) => {
-                NodeRpcResponse::Error(format!("failed reading stealth header index: {err}"))
-            }
+            Err(err) => NodeRpcResponse::error_clamped(&format!(
+                "failed reading stealth header index: {err}"
+            )),
         }
     }
 
@@ -821,17 +1024,20 @@ impl NodeState {
             .iter()
             .take(xcr_p2p::rpc::MAX_STEALTH_ANNOUNCEMENTS_BY_SEQ)
         {
-            let Ok(Some((addr, eph, vt, kem_ct))) = self.stealth_log.read_announcement_by_seq(seq)
+            let Ok(Some((addr, eph, vt, kem_ct))) =
+                self.durability.stealth_log.read_announcement_by_seq(seq)
             else {
                 continue;
             };
             let amount = self
+                .durability
                 .ledger
                 .stealth_utxos
                 .get(&addr)
                 .copied()
                 .unwrap_or(Amount::ZERO);
             let encrypted_memo = self
+                .durability
                 .stealth_extra_candidates
                 .get(&addr)
                 .and_then(|extras| {
@@ -840,10 +1046,11 @@ impl NodeState {
                             .then(|| memo.clone())
                     })
                 })
-                .or_else(|| self.stealth_memos.get(&addr).cloned())
+                .or_else(|| self.durability.stealth_memos.get(&addr).cloned())
                 .unwrap_or_default();
             let v3_key = stealth_v3_meta_key(&eph, vt, &kem_ct);
             let (janus_tag, out_ciphertext) = self
+                .durability
                 .stealth_v3_meta
                 .get(&(addr, v3_key))
                 .cloned()
@@ -872,13 +1079,13 @@ impl NodeState {
         src: SocketAddr,
         req: NodeRpcRequest,
     ) -> io::Result<Flow> {
-        if self.standby_locked {
+        if self.consensus.standby_locked {
             let resp = NodeRpcResponse::StealthClaimReceipt {
                 accepted: false,
                 claimed_amount: Amount::ZERO,
                 fee_burned: Amount::ZERO,
                 new_account_balance: Amount::ZERO,
-                new_state_root: self.ledger.state_merkle_root(),
+                new_state_root: self.durability.ledger.state_merkle_root(),
                 message: format!(
                     "Mainnet locked in Genesis Standby until {MAINNET_GENESIS_ISO8601}"
                 ),
@@ -901,11 +1108,12 @@ pub(super) fn stealth_outputs_since_response(
     view_tag_filter: Option<u8>,
     max_items: u16,
 ) -> NodeRpcResponse {
-    let page = match xcr_ledger_executor::stealth_outputs_since(
+    let page = match xcr_ledger_executor::stealth_outputs_since_bounded(
         data_dir,
         from_seq,
         view_tag_filter,
         max_items,
+        xcr_ledger_executor::MAX_STEALTH_SCAN_RECORDS_PER_QUERY,
         |addr| {
             ledger
                 .stealth_utxos
@@ -915,7 +1123,9 @@ pub(super) fn stealth_outputs_since_response(
     ) {
         Ok(p) => p,
         Err(err) => {
-            return NodeRpcResponse::Error(format!("failed reading stealth outputs: {err}"));
+            return NodeRpcResponse::error_clamped(&format!(
+                "failed reading stealth outputs: {err}"
+            ));
         }
     };
     let mut outputs = Vec::with_capacity(page.items.len());

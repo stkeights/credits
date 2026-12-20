@@ -595,15 +595,57 @@ pub(crate) fn release_suite_must_pass_snapshot(snap: &VerifiedReleaseBinary) -> 
     ))
 }
 
+/// Decides whether `--release-suite` should be executed locally for `snap` (`17 M-04`).
+///
+/// - When `snap.target` matches `host`, local execution is ALWAYS mandatory (`Ok(true)`).
+/// - When `snap.target` is a cross-OS/cross-arch target (`Some(h) != Some(snap.target)`):
+///   - If `cross_target_attested` (`--cross-target-attested`) is set, skips local execution
+///     (`Ok(false)`) so a multi-platform release signer does not crash with `ENOEXEC`.
+///   - Otherwise refuses with a clear error requiring explicit `--cross-target-attested`
+///     confirmation that the foreign target's `--release-suite` passed on its native runner.
+pub(crate) fn should_execute_release_suite_for_target(
+    target: xcr_sdk::PlatformTarget,
+    host: Option<xcr_sdk::PlatformTarget>,
+    cross_target_attested: bool,
+) -> Result<bool, String> {
+    if host == Some(target) {
+        return Ok(true);
+    }
+    if cross_target_attested {
+        return Ok(false);
+    }
+    Err(format!(
+        "cannot execute `--release-suite` for cross-OS target `{}` on host `{}`; run `--release-suite` on the native target runner and pass `--cross-target-attested` to sign cross-target binaries",
+        target.as_str(),
+        host.map_or("unknown", |h| h.as_str())
+    ))
+}
+
 pub(crate) fn cmd_node_release_sign(opts: &CliOpts) {
     // H9: Read & SHA-256 hash every candidate binary FIRST (regular files only, never symlinks),
     // execute `--release-suite` against an isolated read-only temp snapshot with empty `HOME`, and
     // sign those exact in-memory pre-hashed bytes without ever re-reading disk.
     let snapshots = snapshot_release_binaries(&opts.target_arg, &opts.bundle_path, &opts.query_arg)
         .unwrap_or_else(|e| fail(&format!("node-release-sign failed reading binary: {e}")));
+    let host_target = xcr_sdk::PlatformTarget::current();
     for snap in &snapshots {
-        if let Err(err) = release_suite_must_pass_snapshot(snap) {
-            fail(&err);
+        match should_execute_release_suite_for_target(
+            snap.target,
+            host_target,
+            opts.cross_target_attested,
+        ) {
+            Ok(true) => {
+                if let Err(err) = release_suite_must_pass_snapshot(snap) {
+                    fail(&err);
+                }
+            }
+            Ok(false) => {
+                eprintln!(
+                    "Note: skipping local `--release-suite` for cross-OS target `{}` (--cross-target-attested).",
+                    snap.target.as_str()
+                );
+            }
+            Err(err) => fail(&err),
         }
     }
     let CliOpts {
@@ -872,8 +914,16 @@ pub(crate) fn run_release_verify_cli(cmd: &str, rest: &[String]) -> i32 {
                 require_mainnet_ready = true;
                 i += 1;
             }
-            "--testnet" | "--devnet" => {
+            "--testnet" | "--practice" | "--devnet" => {
                 i += 1;
+            }
+            "--network" if i + 1 < rest.len() => {
+                if crate::session::parse_network_name(&rest[i + 1])
+                    == Ok(xcr_consensus::NetworkProfile::Mainnet)
+                {
+                    require_mainnet_ready = true;
+                }
+                i += 2;
             }
             arg if !arg.starts_with('-') => {
                 if manifest_path.is_none() {
@@ -1051,5 +1101,28 @@ mod tests {
         assert!(!art.verify_complete_binary(&tampered));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cross_os_release_suite_gate_requires_attestation_for_foreign_targets_only() {
+        let win = xcr_sdk::PlatformTarget::WindowsX86_64;
+        let linux = xcr_sdk::PlatformTarget::LinuxX86_64;
+        // Native host target always executes locally, even if --cross-target-attested is passed.
+        assert_eq!(
+            should_execute_release_suite_for_target(win, Some(win), false),
+            Ok(true)
+        );
+        assert_eq!(
+            should_execute_release_suite_for_target(win, Some(win), true),
+            Ok(true)
+        );
+        // Cross-OS target is refused without explicit --cross-target-attested.
+        let err = should_execute_release_suite_for_target(linux, Some(win), false).unwrap_err();
+        assert!(err.contains("--cross-target-attested"));
+        // With --cross-target-attested, local execution is skipped cleanly (no ENOEXEC crash).
+        assert_eq!(
+            should_execute_release_suite_for_target(linux, Some(win), true),
+            Ok(false)
+        );
     }
 }

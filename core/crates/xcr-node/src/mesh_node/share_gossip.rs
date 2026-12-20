@@ -47,21 +47,22 @@ impl NodeState {
             unreachable!("dispatched by message type")
         };
         {
-            if self.standby_locked {
+            if self.consensus.standby_locked {
                 return Ok(Flow::Continue);
             }
-            if share.epoch > self.active_epoch {
+            if share.epoch > self.consensus.active_epoch {
                 // Work for a later epoch: the network may have sealed epochs this node hasn't.
                 // Its work can't be checked without that epoch's seed, so it proves nothing:
                 // this only asks the peer for the missed seal. A whole-state sync starts only
                 // once a peer proves with certified seals that this node is behind.
-                if self.wan_sync.peer.is_none() && author_pubkey.to_address() == share.author {
+                if self.peers.wan_sync.peer.is_none() && author_pubkey.to_address() == share.author
+                {
                     self.catch_up_with(src, share.epoch);
                 }
                 return Ok(Flow::Continue);
             }
-            if self.verified_shares_cache.contains_key(&share.id)
-                || self.in_flight_ponc_shares.contains(&share.id)
+            if self.consensus.verified_shares_cache.contains_key(&share.id)
+                || self.consensus.in_flight_ponc_shares.contains(&share.id)
             {
                 // Already verified (or queued for verification) in this epoch: skip redundant
                 // 2-MiB PoNC VM execution (`[S3-02]`).
@@ -70,7 +71,10 @@ impl NodeState {
             let tx_claim_plausible = match &share.work {
                 WorkProof::RecursiveZkState {
                     verified_tx_count, ..
-                } => (*verified_tx_count as usize) <= self.ledger.finalized_txs.len().max(1),
+                } => {
+                    (*verified_tx_count as usize)
+                        <= self.durability.ledger.finalized_txs.len().max(1)
+                }
                 _ => true,
             };
             if !tx_claim_plausible {
@@ -79,10 +83,11 @@ impl NodeState {
             // Fast pre-VM admission check: if the epoch DAG already holds `>= MAX_EPOCH_SEAL_SHARES`
             // shares, reject sub-cutoff CPU shares BEFORE running the 2-MiB PoNC VM (`[S3-02]`).
             if let WorkProof::CpuVm { .. } = &share.work
-                && share.epoch == self.active_epoch
-                && self.share_dag.cpu_share_count() >= xcr_p2p::MAX_EPOCH_SEAL_SHARES
+                && share.epoch == self.consensus.active_epoch
+                && self.consensus.share_dag.cpu_share_count() >= xcr_p2p::MAX_EPOCH_SEAL_SHARES
             {
                 let floor_weight = self
+                    .consensus
                     .share_dag
                     .shares()
                     .iter()
@@ -97,24 +102,28 @@ impl NodeState {
             // Offload heavy 2-MiB PoNC VM verification onto `CryptoVerifyPool`'s low-priority
             // `PoncShare` lane on normal nodes (`epoch_interval >= 5s`, `[S3-05]`, `[S3-02]`).
             if matches!(share.work, WorkProof::CpuVm { .. })
-                && share.epoch == self.active_epoch
-                && self.cfg.epoch_interval >= Duration::from_secs(5)
-                && self.share_dag.precheck_share_header(&share).is_ok()
+                && share.epoch == self.consensus.active_epoch
+                && self.config.cfg.epoch_interval >= Duration::from_secs(5)
+                && self
+                    .consensus
+                    .share_dag
+                    .precheck_share_header(&share)
+                    .is_ok()
             {
                 let share_id = share.id;
                 let job = PoncShareVerifyJob {
                     src,
-                    epoch: self.active_epoch,
-                    epoch_seed: self.active_epoch_seed,
-                    min_difficulty_q8: self.share_dag.min_difficulty_q8,
-                    weight_base_q8: self.share_dag.weight_base_q8,
-                    rules: *self.rules.rules_at(self.active_epoch),
+                    epoch: self.consensus.active_epoch,
+                    epoch_seed: self.consensus.active_epoch_seed,
+                    min_difficulty_q8: self.consensus.share_dag.min_difficulty_q8,
+                    weight_base_q8: self.consensus.share_dag.weight_base_q8,
+                    rules: *self.config.rules.rules_at(self.consensus.active_epoch),
                     share,
                     author_pubkey,
                     reward_pubkey,
                 };
-                if self.bp_pool.try_send_ponc_share(job) {
-                    self.in_flight_ponc_shares.insert(share_id);
+                if self.settlement.bp_pool.try_send_ponc_share(job) {
+                    self.consensus.in_flight_ponc_shares.insert(share_id);
                 }
                 return Ok(Flow::Continue);
             }
@@ -133,42 +142,49 @@ impl NodeState {
         reward_pubkey: PublicKey,
     ) {
         if take_peer_share(
-            &self.rules,
-            self.active_epoch,
-            &mut self.share_dag,
-            &mut self.share_meta,
+            &self.config.rules,
+            self.consensus.active_epoch,
+            &mut self.consensus.share_dag,
+            &mut self.consensus.share_meta,
             &share,
             author_pubkey,
             reward_pubkey,
         ) {
             self.record_verified_share(
-                self.active_epoch,
-                self.active_epoch_seed,
+                self.consensus.active_epoch,
+                self.consensus.active_epoch_seed,
                 &share,
                 author_pubkey,
                 reward_pubkey,
-                self.share_dag.min_difficulty_q8,
-                self.share_dag.weight_base_q8,
+                self.consensus.share_dag.min_difficulty_q8,
+                self.consensus.share_dag.weight_base_q8,
             );
             let is_relay = matches!(share.work, WorkProof::EdgeRelay { .. });
             if is_relay {
-                self.relay_book
+                self.consensus
+                    .relay_book
                     .note_relay_share_key(share.author, author_pubkey);
             } else {
-                self.relay_book
+                self.consensus
+                    .relay_book
                     .note_peer_reward_addr(share.author, reward_pubkey);
+                if let Some(rew_addr) = share.reward {
+                    self.consensus.share_dag.add_eligible_edge_relay(rew_addr);
+                }
             }
-            self.relay_book
-                .restore_relay_share_meta(&self.share_dag, &mut self.share_meta);
+            self.consensus.relay_book.restore_relay_share_meta(
+                &self.consensus.share_dag,
+                &mut self.consensus.share_meta,
+            );
             let passes_floor = if is_relay {
                 edge_relay_passes_top_k_gossip_floor(
-                    &self.share_dag,
+                    &self.consensus.share_dag,
                     &share.author,
                     xcr_p2p::MAX_EPOCH_SEAL_SHARES,
                 )
             } else {
                 author_passes_top_k_gossip_floor(
-                    &self.share_dag,
+                    &self.consensus.share_dag,
                     &share.author,
                     xcr_p2p::MAX_EPOCH_SEAL_SHARES,
                 )
@@ -188,11 +204,14 @@ impl NodeState {
 
     /// Finishes an inbound PoNC share verified off-loop by `CryptoVerifyPool` (`[S3-05]`).
     pub(super) fn on_verified_ponc_share(&mut self, res: VerifiedPoncShareResult) {
-        self.in_flight_ponc_shares.remove(&res.share.id);
+        self.consensus.in_flight_ponc_shares.remove(&res.share.id);
         if !res.valid
-            || res.epoch != self.active_epoch
-            || res.epoch_seed != self.active_epoch_seed
-            || self.verified_shares_cache.contains_key(&res.share.id)
+            || res.epoch != self.consensus.active_epoch
+            || res.epoch_seed != self.consensus.active_epoch_seed
+            || self
+                .consensus
+                .verified_shares_cache
+                .contains_key(&res.share.id)
         {
             return;
         }
@@ -203,125 +222,82 @@ impl NodeState {
     /// immediately to `EAGER_GOSSIP_FANOUT` (`3`) eager peers while marking `sketch_tracker`
     /// dirty so remaining lazy peers reconcile via `64-bit` short-ID sketches (`IFR-20`).
     pub(super) fn broadcast_share_gossip(&mut self, exclude: Option<SocketAddr>, msg: &P2pMessage) {
-        self.sketch_tracker.mark_shares_dirty();
-        if self.sessions.len() <= xcr_p2p::EAGER_GOSSIP_FANOUT + 1 {
-            broadcast_encrypted(&mut self.endpoint, &mut self.sessions, exclude, msg);
+        self.peers.sketch_tracker.mark_shares_dirty();
+        if self.peers.sessions.len() <= xcr_p2p::EAGER_GOSSIP_FANOUT + 1 {
+            broadcast_encrypted(
+                &mut self.peers.endpoint,
+                &mut self.peers.sessions,
+                exclude,
+                msg,
+            );
         } else {
             let ready_peers: Vec<SocketAddr> = self
+                .peers
                 .sessions
                 .iter()
                 .filter(|(_, p)| p.hello.is_some())
                 .map(|(&a, _)| a)
                 .collect();
-            let (eager_peers, _) = self.sketch_tracker.partition_peers(&ready_peers, exclude);
+            let (eager_peers, _) = self
+                .peers
+                .sketch_tracker
+                .partition_peers(&ready_peers, exclude);
             for peer_addr in eager_peers {
-                let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, peer_addr, msg);
+                let _ = send_encrypted(
+                    &mut self.peers.endpoint,
+                    &mut self.peers.sessions,
+                    peer_addr,
+                    msg,
+                );
             }
         }
     }
 
     /// Flushes due salted `64-bit` short-ID sketches (`GossipSketch`) for active-epoch PoNC shares
-    /// and eligible held contract operations to at most `MAX_SKETCH_PEERS_PER_TICK` (`4`) lazy
-    /// peers on the `250 ms` cadence (`IFR-20`, `C-2`), bounding per-tick sketch work to `O(1)`
-    /// even with `2,048` established sessions.
+    /// and eligible held contract operations to lazy peers via
+    /// [`xcr_p2p::GossipSketchTracker::collect_due_sketches`] on the `250 ms` cadence (`IFR-20`).
     pub(super) fn flush_gossip_sketches(&mut self, now: Instant) {
-        const MAX_SKETCH_PEERS_PER_TICK: usize = 4;
-        if self.standby_locked
-            || self.sessions.len() <= xcr_p2p::EAGER_GOSSIP_FANOUT + 1
-            || now.saturating_duration_since(self.last_sketch_flush)
-                < xcr_p2p::GOSSIP_SKETCH_INTERVAL
+        if self.consensus.standby_locked
+            || self.peers.sessions.len() <= xcr_p2p::EAGER_GOSSIP_FANOUT + 1
         {
             return;
         }
-        self.last_sketch_flush = now;
-        let ready_peers: BTreeMap<SocketAddr, Address> = self
+        let ready_peers: Vec<(SocketAddr, Address)> = self
+            .peers
             .sessions
             .iter()
             .filter(|(_, p)| p.hello.is_some())
             .map(|(&sock, p)| (sock, p.address))
             .collect();
-        self.sketch_peer_sent
-            .retain(|sock, _| ready_peers.contains_key(sock));
         if ready_peers.len() <= xcr_p2p::EAGER_GOSSIP_FANOUT {
             return;
         }
-        let sorted_socks: Vec<SocketAddr> = ready_peers.keys().copied().collect();
-        let (_eager, lazy_socks) = self.sketch_tracker.partition_peers(&sorted_socks, None);
-        if lazy_socks.is_empty() {
-            return;
-        }
         let share_ids: Vec<Hash32> = self
+            .consensus
             .share_dag
             .shares()
             .iter()
-            .filter(|sh| self.share_meta.contains_key(&sh.author))
+            .filter(|sh| self.consensus.share_meta.contains_key(&sh.author))
             .map(|sh| sh.id)
-            .take(xcr_p2p::MAX_GOSSIP_SKETCH_IDS)
             .collect();
-        let op_ids: Vec<Hash32> = self
-            .contract_ops
-            .eligible_ids()
-            .into_iter()
-            .take(xcr_p2p::MAX_GOSSIP_SKETCH_IDS)
-            .collect();
+        let op_ids: Vec<Hash32> = self.settlement.contract_ops.eligible_ids();
         if share_ids.is_empty() && op_ids.is_empty() {
             return;
         }
-        let shares_fp = sketch_ids_fingerprint(self.active_epoch, &share_ids);
-        let ops_fp = sketch_ids_fingerprint(self.active_epoch, &op_ids);
-
-        let n_lazy = lazy_socks.len();
-        let sample_count = n_lazy.min(MAX_SKETCH_PEERS_PER_TICK);
-        let start = self.sketch_peer_cursor % n_lazy;
-        self.sketch_peer_cursor = start.wrapping_add(sample_count);
-
-        for offset in 0..sample_count {
-            let peer_sock = lazy_socks[(start + offset) % n_lazy];
-            let Some(&remote_peer) = ready_peers.get(&peer_sock) else {
-                continue;
-            };
-            let prev = self.sketch_peer_sent.get(&peer_sock).copied();
-            let shares_changed = !share_ids.is_empty()
-                && prev.is_none_or(|(ep, sc, _, sfp, _)| {
-                    ep != self.active_epoch || sc != share_ids.len() || sfp != shares_fp
-                });
-            let ops_changed = !op_ids.is_empty()
-                && prev.is_none_or(|(ep, _, oc, _, ofp)| {
-                    ep != self.active_epoch || oc != op_ids.len() || ofp != ops_fp
-                });
-            if shares_changed {
-                let salt_nonce = self.sketch_tracker.alloc_salt_nonce();
-                let sketch = xcr_p2p::build_sketch(
-                    &self.local_address,
-                    &remote_peer,
-                    xcr_p2p::GOSSIP_SKETCH_KIND_SHARES,
-                    self.active_epoch,
-                    salt_nonce,
-                    &share_ids,
-                );
-                let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, peer_sock, &sketch);
-            }
-            if ops_changed {
-                let salt_nonce = self.sketch_tracker.alloc_salt_nonce();
-                let sketch = xcr_p2p::build_sketch(
-                    &self.local_address,
-                    &remote_peer,
-                    xcr_p2p::GOSSIP_SKETCH_KIND_CONTRACT_OPS,
-                    self.active_epoch,
-                    salt_nonce,
-                    &op_ids,
-                );
-                let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, peer_sock, &sketch);
-            }
-            self.sketch_peer_sent.insert(
+        let due = self.peers.sketch_tracker.collect_due_sketches(
+            now,
+            &self.identity.local_address,
+            self.consensus.active_epoch,
+            &ready_peers,
+            &share_ids,
+            &op_ids,
+        );
+        for (peer_sock, sketch) in due {
+            let _ = send_encrypted(
+                &mut self.peers.endpoint,
+                &mut self.peers.sessions,
                 peer_sock,
-                (
-                    self.active_epoch,
-                    share_ids.len(),
-                    op_ids.len(),
-                    shares_fp,
-                    ops_fp,
-                ),
+                &sketch,
             );
         }
     }
@@ -329,19 +305,25 @@ impl NodeState {
     fn allow_inbound_sketch(&mut self, src: SocketAddr, now: Instant) -> bool {
         const MAX_INBOUND_SKETCHES_PER_SEC: u32 = 8;
         let canon = xcr_p2p::canonical_peer_addr(src);
-        self.inbound_sketch_limits
+        self.peers
+            .inbound_sketch_limits
             .retain(|_, (since, _)| now.saturating_duration_since(*since) < Duration::from_secs(1));
-        if !self.inbound_sketch_limits.contains_key(&canon)
-            && self.inbound_sketch_limits.len() >= MAX_ESTABLISHED_SESSIONS
+        if !self.peers.inbound_sketch_limits.contains_key(&canon)
+            && self.peers.inbound_sketch_limits.len() >= MAX_ESTABLISHED_SESSIONS
             && let Some(oldest) = self
+                .peers
                 .inbound_sketch_limits
                 .iter()
                 .min_by_key(|(_, (since, _))| *since)
                 .map(|(&k, _)| k)
         {
-            self.inbound_sketch_limits.remove(&oldest);
+            self.peers.inbound_sketch_limits.remove(&oldest);
         }
-        let entry = self.inbound_sketch_limits.entry(canon).or_insert((now, 0));
+        let entry = self
+            .peers
+            .inbound_sketch_limits
+            .entry(canon)
+            .or_insert((now, 0));
         if entry.1 >= MAX_INBOUND_SKETCHES_PER_SEC {
             return false;
         }
@@ -365,33 +347,34 @@ impl NodeState {
         else {
             unreachable!("dispatched by message type")
         };
-        if self.standby_locked
+        if self.consensus.standby_locked
             || short_ids.is_empty()
             || short_ids.len() > xcr_p2p::MAX_GOSSIP_SKETCH_IDS
             || !self.allow_inbound_sketch(src, Instant::now())
         {
             return Ok(Flow::Continue);
         }
-        let Some(remote_peer) = self.sessions.get(&src).map(|p| p.address) else {
+        let Some(remote_peer) = self.peers.sessions.get(&src).map(|p| p.address) else {
             return Ok(Flow::Continue);
         };
         let local_ids: Vec<Hash32> = match kind {
             xcr_p2p::GOSSIP_SKETCH_KIND_SHARES => {
-                if epoch != self.active_epoch {
+                if epoch != self.consensus.active_epoch {
                     return Ok(Flow::Continue);
                 }
-                self.share_dag
+                self.consensus
+                    .share_dag
                     .shares()
                     .iter()
-                    .filter(|sh| self.share_meta.contains_key(&sh.author))
+                    .filter(|sh| self.consensus.share_meta.contains_key(&sh.author))
                     .map(|sh| sh.id)
                     .collect()
             }
-            xcr_p2p::GOSSIP_SKETCH_KIND_CONTRACT_OPS => self.contract_ops.known_ids(),
+            xcr_p2p::GOSSIP_SKETCH_KIND_CONTRACT_OPS => self.settlement.contract_ops.known_ids(),
             _ => return Ok(Flow::Continue),
         };
         let missing_short_ids = xcr_p2p::diff_incoming_sketch(
-            &self.local_address,
+            &self.identity.local_address,
             &remote_peer,
             kind,
             epoch,
@@ -401,8 +384,8 @@ impl NodeState {
         );
         if !missing_short_ids.is_empty() {
             let _ = send_encrypted(
-                &mut self.endpoint,
-                &mut self.sessions,
+                &mut self.peers.endpoint,
+                &mut self.peers.sessions,
                 src,
                 &P2pMessage::RequestSketchMissing {
                     kind,
@@ -432,30 +415,31 @@ impl NodeState {
             unreachable!("dispatched by message type")
         };
         let now = Instant::now();
-        if self.standby_locked
+        if self.consensus.standby_locked
             || missing_short_ids.is_empty()
             || missing_short_ids.len() > xcr_p2p::MAX_GOSSIP_SKETCH_IDS
-            || !self.p2p_request_budget.allow_request(src, now)
+            || !self.peers.p2p_request_budget.allow_request(src, now)
         {
             return Ok(Flow::Continue);
         }
-        let Some(remote_peer) = self.sessions.get(&src).map(|p| p.address) else {
+        let Some(remote_peer) = self.peers.sessions.get(&src).map(|p| p.address) else {
             return Ok(Flow::Continue);
         };
         match kind {
             xcr_p2p::GOSSIP_SKETCH_KIND_SHARES => {
-                if epoch != self.active_epoch {
+                if epoch != self.consensus.active_epoch {
                     return Ok(Flow::Continue);
                 }
                 let local_ids: Vec<Hash32> = self
+                    .consensus
                     .share_dag
                     .shares()
                     .iter()
-                    .filter(|sh| self.share_meta.contains_key(&sh.author))
+                    .filter(|sh| self.consensus.share_meta.contains_key(&sh.author))
                     .map(|sh| sh.id)
                     .collect();
                 let matched: BTreeSet<Hash32> = xcr_p2p::resolve_requested_short_ids(
-                    &self.local_address,
+                    &self.identity.local_address,
                     &remote_peer,
                     epoch,
                     salt_nonce,
@@ -468,22 +452,23 @@ impl NodeState {
                     return Ok(Flow::Continue);
                 }
                 let replies: Vec<P2pMessage> = self
+                    .consensus
                     .share_dag
                     .shares()
                     .iter()
                     .filter(|sh| matched.contains(&sh.id))
                     .filter_map(|sh| {
-                        self.share_meta
-                            .get(&sh.author)
-                            .map(|&(author_pubkey, reward_pubkey)| P2pMessage::GossipShare {
+                        self.consensus.share_meta.get(&sh.author).map(
+                            |&(author_pubkey, reward_pubkey)| P2pMessage::GossipShare {
                                 share: sh.clone(),
                                 author_pubkey,
                                 reward_pubkey,
-                            })
+                            },
+                        )
                     })
                     .collect();
                 for reply in replies {
-                    if !self.p2p_request_budget.allow_response_bytes(
+                    if !self.peers.p2p_request_budget.allow_response_bytes(
                         src,
                         reply.encoded_size_hint(),
                         false,
@@ -491,13 +476,18 @@ impl NodeState {
                     ) {
                         break;
                     }
-                    let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, src, &reply);
+                    let _ = send_encrypted(
+                        &mut self.peers.endpoint,
+                        &mut self.peers.sessions,
+                        src,
+                        &reply,
+                    );
                 }
             }
             xcr_p2p::GOSSIP_SKETCH_KIND_CONTRACT_OPS => {
-                let local_ids = self.contract_ops.known_ids();
+                let local_ids = self.settlement.contract_ops.known_ids();
                 let matched = xcr_p2p::resolve_requested_short_ids(
-                    &self.local_address,
+                    &self.identity.local_address,
                     &remote_peer,
                     epoch,
                     salt_nonce,
@@ -505,8 +495,8 @@ impl NodeState {
                     &local_ids,
                 );
                 for id in matched {
-                    if let Some(encoded) = self.contract_ops.body(&id) {
-                        if !self.p2p_request_budget.allow_response_bytes(
+                    if let Some(encoded) = self.settlement.contract_ops.body(&id) {
+                        if !self.peers.p2p_request_budget.allow_response_bytes(
                             src,
                             encoded.len(),
                             false,
@@ -518,7 +508,12 @@ impl NodeState {
                         let reply = P2pMessage::ContractOp {
                             encoded_rpc: encoded.to_vec(),
                         };
-                        let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, src, &reply);
+                        let _ = send_encrypted(
+                            &mut self.peers.endpoint,
+                            &mut self.peers.sessions,
+                            src,
+                            &reply,
+                        );
                     }
                 }
             }
@@ -537,13 +532,13 @@ impl NodeState {
         };
         {
             // Answer the first bundle on a session with ours, so both sides have both.
-            if self.bundle_sent_to.insert(src) {
+            if self.peers.bundle_sent_to.insert(src) {
                 let _ = send_encrypted(
-                    &mut self.endpoint,
-                    &mut self.sessions,
+                    &mut self.peers.endpoint,
+                    &mut self.peers.sessions,
                     src,
                     &P2pMessage::ValidatorKeyBundle {
-                        bundle: self.identity.validator_key_bundle().clone(),
+                        bundle: self.identity.identity.validator_key_bundle().clone(),
                     },
                 );
             }
@@ -556,32 +551,40 @@ impl NodeState {
                 merkle_root: bundle.commitment(),
             };
             let addr = pk.to_address();
-            let known = self.share_meta.get(&addr).is_some_and(|(v, _)| *v == pk)
+            let known = self
+                .consensus
+                .share_meta
+                .get(&addr)
+                .is_some_and(|(v, _)| *v == pk)
                 || self
+                    .consensus
                     .committee
                     .as_ref()
                     .is_some_and(|c| c.get_member(&addr).is_some())
                 || self
+                    .consensus
                     .committee_history
                     .iter()
                     .any(|c| c.get_member(&addr).is_some());
-            if !self.validator_bundles.contains_key(&addr)
-                && (known || self.validator_bundles.len() < MAX_VALIDATOR_BUNDLES)
+            if !self.consensus.validator_bundles.contains_key(&addr)
+                && (known || self.consensus.validator_bundles.len() < MAX_VALIDATOR_BUNDLES)
             {
-                if let Some(c) = &mut self.committee {
+                if let Some(c) = &mut self.consensus.committee {
                     c.attach_key_bundle(&bundle);
                 }
-                for h in &mut self.committee_history {
+                for h in &mut self.consensus.committee_history {
                     h.attach_key_bundle(&bundle);
                 }
-                self.seal_chain.learn_bundle(&bundle);
-                self.bft_dag.attach_key_bundle(&bundle);
-                self.validator_bundles.insert(addr, bundle.clone());
+                self.durability.seal_chain.learn_bundle(&bundle);
+                self.consensus.bft_dag.attach_key_bundle(&bundle);
+                self.consensus
+                    .validator_bundles
+                    .insert(addr, bundle.clone());
                 self.retry_pending_relay_bundles();
                 if known {
                     broadcast_encrypted(
-                        &mut self.endpoint,
-                        &mut self.sessions,
+                        &mut self.peers.endpoint,
+                        &mut self.peers.sessions,
                         Some(src),
                         &P2pMessage::ValidatorKeyBundle { bundle },
                     );
@@ -653,16 +656,6 @@ pub(super) fn edge_relay_passes_top_k_gossip_floor(
     let mut counts: Vec<u32> = commitments.iter().map(|(_, pkts, _)| *pkts).collect();
     counts.sort_unstable_by(|a, b| b.cmp(a));
     author_packets >= counts[relay_cap - 1]
-}
-
-fn sketch_ids_fingerprint(epoch: EpochId, ids: &[Hash32]) -> u64 {
-    let mut bytes = Vec::with_capacity(8 + ids.len() * 32);
-    bytes.extend_from_slice(&epoch.0.to_le_bytes());
-    for id in ids {
-        bytes.extend_from_slice(id.as_bytes());
-    }
-    let h = domain_hash("XCR.GOSSIP.SKETCH_FP.V1", &[&bytes]);
-    u64::from_le_bytes(h.0[..8].try_into().unwrap())
 }
 
 #[cfg(test)]
@@ -761,14 +754,17 @@ mod top_k_gossip_tests {
         let mut relays = Vec::new();
         for i in 1u8..=5 {
             let addr = Address::from_bytes([0x80 + i; 32]);
-            let sh = ComputeShare::new_edge_relay_share(
+            dag.add_eligible_edge_relay(addr);
+            let sh = ComputeShare::mine_edge_relay_share(
                 EpochId(0),
+                &seed,
                 addr,
                 Vec::new(),
                 u32::from(i) * 10,
                 Hash32([i; 32]),
+                xcr_ponc::EDGE_RELAY_POW_MIN_ZERO_BITS,
             )
-            .expect("valid edge relay share");
+            .expect("valid authenticated edge relay share");
             dag.upsert_best_edge_relay_share(sh).unwrap();
             relays.push(addr);
         }

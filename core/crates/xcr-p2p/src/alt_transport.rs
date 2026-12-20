@@ -58,14 +58,14 @@
 //! with a 16-byte keyed domain MAC (`XCR.NET.ALT_LINK.V1`, constant-time checked via
 //! `xcr_crypto::ct_eq_slice`) prior to any fragment buffering or dispatch.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use xcr_crypto::os_random_fill;
+use xcr_crypto::{os_random_fill, sha3_256, zeroize_bytes};
 use xcr_durable_fs::replace_file_durably;
 use xcr_net_socket::bind_dual_stack_udp;
 use xcr_primitives::Hash32;
@@ -75,14 +75,16 @@ use crate::transport::{canonical_peer_addr, wire_peer_addr};
 use xcr_wire_protocol::alt_wire::{
     OVERLAY_BRIDGE_HEADER_LEN, decode_overlay_bridge_packet, encode_overlay_bridge_packet,
 };
+use xcr_wire_protocol::transport_frame::FragReplayWindow;
 
 pub use xcr_wire_protocol::alt_wire::{
     ALT_LINK_MAC_DOMAIN, ALT_LINK_MAC_LEN, ALT_LINK_MAGIC, AltLinkEnvelope, AltMessageClass,
     BLE_MTU, BRIDGE_COMMIT_WIRE_LEN, DEFAULT_DTN_TTL_SECS, DTN_BUNDLE_MAGIC, DTN_BUNDLE_VERSION,
     DTN_MTU, DtnBundle, KISS_DATA_CMD, KISS_FEND, KISS_FESC, KISS_TFEND, KISS_TFESC, KissDecoder,
-    LORA_MTU, MAX_ALT_ENVELOPE_PAYLOAD, MAX_RADIO_FRAGMENTS, OVERLAY_MTU, RADIO_FRAG_HEADER_LEN,
-    RADIO_FRAG_MAGIC, RadioFragment, compute_alt_link_mac, decode_bridge_commit,
-    decode_radio_fragment, derive_overlay_link_key, encode_bridge_commit, encode_radio_fragment,
+    LORA_MTU, MAX_ALT_ENVELOPE_PAYLOAD, MAX_RADIO_FRAGMENTS, OVERLAY_AUTH_KEY_DOMAIN, OVERLAY_MTU,
+    RADIO_FRAG_HEADER_LEN, RADIO_FRAG_MAGIC, RadioFragment, compute_alt_link_mac,
+    decode_bridge_commit, decode_radio_fragment, derive_overlay_link_key_from_shared_secret,
+    derive_overlay_link_key_from_shared_secret_raw, encode_bridge_commit, encode_radio_fragment,
     is_non_ip_locator, kiss_decode_frame, kiss_encode, non_ip_locator_tag, same_non_ip_kind,
 };
 
@@ -92,6 +94,18 @@ pub const MAX_OVERLAY_ROUTES: usize = 512;
 pub const RADIO_REASSEMBLY_TIMEOUT: Duration = Duration::from_secs(15);
 /// Maximum concurrent incomplete radio reassemblies kept in memory.
 pub const MAX_PENDING_RADIO_REASSEMBLIES: usize = 64;
+/// Maximum tracked radio sources in [`RadioReassembler`]'s replay-window table.
+const MAX_RADIO_REPLAY_SOURCES: usize = 256;
+/// Maximum serialized byte size read from a single `.xdtn` spool file (`DTN_MTU + 512 B` header
+/// budget), preventing unbounded `fs::read` OOM from corrupt or hostile spool files (`10 F-08`).
+pub const MAX_DTN_BUNDLE_BYTES: usize = DTN_MTU + 512;
+/// Maximum authenticated DTN envelope digests tracked in memory with FIFO eviction (`10 F-08`).
+pub const MAX_DTN_DELIVERED_IDS: usize = 4_096;
+/// Maximum corrupt/oversized `.xdtn` files retained under `<spool_dir>/quarantine/`.
+const MAX_DTN_QUARANTINE_FILES: usize = 256;
+/// Wall-clock write timeout on non-blocking TCP KISS TNC links preventing main-loop deadlocks
+/// (`10 F-10`).
+const TCP_KISS_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
 /// Maximum polls drained in one `poll_recv` tick on a non-blocking socket.
 const MAX_RECV_PER_POLL: usize = 64;
 
@@ -126,10 +140,13 @@ struct PendingRadioMessage {
     started: Instant,
 }
 
-/// Bounded, MAC-gated reassembler for `XRF1` radio fragments (max 32 fragments, 15s expiry).
+/// Bounded, MAC-gated reassembler for `XRF1` radio fragments (max 32 fragments, 15s expiry,
+/// sliding 128-ID anti-replay window per source).
 #[derive(Default)]
 pub struct RadioReassembler {
     pending: HashMap<(Vec<u8>, u64), PendingRadioMessage>,
+    replay_windows: HashMap<Vec<u8>, FragReplayWindow>,
+    replay_order: VecDeque<Vec<u8>>,
 }
 
 impl RadioReassembler {
@@ -165,7 +182,14 @@ impl RadioReassembler {
         if !source.encode_into(&mut source_key) {
             return None;
         }
-        let key = (source_key, frag.message_id);
+        if self
+            .replay_windows
+            .get(&source_key)
+            .is_some_and(|w| w.is_replayed(frag.message_id))
+        {
+            return None;
+        }
+        let key = (source_key.clone(), frag.message_id);
         let count = usize::from(frag.count);
         let index = usize::from(frag.index);
 
@@ -213,6 +237,19 @@ impl RadioReassembler {
         for part in done.parts {
             assembled.extend_from_slice(&part?);
         }
+        if !self.replay_windows.contains_key(&source_key) {
+            while self.replay_windows.len() >= MAX_RADIO_REPLAY_SOURCES {
+                let Some(evict) = self.replay_order.pop_front() else {
+                    break;
+                };
+                self.replay_windows.remove(&evict);
+            }
+            self.replay_order.push_back(source_key.clone());
+        }
+        self.replay_windows
+            .entry(source_key)
+            .or_default()
+            .mark_completed(frag.message_id);
         Some(assembled)
     }
 
@@ -226,36 +263,114 @@ impl RadioReassembler {
 ///
 /// Maps 32-byte overlay public keys to UDP bridge addresses and frames packets as
 /// `[dest_pk: 32][src_pk: 32][len: u16 LE][envelope]` with a `1,200`-byte envelope MTU.
+///
+/// Security invariants (`C-26c`, `10 F-01`):
+/// - Every link MAC key MUST be derived from an explicit 256-bit pre-shared secret or
+///   authenticated ECDH/ML-KEM session secret via
+///   [`derive_overlay_link_key_from_shared_secret_raw`] — never from plaintext public keys.
+/// - [`Self::poll_recv`] verifies the [`AltLinkEnvelope`] constant-time MAC and inner
+///   `env.source == OverlayPubkeyRoute(src_pk)` **BEFORE** inserting or mutating `peer_routes`.
 pub struct OverlayBridgeDriver {
     local_pk: [u8; 32],
     local_locator: TransportLocator,
     socket: UdpSocket,
     local_bind: SocketAddr,
     peer_routes: BTreeMap<[u8; 32], SocketAddr>,
+    pinned_routes: BTreeSet<[u8; 32]>,
+    dynamic_route_order: VecDeque<[u8; 32]>,
+    shared_secret: Option<[u8; 32]>,
+    peer_link_keys: BTreeMap<[u8; 32], [u8; 32]>,
+}
+
+impl Drop for OverlayBridgeDriver {
+    fn drop(&mut self) {
+        if let Some(ref mut secret) = self.shared_secret {
+            zeroize_bytes(secret);
+        }
+        for key in self.peer_link_keys.values_mut() {
+            zeroize_bytes(key);
+        }
+    }
 }
 
 impl OverlayBridgeDriver {
-    /// Binds a non-blocking dual-stack UDP bridge socket for `local_pk`.
+    /// Binds a non-blocking dual-stack UDP bridge socket for `local_pk` authenticated by a
+    /// non-zero 256-bit `shared_secret` (`C-26c`, `10 F-01`).
+    ///
+    /// Per-peer link MAC keys are derived via
+    /// [`derive_overlay_link_key_from_shared_secret_raw`] unless overridden by
+    /// [`Self::set_peer_link_key`].
     pub fn bind(
         local_pk: [u8; 32],
         bind_addr: SocketAddr,
         initial_routes: BTreeMap<[u8; 32], SocketAddr>,
+        shared_secret: [u8; 32],
+    ) -> io::Result<Self> {
+        if shared_secret == [0u8; 32] {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "OverlayBridgeDriver requires a non-zero 256-bit shared_secret",
+            ));
+        }
+        Self::bind_inner(
+            local_pk,
+            bind_addr,
+            initial_routes,
+            Some(shared_secret),
+            BTreeMap::new(),
+        )
+    }
+
+    /// Binds a non-blocking dual-stack UDP bridge socket authenticated exclusively by explicit
+    /// per-peer 256-bit link keys (e.g. derived from X25519 + ML-KEM hybrid sessions).
+    pub fn bind_with_peer_keys(
+        local_pk: [u8; 32],
+        bind_addr: SocketAddr,
+        initial_routes: BTreeMap<[u8; 32], SocketAddr>,
+        peer_link_keys: BTreeMap<[u8; 32], [u8; 32]>,
+    ) -> io::Result<Self> {
+        if peer_link_keys.values().any(|k| *k == [0u8; 32]) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "OverlayBridgeDriver per-peer link keys must be non-zero",
+            ));
+        }
+        Self::bind_inner(local_pk, bind_addr, initial_routes, None, peer_link_keys)
+    }
+
+    fn bind_inner(
+        local_pk: [u8; 32],
+        bind_addr: SocketAddr,
+        initial_routes: BTreeMap<[u8; 32], SocketAddr>,
+        shared_secret: Option<[u8; 32]>,
+        peer_link_keys: BTreeMap<[u8; 32], [u8; 32]>,
     ) -> io::Result<Self> {
         let socket = bind_dual_stack_udp(bind_addr)?;
         socket.set_nonblocking(true)?;
         let local_bind = socket.local_addr()?;
         let mut peer_routes = BTreeMap::new();
+        let mut pinned_routes = BTreeSet::new();
         for (pk, addr) in initial_routes {
             if pk != local_pk && peer_routes.len() < MAX_OVERLAY_ROUTES {
                 peer_routes.insert(pk, canonical_peer_addr(addr));
+                pinned_routes.insert(pk);
             }
         }
+        let filtered_keys: BTreeMap<[u8; 32], [u8; 32]> = peer_link_keys
+            .into_iter()
+            .filter(|(pk, _)| *pk != local_pk)
+            .take(MAX_OVERLAY_ROUTES)
+            .collect();
         Ok(Self {
             local_pk,
             local_locator: TransportLocator::OverlayPubkeyRoute(local_pk),
             socket,
             local_bind,
             peer_routes,
+            pinned_routes,
+            dynamic_route_order: VecDeque::new(),
+            shared_secret,
+            peer_link_keys: filtered_keys,
         })
     }
 
@@ -269,14 +384,107 @@ impl OverlayBridgeDriver {
         self.local_bind
     }
 
-    /// Registers or updates a bridge route mapping `peer_pk -> addr`.
+    /// Registers an explicit non-zero 256-bit link MAC key for `peer_pk`.
+    pub fn set_peer_link_key(&mut self, peer_pk: [u8; 32], link_key: [u8; 32]) -> io::Result<()> {
+        if peer_pk == self.local_pk || link_key == [0u8; 32] {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid peer_pk or zero link key",
+            ));
+        }
+        if !self.peer_link_keys.contains_key(&peer_pk)
+            && self.peer_link_keys.len() >= MAX_OVERLAY_ROUTES
+        {
+            return Err(io::Error::other(
+                "overlay peer key table reached MAX_OVERLAY_ROUTES",
+            ));
+        }
+        self.peer_link_keys.insert(peer_pk, link_key);
+        Ok(())
+    }
+
+    /// Derives and installs a per-peer overlay link MAC key from an authenticated 256-bit
+    /// `shared_secret` (e.g. X25519 + ML-KEM session secret) bound to `(local_pk, peer_pk)`.
+    pub fn set_peer_shared_secret(
+        &mut self,
+        peer_pk: [u8; 32],
+        shared_secret: &[u8; 32],
+    ) -> io::Result<[u8; 32]> {
+        if *shared_secret == [0u8; 32] {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "shared_secret must be non-zero",
+            ));
+        }
+        let key =
+            derive_overlay_link_key_from_shared_secret_raw(shared_secret, &self.local_pk, &peer_pk);
+        self.set_peer_link_key(peer_pk, key)?;
+        Ok(key)
+    }
+
+    /// Returns the authenticated 256-bit link MAC key for `peer_pk`, or `None` if no secret
+    /// key material is configured for `peer_pk` (fail-closed, never derived from pubkeys alone).
+    #[must_use]
+    pub fn link_key_for_peer(&self, peer_pk: &[u8; 32]) -> Option<[u8; 32]> {
+        if *peer_pk == self.local_pk {
+            return None;
+        }
+        if let Some(key) = self.peer_link_keys.get(peer_pk) {
+            return Some(*key);
+        }
+        self.shared_secret.map(|secret| {
+            derive_overlay_link_key_from_shared_secret_raw(&secret, &self.local_pk, peer_pk)
+        })
+    }
+
+    /// Registers or updates a pinned static bridge route mapping `peer_pk -> addr`.
     pub fn add_route(&mut self, peer_pk: [u8; 32], addr: SocketAddr) {
         if peer_pk == self.local_pk {
             return;
         }
-        if self.peer_routes.contains_key(&peer_pk) || self.peer_routes.len() < MAX_OVERLAY_ROUTES {
-            self.peer_routes.insert(peer_pk, canonical_peer_addr(addr));
+        let addr = canonical_peer_addr(addr);
+        if !self.peer_routes.contains_key(&peer_pk)
+            && self.peer_routes.len() >= MAX_OVERLAY_ROUTES
+            && !self.evict_oldest_dynamic_route()
+        {
+            return;
         }
+        self.peer_routes.insert(peer_pk, addr);
+        self.pinned_routes.insert(peer_pk);
+        self.dynamic_route_order.retain(|pk| *pk != peer_pk);
+    }
+
+    fn evict_oldest_dynamic_route(&mut self) -> bool {
+        while let Some(victim) = self.dynamic_route_order.pop_front() {
+            if !self.pinned_routes.contains(&victim) && self.peer_routes.remove(&victim).is_some() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Updates `peer_routes[peer_pk] = addr` strictly AFTER constant-time `AltLinkEnvelope` MAC
+    /// verification has succeeded (`C-26c`, `10 F-01`), with bounded LRU eviction for dynamic
+    /// routes so statically pinned routes are never evicted.
+    fn update_authenticated_route(&mut self, peer_pk: [u8; 32], addr: SocketAddr) {
+        if peer_pk == self.local_pk {
+            return;
+        }
+        let addr = canonical_peer_addr(addr);
+        if let std::collections::btree_map::Entry::Occupied(mut e) = self.peer_routes.entry(peer_pk)
+        {
+            e.insert(addr);
+            if !self.pinned_routes.contains(&peer_pk) {
+                self.dynamic_route_order.retain(|pk| *pk != peer_pk);
+                self.dynamic_route_order.push_back(peer_pk);
+            }
+            return;
+        }
+        if self.peer_routes.len() >= MAX_OVERLAY_ROUTES && !self.evict_oldest_dynamic_route() {
+            return;
+        }
+        self.peer_routes.insert(peer_pk, addr);
+        self.dynamic_route_order.push_back(peer_pk);
     }
 
     /// Returns the known bridge `SocketAddr` for `peer_pk`, if any.
@@ -341,11 +549,23 @@ impl AltTransportDriver for OverlayBridgeDriver {
                     if dest_pk != self.local_pk || src_pk == self.local_pk {
                         continue;
                     }
-                    self.add_route(src_pk, src_addr);
-                    out.push((
-                        TransportLocator::OverlayPubkeyRoute(src_pk),
-                        payload.to_vec(),
-                    ));
+                    // C-26c / 10 F-01: Verify AltLinkEnvelope MAC and source identity BEFORE
+                    // mutating `peer_routes`! Unauthenticated or spoofed packets are dropped
+                    // without touching routing state.
+                    let Some(link_key) = self.link_key_for_peer(&src_pk) else {
+                        continue;
+                    };
+                    let Some(env) =
+                        AltLinkEnvelope::open_for_kind(payload, &link_key, &self.local_locator)
+                    else {
+                        continue;
+                    };
+                    let expected_src = TransportLocator::OverlayPubkeyRoute(src_pk);
+                    if env.source != expected_src {
+                        continue;
+                    }
+                    self.update_authenticated_route(src_pk, src_addr);
+                    out.push((expected_src, payload.to_vec()));
                 }
                 Err(e)
                     if matches!(
@@ -389,6 +609,12 @@ pub struct PacketRadioKissDriver {
     decoder: KissDecoder,
     reassembler: RadioReassembler,
     next_msg_id: u64,
+}
+
+impl Drop for PacketRadioKissDriver {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.link_key);
+    }
 }
 
 impl PacketRadioKissDriver {
@@ -486,6 +712,7 @@ impl PacketRadioKissDriver {
                 Ok(())
             }
             KissLink::Tcp { stream } => {
+                let deadline = Instant::now() + TCP_KISS_WRITE_TIMEOUT;
                 let mut written = 0usize;
                 while written < wire.len() {
                     match stream.write(&wire[written..]) {
@@ -497,6 +724,12 @@ impl PacketRadioKissDriver {
                         }
                         Ok(n) => written += n,
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            if Instant::now() >= deadline {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::TimedOut,
+                                    "TNC TCP stream stalled during KISS write",
+                                ));
+                            }
                             std::thread::sleep(Duration::from_millis(1));
                         }
                         Err(e) => return Err(e),
@@ -584,12 +817,15 @@ impl AltTransportDriver for PacketRadioKissDriver {
         let now = Instant::now();
         let mut decoded_frames = Vec::new();
         match &mut self.link {
-            KissLink::Udp { socket, .. } => {
+            KissLink::Udp {
+                socket, peer_addr, ..
+            } => {
+                let expected_peer = *peer_addr;
                 let mut buf = [0u8; 2_048];
                 for _ in 0..MAX_RECV_PER_POLL {
                     match socket.recv_from(&mut buf) {
-                        Ok((len, _)) => {
-                            if len == 0 {
+                        Ok((len, src)) => {
+                            if len == 0 || canonical_peer_addr(src) != expected_peer {
                                 continue;
                             }
                             let mut dec = KissDecoder::default();
@@ -653,8 +889,34 @@ fn current_unix_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+fn dtn_envelope_digest(envelope_bytes: &[u8]) -> Hash32 {
+    Hash32::from_bytes(sha3_256(envelope_bytes))
+}
+
+fn read_bounded_file(path: &Path, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
+    let file = File::open(path)?;
+    if file.metadata()?.len() > max_bytes as u64 {
+        return Ok(None);
+    }
+    let mut buf = Vec::new();
+    let mut limited = file.take((max_bytes as u64).saturating_add(1));
+    limited.read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Ok(None);
+    }
+    Ok(Some(buf))
+}
+
 /// Driver 3: Durable filesystem store-and-forward Delay-Tolerant Network bundle spool
-/// (`<spool_dir>/{outbox,inbox,delivered}/`).
+/// (`<spool_dir>/{outbox,inbox,delivered,quarantine}/`).
+///
+/// Security invariants (`10 F-08`):
+/// - Every spool file read is strictly bounded to [`MAX_DTN_BUNDLE_BYTES`] via metadata check +
+///   `Read::take`, preventing OOM from oversized `.xdtn` files.
+/// - Replay deduplication keys on the SHA3-256 digest of the MAC-authenticated inner
+///   [`AltLinkEnvelope`] bytes (NEVER the unauthenticated outer `DtnBundle::bundle_id`), bounded
+///   in RAM to [`MAX_DTN_DELIVERED_IDS`] with FIFO eviction.
+/// - Corrupt or oversized inbox files are moved into `quarantine/` so they never stick forever.
 pub struct DtnBundleSpoolDriver {
     local_locator: TransportLocator,
     endpoint_id: String,
@@ -663,11 +925,18 @@ pub struct DtnBundleSpoolDriver {
     link_key: [u8; 32],
     default_ttl_secs: u64,
     delivered_ids: BTreeSet<Hash32>,
+    delivered_order: VecDeque<Hash32>,
+}
+
+impl Drop for DtnBundleSpoolDriver {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.link_key);
+    }
 }
 
 impl DtnBundleSpoolDriver {
     /// Opens or initializes a durable DTN bundle spool directory and reloads `delivered/`
-    /// bundle IDs so restarts never re-deliver already-processed bundles.
+    /// authenticated envelope digests so restarts never re-deliver already-processed bundles.
     pub fn open(
         local_locator: TransportLocator,
         spool_dir: PathBuf,
@@ -690,34 +959,73 @@ impl DtnBundleSpoolDriver {
         let outbox = spool_dir.join("outbox");
         let inbox = spool_dir.join("inbox");
         let delivered = spool_dir.join("delivered");
+        let quarantine = spool_dir.join("quarantine");
         fs::create_dir_all(&outbox)?;
         fs::create_dir_all(&inbox)?;
         fs::create_dir_all(&delivered)?;
+        fs::create_dir_all(&quarantine)?;
 
-        let mut delivered_ids = BTreeSet::new();
-        if let Ok(entries) = fs::read_dir(&delivered) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("xdtn") {
-                    continue;
-                }
-                if let Ok(raw) = fs::read(&path)
-                    && let Some(bundle) = DtnBundle::decode(&raw)
-                {
-                    delivered_ids.insert(bundle.bundle_id);
-                }
-            }
-        }
-
-        Ok(Self {
+        let mut driver = Self {
             local_locator,
             endpoint_id,
             one_way_light_secs,
             spool_dir,
             link_key,
             default_ttl_secs: DEFAULT_DTN_TTL_SECS,
-            delivered_ids,
-        })
+            delivered_ids: BTreeSet::new(),
+            delivered_order: VecDeque::new(),
+        };
+
+        if let Ok(entries) = fs::read_dir(&delivered) {
+            let mut files: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("xdtn"))
+                .collect();
+            files.sort();
+            for path in files {
+                if let Ok(Some(raw)) = read_bounded_file(&path, MAX_DTN_BUNDLE_BYTES)
+                    && let Some(bundle) = DtnBundle::decode(&raw)
+                {
+                    let digest = dtn_envelope_digest(&bundle.envelope_bytes);
+                    driver.record_delivered_digest(digest);
+                }
+            }
+        }
+
+        Ok(driver)
+    }
+
+    fn record_delivered_digest(&mut self, digest: Hash32) {
+        if self.delivered_ids.contains(&digest) {
+            return;
+        }
+        while self.delivered_ids.len() >= MAX_DTN_DELIVERED_IDS {
+            let Some(oldest) = self.delivered_order.pop_front() else {
+                break;
+            };
+            self.delivered_ids.remove(&oldest);
+        }
+        self.delivered_ids.insert(digest);
+        self.delivered_order.push_back(digest);
+    }
+
+    fn quarantine_inbox_file(&self, path: &Path) {
+        let qdir = self.quarantine_dir();
+        let current_count = fs::read_dir(&qdir)
+            .map(|it| it.flatten().count())
+            .unwrap_or(MAX_DTN_QUARANTINE_FILES);
+        if current_count >= MAX_DTN_QUARANTINE_FILES {
+            let _ = fs::remove_file(path);
+            return;
+        }
+        if let Some(name) = path.file_name() {
+            let dest = qdir.join(name);
+            if fs::rename(path, &dest).is_ok() {
+                return;
+            }
+        }
+        let _ = fs::remove_file(path);
     }
 
     pub fn spool_dir(&self) -> &Path {
@@ -734,6 +1042,10 @@ impl DtnBundleSpoolDriver {
 
     pub fn delivered_dir(&self) -> PathBuf {
         self.spool_dir.join("delivered")
+    }
+
+    pub fn quarantine_dir(&self) -> PathBuf {
+        self.spool_dir.join("quarantine")
     }
 
     #[inline]
@@ -803,8 +1115,10 @@ impl DtnBundleSpoolDriver {
         Ok(bundle.bundle_id)
     }
 
-    /// Polls `inbox/` at timestamp `now_unix`, purging expired/duplicate bundles, verifying MACs
-    /// on incoming `XAL1` envelopes, and durably archiving delivered bundles under `delivered/`.
+    /// Polls `inbox/` at timestamp `now_unix`, bounding file reads to [`MAX_DTN_BUNDLE_BYTES`],
+    /// quarantining corrupt/oversized files, verifying MACs on incoming `XAL1` envelopes,
+    /// deduplicating by authenticated inner envelope digest, and durably archiving delivered
+    /// bundles under `delivered/` (`10 F-08`).
     pub fn poll_recv_at(&mut self, now_unix: u64) -> io::Result<Vec<(TransportLocator, Vec<u8>)>> {
         let inbox = self.inbox_dir();
         let mut files: Vec<PathBuf> = fs::read_dir(&inbox)?
@@ -816,10 +1130,16 @@ impl DtnBundleSpoolDriver {
 
         let mut delivered = Vec::new();
         for path in files {
-            let Ok(raw) = fs::read(&path) else {
-                continue;
+            let raw = match read_bounded_file(&path, MAX_DTN_BUNDLE_BYTES) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => {
+                    self.quarantine_inbox_file(&path);
+                    continue;
+                }
+                Err(_) => continue,
             };
             let Some(bundle) = DtnBundle::decode(&raw) else {
+                self.quarantine_inbox_file(&path);
                 continue;
             };
             if bundle.is_expired(now_unix) {
@@ -829,32 +1149,45 @@ impl DtnBundleSpoolDriver {
             if bundle.dest_endpoint != self.endpoint_id {
                 continue;
             }
-            if self.delivered_ids.contains(&bundle.bundle_id) {
+            // 10 F-08: Deduplicate by authenticated inner `AltLinkEnvelope` digest (NEVER outer
+            // `bundle_id`, which an intermediary can mutate by tweaking `created_unix`/`ttl_secs`).
+            let env_digest = dtn_envelope_digest(&bundle.envelope_bytes);
+            if self.delivered_ids.contains(&env_digest) {
                 let _ = fs::remove_file(&path);
                 continue;
             }
             // Verify MAC BEFORE archiving or returning!
-            if AltLinkEnvelope::open_for_kind(
+            let Some(env) = AltLinkEnvelope::open_for_kind(
                 &bundle.envelope_bytes,
                 &self.link_key,
                 &self.local_locator,
-            )
-            .is_none()
-            {
+            ) else {
+                let _ = fs::remove_file(&path);
+                continue;
+            };
+            // Reject spoofed outer `bundle.source_endpoint` mismatching authenticated `env.source`.
+            let TransportLocator::DelayTolerantBundle {
+                endpoint_id: auth_source_ep,
+                ..
+            } = env.source
+            else {
+                let _ = fs::remove_file(&path);
+                continue;
+            };
+            if auth_source_ep != bundle.source_endpoint {
                 let _ = fs::remove_file(&path);
                 continue;
             }
-            let delivered_path = self.delivered_dir().join(format!(
-                "{}.xdtn",
-                hex_encode_32(bundle.bundle_id.as_bytes())
-            ));
+            let delivered_path = self
+                .delivered_dir()
+                .join(format!("{}.xdtn", hex_encode_32(env_digest.as_bytes())));
             replace_file_durably(&delivered_path, &raw)?;
             let _ = fs::remove_file(&path);
-            self.delivered_ids.insert(bundle.bundle_id);
+            self.record_delivered_digest(env_digest);
             delivered.push((
                 TransportLocator::DelayTolerantBundle {
-                    endpoint_id: bundle.source_endpoint,
-                    one_way_light_secs: bundle.one_way_light_secs,
+                    endpoint_id: auth_source_ep,
+                    one_way_light_secs: bundle.one_way_light_secs.max(self.one_way_light_secs),
                 },
                 bundle.envelope_bytes,
             ));
@@ -1046,15 +1379,26 @@ mod tests {
     fn overlay_bridge_driver_delivers_authenticated_envelopes_and_rejects_wrong_dest() {
         let pk_a = [0xaa; 32];
         let pk_b = [0xbb; 32];
+        let shared_secret = [0x77; 32];
         let bind_zero: SocketAddr = "127.0.0.1:0".parse().unwrap();
 
-        let mut drv_b = OverlayBridgeDriver::bind(pk_b, bind_zero, BTreeMap::new()).unwrap();
+        // Zero shared secret is refused fail-closed.
+        assert!(OverlayBridgeDriver::bind(pk_b, bind_zero, BTreeMap::new(), [0u8; 32]).is_err());
+
+        let mut drv_b =
+            OverlayBridgeDriver::bind(pk_b, bind_zero, BTreeMap::new(), shared_secret).unwrap();
         let mut routes_a = BTreeMap::new();
         routes_a.insert(pk_b, drv_b.local_bind());
-        let mut drv_a = OverlayBridgeDriver::bind(pk_a, bind_zero, routes_a).unwrap();
+        let mut drv_a =
+            OverlayBridgeDriver::bind(pk_a, bind_zero, routes_a, shared_secret).unwrap();
 
-        let key = derive_overlay_link_key(&pk_a, &pk_b);
-        assert_eq!(key, derive_overlay_link_key(&pk_b, &pk_a));
+        let key = derive_overlay_link_key_from_shared_secret_raw(&shared_secret, &pk_a, &pk_b);
+        assert_eq!(
+            key,
+            derive_overlay_link_key_from_shared_secret_raw(&shared_secret, &pk_b, &pk_a)
+        );
+        assert_eq!(drv_a.link_key_for_peer(&pk_b), Some(key));
+        assert_eq!(drv_b.link_key_for_peer(&pk_a), Some(key));
 
         let env = AltLinkEnvelope::seal_payload(drv_a.local_locator(), &key, b"overlay-msg")
             .expect("seal");
@@ -1067,7 +1411,7 @@ mod tests {
             .expect("MAC valid");
         assert_eq!(opened.payload, b"overlay-msg");
 
-        // B dynamically learned A's bridge address and can reply directly.
+        // B dynamically learned A's bridge address only AFTER MAC verification and can reply directly.
         let reply = AltLinkEnvelope::seal_payload(drv_b.local_locator(), &key, b"overlay-reply")
             .expect("seal reply");
         drv_b.send_to(drv_a.local_locator(), &reply).unwrap();
@@ -1085,6 +1429,66 @@ mod tests {
         raw_sock.send_to(&wrong_dest, drv_b.local_bind()).unwrap();
         thread::sleep(Duration::from_millis(20));
         assert!(drv_b.poll_recv().unwrap().is_empty());
+    }
+
+    #[test]
+    fn unauthenticated_spoofed_overlay_packet_cannot_hijack_route_or_forge_bridge_commit_c26c() {
+        let pk_a = [0xaa; 32];
+        let pk_b = [0xbb; 32];
+        let pk_attacker = [0xee; 32];
+        let shared_secret = [0x55; 32];
+        let bind_zero: SocketAddr = "127.0.0.1:0".parse().unwrap();
+
+        let legit_a_addr: SocketAddr = "127.0.0.1:41234".parse().unwrap();
+        let mut initial_routes_b = BTreeMap::new();
+        initial_routes_b.insert(pk_a, legit_a_addr);
+        let mut drv_b =
+            OverlayBridgeDriver::bind(pk_b, bind_zero, initial_routes_b, shared_secret).unwrap();
+
+        // 1. Attacker knows both public keys (`pk_a`, `pk_b`) but NOT `shared_secret`:
+        //    attempts to spoof `src_pk = pk_a` with garbage payload AND a forged `LocalityBridgeCommit`
+        //    sealed under a wrong/pubkey-derived key.
+        let attacker_sock = UdpSocket::bind(bind_zero).unwrap();
+        let bogus_key = derive_overlay_link_key_from_shared_secret_raw(&[0x99; 32], &pk_a, &pk_b);
+        let forged_commit_env = AltLinkEnvelope::seal_bridge_commit(
+            &TransportLocator::OverlayPubkeyRoute(pk_a),
+            &bogus_key,
+            &sample_commit(),
+        )
+        .unwrap();
+
+        let spoof_garbage = encode_overlay_bridge_packet(&pk_b, &pk_a, &[0x00]).unwrap();
+        let spoof_commit = encode_overlay_bridge_packet(&pk_b, &pk_a, &forged_commit_env).unwrap();
+        let spoof_unknown =
+            encode_overlay_bridge_packet(&pk_b, &pk_attacker, &forged_commit_env).unwrap();
+
+        attacker_sock
+            .send_to(&spoof_garbage, drv_b.local_bind())
+            .unwrap();
+        attacker_sock
+            .send_to(&spoof_commit, drv_b.local_bind())
+            .unwrap();
+        attacker_sock
+            .send_to(&spoof_unknown, drv_b.local_bind())
+            .unwrap();
+
+        thread::sleep(Duration::from_millis(25));
+        assert!(
+            drv_b.poll_recv().unwrap().is_empty(),
+            "forged LocalityBridgeCommit and unauthenticated packets MUST be dropped"
+        );
+        // Critical `C-26c` / `10 F-01` assertion: `peer_routes[pk_a]` MUST remain untouched, and
+        // `pk_attacker` MUST NOT have been inserted into `peer_routes`!
+        assert_eq!(
+            drv_b.route_for(&pk_a),
+            Some(legit_a_addr),
+            "unauthenticated spoofed packet MUST NOT hijack peer_routes[pk_a]"
+        );
+        assert_eq!(
+            drv_b.route_for(&pk_attacker),
+            None,
+            "unauthenticated unknown src_pk MUST NOT pollute peer_routes"
+        );
     }
 
     #[test]
@@ -1292,6 +1696,77 @@ mod tests {
         .unwrap();
         assert!(mars_restarted.poll_recv_at(now + 10).unwrap().is_empty());
         assert_eq!(mars_restarted.delivered_count(), 1);
+
+        // 5. `10 F-08` Regression: Mutating unauthenticated outer `DtnBundle` metadata
+        // (`created_unix` / `ttl_secs`) produces a brand-new `bundle_id` for the SAME inner
+        // `AltLinkEnvelope` — MUST still be deduplicated by inner envelope digest!
+        let mut_id = earth
+            .send_to_with_timestamps(&loc_mars, &env, now + 123, 7_200)
+            .unwrap();
+        assert_ne!(mut_id, bundle_id);
+        let mut_name = format!("{}.xdtn", hex_encode_32(mut_id.as_bytes()));
+        fs::copy(
+            earth.outbox_dir().join(&mut_name),
+            mars_restarted.inbox_dir().join(&mut_name),
+        )
+        .unwrap();
+        assert!(
+            mars_restarted.poll_recv_at(now + 800).unwrap().is_empty(),
+            "outer-header mutation replay must be deduplicated by inner envelope digest"
+        );
+        assert_eq!(mars_restarted.delivered_count(), 1);
+        assert!(!mars_restarted.inbox_dir().join(&mut_name).exists());
+
+        // 6. `10 F-08` Regression: Spoofed outer `source_endpoint` mismatching authenticated
+        // `env.source` is rejected cleanly!
+        let fresh_env = AltLinkEnvelope::seal_payload(&loc_earth, &KEY, b"fresh-payload").unwrap();
+        let spoof_bundle = DtnBundle::new(
+            "dtn://spoofed.evil/relay".to_owned(),
+            "dtn://mars-olympus.xcr/gateway".to_owned(),
+            now + 200,
+            3_600,
+            740,
+            fresh_env,
+        )
+        .unwrap();
+        let spoof_path = mars_restarted.inbox_dir().join("spoof.xdtn");
+        fs::write(&spoof_path, spoof_bundle.encode().unwrap()).unwrap();
+        assert!(mars_restarted.poll_recv_at(now + 300).unwrap().is_empty());
+        assert!(!spoof_path.exists());
+        assert_eq!(mars_restarted.delivered_count(), 1);
+
+        // 7. `10 F-08` Regression: Corrupt and oversized (> MAX_DTN_BUNDLE_BYTES) `.xdtn` inbox
+        // files are moved to `quarantine/` instead of sticking or OOMing.
+        let corrupt_path = mars_restarted.inbox_dir().join("corrupt.xdtn");
+        fs::write(&corrupt_path, b"not-a-valid-xdtn-bundle").unwrap();
+        let huge_path = mars_restarted.inbox_dir().join("oversized.xdtn");
+        fs::write(&huge_path, vec![0xaa; MAX_DTN_BUNDLE_BYTES + 64]).unwrap();
+        assert!(mars_restarted.poll_recv_at(now + 310).unwrap().is_empty());
+        assert!(!corrupt_path.exists());
+        assert!(!huge_path.exists());
+        assert!(
+            mars_restarted
+                .quarantine_dir()
+                .join("corrupt.xdtn")
+                .exists()
+        );
+        assert!(
+            mars_restarted
+                .quarantine_dir()
+                .join("oversized.xdtn")
+                .exists()
+        );
+
+        // 8. `10 F-08` Regression: FIFO cap on `delivered_ids` bounds memory at MAX_DTN_DELIVERED_IDS.
+        for i in 0..(MAX_DTN_DELIVERED_IDS + 32) {
+            let mut h = [0u8; 32];
+            h[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            mars_restarted.record_delivered_digest(Hash32::from_bytes(h));
+        }
+        assert_eq!(
+            mars_restarted.delivered_count() as usize,
+            MAX_DTN_DELIVERED_IDS
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

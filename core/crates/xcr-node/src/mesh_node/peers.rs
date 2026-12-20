@@ -41,7 +41,6 @@
 //!   retains local saved-peers file I/O, Noise handshakes, and background peer discovery.
 
 use super::*;
-#[cfg(test)]
 pub(super) use xcr_wire_protocol::session_machine::IpSubnetBucket as WireSubnetBucket;
 pub(super) use xcr_wire_protocol::session_machine::{
     DEFAULT_BAN_SCORE_THRESHOLD, PeerAdmissionConfig, PeerAdmissionTable, PeerDirection,
@@ -65,7 +64,7 @@ pub struct MeshPeerConfig {
 pub(super) struct EstablishedPeer {
     pub(super) address: Address,
     pub(super) static_x25519: [u8; 32],
-    pub(super) cipher: SessionCipher,
+    pub(super) session: xcr_p2p::Session,
     /// When this peer last sent us a frame we could decrypt.
     pub(super) last_heard: Instant,
     /// `(protocol_version, max_known_version, build_number)` from its `Hello`, if it sent one
@@ -197,7 +196,7 @@ impl DiscoveredCandidatePool {
 /// [`MAX_PEER_SESSIONS_PER_SUBNET`] `/16` IPv4 (including `::ffff:` IPv4-mapped IPv6) and `/32`
 /// IPv6 eclipse-defence cap (`IFR-09`).
 ///
-/// Loopback/unspecified addresses (`IpSubnetBucket::Loopback`), addresses already present in
+/// Loopback/unspecified addresses (`WireSubnetBucket::Loopback`), addresses already present in
 /// `occupied_addrs`, and explicitly configured `seed_peers` are exempt.
 pub(super) fn peer_subnet_admission_allowed<'a>(
     peer_addr: SocketAddr,
@@ -205,8 +204,8 @@ pub(super) fn peer_subnet_admission_allowed<'a>(
     seed_peers: &[SocketAddr],
 ) -> bool {
     let canonical = xcr_p2p::canonical_peer_addr(peer_addr);
-    let bucket = xcr_consensus::IpSubnetBucket::of_ip(canonical.ip());
-    if bucket == xcr_consensus::IpSubnetBucket::Loopback {
+    let bucket = WireSubnetBucket::of_socket(canonical);
+    if bucket == WireSubnetBucket::Loopback {
         return true;
     }
     if seed_peers
@@ -221,7 +220,7 @@ pub(super) fn peer_subnet_admission_allowed<'a>(
         if existing_canon == canonical {
             return true;
         }
-        if xcr_consensus::IpSubnetBucket::of_ip(existing_canon.ip()) == bucket {
+        if WireSubnetBucket::of_socket(existing_canon) == bucket {
             occupied += 1;
             if occupied >= MAX_PEER_SESSIONS_PER_SUBNET {
                 return false;
@@ -345,14 +344,124 @@ pub(super) fn initiate_handshake(
     Ok(())
 }
 
+/// Maximum invalid full-size Flight-4 `ResponderAuth` recovery retries permitted per peer
+/// before dropping an outbound V4 handshake (`RB3-MED-02`).
+pub(super) const MAX_V4_INVALID_AUTH_RETRIES: u8 = 8;
+
+/// Minimum valid `HandshakeAuthV4::ciphertext` byte length for the negotiated V4 suite, matching
+/// `xcr-p2p`'s inbound Flight-3 anti-DoS pre-check (`RB3-MED-02`). Rejects 100% of single-UDP-packet
+/// spoofs and wrong-suite Flight-4 packets in `O(1)` before consuming `InitiatorHandshakeV4`.
+pub(super) const fn min_v4_auth_ciphertext_len(chosen_suite: u8) -> usize {
+    match chosen_suite {
+        xcr_crypto::SUITE_V4_MLKEM768_SLHDSA256S | xcr_crypto::SUITE_V4_MLKEM1024_SLHDSA256S => {
+            29_900
+        }
+        xcr_crypto::SUITE_V4_MLKEM1024_HYBRID87 => 7_000,
+        xcr_crypto::SUITE_V4_MLKEM768_HYBRID65 => 5_000,
+        _ => 5_000,
+    }
+}
+
+/// Pending outbound Handshake V4 state tracking negotiated suite bounds and retry counts so
+/// spoofed single-packet / wrong-suite / premature / zero-tag Flight-4 packets never touch
+/// `state`, and full-size forged Flight-4 packets recover cleanly over V4 (`RB3-MED-02`).
+pub(super) struct PendingHandshakeV4 {
+    pub(super) state: Option<xcr_p2p::InitiatorHandshakeV4>,
+    pub(super) chosen_suite: Option<u8>,
+    pub(super) invalid_auth_attempts: u8,
+    pub(super) started: Instant,
+}
+
+/// Initiates an outbound suite-agile Handshake V4 (`SLH-DSA-256s` / `HybridMlDsa87` / `Hybrid65` +
+/// `ML-KEM-1024` / `ML-KEM-768`, Item 10, `RB3-MED-02`).
+pub(super) fn initiate_handshake_v4(
+    endpoint: &mut DatagramEndpoint,
+    agile_identity: &xcr_crypto::AgilePeerIdentity,
+    network_id: &Hash32,
+    target_addr: SocketAddr,
+    pending_v4: &mut BTreeMap<SocketAddr, PendingHandshakeV4>,
+    counter: &mut u64,
+) -> io::Result<()> {
+    initiate_handshake_v4_with_retries(
+        endpoint,
+        agile_identity,
+        network_id,
+        target_addr,
+        pending_v4,
+        counter,
+        0,
+    )
+}
+
+/// Like [`initiate_handshake_v4`], preserving the peer's `invalid_auth_attempts` budget across
+/// bounded V4 recovery after a full-size forged Flight-4 packet (`RB3-MED-02`).
+pub(super) fn initiate_handshake_v4_with_retries(
+    endpoint: &mut DatagramEndpoint,
+    agile_identity: &xcr_crypto::AgilePeerIdentity,
+    network_id: &Hash32,
+    target_addr: SocketAddr,
+    pending_v4: &mut BTreeMap<SocketAddr, PendingHandshakeV4>,
+    counter: &mut u64,
+    invalid_auth_attempts: u8,
+) -> io::Result<()> {
+    let target_addr = xcr_p2p::canonical_peer_addr(target_addr);
+    let Some(cookie) = endpoint.peer_cookie(&target_addr) else {
+        endpoint.request_cookie(target_addr)?;
+        return Ok(());
+    };
+    *counter = counter.wrapping_add(1);
+    let ent = domain_hash(
+        "XCR.MESH.HS_INIT.V1",
+        &[
+            &counter.to_le_bytes(),
+            &target_addr.port().to_le_bytes(),
+            &xcr_crypto::os_random_32(),
+        ],
+    )
+    .0;
+    let kem_suite = match agile_identity.scheme() {
+        SignatureScheme::SlhDsa256s | SignatureScheme::HybridMlDsa87 => {
+            xcr_p2p::KemSuiteId::X25519MlKem1024Shake256
+        }
+        _ => xcr_p2p::KemSuiteId::X25519MlKem768,
+    };
+    let supported_suites = xcr_p2p::DEFAULT_V4_SUPPORTED_SUITES;
+    let Some((state, init_msg)) = xcr_p2p::InitiatorHandshakeV4::start_with_entropy(
+        agile_identity,
+        network_id,
+        kem_suite,
+        supported_suites,
+        &ent,
+    ) else {
+        return Ok(());
+    };
+    pending_v4.insert(
+        target_addr,
+        PendingHandshakeV4 {
+            state: Some(state),
+            chosen_suite: None,
+            invalid_auth_attempts,
+            started: Instant::now(),
+        },
+    );
+    let payload = xcr_p2p::HandshakePacketV4::Init {
+        cookie,
+        init: init_msg,
+    }
+    .encode();
+    endpoint.send_1rtt_raw(target_addr, ChannelTag::P2pHandshake, &payload)?;
+    Ok(())
+}
+
 pub(super) fn send_encrypted(
     endpoint: &mut DatagramEndpoint,
     sessions: &mut BTreeMap<SocketAddr, EstablishedPeer>,
     peer_addr: SocketAddr,
     msg: &P2pMessage,
 ) -> io::Result<()> {
-    if let Some(peer) = sessions.get_mut(&peer_addr) {
-        let sealed = peer.cipher.seal(&msg.encode());
+    if let Some(peer) = sessions.get_mut(&peer_addr)
+        && let Ok(sealed) = peer.session.seal(&msg.encode(), Instant::now())
+    {
         endpoint.send_1rtt_raw(peer_addr, ChannelTag::P2pEncryptedMesh, &sealed)?;
     }
     Ok(())
@@ -388,6 +497,7 @@ pub(super) fn operator_peer_specs_for_network(network: NetworkProfile) -> Vec<St
     specs
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_nonblocking_peer_discovery_refresh(
     network: NetworkProfile,
     announce_port: Option<u16>,
@@ -396,13 +506,23 @@ pub(super) fn spawn_nonblocking_peer_discovery_refresh(
     router_cache_path: Option<PathBuf>,
     specs: Vec<String>,
     timeout: Duration,
+    in_flight_guard: Arc<AtomicBool>,
 ) -> mpsc::Receiver<Vec<SocketAddr>> {
     use std::net::ToSocketAddrs;
 
+    struct ClearOnDrop(Arc<AtomicBool>);
+    impl Drop for ClearOnDrop {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+
     let (outer_tx, outer_rx) = mpsc::channel::<Vec<SocketAddr>>();
+    let guard = ClearOnDrop(in_flight_guard);
     let _ = thread::Builder::new()
         .name("xcr-peer-discovery".to_owned())
         .spawn(move || {
+            let _guard = guard;
             let deadline = Instant::now() + timeout;
             // 1. Local LAN UDP broadcast discovery (zero external infrastructure).
             let mut discovered = xcr_p2p::find_nearby_nodes(
@@ -499,35 +619,41 @@ impl NodeState {
         for &addr in resolved {
             let canonical = xcr_p2p::canonical_peer_addr(addr);
             if !self
+                .peers
                 .discovered_candidates
-                .insert(canonical, self.actual_bind)
+                .insert(canonical, self.peers.actual_bind)
             {
                 continue;
             }
             let _ = self
+                .peers
                 .eclipse_pool
-                .insert_discovered(canonical, self.actual_bind);
+                .insert_discovered(canonical, self.peers.actual_bind);
             added += 1;
-            if self.known_targets.contains(&canonical)
-                || (self.known_targets.len() < MAX_KNOWN_TARGETS
+            if self.peers.known_targets.contains(&canonical)
+                || (self.peers.known_targets.len() < MAX_KNOWN_TARGETS
                     && peer_subnet_admission_allowed(
                         canonical,
-                        &self.known_targets,
-                        &self.cfg.seed_peers,
+                        &self.peers.known_targets,
+                        &self.config.cfg.seed_peers,
                     ))
             {
-                self.known_targets.insert(canonical);
+                self.peers.known_targets.insert(canonical);
             }
         }
         // Blend eclipse-hardened reservoir dial targets (`[S3-13]`) into `known_targets` when room exists.
-        if self.known_targets.len() < MAX_KNOWN_TARGETS {
+        if self.peers.known_targets.len() < MAX_KNOWN_TARGETS {
             let entropy = xcr_crypto::os_random_32();
             let room = MAX_KNOWN_TARGETS
-                .saturating_sub(self.known_targets.len())
+                .saturating_sub(self.peers.known_targets.len())
                 .min(16);
-            for addr in self.eclipse_pool.sample_dial_targets(room, &entropy) {
-                if peer_subnet_admission_allowed(addr, &self.known_targets, &self.cfg.seed_peers) {
-                    self.known_targets.insert(addr);
+            for addr in self.peers.eclipse_pool.sample_dial_targets(room, &entropy) {
+                if peer_subnet_admission_allowed(
+                    addr,
+                    &self.peers.known_targets,
+                    &self.config.cfg.seed_peers,
+                ) {
+                    self.peers.known_targets.insert(addr);
                 }
             }
         }
@@ -538,48 +664,57 @@ impl NodeState {
     /// `connected_peers == 0` on `TestnetBeta` or `Mainnet`, triggers a fresh non-blocking
     /// discovery refresh at most once every 30s (or re-announces periodically while connected).
     pub(super) fn poll_peer_discovery_refresh(&mut self) {
-        if let Some(rx) = &self.peer_discovery_rx {
+        if let Some(rx) = &self.peers.peer_discovery_rx {
             match rx.try_recv() {
                 Ok(resolved) => {
-                    self.peer_discovery_rx = None;
+                    self.peers.peer_discovery_rx = None;
                     self.absorb_resolved_seeds(&resolved);
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.peer_discovery_rx = None;
+                    self.peers.peer_discovery_rx = None;
                 }
                 Err(mpsc::TryRecvError::Empty) => return,
             }
         }
         if !matches!(
-            self.cfg.network,
+            self.config.cfg.network,
             NetworkProfile::TestnetBeta | NetworkProfile::Mainnet
         ) {
             return;
         }
-        let interval = if peers_heard_within(&self.sessions, PEER_ONLINE_WINDOW) > 0 {
+        let interval = if peers_heard_within(&self.peers.sessions, PEER_ONLINE_WINDOW) > 0 {
             MAINLINE_DHT_REANNOUNCE_INTERVAL
         } else {
             PEER_DISCOVERY_REFRESH_INTERVAL
         };
         if self
+            .peers
             .last_peer_discovery_refresh
             .is_some_and(|t| t.elapsed() < interval)
         {
             return;
         }
-        let specs = operator_peer_specs_for_network(self.cfg.network);
-        let publicly_reachable = self.nat_detector.is_publicly_reachable();
-        let estimated_nodes = self.peers_seen.len().max(self.sessions.len()) as u64;
-        let router_cache_path = Some(self.cfg.data_dir.join(xcr_p2p::DHT_ROUTERS_FILE));
-        self.last_peer_discovery_refresh = Some(Instant::now());
-        self.peer_discovery_rx = Some(spawn_nonblocking_peer_discovery_refresh(
-            self.cfg.network,
-            Some(self.actual_bind.port()),
+        if self
+            .peers
+            .peer_discovery_in_flight
+            .swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        let specs = operator_peer_specs_for_network(self.config.cfg.network);
+        let publicly_reachable = self.peers.nat_detector.is_publicly_reachable();
+        let estimated_nodes = self.peers.peers_seen.len().max(self.peers.sessions.len()) as u64;
+        let router_cache_path = Some(self.config.cfg.data_dir.join(xcr_p2p::DHT_ROUTERS_FILE));
+        self.peers.last_peer_discovery_refresh = Some(Instant::now());
+        self.peers.peer_discovery_rx = Some(spawn_nonblocking_peer_discovery_refresh(
+            self.config.cfg.network,
+            Some(self.peers.actual_bind.port()),
             publicly_reachable,
             estimated_nodes,
             router_cache_path,
             specs,
             PEER_DISCOVERY_WORKER_TIMEOUT,
+            Arc::clone(&self.peers.peer_discovery_in_flight),
         ));
     }
 }
@@ -595,52 +730,52 @@ mod tests {
 
         let mut active: BTreeSet<SocketAddr> = BTreeSet::new();
         let seeds: Vec<SocketAddr> = vec![
-            "203.0.250.99:9730".parse().unwrap(),
+            "203.0.113.99:9730".parse().unwrap(),
             "[2001:db8:abcd:eeee::9]:9730".parse().unwrap(),
         ];
 
-        // 1. `/16` IPv4 bucket (`203.0.0.0/16`), mixing plain IPv4 and `::ffff:` IPv4-mapped IPv6:
-        let v4_same_slash16: [SocketAddr; 5] = [
-            "203.0.1.10:9730".parse().unwrap(),
-            "203.0.42.11:9730".parse().unwrap(),
+        // 1. `/24` IPv4 bucket (`203.0.113.0/24`), mixing plain IPv4 and `::ffff:` IPv4-mapped IPv6:
+        let v4_same_slash24: [SocketAddr; 5] = [
+            "203.0.113.10:9730".parse().unwrap(),
+            "203.0.113.11:9730".parse().unwrap(),
             "[::ffff:203.0.113.12]:9730".parse().unwrap(),
-            "203.0.200.13:9730".parse().unwrap(),
-            "203.0.99.14:9730".parse().unwrap(),
+            "203.0.113.13:9730".parse().unwrap(),
+            "203.0.113.14:9730".parse().unwrap(),
         ];
-        for &peer in &v4_same_slash16[..MAX_PEER_SESSIONS_PER_SUBNET] {
+        for &peer in &v4_same_slash24[..MAX_PEER_SESSIONS_PER_SUBNET] {
             assert!(
                 peer_subnet_admission_allowed(peer, &active, &seeds),
-                "first 4 sessions in 203.0.0.0/16 must be admitted: {peer}"
+                "first 4 sessions in 203.0.113.0/24 must be admitted: {peer}"
             );
             active.insert(xcr_p2p::canonical_peer_addr(peer));
         }
-        // 5th session in the same `/16` is refused both as IPv4 and as `::ffff:` IPv4-mapped IPv6:
+        // 5th session in the same `/24` is refused both as IPv4 and as `::ffff:` IPv4-mapped IPv6:
         assert!(!peer_subnet_admission_allowed(
-            v4_same_slash16[4],
+            v4_same_slash24[4],
             &active,
             &seeds
         ));
         assert!(!peer_subnet_admission_allowed(
-            "[::ffff:203.0.77.88]:9730".parse().unwrap(),
+            "[::ffff:203.0.113.88]:9730".parse().unwrap(),
             &active,
             &seeds,
         ));
-        // Re-admitting an already active canonical peer in the saturated `/16` stays allowed:
+        // Re-admitting an already active canonical peer in the saturated `/24` stays allowed:
         assert!(peer_subnet_admission_allowed(
             "203.0.113.12:9730".parse().unwrap(),
             &active,
             &seeds,
         ));
-        // An explicit seed inside the saturated `203.0.0.0/16` bucket is exempt (both v4 and ::ffff:):
+        // An explicit seed inside the saturated `203.0.113.0/24` bucket is exempt (both v4 and ::ffff:):
         assert!(peer_subnet_admission_allowed(seeds[0], &active, &seeds));
         assert!(peer_subnet_admission_allowed(
-            "[::ffff:203.0.250.99]:9730".parse().unwrap(),
+            "[::ffff:203.0.113.99]:9730".parse().unwrap(),
             &active,
             &seeds,
         ));
-        // A different `/16` (`203.1.0.0/16`) is unaffected:
+        // A different `/24` (`203.0.114.0/24`) is unaffected:
         assert!(peer_subnet_admission_allowed(
-            "203.1.0.1:9730".parse().unwrap(),
+            "203.0.114.1:9730".parse().unwrap(),
             &active,
             &seeds,
         ));
@@ -786,7 +921,7 @@ mod tests {
 
         // Feed untrusted DHT/LAN-discovered endpoints across the same `/16` and `/32`, plus own bind.
         let dht_peers: Vec<SocketAddr> = vec![
-            node.actual_bind,
+            node.peers.actual_bind,
             "203.0.1.10:9730".parse().unwrap(),
             "203.0.2.11:9730".parse().unwrap(),
             "203.0.3.12:9730".parse().unwrap(),
@@ -797,21 +932,29 @@ mod tests {
         node.absorb_resolved_seeds(&dht_peers);
 
         // C-1 invariant: `cfg.seed_peers` stays strictly immutable.
-        assert_eq!(node.cfg.seed_peers, vec![configured_seed]);
+        assert_eq!(node.config.cfg.seed_peers, vec![configured_seed]);
         // Own bind is never admitted.
-        assert!(!node.discovered_candidates.contains(&node.actual_bind));
+        assert!(
+            !node
+                .peers
+                .discovered_candidates
+                .contains(&node.peers.actual_bind)
+        );
         // Only 2 peers per `/16` and 2 per `/32` enter `discovered_candidates` (IPv4-only socket
         // skips IPv6 candidates via `can_dial`).
         assert!(
-            node.discovered_candidates
+            node.peers
+                .discovered_candidates
                 .contains(&"203.0.1.10:9730".parse().unwrap())
         );
         assert!(
-            node.discovered_candidates
+            node.peers
+                .discovered_candidates
                 .contains(&"203.0.2.11:9730".parse().unwrap())
         );
         assert!(
             !node
+                .peers
                 .discovered_candidates
                 .contains(&"203.0.3.12:9730".parse().unwrap())
         );

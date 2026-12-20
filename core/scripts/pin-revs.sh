@@ -44,6 +44,21 @@ EOF
     done
 fi
 
+# Updates an existing `rev`/`tag`/`branch` attribute inside any inline table matching `url_re`,
+# OR inserts `, rev = "<sha>"` when the inline table carries `git = "<url>"` without a `rev =`.
+pin_manifest_url() { # manifest url_re sha
+    manifest="$1"
+    url_re="$2"
+    sha="$3"
+    [ -n "$sha" ] || return 0
+    sed -i.bak -E \
+        -e "s|(\{[^{}]*git = \"https://github\.com/xcr-org/${url_re}\.git\"[^{}]*)(rev|tag|branch) = \"[^\"]+\"|\1rev = \"${sha}\"|g" \
+        -e "s|(\{[^{}]*)(rev|tag|branch) = \"[^\"]+\"([^{}]*git = \"https://github\.com/xcr-org/${url_re}\.git\"[^{}]*\})|\1rev = \"${sha}\"\3|g" \
+        -e "/git = \"https:\/\/github\.com\/xcr-org\/${url_re}\.git\"/{ /rev = \"/! s|(git = \"https://github\.com/xcr-org/${url_re}\.git\")|\1, rev = \"${sha}\"|g; }" \
+        "$manifest"
+    rm -f "$manifest.bak"
+}
+
 for repo in xcr-core xcr-gateway xcr-operator-keys xcr-keys xcr-console xcr-client-shared xcr-ui xcr-desktop xcr-mobile xcr-web-wallet xcr-explorer xcr-tui xcr-tui-windows xcr-tui-linux; do
     repo_dir="$PARENT_ROOT/$repo"
     [ -d "$repo_dir" ] || continue
@@ -51,11 +66,10 @@ for repo in xcr-core xcr-gateway xcr-operator-keys xcr-keys xcr-console xcr-clie
         [ -e "$sub" ] || continue
         find "$sub" -maxdepth 3 -name Cargo.toml 2>/dev/null
     done | sort -u | while IFS= read -r manifest; do
-        [ -n "$PROTO_SHA" ] && sed -i.bak -E "s|(git = \"https://github.com/xcr-org/xcr-(protocol|immutable)\.git\", )(tag|rev) = \"[^\"]+\"|\1rev = \"$PROTO_SHA\"|g" "$manifest"
-        [ -n "$CORE_SHA" ] && sed -i.bak -E "s|(git = \"https://github.com/xcr-org/xcr-core\.git\", )(tag|rev) = \"[^\"]+\"|\1rev = \"$CORE_SHA\"|g" "$manifest"
-        [ -n "$SHARED_SHA" ] && sed -i.bak -E "s|(git = \"https://github.com/xcr-org/xcr-(client-shared|ui)\.git\", )(tag|rev) = \"[^\"]+\"|\1rev = \"$SHARED_SHA\"|g" "$manifest"
-        [ -n "$KEYS_SHA" ] && sed -i.bak -E "s|(git = \"https://github.com/xcr-org/xcr-(operator-keys|keys)\.git\", )(tag|rev) = \"[^\"]+\"|\1rev = \"$KEYS_SHA\"|g" "$manifest"
-        [ -n "$CONSOLE_SHA" ] && sed -i.bak -E "s|(git = \"https://github.com/xcr-org/xcr-console\.git\", )(tag|rev) = \"[^\"]+\"|\1rev = \"$CONSOLE_SHA\"|g" "$manifest"
-        rm -f "$manifest.bak"
+        pin_manifest_url "$manifest" "xcr-(protocol|immutable)" "$PROTO_SHA"
+        pin_manifest_url "$manifest" "xcr-core" "$CORE_SHA"
+        pin_manifest_url "$manifest" "xcr-(client-shared|ui)" "$SHARED_SHA"
+        pin_manifest_url "$manifest" "xcr-(operator-keys|keys)" "$KEYS_SHA"
+        pin_manifest_url "$manifest" "xcr-console" "$CONSOLE_SHA"
     done
 done

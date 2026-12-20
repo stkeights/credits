@@ -530,6 +530,56 @@ impl CliWalletSession {
     }
 }
 
+/// Refuses legacy clock-seeded or seed-leaking wallets on Mainnet (`17 H-04`), returning the
+/// single-unlock [`UnlockedWalletHandle`] so callers never run Argon2id twice.
+///
+/// On non-Mainnet profiles (`TestnetBeta`, `LocalDevnet`), returns the unlocked handle without
+/// refusing legacy seeds.
+pub(crate) fn unlock_checked_wallet_for_network(
+    network: NetworkProfile,
+    wallet: &WalletFile,
+) -> Result<UnlockedWalletHandle, String> {
+    let session = CliWalletSession::new(wallet.clone());
+    let handle = session
+        .unlock()
+        .map_err(|e| format!("couldn't open {}: {e}", wallet.display()))?;
+    if network == NetworkProfile::Mainnet && (!handle.is_current_seed() || handle.file_leaks_seed())
+    {
+        return Err(format!(
+            "{} was created by an earlier build whose seed or salt may be unsafe on Mainnet; migrate first with `xcr-cli move-wallet --wallet {} --new-wallet <NEW_PATH>`",
+            wallet.display(),
+            wallet.display()
+        ));
+    }
+    Ok(handle)
+}
+
+/// Unlocks `wallet` via [`CliWalletSession`] (single Argon2id derivation, arming recipient-shield
+/// and silent-SOS hooks) and refuses legacy/leaking seeds on the active network if it is Mainnet
+/// (`17 H-04`).
+pub(crate) fn unlock_checked_wallet(wallet: &WalletFile) -> Result<UnlockedWalletHandle, String> {
+    unlock_checked_wallet_for_network(xcr_cli::cli_network(), wallet)
+}
+
+/// Enforces the Mainnet current-seed guard for early-dispatched commands whose downstream wallet
+/// helpers accept `&WalletFile` (`swap-maker`, `export-watch-key`, `pool-pay-clean`, etc.,
+/// `17 H-04`).
+pub(crate) fn enforce_mainnet_seed_check_for_network(
+    network: NetworkProfile,
+    wallet: &WalletFile,
+) -> Result<(), String> {
+    if network != NetworkProfile::Mainnet || !wallet.path().exists() {
+        return Ok(());
+    }
+    let _ = unlock_checked_wallet_for_network(network, wallet)?;
+    Ok(())
+}
+
+/// Enforces the Mainnet current-seed guard for the active CLI network (`17 H-04`).
+pub(crate) fn enforce_mainnet_current_seed(wallet: &WalletFile) -> Result<(), String> {
+    enforce_mainnet_seed_check_for_network(xcr_cli::cli_network(), wallet)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -672,6 +722,43 @@ mod tests {
         }
         assert_eq!(session.unlock_count(), 1);
         assert_eq!(prompt_calls.load(Ordering::SeqCst), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enforce_mainnet_seed_check_rejects_legacy_weak_seed_and_allows_devnet() {
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_cli_weak_seed_guard_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        xcr_secrets::create_owner_only_dir(&dir).unwrap();
+        let wallet_path = dir.join("legacy.wallet");
+        // Write a raw unmarked 32-byte seed (`!is_current_seed`).
+        let legacy_seed = [0x42u8; 32];
+        assert!(!xcr_sdk::is_current_seed(&legacy_seed));
+        let wf = WalletFile::new(&wallet_path);
+        xcr_cli::save_wallet_seed(&wf, &legacy_seed).unwrap();
+
+        let mainnet_err =
+            enforce_mainnet_seed_check_for_network(NetworkProfile::Mainnet, &wf).unwrap_err();
+        assert!(
+            mainnet_err.contains("move-wallet"),
+            "Mainnet must refuse legacy unmarked seed with move-wallet hint: {mainnet_err}"
+        );
+        enforce_mainnet_seed_check_for_network(NetworkProfile::LocalDevnet, &wf)
+            .expect("LocalDevnet allows legacy seed for testing");
+
+        // A current CSPRNG-marked seed passes on Mainnet.
+        let good_path = dir.join("current.wallet");
+        let good_wf =
+            WalletFile::with_passphrase(&good_path, ZeroizingPassphrase::from("strong-pass-123"));
+        let good_seed = xcr_sdk::new_master_seed();
+        xcr_cli::save_wallet_seed(&good_wf, &good_seed).unwrap();
+        enforce_mainnet_seed_check_for_network(NetworkProfile::Mainnet, &good_wf)
+            .expect("Mainnet accepts current encrypted CSPRNG seed");
 
         let _ = fs::remove_dir_all(&dir);
     }

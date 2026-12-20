@@ -34,18 +34,20 @@
 
 //! The UDP endpoint: socket, receive thread, peer table and the send and receive paths.
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::{SocketAddr, UdpSocket};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use std::{io, thread};
 
+use crate::handshake::HANDSHAKE_V4_TAG_INIT;
 use crate::kademlia_table::{SubnetBucket, subnet_bucket};
 use crate::transport::fragments::{
     FRAG_AUTH_MAGIC, FRAG_MAGIC, FragmentCookies, FragmentHeader, MAX_DATAGRAM_BYTES,
     REASSEMBLY_TIMEOUT, Reassembler, ReassemblyTier, canonical_peer_addr, fragment_message_id,
-    send_packet, send_packet_authenticated, send_to_peer, verify_authenticated_fragment,
+    send_packet_authenticated_with_id, send_packet_with_id, send_to_peer,
+    verify_authenticated_fragment,
 };
 use crate::transport::retry_cookie::{
     PREAUTH_RETRY_COOKIE_CHALLENGE_SLACK, PREAUTH_RPC_RESPONSE_AMPLIFICATION, PreauthByteCount,
@@ -55,13 +57,203 @@ use crate::transport::retry_cookie::{
 use crate::transport::session::PeerSession;
 use crate::transport::xq02_header::{Xq02Header, write_quic_header};
 use crate::transport::{
-    COOKIE_ROTATION_WINDOW, HEADER_LEN, MAX_PREAUTH_COOKIES, MAX_TRACKED_PEERS,
+    COOKIE_ROTATION_WINDOW, HEADER_LEN, MAX_PREAUTH_COOKIES, MAX_TRACKED_PEERS, QUIC_UDP_MAGIC,
 };
 use crate::{ChannelTag, WireFrame};
+use xcr_primitives::Hash32;
 use xcr_wire_protocol::transport_frame::{
-    datagrams_on_wire, derive_xqf3_directional_keys, derive_xqf3_key, packet_channel,
-    xq02_packet_len,
+    FLAG_DATAGRAM_1RTT, compute_frag_mac, datagrams_on_wire, derive_xqf3_directional_keys,
+    derive_xqf3_key, packet_channel, xq02_packet_len,
 };
+
+/// V3 `P2pHandshakePacket::Init` wire tag (`8`) carrying an 8-byte return-routability cookie.
+const HANDSHAKE_V3_TAG_INIT: u8 = 8;
+
+/// Computes the 64-bit keyed session authentication tag placed into `XQ02.connection_id` for
+/// established peer session traffic (`C-C09`). Uses `count = 0` in `compute_frag_mac` so its
+/// input domain is strictly disjoint from all valid `XQF3` fragments (`count >= 1`).
+#[inline]
+pub(crate) fn compute_session_xq02_cid(
+    frag_key: &[u8; 32],
+    packet_number: u64,
+    frame_bytes: &[u8],
+) -> u64 {
+    let mac = compute_frag_mac(frag_key, packet_number, 0, 0, frame_bytes);
+    u64::from_le_bytes(mac[..8].try_into().expect("8-byte MAC prefix"))
+}
+
+#[derive(Clone)]
+struct PeerAeadRxAuth {
+    session_id: [u8; 32],
+    rx_key: [u8; 32],
+}
+
+impl Drop for PeerAeadRxAuth {
+    fn drop(&mut self) {
+        xcr_crypto::zeroize_bytes(&mut self.session_id);
+        xcr_crypto::zeroize_bytes(&mut self.rx_key);
+    }
+}
+
+#[derive(Clone)]
+struct PeerReceiveAuth {
+    priority: ReceivePriority,
+    established: bool,
+    frag_rx_key: Option<[u8; 32]>,
+    expected_connection_id: Option<u64>,
+    aead_rx_auth: Option<PeerAeadRxAuth>,
+}
+
+impl Drop for PeerReceiveAuth {
+    fn drop(&mut self) {
+        if let Some(ref mut key) = self.frag_rx_key {
+            xcr_crypto::zeroize_bytes(key);
+        }
+    }
+}
+
+/// Verifies a single-datagram `XQ02` `P2pEncryptedMesh` ChaCha20-Poly1305 AEAD tag without
+/// mutating session replay state (`C-C09`).
+fn verify_xq02_aead_payload(datagram: &[u8], aead: &PeerAeadRxAuth) -> bool {
+    let Some(pkt) = Xq02Header::decode(datagram) else {
+        return false;
+    };
+    if pkt.frame.channel != ChannelTag::P2pEncryptedMesh {
+        return false;
+    }
+    let payload = &pkt.frame.payload;
+    if payload.len() < 24 || payload.len() > MAX_DATAGRAM_BYTES {
+        return false;
+    }
+    let Ok(nonce_bytes) = <[u8; 8]>::try_from(&payload[0..8]) else {
+        return false;
+    };
+    let nonce_u64 = u64::from_le_bytes(nonce_bytes);
+    if nonce_u64 == 0 {
+        return false;
+    }
+    let ct_end = payload.len() - 16;
+    let Ok(tag) = <[u8; 16]>::try_from(&payload[ct_end..]) else {
+        return false;
+    };
+    let mut nonce_12 = [0u8; 12];
+    nonce_12[4..].copy_from_slice(&nonce_bytes);
+    let mut scratch = xcr_secrets::ZeroizingBytes::from(&payload[8..ct_end]);
+    xcr_crypto::chacha20poly1305::open_in_place(
+        &aead.rx_key,
+        &nonce_12,
+        &aead.session_id,
+        scratch.as_mut_slice(),
+        &tag,
+    )
+}
+
+/// Extracts the 8-byte return-routability cookie from a V3 (`tag = 8`) or V4 (`tag = 16`)
+/// `P2pHandshake` `Init` packet, if present.
+fn extract_handshake_init_cookie(datagram: &[u8]) -> Option<[u8; 8]> {
+    let pkt = Xq02Header::decode(datagram)?;
+    if pkt.frame.channel != ChannelTag::P2pHandshake {
+        return None;
+    }
+    let payload = &pkt.frame.payload;
+    let &tag = payload.first()?;
+    if (tag == HANDSHAKE_V3_TAG_INIT || tag == HANDSHAKE_V4_TAG_INIT) && payload.len() > 9 {
+        payload[1..9].try_into().ok()
+    } else {
+        None
+    }
+}
+
+/// Cryptographically authenticates an inbound UDP datagram before allowing promotion into
+/// `ReceivePriority::Committee` or `ReceivePriority::Established` (`C-C09`).
+///
+/// Unauthenticated UDP packets (including source-IP-spoofed datagrams claiming a committee
+/// validator's address) NEVER enter `ReceivePriority::Committee` or `ReceivePriority::Established`
+/// and are routed strictly to `ReceivePriority::Unauthenticated`.
+fn classify_inbound_datagram(
+    datagram: &[u8],
+    src: SocketAddr,
+    peer_auth: &HashMap<SocketAddr, PeerReceiveAuth>,
+    cookie_guard: &StatelessCookieGuard,
+) -> ReceivePriority {
+    let Some(auth) = peer_auth.get(&src) else {
+        return ReceivePriority::Unauthenticated;
+    };
+    if auth.priority == ReceivePriority::Unauthenticated {
+        return ReceivePriority::Unauthenticated;
+    }
+
+    // 1. Authenticated `XQF3` session fragments: require valid 16-byte MAC under `frag_rx_key`.
+    if datagram.starts_with(&FRAG_AUTH_MAGIC) {
+        if auth.established
+            && let Some(rx_key) = auth.frag_rx_key
+            && verify_authenticated_fragment(datagram, &rx_key)
+        {
+            return auth.priority;
+        }
+        return ReceivePriority::Unauthenticated;
+    }
+
+    // 2. Cookie-bearing `XQF2` fragments: require a valid stateless return-routability cookie.
+    if datagram.starts_with(&FRAG_MAGIC) {
+        if let Some(header) = FragmentHeader::parse(datagram)
+            && cookie_guard.verify_cookie(src, &header.cookies.echo)
+        {
+            return auth.priority;
+        }
+        return ReceivePriority::Unauthenticated;
+    }
+
+    // 3. `XQR1` cookie replies: require our own echoed stateless cookie.
+    if let Some((echo, _)) = decode_cookie_reply(datagram) {
+        if cookie_guard.verify_cookie(src, &echo) {
+            return auth.priority;
+        }
+        return ReceivePriority::Unauthenticated;
+    }
+
+    // 4. Single-datagram `XQ02` packets: require either (a) keyed session `connection_id` MAC
+    //    under `frag_rx_key`, (b) ChaCha20-Poly1305 AEAD verification under `aead_rx_auth`, or
+    //    (c) a valid stateless cookie inside `P2pHandshake` `Init`.
+    if datagram.len() >= HEADER_LEN
+        && datagram[0..4] == QUIC_UDP_MAGIC
+        && datagram[4] == FLAG_DATAGRAM_1RTT
+    {
+        let Ok(cid_bytes) = <[u8; 8]>::try_from(&datagram[5..13]) else {
+            return ReceivePriority::Unauthenticated;
+        };
+        let Ok(pkt_num_bytes) = <[u8; 8]>::try_from(&datagram[13..21]) else {
+            return ReceivePriority::Unauthenticated;
+        };
+        let cid = u64::from_le_bytes(cid_bytes);
+        let pkt_num = u64::from_le_bytes(pkt_num_bytes);
+        let frame_bytes = &datagram[HEADER_LEN..];
+
+        if auth.established {
+            if let Some(rx_key) = auth.frag_rx_key {
+                let expected_cid = compute_session_xq02_cid(&rx_key, pkt_num, frame_bytes);
+                if xcr_crypto::ct_eq_slice(&cid_bytes, &expected_cid.to_le_bytes()) {
+                    return auth.priority;
+                }
+            }
+            if let Some(ref aead) = auth.aead_rx_auth
+                && auth.expected_connection_id.is_none_or(|exp| exp == cid)
+                && verify_xq02_aead_payload(datagram, aead)
+            {
+                return auth.priority;
+            }
+        }
+
+        if packet_channel(datagram) == Some(ChannelTag::P2pHandshake)
+            && let Some(cookie) = extract_handshake_init_cookie(datagram)
+            && cookie_guard.verify_cookie(src, &cookie)
+        {
+            return auth.priority;
+        }
+    }
+
+    ReceivePriority::Unauthenticated
+}
 
 /// UDP endpoint sending and receiving 1-RTT datagrams, fragmented when they don't fit one.
 pub struct DatagramEndpoint {
@@ -71,16 +263,20 @@ pub struct DatagramEndpoint {
     pub(super) peers: HashMap<SocketAddr, PeerSession>,
     tx_buf: Vec<u8>,
     rx_buf: Vec<u8>,
-    next_fragment_id: u64,
+    /// Per-peer outbound `XQF2` fragment message IDs (`10 F-02`), bounded to [`MAX_TRACKED_PEERS`]
+    /// so broadcasting to >128 peers never wraps any peer's fragment ID sequence.
+    per_peer_xqf2_ids: BTreeMap<SocketAddr, u64>,
+    per_peer_xqf2_order: VecDeque<SocketAddr>,
     pub(crate) reassembler: Reassembler,
-    pub(super) cookie_guard: StatelessCookieGuard,
-    /// Bytes received and sent per address until that address finishes the handshake.
-    /// Evicted with the peer slot, and dropped when the handshake completes. Not handshake state.
-    preauth_bytes: HashMap<SocketAddr, PreauthBytes>,
+    pub(super) cookie_guard: Arc<StatelessCookieGuard>,
+    /// Bytes received and sent per canonical IP until that IP finishes a handshake (`10 F-03`).
+    /// Keyed by canonical [`IpAddr`] so UDP source-port spraying from one host cannot bypass
+    /// amplification budgets or evict honest hosts.
+    preauth_bytes: HashMap<IpAddr, PreauthBytes>,
     /// Non-loopback RPC callers that have proven return-routability by echoing a valid cookie
-    /// within [`COOKIE_ROTATION_WINDOW`], tracked outside `self.peers` so RPC clients never
-    /// allocate P2P peer slots (`H-2`, `M-1`).
-    verified_rpc_cookies: HashMap<SocketAddr, Instant>,
+    /// within [`COOKIE_ROTATION_WINDOW`], keyed by canonical [`IpAddr`] outside `self.peers`
+    /// (`H-2`, `M-1`, `10 F-03`).
+    verified_rpc_cookies: HashMap<IpAddr, Instant>,
     /// Fixed-cap LRU cache (`<= MAX_PREAUTH_COOKIES = 2,048`) strictly isolated for OUTBOUND
     /// handshakes/dials initiated by this node (`[S3-07]`). Inbound SYN/cookie floods NEVER
     /// allocate into or evict entries from this cache.
@@ -89,9 +285,9 @@ pub struct DatagramEndpoint {
     /// IPv4 or `/56` IPv6) strictly isolated for INBOUND unauthenticated cookie exchanges
     /// (`[S3-07]`, `[S3-12]`).
     pub(super) inbound_preauth_cookies: PreauthCookieCache,
-    /// Shared peer priority registry read by the background receive thread to route incoming UDP
-    /// datagrams directly into `Committee > Established > Unauthenticated` queues (`[S3-14]`).
-    peer_priorities: Arc<RwLock<HashMap<SocketAddr, ReceivePriority>>>,
+    /// Shared peer cryptographic authentication registry read by the background receive thread
+    /// before promoting any inbound datagram into `Committee` or `Established` (`[S3-14]`, `C-C09`).
+    peer_receive_auth: Arc<RwLock<HashMap<SocketAddr, PeerReceiveAuth>>>,
     /// Monotonic packet sequence counter for unauthenticated sends (avoids inserting into
     /// `self.peers` before authentication, `M-1`).
     next_unauth_seq: u64,
@@ -103,7 +299,7 @@ pub struct DatagramEndpoint {
 
 pub(crate) struct StashedPacket {
     pub(super) peer: SocketAddr,
-    pub(super) packet: Vec<u8>,
+    pub(super) packet: xcr_secrets::ZeroizingBytes,
     pub(super) sent: Instant,
 }
 
@@ -122,26 +318,39 @@ struct PreauthCookieEntry {
 }
 
 /// Maximum inbound unauthenticated cookie cache entries admitted from any single non-loopback
+/// canonical IP address across all UDP source ports (`10 F-03`).
+pub const MAX_INBOUND_COOKIES_PER_IP: usize = 2;
+
+/// Maximum inbound unauthenticated cookie cache entries admitted from any single non-loopback
 /// `/24` IPv4 or `/56` IPv6 subnet (`[S3-07]`, `[S3-12]`).
 pub const MAX_INBOUND_COOKIES_PER_SUBNET: usize = 4;
 
+/// Maximum pre-authentication byte-accounting entries retained from any single non-loopback
+/// `/24` IPv4 or `/56` IPv6 subnet (`10 F-03`).
+const MAX_PREAUTH_BYTES_PER_SUBNET: usize = 16;
+
 /// O(1) amortized fixed-capacity LRU cache for unauthenticated return-routability cookies, with
-/// optional per-subnet (`/24` IPv4 / `/56` IPv6) fairness cap for inbound traffic (`C-5`, `[S3-07]`).
+/// optional per-canonical-IP (`10 F-03`) and per-subnet (`/24` IPv4 / `/56` IPv6) fairness caps
+/// for inbound traffic (`C-5`, `[S3-07]`).
 pub(super) struct PreauthCookieCache {
     entries: HashMap<SocketAddr, PreauthCookieEntry>,
     order: VecDeque<(SocketAddr, u64)>,
+    per_ip: HashMap<IpAddr, VecDeque<(SocketAddr, u64)>>,
     per_subnet: HashMap<SubnetBucket, VecDeque<(SocketAddr, u64)>>,
+    per_ip_cap: Option<usize>,
     per_subnet_cap: Option<usize>,
     next_gen: u64,
     cap: usize,
 }
 
 impl PreauthCookieCache {
-    fn new(cap: usize, per_subnet_cap: Option<usize>) -> Self {
+    fn new(cap: usize, per_ip_cap: Option<usize>, per_subnet_cap: Option<usize>) -> Self {
         Self {
             entries: HashMap::new(),
             order: VecDeque::new(),
+            per_ip: HashMap::new(),
             per_subnet: HashMap::new(),
+            per_ip_cap,
             per_subnet_cap,
             next_gen: 0,
             cap: cap.max(1),
@@ -161,22 +370,25 @@ impl PreauthCookieCache {
         self.next_gen
     }
 
-    fn remove_from_subnet_index(&mut self, addr: SocketAddr) {
+    fn remove_from_indices(&mut self, addr: SocketAddr) {
         let sb = subnet_bucket(&addr.ip());
-        if sb != SubnetBucket::Loopback
-            && let Some(q) = self.per_subnet.get_mut(&sb)
-        {
-            q.retain(|&(a, _)| a != addr);
-            if q.is_empty() {
-                self.per_subnet.remove(&sb);
+        if sb != SubnetBucket::Loopback {
+            if let Some(q) = self.per_ip.get_mut(&addr.ip()) {
+                q.retain(|&(a, _)| a != addr);
+                if q.is_empty() {
+                    self.per_ip.remove(&addr.ip());
+                }
+            }
+            if let Some(q) = self.per_subnet.get_mut(&sb) {
+                q.retain(|&(a, _)| a != addr);
+                if q.is_empty() {
+                    self.per_subnet.remove(&sb);
+                }
             }
         }
     }
 
-    fn enforce_subnet_cap(&mut self, peer: SocketAddr) {
-        let Some(sub_cap) = self.per_subnet_cap else {
-            return;
-        };
+    fn enforce_caps(&mut self, peer: SocketAddr) {
         if self.entries.contains_key(&peer) {
             return;
         }
@@ -184,39 +396,73 @@ impl PreauthCookieCache {
         if sb == SubnetBucket::Loopback {
             return;
         }
-        let Some(q) = self.per_subnet.get_mut(&sb) else {
-            return;
-        };
-        // Prune stale tombstones from head first, then count live entries in this subnet.
-        q.retain(|&(a, seq)| self.entries.get(&a).is_some_and(|e| e.generation == seq));
-        while q.len() >= sub_cap {
-            let Some((victim, seq)) = q.pop_front() else {
-                break;
-            };
-            if self
-                .entries
-                .get(&victim)
-                .is_some_and(|e| e.generation == seq)
-            {
-                self.entries.remove(&victim);
+        if let Some(ip_cap) = self.per_ip_cap {
+            let mut evicted = Vec::new();
+            if let Some(q) = self.per_ip.get_mut(&peer.ip()) {
+                q.retain(|&(a, seq)| self.entries.get(&a).is_some_and(|e| e.generation == seq));
+                while q.len() >= ip_cap {
+                    let Some((victim, seq)) = q.pop_front() else {
+                        break;
+                    };
+                    if self
+                        .entries
+                        .get(&victim)
+                        .is_some_and(|e| e.generation == seq)
+                    {
+                        self.entries.remove(&victim);
+                        evicted.push(victim);
+                    }
+                }
+                if q.is_empty() {
+                    self.per_ip.remove(&peer.ip());
+                }
+            }
+            for victim in evicted {
+                self.remove_from_indices(victim);
             }
         }
-        if q.is_empty() {
-            self.per_subnet.remove(&sb);
+        if let Some(sub_cap) = self.per_subnet_cap {
+            let mut evicted = Vec::new();
+            if let Some(q) = self.per_subnet.get_mut(&sb) {
+                q.retain(|&(a, seq)| self.entries.get(&a).is_some_and(|e| e.generation == seq));
+                while q.len() >= sub_cap {
+                    let Some((victim, seq)) = q.pop_front() else {
+                        break;
+                    };
+                    if self
+                        .entries
+                        .get(&victim)
+                        .is_some_and(|e| e.generation == seq)
+                    {
+                        self.entries.remove(&victim);
+                        evicted.push(victim);
+                    }
+                }
+                if q.is_empty() {
+                    self.per_subnet.remove(&sb);
+                }
+            }
+            for victim in evicted {
+                self.remove_from_indices(victim);
+            }
         }
     }
 
-    fn record_subnet(&mut self, peer: SocketAddr, seq: u64) {
-        if self.per_subnet_cap.is_none() {
-            return;
-        }
+    fn record_caps(&mut self, peer: SocketAddr, seq: u64) {
         let sb = subnet_bucket(&peer.ip());
         if sb == SubnetBucket::Loopback {
             return;
         }
-        let q = self.per_subnet.entry(sb).or_default();
-        q.retain(|&(a, _)| a != peer);
-        q.push_back((peer, seq));
+        if self.per_ip_cap.is_some() {
+            let q = self.per_ip.entry(peer.ip()).or_default();
+            q.retain(|&(a, _)| a != peer);
+            q.push_back((peer, seq));
+        }
+        if self.per_subnet_cap.is_some() {
+            let q = self.per_subnet.entry(sb).or_default();
+            q.retain(|&(a, _)| a != peer);
+            q.push_back((peer, seq));
+        }
     }
 
     fn evict_if_full(&mut self) {
@@ -224,7 +470,7 @@ impl PreauthCookieCache {
             let Some((addr, seq)) = self.order.pop_front() else {
                 if let Some(&k) = self.entries.keys().next() {
                     self.entries.remove(&k);
-                    self.remove_from_subnet_index(k);
+                    self.remove_from_indices(k);
                 } else {
                     break;
                 }
@@ -232,7 +478,7 @@ impl PreauthCookieCache {
             };
             if self.entries.get(&addr).is_some_and(|e| e.generation == seq) {
                 self.entries.remove(&addr);
-                self.remove_from_subnet_index(addr);
+                self.remove_from_indices(addr);
             }
         }
         if self.order.len() > self.cap.saturating_mul(4) {
@@ -249,7 +495,7 @@ impl PreauthCookieCache {
     fn remove(&mut self, peer: &SocketAddr) -> Option<PreauthCookieEntry> {
         let removed = self.entries.remove(peer);
         if removed.is_some() {
-            self.remove_from_subnet_index(*peer);
+            self.remove_from_indices(*peer);
         }
         removed
     }
@@ -272,7 +518,7 @@ impl PreauthCookieCache {
     }
 
     fn set_send_cookie(&mut self, peer: SocketAddr, cookie: [u8; 8], now: Instant) {
-        self.enforce_subnet_cap(peer);
+        self.enforce_caps(peer);
         let seq = self.bump_gen();
         if let Some(entry) = self.entries.get_mut(&peer) {
             entry.send_cookie = Some((cookie, now));
@@ -288,7 +534,7 @@ impl PreauthCookieCache {
             );
         }
         self.order.push_back((peer, seq));
-        self.record_subnet(peer, seq);
+        self.record_caps(peer, seq);
         self.evict_if_full();
     }
 
@@ -300,7 +546,7 @@ impl PreauthCookieCache {
         {
             return false;
         }
-        self.enforce_subnet_cap(peer);
+        self.enforce_caps(peer);
         let seq = self.bump_gen();
         if let Some(entry) = self.entries.get_mut(&peer) {
             entry.cookie_requested = Some(now);
@@ -316,7 +562,7 @@ impl PreauthCookieCache {
             );
         }
         self.order.push_back((peer, seq));
-        self.record_subnet(peer, seq);
+        self.record_caps(peer, seq);
         self.evict_if_full();
         true
     }
@@ -360,8 +606,22 @@ pub struct ReceiveQueueStats {
     pub dropped_unauthenticated: u64,
 }
 
+/// Maximum queued datagrams buffered for any single committee peer inside the `4,096`-slot
+/// `Committee` receive queue (`C-C09`), preventing one misbehaving peer from filling the queue.
+pub const MAX_COMMITTEE_QUEUED_PER_PEER: usize = 512;
+
+/// Maximum Phase-1 `Committee` datagrams drained per [`DatagramEndpoint::drain_pending_packets`]
+/// tick (`C-C09`), preventing a flood from livelocking the main node event loop.
+pub const MAX_PHASE1_PACKETS_PER_TICK: usize = 256;
+
+/// Maximum Phase-1 `Committee` datagrams drained from any single peer per tick (`C-C09`),
+/// enforcing per-peer fairness across active committee peers.
+pub const MAX_PHASE1_PER_PEER_PER_TICK: usize = 128;
+
 struct PriorityQueueInner {
-    committee: VecDeque<(Vec<u8>, SocketAddr)>,
+    committee: HashMap<SocketAddr, VecDeque<Vec<u8>>>,
+    committee_rr: VecDeque<SocketAddr>,
+    committee_total: usize,
     established: VecDeque<(Vec<u8>, SocketAddr)>,
     unauthenticated: VecDeque<(Vec<u8>, SocketAddr)>,
     closed: bool,
@@ -385,7 +645,9 @@ impl PriorityReceiveQueue {
     fn new() -> Self {
         Self {
             inner: Mutex::new(PriorityQueueInner {
-                committee: VecDeque::new(),
+                committee: HashMap::new(),
+                committee_rr: VecDeque::new(),
+                committee_total: 0,
                 established: VecDeque::new(),
                 unauthenticated: VecDeque::new(),
                 closed: false,
@@ -408,13 +670,20 @@ impl PriorityReceiveQueue {
         if guard.closed {
             return false;
         }
-        let was_empty = guard.committee.is_empty()
+        let was_empty = guard.committee_total == 0
             && guard.established.is_empty()
             && guard.unauthenticated.is_empty();
         let pushed = match priority {
             ReceivePriority::Committee => {
-                if guard.committee.len() < COMMITTEE_RECEIVE_QUEUE_DATAGRAMS {
-                    guard.committee.push_back((datagram, src));
+                let peer_len = guard.committee.get(&src).map_or(0, VecDeque::len);
+                if guard.committee_total < COMMITTEE_RECEIVE_QUEUE_DATAGRAMS
+                    && peer_len < MAX_COMMITTEE_QUEUED_PER_PEER
+                {
+                    if !guard.committee.contains_key(&src) {
+                        guard.committee_rr.push_back(src);
+                    }
+                    guard.committee.entry(src).or_default().push_back(datagram);
+                    guard.committee_total += 1;
                     true
                 } else {
                     self.dropped_committee.fetch_add(1, Ordering::Relaxed);
@@ -449,21 +718,72 @@ impl PriorityReceiveQueue {
         pushed
     }
 
+    fn pop_committee_fair_locked(guard: &mut PriorityQueueInner) -> Option<(Vec<u8>, SocketAddr)> {
+        while let Some(peer) = guard.committee_rr.pop_front() {
+            if let Some(q) = guard.committee.get_mut(&peer)
+                && let Some(datagram) = q.pop_front()
+            {
+                guard.committee_total = guard.committee_total.saturating_sub(1);
+                if q.is_empty() {
+                    guard.committee.remove(&peer);
+                } else {
+                    guard.committee_rr.push_back(peer);
+                }
+                return Some((datagram, peer));
+            }
+            guard.committee.remove(&peer);
+        }
+        None
+    }
+
     fn pop_highest_locked(guard: &mut PriorityQueueInner) -> Option<(Vec<u8>, SocketAddr)> {
-        guard
-            .committee
-            .pop_front()
+        Self::pop_committee_fair_locked(guard)
             .or_else(|| guard.established.pop_front())
             .or_else(|| guard.unauthenticated.pop_front())
     }
 
-    fn try_pop(&self, committee_only: bool) -> Option<(Vec<u8>, SocketAddr)> {
+    fn try_pop_committee_fair(
+        &self,
+        per_peer_counts: &mut HashMap<SocketAddr, usize>,
+        per_peer_cap: usize,
+    ) -> Option<(Vec<u8>, SocketAddr)> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let item = if committee_only {
-            guard.committee.pop_front()
-        } else {
-            Self::pop_highest_locked(&mut guard)
-        };
+        let peers_to_scan = guard.committee_rr.len();
+        for _ in 0..peers_to_scan {
+            let Some(peer) = guard.committee_rr.pop_front() else {
+                break;
+            };
+            if guard.committee.get(&peer).is_none_or(VecDeque::is_empty) {
+                guard.committee.remove(&peer);
+                continue;
+            }
+            if per_peer_counts.get(&peer).copied().unwrap_or(0) >= per_peer_cap {
+                guard.committee_rr.push_back(peer);
+                continue;
+            }
+            let datagram = guard
+                .committee
+                .get_mut(&peer)
+                .and_then(VecDeque::pop_front)?;
+            guard.committee_total = guard.committee_total.saturating_sub(1);
+            if guard.committee.get(&peer).is_none_or(VecDeque::is_empty) {
+                guard.committee.remove(&peer);
+            } else {
+                guard.committee_rr.push_back(peer);
+            }
+            *per_peer_counts.entry(peer).or_insert(0) += 1;
+            self.queued_total.fetch_sub(1, Ordering::Relaxed);
+            return Some((datagram, peer));
+        }
+        None
+    }
+
+    fn try_pop_non_committee(&self) -> Option<(Vec<u8>, SocketAddr)> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let item = guard
+            .established
+            .pop_front()
+            .or_else(|| guard.unauthenticated.pop_front());
         if item.is_some() {
             self.queued_total.fetch_sub(1, Ordering::Relaxed);
         }
@@ -512,7 +832,7 @@ impl PriorityReceiveQueue {
     fn stats(&self) -> ReceiveQueueStats {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         ReceiveQueueStats {
-            committee_queued: guard.committee.len(),
+            committee_queued: guard.committee_total,
             established_queued: guard.established.len(),
             unauthenticated_queued: guard.unauthenticated.len(),
             dropped_committee: self.dropped_committee.load(Ordering::Relaxed),
@@ -566,10 +886,11 @@ impl DatagramEndpoint {
         socket.set_read_timeout(Some(Duration::from_millis(50)))?;
         let queue = Arc::new(PriorityReceiveQueue::new());
         let stop = Arc::new(AtomicBool::new(false));
-        let (thread_queue, thread_stop, thread_priorities) = (
+        let (thread_queue, thread_stop, thread_auth, thread_cookies) = (
             Arc::clone(&queue),
             Arc::clone(&stop),
-            Arc::clone(&self.peer_priorities),
+            Arc::clone(&self.peer_receive_auth),
+            Arc::clone(&self.cookie_guard),
         );
         thread::Builder::new()
             .name("xcr-udp-recv".to_owned())
@@ -583,12 +904,15 @@ impl DatagramEndpoint {
                                 continue;
                             }
                             let src = canonical_peer_addr(src);
-                            let priority = thread_priorities
+                            let datagram = &buf[..len];
+                            let priority = thread_auth
                                 .read()
                                 .ok()
-                                .and_then(|map| map.get(&src).copied())
+                                .map(|map| {
+                                    classify_inbound_datagram(datagram, src, &map, &thread_cookies)
+                                })
                                 .unwrap_or(ReceivePriority::Unauthenticated);
-                            let _ = thread_queue.push(priority, buf[..len].to_vec(), src);
+                            let _ = thread_queue.push(priority, datagram.to_vec(), src);
                         }
                         // Timeouts, and Windows reporting ICMP "port unreachable" as a reset.
                         Err(e)
@@ -642,8 +966,9 @@ impl DatagramEndpoint {
             .unwrap_or(0)
     }
 
-    /// Drains ALL queued `Committee` datagrams first (unbounded by non-committee batch caps)
-    /// followed by up to `max_non_committee` `Established`/`Unauthenticated` datagrams (`[S3-14]`).
+    /// Drains queued `Committee` datagrams first with strict per-tick ([`MAX_PHASE1_PACKETS_PER_TICK`])
+    /// and per-peer ([`MAX_PHASE1_PER_PEER_PER_TICK`]) fairness caps (`C-C09`), followed by up to
+    /// `max_non_committee` `Established`/`Unauthenticated` datagrams (`[S3-14]`).
     pub fn drain_pending_packets(
         &mut self,
         max_non_committee: usize,
@@ -652,9 +977,18 @@ impl DatagramEndpoint {
         let Some(queue) = self.receiver.as_ref().map(|r| Arc::clone(&r.queue)) else {
             return out;
         };
-        // Phase 1: Drain EVERY waiting Committee datagram first so consensus BFT traffic is never
-        // starved by volumetric non-committee floods.
-        while let Some((datagram, src)) = queue.try_pop(true) {
+        // Phase 1 (`C-C09`): Drain waiting Committee datagrams with strict per-tick and per-peer
+        // round-robin fairness caps so a flood from a spoofed or misbehaving peer can NEVER
+        // livelock the main event loop or starve honest committee peers.
+        let mut phase1_processed = 0usize;
+        let mut phase1_per_peer: HashMap<SocketAddr, usize> = HashMap::new();
+        while phase1_processed < MAX_PHASE1_PACKETS_PER_TICK {
+            let Some((datagram, src)) =
+                queue.try_pop_committee_fair(&mut phase1_per_peer, MAX_PHASE1_PER_PEER_PER_TICK)
+            else {
+                break;
+            };
+            phase1_processed += 1;
             let now = Instant::now();
             if let Some(pkt) = self.on_datagram(src, &datagram, now) {
                 if let Some(session) = self.peers.get_mut(&src) {
@@ -663,11 +997,11 @@ impl DatagramEndpoint {
                 out.push((src, pkt));
             }
         }
-        // Phase 2: Drain up to `max_non_committee` remaining datagrams in `Committee > Established
-        // > Unauthenticated` order.
+        // Phase 2: Drain up to `max_non_committee` remaining `Established > Unauthenticated`
+        // datagrams so non-committee peers always make bounded forward progress.
         let mut processed = 0usize;
         while processed < max_non_committee {
-            let Some((datagram, src)) = queue.try_pop(false) else {
+            let Some((datagram, src)) = queue.try_pop_non_committee() else {
                 break;
             };
             processed += 1;
@@ -699,26 +1033,83 @@ impl DatagramEndpoint {
             peers: HashMap::new(),
             tx_buf: Vec::with_capacity(1_500),
             rx_buf,
-            // Random start so fragments from before a restart can't be mistaken for new ones.
-            next_fragment_id: {
-                let mut b = [0u8; 8];
-                xcr_crypto::os_random_fill(&mut b);
-                u64::from_le_bytes(b)
-            },
+            per_peer_xqf2_ids: BTreeMap::new(),
+            per_peer_xqf2_order: VecDeque::new(),
             reassembler: Reassembler::default(),
-            cookie_guard: StatelessCookieGuard::new(),
+            cookie_guard: Arc::new(StatelessCookieGuard::new()),
             preauth_bytes: HashMap::new(),
             verified_rpc_cookies: HashMap::new(),
-            outbound_preauth_cookies: PreauthCookieCache::new(MAX_PREAUTH_COOKIES, None),
+            outbound_preauth_cookies: PreauthCookieCache::new(MAX_PREAUTH_COOKIES, None, None),
             inbound_preauth_cookies: PreauthCookieCache::new(
                 MAX_PREAUTH_COOKIES,
+                Some(MAX_INBOUND_COOKIES_PER_IP),
                 Some(MAX_INBOUND_COOKIES_PER_SUBNET),
             ),
-            peer_priorities: Arc::new(RwLock::new(HashMap::new())),
+            peer_receive_auth: Arc::new(RwLock::new(HashMap::new())),
             next_unauth_seq: 0,
             retry_stash: VecDeque::new(),
             receiver: None,
         })
+    }
+
+    /// Allocates the next per-peer outbound `XQF2` fragment `message_id` (`10 F-02`), bounding the
+    /// tracking map to [`MAX_TRACKED_PEERS`].
+    fn alloc_xqf2_msg_id(&mut self, peer: SocketAddr) -> u64 {
+        let peer = canonical_peer_addr(peer);
+        if let Some(id) = self.per_peer_xqf2_ids.get_mut(&peer) {
+            let current = *id;
+            *id = current.wrapping_add(1);
+            return current;
+        }
+        while self.per_peer_xqf2_ids.len() >= MAX_TRACKED_PEERS {
+            let Some(oldest) = self.per_peer_xqf2_order.pop_front() else {
+                if let Some(&first) = self.per_peer_xqf2_ids.keys().next() {
+                    self.per_peer_xqf2_ids.remove(&first);
+                } else {
+                    break;
+                }
+                continue;
+            };
+            self.per_peer_xqf2_ids.remove(&oldest);
+        }
+        let mut seed_bytes = [0u8; 8];
+        xcr_crypto::os_random_fill(&mut seed_bytes);
+        let initial = u64::from_le_bytes(seed_bytes);
+        self.per_peer_xqf2_ids.insert(peer, initial.wrapping_add(1));
+        self.per_peer_xqf2_order.push_back(peer);
+        initial
+    }
+
+    /// Updates the underlying UDP socket read timeout (used by RPC clients enforcing exact caller
+    /// deadlines without spawning a receive thread, `10 F-06`).
+    pub fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        if let Some(ref mut r) = self.receiver
+            && let Some(t) = timeout
+        {
+            r.read_timeout = t;
+        }
+        self.socket.set_read_timeout(timeout)
+    }
+
+    /// Non-blocking drain of up to `max_packets` stale datagrams buffered in the OS socket receive
+    /// queue before issuing a fresh RPC request on a persistent channel (`10 F-06`).
+    pub(crate) fn drain_stale_nonblocking(&mut self, max_packets: usize) {
+        if self.receiver.is_some() || max_packets == 0 {
+            return;
+        }
+        if self.socket.set_nonblocking(true).is_err() {
+            return;
+        }
+        let mut buf = std::mem::take(&mut self.rx_buf);
+        for _ in 0..max_packets {
+            match self.socket.recv_from(&mut buf) {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
+                Err(_) => break,
+            }
+        }
+        self.rx_buf = buf;
+        let _ = self.socket.set_nonblocking(false);
     }
 
     /// Binds an ephemeral local UDP port (`127.0.0.1:0`) with `read_timeout`.
@@ -749,7 +1140,7 @@ impl DatagramEndpoint {
     }
 
     #[inline]
-    pub const fn cookie_guard(&self) -> &StatelessCookieGuard {
+    pub fn cookie_guard(&self) -> &StatelessCookieGuard {
         &self.cookie_guard
     }
 
@@ -765,13 +1156,13 @@ impl DatagramEndpoint {
         self.cookie_guard.verify_cookie(src, cookie)
     }
 
-    /// Records that `peer` proved return-routability by echoing a valid RPC cookie (`H-2`),
-    /// lifting the pre-auth amplification cap for `ClientRpcResponse` during the cookie window
-    /// without inserting an unauthenticated entry into `self.peers`.
+    /// Records that `peer`'s canonical IP proved return-routability by echoing a valid RPC cookie
+    /// (`H-2`, `10 F-03`), lifting the pre-auth amplification cap for `ClientRpcResponse` during
+    /// the cookie window without inserting an unauthenticated entry into `self.peers`.
     pub fn note_rpc_cookie_verified(&mut self, peer: SocketAddr) {
-        let peer = canonical_peer_addr(peer);
+        let ip = canonical_peer_addr(peer).ip();
         let now = Instant::now();
-        if !self.verified_rpc_cookies.contains_key(&peer)
+        if !self.verified_rpc_cookies.contains_key(&ip)
             && self.verified_rpc_cookies.len() >= MAX_TRACKED_PEERS
         {
             self.verified_rpc_cookies
@@ -786,12 +1177,13 @@ impl DatagramEndpoint {
                 self.verified_rpc_cookies.remove(&oldest);
             }
         }
-        self.verified_rpc_cookies.insert(peer, now);
+        self.verified_rpc_cookies.insert(ip, now);
     }
 
     fn is_rpc_cookie_verified(&self, peer: &SocketAddr) -> bool {
+        let ip = canonical_peer_addr(*peer).ip();
         self.verified_rpc_cookies
-            .get(peer)
+            .get(&ip)
             .is_some_and(|at| at.elapsed() < COOKIE_ROTATION_WINDOW * 2)
     }
 
@@ -914,7 +1306,7 @@ impl DatagramEndpoint {
         if packet.len() <= MAX_STASHED_BYTES {
             self.retry_stash.push_back(StashedPacket {
                 peer,
-                packet: packet.to_vec(),
+                packet: xcr_secrets::ZeroizingBytes::from(packet),
                 sent: now,
             });
             if !self.peers.contains_key(&peer) && Self::is_unicast_peer(&peer) {
@@ -929,22 +1321,65 @@ impl DatagramEndpoint {
     }
 
     fn sync_peer_priority(&self, peer: SocketAddr) {
-        let priority = self.peers.get(&peer).and_then(|s| {
-            if s.committee {
-                Some(ReceivePriority::Committee)
+        let auth = self.peers.get(&peer).and_then(|s| {
+            let priority = if s.committee {
+                ReceivePriority::Committee
             } else if s.established {
-                Some(ReceivePriority::Established)
+                ReceivePriority::Established
             } else {
-                None
-            }
+                return None;
+            };
+            Some(PeerReceiveAuth {
+                priority,
+                established: s.established,
+                frag_rx_key: s.frag_rx_key,
+                expected_connection_id: s.expected_connection_id,
+                aead_rx_auth: s
+                    .aead_rx_auth
+                    .map(|(session_id, rx_key)| PeerAeadRxAuth { session_id, rx_key }),
+            })
         });
-        if let Ok(mut map) = self.peer_priorities.write() {
-            if let Some(p) = priority {
-                map.insert(peer, p);
+        if let Ok(mut map) = self.peer_receive_auth.write() {
+            if let Some(entry) = auth {
+                map.insert(peer, entry);
             } else {
                 map.remove(&peer);
             }
         }
+    }
+
+    /// Registers explicit ChaCha20-Poly1305 AEAD receive verification keys `(session_id, rx_key)`
+    /// (and optional `expected_connection_id`) for `peer` so the background UDP receive thread
+    /// cryptographically verifies single-datagram `XQ02` `P2pEncryptedMesh` packets before
+    /// promoting them into `Committee` / `Established` priority queues (`C-C09`).
+    pub fn set_peer_session_aead(
+        &mut self,
+        peer: SocketAddr,
+        session_id: Hash32,
+        rx_key: [u8; 32],
+        expected_connection_id: Option<u64>,
+    ) {
+        let peer = canonical_peer_addr(peer);
+        let now = Instant::now();
+        if Self::is_unicast_peer(&peer) && self.ensure_peer_capacity(peer) {
+            let session = self
+                .peers
+                .entry(peer)
+                .or_insert_with(|| PeerSession::new(now));
+            session.established = true;
+            session.last_active = now;
+            session.expected_connection_id = expected_connection_id;
+            session.aead_rx_auth = Some((session_id.0, rx_key));
+        } else if let Some(session) = self.peers.get_mut(&peer) {
+            session.established = true;
+            session.last_active = now;
+            session.expected_connection_id = expected_connection_id;
+            session.aead_rx_auth = Some((session_id.0, rx_key));
+        }
+        if self.is_known_peer(&peer) {
+            self.preauth_bytes.remove(&peer.ip());
+        }
+        self.sync_peer_priority(peer);
     }
 
     /// Marks `peer` as cryptographically authenticated once a Noise P2P handshake completes,
@@ -984,7 +1419,7 @@ impl DatagramEndpoint {
             }
         }
         if self.is_known_peer(&peer) {
-            self.preauth_bytes.remove(&peer);
+            self.preauth_bytes.remove(&peer.ip());
         }
         self.sync_peer_priority(peer);
         self.retry_stash.retain(|p| p.peer != peer);
@@ -1054,7 +1489,7 @@ impl DatagramEndpoint {
             }
         }
         if self.is_known_peer(&peer) {
-            self.preauth_bytes.remove(&peer);
+            self.preauth_bytes.remove(&peer.ip());
         }
         self.sync_peer_priority(peer);
         self.retry_stash.retain(|p| p.peer != peer);
@@ -1072,8 +1507,14 @@ impl DatagramEndpoint {
             if let Some(ref mut key) = session.frag_rx_key {
                 xcr_crypto::zeroize_bytes(key);
             }
+            if let Some((ref mut sid, ref mut rx_key)) = session.aead_rx_auth {
+                xcr_crypto::zeroize_bytes(sid);
+                xcr_crypto::zeroize_bytes(rx_key);
+            }
             session.frag_tx_key = None;
             session.frag_rx_key = None;
+            session.expected_connection_id = None;
+            session.aead_rx_auth = None;
             session.frag_replay = Default::default();
             session.reset_guard(Instant::now());
         }
@@ -1183,8 +1624,11 @@ impl DatagramEndpoint {
         let candidate = oldest(&self.peers, false).or_else(|| oldest(&self.peers, true));
         if let Some(evict_addr) = candidate {
             self.peers.remove(&evict_addr);
-            self.preauth_bytes.remove(&evict_addr);
-            if let Ok(mut map) = self.peer_priorities.write() {
+            if !self.peers.keys().any(|a| a.ip() == evict_addr.ip()) {
+                self.preauth_bytes.remove(&evict_addr.ip());
+            }
+            self.reassembler.remove_peer(evict_addr);
+            if let Ok(mut map) = self.peer_receive_auth.write() {
                 map.remove(&evict_addr);
             }
             true
@@ -1214,23 +1658,43 @@ impl DatagramEndpoint {
         crate::transport::fragments::is_unicast_peer(peer)
     }
 
-    /// Oldest pre-auth counter. When `spare_slots_first` is set, peer-table slots are kept
-    /// and an address that is only a counter is dropped first.
-    fn oldest_preauth(&self, spare_slots_first: bool) -> Option<SocketAddr> {
+    /// Oldest pre-auth counter. When `spare_slots_first` is set, IPs with active peer-table slots
+    /// are kept and an IP that is only a counter is dropped first.
+    fn oldest_preauth(&self, spare_slots_first: bool) -> Option<IpAddr> {
         self.preauth_bytes
             .iter()
-            .filter(|(addr, _)| !spare_slots_first || !self.peers.contains_key(addr))
+            .filter(|(ip, _)| !spare_slots_first || !self.peers.keys().any(|a| a.ip() == **ip))
             .min_by_key(|(_, budget)| budget.touched)
-            .map(|(addr, _)| *addr)
+            .map(|(ip, _)| *ip)
     }
 
     fn ensure_preauth(&mut self, peer: SocketAddr, now: Instant) {
-        let peer = canonical_peer_addr(peer);
-        if self.preauth_bytes.contains_key(&peer) {
-            if let Some(budget) = self.preauth_bytes.get_mut(&peer) {
+        let ip = canonical_peer_addr(peer).ip();
+        if self.preauth_bytes.contains_key(&ip) {
+            if let Some(budget) = self.preauth_bytes.get_mut(&ip) {
                 budget.touched = now;
             }
             return;
+        }
+        // Per-subnet cap on non-loopback preauth entries (`10 F-03`) so one /24 or /56 cannot
+        // churn the global preauth table.
+        let sb = subnet_bucket(&ip);
+        if sb != SubnetBucket::Loopback {
+            let mut same_subnet_count = 0usize;
+            let mut oldest_in_subnet: Option<(IpAddr, Instant)> = None;
+            for (&existing_ip, budget) in &self.preauth_bytes {
+                if subnet_bucket(&existing_ip) == sb {
+                    same_subnet_count += 1;
+                    if oldest_in_subnet.is_none_or(|(_, t)| budget.touched < t) {
+                        oldest_in_subnet = Some((existing_ip, budget.touched));
+                    }
+                }
+            }
+            if same_subnet_count >= MAX_PREAUTH_BYTES_PER_SUBNET
+                && let Some((victim, _)) = oldest_in_subnet
+            {
+                self.preauth_bytes.remove(&victim);
+            }
         }
         if self.preauth_bytes.len() >= MAX_TRACKED_PEERS {
             let victim = self
@@ -1241,7 +1705,7 @@ impl DatagramEndpoint {
             }
         }
         self.preauth_bytes.insert(
-            peer,
+            ip,
             PreauthBytes {
                 count: PreauthByteCount::default(),
                 rpc_received: 0,
@@ -1261,7 +1725,7 @@ impl DatagramEndpoint {
         }
         let add = u64::try_from(len).unwrap_or(u64::MAX);
         self.ensure_preauth(src, now);
-        if let Some(budget) = self.preauth_bytes.get_mut(&src) {
+        if let Some(budget) = self.preauth_bytes.get_mut(&src.ip()) {
             budget.count.note_received(add);
             budget.rpc_received = budget.rpc_received.saturating_add(add);
         }
@@ -1277,7 +1741,7 @@ impl DatagramEndpoint {
         }
         self.ensure_preauth(src, now);
         self.preauth_bytes
-            .get_mut(&src)
+            .get_mut(&src.ip())
             .is_some_and(|budget| budget.count.allow(nbytes, PreauthSend::RetryCookie))
     }
 
@@ -1319,7 +1783,7 @@ impl DatagramEndpoint {
         if has_cookie_exchange {
             return true;
         }
-        let Some(budget) = self.preauth_bytes.get_mut(&peer) else {
+        let Some(budget) = self.preauth_bytes.get_mut(&peer.ip()) else {
             return self.admin_received_on_loopback(peer);
         };
         budget.touched = Instant::now();
@@ -1348,12 +1812,17 @@ impl DatagramEndpoint {
         {
             return true;
         }
-        let Some(budget) = self.preauth_bytes.get_mut(&peer) else {
+        let Some(budget) = self.preauth_bytes.get_mut(&peer.ip()) else {
             return false;
         };
         let min_valid_rpc_wire = xq02_packet_len(1).unwrap_or(40) as u64;
-        // `NodeRpcResponse::RetryWithCookie` encodes as `[105, cookie: 8 bytes]` (9 bytes payload).
-        let is_retry_cookie = payload.len() == 9 && payload[0] == 105;
+        // Delegate `RetryWithCookie` detection to the canonical `xcr-wire-protocol` RPC codec
+        // (`10 F-15`, zero hardcoded tag literals).
+        let is_retry_cookie = (1..=16).contains(&payload.len())
+            && matches!(
+                crate::rpc::NodeRpcResponse::decode(payload),
+                Some(crate::rpc::NodeRpcResponse::RetryWithCookie { .. })
+            );
         let base_limit = budget
             .rpc_received
             .saturating_mul(PREAUTH_RPC_RESPONSE_AMPLIFICATION);
@@ -1436,25 +1905,34 @@ impl DatagramEndpoint {
             debug_assert_eq!(self.tx_buf.len(), packet_len);
         }
 
-        let use_session_frag_auth = self.tx_buf.len() > MAX_DATAGRAM_BYTES
-            && !matches!(
-                channel,
-                ChannelTag::P2pHandshake
-                    | ChannelTag::ClientRpcRequest
-                    | ChannelTag::ClientRpcResponse
-            )
-            && self.peers.get(&peer).and_then(|s| s.frag_tx_key).is_some();
+        let is_session_channel = !matches!(
+            channel,
+            ChannelTag::P2pHandshake | ChannelTag::ClientRpcRequest | ChannelTag::ClientRpcResponse
+        );
+        let session_tx_key = if is_session_channel {
+            self.peers.get(&peer).and_then(|s| s.frag_tx_key)
+        } else {
+            None
+        };
+        if let Some(tx_key) = session_tx_key {
+            let wire_cid = compute_session_xq02_cid(&tx_key, pkt_num, &self.tx_buf[HEADER_LEN..]);
+            self.tx_buf[5..13].copy_from_slice(&wire_cid.to_le_bytes());
+        }
+
+        let use_session_frag_auth =
+            self.tx_buf.len() > MAX_DATAGRAM_BYTES && session_tx_key.is_some();
 
         if use_session_frag_auth {
-            let frag_key = self
-                .peers
-                .get(&peer)
-                .and_then(|s| s.frag_tx_key)
-                .expect("checked Some");
-            send_packet_authenticated(
+            let (frag_key, msg_id) = {
+                let session = self.peers.get_mut(&peer).expect("checked Some");
+                let key = session.frag_tx_key.expect("checked Some");
+                let id = session.alloc_xqf3_msg_id();
+                (key, id)
+            };
+            send_packet_authenticated_with_id(
                 &self.socket,
                 self.local_addr.is_ipv6(),
-                &mut self.next_fragment_id,
+                msg_id,
                 &self.tx_buf,
                 peer,
                 &frag_key,
@@ -1462,20 +1940,20 @@ impl DatagramEndpoint {
             return Ok(pkt_num);
         }
 
-        let cookies = if self.tx_buf.len() > MAX_DATAGRAM_BYTES {
+        let (cookies, xqf2_msg_id) = if self.tx_buf.len() > MAX_DATAGRAM_BYTES {
             if !self.is_known_peer(&peer) || self.peer_cookie(&peer).is_none() {
                 let packet = std::mem::take(&mut self.tx_buf);
                 self.stash_for_retry(peer, &packet, now);
                 self.tx_buf = packet;
             }
-            self.fragment_cookies(peer)
+            (self.fragment_cookies(peer), self.alloc_xqf2_msg_id(peer))
         } else {
-            FragmentCookies::default()
+            (FragmentCookies::default(), 0)
         };
-        let send_result = send_packet(
+        let send_result = send_packet_with_id(
             &self.socket,
             self.local_addr.is_ipv6(),
-            &mut self.next_fragment_id,
+            xqf2_msg_id,
             &self.tx_buf,
             peer,
             cookies,
@@ -1585,6 +2063,10 @@ impl DatagramEndpoint {
         datagram: &[u8],
         now: Instant,
     ) -> Option<Xq02Header> {
+        let src = canonical_peer_addr(src);
+        if datagram.len() < 4 || datagram.len() > MAX_DATAGRAM_BYTES {
+            return None;
+        }
         self.note_preauth_received(src, datagram.len(), now);
         if let Some(requester_cookie) = decode_cookie_request(datagram) {
             self.send_retry_cookie(src, requester_cookie, now);
@@ -1619,61 +2101,31 @@ impl DatagramEndpoint {
         }
         if datagram.starts_with(&FRAG_MAGIC) {
             let header = FragmentHeader::parse(datagram)?;
-            let has_session_key = self
-                .peers
-                .get(&src)
-                .is_some_and(|s| s.frag_rx_key.is_some());
-            if has_session_key {
-                // `NODE-04`: Once `src` has an active `SessionCipher` (`XQF3`), unauthenticated
-                // `XQF2` datagrams without a valid return-routability cookie are dropped before
-                // touching `Reassembler`, and cookie-verified `XQF2` datagrams (e.g. re-handshake
-                // or co-hosted RPC) use `Unauthenticated` so they can never evict committee or
-                // established pools.
-                if !self
-                    .cookie_guard
-                    .verify_cookie_at(src, &header.cookies.echo, now)
-                {
-                    if header.index == 0 && datagram.len() == MAX_DATAGRAM_BYTES {
-                        self.send_retry_cookie(src, header.cookies.ret, now);
-                    }
-                    return None;
+            // `RB2-L01` & `NODE-04`: `XQF2` fragments carry no cryptographic session MAC
+            // (unlike `XQF3`), so EVERY `XQF2` datagram — including from an address marked
+            // `established` without an active session key — MUST echo a valid stateless
+            // return-routability cookie before allocating any reassembly state, and is isolated
+            // in `ReassemblyTier::Unauthenticated` so unauthenticated `XQF2` traffic can never
+            // evict `Committee` or `Established` (`XQF3`) reassembly pools.
+            if !self
+                .cookie_guard
+                .verify_cookie_at(src, &header.cookies.echo, now)
+            {
+                if header.index == 0 && datagram.len() == MAX_DATAGRAM_BYTES {
+                    self.send_retry_cookie(src, header.cookies.ret, now);
                 }
-                self.note_rpc_cookie_verified(src);
+                return None;
+            }
+            self.note_rpc_cookie_verified(src);
+            if self.stored_send_cookie(&src) != Some(header.cookies.ret) {
                 self.store_send_cookie(src, header.cookies.ret, now);
-                let packet = self.reassembler.absorb_tiered(
-                    src,
-                    ReassemblyTier::Unauthenticated,
-                    datagram,
-                    now,
-                )?;
-                return Xq02Header::decode(&packet);
             }
-            let known = self.is_known_peer(&src);
-            let stored = self.stored_send_cookie(&src);
-            if !known || stored != Some(header.cookies.ret) {
-                if self
-                    .cookie_guard
-                    .verify_cookie_at(src, &header.cookies.echo, now)
-                {
-                    self.note_rpc_cookie_verified(src);
-                    if stored != Some(header.cookies.ret) {
-                        self.store_send_cookie(src, header.cookies.ret, now);
-                    }
-                } else if !known {
-                    if header.index == 0 && datagram.len() == MAX_DATAGRAM_BYTES {
-                        self.send_retry_cookie(src, header.cookies.ret, now);
-                    }
-                    return None;
-                }
-            }
-            let tier = if known && self.is_committee_peer(&src) {
-                ReassemblyTier::Committee
-            } else if known {
-                ReassemblyTier::Established
-            } else {
-                ReassemblyTier::Unauthenticated
-            };
-            let packet = self.reassembler.absorb_tiered(src, tier, datagram, now)?;
+            let packet = self.reassembler.absorb_tiered(
+                src,
+                ReassemblyTier::Unauthenticated,
+                datagram,
+                now,
+            )?;
             return Xq02Header::decode(&packet);
         }
         if datagram.len() > MAX_DATAGRAM_BYTES {
@@ -1715,10 +2167,11 @@ impl DatagramEndpoint {
             && fresh
         {
             let cookies = self.fragment_cookies(src);
-            let _ = send_packet(
+            let msg_id = self.alloc_xqf2_msg_id(src);
+            let _ = send_packet_with_id(
                 &self.socket,
                 self.local_addr.is_ipv6(),
-                &mut self.next_fragment_id,
+                msg_id,
                 &stashed.packet,
                 src,
                 cookies,
@@ -1815,13 +2268,13 @@ mod tests {
         let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
         let src = peer.local_addr().unwrap();
         assert!(ep.on_datagram(src, &[0x5a; 8], Instant::now()).is_none());
-        assert!(ep.preauth_bytes.contains_key(&src));
+        assert!(ep.preauth_bytes.contains_key(&src.ip()));
         assert!(
             ep.send_1rtt_raw(src, ChannelTag::P2pHandshake, &vec![0u8; 2_000])
                 .is_err()
         );
         ep.mark_peer_authenticated(src);
-        assert!(!ep.preauth_bytes.contains_key(&src));
+        assert!(!ep.preauth_bytes.contains_key(&src.ip()));
         assert!(ep.is_known_peer(&src));
         ep.send_1rtt_raw(src, ChannelTag::P2pHandshake, &vec![0u8; 2_000])
             .unwrap();
@@ -1851,7 +2304,7 @@ mod tests {
         let mut ep = DatagramEndpoint::bind_loopback(0x15, Duration::from_millis(20)).unwrap();
         let victim: SocketAddr = "198.51.100.40:9400".parse().unwrap();
         assert!(ep.on_datagram(victim, &[7u8; 40], Instant::now()).is_none());
-        assert!(ep.preauth_bytes.contains_key(&victim));
+        assert!(ep.preauth_bytes.contains_key(&victim.ip()));
         ep.peers.insert(victim, PeerSession::new(Instant::now()));
         thread::sleep(Duration::from_millis(20));
         for i in 0..MAX_TRACKED_PEERS {
@@ -1861,7 +2314,7 @@ mod tests {
         let newcomer: SocketAddr = "198.51.100.42:9".parse().unwrap();
         assert!(ep.ensure_peer_capacity(newcomer));
         assert!(!ep.peers.contains_key(&victim));
-        assert!(!ep.preauth_bytes.contains_key(&victim));
+        assert!(!ep.preauth_bytes.contains_key(&victim.ip()));
     }
 
     #[test]
@@ -1951,5 +2404,284 @@ mod tests {
         }
         assert_eq!(ep.receive_queue_stats().dropped_committee, 0);
         assert_eq!(ep.receive_queue_stats().committee_queued, 0);
+    }
+
+    #[test]
+    fn spoofed_committee_ip_unauthenticated_udp_flood_never_enters_committee_queue_c_c09() {
+        let mut ep = DatagramEndpoint::bind_loopback(0x8501, Duration::from_millis(20)).unwrap();
+        ep.spawn_receive_thread().unwrap();
+        let ep_addr = ep.local_addr();
+
+        // Bind a real loopback peer acting as a committee validator socket.
+        let mut committee_ep =
+            DatagramEndpoint::bind_loopback(0x8502, Duration::from_millis(20)).unwrap();
+        let committee_addr = committee_ep.local_addr();
+        let secret = [0x6bu8; 32];
+        let aead_sid = Hash32([0x7cu8; 32]);
+        let aead_key = [0x8du8; 32];
+
+        // Register `committee_addr` as authenticated + committee on `ep` (and matching keys on sender).
+        ep.set_peer_session_keys(committee_addr, secret, false);
+        ep.set_peer_session_aead(committee_addr, aead_sid, aead_key, Some(0x9999));
+        assert!(ep.set_peer_committee(committee_addr, true));
+        committee_ep.set_peer_session_keys(ep_addr, secret, true);
+
+        // 1. Send 250 UNAUTHENTICATED UDP datagrams from `committee_addr` (simulating an off-path
+        //    attacker spoofing `committee_addr` without possessing session keys or our cookie):
+        //    - Raw `XQ02` with static `connection_id` (wrong MAC, wrong AEAD)
+        //    - Forged `XQF3` with wrong key
+        //    - Uncookied `XQF2`
+        //    - Arbitrary garbage bytes
+        let spoof_xq02 = Xq02Header {
+            connection_id: 0x7270_0001,
+            packet_number: 1,
+            frame: WireFrame {
+                channel: ChannelTag::P2pEncryptedMesh,
+                payload: vec![0xaa; 64],
+            },
+        }
+        .encode();
+        let chunk_len = super::super::fragments::FRAG_CHUNK_BYTES;
+        let forged_xqf3 = super::super::fragments::encode_xqf3_fragment(
+            &[0xee; 32],
+            77,
+            0,
+            2,
+            &vec![0xbb; chunk_len],
+        )
+        .unwrap();
+        let uncookied_xqf2 = super::super::fragments::encode_xqf2_fragment(
+            FragmentCookies::default(),
+            88,
+            0,
+            2,
+            &vec![0xcc; chunk_len],
+        )
+        .unwrap();
+        for _ in 0..60 {
+            committee_ep.socket.send_to(&spoof_xq02, ep_addr).unwrap();
+            committee_ep.socket.send_to(&forged_xqf3, ep_addr).unwrap();
+            committee_ep
+                .socket
+                .send_to(&uncookied_xqf2, ep_addr)
+                .unwrap();
+            committee_ep.socket.send_to(b"spoof-junk", ep_addr).unwrap();
+        }
+        let wait_deadline = Instant::now() + Duration::from_secs(1);
+        while ep.receive_queue_stats().unauthenticated_queued < 200
+            && Instant::now() < wait_deadline
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let spoof_stats = ep.receive_queue_stats();
+        assert_eq!(
+            spoof_stats.committee_queued, 0,
+            "spoofed/unauthenticated UDP flood claiming committee IP MUST NEVER enter Committee queue! stats={spoof_stats:?}"
+        );
+        assert_eq!(spoof_stats.established_queued, 0);
+        assert!(spoof_stats.unauthenticated_queued >= 200);
+
+        // 2. Now send 4 CRYPTOGRAPHICALLY AUTHENTICATED datagrams from `committee_addr`:
+        //    (a) Keyed `XQ02` sent via `committee_ep.send_1rtt_raw` (authenticated `connection_id` MAC)
+        committee_ep
+            .send_1rtt_raw(ep_addr, ChannelTag::P2pEncryptedMesh, b"auth-cid-mac")
+            .unwrap();
+        //    (b) Authenticated `XQF3` fragment with valid MAC under `frag_rx_key`
+        let rx_key = ep.peers.get(&committee_addr).unwrap().frag_rx_key.unwrap();
+        let valid_xqf3 = super::super::fragments::encode_xqf3_fragment(
+            &rx_key,
+            500,
+            0,
+            2,
+            &vec![0x44; chunk_len],
+        )
+        .unwrap();
+        committee_ep.socket.send_to(&valid_xqf3, ep_addr).unwrap();
+        //    (c) Valid ChaCha20-Poly1305 AEAD `XQ02` matching `set_peer_session_aead`
+        let mut aead_sender = xcr_crypto::SessionCipher::new(aead_sid, aead_key, [0x11; 32]);
+        let sealed = aead_sender.seal(b"auth-aead-vote");
+        let aead_xq02 = Xq02Header {
+            connection_id: 0x9999,
+            packet_number: 2,
+            frame: WireFrame {
+                channel: ChannelTag::P2pEncryptedMesh,
+                payload: sealed,
+            },
+        }
+        .encode();
+        committee_ep.socket.send_to(&aead_xq02, ep_addr).unwrap();
+        //    (d) Valid stateless-cookie-verified `XQF2` fragment
+        let valid_cookie = ep.cookie_for(committee_addr);
+        let cookied_xqf2 = super::super::fragments::encode_xqf2_fragment(
+            FragmentCookies {
+                echo: valid_cookie,
+                ret: [0x12; 8],
+            },
+            501,
+            0,
+            2,
+            &vec![0x55; chunk_len],
+        )
+        .unwrap();
+        committee_ep.socket.send_to(&cookied_xqf2, ep_addr).unwrap();
+
+        let wait_auth = Instant::now() + Duration::from_secs(1);
+        while ep.receive_queue_stats().committee_queued < 4 && Instant::now() < wait_auth {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            ep.receive_queue_stats().committee_queued,
+            4,
+            "all 4 cryptographically authenticated datagrams must enter Committee queue"
+        );
+    }
+
+    #[test]
+    fn phase1_drain_cap_and_per_peer_fairness_prevent_committee_livelock_c_c09() {
+        let mut ep = DatagramEndpoint::bind_loopback(0x8503, Duration::from_millis(20)).unwrap();
+        ep.spawn_receive_thread().unwrap();
+
+        let flood_peer = SocketAddr::from(([198, 51, 100, 21], 9501));
+        let honest_peer = SocketAddr::from(([198, 51, 100, 22], 9501));
+        let established_peer = SocketAddr::from(([198, 51, 100, 23], 9501));
+
+        ep.mark_peer_authenticated(flood_peer);
+        ep.set_peer_committee(flood_peer, true);
+        ep.mark_peer_authenticated(honest_peer);
+        ep.set_peer_committee(honest_peer, true);
+        ep.mark_peer_authenticated(established_peer);
+
+        let queue = Arc::clone(&ep.receiver.as_ref().unwrap().queue);
+        let make_pkt = |seq: u64, channel: ChannelTag| -> Vec<u8> {
+            Xq02Header {
+                connection_id: 1,
+                packet_number: seq,
+                frame: WireFrame {
+                    channel,
+                    payload: b"vote".to_vec(),
+                },
+            }
+            .encode()
+        };
+
+        // 1. Misbehaving committee peer pushes 1,000 datagrams — capped at
+        //    `MAX_COMMITTEE_QUEUED_PER_PEER` (`512`) so it CANNOT fill the 4,096-slot queue!
+        for seq in 1..=1_000u64 {
+            let _ = queue.push(
+                ReceivePriority::Committee,
+                make_pkt(seq, ChannelTag::FastPathVote),
+                flood_peer,
+            );
+        }
+        assert_eq!(
+            ep.receive_queue_stats().committee_queued,
+            MAX_COMMITTEE_QUEUED_PER_PEER
+        );
+        assert_eq!(
+            ep.receive_queue_stats().dropped_committee,
+            (1_000 - MAX_COMMITTEE_QUEUED_PER_PEER) as u64
+        );
+
+        // 2. Honest committee peer pushes 20 votes + Established peer pushes 16 messages:
+        //    ZERO honest committee votes are dropped!
+        for seq in 1..=20u64 {
+            assert!(queue.push(
+                ReceivePriority::Committee,
+                make_pkt(seq, ChannelTag::FastPathVote),
+                honest_peer,
+            ));
+        }
+        for seq in 1..=16u64 {
+            assert!(queue.push(
+                ReceivePriority::Established,
+                make_pkt(seq, ChannelTag::ShareDagGossip),
+                established_peer,
+            ));
+        }
+
+        // 3. Single `drain_pending_packets(32)` tick MUST:
+        //    - Terminate promptly with <= `MAX_PHASE1_PACKETS_PER_TICK` Phase-1 packets,
+        //    - Cap `flood_peer` at <= `MAX_PHASE1_PER_PEER_PER_TICK` (`128`),
+        //    - Deliver ALL 20 of `honest_peer`'s votes in this VERY FIRST tick (fairness!), AND
+        //    - Still deliver all 16 `established_peer` packets in Phase 2!
+        let drained = ep.drain_pending_packets(32);
+        let flood_count = drained.iter().filter(|(s, _)| *s == flood_peer).count();
+        let honest_count = drained.iter().filter(|(s, _)| *s == honest_peer).count();
+        let est_count = drained
+            .iter()
+            .filter(|(s, _)| *s == established_peer)
+            .count();
+
+        assert_eq!(
+            flood_count, MAX_PHASE1_PER_PEER_PER_TICK,
+            "flooding committee peer must be capped at MAX_PHASE1_PER_PEER_PER_TICK per tick"
+        );
+        assert_eq!(
+            honest_count, 20,
+            "honest committee peer must NEVER be starved by flooding peer"
+        );
+        assert!(flood_count + honest_count <= MAX_PHASE1_PACKETS_PER_TICK);
+        assert_eq!(
+            est_count, 16,
+            "Phase 2 must still make forward progress for Established peers even when Committee peer floods"
+        );
+    }
+
+    #[test]
+    fn rb2_l01_known_peer_without_session_key_cannot_bypass_xqf2_cookie_gate() {
+        let mut ep = DatagramEndpoint::bind_loopback(0x8504, Duration::from_millis(20)).unwrap();
+        let spoofed_peer = SocketAddr::from(([198, 51, 100, 77], 9501));
+        ep.mark_peer_authenticated(spoofed_peer);
+        assert!(ep.is_known_peer(&spoofed_peer));
+        assert!(ep.peers.get(&spoofed_peer).unwrap().frag_rx_key.is_none());
+
+        let now = Instant::now();
+        let uncookied_xqf2 = super::super::fragments::encode_xqf2_fragment(
+            FragmentCookies::default(),
+            42,
+            0,
+            2,
+            &vec![0xaa; super::super::fragments::FRAG_CHUNK_BYTES],
+        )
+        .unwrap();
+        assert!(ep.on_datagram(spoofed_peer, &uncookied_xqf2, now).is_none());
+        assert_eq!(
+            ep.reassembler.pending_count(),
+            0,
+            "uncookied XQF2 MUST NOT allocate reassembly state even when mark_peer_authenticated was called without session keys"
+        );
+
+        // Once the peer echoes a valid return-routability cookie, XQF2 is accepted ONLY into
+        // `unknown_pending` (`ReassemblyTier::Unauthenticated`), never `known_pending`!
+        let valid_cookie = ep.cookie_for(spoofed_peer);
+        let cookied_xqf2 = super::super::fragments::encode_xqf2_fragment(
+            FragmentCookies {
+                echo: valid_cookie,
+                ret: [0x33; 8],
+            },
+            43,
+            0,
+            2,
+            &vec![0xbb; super::super::fragments::FRAG_CHUNK_BYTES],
+        )
+        .unwrap();
+        assert!(ep.on_datagram(spoofed_peer, &cookied_xqf2, now).is_none());
+        assert_eq!(ep.reassembler.known_pending.len(), 0);
+        assert_eq!(ep.reassembler.unknown_pending.len(), 1);
+    }
+
+    #[test]
+    fn rb2_l02_stashed_retry_packets_use_zeroizing_bytes() {
+        let mut ep = DatagramEndpoint::bind_loopback(0x8505, Duration::from_millis(20)).unwrap();
+        let peer = SocketAddr::from(([198, 51, 100, 78], 9501));
+        let now = Instant::now();
+        let secret_payload = vec![0x5a; MAX_DATAGRAM_BYTES + 256];
+        ep.stash_for_retry(peer, &secret_payload, now);
+        assert_eq!(ep.retry_stash.len(), 1);
+        let stashed: &xcr_secrets::ZeroizingBytes = &ep.retry_stash[0].packet;
+        assert_eq!(stashed.as_slice(), secret_payload.as_slice());
+        // Eviction / drop cleans out the retry stash cleanly.
+        ep.mark_peer_authenticated(peer);
+        assert!(ep.retry_stash.is_empty());
     }
 }

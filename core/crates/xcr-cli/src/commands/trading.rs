@@ -163,9 +163,8 @@ pub(crate) fn cmd_pay_converting(opts: &CliOpts) {
         let h = domain_hash("XCR.CLI.BRIDGE_PAY.V1", &[&os_ent]).0;
         let mut salt = [0u8; 16];
         salt.copy_from_slice(&h[..16]);
-        let min_target = if out_asset_hex.is_empty() {
-            u64::try_from(resolved_amount().bits())
-                .unwrap_or_else(|_| fail("amount exceeds u64 bit limit"))
+        let min_target: u128 = if out_asset_hex.is_empty() {
+            resolved_amount().bits()
         } else {
             min_out_units
         };

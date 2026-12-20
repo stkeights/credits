@@ -1606,10 +1606,11 @@ fn handover() -> Result<(), String> {
     let mut crowded = ReleaseSignalTally::default();
     let mut crowd_weights = BTreeMap::new();
     for build in 0..MAX_TRACKED_RELEASE_BUILDS as u8 {
+        let mut distinct = member(30 + build);
         let one = need(
             "xcr-release.signal a tracked build could not be signed",
             ReleaseBuildSignal::sign(
-                &mut miner,
+                &mut distinct,
                 Hash32([build; 32]),
                 Hash32([8; 32]),
                 Hash32([9; 32]),
@@ -1621,15 +1622,17 @@ fn handover() -> Result<(), String> {
             crowded.add(&one, &crowd_weights, &mut None) == Ok(true),
         )?;
     }
+    let mut extra_miner = member(30 + MAX_TRACKED_RELEASE_BUILDS as u8);
     let extra = need(
         "xcr-release.signal the build past the cap could not be signed",
         ReleaseBuildSignal::sign(
-            &mut miner,
+            &mut extra_miner,
             Hash32([MAX_TRACKED_RELEASE_BUILDS as u8; 32]),
             Hash32([8; 32]),
             Hash32([9; 32]),
         ),
     )?;
+    crowd_weights.insert(extra.signer_address(), 1u64);
     decision(
         "xcr-release.tally a build past the cap with no more weight was kept",
         crowded.add(&extra, &crowd_weights, &mut None) == Err(SignalRefused::TooManyBuilds),
@@ -1748,15 +1751,21 @@ fn build_files() -> Result<(), String> {
         unsigned_form(&unaligned) == Err(UnsignedFormError::UnexpectedCertificateTable),
     )?;
 
-    let mut cleared = pe_image(0x400, 0x20b, 5);
+    let mut bad_zero_size = pe_image(0x400, 0x20b, 5);
     let opt = 0x80 + 24;
+    bad_zero_size[opt + 64..opt + 68].copy_from_slice(&1u32.to_le_bytes());
+    bad_zero_size[entry..entry + 4].copy_from_slice(&8u32.to_le_bytes());
+    decision(
+        "xcr-release.build_hash a zero-size certificate entry with non-zero offset was accepted",
+        unsigned_form(&bad_zero_size) == Err(UnsignedFormError::UnexpectedCertificateTable),
+    )?;
+    let mut cleared = pe_image(0x400, 0x20b, 5);
     cleared[opt + 64..opt + 68].copy_from_slice(&1u32.to_le_bytes());
-    cleared[entry..entry + 4].copy_from_slice(&8u32.to_le_bytes());
     let stripped = unsigned_form(&cleared).map_err(|_| {
-        "xcr-release.build_hash a certificate entry of size zero was refused".to_owned()
+        "xcr-release.build_hash a clean zero-size certificate entry was refused".to_owned()
     })?;
     decision(
-        "xcr-release.build_hash a zero-size certificate entry was left in place",
+        "xcr-release.build_hash checksum was not cleared on unsigned PE",
         stripped[opt + 64..opt + 68] == [0; 4] && stripped[entry..entry + 8] == [0; 8],
     )?;
     Ok(())
@@ -1777,10 +1786,23 @@ fn pe_image(len: usize, magic: u16, directories: u32) -> Vec<u8> {
     if len < opt + 2 {
         return bytes;
     }
+    let dir_base_rel = if magic == 0x10b { 96usize } else { 112usize };
+    let opt_size = dir_base_rel + (directories as usize) * 8;
+    if opt + opt_size <= len {
+        bytes[0x80 + 20..0x80 + 22].copy_from_slice(&(opt_size as u16).to_le_bytes());
+    }
     bytes[opt..opt + 2].copy_from_slice(&magic.to_le_bytes());
-    let dirs = opt + if magic == 0x10b { 96 } else { 112 };
+    let dirs = opt + dir_base_rel;
     if len >= dirs {
         bytes[dirs - 4..dirs].copy_from_slice(&directories.to_le_bytes());
+    }
+    if len >= 0x400 && opt + opt_size + 40 <= 0x200 {
+        bytes[0x80 + 6..0x80 + 8].copy_from_slice(&1u16.to_le_bytes());
+        bytes[opt + 60..opt + 64].copy_from_slice(&0x200u32.to_le_bytes());
+        let sec = opt + opt_size;
+        bytes[sec..sec + 5].copy_from_slice(b".text");
+        bytes[sec + 16..sec + 20].copy_from_slice(&((len - 0x200) as u32).to_le_bytes());
+        bytes[sec + 20..sec + 24].copy_from_slice(&0x200u32.to_le_bytes());
     }
     for (i, byte) in bytes.iter_mut().enumerate().skip(0x200.min(len)) {
         *byte = (i % 251) as u8;
@@ -1794,7 +1816,21 @@ fn sign_pe(exe: &[u8]) -> Vec<u8> {
     bytes[opt + 64..opt + 68].copy_from_slice(&0x0012_3456u32.to_le_bytes());
     bytes.resize(bytes.len().next_multiple_of(8), 0);
     let offset = bytes.len() as u32;
-    let cert = [0xA5u8; 1500];
+    let body_len = 1_488usize;
+    let mut der = vec![
+        0x30u8,
+        0x82,
+        ((body_len >> 8) & 0xff) as u8,
+        (body_len & 0xff) as u8,
+    ];
+    der.resize(der.len() + body_len, 0xA5);
+    let dw_length = (8 + der.len()) as u32;
+    let mut cert = Vec::new();
+    cert.extend_from_slice(&dw_length.to_le_bytes());
+    cert.extend_from_slice(&0x0200u16.to_le_bytes());
+    cert.extend_from_slice(&0x0002u16.to_le_bytes());
+    cert.extend_from_slice(&der);
+    cert.resize(cert.len().next_multiple_of(8), 0);
     bytes.extend_from_slice(&cert);
     let entry = opt + 112 + 4 * 8;
     bytes[entry..entry + 4].copy_from_slice(&offset.to_le_bytes());

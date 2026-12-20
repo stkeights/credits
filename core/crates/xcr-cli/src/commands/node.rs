@@ -39,8 +39,10 @@ use std::fs;
 use std::process;
 
 use xcr_cli::{
-    cli_get_telemetry, cli_shutdown_daemon, cli_supply_check, cli_unlock_mainnet_genesis,
-    cli_verify_light_balance,
+    cli_get_fee_market, cli_get_locality_bridge_status, cli_get_state_commitment,
+    cli_get_telemetry, cli_get_transport_locators, cli_get_work_credit_rate, cli_shutdown_daemon,
+    cli_submit_locality_bridge_commit, cli_supply_check, cli_unlock_mainnet_genesis,
+    cli_verify_light_balance_certified,
 };
 use xcr_p2p::NodeRpcResponse;
 use xcr_primitives::{EpochId, Hash32};
@@ -104,15 +106,59 @@ pub(crate) fn cmd_status(opts: &CliOpts) {
     };
 }
 
-/// `xcr-cli light-verify`.
+/// `xcr-cli light-verify [--checkpoint-file <PATH>] [--from-epoch N] [--committee-root <64-hex>]
+/// [--state-root <64-hex>] [--min-quorum N]` (`IFR-05`): cryptographically verifies this wallet's
+/// account balance & nonce via `cli_verify_light_balance_certified` against a quorum-certified
+/// `MobileLightClient` before pinning `<wallet>.rootpin`.
 pub(crate) fn cmd_light_verify(opts: &CliOpts) {
-    match opts.call_rpc(|peer| cli_verify_light_balance(&opts.wallet_path, peer)) {
+    let file_anchor = if let Some(ref cp_path) = opts.checkpoint_file
+        && cp_path.exists()
+    {
+        let text = fs::read_to_string(cp_path).unwrap_or_else(|e| {
+            fail(&format!(
+                "light-verify failed reading {}: {e}",
+                cp_path.display()
+            ))
+        });
+        Some(
+            parse_light_sync_anchor_text(&text)
+                .unwrap_or_else(|e| fail(&format!("light-verify invalid anchor file: {e}"))),
+        )
+    } else {
+        None
+    };
+
+    let (mut light_client, min_quorum) = build_light_sync_client(opts, file_anchor)
+        .unwrap_or_else(|e| fail(&format!("light-verify failed: {e}")));
+
+    match opts.call_rpc(|peer| {
+        cli_verify_light_balance_certified(&opts.wallet_path, peer, &mut light_client)
+    }) {
         Ok((addr, balance, nonce, proof_bytes, auth_root)) => {
             println!("Light-Verified Addr: {addr}");
             println!("Verified Balance   : {}", balance.format_symbolic());
             println!("Verified Nonce     : {nonce}");
             println!("Merkle Proof Size  : {proof_bytes} bytes (<1 KB mobile-ready)");
             println!("Authenticated Root : {auth_root}");
+            println!("Certified Epoch    : {}", light_client.latest_epoch.0);
+            if let Some(ref cp_path) = opts.checkpoint_file {
+                let updated = LightSyncAnchor {
+                    epoch: light_client.latest_epoch.0,
+                    state_root: light_client.latest_state_root,
+                    committee_root: light_client.expected_committee_root.unwrap_or(Hash32::ZERO),
+                    min_quorum,
+                };
+                if let Err(e) = xcr_secrets::write_owner_only_file(
+                    cp_path,
+                    format_light_sync_anchor_text(&updated).as_bytes(),
+                ) {
+                    fail(&format!(
+                        "light-verify succeeded, but failed saving {}: {e}",
+                        cp_path.display()
+                    ));
+                }
+                println!("Saved Checkpoint Anchor : {}", cp_path.display());
+            }
         }
         Err(e) => fail(&format!("light-verify failed: {e}")),
     };
@@ -426,8 +472,200 @@ pub(crate) fn cmd_unlock_genesis_headers(opts: &CliOpts) {
                 process::exit(3);
             }
         }
-        Ok(other) => fail(&format!("unexpected reply: {other:?}")),
+        Ok(other) => fail(&format!(
+            "unexpected reply: {}",
+            clean_term(&format!("{other:?}"))
+        )),
         Err(e) => fail(&format!("unlock-genesis-headers failed: {e}")),
+    }
+}
+
+/// `xcr-cli fee-market`: queries the node's live elastic fee-market lane floors (`GetFeeMarket`).
+pub(crate) fn cmd_fee_market(opts: &CliOpts) {
+    match opts.call_rpc(cli_get_fee_market) {
+        Ok(snap) => {
+            println!("Active Epoch     : {}", snap.epoch.0);
+            println!("Elastic Active   : {}", snap.elastic_active);
+            println!(
+                "Fast-Pay Floor   : {} ({} bits)",
+                snap.fast_pay_min_fee.format_symbolic(),
+                snap.fast_pay_min_fee.bits()
+            );
+            println!(
+                "Contract Floor   : {} ({} bits)",
+                snap.contract_min_fee.format_symbolic(),
+                snap.contract_min_fee.bits()
+            );
+            println!(
+                "Pool Base Floor  : {} ({} bits)",
+                snap.pool_min_fee.format_symbolic(),
+                snap.pool_min_fee.bits()
+            );
+        }
+        Err(e) => fail(&format!("fee-market failed: {e}")),
+    }
+}
+
+/// `xcr-cli work-credit-rate`: queries the node's sealed work-per-credit EMA rate
+/// (`NodeRpcRequest::GetWorkCreditRate`, tag `235`).
+pub(crate) fn cmd_work_credit_rate(opts: &CliOpts) {
+    match opts.call_rpc(cli_get_work_credit_rate) {
+        Ok(snap) => {
+            println!("Active Epoch          : {}", snap.epoch.0);
+            println!(
+                "Work / Credit EMA     : {}.{:06} ({} micros)",
+                snap.work_per_credit_micros_ema / 1_000_000,
+                snap.work_per_credit_micros_ema % 1_000_000,
+                snap.work_per_credit_micros_ema
+            );
+            println!("Last Verified Work    : {}", snap.last_verified_work);
+            println!(
+                "Last Distributed      : {} ({} bits)",
+                snap.last_distributed.format_symbolic(),
+                snap.last_distributed.bits()
+            );
+        }
+        Err(e) => fail(&format!("work-credit-rate failed: {e}")),
+    }
+}
+
+/// `xcr-cli state-commitment`: queries the node's versioned cryptographic state commitment
+/// envelope (`NodeRpcRequest::GetStateCommitment`, tag `236`).
+pub(crate) fn cmd_state_commitment(opts: &CliOpts) {
+    match opts.call_rpc(cli_get_state_commitment) {
+        Ok(snap) => {
+            println!("Active Epoch          : {}", snap.epoch.0);
+            println!(
+                "Commitment Size       : {} bytes",
+                snap.commitment_bytes.len()
+            );
+            println!(
+                "Commitment Bytes (hex): {}",
+                xcr_sdk::hex_encode(&snap.commitment_bytes)
+            );
+        }
+        Err(e) => fail(&format!("state-commitment failed: {e}")),
+    }
+}
+
+/// `xcr-cli transport-locators [--address <node-address>]`: queries signed transport locator
+/// records (`NodeRpcRequest::GetTransportLocators`, tag `238`).
+pub(crate) fn cmd_transport_locators(opts: &CliOpts) {
+    let filter_node = if opts.address_arg.trim().is_empty() {
+        None
+    } else {
+        Some(
+            opts.call_rpc(|peer| {
+                xcr_cli::cli_resolve_account_address_for_wallet(
+                    Some(opts.wallet_path.path()),
+                    &opts.address_arg,
+                    peer,
+                )
+            })
+            .unwrap_or_else(|e| fail(&format!("transport-locators invalid --address: {e}"))),
+        )
+    };
+    match opts.call_rpc(|peer| cli_get_transport_locators(filter_node, peer)) {
+        Ok(records) => {
+            println!("Transport Locators    : {} record(s)", records.len());
+            for (idx, rec) in records.iter().enumerate() {
+                println!(
+                    "  [{idx}] ({} bytes) {}",
+                    rec.len(),
+                    xcr_sdk::hex_encode(rec)
+                );
+            }
+        }
+        Err(e) => fail(&format!("transport-locators failed: {e}")),
+    }
+}
+
+/// `xcr-cli submit-locality-bridge --source-zone <u32> --target-zone <u32> --from-epoch <u64>
+/// --amount <burned_xcr> [--claimable <xcr>] --state-root <64-hex> [--locator-hex <hex>]`:
+/// submits an admin-authenticated cross-zone locality bridge commitment
+/// (`NodeRpcRequest::SubmitLocalityBridgeCommit`, tag `239`, requires `admin.cookie`).
+pub(crate) fn cmd_submit_locality_bridge(opts: &CliOpts) {
+    xcr_sdk::set_explicit_admin_cookie_path(opts.admin_cookie_path.clone());
+    let Some(source_zone_id) = opts.source_zone_id else {
+        fail("submit-locality-bridge requires `--source-zone <u32>`");
+    };
+    let Some(target_zone_id) = opts.target_zone_id else {
+        fail("submit-locality-bridge requires `--target-zone <u32>`");
+    };
+    let source_epoch = EpochId(opts.from_epoch.or(opts.birthday_epoch).unwrap_or_else(|| {
+        fail("submit-locality-bridge requires `--from-epoch <N>` (or `--epoch <N>`)")
+    }));
+    let burned_on_source = opts.require_amount();
+    let claimable_on_target = opts.claimable_amount.unwrap_or(burned_on_source);
+    let root_bytes = xcr_sdk::hex_decode_array::<32>(opts.state_root_hex.trim())
+        .unwrap_or_else(|| fail("submit-locality-bridge requires `--state-root <64-hex>`"));
+    let stark_state_root = Hash32::from_bytes(root_bytes);
+    let locator_raw = if !opts.locator_hex.trim().is_empty() {
+        let clean: String = opts
+            .locator_hex
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        xcr_sdk::hex_decode(&clean)
+            .unwrap_or_else(|| fail("submit-locality-bridge: `--locator-hex` must be valid hex"))
+    } else {
+        Vec::new()
+    };
+    match cli_submit_locality_bridge_commit(
+        source_zone_id,
+        target_zone_id,
+        source_epoch,
+        burned_on_source,
+        claimable_on_target,
+        stark_state_root,
+        locator_raw,
+        opts.node_addr,
+    ) {
+        Ok(snap) => {
+            println!(
+                "Bridge Commit Accepted: {} ({})",
+                snap.accepted,
+                clean_term(&snap.message)
+            );
+            println!("Bridge Nullifier      : {}", snap.nullifier);
+            println!("Pending Outbox        : {}", snap.pending_outbox);
+            println!("Delivered Count       : {}", snap.delivered_count);
+            if !snap.accepted {
+                process::exit(1);
+            }
+        }
+        Err(e) => fail(&format!("submit-locality-bridge failed: {e}")),
+    }
+}
+
+/// `xcr-cli locality-bridge-status --contract-id <64-hex>` (or `--hashlock <64-hex>`):
+/// queries the settlement status of a cross-zone locality bridge nullifier
+/// (`NodeRpcRequest::GetLocalityBridgeStatus`, tag `240`).
+pub(crate) fn cmd_locality_bridge_status(opts: &CliOpts) {
+    let raw_hex = if !opts.contract_id_hex.trim().is_empty() {
+        opts.contract_id_hex.trim()
+    } else if !opts.hashlock_hex.trim().is_empty() {
+        opts.hashlock_hex.trim()
+    } else if !opts.query_arg.trim().is_empty() {
+        opts.query_arg.trim()
+    } else {
+        fail("locality-bridge-status requires `--contract-id <64-hex>` (or `--query <64-hex>`)")
+    };
+    let nf_bytes = xcr_sdk::hex_decode_array::<32>(raw_hex)
+        .unwrap_or_else(|| fail("locality-bridge-status: nullifier must be 64 hex characters"));
+    let nullifier = Hash32::from_bytes(nf_bytes);
+    match opts.call_rpc(|peer| cli_get_locality_bridge_status(nullifier, peer)) {
+        Ok(snap) => {
+            println!(
+                "Bridge Status Accepted: {} ({})",
+                snap.accepted,
+                clean_term(&snap.message)
+            );
+            println!("Bridge Nullifier      : {}", snap.nullifier);
+            println!("Pending Outbox        : {}", snap.pending_outbox);
+            println!("Delivered Count       : {}", snap.delivered_count);
+        }
+        Err(e) => fail(&format!("locality-bridge-status failed: {e}")),
     }
 }
 

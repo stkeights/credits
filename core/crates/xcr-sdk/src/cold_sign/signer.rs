@@ -44,6 +44,7 @@ use super::{
 };
 use crate::handles::LocalHandleBook;
 use crate::multipart_qr::{PartCollector, PartProgress};
+use crate::terminal_sanitize::sanitize_terminal_text;
 
 /// What the review screen says about a request whose recipient the offline device couldn't
 /// check (an `xcrunsigned1_` request).
@@ -143,9 +144,35 @@ impl ColdSignRequest {
         }
     }
 
-    /// Reviews ([`Self::review`]) and signs the request with this wallet's keys: a transfer with
-    /// its hybrid account key, a claim with its stealth spend key.
+    /// Reviews ([`Self::review`]) and signs the request with this wallet's keys: a checked
+    /// `xcrunsigned2_` transfer with its hybrid account key, or an `xcrclaimreq1_` claim with its
+    /// stealth spend key.
+    ///
+    /// Legacy unchecked `xcrunsigned1_` transfer requests are **refused by default**
+    /// ([`ColdSignError::RecipientMismatch`]) to prevent accidental blind signing (`16 H-03`).
+    /// Callers that have explicitly confirmed an `xcrunsigned1_` request with the user must invoke
+    /// [`Self::sign_offline_allow_unchecked`].
     pub fn sign_offline(
+        &self,
+        chain: &ChainDomain,
+        master_seed: &[u8; 32],
+        contacts: Option<&LocalHandleBook>,
+    ) -> Result<(ColdReview, ColdSignature), ColdSignError> {
+        let review = self.review(master_seed, contacts)?;
+        let signature = match self {
+            Self::Transfer(r) => {
+                ColdSignature::Transfer(r.transfer.sign_offline(chain, master_seed)?)
+            }
+            Self::UncheckedTransfer(_) => return Err(ColdSignError::RecipientMismatch),
+            Self::Claim(c) => ColdSignature::Claims(c.sign_offline(chain, master_seed)?),
+        };
+        Ok((review, signature))
+    }
+
+    /// Explicit opt-in cold signing that ALSO signs legacy unchecked `xcrunsigned1_` transfer
+    /// requests after the caller has surfaced [`RECIPIENT_NOT_CHECKED`] and obtained explicit
+    /// user confirmation (`16 H-03`).
+    pub fn sign_offline_allow_unchecked(
         &self,
         chain: &ChainDomain,
         master_seed: &[u8; 32],
@@ -281,20 +308,26 @@ impl ColdReview {
         (!self.recipient_checked()).then_some(RECIPIENT_NOT_CHECKED)
     }
 
-    /// The recipient as the owner would recognise them.
+    /// The recipient as the owner would recognise them, sanitized against terminal escape and
+    /// bidirectional text-spoofing controls (`16 H-03`).
     pub fn recipient_line(&self) -> String {
         match &self.recipient {
             ColdReviewRecipient::Private {
                 contact: Some(name),
                 short_code,
                 ..
-            } => format!("{name} (saved on this device), private address {short_code}"),
+            } => format!(
+                "{} (saved on this device), private address {}",
+                sanitize_terminal_text(name),
+                sanitize_terminal_text(short_code)
+            ),
             ColdReviewRecipient::Private {
                 contact: None,
                 short_code,
                 ..
             } => format!(
-                "the private address {short_code}, which isn't saved on this device: check it against the code the recipient's app shows"
+                "the private address {}, which isn't saved on this device: check it against the code the recipient's app shows",
+                sanitize_terminal_text(short_code)
             ),
             ColdReviewRecipient::Unchecked { one_time_address } => {
                 format!("one-time address {one_time_address} (recipient not checked)")
@@ -305,7 +338,8 @@ impl ColdReview {
         }
     }
 
-    /// The review screen, one line each.
+    /// The review screen, one line each. All untrusted/unsigned fields (including `memo` and
+    /// saved contact labels) are stripped of ANSI CSI/OSC/DCS, C0/C1, and BiDi override controls.
     pub fn lines(&self) -> Vec<String> {
         let mut lines = Vec::with_capacity(8);
         if let Some(w) = self.warning() {
@@ -330,7 +364,10 @@ impl ColdReview {
         lines.push(format!("Fee: {}", self.fee));
         lines.push(format!("Total leaving your account: {}", self.total));
         if let Some(memo) = &self.memo {
-            lines.push(format!("Note to the recipient: {memo}"));
+            lines.push(format!(
+                "Note to the recipient: {}",
+                sanitize_terminal_text(memo)
+            ));
         }
         if let Some(from) = self.from {
             lines.push(format!("From: {from}"));

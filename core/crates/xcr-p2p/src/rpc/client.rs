@@ -42,6 +42,7 @@ use std::time::{Duration, Instant};
 use crate::{ChannelTag, DatagramEndpoint};
 
 use xcr_primitives::Hash32;
+use xcr_secrets::ZeroizingBytes;
 #[allow(deprecated)]
 use xcr_wire_protocol::rpc::contract_op_id;
 use xcr_wire_protocol::rpc::{
@@ -49,6 +50,8 @@ use xcr_wire_protocol::rpc::{
     NodeRpcResponse, STEALTH_OUTPUTS_PER_PAGE, StealthOutputRecordV2, StealthOutputRecordV3,
     StealthOutputWire,
 };
+
+use crate::rpc::transport::{ContractWaitPolicy, NoopRpcObserver, RpcEvent, RpcObserver};
 
 /// Minimum retry interval enforced for `NodeRpcResponse::ContractPending` (`250 ms`, `C-4`).
 pub const MIN_CONTRACT_RETRY_MS: u64 = 250;
@@ -121,6 +124,9 @@ pub fn request_accepts_contract_pending(req: &NodeRpcRequest) -> bool {
         | NodeRpcRequest::CashOrCancelCheck { .. }
         | NodeRpcRequest::CashOrCancelMeteredCheck { .. }
         | NodeRpcRequest::PostSwapOffer { .. }
+        | NodeRpcRequest::AcceptSwapOffer { .. }
+        | NodeRpcRequest::CancelSwapOffer { .. }
+        | NodeRpcRequest::SubmitHolderSignal { .. }
         | NodeRpcRequest::LockScriptVault { .. }
         | NodeRpcRequest::SpendScriptVault { .. }
         | NodeRpcRequest::ExecuteLimitedKey { .. }
@@ -181,7 +187,26 @@ pub fn request_accepts_contract_pending(req: &NodeRpcRequest) -> bool {
         | NodeRpcRequest::PullRecurringMandate { .. }
         | NodeRpcRequest::UndoOrCancelRecurringMandate { .. }
         | NodeRpcRequest::SubmitEraMigrationRevival { .. }
-        | NodeRpcRequest::SubmitEmergencyPoolExit { .. } => true,
+        | NodeRpcRequest::SubmitEmergencyPoolExit { .. }
+        | NodeRpcRequest::SubmitConsensusTx { .. }
+        | NodeRpcRequest::PoolLiquidityWithCurve { .. }
+        | NodeRpcRequest::SwapStableSwap { .. }
+        | NodeRpcRequest::SubmitBatchAuctionCommit { .. }
+        | NodeRpcRequest::RevealBatchAuctionOrder { .. }
+        | NodeRpcRequest::ClearBatchAuction { .. }
+        | NodeRpcRequest::SubmitAtomicOpBundle { .. }
+        | NodeRpcRequest::UpsertAgentQuotaPolicy { .. }
+        | NodeRpcRequest::ExecuteAgentQuotaSpend { .. }
+        | NodeRpcRequest::ClaimDtnOfflineVoucher { .. }
+        | NodeRpcRequest::ClaimHtlcBtcSpv { .. }
+        | NodeRpcRequest::RegisterMultisigEscapePolicy { .. }
+        | NodeRpcRequest::RotateMultisigWithEscape { .. }
+        | NodeRpcRequest::ClaimCrossShardReceipt { .. }
+        | NodeRpcRequest::RegisterExtensionRollup { .. }
+        | NodeRpcRequest::SubmitExtensionBatchWithDa { .. }
+        | NodeRpcRequest::ReviveArchivedAccount { .. }
+        | NodeRpcRequest::SponsoredRegisterAccount { .. }
+        | NodeRpcRequest::SponsoredRegisterOrTransferHandle { .. } => true,
 
         // Read-only queries and immediate non-contract RPCs (NEVER honor ContractPending):
         NodeRpcRequest::GetStatus
@@ -252,12 +277,14 @@ pub fn request_accepts_contract_pending(req: &NodeRpcRequest) -> bool {
         | NodeRpcRequest::SubmitOmrHint { .. }
         | NodeRpcRequest::FetchOmrDigest { .. }
         | NodeRpcRequest::GetRecursiveCheckpoint { .. }
+        | NodeRpcRequest::GetHolderTally { .. }
+        | NodeRpcRequest::GetFeeMarket4D { .. }
         | NodeRpcRequest::WithCookie { .. }
         | NodeRpcRequest::WithAdminToken { .. } => false,
     }
 }
 
-fn expected_contract_op_id(req: &NodeRpcRequest) -> Hash32 {
+pub(crate) fn expected_contract_op_id(req: &NodeRpcRequest) -> Hash32 {
     if let NodeRpcRequest::GetContractReceipt { op_id } = unwrap_envelope_request(req) {
         return *op_id;
     }
@@ -268,13 +295,113 @@ fn expected_contract_op_id(req: &NodeRpcRequest) -> Hash32 {
     id
 }
 
-fn encode_active_into(
+pub(crate) fn zeroize_rpc_request_secrets(req: &mut NodeRpcRequest) {
+    match req {
+        NodeRpcRequest::WithCookie { cookie, inner } => {
+            xcr_secrets::zeroize_bytes(cookie);
+            zeroize_rpc_request_secrets(inner);
+        }
+        NodeRpcRequest::WithAdminToken { token, inner } => {
+            xcr_secrets::zeroize_bytes(token);
+            zeroize_rpc_request_secrets(inner);
+        }
+        NodeRpcRequest::ClaimStealthUtxo {
+            stealth_tweak,
+            claim_signature,
+            ..
+        } => {
+            xcr_secrets::zeroize_bytes(stealth_tweak);
+            xcr_secrets::zeroize_vec(claim_signature);
+        }
+        NodeRpcRequest::ClaimStealthUtxoV3 { claim_bytes, .. } => {
+            xcr_secrets::zeroize_vec(claim_bytes);
+        }
+        NodeRpcRequest::ClaimHtlc { preimage, .. } => {
+            xcr_secrets::zeroize_bytes(preimage);
+        }
+        NodeRpcRequest::ClaimHtlcBtcSpv {
+            preimage,
+            witness_bytes,
+            raw_btc_tx,
+            ..
+        } => {
+            xcr_secrets::zeroize_bytes(preimage);
+            xcr_secrets::zeroize_vec(witness_bytes);
+            xcr_secrets::zeroize_vec(raw_btc_tx);
+        }
+        NodeRpcRequest::AnnounceStealthOutput { kem_ciphertext, .. } => {
+            xcr_secrets::zeroize_vec(kem_ciphertext);
+        }
+        NodeRpcRequest::AnnounceStealthOutputV2 {
+            encrypted_memo,
+            kem_ciphertext,
+            ..
+        } => {
+            xcr_secrets::zeroize_vec(encrypted_memo);
+            xcr_secrets::zeroize_vec(kem_ciphertext);
+        }
+        NodeRpcRequest::AnnounceStealthOutputV3 {
+            output_bytes,
+            encrypted_memo,
+        } => {
+            xcr_secrets::zeroize_vec(output_bytes);
+            xcr_secrets::zeroize_vec(encrypted_memo);
+        }
+        NodeRpcRequest::SubmitBulletproofFastPay {
+            value_commitment,
+            bulletproof_672,
+            ..
+        } => {
+            xcr_secrets::zeroize_bytes(value_commitment);
+            xcr_secrets::zeroize_vec(bulletproof_672);
+        }
+        NodeRpcRequest::RevealBatchAuctionOrder {
+            order_bytes, salt, ..
+        } => {
+            xcr_secrets::zeroize_vec(order_bytes);
+            xcr_secrets::zeroize_bytes(salt);
+        }
+        NodeRpcRequest::ClaimDtnOfflineVoucher { voucher_bytes, .. } => {
+            xcr_secrets::zeroize_vec(voucher_bytes);
+        }
+        NodeRpcRequest::RotateMultisigWithEscape {
+            escape_shares_bytes,
+            new_key_pop_sig,
+            ..
+        } => {
+            xcr_secrets::zeroize_vec(escape_shares_bytes);
+            xcr_secrets::zeroize_vec(new_key_pop_sig);
+        }
+        NodeRpcRequest::SponsoredRegisterAccount {
+            signature,
+            sponsor_voucher_bytes,
+            ..
+        } => {
+            xcr_secrets::zeroize_vec(signature);
+            xcr_secrets::zeroize_vec(sponsor_voucher_bytes);
+        }
+        NodeRpcRequest::SponsoredRegisterOrTransferHandle {
+            salt,
+            signature_bytes,
+            sponsor_voucher_bytes,
+            ..
+        } => {
+            xcr_secrets::zeroize_bytes(salt);
+            xcr_secrets::zeroize_vec(signature_bytes);
+            xcr_secrets::zeroize_vec(sponsor_voucher_bytes);
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn encode_active_into_zeroizing(
     base: &NodeRpcRequest,
     cookie: Option<[u8; 8]>,
     pending_receipt_op_id: Option<Hash32>,
-    out: &mut Vec<u8>,
+    out: &mut ZeroizingBytes,
 ) {
     out.clear();
+    let vec = out.as_mut_vec();
     if let Some(op_id) = pending_receipt_op_id {
         let poll = NodeRpcRequest::GetContractReceipt { op_id };
         if let Some(c) = cookie {
@@ -282,18 +409,286 @@ fn encode_active_into(
                 cookie: c,
                 inner: Box::new(poll),
             }
-            .encode_into(out);
+            .encode_into(vec);
         } else {
-            poll.encode_into(out);
+            poll.encode_into(vec);
         }
     } else if let Some(c) = cookie {
-        NodeRpcRequest::WithCookie {
+        let mut wrapped = NodeRpcRequest::WithCookie {
             cookie: c,
             inner: Box::new(unwrap_cookie_request(base).clone()),
-        }
-        .encode_into(out);
+        };
+        wrapped.encode_into(vec);
+        zeroize_rpc_request_secrets(&mut wrapped);
     } else {
-        base.encode_into(out);
+        base.encode_into(vec);
+    }
+}
+
+struct ZeroizingCookie(Option<[u8; 8]>);
+
+impl ZeroizingCookie {
+    fn clear(&mut self) {
+        if let Some(ref mut c) = self.0 {
+            xcr_secrets::zeroize_bytes(c);
+        }
+        self.0 = None;
+    }
+}
+
+impl Drop for ZeroizingCookie {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+/// Shared zeroizing UDP RPC execution engine powering [`PersistentRpcChannel`], [`rpc_call`], and
+/// [`crate::rpc::RpcTransport`].
+#[allow(clippy::too_many_arguments)]
+fn execute_rpc_roundtrip<O: RpcObserver>(
+    ep: &mut DatagramEndpoint,
+    node_addr: SocketAddr,
+    default_attempt_timeout: Duration,
+    payload_buf: &mut ZeroizingBytes,
+    request: &NodeRpcRequest,
+    policy: ContractWaitPolicy,
+    observer: &mut O,
+    fail_fast_on_malformed_reply: bool,
+    match_fast_pay_tx_id: bool,
+) -> io::Result<NodeRpcResponse> {
+    if contains_admin_token(request) && !xcr_net_socket::is_loopback_addr(node_addr) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refusing to transmit WithAdminToken over non-loopback UDP address",
+        ));
+    }
+    let may_be_pending = request_accepts_contract_pending(request);
+    let orig_op_id = if may_be_pending {
+        Some(expected_contract_op_id(request))
+    } else {
+        None
+    };
+    let attempt_timeout = match policy {
+        ContractWaitPolicy::BoundedPatience {
+            per_attempt_timeout,
+            ..
+        } => per_attempt_timeout.max(Duration::from_millis(1)),
+        ContractWaitPolicy::FireAndForget { timeout } => {
+            default_attempt_timeout.min(timeout.max(Duration::from_millis(1)))
+        }
+        ContractWaitPolicy::FullConfirm { .. } => default_attempt_timeout,
+    };
+
+    let started = Instant::now();
+    let mut deadline = started + policy.initial_timeout();
+    let mut pending: Option<NodeRpcResponse> = None;
+    let mut pending_receipt_op_id: Option<Hash32> = None;
+    let mut active_cookie = ZeroizingCookie(None);
+    let mut need_send = true;
+    let mut cookie_retries = 0usize;
+    let mut contract_pending_attempts = 0u32;
+    let mut timeout_retries = 0u32;
+    let mut rng = JitterRng::new();
+    let mut first_attempt = true;
+
+    loop {
+        let now = Instant::now();
+        if !first_attempt && now >= deadline {
+            return pending.ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut));
+        }
+        first_attempt = false;
+        if need_send {
+            encode_active_into_zeroizing(
+                request,
+                active_cookie.0,
+                pending_receipt_op_id,
+                payload_buf,
+            );
+            let send_res = ep.send_1rtt_raw(
+                node_addr,
+                ChannelTag::ClientRpcRequest,
+                payload_buf.as_slice(),
+            );
+            // H5: Volatile-zeroize and clear serialized request bytes immediately after transmit
+            // (even on error) so `stealth_tweak`, HTLC preimages, and `WithAdminToken` secrets
+            // never linger in heap buffers.
+            payload_buf.clear();
+            send_res?;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return pending.ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut));
+        }
+        // Clamp socket read timeout to caller's remaining deadline (`10 F-06`) so short caller
+        // timeouts (< attempt_timeout) are strictly honored!
+        let slice = attempt_timeout.min(remaining).max(Duration::from_millis(1));
+        let _ = ep.set_read_timeout(Some(slice));
+        match ep.recv_packet() {
+            Ok((src, mut pkt)) => {
+                if src.port() != node_addr.port()
+                    || (!node_addr.ip().is_unspecified() && src.ip() != node_addr.ip())
+                {
+                    xcr_secrets::zeroize_vec(&mut pkt.frame.payload);
+                    need_send = false;
+                    continue;
+                }
+                if pkt.frame.channel != ChannelTag::ClientRpcResponse {
+                    xcr_secrets::zeroize_vec(&mut pkt.frame.payload);
+                    if fail_fast_on_malformed_reply {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "unexpected channel tag on RPC reply",
+                        ));
+                    }
+                    need_send = false;
+                    continue;
+                }
+                let decoded_opt = NodeRpcResponse::decode(&pkt.frame.payload);
+                xcr_secrets::zeroize_vec(&mut pkt.frame.payload);
+                let Some(decoded) = decoded_opt else {
+                    if fail_fast_on_malformed_reply {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "malformed RPC reply payload",
+                        ));
+                    }
+                    need_send = false;
+                    continue;
+                };
+                timeout_retries = 0;
+                if let NodeRpcResponse::RetryWithCookie { cookie } = decoded {
+                    cookie_retries += 1;
+                    observer.on_event(RpcEvent::CookieChallenge {
+                        endpoint: node_addr,
+                        retry: cookie_retries,
+                    });
+                    if cookie_retries > MAX_COOKIE_RETRIES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "RPC server rejected return-routability cookie repeatedly",
+                        ));
+                    }
+                    active_cookie.0 = Some(cookie);
+                    need_send = true;
+                    continue;
+                }
+                if let NodeRpcResponse::ContractPending {
+                    op_id,
+                    retry_after_ms,
+                } = decoded
+                {
+                    if !may_be_pending {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "unexpected ContractPending reply for read-only or non-contract RPC",
+                        ));
+                    }
+                    if Some(op_id) != orig_op_id {
+                        // A late answer to an earlier request on this socket.
+                        need_send = false;
+                        continue;
+                    }
+                    contract_pending_attempts = contract_pending_attempts.saturating_add(1);
+                    observer.on_event(RpcEvent::ContractPending {
+                        endpoint: node_addr,
+                        op_id,
+                        attempt: contract_pending_attempts,
+                        retry_after_ms,
+                        elapsed: started.elapsed(),
+                    });
+                    match policy {
+                        ContractWaitPolicy::FireAndForget { .. } => {
+                            return Ok(decoded);
+                        }
+                        ContractWaitPolicy::BoundedPatience { .. } => {
+                            let now = Instant::now();
+                            if now >= deadline
+                                || contract_pending_attempts > MAX_CONTRACT_PENDING_POLLS
+                            {
+                                return Ok(decoded);
+                            }
+                            let rem = deadline.saturating_duration_since(now);
+                            let wait =
+                                Duration::from_millis(u64::from(retry_after_ms).clamp(25, 250))
+                                    .min(rem);
+                            if wait.is_zero() {
+                                return Ok(decoded);
+                            }
+                            std::thread::sleep(wait);
+                            if Instant::now() >= deadline {
+                                return Ok(decoded);
+                            }
+                            pending = Some(decoded);
+                            pending_receipt_op_id = Some(op_id);
+                            active_cookie.clear();
+                            cookie_retries = 0;
+                            need_send = true;
+                            continue;
+                        }
+                        ContractWaitPolicy::FullConfirm { .. } => {
+                            if contract_pending_attempts > MAX_CONTRACT_PENDING_POLLS {
+                                return Ok(decoded);
+                            }
+                            // The operation waits for the next seal: cap patience cleanly at
+                            // `started + CONTRACT_SEAL_PATIENCE` and back off exponentially.
+                            deadline = deadline.max(started + CONTRACT_SEAL_PATIENCE);
+                            let rem = deadline.saturating_duration_since(Instant::now());
+                            if rem.is_zero() {
+                                return Ok(decoded);
+                            }
+                            pending = Some(decoded);
+                            let delay = contract_retry_delay_with_backoff(
+                                retry_after_ms,
+                                contract_pending_attempts - 1,
+                                &mut rng,
+                            )
+                            .min(rem);
+                            if !delay.is_zero() {
+                                std::thread::sleep(delay);
+                            }
+                            pending_receipt_op_id = Some(op_id);
+                            active_cookie.clear();
+                            cookie_retries = 0;
+                            need_send = true;
+                            continue;
+                        }
+                    }
+                }
+                // Discard any late duplicate receipt from an earlier transaction on a persistent socket:
+                if match_fast_pay_tx_id
+                    && let (
+                        NodeRpcRequest::SubmitBulletproofFastPay { tx, .. },
+                        NodeRpcResponse::FastPayReceipt { tx_id, .. },
+                    ) = (unwrap_cookie_request(request), &decoded)
+                    && tx.id != *tx_id
+                {
+                    need_send = false;
+                    continue;
+                }
+                return Ok(decoded);
+            }
+            Err(e)
+                if (e.kind() == io::ErrorKind::TimedOut
+                    || e.kind() == io::ErrorKind::WouldBlock)
+                    && Instant::now() < deadline =>
+            {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                let backoff = match policy {
+                    ContractWaitPolicy::BoundedPatience { .. } => Duration::ZERO,
+                    ContractWaitPolicy::FireAndForget { .. }
+                    | ContractWaitPolicy::FullConfirm { .. } => {
+                        rpc_retry_backoff(timeout_retries, &mut rng).min(rem)
+                    }
+                };
+                timeout_retries = timeout_retries.saturating_add(1);
+                if !backoff.is_zero() {
+                    std::thread::sleep(backoff);
+                }
+                need_send = true;
+                continue;
+            }
+            Err(e) => return pending.ok_or(e),
+        }
     }
 }
 
@@ -302,17 +697,15 @@ fn encode_active_into(
 pub struct PersistentRpcChannel {
     ep: DatagramEndpoint,
     node_addr: SocketAddr,
-    payload_buf: Vec<u8>,
-}
-
-impl Drop for PersistentRpcChannel {
-    fn drop(&mut self) {
-        xcr_secrets::zeroize_vec(&mut self.payload_buf);
-    }
+    attempt_timeout: Duration,
+    payload_buf: ZeroizingBytes,
 }
 
 impl PersistentRpcChannel {
     pub fn connect(node_addr: SocketAddr) -> io::Result<Self> {
+        // Canonicalize IPv4-mapped IPv6 (`[::ffff:a.b.c.d]:port` -> `a.b.c.d:port`) so the local
+        // socket family and `src` comparison match `DatagramEndpoint::recv_packet` (`10 F-06`).
+        let node_addr = crate::canonical_peer_addr(node_addr);
         let local_bind: SocketAddr = match node_addr {
             SocketAddr::V4(v4) if v4.ip().is_loopback() => "127.0.0.1:0".parse().unwrap(),
             SocketAddr::V4(_) => "0.0.0.0:0".parse().unwrap(),
@@ -328,158 +721,46 @@ impl PersistentRpcChannel {
         Ok(Self {
             ep,
             node_addr,
-            payload_buf: Vec::with_capacity(512),
+            attempt_timeout,
+            payload_buf: ZeroizingBytes::with_capacity(512),
         })
     }
 
+    /// Executes `request` with [`ContractWaitPolicy::FullConfirm`] up to `timeout` (extending to
+    /// [`CONTRACT_SEAL_PATIENCE`] for contract-mutating ops receiving `ContractPending`).
     pub fn call(
         &mut self,
         request: &NodeRpcRequest,
         timeout: Duration,
     ) -> io::Result<NodeRpcResponse> {
-        let may_be_pending = request_accepts_contract_pending(request);
-        let orig_op_id = if may_be_pending {
-            Some(expected_contract_op_id(request))
-        } else {
-            None
-        };
-        let started = Instant::now();
-        let mut deadline = started + timeout;
-        let mut pending: Option<NodeRpcResponse> = None;
-        let mut pending_receipt_op_id: Option<Hash32> = None;
-        let mut active_cookie: Option<[u8; 8]> = None;
-        let mut need_send = true;
-        let mut cookie_retries = 0usize;
-        let mut contract_pending_attempts = 0u32;
-        let mut timeout_retries = 0u32;
-        let mut rng = JitterRng::new();
-        let mut first_attempt = true;
-        loop {
-            if !first_attempt && Instant::now() >= deadline {
-                return pending.ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut));
-            }
-            first_attempt = false;
-            if need_send {
-                encode_active_into(
-                    request,
-                    active_cookie,
-                    pending_receipt_op_id,
-                    &mut self.payload_buf,
-                );
-                let send_res = self.ep.send_1rtt_raw(
-                    self.node_addr,
-                    ChannelTag::ClientRpcRequest,
-                    &self.payload_buf,
-                );
-                // H5: Zeroize serialized request bytes immediately after transmit so `stealth_tweak`
-                // and `WithAdminToken` secrets never linger in heap buffers.
-                xcr_secrets::zeroize_bytes(&mut self.payload_buf);
-                self.payload_buf.clear();
-                send_res?;
-            }
-            match self.ep.recv_packet() {
-                Ok((src, pkt)) => {
-                    if src.port() != self.node_addr.port()
-                        || (!self.node_addr.ip().is_unspecified()
-                            && src.ip() != self.node_addr.ip())
-                    {
-                        need_send = false;
-                        continue;
-                    }
-                    let resp_frame = pkt.frame;
-                    if resp_frame.channel != ChannelTag::ClientRpcResponse {
-                        need_send = false;
-                        continue;
-                    }
-                    let Some(decoded) = NodeRpcResponse::decode(&resp_frame.payload) else {
-                        need_send = false;
-                        continue;
-                    };
-                    timeout_retries = 0;
-                    if let NodeRpcResponse::RetryWithCookie { cookie } = decoded {
-                        cookie_retries += 1;
-                        if cookie_retries > MAX_COOKIE_RETRIES {
-                            return Err(io::Error::new(
-                                io::ErrorKind::PermissionDenied,
-                                "RPC server rejected return-routability cookie repeatedly",
-                            ));
-                        }
-                        active_cookie = Some(cookie);
-                        need_send = true;
-                        continue;
-                    }
-                    if let NodeRpcResponse::ContractPending {
-                        op_id,
-                        retry_after_ms,
-                    } = decoded
-                    {
-                        if !may_be_pending {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "unexpected ContractPending reply for read-only or non-contract RPC",
-                            ));
-                        }
-                        if Some(op_id) != orig_op_id {
-                            // A late answer to an earlier request on this socket.
-                            need_send = false;
-                            continue;
-                        }
-                        contract_pending_attempts = contract_pending_attempts.saturating_add(1);
-                        if contract_pending_attempts > MAX_CONTRACT_PENDING_POLLS {
-                            return Ok(decoded);
-                        }
-                        // The operation waits for the next seal: cap patience cleanly at
-                        // `started + CONTRACT_SEAL_PATIENCE` and back off exponentially.
-                        deadline = deadline.max(started + CONTRACT_SEAL_PATIENCE);
-                        let remaining = deadline.saturating_duration_since(Instant::now());
-                        if remaining.is_zero() {
-                            return Ok(decoded);
-                        }
-                        pending = Some(decoded);
-                        let delay = contract_retry_delay_with_backoff(
-                            retry_after_ms,
-                            contract_pending_attempts - 1,
-                            &mut rng,
-                        )
-                        .min(remaining);
-                        if !delay.is_zero() {
-                            std::thread::sleep(delay);
-                        }
-                        pending_receipt_op_id = Some(op_id);
-                        active_cookie = None;
-                        cookie_retries = 0;
-                        need_send = true;
-                        continue;
-                    }
-                    // Discard any late duplicate receipt from an earlier transaction on this persistent socket:
-                    if let (
-                        NodeRpcRequest::SubmitBulletproofFastPay { tx, .. },
-                        NodeRpcResponse::FastPayReceipt { tx_id, .. },
-                    ) = (unwrap_cookie_request(request), &decoded)
-                        && tx.id != *tx_id
-                    {
-                        need_send = false;
-                        continue;
-                    }
-                    return Ok(decoded);
-                }
-                Err(e)
-                    if (e.kind() == io::ErrorKind::TimedOut
-                        || e.kind() == io::ErrorKind::WouldBlock)
-                        && Instant::now() < deadline =>
-                {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    let backoff = rpc_retry_backoff(timeout_retries, &mut rng).min(remaining);
-                    timeout_retries = timeout_retries.saturating_add(1);
-                    if !backoff.is_zero() {
-                        std::thread::sleep(backoff);
-                    }
-                    need_send = true;
-                    continue;
-                }
-                Err(e) => return pending.ok_or(e),
-            }
-        }
+        let mut noop = NoopRpcObserver;
+        self.call_with_policy_and_observer(
+            request,
+            ContractWaitPolicy::full_confirm(timeout),
+            &mut noop,
+        )
+    }
+
+    /// Executes `request` on this persistent socket under an explicit [`ContractWaitPolicy`] and
+    /// [`RpcObserver`].
+    pub fn call_with_policy_and_observer<O: RpcObserver>(
+        &mut self,
+        request: &NodeRpcRequest,
+        policy: ContractWaitPolicy,
+        observer: &mut O,
+    ) -> io::Result<NodeRpcResponse> {
+        self.ep.drain_stale_nonblocking(32);
+        execute_rpc_roundtrip(
+            &mut self.ep,
+            self.node_addr,
+            self.attempt_timeout,
+            &mut self.payload_buf,
+            request,
+            policy,
+            observer,
+            false,
+            true,
+        )
     }
 }
 
@@ -534,6 +815,16 @@ fn unwrap_envelope_request(mut req: &NodeRpcRequest) -> &NodeRpcRequest {
             NodeRpcRequest::WithCookie { inner, .. }
             | NodeRpcRequest::WithAdminToken { inner, .. } => req = inner,
             other => return other,
+        }
+    }
+}
+
+pub(crate) fn contains_admin_token(mut req: &NodeRpcRequest) -> bool {
+    loop {
+        match req {
+            NodeRpcRequest::WithAdminToken { .. } => return true,
+            NodeRpcRequest::WithCookie { inner, .. } => req = inner,
+            _ => return false,
         }
     }
 }
@@ -837,6 +1128,15 @@ pub fn rpc_call(
     request: &NodeRpcRequest,
     timeout: Duration,
 ) -> io::Result<NodeRpcResponse> {
+    // Canonicalize IPv4-mapped IPv6 (`[::ffff:a.b.c.d]:port` -> `a.b.c.d:port`) matching
+    // `DatagramEndpoint::recv_packet` (`10 F-06`).
+    let node_addr = crate::canonical_peer_addr(node_addr);
+    if contains_admin_token(request) && !xcr_net_socket::is_loopback_addr(node_addr) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refusing to transmit WithAdminToken over non-loopback UDP address",
+        ));
+    }
     let local_bind: SocketAddr = match node_addr {
         SocketAddr::V4(v4) if v4.ip().is_loopback() => "127.0.0.1:0".parse().unwrap(),
         SocketAddr::V4(_) => "0.0.0.0:0".parse().unwrap(),
@@ -848,120 +1148,24 @@ pub fn rpc_call(
     } else {
         timeout.min(Duration::from_millis(1_800))
     };
-    let mut ep = DatagramEndpoint::bind(local_bind, 0xc11e_0001, attempt_timeout)?;
-    let may_be_pending = request_accepts_contract_pending(request);
-    let op_id = if may_be_pending {
-        Some(expected_contract_op_id(request))
-    } else {
-        None
-    };
-    let mut payload = Vec::with_capacity(request.encoded_size_hint());
-    let started = Instant::now();
-    let mut deadline = started + timeout;
-    let mut pending: Option<NodeRpcResponse> = None;
-    let mut pending_receipt_op_id: Option<Hash32> = None;
-    let mut active_cookie: Option<[u8; 8]> = None;
-    let mut cookie_retries = 0usize;
-    let mut contract_pending_attempts = 0u32;
-    let mut timeout_retries = 0u32;
-    let mut rng = JitterRng::new();
-    let mut first_attempt = true;
-    loop {
-        if !first_attempt && Instant::now() >= deadline {
-            return pending.ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut));
-        }
-        first_attempt = false;
-        encode_active_into(request, active_cookie, pending_receipt_op_id, &mut payload);
-        let send_res = ep.send_1rtt_raw(node_addr, ChannelTag::ClientRpcRequest, &payload);
-        // H5: Zeroize serialized request payload immediately after send.
-        xcr_secrets::zeroize_bytes(&mut payload);
-        payload.clear();
-        send_res?;
-        match ep.recv_packet() {
-            Ok((src, pkt)) => {
-                if src.port() != node_addr.port()
-                    || (!node_addr.ip().is_unspecified() && src.ip() != node_addr.ip())
-                {
-                    continue;
-                }
-                let resp_frame = pkt.frame;
-                if resp_frame.channel != ChannelTag::ClientRpcResponse {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "unexpected channel tag on RPC reply",
-                    ));
-                }
-                let decoded = NodeRpcResponse::decode(&resp_frame.payload).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "malformed RPC reply payload")
-                })?;
-                timeout_retries = 0;
-                if let NodeRpcResponse::RetryWithCookie { cookie } = decoded {
-                    cookie_retries += 1;
-                    if cookie_retries > MAX_COOKIE_RETRIES {
-                        return Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            "RPC server rejected return-routability cookie repeatedly",
-                        ));
-                    }
-                    active_cookie = Some(cookie);
-                    continue;
-                }
-                if let NodeRpcResponse::ContractPending {
-                    op_id: pending_id,
-                    retry_after_ms,
-                } = decoded
-                {
-                    if !may_be_pending {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "unexpected ContractPending reply for read-only or non-contract RPC",
-                        ));
-                    }
-                    if Some(pending_id) != op_id {
-                        continue;
-                    }
-                    contract_pending_attempts = contract_pending_attempts.saturating_add(1);
-                    if contract_pending_attempts > MAX_CONTRACT_PENDING_POLLS {
-                        return Ok(decoded);
-                    }
-                    deadline = deadline.max(started + CONTRACT_SEAL_PATIENCE);
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        return Ok(decoded);
-                    }
-                    pending = Some(decoded);
-                    let delay = contract_retry_delay_with_backoff(
-                        retry_after_ms,
-                        contract_pending_attempts - 1,
-                        &mut rng,
-                    )
-                    .min(remaining);
-                    if !delay.is_zero() {
-                        std::thread::sleep(delay);
-                    }
-                    pending_receipt_op_id = Some(pending_id);
-                    active_cookie = None;
-                    cookie_retries = 0;
-                    continue;
-                }
-                return Ok(decoded);
-            }
-            Err(e)
-                if (e.kind() == io::ErrorKind::TimedOut
-                    || e.kind() == io::ErrorKind::WouldBlock)
-                    && Instant::now() < deadline =>
-            {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                let backoff = rpc_retry_backoff(timeout_retries, &mut rng).min(remaining);
-                timeout_retries = timeout_retries.saturating_add(1);
-                if !backoff.is_zero() {
-                    std::thread::sleep(backoff);
-                }
-                continue;
-            }
-            Err(e) => return pending.ok_or(e),
-        }
-    }
+    let mut ep = DatagramEndpoint::bind(
+        local_bind,
+        0xc11e_0001,
+        attempt_timeout.max(Duration::from_millis(1)),
+    )?;
+    let mut payload = ZeroizingBytes::with_capacity(request.encoded_size_hint());
+    let mut noop = NoopRpcObserver;
+    execute_rpc_roundtrip(
+        &mut ep,
+        node_addr,
+        attempt_timeout,
+        &mut payload,
+        request,
+        ContractWaitPolicy::full_confirm(timeout),
+        &mut noop,
+        true,
+        false,
+    )
 }
 
 #[cfg(test)]
@@ -1308,6 +1512,165 @@ mod tests {
         let err = fetch_all_stealth_outputs(server_addr, Duration::from_millis(800))
             .expect_err("duplicate/non-ascending stealth cursor must fail");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn new_swap_and_holder_rpc_variants_contract_pending_classification_10_f06() {
+        let dummy_pk = xcr_crypto::PublicKey {
+            scheme: xcr_crypto::SignatureScheme::HybridSchnorr25519MlDsa65,
+            merkle_root: Hash32::ZERO,
+        };
+        assert!(request_accepts_contract_pending(
+            &NodeRpcRequest::AcceptSwapOffer {
+                offer_id: Hash32::ZERO,
+                taker: Address::from_bytes([1; 32]),
+                taker_pubkey: dummy_pk,
+                fee: xcr_primitives::Amount::ZERO,
+                signature_bytes: Vec::new(),
+            }
+        ));
+        assert!(request_accepts_contract_pending(
+            &NodeRpcRequest::CancelSwapOffer {
+                offer_id: Hash32::ZERO,
+                maker: Address::from_bytes([2; 32]),
+                maker_pubkey: dummy_pk,
+                fee: xcr_primitives::Amount::ZERO,
+                signature_bytes: Vec::new(),
+            }
+        ));
+        assert!(request_accepts_contract_pending(
+            &NodeRpcRequest::SubmitHolderSignal {
+                signal_bytes: Vec::new(),
+            }
+        ));
+        assert!(!request_accepts_contract_pending(
+            &NodeRpcRequest::GetHolderTally {
+                proposal_id: Hash32::ZERO,
+            }
+        ));
+    }
+
+    #[test]
+    fn ipv4_mapped_ipv6_canonicalization_short_timeout_and_admin_token_guard_10_f06() {
+        // 1. Refuse WithAdminToken targeting a non-loopback address BEFORE touching network!
+        let non_loopback: SocketAddr = "8.8.8.8:9501".parse().unwrap();
+        let admin_req = NodeRpcRequest::WithAdminToken {
+            token: [0xaa; 32],
+            inner: Box::new(NodeRpcRequest::ShutdownDaemon),
+        };
+        let err = rpc_call(non_loopback, &admin_req, Duration::from_millis(200))
+            .expect_err("WithAdminToken to non-loopback must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        let mut ch_remote = PersistentRpcChannel::connect(non_loopback).unwrap();
+        assert_eq!(
+            ch_remote
+                .call(&admin_req, Duration::from_millis(200))
+                .expect_err("PersistentRpcChannel must reject non-loopback WithAdminToken")
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        // 2. IPv4-mapped IPv6 (`[::ffff:127.0.0.1]:port`) succeeds on both `rpc_call` and
+        // `PersistentRpcChannel` instead of dropping 100% of replies!
+        let mut server =
+            DatagramEndpoint::bind_loopback(0x9944, Duration::from_millis(400)).unwrap();
+        let server_port = server.local_addr().port();
+        let mapped_addr: SocketAddr = format!("[::ffff:127.0.0.1]:{server_port}").parse().unwrap();
+        let handle = thread::spawn(move || {
+            for _ in 0..2 {
+                let (src, pkt) = server.recv_packet().unwrap();
+                assert!(matches!(
+                    NodeRpcRequest::decode(&pkt.frame.payload),
+                    Some(NodeRpcRequest::GetPeers { .. })
+                ));
+                let resp = NodeRpcResponse::Peers { peers: Vec::new() }.encode();
+                server
+                    .send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp)
+                    .unwrap();
+            }
+        });
+        assert!(matches!(
+            rpc_call(
+                mapped_addr,
+                &NodeRpcRequest::GetPeers { limit: 0 },
+                Duration::from_secs(1)
+            )
+            .expect("rpc_call to [::ffff:127.0.0.1] must match canonical reply"),
+            NodeRpcResponse::Peers { .. }
+        ));
+        let mut ch = PersistentRpcChannel::connect(mapped_addr).unwrap();
+        assert!(matches!(
+            ch.call(
+                &NodeRpcRequest::GetPeers { limit: 0 },
+                Duration::from_secs(1)
+            )
+            .expect("PersistentRpcChannel to [::ffff:127.0.0.1] must match canonical reply"),
+            NodeRpcResponse::Peers { .. }
+        ));
+        handle.join().unwrap();
+
+        // 3. `PersistentRpcChannel::call` honors caller timeouts `< attempt_timeout` (`600 ms`)!
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut ch_silent = PersistentRpcChannel::connect(silent.local_addr().unwrap()).unwrap();
+        let t0 = Instant::now();
+        let err = ch_silent
+            .call(&NodeRpcRequest::GetStatus, Duration::from_millis(60))
+            .expect_err("silent peer must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            t0.elapsed() < Duration::from_millis(350),
+            "caller 60ms timeout must NOT block for full 600ms attempt_timeout, elapsed {:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn stray_packets_do_not_trigger_retransmit_loop_in_rpc_call_10_f06() {
+        let mut server =
+            DatagramEndpoint::bind_loopback(0x9955, Duration::from_millis(400)).unwrap();
+        let server_addr = server.local_addr();
+        let (rx_count_tx, rx_count_rx) = std::sync::mpsc::channel::<usize>();
+
+        let handle = thread::spawn(move || {
+            let (client_addr, pkt) = server.recv_packet().unwrap();
+            assert!(matches!(
+                NodeRpcRequest::decode(&pkt.frame.payload),
+                Some(NodeRpcRequest::GetPeers { .. })
+            ));
+            // A third socket fires 5 stray packets at `client_addr` before `server` answers.
+            let mut stray =
+                DatagramEndpoint::bind_loopback(0x9956, Duration::from_millis(50)).unwrap();
+            let junk = NodeRpcResponse::Peers { peers: Vec::new() }.encode();
+            for _ in 0..5 {
+                let _ = stray.send_1rtt_raw(client_addr, ChannelTag::ClientRpcResponse, &junk);
+            }
+            thread::sleep(Duration::from_millis(60));
+            // Check whether `rpc_call` retransmitted on those 5 stray packets!
+            let mut extra_requests = 0usize;
+            let _ = server.set_read_timeout(Some(Duration::from_millis(20)));
+            while server.recv_packet().is_ok() {
+                extra_requests += 1;
+            }
+            let resp = NodeRpcResponse::Peers { peers: Vec::new() }.encode();
+            server
+                .send_1rtt_raw(client_addr, ChannelTag::ClientRpcResponse, &resp)
+                .unwrap();
+            let _ = rx_count_tx.send(extra_requests);
+        });
+
+        let resp = rpc_call(
+            server_addr,
+            &NodeRpcRequest::GetPeers { limit: 0 },
+            Duration::from_secs(1),
+        )
+        .expect("rpc_call should ignore stray packets and receive real reply");
+        assert!(matches!(resp, NodeRpcResponse::Peers { .. }));
+        let extra = rx_count_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(
+            extra, 0,
+            "stray packets from unrelated sockets must NOT trigger RPC retransmissions (saw {extra})"
+        );
         handle.join().unwrap();
     }
 }

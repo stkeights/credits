@@ -35,9 +35,10 @@
 //! Comprehensive deterministic 1,000-year & 1B-node scaling invariant simulations verifying the
 //! permanent resolution of Section 4 scaling cliffs and protocol faults in `xcr-protocol#345c32a5`:
 //!
-//! 1. **Mainnet Genesis ZK Takeover Immunity (`[E-01]`):** `recursive_zk_fold_enabled == false` at
-//!    Mainnet genesis; separated CPU vs ZK DAG/seal quotas never let forged/heavy ZK evict CPU
-//!    shares; `raw_cpu_total == 0` strictly caps ZK credit to `0`.
+//! 1. **Mainnet Genesis ZK Takeover Immunity (`[E-01]`):** `recursive_zk_fold_enabled == true` at
+//!    Mainnet genesis with fail-closed `CanonicalZkFoldVerifier`; separated CPU vs ZK DAG/seal
+//!    quotas never let forged/heavy ZK evict CPU shares; `raw_cpu_total == 0` strictly caps ZK
+//!    credit to `0`.
 //! 2. **Physical `2^z` `cumulative_ponc_work` Fork Resistance (`[C-03]`):** Silence-decayed
 //!    attacker fork with `16,384x` less physical work loses fork choice to the honest chain.
 //! 3. **Zero-Bond-Arbitrage Fee Market (`[C-01]`):** 1,000x fee spike + state deletion refunds
@@ -59,8 +60,9 @@ use std::sync::Arc;
 use xcr_consensus::work_credit::WorkPerCreditEma128;
 use xcr_consensus::{
     FeeVector4D, MAINNET_MAX_ZK_WORK_SHARE_BPS, MultidimensionalFeeMarket, NetworkProfile,
-    RuleSchedule, SealCertificate, SealPrecommit, SealVoteKind, TxResourceUsage,
-    VerifyComputeClass, mainnet_recursive_zk_class_is_capped, seal_vote_signing_bytes,
+    QuorumCommittee, QuorumMember, RuleSchedule, SealCertificate, SealPrecommit, SealVoteKind,
+    TxResourceUsage, VerifyComputeClass, mainnet_recursive_zk_class_is_capped,
+    seal_vote_signing_bytes,
 };
 use xcr_crypto::{Keypair, MultisigPolicy, PublicKey, SignatureScheme, domain_hash};
 use xcr_epoch_kernel::epoch::{
@@ -68,10 +70,11 @@ use xcr_epoch_kernel::epoch::{
     derive_epoch_difficulty_bounded_q8, derive_epoch_difficulty_q8, new_share_dag,
 };
 use xcr_epoch_kernel::seal::{
-    SupplyBeforeSeal, committee_root, seal_header, seal_outcome, verify_seal_shares,
+    SupplyBeforeSeal, committee_root, seal_header, seal_header_v2, seal_outcome, verify_seal_shares,
 };
 use xcr_epoch_kernel::seal_chain::{
-    ChainTip, SealChain, SealLink, SealProof, rival_chain_beats_local_in_convergence,
+    ChainTip, EpochWorkWitness, SealChain, SealLink, SealProof,
+    rival_chain_beats_local_in_convergence,
 };
 use xcr_epoch_kernel::seal_shares::{
     MAX_ZK_SEAL_QUOTA_BPS, MAX_ZK_SEAL_SHARES, MIN_CPU_SEAL_RESERVE_BPS,
@@ -91,7 +94,7 @@ use xcr_wire_protocol::p2p::{MAX_EPOCH_SEAL_SHARES, SealHeader, SealReserves};
 use xcr_wire_protocol::release_wire::{
     CUSTODIAN_INACTIVITY_SUNSET_EPOCHS, CompactSealedComputeWindow, EpochReleaseWorkTally,
     FOUNDER_RELEASE_KEY_SUNSET_EPOCHS, MAX_COMPACT_COMPUTE_WINDOW_BYTES, MAX_RELEASE_POLICY_CHAIN,
-    NodeBinaryArtifact, NodeReleaseManifest, PlatformTarget, ReleaseAuthority,
+    NodeBinaryArtifact, NodeReleaseManifest, PlatformTarget, PreSunsetAnchor, ReleaseAuthority,
     ReleaseAuthorityChain, ReleaseAuthorityPhase, ReleaseHandoverRules, ReleaseInstallContext,
     ReleaseInstallVerdict, ReleasePolicyRotation, ReleaseSignalTally, RotationRefused,
     SealedComputeWindow, derive_release_signing_keypair, verify_release_installable,
@@ -132,7 +135,8 @@ fn digest_with_exact_leading_zeros(zero_bits: u32) -> Hash32 {
 }
 
 /// `[E-01]` Mainnet Genesis ZK Takeover Immunity:
-/// - `recursive_zk_fold_enabled == false` at Mainnet genesis (`MAINNET_TABLE`).
+/// - `recursive_zk_fold_enabled == true` at Mainnet genesis (`MAINNET_TABLE`) with fail-closed
+///   `CanonicalZkFoldVerifier` and 30% class cap (`MAINNET_MAX_ZK_WORK_SHARE_BPS == 3_000`).
 /// - Unbound `CanonicalZkFoldVerifier::default()` fails closed on forged ZK shares.
 /// - Separated CPU vs ZK DAG (`>= 70%` CPU / `<= 30%` ZK) and Seal (`>= 359` CPU / `<= 153` ZK)
 ///   quotas never allow forged or ultra-heavy ZK floods to evict honest CPU miners.
@@ -142,8 +146,9 @@ fn sim_e01_mainnet_genesis_zk_takeover_immunity_and_separated_quotas() {
     let mainnet_schedule = RuleSchedule::for_network(NetworkProfile::Mainnet);
     let genesis = mainnet_schedule.rules_at(EpochId(0));
 
-    // 1. Mainnet genesis posture pins `recursive_zk_fold_enabled == false` and 30% class cap.
-    assert!(!genesis.recursive_zk_fold_enabled);
+    // 1. Mainnet genesis posture enables `recursive_zk_fold_enabled` under `CanonicalZkFoldVerifier`
+    //    and pins the 30% class cap.
+    assert!(genesis.recursive_zk_fold_enabled);
     assert_eq!(genesis.max_zk_work_share_bps, MAINNET_MAX_ZK_WORK_SHARE_BPS);
     assert_eq!(MAINNET_MAX_ZK_WORK_SHARE_BPS, 3_000);
     assert!(mainnet_recursive_zk_class_is_capped());
@@ -156,7 +161,8 @@ fn sim_e01_mainnet_genesis_zk_takeover_immunity_and_separated_quotas() {
 
     let seed = domain_hash("XCR.SIM.E01.MAINNET_GENESIS", &[b"epoch-0"]);
     let mut mainnet_dag = new_share_dag(&mainnet_schedule, EpochId(0), seed);
-    assert!(!mainnet_dag.allow_recursive_zk);
+    assert!(mainnet_dag.allow_recursive_zk);
+    assert!(mainnet_dag.has_zk_verifier());
 
     let forged_zk = ComputeShare::new_zk_prover_share_with_difficulty(
         EpochId(0),
@@ -168,9 +174,10 @@ fn sim_e01_mainnet_genesis_zk_takeover_immunity_and_separated_quotas() {
         Hash32([0x55; 32]),
         mainnet_dag.effective_zk_min_zero_bits().max(6),
     );
-    assert!(
-        mainnet_dag.submit_share(forged_zk).is_err(),
-        "Mainnet genesis DAG must unconditionally reject RecursiveZkState shares"
+    assert_eq!(
+        mainnet_dag.submit_share(forged_zk),
+        Err(xcr_ponc::ShareError::InvalidZkProof),
+        "Mainnet genesis DAG must reject forged/unverified RecursiveZkState shares via CanonicalZkFoldVerifier"
     );
 
     // 2. Even if recursive ZK is enabled post-activation, unbound CanonicalZkFoldVerifier fails closed.
@@ -346,24 +353,27 @@ fn sim_keypair(tag: u8) -> Keypair {
     Keypair::from_seed(SignatureScheme::Ed25519, [tag; 32])
 }
 
-fn mine_devnet_shares(
+fn mine_devnet_shares_at(
     rules: &RuleSchedule,
+    epoch: EpochId,
     seed: &Hash32,
     miners: &[Keypair],
+    extra_difficulty_bits: u32,
 ) -> Vec<(ComputeShare, PublicKey, PublicKey)> {
-    let r = rules.rules_at(EpochId(0));
+    let r = rules.rules_at(epoch);
+    let min_bits = r.min_cpu_zero_bits.saturating_add(extra_difficulty_bits);
     miners
         .iter()
         .map(|kp| {
             let pk = kp.public_key();
             let sh = ComputeShare::mine_cpu_share(
-                EpochId(0),
+                epoch,
                 seed,
                 kp.address(),
                 None,
                 Vec::new(),
                 0,
-                r.min_cpu_zero_bits,
+                min_bits,
                 &r.ponc_vm,
             );
             (sh, pk, pk)
@@ -376,19 +386,19 @@ fn build_epoch0_and_epoch1_chain(
     rules: &RuleSchedule,
     seed: &Hash32,
     miner_tags: &[u8],
-    epoch1_extra_phys_work: u128,
+    epoch1_extra_bits: u32,
     state_label: &[u8],
-) -> Vec<SealLink> {
+) -> (Vec<SealLink>, BTreeMap<EpochId, EpochWorkWitness>) {
     let miners: Vec<Keypair> = miner_tags.iter().copied().map(sim_keypair).collect();
-    let shares = mine_devnet_shares(rules, seed, &miners);
-    let verified = verify_seal_shares(rules, EpochId(0), seed, &[], &shares).unwrap();
-    let outcome = seal_outcome(
+    let shares0 = mine_devnet_shares_at(rules, EpochId(0), seed, &miners, 0);
+    let verified0 = verify_seal_shares(rules, EpochId(0), seed, &[], &shares0).unwrap();
+    let outcome0 = seal_outcome(
         rules,
         EpochId(0),
         seed,
         Amount::ZERO,
         SupplyBeforeSeal::default(),
-        &verified,
+        &verified0,
         SecurityEndurancePool::new(),
     );
     let hdr0 = seal_header(
@@ -399,38 +409,63 @@ fn build_epoch0_and_epoch1_chain(
         &[],
         &SealReserves::default(),
         Amount::ZERO,
-        &shares,
-        &outcome,
+        &shares0,
+        &outcome0,
     );
     let link0 = SealLink {
         header: hdr0,
-        next_committee: SealLink::seats_of(&outcome.next_committee),
-        proof: SealProof::Genesis(shares),
+        next_committee: SealLink::seats_of(&outcome0.next_committee),
+        proof: SealProof::Genesis(shares0.clone()),
     };
     let tip0 = ChainTip::after(chain, &link0);
     let comm = tip0.committee.as_ref().unwrap();
 
+    // Mine genuine Epoch 1 PoNC shares backed by an authentic `EpochWorkWitness` (`P-C01`).
+    let shares1 = mine_devnet_shares_at(
+        rules,
+        EpochId(1),
+        &tip0.next_epoch_seed,
+        &miners,
+        epoch1_extra_bits,
+    );
+    let verified1 =
+        verify_seal_shares(rules, EpochId(1), &tip0.next_epoch_seed, &shares0, &shares1).unwrap();
+    let outcome1 = seal_outcome(
+        rules,
+        EpochId(1),
+        &tip0.next_epoch_seed,
+        Amount::ZERO,
+        SupplyBeforeSeal::default(),
+        &verified1,
+        SecurityEndurancePool {
+            balance: tip0.endurance,
+        },
+    );
+    let state_root = domain_hash("XCR.SIM.C03.STATE", &[state_label]);
+    let hdr1 = seal_header_v2(
+        chain,
+        0,
+        EpochId(1),
+        &tip0.next_epoch_seed,
+        &tip0.seal_id,
+        tip0.time_unix + 60,
+        state_root,
+        tip0.cumulative_work,
+        &[],
+        &SealReserves::default(),
+        Amount::ZERO,
+        &shares1,
+        &outcome1,
+    );
+
     let mut keys: BTreeMap<Address, Keypair> =
         miners.into_iter().map(|kp| (kp.address(), kp)).collect();
     let mut link1 = SealLink {
-        header: SealHeader {
-            epoch: EpochId(1),
-            epoch_seed: tip0.next_epoch_seed,
-            prev_seal_id: tip0.seal_id,
-            time_unix: tip0.time_unix + 60,
-            cumulative_ponc_work: tip0.cumulative_work.saturating_add(epoch1_extra_phys_work),
-            body_digest: domain_hash("XCR.SIM.C03.BODY", &[state_label]),
-            next_epoch_seed: domain_hash("XCR.SIM.C03.SEED", &[state_label]),
-            next_committee_root: committee_root(comm),
-            endurance_after: tip0.endurance,
-            ..SealHeader::default()
-        },
+        header: hdr1,
         proof: SealProof::Genesis(Vec::new()),
-        next_committee: SealLink::seats_of(comm),
+        next_committee: SealLink::seats_of(&outcome1.next_committee),
     };
-    link1.header.next_committee_root = committee_root(&link1.elected_committee());
     let seal1_id = link1.seal_id(chain);
-    let state_root = domain_hash("XCR.SIM.C03.STATE", &[state_label]);
     let ts = Some(link1.header.time_unix);
     let precommits = comm
         .members()
@@ -462,7 +497,23 @@ fn build_epoch0_and_epoch1_chain(
         seal_id: seal1_id,
         precommits,
     });
-    vec![link0, link1]
+    let mut witnesses = BTreeMap::new();
+    witnesses.insert(
+        EpochId(1),
+        EpochWorkWitness {
+            ops: Vec::new(),
+            reserves: SealReserves::default(),
+            settled_fees: Amount::ZERO,
+            shares: shares1,
+            trailing_fee_ems_after_bits: outcome1
+                .uses_supply_line_body_v2
+                .then_some(outcome1.trailing_fee_ems_after_bits),
+            prev_difficulty_q8: None,
+            prev_seal_shares: shares0,
+            silent_intervals: 0,
+        },
+    );
+    (vec![link0, link1], witnesses)
 }
 
 /// `[C-03]` Physical `2^z` `cumulative_ponc_work` Fork Resistance:
@@ -522,41 +573,54 @@ fn sim_c03_physical_2z_cumulative_ponc_work_defeats_silence_decayed_attacker_for
     let rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
     let fork_seed = domain_hash("XCR.SIM.C03.FORK_SEED", &[b"genesis"]);
 
-    let honest_links = build_epoch0_and_epoch1_chain(
-        &chain,
-        &rules,
-        &fork_seed,
-        &[1, 2, 3, 4],
-        192u128 * (1u128 << 29),
-        b"honest-z28",
-    );
-    let attacker_links = build_epoch0_and_epoch1_chain(
+    let (honest_links, honest_witnesses) =
+        build_epoch0_and_epoch1_chain(&chain, &rules, &fork_seed, &[1, 2, 3, 4], 4, b"honest-z28");
+    let (attacker_links, attacker_witnesses) = build_epoch0_and_epoch1_chain(
         &chain,
         &rules,
         &fork_seed,
         &[21, 22, 23],
-        10u128 * 192u128 * (1u128 << 15),
+        0,
         b"attacker-decayed-z14",
     );
+    let now_unix = 1_800_000_120u64;
 
     let mut node = SealChain::new(chain, rules, 3, fork_seed).with_genesis_convergence_epochs(60);
     assert!(
-        node.replace_chain_if_better(&attacker_links, &BTreeMap::new(), 0)
-            .unwrap()
+        node.replace_chain_if_better_with_witnesses_at(
+            &attacker_links,
+            &attacker_witnesses,
+            &BTreeMap::new(),
+            0,
+            now_unix,
+        )
+        .unwrap()
     );
     assert_eq!(
         node.epoch0_seal_id(),
         Some(attacker_links[0].seal_id(&chain))
     );
     assert!(
-        node.replace_chain_if_better(&honest_links, &BTreeMap::new(), 0)
-            .unwrap(),
+        node.replace_chain_if_better_with_witnesses_at(
+            &honest_links,
+            &honest_witnesses,
+            &BTreeMap::new(),
+            0,
+            now_unix,
+        )
+        .unwrap(),
         "honest physical-work chain must beat silence-decayed attacker fork"
     );
     assert_eq!(node.epoch0_seal_id(), Some(honest_links[0].seal_id(&chain)));
     assert!(
         !node
-            .replace_chain_if_better(&attacker_links, &BTreeMap::new(), 0)
+            .replace_chain_if_better_with_witnesses_at(
+                &attacker_links,
+                &attacker_witnesses,
+                &BTreeMap::new(),
+                0,
+                now_unix,
+            )
             .unwrap(),
         "re-offered silence-decayed attacker fork must never dislodge honest chain"
     );
@@ -1056,13 +1120,75 @@ fn sim_s3_03_s3_04_thousand_year_authority_reload_and_1b_miner_compact_window() 
         201u64 - (MAX_RELEASE_POLICY_CHAIN as u64)
     );
 
+    // Build a finalized pre-sunset BFT `PreSunsetAnchor` committing to the Year-1 founder
+    // rotation (`P-C05`), proving post-Year-10 reloads require cryptographic anchoring.
+    let anchor_chain = NetworkProfile::Mainnet.chain_domain();
+    let mut anchor_vals: Vec<Keypair> = [41u8, 42, 43].into_iter().map(sim_keypair).collect();
+    let anchor_comm = QuorumCommittee::new(
+        EpochId(year_1),
+        anchor_vals
+            .iter()
+            .map(|kp| QuorumMember {
+                address: kp.address(),
+                public_key: kp.public_key(),
+                weight: 100,
+                wan_rtt_ms: 50,
+            })
+            .collect(),
+    );
+    let mut anchor_hdr = SealHeader {
+        epoch: EpochId(year_1),
+        time_unix: 1_830_000_000,
+        next_committee_root: committee_root(&anchor_comm),
+        ..SealHeader::default()
+    };
+    assert!(PreSunsetAnchor::append_to_seal_header(
+        &mut anchor_hdr,
+        &all_rotations[0]
+    ));
+    let anchor_seal_id = PreSunsetAnchor::seal_header_id(&anchor_chain, &anchor_hdr);
+    let anchor_state_root = domain_hash("XCR.SIM.PRESUNSET.STATE", &[b"year1"]);
+    let anchor_precommits = anchor_vals
+        .iter_mut()
+        .map(|kp| {
+            let msg = seal_vote_signing_bytes(
+                &anchor_chain,
+                EpochId(year_1),
+                0,
+                SealVoteKind::Precommit,
+                Some(anchor_seal_id),
+                anchor_state_root,
+                Some(anchor_hdr.time_unix),
+                None,
+            );
+            SealPrecommit {
+                validator: kp.address(),
+                state_root: anchor_state_root,
+                signature: kp.sign(&msg).to_bytes(),
+                reported_unix: Some(anchor_hdr.time_unix),
+                wide_state_commitment: None,
+            }
+        })
+        .collect();
+    let pre_sunset_anchor = PreSunsetAnchor {
+        header: anchor_hdr,
+        certificate: SealCertificate {
+            epoch: EpochId(year_1),
+            round: 0,
+            seal_id: anchor_seal_id,
+            precommits: anchor_precommits,
+        },
+    };
+    assert!(pre_sunset_anchor.verify_for_rotation(&anchor_chain, &anchor_comm, &all_rotations[0]));
+
     // Reload from genesis founder root across Year 10, Year 100, and Year 1,000!
     let year_10 = FOUNDER_RELEASE_KEY_SUNSET_EPOCHS; // 5,256,000
     let year_100 = FOUNDER_RELEASE_KEY_SUNSET_EPOCHS * 10; // 52,560,000
     let year_1000 = FOUNDER_RELEASE_KEY_SUNSET_EPOCHS * 100; // 525,600,000
     let year_1005 = year_1 + 201 * 2_628_000;
 
-    // Year 10 / Year 100 / Year 1,000 prefixes (rotations whose epoch <= restart_epoch) all reload cleanly.
+    // Unanchored post-sunset founder reload must be rejected (`P-C05`), while anchored reloads
+    // across Year 10 / Year 100 / Year 1,000 preserve every rotation identically!
     for restart_epoch in [year_10, year_100, year_1000, year_1005] {
         let prefix: Vec<ReleasePolicyRotation> = all_rotations
             .iter()
@@ -1070,12 +1196,26 @@ fn sim_s3_03_s3_04_thousand_year_authority_reload_and_1b_miner_compact_window() 
             .cloned()
             .collect();
         let expected_count = prefix.len() as u64;
-        let rebuilt =
-            ReleaseAuthorityChain::rebuild_at_epoch(founder, prefix, EpochId(restart_epoch));
+        let unanchored = ReleaseAuthorityChain::rebuild_at_epoch(
+            founder,
+            prefix.clone(),
+            EpochId(restart_epoch),
+        );
+        assert_eq!(
+            unanchored.total_rotations(),
+            0,
+            "P-C05: unanchored post-sunset founder rotation must be rejected at epoch {restart_epoch}"
+        );
+        let rebuilt = ReleaseAuthorityChain::rebuild_at_epoch_with_anchor(
+            founder,
+            prefix,
+            EpochId(restart_epoch),
+            Some((&pre_sunset_anchor, &anchor_chain, &anchor_comm)),
+        );
         assert_eq!(
             rebuilt.total_rotations(),
             expected_count,
-            "reload at epoch {restart_epoch} lost rotations"
+            "anchored reload at epoch {restart_epoch} lost rotations"
         );
         if restart_epoch == year_1005 {
             assert_eq!(rebuilt.head(), chain.head());
@@ -1083,12 +1223,13 @@ fn sim_s3_03_s3_04_thousand_year_authority_reload_and_1b_miner_compact_window() 
         }
     }
 
-    // Checkpointed text persistence reloads identically at Year 1,000+.
+    // Checkpointed text persistence reloads identically at Year 1,000+ with pre-sunset anchor.
     let checkpointed = chain.to_checkpointed_text();
-    let restored = ReleaseAuthorityChain::from_stored_text_at_epoch(
+    let restored = ReleaseAuthorityChain::from_stored_text_with_anchor(
         founder,
         &checkpointed,
         EpochId(year_1005),
+        Some((&pre_sunset_anchor, &anchor_chain, &anchor_comm)),
     );
     assert_eq!(restored.head(), chain.head());
     assert_eq!(restored.total_rotations(), 201);

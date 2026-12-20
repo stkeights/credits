@@ -41,13 +41,11 @@ use std::time::Duration;
 
 use xcr_consensus::{MAX_GENESIS_CHAIN_HEADERS, MIN_GENESIS_CHAIN_HEADERS};
 
+use crate::cli_sidecar_path;
 use crate::guardian::authorize_vault_recovery_with_pubkey;
 use crate::node_rpc::rpc_call;
 use crate::payments::PaymentsCtx;
-use crate::wallet_file::{
-    WalletFile, load_wallet_seed_with_role_zeroizing, load_wallet_seed_zeroizing,
-};
-use crate::{cli_resolve_account_address, cli_sidecar_path};
+use crate::wallet_file::{WalletFile, load_wallet_seed_with_role_zeroizing};
 use xcr_crypto::os_random_16;
 use xcr_p2p::{
     NodeRpcRequest, NodeRpcResponse, VaultCancelWire, VaultDepositWire, VaultInfoWire,
@@ -86,9 +84,43 @@ pub fn fetch_vault_state(node: SocketAddr, owner: &Address) -> io::Result<VaultI
 }
 
 pub fn cli_vault_status(wallet_path: &WalletFile, node: SocketAddr) -> io::Result<VaultInfoWire> {
-    let seed = load_wallet_seed_zeroizing(wallet_path)?;
-    let owner = xcr_sdk::account_keypair(seed.as_bytes()).address();
+    let owner = crate::key_change::cli_active_account_address(wallet_path)?;
     fetch_vault_state(node, &owner)
+}
+
+/// Deposits `amount` from `owner`'s Spending Account into its on-chain Safety Vault using an
+/// explicit active keypair (supporting rotated post-lattice accounts; `C-30b`).
+pub fn vault_deposit_with_keypair(
+    owner: Address,
+    kp: &mut xcr_crypto::Keypair,
+    amount: Amount,
+    timelock_ms: u64,
+    fee: Amount,
+    node: SocketAddr,
+) -> io::Result<NodeRpcResponse> {
+    let tl = if timelock_ms == 0 {
+        DEFAULT_SAFETY_VAULT_TIMELOCK_MS
+    } else {
+        timelock_ms
+    };
+    let salt = os_random_16();
+    let chain = crate::cli_chain();
+    let owner_pubkey = kp.public_key();
+    let (req, _) = crate::helpers::build_weight_fee_request(MIN_BASE_FEE_BITS, fee, |eff_fee| {
+        let tx_id = vault_deposit_digest(&chain, &owner, amount, tl, eff_fee, &salt);
+        let sig = sign_vault_owner(kp, &tx_id);
+        Ok::<_, io::Error>(NodeRpcRequest::VaultDeposit(VaultDepositWire {
+            tx_id,
+            owner,
+            owner_pubkey,
+            amount,
+            timelock_ms: tl,
+            fee: eff_fee,
+            salt,
+            sig,
+        }))
+    })?;
+    rpc_call(node, &req, RPC_TIMEOUT)
 }
 
 /// Deposits `amount` from `seed`'s Spending Account into its on-chain Safety Vault.
@@ -99,30 +131,8 @@ pub fn vault_deposit_with_seed(
     fee: Amount,
     node: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let mut kp = xcr_sdk::account_keypair(seed);
-    let owner = kp.address();
-    let tl = if timelock_ms == 0 {
-        DEFAULT_SAFETY_VAULT_TIMELOCK_MS
-    } else {
-        timelock_ms
-    };
-    let salt = os_random_16();
-    let tx_id = vault_deposit_digest(&crate::cli_chain(), &owner, amount, tl, fee, &salt);
-    let sig = sign_vault_owner(&mut kp, &tx_id);
-    rpc_call(
-        node,
-        &NodeRpcRequest::VaultDeposit(VaultDepositWire {
-            tx_id,
-            owner,
-            owner_pubkey: kp.public_key(),
-            amount,
-            timelock_ms: tl,
-            fee,
-            salt,
-            sig,
-        }),
-        RPC_TIMEOUT,
-    )
+    let (owner, mut kp, _) = crate::key_change::resolve_active_account_for_seed(seed);
+    vault_deposit_with_keypair(owner, &mut kp, amount, timelock_ms, fee, node)
 }
 
 pub fn cli_vault_deposit(
@@ -132,8 +142,12 @@ pub fn cli_vault_deposit(
     node: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
     let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let (owner, mut kp, _) = crate::key_change::active_account_for_wallet(
+        (!role.is_decoy()).then_some(wallet_path.path()),
+        seed.as_bytes(),
+    );
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
-    let resp = vault_deposit_with_seed(seed.as_bytes(), amount, timelock_ms, fee, node)?;
+    let resp = vault_deposit_with_keypair(owner, &mut kp, amount, timelock_ms, fee, node)?;
     if !role.is_decoy()
         && let NodeRpcResponse::ContractReceipt {
             accepted: true,
@@ -153,6 +167,37 @@ pub fn cli_vault_deposit(
     Ok(resp)
 }
 
+/// Queues a time-locked withdrawal of `amount` from `owner`'s Safety Vault to `destination` using
+/// an explicit active keypair (`C-30b`).
+pub fn vault_queue_withdrawal_with_keypair(
+    owner: Address,
+    kp: &mut xcr_crypto::Keypair,
+    destination: Address,
+    amount: Amount,
+    fee: Amount,
+    node: SocketAddr,
+) -> io::Result<NodeRpcResponse> {
+    let salt = os_random_16();
+    let chain = crate::cli_chain();
+    let owner_pubkey = kp.public_key();
+    let (req, _) = crate::helpers::build_weight_fee_request(MIN_BASE_FEE_BITS, fee, |eff_fee| {
+        let tx_id =
+            vault_queue_withdrawal_digest(&chain, &owner, &destination, amount, eff_fee, &salt);
+        let sig = sign_vault_owner(kp, &tx_id);
+        Ok::<_, io::Error>(NodeRpcRequest::VaultQueueWithdrawal(VaultQueueWire {
+            tx_id,
+            owner,
+            owner_pubkey,
+            destination,
+            amount,
+            fee: eff_fee,
+            salt,
+            sig,
+        }))
+    })?;
+    rpc_call(node, &req, RPC_TIMEOUT)
+}
+
 /// Queues a time-locked withdrawal of `amount` from `seed`'s Safety Vault to `destination`.
 pub fn vault_queue_withdrawal_with_seed(
     seed: &[u8; 32],
@@ -161,32 +206,8 @@ pub fn vault_queue_withdrawal_with_seed(
     fee: Amount,
     node: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let mut kp = xcr_sdk::account_keypair(seed);
-    let owner = kp.address();
-    let salt = os_random_16();
-    let tx_id = vault_queue_withdrawal_digest(
-        &crate::cli_chain(),
-        &owner,
-        &destination,
-        amount,
-        fee,
-        &salt,
-    );
-    let sig = sign_vault_owner(&mut kp, &tx_id);
-    rpc_call(
-        node,
-        &NodeRpcRequest::VaultQueueWithdrawal(VaultQueueWire {
-            tx_id,
-            owner,
-            owner_pubkey: kp.public_key(),
-            destination,
-            amount,
-            fee,
-            salt,
-            sig,
-        }),
-        RPC_TIMEOUT,
-    )
+    let (owner, mut kp, _) = crate::key_change::resolve_active_account_for_seed(seed);
+    vault_queue_withdrawal_with_keypair(owner, &mut kp, destination, amount, fee, node)
 }
 
 pub fn cli_vault_withdraw(
@@ -195,14 +216,24 @@ pub fn cli_vault_withdraw(
     amount: Amount,
     node: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let seed = load_wallet_seed_zeroizing(wallet_path)?;
-    let self_addr = xcr_sdk::account_keypair(seed.as_bytes()).address();
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let (self_addr, mut kp, _) = crate::key_change::active_account_for_wallet(
+        (!role.is_decoy()).then_some(wallet_path.path()),
+        seed.as_bytes(),
+    );
+    let pin_anchor = crate::handles::handle_pins_anchor_for_role(wallet_path.path(), role);
     let destination = match destination_opt.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(dest) if dest != "merchant-default" => cli_resolve_account_address(dest, node)?,
+        Some(dest) if dest != "merchant-default" => {
+            crate::transfers::cli_resolve_account_address_for_wallet(
+                Some(pin_anchor.as_path()),
+                dest,
+                node,
+            )?
+        }
         _ => self_addr,
     };
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
-    vault_queue_withdrawal_with_seed(seed.as_bytes(), destination, amount, fee, node)
+    vault_queue_withdrawal_with_keypair(self_addr, &mut kp, destination, amount, fee, node)
 }
 
 /// Immediately cancels queued withdrawal `withdrawal_id` (zero network fee!), signed either by
@@ -213,8 +244,19 @@ pub fn vault_emergency_cancel_with_seed(
     guardian_ctx: Option<&PaymentsCtx<'_>>,
     node: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let mut kp = xcr_sdk::account_keypair(seed);
-    let owner = kp.address();
+    let (owner, mut kp, _) = crate::key_change::resolve_active_account_for_seed(seed);
+    vault_emergency_cancel_with_keypair(owner, &mut kp, withdrawal_id, guardian_ctx, node)
+}
+
+/// Immediately cancels queued withdrawal `withdrawal_id` (zero network fee!) for an explicit
+/// `(owner, kp)` pair (supporting rotated account bindings, `C-30b`).
+pub fn vault_emergency_cancel_with_keypair(
+    owner: Address,
+    kp: &mut xcr_crypto::Keypair,
+    withdrawal_id: u64,
+    guardian_ctx: Option<&PaymentsCtx<'_>>,
+    node: SocketAddr,
+) -> io::Result<NodeRpcResponse> {
     let salt = os_random_16();
     let is_guardian_wots = guardian_ctx.is_some();
     let tx_id = vault_emergency_cancel_digest(
@@ -229,7 +271,7 @@ pub fn vault_emergency_cancel_with_seed(
             authorize_vault_recovery_with_pubkey(ctx, tx_id.as_bytes()).map_err(bad_input)?;
         (g_pk, g_sig.to_bytes())
     } else {
-        (kp.public_key(), sign_vault_owner(&mut kp, &tx_id))
+        (kp.public_key(), sign_vault_owner(kp, &tx_id))
     };
     rpc_call(
         node,
@@ -253,32 +295,42 @@ pub fn cli_vault_cancel(
     now_unix: u64,
     node: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let seed = load_wallet_seed_zeroizing(wallet_path)?;
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let (owner, mut kp, _) = crate::key_change::active_account_for_wallet(
+        (!role.is_decoy()).then_some(wallet_path.path()),
+        seed.as_bytes(),
+    );
     if use_guardian_wots {
-        let dir = wallet_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let net_tag = match crate::cli_network() {
-            xcr_consensus::NetworkProfile::Mainnet => "mainnet",
-            xcr_consensus::NetworkProfile::TestnetBeta => "practice",
-            xcr_consensus::NetworkProfile::LocalDevnet => "devnet",
+        let scoped_dir: std::path::PathBuf = if role.is_decoy() {
+            crate::vault_session::SidecarScope::for_role(wallet_path.path(), seed.as_bytes(), role)
+                .resolve_path(
+                    wallet_path.path(),
+                    crate::cli_network(),
+                    crate::vault_session::SidecarKind::GuardianDir,
+                )
+        } else {
+            wallet_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf()
         };
+        let net_tag = crate::wallet_file::network_file_name(crate::cli_network());
         let mut ctx = PaymentsCtx {
             seed: Some(*seed.as_bytes()),
             node,
-            dir,
+            dir: &scoped_dir,
             network: net_tag,
             now_unix,
         };
         let res =
-            vault_emergency_cancel_with_seed(seed.as_bytes(), withdrawal_id, Some(&ctx), node);
+            vault_emergency_cancel_with_keypair(owner, &mut kp, withdrawal_id, Some(&ctx), node);
         if let Some(ref mut s) = ctx.seed {
             xcr_crypto::zeroize_bytes(s);
         }
         res
     } else {
-        vault_emergency_cancel_with_seed(seed.as_bytes(), withdrawal_id, None, node)
+        vault_emergency_cancel_with_keypair(owner, &mut kp, withdrawal_id, None, node)
     }
 }
 

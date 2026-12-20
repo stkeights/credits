@@ -90,7 +90,6 @@ pub(super) fn validate_fast_transfer_state(
 /// A `BatchFastTransfer` or `DirectStealthTransfer` puts the debit and every output in one
 /// [`PersistentLedger::append_batch`]. None of those records are applied unless that whole
 /// batch is what gets written, so a crash cannot leave the debit in the log and the outputs out.
-#[cfg(test)]
 pub(super) fn apply_finalized_tx_to_wal(
     tx: &Transaction,
     epoch: EpochId,
@@ -117,6 +116,7 @@ pub(super) fn apply_finalized_tx_to_wal(
 /// records into the WAL group-commit buffer so the main event loop amortizes 1 `fsync` per 25 ms
 /// / 256-record batch while `pending_durable_receipts` holds client finality replies until
 /// `flush_pending_group_commit()` confirms durability.
+#[allow(dead_code)]
 pub(super) fn apply_finalized_tx_to_wal_buffered(
     tx: &Transaction,
     epoch: EpochId,
@@ -152,31 +152,36 @@ impl NodeState {
         sign_vote: impl FnOnce(&Hash32) -> V,
     ) -> Result<PersistedFastPayVote<V>, FastPayVoteError<io::Error>> {
         let min_fee_bits = self.fast_pay_min_fee_bits();
-        let day = xcr_state_transition::day_index(self.seal.last_seal_time_unix);
-        let frozen_accounts = self.payment_guards.frozen_in(self.active_epoch).cloned();
-        let frozen_stealth = self
+        let day = xcr_state_transition::day_index(self.consensus.seal.last_seal_time_unix);
+        let frozen_accounts = self
+            .settlement
             .payment_guards
-            .frozen_stealth_in(self.active_epoch)
+            .frozen_in(self.consensus.active_epoch)
+            .cloned();
+        let frozen_stealth = self
+            .settlement
+            .payment_guards
+            .frozen_stealth_in(self.consensus.active_epoch)
             .cloned();
         let ctx = FastPayAdmissionCtx {
-            chain: &self.chain,
-            state: &self.ledger,
+            chain: &self.config.chain,
+            state: &self.durability.ledger,
             min_fee_bits,
-            active_epoch: self.active_epoch,
+            active_epoch: self.consensus.active_epoch,
             day,
             frozen_accounts: frozen_accounts.as_ref(),
             frozen_stealth: frozen_stealth.as_ref(),
         };
         let mut sink = payment_guards::PaymentGuardJournalSink::new(
-            &mut self.payment_guards,
-            &self.cfg.data_dir,
+            &mut self.settlement.payment_guards,
+            &self.config.cfg.data_dir,
         );
         let persisted = protocol_admit_and_persist_fast_pay_vote(
             &ctx,
             tx,
             value_commitment,
             bulletproof_672,
-            &mut self.non_equivocation_locks,
+            &mut self.settlement.non_equivocation_locks,
             &mut sink,
             |vc, bp| {
                 if bp_preverified {
@@ -189,7 +194,7 @@ impl NodeState {
             },
             sign_vote,
         )?;
-        self.payment_guards.record_persisted_lock(
+        self.settlement.payment_guards.record_persisted_lock(
             persisted.lock_slot(),
             payment_guards::LockedPayment {
                 tx: tx.clone(),
@@ -215,7 +220,7 @@ impl NodeState {
             unreachable!("dispatched by message type")
         };
         {
-            if self.standby_locked {
+            if self.consensus.standby_locked {
                 let _ = self.send_rpc_reply_budgeted(
                     src,
                     &NodeRpcResponse::FastPayReceipt {
@@ -224,7 +229,7 @@ impl NodeState {
                         finality_latency_ms: 0,
                         fee_worker: Amount::ZERO,
                         fee_burned: Amount::ZERO,
-                        new_state_root: self.ledger.state_merkle_root(),
+                        new_state_root: self.durability.ledger.state_merkle_root(),
                         message: format!(
                             "Mainnet locked in Genesis Standby until {MAINNET_GENESIS_ISO8601}"
                         )
@@ -233,10 +238,11 @@ impl NodeState {
                 );
                 return Ok(Flow::Continue);
             }
-            if self.ledger.finalized_txs.contains(&tx.id) {
+            if self.durability.ledger.finalized_txs.contains(&tx.id) {
                 let fs = crate::charge_split(
-                    self.rules
-                        .rules_at(self.active_epoch)
+                    self.config
+                        .rules
+                        .rules_at(self.consensus.active_epoch)
                         .effective_legacy_floor_bps(),
                     tx.fee(),
                 );
@@ -248,13 +254,13 @@ impl NodeState {
                         finality_latency_ms: 1,
                         fee_worker: fs.worker_reward,
                         fee_burned: fs.burned,
-                        new_state_root: self.ledger.state_merkle_root(),
+                        new_state_root: self.durability.ledger.state_merkle_root(),
                         message: "already finalized (idempotent receipt)".to_owned(),
                     },
                 );
                 return Ok(Flow::Continue);
             }
-            if self.committee.is_none() {
+            if self.consensus.committee.is_none() {
                 let _ = self.send_rpc_reply_budgeted(
                     src,
                     &NodeRpcResponse::FastPayReceipt {
@@ -263,7 +269,7 @@ impl NodeState {
                         finality_latency_ms: 0,
                         fee_worker: Amount::ZERO,
                         fee_burned: Amount::ZERO,
-                        new_state_root: self.ledger.state_merkle_root(),
+                        new_state_root: self.durability.ledger.state_merkle_root(),
                         message: "mesh quorum still bootstrapping Epoch 0".to_owned(),
                     },
                 );
@@ -271,18 +277,22 @@ impl NodeState {
             }
             let min_fee_bits = self.fast_pay_min_fee_bits();
             if let Err(reason) = validate_fast_transfer_state(
-                &self.chain,
+                &self.config.chain,
                 &tx,
                 &value_commitment,
                 &bulletproof_672,
-                &self.ledger,
-                &mut self.non_equivocation_locks,
+                &self.durability.ledger,
+                &mut self.settlement.non_equivocation_locks,
                 false,
                 min_fee_bits,
-                self.active_epoch,
-                xcr_state_transition::day_index(self.seal.last_seal_time_unix),
-                self.payment_guards.frozen_in(self.active_epoch),
-                self.payment_guards.frozen_stealth_in(self.active_epoch),
+                self.consensus.active_epoch,
+                xcr_state_transition::day_index(self.consensus.seal.last_seal_time_unix),
+                self.settlement
+                    .payment_guards
+                    .frozen_in(self.consensus.active_epoch),
+                self.settlement
+                    .payment_guards
+                    .frozen_stealth_in(self.consensus.active_epoch),
             ) {
                 let _ = self.send_rpc_reply_budgeted(
                     src,
@@ -292,13 +302,13 @@ impl NodeState {
                         finality_latency_ms: 0,
                         fee_worker: Amount::ZERO,
                         fee_burned: Amount::ZERO,
-                        new_state_root: self.ledger.state_merkle_root(),
+                        new_state_root: self.durability.ledger.state_merkle_root(),
                         message: reason.to_string(),
                     },
                 );
                 return Ok(Flow::Continue);
             }
-            let Some(sender) = SenderKey::of(&tx, &self.ledger) else {
+            let Some(sender) = SenderKey::of(&tx, &self.durability.ledger) else {
                 let _ = self.send_rpc_reply_budgeted(
                     src,
                     &NodeRpcResponse::FastPayReceipt {
@@ -307,7 +317,7 @@ impl NodeState {
                         finality_latency_ms: 0,
                         fee_worker: Amount::ZERO,
                         fee_burned: Amount::ZERO,
-                        new_state_root: self.ledger.state_merkle_root(),
+                        new_state_root: self.durability.ledger.state_merkle_root(),
                         message: PaymentRejection::UnknownSender.to_string(),
                     },
                 );
@@ -316,11 +326,14 @@ impl NodeState {
             let Some(sender_nonce) = fast_path_slot(&tx) else {
                 unreachable!("checked in validate_fast_transfer_state");
             };
-            if self.in_flight_client_txs.contains(&tx.id) {
+            if self.settlement.in_flight_client_txs.contains(&tx.id) {
                 return Ok(Flow::Continue);
             }
-            if self.in_flight_client_txs.len() >= MAX_PENDING_BP_VERIFY_JOBS
-                || self.in_flight_sender_nonces.contains(&sender_nonce)
+            if self.settlement.in_flight_client_txs.len() >= MAX_PENDING_BP_VERIFY_JOBS
+                || self
+                    .settlement
+                    .in_flight_sender_nonces
+                    .contains(&sender_nonce)
             {
                 let _ = self.send_rpc_reply_budgeted(
                     src,
@@ -330,7 +343,7 @@ impl NodeState {
                         finality_latency_ms: 0,
                         fee_worker: Amount::ZERO,
                         fee_burned: Amount::ZERO,
-                        new_state_root: self.ledger.state_merkle_root(),
+                        new_state_root: self.durability.ledger.state_merkle_root(),
                         message: "rejected: verifier queue busy or sender nonce already in flight"
                             .to_owned(),
                     },
@@ -339,17 +352,21 @@ impl NodeState {
             }
             // Offload heavy PQ signature (ML-DSA-65 / SLH-DSA-256s) + Bulletproof verification
             // onto `CryptoVerifyPool` so client bursts never block the main event loop (`[S3-05]`).
-            match self.bp_pool.job_tx.try_send(VerifyTask::ClientFastPay {
-                client_addr: src,
-                tx: tx.clone(),
-                sender,
-                value_commitment,
-                bulletproof_672,
-                signature_preverified: false,
-            }) {
+            match self
+                .settlement
+                .bp_pool
+                .job_tx
+                .try_send(VerifyTask::ClientFastPay {
+                    client_addr: src,
+                    tx: tx.clone(),
+                    sender,
+                    value_commitment,
+                    bulletproof_672,
+                    signature_preverified: false,
+                }) {
                 Ok(()) => {
-                    self.in_flight_client_txs.insert(tx.id);
-                    self.in_flight_sender_nonces.insert(sender_nonce);
+                    self.settlement.in_flight_client_txs.insert(tx.id);
+                    self.settlement.in_flight_sender_nonces.insert(sender_nonce);
                 }
                 Err(_) => {
                     let _ = self.send_rpc_reply_budgeted(
@@ -360,7 +377,7 @@ impl NodeState {
                             finality_latency_ms: 0,
                             fee_worker: Amount::ZERO,
                             fee_burned: Amount::ZERO,
-                            new_state_root: self.ledger.state_merkle_root(),
+                            new_state_root: self.durability.ledger.state_merkle_root(),
                             message: "rejected: verifier queue full; retry shortly".to_owned(),
                         },
                     );
@@ -1472,10 +1489,19 @@ mod tests {
         let (bob_in, bob_tweak) = derive_stealth_output(&bob.meta_address(), &[0x91; 32]).unwrap();
         let input_amount = Amount::from_credits(10).unwrap();
         ledger
-            .append_batch(vec![WalRecord::KeepStealthRemainder {
-                one_time_address: bob_in.one_time_address,
-                amount: input_amount,
-            }])
+            .append_batch(vec![
+                WalRecord::RecordEpochSettlement {
+                    epoch: EpochId(0),
+                    minted_emission: input_amount,
+                    worker_fees: Amount::ZERO,
+                    burned_fees: Amount::ZERO,
+                    payouts: Vec::new(),
+                },
+                WalRecord::KeepStealthRemainder {
+                    one_time_address: bob_in.one_time_address,
+                    amount: input_amount,
+                },
+            ])
             .unwrap();
 
         let carol = StealthKeypair::from_seed(&[0x83; 32]);

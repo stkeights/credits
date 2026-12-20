@@ -40,13 +40,20 @@ use std::net::SocketAddr;
 
 use crate::node_rpc::rpc_call;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, OrderWireRecord};
-use xcr_primitives::{Amount, Hash32};
-use xcr_sdk::{LimitOrder, sign_converting_payment, sign_order_cancel, sign_token_fee_transfer};
+use xcr_primitives::{Amount, Hash32, MIN_BASE_FEE_BITS};
+use xcr_sdk::order_book::{LimitOrder, order_cancel_digest};
+use xcr_sdk::token_payments::{converting_payment_digest, token_fee_transfer_digest};
 
-use crate::helpers::decode_hex32_cli;
+use crate::handles::handle_pins_anchor_for_role;
+use crate::helpers::{
+    HYBRID_CONTRACT_OP_FEE_BITS, active_account_for_seed, build_weight_fee_request,
+    decode_hex32_cli,
+};
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
-use crate::transfers::cli_resolve_account_address;
-use crate::wallet_file::load_wallet_seed;
+use crate::transfers::{
+    cli_resolve_account_address_for_seed, cli_resolve_account_address_for_wallet,
+};
+use crate::wallet_file::{load_wallet_seed_with_role_zeroizing, load_wallet_seed_zeroizing};
 
 #[allow(clippy::too_many_arguments)]
 pub fn cli_place_order(
@@ -54,14 +61,14 @@ pub fn cli_place_order(
     asset_hex: &str,
     is_sell_asset: bool,
     asset_units: u64,
-    price_bits_per_unit: u64,
+    price_bits_per_unit: u128,
     immediate_or_cancel: bool,
     salt: [u8; 16],
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let seed = load_wallet_seed(wallet_path)?;
+    let seed = load_wallet_seed_zeroizing(wallet_path)?;
     cli_place_order_with_seed(
-        &seed,
+        seed.as_bytes(),
         asset_hex,
         is_sell_asset,
         asset_units,
@@ -78,44 +85,61 @@ pub fn cli_place_order_with_seed(
     asset_hex: &str,
     is_sell_asset: bool,
     asset_units: u64,
-    price_bits_per_unit: u64,
+    price_bits_per_unit: u128,
     immediate_or_cancel: bool,
     salt: [u8; 16],
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
+    if asset_units == 0 || price_bits_per_unit == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "asset_units and price_bits_per_unit must be > 0",
+        ));
+    }
+    if LimitOrder::checked_quote_bits(asset_units, price_bits_per_unit).is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "order quote overflows u128 XCR bits",
+        ));
+    }
     let asset_id = Hash32::from_bytes(decode_hex32_cli(asset_hex).ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "asset-id must be 64 hex chars")
     })?);
-    let fee = Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS);
-    let ord = LimitOrder::sign_new(
-        &crate::cli_chain(),
-        seed,
-        asset_id,
-        is_sell_asset,
-        asset_units,
-        u128::from(price_bits_per_unit),
-        immediate_or_cancel,
-        fee,
-        salt,
-    )
-    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    rpc_call(
-        node_addr,
-        &NodeRpcRequest::PlaceOrder {
-            order_id: ord.order_id,
-            maker: ord.maker,
-            maker_pubkey: ord.maker_pubkey,
-            asset_id: ord.asset_id,
-            is_sell_asset: ord.is_sell_asset,
-            asset_units: ord.asset_units,
-            price_bits_per_unit: ord.price_bits_per_unit,
-            immediate_or_cancel: ord.immediate_or_cancel,
-            fee: ord.fee,
-            salt: ord.salt,
-            signature_bytes: ord.signature_bytes,
+    let (maker, mut kp) = active_account_for_seed(seed);
+    let maker_pubkey = kp.public_key();
+    let chain = crate::cli_chain();
+    let (req, _) = build_weight_fee_request(
+        MIN_BASE_FEE_BITS,
+        Amount::from_bits(HYBRID_CONTRACT_OP_FEE_BITS),
+        |fee| {
+            let order_id = LimitOrder::compute_id(
+                &chain,
+                &maker,
+                &asset_id,
+                is_sell_asset,
+                asset_units,
+                price_bits_per_unit,
+                immediate_or_cancel,
+                fee,
+                &salt,
+            );
+            let signature_bytes = xcr_sdk::sign_self_contained(&mut kp, order_id.as_bytes());
+            Ok::<_, io::Error>(NodeRpcRequest::PlaceOrder {
+                order_id,
+                maker,
+                maker_pubkey,
+                asset_id,
+                is_sell_asset,
+                asset_units,
+                price_bits_per_unit,
+                immediate_or_cancel,
+                fee,
+                salt,
+                signature_bytes,
+            })
         },
-        DEFAULT_RPC_TIMEOUT,
-    )
+    )?;
+    rpc_call(node_addr, &req, DEFAULT_RPC_TIMEOUT)
 }
 
 pub fn cli_cancel_order(
@@ -123,8 +147,8 @@ pub fn cli_cancel_order(
     order_hex: &str,
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let seed = load_wallet_seed(wallet_path)?;
-    cli_cancel_order_with_seed(&seed, order_hex, node_addr)
+    let seed = load_wallet_seed_zeroizing(wallet_path)?;
+    cli_cancel_order_with_seed(seed.as_bytes(), order_hex, node_addr)
 }
 
 pub fn cli_cancel_order_with_seed(
@@ -135,8 +159,10 @@ pub fn cli_cancel_order_with_seed(
     let order_id = Hash32::from_bytes(decode_hex32_cli(order_hex).ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "order-id must be 64 hex chars")
     })?);
-    let (maker, maker_pubkey, signature_bytes) =
-        sign_order_cancel(&crate::cli_chain(), seed, &order_id);
+    let (maker, mut kp) = active_account_for_seed(seed);
+    let maker_pubkey = kp.public_key();
+    let digest = order_cancel_digest(&crate::cli_chain(), &maker, &order_id);
+    let signature_bytes = xcr_sdk::sign_self_contained(&mut kp, digest.as_bytes());
     rpc_call(
         node_addr,
         &NodeRpcRequest::CancelOrder {
@@ -178,11 +204,11 @@ pub fn cli_converting_payment(
     in_asset_hex: &str,
     max_in_units: u64,
     out_asset_hex_opt: Option<&str>,
-    min_out_amount_or_units: u64,
+    min_out_amount_or_units: u128,
     salt: [u8; 16],
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let seed = load_wallet_seed(wallet_path)?;
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
     let in_asset_id = Hash32::from_bytes(decode_hex32_cli(in_asset_hex).ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "asset-id must be 64 hex chars")
     })?);
@@ -197,9 +223,15 @@ pub fn cli_converting_payment(
         )?)),
         None => None,
     };
-    cli_converting_payment_with_seed(
-        &seed,
+    let pin_anchor = handle_pins_anchor_for_role(wallet_path.path(), role);
+    let recipient = cli_resolve_account_address_for_wallet(
+        Some(pin_anchor.as_path()),
         recipient_str,
+        node_addr,
+    )?;
+    converting_payment_resolved(
+        seed.as_bytes(),
+        recipient,
         in_asset_id,
         max_in_units,
         out_asset_id,
@@ -220,7 +252,31 @@ pub fn cli_converting_payment_with_seed(
     in_asset_id: Hash32,
     max_in_units: u64,
     out_asset_id: Option<Hash32>,
-    min_out_amount_or_units: u64,
+    min_out_amount_or_units: u128,
+    salt: [u8; 16],
+    node_addr: SocketAddr,
+) -> io::Result<NodeRpcResponse> {
+    let recipient = cli_resolve_account_address_for_seed(seed, None, recipient_str, node_addr)?;
+    converting_payment_resolved(
+        seed,
+        recipient,
+        in_asset_id,
+        max_in_units,
+        out_asset_id,
+        min_out_amount_or_units,
+        salt,
+        node_addr,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn converting_payment_resolved(
+    seed: &[u8; 32],
+    recipient: xcr_primitives::Address,
+    in_asset_id: Hash32,
+    max_in_units: u64,
+    out_asset_id: Option<Hash32>,
+    min_out_amount_or_units: u128,
     salt: [u8; 16],
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
@@ -230,37 +286,47 @@ pub fn cli_converting_payment_with_seed(
             "paying and receiving in the same token is a plain send, not a conversion",
         ));
     }
-    let recipient = cli_resolve_account_address(recipient_str, node_addr)?;
-    let fee = Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS);
-    let (payer, payer_pubkey, tx_id, signature_bytes) = sign_converting_payment(
-        &crate::cli_chain(),
-        seed,
-        &recipient,
-        &in_asset_id,
-        max_in_units,
-        out_asset_id.as_ref(),
-        u128::from(min_out_amount_or_units),
-        fee,
-        salt,
-    )
-    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    rpc_call(
-        node_addr,
-        &NodeRpcRequest::ConvertingPayment {
-            tx_id,
-            payer,
-            payer_pubkey,
-            recipient,
-            in_asset_id,
-            max_in_units,
-            out_asset_id,
-            min_out_amount_or_units: u128::from(min_out_amount_or_units),
-            fee,
-            salt,
-            signature_bytes,
+    if max_in_units == 0 || min_out_amount_or_units == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "converting payment requires non-zero input and output amounts",
+        ));
+    }
+    let (payer, mut kp) = active_account_for_seed(seed);
+    let payer_pubkey = kp.public_key();
+    let chain = crate::cli_chain();
+    let (req, _) = build_weight_fee_request(
+        MIN_BASE_FEE_BITS,
+        Amount::from_bits(HYBRID_CONTRACT_OP_FEE_BITS),
+        |fee| {
+            let tx_id = converting_payment_digest(
+                &chain,
+                &payer,
+                &recipient,
+                &in_asset_id,
+                max_in_units,
+                out_asset_id.as_ref(),
+                min_out_amount_or_units,
+                fee,
+                &salt,
+            );
+            let signature_bytes = xcr_sdk::sign_self_contained(&mut kp, tx_id.as_bytes());
+            Ok::<_, io::Error>(NodeRpcRequest::ConvertingPayment {
+                tx_id,
+                payer,
+                payer_pubkey,
+                recipient,
+                in_asset_id,
+                max_in_units,
+                out_asset_id,
+                min_out_amount_or_units,
+                fee,
+                salt,
+                signature_bytes,
+            })
         },
-        DEFAULT_RPC_TIMEOUT,
-    )
+    )?;
+    rpc_call(node_addr, &req, DEFAULT_RPC_TIMEOUT)
 }
 
 pub fn cli_token_fee_transfer(
@@ -272,11 +338,17 @@ pub fn cli_token_fee_transfer(
     salt: [u8; 16],
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let seed = load_wallet_seed(wallet_path)?;
-    cli_token_fee_transfer_with_seed(
-        &seed,
-        asset_hex,
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let pin_anchor = handle_pins_anchor_for_role(wallet_path.path(), role);
+    let recipient = cli_resolve_account_address_for_wallet(
+        Some(pin_anchor.as_path()),
         recipient_str,
+        node_addr,
+    )?;
+    token_fee_transfer_resolved(
+        seed.as_bytes(),
+        asset_hex,
+        recipient,
         units,
         fee_token_units,
         salt,
@@ -293,20 +365,48 @@ pub fn cli_token_fee_transfer_with_seed(
     salt: [u8; 16],
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let asset_id = Hash32::from_bytes(decode_hex32_cli(asset_hex).ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "asset-id must be 64 hex chars")
-    })?);
-    let recipient = cli_resolve_account_address(recipient_str, node_addr)?;
-    let (sender, sender_pubkey, xfer_id, signature_bytes) = sign_token_fee_transfer(
-        &crate::cli_chain(),
+    let recipient = cli_resolve_account_address_for_seed(seed, None, recipient_str, node_addr)?;
+    token_fee_transfer_resolved(
         seed,
-        &asset_id,
-        &recipient,
+        asset_hex,
+        recipient,
         units,
         fee_token_units,
         salt,
+        node_addr,
     )
-    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+}
+
+fn token_fee_transfer_resolved(
+    seed: &[u8; 32],
+    asset_hex: &str,
+    recipient: xcr_primitives::Address,
+    units: u64,
+    fee_token_units: u64,
+    salt: [u8; 16],
+    node_addr: SocketAddr,
+) -> io::Result<NodeRpcResponse> {
+    if units == 0 || fee_token_units == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "token fee transfer requires positive units and fee_token_units",
+        ));
+    }
+    let asset_id = Hash32::from_bytes(decode_hex32_cli(asset_hex).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "asset-id must be 64 hex chars")
+    })?);
+    let (sender, mut kp) = active_account_for_seed(seed);
+    let sender_pubkey = kp.public_key();
+    let xfer_id = token_fee_transfer_digest(
+        &crate::cli_chain(),
+        &asset_id,
+        &sender,
+        &recipient,
+        units,
+        fee_token_units,
+        &salt,
+    );
+    let signature_bytes = xcr_sdk::sign_self_contained(&mut kp, xfer_id.as_bytes());
     rpc_call(
         node_addr,
         &NodeRpcRequest::TokenFeeTransfer {

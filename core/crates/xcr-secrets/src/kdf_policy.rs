@@ -63,9 +63,26 @@ pub const MAX_KDF_WORK_FACTOR_MIB_PASSES: u64 = 65_536;
 /// `64 GiB-passes` / `65,536 MiB-passes`).
 pub const MAX_KDF_WORK_FACTOR: u64 = MAX_KDF_WORK_FACTOR_MIB_PASSES * 1_024;
 
-/// Tighter work-factor cap (`512 MiB-passes` = `524,288 KiB-passes`) available for untrusted
-/// remote / non-interactive parsing contexts that want a strict sub-second DoS budget.
+/// Tighter work-factor cap (`512 MiB-passes` = `524,288 KiB-passes`) enforced on untrusted
+/// remote / imported keystore headers across all slots (`slot_count * m_kib * t <= 512 MiB-passes`)
+/// to guarantee a strict sub-second DoS budget.
 pub const UNTRUSTED_MAX_KDF_WORK_FACTOR: u64 = 512 * 1_024;
+
+/// Tighter per-call Argon2id memory ceiling (`256 MiB` = `262,144 KiB`) for untrusted / imported
+/// keystore headers, matching [`xcr_crypto::keystore_codec::KEYSTORE_KDF_MAX_KIB`].
+pub const UNTRUSTED_MAX_KDF_MEMORY_KIB: u32 = xcr_crypto::keystore_codec::KEYSTORE_KDF_MAX_KIB;
+
+/// Tighter per-call Argon2id iteration ceiling (`64` passes) for untrusted / imported keystore
+/// headers, matching [`xcr_crypto::keystore_codec::KEYSTORE_KDF_MAX_PASSES`].
+pub const UNTRUSTED_MAX_KDF_ITERATIONS: u32 = xcr_crypto::keystore_codec::KEYSTORE_KDF_MAX_PASSES;
+
+/// Tighter per-call Argon2id lane ceiling (`16` lanes) for untrusted / imported keystore headers,
+/// matching [`xcr_crypto::keystore_codec::KEYSTORE_KDF_MAX_LANES`].
+pub const UNTRUSTED_MAX_KDF_LANES: u32 = xcr_crypto::keystore_codec::KEYSTORE_KDF_MAX_LANES;
+
+/// Strict dual-slot ceiling for Argon2id wallet keystores (`1` slot for `XCRENC05`, `2` slots for
+/// `XCRENC06`). Prevents multi-slot KDF amplification DoS on untrusted keystore bytes.
+pub const MAX_KEYSTORE_SLOTS: usize = 2;
 
 /// Recommended Argon2id hardness presets for sealing or re-wrapping keystores across eras.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,10 +133,16 @@ pub enum KdfPolicyError {
     IterationsCapExceeded { requested: u32, max: u32 },
     /// Requested lanes exceeded [`MAX_KDF_LANES`].
     LanesCapExceeded { requested: u32, max: u32 },
-    /// Total work factor (`m_kib * t`) exceeded the configured `max_work_factor` cap.
+    /// Total work factor (`m_kib * t`, or `slot_count * m_kib * t`) exceeded the configured
+    /// `max_work_factor` cap.
     WorkFactorCapExceeded {
         requested_kib_passes: u64,
         max_kib_passes: u64,
+    },
+    /// Keystore slot count was zero or exceeded the strict dual-slot cap ([`MAX_KEYSTORE_SLOTS`]).
+    SlotCountCapExceeded {
+        requested_slots: usize,
+        max_slots: usize,
     },
 }
 
@@ -147,16 +170,30 @@ impl fmt::Display for KdfPolicyError {
                 f,
                 "Argon2id work factor {requested_kib_passes} KiB-passes exceeds cap {max_kib_passes} KiB-passes"
             ),
+            Self::SlotCountCapExceeded {
+                requested_slots,
+                max_slots,
+            } => write!(
+                f,
+                "keystore slot count {requested_slots} must be in 1..={max_slots}"
+            ),
         }
     }
 }
 
 impl std::error::Error for KdfPolicyError {}
 
-/// Computes `m_kib * t` (saturating `u64` KiB-passes).
+/// Computes single-slot `m_kib * t` (saturating `u64` KiB-passes).
 #[inline]
 pub const fn kdf_work_factor_kib_passes(params: Argon2Params) -> u64 {
     (params.m_kib as u64).saturating_mul(params.t as u64)
+}
+
+/// Computes worst-case multi-slot Argon2id work factor `slot_count * m_kib * t` (saturating `u64`
+/// KiB-passes).
+#[inline]
+pub const fn kdf_total_work_factor_kib_passes(params: Argon2Params, slot_count: usize) -> u64 {
+    (slot_count as u64).saturating_mul(kdf_work_factor_kib_passes(params))
 }
 
 /// Validates `params` against RFC 9106 minimums and the 1,000-year interactive ceilings
@@ -169,6 +206,70 @@ pub fn validate_kdf_params(params: Argon2Params) -> Result<(), KdfPolicyError> {
         MAX_KDF_ITERATIONS,
         MAX_KDF_WORK_FACTOR,
     )
+}
+
+/// Validates `params` and `slot_count` for untrusted or imported keystore bytes strictly BEFORE
+/// executing Argon2id:
+/// - `1 <= slot_count <= MAX_KEYSTORE_SLOTS` (`2`),
+/// - `m_kib <= UNTRUSTED_MAX_KDF_MEMORY_KIB` (`256 MiB`),
+/// - `t <= UNTRUSTED_MAX_KDF_ITERATIONS` (`64`),
+/// - `p <= UNTRUSTED_MAX_KDF_LANES` (`16`),
+/// - `slot_count * m_kib * t <= UNTRUSTED_MAX_KDF_WORK_FACTOR` (`512 MiB-passes`).
+#[inline]
+pub fn validate_untrusted_kdf_params(
+    params: Argon2Params,
+    slot_count: usize,
+) -> Result<(), KdfPolicyError> {
+    validate_kdf_params_for_slots(
+        params,
+        slot_count,
+        UNTRUSTED_MAX_KDF_MEMORY_KIB,
+        UNTRUSTED_MAX_KDF_ITERATIONS,
+        UNTRUSTED_MAX_KDF_LANES,
+        UNTRUSTED_MAX_KDF_WORK_FACTOR,
+    )
+}
+
+/// Validates `params` and `slot_count` against explicit caller-chosen caps (never exceeding the
+/// Argon2 engine's hard limits or [`MAX_KEYSTORE_SLOTS`]).
+pub fn validate_kdf_params_for_slots(
+    params: Argon2Params,
+    slot_count: usize,
+    max_memory_kib: u32,
+    max_iterations: u32,
+    max_lanes: u32,
+    max_total_work_kib_passes: u64,
+) -> Result<(), KdfPolicyError> {
+    if slot_count == 0 || slot_count > MAX_KEYSTORE_SLOTS {
+        return Err(KdfPolicyError::SlotCountCapExceeded {
+            requested_slots: slot_count,
+            max_slots: MAX_KEYSTORE_SLOTS,
+        });
+    }
+    let eff_lanes = max_lanes.min(MAX_KDF_LANES);
+    if params.p == 0 {
+        return Err(KdfPolicyError::InvalidArgon2Params);
+    }
+    if params.p > eff_lanes {
+        return Err(KdfPolicyError::LanesCapExceeded {
+            requested: params.p,
+            max: eff_lanes,
+        });
+    }
+    validate_kdf_params_with_caps(
+        params,
+        max_memory_kib,
+        max_iterations,
+        max_total_work_kib_passes,
+    )?;
+    let total_work = kdf_total_work_factor_kib_passes(params, slot_count);
+    if total_work > max_total_work_kib_passes {
+        return Err(KdfPolicyError::WorkFactorCapExceeded {
+            requested_kib_passes: total_work,
+            max_kib_passes: max_total_work_kib_passes,
+        });
+    }
+    Ok(())
 }
 
 /// Validates `params` against explicit caller-chosen memory, iteration, and work-factor caps
@@ -266,6 +367,80 @@ mod tests {
                 p: 1,
             }),
             Err(KdfPolicyError::IterationsCapExceeded { .. })
+        ));
+    }
+
+    #[test]
+    fn untrusted_kdf_policy_enforces_dual_slot_cap_and_combined_work_factor() {
+        // Production KEYSTORE_KDF (64 MiB * 3 = 192 MiB-passes) fits within 512 MiB-passes for
+        // both 1-slot (192 MiB-passes) and 2-slot (384 MiB-passes) untrusted keystores.
+        assert!(validate_untrusted_kdf_params(KdfPreset::Standard.params(), 1).is_ok());
+        assert!(validate_untrusted_kdf_params(KdfPreset::Standard.params(), 2).is_ok());
+
+        // Zero or >2 slots rejected immediately.
+        assert_eq!(
+            validate_untrusted_kdf_params(KdfPreset::Standard.params(), 0),
+            Err(KdfPolicyError::SlotCountCapExceeded {
+                requested_slots: 0,
+                max_slots: MAX_KEYSTORE_SLOTS,
+            })
+        );
+        assert_eq!(
+            validate_untrusted_kdf_params(KdfPreset::Standard.params(), 3),
+            Err(KdfPolicyError::SlotCountCapExceeded {
+                requested_slots: 3,
+                max_slots: MAX_KEYSTORE_SLOTS,
+            })
+        );
+
+        // 256 MiB * 2 passes fits 1 slot (512 MiB-passes) but exceeds 512 MiB-passes across 2 slots (1,024 MiB-passes).
+        let border = Argon2Params {
+            m_kib: UNTRUSTED_MAX_KDF_MEMORY_KIB,
+            t: 2,
+            p: 1,
+        };
+        assert!(validate_untrusted_kdf_params(border, 1).is_ok());
+        assert_eq!(
+            validate_untrusted_kdf_params(border, 2),
+            Err(KdfPolicyError::WorkFactorCapExceeded {
+                requested_kib_passes: 2 * u64::from(UNTRUSTED_MAX_KDF_MEMORY_KIB) * 2,
+                max_kib_passes: UNTRUSTED_MAX_KDF_WORK_FACTOR,
+            })
+        );
+
+        // Oversized untrusted memory, iterations, and lanes are rejected immediately.
+        assert!(matches!(
+            validate_untrusted_kdf_params(
+                Argon2Params {
+                    m_kib: UNTRUSTED_MAX_KDF_MEMORY_KIB + 1,
+                    t: 1,
+                    p: 1,
+                },
+                1,
+            ),
+            Err(KdfPolicyError::MemoryCapExceeded { .. })
+        ));
+        assert!(matches!(
+            validate_untrusted_kdf_params(
+                Argon2Params {
+                    m_kib: 64,
+                    t: UNTRUSTED_MAX_KDF_ITERATIONS + 1,
+                    p: 1,
+                },
+                1,
+            ),
+            Err(KdfPolicyError::IterationsCapExceeded { .. })
+        ));
+        assert!(matches!(
+            validate_untrusted_kdf_params(
+                Argon2Params {
+                    m_kib: 256,
+                    t: 1,
+                    p: UNTRUSTED_MAX_KDF_LANES + 1,
+                },
+                1,
+            ),
+            Err(KdfPolicyError::LanesCapExceeded { .. })
         ));
     }
 }

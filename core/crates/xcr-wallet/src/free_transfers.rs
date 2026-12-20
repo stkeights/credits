@@ -42,10 +42,9 @@ use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
 use crate::node_rpc::{DEFAULT_RPC_TIMEOUT, rpc_call};
-use crate::transfers::cli_resolve_account_address;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::{Address, Amount, Hash32};
-use xcr_sdk::{FREE_TRANSFER_MIN_BALANCE_BITS, FREE_TRANSFERS_PER_DAY, sign_free_transfer};
+use xcr_sdk::{FREE_TRANSFER_MIN_BALANCE_BITS, FREE_TRANSFERS_PER_DAY};
 
 /// Local per-`(chain_genesis_hash, sender, utc_day)` count of accepted daily free transfers.
 /// Never auto-loops across `slot_index` `0..3` on untrusted RPC rejection: each user payment
@@ -126,7 +125,7 @@ pub(crate) fn free_transfer_ineligible_before_signing(
     now_unix: u64,
     node_addr: SocketAddr,
 ) -> io::Result<Option<&'static str>> {
-    let sender = xcr_sdk::account_keypair(seed).address();
+    let (sender, _, _) = crate::key_change::resolve_active_account_for_seed(seed);
     if free_transfer_slots_remaining(&sender, now_unix) == 0 {
         return Ok(Some("all daily free transfers already used today"));
     }
@@ -171,13 +170,28 @@ pub fn cli_free_transfer(
 ) -> io::Result<NodeRpcResponse> {
     let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
     let chain = crate::cli_chain();
-    let sender = xcr_sdk::account_keypair(seed.as_bytes()).address();
+    let (sender, _, _) = crate::key_change::active_account_for_wallet(
+        (!role.is_decoy()).then_some(wallet_path.path()),
+        seed.as_bytes(),
+    );
     let utc_day = now_unix / 86_400;
     if !role.is_decoy() {
         let _ = load_wallet_used_slots(wallet_path, chain.genesis_hash, sender, utc_day);
     }
-    let resp =
-        cli_free_transfer_with_seed(seed.as_bytes(), recipient_str, amount, now_unix, node_addr)?;
+    let pin_anchor = crate::handles::handle_pins_anchor_for_role(wallet_path.path(), role);
+    let recipient = crate::transfers::cli_resolve_account_address_for_wallet(
+        Some(pin_anchor.as_path()),
+        recipient_str,
+        node_addr,
+    )?;
+    let resp = send_single_free_transfer_to_address(
+        seed.as_bytes(),
+        recipient_str,
+        recipient,
+        amount,
+        now_unix,
+        node_addr,
+    )?;
     if !role.is_decoy()
         && matches!(
             resp,
@@ -204,9 +218,9 @@ pub(crate) fn send_single_free_transfer_to_address(
     crate::recipient_shield::gate(seed, &shield_to, amount)?;
 
     let chain = crate::cli_chain();
-    let sender_addr = xcr_sdk::account_keypair(seed).address();
+    let (sender, mut sender_kp, _) = crate::key_change::resolve_active_account_for_seed(seed);
     let utc_day = now_unix / 86_400;
-    let slot_index = current_used_slots(chain.genesis_hash, sender_addr, utc_day);
+    let slot_index = current_used_slots(chain.genesis_hash, sender, utc_day);
     if slot_index >= FREE_TRANSFERS_PER_DAY {
         return Ok(NodeRpcResponse::ContractReceipt {
             accepted: false,
@@ -218,10 +232,17 @@ pub(crate) fn send_single_free_transfer_to_address(
             ),
         });
     }
+    if amount.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "free transfer slot_index must be 0..3 and amount > 0",
+        ));
+    }
 
-    let (sender, sender_pubkey, tx_id, signature_bytes) =
-        sign_free_transfer(&chain, seed, &recipient, utc_day, slot_index, amount)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let tx_id =
+        xcr_sdk::free_transfer_digest(&chain, &sender, &recipient, utc_day, slot_index, amount);
+    let sender_pubkey = sender_kp.public_key();
+    let signature_bytes = xcr_sdk::sign_self_contained(&mut sender_kp, tx_id.as_bytes());
     let resp = rpc_call(
         node_addr,
         &NodeRpcRequest::FreeDailyTransfer {
@@ -242,7 +263,7 @@ pub(crate) fn send_single_free_transfer_to_address(
     ) {
         record_used_slots(
             chain.genesis_hash,
-            sender_addr,
+            sender,
             utc_day,
             slot_index.saturating_add(1),
         );
@@ -258,7 +279,12 @@ pub fn cli_free_transfer_with_seed(
     now_unix: u64,
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let recipient = cli_resolve_account_address(recipient_str, node_addr)?;
+    let recipient = crate::transfers::cli_resolve_account_address_for_seed(
+        seed,
+        None,
+        recipient_str,
+        node_addr,
+    )?;
     send_single_free_transfer_to_address(
         seed,
         recipient_str,

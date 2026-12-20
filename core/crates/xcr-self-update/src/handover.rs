@@ -51,20 +51,71 @@
 //!   `MAX_SIGNERS_PER_RELEASE_DIGEST` records per digest) instead of creating per-signer files
 //!   (WAL Audit C-10).
 
-use std::io::{Read, Write};
+use std::io::Write;
 
 use super::*;
-use xcr_release::{ReleaseBuildSignal, ReleasePolicyRotation, verify_release_authority_at_epoch};
+use xcr_consensus::{QuorumCommittee, SealCertificate};
+use xcr_primitives::ChainDomain;
+use xcr_release::{
+    ReleaseBuildSignal, ReleasePolicyRotation, RotationRefused, verify_release_authority_at_epoch,
+};
+use xcr_wire_protocol::p2p::SealHeader;
 use xcr_wire_protocol::release_wire::{
-    MAX_RELEASE_SIGNAL_BYTES, MAX_SIGNERS_PER_RELEASE_DIGEST, MAX_TRACKED_RELEASE_BUILDS,
+    MAX_RELEASE_POLICY_CHAIN, MAX_RELEASE_POLICY_REPLAY_ROTATIONS, MAX_RELEASE_SIGNAL_BYTES,
+    MAX_SIGNAL_LOG_BYTES, MAX_SIGNERS_PER_RELEASE_DIGEST, MAX_TRACKED_RELEASE_BUILDS,
     ReleaseInstallContext, ReleaseInstallRefused, ReleaseInstallVerdict,
-    check_frozen_mainnet_release, verify_release_installable,
+    check_frozen_mainnet_release, decode_signal_log, encode_signal_log_record,
+    verify_release_installable,
 };
 pub use xcr_wire_protocol::update_abi::is_release_side_document;
 use xcr_wire_protocol::update_abi::{ReleaseDocumentKind, classify_release_document};
 
+/// Verified per-share work and signaling record passed to
+/// [`NodeSwarmUpdater::on_epoch_sealed_from_shares`] (`C-C04`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SealedShareWork {
+    pub author: Address,
+    pub weight: u64,
+    pub signal_bits: u32,
+    pub release_digest: Option<Hash32>,
+}
+
+impl SealedShareWork {
+    /// Constructs a [`SealedShareWork`] from an author address, verified PoNC weight, share
+    /// `signal_bits`, and optional release build digest.
+    #[must_use]
+    pub const fn new(
+        author: Address,
+        weight: u64,
+        signal_bits: u32,
+        release_digest: Option<Hash32>,
+    ) -> Self {
+        Self {
+            author,
+            weight,
+            signal_bits,
+            release_digest,
+        }
+    }
+
+    /// Constructs a [`SealedShareWork`] directly from a verified [`ComputeShare`].
+    #[must_use]
+    pub const fn from_compute_share(share: &ComputeShare, release_digest: Option<Hash32>) -> Self {
+        Self {
+            author: share.author,
+            weight: share.verified_weight,
+            signal_bits: share.signal_bits,
+            release_digest,
+        }
+    }
+}
+
 /// The replacement policies this node accepted, in order (checkpointed for 1,000+ years, `[S3-03]`).
 const AUTHORITY_CHAIN_FILE: &str = "authority_chain.txt";
+/// Acceptance epochs recorded per verified rotation digest (`<64-hex> <epoch>`) so pre-sunset
+/// legacy `K0 -> P1` rotations without an embedded `rotation_epoch` survive restarts past the
+/// 10-year founder sunset (`SC-HIGH-04`).
+const AUTHORITY_CHAIN_EPOCHS_FILE: &str = "authority_chain_epochs.txt";
 /// The handover epoch, once the keys retired, custodian activity epoch, and when each build was
 /// first seen backed.
 const HANDOVER_FILE: &str = "handover.txt";
@@ -81,10 +132,6 @@ const COMPUTE_WINDOW_OPEN_FILE: &str = "compute_window_open.txt";
 const MAX_LEGACY_COMPUTE_WINDOW_PERSIST_MINERS: usize = 4_096;
 /// Compact per-digest signal logs (`<digest>.log`), capped at `MAX_TRACKED_RELEASE_BUILDS` files.
 pub(super) const SIGNALS_DIR: &str = "signals";
-/// Magic header for each compact signal log (`XCRSIG01`).
-const SIGNAL_LOG_MAGIC: &[u8; 8] = b"XCRSIG01";
-/// Maximum byte size of a single digest's compact signal log (`64 MiB`).
-const MAX_SIGNAL_LOG_BYTES: u64 = 64 * 1024 * 1024;
 
 impl NodeSwarmUpdater {
     /// Uses `rules` for the compute window and the grace period instead of the 30 days of §3,
@@ -255,16 +302,66 @@ impl NodeSwarmUpdater {
     }
 
     /// Current basis-point compute backing (`0..=10_000`) for `build_hash`.
+    ///
+    /// Uses the fail-closed maximum total PoNC work across compact and legacy windows so partial
+    /// legacy subsets can never inflate basis points, while seamlessly reflecting both in-tally
+    /// work digests and verified off-chain `ReleaseBuildSignal`s (`C-C04`).
     pub fn build_backing_bps(&self, build_hash: &Hash32) -> u64 {
-        if self.compact_compute_window.total_physical_ponc_work() > 0 {
+        let compact_total = self.compact_compute_window.total_physical_ponc_work();
+        let compact_bps = if compact_total > 0 {
             self.compact_compute_window.backing_bps(build_hash)
         } else {
-            self.signals.backing_bps(
+            0
+        };
+        let legacy_total = self.compute_window.total_weight();
+        let denom = compact_total.max(legacy_total);
+        let legacy_bps = if denom > 0 && legacy_total > 0 {
+            self.signals
+                .backing_bps(build_hash, &self.compute_window.weights(), denom)
+        } else {
+            0
+        };
+        compact_bps.max(legacy_bps)
+    }
+
+    /// Selects the compact window for [`ReleaseInstallContext`], falling back to full-weight
+    /// `compute_window + signals` only when `compute_window` holds 100% of observed physical PoNC
+    /// work and off-chain miner signals already reached supermajority ahead of compact rebuild
+    /// (`C-C04`).
+    pub(super) fn compact_window_for_install(
+        &self,
+        build_hash: &Hash32,
+    ) -> Option<&CompactSealedComputeWindow> {
+        if !self.compact_compute_window.is_backed(build_hash)
+            && self.compute_window.covers_full_window()
+            && self.compute_window.total_weight()
+                >= self.compact_compute_window.total_physical_ponc_work()
+            && self.signals.is_backed(
                 build_hash,
                 &self.compute_window.weights(),
                 self.compute_window.total_weight(),
             )
+        {
+            None
+        } else {
+            Some(&self.compact_compute_window)
         }
+    }
+
+    /// Active miner weight table used to admit off-chain `ReleaseBuildSignal`s (`C-C04`): combines
+    /// `compute_window.weights()` with any tracked authors from `compact_compute_window` so calls
+    /// to `on_epoch_sealed_with_tally`, `on_epoch_sealed_from_shares`, or compact-only restarts
+    /// never deadlock miner signal ingestion with `NotAComputeNode`.
+    fn active_miner_eligibility_weights(&self) -> BTreeMap<Address, u64> {
+        let mut weights = self.compute_window.weights();
+        for (addr, work) in self.compact_compute_window.tracked_window_authors() {
+            if work > 0 {
+                weights
+                    .entry(addr)
+                    .or_insert_with(|| u64::try_from(work).unwrap_or(u64::MAX));
+            }
+        }
+        weights
     }
 
     /// `true` when `build_hash` is currently backed by `>= 85%` of a full sealed compute window.
@@ -338,6 +435,78 @@ impl NodeSwarmUpdater {
         }
     }
 
+    /// Re-verifies and reloads `<data_dir>/releases/authority_chain.txt` at the current consensus
+    /// epoch using an optional BFT-certified [`PreSunsetAnchor`] (required after Year 10 for any
+    /// single-signer founder rotation, `P-C05`).
+    pub fn reload_authority_chain_with_anchor(
+        &mut self,
+        pre_sunset_anchor: Option<(&PreSunsetAnchor, &ChainDomain, &QuorumCommittee)>,
+    ) -> &ReleaseAuthority {
+        let dir = self.releases_dir();
+        let current_epoch = self.current_authority_eval_epoch();
+        let chain_path = dir.join(AUTHORITY_CHAIN_FILE);
+        if crate::binary_swap::ensure_not_symlink(&chain_path).is_ok()
+            && let Ok(text) = fs::read_to_string(&chain_path)
+        {
+            let accepted_epochs =
+                load_rotation_acceptance_epochs(&dir.join(AUTHORITY_CHAIN_EPOCHS_FILE));
+            self.chain = rebuild_persisted_authority_chain(
+                *self.chain.root(),
+                &text,
+                current_epoch,
+                &accepted_epochs,
+                pre_sunset_anchor,
+            );
+        }
+        self.chain.head()
+    }
+
+    /// Reloads a persisted (possibly pruned) [`ReleaseAuthorityCheckpoint`] from
+    /// `<data_dir>/releases/authority_chain.txt` by verifying it against a finalized on-chain
+    /// [`SealHeader`] + [`SealCertificate`] committing to `checkpoint.checkpoint_digest()`, then
+    /// replays any trailing post-checkpoint rotations (`P-C05`).
+    pub fn reload_authority_chain_from_sealed_checkpoint(
+        &mut self,
+        seal_header: &SealHeader,
+        seal_cert: &SealCertificate,
+        chain_domain: &ChainDomain,
+        committee: &QuorumCommittee,
+    ) -> Result<&ReleaseAuthority, RotationRefused> {
+        let dir = self.releases_dir();
+        let chain_path = dir.join(AUTHORITY_CHAIN_FILE);
+        if crate::binary_swap::ensure_not_symlink(&chain_path).is_err() {
+            return Err(RotationRefused::UnverifiedCheckpoint);
+        }
+        let text =
+            fs::read_to_string(&chain_path).map_err(|_| RotationRefused::UnverifiedCheckpoint)?;
+        let mut segments = text.split("---\n");
+        let first = segments
+            .next()
+            .ok_or(RotationRefused::UnverifiedCheckpoint)?;
+        let ck = ReleaseAuthorityCheckpoint::from_text(first)
+            .ok_or(RotationRefused::UnverifiedCheckpoint)?;
+        let root = *self.chain.root();
+        let mut chain = ReleaseAuthorityChain::try_from_sealed_checkpoint(
+            ck,
+            &root,
+            seal_header,
+            seal_cert,
+            chain_domain,
+            committee,
+        )?;
+        let current_epoch = self.current_authority_eval_epoch().max(seal_header.epoch.0);
+        for seg in segments.take(MAX_RELEASE_POLICY_CHAIN) {
+            let Some(rot) = ReleasePolicyRotation::from_text(seg) else {
+                break;
+            };
+            if chain.extend(rot, current_epoch).is_err() {
+                break;
+            }
+        }
+        self.chain = chain;
+        Ok(self.chain.head())
+    }
+
     /// Takes a replacement release policy. It must hand over from the current authority and be
     /// signed by it; the keys must not have retired.
     pub fn ingest_policy_rotation(
@@ -345,19 +514,38 @@ impl NodeSwarmUpdater {
         text: &str,
         active_epoch: u64,
     ) -> Result<bool, String> {
+        self.ingest_policy_rotation_with_anchor(text, active_epoch, None)
+    }
+
+    /// Like [`Self::ingest_policy_rotation`], accepting an optional BFT-certified
+    /// [`PreSunsetAnchor`] when verifying a pre-sunset founder rotation at or after
+    /// `FOUNDER_RELEASE_KEY_SUNSET_EPOCHS` (`P-C05`).
+    pub fn ingest_policy_rotation_with_anchor(
+        &mut self,
+        text: &str,
+        active_epoch: u64,
+        pre_sunset_anchor: Option<(&PreSunsetAnchor, &ChainDomain, &QuorumCommittee)>,
+    ) -> Result<bool, String> {
         if self.refuses_releases {
             return Err(REFUSING_RELEASES.to_owned());
         }
         let rotation = ReleasePolicyRotation::from_text(text)
             .ok_or_else(|| "malformed release policy rotation".to_owned())?;
+        let rot_digest = rotation.signing_digest();
+        let accepted_epoch = rotation.rotation_epoch.unwrap_or(active_epoch);
         let added = self
             .chain
-            .extend(rotation, active_epoch)
+            .extend_with_anchor(rotation, active_epoch, pre_sunset_anchor)
             .map_err(|why| format!("SECURITY ALERT: refused release policy rotation: {why}"))?;
         if added {
             self.note_custodian_activity(active_epoch);
             let dir = self.releases_dir();
             let _ = fs::create_dir_all(&dir);
+            let _ = persist_rotation_acceptance_epoch(
+                &dir.join(AUTHORITY_CHAIN_EPOCHS_FILE),
+                rot_digest,
+                accepted_epoch,
+            );
             let _ = durable_write(
                 &dir.join(AUTHORITY_CHAIN_FILE),
                 &self.chain.to_checkpointed_text(),
@@ -378,12 +566,14 @@ impl NodeSwarmUpdater {
     }
 
     /// Takes a miner's signal for a reproducible build. Counted only if the signer has compute
-    /// in this node's window. Signals are stored in one bounded compact log file per tracked
-    /// digest (`releases/signals/<digest>.log`) rather than one file per signer (WAL Audit C-10).
+    /// in this node's window (populated by `on_epoch_sealed`, `on_epoch_sealed_with_tally`, or
+    /// `on_epoch_sealed_from_shares`, `C-C04`). Signals are stored in one bounded compact log file
+    /// per tracked digest (`releases/signals/<digest>.log`) rather than one file per signer
+    /// (WAL Audit C-10).
     pub fn ingest_build_signal(&mut self, text: &str) -> Result<bool, String> {
         let signal = ReleaseBuildSignal::from_text(text)
             .ok_or_else(|| "malformed build signal".to_owned())?;
-        let weights = self.compute_window.weights();
+        let weights = self.active_miner_eligibility_weights();
         let mut evicted = None;
         let added = self
             .signals
@@ -392,11 +582,15 @@ impl NodeSwarmUpdater {
         let signals_dir = self.releases_dir().join(SIGNALS_DIR);
         if let Some(gone) = evicted {
             self.persisted_signal_counts.remove(&gone);
+            self.signer_active_signal
+                .retain(|_, (signed_digest, _)| *signed_digest != gone);
             let _ = fs::remove_file(signals_dir.join(format!("{}.log", gone.to_hex())));
             let _ = fs::remove_dir_all(signals_dir.join(gone.to_hex()));
         }
         if added {
             let digest = signal.signed_digest();
+            self.signer_active_signal
+                .insert(signal.signer_address(), (digest, signal.build_hash));
             let log_path = self.signal_log_path(&digest);
             let count = self.persisted_signal_counts.entry(digest).or_insert(0);
             if *count < MAX_SIGNERS_PER_RELEASE_DIGEST {
@@ -405,7 +599,10 @@ impl NodeSwarmUpdater {
                     *count += 1;
                 }
             }
-            if !self.prefer_work_tallies {
+            if !self.has_external_compact_tallies
+                && self.compute_window.last_epoch().is_some()
+                && self.compute_window.last_epoch() == self.compact_compute_window.last_epoch()
+            {
                 self.compact_compute_window = CompactSealedComputeWindow::from_legacy_window(
                     &self.compute_window,
                     &self.signals,
@@ -487,6 +684,7 @@ impl NodeSwarmUpdater {
             window_epochs: self.handover_rules.window_epochs,
             grace_epochs: 0,
         };
+        let build_hash = manifest.reproducible_build_hash();
         let ctx = ReleaseInstallContext {
             network: self.safeguards.network,
             current_epoch: EpochId(active_epoch),
@@ -500,7 +698,7 @@ impl NodeSwarmUpdater {
             candidate_rules: None,
             candidate_rule_entries: None,
             last_authority_activity_epoch: Some(EpochId(self.last_custodian_activity_epoch)),
-            compact_compute_window: Some(&self.compact_compute_window),
+            compact_compute_window: self.compact_window_for_install(&build_hash),
         };
         SwarmChunkAssembler::from_installable_node_manifest(manifest, &ctx, target)
     }
@@ -536,7 +734,7 @@ impl NodeSwarmUpdater {
             candidate_rules: None,
             candidate_rule_entries: None,
             last_authority_activity_epoch: Some(EpochId(self.last_custodian_activity_epoch)),
-            compact_compute_window: Some(&self.compact_compute_window),
+            compact_compute_window: self.compact_window_for_install(&build_hash),
         };
         verify_release_installable(manifest, &ctx)
     }
@@ -559,8 +757,9 @@ impl NodeSwarmUpdater {
         {
             return true;
         }
-        !self.prefer_work_tallies
-            && self.compute_window.covers_full_window()
+        self.compute_window.covers_full_window()
+            && self.compute_window.total_weight()
+                >= self.compact_compute_window.total_physical_ponc_work()
             && self.signals.is_backed(
                 build_hash,
                 &self.compute_window.weights(),
@@ -590,24 +789,134 @@ impl NodeSwarmUpdater {
 
     /// Records one sealed epoch's compact aggregated PoNC-work release-signal tally directly into
     /// [`CompactSealedComputeWindow`] (`[S3-04]`, zero 16,384 signer cap, `< 2 MiB` on disk even
-    /// at 1B miners).
+    /// at 1B miners), while ALSO populating active miner eligibility in `compute_window` and
+    /// crediting verified off-chain `ReleaseBuildSignal`s whenever `tally.author_works` is
+    /// present (`C-C04`).
     ///
     /// Safe to invoke either standalone (or via [`Self::on_epoch_sealed_with_tally`]) OR right
     /// alongside [`Self::on_epoch_sealed`] for the same epoch.
     pub fn record_sealed_epoch_work_tally(&mut self, tally: EpochReleaseWorkTally) -> bool {
+        let explicit_digests = !tally.top_release_digests.is_empty();
+        self.record_sealed_epoch_work_tally_inner(tally, explicit_digests, true)
+    }
+
+    pub(super) fn record_sealed_epoch_work_tally_inner(
+        &mut self,
+        mut tally: EpochReleaseWorkTally,
+        explicit_digests: bool,
+        merge_offchain_signals: bool,
+    ) -> bool {
         let epoch = tally.epoch;
         if let Some((legacy_ep, prev_compact)) = self.compact_before_last_legacy.take()
             && legacy_ep == epoch
         {
             self.compact_compute_window = prev_compact;
         }
+        if self
+            .compact_compute_window
+            .last_epoch()
+            .is_some_and(|last| epoch <= last)
+        {
+            return false;
+        }
         self.prefer_work_tallies = true;
+
+        // `C-C04` + `RB2-L04`: Whenever per-author work tallies are present, ALWAYS populate
+        // `compute_window` so off-chain `ingest_build_signal` never rejects active miners with
+        // `NotAComputeNode`. When merging off-chain `ReleaseBuildSignal`s into an epoch's compact
+        // tally, strictly bound credited work by unallocated epoch physical PoNC work
+        // (`total_epoch_physical_ponc_work - sum(top_release_digests)`) so a single miner can
+        // NEVER count its weight toward two distinct release digests in the same epoch!
+        if !tally.author_works.is_empty() {
+            let bucket_before = self.compute_window.open_bucket();
+            let observed_legacy = self.compute_window.observe_seal(
+                epoch,
+                tally
+                    .author_works
+                    .iter()
+                    .map(|&(author, w)| (author, u64::try_from(w).unwrap_or(u64::MAX))),
+            );
+            if observed_legacy {
+                self.persist_legacy_compute_window_if_small(bucket_before);
+            }
+            if merge_offchain_signals && !self.signer_active_signal.is_empty() {
+                let mut merged_digests: BTreeMap<Hash32, u128> =
+                    tally.top_release_digests.iter().copied().collect();
+                let mut offchain_by_build: BTreeMap<Hash32, u128> = BTreeMap::new();
+                for &(author, w) in &tally.author_works {
+                    if w == 0 {
+                        continue;
+                    }
+                    if let Some(&(_, build_hash)) = self.signer_active_signal.get(&author)
+                        && build_hash != Hash32::ZERO
+                    {
+                        let entry = offchain_by_build.entry(build_hash).or_default();
+                        *entry = entry.saturating_add(w);
+                    }
+                }
+                let max_work = tally.total_epoch_physical_ponc_work;
+                let explicit_total: u128 = merged_digests
+                    .values()
+                    .copied()
+                    .fold(0u128, u128::saturating_add);
+                let mut remaining_unallocated = max_work.saturating_sub(explicit_total);
+                for (build_hash, offchain_w) in offchain_by_build {
+                    if remaining_unallocated == 0 {
+                        break;
+                    }
+                    let current = merged_digests.get(&build_hash).copied().unwrap_or(0);
+                    let clamped_target = offchain_w.min(max_work);
+                    let additional = clamped_target
+                        .saturating_sub(current)
+                        .min(remaining_unallocated);
+                    if additional > 0 {
+                        merged_digests.insert(build_hash, current.saturating_add(additional));
+                        remaining_unallocated = remaining_unallocated.saturating_sub(additional);
+                    }
+                }
+                let digests_vec: Vec<(Hash32, u128)> = merged_digests.into_iter().collect();
+                tally = EpochReleaseWorkTally::with_author_works(
+                    epoch,
+                    tally.total_epoch_physical_ponc_work,
+                    tally.author_works,
+                    tally.author_overflow_error,
+                    digests_vec,
+                );
+            }
+        }
+
+        let is_external = explicit_digests
+            || (tally.author_works.is_empty() && tally.total_epoch_physical_ponc_work > 0)
+            || tally.author_overflow_error > 0;
+        if is_external {
+            self.has_external_compact_tallies = true;
+        }
+
         if !self.compact_compute_window.observe_epoch(tally) {
             return false;
         }
         self.save_compact_compute_window();
         self.refresh_backing(epoch);
         true
+    }
+
+    fn persist_legacy_compute_window_if_small(&self, bucket_before: Option<u64>) {
+        // Preserve legacy text persistence only while miner cardinality is small so large fleets
+        // never hit `MAX_COMPUTE_WINDOW_TEXT_BYTES` restart self-wipes (`[S3-04]`).
+        if self.compute_window.weights().len() <= MAX_LEGACY_COMPUTE_WINDOW_PERSIST_MINERS {
+            let dir = self.releases_dir();
+            let _ = fs::create_dir_all(&dir);
+            if self.compute_window.open_bucket() != bucket_before {
+                let _ = durable_write(
+                    &dir.join(COMPUTE_WINDOW_FILE),
+                    &self.compute_window.closed_buckets_text(),
+                );
+            }
+            let _ = durable_write(
+                &dir.join(COMPUTE_WINDOW_OPEN_FILE),
+                &self.compute_window.open_bucket_text(),
+            );
+        }
     }
 
     /// Adds a sealed epoch to the compute window, takes the handover if the ledger recorded it,
@@ -642,23 +951,7 @@ impl NodeSwarmUpdater {
                 CompactSealedComputeWindow::from_legacy_window(&self.compute_window, &self.signals);
         }
         self.save_compact_compute_window();
-
-        // Preserve legacy text persistence only while miner cardinality is small so large fleets
-        // never hit `MAX_COMPUTE_WINDOW_TEXT_BYTES` restart self-wipes (`[S3-04]`).
-        if self.compute_window.weights().len() <= MAX_LEGACY_COMPUTE_WINDOW_PERSIST_MINERS {
-            let dir = self.releases_dir();
-            let _ = fs::create_dir_all(&dir);
-            if self.compute_window.open_bucket() != bucket_before {
-                let _ = durable_write(
-                    &dir.join(COMPUTE_WINDOW_FILE),
-                    &self.compute_window.closed_buckets_text(),
-                );
-            }
-            let _ = durable_write(
-                &dir.join(COMPUTE_WINDOW_OPEN_FILE),
-                &self.compute_window.open_bucket_text(),
-            );
-        }
+        self.persist_legacy_compute_window_if_small(bucket_before);
         self.refresh_backing(epoch);
     }
 
@@ -746,10 +1039,17 @@ impl NodeSwarmUpdater {
     }
 
     /// Reads the handover state, compute window, signals, and replacement-policy chain from
-    /// `<data_dir>/releases`. Rebuilds `self.chain` with [`ReleaseAuthorityChain::rebuild_at_epoch`]
-    /// AFTER loading epoch state (WAL Audit C-9, M-2). Once the handover file names an epoch (or
-    /// contains unrecognized content), the keys stay retired (fail-closed to Phase 2).
+    /// `<data_dir>/releases`. Rebuilds `self.chain` AFTER loading epoch state (WAL Audit C-9,
+    /// M-2, `P-C05`). Once the handover file names an epoch (or contains unrecognized content),
+    /// the keys stay retired (fail-closed to Phase 2).
     pub(super) fn load_release_authority_state(&mut self) {
+        self.load_release_authority_state_with_anchor(None);
+    }
+
+    pub(super) fn load_release_authority_state_with_anchor(
+        &mut self,
+        pre_sunset_anchor: Option<(&PreSunsetAnchor, &ChainDomain, &QuorumCommittee)>,
+    ) {
         let dir = self.releases_dir();
         self.backed_since.clear();
         self.last_custodian_activity_epoch = 0;
@@ -796,12 +1096,30 @@ impl NodeSwarmUpdater {
 
         let (legacy_window, legacy_mismatch) = self.load_compute_window();
         self.compute_window = legacy_window;
-        self.reload_signals();
         let (compact_window, loaded_from_compact, compact_mismatch) =
-            self.load_compact_compute_window();
+            if self.compute_window.last_epoch().is_some() {
+                self.reload_signals();
+                self.load_compact_compute_window()
+            } else {
+                let loaded = self.load_compact_compute_window();
+                self.compact_compute_window = loaded.0;
+                self.reload_signals();
+                (
+                    std::mem::replace(
+                        &mut self.compact_compute_window,
+                        CompactSealedComputeWindow::new(self.handover_rules.window_epochs.max(1)),
+                    ),
+                    loaded.1,
+                    loaded.2,
+                )
+            };
         self.compact_compute_window = compact_window;
         self.prefer_work_tallies =
             loaded_from_compact && self.compute_window.last_epoch().is_none();
+        self.has_external_compact_tallies = loaded_from_compact
+            && (self.compute_window.last_epoch().is_none()
+                || self.compact_compute_window.total_physical_ponc_work()
+                    > self.compute_window.total_weight());
         self.compact_before_last_legacy = None;
         self.prune_stale_backed_since(!(legacy_mismatch || compact_mismatch));
 
@@ -811,10 +1129,14 @@ impl NodeSwarmUpdater {
         if crate::binary_swap::ensure_not_symlink(&chain_path).is_ok()
             && let Ok(text) = fs::read_to_string(&chain_path)
         {
-            self.chain = ReleaseAuthorityChain::from_stored_text_at_epoch(
+            let accepted_epochs =
+                load_rotation_acceptance_epochs(&dir.join(AUTHORITY_CHAIN_EPOCHS_FILE));
+            self.chain = rebuild_persisted_authority_chain(
                 *self.chain.root(),
                 &text,
-                EpochId(current_epoch),
+                current_epoch,
+                &accepted_epochs,
+                pre_sunset_anchor,
             );
         }
     }
@@ -825,8 +1147,9 @@ impl NodeSwarmUpdater {
     /// `MAX_SIGNERS_PER_RELEASE_DIGEST` records per digest).
     fn reload_signals(&mut self) {
         self.signals = ReleaseSignalTally::default();
+        self.signer_active_signal.clear();
         self.persisted_signal_counts.clear();
-        let weights = self.compute_window.weights();
+        let weights = self.active_miner_eligibility_weights();
         let Ok(entries) = fs::read_dir(self.releases_dir().join(SIGNALS_DIR)) else {
             return;
         };
@@ -854,7 +1177,13 @@ impl NodeSwarmUpdater {
                 for text in records {
                     if let Some(signal) = ReleaseBuildSignal::from_text(&text) {
                         let digest = signal.signed_digest();
-                        if self.signals.add(&signal, &weights, &mut None) == Ok(true) {
+                        let mut evicted = None;
+                        if self.signals.add(&signal, &weights, &mut evicted) == Ok(true) {
+                            if let Some(gone) = evicted {
+                                self.signer_active_signal.retain(|_, (d, _)| *d != gone);
+                            }
+                            self.signer_active_signal
+                                .insert(signal.signer_address(), (digest, signal.build_hash));
                             *self.persisted_signal_counts.entry(digest).or_insert(0) += 1;
                         }
                     }
@@ -875,18 +1204,149 @@ impl NodeSwarmUpdater {
                 if let Ok(text) = fs::read_to_string(&path)
                     && let Some(signal) = ReleaseBuildSignal::from_text(&text)
                 {
-                    let _ = self.signals.add(&signal, &weights, &mut None);
+                    let digest = signal.signed_digest();
+                    let mut evicted = None;
+                    if self.signals.add(&signal, &weights, &mut evicted) == Ok(true) {
+                        if let Some(gone) = evicted {
+                            self.signer_active_signal.retain(|_, (d, _)| *d != gone);
+                        }
+                        self.signer_active_signal
+                            .insert(signal.signer_address(), (digest, signal.build_hash));
+                    }
                 }
             }
         }
     }
 }
 
-/// Appends one length-prefixed signal text to a compact `XCRSIG01` log file, refusing symlinks
-/// and capping total file size at [`MAX_SIGNAL_LOG_BYTES`].
+/// Loads persisted `<digest_hex> <accepted_epoch>` sidecar records (`SC-HIGH-04`).
+fn load_rotation_acceptance_epochs(path: &Path) -> BTreeMap<Hash32, u64> {
+    let mut out = BTreeMap::new();
+    if crate::binary_swap::ensure_not_symlink(path).is_err() {
+        return out;
+    }
+    let Ok(text) = fs::read_to_string(path) else {
+        return out;
+    };
+    for line in text.lines().take(MAX_RELEASE_POLICY_REPLAY_ROTATIONS) {
+        if let Some((hex, ep)) = line.trim().split_once(' ')
+            && let (Some(bytes), Ok(epoch)) =
+                (xcr_release::decode_hex_32(hex), ep.trim().parse::<u64>())
+        {
+            out.entry(Hash32(bytes)).or_insert(epoch);
+        }
+    }
+    out
+}
+
+/// Atomically records `(rotation_digest, accepted_epoch)` in `authority_chain_epochs.txt` so
+/// pre-sunset legacy `K0 -> P1` rotations survive restarts past Year 10 (`SC-HIGH-04`).
+fn persist_rotation_acceptance_epoch(
+    path: &Path,
+    digest: Hash32,
+    accepted_epoch: u64,
+) -> io::Result<()> {
+    let mut entries = load_rotation_acceptance_epochs(path);
+    entries.entry(digest).or_insert(accepted_epoch);
+    let mut text = String::new();
+    for (d, ep) in entries
+        .into_iter()
+        .take(MAX_RELEASE_POLICY_REPLAY_ROTATIONS)
+    {
+        text.push_str(&format!("{} {ep}\n", d.to_hex()));
+    }
+    durable_write(path, &text)
+}
+
+/// Rebuilds a persisted `ReleaseAuthorityChain` with full `P-C05` founder-sunset anchoring:
+///
+/// - Checkpointed chains (`XCR_RELEASE_AUTHORITY_CHECKPOINT_V1`) and chains carrying signed
+///   `rotation_epoch: Some(_)` steps delegate strictly to
+///   [`ReleaseAuthorityChain::from_stored_text_with_anchor`], failing closed on any unanchored
+///   post-Year-10 founder rotation (blocking Year-20 backdate attacks!).
+/// - Legacy unsigned-epoch (`rotation_epoch: None`) rotations accepted locally by this node before
+///   Year 10 (recorded in `authority_chain_epochs.txt`) retain `SC-HIGH-04` restart continuity.
+fn rebuild_persisted_authority_chain(
+    root: ReleaseAuthority,
+    text: &str,
+    current_epoch: u64,
+    accepted_epochs: &BTreeMap<Hash32, u64>,
+    pre_sunset_anchor: Option<(&PreSunsetAnchor, &ChainDomain, &QuorumCommittee)>,
+) -> ReleaseAuthorityChain {
+    let mut segments = text.split("---\n");
+    let Some(first) = segments.next() else {
+        return ReleaseAuthorityChain::new(root);
+    };
+    if ReleaseAuthorityCheckpoint::from_text(first).is_some() {
+        return ReleaseAuthorityChain::from_stored_text_with_anchor(
+            root,
+            text,
+            EpochId(current_epoch),
+            pre_sunset_anchor,
+        );
+    }
+
+    let stored = ReleaseAuthorityChain::parse_stored(text);
+    // `RB2-H02`: Once `current_epoch >= FOUNDER_RELEASE_KEY_SUNSET_EPOCHS`, NEVER let
+    // unauthenticated local `authority_chain_epochs.txt` downgrade `eval_epoch` below
+    // `current_epoch`. Always evaluate at `current_epoch` so EVERY founder-signed rotation
+    // (including legacy `rotation_epoch: None`) without a BFT-certified `PreSunsetAnchor` fails
+    // closed!
+    if current_epoch >= xcr_release::FOUNDER_RELEASE_KEY_SUNSET_EPOCHS
+        || pre_sunset_anchor.is_some()
+        || stored.iter().all(|r| r.rotation_epoch.is_some())
+    {
+        return ReleaseAuthorityChain::rebuild_at_epoch_with_anchor(
+            root,
+            stored,
+            EpochId(current_epoch),
+            pre_sunset_anchor,
+        );
+    }
+
+    let start = stored
+        .iter()
+        .position(|r| r.previous == root)
+        .unwrap_or(stored.len());
+    let mut chain = ReleaseAuthorityChain::new(root);
+    let mut prev_step_epoch = 0u64;
+    for rot in stored
+        .into_iter()
+        .skip(start)
+        .take(MAX_RELEASE_POLICY_REPLAY_ROTATIONS)
+    {
+        let eval_epoch = if let Some(rot_ep) = rot.rotation_epoch {
+            if rot_ep > current_epoch {
+                break;
+            }
+            prev_step_epoch = prev_step_epoch.max(rot_ep);
+            current_epoch
+        } else {
+            let recorded = accepted_epochs
+                .get(&rot.signing_digest())
+                .copied()
+                .unwrap_or(current_epoch);
+            if recorded > current_epoch || recorded < prev_step_epoch {
+                break;
+            }
+            prev_step_epoch = recorded;
+            recorded
+        };
+        if chain
+            .extend_with_anchor(rot, eval_epoch, pre_sunset_anchor)
+            .is_err()
+        {
+            break;
+        }
+    }
+    chain
+}
+
+/// Appends one length-prefixed signal text to a compact `XCRSIG01` log file via
+/// `xcr_wire_protocol::release_wire::encode_signal_log_record`, refusing symlinks and capping
+/// total file size at [`MAX_SIGNAL_LOG_BYTES`].
 fn append_compact_signal(path: &Path, signal_text: &str) -> io::Result<()> {
-    let payload = signal_text.as_bytes();
-    if payload.len() > MAX_RELEASE_SIGNAL_BYTES {
+    if signal_text.len() > MAX_RELEASE_SIGNAL_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "release signal exceeds MAX_RELEASE_SIGNAL_BYTES",
@@ -905,13 +1365,13 @@ fn append_compact_signal(path: &Path, signal_text: &str) -> io::Result<()> {
         Err(e) => return Err(e),
     };
     let need_header = existing_len == 0;
-    let added_bytes = (if need_header {
-        SIGNAL_LOG_MAGIC.len()
-    } else {
-        0
-    }) + 4
-        + payload.len();
-    if existing_len.saturating_add(added_bytes as u64) > MAX_SIGNAL_LOG_BYTES {
+    let frame = encode_signal_log_record(signal_text, need_header).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "release signal empty or exceeds MAX_RELEASE_SIGNAL_BYTES",
+        )
+    })?;
+    if existing_len.saturating_add(frame.len() as u64) > MAX_SIGNAL_LOG_BYTES as u64 {
         return Err(io::Error::new(
             io::ErrorKind::FileTooLarge,
             "compact signal log exceeded size cap",
@@ -926,50 +1386,23 @@ fn append_compact_signal(path: &Path, signal_text: &str) -> io::Result<()> {
         opts.mode(0o600);
     }
     let mut file = opts.open(path)?;
-    let mut frame = Vec::with_capacity(added_bytes);
-    if need_header {
-        frame.extend_from_slice(SIGNAL_LOG_MAGIC);
-    }
-    frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    frame.extend_from_slice(payload);
     file.write_all(&frame)
 }
 
 /// Reads up to [`MAX_SIGNERS_PER_RELEASE_DIGEST`] framed signal texts from a compact `XCRSIG01`
-/// log file, stopping cleanly on any trailing torn record.
+/// log file via `xcr_wire_protocol::release_wire::decode_signal_log`, stopping cleanly on any
+/// trailing torn record.
 fn read_compact_signal_log(path: &Path) -> io::Result<Vec<String>> {
     crate::binary_swap::ensure_not_symlink(path)?;
     let meta = fs::symlink_metadata(path)?;
-    if !meta.file_type().is_file() || meta.len() > MAX_SIGNAL_LOG_BYTES {
+    if !meta.file_type().is_file() || meta.len() > MAX_SIGNAL_LOG_BYTES as u64 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "signal log invalid or exceeds size cap",
         ));
     }
-    let mut file = fs::File::open(path)?;
-    let mut magic = [0u8; 8];
-    if file.read_exact(&mut magic).is_err() || &magic != SIGNAL_LOG_MAGIC {
-        return Ok(Vec::new());
-    }
-    let mut out = Vec::new();
-    let mut len_buf = [0u8; 4];
-    while out.len() < MAX_SIGNERS_PER_RELEASE_DIGEST {
-        if file.read_exact(&mut len_buf).is_err() {
-            break;
-        }
-        let len = u32::from_le_bytes(len_buf) as usize;
-        if len == 0 || len > MAX_RELEASE_SIGNAL_BYTES {
-            break;
-        }
-        let mut payload = vec![0u8; len];
-        if file.read_exact(&mut payload).is_err() {
-            break;
-        }
-        if let Ok(text) = String::from_utf8(payload) {
-            out.push(text);
-        }
-    }
-    Ok(out)
+    let bytes = fs::read(path)?;
+    Ok(decode_signal_log(&bytes).unwrap_or_default())
 }
 
 /// Writes `text` to `path` through a synced unique temporary file, refusing symlinks, so a crash

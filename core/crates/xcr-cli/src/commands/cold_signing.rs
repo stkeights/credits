@@ -37,8 +37,8 @@
 
 use xcr_cli::{
     ColdSignOutput, cli_cold_broadcast, cli_cold_claim_broadcast, cli_cold_claim_prepare,
-    cli_cold_sign_offline, cli_export_view_key, cli_export_watch_pubkey_hex, cold_prepare,
-    with_terminal_qr,
+    cli_cold_sign_offline, cli_cold_sign_offline_allow_unchecked, cli_export_view_key,
+    cli_export_watch_pubkey_hex, cold_prepare, with_terminal_qr,
 };
 use xcr_crypto::domain_hash;
 use xcr_p2p::NodeRpcResponse;
@@ -143,6 +143,7 @@ pub(crate) fn cmd_cold_sign(opts: &CliOpts) {
     let CliOpts {
         wallet_path,
         unsigned_uri,
+        allow_unchecked,
         ..
     } = opts.clone();
     {
@@ -151,7 +152,12 @@ pub(crate) fn cmd_cold_sign(opts: &CliOpts) {
                 "pass `--unsigned \"xcrunsigned2_...\"` (the whole request, or its xcrpart1_ QR parts; claim requests too)",
             );
         }
-        match cli_cold_sign_offline(&wallet_path, &unsigned_uri) {
+        let res = if allow_unchecked {
+            cli_cold_sign_offline_allow_unchecked(&wallet_path, &unsigned_uri)
+        } else {
+            cli_cold_sign_offline(&wallet_path, &unsigned_uri)
+        };
+        match res {
             Ok(out) => print_cold_sign_output(&out),
             Err(e) => fail(&format!("cold-sign failed: {e}")),
         }
@@ -233,7 +239,7 @@ pub(crate) fn cmd_cold_claim_prepare(opts: &CliOpts) {
             "  {} {}  {}",
             p.one_time_address,
             p.amount,
-            p.memo.as_deref().unwrap_or("")
+            clean_term(p.memo.as_deref().unwrap_or(""))
         );
     }
     let Some(bundle) = prepared.bundle else {

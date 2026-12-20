@@ -22,11 +22,13 @@ crypto.stealth meta=round-trip short=refuse output=open claim=accept memo=accept
 crypto.ml_dsa sign=accept flipped=refuse crypto.ml_kem agree=accept tamper=diverges
 crypto.aead handshake=accept wrong-network=refuse low-order=refuse replay=refuse
 crypto.os_rng contract=xcr_csprng_only_no_weaker_fallback fill=differ wipe=csprng
+component xcr-crypto-simd parity=bit_exact
 component xcr-ponc cpu=devnet-1bit dag=accept earn_only=refuse
 ponc.difficulty zero_digest_q8=65536 ff_digest_q8=0 cap_q8=64000 silence=emergency
 ponc.vm devnet=stable nonce=changes signal=changes rounds=0-and-1
 ponc.weights zero_digest=high ff_digest=low zk_tx=0-refused cap=10000 fold=pinned
 ponc.share mine=accept weight=nonzero id-flip=refuse low-difficulty=refuse earn-only=refuse edge=refuse zk=accept
+ponc.zk_fold_stark suite=0x02 prove=accept verify=accept tamper=refuse forged=refuse
 ponc.forwarding_pay sims=green edge_relay=enabled phi_cap=half sqrt=pinned thermostat=pinned
 component xcr-bulletproofs bulletproof=accept commitment-flip=refuse width=gated
 zk.commit open=accept wrong=refuse pedersen=torsion-gated

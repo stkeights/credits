@@ -305,10 +305,10 @@ impl BackgroundPoncPool {
 
 impl Drop for BackgroundPoncPool {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.target.lock() {
-            guard.stop_all = true;
-            guard.enabled = false;
-        }
+        let mut guard = lock_or_recover(&self.target);
+        guard.stop_all = true;
+        guard.enabled = false;
+        drop(guard);
         PONC_HASHRATE_HPS.store(0, Ordering::Relaxed);
         PONC_LOCAL_EPOCH_WEIGHT.store(0, Ordering::Relaxed);
     }

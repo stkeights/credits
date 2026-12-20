@@ -41,14 +41,35 @@
 //! switches key rotation on (`docs/KEY_ROTATION_PLAN.md`); until then, the way to retire an
 //! exposed key is to move to a new wallet.
 
-pub use xcr_contracts::key_rotation::*;
+// Explicit re-exports from `xcr_contracts::key_rotation`: intentionally excludes unsealed
+// in-memory FORS signers (`sign_escape_root_pop`, `sign_key_rotation_with_escape`,
+// `sign_key_rotation_with_escape_to_keypair`, `sign_escape_root_replace`) so ALL SDK FORS
+// signing is strictly sealed behind `&mut FileForsLeafStore`.
+pub use xcr_contracts::key_rotation::{
+    AccountKeys, ESCAPE_KEY_SHAKE256_TAG, ESCAPE_KEY_TAG, ESCAPE_ROOT_REPLACE_TAG, EscapeKeyKind,
+    EscapeRootError, KEY_RECORD_COMMITMENT_TAG, KeyRecord, KeyRotationError, MAX_ESCAPE_SIGNATURES,
+    MAX_MULTISIG_FORS_ESCAPE_USES, MULTISIG_ESCAPE_POLICY_TAG, MultisigEscapePolicy,
+    MultisigEscapeShare, NotRotated, RotationLimits, SignedEscapeRootReplace, authorised_spend_key,
+    check_escape_root_registration, check_escape_root_registration_with_pop,
+    check_escape_root_replacement, check_escape_root_replacement_with_pop, check_key_rotation,
+    check_multisig_escape_registration, check_multisig_escape_rotation,
+    check_multisig_escape_rotation_with_nullifiers, escape_keypair, escape_keypair_shake256,
+    escape_root_pop_digest, escape_root_register_digest, escape_root_register_digest_for,
+    escape_root_replace_digest, escape_sig_use_nullifier, key_record_commitment,
+    key_rotation_digest_with_fee, may_act, multisig_fors_use_nullifier, next_escape_sig_nullifier,
+    sign_escape_root_pop_durable, sign_escape_root_register, sign_escape_root_replace_durable,
+    sign_key_rotation, sign_key_rotation_with_keypairs, verify_account_sig, verify_account_sig_in,
+    verify_agile_account_sig, verify_agile_account_sig_in, verify_escape_root_pop,
+};
 
 use xcr_contracts::keys::account_keypair;
 use xcr_crypto::{
-    ForsFewTimeKeypair, KeyRotationCert, Keypair, PublicKey, Signature, SignatureScheme,
+    ForsFewTimeKeypair, ForsHashSuite, KeyRotationCert, Keypair, PublicKey, RotationAuth,
+    Signature, SignatureScheme,
 };
 use xcr_primitives::{Address, Amount, ChainDomain, EpochId, Hash32};
 
+use crate::fors_leaf_store::{FileForsLeafStore, MAX_FORS_USES};
 use crate::wallet_keys::{account_keypair_for_scheme, slh_dsa_256s_account_keypair};
 
 /// Signs the change of `account`'s key from the key of the wallet seed `current_seed` to the key
@@ -208,7 +229,7 @@ pub fn plan_key_change_with_scheme(
     if record.is_some_and(|r| r.escape_signed_only) {
         return Err(
             "this account accepts only key changes signed by its escape key; use \
-             plan_escape_key_change instead"
+             plan_escape_key_change_durable instead"
                 .to_owned(),
         );
     }
@@ -256,14 +277,21 @@ pub fn plan_post_lattice_migration(
     )
 }
 
-/// Signs an emergency or `--escape-only` key rotation of `account` authorized by its registered
-/// hash-based FORS escape key (`FORS-SHA256` or `FORS-SHAKE256`) to any stateless PQ target
-/// scheme (including `SLH-DSA-256s` `0x07`), resolving `[S5-E5]`'s `--escape-only` lockout!
-pub fn plan_escape_key_change(
+/// Durably reserves a FORS signature slot in `fors_store` (write-before-sign, clamped to
+/// [`MAX_FORS_USES`] = `4`) and signs an emergency or `--escape-only` key rotation of `account`
+/// authorized by its registered hash-based FORS escape key (`FORS-SHA256` or `FORS-SHAKE256`) to
+/// any stateless PQ target scheme (including `SLH-DSA-256s` `0x07`).
+///
+/// This is the **sole** SDK entrypoint for single-signer FORS escape key rotations: no unsealed
+/// in-memory FORS bypass is exposed (`ID-06`, AGENTS.md §5.3).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_escape_key_change_durable(
     chain: &ChainDomain,
     account: &Address,
     record: &KeyRecord,
     escape: &mut ForsFewTimeKeypair,
+    fors_store: &mut FileForsLeafStore,
+    max_signatures: u32,
     new_seed: &[u8; 32],
     new_scheme: SignatureScheme,
     epoch: EpochId,
@@ -276,23 +304,108 @@ pub fn plan_escape_key_change(
     }
     let mut incoming = account_keypair_for_scheme(new_seed, new_scheme)
         .ok_or_else(|| format!("unsupported incoming account scheme: {new_scheme:?}"))?;
-    if incoming.public_key() == record.active_pubkey {
+    let new_pubkey = incoming.public_key();
+    if new_pubkey == record.active_pubkey {
         return Err("the new key is the same as the account's current key".to_owned());
     }
     let generation = record
         .generation
         .checked_add(1)
         .ok_or_else(|| "this account cannot change its key again".to_owned())?;
-    sign_key_rotation_with_escape_to_keypair(
+    let digest = KeyRotationCert::signing_digest(
         chain,
         account,
         generation,
         &record.active_pubkey,
-        escape,
-        &mut incoming,
+        &new_pubkey,
         epoch,
-    )
-    .map_err(str::to_owned)
+    );
+    let new_key_pop_sig = incoming
+        .sign_self_contained(digest.as_bytes())
+        .ok_or_else(|| {
+            "only stateless post-quantum account keys can sign a key change".to_owned()
+        })?;
+    let escape_sig = fors_store
+        .sign_escape_with_max(escape, digest.as_bytes(), max_signatures)
+        .map_err(|e| e.to_string())?;
+    Ok(KeyRotationCert {
+        account: *account,
+        generation,
+        previous_pubkey: record.active_pubkey,
+        new_pubkey,
+        effective_epoch: epoch,
+        auth: RotationAuth::PostLatticeEscape {
+            escape_pubkey: escape.public_key(),
+            escape_sig,
+        },
+        new_key_pop_sig,
+    })
+}
+
+/// Durably reserves slot `0` in `fors_store` (write-before-sign) and signs the mandatory
+/// `XCRPOP01` FORS proof-of-possession over [`escape_root_pop_digest`], returning canonical wire
+/// bytes (`9,248 B` for `FORS-SHA256` or `9,249 B` versioned for `FORS-SHAKE256`).
+pub fn plan_escape_root_pop_durable(
+    chain: &ChainDomain,
+    account: &Address,
+    escape: &mut ForsFewTimeKeypair,
+    fors_store: &mut FileForsLeafStore,
+) -> Result<Vec<u8>, String> {
+    let root = escape.public_key().root;
+    let digest = escape_root_pop_digest(chain, account, &root);
+    let sig = fors_store
+        .sign_escape_pop(escape, digest.as_bytes())
+        .map_err(|e| e.to_string())?;
+    Ok(encode_fors_wire_sig(escape.hash_suite(), &sig))
+}
+
+/// Atomically locks `old_fors_store`, reconciles PoP-vs-rotation usage (`<= MAX_FORS_USES`),
+/// computes [`escape_root_replace_digest`] bound to the exact locked on-chain `escape_sig_slot`,
+/// durably persists `used + 1` BEFORE signing under `old_escape`, and returns
+/// `(escape_sig_slot, tx_id, encoded_old_escape_sig)`.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_escape_root_replace_durable(
+    chain: &ChainDomain,
+    account: &Address,
+    record: &KeyRecord,
+    old_escape: &mut ForsFewTimeKeypair,
+    old_fors_store: &mut FileForsLeafStore,
+    new_escape_root: &Hash32,
+    fee: Amount,
+    pop_already_consumed: bool,
+) -> Result<(u8, Hash32, Vec<u8>), String> {
+    let Some(expected_old_root) = record.escape_root else {
+        return Err("this account has no escape key registered to replace".to_owned());
+    };
+    let old_root = old_escape.public_key().root;
+    if old_root != expected_old_root {
+        return Err("that is not the escape key this account registered".to_owned());
+    }
+    if *new_escape_root == Hash32::ZERO || *new_escape_root == old_root {
+        return Err(
+            "new escape key root must be non-zero and distinct from current root".to_owned(),
+        );
+    }
+    let mut tx_id = Hash32::ZERO;
+    let (slot, sig) = old_fors_store
+        .sign_escape_slot_locked(old_escape, pop_already_consumed, MAX_FORS_USES, |slot| {
+            tx_id =
+                escape_root_replace_digest(chain, account, &old_root, new_escape_root, fee, slot);
+            Ok(tx_id.as_bytes().to_vec())
+        })
+        .map_err(|e| e.to_string())?;
+    Ok((
+        slot,
+        tx_id,
+        encode_fors_wire_sig(old_escape.hash_suite(), &sig),
+    ))
+}
+
+fn encode_fors_wire_sig(suite: ForsHashSuite, sig: &xcr_crypto::ForsFewTimeSignature) -> Vec<u8> {
+    match suite {
+        ForsHashSuite::Sha256V1 => sig.to_bytes(),
+        ForsHashSuite::Shake256V2 => sig.to_versioned_bytes(ForsHashSuite::Shake256V2),
+    }
 }
 
 /// Builds a validated canonical [`MultisigEscapePolicy`] binding a `HybridMultisig` account to
@@ -394,15 +507,21 @@ pub fn sign_multisig_escape_share_slh_dsa(
 }
 
 /// Signs one [`MultisigEscapeShare::Fors`] escape share at policy index `index` using a
-/// `FORS-SHA256` or `FORS-SHAKE256` escape keypair.
-pub fn sign_multisig_escape_share_fors(
+/// `FORS-SHA256` or `FORS-SHAKE256` escape keypair backed by a durable `&mut FileForsLeafStore`
+/// (write-before-sign, clamped to [`MAX_FORS_USES`] = `4`, `ID-06`).
+///
+/// This is the **sole** SDK entrypoint for FORS multisig escape shares: no unsealed in-memory
+/// FORS bypass is exposed.
+pub fn sign_multisig_escape_share_fors_durable(
     index: u8,
     digest: &Hash32,
     escape: &mut ForsFewTimeKeypair,
+    fors_store: &mut FileForsLeafStore,
+    max_signatures: u32,
 ) -> Result<MultisigEscapeShare, String> {
-    let escape_sig = escape
-        .sign(digest.as_bytes())
-        .map_err(|_| "FORS escape signature budget exhausted".to_owned())?;
+    let escape_sig = fors_store
+        .sign_escape_with_max(escape, digest.as_bytes(), max_signatures)
+        .map_err(|e| e.to_string())?;
     Ok(MultisigEscapeShare::Fors {
         index,
         escape_pubkey: escape.public_key(),
@@ -543,13 +662,24 @@ mod tests {
             )
             .is_err()
         );
-        // Escape-key rotation succeeds and migrates straight to SLH-DSA-256s:
+        // Escape-key rotation succeeds via durable FileForsLeafStore and migrates straight to SLH-DSA-256s:
+        let dir = std::env::temp_dir().join(format!(
+            "xcr-sdk-key-rot-post-lattice-{}",
+            std::process::id() ^ 0x3C3C
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut fors_store = FileForsLeafStore::open(&dir).unwrap();
         let mut escape_kp = escape_keypair_shake256(&OLD);
-        let esc_cert = plan_escape_key_change(
+        fors_store
+            .register_new_key(&escape_kp.public_key().root)
+            .unwrap();
+        let esc_cert = plan_escape_key_change_durable(
             &CHAIN,
             &account,
             &escape_only_rec,
             &mut escape_kp,
+            &mut fors_store,
+            MAX_FORS_USES,
             &NEW,
             SignatureScheme::SlhDsa256s,
             EpochId(6),
@@ -571,6 +701,9 @@ mod tests {
         let m1_seed = [0xA1; 32];
         let m2_seed = [0xA2; 32];
         let mut fors_m1 = escape_keypair_shake256(&m1_seed);
+        fors_store
+            .register_new_key(&fors_m1.public_key().root)
+            .unwrap();
         let mut slh_m2 = slh_dsa_256s_account_keypair(&m2_seed);
         let ms_account = Address::from_bytes([0xBB; 32]);
         let policy = plan_multisig_escape_policy(
@@ -613,7 +746,14 @@ mod tests {
             .position(|k| matches!(k, EscapeKeyKind::SlhDsa256sKey(_)))
             .unwrap() as u8;
         let mut shares = vec![
-            sign_multisig_escape_share_fors(fors_idx, &digest, &mut fors_m1).unwrap(),
+            sign_multisig_escape_share_fors_durable(
+                fors_idx,
+                &digest,
+                &mut fors_m1,
+                &mut fors_store,
+                MAX_FORS_USES,
+            )
+            .unwrap(),
             sign_multisig_escape_share_slh_dsa(slh_idx, &digest, &mut slh_m2).unwrap(),
         ];
         shares.sort_by_key(MultisigEscapeShare::index);
@@ -635,5 +775,177 @@ mod tests {
         .expect("2-of-2 FORS-SHAKE256 + SLH-DSA-256s multisig escape verifies");
         assert_eq!(new_rec.active_pubkey, target_kp.public_key());
         assert!(!nfs.is_empty(), "FORS escape must emit nullifiers");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn durable_fors_escape_key_change_and_multisig_share_persist_across_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "xcr-sdk-key-rot-fors-{}",
+            std::process::id() ^ 0x5A5A
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = FileForsLeafStore::open(&dir).unwrap();
+
+        let account = account_keypair(&OLD).address();
+        let fee = Amount::from_bits(10);
+        let reg = plan_escape_registration_shake256(&CHAIN, &OLD, None, fee, true).unwrap();
+        let escape_only_rec = check_escape_root_registration(
+            &CHAIN,
+            &reg.account,
+            None,
+            &reg.pubkey,
+            &reg.escape_root,
+            fee,
+            true,
+            &reg.sig,
+        )
+        .unwrap();
+
+        let mut escape_kp = escape_keypair_shake256(&OLD);
+        let escape_root = escape_kp.public_key().root;
+        store.register_new_key(&escape_root).unwrap();
+
+        let cert = plan_escape_key_change_durable(
+            &CHAIN,
+            &account,
+            &escape_only_rec,
+            &mut escape_kp,
+            &mut store,
+            1,
+            &NEW,
+            SignatureScheme::SlhDsa256s,
+            EpochId(7),
+        )
+        .expect("first durable FORS escape rotation succeeds");
+        let limits = RotationLimits {
+            max_future_epochs: 0,
+            max_age_epochs: 10,
+            allowed_new_schemes: &[SignatureScheme::SlhDsa256s],
+            escape_signed_only: true,
+        };
+        check_key_rotation(
+            &CHAIN,
+            &account,
+            Some(&escape_only_rec),
+            &cert,
+            EpochId(7),
+            &limits,
+        )
+        .expect("durable FORS escape cert verifies");
+
+        // Simulate process restart with a fresh `ForsFewTimeKeypair` and `FileForsLeafStore`:
+        // persisted counter == 1 prevents reusing the single-use escape budget (`ID-06`).
+        let mut restarted_store = FileForsLeafStore::open(&dir).unwrap();
+        assert_eq!(restarted_store.used_signatures(&escape_root).unwrap(), 1);
+        let mut restarted_kp = escape_keypair_shake256(&OLD);
+        assert!(
+            plan_escape_key_change_durable(
+                &CHAIN,
+                &account,
+                &escape_only_rec,
+                &mut restarted_kp,
+                &mut restarted_store,
+                1,
+                &[0x33; 32],
+                SignatureScheme::SlhDsa256s,
+                EpochId(8),
+            )
+            .is_err(),
+            "second durable FORS escape sign beyond budget must fail after restart"
+        );
+
+        // Multisig FORS escape share also persists durably across restart.
+        let mut ms_fors = escape_keypair_shake256(&[0xE1; 32]);
+        let ms_root = ms_fors.public_key().root;
+        restarted_store.register_new_key(&ms_root).unwrap();
+        let digest = Hash32::from_bytes([0x42; 32]);
+        let share = sign_multisig_escape_share_fors_durable(
+            0,
+            &digest,
+            &mut ms_fors,
+            &mut restarted_store,
+            1,
+        )
+        .expect("first durable multisig FORS share succeeds");
+        assert_eq!(share.index(), 0);
+        let mut ms_fors_restarted = escape_keypair_shake256(&[0xE1; 32]);
+        let mut reopened_for_ms = FileForsLeafStore::open(&dir).unwrap();
+        assert!(
+            sign_multisig_escape_share_fors_durable(
+                0,
+                &digest,
+                &mut ms_fors_restarted,
+                &mut reopened_for_ms,
+                1,
+            )
+            .is_err(),
+            "multisig FORS share budget must persist across restart"
+        );
+
+        // Sealed PoP + escape-root replacement end-to-end: 1 PoP + 3 locked replacements = 4 (MAX_FORS_USES),
+        // then 5th total use fails closed!
+        let mut pop_esc = escape_keypair_shake256(&[0xF1; 32]);
+        let pop_root = pop_esc.public_key().root;
+        reopened_for_ms.register_new_key(&pop_root).unwrap();
+        let pop_bytes =
+            plan_escape_root_pop_durable(&CHAIN, &account, &mut pop_esc, &mut reopened_for_ms)
+                .unwrap();
+        assert!(verify_escape_root_pop(
+            &CHAIN, &account, &pop_root, &pop_bytes
+        ));
+        assert_eq!(reopened_for_ms.used_signatures(&pop_root).unwrap(), 1);
+        let pop_rec = KeyRecord {
+            generation: 0,
+            active_pubkey: account_keypair(&OLD).public_key(),
+            escape_root: Some(pop_root),
+            escape_signed_only: true,
+        };
+        for expected_slot in 0..3u8 {
+            let new_root = Hash32([0x50 + expected_slot; 32]);
+            let (slot, _tx_id, sig_bytes) = plan_escape_root_replace_durable(
+                &CHAIN,
+                &account,
+                &pop_rec,
+                &mut pop_esc,
+                &mut reopened_for_ms,
+                &new_root,
+                fee,
+                true,
+            )
+            .unwrap();
+            assert_eq!(slot, expected_slot);
+            check_escape_root_replacement(
+                &CHAIN,
+                &account,
+                &pop_rec,
+                &pop_esc.public_key(),
+                &new_root,
+                fee,
+                slot,
+                &sig_bytes,
+            )
+            .expect("locked escape replacement signature verifies");
+        }
+        assert_eq!(
+            reopened_for_ms.used_signatures(&pop_root).unwrap(),
+            MAX_FORS_USES
+        );
+        assert!(
+            plan_escape_root_replace_durable(
+                &CHAIN,
+                &account,
+                &pop_rec,
+                &mut pop_esc,
+                &mut reopened_for_ms,
+                &Hash32([0x99; 32]),
+                fee,
+                true,
+            )
+            .is_err(),
+            "exceeding MAX_FORS_USES (1 PoP + 3 replacements) must fail closed"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

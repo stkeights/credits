@@ -46,11 +46,12 @@ use super::*;
 pub(super) use xcr_epoch_kernel::consensus_driver::{
     ProposedSealJudgeInput, SealJudgeOutcome, judge_proposed_seal_step,
 };
+#[cfg(test)]
+use xcr_epoch_kernel::seal::SealToJudge;
 pub(in crate::mesh_node) use xcr_epoch_kernel::seal::SupplyBeforeSeal;
 pub(super) use xcr_epoch_kernel::seal::Verdict;
 use xcr_epoch_kernel::seal::{
-    RelaySealContext, SealHeaderContext, SealToJudge, ValidatorView,
-    seal_header_v2_with_relay_context,
+    RelaySealContext, SealHeaderContext, ValidatorView, seal_header_v2_with_relay_context,
 };
 
 /// A proposed seal whose shares have all been verified.
@@ -164,12 +165,14 @@ pub(in crate::mesh_node) fn epoch_interval_ms(epoch_interval: Duration) -> u64 {
 }
 
 /// Runs the indivisible canonical validator pre-vote seal judgment pipeline via
-/// [`xcr_epoch_kernel::consensus_driver::judge_proposed_seal_step`].
+/// [`xcr_epoch_kernel::consensus_driver::judge_proposed_seal_step`], passing canonical persisted
+/// `prev_difficulty_q8` (`C-02`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn judge_proposed_seal(
     rules: &RuleSchedule,
     sealing_epoch: EpochId,
     epoch_seed: &Hash32,
+    prev_difficulty_q8: Option<u32>,
     last_seal_shares: &[(ComputeShare, PublicKey, PublicKey)],
     max_silent_intervals: u64,
     body: &SealBody,
@@ -203,7 +206,7 @@ pub(super) fn judge_proposed_seal(
         rules,
         sealing_epoch,
         epoch_seed,
-        prev_difficulty_q8: None,
+        prev_difficulty_q8,
         last_seal_shares,
         max_silent_intervals,
         time_unix: body.time_unix,
@@ -271,6 +274,8 @@ pub(super) fn judge_seal(
 /// of its own first, leaving out the miners this node hears, does not take the node with it.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn judge_genesis_seal(
+    network: NetworkProfile,
+    btc_genesis_unlock_unix: Option<u64>,
     time_unix: u64,
     verified: &VerifiedSeal,
     authors: &BTreeMap<Address, AuthorShares>,
@@ -281,32 +286,18 @@ pub(super) fn judge_genesis_seal(
     dag: &EpochShareDag,
     share_meta: &BTreeMap<Address, (PublicKey, PublicKey)>,
 ) -> Verdict {
-    let seal = SealToJudge {
+    let settled = known.settled();
+    xcr_epoch_kernel::node_consensus_rules::judge_genesis_seal_pure_with_window(
+        network,
+        btc_genesis_unlock_unix,
         time_unix,
-        settled_fees: Amount::ZERO,
         verified,
         authors,
-    };
-    let view = ValidatorView {
         now_unix,
-        last_seal_time_unix: 0,
-        // No previous seal, so no floor or cap applies.
-        seal_time_cap_epoch_ms: None,
-        prev_cert_mtp_unix: None,
-        settled_work: &known.settled(),
+        u64::try_from(open_for.as_millis()).unwrap_or(u64::MAX),
+        epoch_interval_ms(epoch_interval),
+        &settled,
         dag,
         share_meta,
-        unsettled_fee_bits: 0,
-    };
-    let verdict = xcr_epoch_kernel::seal::judge_seal(&seal, true, &view);
-    if verdict != Verdict::Valid {
-        return verdict;
-    }
-    // Epoch 0 runs its full time on this node before any seal of it is followed (using
-    // millisecond-accurate `open_for` so sub-second dev/test epochs never truncate to 0s).
-    if open_for < epoch_interval {
-        Verdict::Invalid
-    } else {
-        Verdict::Valid
-    }
+    )
 }

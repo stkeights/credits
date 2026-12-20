@@ -42,12 +42,17 @@
 
 use xcr_consensus::NetworkProfile;
 use xcr_contracts::key_rotation::KeyRecord;
-use xcr_crypto::{Keypair, PublicKey, SignatureScheme, domain_hash, domain_hash_shake256_256};
+use xcr_crypto::{Keypair, PublicKey, SignatureScheme, domain_hash};
 use xcr_primitives::{Address, ChainDomain, Hash32, TransactionKind};
 
 pub use xcr_contracts::keys::*;
 pub use xcr_crypto::wallet_derivation::{
-    PQ_GUARDIAN_TAG, STEALTH_KEY_TAG, stealth_keypair, stealth_view_key,
+    HYBRID87_ACCOUNT_KEY_TAG, PQ_GUARDIAN_TAG, SLH_DSA_256S_ACCOUNT_KEY_TAG,
+    SLH_DSA_ACCOUNT_KEY_TAG, STEALTH_KEY_TAG, STEALTH_V4_KEY_TAG, account_keypair_for_scheme,
+    hybrid87_account_keypair, hybrid87_account_secret, slh_dsa_256s_account_keypair,
+    slh_dsa_256s_account_secret, slh_dsa_account_keypair, slh_dsa_account_secret, stealth_keypair,
+    stealth_keypair_v4, stealth_keypair_v4_with_kem, stealth_v4_seed, stealth_view_key,
+    stealth_view_key_v4,
 };
 pub use xcr_crypto::{
     AgileSigError, AgileStoredKey, KemSuiteId, MAX_AGILE_SIG_BYTES, SLH_DSA_256S_WIRE_SIG_BYTES,
@@ -59,18 +64,6 @@ pub use xcr_secrets::network_seed::*;
 
 /// Post-lattice NIST Level-5 stateless hash-based account signature scheme (`0x07`, `[S5-E5]`).
 pub const POST_LATTICE_ACCOUNT_SCHEME: SignatureScheme = SignatureScheme::SlhDsa256s;
-
-/// Domain tag for deriving a wallet's `SLH-DSA-256s` (`0x07`) account signing key seed.
-pub const SLH_DSA_256S_ACCOUNT_KEY_TAG: &str = "XCR.WALLET.SLH_DSA_256S_KEY.V1";
-
-/// Domain tag for deriving a wallet's `HybridMlDsa87` (`0x02`) account signing key seed.
-pub const HYBRID87_ACCOUNT_KEY_TAG: &str = "XCR.WALLET.HYBRID87_KEY.V1";
-
-/// Domain tag for deriving a wallet's `SLH-DSA-128s` (`0x03`) account signing key seed.
-pub const SLH_DSA_ACCOUNT_KEY_TAG: &str = "XCR.WALLET.SLH_DSA_128S_KEY.V1";
-
-/// Domain tag for deriving a wallet's Year-80 / Year-150 hardened V4 stealth seed.
-pub const STEALTH_V4_KEY_TAG: &str = "XCR.WALLET.STEALTH_V4_KEY.V1";
 
 /// An unlocked wallet in an app: its master seed and the seed for the network in use
 /// ([`network_seed`]). [`Self::as_bytes`] is the network's seed, so code that signs, receives or
@@ -151,49 +144,6 @@ pub fn random_salt16(tag: &str) -> [u8; 16] {
     let mut s = [0u8; 16];
     s.copy_from_slice(&h[..16]);
     s
-}
-
-/// Derives the 32-byte post-lattice `SLH-DSA-256s` (`0x07`) account secret seed via SHAKE256,
-/// wrapped in a [`crate::ZeroizingSeed`] wiped on drop (`[S5-E5]`).
-pub fn slh_dsa_256s_account_secret(master_seed: &[u8; 32]) -> crate::ZeroizingSeed {
-    let mut derived = domain_hash_shake256_256(SLH_DSA_256S_ACCOUNT_KEY_TAG, &[master_seed]).0;
-    let seed = crate::ZeroizingSeed::new(derived);
-    xcr_secrets::wipe_bytes(&mut derived);
-    seed
-}
-
-/// Derives the wallet's NIST Level-5 post-lattice **`SLH-DSA-256s` (`0x07`)** account keypair
-/// (`[S5-E5]`, `[S1-E04]`).
-pub fn slh_dsa_256s_account_keypair(master_seed: &[u8; 32]) -> Keypair {
-    let seed = slh_dsa_256s_account_secret(master_seed);
-    Keypair::from_seed(SignatureScheme::SlhDsa256s, *seed.as_bytes())
-}
-
-/// Derives the wallet's stateless post-quantum account [`Keypair`] for `scheme`
-/// (`HybridSchnorr25519MlDsa65`, `HybridMlDsa87`, `SlhDsa`, or `SlhDsa256s` `0x07`).
-///
-/// Returns `None` for classical, stateful (`WotsPlusMerkle`), or multisig schemes.
-pub fn account_keypair_for_scheme(
-    master_seed: &[u8; 32],
-    scheme: SignatureScheme,
-) -> Option<Keypair> {
-    match scheme {
-        SignatureScheme::HybridSchnorr25519MlDsa65 => Some(account_keypair(master_seed)),
-        SignatureScheme::SlhDsa256s => Some(slh_dsa_256s_account_keypair(master_seed)),
-        SignatureScheme::HybridMlDsa87 => {
-            let mut derived = domain_hash_shake256_256(HYBRID87_ACCOUNT_KEY_TAG, &[master_seed]).0;
-            let kp = Keypair::from_seed(SignatureScheme::HybridMlDsa87, derived);
-            xcr_secrets::wipe_bytes(&mut derived);
-            Some(kp)
-        }
-        SignatureScheme::SlhDsa => {
-            let mut derived = domain_hash_shake256_256(SLH_DSA_ACCOUNT_KEY_TAG, &[master_seed]).0;
-            let kp = Keypair::from_seed(SignatureScheme::SlhDsa, derived);
-            xcr_secrets::wipe_bytes(&mut derived);
-            Some(kp)
-        }
-        _ => None,
-    }
 }
 
 /// Signs `message` into canonical self-contained suite-agile wire bytes
@@ -282,38 +232,6 @@ impl RotatedAccountBinding {
     pub fn signing_keypair(&self, wallet_seed: &[u8; 32]) -> Option<Keypair> {
         account_keypair_for_scheme(wallet_seed, self.active_scheme)
     }
-}
-
-/// Derives the 32-byte Year-80 / Year-150 hardened V4 stealth seed (`XCR.WALLET.STEALTH_V4_KEY.V1`)
-/// wiped on drop (`[S5-E5]`, `[S1-E04]`).
-pub fn stealth_v4_seed(wallet_seed: &[u8; 32]) -> crate::ZeroizingSeed {
-    let mut derived = domain_hash_shake256_256(STEALTH_V4_KEY_TAG, &[wallet_seed]).0;
-    let seed = crate::ZeroizingSeed::new(derived);
-    xcr_secrets::wipe_bytes(&mut derived);
-    seed
-}
-
-/// Derives the wallet's Year-80 / Year-150 hardened [`StealthKeypairV4`] defaulting to
-/// `ML-KEM-1024 + SHAKE256` with a long-term `SLH-DSA-256s` spend root (`[S5-E5]`).
-pub fn stealth_keypair_v4(wallet_seed: &[u8; 32]) -> StealthKeypairV4 {
-    let seed = stealth_v4_seed(wallet_seed);
-    StealthKeypairV4::from_seed(seed.as_bytes())
-}
-
-/// Derives the wallet's [`StealthKeypairV4`] advertising an explicit active [`KemSuiteId`]
-/// (`0x01` ML-KEM-768 or `0x03` ML-KEM-1024).
-pub fn stealth_keypair_v4_with_kem(
-    wallet_seed: &[u8; 32],
-    kem_suite: KemSuiteId,
-) -> Option<StealthKeypairV4> {
-    let seed = stealth_v4_seed(wallet_seed);
-    StealthKeypairV4::from_seed_with_kem_suite(seed.as_bytes(), kem_suite)
-}
-
-/// Derives the watch-only [`StealthViewKeyV4`] (zero spend secrets) matching
-/// [`stealth_keypair_v4`].
-pub fn stealth_view_key_v4(wallet_seed: &[u8; 32]) -> StealthViewKeyV4 {
-    stealth_keypair_v4(wallet_seed).view_key()
 }
 
 /// Sender helper: derives a Year-80 / Year-150 hardened [`StealthOutputV4`] for `recipient` using
@@ -531,5 +449,172 @@ mod tests {
             &claimant,
             &claim
         ));
+    }
+
+    #[test]
+    fn golden_parity_all_seven_pq_custody_derivations_delegate_to_protocol() {
+        use crate::guardian_keys::{
+            GUARDIAN_STATELESS_HYBRID87_TAG, GUARDIAN_STATELESS_SLH_DSA_256S_TAG,
+            GUARDIAN_STATELESS_SLH_DSA_TAG, StatelessGuardianKey,
+        };
+        use xcr_crypto::domain_hash_shake256_256;
+        use xcr_crypto::wallet_derivation as wd;
+
+        let wallet_seed = [0x42u8; 32];
+        let guardian_seed = [0x99u8; 32];
+        let owner = account_keypair(&wallet_seed).address();
+        let generation = 7u32;
+
+        // 1. SLH-DSA-256s account derivation (`XCR.WALLET.SLH_DSA_256S_KEY.V1`)
+        assert_eq!(
+            SLH_DSA_256S_ACCOUNT_KEY_TAG,
+            "XCR.WALLET.SLH_DSA_256S_KEY.V1"
+        );
+        let expected_slh256 =
+            domain_hash_shake256_256("XCR.WALLET.SLH_DSA_256S_KEY.V1", &[&wallet_seed]).0;
+        assert_eq!(
+            slh_dsa_256s_account_secret(&wallet_seed).as_bytes(),
+            &expected_slh256
+        );
+        assert_eq!(
+            slh_dsa_256s_account_secret(&wallet_seed).as_bytes(),
+            wd::slh_dsa_256s_account_secret(&wallet_seed).as_bytes()
+        );
+        assert_eq!(
+            slh_dsa_256s_account_keypair(&wallet_seed).public_key(),
+            Keypair::from_seed(SignatureScheme::SlhDsa256s, expected_slh256).public_key()
+        );
+        assert_eq!(
+            account_keypair_for_scheme(&wallet_seed, SignatureScheme::SlhDsa256s)
+                .unwrap()
+                .public_key(),
+            wd::slh_dsa_256s_account_keypair(&wallet_seed).public_key()
+        );
+
+        // 2. HybridMlDsa87 account derivation (`XCR.WALLET.HYBRID87_KEY.V1`)
+        assert_eq!(HYBRID87_ACCOUNT_KEY_TAG, "XCR.WALLET.HYBRID87_KEY.V1");
+        let expected_h87 =
+            domain_hash_shake256_256("XCR.WALLET.HYBRID87_KEY.V1", &[&wallet_seed]).0;
+        assert_eq!(
+            hybrid87_account_secret(&wallet_seed).as_bytes(),
+            &expected_h87
+        );
+        assert_eq!(
+            account_keypair_for_scheme(&wallet_seed, SignatureScheme::HybridMlDsa87)
+                .unwrap()
+                .public_key(),
+            Keypair::from_seed(SignatureScheme::HybridMlDsa87, expected_h87).public_key()
+        );
+
+        // 3. SLH-DSA-128s account derivation (`XCR.WALLET.SLH_DSA_128S_KEY.V1`)
+        assert_eq!(SLH_DSA_ACCOUNT_KEY_TAG, "XCR.WALLET.SLH_DSA_128S_KEY.V1");
+        let expected_slh128 =
+            domain_hash_shake256_256("XCR.WALLET.SLH_DSA_128S_KEY.V1", &[&wallet_seed]).0;
+        assert_eq!(
+            slh_dsa_account_secret(&wallet_seed).as_bytes(),
+            &expected_slh128
+        );
+        assert_eq!(
+            account_keypair_for_scheme(&wallet_seed, SignatureScheme::SlhDsa)
+                .unwrap()
+                .public_key(),
+            Keypair::from_seed(SignatureScheme::SlhDsa, expected_slh128).public_key()
+        );
+
+        // 4. StealthV4 derivation (`XCR.WALLET.STEALTH_V4_KEY.V1`)
+        assert_eq!(STEALTH_V4_KEY_TAG, "XCR.WALLET.STEALTH_V4_KEY.V1");
+        let expected_sv4 =
+            domain_hash_shake256_256("XCR.WALLET.STEALTH_V4_KEY.V1", &[&wallet_seed]).0;
+        assert_eq!(stealth_v4_seed(&wallet_seed).as_bytes(), &expected_sv4);
+        assert_eq!(
+            stealth_keypair_v4(&wallet_seed).meta_address(),
+            StealthKeypairV4::from_seed(&expected_sv4).meta_address()
+        );
+        assert_eq!(
+            stealth_keypair_v4_with_kem(&wallet_seed, KemSuiteId::X25519MlKem768)
+                .unwrap()
+                .meta_address(),
+            wd::stealth_keypair_v4_with_kem(&wallet_seed, KemSuiteId::X25519MlKem768)
+                .unwrap()
+                .meta_address()
+        );
+        assert_eq!(
+            stealth_view_key_v4(&wallet_seed).meta_address(),
+            wd::stealth_view_key_v4(&wallet_seed).meta_address()
+        );
+
+        // 5-7. StatelessGuardian derivations: SLH-DSA-256s, HybridMlDsa87, SLH-DSA-128s
+        assert_eq!(
+            GUARDIAN_STATELESS_SLH_DSA_256S_TAG,
+            "XCR.GUARDIAN.STATELESS_SLH_DSA_256S.V1"
+        );
+        assert_eq!(
+            GUARDIAN_STATELESS_HYBRID87_TAG,
+            "XCR.GUARDIAN.STATELESS_HYBRID87.V1"
+        );
+        assert_eq!(
+            GUARDIAN_STATELESS_SLH_DSA_TAG,
+            "XCR.GUARDIAN.STATELESS_SLH_DSA.V1"
+        );
+
+        for (scheme, tag) in [
+            (
+                SignatureScheme::SlhDsa256s,
+                "XCR.GUARDIAN.STATELESS_SLH_DSA_256S.V1",
+            ),
+            (
+                SignatureScheme::HybridMlDsa87,
+                "XCR.GUARDIAN.STATELESS_HYBRID87.V1",
+            ),
+            (SignatureScheme::SlhDsa, "XCR.GUARDIAN.STATELESS_SLH_DSA.V1"),
+        ] {
+            let expected_seed = domain_hash_shake256_256(
+                tag,
+                &[&guardian_seed, owner.as_bytes(), &generation.to_le_bytes()],
+            )
+            .0;
+            let expected_pk = Keypair::from_seed(scheme, expected_seed).public_key();
+            let sdk_guardian = StatelessGuardianKey::derive_with_scheme(
+                scheme,
+                &guardian_seed,
+                &owner,
+                generation,
+            )
+            .unwrap();
+            let proto_kp = wd::stateless_guardian_keypair_for_scheme(
+                scheme,
+                &guardian_seed,
+                &owner,
+                generation,
+            )
+            .unwrap();
+            assert_eq!(sdk_guardian.public_key(), expected_pk, "{scheme:?}");
+            assert_eq!(
+                sdk_guardian.public_key(),
+                proto_kp.public_key(),
+                "{scheme:?}"
+            );
+            assert_eq!(
+                sdk_guardian
+                    .keypair(&guardian_seed, &owner)
+                    .unwrap()
+                    .public_key(),
+                expected_pk,
+                "{scheme:?}"
+            );
+        }
+        // Unsupported schemes still return None identically across both dispatchers.
+        assert!(
+            account_keypair_for_scheme(&wallet_seed, SignatureScheme::WotsPlusMerkle).is_none()
+        );
+        assert!(
+            StatelessGuardianKey::derive_with_scheme(
+                SignatureScheme::WotsPlusMerkle,
+                &guardian_seed,
+                &owner,
+                generation,
+            )
+            .is_none()
+        );
     }
 }

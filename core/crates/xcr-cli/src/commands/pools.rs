@@ -133,11 +133,10 @@ pub(crate) fn cmd_swap(opts: &CliOpts) {
         let mut salt = [0u8; 16];
         salt.copy_from_slice(&h[..16]);
         let is_buy = !dex_sell;
-        let amt_in = if is_buy {
-            u64::try_from(resolved_amount().bits())
-                .unwrap_or_else(|_| fail("amount exceeds u64 bit limit"))
+        let amt_in: u128 = if is_buy {
+            resolved_amount().bits()
         } else {
-            asset_supply
+            u128::from(asset_supply)
         };
         match cli_best_price_swap(
             &wallet_path,

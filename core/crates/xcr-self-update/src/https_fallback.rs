@@ -41,9 +41,12 @@
 //! What comes back is checked against the signed manifest (length, SHA-256, chunk root) like any
 //! swarm download before it is staged.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+#[cfg(windows)]
+use std::path::Prefix;
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
@@ -53,6 +56,88 @@ use super::*;
 /// The longest one fallback download may take.
 const HTTPS_FETCH_MAX_SECS: &str = "30";
 const HTTPS_FETCH_TIMEOUT: Duration = Duration::from_secs(35);
+
+/// Validates that `p` is a rooted local Windows drive path (`C:\...` or `\\?\C:\...`) with no
+/// `.` / `..` traversal components and NEVER a UNC (`\\attacker\share`, `\\?\UNC\...`,
+/// `//attacker/share`) or device-namespace (`\\.\...`) prefix (`RB2-M04`, `RB4-LOW-02`).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_trusted_windows_system_root(p: &Path) -> bool {
+    if let Some(s) = p.to_str() {
+        if (s.starts_with(r"\\") && !s.starts_with(r"\\?\")) || s.starts_with("//") {
+            return false;
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            let b = rest.as_bytes();
+            if !(b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\') {
+                return false;
+            }
+        }
+    }
+    if p.components().any(|c| match c {
+        Component::ParentDir | Component::CurDir => true,
+        Component::Normal(seg) => seg == "." || seg == "..",
+        _ => false,
+    }) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        p.is_absolute()
+            && matches!(
+                p.components().next(),
+                Some(Component::Prefix(pr))
+                    if matches!(pr.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+            )
+    }
+    #[cfg(not(windows))]
+    {
+        let Some(s) = p.to_str() else {
+            return false;
+        };
+        let normalized = s.strip_prefix(r"\\?\").unwrap_or(s);
+        let b = normalized.as_bytes();
+        let rooted_drive = b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && (b[2] == b'\\' || b[2] == b'/');
+        rooted_drive
+            && !normalized
+                .split(['\\', '/'])
+                .any(|seg| seg == "." || seg == "..")
+    }
+}
+
+/// Resolves the trusted absolute Windows inbox `curl.exe` path strictly inside
+/// `%SystemRoot%\System32\curl.exe` (falling back to `C:\Windows\System32\curl.exe` when
+/// `SystemRoot` is unset, empty, relative, UNC/device-prefixed, or contains `.` / `..` traversal
+/// components), never falling back to bare `"curl"` or CWD/`PATH` lookup (`RB2-M04`, `RB4-LOW-02`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn windows_curl_path_from_system_root(system_root: Option<&OsStr>) -> PathBuf {
+    let base = system_root
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| is_trusted_windows_system_root(p))
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    base.join("System32").join("curl.exe")
+}
+
+/// Returns the default absolute `curl` executable path for this platform (`RB2-M04`).
+pub(crate) fn default_curl_program() -> OsString {
+    #[cfg(windows)]
+    {
+        windows_curl_path_from_system_root(std::env::var_os("SystemRoot").as_deref())
+            .into_os_string()
+    }
+    #[cfg(not(windows))]
+    {
+        for candidate in ["/usr/bin/curl", "/usr/local/bin/curl"] {
+            if Path::new(candidate).is_file() {
+                return OsString::from(candidate);
+            }
+        }
+        OsString::from("/usr/bin/curl")
+    }
+}
 
 pub(super) fn ipv4_is_non_public(ip: &Ipv4Addr) -> bool {
     let o = ip.octets();
@@ -110,6 +195,8 @@ pub(super) fn ipv6_is_non_public(ip: &Ipv6Addr) -> bool {
         || ip.is_multicast()
         // fe80::/10 link-local
         || (seg[0] & 0xffc0) == 0xfe80
+        // fec0::/10 deprecated site-local (RFC 3879, RB2-M04)
+        || (seg[0] & 0xffc0) == 0xfec0
         // fc00::/7 unique-local (includes AWS IMDSv2 IPv6 fd00:ec2::254)
         || (seg[0] & 0xfe00) == 0xfc00
 }
@@ -265,9 +352,14 @@ fn system_dns_resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
 }
 
 pub(super) fn format_curl_resolve_arg(host: &str, port: u16, ip: IpAddr) -> String {
+    let formatted_host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
     match ip {
-        IpAddr::V4(v4) => format!("{host}:{port}:{v4}"),
-        IpAddr::V6(v6) => format!("{host}:{port}:[{v6}]"),
+        IpAddr::V4(v4) => format!("{formatted_host}:{port}:{v4}"),
+        IpAddr::V6(v6) => format!("{formatted_host}:{port}:[{v6}]"),
     }
 }
 
@@ -332,6 +424,9 @@ fn fetch(
     max_bytes: u64,
     pinned_ip_override: Option<IpAddr>,
 ) -> Result<Vec<u8>, String> {
+    if !Path::new(curl).is_absolute() {
+        return Err("refusing non-absolute curl binary path".to_owned());
+    }
     let (host, port, pinned_ip) = match pinned_ip_override {
         Some(ip) => resolve_and_pin_public_ip_with(url, |_, p| Ok(vec![SocketAddr::new(ip, p)]))?,
         None => resolve_and_pin_public_ip_with(url, system_dns_resolve)?,
@@ -339,6 +434,7 @@ fn fetch(
     let resolve_arg = format_curl_resolve_arg(&host, port, pinned_ip);
 
     let mut command = Command::new(curl);
+    crate::trial::isolate(&mut command);
     command
         .args(CURL_SAFE_HTTPS_FLAGS)
         .arg("--max-filesize")

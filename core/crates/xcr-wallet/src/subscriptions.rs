@@ -39,17 +39,21 @@ use crate::wallet_file::WalletFile;
 use std::io;
 use std::net::SocketAddr;
 
-use crate::helpers::decode_hex32_cli;
+use crate::helpers::{active_account_for_seed, build_weight_fee_request, decode_hex32_cli};
 use crate::node_rpc::{DEFAULT_RPC_TIMEOUT, rpc_call};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32, MIN_BASE_FEE_BITS};
-use xcr_sdk::{
-    SubscriptionBook, SubscriptionMandate, sign_create_mandate, sign_pull_mandate,
-    sign_undo_or_cancel_mandate,
+use xcr_sdk::recurring_mandates::{
+    MANDATE_DEPOSIT_BOND_BITS, MAX_MANDATE_PERIOD_SECS, MAX_MANDATE_UNDO_WINDOW_SECS,
+    MIN_MANDATE_PERIOD_SECS, RecurringMandateTerms, create_mandate_digest, pull_mandate_digest,
+    undo_or_cancel_mandate_digest,
 };
+use xcr_sdk::{SubscriptionBook, SubscriptionMandate};
 
-use crate::transfers::{cli_resolve_account_address, cli_send_bulletproof_payment_with_memo};
-use crate::wallet_file::{cli_sidecar_path, load_wallet_seed};
+use crate::transfers::{cli_resolve_account_address, cli_send_compact_fast_payment_with_memo};
+use crate::wallet_file::{
+    cli_sidecar_path_for_role, load_wallet_seed_with_role_zeroizing, load_wallet_seed_zeroizing,
+};
 
 /// Default `undo_window_secs` when opening a recurring mandate (`24 hours` = `86,400 seconds`).
 pub const DEFAULT_MANDATE_UNDO_WINDOW_SECS: u64 = 86_400;
@@ -100,32 +104,66 @@ fn build_create_recurring_mandate_request(
     undo_window_secs: u64,
     salt: [u8; 16],
 ) -> io::Result<NodeRpcRequest> {
-    let fee = Amount::from_bits(HYBRID_MANDATE_OP_FEE_BITS);
-    let (terms, mandate_id, signature_bytes) = sign_create_mandate(
-        chain,
-        seed,
-        payee,
-        max_amount_per_period,
-        period_secs,
-        expires_unix,
-        undo_window_secs,
-        fee,
-        salt,
-    )
-    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    Ok(NodeRpcRequest::CreateRecurringMandate {
-        mandate_id,
-        payer: terms.payer,
-        payer_pubkey: terms.payer_pubkey,
-        payee: terms.payee,
-        max_amount_per_period: terms.max_amount_per_period,
-        period_secs: terms.period_secs,
-        expires_unix: terms.expires_unix,
-        undo_window_secs: terms.undo_window_secs,
-        fee: terms.fee,
-        salt: terms.salt,
-        signature_bytes,
-    })
+    if max_amount_per_period.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "max_amount_per_period must be > 0",
+        ));
+    }
+    if !(MIN_MANDATE_PERIOD_SECS..=MAX_MANDATE_PERIOD_SECS).contains(&period_secs) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "mandate period_secs out of bounds",
+        ));
+    }
+    if undo_window_secs > MAX_MANDATE_UNDO_WINDOW_SECS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "mandate undo_window_secs exceeds maximum (7 days)",
+        ));
+    }
+    let (payer, mut kp) = active_account_for_seed(seed);
+    if payer == *payee {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "mandate payer and payee must differ",
+        ));
+    }
+    let payer_pubkey = kp.public_key();
+    let (req, _) = build_weight_fee_request(
+        MIN_BASE_FEE_BITS,
+        Amount::from_bits(HYBRID_MANDATE_OP_FEE_BITS),
+        |fee| {
+            let terms = RecurringMandateTerms {
+                payer,
+                payer_pubkey,
+                payee: *payee,
+                max_amount_per_period,
+                period_secs,
+                expires_unix,
+                undo_window_secs,
+                deposit_bond: Amount::from_bits(MANDATE_DEPOSIT_BOND_BITS),
+                fee,
+                salt,
+            };
+            let mandate_id = create_mandate_digest(chain, &terms);
+            let signature_bytes = xcr_sdk::sign_self_contained(&mut kp, mandate_id.as_bytes());
+            Ok::<_, io::Error>(NodeRpcRequest::CreateRecurringMandate {
+                mandate_id,
+                payer: terms.payer,
+                payer_pubkey: terms.payer_pubkey,
+                payee: terms.payee,
+                max_amount_per_period: terms.max_amount_per_period,
+                period_secs: terms.period_secs,
+                expires_unix: terms.expires_unix,
+                undo_window_secs: terms.undo_window_secs,
+                fee: terms.fee,
+                salt: terms.salt,
+                signature_bytes,
+            })
+        },
+    )?;
+    Ok(req)
 }
 
 fn build_pull_recurring_mandate_request(
@@ -136,19 +174,27 @@ fn build_pull_recurring_mandate_request(
     salt: [u8; 16],
 ) -> io::Result<NodeRpcRequest> {
     let mandate_id = parse_mandate_id_hex(mandate_id_hex)?;
-    let fee = Amount::from_bits(HYBRID_MANDATE_OP_FEE_BITS);
-    let (payee, payee_pubkey, pull_id, signature_bytes) =
-        sign_pull_mandate(chain, seed, &mandate_id, amount, fee, salt);
-    Ok(NodeRpcRequest::PullRecurringMandate {
-        pull_id,
-        mandate_id,
-        payee,
-        payee_pubkey,
-        amount,
-        fee,
-        salt,
-        signature_bytes,
-    })
+    let (payee, mut kp) = active_account_for_seed(seed);
+    let payee_pubkey = kp.public_key();
+    let (req, _) = build_weight_fee_request(
+        MIN_BASE_FEE_BITS,
+        Amount::from_bits(HYBRID_MANDATE_OP_FEE_BITS),
+        |fee| {
+            let pull_id = pull_mandate_digest(chain, &mandate_id, &payee, amount, fee, &salt);
+            let signature_bytes = xcr_sdk::sign_self_contained(&mut kp, pull_id.as_bytes());
+            Ok::<_, io::Error>(NodeRpcRequest::PullRecurringMandate {
+                pull_id,
+                mandate_id,
+                payee,
+                payee_pubkey,
+                amount,
+                fee,
+                salt,
+                signature_bytes,
+            })
+        },
+    )?;
+    Ok(req)
 }
 
 fn build_undo_or_cancel_recurring_mandate_request(
@@ -159,25 +205,46 @@ fn build_undo_or_cancel_recurring_mandate_request(
     salt: [u8; 16],
 ) -> io::Result<NodeRpcRequest> {
     let mandate_id = parse_mandate_id_hex(mandate_id_hex)?;
-    // Full cancellation (`is_cancel = true`) weighs 1 state-freeing unit (`SR-19`), so `MIN_BASE_FEE_BITS`
-    // (`10 bits`) satisfies `minimum_fee_for_weight` while returning 99.99% of the `0.10 XCR` bond.
-    let fee = if is_cancel {
-        Amount::from_bits(MIN_BASE_FEE_BITS)
-    } else {
-        Amount::from_bits(HYBRID_MANDATE_OP_FEE_BITS)
-    };
-    let (payer, payer_pubkey, tx_id, signature_bytes) =
-        sign_undo_or_cancel_mandate(chain, seed, &mandate_id, is_cancel, fee, salt);
-    Ok(NodeRpcRequest::UndoOrCancelRecurringMandate {
-        tx_id,
-        mandate_id,
-        is_cancel,
-        payer,
-        payer_pubkey,
-        fee,
-        salt,
-        signature_bytes,
-    })
+    let (payer, mut kp) = active_account_for_seed(seed);
+    let payer_pubkey = kp.public_key();
+    if is_cancel {
+        // Full cancellation (`is_cancel = true`) weighs 1 state-freeing unit (`SR-19`), so
+        // `MIN_BASE_FEE_BITS` (`10 bits`) satisfies `minimum_fee_for_weight` while returning 99.99%
+        // of the `0.10 XCR` bond.
+        let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+        let tx_id = undo_or_cancel_mandate_digest(chain, &mandate_id, true, &payer, fee, &salt);
+        let signature_bytes = xcr_sdk::sign_self_contained(&mut kp, tx_id.as_bytes());
+        return Ok(NodeRpcRequest::UndoOrCancelRecurringMandate {
+            tx_id,
+            mandate_id,
+            is_cancel: true,
+            payer,
+            payer_pubkey,
+            fee,
+            salt,
+            signature_bytes,
+        });
+    }
+    let (req, _) = build_weight_fee_request(
+        MIN_BASE_FEE_BITS,
+        Amount::from_bits(HYBRID_MANDATE_OP_FEE_BITS),
+        |fee| {
+            let tx_id =
+                undo_or_cancel_mandate_digest(chain, &mandate_id, false, &payer, fee, &salt);
+            let signature_bytes = xcr_sdk::sign_self_contained(&mut kp, tx_id.as_bytes());
+            Ok::<_, io::Error>(NodeRpcRequest::UndoOrCancelRecurringMandate {
+                tx_id,
+                mandate_id,
+                is_cancel: false,
+                payer,
+                payer_pubkey,
+                fee,
+                salt,
+                signature_bytes,
+            })
+        },
+    )?;
+    Ok(req)
 }
 
 /// Opens a bounded on-chain `RecurringMandate` (`IFR-18`), locking the refundable `0.10 XCR`
@@ -194,9 +261,9 @@ pub fn cli_create_recurring_mandate(
     salt: [u8; 16],
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let seed = load_wallet_seed(wallet_path)?;
+    let seed = load_wallet_seed_zeroizing(wallet_path)?;
     cli_create_recurring_mandate_with_seed(
-        &seed,
+        seed.as_bytes(),
         payee_str,
         max_amount_per_period,
         period_secs,
@@ -255,8 +322,8 @@ pub fn cli_pull_recurring_mandate(
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
     let _ = parse_mandate_id_hex(mandate_id_hex)?;
-    let seed = load_wallet_seed(wallet_path)?;
-    cli_pull_recurring_mandate_with_seed(&seed, mandate_id_hex, amount, salt, node_addr)
+    let seed = load_wallet_seed_zeroizing(wallet_path)?;
+    cli_pull_recurring_mandate_with_seed(seed.as_bytes(), mandate_id_hex, amount, salt, node_addr)
 }
 
 /// Seed-direct variant of [`cli_pull_recurring_mandate`].
@@ -286,8 +353,8 @@ pub fn cli_undo_recurring_mandate_pull(
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
     let _ = parse_mandate_id_hex(mandate_id_hex)?;
-    let seed = load_wallet_seed(wallet_path)?;
-    cli_undo_recurring_mandate_pull_with_seed(&seed, mandate_id_hex, salt, node_addr)
+    let seed = load_wallet_seed_zeroizing(wallet_path)?;
+    cli_undo_recurring_mandate_pull_with_seed(seed.as_bytes(), mandate_id_hex, salt, node_addr)
 }
 
 /// Seed-direct variant of [`cli_undo_recurring_mandate_pull`].
@@ -316,8 +383,8 @@ pub fn cli_cancel_recurring_mandate(
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
     let _ = parse_mandate_id_hex(mandate_id_hex)?;
-    let seed = load_wallet_seed(wallet_path)?;
-    cli_cancel_recurring_mandate_with_seed(&seed, mandate_id_hex, salt, node_addr)
+    let seed = load_wallet_seed_zeroizing(wallet_path)?;
+    cli_cancel_recurring_mandate_with_seed(seed.as_bytes(), mandate_id_hex, salt, node_addr)
 }
 
 /// Seed-direct variant of [`cli_cancel_recurring_mandate`].
@@ -351,10 +418,13 @@ pub fn cli_list_recurring_mandates(
     )
 }
 
-/// Manages pull-free recurring subscriptions stored AEAD-encrypted in `<wallet>.subs`.
+/// Manages pull-free recurring subscriptions stored AEAD-encrypted in `<wallet>.subs`
+/// (failing closed on corrupt/unauthenticated files via [`SubscriptionBook::load_checked`] and
+/// isolating decoy sessions from real subscriptions; `16 H-11`, `H-04`).
 pub fn cli_list_subscriptions(wallet_path: &WalletFile) -> io::Result<Vec<SubscriptionMandate>> {
-    let seed = load_wallet_seed(wallet_path)?;
-    let book = SubscriptionBook::load(&cli_sidecar_path(wallet_path, "subs"), &seed);
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let sub_path = cli_sidecar_path_for_role(wallet_path.path(), seed.as_bytes(), role, "subs");
+    let book = SubscriptionBook::load_checked(&sub_path, seed.as_bytes())?;
     Ok(book.mandates().to_vec())
 }
 
@@ -366,21 +436,21 @@ pub fn cli_add_subscription(
     interval_secs: u64,
     now_unix: u64,
 ) -> io::Result<u64> {
-    let seed = load_wallet_seed(wallet_path)?;
-    let sub_path = cli_sidecar_path(wallet_path, "subs");
-    let mut book = SubscriptionBook::load(&sub_path, &seed);
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let sub_path = cli_sidecar_path_for_role(wallet_path.path(), seed.as_bytes(), role, "subs");
+    let mut book = SubscriptionBook::load_checked(&sub_path, seed.as_bytes())?;
     let id = book.add_mandate(label, recipient, amount, interval_secs, now_unix);
-    book.save(&sub_path, &seed)?;
+    book.save(&sub_path, seed.as_bytes())?;
     Ok(id)
 }
 
 pub fn cli_cancel_subscription(wallet_path: &WalletFile, id: u64) -> io::Result<bool> {
-    let seed = load_wallet_seed(wallet_path)?;
-    let sub_path = cli_sidecar_path(wallet_path, "subs");
-    let mut book = SubscriptionBook::load(&sub_path, &seed);
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let sub_path = cli_sidecar_path_for_role(wallet_path.path(), seed.as_bytes(), role, "subs");
+    let mut book = SubscriptionBook::load_checked(&sub_path, seed.as_bytes())?;
     let ok = book.cancel(id);
     if ok {
-        book.save(&sub_path, &seed)?;
+        book.save(&sub_path, seed.as_bytes())?;
     }
     Ok(ok)
 }
@@ -390,10 +460,16 @@ pub fn cli_run_due_subscriptions(
     now_unix: u64,
     node_addr: SocketAddr,
 ) -> io::Result<Vec<(u64, String, Amount, Hash32)>> {
-    let seed = load_wallet_seed(wallet_path)?;
-    let sub_path = cli_sidecar_path(wallet_path, "subs");
-    let mut book = SubscriptionBook::load(&sub_path, &seed);
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let sub_path = cli_sidecar_path_for_role(wallet_path.path(), seed.as_bytes(), role, "subs");
+    let mut book = SubscriptionBook::load_checked(&sub_path, seed.as_bytes())?;
     let due = book.due_mandates(now_unix);
+    let base_fee_bits = crate::node_rpc::cli_get_fee_market(node_addr)
+        .map(|fm| fm.base_fee.bits().max(MIN_BASE_FEE_BITS))
+        .unwrap_or(MIN_BASE_FEE_BITS);
+    let payment_fee = Amount::from_bits(
+        xcr_state_transition::consensus_dispatch::required_min_fee_bits(1, base_fee_bits),
+    );
     let mut paid = Vec::new();
     for m in due {
         let cycle_memo = format!(
@@ -406,11 +482,11 @@ pub fn cli_run_due_subscriptions(
             accepted: true,
             tx_id,
             ..
-        }) = cli_send_bulletproof_payment_with_memo(
+        }) = cli_send_compact_fast_payment_with_memo(
             wallet_path,
             m.recipient.as_bytes(),
             m.amount,
-            Amount::from_bits(500),
+            payment_fee,
             &cycle_memo,
             node_addr,
         ) {
@@ -419,7 +495,7 @@ pub fn cli_run_due_subscriptions(
         }
     }
     if !paid.is_empty() {
-        book.save(&sub_path, &seed)?;
+        book.save(&sub_path, seed.as_bytes())?;
     }
     Ok(paid)
 }

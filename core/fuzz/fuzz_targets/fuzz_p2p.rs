@@ -32,61 +32,68 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Held payments (`CreateHeldPayment`, `ClaimOrReclaimHeldPayment`) and expired-payment refunds.
-//!
-//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
-//! - `[CONSENSUS-FROZEN]`: Held-payment execution, expiry refunds, and indivisible WAL batch
-//!   commits delegate to `xcr_state_transition::tx_driver` semantics (via
-//!   `crate::contracts::execute_from_state_transition`) + `xcr_state::wal_engine::WalEngine`
-//!   (`PersistentLedger::append_batch`).
-//!
-//! The sealed rules live in `xcr_state_transition::held_payments`.
+#![no_main]
+#![forbid(unsafe_code)]
 
-use std::io;
-use xcr_consensus::ProtocolRules;
-use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
-use xcr_primitives::ChainDomain;
-use xcr_wal_store::PersistentLedger;
+//! Coverage-guided `libFuzzer` harness for `P2pMessage`, `SyncItem`, `P2pHandshakePacket`,
+//! `GossipStealthOutputV3`, `GossipHolderSignal`, and `ConsensusTxOp` wire codecs.
 
-/// Whether `req` is a held-payment request.
-pub fn is_held_payment_request(req: &NodeRpcRequest) -> bool {
-    matches!(
-        req,
-        NodeRpcRequest::CreateHeldPayment { .. } | NodeRpcRequest::ClaimOrReclaimHeldPayment { .. }
-    )
-}
+use libfuzzer_sys::fuzz_target;
+use xcr_consensus::decode_holder_signal_op;
+use xcr_p2p::{P2pHandshakePacket, P2pMessage, SyncItem};
 
-/// Runs a held-payment request at `now_unix`, returning `None` if `req` is another kind.
-pub fn execute_held_payments_rpc_at(
-    chain: &ChainDomain,
-    req: &NodeRpcRequest,
-    ledger: &mut PersistentLedger,
-    unsettled_fee_bits: &mut i128,
-    rules: &ProtocolRules,
-    now_unix: u64,
-) -> io::Result<Option<(NodeRpcResponse, bool)>> {
-    if !is_held_payment_request(req) {
-        return Ok(None);
+fuzz_target!(|data: &[u8]| {
+    // 1. P2pMessage decode + fallible try_encode round-trip invariance.
+    if let Some(msg) = P2pMessage::decode(data) {
+        if let P2pMessage::PublishPeerEndpoint { ref record } = msg {
+            let _ = record.verify();
+        }
+        if let P2pMessage::GossipHolderSignal { ref signal_bytes } = msg {
+            let _ = decode_holder_signal_op(signal_bytes);
+        }
+        if let Ok(reencoded) = msg.try_encode() {
+            assert_eq!(P2pMessage::decode(&reencoded), Some(msg));
+        }
     }
-    crate::contracts::execute_from_state_transition(
-        chain,
-        req,
-        ledger,
-        unsettled_fee_bits,
-        rules,
-        now_unix,
-    )
-}
 
-/// Returns every held payment that has expired unclaimed by `time_unix` to its sender
-/// (`xcr_state_transition::held_payments::refund_expired`), and returns how many it refunded.
-pub fn refund_expired_held_payments(
-    chain: &ChainDomain,
-    ledger: &mut PersistentLedger,
-    time_unix: u64,
-) -> io::Result<usize> {
-    let records = xcr_state_transition::held_payments::refund_expired(chain, ledger, time_unix);
-    let refunded = records.len();
-    ledger.append_batch(records)?;
-    Ok(refunded)
-}
+    // 2. Targeted tag-prefixed P2P dispatch for GossipStealthOutputV3 (90),
+    //    GossipHolderSignal (89), ConsensusTxOp (76), PublishPeerEndpoint (84),
+    //    and SwarmBitfield (88).
+    for tag in [76u8, 84, 86, 88, 89, 90] {
+        let mut framed = Vec::with_capacity(1 + data.len());
+        framed.push(tag);
+        framed.extend_from_slice(data);
+        if let Some(msg) = P2pMessage::decode(&framed) {
+            let _ = msg.try_encode();
+        }
+    }
+
+    // 3. Framed SyncItem decode + fallible try_encode_framed round-trip.
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let before = pos;
+        match SyncItem::decode_framed(data, &mut pos) {
+            Some(item) => {
+                let mut reencoded = Vec::new();
+                if item.try_encode_framed(&mut reencoded).is_ok() {
+                    let mut p2 = 0usize;
+                    assert_eq!(SyncItem::decode_framed(&reencoded, &mut p2), Some(item));
+                    assert_eq!(p2, reencoded.len());
+                }
+                if pos <= before {
+                    break;
+                }
+            }
+            None => break,
+        }
+    }
+
+    // 4. Handshake packet decode (V3 + tagged).
+    let _ = P2pHandshakePacket::decode(data);
+    for tag in 1u8..=8 {
+        let mut tagged = Vec::with_capacity(1 + data.len());
+        tagged.push(tag);
+        tagged.extend_from_slice(data);
+        let _ = P2pHandshakePacket::decode(&tagged);
+    }
+});

@@ -48,12 +48,9 @@ use std::path::{Path, PathBuf};
 
 use crate::wal_frame_io::{MAX_WAL_PAYLOAD_LEN, read_exact_or_torn, record_checksum_16};
 use crate::wal_record::{WAL_MAGIC, WalRecord};
+use xcr_state::disk_formats::{WAL_FRAME_CHECKSUM_LEN, WAL_FRAME_HEADER_LEN, WAL_FRAME_OVERHEAD};
 use xcr_state::ledger_state::LedgerState;
 
-/// Sequence number (8 bytes), payload length (4) and tag (1).
-const FRAME_HEADER_BYTES: usize = 13;
-/// The frame's check value, after the payload.
-const FRAME_CHECKSUM_BYTES: usize = 16;
 /// Maximum WAL records applied in one [`WalFollower::poll`] call so catch-up cannot starve
 /// heartbeats or stall callers indefinitely (`WAL Audit H-2`).
 pub const MAX_RECORDS_PER_POLL: usize = 10_000;
@@ -74,19 +71,37 @@ pub struct FollowPoll {
 pub struct WalFollower {
     path: PathBuf,
     state: LedgerState,
+    legacy_supply_floor_bps: u16,
+    legacy_supply_floor_from_epoch: u64,
     /// The end of the last whole frame read.
     offset: u64,
     next_seq: u64,
     /// The check value of the last frame read, which ends at `offset`.
-    last_checksum: Option<[u8; FRAME_CHECKSUM_BYTES]>,
+    last_checksum: Option<[u8; WAL_FRAME_CHECKSUM_LEN]>,
 }
 
 impl WalFollower {
     /// A follower of the log at `path` that has read nothing yet.
     pub fn new(path: impl AsRef<Path>) -> Self {
+        Self::with_legacy_supply_floor(path, 0, 0)
+    }
+
+    /// Like [`Self::new`], enforcing `legacy_supply_floor_bps` from
+    /// `legacy_supply_floor_from_epoch` onward identically to
+    /// [`crate::PersistentLedger::open_with_legacy_supply_floor`] (`13 M-04`).
+    pub fn with_legacy_supply_floor(
+        path: impl AsRef<Path>,
+        legacy_supply_floor_bps: u16,
+        legacy_supply_floor_from_epoch: u64,
+    ) -> Self {
+        let mut state = LedgerState::new();
+        state.legacy_supply_floor_bps = legacy_supply_floor_bps;
+        state.legacy_supply_floor_from_epoch = legacy_supply_floor_from_epoch;
         Self {
             path: path.as_ref().to_path_buf(),
-            state: LedgerState::new(),
+            state,
+            legacy_supply_floor_bps,
+            legacy_supply_floor_from_epoch,
             offset: 0,
             next_seq: 1,
             last_checksum: None,
@@ -100,6 +115,8 @@ impl WalFollower {
 
     fn restart(&mut self) {
         self.state = LedgerState::new();
+        self.state.legacy_supply_floor_bps = self.legacy_supply_floor_bps;
+        self.state.legacy_supply_floor_from_epoch = self.legacy_supply_floor_from_epoch;
         self.offset = 0;
         self.next_seq = 1;
         self.last_checksum = None;
@@ -110,13 +127,13 @@ impl WalFollower {
         let Some(checksum) = self.last_checksum else {
             return Ok(true);
         };
-        let Some(check_start) = self.offset.checked_sub(FRAME_CHECKSUM_BYTES as u64) else {
+        let Some(check_start) = self.offset.checked_sub(WAL_FRAME_CHECKSUM_LEN as u64) else {
             return Ok(false);
         };
         if len < self.offset {
             return Ok(false);
         }
-        let mut found = [0u8; FRAME_CHECKSUM_BYTES];
+        let mut found = [0u8; WAL_FRAME_CHECKSUM_LEN];
         file.seek(SeekFrom::Start(check_start))?;
         Ok(read_exact_or_torn(file, &mut found)? && found == checksum)
     }
@@ -180,10 +197,10 @@ impl WalFollower {
 
         file.seek(SeekFrom::Start(self.offset))?;
         let mut reader = BufReader::with_capacity(64 * 1024, file);
-        let mut hdr = [0u8; FRAME_HEADER_BYTES];
-        let mut checksum = [0u8; FRAME_CHECKSUM_BYTES];
+        let mut hdr = [0u8; WAL_FRAME_HEADER_LEN];
+        let mut checksum = [0u8; WAL_FRAME_CHECKSUM_LEN];
         let mut payload = Vec::with_capacity(512);
-        let min_frame = (FRAME_HEADER_BYTES + FRAME_CHECKSUM_BYTES) as u64;
+        let min_frame = WAL_FRAME_OVERHEAD as u64;
         let max_records_u64 = max_records as u64;
 
         let loop_res: io::Result<()> = (|| {
@@ -256,6 +273,15 @@ impl WalFollower {
                             format!("WAL {} record seq {seq}: {e}", self.path.display()),
                         )
                     })?;
+                    self.state
+                        .refuse_epoch_settlement(&record)
+                        .and_then(|()| self.state.refuse_unburnable_record(&record))
+                        .map_err(|e| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("WAL {} record seq {seq}: {e}", self.path.display()),
+                            )
+                        })?;
                     before_apply(seq, &record, &self.state)?;
                     self.state.apply_in_memory(record, update_tree);
                 }

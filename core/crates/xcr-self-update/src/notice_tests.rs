@@ -46,8 +46,9 @@ fn no_release_installs_without_its_notice_and_the_countdown_is_public() {
     fs::create_dir_all(&dir).unwrap();
     let rel_seed = [0x6d; 32];
     let build = xcr_primitives::BUILD_NUMBER + 5;
-    let art = NodeBinaryArtifact::from_binary(PlatformTarget::MacosX86_64, &[0x2b; 40_000], None)
-        .unwrap();
+    let target = PlatformTarget::current().unwrap_or(PlatformTarget::LinuxX86_64);
+    let payload = [0x2b; 40_000];
+    let art = NodeBinaryArtifact::from_binary(target, &payload, None).unwrap();
     let (manifest, _) = NodeReleaseManifest::sign(
         &rel_seed,
         format!("0.6.{build}.0"),
@@ -61,7 +62,7 @@ fn no_release_installs_without_its_notice_and_the_countdown_is_public() {
     )
     .unwrap();
     let staged = dir.join("staged-xcr-headless-node");
-    fs::write(&staged, b"bin").unwrap();
+    fs::write(&staged, payload).unwrap();
     let rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
 
     for mode in [
@@ -111,16 +112,17 @@ fn no_release_installs_without_its_notice_and_the_countdown_is_public() {
         assert_eq!(st.canary_wave, "checked; shadow run waiting", "{mode:?}");
         assert_eq!(st.latest_seen_build, build);
 
-        // Once it passes at epoch 500 the waves count from there: the status gives the epoch
-        // this node may install, never before the pass, and it installs then and not earlier.
-        node.pass_safeguards_for_test(build, 500);
-        let st = node.status_snapshot(EpochId(500), &rules, &[]);
+        // Once it passes at epoch 1_500 (after the full 24h / 1,440-seal notice period) the waves
+        // count from there: the status gives the epoch this node may install, never before the
+        // pass, and it installs then and not earlier.
+        node.pass_safeguards_for_test(build, 1_500);
+        let st = node.status_snapshot(EpochId(1_500), &rules, &[]);
         assert!(
-            st.rollout_unlock_epoch >= 500,
+            st.rollout_unlock_epoch >= 1_500,
             "{mode:?}: {}",
             st.rollout_unlock_epoch
         );
-        if st.rollout_unlock_epoch > 500 {
+        if st.rollout_unlock_epoch > 1_500 {
             assert!(
                 node.ready_to_apply(st.rollout_unlock_epoch - 1, &rules, &[])
                     .is_none()

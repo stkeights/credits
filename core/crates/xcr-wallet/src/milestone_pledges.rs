@@ -51,16 +51,19 @@ use std::net::SocketAddr;
 
 use crate::node_rpc::rpc_call;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
-use xcr_primitives::{Address, Amount, Hash32};
+use xcr_primitives::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::milestone_pledges::{
-    MAX_TRANCHES, MIN_TRANCHES, Tranche, UNLOCKS_WHEN_FUNDED, sign_group_pledge_veto,
-    sign_milestone_pledge_create, validate_schedule,
+    MAX_TRANCHES, MIN_TRANCHES, Tranche, UNLOCKS_WHEN_FUNDED, milestone_pledge_create_digest,
+    validate_schedule, veto_action_digest,
 };
 
-use crate::helpers::decode_hex32_cli;
+use crate::helpers::{
+    HYBRID_CONTRACT_OP_FEE_BITS, active_account_for_role, active_account_for_seed,
+    build_weight_fee_request, decode_hex32_cli,
+};
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
-use crate::transfers::cli_resolve_account_address;
-use crate::wallet_file::load_wallet_seed;
+use crate::transfers::cli_resolve_account_address_for_seed;
+use crate::wallet_file::{load_wallet_seed_with_role_zeroizing, load_wallet_seed_zeroizing};
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
@@ -143,42 +146,55 @@ pub fn milestone_pledge_create_with_seed(
     node_addr: SocketAddr,
 ) -> io::Result<(Hash32, NodeRpcResponse)> {
     let title = title.trim();
+    if title.is_empty() || title.len() > 64 || goal.is_zero() {
+        return Err(invalid(
+            "milestone pledge title must be 1..=64 bytes and goal > 0",
+        ));
+    }
     validate_schedule(tranches, deadline_unix)
         .map_err(|e| invalid(format!("That schedule is not allowed: {e}.")))?;
-    let beneficiary = cli_resolve_account_address(beneficiary, node_addr)?;
-    let fee = Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS);
-    let (creator, creator_pubkey, group_pledge_id, signature_bytes) = sign_milestone_pledge_create(
-        &crate::cli_chain(),
-        seed,
-        &beneficiary,
-        title,
-        goal,
-        deadline_unix,
-        tranches,
-        fee,
-        salt,
-    )
-    .map_err(invalid)?;
-    let resp = rpc_call(
-        node_addr,
-        &NodeRpcRequest::CreateMilestonePledge {
-            group_pledge_id,
-            creator,
-            creator_pubkey,
-            beneficiary,
-            title: title.to_owned(),
-            goal_amount: goal,
-            deadline_unix,
-            tranches: tranches
-                .iter()
-                .map(|t| (t.share_bps, t.unlock_unix))
-                .collect(),
-            fee,
-            salt,
-            signature_bytes,
+    let beneficiary = cli_resolve_account_address_for_seed(seed, None, beneficiary, node_addr)?;
+    let (creator, mut kp) = active_account_for_seed(seed);
+    let creator_pubkey = kp.public_key();
+    let chain = crate::cli_chain();
+    let wire_tranches: Vec<(u16, u64)> = tranches
+        .iter()
+        .map(|t| (t.share_bps, t.unlock_unix))
+        .collect();
+    let mut group_pledge_id = Hash32::ZERO;
+    let (req, _) = build_weight_fee_request(
+        MIN_BASE_FEE_BITS,
+        Amount::from_bits(HYBRID_CONTRACT_OP_FEE_BITS),
+        |fee| {
+            let pid = milestone_pledge_create_digest(
+                &chain,
+                &creator,
+                &beneficiary,
+                title,
+                goal,
+                deadline_unix,
+                tranches,
+                fee,
+                &salt,
+            );
+            group_pledge_id = pid;
+            let signature_bytes = xcr_sdk::sign_self_contained(&mut kp, pid.as_bytes());
+            Ok::<_, io::Error>(NodeRpcRequest::CreateMilestonePledge {
+                group_pledge_id: pid,
+                creator,
+                creator_pubkey,
+                beneficiary,
+                title: title.to_owned(),
+                goal_amount: goal,
+                deadline_unix,
+                tranches: wire_tranches.clone(),
+                fee,
+                salt,
+                signature_bytes,
+            })
         },
-        DEFAULT_RPC_TIMEOUT,
     )?;
+    let resp = rpc_call(node_addr, &req, DEFAULT_RPC_TIMEOUT)?;
     Ok((group_pledge_id, resp))
 }
 
@@ -194,9 +210,9 @@ pub fn cli_create_milestone_pledge(
     salt: [u8; 16],
     node_addr: SocketAddr,
 ) -> io::Result<(Hash32, NodeRpcResponse)> {
-    let seed = load_wallet_seed(wallet_path)?;
+    let seed = load_wallet_seed_zeroizing(wallet_path)?;
     milestone_pledge_create_with_seed(
-        &seed,
+        seed.as_bytes(),
         beneficiary,
         title,
         goal,
@@ -217,29 +233,29 @@ pub fn milestone_pledge_veto_with_seed(
     salt: [u8; 16],
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let fee = Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS);
-    let (backer, backer_pubkey, veto_id, signature_bytes) = sign_group_pledge_veto(
-        &crate::cli_chain(),
-        seed,
-        group_pledge_id,
-        withdraw,
-        fee,
-        salt,
-    );
-    rpc_call(
-        node_addr,
-        &NodeRpcRequest::VetoGroupPledge {
-            veto_id,
-            group_pledge_id: *group_pledge_id,
-            backer,
-            backer_pubkey,
-            withdraw,
-            fee,
-            salt,
-            signature_bytes,
+    let (backer, mut kp) = active_account_for_seed(seed);
+    let backer_pubkey = kp.public_key();
+    let chain = crate::cli_chain();
+    let (req, _) = build_weight_fee_request(
+        MIN_BASE_FEE_BITS,
+        Amount::from_bits(HYBRID_CONTRACT_OP_FEE_BITS),
+        |fee| {
+            let veto_id =
+                veto_action_digest(&chain, group_pledge_id, &backer, withdraw, fee, &salt);
+            let signature_bytes = xcr_sdk::sign_self_contained(&mut kp, veto_id.as_bytes());
+            Ok::<_, io::Error>(NodeRpcRequest::VetoGroupPledge {
+                veto_id,
+                group_pledge_id: *group_pledge_id,
+                backer,
+                backer_pubkey,
+                withdraw,
+                fee,
+                salt,
+                signature_bytes,
+            })
         },
-        DEFAULT_RPC_TIMEOUT,
-    )
+    )?;
+    rpc_call(node_addr, &req, DEFAULT_RPC_TIMEOUT)
 }
 
 /// [`milestone_pledge_veto_with_seed`] with the seed of the wallet at `wallet_path` and the
@@ -251,9 +267,9 @@ pub fn cli_veto_milestone_pledge(
     salt: [u8; 16],
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let seed = load_wallet_seed(wallet_path)?;
+    let seed = load_wallet_seed_zeroizing(wallet_path)?;
     let id = parse_pledge_id(group_pledge_hex)?;
-    milestone_pledge_veto_with_seed(&seed, &id, withdraw, salt, node_addr)
+    milestone_pledge_veto_with_seed(seed.as_bytes(), &id, withdraw, salt, node_addr)
 }
 
 /// Where a milestone pledge stands.
@@ -459,8 +475,9 @@ pub fn cli_list_milestone_pledges(
     wallet_path: &WalletFile,
     node_addr: SocketAddr,
 ) -> io::Result<(Vec<MilestonePledgeEntry>, bool)> {
-    let seed = load_wallet_seed(wallet_path)?;
-    list_milestone_pledges(&xcr_sdk::account_keypair(&seed).address(), node_addr)
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let (addr, _) = active_account_for_role(wallet_path.path(), seed.as_bytes(), role);
+    list_milestone_pledges(&addr, node_addr)
 }
 
 /// [`milestone_pledge_status`] with the pledge's id as 64 hex characters, answering for the
@@ -472,9 +489,9 @@ pub fn cli_milestone_pledge_status(
 ) -> io::Result<Option<MilestonePledgeView>> {
     let id = parse_pledge_id(group_pledge_hex)?;
     let backer = wallet_path.and_then(|path| {
-        load_wallet_seed(path)
+        load_wallet_seed_with_role_zeroizing(path)
             .ok()
-            .map(|seed| xcr_sdk::account_keypair(&seed).address())
+            .map(|(seed, role)| active_account_for_role(path.path(), seed.as_bytes(), role).0)
     });
     milestone_pledge_status(&id, backer, node_addr)
 }

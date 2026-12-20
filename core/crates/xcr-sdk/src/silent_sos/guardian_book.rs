@@ -37,13 +37,31 @@
 use super::*;
 
 /// An owner this wallet guards.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Ward {
     pub label: String,
     pub owner_pubkey: PublicKey,
     pub key: [u8; 32],
     pub tickets: Vec<CancelTicket>,
     pub added_unix: u64,
+}
+
+impl core::fmt::Debug for Ward {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Ward")
+            .field("label", &self.label)
+            .field("owner_pubkey", &self.owner_pubkey)
+            .field("key", &"[redacted]")
+            .field("tickets", &self.tickets.len())
+            .field("added_unix", &self.added_unix)
+            .finish()
+    }
+}
+
+impl Drop for Ward {
+    fn drop(&mut self) {
+        xcr_secrets::wipe_bytes(&mut self.key);
+    }
 }
 
 impl Ward {
@@ -147,12 +165,7 @@ pub struct GuardianBook {
 
 /// What a guardian's book remembers of a refused note.
 pub(super) fn note_fingerprint(memo: &str) -> [u8; 16] {
-    let h = domain_hash("XCR.SOS.JUDGED_NOTE.V1", &[memo.as_bytes()]).0;
-    h[..16].try_into().expect("16 bytes")
-}
-
-pub(super) fn book_key(seed: &[u8; 32]) -> [u8; 32] {
-    domain_hash("XCR.SOS.GUARD_BOOK_KEY.V1", &[seed]).0
+    proto::sos_judged_note_fingerprint(memo)
 }
 
 impl GuardianBook {
@@ -184,7 +197,7 @@ impl GuardianBook {
             label,
             owner_pubkey: pack.owner_pubkey,
             key: pack.key,
-            tickets: pack.tickets,
+            tickets: pack.tickets.clone(),
             added_unix: now_unix,
         };
         let pos = match self.wards.iter().position(|w| w.owner() == owner) {
@@ -393,27 +406,17 @@ impl GuardianBook {
 
     /// Seals the book with the guardian's `seed`. `entropy` must be fresh random bytes.
     pub fn seal(&self, seed: &[u8; 32], entropy: [u8; 32]) -> Vec<u8> {
-        let nonce: [u8; 12] = entropy[..12].try_into().expect("12 bytes");
         let mut body = self.encode();
-        let tag = seal_in_place(&book_key(seed), &nonce, BOOK_AAD, &mut body);
-        let mut out = Vec::with_capacity(28 + body.len());
-        out.extend_from_slice(&nonce);
-        out.extend_from_slice(&body);
-        out.extend_from_slice(&tag);
+        let out = proto::seal_sos_guardian_book_bytes(seed, &body, entropy);
+        xcr_secrets::wipe_vec(&mut body);
         out
     }
 
     /// Opens a sealed book. `None` if it isn't this wallet's or was changed.
     pub fn open(sealed: &[u8], seed: &[u8; 32]) -> Option<Self> {
-        if sealed.len() < 28 {
-            return None;
-        }
-        let nonce: [u8; 12] = sealed[..12].try_into().ok()?;
-        let tag: [u8; 16] = sealed[sealed.len() - 16..].try_into().ok()?;
-        let mut body = sealed[12..sealed.len() - 16].to_vec();
-        if !open_in_place(&book_key(seed), &nonce, BOOK_AAD, &mut body, &tag) {
-            return None;
-        }
-        Self::decode(&body)
+        let mut body = proto::open_sos_guardian_book_bytes(seed, sealed)?;
+        let decoded = Self::decode(&body);
+        xcr_secrets::wipe_vec(&mut body);
+        decoded
     }
 }

@@ -67,14 +67,17 @@ impl PersistentLedger {
         out
     }
 
-    /// Compacts the hot accounts of `addresses` into one dormant archive tree, durably
-    /// ([`xcr_state::LedgerState::archive_plan`]). `None` if none of them had a hot account.
+    /// Compacts the hot (or cold-evicted) accounts of `addresses` into one dormant archive tree,
+    /// durably ([`xcr_state::LedgerState::archive_plan`]). Automatically promotes any cold-evicted
+    /// target accounts before planning and tombstones archived accounts in [`crate::DiskStateStore`]
+    /// on commit so compaction can never resurrect them (`C-C01`). `None` if none of them existed.
     pub fn archive_accounts(
         &mut self,
         addresses: &[Address],
         current_epoch: EpochId,
         evict_key_bundles: bool,
     ) -> io::Result<Option<ArchivedBatch>> {
+        self.promote_cold_accounts_if_needed(addresses)?;
         let Some((record, batch)) = self
             .archive_plan(addresses, current_epoch, evict_key_bundles)
             .map_err(|why| io::Error::new(io::ErrorKind::InvalidInput, why))?
@@ -86,8 +89,9 @@ impl PersistentLedger {
     }
 
     /// Wakes an archived account, durably ([`xcr_state::LedgerState::revival_records`]),
-    /// decrementing `unreplenished_archived_bits` and publishing `key_bundle` atomically in a
-    /// single WAL batch (`Boundary Audit P0.2`).
+    /// promoting any cold-evicted account at `leaf.address` first (`C-C01`), decrementing
+    /// `unreplenished_archived_bits`, and publishing `key_bundle` atomically in a single WAL batch
+    /// (`Boundary Audit P0.2`).
     pub fn revive_archived_account(
         &mut self,
         archive_root: Hash32,
@@ -95,6 +99,8 @@ impl PersistentLedger {
         proof: &ArchiveInclusionProof,
         key_bundle: Option<HybridKeyBundle>,
     ) -> Result<(), RevivalError> {
+        self.promote_cold_account_if_needed(&leaf.address)
+            .map_err(|e| RevivalError::StorageIo(e.to_string()))?;
         let records = self
             .engine
             .state()

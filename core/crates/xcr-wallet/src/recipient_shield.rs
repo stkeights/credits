@@ -145,14 +145,10 @@ pub const CO_PILOT_SECOND_SIDECAR: &str = "copilot2";
 /// The book of the wallet with `seed` that the file at `wallet_path` opens to.
 ///
 /// A wallet file with a duress PIN opens to two wallets, the owner's and the decoy, and each
-/// keeps its own book: neither can read the other's. Whichever of them writes a book first has
-/// [`cli_co_pilot_path`]; the other, finding there a book it can't open, has the second. Without
-/// this the wallet that came second could send nothing at all, and would say why. A wallet
-/// file that holds one wallet has the first book only, and one it can't read stops every
-/// payment, as before.
-///
-/// Two books beside one wallet file show that it holds two wallets. Hiding that needs the two
-/// books in one file of a fixed size, as the wallet file itself is.
+/// keeps its own book: neither can read the other's. When a paired wallet file already has a
+/// co-pilot book owned by the primary slot, the secondary slot's book is isolated in a
+/// slot-fingerprinted temp scratch folder ([`crate::wallet_file::decoy_isolated_sidecar_path`])
+/// so NO telltale `.copilot2` file is ever written next to the real wallet file (`H-04`).
 pub fn cli_co_pilot_path_for(wallet_path: &Path, seed: &[u8; 32]) -> PathBuf {
     let first = cli_co_pilot_path(wallet_path);
     let holds_two =
@@ -160,7 +156,7 @@ pub fn cli_co_pilot_path_for(wallet_path: &Path, seed: &[u8; 32]) -> PathBuf {
     let not_ours =
         CoPilotBook::load(&first, seed).is_err_and(|e| e.kind() == io::ErrorKind::InvalidData);
     if holds_two && not_ours {
-        cli_sidecar_path(wallet_path, CO_PILOT_SECOND_SIDECAR)
+        crate::wallet_file::decoy_isolated_sidecar_path(wallet_path, seed, CO_PILOT_SIDECAR)
     } else {
         first
     }
@@ -963,7 +959,7 @@ pub fn add_ward(
             "couldn't find the private address to send a request to undo to ({e}); give their address/private: address"
         ))
     })?;
-    if address == xcr_sdk::account_keypair(seed).address() {
+    if address == crate::helpers::active_account_for_seed(seed).0 {
         return Err(refused("You can't watch over your own wallet."));
     }
     update_book(path, seed, |b| b.add_ward(name, address, &stealth_uri))?.map_err(refused)?;
@@ -1148,7 +1144,7 @@ mod tests {
         let seed = [0xA6; 32];
         let path = dir.join("w.copilot");
         register_shield_store(&seed, path.clone());
-        std::fs::write(&path, b"not a sealed book").unwrap();
+        xcr_sdk::owner_only::write_owner_only_file(&path, b"not a sealed book").unwrap();
         let e = gate(&seed, &ShieldTo::text("@anyone"), Amount::from_bits(1)).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);
         let _ = std::fs::remove_dir_all(&dir);

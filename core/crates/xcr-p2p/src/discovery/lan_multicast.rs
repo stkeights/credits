@@ -34,25 +34,100 @@
 
 //! Finding peers on the same local network by multicast beacon.
 //!
-//! Frozen pure `XCL1` LAN beacon framing and IP-scope filtering live in
-//! `xcr_wire_protocol::discovery_wire` and are re-exported here.
+//! Frozen pure `XCL1` and `XCL2` LAN beacon framing and IP-scope filtering live in
+//! `xcr_wire_protocol::discovery_wire` and are delegated/re-exported here.
 
 use super::*;
+use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
-use xcr_crypto::{Keypair, PublicKey, SignatureScheme};
+use std::sync::Mutex;
+use xcr_crypto::Keypair;
+use xcr_crypto::x25519::is_canonical_high_order_x25519_point;
 use xcr_wire_protocol::discovery_wire::compute_lan_chain_tag;
 
-pub use xcr_wire_protocol::discovery_wire::{LanRendezvousFrame, is_lan_or_loopback_ip};
+pub use xcr_wire_protocol::discovery_wire::{
+    LanRendezvousFrame, MAX_SIGNED_LAN_BEACON_BYTES, SIGNED_LAN_BEACON_DOMAIN,
+    SIGNED_LAN_BEACON_MAGIC, SIGNED_LAN_BEACON_MAX_SKEW_SECS, SignedLanRendezvousFrame,
+    is_lan_or_loopback_ip,
+};
 
-/// Wire magic for authenticated `XCL2` LAN rendezvous beacons signed by the sender's agile PQ
-/// validator keypair (`[S3-09]`, `[CRIT-2]`).
-pub const SIGNED_LAN_BEACON_MAGIC: [u8; 4] = *b"XCL2";
-/// Signing domain for `XCL2` authenticated LAN rendezvous beacons.
-pub const SIGNED_LAN_BEACON_DOMAIN: &str = "XCR.SERVERLESS.LAN_BEACON_SIGNED.V2";
-/// Maximum allowed timestamp skew (`120` seconds) for `XCL2` signed LAN beacons.
-pub const SIGNED_LAN_BEACON_MAX_SKEW_SECS: u64 = 120;
-/// Maximum wire length of one `XCL2` signed LAN beacon (`40 KiB`, accommodating `SLH-DSA-256s`).
-pub const MAX_SIGNED_LAN_BEACON_BYTES: usize = 40 * 1024;
+/// Maximum `(node_address, nonce)` replay entries retained per [`LanRendezvousBeacon`].
+const MAX_LAN_BEACON_REPLAY_ENTRIES: usize = 1_024;
+/// Maximum failed or accepted `XCL2` verification attempts allowed per non-loopback LAN IP per tick.
+const MAX_LAN_VERIFY_ATTEMPTS_PER_IP_PER_TICK: usize = 2;
+
+#[derive(Default)]
+struct LanBeaconReplayCache {
+    seen: HashMap<(Address, u64), u64>,
+    order: VecDeque<(Address, u64)>,
+}
+
+impl LanBeaconReplayCache {
+    fn prune(&mut self, now_unix: u64) {
+        let window = SIGNED_LAN_BEACON_MAX_SKEW_SECS.saturating_mul(2);
+        self.seen.retain(|_, ts| ts.abs_diff(now_unix) <= window);
+        if self.order.len() > self.seen.len().saturating_mul(2).saturating_add(64) {
+            self.order.retain(|k| self.seen.contains_key(k));
+        }
+    }
+
+    fn contains(&mut self, addr: Address, nonce: u64, now_unix: u64) -> bool {
+        self.prune(now_unix);
+        self.seen.contains_key(&(addr, nonce))
+    }
+
+    fn record(&mut self, addr: Address, nonce: u64, timestamp_unix: u64, now_unix: u64) {
+        self.prune(now_unix);
+        let key = (addr, nonce);
+        if self.seen.contains_key(&key) {
+            return;
+        }
+        while self.seen.len() >= MAX_LAN_BEACON_REPLAY_ENTRIES {
+            let Some(oldest) = self.order.pop_front() else {
+                if let Some(&first) = self.seen.keys().next() {
+                    self.seen.remove(&first);
+                } else {
+                    break;
+                }
+                continue;
+            };
+            self.seen.remove(&oldest);
+        }
+        self.seen.insert(key, timestamp_unix);
+        self.order.push_back(key);
+    }
+}
+
+/// Decodes and verifies a signed `XCL2` LAN beacon via `xcr_wire_protocol::discovery_wire`,
+/// additionally enforcing canonical high-order X25519 key validation (`is_canonical_high_order_x25519_point`).
+#[must_use]
+pub fn decode_and_verify_signed_lan_beacon(
+    bytes: &[u8],
+    expected_chain_id: &str,
+    expected_run: u32,
+    now_unix: u64,
+) -> Option<SignedLanRendezvousFrame> {
+    if bytes.len() < SignedLanRendezvousFrame::FIXED_HEADER_LEN
+        || bytes.len() > MAX_SIGNED_LAN_BEACON_BYTES
+        || bytes[0..4] != SIGNED_LAN_BEACON_MAGIC
+    {
+        return None;
+    }
+    let static_x25519: [u8; 32] = bytes[52..84].try_into().ok()?;
+    if !is_canonical_high_order_x25519_point(&static_x25519) {
+        return None;
+    }
+    let frame = SignedLanRendezvousFrame::decode_and_verify(
+        bytes,
+        expected_chain_id,
+        expected_run,
+        now_unix,
+    )?;
+    if !is_canonical_high_order_x25519_point(&frame.static_x25519) {
+        return None;
+    }
+    Some(frame)
+}
 
 /// Returns `true` iff `bind_addr` is eligible for LAN multicast/broadcast rendezvous (`[CRIT-2]`):
 /// - Rejects loopback binds (`127.0.0.0/8`, `::1`) and port `0`.
@@ -67,150 +142,6 @@ pub fn is_lan_discovery_bind_eligible(bind_addr: SocketAddr) -> bool {
     bind_addr.ip().is_unspecified() || is_lan_or_loopback_ip(bind_addr.ip())
 }
 
-/// Cryptographically authenticated LAN discovery beacon (`XCL2`) proving ownership of
-/// `node_address` via an agile PQ signature over `(chain_id, run, node_address, static_x25519,
-/// p2p_port, timestamp_unix, nonce)` (`[S3-09]`, `[CRIT-2]`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SignedLanRendezvousFrame {
-    pub node_address: Address,
-    pub static_x25519: [u8; 32],
-    pub p2p_port: u16,
-    pub timestamp_unix: u64,
-    pub nonce: u64,
-    pub public_key: PublicKey,
-    pub signature: Vec<u8>,
-}
-
-impl SignedLanRendezvousFrame {
-    fn signing_digest(&self, chain_id: &str, run: u32) -> xcr_primitives::Hash32 {
-        xcr_crypto::domain_hash_shake256_256(
-            SIGNED_LAN_BEACON_DOMAIN,
-            &[
-                chain_id.as_bytes(),
-                &run.to_le_bytes(),
-                self.node_address.as_bytes(),
-                &self.static_x25519,
-                &self.p2p_port.to_le_bytes(),
-                &self.timestamp_unix.to_le_bytes(),
-                &self.nonce.to_le_bytes(),
-                &[self.public_key.scheme as u8],
-                self.public_key.merkle_root.as_bytes(),
-            ],
-        )
-    }
-
-    /// Creates and signs an `XCL2` LAN beacon using `kp`.
-    #[must_use]
-    pub fn sign(
-        kp: &mut Keypair,
-        chain_id: &str,
-        run: u32,
-        static_x25519: [u8; 32],
-        p2p_port: u16,
-        timestamp_unix: u64,
-        nonce: u64,
-    ) -> Option<Self> {
-        if p2p_port == 0 {
-            return None;
-        }
-        let mut frame = Self {
-            node_address: kp.address(),
-            static_x25519,
-            p2p_port,
-            timestamp_unix,
-            nonce,
-            public_key: kp.public_key(),
-            signature: Vec::new(),
-        };
-        let digest = frame.signing_digest(chain_id, run);
-        frame.signature = xcr_crypto::sign_agile_envelope(kp, digest.as_bytes()).ok()?;
-        Some(frame)
-    }
-
-    /// Encodes this `XCL2` beacon into wire bytes bound to `(chain_id, run)`.
-    #[must_use]
-    pub fn encode(&self, chain_id: &str, run: u32) -> Vec<u8> {
-        let mut out = Vec::with_capacity(137 + self.signature.len());
-        out.extend_from_slice(&SIGNED_LAN_BEACON_MAGIC);
-        out.extend_from_slice(&compute_lan_chain_tag(chain_id, run));
-        out.extend_from_slice(self.node_address.as_bytes());
-        out.extend_from_slice(&self.static_x25519);
-        out.extend_from_slice(&self.p2p_port.to_le_bytes());
-        out.extend_from_slice(&self.timestamp_unix.to_le_bytes());
-        out.extend_from_slice(&self.nonce.to_le_bytes());
-        out.push(self.public_key.scheme as u8);
-        out.extend_from_slice(self.public_key.merkle_root.as_bytes());
-        out.extend_from_slice(&(self.signature.len() as u16).to_le_bytes());
-        out.extend_from_slice(&self.signature);
-        out
-    }
-
-    /// Decodes and cryptographically verifies an `XCL2` LAN beacon for `(chain_id, run)` within
-    /// `±SIGNED_LAN_BEACON_MAX_SKEW_SECS` of `now_unix`.
-    #[must_use]
-    pub fn decode_and_verify(
-        bytes: &[u8],
-        expected_chain_id: &str,
-        expected_run: u32,
-        now_unix: u64,
-    ) -> Option<Self> {
-        const FIXED_HEADER: usize = 4 + 16 + 32 + 32 + 2 + 8 + 8 + 1 + 32 + 2;
-        if bytes.len() < FIXED_HEADER
-            || bytes.len() > MAX_SIGNED_LAN_BEACON_BYTES
-            || bytes[0..4] != SIGNED_LAN_BEACON_MAGIC
-        {
-            return None;
-        }
-        let expected_tag = compute_lan_chain_tag(expected_chain_id, expected_run);
-        if !xcr_crypto::ct_eq_slice(&bytes[4..20], &expected_tag) {
-            return None;
-        }
-        let node_address = Address::from_bytes(bytes[20..52].try_into().ok()?);
-        let static_x25519: [u8; 32] = bytes[52..84].try_into().ok()?;
-        let p2p_port = u16::from_le_bytes(bytes[84..86].try_into().ok()?);
-        if p2p_port == 0 {
-            return None;
-        }
-        let timestamp_unix = u64::from_le_bytes(bytes[86..94].try_into().ok()?);
-        if timestamp_unix.abs_diff(now_unix) > SIGNED_LAN_BEACON_MAX_SKEW_SECS {
-            return None;
-        }
-        let nonce = u64::from_le_bytes(bytes[94..102].try_into().ok()?);
-        let scheme = SignatureScheme::from_u8(bytes[102])?;
-        let merkle_root = xcr_primitives::Hash32(bytes[103..135].try_into().ok()?);
-        let public_key = PublicKey {
-            scheme,
-            merkle_root,
-        };
-        if public_key.to_address() != node_address {
-            return None;
-        }
-        let sig_len = usize::from(u16::from_le_bytes([bytes[135], bytes[136]]));
-        if sig_len == 0 || FIXED_HEADER.checked_add(sig_len)? != bytes.len() {
-            return None;
-        }
-        let frame = Self {
-            node_address,
-            static_x25519,
-            p2p_port,
-            timestamp_unix,
-            nonce,
-            public_key,
-            signature: bytes[FIXED_HEADER..].to_vec(),
-        };
-        let digest = frame.signing_digest(expected_chain_id, expected_run);
-        xcr_crypto::verify_agile_signature_bytes(
-            &frame.public_key,
-            digest.as_bytes(),
-            &frame.signature,
-            None,
-            None,
-        )
-        .ok()?;
-        Some(frame)
-    }
-}
-
 /// Non-blocking Wi-Fi / Ethernet LAN rendezvous helper (`239.255.88.67:9509`) enabling automatic
 /// peer discovery with zero internet connectivity and zero bootstrap servers.
 pub struct LanRendezvousBeacon {
@@ -222,6 +153,7 @@ pub struct LanRendezvousBeacon {
     pub(super) static_x25519: [u8; 32],
     pub(super) p2p_port: u16,
     pub(super) resolved_local_addrs: Vec<SocketAddr>,
+    replay_cache: Mutex<LanBeaconReplayCache>,
 }
 
 impl LanRendezvousBeacon {
@@ -270,6 +202,7 @@ impl LanRendezvousBeacon {
             static_x25519,
             p2p_port,
             resolved_local_addrs,
+            replay_cache: Mutex::new(LanBeaconReplayCache::default()),
         })
     }
 
@@ -336,6 +269,7 @@ impl LanRendezvousBeacon {
             static_x25519,
             p2p_port,
             resolved_local_addrs,
+            replay_cache: Mutex::new(LanBeaconReplayCache::default()),
         })
     }
 
@@ -384,6 +318,12 @@ impl LanRendezvousBeacon {
     /// Transmits a cryptographically signed `XCL2` LAN beacon (`[S3-09]`, `[CRIT-2]`) so peers on
     /// the local LAN verify the sender's validator identity before adding it as a dial target.
     pub fn send_signed_beacon(&self, kp: &mut Keypair, now_unix: u64) -> io::Result<()> {
+        if !is_canonical_high_order_x25519_point(&self.static_x25519) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "LAN beacon static_x25519 must be a canonical high-order X25519 point",
+            ));
+        }
         let mut n = [0u8; 8];
         os_random_fill(&mut n);
         let Some(frame) = SignedLanRendezvousFrame::sign(
@@ -400,7 +340,9 @@ impl LanRendezvousBeacon {
                 "could not sign LAN beacon frame",
             ));
         };
-        let wire = frame.encode(&self.chain_id, self.run);
+        let wire = frame
+            .try_encode(&self.chain_id, self.run)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
         match self.socket.send_to(&wire, self.target_addr) {
             Ok(_) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(()),
@@ -409,21 +351,90 @@ impl LanRendezvousBeacon {
     }
 
     /// Drains queued LAN beacons without blocking and returns cryptographically verified `XCL2`
-    /// peers (excluding self-echoes, foreign chains/runs, stale timestamps, and non-LAN sources).
-    /// Unauthenticated `XCL1` beacons are drained safely without becoming dial targets (`[S3-09]`).
+    /// peers (excluding self-echoes, foreign chains/runs, stale timestamps, non-canonical X25519
+    /// keys, replayed `(node_address, nonce)` beacons, and non-LAN sources), capped at 32 peers
+    /// per tick and `<= 1` peer per non-loopback LAN source IP (`[S3-09]`, `10 F-05`).
+    ///
+    /// Pre-signature IP filtering, chain-tag validation, canonical X25519 validation, and replay
+    /// nonce deduplication run BEFORE expensive agile PQ signature verification. Unauthenticated
+    /// `XCL1` beacons are drained safely without becoming dial targets.
     pub fn poll_verified_lan_peers(&self, now_unix: u64) -> Vec<PeerDescriptor> {
         const MAX_LAN_BEACONS_PER_TICK: usize = 64;
+        const MAX_VERIFIED_LAN_PEERS_PER_TICK: usize = 32;
+        let expected_tag = compute_lan_chain_tag(&self.chain_id, self.run);
         let mut buf = vec![0u8; MAX_SIGNED_LAN_BEACON_BYTES];
-        let mut discovered = Vec::new();
+        let mut discovered: Vec<PeerDescriptor> = Vec::new();
+        let mut seen_non_loopback_ips: HashSet<IpAddr> = HashSet::new();
+        let mut ip_verify_attempts: HashMap<IpAddr, usize> = HashMap::new();
         for _ in 0..MAX_LAN_BEACONS_PER_TICK {
+            if discovered.len() >= MAX_VERIFIED_LAN_PEERS_PER_TICK {
+                break;
+            }
             match self.socket.recv_from(&mut buf) {
                 Ok((len, raw_src)) => {
                     let src = crate::canonical_peer_addr(raw_src);
+                    // Pre-signature IP scope and per-IP admission filters.
                     if !is_lan_or_loopback_ip(src.ip()) {
                         continue;
                     }
                     if len >= 4 && buf[0..4] == SIGNED_LAN_BEACON_MAGIC {
-                        let Some(frame) = SignedLanRendezvousFrame::decode_and_verify(
+                        if !src.ip().is_loopback() {
+                            if seen_non_loopback_ips.contains(&src.ip()) {
+                                continue;
+                            }
+                            let attempts = ip_verify_attempts.entry(src.ip()).or_insert(0);
+                            if *attempts >= MAX_LAN_VERIFY_ATTEMPTS_PER_IP_PER_TICK {
+                                continue;
+                            }
+                            *attempts += 1;
+                        }
+                        if !(SignedLanRendezvousFrame::FIXED_HEADER_LEN
+                            ..=MAX_SIGNED_LAN_BEACON_BYTES)
+                            .contains(&len)
+                            || !xcr_crypto::ct_eq_slice(&buf[4..20], &expected_tag)
+                        {
+                            continue;
+                        }
+                        let Ok(addr_bytes) = <[u8; 32]>::try_from(&buf[20..52]) else {
+                            continue;
+                        };
+                        let header_addr = Address::from_bytes(addr_bytes);
+                        if header_addr == self.local_address {
+                            continue;
+                        }
+                        let Ok(x25519_bytes) = <[u8; 32]>::try_from(&buf[52..84]) else {
+                            continue;
+                        };
+                        if !is_canonical_high_order_x25519_point(&x25519_bytes) {
+                            continue;
+                        }
+                        let Ok(port_bytes) = <[u8; 2]>::try_from(&buf[84..86]) else {
+                            continue;
+                        };
+                        if u16::from_le_bytes(port_bytes) == 0 {
+                            continue;
+                        }
+                        let Ok(ts_bytes) = <[u8; 8]>::try_from(&buf[86..94]) else {
+                            continue;
+                        };
+                        let header_ts = u64::from_le_bytes(ts_bytes);
+                        if header_ts.abs_diff(now_unix) > SIGNED_LAN_BEACON_MAX_SKEW_SECS {
+                            continue;
+                        }
+                        let Ok(nonce_bytes) = <[u8; 8]>::try_from(&buf[94..102]) else {
+                            continue;
+                        };
+                        let header_nonce = u64::from_le_bytes(nonce_bytes);
+                        let is_replay = self
+                            .replay_cache
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .contains(header_addr, header_nonce, now_unix);
+                        if is_replay {
+                            continue;
+                        }
+
+                        let Some(frame) = decode_and_verify_signed_lan_beacon(
                             &buf[..len],
                             &self.chain_id,
                             self.run,
@@ -433,6 +444,18 @@ impl LanRendezvousBeacon {
                         };
                         if frame.node_address == self.local_address {
                             continue;
+                        }
+                        self.replay_cache
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .record(
+                                frame.node_address,
+                                frame.nonce,
+                                frame.timestamp_unix,
+                                now_unix,
+                            );
+                        if !src.ip().is_loopback() {
+                            seen_non_loopback_ips.insert(src.ip());
                         }
                         let dial_addr = SocketAddr::new(src.ip(), frame.p2p_port);
                         let desc =
@@ -444,6 +467,8 @@ impl LanRendezvousBeacon {
                             discovered.push(desc);
                         }
                     } else {
+                        // Safely consume legacy unkeyed `XCL1` / garbage frames without admitting
+                        // unauthenticated dial targets (`10 F-05`).
                         let _ = LanRendezvousFrame::decode(&buf[..len], &self.chain_id, self.run);
                     }
                 }

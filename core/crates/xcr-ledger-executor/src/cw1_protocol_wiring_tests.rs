@@ -72,33 +72,39 @@ use xcr_contracts::htlc::{generate_htlc_secret, sign_htlc_lock};
 use xcr_contracts::inheritance::build_direct_legacy_allocation;
 use xcr_contracts::key_rotation::{
     EscapeKeyKind, MultisigEscapePolicy, MultisigEscapeShare, escape_keypair_shake256,
-    escape_root_register_digest_for,
+    escape_root_register_digest_for, multisig_fors_use_nullifier,
 };
 use xcr_contracts::keys::{account_keypair, sign_self_contained};
 use xcr_contracts::order_book::BatchAuctionOrder;
 use xcr_contracts::restricted_keys::AgentQuotaPolicy;
 use xcr_contracts::tokens::TokenIssue;
-use xcr_crypto::{KeyRotationCert, Keypair, MultisigPolicy, SignatureScheme, sign_agile_envelope};
+use xcr_crypto::{
+    KeyRotationCert, Keypair, MultisigPolicy, SignatureScheme, fors_escape_rotation_nullifier,
+    sign_agile_envelope,
+};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::{
     AccountState, Amount, ChainDomain, EpochId, Hash32, LEGACY_POLICY_VERSION_V1, LegacySplitPolicy,
 };
+use xcr_stark::m31_suite::M31_BACKUP_PARAMS;
 use xcr_stark::{Fp, PROOF_SUITE_BACKUP_M31_SHAKE256_V1};
 use xcr_stark_circuits::pool::{
-    BackupNoteTree384, EmergencyExitOpening, EmergencyExitStatement, EmergencyExitWitness,
-    NoteTree, SpendingKey, SunsetTrigger, TurnstileSunsetCondition, backup_note_commitment,
-    create_note, derive_emergency_m31_keys, digest_bytes, global_position, m31_digest_to_bytes,
-    m31_exit_nullifier, m31_owner_commitment, nullifier_global, prove_emergency_exit,
+    BackupNoteTree384, DIVERSIFIER_BYTES, EmergencyExitOpening, EmergencyExitStatement,
+    EmergencyExitWitness, NoteTree, SpendingKey, SunsetTrigger, TurnstileSunsetCondition,
+    anchor_key, backup_note_commitment, create_note, derive_emergency_m31_keys,
+    derive_rpo_sunset_nk_m31, digest_bytes, global_position, m31_digest_to_bytes,
+    m31_exit_nullifier, m31_owner_commitment, nullifier_global, nullifier_key_commitment,
+    prove_emergency_exit, prove_rpo_sunset_ask_auth, spend_auth_key,
 };
 use xcr_stark_circuits::pool_air::{
     EraMigrationRevivalStatement, EraMigrationRevivalWitness, RetiredEraNullifierSet,
-    compute_revival_nullifier, prove_era_migration_revival,
+    compute_revival_nullifier, prove_era_migration_revival_pq128,
 };
 use xcr_stark_circuits::pool_tx::{Deposit, build_pool_tx};
 use xcr_state::disk_formats::{
     EpochStateHeader, decode_epoch_state_envelope, encode_epoch_state_envelope,
 };
-use xcr_state::{ArchiveMode, StoredLegacyState, StoredToken, pq_nullifier_key};
+use xcr_state::{ArchiveMode, PoolSunsetState, StoredLegacyState, StoredToken, pq_nullifier_key};
 use xcr_wal_store::{DiskStateStoreConfig, PersistentLedger, WalRecord};
 use xcr_wire_protocol::rpc_key_rotation::KeyRotationWire;
 use xcr_wire_protocol::shred::Da2DMatrix;
@@ -160,7 +166,7 @@ fn submit_era_migration_revival_and_get_pool_witnesses_end_to_end() {
     let wal = dir.join("credit.wal");
     let disk_dir = dir.join("disk_state");
     let (chain, rules) = dev_chain_and_rules();
-    let fee_bits = rules.min_base_fee_bits.max(10);
+    let fee_bits = rules.min_base_fee_bits.max(10).saturating_mul(256);
     let fee = fee_bits as u64;
     let dep_amt: u64 = fee.saturating_mul(2).max(10_000_000);
 
@@ -320,7 +326,7 @@ fn submit_era_migration_revival_and_get_pool_witnesses_end_to_end() {
         gap_witness,
         new_note: revived_note,
     };
-    let proof = prove_era_migration_revival(&stmt, &witness, [0x77; 32]).unwrap();
+    let proof = prove_era_migration_revival_pq128(&stmt, &witness, [0x77; 32]).unwrap();
 
     // Commit retired era metadata durably via `WalRecord::SetPqPoolMeta`.
     ledger
@@ -433,23 +439,37 @@ fn submit_emergency_pool_exit_real_suite03_stark_and_turnstile_cap() {
             ),
         })
         .unwrap();
-    ledger
-        .append_snapshot_nosync(WalRecord::SnapshotPqPool {
-            nullifiers: Vec::new(),
-            notes: Vec::new(),
-            roots: Vec::new(),
-            frontier: Vec::new(),
-            pool_balance: pool_bal,
-        })
-        .unwrap();
-
     let wallet_seed = [0x3C; 32];
     let (ask_m31, nk_m31) = derive_emergency_m31_keys(&wallet_seed);
     let owner_m31 = m31_owner_commitment(&ask_m31, &nk_m31);
     let witness = EmergencyExitWitness { ask_m31, nk_m31 };
 
-    let mut btree = BackupNoteTree384::with_depth(16);
     let exit_value = 250_000u64;
+    let sk = SpendingKey::from_seed(&wallet_seed);
+    let diversifier = [0x4Du8; DIVERSIFIER_BYTES];
+    let (rpo_note, _) = create_note(
+        &sk.diversified_address(diversifier),
+        exit_value,
+        b"sunset-mode-b",
+        &[0x5A; 32],
+    )
+    .unwrap();
+    let mut rpo_tree = NoteTree::new();
+    let local_idx = rpo_tree.append(rpo_note.commitment()).unwrap() as u32;
+    let rpo_global_pos = global_position(0, local_idx);
+    let rpo_nf = nullifier_global(&rpo_note.commitment(), &sk.nk, rpo_global_pos).unwrap();
+
+    ledger
+        .append_snapshot_nosync(WalRecord::SnapshotPqPool {
+            nullifiers: Vec::new(),
+            notes: Vec::new(),
+            roots: vec![anchor_key(0, &rpo_tree.root())],
+            frontier: Vec::new(),
+            pool_balance: pool_bal,
+        })
+        .unwrap();
+
+    let mut btree = BackupNoteTree384::with_depth(16);
     let salt = [0x91; 32];
     let cm = backup_note_commitment(&owner_m31, exit_value, &salt, &Hash32::ZERO);
     let pos = btree.append(cm).unwrap();
@@ -487,6 +507,7 @@ fn submit_emergency_pool_exit_real_suite03_stark_and_turnstile_cap() {
             sunset_epoch: 105_120_000,
             frozen_pool_balance: 500_000,
             frozen_total_notes: 10,
+            frozen_rpo_era: 0,
             frozen_rpo_root: [Fp::ZERO; 4],
             frozen_backup_root: backup_root,
         },
@@ -517,10 +538,117 @@ fn submit_emergency_pool_exit_real_suite03_stark_and_turnstile_cap() {
     };
     assert!(crate::pq_pool::is_pq_pool_request(&req));
 
+    // P-C03: Emergency exit MUST be refused before consensus-gated `pq_pool_sunset` is active.
     let mut unsettled = 0i128;
-    let (resp, mutated) = crate::pq_pool::execute_emergency_pool_exit(
+    let (pre_resp, pre_mutated) = crate::pq_pool::execute_emergency_pool_exit(
         &chain,
         &req,
+        &mut ledger,
+        &mut unsettled,
+        &rules,
+        None,
+    )
+    .unwrap();
+    assert!(!pre_mutated && !is_accepted(&pre_resp));
+
+    // Activate consensus-gated `pq_pool_sunset` matching the statement's frozen turnstile snapshot.
+    ledger
+        .append(WalRecord::SetPqPoolSunset {
+            sunset: PoolSunsetState {
+                frozen_rpo_era: 0,
+                activated_epoch: EpochId(105_120_000),
+                frozen_pool_balance_bits: 500_000,
+                reason_code: SunsetTrigger::CryptographicSunset as u8,
+            },
+        })
+        .unwrap();
+
+    // RA3-CRIT-01 / RA3-CRIT-02: Unlinked Mode A (`Suite03BackupRoot`) MUST fail closed even after sunset.
+    let (mode_a_resp, mode_a_mutated) = crate::pq_pool::execute_emergency_pool_exit(
+        &chain,
+        &req,
+        &mut ledger,
+        &mut unsettled,
+        &rules,
+        None,
+    )
+    .unwrap();
+    assert!(!mode_a_mutated && !is_accepted(&mode_a_resp));
+
+    // Mode B (`TransparentRpoSunsetOpening` + `RpoSunsetAskAuthAir`) succeeds and respects turnstile cap!
+    let nk_m31_b = derive_rpo_sunset_nk_m31(&rpo_nf, &rpo_note.commitment(), rpo_global_pos, 0);
+    let owner_m31_b = m31_owner_commitment(&ask_m31, &nk_m31_b);
+    let nf_m31_b = m31_exit_nullifier(&nk_m31_b, rpo_global_pos, exit_value, &Hash32::ZERO);
+    let nf_b_hash = Hash32(m31_digest_to_bytes(&nf_m31_b));
+    let witness_b = EmergencyExitWitness {
+        ask_m31,
+        nk_m31: nk_m31_b,
+    };
+    let tx_id_b = Hash32([0xB2; 32]);
+    let binding_b = crate::pq_pool::emergency_exit_binding(
+        &chain,
+        &tx_id_b,
+        0,
+        rpo_global_pos,
+        &nf_b_hash,
+        &recipient,
+        Amount::from_bits(u128::from(exit_value)),
+        Amount::ZERO,
+    );
+    let mut stmt_b = EmergencyExitStatement {
+        sunset: TurnstileSunsetCondition {
+            trigger: SunsetTrigger::CryptographicSunset,
+            sunset_epoch: 105_120_000,
+            frozen_pool_balance: 500_000,
+            frozen_total_notes: 10,
+            frozen_rpo_era: 0,
+            frozen_rpo_root: rpo_tree.root(),
+            frozen_backup_root: [0u8; 48],
+        },
+        global_position: rpo_global_pos,
+        value: exit_value,
+        asset_id: Hash32::ZERO,
+        recipient,
+        owner_m31: owner_m31_b,
+        exit_nullifier_m31: nf_m31_b,
+        opening: EmergencyExitOpening::TransparentRpoSunsetOpening {
+            ak_rpo: spend_auth_key(&sk.ask),
+            nkc_rpo: nullifier_key_commitment(&sk.nk),
+            nk_rpo: sk.nk,
+            r_rpo: rpo_note.r,
+            diversifier,
+            note_merkle_path: rpo_tree.path(u64::from(local_idx)).unwrap(),
+            spend_nullifier_rpo: rpo_nf,
+            ask_auth_proof: Vec::new(),
+        },
+        binding: binding_b,
+    };
+    let ask_auth_proof =
+        prove_rpo_sunset_ask_auth(&sk.ask, &stmt_b, &M31_BACKUP_PARAMS, [0x46; 32]).unwrap();
+    if let EmergencyExitOpening::TransparentRpoSunsetOpening {
+        ask_auth_proof: ref mut slot,
+        ..
+    } = stmt_b.opening
+    {
+        *slot = ask_auth_proof;
+    }
+    let proof_b = prove_emergency_exit(&stmt_b, &witness_b, [0x43; 32]).unwrap();
+    let exit_b_bytes = crate::pq_pool::encode_emergency_exit_payload(&stmt_b, &proof_b).unwrap();
+    let req_b = NodeRpcRequest::SubmitEmergencyPoolExit {
+        tx_id: tx_id_b,
+        proof_suite_id: PROOF_SUITE_BACKUP_M31_SHAKE256_V1,
+        era: 0,
+        note_position: rpo_global_pos,
+        nullifier: nf_b_hash,
+        recipient,
+        amount: Amount::from_bits(u128::from(exit_value)),
+        fee: Amount::ZERO,
+        exit_proof_bytes: exit_b_bytes,
+    };
+
+    let (resp, mutated) = crate::pq_pool::execute_emergency_pool_exit(
+        &chain,
+        &req_b,
         &mut ledger,
         &mut unsettled,
         &rules,
@@ -545,7 +673,7 @@ fn submit_emergency_pool_exit_real_suite03_stark_and_turnstile_cap() {
     let reopened = PersistentLedger::open(&wal).unwrap();
     assert_eq!(reopened.state_merkle_root(), root);
     assert_eq!(reopened.pq_pool_balance, Amount::from_bits(250_000));
-    assert!(reopened.revival_nullifiers.contains(&nf_hash.0));
+    assert!(reopened.revival_nullifiers.contains(&nf_b_hash.0));
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -1066,7 +1194,11 @@ fn finalized_legacy_by_owner_and_multisig_escape_fors_nullifiers() {
         },
     ];
     shares1.sort_by_key(MultisigEscapeShare::index);
-    let expected_nfs = escape_policy.escape_nullifiers(&digest1, &shares1).unwrap();
+    let fors_root = escape_fors.public_key().root;
+    let expected_nfs = vec![
+        multisig_fors_use_nullifier(&fors_root, 0),
+        fors_escape_rotation_nullifier(&fors_root, &digest1, 1),
+    ];
     let (r_esc, m_esc) = crate::inheritance::execute_rotate_multisig_with_escape(
         &chain,
         &msig_addr,
@@ -1138,7 +1270,7 @@ fn atomic_bundle_batch_auction_dtn_cross_shard_agent_da_fee_market_and_i128_head
     let s_alice = [0xA1; 32];
     let s_bob = [0xA2; 32];
     let s_ext = [0xA3; 32];
-    let alice = account_keypair(&s_alice);
+    let mut alice = account_keypair(&s_alice);
     let bob = account_keypair(&s_bob);
     let mut ext_owner = account_keypair(&s_ext);
     let mut slh_sender = Keypair::from_seed(SignatureScheme::SlhDsa256s, [0xA4; 32]);
@@ -1309,7 +1441,7 @@ fn atomic_bundle_batch_auction_dtn_cross_shard_agent_da_fee_market_and_i128_head
         "DTN voucher failed: {r_dtn:?}"
     );
 
-    // 5. `execute_cross_shard_receipt_claim`!
+    // 5. `execute_cross_shard_receipt_claim` (`A3-HIGH-12` turnstile lock parity)!
     let receipts = vec![CrossShardReceipt {
         source_shard: 0,
         dest_shard: 2,
@@ -1323,6 +1455,53 @@ fn atomic_bundle_batch_auction_dtn_cross_shard_agent_da_fee_market_and_i128_head
     }];
     let out_root = compute_outbound_receipts_root(&receipts).unwrap();
     let cs_proof = build_cross_shard_receipt_proof(&receipts, 0).unwrap();
+    // Unbacked claim BEFORE locking outbound funds into the shard turnstile MUST fail closed!
+    let (r_unbacked, m_unbacked) = crate::consensus_dispatch::execute_cross_shard_receipt_claim(
+        2,
+        &receipts[0],
+        &cs_proof,
+        &out_root,
+        &mut ledger,
+        &mut unsettled,
+    )
+    .unwrap();
+    assert!(!m_unbacked && !is_accepted(&r_unbacked));
+    // Lock 4 XCR into the `(0 -> 2)` bridge turnstile, then settle the cross-shard receipt.
+    let lock_amt = Amount::from_credits(4).unwrap();
+    let lock_digest = crate::consensus_dispatch::cross_shard_outbound_lock_digest(
+        &chain,
+        0,
+        2,
+        0,
+        &alice.address(),
+        &bob.address(),
+        &Hash32::ZERO,
+        lock_amt,
+        fee,
+    );
+    let lock_sig = sign_self_contained(&mut alice, lock_digest.as_bytes());
+    let (r_lock, m_lock) = crate::consensus_dispatch::execute_cross_shard_outbound_lock(
+        &chain,
+        0,
+        2,
+        0,
+        alice.address(),
+        &alice.public_key(),
+        bob.address(),
+        Hash32::ZERO,
+        lock_amt,
+        fee,
+        &lock_sig,
+        &mut ledger,
+        &mut unsettled,
+        &rules,
+        now_unix,
+    )
+    .unwrap();
+    assert!(
+        m_lock && is_accepted(&r_lock),
+        "CrossShardOutboundLock failed: {r_lock:?}"
+    );
     let bob_before_cs = ledger.accounts[&bob.address()].state.balance;
     let (r_cs, m_cs) = crate::consensus_dispatch::execute_cross_shard_receipt_claim(
         2,
@@ -1344,21 +1523,34 @@ fn atomic_bundle_batch_auction_dtn_cross_shard_agent_da_fee_market_and_i128_head
             .unwrap()
     );
 
-    // 6. `execute_agent_quota_spend_tracked` (`AgentQuotaPolicy` + `SLH-DSA-256s`)!
+    // 6. `execute_agent_quota_spend_tracked` (`AgentQuotaPolicy` + `SLH-DSA-256s`, `RA3-CRIT-07`)!
+    let ag_amt = Amount::from_bits(350_000);
+    let ag_expected_debit = ag_amt.bits() + fee.bits();
     let agent_policy = AgentQuotaPolicy {
         agent_key: agent.public_key(),
-        max_bits_per_epoch: 700_000,
-        max_bits_per_tx: 400_000,
+        max_bits_per_epoch: ag_expected_debit + 350_000,
+        max_bits_per_tx: ag_expected_debit + 50_000,
         allowed_recipients: vec![bob.address()],
         revoked_by_owner: false,
+        expiry_epoch: None,
     };
+    ledger
+        .append(WalRecord::UpsertAgentQuotaPolicy {
+            tx_id: Some(Hash32([0xA7; 32])),
+            owner: alice.address(),
+            policy: agent_policy.clone(),
+            account_updates: Vec::new(),
+            fee_burned: Amount::ZERO,
+        })
+        .unwrap();
+    let ag_epoch = ledger.latest_epoch.0;
     let ag_d = crate::restricted_keys::agent_quota_spend_digest(
         &chain,
         &alice.address(),
         &bob.address(),
-        Amount::from_bits(350_000),
+        ag_amt,
         fee,
-        1,
+        ag_epoch,
         &[0x66; 16],
     );
     let ag_sig = sign_agile_envelope(&mut agent, ag_d.as_bytes()).unwrap();
@@ -1368,9 +1560,9 @@ fn atomic_bundle_batch_auction_dtn_cross_shard_agent_da_fee_market_and_i128_head
         &agent_policy,
         0,
         &bob.address(),
-        Amount::from_bits(350_000),
+        ag_amt,
         fee,
-        1,
+        ag_epoch,
         &[0x66; 16],
         &ag_sig,
         &mut ledger,
@@ -1383,7 +1575,7 @@ fn atomic_bundle_batch_auction_dtn_cross_shard_agent_da_fee_market_and_i128_head
         m_ag && is_accepted(&r_ag),
         "AgentQuotaPolicy failed: {r_ag:?}"
     );
-    assert_eq!(next_spent, Some(350_000));
+    assert_eq!(next_spent, Some(ag_expected_debit));
 
     // 7. `execute_submit_extension_batch_with_da_and_verifier` (`Da2DMatrix` + `ExtensionDaCommitment`)!
     let ext_id = Hash32([0xDA; 32]);
@@ -1426,7 +1618,7 @@ fn atomic_bundle_batch_auction_dtn_cross_shard_agent_da_fee_market_and_i128_head
     };
     let s0 = matrix.sample(0, 0).unwrap();
     let s1 = matrix.sample(3, 3).unwrap();
-    let submission = ExtensionBatchSubmission {
+    let mut submission = ExtensionBatchSubmission {
         extension_id: ext_id,
         batch_nonce: 1,
         prev_state_root: Hash32([0x01; 32]),
@@ -1439,6 +1631,32 @@ fn atomic_bundle_batch_auction_dtn_cross_shard_agent_da_fee_market_and_i128_head
         proof_suite_id: PROOF_SUITE_GOLDILOCKS_SHA3_384_V1,
         proof: vec![0xAA; 64],
     };
+    // RA3-CRIT-04: Unauthenticated raw proof without `XCREXTA1` operator envelope MUST fail closed.
+    let (r_da_unauth, m_da_unauth) =
+        crate::extension_rollup::execute_submit_extension_batch_with_da_and_verifier(
+            &chain,
+            &submission,
+            &da,
+            Some(2),
+            &[s0.clone(), s1.clone()],
+            &mut ledger,
+            &mut unsettled,
+            &rules,
+            now_unix,
+            |suite, _, _| suite == PROOF_SUITE_GOLDILOCKS_SHA3_384_V1,
+        )
+        .unwrap();
+    assert!(!m_da_unauth && !is_accepted(&r_da_unauth));
+    let da_batch_digest =
+        crate::extension_rollup::extension_batch_digest_with_da(&chain, &submission, &da);
+    let da_op_sig = sign_self_contained(&mut ext_owner, da_batch_digest.as_bytes());
+    submission.proof =
+        xcr_state_transition::extension_rollup::encode_authenticated_extension_proof(
+            &ext_owner.public_key(),
+            &da_op_sig,
+            &[0xAA; 64],
+        )
+        .unwrap();
     let (r_da, m_da) =
         crate::extension_rollup::execute_submit_extension_batch_with_da_and_verifier(
             &chain,
@@ -1460,7 +1678,12 @@ fn atomic_bundle_batch_auction_dtn_cross_shard_agent_da_fee_market_and_i128_head
     assert_eq!(ledger.extensions[&ext_id].batch_nonce, 1);
 
     // 8. `execute_with_fee_market` exact locked state-bond accounting (spike 1,000x -> exact refund)!
+    //    Use 1-bit wire/CU pricing so `fee` covers `quote.fee_bits` under `A3-HIGH-07` fee-floor enforcement.
     let mut market = MultidimensionalFeeMarket {
+        wire_byte_price_bits: 1,
+        compute_unit_price_bits: 1,
+        min_wire_byte_price_bits: 1,
+        min_compute_unit_price_bits: 1,
         state_bond_bits_per_entry: 1_000_000,
         ..Default::default()
     };

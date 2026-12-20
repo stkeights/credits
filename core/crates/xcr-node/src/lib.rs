@@ -45,10 +45,9 @@ pub mod self_update;
 pub use xcr_ledger_executor::{
     account_ops, add_unsettled_fee, amm_pools, btc_genesis_fetch, burn_receipts, cancellable_sends,
     charge_split, conserving, contracts, cosigner_cancel, deposit_filter, drops, exchange,
-    execute_onboarding_rpc_at, execute_onboarding_rpc_with_rules, execute_polls_rpc_at,
-    execute_polls_rpc_with_rules, execute_pools_rpc_at, execute_pools_rpc_with_rules, family,
-    free_transfers, genesis_unlock, guardian, held_payments, inheritance, oracle_feeds, polls,
-    pq_pool, refund_expired_held_payments, restricted_keys, vault,
+    execute_onboarding_rpc_at, execute_polls_rpc_at, execute_pools_rpc_at, family, free_transfers,
+    genesis_unlock, guardian, held_payments, inheritance, oracle_feeds, polls, pq_pool,
+    refund_expired_held_payments, restricted_keys, vault,
 };
 
 pub use self_update::{

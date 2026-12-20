@@ -39,5 +39,6 @@
 
 pub use xcr_wire_protocol::discovery_wire::{
     KrpcDecodedResponse, MainlineDhtNode, MainlineDhtNode6, encode_announce_peer, encode_find_node,
-    encode_get_peers, encode_get_peers_response, encode_get_peers_response_v6,
+    encode_get_peers, encode_get_peers_bep32, encode_get_peers_response,
+    encode_get_peers_response_dual, encode_get_peers_response_v6,
 };

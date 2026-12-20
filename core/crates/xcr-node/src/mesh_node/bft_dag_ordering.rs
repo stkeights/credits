@@ -727,19 +727,21 @@ impl BftDagCoordinator {
 }
 
 impl NodeState {
-    /// Whether `ProtocolRules::certified_bft_dag_ordering` is active in `self.active_epoch`.
+    /// Whether `ProtocolRules::certified_bft_dag_ordering` is active in `self.consensus.active_epoch`.
     pub(super) fn bft_dag_active(&self) -> bool {
-        self.rules
-            .rules_at(self.active_epoch)
+        self.config
+            .rules
+            .rules_at(self.consensus.active_epoch)
             .certified_bft_dag_ordering
     }
 
-    /// Eligible pending contract op IDs not yet certified in `self.bft_dag.certified_waves`.
+    /// Eligible pending contract op IDs not yet certified in `self.consensus.bft_dag.certified_waves`.
     fn uncertified_eligible_ops(&self) -> Vec<Hash32> {
-        self.contract_ops
+        self.settlement
+            .contract_ops
             .wanted_in_order()
             .into_iter()
-            .filter(|id| !self.bft_dag.certified_op_set.contains(id))
+            .filter(|id| !self.consensus.bft_dag.certified_op_set.contains(id))
             .take(MAX_SEAL_OPS)
             .collect()
     }
@@ -747,31 +749,37 @@ impl NodeState {
     /// Advances the local BFT DAG rounds and signs any newly committed waves when eligible
     /// contract operations are pending (zero-overhead no-op when idle!).
     pub(super) fn drive_bft_dag(&mut self) {
-        if self.standby_locked
-            || self.awaiting_initial_sync
-            || self.wan_sync.peer.is_some()
+        if self.consensus.standby_locked
+            || self.peers.awaiting_initial_sync
+            || self.peers.wan_sync.peer.is_some()
             || !self.bft_dag_active()
-            || self.bft_dag.seal_voting_started
+            || self.consensus.bft_dag.seal_voting_started
         {
             return;
         }
         let Some(committee) = self
+            .consensus
             .committee
             .as_ref()
-            .filter(|c| c.epoch == self.active_epoch && c.get_member(&self.local_address).is_some())
+            .filter(|c| {
+                c.epoch == self.consensus.active_epoch
+                    && c.get_member(&self.identity.local_address).is_some()
+            })
             .cloned()
         else {
             return;
         };
         let uncertified = self.uncertified_eligible_ops();
-        if uncertified.is_empty() && !self.bft_dag.has_active_dag() {
+        if uncertified.is_empty() && !self.consensus.bft_dag.has_active_dag() {
             return;
         }
 
         let bundles = self.known_receiver_bundles();
-        let chain = self.chain;
-        let epoch_seed = self.active_epoch_seed;
-        self.bft_dag.ensure_engine(chain, &committee, &bundles);
+        let chain = self.config.chain;
+        let epoch_seed = self.consensus.active_epoch_seed;
+        self.consensus
+            .bft_dag
+            .ensure_engine(chain, &committee, &bundles);
 
         // Advance as many consecutive rounds as parents already support (sub-second 3-round commit).
         let now = Instant::now();
@@ -780,15 +788,15 @@ impl NodeState {
         let mut new_certs = Vec::new();
         for _ in 0..4 {
             let uncertified_now = self.uncertified_eligible_ops();
-            let Some((round, parents)) = self.bft_dag.next_authorable_round(
-                self.local_address,
+            let Some((round, parents)) = self.consensus.bft_dag.next_authorable_round(
+                self.identity.local_address,
                 !uncertified_now.is_empty(),
                 now,
             ) else {
                 break;
             };
             let shared_tx_ids = uncertified_now;
-            let Some((vertex, committed, certified)) = self.bft_dag.author_vertex(
+            let Some((vertex, committed, certified)) = self.consensus.bft_dag.author_vertex(
                 chain,
                 &committee,
                 &bundles,
@@ -796,7 +804,7 @@ impl NodeState {
                 round,
                 parents,
                 shared_tx_ids,
-                self.identity.validator_keypair_mut(),
+                self.identity.identity.validator_keypair_mut(),
             ) else {
                 break;
             };
@@ -814,19 +822,22 @@ impl NodeState {
         // Under jitter/packet loss, periodically re-gossip the LOWEST uncertified wave's
         // vertices (at most 3) and vote (at most 1), staying strictly under
         // `MAX_PENDING_PER_PEER = 8` per peer while repairing any missing Round-0/1/2 parent.
-        if self.bft_dag.has_active_dag()
-            && now.saturating_duration_since(self.bft_dag.last_regossip) >= DAG_REGOSSIP_INTERVAL
+        if self.consensus.bft_dag.has_active_dag()
+            && now.saturating_duration_since(self.consensus.bft_dag.last_regossip)
+                >= DAG_REGOSSIP_INTERVAL
         {
-            self.bft_dag.last_regossip = now;
+            self.consensus.bft_dag.last_regossip = now;
             let repair_wave = self
+                .consensus
                 .bft_dag
                 .own_vertices
                 .iter()
                 .map(|v| v.round / 3)
-                .filter(|w| !self.bft_dag.certified_waves.contains_key(w))
+                .filter(|w| !self.consensus.bft_dag.certified_waves.contains_key(w))
                 .min();
             let vertices: Vec<DagVertex> = match repair_wave {
                 Some(target_w) => self
+                    .consensus
                     .bft_dag
                     .own_vertices
                     .iter()
@@ -837,6 +848,7 @@ impl NodeState {
             };
             let votes: Vec<DagOrderVote> = match repair_wave {
                 Some(target_w) => self
+                    .consensus
                     .bft_dag
                     .own_votes
                     .iter()
@@ -845,10 +857,11 @@ impl NodeState {
                     .cloned()
                     .collect(),
                 None => self
+                    .consensus
                     .bft_dag
                     .own_votes
                     .iter()
-                    .filter(|v| !self.bft_dag.certified_waves.contains_key(&v.wave))
+                    .filter(|v| !self.consensus.bft_dag.certified_waves.contains_key(&v.wave))
                     .take(1)
                     .cloned()
                     .collect(),
@@ -868,7 +881,7 @@ impl NodeState {
         let needed = committee
             .members()
             .iter()
-            .filter(|m| m.address != self.local_address)
+            .filter(|m| m.address != self.identity.local_address)
             .count();
         if needed == 0 {
             return true;
@@ -877,8 +890,9 @@ impl NodeState {
             .members()
             .iter()
             .filter(|m| {
-                m.address != self.local_address
+                m.address != self.identity.local_address
                     && self
+                        .peers
                         .sessions
                         .values()
                         .any(|p| p.hello.is_some() && p.address == m.address)
@@ -898,13 +912,14 @@ impl NodeState {
         origin_author: Option<Address>,
         max_fanout: usize,
     ) -> Vec<SocketAddr> {
-        let src_addr = self.sessions.get(&src).map(|p| p.address);
+        let src_addr = self.peers.sessions.get(&src).map(|p| p.address);
         if self.has_full_committee_mesh(committee)
             && (origin_author.is_none() || src_addr == origin_author)
         {
             return Vec::new();
         }
         let mut peers: Vec<SocketAddr> = self
+            .peers
             .sessions
             .iter()
             .filter(|&(&sock, p)| {
@@ -917,6 +932,7 @@ impl NodeState {
             .collect();
         if peers.is_empty() {
             peers = self
+                .peers
                 .sessions
                 .iter()
                 .filter(|&(&sock, p)| {
@@ -930,8 +946,8 @@ impl NodeState {
         }
         peers.sort_unstable();
         let n = peers.len();
-        let start = self.bft_dag.relay_cursor % n;
-        self.bft_dag.relay_cursor = start.wrapping_add(max_fanout);
+        let start = self.consensus.bft_dag.relay_cursor % n;
+        self.consensus.bft_dag.relay_cursor = start.wrapping_add(max_fanout);
         (0..max_fanout).map(|i| peers[(start + i) % n]).collect()
     }
 
@@ -947,8 +963,8 @@ impl NodeState {
         for (cert, ordered_ops) in certs {
             self.request_missing_ops(&ordered_ops, None);
             let is_wave_leader =
-                xcr_consensus::wave_leader(committee, self.active_epoch_seed, cert.wave)
-                    == Some(self.local_address);
+                xcr_consensus::wave_leader(committee, self.consensus.active_epoch_seed, cert.wave)
+                    == Some(self.identity.local_address);
             if is_wave_leader {
                 self.broadcast_to_committee(
                     None,
@@ -966,15 +982,15 @@ impl NodeState {
         if committed.is_empty() {
             return;
         }
-        let chain = self.chain;
+        let chain = self.config.chain;
         let mut to_broadcast_votes = Vec::new();
         let mut to_broadcast_commits = Vec::new();
         for wave in committed {
-            if let Some((vote, maybe_cert)) = self.bft_dag.sign_order_vote(
+            if let Some((vote, maybe_cert)) = self.consensus.bft_dag.sign_order_vote(
                 &chain,
                 committee,
                 &wave,
-                self.identity.validator_keypair_mut(),
+                self.identity.identity.validator_keypair_mut(),
             ) {
                 to_broadcast_votes.push(vote);
                 if let Some(commit) = maybe_cert {
@@ -997,32 +1013,34 @@ impl NodeState {
         let P2pMessage::BftDagVertex { vertex } = msg else {
             unreachable!("dispatched by message type")
         };
-        if self.standby_locked
-            || self.wan_sync.peer.is_some()
+        if self.consensus.standby_locked
+            || self.peers.wan_sync.peer.is_some()
             || !self.bft_dag_active()
-            || vertex.epoch != self.active_epoch
+            || vertex.epoch != self.consensus.active_epoch
         {
             return Ok(Flow::Continue);
         }
         let Some(committee) = self
+            .consensus
             .committee
             .as_ref()
-            .filter(|c| c.epoch == self.active_epoch)
+            .filter(|c| c.epoch == self.consensus.active_epoch)
             .cloned()
         else {
             return Ok(Flow::Continue);
         };
         let bundles = self.known_receiver_bundles();
-        let (admitted, committed, certified) = self.bft_dag.ingest_vertex_and_linearize(
-            self.chain,
+        let (admitted, committed, certified) = self.consensus.bft_dag.ingest_vertex_and_linearize(
+            self.config.chain,
             &committee,
             &bundles,
-            self.active_epoch_seed,
+            self.consensus.active_epoch_seed,
             vertex.clone(),
         );
         if admitted {
             self.request_missing_ops(&vertex.shared_tx_ids, Some(src));
             if !self
+                .consensus
                 .bft_dag
                 .certified_waves
                 .contains_key(&(vertex.round / 3))
@@ -1033,8 +1051,8 @@ impl NodeState {
                     let relay_msg = P2pMessage::BftDagVertex { vertex };
                     for peer in targets {
                         let _ = send_encrypted(
-                            &mut self.endpoint,
-                            &mut self.sessions,
+                            &mut self.peers.endpoint,
+                            &mut self.peers.sessions,
                             peer,
                             &relay_msg,
                         );
@@ -1042,7 +1060,7 @@ impl NodeState {
                 }
             }
             self.handle_assembled_dag_certs(&committee, certified);
-            if committee.get_member(&self.local_address).is_some() {
+            if committee.get_member(&self.identity.local_address).is_some() {
                 self.process_newly_committed_dag_waves(&committee, committed);
                 self.drive_bft_dag();
             }
@@ -1059,29 +1077,31 @@ impl NodeState {
         let P2pMessage::BftDagOrderVote { vote } = msg else {
             unreachable!("dispatched by message type")
         };
-        if self.standby_locked
-            || self.wan_sync.peer.is_some()
+        if self.consensus.standby_locked
+            || self.peers.wan_sync.peer.is_some()
             || !self.bft_dag_active()
-            || vote.epoch != self.active_epoch
+            || vote.epoch != self.consensus.active_epoch
         {
             return Ok(Flow::Continue);
         }
         let Some(mut committee) = self
+            .consensus
             .committee
             .as_ref()
-            .filter(|c| c.epoch == self.active_epoch)
+            .filter(|c| c.epoch == self.consensus.active_epoch)
             .cloned()
         else {
             return Ok(Flow::Continue);
         };
         for member in committee.members_missing_key_bundles() {
-            if let Some(b) = self.validator_bundles.get(&member) {
+            if let Some(b) = self.consensus.validator_bundles.get(&member) {
                 committee.attach_key_bundle(b);
             }
         }
         let Some((newly_added, maybe_cert)) =
-            self.bft_dag
-                .ingest_order_vote(&self.chain, &committee, vote.clone())
+            self.consensus
+                .bft_dag
+                .ingest_order_vote(&self.config.chain, &committee, vote.clone())
         else {
             return Ok(Flow::Continue);
         };
@@ -1091,8 +1111,12 @@ impl NodeState {
             if !targets.is_empty() {
                 let relay_msg = P2pMessage::BftDagOrderVote { vote };
                 for peer in targets {
-                    let _ =
-                        send_encrypted(&mut self.endpoint, &mut self.sessions, peer, &relay_msg);
+                    let _ = send_encrypted(
+                        &mut self.peers.endpoint,
+                        &mut self.peers.sessions,
+                        peer,
+                        &relay_msg,
+                    );
                 }
             }
         }
@@ -1113,14 +1137,19 @@ impl NodeState {
         let P2pMessage::BftDagOrderCommit { cert, ordered_ops } = msg else {
             unreachable!("dispatched by message type")
         };
-        if self.standby_locked
-            || self.wan_sync.peer.is_some()
-            || !self.rules.rules_at(cert.epoch).certified_bft_dag_ordering
-            || cert.epoch != self.active_epoch
+        if self.consensus.standby_locked
+            || self.peers.wan_sync.peer.is_some()
+            || !self
+                .config
+                .rules
+                .rules_at(cert.epoch)
+                .certified_bft_dag_ordering
+            || cert.epoch != self.consensus.active_epoch
         {
             return Ok(Flow::Continue);
         }
         let Some(mut committee) = self
+            .consensus
             .committee
             .as_ref()
             .filter(|c| c.epoch == cert.epoch)
@@ -1129,12 +1158,12 @@ impl NodeState {
             return Ok(Flow::Continue);
         };
         for member in committee.members_missing_key_bundles() {
-            if let Some(b) = self.validator_bundles.get(&member) {
+            if let Some(b) = self.consensus.validator_bundles.get(&member) {
                 committee.attach_key_bundle(b);
             }
         }
-        if self.bft_dag.record_certified_wave(
-            &self.chain,
+        if self.consensus.bft_dag.record_certified_wave(
+            &self.config.chain,
             &committee,
             cert.clone(),
             ordered_ops.clone(),
@@ -1144,8 +1173,12 @@ impl NodeState {
             if !targets.is_empty() {
                 let relay_msg = P2pMessage::BftDagOrderCommit { cert, ordered_ops };
                 for peer in targets {
-                    let _ =
-                        send_encrypted(&mut self.endpoint, &mut self.sessions, peer, &relay_msg);
+                    let _ = send_encrypted(
+                        &mut self.peers.endpoint,
+                        &mut self.peers.sessions,
+                        peer,
+                        &relay_msg,
+                    );
                 }
             }
         }
@@ -1168,36 +1201,41 @@ impl NodeState {
             unreachable!("dispatched by message type")
         };
         let now = Instant::now();
-        if self.standby_locked
-            || !self.rules.rules_at(epoch).certified_bft_dag_ordering
-            || !self.p2p_request_budget.allow_request(src, now)
+        if self.consensus.standby_locked
+            || !self.config.rules.rules_at(epoch).certified_bft_dag_ordering
+            || !self.peers.p2p_request_budget.allow_request(src, now)
         {
             return Ok(Flow::Continue);
         }
-        let replies: Vec<(DagOrderCertificate, Vec<Hash32>)> =
-            if let Some(saved) = self.bft_dag.seal_dag_batches.get(&(epoch, batch_digest)) {
-                saved.clone()
-            } else if epoch == self.active_epoch {
-                if wave == u64::MAX {
-                    self.bft_dag
-                        .certified_waves
-                        .values()
-                        .filter(|(_, ops)| !ops.is_empty())
-                        .cloned()
-                        .collect()
-                } else if let Some((cert, ops)) = self.bft_dag.certified_waves.get(&wave)
-                    && (batch_digest == Hash32::ZERO || cert.batch_digest == batch_digest)
-                {
-                    vec![(cert.clone(), ops.clone())]
-                } else {
-                    Vec::new()
-                }
+        let replies: Vec<(DagOrderCertificate, Vec<Hash32>)> = if let Some(saved) = self
+            .consensus
+            .bft_dag
+            .seal_dag_batches
+            .get(&(epoch, batch_digest))
+        {
+            saved.clone()
+        } else if epoch == self.consensus.active_epoch {
+            if wave == u64::MAX {
+                self.consensus
+                    .bft_dag
+                    .certified_waves
+                    .values()
+                    .filter(|(_, ops)| !ops.is_empty())
+                    .cloned()
+                    .collect()
+            } else if let Some((cert, ops)) = self.consensus.bft_dag.certified_waves.get(&wave)
+                && (batch_digest == Hash32::ZERO || cert.batch_digest == batch_digest)
+            {
+                vec![(cert.clone(), ops.clone())]
             } else {
                 Vec::new()
-            };
+            }
+        } else {
+            Vec::new()
+        };
         for (cert, ordered_ops) in replies {
             let reply = P2pMessage::BftDagOrderCommit { cert, ordered_ops };
-            if !self.p2p_request_budget.allow_response_bytes(
+            if !self.peers.p2p_request_budget.allow_response_bytes(
                 src,
                 reply.encoded_size_hint(),
                 false,
@@ -1205,14 +1243,20 @@ impl NodeState {
             ) {
                 break;
             }
-            let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, src, &reply);
+            let _ = send_encrypted(
+                &mut self.peers.endpoint,
+                &mut self.peers.sessions,
+                src,
+                &reply,
+            );
         }
         Ok(Flow::Continue)
     }
 
-    /// Broadcasts all non-empty certified waves held for `self.active_epoch`.
+    /// Broadcasts all non-empty certified waves held for `self.consensus.active_epoch`.
     pub(super) fn broadcast_certified_dag_waves(&mut self) {
         let commits: Vec<(DagOrderCertificate, Vec<Hash32>)> = self
+            .consensus
             .bft_dag
             .certified_waves
             .values()
@@ -1234,6 +1278,7 @@ impl NodeState {
         let now = Instant::now();
         let key = (epoch, u64::MAX, dag_ref.digest);
         if self
+            .consensus
             .bft_dag
             .last_requested
             .get(&key)
@@ -1241,7 +1286,7 @@ impl NodeState {
         {
             return;
         }
-        self.bft_dag.last_requested.insert(key, now);
+        self.consensus.bft_dag.last_requested.insert(key, now);
         let req = P2pMessage::RequestBftDagBatch {
             epoch,
             wave: u64::MAX,
@@ -1249,27 +1294,39 @@ impl NodeState {
         };
         match from {
             Some(peer) => {
-                let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, peer, &req);
+                let _ = send_encrypted(
+                    &mut self.peers.endpoint,
+                    &mut self.peers.sessions,
+                    peer,
+                    &req,
+                );
             }
-            None => broadcast_encrypted(&mut self.endpoint, &mut self.sessions, None, &req),
+            None => broadcast_encrypted(
+                &mut self.peers.endpoint,
+                &mut self.peers.sessions,
+                None,
+                &req,
+            ),
         }
     }
 
     /// Computes and remembers the proposer's [`SealDagOrderRef`] for `epoch`, broadcasting
     /// certified wave commits so peers have them when judging the seal.
     pub(super) fn prepare_seal_dag_order_ref(&mut self, epoch: EpochId) -> Option<SealDagOrderRef> {
-        if !self.rules.rules_at(epoch).certified_bft_dag_ordering {
+        if !self.config.rules.rules_at(epoch).certified_bft_dag_ordering {
             return None;
         }
-        let dag_ref = compute_dag_order_ref(epoch, &self.bft_dag.certified_waves)?;
+        let dag_ref = compute_dag_order_ref(epoch, &self.consensus.bft_dag.certified_waves)?;
         let commits: Vec<(DagOrderCertificate, Vec<Hash32>)> = self
+            .consensus
             .bft_dag
             .certified_waves
             .values()
             .filter(|(_, ops)| !ops.is_empty())
             .cloned()
             .collect();
-        self.bft_dag
+        self.consensus
+            .bft_dag
             .remember_seal_batches(epoch, dag_ref.digest, commits);
         self.broadcast_certified_dag_waves();
         Some(dag_ref)
@@ -1285,33 +1342,26 @@ impl NodeState {
         seal_time_unix: u64,
     ) -> Option<BTreeSet<Hash32>> {
         let DagOrderRefCheck::CheckOps { certified_ops } = check_seal_dag_order_ref(
-            self.rules.rules_at(epoch).certified_bft_dag_ordering,
+            self.config.rules.rules_at(epoch).certified_bft_dag_ordering,
             epoch,
             reserves,
-            &self.bft_dag.certified_waves,
+            &self.consensus.bft_dag.certified_waves,
         ) else {
             return Some(BTreeSet::new());
         };
-        let mut runnable_certified = BTreeSet::new();
+        // Ensure every certified op body is present locally before judging (`body_with_kind` covers
+        // both plain `NodeRpcRequest` and wrapped `ConsensusTx` ops).
         for &op_id in &certified_ops {
-            let (encoded_len, req) = self.contract_ops.body(&op_id).and_then(|enc| {
-                xcr_state_transition::epoch_ordering::decode_contract_op(enc)
-                    .map(|r| (enc.len(), r))
-            })?;
-            if let Ok(contract_ops::OpCheck::WouldRun { spenders }) =
-                self.check_contract_op_at(&req, encoded_len, seal_time_unix)
-            {
-                let blocked = spenders.iter().any(|acc| {
-                    self.ledger.accounts.get(acc).is_none_or(|sp| {
-                        self.unapplied_payment_vote(*acc, sp.state.nonce).is_some()
-                    })
-                });
-                if !blocked {
-                    runnable_certified.insert(op_id);
-                }
-            }
+            let (enc, is_ctx) = self.settlement.contract_ops.body_with_kind(&op_id)?;
+            contract_ops::ContractOps::decode_held_request(enc, is_ctx)?;
         }
-        Some(runnable_certified)
+        // C-05: Compute the exact same conflict-deduplicated runnable subset via the canonical
+        // proposer selector (`select_runnable_seal_ops_canonical`, `prune_ineligible = false`) so
+        // competing stealth claims or per-account conflicts in the same DAG wave never deadlock
+        // consensus between proposer and verifier.
+        let selected =
+            self.select_runnable_seal_ops_canonical(&certified_ops, seal_time_unix, false);
+        Some(selected.ops.into_iter().collect())
     }
 
     /// Judges a proposed seal's `ops` and `reserves.dag_batches` against all certified BFT DAG
@@ -1329,10 +1379,10 @@ impl NodeState {
         from: Option<SocketAddr>,
     ) -> Option<Verdict> {
         let certified_ops = match check_seal_dag_order_ref(
-            self.rules.rules_at(epoch).certified_bft_dag_ordering,
+            self.config.rules.rules_at(epoch).certified_bft_dag_ordering,
             epoch,
             reserves,
-            &self.bft_dag.certified_waves,
+            &self.consensus.bft_dag.certified_waves,
         ) {
             DagOrderRefCheck::ValidNoWaves => return None,
             DagOrderRefCheck::Invalid => return Some(Verdict::Invalid),
@@ -1356,30 +1406,31 @@ impl NodeState {
             DagOrderRefCheck::CheckOps { certified_ops } => certified_ops,
         };
 
-        // Check which certified ops are genuinely runnable and reservable on this validator's ledger.
-        let mut runnable_certified = BTreeSet::new();
+        // Ensure every certified op body is present locally before judging (`body_with_kind` covers
+        // both plain `NodeRpcRequest` and wrapped `ConsensusTx` ops).
         for &op_id in &certified_ops {
-            let Some((encoded_len, req)) = self.contract_ops.body(&op_id).and_then(|enc| {
-                xcr_state_transition::epoch_ordering::decode_contract_op(enc)
-                    .map(|r| (enc.len(), r))
-            }) else {
+            let has_valid_body = self
+                .settlement
+                .contract_ops
+                .body_with_kind(&op_id)
+                .is_some_and(|(enc, is_ctx)| {
+                    contract_ops::ContractOps::decode_held_request(enc, is_ctx).is_some()
+                });
+            if !has_valid_body {
                 // Ask for missing certified op body before judging.
                 self.request_missing_ops(&[op_id], from);
                 return Some(Verdict::AwaitingOps);
-            };
-            if let Ok(contract_ops::OpCheck::WouldRun { spenders }) =
-                self.check_contract_op_at(&req, encoded_len, seal_time_unix)
-            {
-                let blocked = spenders.iter().any(|acc| {
-                    self.ledger.accounts.get(acc).is_none_or(|sp| {
-                        self.unapplied_payment_vote(*acc, sp.state.nonce).is_some()
-                    })
-                });
-                if !blocked {
-                    runnable_certified.insert(op_id);
-                }
             }
         }
+
+        // C-05: Use the exact canonical conflict-deduplicating proposer selector
+        // (`select_runnable_seal_ops_canonical`, `prune_ineligible = false`) so proposer and
+        // verifier compute the identical runnable set on competing stealth/account ops.
+        let runnable_certified: BTreeSet<Hash32> = self
+            .select_runnable_seal_ops_canonical(&certified_ops, seal_time_unix, false)
+            .ops
+            .into_iter()
+            .collect();
 
         if !verify_certified_op_order(proposed_ops, &certified_ops, &runnable_certified) {
             self.broadcast_certified_dag_waves();

@@ -357,14 +357,17 @@ fn cookies(dir: &Path) -> Result<(), String> {
     let other = dir.join("cookie-other");
     let first =
         crate::load_or_create_admin_token(&home).map_err(|e| io_fail("creating a cookie", e))?;
-    let reloaded =
-        crate::load_or_create_admin_token(&home).map_err(|e| io_fail("reloading a cookie", e))?;
-    if first != reloaded {
-        return fail("reloading a cookie changed it");
-    }
     let cookie = home.join(crate::ADMIN_COOKIE_FILE);
     if read_admin_token(&home) != Some(first) || read_admin_token(&cookie) != Some(first) {
         return fail("a cookie folder and its file did not read as the same token");
+    }
+    let rotated =
+        crate::load_or_create_admin_token(&home).map_err(|e| io_fail("rotating a cookie", e))?;
+    if first == rotated {
+        return fail("relaunching did not rotate the admin cookie");
+    }
+    if read_admin_token(&home) != Some(rotated) || read_admin_token(&cookie) != Some(rotated) {
+        return fail("a rotated cookie folder and its file did not read as the same token");
     }
     if !is_owner_only(&cookie) {
         return fail("a cookie just created was not owner-only");

@@ -55,11 +55,11 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use xcr_cli::WalletFile;
 use xcr_cli::merchant::{
     PayWithReceipt, ReceiptBook, accept_receipt, accepted_message, build_reserves, check_reserves,
     parse_receipt_id, pay_with_receipt, refund_receipt,
 };
-use xcr_cli::{WalletFile, load_wallet_seed_zeroizing};
 use xcr_sdk::ZeroizingSeed;
 
 use crate::passphrase_input::PassphraseInput;
@@ -265,7 +265,26 @@ impl Opts {
 
     fn seed(&self) -> Result<ZeroizingSeed, String> {
         let w = &self.wallet_files[0];
-        load_wallet_seed_zeroizing(w).map_err(|e| format!("couldn't open {}: {e}", w.display()))
+        let unlocked = crate::session::unlock_checked_wallet(w)?;
+        Ok(ZeroizingSeed::new(*unlocked.network_seed()))
+    }
+}
+
+/// Owns a contiguous slice of raw 32-byte seeds and scrubs every byte on `Drop` even across
+/// early errors or stack unwinds (`17 M-01`).
+struct ZeroizingSeedVec(Vec<[u8; 32]>);
+
+impl ZeroizingSeedVec {
+    fn as_slice(&self) -> &[[u8; 32]] {
+        &self.0
+    }
+}
+
+impl Drop for ZeroizingSeedVec {
+    fn drop(&mut self) {
+        for seed in &mut self.0 {
+            xcr_sdk::wipe_bytes(seed);
+        }
     }
 }
 
@@ -297,18 +316,20 @@ fn reserves_build(o: &Opts) -> Result<(), String> {
         return Err("--label NAME (your exchange or shop's name) is required".into());
     }
     let csv = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut zeroizing_seeds = Vec::new();
+    let mut raw_seeds = ZeroizingSeedVec(Vec::with_capacity(o.wallet_files.len()));
     for w in &o.wallet_files {
-        zeroizing_seeds
-            .push(load_wallet_seed_zeroizing(w).map_err(|e| format!("{}: {e}", w.display()))?);
+        let unlocked = crate::session::unlock_checked_wallet(w)?;
+        raw_seeds.0.push(*unlocked.network_seed());
     }
-    let mut raw_seeds: Vec<[u8; 32]> = zeroizing_seeds.iter().map(|s| *s.as_bytes()).collect();
-    let built_res = build_reserves(&o.label, &csv, &raw_seeds, o.pad, now(), o.resolved_node());
-    for s in &mut raw_seeds {
-        xcr_sdk::wipe_bytes(s);
-    }
-    drop(zeroizing_seeds);
-    let built = built_res?;
+    let built = build_reserves(
+        &o.label,
+        &csv,
+        raw_seeds.as_slice(),
+        o.pad,
+        now(),
+        o.resolved_node(),
+    )?;
+    drop(raw_seeds);
     let out = o
         .out
         .clone()
@@ -445,8 +466,8 @@ fn pay(o: &Opts) -> Result<(), String> {
             let text = fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
             let mut t = parse_travel_rule_file(&text)?;
             if t.originator.account.is_empty() {
-                t.originator.account = xcr_sdk::account_keypair(seed.as_bytes())
-                    .address()
+                t.originator.account = xcr_cli::resolve_active_account_for_seed(seed.as_bytes())
+                    .0
                     .short_hex();
             }
             Some(t)

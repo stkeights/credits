@@ -54,7 +54,6 @@
 //! PIN stops preview bots and casual interception, not someone who has the link and tries all
 //! 10,000.
 
-use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -67,7 +66,7 @@ use xcr_cli::cash_links::{
 use xcr_cli::community::{
     CommunityBook, HeldPaymentView, HeldStatus, held_payment_status, parse_id,
 };
-use xcr_cli::{WalletFile, cli_sidecar_path, load_wallet_seed_zeroizing};
+use xcr_cli::{WalletFile, cli_sidecar_path};
 use xcr_sdk::ZeroizingSeed;
 
 use crate::passphrase_input::{PassphraseInput, ZeroizingBytes, ZeroizingString};
@@ -257,27 +256,31 @@ impl Opts {
             .wallet_file
             .as_ref()
             .ok_or_else(|| "no wallet".to_owned())?;
-        load_wallet_seed_zeroizing(wallet)
-            .map_err(|e| format!("couldn't open {}: {e}", self.wallet.display()))
+        let unlocked = crate::session::unlock_checked_wallet(wallet)?;
+        Ok(ZeroizingSeed::new(*unlocked.network_seed()))
     }
 
     fn book_path(&self) -> PathBuf {
         cli_sidecar_path(&self.wallet, CASH_LINK_BOOK_EXT)
     }
 
-    /// The link given with `--link`, inline or as the contents of the file it names.
+    /// The link given with `--link`, inline or as the contents of the owner-only file it names.
     fn link(&self) -> Result<xcr_sdk::CashLink, String> {
         let v = self.link.trim();
         if v.is_empty() {
             return Err("--link LINK (https://…/claim#k=… or xcrcash1_…) is required".into());
         }
         let p = Path::new(v);
-        let text = if p.is_file() {
-            fs::read_to_string(p).map_err(|e| format!("couldn't read {}: {e}", p.display()))?
+        if p.is_file() {
+            let raw = xcr_secrets::read_owner_only_file(p)
+                .map_err(|e| format!("couldn't read {}: {e}", p.display()))?;
+            let text = ZeroizingBytes::from_vec(raw)
+                .into_zeroizing_string()
+                .map_err(|e| format!("couldn't read {}: {e}", p.display()))?;
+            read_cash_link(text.as_str()).map_err(|e| e.to_string())
         } else {
-            v.to_owned()
-        };
-        read_cash_link(&text).map_err(|e| e.to_string())
+            read_cash_link(v).map_err(|e| e.to_string())
+        }
     }
 }
 
@@ -422,7 +425,7 @@ fn claim(o: &Opts) -> Result<(), String> {
 
 /// The cash links this wallet made, newest first, with where each stands.
 fn views(o: &Opts, seed: &[u8; 32]) -> Vec<HeldPaymentView> {
-    let me = xcr_sdk::account_keypair(seed).address();
+    let (me, _, _) = xcr_cli::resolve_active_account_for_seed(seed);
     let node = o.resolved_node();
     let mut views: Vec<_> = CommunityBook::load(&o.book_path(), seed)
         .held

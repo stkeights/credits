@@ -41,16 +41,23 @@
 //!    ([`crate::cold_sign::ColdTransferRequest`]).
 //! 3. Each member checks who it pays and signs it on their own device with
 //!    [`multisig_sign_cold_request`] (or [`multisig_sign_cold_transfer`] for the bare transfer),
-//!    producing a share (`xcrshare1_`), a full hybrid signature of about 5.4 KB.
+//!    producing a share (`xcrmsigshare1_`), a full agile PQ signature of about 5.4 KB (distinct
+//!    from `xcrshare1_` Shamir guardian shares, `16 H-13`).
 //! 4. Anyone holding `k` shares runs [`multisig_combine_cold_transfer`] to get the
 //!    `xcrsigned2_` reply, which the watch-only wallet attaches as usual (as QR parts if it
 //!    crosses an air gap: 19 for a 2-of-3 account, see [`crate::cold_sign`]).
 //!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[INTEROP-FROZEN]`: [`MultisigShare`] and [`MULTISIG_SHARE_PREFIX`] (`"xcrmsigshare1_"`)
+//!   delegate directly to `xcr-protocol` (`xcr_contracts::keys`).
+//!
 //! No member ever holds the others' secrets, and there is no dealer. Every member signature is a
-//! full hybrid signature; a Schnorr-only key can't be a member, sign a share or be read from one.
+//! full agile PQ signature; a Schnorr-only key can't be a member, sign a share or be read from one.
 
 use xcr_crypto::{MultisigPolicy, Signature};
-use xcr_primitives::{ChainDomain, Hash32};
+use xcr_primitives::ChainDomain;
+
+pub use xcr_contracts::keys::{MULTISIG_SHARE_PREFIX, MultisigShare};
 
 use crate::cold_sign::{
     ColdReview, ColdSignError, ColdSignRequest, SignedColdTransfer, UnsignedColdTransfer,
@@ -71,41 +78,6 @@ pub fn policy_from_uri(uri: &str) -> Option<MultisigPolicy> {
     let raw = hex_decode(uri.trim().strip_prefix(POLICY_PREFIX)?)?;
     let (policy, used) = MultisigPolicy::from_bytes_prefix(&raw)?;
     (used == raw.len()).then_some(policy)
-}
-
-/// One member's signature over one cold transfer.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MultisigShare {
-    pub tx_id: Hash32,
-    pub member_index: u8,
-    pub signature: Signature,
-}
-
-impl MultisigShare {
-    pub const PREFIX: &'static str = "xcrshare1_";
-
-    /// `xcrshare1_<hex: tx_id (32) ‖ member index (1) ‖ hybrid signature>`.
-    pub fn to_uri(&self) -> String {
-        let sig = self.signature.to_bytes();
-        let mut raw = Vec::with_capacity(33 + sig.len());
-        raw.extend_from_slice(self.tx_id.as_bytes());
-        raw.push(self.member_index);
-        raw.extend_from_slice(&sig);
-        format!("{}{}", Self::PREFIX, hex_encode(&raw))
-    }
-
-    pub fn from_uri(uri: &str) -> Option<Self> {
-        let raw = hex_decode(uri.trim().strip_prefix(Self::PREFIX)?)?;
-        if raw.len() <= 33 || raw.len() > 33 + xcr_crypto::HYBRID_SIGNATURE_WITH_KEY_BYTES {
-            return None;
-        }
-        let signature = Signature::from_bytes(&raw[33..])?;
-        matches!(signature, Signature::Hybrid { .. }).then_some(Self {
-            tx_id: Hash32::from_bytes(raw[..32].try_into().ok()?),
-            member_index: raw[32],
-            signature,
-        })
-    }
 }
 
 /// Signs `unsigned`, for the network `chain`, as one member of `policy`, using that member's wallet master seed.
@@ -133,7 +105,26 @@ pub fn multisig_sign_cold_transfer(
 /// Checks a cold request the way a single-key cold wallet does ([`ColdSignRequest::review`]:
 /// an `xcrunsigned2_` request must pay the recipient it names) and signs its transfer as one
 /// member of `policy`. Returns the review for the member's screen with the share.
+///
+/// Legacy unchecked `xcrunsigned1_` requests are **refused by default** to prevent accidental
+/// blind signing (`16 H-03`). Call [`multisig_sign_cold_request_allow_unchecked`] only after
+/// explicit user confirmation.
 pub fn multisig_sign_cold_request(
+    chain: &ChainDomain,
+    policy: &MultisigPolicy,
+    member_master_seed: &[u8; 32],
+    request: &ColdSignRequest,
+    contacts: Option<&LocalHandleBook>,
+) -> Result<(ColdReview, MultisigShare), &'static str> {
+    if matches!(request, ColdSignRequest::UncheckedTransfer(_)) {
+        return Err(ColdSignError::RecipientMismatch.message());
+    }
+    multisig_sign_cold_request_allow_unchecked(chain, policy, member_master_seed, request, contacts)
+}
+
+/// Explicit opt-in variant of [`multisig_sign_cold_request`] that also allows signing legacy
+/// unchecked `xcrunsigned1_` transfer requests after explicit user confirmation (`16 H-03`).
+pub fn multisig_sign_cold_request_allow_unchecked(
     chain: &ChainDomain,
     policy: &MultisigPolicy,
     member_master_seed: &[u8; 32],
@@ -304,11 +295,15 @@ mod tests {
         assert!(MultisigPolicy::new(2, vec![hybrid[0], classical.public_key()]).is_none());
         assert!(MultisigPolicy::new(1, vec![classical.public_key()]).is_none());
 
-        // A Schnorr-only signature can't be read as a member's share...
+        // A Schnorr-only signature can't be read as a member's share (under either prefix)...
         let schnorr = classical.sign(tx_id.as_bytes());
         let mut raw = tx_id.as_bytes().to_vec();
         raw.push(1);
         raw.extend_from_slice(&schnorr.to_bytes());
+        assert!(
+            MultisigShare::from_uri(&format!("{MULTISIG_SHARE_PREFIX}{}", hex_encode(&raw)))
+                .is_none()
+        );
         assert!(MultisigShare::from_uri(&format!("xcrshare1_{}", hex_encode(&raw))).is_none());
         // ...and one handed straight to the combiner doesn't count towards the threshold.
         let a =
@@ -385,6 +380,59 @@ mod tests {
         assert!(
             multisig_combine_cold_transfer(&crate::TEST_CHAIN, &policy, &unsigned, &[a, b_other])
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn multisig_share_prefix_is_distinct_from_shamir_and_unchecked_v1_is_refused_by_default() {
+        let seeds = [[0xD1; 32], [0xD2; 32]];
+        let members = seeds
+            .iter()
+            .map(|s| account_keypair(s).public_key())
+            .collect();
+        let policy = MultisigPolicy::new(2, members).unwrap();
+        let unsigned = unsigned_from(policy.account_public_key().to_address());
+
+        let share =
+            multisig_sign_cold_transfer(&crate::TEST_CHAIN, &policy, &seeds[0], &unsigned).unwrap();
+        let share_uri = share.to_uri();
+        assert_eq!(MULTISIG_SHARE_PREFIX, "xcrmsigshare1_");
+        assert!(share_uri.starts_with(MULTISIG_SHARE_PREFIX));
+        assert!(!share_uri.starts_with(crate::shamir::SHAMIR_URI_PREFIX));
+        // Shamir parser refuses multisig shares, and multisig parser refuses Shamir shares (`16 H-13`).
+        assert!(crate::shamir::ShamirShare::from_uri(&share_uri).is_err());
+        let shamir = crate::shamir::split_secret_shamir(&[0x44; 32], 2, 3, &[0x55; 32]).unwrap();
+        assert!(MultisigShare::from_uri(&shamir[0].to_uri()).is_none());
+
+        // Unchecked `xcrunsigned1_` cold request is refused by default (`16 H-03`), and only
+        // succeeds via explicit opt-in `multisig_sign_cold_request_allow_unchecked`.
+        let unchecked = ColdSignRequest::UncheckedTransfer(unsigned.clone());
+        assert!(
+            multisig_sign_cold_request(&crate::TEST_CHAIN, &policy, &seeds[0], &unchecked, None)
+                .is_err()
+        );
+        let (review, opt_in_share) = multisig_sign_cold_request_allow_unchecked(
+            &crate::TEST_CHAIN,
+            &policy,
+            &seeds[0],
+            &unchecked,
+            None,
+        )
+        .unwrap();
+        assert!(!review.recipient_checked());
+        assert_eq!(opt_in_share.tx_id, share.tx_id);
+        assert_eq!(opt_in_share.member_index, share.member_index);
+        assert!(opt_in_share.to_uri().starts_with(MULTISIG_SHARE_PREFIX));
+        let share_b =
+            multisig_sign_cold_transfer(&crate::TEST_CHAIN, &policy, &seeds[1], &unsigned).unwrap();
+        assert!(
+            multisig_combine_cold_transfer(
+                &crate::TEST_CHAIN,
+                &policy,
+                &unsigned,
+                &[opt_in_share, share_b],
+            )
+            .is_ok()
         );
     }
 }

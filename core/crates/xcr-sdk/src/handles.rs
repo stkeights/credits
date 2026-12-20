@@ -45,12 +45,13 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use xcr_crypto::StealthMetaAddress;
 
 use crate::http_client::{
-    is_literal_loopback_host, reject_private_ip, resolve_socket_addrs_timeout,
+    is_literal_loopback_host, read_http_response_bounded, reject_private_ip,
+    resolve_socket_addrs_timeout,
 };
 use crate::payment_uri::url_encode;
 
@@ -239,9 +240,9 @@ pub fn resolve_remote_handle_for_network(
                 ));
             }
         }
+        let deadline = Instant::now() + timeout;
         let sock_addr = addrs[0];
         let mut stream = TcpStream::connect_timeout(&sock_addr, timeout)?;
-        stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;
 
         let req = format!(
@@ -251,21 +252,9 @@ pub fn resolve_remote_handle_for_network(
         stream.write_all(req.as_bytes())?;
         stream.flush()?;
 
-        let mut raw = Vec::with_capacity(2048);
-        stream
-            .take((MAX_HANDLE_RESPONSE_BYTES + 1) as u64)
-            .read_to_end(&mut raw)?;
-        if raw.len() > MAX_HANDLE_RESPONSE_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "HTTP handle response exceeded 16 KiB limit",
-            ));
-        }
-        let text = String::from_utf8_lossy(&raw);
-        let (_, b) = text.split_once("\r\n\r\n").ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "malformed HTTP handle response")
-        })?;
-        b.to_owned()
+        let (_, body_bytes) =
+            read_http_response_bounded(&mut stream, deadline, MAX_HANDLE_RESPONSE_BYTES)?;
+        String::from_utf8_lossy(&body_bytes).into_owned()
     } else {
         if port == Some(80) {
             return Err(io::Error::new(

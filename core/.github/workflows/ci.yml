@@ -60,19 +60,18 @@ jobs:
           fi
           echo "Every commit in $range has a human author."
 
-      - name: Configure private xcr-org git authentication
+      - name: Checkout the rules (pinned revision)
         shell: bash
         env:
           ORG_TOKEN: ${{ secrets.XCR_ORG_CHECKOUT_TOKEN }}
         run: |
-          if [ -n "$ORG_TOKEN" ]; then
-            git config --global "url.https://x-access-token:${ORG_TOKEN}@github.com/xcr-org/.insteadOf" "https://github.com/xcr-org/"
-          fi
-
-      - name: Checkout the rules (pinned revision)
-        shell: bash
-        run: |
           set -eu
+          if [ -n "${ORG_TOKEN:-}" ]; then
+            auth_b64="$(printf 'x-access-token:%s' "$ORG_TOKEN" | base64 | tr -d '\r\n')"
+            export GIT_CONFIG_COUNT=1
+            export GIT_CONFIG_KEY_0="http.https://github.com/xcr-org/.extraheader"
+            export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth_b64}"
+          fi
           rev="$(sed -e 's/#.*//' -e 's/[[:space:]]//g' contrib/repro/xcr-immutable.rev | grep -v '^$' | head -n 1)"
           if [[ "$rev" =~ ^[0-9a-f]{40}$ ]]; then
             git init ../xcr-immutable
@@ -93,8 +92,16 @@ jobs:
 
       - name: Checkout the document library
         shell: bash
+        env:
+          ORG_TOKEN: ${{ secrets.XCR_ORG_CHECKOUT_TOKEN }}
         run: |
           set -eu
+          if [ -n "${ORG_TOKEN:-}" ]; then
+            auth_b64="$(printf 'x-access-token:%s' "$ORG_TOKEN" | base64 | tr -d '\r\n')"
+            export GIT_CONFIG_COUNT=1
+            export GIT_CONFIG_KEY_0="http.https://github.com/xcr-org/.extraheader"
+            export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth_b64}"
+          fi
           if [ ! -f ../.github/docs/CLAIMS.md ]; then
             git clone --depth 1 https://github.com/xcr-org/.github.git ../.github
           fi
@@ -107,22 +114,36 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      - name: Fetch locked Cargo dependencies (ephemeral auth)
+        shell: bash
+        env:
+          ORG_TOKEN: ${{ secrets.XCR_ORG_CHECKOUT_TOKEN }}
+        run: |
+          set -eu
+          if [ -n "${ORG_TOKEN:-}" ]; then
+            auth_b64="$(printf 'x-access-token:%s' "$ORG_TOKEN" | base64 | tr -d '\r\n')"
+            export GIT_CONFIG_COUNT=1
+            export GIT_CONFIG_KEY_0="http.https://github.com/xcr-org/.extraheader"
+            export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth_b64}"
+          fi
+          cargo fetch --locked
+
       - name: Verify formatting (rustfmt)
         run: cargo fmt --all -- --check
 
       - name: Verify zero Clippy warnings in xcr-immutable
-        run: cargo clippy --manifest-path ../xcr-immutable/Cargo.toml --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --offline --manifest-path ../xcr-immutable/Cargo.toml --workspace --all-targets -- -D warnings
 
       - name: Run xcr-immutable unit and consensus test suite
-        run: cargo test --manifest-path ../xcr-immutable/Cargo.toml --workspace
+        run: cargo test --locked --offline --manifest-path ../xcr-immutable/Cargo.toml --workspace
 
       - name: Verify zero Clippy warnings (#![forbid(unsafe_code)])
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --offline --workspace --all-targets -- -D warnings
 
       # The network and attack tests (crates/xcr-testnet) start networks of real nodes and
       # take minutes, so they run in the network-tests job below, on merges to main.
       - name: Run full unit, Byzantine fuzz, and multi-process P2P test suite
-        run: cargo test --workspace --exclude xcr-testnet
+        run: cargo test --locked --offline --workspace --exclude xcr-testnet
         env:
           # GitHub's Ubuntu runners have IPv6 loopback, so the IPv6 tests must run there, not
           # skip (CLAIM-SAFE-07). Other hosts may lack it and skip them.
@@ -135,7 +156,7 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         shell: bash
         run: |
-          if ! cargo test -p xcr-node -p xcr-release --lib -- --ignored --exact \
+          if ! cargo test --locked --offline -p xcr-node -p xcr-release --lib -- --ignored --exact \
               btc_genesis::tests::mainnet_bitcoin_genesis_checkpoint_is_pinned \
               release_authority::tests::official_release_authority_is_pinned; then
             echo "::warning title=Not ready for Mainnet::The Bitcoin genesis checkpoint or the release authority key is not pinned yet. A Mainnet release cannot be published until both are (docs/RELEASE_AND_OPERATIONS.md)."
@@ -147,12 +168,12 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         shell: bash
         run: |
-          cargo run -q -p xcr-claims -- report --require-launch > launch-readiness.md || \
+          cargo run --locked --offline -q -p xcr-claims -- report --require-launch > launch-readiness.md || \
             echo "::warning title=Not ready for Mainnet::Some claims required for launch are not active yet (docs/CLAIMS.md)."
           cat launch-readiness.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Run release-optimized build & smoke simulation
-        run: cargo run --release -p xcr-node --example genesis_simulation
+        run: cargo run --locked --offline --release -p xcr-node --example genesis_simulation
 
   # Testing layers 3 and 4 (docs/TESTING.md): scenarios and attack tests on a private network
   # of real node processes (crates/xcr-testnet). Run on every merge to main; the long ones
@@ -167,19 +188,18 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Configure private xcr-org git authentication
+      - name: Checkout the rules (pinned revision)
         shell: bash
         env:
           ORG_TOKEN: ${{ secrets.XCR_ORG_CHECKOUT_TOKEN }}
         run: |
-          if [ -n "$ORG_TOKEN" ]; then
-            git config --global "url.https://x-access-token:${ORG_TOKEN}@github.com/xcr-org/.insteadOf" "https://github.com/xcr-org/"
-          fi
-
-      - name: Checkout the rules (pinned revision)
-        shell: bash
-        run: |
           set -eu
+          if [ -n "${ORG_TOKEN:-}" ]; then
+            auth_b64="$(printf 'x-access-token:%s' "$ORG_TOKEN" | base64 | tr -d '\r\n')"
+            export GIT_CONFIG_COUNT=1
+            export GIT_CONFIG_KEY_0="http.https://github.com/xcr-org/.extraheader"
+            export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth_b64}"
+          fi
           rev="$(sed -e 's/#.*//' -e 's/[[:space:]]//g' contrib/repro/xcr-immutable.rev | grep -v '^$' | head -n 1)"
           if [[ "$rev" =~ ^[0-9a-f]{40}$ ]]; then
             git init ../xcr-immutable
@@ -204,11 +224,25 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      - name: Fetch locked Cargo dependencies (ephemeral auth)
+        shell: bash
+        env:
+          ORG_TOKEN: ${{ secrets.XCR_ORG_CHECKOUT_TOKEN }}
+        run: |
+          set -eu
+          if [ -n "${ORG_TOKEN:-}" ]; then
+            auth_b64="$(printf 'x-access-token:%s' "$ORG_TOKEN" | base64 | tr -d '\r\n')"
+            export GIT_CONFIG_COUNT=1
+            export GIT_CONFIG_KEY_0="http.https://github.com/xcr-org/.extraheader"
+            export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth_b64}"
+          fi
+          cargo fetch --locked
+
       - name: Build the node the tests start
-        run: cargo build -p xcr-testnet --bin xcr-testnet-node
+        run: cargo build --locked --offline -p xcr-testnet --bin xcr-testnet-node
 
       - name: Network scenarios and attack tests
-        run: cargo test -p xcr-testnet
+        run: cargo test --locked --offline -p xcr-testnet
 
   # Statistical constant-time tests (docs/TESTING.md, "Constant-time and differential tests"):
   # dudect-style fixed-versus-random timing of the secret-handling code in xcr-crypto
@@ -225,19 +259,18 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Configure private xcr-org git authentication
+      - name: Checkout the rules (pinned revision)
         shell: bash
         env:
           ORG_TOKEN: ${{ secrets.XCR_ORG_CHECKOUT_TOKEN }}
         run: |
-          if [ -n "$ORG_TOKEN" ]; then
-            git config --global "url.https://x-access-token:${ORG_TOKEN}@github.com/xcr-org/.insteadOf" "https://github.com/xcr-org/"
-          fi
-
-      - name: Checkout the rules (pinned revision)
-        shell: bash
-        run: |
           set -eu
+          if [ -n "${ORG_TOKEN:-}" ]; then
+            auth_b64="$(printf 'x-access-token:%s' "$ORG_TOKEN" | base64 | tr -d '\r\n')"
+            export GIT_CONFIG_COUNT=1
+            export GIT_CONFIG_KEY_0="http.https://github.com/xcr-org/.extraheader"
+            export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth_b64}"
+          fi
           rev="$(sed -e 's/#.*//' -e 's/[[:space:]]//g' contrib/repro/xcr-immutable.rev | grep -v '^$' | head -n 1)"
           if [[ "$rev" =~ ^[0-9a-f]{40}$ ]]; then
             git init ../xcr-immutable
@@ -262,8 +295,22 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      - name: Fetch locked Cargo dependencies (ephemeral auth)
+        shell: bash
+        env:
+          ORG_TOKEN: ${{ secrets.XCR_ORG_CHECKOUT_TOKEN }}
+        run: |
+          set -eu
+          if [ -n "${ORG_TOKEN:-}" ]; then
+            auth_b64="$(printf 'x-access-token:%s' "$ORG_TOKEN" | base64 | tr -d '\r\n')"
+            export GIT_CONFIG_COUNT=1
+            export GIT_CONFIG_KEY_0="http.https://github.com/xcr-org/.extraheader"
+            export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth_b64}"
+          fi
+          cargo fetch --locked
+
       - name: Timing of secret-dependent operations
-        run: cargo run --release -p xcr-bench-fuzz --bin ct_timing -- --samples 50000 --threshold 10
+        run: cargo run --locked --offline --release -p xcr-bench-fuzz --bin ct_timing -- --samples 50000 --threshold 10
 
   # Differential tests (docs/TESTING.md): xcr-crypto against independent implementations
   # (RustCrypto ml-kem, ml-dsa, sha2, sha3, blake2, chacha20poly1305, argon2; dalek) on random
@@ -279,19 +326,18 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Configure private xcr-org git authentication
+      - name: Checkout the rules (pinned revision)
         shell: bash
         env:
           ORG_TOKEN: ${{ secrets.XCR_ORG_CHECKOUT_TOKEN }}
         run: |
-          if [ -n "$ORG_TOKEN" ]; then
-            git config --global "url.https://x-access-token:${ORG_TOKEN}@github.com/xcr-org/.insteadOf" "https://github.com/xcr-org/"
-          fi
-
-      - name: Checkout the rules (pinned revision)
-        shell: bash
-        run: |
           set -eu
+          if [ -n "${ORG_TOKEN:-}" ]; then
+            auth_b64="$(printf 'x-access-token:%s' "$ORG_TOKEN" | base64 | tr -d '\r\n')"
+            export GIT_CONFIG_COUNT=1
+            export GIT_CONFIG_KEY_0="http.https://github.com/xcr-org/.extraheader"
+            export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth_b64}"
+          fi
           rev="$(sed -e 's/#.*//' -e 's/[[:space:]]//g' contrib/repro/xcr-immutable.rev | grep -v '^$' | head -n 1)"
           if [[ "$rev" =~ ^[0-9a-f]{40}$ ]]; then
             git init ../xcr-immutable
@@ -318,8 +364,22 @@ jobs:
         with:
           workspaces: tools/differential
 
+      - name: Fetch locked differential dependencies (ephemeral auth)
+        shell: bash
+        env:
+          ORG_TOKEN: ${{ secrets.XCR_ORG_CHECKOUT_TOKEN }}
+        run: |
+          set -eu
+          if [ -n "${ORG_TOKEN:-}" ]; then
+            auth_b64="$(printf 'x-access-token:%s' "$ORG_TOKEN" | base64 | tr -d '\r\n')"
+            export GIT_CONFIG_COUNT=1
+            export GIT_CONFIG_KEY_0="http.https://github.com/xcr-org/.extraheader"
+            export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth_b64}"
+          fi
+          cargo fetch --locked --manifest-path tools/differential/Cargo.toml
+
       - name: xcr-crypto agrees with the reference implementations
-        run: cargo run --release --locked --manifest-path tools/differential/Cargo.toml -- 300
+        run: cargo run --release --locked --offline --manifest-path tools/differential/Cargo.toml -- 300
 
   # xcr-core takes no crates from outside the workspace. cargo-deny (rules in deny.toml) fails
   # the build if one comes in from a registry or a git repository, and checks every crate's
@@ -331,14 +391,19 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
-      - name: Configure private xcr-org git authentication
+      - name: Fetch locked Cargo dependencies (ephemeral auth)
         shell: bash
         env:
           ORG_TOKEN: ${{ secrets.XCR_ORG_CHECKOUT_TOKEN }}
         run: |
-          if [ -n "$ORG_TOKEN" ]; then
-            git config --global "url.https://x-access-token:${ORG_TOKEN}@github.com/xcr-org/.insteadOf" "https://github.com/xcr-org/"
+          set -eu
+          if [ -n "${ORG_TOKEN:-}" ]; then
+            auth_b64="$(printf 'x-access-token:%s' "$ORG_TOKEN" | base64 | tr -d '\r\n')"
+            export GIT_CONFIG_COUNT=1
+            export GIT_CONFIG_KEY_0="http.https://github.com/xcr-org/.extraheader"
+            export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth_b64}"
           fi
+          cargo fetch --locked
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check advisories bans licenses sources
@@ -362,19 +427,18 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Configure private xcr-org git authentication
+      - name: Checkout the rules (pinned revision)
         shell: bash
         env:
           ORG_TOKEN: ${{ secrets.XCR_ORG_CHECKOUT_TOKEN }}
         run: |
-          if [ -n "$ORG_TOKEN" ]; then
-            git config --global "url.https://x-access-token:${ORG_TOKEN}@github.com/xcr-org/.insteadOf" "https://github.com/xcr-org/"
-          fi
-
-      - name: Checkout the rules (pinned revision)
-        shell: bash
-        run: |
           set -eu
+          if [ -n "${ORG_TOKEN:-}" ]; then
+            auth_b64="$(printf 'x-access-token:%s' "$ORG_TOKEN" | base64 | tr -d '\r\n')"
+            export GIT_CONFIG_COUNT=1
+            export GIT_CONFIG_KEY_0="http.https://github.com/xcr-org/.extraheader"
+            export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth_b64}"
+          fi
           rev="$(sed -e 's/#.*//' -e 's/[[:space:]]//g' contrib/repro/xcr-immutable.rev | grep -v '^$' | head -n 1)"
           if [[ "$rev" =~ ^[0-9a-f]{40}$ ]]; then
             git init ../xcr-immutable
@@ -399,9 +463,23 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      - name: Fetch locked Cargo dependencies (ephemeral auth)
+        shell: bash
+        env:
+          ORG_TOKEN: ${{ secrets.XCR_ORG_CHECKOUT_TOKEN }}
+        run: |
+          set -eu
+          if [ -n "${ORG_TOKEN:-}" ]; then
+            auth_b64="$(printf 'x-access-token:%s' "$ORG_TOKEN" | base64 | tr -d '\r\n')"
+            export GIT_CONFIG_COUNT=1
+            export GIT_CONFIG_KEY_0="http.https://github.com/xcr-org/.extraheader"
+            export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth_b64}"
+          fi
+          cargo fetch --locked
+
       - name: Build CLI, verifier, and test node archive like a release
         run: |
-          cargo build -p xcr-testnet -p xcr-cli -p xcr-release
+          cargo build --locked --offline -p xcr-testnet -p xcr-cli -p xcr-release
           mkdir -p ../release ../stage-node
           install -m 0755 target/debug/xcr-testnet-node ../stage-node/xcr-console
           install -m 0644 LICENSE ../stage-node/LICENSE

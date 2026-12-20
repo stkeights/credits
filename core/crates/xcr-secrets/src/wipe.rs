@@ -44,6 +44,13 @@
 //! that `xcr-crypto`'s own key types wipe the same way and this crate needs no `unsafe` for it.
 
 pub use xcr_csprng::{
-    wipe_bytes, wipe_bytes as zeroize_bytes, wipe_slice, wipe_slice as zeroize_slice, wipe_vec,
-    wipe_vec as zeroize_vec,
+    Zeroize, Zeroizing, wipe_bytes, wipe_bytes as zeroize_bytes, wipe_slice,
+    wipe_slice as zeroize_slice, wipe_vec, wipe_vec as zeroize_vec,
 };
+
+/// Overwrites every byte of `text` (including spare capacity) with volatile zeros and resets its
+/// length to `0`, preserving the wiped allocation without reallocating.
+#[inline]
+pub fn wipe_string(text: &mut String) {
+    text.zeroize();
+}

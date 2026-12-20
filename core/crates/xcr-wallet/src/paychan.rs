@@ -40,16 +40,20 @@ use std::net::SocketAddr;
 
 use crate::node_rpc::rpc_call;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, PayChanWireRecord};
-use xcr_primitives::{Amount, Hash32};
-use xcr_sdk::{
-    ChannelCloseProof, PayChanVoucher, SubBitPayChanVoucher, sign_paychan_open,
-    sign_paychan_reclaim,
+use xcr_primitives::{Amount, Hash32, MIN_BASE_FEE_BITS};
+use xcr_sdk::paychan::{
+    ChannelCloseProof, PayChanVoucher, SubBitPayChanVoucher, paychan_open_signing_digest,
+    paychan_reclaim_digest, paychan_subbit_tick_digest, paychan_tick_digest,
 };
 
-use crate::helpers::decode_hex32_cli;
+use crate::handles::handle_pins_anchor_for_role;
+use crate::helpers::{
+    HYBRID_CONTRACT_OP_FEE_BITS, active_account_for_role, build_weight_fee_request,
+    decode_hex32_cli,
+};
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
-use crate::transfers::cli_resolve_account_address;
-use crate::wallet_file::load_wallet_seed;
+use crate::transfers::cli_resolve_account_address_for_wallet;
+use crate::wallet_file::load_wallet_seed_with_role_zeroizing;
 
 pub fn cli_paychan_open(
     wallet_path: &WalletFile,
@@ -59,38 +63,46 @@ pub fn cli_paychan_open(
     salt: [u8; 16],
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let seed = load_wallet_seed(wallet_path)?;
-    let payee = cli_resolve_account_address(payee_str, node_addr)?;
+    let (seed_z, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let pin_anchor = handle_pins_anchor_for_role(wallet_path.path(), role);
+    let payee =
+        cli_resolve_account_address_for_wallet(Some(pin_anchor.as_path()), payee_str, node_addr)?;
     crate::recipient_shield::gate(
-        &seed,
+        seed_z.as_bytes(),
         &crate::recipient_shield::ShieldTo::both(payee_str, payee),
         deposit,
     )?;
-    let fee = Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS);
-    let (payer, payer_pubkey, channel_id, signature_bytes) = sign_paychan_open(
-        &crate::cli_chain(),
-        &seed,
-        &payee,
-        deposit,
-        fee,
-        expiry_unix,
-        salt,
-    );
-    rpc_call(
-        node_addr,
-        &NodeRpcRequest::OpenPayChannel {
-            channel_id,
-            payer,
-            payer_pubkey,
-            payee,
-            deposit,
-            fee,
-            expiry_unix,
-            salt,
-            signature_bytes,
+    let (payer, mut kp) = active_account_for_role(wallet_path.path(), seed_z.as_bytes(), role);
+    let payer_pubkey = kp.public_key();
+    let chain = crate::cli_chain();
+    let (req, _) = build_weight_fee_request(
+        MIN_BASE_FEE_BITS,
+        Amount::from_bits(HYBRID_CONTRACT_OP_FEE_BITS),
+        |fee| {
+            let channel_id = paychan_open_signing_digest(
+                &chain,
+                &payer,
+                &payee,
+                deposit,
+                fee,
+                expiry_unix,
+                &salt,
+            );
+            let signature_bytes = xcr_sdk::sign_self_contained(&mut kp, channel_id.as_bytes());
+            Ok::<_, io::Error>(NodeRpcRequest::OpenPayChannel {
+                channel_id,
+                payer,
+                payer_pubkey,
+                payee,
+                deposit,
+                fee,
+                expiry_unix,
+                salt,
+                signature_bytes,
+            })
         },
-        DEFAULT_RPC_TIMEOUT,
-    )
+    )?;
+    rpc_call(node_addr, &req, DEFAULT_RPC_TIMEOUT)
 }
 
 pub fn cli_paychan_tick_offline(
@@ -98,17 +110,22 @@ pub fn cli_paychan_tick_offline(
     channel_hex: &str,
     cumulative_amount: Amount,
 ) -> io::Result<String> {
-    let seed = load_wallet_seed(wallet_path)?;
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
     let channel_id = Hash32::from_bytes(decode_hex32_cli(channel_hex).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             "channel-id must be 64 hex chars",
         )
     })?);
-    Ok(
-        PayChanVoucher::sign_tick(&crate::cli_chain(), &seed, channel_id, cumulative_amount)
-            .to_uri(),
-    )
+    let (_, mut kp) = active_account_for_role(wallet_path.path(), seed.as_bytes(), role);
+    let msg = paychan_tick_digest(&crate::cli_chain(), &channel_id, cumulative_amount);
+    let signature_bytes = xcr_sdk::sign_self_contained(&mut kp, msg.as_bytes());
+    Ok(PayChanVoucher {
+        channel_id,
+        cumulative_amount,
+        signature_bytes,
+    }
+    .to_uri())
 }
 
 /// Signs a sub-bit streaming voucher (`xcrchanp1_…`) for `cumulative_pico_xcr` in all over the
@@ -118,19 +135,21 @@ pub fn cli_paychan_tick_subbit_offline(
     channel_hex: &str,
     cumulative_pico_xcr: u128,
 ) -> io::Result<String> {
-    let seed = load_wallet_seed(wallet_path)?;
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
     let channel_id = Hash32::from_bytes(decode_hex32_cli(channel_hex).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             "channel-id must be 64 hex chars",
         )
     })?);
-    Ok(SubBitPayChanVoucher::sign_subbit_tick(
-        &crate::cli_chain(),
-        &seed,
+    let (_, mut kp) = active_account_for_role(wallet_path.path(), seed.as_bytes(), role);
+    let msg = paychan_subbit_tick_digest(&crate::cli_chain(), &channel_id, cumulative_pico_xcr);
+    let signature = xcr_sdk::sign_self_contained(&mut kp, msg.as_bytes());
+    Ok(SubBitPayChanVoucher {
         channel_id,
         cumulative_pico_xcr,
-    )
+        signature,
+    }
     .to_uri())
 }
 
@@ -141,14 +160,16 @@ pub fn cli_paychan_reclaim(
     channel_id_hex: &str,
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let seed = load_wallet_seed(wallet_path)?;
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
     let channel_id = Hash32::from_bytes(decode_hex32_cli(channel_id_hex).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             "channel id must be 64 hex chars",
         )
     })?);
-    let signature_bytes = sign_paychan_reclaim(&crate::cli_chain(), &seed, &channel_id);
+    let (_, mut kp) = active_account_for_role(wallet_path.path(), seed.as_bytes(), role);
+    let digest = paychan_reclaim_digest(&crate::cli_chain(), &channel_id);
+    let signature_bytes = xcr_sdk::sign_self_contained(&mut kp, digest.as_bytes());
     rpc_call(
         node_addr,
         &NodeRpcRequest::ReclaimPayChannel {

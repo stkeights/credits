@@ -246,12 +246,19 @@ impl World {
                 .collect();
             assert_eq!(now, live, "{what}");
         };
+        let reopen_swap = self.path.with_extension("reopen_swap.wal");
+        self.l = PersistentLedger::open(&reopen_swap).unwrap();
         self.l = PersistentLedger::open(&self.path).unwrap();
+        let _ = std::fs::remove_file(&reopen_swap);
+        let _ = std::fs::remove_file(xcr_wal_store::wal_lock_path(&reopen_swap));
         same(&self.l, "after replaying the log");
         self.check();
         self.l.compact_checkpoint().unwrap();
         same(&self.l, "after compaction");
+        self.l = PersistentLedger::open(&reopen_swap).unwrap();
         self.l = PersistentLedger::open(&self.path).unwrap();
+        let _ = std::fs::remove_file(&reopen_swap);
+        let _ = std::fs::remove_file(xcr_wal_store::wal_lock_path(&reopen_swap));
         same(&self.l, "after replaying the compacted log");
         self.check();
     }
@@ -605,17 +612,32 @@ fn crossing_the_threshold_refunds_the_unreleased_part_pro_rata_and_stops_release
 fn a_veto_cancels_a_tranche_that_was_due_but_not_yet_released() {
     let mut w = World::new("due");
     let id = w.create(xcr(40), 1);
-    let batch = w.archive(&BEN);
     w.ok(&join_req(&ALICE, &id, xcr(10), 1), T0 + 10);
     w.ok(&join_req(&BOB, &id, xcr(30), 1), T0 + 10);
-    // Two tranches are due and unreleased (no seal ran yet). The veto cancels them with the
-    // third: what counts is what was released, and that is nothing.
+    // `08 HIGH-08`: a newly funded milestone pledge cannot be vetoed before its first tranche
+    // settles (prevents zero-risk single-seal flash-join-and-veto).
+    w.refused(
+        &veto_req(&BOB, &id, false, 99),
+        T0 + 10,
+        "cannot be vetoed until its first tranche settles",
+    );
+    // Tranche 1 (25% = 10 XCR) settles at T0 + 10.
+    assert_eq!(w.settle(T0 + 10), 1);
+    assert_eq!(w.balance(&BEN), xcr(10).bits());
+
+    // Now archive BEN before SECOND; at SECOND + 1 tranche 2 is due and unreleased (no seal ran
+    // yet). Bob's veto cancels both the due-but-unreleased tranche 2 and tranche 3, refunding the
+    // unreleased 30 XCR pro rata (7.5 XCR to Alice, 22.5 XCR to Bob).
+    let batch = w.archive(&BEN);
     w.ok(&veto_req(&BOB, &id, false, 1), SECOND + 1);
     w.revive(&BEN, &batch);
     assert_eq!(w.settle(SECOND + 1), 1);
-    assert_eq!(w.balance(&BEN), 0);
-    assert_eq!(w.balance(&ALICE), xcr(100).bits() - FEE);
-    assert_eq!(w.balance(&BOB), xcr(100).bits() - 2 * FEE);
+    assert_eq!(w.balance(&BEN), xcr(10).bits());
+    assert_eq!(w.balance(&ALICE), xcr(90).bits() + xcr(15).bits() / 2 - FEE);
+    assert_eq!(
+        w.balance(&BOB),
+        xcr(70).bits() + xcr(45).bits() / 2 - 2 * FEE
+    );
     assert_eq!(w.locked(), 0);
     w.done();
 }

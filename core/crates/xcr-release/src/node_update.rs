@@ -494,15 +494,59 @@ mod tests {
         let parsed_rot = ReleasePolicyRotation::from_text(&rot.to_text()).unwrap();
         assert_eq!(parsed_rot, rot);
 
-        // Survives Year-1,000 restart via `from_stored_text_at_epoch`!
+        // Pre-sunset restart reloads cleanly from checkpointed text.
         let mut chain = ReleaseAuthorityChain::new(authority);
-        assert_eq!(chain.extend(parsed_rot, 100), Ok(true));
+        assert_eq!(chain.extend(parsed_rot.clone(), 100), Ok(true));
+        let pre_sunset_reloaded = ReleaseAuthorityChain::from_stored_text_at_epoch(
+            authority,
+            &chain.to_checkpointed_text(),
+            xcr_primitives::EpochId(FOUNDER_RELEASE_KEY_SUNSET_EPOCHS - 1),
+        );
+        assert_eq!(pre_sunset_reloaded.head(), chain.head());
+
+        // P-C05: Unanchored Year-1,000 restart MUST fail closed back to `authority` so a
+        // compromised single founder key cannot backdate a rotation after sunset without an
+        // on-chain pre-sunset seal anchor.
         let year_1000 = 525_600_000u64;
-        let reloaded = ReleaseAuthorityChain::from_stored_text_at_epoch(
+        let unanchored_reloaded = ReleaseAuthorityChain::from_stored_text_at_epoch(
             authority,
             &chain.to_checkpointed_text(),
             xcr_primitives::EpochId(year_1000),
         );
-        assert_eq!(reloaded.head(), chain.head());
+        assert_eq!(unanchored_reloaded.head(), &authority);
+
+        // With an on-chain finalized seal committing to the pre-sunset rotation / checkpoint
+        // digest, Year-1,000 restart succeeds cleanly and preserves retired authority history!
+        let chain_domain = xcr_primitives::ChainDomain::new("xcr-mainnet-2027", Hash32([0x55; 32]));
+        let mut anchor_header = xcr_wire_protocol::p2p::SealHeader {
+            epoch: xcr_primitives::EpochId(100),
+            ..Default::default()
+        };
+        assert!(crate::PreSunsetAnchor::append_to_seal_header(
+            &mut anchor_header,
+            &parsed_rot,
+        ));
+        let ck = chain.compact_and_anchor(Hash32([0x44; 32]));
+        assert!(ck.append_to_seal_header(&mut anchor_header));
+        let seal_id = crate::PreSunsetAnchor::seal_header_id(&chain_domain, &anchor_header);
+        assert!(crate::PreSunsetAnchor::header_commits_rotation(
+            &anchor_header,
+            &parsed_rot.signing_digest(),
+        ));
+        assert!(
+            crate::ReleaseAuthorityCheckpoint::header_commits_checkpoint(
+                &anchor_header,
+                &ck.checkpoint_digest(),
+            )
+        );
+        let pruned = ck.pruned_for_seal_anchor(seal_id);
+        let anchored_reloaded = ReleaseAuthorityChain::try_from_trusted_checkpoint_digest(
+            pruned,
+            &authority,
+            &ck.checkpoint_digest(),
+        )
+        .expect("seal-anchored checkpoint must survive Year-1,000 restart");
+        assert_eq!(anchored_reloaded.head(), chain.head());
+        assert!(anchored_reloaded.has_seen_authority(&authority));
     }
 }

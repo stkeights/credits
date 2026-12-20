@@ -113,7 +113,8 @@ pub fn execute_vault_rpc(
         ) else {
             return Ok(None);
         };
-        let (resp, mutated) = crate::contracts::write_outcome(ledger, unsettled_fee_bits, outcome)?;
+        let (resp, mutated) =
+            crate::contracts::commit_outcome_into_wal(ledger, unsettled_fee_bits, outcome)?;
         Ok(Some((resp, mutated, Vec::new())))
     })?;
     if let Some((ref mut resp, mutated, _)) = out {

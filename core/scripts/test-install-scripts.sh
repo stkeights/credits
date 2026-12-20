@@ -126,7 +126,9 @@ unsigned_mainnet_refused() { # what release-dir [NAME=value...]
     pass "before the key is pinned: refused $what"
 }
 unsigned_mainnet_refused "the mainnet channel" "$REL" XCR_CHANNEL=mainnet
+unsigned_mainnet_refused "mixed-case Mainnet channel" "$REL" XCR_CHANNEL=Mainnet
 unsigned_mainnet_refused "a Mainnet tag" "$REL" XCR_VERSION=v1.0.0
+unsigned_mainnet_refused "a spoofed substring testnet tag" "$REL" XCR_VERSION=v1.0.0-not-testnet
 cp -r "$REL" "$WORK/mainnet-newest"
 sed -i 's/^tag=.*/tag=v1.0.0/' "$WORK/mainnet-newest/credits-archives.manifest"
 unsigned_mainnet_refused "a channel whose newest release is a Mainnet tag" "$WORK/mainnet-newest"
@@ -226,14 +228,14 @@ refused "the launch key after keyholders were added" "does not match the authent
 # 4. scripts/pin-release-authority.sh writes the release key into a copy of every file that pins it.
 PIN="$WORK/pin"
 PIN_PROTO="$WORK/pin-protocol"
-mkdir -p "$PIN/crates/xcr-release/src" "$PIN/scripts" "$PIN_PROTO/crates/messages/xcr-wire-protocol/src"
+mkdir -p "$PIN/crates/xcr-release/src" "$PIN/scripts" "$PIN_PROTO/crates/messages/xcr-wire-protocol/src/release_wire"
 cp "$ROOT/crates/xcr-release/src/release_authority.rs" "$PIN/crates/xcr-release/src/"
-PROTO_WIRE="$ROOT/../xcr-protocol/crates/messages/xcr-wire-protocol/src/release_wire.rs"
+PROTO_WIRE="$ROOT/../xcr-protocol/crates/messages/xcr-wire-protocol/src/release_wire/authority.rs"
 if [ ! -f "$PROTO_WIRE" ]; then
-    PROTO_WIRE="$ROOT/../xcr-immutable/crates/messages/xcr-wire-protocol/src/release_wire.rs"
+    PROTO_WIRE="$ROOT/../xcr-immutable/crates/messages/xcr-wire-protocol/src/release_wire/authority.rs"
 fi
-[ -f "$PROTO_WIRE" ] || fail "could not locate release_wire.rs in sibling xcr-protocol / xcr-immutable"
-cp "$PROTO_WIRE" "$PIN_PROTO/crates/messages/xcr-wire-protocol/src/release_wire.rs"
+[ -f "$PROTO_WIRE" ] || fail "could not locate release_wire/authority.rs in sibling xcr-protocol / xcr-immutable"
+cp "$PROTO_WIRE" "$PIN_PROTO/crates/messages/xcr-wire-protocol/src/release_wire/authority.rs"
 cp "$ROOT/scripts/pin-release-authority.sh" "$ROOT/scripts/install.sh" "$ROOT/scripts/install.ps1" \
     "$ROOT/scripts/redeploy-testnet-node.sh" "$PIN/scripts/"
 SINGLE="$(cat "$WORK/member1.wallet.authority")"
@@ -250,8 +252,8 @@ for f in scripts/install.sh scripts/redeploy-testnet-node.sh; do
     grep -qx "RELEASE_CLASSICAL_KEY=\"$CLASSICAL\"" "$PIN/$f" || fail "$f: classical key not pinned"
 done
 grep -qx "\$ReleaseAuthorityKey = \"$POLICY_KEY\"" "$PIN/scripts/install.ps1" || fail "install.ps1: release key not pinned"
-grep -A1 "^pub const OFFICIAL_RELEASE_AUTHORITY_KEY_HEX" "$PIN_PROTO/crates/messages/xcr-wire-protocol/src/release_wire.rs" |
-    grep -q "\"$POLICY_KEY\"" || fail "release_wire.rs: release key not pinned"
+grep -A1 "^pub const OFFICIAL_RELEASE_AUTHORITY_KEY_HEX" "$PIN_PROTO/crates/messages/xcr-wire-protocol/src/release_wire/authority.rs" |
+    grep -q "\"$POLICY_KEY\"" || fail "release_wire/authority.rs: release key not pinned"
 pass "pin-release-authority.sh pins a launch key or a k-of-n policy, and refuses the placeholder"
 
 echo "All install.sh checks passed."

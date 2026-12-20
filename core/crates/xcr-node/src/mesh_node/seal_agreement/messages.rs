@@ -60,7 +60,7 @@ impl NodeState {
         let mut reserve_check = None;
         let mut candidate_body: Option<CandidateSealBody> = None;
         let (pre_verdict, pre_judge_args) = {
-            let Some(state) = self.seal.round.as_ref() else {
+            let Some(state) = self.consensus.seal.round.as_ref() else {
                 return Ok(());
             };
             // `NODE-02`: Never evaluate or bind reserves/pool_book for an unstarted epoch seal window
@@ -73,10 +73,10 @@ impl NodeState {
             } else if let Some(body) = state.bodies.get(&proposal.seal_id) {
                 if !state.engine.is_validator() {
                     (Some(Verdict::Valid), None)
-                } else if !self.contract_ops.missing(&body.ops).is_empty() {
+                } else if !self.settlement.contract_ops.missing(&body.ops).is_empty() {
                     (Some(Verdict::AwaitingOps), None)
                 } else {
-                    let check = check_reserves(&body.reserves, &self.ledger);
+                    let check = check_reserves(&body.reserves, &self.durability.ledger);
                     if check.account_ahead.is_some() {
                         // A payment from a reserved Account became final after the seal was built.
                         (Some(Verdict::Invalid), None)
@@ -96,26 +96,27 @@ impl NodeState {
         } else {
             let (body_reserves, body_time_unix) = pre_judge_args.expect("body checked above");
             let runnable_certified = self.runnable_certified_ops_for_seal(
-                self.active_epoch,
+                self.consensus.active_epoch,
                 &body_reserves,
                 body_time_unix,
             );
-            let Some(state) = self.seal.round.as_ref() else {
+            let Some(state) = self.consensus.seal.round.as_ref() else {
                 return Ok(());
             };
             let Some(body) = state.bodies.get(&proposal.seal_id) else {
                 return Ok(());
             };
             let prev_cert_mtp = self
+                .config
                 .rules
-                .rules_at(self.active_epoch)
+                .rules_at(self.consensus.active_epoch)
                 .median_seal_clock
-                .then_some(self.seal.prev_cert_mtp_unix)
+                .then_some(self.consensus.seal.prev_cert_mtp_unix)
                 .flatten();
             let max_silence = consensus_silence_intervals(
-                self.seal.last_seal_time_unix,
+                self.consensus.seal.last_seal_time_unix,
                 body.time_unix,
-                self.cfg.epoch_interval.as_secs().max(1),
+                self.config.cfg.epoch_interval.as_secs().max(1),
                 proposal.round,
             );
             let locked_payment_accounts: BTreeSet<Address> = body
@@ -134,60 +135,84 @@ impl NodeState {
                 .filter(|&&(s, _)| self.unapplied_stealth_payment_vote(s).is_some())
                 .map(|&(s, _)| s)
                 .collect();
+            let prev_q8 = self.canonical_prev_difficulty_q8();
             let outcome = judge_proposed_seal(
-                &self.rules,
-                self.active_epoch,
-                &self.active_epoch_seed,
-                &self.last_seal_shares,
+                &self.config.rules,
+                self.consensus.active_epoch,
+                &self.consensus.active_epoch_seed,
+                prev_q8,
+                &self.consensus.last_seal_shares,
                 max_silence,
                 body,
                 proposal.valid_round.is_none(),
                 now_unix,
-                self.seal.last_seal_time_unix,
+                self.consensus.seal.last_seal_time_unix,
                 self.seal_time_cap_epoch(),
                 prev_cert_mtp,
-                &self.seal.known_work,
-                &self.share_dag,
-                &self.share_meta,
-                self.unsettled_fee_bits,
-                &self.bft_dag.certified_waves,
+                &self.consensus.seal.known_work,
+                &self.consensus.share_dag,
+                &self.consensus.share_meta,
+                self.settlement.unsettled_fee_bits,
+                &self.consensus.bft_dag.certified_waves,
                 runnable_certified.as_ref(),
-                self.relay_book.bundles_by_root(),
+                self.consensus.relay_book.bundles_by_root(),
                 &locked_payment_accounts,
                 &locked_payment_stealth,
             );
             let judged = outcome.verdict;
+            let relay_commitments = body.verified.dag.edge_relay_commitments();
+            if judged == Verdict::Valid && !relay_commitments.is_empty() {
+                self.consensus
+                    .relay_book
+                    .mark_seal_referenced(&relay_commitments);
+            }
             candidate_body = Some((
                 body.ops.clone(),
                 body.reserves.clone(),
                 body.time_unix,
-                body.verified.dag.edge_relay_commitments(),
+                relay_commitments,
                 outcome,
             ));
             judged
         };
 
-        // `NODE-02`: Execute `judge_proposed_seal_step` AND canonical `SealReserves` verification
-        // BEFORE touching `pool_book.begin_seal` or freezing reserved inputs!
+        // `NODE-02` + `MED-06`: Execute `judge_proposed_seal_step` AND canonical `SealReserves`
+        // verification BEFORE touching `pool_book.begin_seal` or freezing reserved inputs, and
+        // skip freezing if this validator is already locked on a different `seal_id` that will not
+        // unlock for this proposal.
+        let locked_elsewhere = self.consensus.seal.round.as_ref().is_some_and(|state| {
+            state.engine.locked().is_some_and(|(lr, locked_id)| {
+                locked_id != proposal.seal_id && !proposal.valid_round.is_some_and(|vr| vr > lr)
+            })
+        });
         let verdict = match (base_verdict, candidate_body) {
             (Verdict::Valid, Some((ops, reserves, seal_time_unix, _, outcome))) => {
                 if !self.verify_canonical_seal_reserves(&ops, &reserves, seal_time_unix) {
                     Verdict::Invalid
                 } else if let Some(pool_verdict) = self.judge_seal_pool_spends(&reserves, from) {
                     pool_verdict
-                } else if self.rules.rules_at(self.active_epoch).fast_pool_spends
-                    && let Err(e) = self.pool_book.begin_seal(self.active_epoch)
+                } else if self
+                    .config
+                    .rules
+                    .rules_at(self.consensus.active_epoch)
+                    .fast_pool_spends
+                    && let Err(e) = self
+                        .settlement
+                        .pool_book
+                        .begin_seal(self.consensus.active_epoch)
                 {
                     eprintln!("[pool] not accepting seal: could not save seal_began ({e})");
                     Verdict::Invalid
-                } else if let Err(e) = self.freeze_reserved_inputs(
-                    outcome.required_frozen_accounts,
-                    outcome.required_frozen_stealth,
-                ) {
+                } else if !locked_elsewhere
+                    && let Err(e) = self.freeze_reserved_inputs(
+                        outcome.required_frozen_accounts,
+                        outcome.required_frozen_stealth,
+                    )
+                {
                     eprintln!(
                         "[seal] not accepting a seal in epoch {}: the Pockets it reserves could \
                          not be saved ({e})",
-                        self.active_epoch.0
+                        self.consensus.active_epoch.0
                     );
                     Verdict::Invalid
                 } else {
@@ -197,13 +222,13 @@ impl NodeState {
             (Verdict::AwaitingOps, Some((ops, reserves, seal_time_unix, relay_commitments, _))) => {
                 // Live P2P fetch hooks for missing EdgeRelay bundles or missing BFT DAG waves/ops.
                 let _ = self.judge_seal_relay_commitments(
-                    self.active_epoch,
+                    self.consensus.active_epoch,
                     &relay_commitments,
                     &reserves,
                     from,
                 );
                 let _ = self.judge_seal_dag_order(
-                    self.active_epoch,
+                    self.consensus.active_epoch,
                     &ops,
                     &reserves,
                     seal_time_unix,
@@ -220,7 +245,7 @@ impl NodeState {
             (Verdict::Invalid, Some((ops, reserves, seal_time_unix, _, _))) => {
                 // On BFT DAG mismatch/omission, share our certified waves so the next round converges.
                 let _ = self.judge_seal_dag_order(
-                    self.active_epoch,
+                    self.consensus.active_epoch,
                     &ops,
                     &reserves,
                     seal_time_unix,
@@ -234,7 +259,7 @@ impl NodeState {
             verdict,
             Verdict::AwaitingFees | Verdict::AwaitingOps | Verdict::AwaitingReserves
         ) {
-            let Some(state) = self.seal.round.as_mut() else {
+            let Some(state) = self.consensus.seal.round.as_mut() else {
                 return Ok(());
             };
             let ops = match verdict {
@@ -259,7 +284,7 @@ impl NodeState {
             }
             return Ok(());
         }
-        let Some(state) = self.seal.round.as_mut() else {
+        let Some(state) = self.consensus.seal.round.as_mut() else {
             return Ok(());
         };
         let actions = state
@@ -288,20 +313,20 @@ impl NodeState {
         else {
             unreachable!("dispatched by message type")
         };
-        if self.standby_locked || self.wan_sync.peer.is_some() {
+        if self.consensus.standby_locked || self.peers.wan_sync.peer.is_some() {
             return Ok(Flow::Continue);
         }
-        if proposal.epoch > self.active_epoch {
+        if proposal.epoch > self.consensus.active_epoch {
             self.request_missed_seal(src);
             return Ok(Flow::Continue);
         }
-        if proposal.epoch < self.active_epoch {
+        if proposal.epoch < self.consensus.active_epoch {
             return Ok(Flow::Continue);
         }
         self.ensure_seal_round();
-        let chain = self.chain;
-        let prev_seal_id = self.seal_chain.last_seal_id(&chain);
-        let Some(state) = self.seal.round.as_mut() else {
+        let chain = self.config.chain;
+        let prev_seal_id = self.durability.seal_chain.last_seal_id(&chain);
+        let Some(state) = self.consensus.seal.round.as_mut() else {
             return Ok(Flow::Continue);
         };
         // Peers send a round's proposal again at intervals; one this node has already checked
@@ -323,44 +348,23 @@ impl NodeState {
         if !near && !decided_on_it {
             return Ok(Flow::Continue);
         }
-        // Cheap checks first: the proposer's turn and signature, then that the contents and the
-        // outcome the proposer claims are the ones the proposal names. Only then is the work in
-        // the shares verified, and the outcome computed again here.
+        // Cheap checks first: the proposer's turn, signature, and structural wire bounds.
         if proposal.proposer != state.engine.proposer(proposal.round)
             || !proposal.verify_signature(&chain, state.engine.committee())
+            || shares.is_empty()
+            || shares.len() > xcr_p2p::MAX_EPOCH_SEAL_SHARES
+            || ops.len() > xcr_p2p::p2p::MAX_SEAL_OPS
+            || reserves.account_nonce_pins.len() > xcr_p2p::p2p::MAX_SEAL_RESERVED_ACCOUNTS
+            || reserves.stealth.len() > xcr_p2p::p2p::MAX_SEAL_RESERVED_STEALTH
+            || time_unix > current_unix_secs().saturating_add(SEAL_TIME_MAX_AHEAD_SECS)
         {
             return Ok(Flow::Continue);
         }
-        // `NODE-02`: Reject/defer `SealProposal` before the epoch's seal window has opened
-        // (`!state.started`) or for a future round (`proposal.round > state.engine.round()`)
-        // without running share checks, `pool_book.begin_seal`, or `bind_to_seal`!
-        if (!state.started || proposal.round > state.engine.round()) && !decided_on_it {
-            if state.deferred_proposals.len()
-                <= xcr_consensus::MAX_PROPOSAL_ROUNDS_AHEAD as usize + 1
-            {
-                state.deferred_proposals.entry(proposal.round).or_insert((
-                    src,
-                    P2pMessage::SealProposal {
-                        proposal,
-                        time_unix,
-                        settled_fees,
-                        shares,
-                        ops,
-                        reserves,
-                        next_epoch_seed,
-                        next_committee_root,
-                        endurance_after,
-                    },
-                ));
-            }
-            return Ok(Flow::Continue);
-        }
-        // `P2pMessage::SealProposal` does not carry the V2 header's `cumulative_ponc_work`,
-        // `payout_root`, or `relay_context_digest`, so the V6 `seal_header_id` can only be
-        // checked against `proposal.seal_id` after `header_of` computes those fields below.
+        let defer_for_round =
+            (!state.started || proposal.round > state.engine.round()) && !decided_on_it;
         let id = proposal.seal_id;
         let needs_body = !state.bodies.contains_key(&id) && !state.rejected.contains(&id);
-        if needs_body {
+        if needs_body && !defer_for_round {
             // One seal per round is examined, plus whichever seal the committee has decided
             // on. A second, different seal from a round's proposer is only evidence against it.
             if state.engine.proposal(proposal.round).is_some() && !decided_on_it {
@@ -385,27 +389,37 @@ impl NodeState {
                 }
             }
         }
+        // [11 HIGH-04]: Verify share work AND `seal_header_id == proposal.seal_id` BEFORE ever
+        // inserting into `deferred_proposals` (or requesting EdgeRelay bundles) so a malicious
+        // peer cannot pin the per-round deferred slot with an unverified or tampered body!
         if needs_body {
+            let max_silence = consensus_silence_intervals(
+                self.consensus.seal.last_seal_time_unix,
+                time_unix,
+                self.config.cfg.epoch_interval.as_secs().max(1),
+                proposal.round,
+            );
+            let Ok(verified) =
+                self.verify_seal_shares_cached(proposal.epoch, id, &shares, max_silence)
+            else {
+                return Ok(Flow::Continue);
+            };
             // Boundary Audit P0.3: When `edge_relay_rewards` is active and this proposal carries
-            // `EdgeRelay` shares, wait for all referenced `RelayReceiptBundle`s before calling
-            // `header_of` so both header construction and `seal_apply` hash the exact same
-            // `RelaySealContext` (instead of silently hashing an empty relay context).
-            if self.rules.rules_at(proposal.epoch).edge_relay_rewards
+            // verified `EdgeRelay` shares, wait for all referenced `RelayReceiptBundle`s before
+            // computing `header_of` so both header construction and `seal_apply` hash the exact
+            // same `RelaySealContext`.
+            if self
+                .config
+                .rules
+                .rules_at(proposal.epoch)
+                .edge_relay_rewards
                 && let Some(relay_ref) = reserves.relay
             {
-                let commitments: Vec<(Address, u32, Hash32)> = shares
-                    .iter()
-                    .filter_map(|(sh, _, _)| match sh.work {
-                        WorkProof::EdgeRelay {
-                            relayed_packets,
-                            receipt_root,
-                        } => Some((sh.author, relayed_packets, receipt_root)),
-                        _ => None,
-                    })
-                    .collect();
+                let commitments = verified.dag.edge_relay_commitments();
                 if !commitments.is_empty() {
                     self.retry_pending_relay_bundles();
                     if self
+                        .consensus
                         .relay_book
                         .collect_receipts_for_commitments(&commitments)
                         .is_none()
@@ -415,7 +429,7 @@ impl NodeState {
                             relay_ref.receipt_bundle_digest,
                             Some(src),
                         );
-                        if let Some(state) = self.seal.round.as_mut()
+                        if let Some(state) = self.consensus.seal.round.as_mut()
                             && state.deferred_proposals.len()
                                 <= xcr_consensus::MAX_PROPOSAL_ROUNDS_AHEAD as usize + 1
                         {
@@ -438,79 +452,114 @@ impl NodeState {
                     }
                 }
             }
-            let max_silence = consensus_silence_intervals(
-                self.seal.last_seal_time_unix,
+            let relay_ctx = self.build_relay_seal_context(proposal.epoch, &verified, &reserves);
+            let place = SealPlace {
+                chain: self.config.chain,
+                shard_id: self.consensus.active_shard_id,
+                rules: &self.config.rules,
+                epoch: proposal.epoch,
+                epoch_seed: self.consensus.active_epoch_seed,
+                prev_seal_id,
+                prev_cumulative_ponc_work: self
+                    .durability
+                    .seal_chain
+                    .last()
+                    .map_or(0, |link| link.header.cumulative_ponc_work),
+                endurance: self.consensus.endurance_pool,
+                supply: supply_before_seal(&self.durability.ledger),
+                current_committee: self.consensus.committee.as_ref(),
+                proven_miners: proven_miners_of(&self.durability.ledger),
+            };
+            let (header, next_committee) = header_of(
+                &place,
                 time_unix,
-                self.cfg.epoch_interval.as_secs().max(1),
-                proposal.round,
+                &ops,
+                &reserves,
+                settled_fees,
+                &shares,
+                &verified,
+                relay_ctx.as_ref(),
             );
-            match self.verify_seal_shares_cached(proposal.epoch, id, &shares, max_silence) {
-                Ok(verified) => {
-                    let relay_ctx =
-                        self.build_relay_seal_context(proposal.epoch, &verified, &reserves);
-                    let place = SealPlace {
-                        chain: self.chain,
-                        shard_id: self.active_shard_id,
-                        rules: &self.rules,
-                        epoch: proposal.epoch,
-                        epoch_seed: self.active_epoch_seed,
-                        prev_seal_id,
-                        prev_cumulative_ponc_work: self
-                            .seal_chain
-                            .last()
-                            .map_or(0, |link| link.header.cumulative_ponc_work),
-                        endurance: self.endurance_pool,
-                        supply: supply_before_seal(&self.ledger),
-                        current_committee: self.committee.as_ref(),
-                        proven_miners: proven_miners_of(&self.ledger),
-                    };
-                    let (header, next_committee) = header_of(
-                        &place,
-                        time_unix,
-                        &ops,
-                        &reserves,
-                        settled_fees,
-                        &shares,
-                        &verified,
-                        relay_ctx.as_ref(),
-                    );
-                    if seal_header_id(&chain, &header) == id
-                        && header.next_epoch_seed == next_epoch_seed
-                        && header.next_committee_root == next_committee_root
-                        && header.endurance_after == endurance_after
-                    {
-                        let authors =
-                            author_shares(&shares, |author| verified.author_weight(author));
-                        if let Some(state) = self.seal.round.as_mut() {
-                            state.bodies.insert(
-                                id,
-                                SealBody {
-                                    proposal: proposal.clone(),
-                                    time_unix,
-                                    ops: ops.clone(),
-                                    reserves: reserves.clone(),
-                                    settled_fees,
-                                    shares: shares.clone(),
-                                    verified,
-                                    authors,
-                                    header,
-                                    next_committee,
-                                },
-                            );
-                        }
-                    } else {
-                        // Body does not match `proposal.seal_id` (or claimed outcome). Drop without
-                        // poisoning `state.rejected` because an intermediate peer could have
-                        // altered the unauthenticated body fields around a valid `proposal`.
-                        return Ok(Flow::Continue);
-                    }
-                }
-                Err(_) => {
-                    return Ok(Flow::Continue);
-                }
+            if seal_header_id(&chain, &header) != id
+                || header.next_epoch_seed != next_epoch_seed
+                || header.next_committee_root != next_committee_root
+                || header.endurance_after != endurance_after
+            {
+                // Body does not match `proposal.seal_id` (or claimed outcome). Drop without
+                // poisoning `state.rejected` or pinning `deferred_proposals`.
+                return Ok(Flow::Continue);
             }
+            // `NODE-02` + `11 HIGH-04`: Now that `seal_header_id == proposal.seal_id` is
+            // cryptographically verified, defer pre-window / future-round proposals cleanly
+            // without running `pool_book.begin_seal` or `bind_to_seal`!
+            if defer_for_round {
+                if let Some(state) = self.consensus.seal.round.as_mut()
+                    && (state.deferred_proposals.contains_key(&proposal.round)
+                        || state.deferred_proposals.len()
+                            <= xcr_consensus::MAX_PROPOSAL_ROUNDS_AHEAD as usize + 1)
+                {
+                    state.deferred_proposals.insert(
+                        proposal.round,
+                        (
+                            src,
+                            P2pMessage::SealProposal {
+                                proposal,
+                                time_unix,
+                                settled_fees,
+                                shares,
+                                ops,
+                                reserves,
+                                next_epoch_seed,
+                                next_committee_root,
+                                endurance_after,
+                            },
+                        ),
+                    );
+                }
+                return Ok(Flow::Continue);
+            }
+            let authors = author_shares(&shares, |author| verified.author_weight(author));
+            if let Some(state) = self.consensus.seal.round.as_mut() {
+                state.bodies.insert(
+                    id,
+                    SealBody {
+                        proposal: proposal.clone(),
+                        time_unix,
+                        ops: ops.clone(),
+                        reserves: reserves.clone(),
+                        settled_fees,
+                        shares: shares.clone(),
+                        verified,
+                        authors,
+                        header,
+                        next_committee,
+                    },
+                );
+            }
+        } else if defer_for_round {
+            if let Some(state) = self.consensus.seal.round.as_mut()
+                && state.deferred_proposals.len()
+                    <= xcr_consensus::MAX_PROPOSAL_ROUNDS_AHEAD as usize + 1
+            {
+                state.deferred_proposals.entry(proposal.round).or_insert((
+                    src,
+                    P2pMessage::SealProposal {
+                        proposal,
+                        time_unix,
+                        settled_fees,
+                        shares,
+                        ops,
+                        reserves,
+                        next_epoch_seed,
+                        next_committee_root,
+                        endurance_after,
+                    },
+                ));
+            }
+            return Ok(Flow::Continue);
         }
         let relay = self
+            .consensus
             .seal
             .round
             .as_mut()
@@ -534,6 +583,7 @@ impl NodeState {
         }
         if decided_on_it {
             if let Some(certificate) = self
+                .consensus
                 .seal
                 .round
                 .as_mut()
@@ -556,21 +606,21 @@ impl NodeState {
         let (P2pMessage::SealVote { vote } | P2pMessage::SealVoteV2 { vote }) = msg else {
             unreachable!("dispatched by message type")
         };
-        if self.standby_locked || self.wan_sync.peer.is_some() {
+        if self.consensus.standby_locked || self.peers.wan_sync.peer.is_some() {
             return Ok(Flow::Continue);
         }
-        if vote.epoch > self.active_epoch {
+        if vote.epoch > self.consensus.active_epoch {
             self.request_missed_seal(src);
             return Ok(Flow::Continue);
         }
-        if vote.epoch < self.active_epoch {
+        if vote.epoch < self.consensus.active_epoch {
             return Ok(Flow::Continue);
         }
         self.ensure_seal_round();
         // A vote this node already holds was checked once. Gossip sends it again; checking the
         // post-quantum signature again is what stops a large committee finishing the round.
         let (actions, stored) = {
-            let Some(state) = self.seal.round.as_mut() else {
+            let Some(state) = self.consensus.seal.round.as_mut() else {
                 return Ok(Flow::Continue);
             };
             if state.engine.holds_vote(&vote) {
@@ -604,20 +654,20 @@ impl NodeState {
         let P2pMessage::SealCommit { certificate } = msg else {
             unreachable!("dispatched by message type")
         };
-        if self.standby_locked || self.wan_sync.peer.is_some() {
+        if self.consensus.standby_locked || self.peers.wan_sync.peer.is_some() {
             return Ok(Flow::Continue);
         }
-        if certificate.epoch > self.active_epoch {
+        if certificate.epoch > self.consensus.active_epoch {
             self.request_missed_seal(src);
             return Ok(Flow::Continue);
         }
-        if certificate.epoch < self.active_epoch {
+        if certificate.epoch < self.consensus.active_epoch {
             return Ok(Flow::Continue);
         }
         self.ensure_seal_round();
-        if self.seal.round.as_ref().is_some_and(|round| {
+        if self.consensus.seal.round.as_ref().is_some_and(|round| {
             certificate.verify_with_policy(
-                &self.chain,
+                &self.config.chain,
                 round.engine.committee(),
                 round.engine.require_clock_samples(),
                 round.engine.commitment_width(),
@@ -636,7 +686,7 @@ impl NodeState {
             self.on_rival_genesis_seal(src, &SealProof::Certified(certificate));
             return Ok(Flow::Continue);
         }
-        let Some(state) = self.seal.round.as_mut() else {
+        let Some(state) = self.consensus.seal.round.as_mut() else {
             return Ok(Flow::Continue);
         };
         let actions = state.engine.on_certificate(certificate);

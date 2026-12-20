@@ -290,13 +290,18 @@ pub fn run(
                 t.amount,
             )
             .map_err(|e| e.to_string())?;
-            let (pk, sig) = t
-                .sign_offline(&crate::cli_chain(), seed.as_bytes())
-                .map_err(|_| {
-                    String::from(
-                        "This transfer is from another wallet. Sign it on the wallet it's from.",
-                    )
-                })?;
+            let (active_sender, mut active_kp) =
+                crate::helpers::active_account_for_seed(seed.as_bytes());
+            if active_sender != t.sender {
+                return Err(String::from(
+                    "This transfer is from another wallet. Sign it on the wallet it's from.",
+                ));
+            }
+            let pk = active_kp.public_key();
+            let sig = xcr_sdk::sign_self_contained(
+                &mut active_kp,
+                t.signing_digest(&crate::cli_chain()).as_bytes(),
+            );
             view.presigned_signed = t.signed_code(&pk, &sig);
             view.presigned_unsigned.clear();
             Ok(String::from(

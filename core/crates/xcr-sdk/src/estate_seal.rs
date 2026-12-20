@@ -69,31 +69,27 @@
 
 use core::fmt;
 
-use xcr_crypto::chacha20poly1305::{open_in_place, seal_in_place};
+use xcr_crypto::custody_codecs::{
+    estate_card_checksum as card_checksum, estate_id_of, open_estate_kit_bytes,
+    try_seal_estate_kit_bytes,
+};
 use xcr_crypto::domain_hash;
 use xcr_primitives::Address;
+
+pub use xcr_crypto::custody_codecs::{
+    ESTATE_CARD_PREFIX, ESTATE_CARD_VERSION, MAX_ESTATE_KEY_BYTES, MAX_ESTATE_LETTER_BYTES,
+};
 
 use crate::hex::hex_encode;
 use crate::multipart_qr::{
     PART_PREFIX, PartCollector, PartProgress, QR_PART_CHARS, b64url_decode, b64url_encode,
     parse_part, split_into_parts,
 };
-use crate::shamir::{ShamirError, ShamirShare, combine_secret_shamir, split_secret_shamir};
+use crate::shamir::{
+    ShamirError, ShamirShare, combine_secret_shamir_legacy_unauthenticated, split_secret_shamir,
+};
 
-/// Text prefix of one estate guardian card.
-pub const ESTATE_CARD_PREFIX: &str = "xcrestate1_";
-
-/// Card format written by this build.
-pub const ESTATE_CARD_VERSION: u8 = 1;
-
-/// Longest letter to the heirs, in UTF-8 bytes. The letter is padded to a fixed block so every
-/// card of every estate has the same length whether or not a letter is enclosed.
-pub const MAX_ESTATE_LETTER_BYTES: usize = LETTER_BLOCK_BYTES - 2;
-
-/// Longest legacy sweep key a kit carries, in bytes (today's key is 3,712 bytes).
-pub const MAX_ESTATE_KEY_BYTES: usize = 8_192;
-
-const LETTER_BLOCK_BYTES: usize = 512;
+const LETTER_BLOCK_BYTES: usize = MAX_ESTATE_LETTER_BYTES + 2;
 const KIT_VERSION: u8 = 1;
 /// `version ‖ threshold ‖ total ‖ index ‖ estate id (8) ‖ share (32) ‖ nonce (12) ‖ length (2)`.
 const CARD_HEADER_BYTES: usize = 4 + 8 + 32 + 12 + 2;
@@ -293,34 +289,10 @@ impl fmt::Debug for EstateCard {
     }
 }
 
-fn aead_aad(version: u8, threshold: u8, total_cards: u8) -> Vec<u8> {
-    let mut aad = b"XCR.ESTATE.SEAL.AAD.V1".to_vec();
-    aad.extend_from_slice(&[version, threshold, total_cards]);
-    aad
-}
-
-fn estate_id_of(
-    version: u8,
-    threshold: u8,
-    total_cards: u8,
-    nonce: &[u8; 12],
-    sealed: &[u8],
-    tag: &[u8; 16],
-) -> [u8; 8] {
-    let h = domain_hash(
-        "XCR.ESTATE.SEAL.ID.V1",
-        &[&[version, threshold, total_cards], nonce, sealed, tag],
-    );
-    let mut id = [0u8; 8];
-    id.copy_from_slice(&h.0[..8]);
-    id
-}
-
-fn card_checksum(body: &[u8]) -> [u8; 4] {
-    let h = domain_hash("XCR.ESTATE.SEAL.CARD_CHK.V1", &[body]);
-    let mut out = [0u8; 4];
-    out.copy_from_slice(&h.0[..4]);
-    out
+impl Drop for EstateCard {
+    fn drop(&mut self) {
+        wipe(&mut self.share);
+    }
 }
 
 impl EstateCard {
@@ -509,21 +481,23 @@ pub fn split_estate_kit(
     if threshold < 2 || total_cards < threshold || total_cards > 16 {
         return Err(EstateSealError::InvalidParameters);
     }
-    let mut sealed = kit.encode()?;
+    let mut plain = kit.encode()?;
     // The key also depends on the kit, so that entropy repeated by mistake for another kit
     // still gives another key.
-    let mut key = domain_hash("XCR.ESTATE.SEAL.KEY.V1", &[entropy, &sealed]).0;
+    let mut key = domain_hash("XCR.ESTATE.SEAL.KEY.V1", &[entropy, &plain]).0;
     let mut nonce = [0u8; 12];
-    nonce.copy_from_slice(&domain_hash("XCR.ESTATE.SEAL.NONCE.V1", &[entropy, &sealed]).0[..12]);
-    let mut share_entropy = domain_hash("XCR.ESTATE.SEAL.SHARES.V1", &[entropy, &sealed]).0;
+    nonce.copy_from_slice(&domain_hash("XCR.ESTATE.SEAL.NONCE.V1", &[entropy, &plain]).0[..12]);
+    let mut share_entropy = domain_hash("XCR.ESTATE.SEAL.SHARES.V1", &[entropy, &plain]).0;
 
     let version = ESTATE_CARD_VERSION;
-    let tag = seal_in_place(
-        &key,
-        &nonce,
-        &aead_aad(version, threshold, total_cards),
-        &mut sealed,
-    );
+    let sealed_res =
+        try_seal_estate_kit_bytes(&key, &nonce, version, threshold, total_cards, &plain);
+    wipe(&mut plain);
+    let Some((sealed, tag)) = sealed_res else {
+        wipe(&mut key);
+        wipe(&mut share_entropy);
+        return Err(EstateSealError::InvalidParameters);
+    };
     let shares = split_secret_shamir(&key, threshold, total_cards, &share_entropy);
     wipe(&mut key);
     wipe(&mut share_entropy);
@@ -566,7 +540,9 @@ pub fn combine_estate_cards(cards: &[EstateCard]) -> Result<EstateKit, EstateSea
         });
     }
     let shares: Vec<ShamirShare> = cards.iter().map(EstateCard::shamir_share).collect();
-    let key = combine_secret_shamir(&shares).map_err(|e| match e {
+    // Estate cards store raw 32-byte Shamir shares; the outer ChaCha20-Poly1305 AEAD tag below
+    // authenticates the reconstructed 256-bit key against the sealed kit + AAD.
+    let key = combine_secret_shamir_legacy_unauthenticated(&shares).map_err(|e| match e {
         ShamirError::DuplicateShareIndex(i) => EstateSealError::DuplicateCard(i),
         ShamirError::InsufficientShares { required, supplied } => {
             EstateSealError::InsufficientCards { required, supplied }
@@ -575,16 +551,16 @@ pub fn combine_estate_cards(cards: &[EstateCard]) -> Result<EstateKit, EstateSea
         ShamirError::ChecksumFailed => EstateSealError::IntegrityFailed,
         _ => EstateSealError::MalformedCard,
     })?;
-    let mut plain = first.sealed.clone();
-    if !open_in_place(
+    let mut plain = open_estate_kit_bytes(
         key.as_bytes(),
         &first.nonce,
-        &aead_aad(first.version, first.threshold, first.total_cards),
-        &mut plain,
+        first.version,
+        first.threshold,
+        first.total_cards,
+        &first.sealed,
         &first.tag,
-    ) {
-        return Err(EstateSealError::IntegrityFailed);
-    }
+    )
+    .ok_or(EstateSealError::IntegrityFailed)?;
     let kit = EstateKit::decode(&plain);
     wipe(&mut plain);
     kit.ok_or(EstateSealError::MalformedCard)

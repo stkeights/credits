@@ -43,11 +43,13 @@
 
 use super::*;
 
-pub(crate) use xcr_epoch_kernel::seal::VerifiedSeal;
-use xcr_epoch_kernel::seal::{
-    RelaySealContext, SealHeaderContext, SupplyBeforeSeal, seal_header_v2_with_relay_context,
+use xcr_epoch_kernel::consensus_driver::{
+    EpochSealCommitPlan, SealApplyStepError, VerifiedSealApplyInput,
 };
+pub(crate) use xcr_epoch_kernel::seal::VerifiedSeal;
+use xcr_epoch_kernel::seal::{RelaySealContext, SupplyBeforeSeal};
 use xcr_epoch_kernel::seal_apply_plan;
+use xcr_ledger_executor::hygiene::ConsensusExcludedAccounts;
 
 /// The money supply `ledger` holds, as the next seal finds it before its operations run
 /// ([`SupplyBeforeSeal`]).
@@ -63,6 +65,7 @@ pub(crate) fn proven_miners_of(ledger: &PersistentLedger) -> BTreeSet<Address> {
 
 /// Checks every share of a seal for `sealing_epoch` (`xcr_epoch_kernel::seal::verify_seal_shares`).
 /// Changes nothing.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn verify_seal_shares(
     rules: &RuleSchedule,
     sealing_epoch: EpochId,
@@ -81,6 +84,7 @@ pub(crate) fn verify_seal_shares(
 }
 
 /// [`verify_seal_shares`] with consensus-verifiable Dead-Man silence decay (`SR-02`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn verify_seal_shares_with_decay(
     rules: &RuleSchedule,
     sealing_epoch: EpochId,
@@ -89,13 +93,68 @@ pub(crate) fn verify_seal_shares_with_decay(
     sealed_shares: &[(ComputeShare, PublicKey, PublicKey)],
     max_silent_intervals: u64,
 ) -> io::Result<VerifiedSeal> {
-    xcr_epoch_kernel::seal::verify_seal_shares_with_decay(
+    verify_seal_shares_with_bounded_decay(
         rules,
         sealing_epoch,
         epoch_seed,
+        None,
         last_seal_shares,
         sealed_shares,
         max_silent_intervals,
+    )
+}
+
+/// [`verify_seal_shares_with_decay`] using canonical persisted `prev_difficulty_q8` (`C-02`,
+/// `SR-16`) so miners, verifiers, restarted nodes, and synced nodes agree identically on bounded
+/// epoch difficulty steps.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn verify_seal_shares_with_bounded_decay(
+    rules: &RuleSchedule,
+    sealing_epoch: EpochId,
+    epoch_seed: &Hash32,
+    prev_difficulty_q8: Option<u32>,
+    last_seal_shares: &[(ComputeShare, PublicKey, PublicKey)],
+    sealed_shares: &[(ComputeShare, PublicKey, PublicKey)],
+    max_silent_intervals: u64,
+) -> io::Result<VerifiedSeal> {
+    verify_seal_shares_with_zk_proofs_bound(
+        rules,
+        sealing_epoch,
+        epoch_seed,
+        prev_difficulty_q8,
+        None,
+        last_seal_shares,
+        sealed_shares,
+        max_silent_intervals,
+        &[],
+    )
+}
+
+/// [`verify_seal_shares_with_bounded_decay`] bound to the canonical previous finalized
+/// `expected_prev_state_root` (`C-01`) and epoch [`xcr_ponc::ZkFoldBatchProof`]s so forged ZK fold
+/// proofs over dummy `prev_state_root` hashes are rejected at the node layer.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_seal_shares_with_zk_proofs_bound(
+    rules: &RuleSchedule,
+    sealing_epoch: EpochId,
+    epoch_seed: &Hash32,
+    prev_difficulty_q8: Option<u32>,
+    expected_prev_state_root: Option<Hash32>,
+    last_seal_shares: &[(ComputeShare, PublicKey, PublicKey)],
+    sealed_shares: &[(ComputeShare, PublicKey, PublicKey)],
+    max_silent_intervals: u64,
+    zk_batch_proofs: &[xcr_ponc::ZkFoldBatchProof],
+) -> io::Result<VerifiedSeal> {
+    xcr_epoch_kernel::seal::verify_seal_shares_with_zk_proofs_bound(
+        rules,
+        sealing_epoch,
+        epoch_seed,
+        prev_difficulty_q8,
+        expected_prev_state_root,
+        last_seal_shares,
+        sealed_shares,
+        max_silent_intervals,
+        zk_batch_proofs,
     )
     .map_err(|rejected| io::Error::new(io::ErrorKind::InvalidData, rejected.0))
 }
@@ -158,83 +217,105 @@ pub(super) fn apply_epoch_seal(
 }
 
 /// Each share author's verified weight in a seal, summed per author, in address order.
+#[allow(dead_code)]
 pub(crate) fn seal_compute_by_author(
     sealed_shares: &[(ComputeShare, PublicKey, PublicKey)],
 ) -> Vec<(Address, u64)> {
     seal_apply_plan::seal_compute_by_author(sealed_shares)
 }
 
-/// Executes the canonical post-seal hygiene pass (`ArchiveMode::RootOnly` dormant sweep, retired
-/// shielded-pool era nullifier compaction, `epoch_mutated_keys` diff-root drain, zero-miner
-/// eviction, expired finalized-tx pruning, closed-contract pruning) via
-/// [`xcr_ledger_executor::hygiene::run_post_seal_hygiene`].
+/// Returns `true` iff `ledger` has at least one retired shielded-pool era whose post-retirement
+/// grace window has elapsed by `sealed_epoch` (`RB3-HIGH-02` / `RB4-MED-01` / `RB5-LOW-01`),
+/// delegating directly to `xcr_ledger_executor::hygiene::has_eligible_retired_pool_eras`.
+pub(crate) fn has_eligible_retired_pool_era(
+    ledger: &PersistentLedger,
+    sealed_epoch: EpochId,
+) -> bool {
+    xcr_ledger_executor::hygiene::has_eligible_retired_pool_eras(ledger, sealed_epoch)
+}
+
+/// Executes the canonical consensus-only post-seal hygiene pass (`ArchiveMode::RootOnly` dormant
+/// sweep via atomic `WalRecord::ArchiveRootOnly`, retired shielded-pool era nullifier compaction,
+/// `epoch_mutated_keys` diff-root drain, zero-miner eviction, expired finalized-tx pruning,
+/// closed-contract pruning) strictly through
+/// [`xcr_ledger_executor::hygiene::tidy_ledger_after_seal_consensus_only`] (`C-C02`).
 ///
-/// When `persist_wal_compaction` is `false`, WAL streaming compaction is deferred so callers can
-/// first pin the post-hygiene snapshot and persist `seal_chain_root.bin` + `epoch_state.bin`
-/// (`[CRIT-4]`, `[HIGH-2]`), returning whether durable compaction is required.
+/// Accepts ONLY [`ConsensusExcludedAccounts`] (committee + consensus-pinned accounts — NEVER
+/// node-local addresses) and FAILS CLOSED on any archival/WAL/compaction error (never swallowing
+/// `Err` into a partial fallback).
+pub(crate) fn tidy_ledger_after_seal_consensus(
+    ledger: &mut PersistentLedger,
+    sealed_epoch: EpochId,
+    seal_time_unix: u64,
+    consensus_excluded: &ConsensusExcludedAccounts,
+    persist_wal_compaction: bool,
+) -> io::Result<bool> {
+    let report = xcr_ledger_executor::hygiene::tidy_ledger_after_seal_consensus_only(
+        ledger,
+        sealed_epoch,
+        seal_time_unix,
+        consensus_excluded,
+        persist_wal_compaction,
+    )?;
+    let mut needs_compaction = sealed_epoch.0 > 0 && sealed_epoch.0.is_multiple_of(50);
+    if report.dormant_accounts_evicted > 0 || !report.compacted_retired_eras.is_empty() {
+        needs_compaction = true;
+    }
+    if persist_wal_compaction
+        && report.compacted_wal_records.is_none()
+        && sealed_epoch.0 > 0
+        && sealed_epoch.0.is_multiple_of(50)
+    {
+        ledger.compact_checkpoint_streaming().map_err(|e| {
+            eprintln!(
+                "[hygiene] streaming WAL compaction failed at epoch {}: {e}",
+                sealed_epoch.0
+            );
+            e
+        })?;
+    }
+    Ok(needs_compaction)
+}
+
+/// Legacy compatibility shim routing straight through [`tidy_ledger_after_seal_consensus`] with
+/// `ConsensusExcludedAccounts::from_consensus_inputs` (strictly fail-closed, `C-C02`).
+#[allow(dead_code)]
 pub(crate) fn tidy_ledger_after_seal_with_hygiene(
     ledger: &mut PersistentLedger,
     sealed_epoch: EpochId,
     seal_time_unix: u64,
-    excluded_accounts: BTreeSet<Address>,
+    consensus_excluded_accounts: BTreeSet<Address>,
     persist_wal_compaction: bool,
-) -> bool {
-    let cfg = xcr_ledger_executor::hygiene::PostSealHygieneConfig {
-        excluded_accounts,
-        persist_wal_compaction,
-        ..xcr_ledger_executor::hygiene::PostSealHygieneConfig::default()
-    };
-    let mut needs_compaction = sealed_epoch.0 > 0 && sealed_epoch.0.is_multiple_of(50);
-    match xcr_ledger_executor::hygiene::run_post_seal_hygiene(
+) -> io::Result<bool> {
+    let excluded = ConsensusExcludedAccounts::from_consensus_inputs(
+        consensus_excluded_accounts,
+        std::iter::empty(),
+    );
+    tidy_ledger_after_seal_consensus(
         ledger,
         sealed_epoch,
         seal_time_unix,
-        &cfg,
-    ) {
-        Ok(report) => {
-            if report.dormant_accounts_evicted > 0 || !report.compacted_retired_eras.is_empty() {
-                needs_compaction = true;
-            }
-            if persist_wal_compaction
-                && report.compacted_wal_records.is_none()
-                && sealed_epoch.0 > 0
-                && sealed_epoch.0.is_multiple_of(50)
-            {
-                let _ = ledger.compact_checkpoint_streaming();
-            }
-        }
-        Err(e) => {
-            eprintln!(
-                "[hygiene] post-seal hygiene fallback at epoch {}: {e}",
-                sealed_epoch.0
-            );
-            let _ = ledger.prune_closed_contracts(
-                seal_time_unix,
-                seal_apply_plan::CLOSED_CONTRACT_PRUNE_GRACE_SECS,
-            );
-            if persist_wal_compaction && needs_compaction {
-                let _ = ledger.compact_checkpoint_streaming();
-            }
-        }
-    }
-    needs_compaction
+        &excluded,
+        persist_wal_compaction,
+    )
 }
 
-/// Drops contracts that closed long enough before the seal of `sealed_epoch`, runs post-seal
-/// hygiene, and rewrites the WAL as a streaming checkpoint when due.
+/// Drops contracts that closed long enough before the seal of `sealed_epoch`, runs consensus-only
+/// post-seal hygiene, and rewrites the WAL as a streaming checkpoint when due.
 #[allow(dead_code)]
 pub(crate) fn tidy_ledger_after_seal(
     ledger: &mut PersistentLedger,
     sealed_epoch: EpochId,
     seal_time_unix: u64,
-) {
-    let _ = tidy_ledger_after_seal_with_hygiene(
+) -> io::Result<()> {
+    let _ = tidy_ledger_after_seal_consensus(
         ledger,
         sealed_epoch,
         seal_time_unix,
-        BTreeSet::new(),
+        &ConsensusExcludedAccounts::empty(),
         true,
-    );
+    )?;
+    Ok(())
 }
 
 /// Applies a seal whose shares were verified by [`verify_seal_shares`] against this same epoch
@@ -349,11 +430,11 @@ pub(crate) fn apply_verified_seal_with_relay(
 /// [`apply_verified_seal_with_relay`] parameterized by active `shard_id` (`ShardSplitController`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_verified_seal_with_relay_on_shard(
-    shard_id: u16,
+    _shard_id: u16,
     rules: &mut RuleSchedule,
     sealing_epoch: EpochId,
     settled_fees: Amount,
-    supply: SupplyBeforeSeal,
+    _supply: SupplyBeforeSeal,
     seal_time_unix: u64,
     sealed_shares: &[(ComputeShare, PublicKey, PublicKey)],
     verified: &VerifiedSeal,
@@ -373,159 +454,206 @@ pub(crate) fn apply_verified_seal_with_relay_on_shard(
     epoch_started_at: &mut Instant,
     has_mined_current_epoch: &mut bool,
 ) -> io::Result<()> {
-    // What the seal leads to, computed through the exact same `seal_header_v2_with_relay_context`
-    // entrypoint used by `header_of` so header construction and seal application never diverge
-    // (`Boundary Audit P0.3`).
-    let proven_miners = proven_miners_of(ledger);
-    let header_ctx = SealHeaderContext {
-        chain: rules.network().chain_domain(),
-        shard_id,
+    let _ = apply_verified_seal_with_clock(
         rules,
-        epoch: sealing_epoch,
-        epoch_seed: *active_epoch_seed,
-        prev_seal_id: Hash32::ZERO,
-        state_root: Hash32::ZERO,
-        prev_cumulative_ponc_work: 0,
-        endurance_before: *endurance_pool,
-        supply,
-        current_committee: committee.as_ref(),
-        proven_miners: Some(&proven_miners),
-    };
-    let (_applied_header, outcome) = seal_header_v2_with_relay_context(
-        &header_ctx,
+        sealing_epoch,
+        settled_fees,
         seal_time_unix,
-        &[],
+        sealed_shares,
+        verified,
         reserves,
-        settled_fees,
-        sealed_shares,
-        verified,
         relay_context,
-    );
-    // Match `xcr_epoch_kernel::consensus_driver::apply_verified_seal_step`: enforce the money-rule
-    // supply-conservation invariant and build the canonical WAL batch against a cloned candidate
-    // `RuleSchedule` so any WAL or durability error leaves `rules` completely untouched.
-    xcr_epoch_kernel::money::check_settlement_mint(
-        rules.network(),
-        seal_apply_plan::issued_before_seal(ledger),
-        sealing_epoch,
-        outcome.settlement.minted_emission,
-    )
-    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-    let mut candidate_rules = rules.clone();
-    let batch_records = seal_apply_plan::build_seal_wal_records(
-        &mut candidate_rules,
+        &xcr_epoch_kernel::seal_chain::SealProof::Genesis(sealed_shares.to_vec()),
+        xcr_consensus::bft_median_clock::ConsensusClock::new(seal_time_unix),
+        0,
+        active_epoch,
+        active_epoch_seed,
+        share_dag,
+        share_meta,
+        unsettled_fee_bits,
+        endurance_pool,
         ledger,
+        stealth_announcements,
+        data_dir,
+        committee,
+        last_seal_shares,
+        epoch_started_at,
+        has_mined_current_epoch,
+    )?;
+    Ok(())
+}
+
+/// Result returned by [`apply_verified_seal_with_clock`] after the canonical §3.4 Sans-I/O driver
+/// [`xcr_epoch_kernel::consensus_driver::apply_verified_seal_step`] succeeds (`BI-C03`).
+pub(crate) struct AppliedSealRuntimeDelta {
+    pub(crate) new_clock: xcr_consensus::bft_median_clock::ConsensusClock,
+    pub(crate) prev_cert_mtp_unix: Option<u64>,
+    pub(crate) added_stealth_announcements: Vec<(Address, StealthAnnouncement)>,
+}
+
+/// Applies a verified epoch seal indivisibly through `xcr-protocol`'s sole §3.4 consensus driver
+/// [`xcr_epoch_kernel::consensus_driver::apply_verified_seal_step`] (`BI-C03`, `06 HIGH-06`).
+///
+/// Guarantees that `*endurance_pool`, `*unsettled_fee_bits`, `*rules`, `*committee`,
+/// `*active_epoch`, and `stealth_announcements` are NEVER mutated unless `apply_verified_seal_step`
+/// validates and commits the complete WAL stage cleanly!
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_verified_seal_with_clock(
+    rules: &mut RuleSchedule,
+    sealing_epoch: EpochId,
+    settled_fees: Amount,
+    seal_time_unix: u64,
+    sealed_shares: &[(ComputeShare, PublicKey, PublicKey)],
+    verified: &VerifiedSeal,
+    reserves: &SealReserves,
+    relay_context: Option<&RelaySealContext>,
+    proof: &xcr_epoch_kernel::seal_chain::SealProof,
+    clock_before: xcr_consensus::bft_median_clock::ConsensusClock,
+    epoch_interval_ms: u64,
+    active_epoch: &mut EpochId,
+    active_epoch_seed: &mut Hash32,
+    share_dag: &mut EpochShareDag,
+    share_meta: &mut BTreeMap<Address, (PublicKey, PublicKey)>,
+    unsettled_fee_bits: &mut i128,
+    endurance_pool: &mut SecurityEndurancePool,
+    ledger: &mut PersistentLedger,
+    stealth_announcements: &mut BTreeMap<Address, StealthAnnouncement>,
+    data_dir: Option<&Path>,
+    committee: &mut Option<QuorumCommittee>,
+    last_seal_shares: &mut Vec<(ComputeShare, PublicKey, PublicKey)>,
+    epoch_started_at: &mut Instant,
+    has_mined_current_epoch: &mut bool,
+) -> io::Result<AppliedSealRuntimeDelta> {
+    let next_epoch = EpochId(sealing_epoch.0.saturating_add(1));
+    let r_sealing = *rules.rules_at(sealing_epoch);
+    let reserved = seal_apply_plan::reserved_accounts_from_reserves(reserves);
+
+    // Prepare pure post-settlement hygiene records (`POST_SEAL_HYGIENE_ORDER` steps 2-3: legacy
+    // policy advancement and abandoned handle release) so `apply_verified_seal_step` commits them
+    // atomically inside the same WAL stage BEFORE step 4 daily archival inspects post-extra state.
+    let legacy_out = xcr_state_transition::legacy_distribution::advance_legacy_policies_records(
+        &rules.network().chain_domain(),
+        &r_sealing,
+        ledger,
+        next_epoch,
+        &reserved,
+    );
+    let handle_sweep = xcr_state_transition::handle_sweep::build_abandoned_handle_release_records(
+        &r_sealing,
+        ledger,
+        next_epoch.0,
+        seal_time_unix,
+    );
+    let mut extra_wal_records = Vec::with_capacity(
+        legacy_out
+            .records
+            .len()
+            .saturating_add(handle_sweep.records.len()),
+    );
+    extra_wal_records.extend(legacy_out.records);
+    extra_wal_records.extend(handle_sweep.records);
+
+    // Derive post-seal era-scoped shielded-pool anchor root (`POST_SEAL_HYGIENE_ORDER` step 6),
+    // failing closed if `pq_pool_frontier` is corrupt when `fast_pool_spends` is active.
+    let seal_pool_anchor = match xcr_state_transition::pool_spends::current_note_root(ledger) {
+        Some(anchor) => Some(anchor),
+        None if rules.rules_at(next_epoch).fast_pool_spends => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "corrupted pq_pool_frontier in ledger",
+            ));
+        }
+        None => None,
+    };
+
+    let input = VerifiedSealApplyInput {
         sealing_epoch,
+        epoch_seed: active_epoch_seed,
+        seal_time_unix,
         settled_fees,
         sealed_shares,
         verified,
-        &outcome,
-    )
-    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-    *endurance_pool = outcome.endurance_after;
+        reserves,
+        endurance_before: *endurance_pool,
+        current_committee: committee.as_ref(),
+        relay_context,
+        proof,
+        clock_before,
+        epoch_interval_ms,
+        seal_pool_anchor,
+        extra_wal_records: &extra_wal_records,
+    };
+
+    let plan = EpochSealCommitPlan::from_apply_input(&input);
+    let seal_res =
+        ledger.with_engine_and_sink(|engine, sink| plan.commit_into(engine, sink, rules));
+    let seal_out = match seal_res {
+        Ok(out) => out,
+        Err(SealApplyStepError::Plan(err)) => {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, err.to_string()));
+        }
+        Err(SealApplyStepError::Wal(err)) => {
+            return Err(ledger.map_wal_engine_error_with_hint(err, None));
+        }
+    };
+
+    // Only mutate caller runtime state AFTER `apply_verified_seal_step` succeeded (`BI-C03`).
+    *endurance_pool = seal_out.outcome.endurance_after;
     let settled_i128 = i128::try_from(settled_fees.bits()).unwrap_or(i128::MAX);
     *unsettled_fee_bits = unsettled_fee_bits.saturating_sub(settled_i128);
 
-    let next_epoch = EpochId(sealing_epoch.0 + 1);
-    let reserved = seal_apply_plan::reserved_accounts_from_reserves(reserves);
-    let mut batch_records_opt = Some(batch_records);
-    let mut archival_plan_opt = None;
-    let hygiene_ctx = xcr_epoch_kernel::SealApplyContext {
-        sealing_epoch,
-        seal_time_unix,
-    };
-    // Canonical post-settlement hygiene order (`Boundary Audit P0.3` / `POST_SEAL_HYGIENE_ORDER`).
-    xcr_epoch_kernel::run_post_seal_hygiene_order(hygiene_ctx, |step, _ctx| match step {
-        xcr_epoch_kernel::PostSealHygieneStep::AppendSettlementBatch => {
-            if let Some(records) = batch_records_opt.take() {
-                ledger.append_batch(records)?;
-            }
-            *last_seal_shares = sealed_shares.to_vec();
-            if let Some(dir) = data_dir {
-                save_last_seal_shares(dir, sealing_epoch, seal_time_unix, sealed_shares);
-            }
-            Ok(())
-        }
-        xcr_epoch_kernel::PostSealHygieneStep::AdvanceLegacyPolicies => {
-            crate::inheritance::advance_legacy_policies_at_epoch(
-                &rules.network().chain_domain(),
-                rules.rules_at(sealing_epoch),
-                ledger,
-                stealth_announcements,
-                data_dir,
-                next_epoch,
-                &reserved,
-            )
-        }
-        xcr_epoch_kernel::PostSealHygieneStep::ReleaseAbandonedHandles => {
-            crate::exchange::release_abandoned_handles_at_epoch(
-                rules.rules_at(sealing_epoch),
-                ledger,
-                next_epoch.0,
-                seal_time_unix,
-            )
-            .map(|_| ())
-        }
-        xcr_epoch_kernel::PostSealHygieneStep::DailyArchivalSweep => {
-            // Daily cold-Account archival (`DAILY_ARCHIVAL_INTERVAL_EPOCHS`,
-            // `DAILY_ARCHIVAL_BATCH_SIZE`, `SR-09` / `SR-07` / `SR-14`).
-            let plan = seal_apply_plan::build_daily_archival_plan(
-                rules.rules_at(sealing_epoch),
-                ledger,
-                next_epoch,
-                seal_time_unix,
-                &reserved,
-            );
-            debug_assert!(
-                !next_epoch
-                    .0
-                    .is_multiple_of(xcr_epoch_kernel::DAILY_ARCHIVAL_INTERVAL_EPOCHS)
-                    || plan.wal_records.len() <= xcr_epoch_kernel::DAILY_ARCHIVAL_BATCH_SIZE * 2
-            );
-            for rec in &plan.wal_records {
-                ledger.append_nosync(rec.clone())?;
-            }
-            archival_plan_opt = Some(plan);
-            Ok(())
-        }
-        xcr_epoch_kernel::PostSealHygieneStep::PruneSupersededFastTxIds => {
-            if let Some(keep) = archival_plan_opt
-                .as_ref()
-                .and_then(|p| p.prune_fast_tx_ids_keep)
-            {
-                ledger.prune_superseded_fast_tx_ids(keep);
-            }
-            Ok(())
-        }
-        xcr_epoch_kernel::PostSealHygieneStep::RecordSealPoolAnchor => {
-            if rules.rules_at(next_epoch).fast_pool_spends {
-                record_seal_anchor(ledger)?;
-            }
-            Ok(())
-        }
-        xcr_epoch_kernel::PostSealHygieneStep::PruneClosedContracts => {
-            let _ = ledger.prune_closed_contracts(
-                seal_time_unix,
-                xcr_epoch_kernel::CLOSED_CONTRACT_PRUNE_GRACE_SECS,
-            );
-            Ok(())
-        }
-    })?;
-    ledger.flush_wal()?;
-    // Commit updated signal/holder tallies into `rules` ONLY after WAL durability succeeded
-    // (mirroring `xcr_epoch_kernel::consensus_driver::apply_verified_seal_step`).
-    *rules = candidate_rules;
+    // Persist stealth announcement sidecars only when not inside an uncommitted outer WAL group
+    // (the outer caller persists `added_stealth_announcements` right after `commit_group()`).
+    if !ledger.engine().has_open_group()
+        && let Some(dir) = data_dir
+        && !legacy_out.new_announcements.is_empty()
+    {
+        xcr_ledger_executor::append_stealth_announcements_batch_nosync(
+            dir,
+            &legacy_out.new_announcements,
+        )?;
+        xcr_ledger_executor::sync_stealth_announcements_file(dir)?;
+    }
+    for addr in &legacy_out.removed_announcements {
+        stealth_announcements.remove(addr);
+    }
+    for (addr, ann) in &legacy_out.new_announcements {
+        stealth_announcements.insert(*addr, ann.clone());
+    }
 
-    *committee = Some(outcome.next_committee);
+    let _ = ledger.prune_closed_contracts(
+        seal_time_unix,
+        xcr_epoch_kernel::CLOSED_CONTRACT_PRUNE_GRACE_SECS,
+    );
+
+    *last_seal_shares = sealed_shares.to_vec();
+    if let Some(dir) = data_dir {
+        save_last_seal_shares(dir, sealing_epoch, seal_time_unix, sealed_shares);
+    }
+
+    *committee = Some(seal_out.outcome.next_committee);
     *active_epoch = next_epoch;
-    *active_epoch_seed = outcome.next_epoch_seed;
+    *active_epoch_seed = seal_out.outcome.next_epoch_seed;
     *share_dag =
         new_share_dag_with_history(rules, *active_epoch, *active_epoch_seed, last_seal_shares);
+    if let Some(prev_q8) = ledger.last_epoch_difficulty_q8_opt() {
+        let next_bounded = xcr_epoch_kernel::derive_epoch_difficulty_bounded_q8(
+            rules.rules_at(*active_epoch),
+            Some(prev_q8),
+            last_seal_shares,
+        );
+        share_dag.set_baseline_difficulty_q8(next_bounded);
+    }
     share_meta.clear();
     PONC_LOCAL_EPOCH_WEIGHT.store(0, Ordering::Relaxed);
     *epoch_started_at = Instant::now();
     *has_mined_current_epoch = false;
-    Ok(())
+
+    Ok(AppliedSealRuntimeDelta {
+        new_clock: seal_out.new_clock,
+        prev_cert_mtp_unix: seal_out.prev_cert_mtp_unix,
+        added_stealth_announcements: legacy_out.new_announcements,
+    })
 }
 
 /// One account upsert per reward address, with every payout to that address added.

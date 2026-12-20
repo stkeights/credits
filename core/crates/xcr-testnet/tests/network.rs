@@ -43,7 +43,7 @@ use xcr_p2p::NodeRpcResponse;
 use xcr_primitives::{Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_testnet::{Config, LinkConditions, Testnet, recipient, wait_for};
 use xcr_wallet::pq_wallet::{
-    cli_pool_audit, cli_pool_keys, cli_pool_received, wait_pool_spend_settled,
+    cli_pool_audit, cli_pool_keys, cli_pool_received, cli_pool_scan, wait_pool_spend_settled,
 };
 use xcr_wallet::private_default::{AutoShield, PayChoice, PayRoute, cli_pay};
 
@@ -344,15 +344,33 @@ fn an_ordinary_payment_is_private_by_default_and_final_in_one_round_trip() {
     let agreed = net.wait_for_agreement(&all, WAIT);
 
     // Hidden: neither Account moved for the payment, and the pool's public total moved only by
-    // the two fees (the deposit's and the spend's), never by the amount.
+    // the two weight-scaled fees (the deposit's and the PQ STARK spend's), never by the amount.
     for i in all.clone() {
         assert_eq!(net.balance(&alice_addr, i), Some(Amount::ZERO), "node {i}");
         assert_eq!(net.balance(&bob_addr, i), Some(xcr(20)), "node {i}");
     }
     let bobs_view = cli_pool_audit(&bob_ivk, node).unwrap();
+    let alice_private_left = cli_pool_scan(&alice, node).unwrap().unspent_value();
+    let total_pool_fees = xcr(20)
+        .bits()
+        .checked_sub(bobs_view.pool_balance.bits())
+        .expect("pool balance cannot exceed the 20 XCR deposit");
     assert_eq!(
-        bobs_view.pool_balance,
-        Amount::from_bits(xcr(20).bits() - 2 * fee.bits())
+        alice_private_left.saturating_add(bobs_view.received_value()),
+        bobs_view.pool_balance.bits(),
+        "pool public balance must equal Alice's change + Bob's received note to the bit"
+    );
+    assert!(
+        total_pool_fees >= 2 * fee.bits() && total_pool_fees < xcr(1).bits(),
+        "pool total must move only by the deposit + weight-scaled spend fees, not the 5 XCR payment (moved {total_pool_fees} bits)"
+    );
+    let expected_burned = xcr_primitives::FeeSplit::compute(Amount::from_bits(total_pool_fees))
+        .burned
+        .bits();
+    assert!(
+        agreed.total_burned.bits().abs_diff(expected_burned) <= 1,
+        "every bit removed from the shielded pool must match settled fee burn (burned={}, expected={expected_burned})",
+        agreed.total_burned.bits()
     );
     // Only Bob's viewing key opens what he was paid; Carol's opens nothing.
     assert_eq!(bobs_view.received_value(), xcr(5).bits());

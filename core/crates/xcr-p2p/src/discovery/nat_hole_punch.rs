@@ -109,10 +109,13 @@ pub struct HolePunchPlan {
 }
 
 #[inline]
-pub(super) fn is_valid_hole_punch_target(addr: &SocketAddr) -> bool {
+pub(super) fn is_valid_hole_punch_target_with_loopback(
+    addr: &SocketAddr,
+    allow_loopback: bool,
+) -> bool {
     addr.port() != 0
         && (crate::kademlia_table::is_public_ip(&addr.ip())
-            || (cfg!(test) && addr.ip().is_loopback()))
+            || ((cfg!(test) || allow_loopback) && addr.ip().is_loopback()))
 }
 
 impl HolePunchPlan {
@@ -158,6 +161,14 @@ impl HolePunchPlan {
         } else {
             WireHolePunchPlan::decode(bytes)?
         };
+        Some(Self::from_wire(decoded))
+    }
+
+    /// Decodes a coordinated [`HolePunchPlan`] allowing loopback endpoints explicitly for
+    /// local devnet clusters; Mainnet/Testnet callers MUST use [`Self::decode`].
+    #[must_use]
+    pub fn decode_allow_loopback(bytes: &[u8]) -> Option<Self> {
+        let decoded = WireHolePunchPlan::decode_allow_loopback(bytes)?;
         Some(Self::from_wire(decoded))
     }
 
@@ -234,7 +245,25 @@ impl HolePunchPlan {
         endpoint: &mut DatagramEndpoint,
         local_address: &Address,
     ) -> io::Result<usize> {
-        if !is_valid_hole_punch_target(&self.target_external_addr) {
+        self.execute_punch_inner(endpoint, local_address, false)
+    }
+
+    /// Sends UDP hole-punch probes while permitting loopback targets explicitly for `LocalDevnet`.
+    pub fn execute_punch_allow_loopback(
+        &self,
+        endpoint: &mut DatagramEndpoint,
+        local_address: &Address,
+    ) -> io::Result<usize> {
+        self.execute_punch_inner(endpoint, local_address, true)
+    }
+
+    fn execute_punch_inner(
+        &self,
+        endpoint: &mut DatagramEndpoint,
+        local_address: &Address,
+        allow_loopback: bool,
+    ) -> io::Result<usize> {
+        if !is_valid_hole_punch_target_with_loopback(&self.target_external_addr, allow_loopback) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "hole-punch target must be a routable public IP address",
@@ -259,7 +288,10 @@ pub(super) struct RegisteredNatPeer {
 }
 
 impl RegisteredNatPeer {
-    pub(super) fn punchable_external_addr(&self) -> Option<SocketAddr> {
+    pub(super) fn punchable_external_addr_with_loopback(
+        &self,
+        allow_loopback: bool,
+    ) -> Option<SocketAddr> {
         let addr = match self.topology {
             NatTopology::PublicDirect(addr) => Some(addr),
             NatTopology::EndpointIndependentCone {
@@ -267,12 +299,64 @@ impl RegisteredNatPeer {
             } => Some(external_mapped),
             NatTopology::Unknown | NatTopology::SymmetricNatRelayRequired { .. } => None,
         }?;
-        is_valid_hole_punch_target(&addr).then_some(addr)
+        is_valid_hole_punch_target_with_loopback(&addr, allow_loopback).then_some(addr)
+    }
+
+    pub(super) fn punchable_external_addr(&self) -> Option<SocketAddr> {
+        self.punchable_external_addr_with_loopback(false)
     }
 }
 
+/// Default per-peer hole-punch coordination request cap (`8` requests/s, `is_circuit_data = false`).
+pub const DEFAULT_COORDINATION_REQUESTS_PER_PEER_PER_SEC: u32 = 8;
+/// Default aggregate hole-punch coordination request cap across all peers (`128` requests/s).
+pub const DEFAULT_COORDINATION_GLOBAL_PER_SEC: u32 = 128;
 /// Maximum peers tracked concurrently by [`HolePunchRelay`].
 pub const MAX_HOLE_PUNCH_RELAY_PEERS: usize = 4_096;
+/// Maximum peers registered in [`HolePunchRelay`] from any single non-loopback `/24` IPv4 or
+/// `/48` IPv6 subnet.
+pub const MAX_HOLE_PUNCH_RELAY_PEERS_PER_SUBNET: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RelaySubnetBucket {
+    Loopback,
+    V4Slash24([u8; 3]),
+    V6Slash48([u8; 6]),
+}
+
+impl RelaySubnetBucket {
+    fn of_socket(addr: SocketAddr) -> Self {
+        let canonical = crate::canonical_peer_addr(addr);
+        let ip = canonical.ip();
+        if ip.is_loopback() || ip.is_unspecified() {
+            return Self::Loopback;
+        }
+        match ip {
+            std::net::IpAddr::V4(v4) => {
+                let o = v4.octets();
+                Self::V4Slash24([o[0], o[1], o[2]])
+            }
+            std::net::IpAddr::V6(v6) => {
+                let o = v6.octets();
+                Self::V6Slash48([o[0], o[1], o[2], o[3], o[4], o[5]])
+            }
+        }
+    }
+}
+
+impl RegisteredNatPeer {
+    fn subnet_bucket(&self) -> RelaySubnetBucket {
+        let addr = match self.topology {
+            NatTopology::PublicDirect(a) => a,
+            NatTopology::EndpointIndependentCone {
+                external_mapped, ..
+            } => external_mapped,
+            NatTopology::SymmetricNatRelayRequired { latest_observed } => latest_observed,
+            NatTopology::Unknown => self.descriptor.socket_addr,
+        };
+        RelaySubnetBucket::of_socket(addr)
+    }
+}
 
 /// Reason [`HolePunchRelay::handle_relay_message`] declined a hole-punch or circuit-relay request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -331,8 +415,13 @@ pub struct HolePunchRelay {
     per_peer_bytes_per_sec: usize,
     per_peer_packets_per_sec: u32,
     global_bytes_per_sec: usize,
+    per_peer_coord_per_sec: u32,
+    global_coord_per_sec: u32,
     peer_quotas: BTreeMap<[u8; 32], CircuitQuotaWindow>,
     global_quota: Option<(Instant, usize)>,
+    coord_quotas: BTreeMap<[u8; 32], (Instant, u32)>,
+    global_coord_quota: Option<(Instant, u32)>,
+    allow_loopback: bool,
 }
 
 impl Default for HolePunchRelay {
@@ -343,6 +432,7 @@ impl Default for HolePunchRelay {
 
 impl HolePunchRelay {
     pub const MAX_PEERS: usize = MAX_HOLE_PUNCH_RELAY_PEERS;
+    pub const MAX_PEERS_PER_SUBNET: usize = MAX_HOLE_PUNCH_RELAY_PEERS_PER_SUBNET;
 
     #[must_use]
     pub fn new() -> Self {
@@ -371,9 +461,21 @@ impl HolePunchRelay {
             per_peer_bytes_per_sec,
             per_peer_packets_per_sec,
             global_bytes_per_sec,
+            per_peer_coord_per_sec: per_peer_packets_per_sec
+                .min(DEFAULT_COORDINATION_REQUESTS_PER_PEER_PER_SEC),
+            global_coord_per_sec: DEFAULT_COORDINATION_GLOBAL_PER_SEC,
             peer_quotas: BTreeMap::new(),
             global_quota: None,
+            coord_quotas: BTreeMap::new(),
+            global_coord_quota: None,
+            allow_loopback: false,
         }
+    }
+
+    /// Enables or disables loopback external mappings for `LocalDevnet` hole-punch coordination.
+    /// Defaults to `false` so Mainnet and Testnet strictly require routable public IPs.
+    pub fn set_allow_loopback(&mut self, allow: bool) {
+        self.allow_loopback = allow;
     }
 
     #[inline]
@@ -386,6 +488,7 @@ impl HolePunchRelay {
     pub fn unregister_peer(&mut self, addr: &Address) {
         self.peers.remove(&addr.0);
         self.peer_quotas.remove(&addr.0);
+        self.coord_quotas.remove(&addr.0);
     }
 
     /// Returns the registered session socket address for `addr` (whether public, cone NAT, or
@@ -485,6 +588,55 @@ impl HolePunchRelay {
         true
     }
 
+    fn consume_coordination_quota(&mut self, sender: &Address, now: Instant) -> bool {
+        if self.per_peer_coord_per_sec == 0 || self.global_coord_per_sec == 0 {
+            return false;
+        }
+        let one_sec = Duration::from_secs(1);
+
+        let global_used = match self.global_coord_quota {
+            Some((start, used)) if now.saturating_duration_since(start) < one_sec => used,
+            _ => 0,
+        };
+        if global_used.saturating_add(1) > self.global_coord_per_sec {
+            return false;
+        }
+
+        if !self.coord_quotas.contains_key(&sender.0) && self.coord_quotas.len() >= Self::MAX_PEERS
+        {
+            self.coord_quotas
+                .retain(|_, (start, _)| now.saturating_duration_since(*start) < one_sec);
+            if self.coord_quotas.len() >= Self::MAX_PEERS
+                && let Some(oldest) = self
+                    .coord_quotas
+                    .iter()
+                    .min_by_key(|(_, (start, _))| *start)
+                    .map(|(k, _)| *k)
+            {
+                self.coord_quotas.remove(&oldest);
+            }
+        }
+        let entry = self.coord_quotas.entry(sender.0).or_insert((now, 0));
+        if now.saturating_duration_since(entry.0) >= one_sec {
+            entry.0 = now;
+            entry.1 = 0;
+        }
+        if entry.1.saturating_add(1) > self.per_peer_coord_per_sec {
+            return false;
+        }
+
+        entry.1 = entry.1.saturating_add(1);
+        match &mut self.global_coord_quota {
+            Some((start, used)) if now.saturating_duration_since(*start) < one_sec => {
+                *used = used.saturating_add(1);
+            }
+            slot => {
+                *slot = Some((now, 1));
+            }
+        }
+        true
+    }
+
     /// Processes an inbound authenticated [`P2pMessage::HolePunchRelay`] from
     /// `(authenticated_sender, sender_socket)` (`[S3-10]`):
     /// - When `is_circuit_data == false`: coordinates direct UDP hole-punching between two
@@ -544,10 +696,14 @@ impl HolePunchRelay {
             };
         }
 
-        // Direct hole-punch coordination (`is_circuit_data == false`).
+        // Direct hole-punch coordination (`is_circuit_data == false`), strictly rate-limited per
+        // peer and globally so authenticated peers cannot amplify coordination messages.
         if !self.peers.contains_key(&authenticated_sender.0) || !self.peers.contains_key(&target.0)
         {
             return RelayForwardAction::Denied(RelayDenyReason::UnknownPeer);
+        }
+        if !self.consume_coordination_quota(&authenticated_sender, now) {
+            return RelayForwardAction::Denied(RelayDenyReason::QuotaExceeded);
         }
         let Some((plan_a, plan_b)) = self.coordinate_pair(&authenticated_sender, target) else {
             return RelayForwardAction::Denied(RelayDenyReason::NotDirectlyPunchable);
@@ -576,9 +732,51 @@ impl HolePunchRelay {
         }
     }
 
-    /// Registers or updates a connected peer's descriptor and classified [`NatTopology`].
-    pub fn register_peer(&mut self, descriptor: PeerDescriptor, topology: NatTopology) {
-        if !self.peers.contains_key(&descriptor.address.0) && self.peers.len() >= Self::MAX_PEERS {
+    /// Registers or updates a connected peer's descriptor and classified [`NatTopology`],
+    /// enforcing a strict per-subnet cap (`<= 16` peers per non-loopback `/24` IPv4 or `/48` IPv6)
+    /// as well as the global [`Self::MAX_PEERS`] cap.
+    pub fn register_peer(&mut self, mut descriptor: PeerDescriptor, topology: NatTopology) {
+        descriptor.socket_addr = crate::canonical_peer_addr(descriptor.socket_addr);
+        let candidate = RegisteredNatPeer {
+            descriptor,
+            topology,
+            order: self.next_order,
+        };
+        let sb = candidate.subnet_bucket();
+        let key = candidate.descriptor.address.0;
+
+        if sb != RelaySubnetBucket::Loopback {
+            let same_subnet_others = self
+                .peers
+                .iter()
+                .filter(|(k, entry)| **k != key && entry.subnet_bucket() == sb)
+                .count();
+            if same_subnet_others >= Self::MAX_PEERS_PER_SUBNET {
+                let evict_in_subnet = self
+                    .peers
+                    .iter()
+                    .filter(|(k, entry)| {
+                        **k != key
+                            && entry.subnet_bucket() == sb
+                            && entry.punchable_external_addr().is_none()
+                    })
+                    .min_by_key(|(_, entry)| entry.order)
+                    .or_else(|| {
+                        self.peers
+                            .iter()
+                            .filter(|(k, entry)| **k != key && entry.subnet_bucket() == sb)
+                            .min_by_key(|(_, entry)| entry.order)
+                    })
+                    .map(|(k, _)| *k);
+                if let Some(evict_k) = evict_in_subnet {
+                    self.peers.remove(&evict_k);
+                    self.peer_quotas.remove(&evict_k);
+                    self.coord_quotas.remove(&evict_k);
+                }
+            }
+        }
+
+        if !self.peers.contains_key(&key) && self.peers.len() >= Self::MAX_PEERS {
             let evict_key = self
                 .peers
                 .iter()
@@ -588,18 +786,12 @@ impl HolePunchRelay {
                 .map(|(k, _)| *k);
             if let Some(k) = evict_key {
                 self.peers.remove(&k);
+                self.peer_quotas.remove(&k);
+                self.coord_quotas.remove(&k);
             }
         }
-        let order = self.next_order;
         self.next_order = self.next_order.wrapping_add(1);
-        self.peers.insert(
-            descriptor.address.0,
-            RegisteredNatPeer {
-                descriptor,
-                topology,
-                order,
-            },
-        );
+        self.peers.insert(key, candidate);
     }
 
     /// Registers a peer directly from its [`NatDetector`] reflection history.
@@ -621,8 +813,8 @@ impl HolePunchRelay {
         }
         let entry_a = self.peers.get(&peer_a.0)?;
         let entry_b = self.peers.get(&peer_b.0)?;
-        let ext_a = entry_a.punchable_external_addr()?;
-        let ext_b = entry_b.punchable_external_addr()?;
+        let ext_a = entry_a.punchable_external_addr_with_loopback(self.allow_loopback)?;
+        let ext_b = entry_b.punchable_external_addr_with_loopback(self.allow_loopback)?;
         let target_a = entry_a.descriptor.address;
         let static_a = entry_a.descriptor.static_x25519;
         let target_b = entry_b.descriptor.address;

@@ -32,49 +32,34 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Multi-claim drops (`CreateDrop`, `ClaimDrop`, `ReclaimDrop`).
-//!
-//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
-//! - `[CONSENSUS-FROZEN]`: Drop execution and indivisible WAL batch commits delegate to
-//!   `xcr_state_transition::tx_driver` semantics (via `crate::contracts::execute_from_state_transition`)
-//!   + `xcr_state::wal_engine::WalEngine` (`PersistentLedger::append_batch`).
-//!
-//! The sealed rules live in `xcr_state_transition::drops`.
+#![no_main]
+#![forbid(unsafe_code)]
 
-use std::io;
-use xcr_consensus::ProtocolRules;
-use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
-use xcr_primitives::ChainDomain;
-use xcr_wal_store::PersistentLedger;
+//! Coverage-guided `libFuzzer` harness for bounded LZ77 decompression (`decompress_lz77` bomb &
+//! `16x` expansion-ratio guard + compress/decompress round-trip).
 
-/// Whether `req` is a drop request.
-pub fn is_drop_request(req: &NodeRpcRequest) -> bool {
-    matches!(
-        req,
-        NodeRpcRequest::CreateDrop { .. }
-            | NodeRpcRequest::ClaimDrop { .. }
-            | NodeRpcRequest::ReclaimDrop { .. }
-    )
-}
+use libfuzzer_sys::fuzz_target;
+use xcr_codec::lz77::{compress_lz77, decompress_lz77};
 
-/// Runs a drop request at `now_unix`, returning `None` if `req` is another kind.
-pub fn execute_drops_rpc_at(
-    chain: &ChainDomain,
-    req: &NodeRpcRequest,
-    ledger: &mut PersistentLedger,
-    unsettled_fee_bits: &mut i128,
-    rules: &ProtocolRules,
-    now_unix: u64,
-) -> io::Result<Option<(NodeRpcResponse, bool)>> {
-    if !is_drop_request(req) {
-        return Ok(None);
+fuzz_target!(|data: &[u8]| {
+    // 1. Untrusted decompression under tight and moderate ceilings must never panic or exceed cap.
+    for cap in [0usize, 1, 64, 4_096, 65_536] {
+        if let Ok(out) = decompress_lz77(data, cap) {
+            assert!(out.len() <= cap);
+            if !data.is_empty() {
+                // Enforce the 16x expansion bomb ceiling (+ header slack for tiny streams).
+                assert!(out.len() <= data.len().saturating_mul(16).saturating_add(16));
+            }
+        }
     }
-    crate::contracts::execute_from_state_transition(
-        chain,
-        req,
-        ledger,
-        unsettled_fee_bits,
-        rules,
-        now_unix,
-    )
-}
+
+    // 2. Compress/decompress round-trip on bounded slices that stay within the 16x ratio.
+    if data.len() <= 8_192 {
+        let compressed = compress_lz77(data);
+        if compressed.len().saturating_mul(16) >= data.len() && !data.is_empty() {
+            if let Ok(restored) = decompress_lz77(&compressed, data.len()) {
+                assert_eq!(restored, data);
+            }
+        }
+    }
+});

@@ -35,8 +35,8 @@
 //! Fetching the Bitcoin header chain that proves the mainnet genesis block, from public Bitcoin peers.
 
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
-use std::time::Duration;
+use std::net::{SocketAddr, TcpStream};
+use std::time::{Duration, Instant};
 
 use xcr_consensus::{
     BitcoinCheckpoint, BitcoinGenesisChainProof, MAINNET_BTC_GENESIS_CHECKPOINT,
@@ -45,6 +45,20 @@ use xcr_consensus::{
 use xcr_crypto::sha256;
 
 pub(super) const BTC_MAINNET_MAGIC: [u8; 4] = [0xf9, 0xbe, 0xb4, 0xd9];
+
+/// Hard wall-clock deadline for talking to a single Bitcoin P2P peer (`10 F-07`), eliminating
+/// Slowloris 1-byte-per-3.9s trickle stalls (which previously could hang for >170 days!).
+pub const MAX_PEER_FETCH_DURATION: Duration = Duration::from_secs(20);
+/// Hard aggregate wall-clock cap across all candidate Bitcoin peers in one fetch attempt.
+const MAX_TOTAL_FETCH_DURATION: Duration = Duration::from_secs(60);
+/// Per-syscall I/O slice cap (clamped to remaining total deadline on every chunk).
+const PER_IO_SLICE_TIMEOUT: Duration = Duration::from_secs(4);
+/// Maximum accepted Bitcoin P2P message payload (`256 KiB` — comfortably holds a 2,000-header
+/// `headers` reply of `162,009` bytes while defeating 4 MiB memory-amplification attacks).
+const MAX_BTC_MSG_BYTES: usize = 256 * 1024;
+/// Maximum messages drained while waiting for the `headers` response (`>= 1,024`, matching
+/// `MAX_GENESIS_CHAIN_HEADERS`, strictly bounded by `MAX_PEER_FETCH_DURATION`, `10 F-07`).
+const MAX_HEADERS_WAIT_MESSAGES: usize = 1_024;
 
 /// Public Bitcoin DNS seeds (`:8333`) queried directly by any laptop/desktop node after
 /// `2027-01-01T00:00:00Z` for the headers that follow the pinned checkpoint, with zero Credits
@@ -59,10 +73,79 @@ pub const BITCOIN_DNS_SEEDS: &[&str] = &[
     "seed.bitcoin.sprovoost.nl:8333",
 ];
 
-pub(super) fn write_btc_msg(
+fn remaining_io_slice(deadline: Instant) -> io::Result<Duration> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(io::Error::from(io::ErrorKind::TimedOut));
+    }
+    Ok(deadline
+        .saturating_duration_since(now)
+        .min(PER_IO_SLICE_TIMEOUT)
+        .max(Duration::from_millis(1)))
+}
+
+fn read_exact_deadline(
+    stream: &mut TcpStream,
+    mut buf: &mut [u8],
+    deadline: Instant,
+) -> io::Result<()> {
+    while !buf.is_empty() {
+        let slice = remaining_io_slice(deadline)?;
+        stream.set_read_timeout(Some(slice))?;
+        match stream.read(buf) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "Bitcoin P2P peer closed connection early",
+                ));
+            }
+            Ok(n) => {
+                buf = &mut buf[n..];
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn write_all_deadline(stream: &mut TcpStream, mut buf: &[u8], deadline: Instant) -> io::Result<()> {
+    while !buf.is_empty() {
+        let slice = remaining_io_slice(deadline)?;
+        stream.set_write_timeout(Some(slice))?;
+        match stream.write(buf) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "Bitcoin P2P peer stopped accepting writes",
+                ));
+            }
+            Ok(n) => {
+                buf = &buf[n..];
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let slice = remaining_io_slice(deadline)?;
+    stream.set_write_timeout(Some(slice))?;
+    stream.flush()
+}
+
+/// Checks that a 12-byte Bitcoin P2P command field equals `expected` followed strictly by zero
+/// padding bytes (`10 F-07`).
+#[inline]
+fn btc_command_eq(cmd: &[u8; 12], expected: &[u8]) -> bool {
+    expected.len() <= 12
+        && &cmd[..expected.len()] == expected
+        && cmd[expected.len()..].iter().all(|&b| b == 0)
+}
+
+pub(super) fn write_btc_msg_deadline(
     stream: &mut TcpStream,
     command: &[u8],
     payload: &[u8],
+    deadline: Instant,
 ) -> io::Result<()> {
     let mut hdr = [0u8; 24];
     hdr[0..4].copy_from_slice(&BTC_MAINNET_MAGIC);
@@ -71,14 +154,30 @@ pub(super) fn write_btc_msg(
     hdr[16..20].copy_from_slice(&(payload.len() as u32).to_le_bytes());
     let csum = sha256(&sha256(payload));
     hdr[20..24].copy_from_slice(&csum[..4]);
-    stream.write_all(&hdr)?;
-    stream.write_all(payload)?;
-    stream.flush()
+    write_all_deadline(stream, &hdr, deadline)?;
+    write_all_deadline(stream, payload, deadline)
 }
 
-pub(super) fn read_btc_msg(stream: &mut TcpStream) -> io::Result<([u8; 12], Vec<u8>)> {
+#[cfg(test)]
+pub(super) fn write_btc_msg(
+    stream: &mut TcpStream,
+    command: &[u8],
+    payload: &[u8],
+) -> io::Result<()> {
+    write_btc_msg_deadline(
+        stream,
+        command,
+        payload,
+        Instant::now() + MAX_PEER_FETCH_DURATION,
+    )
+}
+
+pub(super) fn read_btc_msg_deadline(
+    stream: &mut TcpStream,
+    deadline: Instant,
+) -> io::Result<([u8; 12], Vec<u8>)> {
     let mut hdr = [0u8; 24];
-    stream.read_exact(&mut hdr)?;
+    read_exact_deadline(stream, &mut hdr, deadline)?;
     if hdr[0..4] != BTC_MAINNET_MAGIC {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -87,15 +186,18 @@ pub(super) fn read_btc_msg(stream: &mut TcpStream) -> io::Result<([u8; 12], Vec<
     }
     let mut cmd = [0u8; 12];
     cmd.copy_from_slice(&hdr[4..16]);
-    let len = u32::from_le_bytes(hdr[16..20].try_into().unwrap()) as usize;
-    if len > 4 * 1024 * 1024 {
+    let len_bytes: [u8; 4] = hdr[16..20]
+        .try_into()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid length header"))?;
+    let len = u32::from_le_bytes(len_bytes) as usize;
+    if len > MAX_BTC_MSG_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Bitcoin P2P message too large",
         ));
     }
     let mut payload = vec![0u8; len];
-    stream.read_exact(&mut payload)?;
+    read_exact_deadline(stream, &mut payload, deadline)?;
     let csum = sha256(&sha256(&payload));
     if csum[..4] != hdr[20..24] {
         return Err(io::Error::new(
@@ -104,6 +206,11 @@ pub(super) fn read_btc_msg(stream: &mut TcpStream) -> io::Result<([u8; 12], Vec<
         ));
     }
     Ok((cmd, payload))
+}
+
+#[cfg(test)]
+pub(super) fn read_btc_msg(stream: &mut TcpStream) -> io::Result<([u8; 12], Vec<u8>)> {
+    read_btc_msg_deadline(stream, Instant::now() + MAX_PEER_FETCH_DURATION)
 }
 
 /// Asks public Bitcoin `:8333` peers for the headers that follow the release's pinned checkpoint
@@ -117,6 +224,7 @@ pub(super) fn read_btc_msg(stream: &mut TcpStream) -> io::Result<([u8; 12], Vec<
 /// else on the chain; both fail verification and the next peer is asked.
 pub fn try_fetch_mainnet_bitcoin_genesis_chain() -> Option<BitcoinGenesisChainProof> {
     let checkpoint = MAINNET_BTC_GENESIS_CHECKPOINT?;
+    let total_deadline = Instant::now() + MAX_TOTAL_FETCH_DURATION;
     let extra_specs: Vec<String> = std::env::var("XCR_BTC_PEERS")
         .ok()
         .map(|v| {
@@ -134,50 +242,67 @@ pub fn try_fetch_mainnet_bitcoin_genesis_chain() -> Option<BitcoinGenesisChainPr
         Duration::from_secs(3),
     );
     for peer_addr in candidates.into_iter().take(12) {
-        if let Some(proof) = fetch_from_single_btc_peer(peer_addr, &checkpoint) {
+        let remaining = total_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let peer_budget = remaining.min(MAX_PEER_FETCH_DURATION);
+        if let Some(proof) =
+            fetch_from_single_btc_peer_with_deadline(peer_addr, &checkpoint, peer_budget)
+        {
             return Some(proof);
         }
     }
     None
 }
 
-pub(super) fn fetch_from_single_btc_peer(
-    peer_addr: std::net::SocketAddr,
+pub(super) fn fetch_from_single_btc_peer_with_deadline(
+    peer_addr: SocketAddr,
     checkpoint: &BitcoinCheckpoint,
+    max_duration: Duration,
 ) -> Option<BitcoinGenesisChainProof> {
-    let mut stream = TcpStream::connect_timeout(&peer_addr, Duration::from_secs(3)).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(4)));
+    if max_duration.is_zero() {
+        return None;
+    }
+    let deadline = Instant::now() + max_duration;
+    let connect_timeout = max_duration.min(Duration::from_secs(3));
+    let mut stream = TcpStream::connect_timeout(&peer_addr, connect_timeout).ok()?;
 
-    // Minimal 86-byte Bitcoin `version` handshake (`70016`, `NODE_NONE`, `relay = false`).
+    // Minimal 86-byte Bitcoin `version` handshake (`70016`, `NODE_NONE`, `relay = false`) with
+    // per-connection cryptographic random nonce (`10 F-07`).
     let now_unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(MAINNET_GENESIS_UNIX, |d| d.as_secs()) as i64;
+    let mut nonce_bytes = [0u8; 8];
+    xcr_crypto::os_random_fill(&mut nonce_bytes);
     let mut ver = Vec::with_capacity(86);
     ver.extend_from_slice(&70016i32.to_le_bytes()); // protocol version
     ver.extend_from_slice(&0u64.to_le_bytes()); // services
     ver.extend_from_slice(&now_unix.to_le_bytes()); // wall-clock timestamp
     ver.extend_from_slice(&[0u8; 26]); // addr_recv
     ver.extend_from_slice(&[0u8; 26]); // addr_from
-    ver.extend_from_slice(&0x5843_5234_2027_0001u64.to_le_bytes()); // nonce
+    ver.extend_from_slice(&nonce_bytes); // random nonce
     ver.push(0); // empty user-agent var_str
     ver.extend_from_slice(&0i32.to_le_bytes()); // start_height
     ver.push(0); // relay = false
-    write_btc_msg(&mut stream, b"version", &ver).ok()?;
+    write_btc_msg_deadline(&mut stream, b"version", &ver, deadline).ok()?;
 
     // Complete BOTH directions of the Bitcoin version/verack handshake regardless of peer
     // message ordering (a peer may send `verack` before `version`).
     let mut got_verack = false;
     let mut sent_verack = false;
     for _ in 0..32 {
-        let (cmd, payload) = read_btc_msg(&mut stream).ok()?;
-        if &cmd[..7] == b"version" {
-            write_btc_msg(&mut stream, b"verack", &[]).ok()?;
+        if Instant::now() >= deadline {
+            return None;
+        }
+        let (cmd, payload) = read_btc_msg_deadline(&mut stream, deadline).ok()?;
+        if btc_command_eq(&cmd, b"version") {
+            write_btc_msg_deadline(&mut stream, b"verack", &[], deadline).ok()?;
             sent_verack = true;
-        } else if &cmd[..6] == b"verack" {
+        } else if btc_command_eq(&cmd, b"verack") {
             got_verack = true;
-        } else if &cmd[..4] == b"ping" && payload.len() == 8 {
-            let _ = write_btc_msg(&mut stream, b"pong", &payload);
+        } else if btc_command_eq(&cmd, b"ping") && payload.len() == 8 {
+            let _ = write_btc_msg_deadline(&mut stream, b"pong", &payload, deadline);
         }
         if got_verack && sent_verack {
             break;
@@ -194,16 +319,20 @@ pub(super) fn fetch_from_single_btc_peer(
     gh.push(1); // 1 hash locator
     gh.extend_from_slice(&xcr_consensus::bitcoin_sha256d(&checkpoint.header));
     gh.extend_from_slice(&[0u8; 32]); // hash_stop = 0
-    write_btc_msg(&mut stream, b"getheaders", &gh).ok()?;
+    write_btc_msg_deadline(&mut stream, b"getheaders", &gh, deadline).ok()?;
 
+    let max_wait_msgs = xcr_consensus::MAX_GENESIS_CHAIN_HEADERS.max(MAX_HEADERS_WAIT_MESSAGES);
     let mut headers_payload = None;
-    for _ in 0..64 {
-        let (cmd, payload) = read_btc_msg(&mut stream).ok()?;
-        if &cmd[..7] == b"headers" {
+    for _ in 0..max_wait_msgs {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        let (cmd, payload) = read_btc_msg_deadline(&mut stream, deadline).ok()?;
+        if btc_command_eq(&cmd, b"headers") {
             headers_payload = Some(payload);
             break;
-        } else if &cmd[..4] == b"ping" && payload.len() == 8 {
-            let _ = write_btc_msg(&mut stream, b"pong", &payload);
+        } else if btc_command_eq(&cmd, b"ping") && payload.len() == 8 {
+            let _ = write_btc_msg_deadline(&mut stream, b"pong", &payload, deadline);
         }
     }
     let candidate =
@@ -268,4 +397,127 @@ pub fn genesis_chain_candidate_from_headers_reply(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::thread;
+
+    #[test]
+    fn slowloris_trickle_peer_aborts_within_total_deadline_10_f07() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            // Drain client's `version` then trickle 1 byte every 35 ms forever (Slowloris attack!).
+            let _ = read_btc_msg(&mut stream);
+            for _ in 0..30 {
+                if stream.write_all(&[BTC_MAINNET_MAGIC[0]]).is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(35));
+            }
+        });
+
+        let cp = BitcoinCheckpoint {
+            height: 900_000,
+            header: [0u8; 80],
+            period_start_time: 0,
+        };
+        let t0 = Instant::now();
+        let res = fetch_from_single_btc_peer_with_deadline(addr, &cp, Duration::from_millis(160));
+        assert!(res.is_none());
+        assert!(
+            t0.elapsed() < Duration::from_millis(600),
+            "Slowloris peer must be aborted at total deadline, elapsed {:?}",
+            t0.elapsed()
+        );
+        let _ = server.join();
+    }
+
+    #[test]
+    fn oversized_btc_message_rejected_before_allocation_10_f07() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut hdr = [0u8; 24];
+            hdr[0..4].copy_from_slice(&BTC_MAINNET_MAGIC);
+            hdr[4..11].copy_from_slice(b"headers");
+            // Advertise 4 MiB (> 256 KiB cap) without even sending payload!
+            hdr[16..20].copy_from_slice(&(4 * 1024 * 1024u32).to_le_bytes());
+            let _ = stream.write_all(&hdr);
+        });
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        let err = read_btc_msg_deadline(&mut client, Instant::now() + Duration::from_secs(1))
+            .expect_err("oversized 4 MiB message must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn exact_btc_command_matching_and_headers_loop_past_16_chatter_msgs_10_f07() {
+        let mut exact = [0u8; 12];
+        exact[..7].copy_from_slice(b"headers");
+        assert!(btc_command_eq(&exact, b"headers"));
+        let mut trailing_junk = exact;
+        trailing_junk[7] = b'X';
+        assert!(!btc_command_eq(&trailing_junk, b"headers"));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (pongs_tx, pongs_rx) = std::sync::mpsc::channel::<usize>();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (cmd, _) = read_btc_msg(&mut stream).unwrap();
+            assert!(btc_command_eq(&cmd, b"version"));
+            write_btc_msg(&mut stream, b"version", &[0u8; 86]).unwrap();
+            write_btc_msg(&mut stream, b"verack", &[]).unwrap();
+            let (cmd2, _) = read_btc_msg(&mut stream).unwrap();
+            assert!(btc_command_eq(&cmd2, b"verack"));
+            let (cmd3, _) = read_btc_msg(&mut stream).unwrap();
+            assert!(btc_command_eq(&cmd3, b"getheaders"));
+
+            // Send 24 chatter messages (> legacy 16-msg limit!), including 2 pings, before `headers`.
+            for i in 0..22u8 {
+                write_btc_msg(&mut stream, b"inv", &[i; 8]).unwrap();
+            }
+            write_btc_msg(&mut stream, b"ping", &[0x11; 8]).unwrap();
+            write_btc_msg(&mut stream, b"ping", &[0x22; 8]).unwrap();
+            // Send an empty `headers` message (count = 0) so the client breaks cleanly after >16 msgs!
+            write_btc_msg(&mut stream, b"headers", &[0u8]).unwrap();
+
+            let mut pongs = 0usize;
+            let deadline = Instant::now() + Duration::from_millis(400);
+            while let Ok((c, _)) = read_btc_msg_deadline(&mut stream, deadline) {
+                if btc_command_eq(&c, b"pong") {
+                    pongs += 1;
+                    if pongs == 2 {
+                        break;
+                    }
+                }
+            }
+            let _ = pongs_tx.send(pongs);
+        });
+
+        let cp = BitcoinCheckpoint {
+            height: 900_000,
+            header: [0u8; 80],
+            period_start_time: 0,
+        };
+        assert!(
+            fetch_from_single_btc_peer_with_deadline(addr, &cp, Duration::from_secs(2)).is_none()
+        );
+        assert_eq!(
+            pongs_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            2,
+            "client must stay in headers loop past 16 chatter messages and answer both pings"
+        );
+        server.join().unwrap();
+    }
 }

@@ -43,10 +43,12 @@
 //!   rules, and Phase-2 activation thresholds are evaluated by deployed updaters; breaking edits stall upgrades.
 
 pub use xcr_wire_protocol::release_wire::{
-    COMPACT_COMPUTE_WINDOW_MAGIC, COMPACT_COMPUTE_WINDOW_TEXT_FORMAT, COMPUTE_VOTE_MAX_AUTHOR_BPS,
+    COMPACT_COMPUTE_WINDOW_AUTHOR_MAGIC, COMPACT_COMPUTE_WINDOW_MAGIC,
+    COMPACT_COMPUTE_WINDOW_TEXT_FORMAT, COMPUTE_VOTE_MAX_AUTHOR_BPS,
     COMPUTE_VOTE_MIN_AUTHORS_FOR_HALF, CompactSealedComputeWindow, ComputeVote,
-    EpochReleaseWorkTally, MAX_COMPACT_COMPUTE_WINDOW_BUCKETS, MAX_COMPACT_COMPUTE_WINDOW_BYTES,
-    MAX_RELEASE_SIGNAL_BYTES, MAX_TRACKED_RELEASE_BUILDS, MAX_TRACKED_RELEASE_DIGESTS,
+    EpochReleaseWorkTally, MAX_AUTHOR_BUCKET_ENTRIES, MAX_COMPACT_AUTHOR_BUCKETS,
+    MAX_COMPACT_COMPUTE_WINDOW_BUCKETS, MAX_COMPACT_COMPUTE_WINDOW_BYTES, MAX_RELEASE_SIGNAL_BYTES,
+    MAX_TRACKED_RELEASE_BUILDS, MAX_TRACKED_RELEASE_DIGESTS, MAX_WINDOW_AUTHORS,
     RELEASE_SIGNAL_FORMAT, ReleaseAuthorityPhase, ReleaseBuildSignal, ReleaseHandoverRules,
     ReleaseSignalTally, SealedComputeWindow, SignalRefused,
 };
@@ -164,5 +166,38 @@ mod tests {
         assert!(!narrow.compute_vote().is_meaningful());
         assert!(!narrow.requires_supermajority());
         assert!(!SealedComputeWindow::new(10).requires_supermajority());
+    }
+
+    #[test]
+    fn compact_compute_window_tracks_author_decentralization_and_roundtrips_binary() {
+        let build = Hash32([0x5C; 32]);
+        let mut wide = CompactSealedComputeWindow::new(10);
+        for ep in 1..=10u64 {
+            let shares = (0..20u8).map(|i| (Address([i + 1; 32]), 5u64, Some(build)));
+            assert!(wide.observe_epoch(EpochReleaseWorkTally::from_epoch_shares(ep, shares)));
+        }
+        assert!(wide.covers_full_window());
+        assert!(wide.compute_vote().is_meaningful());
+        assert!(wide.is_backed(&build));
+
+        let bytes = wide.to_bytes();
+        assert!(bytes.len() <= MAX_COMPACT_COMPUTE_WINDOW_BYTES);
+        let decoded =
+            CompactSealedComputeWindow::from_bytes(&bytes).expect("decode compact window");
+        assert_eq!(decoded, wide);
+        assert!(decoded.compute_vote().is_meaningful());
+        assert!(decoded.is_backed(&build));
+
+        let mut whale = CompactSealedComputeWindow::new(10);
+        for ep in 1..=10u64 {
+            let shares = [
+                (Address([1; 32]), 50u64, Some(build)),
+                (Address([2; 32]), 30, Some(build)),
+                (Address([3; 32]), 20, Some(build)),
+            ];
+            whale.observe_epoch(EpochReleaseWorkTally::from_epoch_shares(ep, shares));
+        }
+        assert!(!whale.compute_vote().is_meaningful());
+        assert!(!whale.requires_supermajority());
     }
 }

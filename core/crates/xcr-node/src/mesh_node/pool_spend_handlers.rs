@@ -143,7 +143,10 @@ pub(super) struct PendingPoolVerify {
 impl NodeState {
     /// Whether pool spends go through the committee's vote in the active epoch.
     pub(super) fn fast_pool_spends(&self) -> bool {
-        self.rules.rules_at(self.active_epoch).fast_pool_spends
+        self.config
+            .rules
+            .rules_at(self.consensus.active_epoch)
+            .fast_pool_spends
     }
 
     fn pool_min_fee(&self) -> u128 {
@@ -159,21 +162,23 @@ impl NodeState {
     }
 
     fn is_pool_source_quarantined(&mut self, src: SocketAddr) -> bool {
-        if self.endpoint.admin_received_on_loopback(src) {
+        if self.peers.endpoint.admin_received_on_loopback(src) {
             return false;
         }
         let key = rate_limit_ip_key(src.ip());
-        self.pool_bad_proof_sources
+        self.settlement
+            .pool_bad_proof_sources
             .retain(|_, since| since.elapsed() < BAD_POOL_PROOF_QUARANTINE);
-        self.pool_bad_proof_sources.contains_key(&key)
+        self.settlement.pool_bad_proof_sources.contains_key(&key)
     }
 
     fn count_inflight_pool_jobs_for_source(&self, src: SocketAddr) -> usize {
-        if self.endpoint.admin_received_on_loopback(src) {
+        if self.peers.endpoint.admin_received_on_loopback(src) {
             return 0;
         }
         let key = rate_limit_ip_key(src.ip());
-        self.in_flight_pool_spends
+        self.settlement
+            .in_flight_pool_spends
             .values()
             .filter(|p| p.source_ips.contains(&key))
             .count()
@@ -184,9 +189,9 @@ impl NodeState {
         src: SocketAddr,
         spend: &PoolSpend,
     ) -> io::Result<()> {
-        if self.pending_pool_votes.len() >= MAX_PENDING_POOL_SPENDS {
+        if self.settlement.pending_pool_votes.len() >= MAX_PENDING_POOL_SPENDS {
             let answer = pool_receipt(
-                &self.ledger,
+                &self.durability.ledger,
                 spend.id,
                 false,
                 "this node is busy: send again shortly",
@@ -194,14 +199,14 @@ impl NodeState {
             let _ = self.send_rpc_reply_budgeted(src, &answer);
             return Ok(());
         }
-        self.next_vote_req_id = self.next_vote_req_id.wrapping_add(1);
-        let request_id = POOL_REQUEST_BIT | (self.next_vote_req_id & !POOL_REQUEST_BIT);
-        self.pending_pool_votes.insert(
+        self.settlement.next_vote_req_id = self.settlement.next_vote_req_id.wrapping_add(1);
+        let request_id = POOL_REQUEST_BIT | (self.settlement.next_vote_req_id & !POOL_REQUEST_BIT);
+        self.settlement.pending_pool_votes.insert(
             request_id,
             PendingPoolSpend {
                 spend_id: spend.id,
-                digest: pool_spend_vote_digest(&self.chain, &spend.id),
-                epoch: self.active_epoch,
+                digest: pool_spend_vote_digest(&self.config.chain, &spend.id),
+                epoch: self.consensus.active_epoch,
                 client: Some(src),
                 votes: Vec::new(),
                 signed_weight: 0,
@@ -221,33 +226,40 @@ impl NodeState {
 
     /// Drains completed background STARK proof verifications (`NODE-09`).
     pub(super) fn drain_verified_pool_spends(&mut self) -> io::Result<()> {
-        while let Ok((spend_id, proof_ok)) = self.stark_pool.done_rx.try_recv() {
-            let Some(pending) = self.in_flight_pool_spends.remove(&spend_id) else {
+        while let Ok((spend_id, proof_ok)) = self.settlement.stark_pool.done_rx.try_recv() {
+            let Some(pending) = self.settlement.in_flight_pool_spends.remove(&spend_id) else {
                 continue;
             };
             if !proof_ok {
                 let now = Instant::now();
-                let local_lo_only = self.endpoint.is_local_loopback_only();
-                self.pool_bad_proof_sources
+                let local_lo_only = self.peers.endpoint.is_local_loopback_only();
+                self.settlement
+                    .pool_bad_proof_sources
                     .retain(|_, since| since.elapsed() < BAD_POOL_PROOF_QUARANTINE);
                 for ip in pending.source_ips {
                     if !local_lo_only || !ip.is_loopback() {
                         let key = rate_limit_ip_key(ip);
-                        if !self.pool_bad_proof_sources.contains_key(&key)
-                            && self.pool_bad_proof_sources.len() >= 4_096
+                        if !self.settlement.pool_bad_proof_sources.contains_key(&key)
+                            && self.settlement.pool_bad_proof_sources.len() >= 4_096
                             && let Some(oldest) = self
+                                .settlement
                                 .pool_bad_proof_sources
                                 .iter()
                                 .min_by_key(|(_, since)| **since)
                                 .map(|(k, _)| *k)
                         {
-                            self.pool_bad_proof_sources.remove(&oldest);
+                            self.settlement.pool_bad_proof_sources.remove(&oldest);
                         }
-                        self.pool_bad_proof_sources.insert(key, now);
+                        self.settlement.pool_bad_proof_sources.insert(key, now);
                     }
                 }
                 for client in pending.rpc_clients {
-                    let answer = pool_receipt(&self.ledger, spend_id, false, "invalid spend proof");
+                    let answer = pool_receipt(
+                        &self.durability.ledger,
+                        spend_id,
+                        false,
+                        "invalid spend proof",
+                    );
                     let _ = self.send_rpc_reply_budgeted(client, &answer);
                 }
                 continue;
@@ -257,27 +269,30 @@ impl NodeState {
                 Ok(())
             } else {
                 check_spend(
-                    &self.chain,
+                    &self.config.chain,
                     &spend,
-                    &self.ledger,
+                    &self.durability.ledger,
                     self.pool_min_fee(),
-                    &self.ledger.pq_pool_fast.anchors,
+                    &self.durability.ledger.pq_pool_fast.anchors,
                     false,
                 )
             };
             if let Err(why) = state_ok {
                 for client in pending.rpc_clients {
-                    let answer = pool_receipt(&self.ledger, spend.id, false, why);
+                    let answer = pool_receipt(&self.durability.ledger, spend.id, false, why);
                     let _ = self.send_rpc_reply_budgeted(client, &answer);
                 }
                 continue;
             }
-            let held_ok = self.pool_book.held.contains_key(&spend.id)
-                || self.pool_book.hold(spend.clone(), self.active_epoch);
+            let held_ok = self.settlement.pool_book.held.contains_key(&spend.id)
+                || self
+                    .settlement
+                    .pool_book
+                    .hold(spend.clone(), self.consensus.active_epoch);
             if !held_ok {
                 for client in pending.rpc_clients {
                     let answer = pool_receipt(
-                        &self.ledger,
+                        &self.durability.ledger,
                         spend.id,
                         false,
                         "this node is busy: send again shortly",
@@ -318,7 +333,7 @@ impl NodeState {
     /// STARK verification to `PoolStarkVerifierPool` (`NODE-09`), and asks the committee to vote.
     pub(super) fn rpc_pool_spend(&mut self, src: SocketAddr, tx_bytes: &[u8]) -> io::Result<Flow> {
         let reply = |node: &mut Self, id: Hash32, ok: bool, msg: &str| {
-            let answer = pool_receipt(&node.ledger, id, ok, msg);
+            let answer = pool_receipt(&node.durability.ledger, id, ok, msg);
             let _ = node.send_rpc_reply_budgeted(src, &answer);
         };
         if self.is_pool_source_quarantined(src) {
@@ -330,7 +345,7 @@ impl NodeState {
             );
             return Ok(Flow::Continue);
         }
-        if self.standby_locked || self.committee.is_none() {
+        if self.consensus.standby_locked || self.consensus.committee.is_none() {
             reply(
                 self,
                 Hash32::ZERO,
@@ -339,15 +354,15 @@ impl NodeState {
             );
             return Ok(Flow::Continue);
         }
-        let Some(spend) = PoolSpend::decode(&self.chain, tx_bytes) else {
+        let Some(spend) = PoolSpend::decode(&self.config.chain, tx_bytes) else {
             reply(self, Hash32::ZERO, false, "malformed pool spend");
             return Ok(Flow::Continue);
         };
-        if self.ledger.spent_nullifiers.contains(&spend.id) {
+        if self.durability.ledger.spent_nullifiers.contains(&spend.id) {
             reply(self, spend.id, true, "pool spend already settled");
             return Ok(Flow::Continue);
         }
-        if self.pool_book.certs.contains_key(&spend.id) {
+        if self.settlement.pool_book.certs.contains_key(&spend.id) {
             reply(
                 self,
                 spend.id,
@@ -356,7 +371,7 @@ impl NodeState {
             );
             return Ok(Flow::Continue);
         }
-        if self.pool_book.conflicts_with_final(&spend) {
+        if self.settlement.pool_book.conflicts_with_final(&spend) {
             reply(
                 self,
                 spend.id,
@@ -366,27 +381,27 @@ impl NodeState {
             return Ok(Flow::Continue);
         }
         if let Err(why) = check_spend(
-            &self.chain,
+            &self.config.chain,
             &spend,
-            &self.ledger,
+            &self.durability.ledger,
             self.pool_min_fee(),
-            &self.ledger.pq_pool_fast.anchors,
+            &self.durability.ledger.pq_pool_fast.anchors,
             false,
         ) {
             reply(self, spend.id, false, why);
             return Ok(Flow::Continue);
         }
-        if self.pool_book.held.contains_key(&spend.id) {
+        if self.settlement.pool_book.held.contains_key(&spend.id) {
             self.finish_verified_rpc_pool_spend(src, &spend)?;
             return Ok(Flow::Continue);
         }
-        if let Some(inflight) = self.in_flight_pool_spends.get_mut(&spend.id) {
+        if let Some(inflight) = self.settlement.in_flight_pool_spends.get_mut(&spend.id) {
             if inflight.rpc_clients.len() < 8 && !inflight.rpc_clients.contains(&src) {
                 inflight.rpc_clients.push(src);
             }
             return Ok(Flow::Continue);
         }
-        if self.in_flight_pool_spends.len() >= MAX_PENDING_POOL_VERIFY_JOBS
+        if self.settlement.in_flight_pool_spends.len() >= MAX_PENDING_POOL_VERIFY_JOBS
             || self.count_inflight_pool_jobs_for_source(src) >= MAX_POOL_VERIFY_PER_IP
         {
             reply(
@@ -398,12 +413,12 @@ impl NodeState {
             return Ok(Flow::Continue);
         }
         let spend_id = spend.id;
-        match self.stark_pool.job_tx.try_send(PoolStarkJob {
-            chain: self.chain,
+        match self.settlement.stark_pool.job_tx.try_send(PoolStarkJob {
+            chain: self.config.chain,
             spend: spend.clone(),
         }) {
             Ok(()) => {
-                self.in_flight_pool_spends.insert(
+                self.settlement.in_flight_pool_spends.insert(
                     spend_id,
                     PendingPoolVerify {
                         spend,
@@ -434,40 +449,47 @@ impl NodeState {
         request_id: u64,
         spend: &PoolSpend,
     ) -> io::Result<Flow> {
-        let epoch = self.active_epoch;
-        let Some(committee) = self.committee.as_ref().filter(|c| c.epoch == epoch) else {
+        let epoch = self.consensus.active_epoch;
+        let Some(committee) = self
+            .consensus
+            .committee
+            .as_ref()
+            .filter(|c| c.epoch == epoch)
+        else {
             return Ok(Flow::Continue);
         };
-        if committee.get_member(&self.local_address).is_none() {
+        if committee.get_member(&self.identity.local_address).is_none() {
             return Ok(Flow::Continue);
         }
         let min_fee_bits = self.pool_min_fee();
-        let max_committee_members = self.rules.rules_at(epoch).max_committee_members;
+        let max_committee_members = self.config.rules.rules_at(epoch).max_committee_members;
         let ctx = PoolSpendAdmissionCtx {
-            chain: &self.chain,
-            state: &self.ledger,
+            chain: &self.config.chain,
+            state: &self.durability.ledger,
             min_fee_bits,
             active_epoch: epoch,
             max_committee_members,
         };
-        let chain = self.chain;
-        let validator_kp = self.identity.validator_keypair_mut();
+        let chain = self.config.chain;
+        let validator_kp = self.identity.identity.validator_keypair_mut();
         // The vote binds this member's seal vote: `XCRPSV01` is on disk and `fsync`ed BEFORE signing.
-        let persisted = match self
-            .pool_book
-            .admit_and_persist_vote(&ctx, spend, |digest| {
-                let batch = VoteBatch::new(vec![*digest])?;
-                let signature = batch.sign(validator_kp, &chain, epoch);
-                let proof = batch.proof(0)?;
-                Some((proof, signature))
-            }) {
-            Ok(v) => v,
-            Err(PoolSpendVoteError::Sink(e)) => {
-                eprintln!("[pool] not voting: the vote could not be saved ({e})");
-                return Ok(Flow::Continue);
-            }
-            Err(_) => return Ok(Flow::Continue),
-        };
+        let persisted =
+            match self
+                .settlement
+                .pool_book
+                .admit_and_persist_vote(&ctx, spend, |digest| {
+                    let batch = VoteBatch::new(vec![*digest])?;
+                    let signature = batch.sign(validator_kp, &chain, epoch);
+                    let proof = batch.proof(0)?;
+                    Some((proof, signature))
+                }) {
+                Ok(v) => v,
+                Err(PoolSpendVoteError::Sink(e)) => {
+                    eprintln!("[pool] not voting: the vote could not be saved ({e})");
+                    return Ok(Flow::Continue);
+                }
+                Err(_) => return Ok(Flow::Continue),
+            };
         let digest = persisted.vote_digest();
         let Some((proof, signature)) = persisted.into_signed_vote() else {
             return Ok(Flow::Continue);
@@ -475,13 +497,13 @@ impl NodeState {
         match reply_to {
             Some(peer) => {
                 let _ = send_encrypted(
-                    &mut self.endpoint,
-                    &mut self.sessions,
+                    &mut self.peers.endpoint,
+                    &mut self.peers.sessions,
                     peer,
                     &P2pMessage::QuorumVoteReply {
                         request_id,
                         tx_id: digest,
-                        validator: self.local_address,
+                        validator: self.identity.local_address,
                         epoch,
                         proof,
                         vote_signature: signature,
@@ -492,7 +514,7 @@ impl NodeState {
                 request_id,
                 digest,
                 BatchVote {
-                    validator: self.local_address,
+                    validator: self.identity.local_address,
                     proof,
                     signature,
                 },
@@ -512,8 +534,8 @@ impl NodeState {
         epoch: EpochId,
     ) {
         let (Some(committee), Some(pending)) = (
-            self.committee.as_ref(),
-            self.pending_pool_votes.get_mut(&request_id),
+            self.consensus.committee.as_ref(),
+            self.settlement.pending_pool_votes.get_mut(&request_id),
         ) else {
             return;
         };
@@ -527,8 +549,12 @@ impl NodeState {
         {
             return;
         }
-        let Some(weight) = vote.verify(&self.chain, committee, &digest, Some(&mut self.vote_cache))
-        else {
+        let Some(weight) = vote.verify(
+            &self.config.chain,
+            committee,
+            &digest,
+            Some(&mut self.settlement.vote_cache),
+        ) else {
             return;
         };
         pending.votes.push((vote, weight));
@@ -537,16 +563,18 @@ impl NodeState {
             return;
         }
         let threshold = committee.quorum_threshold();
-        let Some(done) = self.pending_pool_votes.remove(&request_id) else {
+        let Some(done) = self.settlement.pending_pool_votes.remove(&request_id) else {
             return;
         };
         let rtt_ms = (done.started_at.elapsed().as_millis() as u64).max(1);
-        self.relay_book.record_confirm_ms(rtt_ms);
+        self.consensus.relay_book.record_confirm_ms(rtt_ms);
         let certificate = QuorumCertificate::minimal(epoch, done.votes, threshold);
-        self.pool_book.certify(done.spend_id, certificate.clone());
+        self.settlement
+            .pool_book
+            .certify(done.spend_id, certificate.clone());
         broadcast_encrypted(
-            &mut self.endpoint,
-            &mut self.sessions,
+            &mut self.peers.endpoint,
+            &mut self.peers.sessions,
             None,
             &P2pMessage::PoolSpendCommit {
                 tx_id: done.spend_id,
@@ -555,7 +583,7 @@ impl NodeState {
         );
         if let Some(client) = done.client {
             let answer = pool_receipt(
-                &self.ledger,
+                &self.durability.ledger,
                 done.spend_id,
                 true,
                 "private payment final: certified by the committee; it settles at the next seal",
@@ -577,14 +605,17 @@ impl NodeState {
         else {
             unreachable!("dispatched by message type")
         };
-        if self.standby_locked || !self.fast_pool_spends() || self.is_pool_source_quarantined(src) {
+        if self.consensus.standby_locked
+            || !self.fast_pool_spends()
+            || self.is_pool_source_quarantined(src)
+        {
             return Ok(Flow::Continue);
         }
-        let Some(spend) = PoolSpend::decode(&self.chain, &tx_bytes) else {
+        let Some(spend) = PoolSpend::decode(&self.config.chain, &tx_bytes) else {
             return Ok(Flow::Continue);
         };
-        if !self.pool_book.held.contains_key(&spend.id) {
-            if let Some(inflight) = self.in_flight_pool_spends.get_mut(&spend.id) {
+        if !self.settlement.pool_book.held.contains_key(&spend.id) {
+            if let Some(inflight) = self.settlement.in_flight_pool_spends.get_mut(&spend.id) {
                 if inflight.p2p_waiters.len() < 16
                     && !inflight.p2p_waiters.contains(&(src, request_id))
                 {
@@ -597,7 +628,8 @@ impl NodeState {
                 return Ok(Flow::Continue);
             }
             let frozen_candidate = spend.nullifiers.iter().any(|nf| {
-                self.ledger
+                self.durability
+                    .ledger
                     .pq_pool_fast
                     .frozen_candidates(nf)
                     .is_some_and(|(_, c)| c.contains(&spend.id))
@@ -605,33 +637,34 @@ impl NodeState {
             // Cheap `O(1)` pre-check BEFORE queuing STARK verification (`NODE-09`):
             if !frozen_candidate
                 && check_spend(
-                    &self.chain,
+                    &self.config.chain,
                     &spend,
-                    &self.ledger,
+                    &self.durability.ledger,
                     self.pool_min_fee(),
-                    &self.ledger.pq_pool_fast.anchors,
+                    &self.durability.ledger.pq_pool_fast.anchors,
                     false,
                 )
                 .is_err()
             {
                 return Ok(Flow::Continue);
             }
-            if self.in_flight_pool_spends.len() >= MAX_PENDING_POOL_VERIFY_JOBS
+            if self.settlement.in_flight_pool_spends.len() >= MAX_PENDING_POOL_VERIFY_JOBS
                 || self.count_inflight_pool_jobs_for_source(src) >= MAX_POOL_VERIFY_PER_IP
             {
                 return Ok(Flow::Continue);
             }
             let spend_id = spend.id;
             if self
+                .settlement
                 .stark_pool
                 .job_tx
                 .try_send(PoolStarkJob {
-                    chain: self.chain,
+                    chain: self.config.chain,
                     spend: spend.clone(),
                 })
                 .is_ok()
             {
-                self.in_flight_pool_spends.insert(
+                self.settlement.in_flight_pool_spends.insert(
                     spend_id,
                     PendingPoolVerify {
                         spend,
@@ -660,29 +693,42 @@ impl NodeState {
         let P2pMessage::PoolSpendCommit { tx_id, certificate } = msg else {
             unreachable!("dispatched by message type")
         };
-        if self.standby_locked || self.pool_book.certs.contains_key(&tx_id) {
+        if self.consensus.standby_locked || self.settlement.pool_book.certs.contains_key(&tx_id) {
             return Ok(Flow::Continue);
         }
-        let digest = pool_spend_vote_digest(&self.chain, &tx_id);
-        let verified =
-            committee_for_epoch(&self.committee, &self.committee_history, certificate.epoch)
-                .is_some_and(|c| {
-                    certificate.verify(&self.chain, c, &digest, Some(&mut self.vote_cache))
-                });
-        if !verified || !self.pool_book.certify(tx_id, certificate.clone()) {
+        let digest = pool_spend_vote_digest(&self.config.chain, &tx_id);
+        let verified = committee_for_epoch(
+            &self.consensus.committee,
+            &self.consensus.committee_history,
+            certificate.epoch,
+        )
+        .is_some_and(|c| {
+            certificate.verify(
+                &self.config.chain,
+                c,
+                &digest,
+                Some(&mut self.settlement.vote_cache),
+            )
+        });
+        if !verified
+            || !self
+                .settlement
+                .pool_book
+                .certify(tx_id, certificate.clone())
+        {
             return Ok(Flow::Continue);
         }
         self.maybe_issue_relay_ack(src, xcr_ponc::RelayTrafficKind::PoolSpend, 4, &tx_id);
         broadcast_encrypted(
-            &mut self.endpoint,
-            &mut self.sessions,
+            &mut self.peers.endpoint,
+            &mut self.peers.sessions,
             Some(src),
             &P2pMessage::PoolSpendCommit { tx_id, certificate },
         );
-        if !self.pool_book.held.contains_key(&tx_id) {
+        if !self.settlement.pool_book.held.contains_key(&tx_id) {
             let _ = send_encrypted(
-                &mut self.endpoint,
-                &mut self.sessions,
+                &mut self.peers.endpoint,
+                &mut self.peers.sessions,
                 src,
                 &P2pMessage::RequestPoolSpends { ids: vec![tx_id] },
             );
@@ -700,8 +746,8 @@ impl NodeState {
             unreachable!("dispatched by message type")
         };
         let list = SealPoolSpendList { spends, releases };
-        if self.fast_pool_spends() && self.pool_book.keep_list(list.clone()) {
-            let missing = self.pool_book.missing(&list);
+        if self.fast_pool_spends() && self.settlement.pool_book.keep_list(list.clone()) {
+            let missing = self.settlement.pool_book.missing(&list);
             self.request_pool_spends(&missing, Some(src));
         }
         Ok(Flow::Continue)
@@ -717,21 +763,26 @@ impl NodeState {
             unreachable!("dispatched by message type")
         };
         let now = Instant::now();
-        if !self.p2p_request_budget.allow_request(src, now) {
+        if !self.peers.p2p_request_budget.allow_request(src, now) {
             return Ok(Flow::Continue);
         }
-        if let Some(list) = self.pool_book.lists.get(&digest) {
+        if let Some(list) = self.settlement.pool_book.lists.get(&digest) {
             let reply = P2pMessage::SealPoolSpends {
                 spends: list.spends.clone(),
                 releases: list.releases.clone(),
             };
-            if self.p2p_request_budget.allow_response_bytes(
+            if self.peers.p2p_request_budget.allow_response_bytes(
                 src,
                 reply.encoded_size_hint(),
                 false,
                 now,
             ) {
-                let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, src, &reply);
+                let _ = send_encrypted(
+                    &mut self.peers.endpoint,
+                    &mut self.peers.sessions,
+                    src,
+                    &reply,
+                );
             }
         }
         Ok(Flow::Continue)
@@ -747,16 +798,16 @@ impl NodeState {
             unreachable!("dispatched by message type")
         };
         let now = Instant::now();
-        if !self.p2p_request_budget.allow_request(src, now) {
+        if !self.peers.p2p_request_budget.allow_request(src, now) {
             return Ok(Flow::Continue);
         }
         for id in ids.into_iter().take(MAX_REQUESTED_POOL_SPENDS) {
-            if let Some((spend, _)) = self.pool_book.held.get(&id) {
+            if let Some((spend, _)) = self.settlement.pool_book.held.get(&id) {
                 let message = P2pMessage::PoolSpendVoteRequest {
                     request_id: 0,
                     tx_bytes: spend.bytes.clone(),
                 };
-                if !self.p2p_request_budget.allow_response_bytes(
+                if !self.peers.p2p_request_budget.allow_response_bytes(
                     src,
                     message.encoded_size_hint(),
                     false,
@@ -764,14 +815,19 @@ impl NodeState {
                 ) {
                     break;
                 }
-                let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, src, &message);
+                let _ = send_encrypted(
+                    &mut self.peers.endpoint,
+                    &mut self.peers.sessions,
+                    src,
+                    &message,
+                );
             }
-            if let Some(certificate) = self.pool_book.certs.get(&id) {
+            if let Some(certificate) = self.settlement.pool_book.certs.get(&id) {
                 let message = P2pMessage::PoolSpendCommit {
                     tx_id: id,
                     certificate: certificate.clone(),
                 };
-                if !self.p2p_request_budget.allow_response_bytes(
+                if !self.peers.p2p_request_budget.allow_response_bytes(
                     src,
                     message.encoded_size_hint(),
                     false,
@@ -779,7 +835,12 @@ impl NodeState {
                 ) {
                     break;
                 }
-                let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, src, &message);
+                let _ = send_encrypted(
+                    &mut self.peers.endpoint,
+                    &mut self.peers.sessions,
+                    src,
+                    &message,
+                );
             }
         }
         Ok(Flow::Continue)
@@ -793,9 +854,19 @@ impl NodeState {
             };
             match from {
                 Some(peer) => {
-                    let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, peer, &message);
+                    let _ = send_encrypted(
+                        &mut self.peers.endpoint,
+                        &mut self.peers.sessions,
+                        peer,
+                        &message,
+                    );
                 }
-                None => broadcast_encrypted(&mut self.endpoint, &mut self.sessions, None, &message),
+                None => broadcast_encrypted(
+                    &mut self.peers.endpoint,
+                    &mut self.peers.sessions,
+                    None,
+                    &message,
+                ),
             }
         }
     }
@@ -805,9 +876,19 @@ impl NodeState {
         let message = P2pMessage::RequestSealPoolSpends { digest };
         match from {
             Some(peer) => {
-                let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, peer, &message);
+                let _ = send_encrypted(
+                    &mut self.peers.endpoint,
+                    &mut self.peers.sessions,
+                    peer,
+                    &message,
+                );
             }
-            None => broadcast_encrypted(&mut self.endpoint, &mut self.sessions, None, &message),
+            None => broadcast_encrypted(
+                &mut self.peers.endpoint,
+                &mut self.peers.sessions,
+                None,
+                &message,
+            ),
         }
     }
 
@@ -816,7 +897,7 @@ impl NodeState {
     pub(super) fn seal_pool_list(&self, reserves: &SealReserves) -> Option<SealPoolSpendList> {
         match &reserves.pool {
             None => Some(SealPoolSpendList::default()),
-            Some(named) => self.pool_book.lists.get(&named.digest).cloned(),
+            Some(named) => self.settlement.pool_book.lists.get(&named.digest).cloned(),
         }
     }
 
@@ -827,23 +908,29 @@ impl NodeState {
         reserves: &SealReserves,
         from: Option<SocketAddr>,
     ) -> Option<SealVerdict> {
-        let epoch = self.active_epoch;
-        let enabled = self.rules.rules_at(epoch).fast_pool_spends;
+        let epoch = self.consensus.active_epoch;
+        let enabled = self.config.rules.rules_at(epoch).fast_pool_spends;
         let list = reserves
             .pool
-            .and_then(|named| self.pool_book.lists.get(&named.digest));
+            .and_then(|named| self.settlement.pool_book.lists.get(&named.digest));
         // `NODE-02`: Do NOT call `pool_book.begin_seal(epoch)` here before `judge_seal` and
         // canonical `SealReserves` succeed; `begin_seal` runs only once the proposal is proven valid!
         match xcr_state_transition::pool_spends::judge_seal_pool_spends(
             enabled,
             reserves,
             list,
-            self.pool_book.vote_state.votes_epoch,
-            &self.pool_book.vote_state.my_votes,
+            self.settlement.pool_book.vote_state.votes_epoch,
+            &self.settlement.pool_book.vote_state.my_votes,
             epoch,
-            &self.ledger.pq_pool_fast,
-            |id| self.pool_book.held.get(id).map(|(spend, _)| spend),
-            |id| self.pool_book.certs.get(id),
+            &self.durability.ledger.pq_pool_fast,
+            |id| {
+                self.settlement
+                    .pool_book
+                    .held
+                    .get(id)
+                    .map(|(spend, _)| spend)
+            },
+            |id| self.settlement.pool_book.certs.get(id),
         ) {
             xcr_state_transition::pool_spends::SealPoolSpendVerdict::Fine => None,
             xcr_state_transition::pool_spends::SealPoolSpendVerdict::MissingList(digest) => {
@@ -858,17 +945,18 @@ impl NodeState {
                 eprintln!("[pool] refusing a seal for epoch {}: {why}", epoch.0);
                 // Pass on the spends this member voted for, so the next proposer lists them.
                 let mine: Vec<Vec<u8>> = self
+                    .settlement
                     .pool_book
                     .vote_state
                     .my_votes
                     .keys()
-                    .filter_map(|id| self.pool_book.held.get(id))
+                    .filter_map(|id| self.settlement.pool_book.held.get(id))
                     .map(|(spend, _)| spend.bytes.clone())
                     .collect();
                 for tx_bytes in mine {
                     broadcast_encrypted(
-                        &mut self.endpoint,
-                        &mut self.sessions,
+                        &mut self.peers.endpoint,
+                        &mut self.peers.sessions,
                         None,
                         &P2pMessage::PoolSpendVoteRequest {
                             request_id: 0,
@@ -887,7 +975,7 @@ impl NodeState {
         epoch: EpochId,
         reserves: &SealReserves,
     ) -> io::Result<()> {
-        let rules = xcr_state_transition::sealed_execution_rules(self.rules.rules_at(epoch));
+        let rules = xcr_state_transition::sealed_execution_rules(self.config.rules.rules_at(epoch));
         if !rules.fast_pool_spends {
             return Ok(());
         }
@@ -901,21 +989,33 @@ impl NodeState {
         if list.is_empty() {
             return Ok(());
         }
-        let held = &self.pool_book.held;
+        let held = &self.settlement.pool_book.held;
         let lookup = |id: &Hash32| held.get(id).map(|(spend, _)| spend.clone());
         let outcomes = apply_seal_pool_spends(
-            &self.chain,
+            &self.config.chain,
             epoch,
             &list,
             &lookup,
-            &mut self.ledger,
-            &mut self.stealth_announcements,
-            Some(&self.cfg.data_dir),
-            &mut self.unsettled_fee_bits,
+            &mut self.durability.ledger,
+            &mut self.durability.stealth_announcements,
+            Some(&self.config.cfg.data_dir),
+            &mut self.settlement.unsettled_fee_bits,
             &rules,
         )?;
+        let in_open_group = self.durability.ledger.engine().has_open_group();
         for (id, state) in outcomes {
-            self.pool_book.note_status_now(id, state, epoch.0);
+            if in_open_group {
+                // [RB3-MED-03]: Defer mutating `pool_book.status` until AFTER `seal_chain.append`
+                // and `ledger.commit_group()` succeed!
+                self.settlement
+                    .pending_seal_sidecars
+                    .pool_outcomes
+                    .push((id, state, epoch.0));
+            } else {
+                self.settlement
+                    .pool_book
+                    .note_status_now(id, state, epoch.0);
+            }
         }
         Ok(())
     }
@@ -923,25 +1023,32 @@ impl NodeState {
     /// Tidies up once a seal is applied: votes collected for the epoch it closed can no longer
     /// form a certificate, so their wallets are told to send again.
     pub(super) fn tidy_pool_spends(&mut self, sealed: EpochId) {
-        self.pool_book.after_seal(&self.ledger, sealed);
+        self.settlement
+            .pool_book
+            .after_seal(&self.durability.ledger, sealed);
         let expired: Vec<u64> = self
+            .settlement
             .pending_pool_votes
             .iter()
             .filter(|(_, p)| p.epoch <= sealed)
             .map(|(id, _)| *id)
             .collect();
         for id in expired {
-            let Some(pending) = self.pending_pool_votes.remove(&id) else {
+            let Some(pending) = self.settlement.pending_pool_votes.remove(&id) else {
                 continue;
             };
             if let Some(client) = pending.client {
-                let settled = self.ledger.spent_nullifiers.contains(&pending.spend_id);
+                let settled = self
+                    .durability
+                    .ledger
+                    .spent_nullifiers
+                    .contains(&pending.spend_id);
                 let msg = if settled {
                     "private payment settled by the seal"
                 } else {
                     "not certified before the seal: send the same transaction again"
                 };
-                let answer = pool_receipt(&self.ledger, pending.spend_id, settled, msg);
+                let answer = pool_receipt(&self.durability.ledger, pending.spend_id, settled, msg);
                 let _ = self.send_rpc_reply_budgeted(client, &answer);
             }
         }
@@ -950,23 +1057,31 @@ impl NodeState {
     /// Where a pool spend stands, for a wallet.
     pub(super) fn rpc_pool_spend_status(&mut self, src: SocketAddr, tx_id: Hash32) {
         let (mut state, epoch) = self
+            .settlement
             .pool_book
             .status
             .get(&tx_id)
             .copied()
             .unwrap_or((xcr_p2p::POOL_SPEND_UNKNOWN, 0));
-        if self.ledger.spent_nullifiers.contains(&tx_id) {
+        if self.durability.ledger.spent_nullifiers.contains(&tx_id) {
             state = xcr_p2p::POOL_SPEND_SETTLED;
-        } else if self.pool_book.certs.contains_key(&tx_id) {
+        } else if self.settlement.pool_book.certs.contains_key(&tx_id) {
             state = xcr_p2p::POOL_SPEND_FINAL;
         }
         let notes = match state {
             xcr_p2p::POOL_SPEND_FINAL | xcr_p2p::POOL_SPEND_SETTLED => self
+                .settlement
                 .pool_book
                 .held
                 .get(&tx_id)
                 .map(|(spend, _)| spend.tx.outputs.iter().map(note_bytes).collect())
-                .or_else(|| self.pool_book.settled_outputs.get(&tx_id).cloned())
+                .or_else(|| {
+                    self.settlement
+                        .pool_book
+                        .settled_outputs
+                        .get(&tx_id)
+                        .cloned()
+                })
                 .unwrap_or_default(),
             _ => Vec::new(),
         };
@@ -1006,7 +1121,12 @@ impl NodeState {
         shard_hint: Option<u16>,
         limit: u16,
     ) -> NodeRpcResponse {
-        pq_pool_compact_headers_response(&self.ledger.pq_pool_notes, start_index, shard_hint, limit)
+        pq_pool_compact_headers_response(
+            &self.durability.ledger.pq_pool_notes,
+            start_index,
+            shard_hint,
+            limit,
+        )
     }
 }
 

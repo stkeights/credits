@@ -42,12 +42,15 @@ use crate::node_rpc::rpc_call;
 use xcr_p2p::{LiquidityPoolWireRecord, NodeRpcRequest, NodeRpcResponse, PriceFeedWireRecord};
 use xcr_primitives::{Amount, ChainDomain, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::{
-    POOL_FEE_TIER_STANDARD_BPS, pool_key_for_tier, sign_best_price_swap, sign_pool_liquidity,
+    POOL_FEE_TIER_STANDARD_BPS, best_price_swap_digest, pool_key_for_tier, pool_liquidity_digest,
 };
 
-use crate::helpers::decode_hex32_cli;
+use crate::helpers::{
+    HYBRID_CONTRACT_OP_FEE_BITS, active_account_for_seed, build_weight_fee_request,
+    decode_hex32_cli,
+};
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
-use crate::wallet_file::load_wallet_seed;
+use crate::wallet_file::load_wallet_seed_zeroizing;
 
 /// Weight-scaled fee (`12 * MIN_BASE_FEE_BITS`) covering `~5.5 KB` hybrid-signed
 /// contract requests (`11` 512-byte weight units at Epoch 0).
@@ -77,30 +80,44 @@ fn build_pool_liquidity_tiered_request(
     salt: [u8; 16],
 ) -> io::Result<NodeRpcRequest> {
     let pool_key = resolve_tiered_pool_key(asset_id_hex, fee_tier_bps)?;
-    let fee = Amount::from_bits(HYBRID_POOL_OP_FEE_BITS);
-    let (provider, provider_pubkey, tx_id, signature_bytes) = sign_pool_liquidity(
-        chain,
-        seed,
-        is_remove,
-        &pool_key,
-        xcr_amount,
-        units_or_lp_shares,
-        fee,
-        salt,
-    )
-    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    Ok(NodeRpcRequest::PoolLiquidity {
-        is_remove,
-        tx_id,
-        provider,
-        provider_pubkey,
-        asset_id: pool_key,
-        xcr_amount,
-        asset_units_or_lp_shares: units_or_lp_shares,
-        fee,
-        salt,
-        signature_bytes,
-    })
+    if units_or_lp_shares == 0 || (!is_remove && xcr_amount.is_zero()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "pool liquidity requires non-zero amounts",
+        ));
+    }
+    let (provider, mut kp) = active_account_for_seed(seed);
+    let provider_pubkey = kp.public_key();
+    let (req, _) = build_weight_fee_request(
+        MIN_BASE_FEE_BITS,
+        Amount::from_bits(HYBRID_POOL_OP_FEE_BITS),
+        |fee| {
+            let tx_id = pool_liquidity_digest(
+                chain,
+                is_remove,
+                &provider,
+                &pool_key,
+                xcr_amount,
+                units_or_lp_shares,
+                fee,
+                &salt,
+            );
+            let signature_bytes = xcr_sdk::sign_self_contained(&mut kp, tx_id.as_bytes());
+            Ok::<_, io::Error>(NodeRpcRequest::PoolLiquidity {
+                is_remove,
+                tx_id,
+                provider,
+                provider_pubkey,
+                asset_id: pool_key,
+                xcr_amount,
+                asset_units_or_lp_shares: units_or_lp_shares,
+                fee,
+                salt,
+                signature_bytes,
+            })
+        },
+    )?;
+    Ok(req)
 }
 
 /// Adds or removes liquidity in a canonical multi-tier (`5`, `30`, or `100 bps`) constant-product
@@ -117,9 +134,9 @@ pub fn cli_pool_liquidity_tiered(
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
     let _ = resolve_tiered_pool_key(asset_id_hex, fee_tier_bps)?;
-    let seed = load_wallet_seed(wallet_path)?;
+    let seed = load_wallet_seed_zeroizing(wallet_path)?;
     cli_pool_liquidity_tiered_with_seed(
-        &seed,
+        seed.as_bytes(),
         is_remove,
         asset_id_hex,
         fee_tier_bps,
@@ -203,14 +220,14 @@ pub fn cli_best_price_swap(
     wallet_path: &WalletFile,
     asset_id_hex: &str,
     is_buy_asset: bool,
-    amount_in_bits_or_units: u64,
-    min_out_units_or_bits: u64,
+    amount_in_bits_or_units: u128,
+    min_out_units_or_bits: u128,
     salt: [u8; 16],
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let seed = load_wallet_seed(wallet_path)?;
+    let seed = load_wallet_seed_zeroizing(wallet_path)?;
     cli_best_price_swap_with_seed(
-        &seed,
+        seed.as_bytes(),
         asset_id_hex,
         is_buy_asset,
         amount_in_bits_or_units,
@@ -224,42 +241,53 @@ pub fn cli_best_price_swap_with_seed(
     seed: &[u8; 32],
     asset_id_hex: &str,
     is_buy_asset: bool,
-    amount_in_bits_or_units: u64,
-    min_out_units_or_bits: u64,
+    amount_in_bits_or_units: u128,
+    min_out_units_or_bits: u128,
     salt: [u8; 16],
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
+    if amount_in_bits_or_units == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "best-price swap requires positive input amount",
+        ));
+    }
     let asset_id = Hash32::from_bytes(decode_hex32_cli(asset_id_hex).ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "asset-id must be 64 hex chars")
     })?);
-    let fee = Amount::from_bits(HYBRID_POOL_OP_FEE_BITS);
-    let (trader, trader_pubkey, tx_id, signature_bytes) = sign_best_price_swap(
-        &crate::cli_chain(),
-        seed,
-        &asset_id,
-        is_buy_asset,
-        u128::from(amount_in_bits_or_units),
-        u128::from(min_out_units_or_bits),
-        fee,
-        salt,
-    )
-    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    rpc_call(
-        node_addr,
-        &NodeRpcRequest::BestPriceSwap {
-            tx_id,
-            trader,
-            trader_pubkey,
-            asset_id,
-            is_buy_asset,
-            amount_in_bits_or_units: u128::from(amount_in_bits_or_units),
-            min_out_units_or_bits: u128::from(min_out_units_or_bits),
-            fee,
-            salt,
-            signature_bytes,
+    let (trader, mut kp) = active_account_for_seed(seed);
+    let trader_pubkey = kp.public_key();
+    let chain = crate::cli_chain();
+    let (req, _) = build_weight_fee_request(
+        MIN_BASE_FEE_BITS,
+        Amount::from_bits(HYBRID_CONTRACT_OP_FEE_BITS),
+        |fee| {
+            let tx_id = best_price_swap_digest(
+                &chain,
+                &trader,
+                &asset_id,
+                is_buy_asset,
+                amount_in_bits_or_units,
+                min_out_units_or_bits,
+                fee,
+                &salt,
+            );
+            let signature_bytes = xcr_sdk::sign_self_contained(&mut kp, tx_id.as_bytes());
+            Ok::<_, io::Error>(NodeRpcRequest::BestPriceSwap {
+                tx_id,
+                trader,
+                trader_pubkey,
+                asset_id,
+                is_buy_asset,
+                amount_in_bits_or_units,
+                min_out_units_or_bits,
+                fee,
+                salt,
+                signature_bytes,
+            })
         },
-        DEFAULT_RPC_TIMEOUT,
-    )
+    )?;
+    rpc_call(node_addr, &req, DEFAULT_RPC_TIMEOUT)
 }
 
 /// Queries liquidity pools and reference prices (trimmed median of reports).

@@ -306,7 +306,7 @@ fn trade_keys_on_a_real_daemon() {
     // far above its price, or place an order bigger than she allows.
     let a3 = balance(&alice, node);
     let alice_hex = alice.address.to_string();
-    let trade = |is_sell: bool, units: u64, price: u64, s: u8| {
+    let trade = |is_sell: bool, units: u64, price: u128, s: u8| {
         cli_restricted_key_trade(
             &WalletFile::new(&key.path),
             &alice_hex,
@@ -409,7 +409,7 @@ fn trade_keys_on_a_real_daemon() {
     daemon.wait_clean_exit();
     let daemon = spawn_daemon(&dir);
     let node = daemon.addr;
-    let trade = |is_sell: bool, units: u64, price: u64, s: u8| {
+    let trade = |is_sell: bool, units: u64, price: u128, s: u8| {
         cli_restricted_key_trade(
             &WalletFile::new(&key.path),
             &alice_hex,

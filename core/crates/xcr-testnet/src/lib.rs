@@ -323,7 +323,8 @@ impl Testnet {
             config.name
         ));
         let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(base.join("logs")).expect("create the network's folder");
+        xcr_secrets::create_owner_only_dir(&base).expect("create owner-only testnet base folder");
+        fs::create_dir_all(base.join("logs")).expect("create the network's logs folder");
         let relay = Relay::start(config.nodes).expect("start the relay");
         let mut net = Self {
             nodes: Vec::with_capacity(config.nodes),
@@ -443,17 +444,12 @@ impl Testnet {
     pub fn start_lone_node(&self, name: &str, seeds: &[SocketAddr]) -> LoneNode {
         let port = free_port();
         let log = self.base.join("logs").join(format!("{name}.log"));
-        let child = start_node(
-            &self.binary,
-            &self.config,
-            port,
-            &self.base.join(name),
-            seeds,
-            &log,
-        );
+        let data_dir = self.base.join(name);
+        let child = start_node(&self.binary, &self.config, port, &data_dir, seeds, &log);
         let mut node = LoneNode {
             child,
             addr: SocketAddr::from(([127, 0, 0, 1], port)),
+            data_dir,
             log,
         };
         let deadline = Instant::now() + START_TIMEOUT;
@@ -731,10 +727,16 @@ pub struct LoneNode {
     child: Child,
     /// Its own address.
     pub addr: SocketAddr,
+    data_dir: PathBuf,
     log: PathBuf,
 }
 
 impl LoneNode {
+    /// Its on-disk data folder (WAL, snapshots, seal chain).
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
     /// Everything it has printed.
     pub fn log(&self) -> String {
         fs::read_to_string(&self.log).unwrap_or_default()
@@ -758,7 +760,7 @@ fn start_node(
     seeds: &[SocketAddr],
     log: &Path,
 ) -> Child {
-    fs::create_dir_all(dir).expect("create the node's data folder");
+    xcr_secrets::create_owner_only_dir(dir).expect("create owner-only node data folder");
     let out = OpenOptions::new()
         .create(true)
         .append(true)

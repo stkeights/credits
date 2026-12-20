@@ -166,25 +166,48 @@ impl EpochStateSnapshot {
     }
 }
 
-/// Writes epoch-state snapshots on a background thread, so the file write and rename stay
-/// off the main loop. Only the newest waiting snapshot is written.
+enum EpochStateWriteCmd {
+    Async(EpochStateSnapshot),
+    FlushSync(EpochStateSnapshot, mpsc::Sender<io::Result<()>>),
+}
+
+/// Writes epoch-state snapshots on a single serialized background thread, so async periodic saves
+/// and synchronous seal/cutover/update flushes never race on `epoch_state.bin` (`Item 11`).
 pub(super) struct EpochStateWriter {
-    pub(super) tx: Option<mpsc::Sender<EpochStateSnapshot>>,
-    pub(super) handle: Option<thread::JoinHandle<()>>,
+    tx: Option<mpsc::Sender<EpochStateWriteCmd>>,
+    handle: Option<thread::JoinHandle<()>>,
 }
 
 impl EpochStateWriter {
     pub(super) fn spawn(data_dir: PathBuf) -> io::Result<Self> {
-        let (tx, rx) = mpsc::channel::<EpochStateSnapshot>();
+        let (tx, rx) = mpsc::channel::<EpochStateWriteCmd>();
         let handle = thread::Builder::new()
             .name("xcr-epoch-state".to_owned())
             .spawn(move || {
-                while let Ok(mut latest) = rx.recv() {
-                    while let Ok(newer) = rx.try_recv() {
-                        latest = newer;
-                    }
-                    if let Err(e) = save_epoch_state(&data_dir, &latest) {
-                        eprintln!("[node] could not save epoch state: {e}");
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        EpochStateWriteCmd::Async(mut latest) => {
+                            let mut sync_ack: Option<mpsc::Sender<io::Result<()>>> = None;
+                            while let Ok(next) = rx.try_recv() {
+                                match next {
+                                    EpochStateWriteCmd::Async(newer) => latest = newer,
+                                    EpochStateWriteCmd::FlushSync(newer, ack) => {
+                                        latest = newer;
+                                        sync_ack = Some(ack);
+                                        break;
+                                    }
+                                }
+                            }
+                            let res = save_epoch_state(&data_dir, &latest);
+                            if let Some(ack) = sync_ack {
+                                let _ = ack.send(res);
+                            } else if let Err(e) = res {
+                                eprintln!("[node] could not save epoch state: {e}");
+                            }
+                        }
+                        EpochStateWriteCmd::FlushSync(state, ack) => {
+                            let _ = ack.send(save_epoch_state(&data_dir, &state));
+                        }
                     }
                 }
             })?;
@@ -196,8 +219,25 @@ impl EpochStateWriter {
 
     pub(super) fn save(&self, state: EpochStateSnapshot) {
         if let Some(tx) = &self.tx {
-            let _ = tx.send(state);
+            let _ = tx.send(EpochStateWriteCmd::Async(state));
         }
+    }
+
+    /// Writes `state` durably through the single serialized writer thread and waits for the
+    /// `fsync`ed atomic rename result before returning (`Item 11`).
+    pub(super) fn flush_sync(&self, state: EpochStateSnapshot) -> io::Result<()> {
+        let Some(tx) = &self.tx else {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "epoch state writer stopped",
+            ));
+        };
+        let (ack_tx, ack_rx) = mpsc::channel();
+        tx.send(EpochStateWriteCmd::FlushSync(state, ack_tx))
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "epoch state writer closed"))?;
+        ack_rx
+            .recv()
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "epoch state writer dropped"))?
     }
 
     /// Writes `last` after anything still queued, and waits for it to reach the disk.

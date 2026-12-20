@@ -106,9 +106,10 @@ fn sixty_years_of_every_planned_feature_holds_its_invariant() {
     assert!(genesis.hybrid_accounts_only);
     assert!(!genesis.polls_enabled);
     assert!(!genesis.demo_fiat_mediator_enabled);
-    // [E-01]: RecursiveZkState stays disabled at Mainnet genesis until verified STARK state proofs
-    // activate, and remains strictly capped at `max_zk_work_share_bps: 3_000` (30%).
-    assert!(!genesis.recursive_zk_fold_enabled);
+    // [E-01]: RecursiveZkState ships enabled at Mainnet genesis under `CanonicalZkFoldVerifier`,
+    // and remains strictly capped at `max_zk_work_share_bps: 3_000` (30%).
+    assert!(genesis.recursive_zk_fold_enabled);
+    assert_eq!(genesis.max_zk_work_share_bps, 3_000);
     assert!(genesis.dynamic_ponc_difficulty);
     assert!(genesis.stateless_guardian_keys);
     assert!(genesis.pool_note_eras);

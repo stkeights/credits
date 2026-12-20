@@ -81,9 +81,10 @@ impl NodeState {
         let mut committee = from.elected_committee();
         for member in committee.members_missing_key_bundles() {
             if let Some(bundle) = self
+                .consensus
                 .validator_bundles
                 .get(&member)
-                .or_else(|| self.seal_chain.bundles.get(&member))
+                .or_else(|| self.durability.seal_chain.bundles.get(&member))
             {
                 committee.attach_key_bundle(bundle);
             }
@@ -97,58 +98,66 @@ impl NodeState {
     /// cut off still hear it; a node that missed a certificate the others formed long ago asks
     /// a peer for it.
     pub(super) fn tend_handovers(&mut self) -> io::Result<()> {
-        let again_after = (self.cfg.epoch_interval * 2).max(Duration::from_secs(1));
+        let again_after = (self.config.cfg.epoch_interval * 2).max(Duration::from_secs(1));
         if self
+            .consensus
             .handovers
             .last_sent
             .is_some_and(|at| at.elapsed() < again_after)
         {
             return Ok(());
         }
-        let awaiting: Vec<(SealLink, SealLink)> = self.seal_chain.checkpoints_awaiting_handover();
+        let awaiting: Vec<(SealLink, SealLink)> =
+            self.durability.seal_chain.checkpoints_awaiting_handover();
         if awaiting.is_empty() {
             return Ok(());
         }
-        self.handovers.last_sent = Some(Instant::now());
+        self.consensus.handovers.last_sent = Some(Instant::now());
         // Rotate missing-certificate queries across un-handed-over checkpoints so peers that have
         // any missing handover can supply it, while always signing our own vote on the newest
         // checkpoint we belong to (`SR-04`).
-        let (_, query_to) = &awaiting[self.handovers.asked % awaiting.len()];
-        let query_to_id = query_to.seal_id(&self.chain);
-        let behind_it = self.seal_chain.last().map_or(0, |last| {
+        let (_, query_to) = &awaiting[self.consensus.handovers.asked % awaiting.len()];
+        let query_to_id = query_to.seal_id(&self.config.chain);
+        let behind_it = self.durability.seal_chain.last().map_or(0, |last| {
             last.header.epoch.0.saturating_sub(query_to.header.epoch.0)
         });
-        if behind_it >= 2
-            && let Some(&peer) = self
+        // LOW-01: Collect ready (`hello.is_some()`) peers before indexing modulo `ready.len()`,
+        // so non-`Hello` sessions never cause `.nth(...)` to skip handover queries.
+        if behind_it >= 2 {
+            let ready_peers: Vec<SocketAddr> = self
+                .peers
                 .sessions
                 .iter()
                 .filter(|(_, p)| p.hello.is_some())
-                .map(|(addr, _)| addr)
-                .nth(self.handovers.asked % self.sessions.len().max(1))
-        {
-            self.handovers.asked = self.handovers.asked.wrapping_add(1);
-            let _ = send_encrypted(
-                &mut self.endpoint,
-                &mut self.sessions,
-                peer,
-                &P2pMessage::RequestSeal {
-                    epoch: query_to.header.epoch,
-                    seal_id: query_to_id,
-                },
-            );
-        } else {
-            self.handovers.asked = self.handovers.asked.wrapping_add(1);
+                .map(|(&addr, _)| addr)
+                .collect();
+            if !ready_peers.is_empty() {
+                let peer = ready_peers[self.consensus.handovers.asked % ready_peers.len()];
+                let _ = send_encrypted(
+                    &mut self.peers.endpoint,
+                    &mut self.peers.sessions,
+                    peer,
+                    &P2pMessage::RequestSeal {
+                        epoch: query_to.header.epoch,
+                        seal_id: query_to_id,
+                    },
+                );
+            }
         }
+        self.consensus.handovers.asked = self.consensus.handovers.asked.wrapping_add(1);
         let Some((from, to)) = awaiting.into_iter().find(|(from, _)| {
             from.next_committee
                 .iter()
-                .any(|(member, _, _)| *member == self.local_address)
+                .any(|(member, _, _)| *member == self.identity.local_address)
         }) else {
             return Ok(());
         };
-        let (from_seal_id, to_seal_id) = (from.seal_id(&self.chain), to.seal_id(&self.chain));
+        let (from_seal_id, to_seal_id) = (
+            from.seal_id(&self.config.chain),
+            to.seal_id(&self.config.chain),
+        );
         let message = seal_handover_message(
-            &self.chain,
+            &self.config.chain,
             from.header.epoch,
             &from_seal_id,
             to.header.epoch,
@@ -159,12 +168,12 @@ impl NodeState {
             from_seal_id,
             to_epoch: to.header.epoch,
             to_seal_id,
-            validator: self.local_address,
+            validator: self.identity.local_address,
             signature: self.sign_seal_message(&message),
         };
         broadcast_encrypted(
-            &mut self.endpoint,
-            &mut self.sessions,
+            &mut self.peers.endpoint,
+            &mut self.peers.sessions,
             None,
             &P2pMessage::SealHandoverVote { vote: vote.clone() },
         );
@@ -176,36 +185,38 @@ impl NodeState {
     /// holds, and signed by a member of the committee the earlier one elected. Records the
     /// certificate once the handovers reach a quorum, and passes it on.
     fn take_handover_vote(&mut self, vote: HandoverVote) -> io::Result<bool> {
-        let interval = checkpoint_interval(self.cfg.network);
+        let interval = checkpoint_interval(self.config.cfg.network);
         let (Some(from), Some(to)) = (
-            self.seal_chain.get(vote.from_epoch),
-            self.seal_chain.get(vote.to_epoch),
+            self.durability.seal_chain.get(vote.from_epoch),
+            self.durability.seal_chain.get(vote.to_epoch),
         ) else {
             return Ok(false);
         };
-        if !is_checkpoint(self.cfg.network, vote.to_epoch)
+        if !is_checkpoint(self.config.cfg.network, vote.to_epoch)
             || vote.from_epoch.0.checked_add(interval) != Some(vote.to_epoch.0)
-            || self.seal_chain.has_handover(vote.to_epoch)
-            || from.seal_id(&self.chain) != vote.from_seal_id
-            || to.seal_id(&self.chain) != vote.to_seal_id
+            || self.durability.seal_chain.has_handover(vote.to_epoch)
+            || from.seal_id(&self.config.chain) != vote.from_seal_id
+            || to.seal_id(&self.config.chain) != vote.to_seal_id
         {
             return Ok(false);
         }
         let committee = self.elected_with_bundles(&from);
         match self
+            .consensus
             .handovers
             .aggregator
-            .add_vote(&self.chain, &committee, vote)
+            .add_vote(&self.config.chain, &committee, vote)
         {
             Ok(HandoverVoteOutcome::Accepted { .. }) => Ok(true),
             Ok(HandoverVoteOutcome::CertificateFormed(certificate)) => {
                 if self
+                    .durability
                     .seal_chain
-                    .add_handover(&self.chain, certificate.clone())?
+                    .add_handover(&self.config.chain, certificate.clone())?
                 {
                     broadcast_encrypted(
-                        &mut self.endpoint,
-                        &mut self.sessions,
+                        &mut self.peers.endpoint,
+                        &mut self.peers.sessions,
                         None,
                         &P2pMessage::SealHandover { certificate },
                     );
@@ -226,10 +237,10 @@ impl NodeState {
         let P2pMessage::SealHandoverVote { vote } = msg else {
             unreachable!("dispatched by message type")
         };
-        if !self.standby_locked && self.take_handover_vote(vote.clone())? {
+        if !self.consensus.standby_locked && self.take_handover_vote(vote.clone())? {
             broadcast_encrypted(
-                &mut self.endpoint,
-                &mut self.sessions,
+                &mut self.peers.endpoint,
+                &mut self.peers.sessions,
                 Some(src),
                 &P2pMessage::SealHandoverVote { vote },
             );
@@ -245,24 +256,46 @@ impl NodeState {
         let P2pMessage::SealHandover { certificate } = msg else {
             unreachable!("dispatched by message type")
         };
-        if self.standby_locked || self.seal_chain.has_handover(certificate.to_epoch) {
+        if self.consensus.standby_locked
+            || self
+                .durability
+                .seal_chain
+                .has_handover(certificate.to_epoch)
+        {
             return Ok(Flow::Continue);
         }
-        let Some(from) = self.seal_chain.get(certificate.from_epoch) else {
+        let interval = checkpoint_interval(self.config.cfg.network);
+        let (Some(from), Some(to)) = (
+            self.durability.seal_chain.get(certificate.from_epoch),
+            self.durability.seal_chain.get(certificate.to_epoch),
+        ) else {
             return Ok(Flow::Continue);
         };
+        // LOW-02: Validate cheap checkpoint-interval & seal-ID metadata BEFORE expensive ML-DSA-65
+        // signature verification on `HandoverCertificate`.
+        if !is_checkpoint(self.config.cfg.network, certificate.to_epoch)
+            || certificate.from_epoch.0.checked_add(interval) != Some(certificate.to_epoch.0)
+            || from.seal_id(&self.config.chain) != certificate.from_seal_id
+            || to.seal_id(&self.config.chain) != certificate.to_seal_id
+        {
+            self.record_peer_misbehavior(src, 1);
+            return Ok(Flow::Continue);
+        }
         let committee = self.elected_with_bundles(&from);
-        if certificate.verify(&self.chain, &committee)
+        if certificate.verify(&self.config.chain, &committee)
             && self
+                .durability
                 .seal_chain
-                .add_handover(&self.chain, certificate.clone())?
+                .add_handover(&self.config.chain, certificate.clone())?
         {
             broadcast_encrypted(
-                &mut self.endpoint,
-                &mut self.sessions,
+                &mut self.peers.endpoint,
+                &mut self.peers.sessions,
                 Some(src),
                 &P2pMessage::SealHandover { certificate },
             );
+        } else {
+            self.record_peer_misbehavior(src, 2);
         }
         Ok(Flow::Continue)
     }

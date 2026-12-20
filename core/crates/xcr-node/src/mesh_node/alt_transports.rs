@@ -54,8 +54,7 @@ use std::time::{Duration, Instant};
 use xcr_durable_fs::replace_file_durably;
 use xcr_p2p::alt_transport::{
     AltLinkEnvelope, AltMessageClass, AltTransportDriver, DtnBundleSpoolDriver,
-    OverlayBridgeDriver, PacketRadioKissDriver, decode_bridge_commit, derive_overlay_link_key,
-    is_non_ip_locator,
+    OverlayBridgeDriver, PacketRadioKissDriver, decode_bridge_commit, is_non_ip_locator,
 };
 use xcr_p2p::peer_locator::MAX_LOCATORS_PER_PEER;
 use xcr_p2p::rpc::{
@@ -67,7 +66,7 @@ use xcr_primitives::{Address, Hash32};
 pub use xcr_state::disk_formats::DTN_BRIDGE_NULLIFIERS_FILE;
 use xcr_state::disk_formats::{
     BRIDGE_NULLIFIER_KIND_DELIVERED, BRIDGE_NULLIFIER_KIND_SUBMITTED, MAX_BRIDGE_NULLIFIERS,
-    decode_bridge_nullifiers, encode_bridge_nullifiers,
+    decode_bridge_nullifiers_strict, encode_bridge_nullifiers,
 };
 
 /// Optional per-node configuration file listing alternative transport drivers.
@@ -104,7 +103,6 @@ pub enum AltInboundEvent {
 
 struct OverlaySlot {
     driver: OverlayBridgeDriver,
-    explicit_key: Option<[u8; 32]>,
 }
 
 /// Manages optional non-IP transports, the multi-locator peer book, and DTN bridge nullifiers.
@@ -128,11 +126,19 @@ impl AltTransportManager {
     /// `<data_dir>/dtn_bridge_nullifiers.bin` state for a mesh node.
     ///
     /// Supported config lines (blank lines and `#` comments ignored):
-    /// - `overlay <pk_hex> <bind> [peer_pk=addr,...] [key=<key_hex>]`
+    /// - `overlay <pk_hex> <bind> [peer_pk=addr,...] key=<key_hex>` (explicit non-zero 256-bit secret required)
     /// - `lora <freq_khz> <slot> <bind_addr> <peer_addr> <key_hex>`
     /// - `ble <mac_hex> <bind_addr> <peer_addr> <key_hex>`
     /// - `dtn <endpoint_id> <light_secs> <spool_dir> <key_hex>`
-    pub fn load_for_node(data_dir: &Path, node_address: Address, udp_bind: SocketAddr) -> Self {
+    ///
+    /// Fails closed (`io::ErrorKind::InvalidData`) if `<data_dir>/dtn_bridge_nullifiers.bin`
+    /// exists on disk and fails strict authenticated decoding (`06 HIGH-04`).
+    pub fn load_for_node(
+        data_dir: &Path,
+        node_address: Address,
+        udp_bind: SocketAddr,
+    ) -> io::Result<Self> {
+        let bridge_nullifiers = load_nullifiers_strict(&data_dir.join(DTN_BRIDGE_NULLIFIERS_FILE))?;
         let mut mgr = Self {
             data_dir: data_dir.to_path_buf(),
             node_address,
@@ -143,7 +149,7 @@ impl AltTransportManager {
             dtn_drivers: Vec::new(),
             locator_book: BTreeMap::new(),
             locator_order: VecDeque::new(),
-            bridge_nullifiers: load_nullifiers(&data_dir.join(DTN_BRIDGE_NULLIFIERS_FILE)),
+            bridge_nullifiers,
             delivered_payloads: Vec::new(),
             last_alt_announce: None,
         };
@@ -158,7 +164,7 @@ impl AltTransportManager {
                 mgr.parse_config_line(line);
             }
         }
-        mgr
+        Ok(mgr)
     }
 
     fn parse_config_line(&mut self, line: &str) {
@@ -208,11 +214,16 @@ impl AltTransportManager {
                 }
             }
         }
-        if let Ok(driver) = OverlayBridgeDriver::bind(pk, bind_addr, routes) {
-            self.overlay = Some(OverlaySlot {
-                driver,
-                explicit_key,
-            });
+        // Security invariant (`C-26c`, `10 F-01`): NEVER derive overlay MAC keys from public keys
+        // alone. Require an explicit non-zero 256-bit `key=<hex>` pre-shared secret.
+        let Some(shared_secret) = explicit_key.filter(|k| *k != [0u8; 32]) else {
+            eprintln!(
+                "[alt-transport] refusing overlay config without explicit non-zero key=<64-hex>"
+            );
+            return;
+        };
+        if let Ok(driver) = OverlayBridgeDriver::bind(pk, bind_addr, routes, shared_secret) {
+            self.overlay = Some(OverlaySlot { driver });
         }
     }
 
@@ -469,13 +480,12 @@ impl AltTransportManager {
         }
 
         if let Some(ov) = &mut self.overlay {
-            let local_pk = ov.driver.local_pk();
             let local_loc = ov.driver.local_locator().clone();
             let peers = ov.driver.known_peer_pks();
             for peer_pk in peers {
-                let key = ov
-                    .explicit_key
-                    .unwrap_or_else(|| derive_overlay_link_key(&local_pk, &peer_pk));
+                let Some(key) = ov.driver.link_key_for_peer(&peer_pk) else {
+                    continue;
+                };
                 if let Some(env) =
                     AltLinkEnvelope::seal_peer_locator_record(&local_loc, &key, &record_bytes)
                 {
@@ -520,15 +530,14 @@ impl AltTransportManager {
         if let Some(ov) = &mut self.overlay
             && let Ok(frames) = ov.driver.poll_recv()
         {
-            let local_pk = ov.driver.local_pk();
             let local_loc = ov.driver.local_locator().clone();
             for (src, raw) in frames {
                 let TransportLocator::OverlayPubkeyRoute(src_pk) = src else {
                     continue;
                 };
-                let key = ov
-                    .explicit_key
-                    .unwrap_or_else(|| derive_overlay_link_key(&local_pk, &src_pk));
+                let Some(key) = ov.driver.link_key_for_peer(&src_pk) else {
+                    continue;
+                };
                 if let Some(env) = AltLinkEnvelope::open_for_kind(&raw, &key, &local_loc)
                     && env.source == src
                 {
@@ -747,10 +756,12 @@ impl AltTransportManager {
                 let ov = self.overlay.as_mut().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::NotFound, "no overlay driver configured")
                 })?;
-                let local_pk = ov.driver.local_pk();
-                let key = ov
-                    .explicit_key
-                    .unwrap_or_else(|| derive_overlay_link_key(&local_pk, dest_pk));
+                let key = ov.driver.link_key_for_peer(dest_pk).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "no authenticated overlay link key for destination peer",
+                    )
+                })?;
                 let env =
                     AltLinkEnvelope::seal_bridge_commit(ov.driver.local_locator(), &key, commit)
                         .ok_or_else(|| {
@@ -846,10 +857,12 @@ impl AltTransportManager {
                 let ov = self.overlay.as_mut().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::NotFound, "no overlay driver configured")
                 })?;
-                let local_pk = ov.driver.local_pk();
-                let key = ov
-                    .explicit_key
-                    .unwrap_or_else(|| derive_overlay_link_key(&local_pk, dest_pk));
+                let key = ov.driver.link_key_for_peer(dest_pk).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "no authenticated overlay link key for destination peer",
+                    )
+                })?;
                 let env = AltLinkEnvelope::seal_payload(ov.driver.local_locator(), &key, payload)
                     .ok_or_else(|| {
                     io::Error::new(
@@ -938,11 +951,18 @@ fn truncate_status_msg(msg: &str) -> String {
     msg[..end].to_owned()
 }
 
-fn load_nullifiers(path: &Path) -> BTreeMap<Hash32, u8> {
-    fs::read(path)
-        .ok()
-        .and_then(|raw| decode_bridge_nullifiers(&raw))
-        .unwrap_or_default()
+fn load_nullifiers_strict(path: &Path) -> io::Result<BTreeMap<Hash32, u8>> {
+    let raw = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(e),
+    };
+    decode_bridge_nullifiers_strict(&raw).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("corrupt bridge nullifier log {}: {err}", path.display()),
+        )
+    })
 }
 
 #[inline]
@@ -1044,6 +1064,7 @@ mod tests {
         let (ble_a, ble_b) = reserve_pair();
         let pk_a_hex = hex32(0x11);
         let pk_b_hex = hex32(0x22);
+        let overlay_key = hex32(0x99);
         let radio_key = hex32(0x33);
         let dtn_key = hex32(0x44);
 
@@ -1054,7 +1075,7 @@ mod tests {
             dir_a.join(ALT_TRANSPORTS_CONFIG_FILE),
             format!(
                 "# Node A alt transports\n\
-                 overlay {pk_a_hex} {ov_a} {pk_b_hex}={ov_b}\n\
+                 overlay {pk_a_hex} {ov_a} {pk_b_hex}={ov_b} key={overlay_key}\n\
                  lora 915000 1 {lora_a} {lora_b} {radio_key}\n\
                  ble 01:02:03:04:05:06 {ble_a} {ble_b} {radio_key}\n\
                  dtn dtn://earth.xcr/a 740 {} {dtn_key}\n",
@@ -1065,7 +1086,7 @@ mod tests {
         fs::write(
             dir_b.join(ALT_TRANSPORTS_CONFIG_FILE),
             format!(
-                "overlay {pk_b_hex} {ov_b} {pk_a_hex}={ov_a}\n\
+                "overlay {pk_b_hex} {ov_b} {pk_a_hex}={ov_a} key={overlay_key}\n\
                  lora 915000 2 {lora_b} {lora_a} {radio_key}\n\
                  ble 010203040507 {ble_b} {ble_a} {radio_key}\n\
                  dtn dtn://mars.xcr/b 740 {} {dtn_key}\n",
@@ -1077,9 +1098,11 @@ mod tests {
         let addr_a = Address::from_bytes([0xa1; 32]);
         let addr_b = Address::from_bytes([0xb2; 32]);
         let mut mgr_a =
-            AltTransportManager::load_for_node(&dir_a, addr_a, "127.0.0.1:9401".parse().unwrap());
+            AltTransportManager::load_for_node(&dir_a, addr_a, "127.0.0.1:9401".parse().unwrap())
+                .unwrap();
         let mut mgr_b =
-            AltTransportManager::load_for_node(&dir_b, addr_b, "127.0.0.1:9402".parse().unwrap());
+            AltTransportManager::load_for_node(&dir_b, addr_b, "127.0.0.1:9402".parse().unwrap())
+                .unwrap();
 
         assert!(mgr_a.has_alt_drivers());
         assert_eq!(mgr_a.local_locators().len(), 5);
@@ -1196,7 +1219,8 @@ mod tests {
         // Restart Node B manager: nullifier & delivered count persist; replay rejected.
         drop(mgr_b);
         let mut mgr_b2 =
-            AltTransportManager::load_for_node(&dir_b, addr_b, "127.0.0.1:9402".parse().unwrap());
+            AltTransportManager::load_for_node(&dir_b, addr_b, "127.0.0.1:9402".parse().unwrap())
+                .unwrap();
         let (b2_ok, _, _, b2_del, _) = mgr_b2.bridge_status(nullifier);
         assert!(b2_ok);
         assert_eq!(b2_del, 1);
@@ -1220,6 +1244,62 @@ mod tests {
             mgr_b2.get_locators_bytes(None).len(),
             MAX_TRANSPORT_LOCATORS_REPLY
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn overlay_rejects_missing_or_zero_key_and_corrupt_bridge_nullifiers_fail_closed() {
+        let base = scratch("overlay_strict");
+        let (ov_a, ov_b) = reserve_pair();
+        let pk_a_hex = hex32(0x11);
+        let pk_b_hex = hex32(0x22);
+        let zero_key = hex32(0x00);
+
+        // 1. Overlay without `key=` MUST be rejected (never pubkey-only MAC).
+        fs::write(
+            base.join(ALT_TRANSPORTS_CONFIG_FILE),
+            format!("overlay {pk_a_hex} {ov_a} {pk_b_hex}={ov_b}\n"),
+        )
+        .unwrap();
+        let mgr_missing = AltTransportManager::load_for_node(
+            &base,
+            Address::from_bytes([0x11; 32]),
+            "127.0.0.1:9411".parse().unwrap(),
+        )
+        .unwrap();
+        assert!(
+            !mgr_missing.has_alt_drivers(),
+            "overlay without explicit key=<hex> must be refused"
+        );
+
+        // 2. Overlay with all-zero `key=` MUST be rejected.
+        fs::write(
+            base.join(ALT_TRANSPORTS_CONFIG_FILE),
+            format!("overlay {pk_a_hex} {ov_a} {pk_b_hex}={ov_b} key={zero_key}\n"),
+        )
+        .unwrap();
+        let mgr_zero = AltTransportManager::load_for_node(
+            &base,
+            Address::from_bytes([0x11; 32]),
+            "127.0.0.1:9411".parse().unwrap(),
+        )
+        .unwrap();
+        assert!(
+            !mgr_zero.has_alt_drivers(),
+            "overlay with all-zero key must be refused"
+        );
+
+        // 3. Corrupt `dtn_bridge_nullifiers.bin` MUST fail closed (`06 HIGH-04`).
+        fs::write(base.join(DTN_BRIDGE_NULLIFIERS_FILE), b"corrupt-xbn1").unwrap();
+        let err = AltTransportManager::load_for_node(
+            &base,
+            Address::from_bytes([0x11; 32]),
+            "127.0.0.1:9411".parse().unwrap(),
+        )
+        .err()
+        .expect("corrupt bridge nullifier log must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 
         let _ = fs::remove_dir_all(&base);
     }

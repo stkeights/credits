@@ -46,13 +46,21 @@ use xcr_sdk::{WatchOnlyDescriptor, WatchedStealthReceipt};
 use xcr_state::{StateLeaf, verify_account_inclusion_proof};
 
 use crate::node_rpc::{
-    DEFAULT_RPC_TIMEOUT, cli_get_status, enforce_monotonic_root_pin, node_ip_class, rpc_call,
+    DEFAULT_RPC_TIMEOUT, check_monotonic_root_pin, cli_get_status, enforce_monotonic_root_pin,
+    node_ip_class, rpc_call, sync_light_client_via_recursive_checkpoint,
 };
 use crate::stealth::{StealthScanOptions, stream_stealth_outputs_since};
-use crate::wallet_file::{WalletFile, cli_network, load_wallet_seed};
+use crate::wallet_file::{WalletFile, cli_network, load_wallet_seed_with_role_zeroizing};
 
 /// Aggregated read-only treasury audit report across an `Account` and its unspent private stealth
 /// outputs.
+///
+/// On remote non-loopback nodes (`16 H-01`), `account_balance` is verified via a Merkle
+/// `LightAccountProof` (`account_balance_proved == true`), whereas remote stealth output
+/// announcements are NOT yet backed by state-tree inclusion proofs (`stealth_outputs_proved ==
+/// false`). `proved_total_balance` includes ONLY cryptographically proved funds (and on remote
+/// nodes `total_balance` equals `proved_total_balance` so unproved remote stealth hints can never
+/// fabricate a proved balance total).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WatchAuditReport {
     pub account_address: Address,
@@ -62,18 +70,26 @@ pub struct WatchAuditReport {
     pub account_nonce: u64,
     pub unspent_stealth_balance: Amount,
     pub total_balance: Amount,
+    pub account_balance_proved: bool,
+    pub stealth_outputs_proved: bool,
+    pub proved_total_balance: Amount,
     pub stealth_outputs: Vec<WatchedStealthReceipt>,
 }
 
 /// Exports a non-spending `xcrwatch1:...` descriptor URI for `wallet_path` on the active CLI
-/// network, optionally embedding a trimmed lowercase `@name.xcr` handle hint.
+/// network, optionally embedding a trimmed lowercase `@name.xcr` handle hint (honoring any
+/// persisted rotated account binding, `C-30b`).
 pub fn cli_export_watch_descriptor(
     wallet_path: &WalletFile,
     handle_hint: Option<&str>,
 ) -> io::Result<String> {
-    let mut seed = load_wallet_seed(wallet_path)?;
-    let desc = WatchOnlyDescriptor::from_master_seed(&seed, handle_hint);
-    xcr_sdk::wipe_bytes(&mut seed);
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let (active_addr, _, _) = crate::key_change::active_account_for_wallet(
+        (!role.is_decoy()).then_some(wallet_path.path()),
+        seed.as_bytes(),
+    );
+    let mut desc = WatchOnlyDescriptor::from_master_seed(seed.as_bytes(), handle_hint);
+    desc.account_address = active_addr;
     Ok(desc.encode_uri())
 }
 
@@ -123,34 +139,32 @@ fn query_remote_status_root(node_addr: SocketAddr) -> io::Result<(EpochId, Hash3
     }
 }
 
-fn verify_remote_root_pin_only(
+fn derive_watch_pin_key(desc: &WatchOnlyDescriptor) -> xcr_crypto::ZeroizingSeed {
+    let mut vk_bytes = desc.stealth_view_key.to_bytes();
+    let key = domain_hash("XCR.WATCH_ONLY.ROOTPIN.V1", &[&vk_bytes]).0;
+    xcr_sdk::wipe_bytes(&mut vk_bytes);
+    xcr_crypto::ZeroizingSeed::new(key)
+}
+
+fn verify_remote_watch_balance_against_root(
     watch_file: &Path,
     desc: &WatchOnlyDescriptor,
     node_addr: SocketAddr,
-) -> io::Result<(EpochId, Hash32, Amount)> {
-    let mut vk_bytes = desc.stealth_view_key.to_bytes();
-    let pin_key = domain_hash("XCR.WATCH_ONLY.ROOTPIN.V1", &[&vk_bytes]).0;
-    xcr_sdk::wipe_bytes(&mut vk_bytes);
-
-    let (epoch, state_root, max_supply) = query_remote_status_root(node_addr)?;
-    enforce_monotonic_root_pin(
+    epoch: EpochId,
+    state_root: Hash32,
+    max_supply: Amount,
+) -> io::Result<(Amount, u64)> {
+    let pin_key = derive_watch_pin_key(desc);
+    // Read-only monotonic check BEFORE proof verification so a rogue node sending
+    // `EpochId(u64::MAX)` with a forged proof can never brick `<watch>.rootpin` (`16 H-01`).
+    check_monotonic_root_pin(
         watch_file,
-        &pin_key,
+        pin_key.as_bytes(),
         cli_network(),
         node_addr,
         epoch,
         state_root,
     )?;
-    Ok((epoch, state_root, max_supply))
-}
-
-fn verify_remote_watch_balance(
-    watch_file: &Path,
-    desc: &WatchOnlyDescriptor,
-    node_addr: SocketAddr,
-) -> io::Result<(Amount, u64)> {
-    let (_epoch, state_root, max_supply) =
-        verify_remote_root_pin_only(watch_file, desc, node_addr)?;
 
     let resp = rpc_call(
         node_addr,
@@ -209,21 +223,47 @@ fn verify_remote_watch_balance(
             "SECURITY ALERT: remote node returned forged Account balance failing Merkle proof!",
         ));
     }
+    // Persist the monotonic root pin ONLY AFTER Merkle proof verification succeeds (`16 H-01`).
+    enforce_monotonic_root_pin(
+        watch_file,
+        pin_key.as_bytes(),
+        cli_network(),
+        node_addr,
+        epoch,
+        state_root,
+    )?;
     Ok((balance, nonce))
 }
 
+fn verify_remote_watch_balance(
+    watch_file: &Path,
+    desc: &WatchOnlyDescriptor,
+    node_addr: SocketAddr,
+) -> io::Result<(Amount, u64, Amount)> {
+    let (epoch, state_root, max_supply) = query_remote_status_root(node_addr)?;
+    let (bal, nonce) = verify_remote_watch_balance_against_root(
+        watch_file, desc, node_addr, epoch, state_root, max_supply,
+    )?;
+    Ok((bal, nonce, max_supply))
+}
+
 /// Streams stealth announcements page-by-page (`O(1)` RAM, zero 16.77M truncation; `[S5-E3]`)
-/// and collects ONLY outputs matching `desc`.
+/// and collects ONLY outputs matching `desc` (rejecting fallback `janus_tag == [0u8; 16]` on
+/// untrusted remote nodes).
 fn scan_watched_stealth_outputs_streaming(
     desc: &WatchOnlyDescriptor,
     node_addr: SocketAddr,
     options: &StealthScanOptions,
+    require_janus_tag: bool,
 ) -> io::Result<Vec<WatchedStealthReceipt>> {
     let mut owned = Vec::new();
     let mut seen_addrs = std::collections::HashSet::new();
     stream_stealth_outputs_since(node_addr, 0, options, DEFAULT_RPC_TIMEOUT, |batch| {
-        let recs: Vec<xcr_sdk::AnnouncedStealthRecord> =
-            batch.iter().map(|(_, rec)| rec.clone()).collect();
+        let recs: Vec<xcr_sdk::AnnouncedStealthRecord> = batch
+            .iter()
+            .filter(|(_, rec)| !require_janus_tag || rec.6 != [0u8; 16])
+            .map(|(_, rec)| rec.clone())
+            .collect();
         for item in desc.scan_watched_outputs(&recs) {
             if seen_addrs.insert(item.one_time_address) {
                 owned.push(item);
@@ -236,13 +276,81 @@ fn scan_watched_stealth_outputs_streaming(
 
 /// Loads `watch_file`, queries the watched `Account` balance (enforcing Merkle `LightAccountProof`
 /// verification when talking to a remote non-loopback RPC node), streams announced stealth
-/// outputs page-by-page via compact headers (`[S5-E3]`, constant RAM), decrypts owned memos, and
-/// computes `total_balance = account_balance + unspent_stealth_balance`.
+/// outputs page-by-page via compact headers (`[S5-E3]`, constant RAM), and decrypts owned memos.
+///
+/// On remote non-loopback nodes, `account_balance` is Merkle-proved while stealth output hints
+/// are NOT backed by state-tree inclusion proofs; `proved_total_balance` and `total_balance` on
+/// remote nodes report ONLY cryptographically proved balances (`16 H-01`).
 pub fn cli_watch_audit_report(
     watch_file: &Path,
     node_addr: SocketAddr,
 ) -> io::Result<WatchAuditReport> {
     cli_watch_audit_report_with_options(watch_file, node_addr, &StealthScanOptions::default())
+}
+
+/// Quorum-certified variant of [`cli_watch_audit_report_with_options`] (`16 H-01`): syncs
+/// `light_client` via Suite `0x04` recursive checkpoint before verifying the watched account's
+/// Merkle inclusion proof against the certified state root.
+pub fn cli_watch_audit_report_certified(
+    watch_file: &Path,
+    node_addr: SocketAddr,
+    light_client: &mut xcr_sdk::MobileLightClient,
+    options: &StealthScanOptions,
+) -> io::Result<WatchAuditReport> {
+    let network = cli_network();
+    if !light_client.is_pinned() && network != xcr_consensus::NetworkProfile::LocalDevnet {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "SECURITY ALERT: refusing unpinned MobileLightClient on Mainnet/Testnet",
+        ));
+    }
+    match sync_light_client_via_recursive_checkpoint(light_client, node_addr, None) {
+        Ok(_) => {}
+        Err(e)
+            if e.kind() == io::ErrorKind::NotFound
+                && light_client.latest_state_root != Hash32::ZERO => {}
+        Err(e) => return Err(e),
+    }
+    let desc = WatchOnlyDescriptor::load_watch_file(watch_file)?;
+    let (account_balance, account_nonce) = verify_remote_watch_balance_against_root(
+        watch_file,
+        &desc,
+        node_addr,
+        light_client.latest_epoch,
+        light_client.latest_state_root,
+        light_client.circulating_supply,
+    )?;
+    let stealth_outputs = scan_watched_stealth_outputs_streaming(&desc, node_addr, options, true)?;
+    let mut unspent_stealth_balance = Amount::ZERO;
+    for item in &stealth_outputs {
+        unspent_stealth_balance = unspent_stealth_balance
+            .checked_add(item.amount)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unspent stealth balance overflow",
+                )
+            })?;
+    }
+    if unspent_stealth_balance > light_client.circulating_supply {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "SECURITY ALERT: remote stealth hints exceed certified circulating_supply",
+        ));
+    }
+    Ok(WatchAuditReport {
+        account_address: desc.account_address,
+        stealth_short_code: desc.stealth_short_code(),
+        handle_hint: desc.handle_hint,
+        account_balance,
+        account_nonce,
+        unspent_stealth_balance,
+        total_balance: account_balance,
+        account_balance_proved: true,
+        stealth_outputs_proved: false,
+        proved_total_balance: account_balance,
+        stealth_outputs,
+    })
 }
 
 /// [`cli_watch_audit_report`] with explicit [`StealthScanOptions`] (birthday epoch / view-tag
@@ -276,24 +384,29 @@ pub fn cli_watch_audit_report_with_options(
         }
     };
 
-    if node_ip_class(node_addr).is_some() {
+    let is_remote = node_ip_class(node_addr).is_some();
+    let mut remote_max_supply: Option<Amount> = None;
+    let account_balance_proved = if is_remote {
         if !account_found {
-            // A remote non-loopback node cannot prove account non-existence without a
-            // non-inclusion Merkle proof; refuse to silently present unverified `found: false`
-            // as a verified zero balance!
-            let _ = verify_remote_root_pin_only(watch_file, &desc, node_addr)?;
+            // Do NOT persist an unverified remote root pin when refusing an unproved `found: false`
+            // (`16 H-01`).
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "SECURITY ALERT: remote node reported account not found without a non-existence proof; refusing to report an unverified zero balance (query a trusted local node to confirm an unfunded account)",
             ));
         }
-        let (verified_bal, verified_nonce) =
+        let (verified_bal, verified_nonce, max_supply) =
             verify_remote_watch_balance(watch_file, &desc, node_addr)?;
         account_balance = verified_bal;
         account_nonce = verified_nonce;
-    }
+        remote_max_supply = Some(max_supply);
+        true
+    } else {
+        false
+    };
 
-    let stealth_outputs = scan_watched_stealth_outputs_streaming(&desc, node_addr, options)?;
+    let stealth_outputs =
+        scan_watched_stealth_outputs_streaming(&desc, node_addr, options, is_remote)?;
 
     let mut unspent_stealth_balance = Amount::ZERO;
     for item in &stealth_outputs {
@@ -306,14 +419,32 @@ pub fn cli_watch_audit_report_with_options(
                 )
             })?;
     }
-    let total_balance = account_balance
-        .checked_add(unspent_stealth_balance)
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "total watched treasury balance overflow",
-            )
-        })?;
+    if let Some(max_supply) = remote_max_supply
+        && unspent_stealth_balance > max_supply
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "SECURITY ALERT: remote stealth hints exceed node circulating_supply",
+        ));
+    }
+    let proved_total_balance = if account_balance_proved {
+        account_balance
+    } else {
+        Amount::ZERO
+    };
+    let total_balance = if is_remote {
+        // Never add unproved remote stealth hints into the proved total balance (`16 H-01`).
+        proved_total_balance
+    } else {
+        account_balance
+            .checked_add(unspent_stealth_balance)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "total watched treasury balance overflow",
+                )
+            })?
+    };
 
     Ok(WatchAuditReport {
         account_address: desc.account_address,
@@ -323,6 +454,9 @@ pub fn cli_watch_audit_report_with_options(
         account_nonce,
         unspent_stealth_balance,
         total_balance,
+        account_balance_proved,
+        stealth_outputs_proved: false,
+        proved_total_balance,
         stealth_outputs,
     })
 }
@@ -436,6 +570,9 @@ mod tests {
             total_balance: Amount::from_bits(
                 512 * xcr_primitives::BITS_PER_CREDIT + xcr_primitives::BITS_PER_CREDIT / 2,
             ),
+            account_balance_proved: true,
+            stealth_outputs_proved: false,
+            proved_total_balance: Amount::from_credits(500).unwrap(),
             stealth_outputs: vec![WatchedStealthReceipt {
                 one_time_address: Address::from_bytes([0x22; 32]),
                 amount: Amount::from_bits(

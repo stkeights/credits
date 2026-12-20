@@ -64,16 +64,15 @@ pub(crate) fn cmd_burn_xcr(opts: &CliOpts) {
         let h = domain_hash("XCR.CLI.BURN.V1", &[&os_ent]).0;
         let mut salt = [0u8; 16];
         salt.copy_from_slice(&h[..16]);
-        let amt_u64 = if is_asset {
-            asset_supply
+        let amt_u128: u128 = if is_asset {
+            u128::from(asset_supply)
         } else {
-            u64::try_from(resolved_amount().bits())
-                .unwrap_or_else(|_| fail("amount exceeds u64 bit limit"))
+            resolved_amount().bits()
         };
         match cli_burn_with_receipt(
             &wallet_path,
             is_asset.then_some(contract_id_hex.as_str()),
-            amt_u64,
+            amt_u128,
             &memo,
             salt,
             node_addr,

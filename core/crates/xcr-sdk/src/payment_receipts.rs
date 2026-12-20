@@ -783,19 +783,25 @@ impl PaymentReceipt {
     /// Seals the receipt so only the holder of `to`'s scanning key can read it.
     pub fn seal(&self, to: &StealthMetaAddress, entropy: [u8; 32]) -> Result<String, ReceiptError> {
         self.check()?;
-        let eph = domain_hash("XCR.RECEIPT.EPHEMERAL.V1", &[&entropy]).0;
-        let (envelope, stealth_tweak) = derive_stealth_output(to, &eph).ok_or_else(|| {
+        let mut eph = domain_hash("XCR.RECEIPT.EPHEMERAL.V1", &[&entropy]).0;
+        let (envelope, mut stealth_tweak) = derive_stealth_output(to, &eph).ok_or_else(|| {
+            xcr_secrets::wipe_bytes(&mut eph);
             ReceiptError::Invalid("The shop's private address has an invalid key.".into())
         })?;
+        xcr_secrets::wipe_bytes(&mut eph);
         let mut header = vec![VERSION];
         write_output(&mut header, &envelope);
         let mut body = self.to_bytes();
-        let (key, nonce) = envelope_key(&stealth_tweak);
+        let (mut key, mut nonce) = envelope_key(&stealth_tweak);
+        xcr_secrets::wipe_bytes(&mut stealth_tweak);
         let tag = xcr_crypto::chacha20poly1305::seal_in_place(&key, &nonce, &header, &mut body);
+        xcr_secrets::wipe_bytes(&mut key);
+        xcr_secrets::wipe_bytes(&mut nonce);
         let mut raw = header;
         raw.extend_from_slice(&(body.len() as u32).to_le_bytes());
         raw.extend_from_slice(&body);
         raw.extend_from_slice(&tag);
+        xcr_secrets::wipe_vec(&mut body);
         Ok(format!("{RECEIPT_PREFIX}{}", hex_encode(&raw)))
     }
 
@@ -819,20 +825,27 @@ impl PaymentReceipt {
         let mut body = r.take(n)?.to_vec();
         let tag = r.array::<16>()?;
         r.end()?;
-        let stealth_tweak = recipient
+        let mut stealth_tweak = recipient
             .scan_and_open(&envelope)
             .ok_or(ReceiptError::NotForThisWallet)?;
-        let (key, nonce) = envelope_key(&stealth_tweak);
-        if !xcr_crypto::chacha20poly1305::open_in_place(
+        let (mut key, mut nonce) = envelope_key(&stealth_tweak);
+        xcr_secrets::wipe_bytes(&mut stealth_tweak);
+        let ok = xcr_crypto::chacha20poly1305::open_in_place(
             &key,
             &nonce,
             &raw[..header_len],
             &mut body,
             &tag,
-        ) {
+        );
+        xcr_secrets::wipe_bytes(&mut key);
+        xcr_secrets::wipe_bytes(&mut nonce);
+        if !ok {
+            xcr_secrets::wipe_vec(&mut body);
             return Err(ReceiptError::NotForThisWallet);
         }
-        let receipt = Self::from_bytes(&body)?;
+        let receipt_res = Self::from_bytes(&body);
+        xcr_secrets::wipe_vec(&mut body);
+        let receipt = receipt_res?;
         receipt.check()?;
         Ok(receipt)
     }
@@ -894,31 +907,17 @@ pub fn with_receipt(link: &str, receipt_url: &str, key: Option<&str>, travel_rul
 
 /// Encrypts `plain` for this wallet only (receipt books, the saved travel-rule profile): the
 /// key comes from the seed and `purpose`, so nothing on disk is readable without the seed.
+///
+/// Delegates directly to `xcr_crypto::custody_codecs::seal_wallet_file_with_entropy` (`BI-L02`).
 pub fn seal_for_wallet(seed: &[u8; 32], purpose: &str, plain: &[u8], entropy: [u8; 32]) -> Vec<u8> {
-    let key = domain_hash("XCR.WALLET_FILE.KEY.V1", &[seed, purpose.as_bytes()]).0;
-    let mut nonce = [0u8; 12];
-    nonce.copy_from_slice(&entropy[..12]);
-    let mut body = plain.to_vec();
-    let tag =
-        xcr_crypto::chacha20poly1305::seal_in_place(&key, &nonce, purpose.as_bytes(), &mut body);
-    let mut out = Vec::with_capacity(28 + body.len());
-    out.extend_from_slice(&nonce);
-    out.extend_from_slice(&body);
-    out.extend_from_slice(&tag);
-    out
+    xcr_crypto::custody_codecs::seal_wallet_file_with_entropy(seed, purpose, plain, entropy)
 }
 
 /// Opens what [`seal_for_wallet`] wrote, or `None` if it isn't this wallet's or was changed.
+///
+/// Delegates directly to `xcr_crypto::custody_codecs::open_wallet_file` (`BI-L02`).
 pub fn open_for_wallet(seed: &[u8; 32], purpose: &str, sealed: &[u8]) -> Option<Vec<u8>> {
-    if sealed.len() < 28 {
-        return None;
-    }
-    let key = domain_hash("XCR.WALLET_FILE.KEY.V1", &[seed, purpose.as_bytes()]).0;
-    let nonce: [u8; 12] = sealed[..12].try_into().ok()?;
-    let tag: [u8; 16] = sealed[sealed.len() - 16..].try_into().ok()?;
-    let mut body = sealed[12..sealed.len() - 16].to_vec();
-    xcr_crypto::chacha20poly1305::open_in_place(&key, &nonce, purpose.as_bytes(), &mut body, &tag)
-        .then_some(body)
+    xcr_crypto::custody_codecs::open_wallet_file(seed, purpose, sealed)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -935,8 +934,9 @@ fn push_str8(out: &mut Vec<u8>, s: &str) {
 }
 
 fn push_bytes16(out: &mut Vec<u8>, b: &[u8]) {
-    out.extend_from_slice(&(b.len() as u16).to_le_bytes());
-    out.extend_from_slice(b);
+    let capped = &b[..b.len().min(usize::from(u16::MAX))];
+    out.extend_from_slice(&(capped.len() as u16).to_le_bytes());
+    out.extend_from_slice(capped);
 }
 
 struct Reader<'a> {

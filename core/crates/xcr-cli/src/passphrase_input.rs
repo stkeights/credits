@@ -42,184 +42,29 @@
 
 use std::collections::VecDeque;
 use std::ffi::OsStr;
-use std::fmt;
 use std::io::{self, Read};
-use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use xcr_cli::{PassphrasePrompt, WalletFile};
 use xcr_sdk::ZeroizingPassphrase;
-use xcr_secrets::{read_owner_only_file, zeroize_bytes, zeroize_vec};
+#[allow(unused_imports)]
+pub(crate) use xcr_secrets::{
+    MAX_SECRET_LINE_BYTES, SecretInputBuf, ZeroizingBytes, ZeroizingString,
+};
+use xcr_secrets::{read_owner_only_file, zeroize_vec};
 
 /// Preallocated secret line buffer capacity (avoids heap reallocations for normal passphrases).
 const SECRET_LINE_INITIAL_CAP: usize = 4_096;
-/// Hard cap on a single secret input line (1 MiB) so malformed streams cannot exhaust memory.
-const MAX_SECRET_LINE_BYTES: usize = 1024 * 1024;
-
-/// A UTF-8 secret string whose backing heap bytes are scrubbed with volatile writes on `Drop`.
-#[derive(Clone, Default, PartialEq, Eq)]
-pub(crate) struct ZeroizingString(String);
-
-impl ZeroizingString {
-    pub(crate) fn new(s: String) -> Self {
-        Self(s)
-    }
-
-    pub(crate) fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    /// Returns a new [`ZeroizingString`] with leading and trailing whitespace trimmed, without
-    /// leaving an unzeroed intermediate `String`.
-    pub(crate) fn trimmed_owned(&self) -> Self {
-        Self(self.0.trim().to_owned())
-    }
-}
-
-impl Deref for ZeroizingString {
-    type Target = str;
-
-    fn deref(&self) -> &str {
-        &self.0
-    }
-}
-
-impl AsRef<str> for ZeroizingString {
-    fn as_ref(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Debug for ZeroizingString {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("<redacted>")
-    }
-}
-
-impl Drop for ZeroizingString {
-    fn drop(&mut self) {
-        let mut bytes = std::mem::take(&mut self.0).into_bytes();
-        zeroize_vec(&mut bytes);
-    }
-}
-
-/// A byte buffer holding secret input that scrubs its contents on `Drop`, on growth reallocation,
-/// and on UTF-8 decoding failure (`H5`).
-pub(crate) struct ZeroizingBytes(Vec<u8>);
-
-impl ZeroizingBytes {
-    pub(crate) fn with_capacity(cap: usize) -> Self {
-        Self(Vec::with_capacity(cap))
-    }
-
-    pub(crate) fn from_vec(v: Vec<u8>) -> Self {
-        Self(v)
-    }
-
-    pub(crate) fn as_slice(&self) -> &[u8] {
-        &self.0
-    }
-
-    /// Appends one byte; if capacity growth is needed, explicitly zeroizes the previous allocation
-    /// before releasing it.
-    pub(crate) fn push_zeroizing(&mut self, b: u8) -> io::Result<()> {
-        if self.0.len() >= MAX_SECRET_LINE_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "secret input exceeds maximum allowed length",
-            ));
-        }
-        if self.0.len() == self.0.capacity() {
-            let new_cap = (self.0.capacity().max(256).saturating_mul(2)).min(MAX_SECRET_LINE_BYTES);
-            let mut next = Vec::with_capacity(new_cap);
-            next.extend_from_slice(&self.0);
-            let mut old = std::mem::replace(&mut self.0, next);
-            zeroize_vec(&mut old);
-        }
-        self.0.push(b);
-        Ok(())
-    }
-
-    pub(crate) fn strip_trailing_cr(&mut self) {
-        if self.0.last() == Some(&b'\r') {
-            self.0.pop();
-        }
-    }
-
-    pub(crate) fn into_zeroizing_string(mut self) -> io::Result<ZeroizingString> {
-        let bytes = std::mem::take(&mut self.0);
-        match String::from_utf8(bytes) {
-            Ok(s) => Ok(ZeroizingString::new(s)),
-            Err(e) => {
-                let mut bad = e.into_bytes();
-                zeroize_vec(&mut bad);
-                Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "secret input is not UTF-8",
-                ))
-            }
-        }
-    }
-
-    pub(crate) fn into_passphrase(mut self) -> io::Result<ZeroizingPassphrase> {
-        let bytes = std::mem::take(&mut self.0);
-        match String::from_utf8(bytes) {
-            Ok(s) => Ok(ZeroizingPassphrase::new(s)),
-            Err(e) => {
-                let mut bad = e.into_bytes();
-                zeroize_vec(&mut bad);
-                Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "passphrase is not UTF-8",
-                ))
-            }
-        }
-    }
-}
-
-impl Drop for ZeroizingBytes {
-    fn drop(&mut self) {
-        zeroize_vec(&mut self.0);
-    }
-}
 
 /// Reads a single line unbuffered, one byte at a time, into a preallocated [`ZeroizingBytes`]
-/// buffer without `BufReader` or `StdinLock::read_line` (`H5`).
+/// buffer without `BufReader` or `StdinLock::read_line` (`H5`), delegating directly to
+/// [`xcr_secrets::read_line_unbuffered`].
 ///
 /// Returns `Ok(None)` immediately on EOF with zero bytes read; strips a single trailing `\n`
 /// (and optional preceding `\r`).
 pub(crate) fn read_line_unbuffered<R: Read>(reader: &mut R) -> io::Result<Option<ZeroizingBytes>> {
-    let mut buf = ZeroizingBytes::with_capacity(SECRET_LINE_INITIAL_CAP);
-    let mut byte = [0u8; 1];
-    let mut saw_any = false;
-    loop {
-        match reader.read(&mut byte) {
-            Ok(0) => {
-                zeroize_bytes(&mut byte);
-                return Ok(saw_any.then_some(buf));
-            }
-            Ok(_) => {
-                saw_any = true;
-                let b = byte[0];
-                zeroize_bytes(&mut byte);
-                if b == b'\n' {
-                    buf.strip_trailing_cr();
-                    return Ok(Some(buf));
-                }
-                buf.push_zeroizing(b)?;
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => {
-                zeroize_bytes(&mut byte);
-                return Err(e);
-            }
-        }
-    }
+    xcr_secrets::read_line_unbuffered(reader, MAX_SECRET_LINE_BYTES)
 }
 
 /// Reads all lines unbuffered byte-by-byte from `reader` into [`ZeroizingPassphrase`] entries.
@@ -421,11 +266,11 @@ impl PassphraseInput {
                         ZeroizingString::new(item.to_owned())
                     };
                     if !first {
-                        combined.push_zeroizing(b',')?;
+                        combined.push_zeroizing(b',', MAX_SECRET_LINE_BYTES)?;
                     }
                     first = false;
                     for &b in part.as_bytes() {
-                        combined.push_zeroizing(b)?;
+                        combined.push_zeroizing(b, MAX_SECRET_LINE_BYTES)?;
                     }
                 }
                 return combined.into_zeroizing_string();
@@ -578,20 +423,45 @@ fn read_hidden(label: &str) -> io::Result<ZeroizingPassphrase> {
     line_bytes.into_passphrase()
 }
 
+/// Builds the fixed PowerShell arguments for Windows hidden passphrase entry (`17 H-01`).
+///
+/// MUST NEVER pass `-NonInteractive` alongside `Read-Host`: in Windows PowerShell 5.1 that
+/// unconditionally throws `PSInvalidOperationException` and breaks 100% of interactive encrypted
+/// wallet commands. Forces UTF-8 console output and explicitly disposes both the `SecureString`
+/// and unmanaged `BSTR` in a `finally` block.
+#[cfg_attr(unix, allow(dead_code))]
+fn windows_hidden_prompt_args() -> &'static [&'static str] {
+    &[
+        "-NoProfile",
+        "-NoLogo",
+        "-Command",
+        "$ErrorActionPreference = [System.Management.Automation.ActionPreference]::Stop; \
+         [Console]::OutputEncoding = [Text.Encoding]::UTF8; \
+         $s = Read-Host -AsSecureString; \
+         $b = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($s); \
+         try { [Console]::Out.Write([Runtime.InteropServices.Marshal]::PtrToStringBSTR($b)) } \
+         finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($b); if ($s) { $s.Dispose() } }",
+    ]
+}
+
 /// Shows `label` and reads one line with PowerShell's hidden `Read-Host -AsSecureString` using
-/// a fixed absolute `%SystemRoot%` path and zeroized output handling (`H5`).
+/// a fixed absolute `%SystemRoot%` path, interactive TTY verification, and zeroized output
+/// handling (`H5`, `17 H-01`).
 #[cfg(not(unix))]
 fn read_hidden(label: &str) -> io::Result<ZeroizingPassphrase> {
+    use std::io::{IsTerminal, Write};
     use std::process::{Command, Stdio};
+    if !io::stdin().is_terminal() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "the wallet is encrypted and there is no terminal to ask for its passphrase; pipe it in with --password-stdin",
+        ));
+    }
     let ps_exe = resolve_windows_powershell_path()?;
     eprint!("{label}");
+    let _ = io::stderr().flush();
     let mut out = Command::new(&ps_exe)
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "$s = Read-Host -AsSecureString; $b = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($s); try { [Runtime.InteropServices.Marshal]::PtrToStringBSTR($b) } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($b) }",
-        ])
+        .args(windows_hidden_prompt_args())
         .stdin(Stdio::inherit())
         .stderr(Stdio::inherit())
         .output()
@@ -603,11 +473,12 @@ fn read_hidden(label: &str) -> io::Result<ZeroizingPassphrase> {
         })?;
     eprintln!();
     // Immediately wrap stdout/stderr so bytes are scrubbed even on failure or invalid UTF-8.
-    let stdout_bytes = ZeroizingBytes::from_vec(std::mem::take(&mut out.stdout));
+    let mut stdout_bytes = ZeroizingBytes::from_vec(std::mem::take(&mut out.stdout));
     zeroize_vec(&mut out.stderr);
     if !out.status.success() {
         return Err(io::Error::other("the passphrase prompt failed"));
     }
+    stdout_bytes.strip_trailing_cr();
     stdout_bytes.into_passphrase()
 }
 
@@ -669,7 +540,16 @@ mod tests {
         let line = read_line_unbuffered(&mut r).unwrap().unwrap();
         let s = line.into_zeroizing_string().unwrap();
         assert_eq!(s.as_str(), payload);
-        assert_eq!(format!("{s:?}"), "<redacted>");
+        assert_eq!(format!("{s:?}"), "[REDACTED]");
+
+        let mut sec_buf = SecretInputBuf::passphrase();
+        for ch in "hunter2".chars() {
+            assert!(sec_buf.push_char(ch));
+        }
+        assert_eq!(format!("{sec_buf:?}"), "[REDACTED]");
+        let taken = sec_buf.take_zeroizing_string();
+        assert_eq!(taken.as_str(), "hunter2");
+        assert!(sec_buf.is_empty());
     }
 
     #[test]
@@ -719,5 +599,22 @@ mod tests {
             fallback,
             PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
         );
+    }
+
+    #[test]
+    fn windows_hidden_prompt_never_passes_noninteractive_flag() {
+        let args = windows_hidden_prompt_args();
+        assert!(args.contains(&"-NoProfile"));
+        assert!(args.contains(&"-Command"));
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case("-NonInteractive")),
+            "17 H-01 regression: -NonInteractive breaks Read-Host on Windows PowerShell 5.1"
+        );
+        let script = args.last().expect("powershell command script");
+        assert!(script.contains("Read-Host -AsSecureString"));
+        assert!(script.contains("ZeroFreeBSTR"));
+        assert!(script.contains("Dispose()"));
     }
 }

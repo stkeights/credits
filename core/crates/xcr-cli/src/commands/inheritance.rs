@@ -250,8 +250,12 @@ pub(crate) fn cmd_legacy_export_executor_card(opts: &CliOpts) {
 }
 
 pub(crate) fn cmd_legacy_sweep_pool(opts: &CliOpts) {
-    let target = xcr_cli::cli_resolve_account_address(&opts.owner_arg, opts.node_addr)
-        .unwrap_or_else(|e| fail(&format!("pass `--owner <address>`: {e}")));
+    let target = xcr_cli::cli_resolve_account_address_for_wallet(
+        Some(opts.wallet_path.path()),
+        &opts.owner_arg,
+        opts.node_addr,
+    )
+    .unwrap_or_else(|e| fail(&format!("pass `--owner <address>`: {e}")));
     let key_uri = if !opts.executor_key_uri.trim().is_empty() {
         opts.executor_key_uri.trimmed_owned()
     } else {
@@ -525,4 +529,90 @@ pub(crate) fn cmd_estate_seal_claim(opts: &CliOpts) {
         "Plan Is Now     : {}",
         describe_estate_stage(report.stage_after)
     );
+}
+
+/// `xcr-cli heartbeat-schedule --first-epoch <N> --interval-epochs <N> --count <1..=120> --out <PATH>`
+/// (`XCRHBS01`, `IFR-14`): pre-signs an offline watch-only schedule of future `ProofOfLife`
+/// check-ins containing zero secret keys.
+pub(crate) fn cmd_heartbeat_schedule(opts: &CliOpts) {
+    let first_epoch = opts.first_epoch.or(opts.from_epoch).unwrap_or_else(|| {
+        fail("heartbeat-schedule requires `--first-epoch <EPOCH>` (or `--from-epoch <EPOCH>`)")
+    });
+    let interval_epochs = opts.interval_epochs.unwrap_or(1_440);
+    let count = opts.count_arg.unwrap_or(12);
+    let Some(ref out_path) = opts.out_path else {
+        fail("heartbeat-schedule requires `--out <PATH>` for the XCRHBS01 schedule file");
+    };
+    match xcr_cli::inheritance::cli_export_presigned_heartbeats(
+        &opts.wallet_path,
+        xcr_primitives::EpochId(first_epoch),
+        interval_epochs,
+        count,
+        out_path,
+    ) {
+        Ok(n) => {
+            println!(
+                "Exported {n} pre-signed XCRHBS01 ProofOfLife heartbeat(s) -> {}",
+                out_path.display()
+            );
+            println!(
+                "Schedule Range  : first epoch {first_epoch}, every {interval_epochs} epoch(s)"
+            );
+            println!(
+                "Key Safety      : schedule holds ZERO secret keys; run `xcr-cli heartbeat-submit --schedule {}` from any watch-only machine.",
+                out_path.display()
+            );
+        }
+        Err(e) => fail(&format!("heartbeat-schedule failed: {e}")),
+    }
+}
+
+/// `xcr-cli heartbeat-submit --schedule <PATH>` (`XCRHBS01`, `IFR-14`): submits whichever
+/// pre-signed `ProofOfLife` entry is due for the node's current epoch without opening any wallet.
+pub(crate) fn cmd_heartbeat_submit(opts: &CliOpts) {
+    let Some(schedule_path) = opts
+        .schedule_path
+        .as_ref()
+        .or(opts.request_file.as_ref())
+        .or(opts.out_path.as_ref())
+    else {
+        fail("heartbeat-submit requires `--schedule <XCRHBS01 PATH>`");
+    };
+    match opts.call_rpc(|peer| {
+        xcr_cli::inheritance::cli_submit_due_presigned_heartbeat(schedule_path, peer)
+    }) {
+        Ok(None) => {
+            println!(
+                "No pre-signed heartbeat in {} is currently due for the node's active epoch.",
+                schedule_path.display()
+            );
+        }
+        Ok(Some((
+            target_epoch,
+            NodeRpcResponse::ContractReceipt {
+                accepted,
+                contract_id,
+                new_state_root,
+                message,
+                ..
+            },
+        ))) => {
+            println!(
+                "Heartbeat Submitted : {accepted} (target epoch {}, {})",
+                target_epoch.0,
+                clean_term(&message)
+            );
+            println!("Tx ID               : {contract_id}");
+            println!("WAL State Root      : {new_state_root}");
+            if !accepted {
+                std::process::exit(1);
+            }
+        }
+        Ok(Some((target_epoch, other))) => println!(
+            "Target epoch {} unexpected reply: {}",
+            target_epoch.0,
+            clean_term(&format!("{other:?}"))
+        ),
+        Err(e) => fail(&format!("heartbeat-submit failed: {e}")),
+    }
 }

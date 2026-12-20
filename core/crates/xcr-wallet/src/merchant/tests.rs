@@ -278,7 +278,14 @@ fn links_say_where_receipts_go_and_what_they_need() {
         None,
         false,
     );
-    let l = read_receipt_link(&link).unwrap();
+    // Default (non-devnet) SSRF policy blocks loopback receipt URLs (`16 H-09`); explicit
+    // local-dev policy allows them.
+    assert!(
+        read_receipt_link_with_policy(&link, crate::wallet_http::HttpPolicy::remote_only())
+            .is_err()
+    );
+    let l = read_receipt_link_with_policy(&link, crate::wallet_http::HttpPolicy::allow_loopback())
+        .unwrap();
     assert_eq!(l.invoice, "POS-9");
     assert_eq!(l.amount, Amount::from_credits(4));
     assert_eq!(l.post_to.as_deref(), Some("http://127.0.0.1:1/api/receipt"));
@@ -297,6 +304,15 @@ fn links_say_where_receipts_go_and_what_they_need() {
         "expected non-loopback cleartext HTTP refusal, got: {insecure_err}"
     );
 
+    // Private/metadata HTTPS URLs MUST be refused (`16 H-09`).
+    let meta_ssrf = xcr_sdk::payment_receipts::with_receipt(
+        &format!("xcr:{meta}?amount=4&invoice=POS-10B"),
+        "https://169.254.169.254/latest/meta-data/",
+        None,
+        false,
+    );
+    assert!(read_receipt_link(&meta_ssrf).is_err());
+
     // HTTPS non-loopback `receipt=https://...` is accepted by link parsing.
     let https_link = xcr_sdk::payment_receipts::with_receipt(
         &format!("xcr:{meta}?amount=4&invoice=POS-11"),
@@ -314,7 +330,7 @@ fn links_say_where_receipts_go_and_what_they_need() {
             "xcr:{}?vasp=Example%20Exchange",
             xcr_crypto::format_payable_address(&Address::from_bytes([0xab; 32]))
         ),
-        "http://127.0.0.1:1/api/receipt",
+        "https://exchange.example/api/receipt",
         Some("xcrsid1_abc"),
         true,
     );

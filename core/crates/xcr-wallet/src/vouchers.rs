@@ -37,7 +37,6 @@
 use crate::wallet_file::WalletFile;
 use std::io;
 use std::net::SocketAddr;
-use std::time::Duration;
 
 use crate::node_rpc::rpc_call;
 use xcr_bulletproofs::BulletproofRange64;
@@ -77,8 +76,10 @@ pub fn cli_create_bearer_voucher(
         zeroize_bytes(&mut voucher_entropy);
         return Err(e);
     }
-    let mut kp = xcr_sdk::account_keypair(master.as_bytes());
-    let from = kp.address();
+    let (from, mut kp, _) = crate::key_change::active_account_for_wallet(
+        (!role.is_decoy()).then_some(wallet_path.path()),
+        master.as_bytes(),
+    );
 
     let NodeRpcResponse::AccountInfo {
         found: true, nonce, ..
@@ -149,7 +150,14 @@ pub fn cli_create_bearer_voucher(
         commitment: commitment_hash,
         innocence_nullifier: None,
     };
-    let (tx_id, sig_bytes) = xcr_sdk::sign_fast_transfer(&crate::cli_chain(), &mut kp, &kind);
+    let (tx_id, sig_bytes) = xcr_sdk::sign_fast_transfer_agile(&crate::cli_chain(), &mut kp, &kind)
+        .map_err(|e| {
+            zeroize_bytes(&mut memo_key);
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("agile FastTransfer voucher signing failed: {e:?}"),
+            )
+        })?;
 
     let resp = match rpc_call(
         node_addr,
@@ -167,29 +175,37 @@ pub fn cli_create_bearer_voucher(
         }
     };
     let uri = voucher.to_uri();
-    if matches!(resp, NodeRpcResponse::FastPayReceipt { accepted: true, .. }) {
+    if let NodeRpcResponse::FastPayReceipt {
+        accepted: true,
+        tx_id,
+        ..
+    } = &resp
+    {
         let encrypted_memo = seal_stealth_memo(&memo_key, memo);
-        let _ = rpc_call(
+        let announce_res = crate::transfers::announce_stealth_output_with_retry(
             node_addr,
-            &NodeRpcRequest::AnnounceStealthOutputV3 {
-                output_bytes: stealth_out.to_bytes(),
-                encrypted_memo,
-            },
-            Duration::from_millis(2_500),
+            stealth_out.to_bytes(),
+            encrypted_memo,
+            *tx_id,
+            stealth_out.one_time_address,
         );
         if !role.is_decoy() {
+            // `M-01`: Never write raw secret bearer voucher URI into activity history.
             EncryptedActivityLog::append_and_persist(
                 &cli_sidecar_path(wallet_path, "history"),
                 master.as_bytes(),
                 "voucher_out",
                 amount,
-                &uri,
+                stealth_out.one_time_address.short_hex(),
                 memo,
             );
         }
+        zeroize_bytes(&mut memo_key);
+        announce_res?;
+    } else {
+        zeroize_bytes(&mut memo_key);
     }
-    zeroize_bytes(&mut memo_key);
-    let qr_str = xcr_sdk::qr::QrCode::encode_str(&voucher.to_uri())
+    let qr_str = xcr_sdk::qr::QrCode::encode_str(&uri)
         .map(|q| q.to_terminal_unicode())
         .unwrap_or_default();
     Ok((uri, qr_str, resp))
@@ -224,25 +240,26 @@ pub fn cli_claim_bearer_voucher(
         save_res?;
         (derived, false)
     };
-    let account_kp = xcr_sdk::account_keypair(master.as_bytes());
-    let account_addr = account_kp.address();
+    let (account_addr, account_kp, _) = crate::key_change::active_account_for_wallet(
+        (!is_decoy).then_some(wallet_path.path()),
+        master.as_bytes(),
+    );
 
-    let (one_time_address, spend_pub, mut stealth_tweak, claim_signature) =
+    let (one_time_address, _spend_pub, mut stealth_tweak, claim_bytes) =
         voucher.sign_claim_for(&crate::cli_chain(), &account_addr);
+    zeroize_bytes(&mut stealth_tweak);
+    // `C-11`: Submit unlinkable `ClaimStealthUtxoV3` (tag 242) without leaking `spend_pub` or raw
+    // `stealth_tweak` on chain.
     let resp = rpc_call(
         node_addr,
-        &NodeRpcRequest::ClaimStealthUtxo {
+        &NodeRpcRequest::ClaimStealthUtxoV3 {
             one_time_address,
             claimant_account: account_addr,
             claimant_pubkey: account_kp.public_key(),
-            spend_pub,
-            stealth_tweak,
-            claim_signature,
+            claim_bytes,
         },
         DEFAULT_RPC_TIMEOUT,
-    );
-    zeroize_bytes(&mut stealth_tweak);
-    let resp = resp?;
+    )?;
     if !is_decoy
         && let NodeRpcResponse::StealthClaimReceipt {
             accepted: true,

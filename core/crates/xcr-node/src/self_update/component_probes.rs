@@ -18,31 +18,101 @@ use xcr_self_update::{AutoUpdateMode, is_release_side_document};
 
 pub(super) fn component_lines() -> Result<Vec<String>, String> {
     let mut lines = Vec::new();
-    lines.extend(xcr_primitives::release_probe()?);
-    lines.extend(xcr_codec::release_probe()?);
-    lines.extend(xcr_csprng::release_probe()?);
-    lines.extend(xcr_crypto::release_probe()?);
-    lines.extend(xcr_ponc::release_probe()?);
-    lines.extend(xcr_bulletproofs::release_probe()?);
-    lines.extend(xcr_consensus::release_probe()?);
+    #[cfg(feature = "release-suite")]
+    {
+        lines.extend(xcr_primitives::release_probe()?);
+        lines.extend(xcr_codec::release_probe()?);
+        lines.extend(xcr_csprng::release_probe()?);
+        lines.extend(xcr_crypto::release_probe()?);
+    }
+    lines.extend(crypto_simd_lines()?);
+    #[cfg(feature = "release-suite")]
+    {
+        lines.extend(xcr_ponc::release_probe()?);
+        lines.extend(xcr_bulletproofs::release_probe()?);
+        lines.extend(xcr_consensus::release_probe()?);
+    }
     lines.extend(xcr_p2p::release_probe()?);
-    lines.extend(xcr_wire_protocol::release_probe()?);
-    lines.extend(xcr_state::release_probe()?);
+    #[cfg(feature = "release-suite")]
+    {
+        lines.extend(xcr_wire_protocol::release_probe()?);
+        lines.extend(xcr_state::release_probe()?);
+    }
     lines.extend(xcr_wal_store::release_probe()?);
+    #[cfg(feature = "release-suite")]
     lines.extend(xcr_contracts::release_probe()?);
     lines.extend(xcr_release::release_probe()?);
     lines.extend(xcr_secrets::release_probe()?);
-    lines.extend(xcr_stark::release_probe()?);
-    lines.extend(xcr_stark_circuits::release_probe()?);
+    #[cfg(feature = "release-suite")]
+    {
+        lines.extend(xcr_stark::release_probe()?);
+        lines.extend(xcr_stark_circuits::release_probe()?);
+    }
     lines.extend(xcr_gpu_sys::release_probe()?);
-    lines.extend(kernel_lines()?);
-    lines.extend(xcr_state_transition::release_probe()?);
+    #[cfg(feature = "release-suite")]
+    {
+        lines.extend(kernel_lines()?);
+        lines.extend(xcr_state_transition::release_probe()?);
+    }
     lines.extend(xcr_durable_fs::release_probe()?);
     lines.extend(node_lines()?);
     lines.extend(crate::mesh_node::mesh_component_lines()?);
     Ok(lines)
 }
 
+#[cfg(test)]
+pub(super) fn non_acl_component_lines() -> Result<Vec<String>, String> {
+    let mut lines = Vec::new();
+    #[cfg(feature = "release-suite")]
+    {
+        lines.extend(xcr_primitives::release_probe()?);
+        lines.extend(xcr_codec::release_probe()?);
+        lines.extend(xcr_csprng::release_probe()?);
+        lines.extend(xcr_crypto::release_probe()?);
+    }
+    lines.extend(crypto_simd_lines()?);
+    #[cfg(feature = "release-suite")]
+    {
+        lines.extend(xcr_ponc::release_probe()?);
+        lines.extend(xcr_bulletproofs::release_probe()?);
+        lines.extend(xcr_consensus::release_probe()?);
+    }
+    lines.extend(xcr_p2p::release_probe()?);
+    #[cfg(feature = "release-suite")]
+    {
+        lines.extend(xcr_wire_protocol::release_probe()?);
+        lines.extend(xcr_state::release_probe()?);
+    }
+    lines.extend(xcr_wal_store::release_probe()?);
+    #[cfg(feature = "release-suite")]
+    lines.extend(xcr_contracts::release_probe()?);
+    lines.extend(xcr_release::release_probe()?);
+    #[cfg(feature = "release-suite")]
+    {
+        lines.extend(xcr_stark::release_probe()?);
+        lines.extend(xcr_stark_circuits::release_probe()?);
+    }
+    lines.extend(xcr_gpu_sys::release_probe()?);
+    #[cfg(feature = "release-suite")]
+    {
+        lines.extend(kernel_lines()?);
+        lines.extend(xcr_state_transition::release_probe()?);
+    }
+    lines.extend(xcr_durable_fs::release_probe()?);
+    lines.extend(node_lines()?);
+    Ok(lines)
+}
+
+fn crypto_simd_lines() -> Result<Vec<String>, String> {
+    xcr_crypto_simd::SimdBackend::detect()
+        .verify_bit_exact()
+        .map_err(|e| format!("xcr-crypto-simd parity failed: {e}"))?;
+    Ok(vec![
+        "component xcr-crypto-simd parity=bit_exact".to_owned(),
+    ])
+}
+
+#[cfg(feature = "release-suite")]
 fn kernel_lines() -> Result<Vec<String>, String> {
     xcr_epoch_kernel::release_probe()
 }

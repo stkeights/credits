@@ -56,7 +56,8 @@ pub(crate) fn mesh_component_lines() -> Result<Vec<String>, String> {
 
 fn alt_transports_line(dir: &Path) -> String {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 9_730));
-    let mgr = AltTransportManager::load_for_node(dir, Address::from_bytes([0x11; 32]), addr);
+    let mgr = AltTransportManager::load_for_node(dir, Address::from_bytes([0x11; 32]), addr)
+        .expect("empty dir alt transports");
     format!(
         "mesh.alt_transports has_alt={} pending={} delivered={}",
         mgr.has_alt_drivers(),

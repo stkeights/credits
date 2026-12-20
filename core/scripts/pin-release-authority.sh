@@ -55,7 +55,7 @@
 #                                    [--desktop <xcr-desktop checkout>]
 #
 # keys      writes the two keys into:
-#             <xcr-protocol>/crates/messages/xcr-wire-protocol/src/release_wire.rs
+#             <xcr-protocol>/crates/messages/xcr-wire-protocol/src/release_wire/authority.rs
 #                                                          OFFICIAL_RELEASE_CLASSICAL_PUBKEY_HEX,
 #                                                          OFFICIAL_RELEASE_AUTHORITY_KEY_HEX
 #             scripts/install.sh, scripts/redeploy-testnet-node.sh
@@ -190,17 +190,17 @@ done
 
 [ -n "$MODE" ] || usage
 
-# Locate canonical xcr-protocol checkout (containing release_wire.rs).
+# Locate canonical xcr-protocol checkout (containing release_wire/authority.rs).
 if [ -z "$PROTOCOL" ]; then
-    if [ -f "$PARENT_ROOT/xcr-protocol/crates/messages/xcr-wire-protocol/src/release_wire.rs" ]; then
+    if [ -f "$PARENT_ROOT/xcr-protocol/crates/messages/xcr-wire-protocol/src/release_wire/authority.rs" ]; then
         PROTOCOL="$PARENT_ROOT/xcr-protocol"
-    elif [ -f "$PARENT_ROOT/xcr-immutable/crates/messages/xcr-wire-protocol/src/release_wire.rs" ]; then
+    elif [ -f "$PARENT_ROOT/xcr-immutable/crates/messages/xcr-wire-protocol/src/release_wire/authority.rs" ]; then
         PROTOCOL="$PARENT_ROOT/xcr-immutable"
     else
-        fail "could not locate xcr-protocol checkout (expected $PARENT_ROOT/xcr-protocol/crates/messages/xcr-wire-protocol/src/release_wire.rs; pass --protocol <dir>)"
+        fail "could not locate xcr-protocol checkout (expected $PARENT_ROOT/xcr-protocol/crates/messages/xcr-wire-protocol/src/release_wire/authority.rs; pass --protocol <dir>)"
     fi
 fi
-RELEASE_WIRE_RS="$PROTOCOL/crates/messages/xcr-wire-protocol/src/release_wire.rs"
+RELEASE_WIRE_RS="$PROTOCOL/crates/messages/xcr-wire-protocol/src/release_wire/authority.rs"
 [ -f "$RELEASE_WIRE_RS" ] || fail "$RELEASE_WIRE_RS does not exist (pass --protocol <xcr-protocol checkout>)"
 
 # Auto-detect sibling xcr-console checkout if not explicitly supplied.
@@ -442,7 +442,7 @@ def check_rev_file(path: Path):
         return None
     return lines[0]
 
-wire_rs = proto_dir / "crates/messages/xcr-wire-protocol/src/release_wire.rs"
+wire_rs = proto_dir / "crates/messages/xcr-wire-protocol/src/release_wire/authority.rs"
 reexport_rs = core_dir / "crates/xcr-release/src/release_authority.rs"
 
 print("Checking canonical release authority & verifier pin locations:")
@@ -457,9 +457,9 @@ if reexport_rs.is_file():
     if "pub use xcr_wire_protocol::release_wire::" not in reexport_text:
         errors.append(f"{reexport_rs}: expected re-export from xcr_wire_protocol::release_wire")
     if re.search(r'^pub const OFFICIAL_RELEASE_(CLASSICAL_PUBKEY|AUTHORITY_KEY)_HEX\b', reexport_text, re.MULTILINE):
-        errors.append(f"{reexport_rs}: duplicate pub const definition found (must live only in release_wire.rs)")
+        errors.append(f"{reexport_rs}: duplicate pub const definition found (must live only in release_wire/authority.rs)")
     else:
-        print(f"  {reexport_rs}: confirmed clean re-export of release_wire.rs")
+        print(f"  {reexport_rs}: confirmed clean re-export of release_wire/authority.rs")
 
 if classical is not None and not re.fullmatch(r"[0-9a-f]{64}", classical):
     errors.append(f"{wire_rs}: OFFICIAL_RELEASE_CLASSICAL_PUBKEY_HEX is not 64 lowercase hex")
@@ -486,9 +486,9 @@ for path, kind, c_var, a_var, v_vars in targets:
     got_c = extract_script_var(path, kind, c_var)
     got_a = extract_script_var(path, kind, a_var)
     if classical is not None and got_c != classical:
-        errors.append(f"{path}: {c_var}={got_c!r} != release_wire.rs {classical!r}")
+        errors.append(f"{path}: {c_var}={got_c!r} != release_wire/authority.rs {classical!r}")
     if authority is not None and got_a != authority:
-        errors.append(f"{path}: {a_var}={got_a!r} != release_wire.rs {authority!r}")
+        errors.append(f"{path}: {a_var}={got_a!r} != release_wire/authority.rs {authority!r}")
     v_vals = {}
     for vv in v_vars:
         val = extract_script_var(path, kind, vv)

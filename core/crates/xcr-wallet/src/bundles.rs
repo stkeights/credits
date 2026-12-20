@@ -42,12 +42,17 @@ use crate::node_rpc::rpc_call;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::{Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::bundles::{BundleOpV2, sign_bundle_v2_with_keypair};
-use xcr_sdk::{BundleOp, RotatedAccountBinding, parse_decimal_xcr, sign_bundle};
+use xcr_sdk::{
+    BundleOp, RotatedAccountBinding, bundle_digest, encode_bundle_ops, parse_decimal_xcr,
+};
 
+use crate::handles::handle_pins_anchor_for_role;
 use crate::helpers::{decode_hex32_cli, invalid_input};
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
-use crate::transfers::cli_resolve_account_address;
-use crate::wallet_file::load_wallet_seed_zeroizing;
+use crate::transfers::{
+    cli_resolve_account_address_for_seed, cli_resolve_account_address_for_wallet,
+};
+use crate::wallet_file::load_wallet_seed_with_role_zeroizing;
 
 /// Parses `--batch "xcr:<to>:<dec>;asset:<aid>:<to>:<units>;buy:<aid>:<units>:<max_price>;sell:<aid>:<units>:<min_price>"`.
 ///
@@ -61,13 +66,18 @@ pub fn cli_execute_bundle(
     salt: [u8; 16],
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let seed = load_wallet_seed_zeroizing(wallet_path)?;
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let pin_anchor = handle_pins_anchor_for_role(wallet_path.path(), role);
     let mut ops = Vec::new();
     for part in spec.split(';').map(str::trim).filter(|s| !s.is_empty()) {
         let segs: Vec<&str> = part.split(':').collect();
         match segs.first().copied() {
             Some("xcr") if segs.len() == 3 => {
-                let to = cli_resolve_account_address(segs[1], node_addr)?;
+                let to = cli_resolve_account_address_for_wallet(
+                    Some(pin_anchor.as_path()),
+                    segs[1],
+                    node_addr,
+                )?;
                 let amt = parse_decimal_xcr(segs[2]).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "invalid xcr batch amount")
                 })?;
@@ -77,7 +87,11 @@ pub fn cli_execute_bundle(
                 let aid = Hash32::from_bytes(decode_hex32_cli(segs[1]).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "invalid batch asset-id")
                 })?);
-                let to = cli_resolve_account_address(segs[2], node_addr)?;
+                let to = cli_resolve_account_address_for_wallet(
+                    Some(pin_anchor.as_path()),
+                    segs[2],
+                    node_addr,
+                )?;
                 let units: u64 = segs[3].parse().map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidInput, "invalid batch units")
                 })?;
@@ -128,7 +142,9 @@ pub fn cli_execute_bundle(
         }
     }
     let genesis_addr = xcr_sdk::account_keypair(seed.as_bytes()).address();
-    let binding = crate::key_change::load_any_rotated_account_binding(wallet_path.path())
+    let binding = (!role.is_decoy())
+        .then(|| crate::key_change::load_any_rotated_account_binding(wallet_path.path()))
+        .flatten()
         .unwrap_or_else(|| RotatedAccountBinding::from_key_record(genesis_addr, None));
     cli_execute_bundle_v2_ops_with_binding(
         seed.as_bytes(),
@@ -154,20 +170,21 @@ pub fn cli_run_bundle_steps_with_seed(
     for (i, s) in steps.iter().enumerate() {
         let to = match s.recipient() {
             Some(r) => Some(
-                cli_resolve_account_address(r, node_addr)
+                cli_resolve_account_address_for_seed(seed, None, r, node_addr)
                     .map_err(|e| io::Error::new(e.kind(), format!("step {}: {e}", i + 1)))?,
             ),
             None => None,
         };
         ops.push(
-            s.to_op(to)
+            s.to_op_v2(to)
                 .ok_or_else(|| invalid_input("step is missing its recipient"))?,
         );
     }
-    cli_execute_bundle_ops_with_seed(seed, &ops, max_xcr_debit, salt, node_addr)
+    cli_execute_bundle_v2_ops_with_seed(seed, &ops, max_xcr_debit, salt, node_addr)
 }
 
-/// Signs `ops` as one all-or-nothing bundle and submits it.
+/// Signs `ops` as one all-or-nothing bundle (honoring any rotated active account keypair) and
+/// submits it with consensus weight-scaled fees.
 pub fn cli_execute_bundle_ops_with_seed(
     seed: &[u8; 32],
     ops: &[BundleOp],
@@ -184,18 +201,27 @@ pub fn cli_execute_bundle_ops_with_seed(
             )?;
         }
     }
+    if ops.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "bundle must contain at least one operation",
+        ));
+    }
+    let ops_bytes = encode_bundle_ops(ops);
+    let (sender, mut kp, _) = crate::key_change::resolve_active_account_for_seed(seed);
+    let sender_pubkey = kp.public_key();
+    let chain = crate::cli_chain();
     let (req, _) = crate::helpers::build_weight_fee_request(
         MIN_BASE_FEE_BITS,
         Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS),
         |fee| {
-            let (sender, sender_pubkey, ops_bytes, batch_id, signature_bytes) =
-                sign_bundle(&crate::cli_chain(), seed, ops, max_xcr_debit, fee, salt)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            let batch_id = bundle_digest(&chain, &sender, &ops_bytes, max_xcr_debit, fee, &salt);
+            let signature_bytes = xcr_sdk::sign_self_contained(&mut kp, batch_id.as_bytes());
             Ok::<_, io::Error>(NodeRpcRequest::ExecuteBundle {
                 batch_id,
                 sender,
                 sender_pubkey,
-                ops_bytes,
+                ops_bytes: ops_bytes.clone(),
                 max_xcr_debit,
                 fee,
                 salt,
@@ -215,8 +241,8 @@ pub fn cli_execute_bundle_v2_ops_with_seed(
     salt: [u8; 16],
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let from = xcr_sdk::account_keypair(seed).address();
-    let binding = RotatedAccountBinding::from_key_record(from, None);
+    let (from, _, binding_opt) = crate::key_change::resolve_active_account_for_seed(seed);
+    let binding = binding_opt.unwrap_or_else(|| RotatedAccountBinding::from_key_record(from, None));
     cli_execute_bundle_v2_ops_with_binding(seed, &binding, ops, max_xcr_debit, salt, node_addr)
 }
 

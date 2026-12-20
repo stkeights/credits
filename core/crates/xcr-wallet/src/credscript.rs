@@ -42,23 +42,28 @@ use crate::node_rpc::rpc_call;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::{Amount, Hash32};
 use xcr_sdk::{
-    CredScript, CredWitnessItem, encode_witness_stack, script_vault_spend_digest,
-    sign_script_vault_lock,
+    CredScript, CredWitnessItem, encode_witness_stack, script_vault_lock_digest,
+    script_vault_spend_digest,
 };
 
 use crate::cold_signing::parse_watch_pubkey_hex;
+use crate::handles::handle_pins_anchor_for_role;
 use crate::helpers::decode_hex32_cli;
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
-use crate::transfers::cli_resolve_account_address;
-use crate::wallet_file::load_wallet_seed;
+use crate::transfers::cli_resolve_account_address_for_wallet;
+use crate::wallet_file::load_wallet_seed_with_role_zeroizing;
 
 pub fn cli_build_inheritance_script(
     owner_wallet: &WalletFile,
     heir_pubkey_hex66: &str,
     unlock_unix: u64,
 ) -> io::Result<(Hash32, String)> {
-    let seed = load_wallet_seed(owner_wallet)?;
-    let owner_pk = xcr_sdk::account_keypair(&seed).public_key();
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(owner_wallet)?;
+    let (_, owner_kp, _) = crate::key_change::active_account_for_wallet(
+        (!role.is_decoy()).then_some(owner_wallet.path()),
+        seed.as_bytes(),
+    );
+    let owner_pk = owner_kp.public_key();
     let heir_pk = parse_watch_pubkey_hex(heir_pubkey_hex66)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid 66-hex heir pubkey"))?;
     let script = CredScript::inheritance_vault(owner_pk, heir_pk, unlock_unix);
@@ -72,34 +77,42 @@ pub fn cli_lock_script_vault(
     salt: [u8; 16],
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let seed = load_wallet_seed(wallet_path)?;
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
     let script = CredScript::from_uri(script_uri)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid xcrscript1_ URI"))?;
     // Whoever satisfies the script collects: the shield can't know who that is.
-    crate::recipient_shield::gate(&seed, &crate::recipient_shield::ShieldTo::nobody(), amount)?;
-    let fee = Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS);
-    let (depositor, depositor_pubkey, vault_id, signature_bytes) = sign_script_vault_lock(
-        &crate::cli_chain(),
-        &seed,
-        &script.script_hash(),
+    crate::recipient_shield::gate(
+        seed.as_bytes(),
+        &crate::recipient_shield::ShieldTo::nobody(),
         amount,
-        fee,
-        salt,
+    )?;
+    let (depositor, mut kp, _) = crate::key_change::active_account_for_wallet(
+        (!role.is_decoy()).then_some(wallet_path.path()),
+        seed.as_bytes(),
     );
-    rpc_call(
-        node_addr,
-        &NodeRpcRequest::LockScriptVault {
-            vault_id,
-            depositor,
-            depositor_pubkey,
-            script_hash: script.script_hash(),
-            amount,
-            fee,
-            salt,
-            signature_bytes,
+    let depositor_pubkey = kp.public_key();
+    let script_hash = script.script_hash();
+    let chain = crate::cli_chain();
+    let (req, _) = crate::helpers::build_weight_fee_request(
+        xcr_primitives::MIN_BASE_FEE_BITS,
+        Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS),
+        |fee| {
+            let vault_id =
+                script_vault_lock_digest(&chain, &depositor, &script_hash, amount, fee, &salt);
+            let signature_bytes = xcr_sdk::sign_self_contained(&mut kp, vault_id.as_bytes());
+            Ok::<_, io::Error>(NodeRpcRequest::LockScriptVault {
+                vault_id,
+                depositor,
+                depositor_pubkey,
+                script_hash,
+                amount,
+                fee,
+                salt,
+                signature_bytes,
+            })
         },
-        DEFAULT_RPC_TIMEOUT,
-    )
+    )?;
+    rpc_call(node_addr, &req, DEFAULT_RPC_TIMEOUT)
 }
 
 pub fn cli_spend_inheritance_vault(
@@ -111,16 +124,24 @@ pub fn cli_spend_inheritance_vault(
     is_heir: bool,
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let seed = load_wallet_seed(signer_wallet)?;
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(signer_wallet)?;
     let vault_id = Hash32::from_bytes(decode_hex32_cli(vault_hex).ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "vault-id must be 64 hex chars")
     })?);
     let script = CredScript::from_uri(script_uri)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid xcrscript1_ URI"))?;
-    let dest = cli_resolve_account_address(recipient_str, node_addr)?;
+    let pin_anchor = handle_pins_anchor_for_role(signer_wallet.path(), role);
+    let dest = cli_resolve_account_address_for_wallet(
+        Some(pin_anchor.as_path()),
+        recipient_str,
+        node_addr,
+    )?;
     let payouts = vec![(dest, amount)];
     let digest = script_vault_spend_digest(&crate::cli_chain(), &vault_id, &payouts);
-    let mut kp = xcr_sdk::account_keypair(&seed);
+    let (_, mut kp, _) = crate::key_change::active_account_for_wallet(
+        (!role.is_decoy()).then_some(signer_wallet.path()),
+        seed.as_bytes(),
+    );
     let signature_bytes = xcr_sdk::sign_self_contained(&mut kp, digest.as_bytes());
     let witness = if is_heir {
         vec![

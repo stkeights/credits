@@ -38,13 +38,15 @@ use std::fs;
 
 use xcr_cli::{
     cli_reannounce_stealth_output, cli_scan_and_claim_stealth_v2_with_options,
+    cli_send_direct_stealth_transfer,
     pq_wallet::load_wallet_birthday_epoch,
     stealth::{StealthScanOptions, reset_stealth_cursor},
 };
+use xcr_p2p::NodeRpcResponse;
 use xcr_primitives::{Address, Amount, Hash32};
 use xcr_sdk::{hex_decode, sanitize_terminal_text};
 
-use crate::{CliOpts, fail};
+use crate::{CliOpts, clean_term, fail};
 
 /// Formats a `scan` / `claim-stealth` output line with terminal escape & BiDi sanitization (`H6`).
 pub(crate) fn format_stealth_match_line(
@@ -187,6 +189,45 @@ pub(crate) fn cmd_reannounce_stealth(opts: &CliOpts) {
             memo_bytes.len()
         ),
         Err(e) => fail(&format!("reannounce-stealth failed: {e}")),
+    }
+}
+
+/// `xcr-cli direct-stealth --to <recipient> --amount <XCR> [--memo TEXT]` (`IFR-10`):
+/// spends a received stealth output directly to a recipient stealth output without touching any
+/// public `Account` balance.
+pub(crate) fn cmd_direct_stealth(opts: &CliOpts) {
+    let recipient = opts.require_recipient();
+    let amount = opts.require_amount();
+    match opts.call_rpc(|peer| {
+        cli_send_direct_stealth_transfer(
+            &opts.wallet_path,
+            recipient,
+            amount,
+            &opts.memo,
+            None,
+            peer,
+        )
+    }) {
+        Ok(NodeRpcResponse::FastPayReceipt {
+            accepted,
+            tx_id,
+            finality_latency_ms,
+            fee_worker,
+            fee_burned,
+            new_state_root,
+            message,
+        }) => {
+            println!("Direct Stealth  : {accepted} ({})", clean_term(&message));
+            println!("Tx ID           : {tx_id}");
+            println!("Finality        : {finality_latency_ms} ms (0 public account link)");
+            println!("Fee Split       : worker={fee_worker} | burned={fee_burned}");
+            println!("WAL State Root  : {new_state_root}");
+            if !accepted {
+                std::process::exit(1);
+            }
+        }
+        Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
+        Err(e) => fail(&format!("direct-stealth failed: {e}")),
     }
 }
 

@@ -41,30 +41,34 @@ use std::net::SocketAddr;
 use crate::node_rpc::rpc_call;
 use xcr_crypto::{PublicKey, SignatureScheme};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
-use xcr_primitives::{Address, Amount, Hash32};
-use xcr_sdk::{
+use xcr_primitives::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
+use xcr_sdk::restricted_keys::{
     KEY_ROLE_POLL_ONLY, KEY_ROLE_REVOKE, KEY_ROLE_TRADE_ONLY, TradeKeyBand,
-    sign_restricted_key_bind_with_fee, sign_restricted_key_use, sign_restricted_key_use_with_fee,
-    sign_trade_key_bind,
+    restricted_key_bind_digest, restricted_key_signing_digest, restricted_key_use_digest,
+    trade_key_bind_digest,
 };
 
-use crate::helpers::{decode_hex32_cli, decode_hex33_cli};
+use crate::handles::handle_pins_anchor_for_role;
+use crate::helpers::{
+    HYBRID_CONTRACT_OP_FEE_BITS, active_account_for_role, build_weight_fee_request,
+    decode_hex32_cli, decode_hex33_cli,
+};
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
-use crate::transfers::cli_resolve_account_address;
-use crate::wallet_file::{load_wallet_seed, save_wallet_seed};
+use crate::transfers::cli_resolve_account_address_for_wallet;
+use crate::wallet_file::{load_wallet_seed_with_role_zeroizing, save_wallet_seed};
 
 /// Exports a wallet's `66-hex` `PublicKey` and `64-hex` `Address` for `RestrictedKey` / unregistered `HeldPayment` setup.
 pub fn cli_export_account_identity(wallet_path: &WalletFile) -> io::Result<(Address, String)> {
     if !wallet_path.exists() {
         save_wallet_seed(wallet_path, &xcr_sdk::new_master_seed())?;
     }
-    let seed = load_wallet_seed(wallet_path)?;
-    let kp = xcr_sdk::account_keypair(&seed);
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let (addr, kp, _) = crate::key_change::active_account_for_wallet(
+        (!role.is_decoy()).then_some(wallet_path.path()),
+        seed.as_bytes(),
+    );
     let pk = kp.public_key();
-    Ok((
-        kp.address(),
-        format!("{:02x}{}", pk.scheme as u8, pk.merkle_root),
-    ))
+    Ok((addr, format!("{:02x}{}", pk.scheme as u8, pk.merkle_root)))
 }
 
 /// What to add when a trade-only key is bound without its limits.
@@ -112,32 +116,38 @@ pub fn cli_bind_trade_key(
     salt: [u8; 16],
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let seed = load_wallet_seed(wallet_path)?;
+    band.validate().map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid trade-only key limits: {e}"),
+        )
+    })?;
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
     let proxy_pubkey = parse_proxy_pubkey(proxy_pubkey_hex66)?;
-    let fee = Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS);
-    let (owner, owner_pubkey, tx_id, signature_bytes) =
-        sign_trade_key_bind(&crate::cli_chain(), &seed, &proxy_pubkey, band, fee, salt).map_err(
-            |e| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("invalid trade-only key limits: {e}"),
-                )
-            },
-        )?;
-    rpc_call(
-        node_addr,
-        &NodeRpcRequest::BindTradeKey {
-            tx_id,
-            owner,
-            owner_pubkey,
-            proxy_pubkey,
-            band_bytes: band.encode().to_vec(),
-            fee,
-            salt,
-            signature_bytes,
+    let (owner, mut kp) = active_account_for_role(wallet_path.path(), seed.as_bytes(), role);
+    let owner_pubkey = kp.public_key();
+    let chain = crate::cli_chain();
+    let band_bytes = band.encode().to_vec();
+    let (req, _) = build_weight_fee_request(
+        MIN_BASE_FEE_BITS,
+        Amount::from_bits(HYBRID_CONTRACT_OP_FEE_BITS),
+        |fee| {
+            let tx_id = trade_key_bind_digest(&chain, &owner, &proxy_pubkey, band, &salt);
+            let sign_msg = restricted_key_signing_digest(&chain, &tx_id, fee);
+            let signature_bytes = xcr_sdk::sign_self_contained(&mut kp, sign_msg.as_bytes());
+            Ok::<_, io::Error>(NodeRpcRequest::BindTradeKey {
+                tx_id,
+                owner,
+                owner_pubkey,
+                proxy_pubkey,
+                band_bytes: band_bytes.clone(),
+                fee,
+                salt,
+                signature_bytes,
+            })
         },
-        DEFAULT_RPC_TIMEOUT,
-    )
+    )?;
+    rpc_call(node_addr, &req, DEFAULT_RPC_TIMEOUT)
 }
 
 /// Places an order for `owner_str` with a trade-only restricted key (the wallet at
@@ -150,50 +160,59 @@ pub fn cli_restricted_key_trade(
     asset_id_hex: &str,
     is_sell: bool,
     units: u64,
-    price_bits: u64,
+    price_bits: u128,
     salt: [u8; 16],
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let proxy_seed = load_wallet_seed(proxy_wallet_path)?;
-    let owner = cli_resolve_account_address(owner_str, node_addr)?;
+    let (proxy_seed, role) = load_wallet_seed_with_role_zeroizing(proxy_wallet_path)?;
+    let pin_anchor = handle_pins_anchor_for_role(proxy_wallet_path.path(), role);
+    let owner =
+        cli_resolve_account_address_for_wallet(Some(pin_anchor.as_path()), owner_str, node_addr)?;
     let asset_id = Hash32::from_bytes(decode_hex32_cli(asset_id_hex).ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "asset must be 64 hex chars")
     })?);
     let side = u8::from(is_sell);
-    let fee = Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS);
-    let bind_id = bind_in_force(&proxy_seed, &owner, KEY_ROLE_TRADE_ONLY, node_addr)?;
-    let (actor_pubkey, tx_id, signature_bytes) = sign_restricted_key_use_with_fee(
-        &crate::cli_chain(),
-        &proxy_seed,
-        &owner,
-        &bind_id,
-        KEY_ROLE_TRADE_ONLY,
-        &asset_id,
-        side,
-        units,
-        price_bits,
-        fee,
-        salt,
-    );
-    rpc_call(
-        node_addr,
-        &NodeRpcRequest::BindOrUseRestrictedKey {
-            is_execute: true,
-            tx_id,
-            owner,
-            actor_pubkey,
-            proxy_pubkey: actor_pubkey,
-            role: KEY_ROLE_TRADE_ONLY,
-            target_id: asset_id,
-            vote_choice_or_side: side,
-            units,
-            price_bits: u128::from(price_bits),
-            fee,
-            salt,
-            signature_bytes,
+    let (_, mut kp) =
+        active_account_for_role(proxy_wallet_path.path(), proxy_seed.as_bytes(), role);
+    let actor_pubkey = kp.public_key();
+    let delegate = actor_pubkey.to_address();
+    let bind_id = bind_in_force(&delegate, &owner, KEY_ROLE_TRADE_ONLY, node_addr)?;
+    let chain = crate::cli_chain();
+    let (req, _) = build_weight_fee_request(
+        MIN_BASE_FEE_BITS,
+        Amount::from_bits(HYBRID_CONTRACT_OP_FEE_BITS),
+        |fee| {
+            let tx_id = restricted_key_use_digest(
+                &chain,
+                &owner,
+                &bind_id,
+                KEY_ROLE_TRADE_ONLY,
+                &asset_id,
+                side,
+                units,
+                price_bits,
+                &salt,
+            );
+            let sign_msg = restricted_key_signing_digest(&chain, &tx_id, fee);
+            let signature_bytes = xcr_sdk::sign_self_contained(&mut kp, sign_msg.as_bytes());
+            Ok::<_, io::Error>(NodeRpcRequest::BindOrUseRestrictedKey {
+                is_execute: true,
+                tx_id,
+                owner,
+                actor_pubkey,
+                proxy_pubkey: actor_pubkey,
+                role: KEY_ROLE_TRADE_ONLY,
+                target_id: asset_id,
+                vote_choice_or_side: side,
+                units,
+                price_bits,
+                fee,
+                salt,
+                signature_bytes,
+            })
         },
-        DEFAULT_RPC_TIMEOUT,
-    )
+    )?;
+    rpc_call(node_addr, &req, DEFAULT_RPC_TIMEOUT)
 }
 
 /// Binds or revokes a restricted key that can never withdraw (`poll`, `trade` or `revoke`).
@@ -204,7 +223,7 @@ pub fn cli_bind_restricted_key(
     salt: [u8; 16],
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let seed = load_wallet_seed(wallet_path)?;
+    let (seed, slot_role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
     let proxy_pubkey = parse_proxy_pubkey(proxy_pubkey_hex66)?;
     let role = match parse_restricted_key_role(role_str)? {
         // The network refuses a trade-only key bound without limits.
@@ -216,35 +235,34 @@ pub fn cli_bind_restricted_key(
         }
         role => role,
     };
-    let fee = Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS);
-    let (owner, actor_pubkey, tx_id, signature_bytes) = sign_restricted_key_bind_with_fee(
-        &crate::cli_chain(),
-        &seed,
-        &proxy_pubkey,
-        role,
-        fee,
-        salt,
-    )
-    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    rpc_call(
-        node_addr,
-        &NodeRpcRequest::BindOrUseRestrictedKey {
-            is_execute: false,
-            tx_id,
-            owner,
-            actor_pubkey,
-            proxy_pubkey,
-            role,
-            target_id: Hash32::ZERO,
-            vote_choice_or_side: 0,
-            units: 0,
-            price_bits: 0,
-            fee,
-            salt,
-            signature_bytes,
+    let (owner, mut kp) = active_account_for_role(wallet_path.path(), seed.as_bytes(), slot_role);
+    let actor_pubkey = kp.public_key();
+    let chain = crate::cli_chain();
+    let (req, _) = build_weight_fee_request(
+        MIN_BASE_FEE_BITS,
+        Amount::from_bits(HYBRID_CONTRACT_OP_FEE_BITS),
+        |fee| {
+            let tx_id = restricted_key_bind_digest(&chain, &owner, &proxy_pubkey, role, &salt);
+            let sign_msg = restricted_key_signing_digest(&chain, &tx_id, fee);
+            let signature_bytes = xcr_sdk::sign_self_contained(&mut kp, sign_msg.as_bytes());
+            Ok::<_, io::Error>(NodeRpcRequest::BindOrUseRestrictedKey {
+                is_execute: false,
+                tx_id,
+                owner,
+                actor_pubkey,
+                proxy_pubkey,
+                role,
+                target_id: Hash32::ZERO,
+                vote_choice_or_side: 0,
+                units: 0,
+                price_bits: 0,
+                fee,
+                salt,
+                signature_bytes,
+            })
         },
-        DEFAULT_RPC_TIMEOUT,
-    )
+    )?;
+    rpc_call(node_addr, &req, DEFAULT_RPC_TIMEOUT)
 }
 
 /// Casts a poll vote with a `PollOnly` restricted key, which can never withdraw.
@@ -256,8 +274,10 @@ pub fn cli_restricted_key_poll_vote(
     salt: [u8; 16],
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let proxy_seed = load_wallet_seed(proxy_wallet_path)?;
-    let owner = cli_resolve_account_address(owner_str, node_addr)?;
+    let (proxy_seed, role) = load_wallet_seed_with_role_zeroizing(proxy_wallet_path)?;
+    let pin_anchor = handle_pins_anchor_for_role(proxy_wallet_path.path(), role);
+    let owner =
+        cli_resolve_account_address_for_wallet(Some(pin_anchor.as_path()), owner_str, node_addr)?;
     let prop_id = Hash32::from_bytes(decode_hex32_cli(poll_id_hex).ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "poll-id must be 64 hex chars")
     })?);
@@ -266,10 +286,14 @@ pub fn cli_restricted_key_poll_vote(
         "yes" | "1" => 1u8,
         _ => 2u8,
     };
-    let bind_id = bind_in_force(&proxy_seed, &owner, KEY_ROLE_POLL_ONLY, node_addr)?;
-    let (actor_pubkey, tx_id, signature_bytes) = sign_restricted_key_use(
-        &crate::cli_chain(),
-        &proxy_seed,
+    let (_, mut kp) =
+        active_account_for_role(proxy_wallet_path.path(), proxy_seed.as_bytes(), role);
+    let actor_pubkey = kp.public_key();
+    let delegate = actor_pubkey.to_address();
+    let bind_id = bind_in_force(&delegate, &owner, KEY_ROLE_POLL_ONLY, node_addr)?;
+    let chain = crate::cli_chain();
+    let tx_id = restricted_key_use_digest(
+        &chain,
         &owner,
         &bind_id,
         KEY_ROLE_POLL_ONLY,
@@ -277,8 +301,10 @@ pub fn cli_restricted_key_poll_vote(
         choice,
         0,
         0,
-        salt,
+        &salt,
     );
+    let sign_msg = restricted_key_signing_digest(&chain, &tx_id, Amount::ZERO);
+    let signature_bytes = xcr_sdk::sign_self_contained(&mut kp, sign_msg.as_bytes());
     rpc_call(
         node_addr,
         &NodeRpcRequest::BindOrUseRestrictedKey {
@@ -314,7 +340,7 @@ pub struct RestrictedKeyInfo {
     /// The day (seal time / 86,400) the usage below is for.
     pub day: u64,
     pub units_today: u64,
-    pub fee_bits_today: u64,
+    pub fee_bits_today: u128,
 }
 
 /// The restricted key `delegate` bound to `owner`, or `None` if none is in force.
@@ -348,7 +374,7 @@ pub fn restricted_key_info(
             band: xcr_sdk::TradeKeyBand::decode(&band_bytes),
             day,
             units_today,
-            fee_bits_today: u64::try_from(fee_bits_today).unwrap_or(u64::MAX),
+            fee_bits_today,
         })),
         other => Err(io::Error::other(format!("unexpected reply: {other:?}"))),
     }
@@ -361,21 +387,23 @@ pub fn cli_restricted_key_show(
     owner_str: &str,
     node_addr: SocketAddr,
 ) -> io::Result<Option<RestrictedKeyInfo>> {
-    let proxy_seed = load_wallet_seed(proxy_wallet_path)?;
-    let owner = cli_resolve_account_address(owner_str, node_addr)?;
-    let delegate = xcr_sdk::account_keypair(&proxy_seed).address();
+    let (proxy_seed, role) = load_wallet_seed_with_role_zeroizing(proxy_wallet_path)?;
+    let pin_anchor = handle_pins_anchor_for_role(proxy_wallet_path.path(), role);
+    let owner =
+        cli_resolve_account_address_for_wallet(Some(pin_anchor.as_path()), owner_str, node_addr)?;
+    let (_, kp) = active_account_for_role(proxy_wallet_path.path(), proxy_seed.as_bytes(), role);
+    let delegate = kp.public_key().to_address();
     restricted_key_info(&owner, &delegate, node_addr)
 }
 
 /// The bind id a key of this wallet must sign under to act for `owner` in `role`.
 fn bind_in_force(
-    proxy_seed: &[u8; 32],
+    delegate: &Address,
     owner: &Address,
     role: u8,
     node_addr: SocketAddr,
 ) -> io::Result<Hash32> {
-    let delegate = xcr_sdk::account_keypair(proxy_seed).address();
-    match restricted_key_info(owner, &delegate, node_addr)? {
+    match restricted_key_info(owner, delegate, node_addr)? {
         Some(info) if info.role == role => Ok(info.bind_id),
         _ => Err(io::Error::new(
             io::ErrorKind::NotFound,

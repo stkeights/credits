@@ -32,47 +32,50 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Recipient deposit filters (`SetDepositFilter`, `GetDepositFilter`).
-//!
-//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
-//! - `[CONSENSUS-FROZEN]`: Deposit-filter execution and indivisible WAL batch commits delegate to
-//!   `xcr_state_transition::tx_driver` semantics (via `crate::contracts::execute_from_state_transition`)
-//!   + `xcr_state::wal_engine::WalEngine` (`PersistentLedger::append_batch`).
-//!
-//! The sealed rules live in `xcr_state_transition::deposit_filter`.
+#![no_main]
+#![forbid(unsafe_code)]
 
-use std::io;
-use xcr_consensus::ProtocolRules;
-use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
-use xcr_primitives::ChainDomain;
-use xcr_wal_store::PersistentLedger;
+//! Coverage-guided `libFuzzer` harness for `BitcoinGenesisChainProof::from_bytes`,
+//! `genesis_chain_candidate_from_headers_reply`, and Bitcoin PoW/retarget/checkpoint verification.
 
-/// Whether `req` is a deposit-filter request.
-pub fn is_deposit_filter_request(req: &NodeRpcRequest) -> bool {
-    matches!(
-        req,
-        NodeRpcRequest::SetDepositFilter { .. } | NodeRpcRequest::GetDepositFilter { .. }
-    )
-}
+use libfuzzer_sys::fuzz_target;
+use xcr_consensus::btc_genesis::{
+    BitcoinGenesisChainProof, expand_bitcoin_compact_target, verify_mainnet_genesis_chain,
+};
+use xcr_consensus::genesis_beacon::DEVNET_REHEARSAL_GENESIS_UNIX;
+use xcr_consensus::{MAINNET_GENESIS_UNIX, VerifiableGenesisBeacon};
+use xcr_p2p::btc_genesis_fetch::genesis_chain_candidate_from_headers_reply;
 
-/// Runs a deposit-filter request at `now_unix`, returning `None` if `req` is another kind.
-pub fn execute_deposit_filter_rpc_at(
-    chain: &ChainDomain,
-    req: &NodeRpcRequest,
-    ledger: &mut PersistentLedger,
-    unsettled_fee_bits: &mut i128,
-    rules: &ProtocolRules,
-    now_unix: u64,
-) -> io::Result<Option<(NodeRpcResponse, bool)>> {
-    if !is_deposit_filter_request(req) {
-        return Ok(None);
+fuzz_target!(|data: &[u8]| {
+    // 1. Direct BitcoinGenesisChainProof decode + round-trip + Mainnet & Devnet verification.
+    if let Some(proof) = BitcoinGenesisChainProof::from_bytes(data) {
+        let reencoded = proof.to_bytes();
+        assert_eq!(
+            BitcoinGenesisChainProof::from_bytes(&reencoded),
+            Some(proof.clone())
+        );
+
+        let _ = verify_mainnet_genesis_chain(&proof, MAINNET_GENESIS_UNIX + 86_400);
+        let _ = VerifiableGenesisBeacon::verify_devnet_rehearsal_genesis_chain(
+            DEVNET_REHEARSAL_GENESIS_UNIX + 86_400,
+            &proof,
+        );
     }
-    crate::contracts::execute_from_state_transition(
-        chain,
-        req,
-        ledger,
-        unsettled_fee_bits,
-        rules,
-        now_unix,
-    )
-}
+
+    // 2. Bitcoin P2P `headers` wire message candidate extractor + verifier.
+    if let Some(candidate) =
+        genesis_chain_candidate_from_headers_reply(data, DEVNET_REHEARSAL_GENESIS_UNIX)
+    {
+        let _ = VerifiableGenesisBeacon::verify_devnet_rehearsal_genesis_chain(
+            DEVNET_REHEARSAL_GENESIS_UNIX + 86_400,
+            &candidate,
+        );
+    }
+    let _ = genesis_chain_candidate_from_headers_reply(data, MAINNET_GENESIS_UNIX);
+
+    // 3. Compact nBits target expansion edge cases.
+    if data.len() >= 4 {
+        let bits = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+        let _ = expand_bitcoin_compact_target(bits);
+    }
+});

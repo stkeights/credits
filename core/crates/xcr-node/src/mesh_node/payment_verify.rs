@@ -148,12 +148,20 @@ pub(super) struct VerifiedPoncShareResult {
     pub(super) valid: bool,
 }
 
-/// Identifies a payment together with the exact signature that was checked, so a cached
-/// result is never reused for different signature bytes.
-pub(super) fn verified_key(tx: &Transaction, value_commitment: &[u8; 32]) -> ([u8; 32], Hash32) {
+/// Identifies a payment together with the exact signature and Bulletproof bytes that were
+/// checked (`MED-04`), so a cached result is never reused for mutated signature or range-proof
+/// payloads.
+pub(super) fn verified_key(
+    tx: &Transaction,
+    value_commitment: &[u8; 32],
+    bulletproof_672: &[u8],
+) -> ([u8; 32], Hash32) {
     (
         *value_commitment,
-        domain_hash("XCR.MESH.VERIFIED_SIG.V1", &[&tx.signature_bytes]),
+        domain_hash(
+            "XCR.MESH.VERIFIED_SIG.V1",
+            &[&tx.signature_bytes, bulletproof_672],
+        ),
     )
 }
 

@@ -58,9 +58,10 @@ pub mod wal_frame_io;
 pub mod wal_raid6_ecc;
 
 pub use xcr_state::{
-    LedgerState, account_spending, archival, cancellable_sends, cosigner_cancel, inheritance,
-    ledger_apply, ledger_queries, milestone_pledges, offline_allowances, pq_pool_check,
-    radix_merkle, records, recurring_mandates, state_leaves, state_root, trade_keys, wal_record,
+    LedgerState, WalStreamSummary, account_spending, archival, cancellable_sends, cosigner_cancel,
+    inheritance, ledger_apply, ledger_queries, milestone_pledges, offline_allowances,
+    pq_pool_check, radix_merkle, records, recurring_mandates, state_leaves, state_root, trade_keys,
+    wal_record,
 };
 
 pub use cosigner_cancel::StoredCopilot;
@@ -117,7 +118,8 @@ pub use disk_snapshot::{
 pub use disk_state_store::{
     DiskMerkleRangePage, DiskRangePage, DiskStateStore, DiskStateStoreConfig,
     DiskStateStoreLevelStats, DiskStateStoreStats, KV_SST_V2_MAGIC, LevelStats,
-    LeveledCompactionConfig, StagedSstInfo, compute_kv_range_merkle_root,
+    LeveledCompactionConfig, StagedSstInfo, TempStagingDiskStateStore,
+    compute_kv_range_merkle_root, state_lock_path,
 };
 pub use ledger::*;
 pub use release_probe::release_probe;

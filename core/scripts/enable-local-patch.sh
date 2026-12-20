@@ -60,16 +60,17 @@ write_proto_entries() {
         printf '%s\n' "$entries"
     else
         cat <<EOF
-xcr-types = { path = "../$PROTO_REPO/crates/money/xcr-types" }
+xcr-primitives = { path = "../$PROTO_REPO/crates/primitives/xcr-primitives" }
 xcr-codec = { path = "../$PROTO_REPO/crates/messages/xcr-codec" }
-xcr-net-protocol = { path = "../$PROTO_REPO/crates/messages/xcr-net-protocol" }
-xcr-os-rng = { path = "../$PROTO_REPO/crates/crypto/xcr-os-rng" }
+xcr-wire-protocol = { path = "../$PROTO_REPO/crates/messages/xcr-wire-protocol" }
+xcr-csprng = { path = "../$PROTO_REPO/crates/sys/xcr-csprng" }
 xcr-crypto = { path = "../$PROTO_REPO/crates/crypto/xcr-crypto" }
-xcr-zk = { path = "../$PROTO_REPO/crates/proofs/xcr-zk" }
+xcr-bulletproofs = { path = "../$PROTO_REPO/crates/proofs/xcr-bulletproofs" }
 xcr-stark = { path = "../$PROTO_REPO/crates/proofs/xcr-stark" }
+xcr-stark-circuits = { path = "../$PROTO_REPO/crates/proofs/xcr-stark-circuits" }
 xcr-ponc = { path = "../$PROTO_REPO/crates/consensus/xcr-ponc" }
 xcr-consensus = { path = "../$PROTO_REPO/crates/consensus/xcr-consensus" }
-xcr-net-operator = { path = "../$PROTO_REPO/crates/seal/xcr-net-operator" }
+xcr-epoch-kernel = { path = "../$PROTO_REPO/crates/consensus/xcr-epoch-kernel" }
 xcr-state = { path = "../$PROTO_REPO/crates/ledger/xcr-state" }
 xcr-contracts = { path = "../$PROTO_REPO/crates/contracts/xcr-contracts" }
 xcr-state-transition = { path = "../$PROTO_REPO/crates/contracts/xcr-state-transition" }

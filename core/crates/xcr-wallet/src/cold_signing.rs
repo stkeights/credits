@@ -45,7 +45,6 @@ use crate::wallet_file::WalletFile;
 use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::time::Duration;
 
 use crate::node_rpc::rpc_call;
 use xcr_bulletproofs::BulletproofRange64;
@@ -61,9 +60,7 @@ use xcr_sdk::{
 
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
 use crate::transfers::resolve_recipient_destination;
-use crate::wallet_file::{
-    cli_sidecar_path, load_wallet_seed_with_role_zeroizing, load_wallet_seed_zeroizing,
-};
+use crate::wallet_file::{cli_sidecar_path, load_wallet_seed_with_role_zeroizing};
 
 mod claims;
 
@@ -74,15 +71,19 @@ pub use claims::*;
 /// The watch-only 33-byte `PublicKey` (`66` hex chars) of the wallet with `seed` and its
 /// Account address, for an online watch-only device to prepare cold transfers with.
 pub fn cli_export_watch_pubkey_hex_with_seed(seed: &[u8; 32]) -> (Address, String) {
-    let kp = xcr_sdk::account_keypair(seed);
-    (kp.address(), account_key_hex(&kp.public_key()))
+    let (addr, kp, _) = crate::key_change::resolve_active_account_for_seed(seed);
+    (addr, account_key_hex(&kp.public_key()))
 }
 
 /// Exports the watch-only 33-byte `PublicKey` (`66` hex chars) of `wallet_path` so an online
 /// watch-only device can prepare cold transfers without holding the private seed.
 pub fn cli_export_watch_pubkey_hex(wallet_path: &WalletFile) -> io::Result<(Address, String)> {
-    let seed = load_wallet_seed_zeroizing(wallet_path)?;
-    Ok(cli_export_watch_pubkey_hex_with_seed(seed.as_bytes()))
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let (addr, kp, _) = crate::key_change::active_account_for_wallet(
+        (!role.is_decoy()).then_some(wallet_path.path()),
+        seed.as_bytes(),
+    );
+    Ok((addr, account_key_hex(&kp.public_key())))
 }
 
 /// `scheme ‖ key commitment` as 66 hex characters: the form `export-pubkey` prints.
@@ -487,14 +488,34 @@ pub fn cli_cold_review(wallet_path: &WalletFile, request_text: &str) -> io::Resu
 /// - `xcrunsigned2_`: the recipient is checked; the new-recipient shield
 ///   ([`crate::recipient_shield::gate`]) judges the payment to that recipient, and remembers them once
 ///   it is signed.
-/// - `xcrunsigned1_`: signed as before, with the recipient not checked; the shield judges it
-///   as a payment to someone new.
+/// - `xcrunsigned1_`: **REFUSED by default (`16 H-03`)** because the recipient cannot be verified
+///   offline. Call [`cli_cold_sign_offline_with_seed_allow_unchecked`] only with explicit user
+///   override.
 /// - `xcrclaimreq1_`: claims of this wallet's private payments into its own Account, signed
 ///   with its stealth spend key.
 pub fn cli_cold_sign_offline_with_seed(
     seed: &[u8; 32],
     request_text: &str,
     contacts: Option<&LocalHandleBook>,
+) -> io::Result<ColdSignOutput> {
+    cli_cold_sign_offline_inner(seed, request_text, contacts, false)
+}
+
+/// Explicit opt-in variant of [`cli_cold_sign_offline_with_seed`] that permits signing legacy
+/// `xcrunsigned1_` requests whose recipient cannot be verified offline (`16 H-03`).
+pub fn cli_cold_sign_offline_with_seed_allow_unchecked(
+    seed: &[u8; 32],
+    request_text: &str,
+    contacts: Option<&LocalHandleBook>,
+) -> io::Result<ColdSignOutput> {
+    cli_cold_sign_offline_inner(seed, request_text, contacts, true)
+}
+
+fn cli_cold_sign_offline_inner(
+    seed: &[u8; 32],
+    request_text: &str,
+    contacts: Option<&LocalHandleBook>,
+    allow_unchecked: bool,
 ) -> io::Result<ColdSignOutput> {
     let request = read_cold_request(request_text)?;
     let review = request.review(seed, contacts).map_err(refused)?;
@@ -517,9 +538,34 @@ pub fn cli_cold_sign_offline_with_seed(
     if request.transfer().is_some() {
         crate::recipient_shield::gate(seed, &shield_to, review.amount)?;
     }
-    let (review, signature) = request
-        .sign_offline(&crate::cli_chain(), seed, contacts)
-        .map_err(refused)?;
+    let chain = crate::cli_chain();
+    let (active_addr, mut active_kp, binding_opt) =
+        crate::key_change::resolve_active_account_for_seed(seed);
+    let is_rotated = binding_opt.is_some_and(|b| {
+        b.generation > 0 || !matches!(b.active_scheme, SignatureScheme::HybridSchnorr25519MlDsa65)
+    });
+    let (review, signature) = if is_rotated && let Some(transfer) = request.transfer() {
+        if matches!(request, ColdSignRequest::UncheckedTransfer(_)) && !allow_unchecked {
+            return Err(refused(ColdSignError::RecipientMismatch));
+        }
+        if active_addr != transfer.from {
+            return Err(refused(ColdSignError::WrongWallet));
+        }
+        let tx_id = transfer.signing_digest(&chain);
+        let sig = active_kp
+            .sign_publishing_key_bundle(tx_id.as_bytes())
+            .unwrap_or_else(|| active_kp.sign(tx_id.as_bytes()));
+        let signed = xcr_sdk::SignedColdTransfer::new(tx_id, sig).map_err(refused)?;
+        (review, xcr_sdk::ColdSignature::Transfer(signed))
+    } else if allow_unchecked {
+        request
+            .sign_offline_allow_unchecked(&chain, seed, contacts)
+            .map_err(refused)?
+    } else {
+        request
+            .sign_offline(&chain, seed, contacts)
+            .map_err(refused)?
+    };
     if review.recipient_checked() && request.transfer().is_some() {
         crate::recipient_shield::remember_paid(seed, &shield_to);
     }
@@ -532,7 +578,7 @@ pub fn cli_cold_sign_offline_with_seed(
 }
 
 /// Air-gapped step 2: [`cli_cold_sign_offline_with_seed`] for the wallet at `wallet_path`, with
-/// its saved contacts.
+/// its saved contacts. Refuses legacy unchecked `xcrunsigned1_` requests by default (`16 H-03`).
 pub fn cli_cold_sign_offline(
     wallet_path: &WalletFile,
     request_text: &str,
@@ -540,6 +586,21 @@ pub fn cli_cold_sign_offline(
     let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
     let contacts = (!role.is_decoy()).then(|| wallet_contacts(wallet_path));
     cli_cold_sign_offline_with_seed(seed.as_bytes(), request_text, contacts.as_ref())
+}
+
+/// Explicit opt-in variant of [`cli_cold_sign_offline`] allowing legacy `xcrunsigned1_` requests
+/// (`16 H-03`).
+pub fn cli_cold_sign_offline_allow_unchecked(
+    wallet_path: &WalletFile,
+    request_text: &str,
+) -> io::Result<ColdSignOutput> {
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let contacts = (!role.is_decoy()).then(|| wallet_contacts(wallet_path));
+    cli_cold_sign_offline_with_seed_allow_unchecked(
+        seed.as_bytes(),
+        request_text,
+        contacts.as_ref(),
+    )
 }
 
 /// Online watch-only step 3, in memory: checks the air-gapped device's reply against `bundle`
@@ -596,7 +657,12 @@ pub fn cold_submit(
         },
         DEFAULT_RPC_TIMEOUT,
     )?;
-    if matches!(resp, NodeRpcResponse::FastPayReceipt { accepted: true, .. }) {
+    if let NodeRpcResponse::FastPayReceipt {
+        accepted: true,
+        tx_id,
+        ..
+    } = &resp
+    {
         let out = xcr_crypto::StealthOutput {
             one_time_address: unsigned.to_stealth,
             ephemeral_pub: bundle.ephemeral_pub,
@@ -605,14 +671,13 @@ pub fn cold_submit(
             janus_tag: bundle.janus_tag,
             out_ciphertext: bundle.out_ciphertext.clone(),
         };
-        let _ = rpc_call(
+        crate::transfers::announce_stealth_output_with_retry(
             node_addr,
-            &NodeRpcRequest::AnnounceStealthOutputV3 {
-                output_bytes: out.to_bytes(),
-                encrypted_memo: bundle.encrypted_memo.clone(),
-            },
-            Duration::from_millis(2_500),
-        );
+            out.to_bytes(),
+            bundle.encrypted_memo.clone(),
+            *tx_id,
+            out.one_time_address,
+        )?;
     }
     Ok(resp)
 }
@@ -628,4 +693,37 @@ pub fn cli_cold_broadcast(
         signed_reply,
         node_addr,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_unchecked_transfer_is_refused_by_default_and_allowed_only_via_explicit_opt_in() {
+        let seed = [0x71; 32];
+        let kp = xcr_sdk::account_keypair(&seed);
+        let unsigned = UnsignedColdTransfer {
+            from: kp.address(),
+            to_stealth: Address::from_bytes([0x88; 32]),
+            stealth_view_tag: 0x42,
+            amount: Amount::from_credits(10).unwrap(),
+            fee: Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS),
+            nonce: 0,
+            value_commitment: [0x11; 32],
+        };
+        let legacy_uri = unsigned.to_uri();
+        assert!(legacy_uri.starts_with(UnsignedColdTransfer::PREFIX));
+
+        // 16 H-03: default offline signing MUST refuse unchecked `xcrunsigned1_`!
+        let err = cli_cold_sign_offline_with_seed(&seed, &legacy_uri, None).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        // Explicit opt-in `_allow_unchecked` helper succeeds.
+        let out =
+            cli_cold_sign_offline_with_seed_allow_unchecked(&seed, &legacy_uri, None).unwrap();
+        assert!(out.reply.starts_with(xcr_sdk::SignedColdTransfer::PREFIX));
+        // Multisig share prefix uses canonical `xcrmsigshare1_` (`16 H-03`).
+        assert_eq!(xcr_contracts::keys::MULTISIG_SHARE_PREFIX, "xcrmsigshare1_");
+    }
 }

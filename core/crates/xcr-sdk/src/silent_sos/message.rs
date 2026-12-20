@@ -71,13 +71,12 @@ impl SosReason {
 /// decoy's own balance never shows them. Anyone with the decoy's seed can work it out; nothing
 /// on the network connects the two accounts.
 pub fn sos_courier_seed(decoy_seed: &[u8; 32]) -> [u8; 32] {
-    domain_hash("XCR.SOS.COURIER_SEED.V1", &[decoy_seed]).0
+    *proto::derive_sos_courier_seed(decoy_seed).as_bytes()
 }
 
 /// The six bytes that name a vault inside a message.
 pub fn sos_vault_tag(owner: &Address) -> [u8; 6] {
-    let h = domain_hash("XCR.SOS.VAULT_TAG.V1", &[owner.as_bytes()]).0;
-    h[..6].try_into().expect("6 bytes")
+    proto::sos_vault_tag(owner)
 }
 
 /// One SOS: which vault, which withdrawal, when and why.
@@ -123,8 +122,7 @@ impl SosMessage {
     }
 
     pub(super) fn mac(key: &[u8; 32], body: &[u8]) -> [u8; 16] {
-        let h = domain_hash("XCR.SOS.MESSAGE_MAC.V1", &[key, body]).0;
-        h[..16].try_into().expect("16 bytes")
+        proto::sos_message_mac(key, body)
     }
 
     /// The message as a payment note: always [`SOS_MEMO_CHARS`] characters, authenticated with

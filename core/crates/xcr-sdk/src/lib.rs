@@ -53,6 +53,7 @@ pub mod duress_policy;
 pub mod endorsements;
 pub mod estate_seal;
 pub mod family_accounts;
+pub mod fors_leaf_store;
 pub mod group_tabs;
 pub mod guardian_keys;
 pub mod handles;
@@ -132,7 +133,10 @@ pub use atomic_swap_offers::{
     AtomicSwapOffer, EVM_SWAP_CONTRACT_AUDITED, EVM_SWAPS_CLOSED_ON_MAINNET,
     counter_asset_is_script_htlc, swap_offer_open_on_mainnet,
 };
-pub use bolt11_swap::{Bolt11Invoice, bech32_decode, bech32_encode, build_bitcoin_p2wsh_htlc};
+pub use bolt11_swap::{
+    Bolt11Invoice, bech32_decode, bech32_encode, build_bitcoin_p2wsh_htlc,
+    is_valid_secp256k1_compressed_pubkey,
+};
 pub use bundle_plans::{
     BUNDLE_ALL_OR_NOTHING_NOTE, BundleProblem, BundleStep, DraftToken, MAX_BUNDLE_STEPS, StepKind,
     bundle_review_lines, buy_price_limit, check_bundle, draft_step, sell_price_limit,
@@ -184,9 +188,13 @@ pub use desktop_update::{
     derive_hybrid_release_keypair, derive_release_signing_keypair,
 };
 pub use device_pairing::{
-    DevicePairingReceiver, MAX_PAIRING_HANDLE_HINT_BYTES, PAIRING_BUNDLE_PREFIX,
-    PAIRING_REQUEST_PREFIX, PAIRING_WORD_COUNT, approve_device_pairing,
-    derive_pairing_verification_words, verify_pairing_words_ct,
+    ApprovedPairingBundleV2, ApprovedPairingResult, CompletedPairingV2, DevicePairingError,
+    DevicePairingReceiver, DevicePairingSessionV2, MAX_PAIRING_GRANT_BYTES,
+    MAX_PAIRING_HANDLE_HINT_BYTES, PAIRING_BUNDLE_PREFIX, PAIRING_BUNDLE_PREFIX_V2,
+    PAIRING_REQUEST_PREFIX, PAIRING_REQUEST_PREFIX_V2, PAIRING_WORD_COUNT, PairingPayload,
+    approve_device_pairing, approve_device_pairing_full_seed, approve_device_pairing_v2,
+    approve_device_pairing_with_grant, derive_pairing_verification_words, format_pairing_words,
+    parse_pairing_words, verify_pairing_words_ct,
 };
 pub use drops::{
     SignedDrop, SignedDropClaim, decode_drop_uri, drop_claim_digest, drop_claim_key_root,
@@ -209,6 +217,9 @@ pub use estate_seal::{
 };
 pub use fee_sponsorship::{covered_fee_digest, sign_covered_fee};
 pub use fiat_indexed_pay::{local_currency_pay_digest, sign_local_currency_payment};
+pub use fors_leaf_store::{
+    FORS_POP_USES, FileForsLeafStore, MAX_FORS_POST_POP_USES, MAX_FORS_USES,
+};
 pub use free_transfers::{
     FREE_TRANSFER_MIN_BALANCE_BITS, FREE_TRANSFERS_PER_DAY, free_transfer_digest,
     sign_free_transfer, verify_free_transfer_sig,
@@ -264,12 +275,12 @@ pub use inheritance::{
     seal_legacy_note_512, sign_legacy_owner,
 };
 pub use key_rotation::{
-    EscapeRegistration, multisig_escape_rotation_digest_and_pop, plan_escape_key_change,
-    plan_escape_registration, plan_escape_registration_shake256, plan_key_change,
-    plan_key_change_with_scheme, plan_multisig_escape_policy,
-    plan_multisig_escape_policy_fors_shake256, plan_multisig_escape_policy_slh_dsa_256s,
-    plan_post_lattice_migration, sign_multisig_escape_share_fors,
-    sign_multisig_escape_share_slh_dsa,
+    EscapeRegistration, multisig_escape_rotation_digest_and_pop, plan_escape_key_change_durable,
+    plan_escape_registration, plan_escape_registration_shake256, plan_escape_root_pop_durable,
+    plan_escape_root_replace_durable, plan_key_change, plan_key_change_with_scheme,
+    plan_multisig_escape_policy, plan_multisig_escape_policy_fors_shake256,
+    plan_multisig_escape_policy_slh_dsa_256s, plan_post_lattice_migration,
+    sign_multisig_escape_share_fors_durable, sign_multisig_escape_share_slh_dsa,
 };
 pub use keystore_legacy::{
     ENCRYPTED_WALLET_LEN, ENCRYPTED_WALLET_MAGIC, LEGACY_PAIRED_WALLET_LEN,
@@ -278,15 +289,20 @@ pub use keystore_legacy::{
 };
 pub use keystore_v6::{
     KEYSTORE_KDF, KdfPolicyError, KdfPreset, KeystoreError, MAX_KDF_ITERATIONS, MAX_KDF_LANES,
-    MAX_KDF_MEMORY_KIB, MAX_KDF_WORK_FACTOR, MAX_KDF_WORK_FACTOR_MIB_PASSES, MAX_M_COST_KIB,
-    ONE_SLOT_WALLET_LEN, ONE_SLOT_WALLET_MAGIC, OpenedWallet, PAIRED_ARGON2_WALLET_MAGIC,
-    PAIRED_WALLET_LEN, SlotRole, UNTRUSTED_MAX_KDF_WORK_FACTOR, ZeroizingPassphrase, ZeroizingSeed,
-    derive_keystore_key_zeroizing, is_encrypted_wallet_bytes, is_paired_wallet_bytes,
-    is_wallet_file_bytes, kdf_work_factor_kib_passes, keystore_needs_upgrade, newer_wallet_format,
-    open_any_wallet, open_paired_wallet, open_paired_wallet_with_work_cap, open_wallet_bytes,
-    parse_keystore_header_with_work_cap, seal_keystore, seal_keystore_with_params,
-    seal_paired_wallet, seal_paired_wallet_with_params, validate_kdf_params,
-    validate_kdf_params_with_caps,
+    MAX_KDF_MEMORY_KIB, MAX_KDF_WORK_FACTOR, MAX_KDF_WORK_FACTOR_MIB_PASSES, MAX_KEYSTORE_SLOTS,
+    MAX_M_COST_KIB, ONE_SLOT_WALLET_LEN, ONE_SLOT_WALLET_MAGIC, OpenedWallet,
+    PAIRED_ARGON2_WALLET_MAGIC, PAIRED_WALLET_LEN, SlotRole, UNTRUSTED_MAX_KDF_ITERATIONS,
+    UNTRUSTED_MAX_KDF_LANES, UNTRUSTED_MAX_KDF_MEMORY_KIB, UNTRUSTED_MAX_KDF_WORK_FACTOR,
+    ValidatedKeystoreHeader, ZeroizingPassphrase, ZeroizingSeed, derive_keystore_key_zeroizing,
+    derive_untrusted_keystore_key, is_encrypted_wallet_bytes, is_paired_wallet_bytes,
+    is_wallet_file_bytes, kdf_total_work_factor_kib_passes, kdf_work_factor_kib_passes,
+    keystore_needs_upgrade, newer_wallet_format, open_any_wallet, open_paired_wallet,
+    open_paired_wallet_with_work_cap, open_untrusted_keystore_v6, open_untrusted_wallet_bytes,
+    open_wallet_bytes, parse_keystore_header_with_slot_and_work_cap,
+    parse_keystore_header_with_work_cap, parse_untrusted_keystore_header, seal_keystore,
+    seal_keystore_with_params, seal_paired_wallet, seal_paired_wallet_with_params,
+    validate_kdf_params, validate_kdf_params_for_slots, validate_kdf_params_with_caps,
+    validate_untrusted_kdf_params,
 };
 pub use lanes::{
     LaneAdvanceError, LanePayTimeError, MAX_LANE_ADVANCE_SEQ, MAX_LANE_ID, check_lane_advance,
@@ -317,7 +333,8 @@ pub use mnemonic::{
     word_at,
 };
 pub use multisig::{
-    MultisigShare, multisig_combine_cold_transfer, multisig_sign_cold_request,
+    MULTISIG_SHARE_PREFIX, MultisigShare, multisig_combine_cold_transfer,
+    multisig_sign_cold_request, multisig_sign_cold_request_allow_unchecked,
     multisig_sign_cold_transfer, policy_from_uri, policy_to_uri,
 };
 pub use node_update::{
@@ -399,7 +416,10 @@ pub use seed_version::{
 pub use session_keys::{
     LimitedKeyGrant, limited_key_revoke_digest, limited_key_spend_digest, sign_limited_key_revoke,
 };
-pub use shamir::{ShamirError, ShamirShare, combine_secret_shamir, split_secret_shamir};
+pub use shamir::{
+    SHAMIR_URI_PREFIX, ShamirError, ShamirShare, combine_secret_shamir,
+    combine_secret_shamir_legacy_unauthenticated, split_secret_shamir,
+};
 pub use silent_sos::{
     AlertState, CancelTicket, DEFAULT_SOS_TICKETS, GuardianBook, GuardianPack, KitOpenError,
     MAX_SOS_GUARDIANS, MAX_SOS_TICKETS, SOS_KIT_FILE_LEN, SOS_MEMO_CHARS, SOS_PACK_PREFIX,
@@ -437,12 +457,14 @@ pub use wallet_keys::{
     SLH_DSA_256S_WIRE_SIG_BYTES, SLH_DSA_ACCOUNT_KEY_TAG, STEALTH_KEY_TAG, STEALTH_V4_KEY_TAG,
     StealthKeypairV4, StealthMetaAddressV4, StealthOutputV4, StealthViewKeyV4, UnlockedSeed,
     VersionedKemEnvelope, account_keypair, account_keypair_for_scheme, account_secret,
-    derive_stealth_output_v4, derive_stealth_payment_v4, legacy_account_keypair, network_seed,
-    random_salt16, sign_agile_account_message, sign_agile_envelope, sign_fast_transfer,
-    sign_fast_transfer_agile, sign_self_contained, slh_dsa_256s_account_keypair,
-    slh_dsa_256s_account_secret, stealth_keypair, stealth_keypair_v4, stealth_keypair_v4_with_kem,
-    stealth_v4_seed, stealth_view_key, stealth_view_key_v4, verify_address_sig,
-    verify_agile_account_message, verify_agile_signature, verify_agile_signature_bytes,
+    derive_stealth_output_v4, derive_stealth_payment_v4, hybrid87_account_keypair,
+    hybrid87_account_secret, legacy_account_keypair, network_seed, random_salt16,
+    sign_agile_account_message, sign_agile_envelope, sign_fast_transfer, sign_fast_transfer_agile,
+    sign_self_contained, slh_dsa_256s_account_keypair, slh_dsa_256s_account_secret,
+    slh_dsa_account_keypair, slh_dsa_account_secret, stealth_keypair, stealth_keypair_v4,
+    stealth_keypair_v4_with_kem, stealth_v4_seed, stealth_view_key, stealth_view_key_v4,
+    verify_address_sig, verify_agile_account_message, verify_agile_signature,
+    verify_agile_signature_bytes,
 };
 pub use wallet_notebook::{
     AlertSettings, Contact, Envelope, LimitStatus, PaidTo, Spend, WalletNotebook, month_of,
@@ -666,7 +688,8 @@ impl CreditWallet {
 
         // Every per-output secret comes from the memo key, never from `stealth_tweak`, which the recipient
         // publishes when claiming (XCR-07).
-        let mut blinding = domain_hash("XCR.WALLET.BLIND.V2", &[&memo_key, &seq.to_le_bytes()]).0;
+        let mut blinding =
+            xcr_crypto::custody_codecs::derive_wallet_payment_blinding(&memo_key, seq);
         let commitment = BlindedCommitment::commit(amount, &blinding);
         xcr_secrets::wipe_bytes(&mut blinding);
 
@@ -685,7 +708,8 @@ impl CreditWallet {
         self.account.nonce = self.account.nonce.saturating_add(1);
 
         let encrypted_receipt = commercial_memo.and_then(|memo| {
-            let mut view_key = domain_hash("XCR.WALLET.VIEW_KEY.V2", &[&memo_key]).0;
+            let mut view_key =
+                xcr_crypto::custody_codecs::derive_wallet_receipt_view_key(&memo_key);
             let mut nonce = [0u8; 16];
             nonce.copy_from_slice(&eph_seed[..16]);
             let mut aad = [0u8; 64];

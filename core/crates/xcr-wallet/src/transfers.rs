@@ -118,21 +118,41 @@ pub fn cli_reannounce_stealth_output(
     )
 }
 
+/// Replays every durably journaled pending `AnnounceStealthOutputV3` payload stored beside
+/// `wallet_path` (isolated by `SlotRole`), pruning each entry ONLY after explicit
+/// `AckStealthAnnounce` confirmation.
+pub fn cli_replay_pending_stealth_announcements(
+    wallet_path: &WalletFile,
+    node_addr: SocketAddr,
+) -> io::Result<usize> {
+    let (master, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let outbox_path = crate::wallet_file::cli_sidecar_path_for_role(
+        wallet_path.path(),
+        master.as_bytes(),
+        role,
+        "stealthoutbox",
+    );
+    crate::stealth_sync_engine::replay_pending_stealth_announcements_at(
+        &outbox_path,
+        master.as_bytes(),
+        node_addr,
+    )
+}
+
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
 use crate::wallet_file::{cli_sidecar_path, load_wallet_seed_with_role_zeroizing};
 
 /// Queries the live `Account` balance and `nonce` for `wallet_path` from `node_addr`, honoring
-/// any persisted rotated-account binding (`<wallet>.accountbinding`, `[S5-E5]`).
+/// any persisted rotated-account binding (`<wallet>.accountbinding`, `C-30b`, `[S5-E5]`).
 pub fn cli_get_balance(
     wallet_path: &WalletFile,
     node_addr: SocketAddr,
 ) -> io::Result<(Address, NodeRpcResponse)> {
     let (master, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
-    let address = (!role.is_decoy())
-        .then(|| crate::key_change::load_any_rotated_account_binding(wallet_path.path()))
-        .flatten()
-        .map(|b| b.account_address)
-        .unwrap_or_else(|| xcr_sdk::account_keypair(master.as_bytes()).address());
+    let (address, _, _) = crate::key_change::active_account_for_wallet(
+        (!role.is_decoy()).then_some(wallet_path.path()),
+        master.as_bytes(),
+    );
     let resp = rpc_call(
         node_addr,
         &NodeRpcRequest::GetAccount { address },
@@ -288,6 +308,14 @@ fn lookup_onchain_handle_inner(
                     &canon,
                     &owner,
                     &stealth_uri,
+                    owner_since_epoch,
+                )?;
+            } else {
+                crate::handles::check_or_record_default_handle_tofu_pin(
+                    &canon,
+                    &owner,
+                    &stealth_uri,
+                    owner_since_epoch,
                 )?;
             }
             Ok(HandleLookup::Found { stealth_uri })
@@ -434,10 +462,11 @@ pub(crate) fn send_bulletproof_payment_with_memo_inner(
     node_addr: SocketAddr,
     guard: bool,
 ) -> io::Result<NodeRpcResponse> {
-    let from = xcr_sdk::account_keypair(master).address();
-    let binding = wallet_path_opt
-        .and_then(crate::key_change::load_any_rotated_account_binding)
-        .unwrap_or_else(|| RotatedAccountBinding::from_key_record(from, None));
+    let (from, _, binding_opt) = match wallet_path_opt {
+        Some(wp) => crate::key_change::active_account_for_wallet(Some(wp), master),
+        None => crate::key_change::resolve_active_account_for_seed(master),
+    };
+    let binding = binding_opt.unwrap_or_else(|| RotatedAccountBinding::from_key_record(from, None));
     send_bulletproof_payment_for_binding_inner(
         master,
         wallet_path_opt,
@@ -574,50 +603,80 @@ pub(crate) fn send_bulletproof_payment_for_binding_inner(
             )
         })?;
 
+    let encrypted_memo = seal_stealth_memo(&memo_key, &final_memo);
+    zeroize_bytes(&mut memo_key);
+    let output_bytes = stealth_out.to_bytes();
+
+    // Crash-safe durability: journal pending `AnnounceStealthOutputV3` payload to owner-only
+    // `<wallet>.stealthoutbox` BEFORE submitting `SubmitBulletproofFastPay` so a crash or drop
+    // right after L1 settlement can NEVER strand recipient stealth funds!
+    let outbox_path = wallet_path_opt.map(|wp| cli_sidecar_path(wp, "stealthoutbox"));
+    if let Some(ref ob) = outbox_path {
+        crate::stealth_sync_engine::record_pending_stealth_announcement(
+            ob,
+            master,
+            crate::stealth_sync_engine::PendingStealthAnnouncement {
+                tx_id,
+                one_time_address: stealth_out.one_time_address,
+                output_bytes: output_bytes.clone(),
+                encrypted_memo: encrypted_memo.clone(),
+            },
+        )?;
+    }
+
     let req = NodeRpcRequest::SubmitBulletproofFastPay {
         tx: Transaction::new(tx_id, kind, sig_bytes),
         value_commitment: v_commit.to_bytes(),
         bulletproof_672: bp_bytes,
     };
-    let resp = match rpc_call(node_addr, &req, DEFAULT_RPC_TIMEOUT) {
-        Ok(r) => r,
-        Err(e) => {
-            zeroize_bytes(&mut memo_key);
-            return Err(e);
+    let resp = rpc_call(node_addr, &req, DEFAULT_RPC_TIMEOUT)?;
+    match &resp {
+        NodeRpcResponse::FastPayReceipt {
+            accepted: true,
+            tx_id,
+            ..
+        } => {
+            if guard {
+                crate::recipient_shield::remember_paid(master, &shield_to);
+            }
+            if let Some(wp) = wallet_path_opt {
+                EncryptedActivityLog::append_and_persist(
+                    &cli_sidecar_path(wp, "history"),
+                    master,
+                    "sent",
+                    final_amount,
+                    tx_id.to_hex(),
+                    &final_memo,
+                );
+            }
+            announce_stealth_output_with_retry(
+                node_addr,
+                output_bytes,
+                encrypted_memo,
+                *tx_id,
+                stealth_out.one_time_address,
+            )?;
+            if let Some(ref ob) = outbox_path {
+                let _ = crate::stealth_sync_engine::remove_pending_stealth_announcement(
+                    ob,
+                    master,
+                    &stealth_out.one_time_address,
+                );
+            }
         }
-    };
-    if let NodeRpcResponse::FastPayReceipt {
-        accepted: true,
-        tx_id,
-        ..
-    } = &resp
-    {
-        if guard {
-            crate::recipient_shield::remember_paid(master, &shield_to);
+        NodeRpcResponse::FastPayReceipt {
+            accepted: false, ..
+        } => {
+            if let Some(ref ob) = outbox_path {
+                let _ = crate::stealth_sync_engine::remove_pending_stealth_announcement(
+                    ob,
+                    master,
+                    &stealth_out.one_time_address,
+                );
+            }
         }
-        let encrypted_memo = seal_stealth_memo(&memo_key, &final_memo);
-        if let Some(wp) = wallet_path_opt {
-            EncryptedActivityLog::append_and_persist(
-                &cli_sidecar_path(wp, "history"),
-                master,
-                "sent",
-                final_amount,
-                tx_id.to_hex(),
-                &final_memo,
-            );
-        }
-        let announce_res = announce_stealth_output_with_retry(
-            node_addr,
-            stealth_out.to_bytes(),
-            encrypted_memo,
-            *tx_id,
-            stealth_out.one_time_address,
-        );
-        zeroize_bytes(&mut memo_key);
-        announce_res?;
-        return Ok(resp);
+        _ => {}
     }
-    zeroize_bytes(&mut memo_key);
     Ok(resp)
 }
 
@@ -833,6 +892,33 @@ pub fn cli_send_compact_fast_payment_with_memo_with_seed(
     )
 }
 
+/// Rotated-binding-aware variant of [`cli_send_compact_fast_payment_with_memo_with_seed`]
+/// signing with `binding.active_scheme` (e.g. `SLH-DSA-256s` `0x07` or `HybridMlDsa87`) for
+/// `binding.account_address` (`RB2-M05`).
+#[allow(clippy::too_many_arguments)]
+pub fn cli_send_compact_fast_payment_for_binding(
+    seed: &[u8; 32],
+    wallet_path_opt: Option<&Path>,
+    binding: &RotatedAccountBinding,
+    recipient_tag: &[u8],
+    amount: Amount,
+    fee: Amount,
+    memo: &str,
+    node_addr: SocketAddr,
+) -> io::Result<NodeRpcResponse> {
+    send_compact_fast_payment_for_binding_inner(
+        seed,
+        wallet_path_opt,
+        binding,
+        recipient_tag,
+        amount,
+        fee,
+        memo,
+        node_addr,
+        true,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn send_compact_fast_payment_with_memo_inner(
     master: &[u8; 32],
@@ -844,10 +930,11 @@ pub(crate) fn send_compact_fast_payment_with_memo_inner(
     node_addr: SocketAddr,
     guard: bool,
 ) -> io::Result<NodeRpcResponse> {
-    let from = xcr_sdk::account_keypair(master).address();
-    let binding = wallet_path_opt
-        .and_then(crate::key_change::load_any_rotated_account_binding)
-        .unwrap_or_else(|| RotatedAccountBinding::from_key_record(from, None));
+    let (from, _, binding_opt) = match wallet_path_opt {
+        Some(wp) => crate::key_change::active_account_for_wallet(Some(wp), master),
+        None => crate::key_change::resolve_active_account_for_seed(master),
+    };
+    let binding = binding_opt.unwrap_or_else(|| RotatedAccountBinding::from_key_record(from, None));
     send_compact_fast_payment_for_binding_inner(
         master,
         wallet_path_opt,
@@ -926,45 +1013,112 @@ pub(crate) fn send_compact_fast_payment_for_binding_inner(
             &final_memo,
         )?;
 
+    let output_bytes = stealth_out.to_bytes();
+    let outbox_path = wallet_path_opt.map(|wp| cli_sidecar_path(wp, "stealthoutbox"));
+    if let Some(ref ob) = outbox_path {
+        crate::stealth_sync_engine::record_pending_stealth_announcement(
+            ob,
+            master,
+            crate::stealth_sync_engine::PendingStealthAnnouncement {
+                tx_id: tx.id,
+                one_time_address: stealth_out.one_time_address,
+                output_bytes: output_bytes.clone(),
+                encrypted_memo: encrypted_memo.clone(),
+            },
+        )?;
+    }
+
     let req = NodeRpcRequest::SubmitBulletproofFastPay {
         tx,
         value_commitment: v_commit_bytes,
         bulletproof_672: Vec::new(),
     };
     let resp = rpc_call(node_addr, &req, DEFAULT_RPC_TIMEOUT)?;
-    if let NodeRpcResponse::FastPayReceipt {
-        accepted: true,
-        tx_id,
-        ..
-    } = &resp
-    {
-        if guard {
-            crate::recipient_shield::remember_paid(master, &shield_to);
+    match &resp {
+        NodeRpcResponse::FastPayReceipt {
+            accepted: true,
+            tx_id,
+            ..
+        } => {
+            if guard {
+                crate::recipient_shield::remember_paid(master, &shield_to);
+            }
+            if let Some(wp) = wallet_path_opt {
+                EncryptedActivityLog::append_and_persist(
+                    &cli_sidecar_path(wp, "history"),
+                    master,
+                    "sent",
+                    final_amount,
+                    tx_id.to_hex(),
+                    &final_memo,
+                );
+            }
+            announce_stealth_output_with_retry(
+                node_addr,
+                output_bytes,
+                encrypted_memo,
+                *tx_id,
+                stealth_out.one_time_address,
+            )?;
+            if let Some(ref ob) = outbox_path {
+                let _ = crate::stealth_sync_engine::remove_pending_stealth_announcement(
+                    ob,
+                    master,
+                    &stealth_out.one_time_address,
+                );
+            }
         }
-        if let Some(wp) = wallet_path_opt {
-            EncryptedActivityLog::append_and_persist(
-                &cli_sidecar_path(wp, "history"),
-                master,
-                "sent",
-                final_amount,
-                tx_id.to_hex(),
-                &final_memo,
-            );
+        NodeRpcResponse::FastPayReceipt {
+            accepted: false, ..
+        } => {
+            if let Some(ref ob) = outbox_path {
+                let _ = crate::stealth_sync_engine::remove_pending_stealth_announcement(
+                    ob,
+                    master,
+                    &stealth_out.one_time_address,
+                );
+            }
         }
-        announce_stealth_output_with_retry(
-            node_addr,
-            stealth_out.to_bytes(),
-            encrypted_memo,
-            *tx_id,
-            stealth_out.one_time_address,
-        )?;
+        _ => {}
     }
     Ok(resp)
 }
 
-/// Resolves a full `Address`: `address:…` text, raw 64-hex, or (legacy short hex) via
-/// `InspectQuery` RPC when the string is an unambiguous hex prefix of a registered account.
+/// Resolves a full `Address`: `address:…` text, raw 64-hex, or a registered `@handle.xcr`
+/// protected by Trust-On-First-Use (`TOFU`) handle key pinning (`16 H-02`).
+///
+/// Refuses ambiguous short hex prefixes (never delegates address resolution to untrusted remote
+/// `InspectQuery` prefix lookups).
 pub fn cli_resolve_account_address(addr_str: &str, node_addr: SocketAddr) -> io::Result<Address> {
+    cli_resolve_account_address_inner(None, None, addr_str, node_addr)
+}
+
+/// Wallet-pinned variant of [`cli_resolve_account_address`] enforcing `<wallet>.handlepins` TOFU
+/// verification on disk whenever `wallet_path` is `Some` (`16 H-02`).
+pub fn cli_resolve_account_address_for_wallet(
+    wallet_path: Option<&Path>,
+    addr_str: &str,
+    node_addr: SocketAddr,
+) -> io::Result<Address> {
+    cli_resolve_account_address_inner(None, wallet_path, addr_str, node_addr)
+}
+
+/// Seed- and wallet-pinned variant of [`cli_resolve_account_address`] (`16 H-02`).
+pub fn cli_resolve_account_address_for_seed(
+    seed: &[u8; 32],
+    wallet_path: Option<&Path>,
+    addr_str: &str,
+    node_addr: SocketAddr,
+) -> io::Result<Address> {
+    cli_resolve_account_address_inner(Some(seed), wallet_path, addr_str, node_addr)
+}
+
+fn cli_resolve_account_address_inner(
+    seed_opt: Option<&[u8; 32]>,
+    wallet_path_opt: Option<&Path>,
+    addr_str: &str,
+    node_addr: SocketAddr,
+) -> io::Result<Address> {
     let trimmed = addr_str.trim();
     if xcr_crypto::is_node_address_text(trimmed) {
         return Err(io::Error::new(
@@ -975,7 +1129,6 @@ pub fn cli_resolve_account_address(addr_str: &str, node_addr: SocketAddr) -> io:
     if let Some(addr) = xcr_crypto::parse_payable_address(trimmed) {
         return Ok(addr);
     }
-    let hex_candidate = trimmed;
     if trimmed.starts_with('@') || trimmed.to_ascii_lowercase().ends_with(".xcr") {
         let canon = xcr_sdk::normalize_xcr_handle(trimmed).ok_or_else(|| {
             io::Error::new(
@@ -992,8 +1145,38 @@ pub fn cli_resolve_account_address(addr_str: &str, node_addr: SocketAddr) -> io:
         )?;
         return match crate::handles::validate_handle_resolution_response(&canon, resp)? {
             NodeRpcResponse::HandleResolution {
-                found: true, owner, ..
-            } => Ok(owner),
+                found: true,
+                owner,
+                stealth_uri,
+                owner_since_epoch,
+                ..
+            } => {
+                if let Some(wp) = wallet_path_opt {
+                    crate::handles::check_or_record_handle_tofu_pin(
+                        wp,
+                        &canon,
+                        &owner,
+                        &stealth_uri,
+                        owner_since_epoch,
+                    )?;
+                } else if let Some(seed) = seed_opt {
+                    crate::handles::check_or_record_seed_handle_tofu_pin(
+                        seed,
+                        &canon,
+                        &owner,
+                        &stealth_uri,
+                        owner_since_epoch,
+                    )?;
+                } else {
+                    crate::handles::check_or_record_default_handle_tofu_pin(
+                        &canon,
+                        &owner,
+                        &stealth_uri,
+                        owner_since_epoch,
+                    )?;
+                }
+                Ok(owner)
+            }
             NodeRpcResponse::HandleResolution { .. } => Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("handle `{trimmed}` is not registered"),
@@ -1003,35 +1186,11 @@ pub fn cli_resolve_account_address(addr_str: &str, node_addr: SocketAddr) -> io:
             ))),
         };
     }
-    if let Ok(NodeRpcResponse::InspectResult {
-        kind: 1, address, ..
-    }) = rpc_call(
-        node_addr,
-        &NodeRpcRequest::InspectQuery {
-            query: trimmed.to_owned(),
-        },
-        DEFAULT_RPC_TIMEOUT,
-    ) {
-        let lower = hex_candidate.to_ascii_lowercase();
-        let full_hex = Hash32(address.0).to_hex();
-        let prefix_matches = (!lower.is_empty()
-            && lower.bytes().all(|b| b.is_ascii_hexdigit())
-            && full_hex.starts_with(&lower))
-            || address.short_hex().eq_ignore_ascii_case(trimmed);
-        if prefix_matches {
-            return Ok(address);
-        }
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "RPC returned mismatched Pocket address {} for query `{trimmed}`",
-                address.short_hex()
-            ),
-        ));
-    }
     Err(io::Error::new(
         io::ErrorKind::InvalidInput,
-        format!("could not resolve registered Pocket address `{trimmed}`"),
+        format!(
+            "could not resolve full account address `{trimmed}` (use full `address:…`, 64-hex, or `@handle.xcr`; ambiguous short hex prefixes are refused)"
+        ),
     ))
 }
 
@@ -1419,5 +1578,76 @@ mod tests {
         let slh_pub = xcr_sdk::slh_dsa_256s_account_keypair(&sender_seed).public_key();
         xcr_sdk::verify_agile_account_message(&slh_pub, tx.id.as_bytes(), &tx.signature_bytes)
             .expect("SLH-DSA-256s agile signature must verify");
+    }
+
+    #[test]
+    fn resolve_account_address_rejects_short_hex_prefix_and_enforces_tofu_handle_pinning() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::thread;
+
+        let mut ep = DatagramEndpoint::bind_loopback(0xc721, Duration::from_millis(100)).unwrap();
+        let node_addr = ep.local_addr();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let switched = Arc::new(AtomicBool::new(false));
+        let switched_bg = Arc::clone(&switched);
+        let owner1 = Address::from_bytes([0x31; 32]);
+        let owner2 = Address::from_bytes([0x32; 32]);
+        let uri1 = xcr_sdk::stealth_keypair(&[0x31; 32])
+            .meta_address()
+            .to_uri();
+        let uri2 = xcr_sdk::stealth_keypair(&[0x32; 32])
+            .meta_address()
+            .to_uri();
+
+        let srv = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((src, pkt)) = ep.recv_packet() else {
+                    continue;
+                };
+                let Some(req) = NodeRpcRequest::decode(&pkt.frame.payload) else {
+                    continue;
+                };
+                let resp = match req {
+                    NodeRpcRequest::ResolveHandle { .. } => {
+                        let (owner, stealth_uri) = if switched_bg.load(Ordering::SeqCst) {
+                            (owner2, uri2.clone())
+                        } else {
+                            (owner1, uri1.clone())
+                        };
+                        NodeRpcResponse::HandleResolution {
+                            found: true,
+                            normalized_name: "tofu_h02_check".to_owned(),
+                            owner,
+                            stealth_uri,
+                            owner_since_epoch: 5,
+                        }
+                    }
+                    NodeRpcRequest::InspectQuery { .. } => {
+                        panic!("16 H-02: short hex prefix must NEVER query InspectQuery RPC!")
+                    }
+                    other => panic!("unexpected RPC: {other:?}"),
+                };
+                let _ = ep.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+            }
+        });
+
+        // 1. Short hex prefix is rejected immediately without calling `InspectQuery` (`16 H-02`).
+        let short_err = cli_resolve_account_address("31313131", node_addr).unwrap_err();
+        assert_eq!(short_err.kind(), io::ErrorKind::InvalidInput);
+
+        // 2. First `@handle` resolution pins the owner + stealth key via TOFU (`16 H-02`).
+        assert_eq!(
+            cli_resolve_account_address("@tofu_h02_check.xcr", node_addr).unwrap(),
+            owner1
+        );
+        // 3. Compromised RPC swapping owner/key is IMMEDIATELY refused with `PermissionDenied`!
+        switched.store(true, Ordering::SeqCst);
+        let swap_err = cli_resolve_account_address("@tofu_h02_check.xcr", node_addr).unwrap_err();
+        assert_eq!(swap_err.kind(), io::ErrorKind::PermissionDenied);
+
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
     }
 }

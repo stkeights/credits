@@ -37,7 +37,10 @@
 use std::time::Duration;
 
 use xcr_cli::{
-    cli_register_handle, cli_release_handle, cli_resolve_onchain_handle, cli_transfer_handle,
+    cli_approve_handle_key_change, cli_issue_fee_sponsorship, cli_load_handle_pins,
+    cli_register_handle, cli_release_handle, cli_resolve_account_address_for_wallet,
+    cli_resolve_onchain_handle, cli_sponsored_register_account, cli_sponsored_register_handle,
+    cli_transfer_handle,
 };
 use xcr_crypto::domain_hash;
 use xcr_p2p::NodeRpcResponse;
@@ -236,4 +239,159 @@ pub(crate) fn cmd_handle_resolve(opts: &CliOpts) {
         Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
         Err(e) => fail(&format!("handle-resolve failed: {e}")),
     };
+}
+
+/// `xcr-cli handle-pins` (`IFR-05`): lists TOFU-pinned `@handle.xcr` receiving keys stored for
+/// this wallet.
+pub(crate) fn cmd_handle_pins(opts: &CliOpts) {
+    match cli_load_handle_pins(&opts.wallet_path) {
+        Ok(pins) => {
+            if pins.is_empty() {
+                println!(
+                    "No pinned @handle.xcr records for {}.",
+                    opts.wallet_path.display()
+                );
+                return;
+            }
+            println!("Pinned @handle.xcr Keys ({} entry/entries):", pins.len());
+            for pin in pins {
+                println!(
+                    "  [{}] @{}.xcr | owner={} (since epoch {}) | stealth_meta={}",
+                    clean_term(&pin.network),
+                    clean_term(&pin.normalized_name),
+                    clean_term(&pin.owner_hex),
+                    pin.owner_since_epoch,
+                    clean_term(&pin.stealth_meta_id_hex)
+                );
+            }
+        }
+        Err(e) => fail(&format!("handle-pins failed: {e}")),
+    }
+}
+
+/// `xcr-cli approve-handle-pin --handle <@name.xcr>` (`IFR-05`): explicitly approves a handle's
+/// newly rotated receiving stealth key after out-of-band verification.
+pub(crate) fn cmd_approve_handle_pin(opts: &CliOpts) {
+    let raw = opts.handle_arg.trim();
+    if raw.is_empty() {
+        fail("approve-handle-pin requires `--handle <@name.xcr>`");
+    }
+    match opts.call_rpc(|peer| cli_approve_handle_key_change(&opts.wallet_path, raw, peer)) {
+        Ok(stealth_uri) => {
+            println!("Approved Handle Pin : {}", clean_term(raw));
+            println!("Pinned Stealth URI  : {}", clean_term(&stealth_uri));
+        }
+        Err(e) => fail(&format!("approve-handle-pin failed: {e}")),
+    }
+}
+
+/// `xcr-cli sponsor-voucher --to <beneficiary_address> --amount <max_fee_xcr>
+/// [--timelock-secs <N>]` (`IFR-06`): signs a portable `xcrsponsor1:...` onboarding fee voucher
+/// (`SponsoredFeeVoucherWire`) that lets `beneficiary` register an account or `@handle.xcr` with
+/// zero initial balance.
+pub(crate) fn cmd_sponsor_voucher(opts: &CliOpts) {
+    let target = opts.require_recipient();
+    let beneficiary = if let Some(addr) = xcr_crypto::parse_payable_address(target.trim()) {
+        addr
+    } else {
+        opts.call_rpc(|peer| {
+            cli_resolve_account_address_for_wallet(Some(opts.wallet_path.path()), target, peer)
+        })
+        .unwrap_or_else(|e| fail(&format!("sponsor-voucher invalid --to beneficiary: {e}")))
+    };
+    let max_fee = opts
+        .amount_override
+        .unwrap_or_else(|| xcr_primitives::Amount::from_credits(1).expect("1 XCR"));
+    let expires_unix = opts.now_unix.saturating_add(opts.timelock_secs.max(60));
+    match cli_issue_fee_sponsorship(&opts.wallet_path, beneficiary, max_fee, expires_unix) {
+        Ok(voucher) => {
+            println!("Sponsor Account  : {}", voucher.sponsor.short_hex());
+            println!("Beneficiary      : {}", voucher.beneficiary.short_hex());
+            println!(
+                "Max Sponsored Fee: {}",
+                xcr_primitives::Amount::from_bits(voucher.max_fee_bits).format_symbolic()
+            );
+            println!("Expires (unix)   : {}", voucher.expires_unix);
+            println!("Voucher URI      : {}", voucher.to_uri());
+        }
+        Err(e) => fail(&format!("sponsor-voucher failed: {e}")),
+    }
+}
+
+/// `xcr-cli sponsor-register-account --voucher <xcrsponsor1:...> [--amount <daily_limit_xcr>]`
+/// (`IFR-06`, RPC 221): registers this wallet's account on-chain with its fee paid by the sponsor's
+/// `xcrsponsor1:...` voucher.
+pub(crate) fn cmd_sponsor_register_account(opts: &CliOpts) {
+    let uri = opts.voucher_uri.as_str().trim();
+    if uri.is_empty() {
+        fail("sponsor-register-account requires `--voucher <xcrsponsor1:...>`");
+    }
+    match opts.call_rpc(|peer| {
+        cli_sponsored_register_account(&opts.wallet_path, uri, opts.amount_override, peer)
+    }) {
+        Ok((
+            addr,
+            NodeRpcResponse::ContractReceipt {
+                accepted,
+                contract_id,
+                new_state_root,
+                message,
+                ..
+            },
+        )) => {
+            println!("Registered       : {accepted} ({})", clean_term(&message));
+            println!("Account Address  : {addr}");
+            println!("Tx ID            : {contract_id}");
+            println!("WAL State Root   : {new_state_root}");
+            if !accepted {
+                std::process::exit(1);
+            }
+        }
+        Ok((_, other)) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
+        Err(e) => fail(&format!("sponsor-register-account failed: {e}")),
+    }
+}
+
+/// `xcr-cli sponsor-register-handle --handle <@name.xcr> --voucher <xcrsponsor1:...>
+/// [--amount <fee_override>]` (`IFR-06`, RPC 222): registers an on-chain `@handle.xcr` for this
+/// wallet with the fee paid by the sponsor's `xcrsponsor1:...` voucher.
+pub(crate) fn cmd_sponsor_register_handle(opts: &CliOpts) {
+    let raw_handle = opts.handle_arg.trim();
+    if raw_handle.is_empty() {
+        fail("sponsor-register-handle requires `--handle <@name.xcr>`");
+    }
+    let uri = opts.voucher_uri.as_str().trim();
+    if uri.is_empty() {
+        fail("sponsor-register-handle requires `--voucher <xcrsponsor1:...>`");
+    }
+    match opts.call_rpc(|peer| {
+        cli_sponsored_register_handle(
+            &opts.wallet_path,
+            raw_handle,
+            uri,
+            opts.amount_override,
+            peer,
+        )
+    }) {
+        Ok((
+            disp,
+            NodeRpcResponse::ContractReceipt {
+                accepted,
+                contract_id,
+                new_state_root,
+                message,
+                ..
+            },
+        )) => {
+            println!("Handle Sponsored : {accepted} ({})", clean_term(&message));
+            println!("On-Chain Name    : {}", clean_term(&disp));
+            println!("Tx ID            : {contract_id}");
+            println!("WAL State Root   : {new_state_root}");
+            if !accepted {
+                std::process::exit(1);
+            }
+        }
+        Ok((_, other)) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
+        Err(e) => fail(&format!("sponsor-register-handle failed: {e}")),
+    }
 }

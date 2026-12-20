@@ -14,9 +14,9 @@ Credits (`XCR`, symbol `∀`) is an open-source currency protocol written in Rus
 | :--- | :--- |
 | **Ticker and symbol** | `XCR`, written `∀` ("for all") |
 | **Units** | 1 XCR = 100 Chips = 1,000,000,000,000 bits (`10^12`), using exact 128-bit integer arithmetic |
-| **Mainnet launch** | 1 January 2027 at 00:00 UTC, or earlier if the network is ready (chain ID `xcr-mainnet-2027`). Until then, the public practice network `xcr-testnet-beta-2027` runs. |
+| **Mainnet launch** | `2027-01-01T00:00:00Z` (`MAINNET_GENESIS_UNIX = 1_798_761_600`, chain ID `xcr-mainnet-2027`). Until then, the public practice network `xcr-testnet-beta-2027` runs. |
 | **Initial allocation** | None. Every XCR is earned by taking part in the network. |
-| **Settlement** | About 150–250 ms for ordinary payments, and for private payments through the shielded pool once the wallet has made its proof (private by default from pool activation, decided by Sam on 2026-12-04). Contract operations, new accounts and claims confirm when the 60-second epoch is sealed. |
+| **Settlement** | About 150–250 ms for ordinary payments, and for private payments through the shielded pool once the wallet has made its proof (**private by default from Mainnet genesis**, `shielded_pool_deposits: true`, `fast_pool_spends: true`). Contract operations, new accounts and claims confirm when the 60-second epoch is sealed. |
 | **Fees** | A fraction of a cent, after 3 free transfers a day. 70% goes to network workers, 15% to a long-term security pool and 15% is burned. |
 | **Quantum security** | Accounts, validator votes, multisig, network encryption and stealth addresses all combine classical and post-quantum cryptography (ML-DSA-65, ML-KEM-768). |
 | **Safety and licence** | `unsafe` code is forbidden in 14 of the 18 crates · Zero external dependencies · Rust 2024 edition · Apache-2.0 |
@@ -27,15 +27,15 @@ Credits (`XCR`, symbol `∀`) is an open-source currency protocol written in Rus
 | :--- | :--- |
 | **[`xcr-org/xcr-protocol`](https://github.com/xcr-org/xcr-protocol)** | Zero-dependency deterministic protocol rules layer (14 crates: primitives, codecs, OS CSPRNG, post-quantum cryptography, `PoNC`, Bulletproofs, STARK engine & circuits, consensus, epoch sealing kernel, ledger state, wire protocol, contracts and state transitions; zero network sockets) |
 | **[`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core)** *(this repository)* | Zero-dependency core runtime (18 crates): dual-stack UDP sockets (`xcr-net-socket`), P2P mesh (`xcr-p2p`), crash-safe WAL (`xcr-wal-store`), pure node library (`xcr-node`), ledger executor (`xcr-ledger-executor`), P2P self-updater (`xcr-self-update`), wallet libraries (`xcr-sdk`, `xcr-wallet`), `xcr-cli`, verification suites and specifications (`docs/`) |
-| **[`xcr-org/xcr-console`](https://github.com/xcr-org/xcr-console)** | Unified zero-third-party-dependency 60-FPS terminal application (`xcr-console`): Wallet + Miner/Node tabs, background daemon, and headless server (`peer`, `daemon`, `genesis-status`, `compact-wal`, `repair-wal`, `self-check`), plus Linux (`install.sh`) and Windows (`install.ps1`) source installers |
+| **[`xcr-org/xcr-console`](https://github.com/xcr-org/xcr-console)** | Unified zero-third-party-dependency 40-FPS terminal application (`xcr-console`, 6 crates): Wallet + Compute / Node (`Miner & Node`) tabs, background daemon, and headless server (`peer`, `daemon`, `genesis-status`, `compact-wal`, `repair-wal`, `self-check`), plus Linux (`install.sh`) and Windows (`install.ps1`) source installers |
 | **[`xcr-org/xcr-keys`](https://github.com/xcr-org/xcr-keys)** | Air-gapped custodian key-ceremony utility (`crates/xcr-operator-keys`) |
 | **[`xcr-org/xcr-gateway`](https://github.com/xcr-org/xcr-gateway)** | Zero-dependency headless HTTP/JSON-RPC gateway workspace (5 crates: `xcr-http-kit`, `xcr-tx-broadcaster`, `xcr-merchant-pos`, `xcr-http402`, `xcr-gateway`) |
 | **[`xcr-org/xcr-web-wallet`](https://github.com/xcr-org/xcr-web-wallet)** | Loopback-only browser wallet interface and standalone sandbox |
 | **[`xcr-org/xcr-explorer`](https://github.com/xcr-org/xcr-explorer)** | Keyless read-only public network status and validator snapshotter |
 | **[`xcr-org/xcr-evm-swaps`](https://github.com/xcr-org/xcr-evm-swaps)** | Immutable Solidity EVM atomic-swap contract (`CreditAtomicSwap.sol`) and Hardhat test suite |
-| **[`xcr-org/xcr-ui`](https://github.com/xcr-org/xcr-ui)** | Shared `#![forbid(unsafe_code)]` `egui` design system (`xcr-ui`), mobile wallet engine (`xcr-mobile`) and unified feature-gated multi-chain library (`xcr-multichain`) |
-| **[`xcr-org/xcr-desktop`](https://github.com/xcr-org/xcr-desktop)**, **[`xcr-org/xcr-android`](https://github.com/xcr-org/xcr-android)**, **[`xcr-org/xcr-ios`](https://github.com/xcr-org/xcr-ios)** | Windowed desktop and native mobile wallet applications |
-| **[`xcr-org/xcr-web`](https://github.com/xcr-org/xcr-web)** | Public websites (`xcr-credits.com`, `.org`, `.dev`, `.net`), brand kit and source-generated developer reference (`scripts/dev-site.rs`) |
+| **[`xcr-org/xcr-ui`](https://github.com/xcr-org/xcr-ui)** | Shared `#![forbid(unsafe_code)]` `egui` design system (`xcr-ui`) and unified feature-gated multi-chain library (`xcr-multichain`) |
+| **[`xcr-org/xcr-desktop`](https://github.com/xcr-org/xcr-desktop)**, **[`xcr-org/xcr-mobile`](https://github.com/xcr-org/xcr-mobile)** | Windowed desktop wallet (`xcr-desktop`) and unified mobile wallet engine with native `android/` and `ios/` apps (`xcr-mobile`) |
+| **[`xcr-org/xcr-websites`](https://github.com/xcr-org/xcr-websites)** | Public websites (`xcr-credits.com`, `.org`, `.dev`, `.net`), brand kit and source-generated developer reference (`scripts/dev-site.rs`) |
 
 ---
 
@@ -47,9 +47,9 @@ Credits (`XCR`, symbol `∀`) is an open-source currency protocol written in Rus
 
 3. **Privacy built in, with disclosure on the user's terms.**
    - The base layer has no freeze or blacklist keys.
-   - Payments go to one-time stealth addresses, so the recipient can't be linked to their other payments. Ordinary payments show their amount; each one carries a Pedersen commitment and a 672-byte Bulletproof range proof.
-   - An optional quantum-safe shielded pool hides sender, recipient and amount using hash-based zero-knowledge proofs (STARKs), with viewing keys for auditors.
-   - When a regulated merchant or institution needs assurance, the wallet can attach a zero-knowledge Proof of Innocence to a payment from the private balance, which shows that the funds come from a published set of clean deposits without showing which ones, plus an encrypted ISO 20022 receipt. Neither reveals the user's balance or history.
+   - Standard payments are **private by default from Mainnet genesis** (`shielded_pool_deposits: true`, `fast_pool_spends: true`) using the quantum-safe Suite `0x02` SHA3-384 STARK shielded pool (60-bit note range checks, native-only `asset_id == ZERO`, turnstile conservation, and viewing keys for user-controlled disclosure).
+   - Public Account and stealth-address fast transfers use one-time stealth addresses; under `IFR-11` compact plaintext mode, plaintext-amount `FastTransfer`, `BatchFastTransfer`, and `DirectStealthTransfer` payments default to compact 0-byte range proofs bound to a deterministic plaintext commitment and checked 128-bit `Amount(u128)` arithmetic, while optional 672-byte Bulletproofs remain supported for confidential-amount envelopes.
+   - When a regulated merchant or institution needs assurance, the wallet can attach a zero-knowledge Proof of Innocence (`CleanSet` `XCS3`) to a payment from the private balance, which shows that the funds come from a published set of clean deposits without showing which ones, plus an encrypted ISO 20022 receipt. Neither reveals the user's balance or history.
 
 4. **One issuance schedule, from epoch 0.** New XCR follows a fixed, declining schedule with no price feed, no basket, and no loan between people. Each seal publishes how much verified compute one credit paid for. That rate is a measure. It does not move credits.
 
@@ -69,7 +69,7 @@ Credits (`XCR`, symbol `∀`) is an open-source currency protocol written in Rus
 
 ## Core workspace (zero external dependencies)
 
-The rules every node must compute identically live in [xcr-immutable](https://github.com/xcr-org/xcr-protocol). This workspace keeps the node, the wallets and the verification suites, and calls those rules crates by the same names. `xcr-protocol` checks that its crates stay pure on the deterministic rules layer with zero network sockets.
+The rules every node must compute identically live in [`xcr-protocol`](https://github.com/xcr-org/xcr-protocol). This workspace keeps the node, the wallets and the verification suites, and calls those rules crates by the same names. `xcr-protocol` checks that its crates stay pure on the deterministic rules layer with zero network sockets.
 
 | Crate | Purpose |
 | :--- | :--- |
@@ -95,7 +95,7 @@ The rules every node must compute identically live in [xcr-immutable](https://gi
 | `crates/xcr-wal-store` | Crash-safe write-ahead log (`wal_frame_io`, `wal_raid6_ecc`) of the ledger's records, replay and recovery from torn writes, compaction and catch-up snapshots |
 | `crates/xcr-release` | Release manifests for nodes and apps: who may sign a release, and how a download is checked |
 | `crates/xcr-secrets` | Local secrets of a node or wallet: the master seed, its per-network seed and the node's admin token |
-| `crates/xcr-gpu-sys` | Optional bridge to OpenCL on headless Linux servers, run in a separate `xcr-console gpu-worker` process, with automatic CPU fallback |
+| `crates/xcr-gpu-sys` | Optional bridge to OpenCL on Linux (`libOpenCL.so.1`) and Windows (`OpenCL.dll`), run in a separate `xcr-console gpu-worker` process, with automatic CPU fallback |
 | `crates/xcr-crypto-simd` | Optional `core::arch` SIMD-accelerated `CryptoBackend` (`Q-05`: AVX2/SSE2 ChaCha20, SHA-NI SHA-256, AVX2 Keccak-f\[1600\], NEON ChaCha20) with runtime detection and automatic scalar fallback |
 | `crates/xcr-node` | Pure node library: fast-path coordinator, batched vote signing, share and fast-path gossip, Dandelion++ outbound relay, snapshot server and state-sync client |
 | `crates/xcr-ledger-executor` | The node's ledger executor: accounts, contracts, pools, vaults, handles and inheritance requests applied at epoch seals |
@@ -109,7 +109,7 @@ The rules every node must compute identically live in [xcr-immutable](https://gi
 | `crates/xcr-sim` | Deterministic long-horizon simulations of the economic and permanent rules over 1,000 years and more (testing layer 5) |
 | `crates/xcr-testnet` | Network and attack tests: a private network of real node processes on one machine, behind an impairment relay (`network_impairment`) that adds latency and packet loss and splits the network (testing layers 3 and 4) |
 
-`xcr-csprng` (in `xcr-protocol`), `xcr-net-socket` (in `xcr-core`), and `xcr-gpu-sys` (in `xcr-core`) contain the minimal `unsafe` code needed to read operating-system entropy, wipe secrets from memory with volatile writes, set dual-stack UDP socket options, and load OpenCL on Linux. `xcr-secrets` denies `unsafe` code and allows it in one small module, `owner_only::windows_acl`, the Windows calls that give secret files an owner-only access-control list. `xcr-crypto-simd` denies `unsafe` code and allows it in two architecture-gated `core::arch` SIMD modules (`x86_64` and `aarch64`). The workspace lint `unsafe_code = "forbid"` applies to the other 27 crates across the two repositories (14 of 18 in `xcr-core` and 13 of 14 in `xcr-protocol`).
+`xcr-csprng` (in `xcr-protocol`), `xcr-net-socket` (in `xcr-core`), and `xcr-gpu-sys` (in `xcr-core`) contain the minimal `unsafe` code needed to read operating-system entropy, wipe secrets from memory with volatile writes, set dual-stack UDP socket options, and load OpenCL on Linux and Windows. `xcr-secrets` denies `unsafe` code and allows it in one small module, `owner_only::windows_acl`, the Windows calls that give secret files an owner-only access-control list. `xcr-crypto-simd` denies `unsafe` code and allows it in two architecture-gated `core::arch` SIMD modules (`x86_64` and `aarch64`). The workspace lint `unsafe_code = "forbid"` applies to the other 27 crates across the two repositories (14 of 18 in `xcr-core` and 13 of 14 in `xcr-protocol`).
 
 ---
 
@@ -142,7 +142,7 @@ What these commands trust: the script as it is at that tag. It installs the upda
 
 Building from source, described below, needs no download other than the source itself.
 
-### Build from source (Rust 1.88 or later)
+### Build from source (Rust 1.100.0; `rust-toolchain.toml` pinned)
 
 When building offline against a sibling `../xcr-protocol` checkout instead of fetching `xcr-org/xcr-protocol` from GitHub, run `sh scripts/enable-local-patch.sh` (or `.\scripts\enable-local-patch.ps1` on Windows) first.
 
@@ -199,7 +199,7 @@ Run it as the user that owns the node; run it as root only to have it install th
 | [Security](https://github.com/xcr-org/.github/blob/main/docs/SECURITY.md) | Memory safety, constant-time cryptography, the threat model and how to verify it |
 | [Upgrades](https://github.com/xcr-org/.github/blob/main/docs/UPGRADES.md) | How the rules change after launch: 85% compute signalling, P2P Merkle-swarm self-updates, emergency fixes, immutable rules, and the three workspace layers |
 | [Post-launch change boundaries](https://github.com/xcr-org/.github/blob/main/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md) | Cross-repository map of `[CONSENSUS-FROZEN]`, `[P2P-WIRE-FROZEN]`, `[UPGRADE-ABI-FROZEN]`, `[CUSTODY-STORAGE-FROZEN]`, `[INTEROP-FROZEN]`, and `[SAFE-LOCAL]` surfaces across all 13 repositories |
-| [Key rotation plan](https://github.com/xcr-org/.github/blob/main/docs/KEY_ROTATION_PLAN.md) | Key rotation as built into every node, dormant until a signalled upgrade: the switch, the inventory of who-may-act checks, and the questions to settle before activation. Not available on any network until then. |
+| [Key rotation plan](https://github.com/xcr-org/.github/blob/main/docs/KEY_ROTATION_PLAN.md) | Key rotation active from Mainnet genesis (`KeyRotationRules::DEPLOYMENT`): durable FORS escape keys, `ReplaceEscapeKey`, stateless `SLH-DSA-256s` guardians, and the complete handler authorization inventory. |
 | [Release and operations](https://github.com/xcr-org/.github/blob/main/docs/RELEASE_AND_OPERATIONS.md) | Multi-repository release DAG, update tiers, CI invariants, `admin.cookie` IPC, and rapid-response security runbook |
 | [Naming migration](https://github.com/xcr-org/.github/blob/main/docs/NAMING_MIGRATION.md) | Canonical repository, crate, module and Rust identifier naming architecture across the 14-repository ecosystem |
 | [Key ceremony](https://github.com/xcr-org/.github/blob/main/docs/KEY_CEREMONY.md) | Step-by-step script and checklist for making the 3-of-5 release keys offline, and pinning them afterwards |

@@ -63,9 +63,31 @@ use xcr_wal_store::WalRecord;
 pub use xcr_state_transition::bundles::{
     atomic_bundle_nullifier, decode_atomic_bundle_payload, encode_atomic_bundle_payload,
 };
-pub use xcr_state_transition::orders::encode_batch_auction_order;
+pub use xcr_state_transition::orders::{
+    SignedBatchAuctionOrder, batch_auction_order_digest, encode_batch_auction_order,
+};
 
-mod handles;
+pub use xcr_state_transition::handle_sweep::HANDLE_SWEEP_EVERY_EPOCHS;
+
+/// Frees the handles of abandoned wallets ([`PersistentLedger::abandoned_handles`]) at the seal
+/// that moves the network to `next_epoch`, at the seal's own time. Called by every node applying
+/// the seal, so all free the same handles; it does nothing before the rule table turns handle
+/// expiry on. Returns the names freed.
+pub fn release_abandoned_handles_at_epoch(
+    rules: &ProtocolRules,
+    ledger: &mut PersistentLedger,
+    next_epoch: u64,
+    seal_time_unix: u64,
+) -> io::Result<Vec<String>> {
+    let sweep = xcr_state_transition::handle_sweep::build_abandoned_handle_release_records(
+        rules,
+        ledger,
+        next_epoch,
+        seal_time_unix,
+    );
+    ledger.append_batch(sweep.records)?;
+    Ok(sweep.freed_names)
+}
 
 #[cfg(test)]
 use std::collections::BTreeMap;
@@ -76,10 +98,9 @@ use xcr_contracts::{
 #[cfg(test)]
 use xcr_primitives::{Address, MIN_BASE_FEE_BITS};
 
-pub use handles::{HANDLE_SWEEP_EVERY_EPOCHS, release_abandoned_handles_at_epoch};
-
-/// [`execute_exchange_rpc_with_rules`] under the local devnet's genesis rules, for tests.
+/// [`execute_exchange_rpc_at`] under the local devnet's genesis rules, for tests.
 #[cfg(test)]
+#[allow(deprecated)]
 pub fn execute_exchange_rpc(
     req: &NodeRpcRequest,
     ledger: &mut PersistentLedger,
@@ -94,6 +115,10 @@ pub fn execute_exchange_rpc(
     )
 }
 
+#[deprecated(
+    since = "0.5.8",
+    note = "reads wall-clock SystemTime::now(); pass deterministic seal time via execute_exchange_rpc_at(..., now_unix) instead (BI-M05)"
+)]
 pub fn execute_exchange_rpc_with_rules(
     chain: &ChainDomain,
     req: &NodeRpcRequest,
@@ -174,7 +199,7 @@ pub fn execute_atomic_op_bundle(
                 ledger,
                 &ctx,
             );
-            crate::contracts::write_outcome(ledger, unsettled_fee_bits, outcome)
+            crate::contracts::commit_outcome_into_wal(ledger, unsettled_fee_bits, outcome)
         })?;
     crate::refresh_receipt_state_root(&mut resp, mutated, ledger);
     Ok((resp, mutated))
@@ -198,7 +223,39 @@ pub fn execute_batch_auction_clear(
             let outcome = xcr_state_transition::orders::execute_batch_auction_clear(
                 asset_id, auction_id, orders, ledger, &ctx,
             );
-            crate::contracts::write_outcome(ledger, unsettled_fee_bits, outcome)
+            crate::contracts::commit_outcome_into_wal(ledger, unsettled_fee_bits, outcome)
+        })?;
+    crate::refresh_receipt_state_root(&mut resp, mutated, ledger);
+    Ok((resp, mutated))
+}
+
+/// Deterministically verifies cryptographically signed orders and settles a uniform-price epoch
+/// batch auction (`RB1-CRIT-01`, `A3-HIGH-11`) under release-enforced bit-for-bit monetary
+/// conservation, delegating 100% of signature/owner/fee verification and clearing to
+/// [`xcr_state_transition::orders::execute_signed_batch_auction_clear`].
+#[allow(clippy::too_many_arguments)]
+pub fn execute_signed_batch_auction_clear(
+    chain: &ChainDomain,
+    asset_id: &Hash32,
+    auction_id: Hash32,
+    signed_orders: &[SignedBatchAuctionOrder],
+    ledger: &mut PersistentLedger,
+    unsettled_fee_bits: &mut i128,
+    rules: &ProtocolRules,
+    now_unix: u64,
+) -> io::Result<(NodeRpcResponse, bool)> {
+    let (mut resp, mutated) =
+        crate::conserving(ledger, unsettled_fee_bits, |ledger, unsettled_fee_bits| {
+            let ctx = xcr_state_transition::Ctx::new(rules, now_unix);
+            let outcome = xcr_state_transition::orders::execute_signed_batch_auction_clear(
+                chain,
+                asset_id,
+                auction_id,
+                signed_orders,
+                ledger,
+                &ctx,
+            );
+            crate::contracts::commit_outcome_into_wal(ledger, unsettled_fee_bits, outcome)
         })?;
     crate::refresh_receipt_state_root(&mut resp, mutated, ledger);
     Ok((resp, mutated))
@@ -230,7 +287,7 @@ pub fn execute_commit_reveal_batch_auction(
                 ledger,
                 &ctx,
             );
-            crate::contracts::write_outcome(ledger, unsettled_fee_bits, outcome)
+            crate::contracts::commit_outcome_into_wal(ledger, unsettled_fee_bits, outcome)
         })?;
     crate::refresh_receipt_state_root(&mut resp, mutated, ledger);
     Ok((resp, mutated))

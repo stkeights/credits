@@ -219,8 +219,10 @@ fn pay(o: &Opts) -> Result<(), String> {
     let set_path = o.clean_set()?;
     let set =
         fs::read(set_path).map_err(|e| format!("couldn't read {}: {e}", set_path.display()))?;
+    let wallet = o.wallet()?;
+    crate::session::enforce_mainnet_current_seed(&wallet)?;
     let payment = cli_pool_pay_innocent(
-        &o.wallet()?,
+        &wallet,
         &o.to,
         amount,
         &o.memo,
@@ -247,7 +249,9 @@ fn accept(o: &Opts) -> Result<(), String> {
     if roots.is_empty() {
         return Err("name the clean sets you accept: --clean-set SET or --clean-root HEX".into());
     }
-    let notes = cli_pool_accept_innocent(&o.wallet()?, &o.payment()?, &roots, o.node())
+    let wallet = o.wallet()?;
+    crate::session::enforce_mainnet_current_seed(&wallet)?;
+    let notes = cli_pool_accept_innocent(&wallet, &o.payment()?, &roots, o.node())
         .map_err(|e| e.to_string())?;
     let total: u128 = notes.iter().map(|n| u128::from(n.value)).sum();
     println!(

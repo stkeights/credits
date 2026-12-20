@@ -98,7 +98,7 @@ pub fn sign_restricted_key_use_with_fee(
     target_id: &Hash32,
     vote_choice_or_side: u8,
     units: u64,
-    price_bits: u64,
+    price_bits: u128,
     fee: Amount,
     salt: [u8; 16],
 ) -> (PublicKey, Hash32, Vec<u8>) {
@@ -111,7 +111,7 @@ pub fn sign_restricted_key_use_with_fee(
         target_id,
         vote_choice_or_side,
         units,
-        u128::from(price_bits),
+        price_bits,
         &salt,
     );
     let sign_msg = restricted_key_signing_digest(chain, &tx_id, fee);
@@ -129,7 +129,7 @@ pub fn sign_restricted_key_use(
     target_id: &Hash32,
     vote_choice_or_side: u8,
     units: u64,
-    price_bits: u64,
+    price_bits: u128,
     salt: [u8; 16],
 ) -> (PublicKey, Hash32, Vec<u8>) {
     let default_fee = if role == KEY_ROLE_POLL_ONLY {

@@ -154,7 +154,8 @@ impl ScratchDir {
             SOAK_RUNS.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create chaos soak scratch directory");
+        xcr_secrets::create_owner_only_dir(&path)
+            .expect("create owner-only chaos soak scratch directory");
         Self { path }
     }
 
@@ -625,15 +626,16 @@ fn rehearse_canary_self_check_and_shadow_replay(
     }
 }
 
-/// Three devnet nodes stay locked at Epoch 0 until the rehearsal header chain is on disk, then
-/// they unlock from that chain and seal.
+/// Three devnet nodes stay locked at Epoch 0 until the rehearsal header chain is submitted over
+/// the authenticated loopback `UnlockGenesisWithHeaders` admin RPC (`17 H-10`), then unlock live
+/// (gossiping `AnnounceGenesisProof` across peers) and seal together.
 fn rehearse_bitcoin_genesis_standby(epoch_ms: u64, timeout: Duration) {
     let mut cfg = Config::new("genesis-standby", 3);
     cfg.founders = 3;
     cfg.min_quorum_peers = 3;
     cfg.epoch_ms = epoch_ms;
     cfg.rehearse_genesis_standby = true;
-    let mut net = Testnet::start(cfg);
+    let net = Testnet::start(cfg);
     let all = net.all();
     thread::sleep(Duration::from_millis(epoch_ms.saturating_mul(3).max(2_000)));
     for &i in &all {
@@ -654,11 +656,16 @@ fn rehearse_bitcoin_genesis_standby(epoch_ms: u64, timeout: Duration) {
             net.log(i)
         );
     }
-    let bytes = xcr_consensus::VerifiableGenesisBeacon::devnet_rehearsal_genesis_proof().to_bytes();
-    for &i in &all {
-        fs::write(net.data_dir(i).join("genesis_headers.bin"), &bytes)
-            .expect("write rehearsal genesis headers");
-        net.restart(i);
+    let proof = xcr_consensus::VerifiableGenesisBeacon::devnet_rehearsal_genesis_proof();
+    // Submit the Bitcoin header chain through the real `UnlockGenesisWithHeaders` admin RPC
+    // authenticated by node 0's loopback `admin.cookie`; node 0 verifies it live and gossips
+    // `AnnounceGenesisProof` to peers 1 and 2 with zero manual disk writes or restarts (`17 H-10`).
+    xcr_sdk::set_explicit_admin_cookie_path(Some(net.data_dir(0).join("admin.cookie")));
+    let rpc_res = xcr_wallet::vault::unlock_genesis_with_headers(proof.headers, net.addr(0));
+    xcr_sdk::set_explicit_admin_cookie_path(None);
+    match rpc_res.expect("UnlockGenesisWithHeaders admin RPC must succeed") {
+        NodeRpcResponse::GenesisUnlocked { unlocked: true, .. } => {}
+        other => panic!("expected GenesisUnlocked {{ unlocked: true }}, got {other:?}"),
     }
     net.wait_for_epoch(&all, 1, timeout);
     let agreed = net.wait_for_agreement(&all, timeout);
@@ -671,12 +678,17 @@ fn rehearse_bitcoin_genesis_standby(epoch_ms: u64, timeout: Duration) {
         "epoch 0 seal should pay the rehearsal miners"
     );
     for &i in &all {
+        let log = net.log(i);
         assert!(
-            net.log(i).contains(
-                "devnet rehearsal Epoch 0 unlocked from the rehearsal Bitcoin header chain"
-            ),
-            "node {i} did not log the rehearsal unlock:\n{}",
-            net.log(i)
+            log.contains("[GENESIS] Mainnet Epoch 0 unlocked:")
+                || log.contains(
+                    "devnet rehearsal Epoch 0 unlocked from the rehearsal Bitcoin header chain"
+                ),
+            "node {i} did not log the rehearsal unlock:\n{log}"
+        );
+        assert!(
+            net.data_dir(i).join("genesis_headers.bin").is_file(),
+            "node {i} must durably persist verified genesis_headers.bin after RPC/gossip unlock"
         );
     }
 }
@@ -708,34 +720,181 @@ fn assert_checkpoint_handover_pruned(net: &Testnet, nodes: &[usize], timeout: Du
     }
 }
 
-/// Swaps a scratch executable, counts two failed boots, and checks the previous bytes return.
+/// Mints a real 5-gate [`xcr_node::self_update::MaySwapBinary`] capability token via
+/// [`xcr_node::self_update::authorize_binary_swap`], installs it atomically via
+/// [`xcr_node::self_update::install_authorized_executable`], counts two failed boots to trigger
+/// rollback, verifies previous bytes return, AND confirms `releases/rolled_back.txt` permanently
+/// blocks re-installation of the rolled-back build (`17 H-10`, `SC-CRIT-01`, `SC-CRIT-02`).
 fn rehearse_staged_binary_swap_and_rollback(scratch: &ScratchDir) {
+    use xcr_consensus::{NetworkProfile, RuleSchedule};
+    use xcr_node::self_update::{
+        AutoUpdateMode, EPOCH_SECS, NodeSwarmUpdater, NoticePeriodAndRolloutGate,
+        ShadowReplayEvidence, SwapAuthorizationError, SwarmChunkAssembler, TrialConductGate,
+        authorize_binary_swap, constitution::node_money_report, install_authorized_executable,
+        rollback_unhealthy_boot,
+    };
+    use xcr_primitives::{Address, EpochId, Hash32};
+    use xcr_release::{
+        BinaryChunkTree, NODE_RELEASE_CHUNK_BYTES, NodeBinaryArtifact, NodeReleaseManifest,
+        PlatformTarget, ReleaseAuthority, ReleaseAuthorityPhase, ReleaseHandoverRules,
+        ReleaseInstallContext, ReleaseSignalTally, SealedComputeWindow,
+    };
+    use xcr_wire_protocol::update_abi::{
+        MIN_SHADOW_SEALS, ShadowCheckpointLine, format_self_check_ok, format_shadow_alive,
+        format_shadow_checkpoint,
+    };
+
+    let target = PlatformTarget::current().expect("current platform target must be supported");
     let dir = scratch.path().join("canary-swap");
     fs::create_dir_all(&dir).expect("create canary swap directory");
     let exe = dir.join("node.exe");
     let previous = b"PREVIOUS-NODE-BYTES".to_vec();
     fs::write(&exe, &previous).expect("write previous executable bytes");
-    xcr_node::self_update::install_staged_executable(&exe, b"CANDIDATE-NODE-BYTES", &dir, 9_001)
-        .expect("stage candidate executable");
+
+    let rel_seed = [0x67u8; 32];
+    let authority = ReleaseAuthority::single_signer(&rel_seed);
+    let rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+    let proto_ver = rules.max_known_version();
+    let build = xcr_primitives::BUILD_NUMBER.saturating_add(9_001);
+    let candidate_bytes = vec![0xC4u8; NODE_RELEASE_CHUNK_BYTES + 2_048];
+    let art = NodeBinaryArtifact::from_binary(target, &candidate_bytes, None)
+        .expect("build release artifact");
+    let tree = BinaryChunkTree::build(&candidate_bytes).expect("build chunk Merkle tree");
+    let (manifest, _) = NodeReleaseManifest::sign(
+        &rel_seed,
+        format!("0.9.{build}.0"),
+        build,
+        proto_ver,
+        1,
+        Some(120),
+        10,
+        "chaos soak 5-gate MaySwapBinary rehearsal",
+        vec![art],
+    )
+    .expect("sign test NodeReleaseManifest");
+
+    let mut assembler = SwarmChunkAssembler::from_node_manifest(&manifest, &authority, target)
+        .expect("init SwarmChunkAssembler");
+    for idx in 0..tree.total_chunks() {
+        let start = idx as usize * NODE_RELEASE_CHUNK_BYTES;
+        let end = ((idx as usize + 1) * NODE_RELEASE_CHUNK_BYTES).min(candidate_bytes.len());
+        let proof = tree.prove(idx).expect("chunk proof");
+        assembler
+            .ingest_chunk(idx, candidate_bytes[start..end].to_vec(), &proof)
+            .expect("ingest verified chunk");
+    }
+    assert!(assembler.is_complete());
+
+    let self_check_stdout = format_self_check_ok(&manifest.version, build);
+    let challenge = Hash32([0x33; 32]);
+    let constitution_lines = node_money_report(&challenge);
+    let mut expected_checkpoints = Vec::with_capacity(MIN_SHADOW_SEALS as usize);
+    let mut observed_shadow_lines = vec![format_shadow_alive(1)];
+    for i in 0..MIN_SHADOW_SEALS {
+        let cp = ShadowCheckpointLine {
+            epoch: 11 + i,
+            state_root: Hash32([i as u8; 32]),
+            circulating_bits: 1_000_000 + u128::from(i),
+            burned_bits: 100,
+            pool_bits: 50_000,
+            pockets_bits: 900_000,
+            stealth_bits: 50_000,
+            archived_bits: 0,
+        };
+        observed_shadow_lines.push(format_shadow_checkpoint(&cp));
+        expected_checkpoints.push(cp);
+    }
+    let conduct = TrialConductGate::default();
+    let shadow_evidence = ShadowReplayEvidence {
+        constitution_challenge: challenge,
+        own_constitution_report_lines: &constitution_lines,
+        constitution_report_lines: &constitution_lines,
+        expected_checkpoints: &expected_checkpoints,
+        observed_shadow_lines: &observed_shadow_lines,
+        trial_conduct: &conduct,
+    };
+
+    let compute_window = SealedComputeWindow::new(ReleaseHandoverRules::PHASE2.window_epochs);
+    let signals = ReleaseSignalTally::default();
+    let local_address = Address([0x55; 32]);
+    let unlock_epoch = 100u64;
+    let install_ctx = ReleaseInstallContext {
+        network: NetworkProfile::LocalDevnet,
+        current_epoch: EpochId(unlock_epoch),
+        authority: &authority,
+        phase: ReleaseAuthorityPhase::Keyholders,
+        handover_rules: ReleaseHandoverRules::PHASE2,
+        compute_window: &compute_window,
+        signals: &signals,
+        backed_since_epoch: None,
+        current_rules: &rules,
+        candidate_rules: None,
+        candidate_rule_entries: None,
+        last_authority_activity_epoch: Some(EpochId(10)),
+        compact_compute_window: None,
+    };
+    let announced_epoch = 10u64;
+    let rollout_gate = NoticePeriodAndRolloutGate::for_manifest_at_epoch(
+        announced_epoch.saturating_mul(EPOCH_SECS),
+        announced_epoch,
+        MIN_SHADOW_SEALS.saturating_mul(EPOCH_SECS),
+        &manifest,
+    );
+    let token = authorize_binary_swap(
+        &manifest,
+        &install_ctx,
+        &rollout_gate,
+        &local_address,
+        unlock_epoch.saturating_mul(EPOCH_SECS),
+        target,
+        &assembler,
+        &self_check_stdout,
+        &shadow_evidence,
+    )
+    .expect("5-gate authorize_binary_swap must mint MaySwapBinary token");
+
+    install_authorized_executable(&token, &exe, &dir)
+        .expect("install authorized executable via MaySwapBinary");
     assert_eq!(
         fs::read(&exe).expect("read staged executable"),
-        b"CANDIDATE-NODE-BYTES"
+        candidate_bytes
     );
-    assert!(
-        !xcr_node::self_update::rollback_unhealthy_boot(&dir, &exe)
-            .expect("count the first failed boot")
-    );
-    assert!(
-        !xcr_node::self_update::rollback_unhealthy_boot(&dir, &exe)
-            .expect("count the second failed boot")
-    );
-    assert!(
-        xcr_node::self_update::rollback_unhealthy_boot(&dir, &exe)
-            .expect("roll back after two failed boots")
-    );
+    assert!(!rollback_unhealthy_boot(&dir, &exe).expect("count the first failed boot"));
+    assert!(!rollback_unhealthy_boot(&dir, &exe).expect("count the second failed boot"));
+    assert!(rollback_unhealthy_boot(&dir, &exe).expect("roll back after two failed boots"));
     assert_eq!(
         fs::read(&exe).expect("read rolled-back executable"),
         previous
+    );
+
+    // Durable rollback quarantine (`releases/rolled_back.txt`) MUST persist and block re-install!
+    let rolled_back_file = dir.join("releases").join("rolled_back.txt");
+    let rolled_back_text =
+        fs::read_to_string(&rolled_back_file).expect("releases/rolled_back.txt must be written");
+    assert!(
+        rolled_back_text
+            .lines()
+            .any(|l| l.trim() == build.to_string()),
+        "rolled_back.txt must record rolled-back build {build}: {rolled_back_text:?}"
+    );
+    let mut updater = NodeSwarmUpdater::open(
+        dir.clone(),
+        local_address,
+        AutoUpdateMode::Canary,
+        authority,
+    )
+    .with_network(NetworkProfile::LocalDevnet);
+    assert!(
+        updater.rolled_back_builds().contains(&build),
+        "reopened NodeSwarmUpdater must load rolled-back build {build} from releases/rolled_back.txt"
+    );
+    let _ = updater.ingest_manifest(&manifest.to_manifest_text(), unlock_epoch);
+    assert!(
+        matches!(
+            updater.authorize_swap(build, unlock_epoch, &rules),
+            Err(SwapAuthorizationError::TrialConductNotHealthy(_))
+        ),
+        "rolled-back build {build} must be permanently refused by authorize_swap"
     );
 }
 
@@ -1142,5 +1301,177 @@ fn assert_cluster_supply_conservation(
         }
 
         return (after, true);
+    }
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+    use xcr_consensus::{
+        BftDagEngine, DagVertex, MAX_EQUIVOCATION_VERTICES_PER_SLOT, NetworkProfile,
+        QuorumCommittee, QuorumMember,
+    };
+    use xcr_crypto::{
+        Keypair, SignatureScheme, StealthKeypair, StealthOutput,
+        derive_stealth_output_with_memo_key, open_stealth_memo, seal_stealth_memo,
+        verify_stealth_claim,
+    };
+    use xcr_p2p::P2pMessage;
+    use xcr_primitives::{EpochId, Hash32};
+
+    #[test]
+    fn may_swap_binary_rollback_records_quarantine_and_blocks_reinstall() {
+        let scratch = ScratchDir::new("may-swap-rollback");
+        rehearse_staged_binary_swap_and_rollback(&scratch);
+    }
+
+    #[test]
+    fn bft_dag_enforces_max_equivocation_vertices_per_slot_and_preserves_liveness() {
+        let chain = NetworkProfile::LocalDevnet.chain_domain();
+        let epoch = EpochId(3);
+        let mut vals: Vec<Keypair> = (1u8..=4)
+            .map(|s| Keypair::from_seed(SignatureScheme::Ed25519, [s; 32]))
+            .collect();
+        let committee = QuorumCommittee::new(
+            epoch,
+            vals.iter()
+                .map(|kp| QuorumMember {
+                    address: kp.address(),
+                    public_key: kp.public_key(),
+                    weight: 100,
+                    wan_rtt_ms: 40,
+                })
+                .collect(),
+        );
+        let mut dag = BftDagEngine::new(committee, chain);
+
+        // Byzantine validator 0 floods unreferenced equivocating vertices at round 0:
+        // strictly bounded by `MAX_EQUIVOCATION_VERTICES_PER_SLOT` (4).
+        for k in 0..=(MAX_EQUIVOCATION_VERTICES_PER_SLOT + 2) {
+            let vtx = DagVertex::sign(
+                chain,
+                epoch,
+                0,
+                &mut vals[0],
+                vec![],
+                vec![Hash32([k as u8; 32])],
+            )
+            .expect("sign Byzantine equivocation vertex");
+            let accepted = dag.insert_vertex(vtx);
+            assert_eq!(
+                accepted,
+                k < MAX_EQUIVOCATION_VERTICES_PER_SLOT,
+                "unreferenced equivocation #{k} must enforce MAX_EQUIVOCATION_VERTICES_PER_SLOT"
+            );
+        }
+
+        // Honest 3-of-4 quorum (vals[1..4], weight 300 >= 267) still advances rounds 0..=2 and
+        // commits a canonical 3-round anchor cleanly despite Byzantine equivocation spam!
+        let mut r0_honest = Vec::new();
+        for (idx, v) in vals[1..4].iter_mut().enumerate() {
+            let vtx = DagVertex::sign(
+                chain,
+                epoch,
+                0,
+                v,
+                vec![],
+                vec![Hash32([0xA0 + idx as u8; 32])],
+            )
+            .expect("sign honest r0");
+            r0_honest.push(vtx.id);
+            assert!(dag.insert_vertex(vtx));
+        }
+        let anchor_id = r0_honest[0];
+        let mut r1_honest = Vec::new();
+        for v in &mut vals[1..4] {
+            let vtx = DagVertex::sign(chain, epoch, 1, v, r0_honest.clone(), vec![])
+                .expect("sign honest r1");
+            r1_honest.push(vtx.id);
+            assert!(dag.insert_vertex(vtx));
+        }
+        for v in &mut vals[1..4] {
+            let vtx = DagVertex::sign(chain, epoch, 2, v, r1_honest.clone(), vec![])
+                .expect("sign honest r2");
+            assert!(dag.insert_vertex(vtx));
+        }
+        assert!(
+            dag.is_committed_3round(&anchor_id),
+            "honest 3-round anchor must commit despite Byzantine slot equivocation flood"
+        );
+    }
+
+    #[test]
+    fn multi_node_stealth_v3_gossip_output_receive_verifies_janus_and_decrypts() {
+        let chain = NetworkProfile::LocalDevnet.chain_domain();
+        let recipient_kp = StealthKeypair::from_seed(&[0x4Cu8; 32]);
+        let recipient_meta = recipient_kp.meta_address();
+        let recipient_account =
+            Keypair::from_seed(SignatureScheme::Ed25519, [0x4Du8; 32]).address();
+
+        // Node A derives V3 PQ stealth output + sealed memo and gossips `GossipStealthOutputV3`.
+        let (out, _tweak, memo_key) =
+            derive_stealth_output_with_memo_key(&recipient_meta, &[0x9Eu8; 32])
+                .expect("derive V3 stealth output");
+        let memo_encrypted = seal_stealth_memo(&memo_key, "invoice-v3-cross-node");
+        let gossip = P2pMessage::GossipStealthOutputV3 {
+            one_time_address: out.one_time_address,
+            kem_ciphertext: out.kem_ciphertext.clone(),
+            ephemeral_x25519: out.ephemeral_pub,
+            view_tag: out.view_tag,
+            memo_encrypted: memo_encrypted.clone(),
+            janus_tag: out.janus_tag,
+            out_ciphertext: out.out_ciphertext.clone(),
+            epoch: EpochId(5),
+        };
+        let wire = gossip.try_encode().expect("encode GossipStealthOutputV3");
+        let decoded = P2pMessage::decode(&wire).expect("decode GossipStealthOutputV3");
+        let P2pMessage::GossipStealthOutputV3 {
+            one_time_address,
+            kem_ciphertext,
+            ephemeral_x25519,
+            view_tag,
+            memo_encrypted: rx_memo,
+            janus_tag,
+            out_ciphertext,
+            epoch,
+        } = decoded
+        else {
+            panic!("expected GossipStealthOutputV3");
+        };
+        assert_eq!(epoch, EpochId(5));
+
+        // Node B reconstructs `StealthOutput` including full `janus_tag` & `out_ciphertext`:
+        // scanning verifies the Janus tag, recovers tweak + memo, and produces a valid claim!
+        let rx_out = StealthOutput {
+            one_time_address,
+            ephemeral_pub: ephemeral_x25519,
+            kem_ciphertext,
+            view_tag,
+            janus_tag,
+            out_ciphertext,
+        };
+        let (rx_tweak, rx_memo_key) = recipient_kp
+            .scan_and_open_with_memo_key(&rx_out)
+            .expect("recipient on Node B must scan and verify GossipStealthOutputV3");
+        assert_eq!(
+            open_stealth_memo(&rx_memo_key, &rx_memo).as_deref(),
+            Some("invoice-v3-cross-node")
+        );
+        let claim =
+            recipient_kp.sign_claim(&chain, &one_time_address, &recipient_account, &rx_tweak);
+        assert!(verify_stealth_claim(
+            &chain,
+            &one_time_address,
+            &recipient_account,
+            &claim
+        ));
+
+        // A tampered Janus tag MUST be rejected cleanly on Node B!
+        let mut forged = rx_out;
+        forged.janus_tag[0] ^= 0x01;
+        assert!(
+            recipient_kp.scan_and_open_with_memo_key(&forged).is_none(),
+            "tampered Janus tag in GossipStealthOutputV3 must fail scan"
+        );
     }
 }

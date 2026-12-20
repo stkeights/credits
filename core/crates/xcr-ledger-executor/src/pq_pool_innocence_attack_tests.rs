@@ -62,7 +62,7 @@ const FEE: u64 = 10;
 
 fn pool_rules() -> xcr_consensus::ProtocolRules {
     xcr_consensus::ProtocolRules {
-        min_base_fee_bits: u128::from(FEE),
+        min_base_fee_bits: 0,
         ..crate::test_genesis_rules()
     }
 }
@@ -282,7 +282,8 @@ fn prove(w: &World, tx: &PoolTx, inputs: &[SpendInput], set: &CleanSet, seed: u8
 }
 
 /// What a publisher does to carry a payment forward: check the proofs against its own roots,
-/// have the node accept this very payment, then add the outputs at their pool positions.
+/// have the node accept this very payment, then add the outputs at their pool positions bound
+/// to the finalized anchor and settled `tx_id`.
 fn admit(
     w: &mut World,
     set: &mut CleanSet,
@@ -293,8 +294,9 @@ fn admit(
     if !w.submit(tx) {
         return Err("the network did not accept this payment".into());
     }
+    let settled_tx_id = tx.tx_id(&w.chain);
     let pool = w.pool();
-    set.carry_forward(&w.chain, tx, poi, tx.era, &pool)
+    set.carry_forward(&w.chain, tx, poi, &tx.root, &settled_tx_id, tx.era, &pool)
         .map_err(|e| e.to_string())
 }
 
@@ -528,9 +530,40 @@ fn a_publisher_refuses_foreign_partial_replayed_and_duplicated_proofs() {
     let (tx, inputs) = w.pay(&[&a], &[(&bob, 980, 0x64)]);
     let foreign = prove(&w, &tx, &inputs, &other, 4);
     assert!(admit(&mut w, &mut set, &tx, &foreign).is_err());
+    let tx_id = tx.tx_id(&w.chain);
     assert_eq!(
-        set.carry_forward(&w.chain, &tx, &foreign, tx.era, &w.pool()),
+        set.carry_forward(&w.chain, &tx, &foreign, &tx.root, &tx_id, tx.era, &w.pool()),
         Err(CarryError::Innocence(InnocenceError::RootNotAccepted))
+    );
+
+    // Mismatched settled_tx_id or expected_anchor MUST be rejected even with a valid proof.
+    let honest_poi = prove(&w, &tx, &inputs, &set, 40);
+    let wrong_tx_id = xcr_primitives::Hash32::from_bytes([0xEE; 32]);
+    assert_eq!(
+        set.carry_forward(
+            &w.chain,
+            &tx,
+            &honest_poi,
+            &tx.root,
+            &wrong_tx_id,
+            tx.era,
+            &w.pool()
+        ),
+        Err(CarryError::UnsettledTransaction)
+    );
+    let wrong_anchor = other.root();
+    assert_ne!(wrong_anchor, tx.root);
+    assert_eq!(
+        set.carry_forward(
+            &w.chain,
+            &tx,
+            &honest_poi,
+            &wrong_anchor,
+            &tx_id,
+            tx.era,
+            &w.pool()
+        ),
+        Err(CarryError::UnknownAnchor)
     );
 
     // A partial proof: the payment spends A and dirty B; only A is proven.
@@ -540,8 +573,17 @@ fn a_publisher_refuses_foreign_partial_replayed_and_duplicated_proofs() {
         proofs: vec![full.proofs[0].clone()],
     };
     assert!(admit(&mut w, &mut set, &mixed, &partial).is_err());
+    let mixed_tx_id = mixed.tx_id(&w.chain);
     assert_eq!(
-        set.carry_forward(&w.chain, &mixed, &partial, mixed.era, &w.pool()),
+        set.carry_forward(
+            &w.chain,
+            &mixed,
+            &partial,
+            &mixed.root,
+            &mixed_tx_id,
+            mixed.era,
+            &w.pool()
+        ),
         Err(CarryError::Innocence(InnocenceError::WrongProofCount))
     );
 
@@ -550,8 +592,17 @@ fn a_publisher_refuses_foreign_partial_replayed_and_duplicated_proofs() {
     let poi1 = prove(&w, &tx1, &inputs1, &set, 6);
     let (tx2, _) = w.pay(&[&a], &[(&alice, 980, 0x67)]);
     assert!(admit(&mut w, &mut set, &tx2, &poi1).is_err());
+    let tx2_id = tx2.tx_id(&w.chain);
     assert_eq!(
-        set.carry_forward(&w.chain, &tx2, &poi1, tx2.era, &w.pool()),
+        set.carry_forward(
+            &w.chain,
+            &tx2,
+            &poi1,
+            &tx2.root,
+            &tx2_id,
+            tx2.era,
+            &w.pool()
+        ),
         Err(CarryError::Innocence(InnocenceError::NotThisTransaction))
     );
     assert_eq!(set.len(), leaves_before);

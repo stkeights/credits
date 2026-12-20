@@ -234,7 +234,13 @@ impl Bolt11Invoice {
 
 /// Builds a canonical Bitcoin `OP_SHA256` `P2WSH` HTLC witness script and SegWit v0 `bc1q...` / `tb1q...`
 /// deposit address (`OP_IF OP_SHA256 <32B H> OP_EQUALVERIFY <33B ClaimPub> OP_CHECKSIG OP_ELSE
-/// <4B Locktime> OP_CHECKLOCKTIMEVERIFY OP_DROP <33B RefundPub> OP_CHECKSIG OP_ENDIF`).
+/// <Minimal CScriptNum Locktime> OP_CHECKLOCKTIMEVERIFY OP_DROP <33B RefundPub> OP_CHECKSIG OP_ENDIF`).
+///
+/// Validates both compressed SEC1 `secp256k1` public keys (`0x02`/`0x03` prefix, `x < p`, and
+/// `x^3 + 7` is a quadratic residue mod `p`) and encodes `refund_locktime` using Bitcoin Core's
+/// canonical `MINIMALDATA` `CScriptNum` push encoding (`OP_0`, `OP_1..=OP_16`, or minimal signed
+/// little-endian push) so both block-height (`< 500_000_000`) and Unix-timestamp locktimes are
+/// spendable under SegWit v0 consensus/standardness rules.
 pub fn build_bitcoin_p2wsh_htlc(
     mainnet: bool,
     hashlock: &Hash32,
@@ -242,11 +248,11 @@ pub fn build_bitcoin_p2wsh_htlc(
     refund_compressed_pubkey33: &[u8; 33],
     refund_unix_locktime: u32,
 ) -> Result<(Vec<u8>, String), &'static str> {
-    if claim_compressed_pubkey33[0] != 0x02 && claim_compressed_pubkey33[0] != 0x03 {
-        return Err("claim pubkey must be a 33-byte SEC1 compressed key (0x02 / 0x03)");
+    if !is_valid_secp256k1_compressed_pubkey(claim_compressed_pubkey33) {
+        return Err("claim pubkey must be a valid 33-byte SEC1 compressed secp256k1 curve point");
     }
-    if refund_compressed_pubkey33[0] != 0x02 && refund_compressed_pubkey33[0] != 0x03 {
-        return Err("refund pubkey must be a 33-byte SEC1 compressed key (0x02 / 0x03)");
+    if !is_valid_secp256k1_compressed_pubkey(refund_compressed_pubkey33) {
+        return Err("refund pubkey must be a valid 33-byte SEC1 compressed secp256k1 curve point");
     }
 
     let mut script = Vec::with_capacity(116);
@@ -259,16 +265,7 @@ pub fn build_bitcoin_p2wsh_htlc(
     script.extend_from_slice(claim_compressed_pubkey33);
     script.push(0xac); // OP_CHECKSIG
     script.push(0x67); // OP_ELSE
-    // Minimal CScriptNum 5-byte unsigned little-endian push for locktime >= 0x80000000 safe encoding:
-    let le = refund_unix_locktime.to_le_bytes();
-    if le[3] & 0x80 != 0 {
-        script.push(0x05);
-        script.extend_from_slice(&le);
-        script.push(0x00);
-    } else {
-        script.push(0x04);
-        script.extend_from_slice(&le);
-    }
+    push_bitcoin_minimal_script_num(&mut script, refund_unix_locktime);
     script.push(0xb1); // OP_CHECKLOCKTIMEVERIFY
     script.push(0x75); // OP_DROP
     script.push(0x21); // PUSH 33 bytes
@@ -284,6 +281,186 @@ pub fn build_bitcoin_p2wsh_htlc(
     let hrp = if mainnet { "bc" } else { "tb" };
     let address = bech32_encode(hrp, &prog_5bit)?;
     Ok((script, address))
+}
+
+/// Pushes a non-negative `u32` onto `script` using Bitcoin `SCRIPT_VERIFY_MINIMALDATA` canonical
+/// `CScriptNum` encoding (`OP_0`, `OP_1..=OP_16`, or minimal signed little-endian push).
+fn push_bitcoin_minimal_script_num(script: &mut Vec<u8>, value: u32) {
+    match value {
+        0 => script.push(0x00),                      // OP_0
+        1..=16 => script.push(0x50 + (value as u8)), // OP_1..=OP_16
+        _ => {
+            let mut buf = [0u8; 5];
+            let mut v = value;
+            let mut len = 0usize;
+            while v > 0 {
+                buf[len] = (v & 0xff) as u8;
+                v >>= 8;
+                len += 1;
+            }
+            // Append sign byte `0x00` only if MSB bit 7 is set, keeping the value positive.
+            if buf[len - 1] & 0x80 != 0 {
+                buf[len] = 0x00;
+                len += 1;
+            }
+            script.push(len as u8);
+            script.extend_from_slice(&buf[..len]);
+        }
+    }
+}
+
+/// Validates that `pk` is a canonical 33-byte SEC1 compressed `secp256k1` public key:
+/// - prefix is `0x02` or `0x03`,
+/// - big-endian `x` satisfies `x < p = 2^256 - 2^32 - 977`, and
+/// - `y^2 ≡ x^3 + 7 (mod p)` admits a non-zero square root (checked via `y = rhs^((p+1)/4) mod p`).
+pub fn is_valid_secp256k1_compressed_pubkey(pk: &[u8; 33]) -> bool {
+    if pk[0] != 0x02 && pk[0] != 0x03 {
+        return false;
+    }
+    let x = secp256k1_from_be_bytes(&pk[1..33]);
+    if secp256k1_ge_p(&x) {
+        return false;
+    }
+    let x2 = secp256k1_mul_mod(&x, &x);
+    let x3 = secp256k1_mul_mod(&x2, &x);
+    let rhs = secp256k1_add_mod(&x3, &[7, 0, 0, 0]);
+    if rhs == [0, 0, 0, 0] {
+        return false;
+    }
+    // `p ≡ 3 (mod 4)`, so `rhs` is a quadratic residue mod `p` iff `(rhs^((p+1)/4))^2 ≡ rhs (mod p)`.
+    const SQRT_EXP: [u64; 4] = [
+        0xFFFF_FFFF_BFFF_FF0C,
+        0xFFFF_FFFF_FFFF_FFFF,
+        0xFFFF_FFFF_FFFF_FFFF,
+        0x3FFF_FFFF_FFFF_FFFF,
+    ];
+    let y = secp256k1_pow_mod(&rhs, &SQRT_EXP);
+    secp256k1_mul_mod(&y, &y) == rhs
+}
+
+const SECP256K1_P: [u64; 4] = [
+    0xFFFF_FFFE_FFFF_FC2F,
+    0xFFFF_FFFF_FFFF_FFFF,
+    0xFFFF_FFFF_FFFF_FFFF,
+    0xFFFF_FFFF_FFFF_FFFF,
+];
+const SECP256K1_C: u128 = 0x1_0000_03D1; // 2^32 + 977 == 2^256 (mod p)
+
+fn secp256k1_from_be_bytes(bytes: &[u8]) -> [u64; 4] {
+    let mut out = [0u64; 4];
+    for (i, limb) in out.iter_mut().enumerate() {
+        let off = (3 - i) * 8;
+        let mut arr = [0u8; 8];
+        arr.copy_from_slice(&bytes[off..off + 8]);
+        *limb = u64::from_be_bytes(arr);
+    }
+    out
+}
+
+fn secp256k1_ge_p(a: &[u64; 4]) -> bool {
+    for i in (0..4).rev() {
+        if a[i] != SECP256K1_P[i] {
+            return a[i] > SECP256K1_P[i];
+        }
+    }
+    true
+}
+
+fn secp256k1_sub_p(a: &[u64; 4]) -> [u64; 4] {
+    let mut out = [0u64; 4];
+    let mut borrow = 0u128;
+    for i in 0..4 {
+        let lhs = u128::from(a[i]);
+        let rhs = u128::from(SECP256K1_P[i]) + borrow;
+        if lhs >= rhs {
+            out[i] = (lhs - rhs) as u64;
+            borrow = 0;
+        } else {
+            out[i] = ((1u128 << 64) + lhs - rhs) as u64;
+            borrow = 1;
+        }
+    }
+    out
+}
+
+fn secp256k1_add_mod(a: &[u64; 4], b: &[u64; 4]) -> [u64; 4] {
+    let mut out = [0u64; 4];
+    let mut carry = 0u128;
+    for i in 0..4 {
+        let acc = u128::from(a[i]) + u128::from(b[i]) + carry;
+        out[i] = acc as u64;
+        carry = acc >> 64;
+    }
+    if carry > 0 {
+        let mut c = carry * SECP256K1_C;
+        for limb in &mut out {
+            let acc = u128::from(*limb) + c;
+            *limb = acc as u64;
+            c = acc >> 64;
+        }
+    }
+    if secp256k1_ge_p(&out) {
+        out = secp256k1_sub_p(&out);
+    }
+    out
+}
+
+fn secp256k1_mul_mod(a: &[u64; 4], b: &[u64; 4]) -> [u64; 4] {
+    let mut t = [0u64; 8];
+    for i in 0..4 {
+        let mut carry = 0u128;
+        for j in 0..4 {
+            let acc = u128::from(t[i + j]) + u128::from(a[i]) * u128::from(b[j]) + carry;
+            t[i + j] = acc as u64;
+            carry = acc >> 64;
+        }
+        t[i + 4] = carry as u64;
+    }
+    // Fold upper 256 bits via `2^256 ≡ 2^32 + 977 (mod p)`.
+    let mut r = [0u64; 5];
+    let mut carry = 0u128;
+    for i in 0..4 {
+        let acc = u128::from(t[i]) + u128::from(t[i + 4]) * SECP256K1_C + carry;
+        r[i] = acc as u64;
+        carry = acc >> 64;
+    }
+    r[4] = carry as u64;
+
+    let mut out = [0u64; 4];
+    let mut acc = u128::from(r[0]) + u128::from(r[4]) * SECP256K1_C;
+    out[0] = acc as u64;
+    let mut c = acc >> 64;
+    for i in 1..4 {
+        acc = u128::from(r[i]) + c;
+        out[i] = acc as u64;
+        c = acc >> 64;
+    }
+    if c > 0 {
+        let mut c2 = c * SECP256K1_C;
+        for limb in &mut out {
+            let sum = u128::from(*limb) + c2;
+            *limb = sum as u64;
+            c2 = sum >> 64;
+        }
+    }
+    if secp256k1_ge_p(&out) {
+        out = secp256k1_sub_p(&out);
+    }
+    out
+}
+
+fn secp256k1_pow_mod(base: &[u64; 4], exp: &[u64; 4]) -> [u64; 4] {
+    let mut acc = [1u64, 0, 0, 0];
+    for limb_idx in (0..4).rev() {
+        let word = exp[limb_idx];
+        for bit in (0..64).rev() {
+            acc = secp256k1_mul_mod(&acc, &acc);
+            if ((word >> bit) & 1) != 0 {
+                acc = secp256k1_mul_mod(&acc, base);
+            }
+        }
+    }
+    acc
 }
 
 fn push_tagged_field(out: &mut Vec<u8>, tag: u8, payload_5bit: &[u8]) -> Result<(), &'static str> {
@@ -474,13 +651,107 @@ mod tests {
         assert!(decoded.verify_preimage(&preimage));
         assert!(!decoded.verify_preimage(&[0x99; 32]));
 
-        let mut pk1 = [0x11u8; 33];
-        pk1[0] = 0x02;
-        let mut pk2 = [0x22u8; 33];
-        pk2[0] = 0x03;
+        // Valid secp256k1 generator G (compressed 0x02) and 2*G (compressed 0x02 / 0x03).
+        let pk1: [u8; 33] = [
+            0x02, 0x79, 0xBE, 0x66, 0x7E, 0xF9, 0xDC, 0xBB, 0xAC, 0x55, 0xA0, 0x62, 0x95, 0xCE,
+            0x87, 0x0B, 0x07, 0x02, 0x9B, 0xFC, 0xDB, 0x2D, 0xCE, 0x28, 0xD9, 0x59, 0xF2, 0x81,
+            0x5B, 0x16, 0xF8, 0x17, 0x98,
+        ];
+        let pk2: [u8; 33] = [
+            0x03, 0xC6, 0x04, 0x7F, 0x94, 0x41, 0xED, 0x7D, 0x6D, 0x30, 0x45, 0x40, 0x6E, 0x95,
+            0xC0, 0x7C, 0xD8, 0x5C, 0x77, 0x8E, 0x4B, 0x8C, 0xEF, 0x3C, 0xA7, 0xAB, 0xAC, 0x09,
+            0xB9, 0x5C, 0x70, 0x9E, 0xE5,
+        ];
         let (script, btc_addr) =
             build_bitcoin_p2wsh_htlc(true, &hashlock, &pk1, &pk2, 1_795_900_000).unwrap();
         assert!(btc_addr.starts_with("bc1q"));
         assert!(script.len() >= 110);
+    }
+
+    #[test]
+    fn htlc_locktime_obeys_bitcoin_minimaldata_and_validates_secp256k1_keys() {
+        let (_, hashlock) = generate_htlc_secret(&[0x55; 32]);
+        let g: [u8; 33] = [
+            0x02, 0x79, 0xBE, 0x66, 0x7E, 0xF9, 0xDC, 0xBB, 0xAC, 0x55, 0xA0, 0x62, 0x95, 0xCE,
+            0x87, 0x0B, 0x07, 0x02, 0x9B, 0xFC, 0xDB, 0x2D, 0xCE, 0x28, 0xD9, 0x59, 0xF2, 0x81,
+            0x5B, 0x16, 0xF8, 0x17, 0x98,
+        ];
+        let g2: [u8; 33] = [
+            0x02, 0xC6, 0x04, 0x7F, 0x94, 0x41, 0xED, 0x7D, 0x6D, 0x30, 0x45, 0x40, 0x6E, 0x95,
+            0xC0, 0x7C, 0xD8, 0x5C, 0x77, 0x8E, 0x4B, 0x8C, 0xEF, 0x3C, 0xA7, 0xAB, 0xAC, 0x09,
+            0xB9, 0x5C, 0x70, 0x9E, 0xE5,
+        ];
+
+        // Extract the exact locktime bytes placed between `OP_ELSE` (index 71) and `OP_CLTV` (0xb1).
+        let locktime_slice = |lt: u32| -> Vec<u8> {
+            let (script, _) = build_bitcoin_p2wsh_htlc(false, &hashlock, &g, &g2, lt).unwrap();
+            assert_eq!(script[71], 0x67); // OP_ELSE
+            let cltv_pos = script.len() - 38;
+            assert_eq!(script[cltv_pos], 0xb1); // OP_CHECKLOCKTIMEVERIFY
+            script[72..cltv_pos].to_vec()
+        };
+
+        // Block heights and edge values must use minimal CScriptNum pushes (`SCRIPT_VERIFY_MINIMALDATA`).
+        assert_eq!(locktime_slice(0), vec![0x00]); // OP_0
+        assert_eq!(locktime_slice(1), vec![0x51]); // OP_1
+        assert_eq!(locktime_slice(16), vec![0x60]); // OP_16
+        assert_eq!(locktime_slice(17), vec![0x01, 0x11]);
+        assert_eq!(locktime_slice(127), vec![0x01, 0x7f]);
+        assert_eq!(locktime_slice(128), vec![0x02, 0x80, 0x00]);
+        assert_eq!(locktime_slice(32_767), vec![0x02, 0xff, 0x7f]);
+        assert_eq!(locktime_slice(32_768), vec![0x03, 0x00, 0x80, 0x00]);
+        // Typical Bitcoin block height 850,000 (0x0cf850): MUST be 3 bytes, never padded to 4!
+        assert_eq!(locktime_slice(850_000), vec![0x03, 0x50, 0xf8, 0x0c]);
+        // Block height 0x0080_0000 (8,388,608): MSB bit 7 set -> 4 bytes with sign byte 0x00.
+        assert_eq!(
+            locktime_slice(0x0080_0000),
+            vec![0x04, 0x00, 0x00, 0x80, 0x00]
+        );
+        // Unix timestamps >= 500,000,000 and >= 0x8000_0000.
+        assert_eq!(
+            locktime_slice(500_000_000),
+            vec![0x04, 0x00, 0x65, 0xcd, 0x1d]
+        );
+        assert_eq!(
+            locktime_slice(0x8000_0000),
+            vec![0x05, 0x00, 0x00, 0x00, 0x80, 0x00]
+        );
+        assert_eq!(
+            locktime_slice(u32::MAX),
+            vec![0x05, 0xff, 0xff, 0xff, 0xff, 0x00]
+        );
+
+        // Valid keys pass.
+        assert!(is_valid_secp256k1_compressed_pubkey(&g));
+        assert!(is_valid_secp256k1_compressed_pubkey(&g2));
+
+        // Bad prefix (0x04 uncompressed).
+        let mut bad_prefix = g;
+        bad_prefix[0] = 0x04;
+        assert!(build_bitcoin_p2wsh_htlc(true, &hashlock, &bad_prefix, &g2, 850_000).is_err());
+
+        // x == 0 (7 is not a quadratic residue mod p on secp256k1).
+        let mut zero_x = [0u8; 33];
+        zero_x[0] = 0x02;
+        assert!(!is_valid_secp256k1_compressed_pubkey(&zero_x));
+        assert!(build_bitcoin_p2wsh_htlc(true, &hashlock, &zero_x, &g2, 850_000).is_err());
+
+        // x == p and x > p are rejected.
+        let mut eq_p = [0xffu8; 33];
+        eq_p[0] = 0x02;
+        eq_p[28] = 0xfe;
+        eq_p[31] = 0xfc;
+        eq_p[32] = 0x2f;
+        assert!(!is_valid_secp256k1_compressed_pubkey(&eq_p));
+        let mut gt_p = [0xffu8; 33];
+        gt_p[0] = 0x03;
+        assert!(!is_valid_secp256k1_compressed_pubkey(&gt_p));
+
+        // Off-curve x < p (x = 5 -> 5^3 + 7 = 132 is a quadratic non-residue mod p on secp256k1).
+        let mut off_curve = [0u8; 33];
+        off_curve[0] = 0x02;
+        off_curve[32] = 5;
+        assert!(!is_valid_secp256k1_compressed_pubkey(&off_curve));
+        assert!(build_bitcoin_p2wsh_htlc(true, &hashlock, &g, &off_curve, 850_000).is_err());
     }
 }

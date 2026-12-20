@@ -42,8 +42,9 @@
 
 use super::*;
 pub(super) use xcr_epoch_kernel::snapshot_commitment::{
-    MultiWidthSnapshotDigest, SnapshotItemsDigest, attested_snapshot_commitment,
-    commitment_root_prefix, snapshot_contract_anchor,
+    MultiWidthSnapshotDigest, SnapshotItemsDigest, SnapshotPageManifest,
+    attested_snapshot_commitment, commitment_root_prefix, compute_snapshot_page_hash,
+    snapshot_contract_anchor,
 };
 #[cfg(test)]
 pub(super) use xcr_epoch_kernel::snapshot_commitment::{SnapshotDigest, attested_snapshot_root};
@@ -473,12 +474,22 @@ pub(super) fn build_seal_snapshot(
 
 /// Streams wire-encoded [`SyncItem`] pages directly into an immutable `XCRSNP01` disk snapshot
 /// (`[S2-EXIST-4]`) in `O(MAX_SYNC_PAGE_BYTES)` RAM — **ZERO** full-`LedgerState` cloning or
-/// `Vec<SyncItem>` materialization!
+/// `Vec<SyncItem>` materialization — while accumulating the per-page [`SnapshotPageManifest`]
+/// hashes (`[C-25]`).
 pub(super) struct SyncItemDiskPageWriter {
     writer: StreamingSnapshotWriter,
     page_buf: Vec<u8>,
+    page_items: Vec<SyncItem>,
+    page_hashes: Vec<Hash32>,
     items_in_page: u64,
+    max_page_bytes: usize,
+    max_page_items: usize,
 }
+
+/// Byte headroom reserved per multi-item sync page so `on_sync_chunk_request` can attach a
+/// trailing non-critical `SnapshotPageProof` (`<= 32` Merkle siblings) without crossing
+/// `MAX_SYNC_PAGE_BYTES` (`[C-25]`).
+pub(super) const SYNC_PAGE_PROOF_HEADROOM_BYTES: usize = 1_152;
 
 impl SyncItemDiskPageWriter {
     pub(super) fn create(
@@ -501,20 +512,28 @@ impl SyncItemDiskPageWriter {
         Ok(Self {
             writer,
             page_buf: Vec::with_capacity(xcr_wire_protocol::p2p::MAX_SYNC_PAGE_BYTES),
+            page_items: Vec::new(),
+            page_hashes: Vec::new(),
             items_in_page: 0,
+            max_page_bytes: xcr_wire_protocol::p2p::MAX_SYNC_PAGE_BYTES
+                .saturating_sub(SYNC_PAGE_PROOF_HEADROOM_BYTES)
+                .max(1_200),
+            max_page_items: xcr_wire_protocol::p2p::MAX_SYNC_PAGE_ITEMS
+                .saturating_sub(1)
+                .max(1),
         })
     }
 
     pub(super) fn push(&mut self, item: &SyncItem) -> io::Result<()> {
         let framed_len = item.framed_len();
         if self.items_in_page > 0
-            && (self.items_in_page as usize >= xcr_wire_protocol::p2p::MAX_SYNC_PAGE_ITEMS
-                || self.page_buf.len().saturating_add(framed_len)
-                    > xcr_wire_protocol::p2p::MAX_SYNC_PAGE_BYTES)
+            && (self.items_in_page as usize >= self.max_page_items
+                || self.page_buf.len().saturating_add(framed_len) > self.max_page_bytes)
         {
             self.flush_page()?;
         }
         item.encode_framed(&mut self.page_buf);
+        self.page_items.push(item.clone());
         self.items_in_page = self.items_in_page.saturating_add(1);
         Ok(())
     }
@@ -523,16 +542,28 @@ impl SyncItemDiskPageWriter {
         if self.items_in_page == 0 {
             return Ok(());
         }
+        let page_index = self.page_hashes.len() as u64;
+        let page_hash = compute_snapshot_page_hash(page_index, &self.page_items);
         self.writer
             .push_raw_page(&self.page_buf, self.items_in_page)?;
+        self.page_hashes.push(page_hash);
         self.page_buf.clear();
+        self.page_items.clear();
         self.items_in_page = 0;
         Ok(())
     }
 
-    pub(super) fn finish(mut self) -> io::Result<DiskSnapshotHandle> {
+    pub(super) fn finish_with_manifest(
+        mut self,
+    ) -> io::Result<(DiskSnapshotHandle, SnapshotPageManifest)> {
         self.flush_page()?;
-        self.writer.finish()
+        let manifest = SnapshotPageManifest::from_page_hashes(self.page_hashes);
+        let handle = self.writer.finish()?;
+        Ok((handle, manifest))
+    }
+
+    pub(super) fn finish(self) -> io::Result<DiskSnapshotHandle> {
+        self.finish_with_manifest().map(|(handle, _)| handle)
     }
 }
 

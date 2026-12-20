@@ -39,11 +39,10 @@
 use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::time::Duration;
 
 use crate::node_rpc::{DEFAULT_RPC_TIMEOUT, rpc_call};
 use crate::stealth::scan_unspent_stealth_candidates;
-use crate::transfers::resolve_recipient_destination;
+use crate::transfers::resolve_recipient_destination_for_seed;
 use crate::wallet_file::{WalletFile, cli_sidecar_path, load_wallet_seed_with_role_zeroizing};
 use xcr_consensus::{plain_wire_value_commitment, tx_signing_digest};
 use xcr_crypto::{
@@ -95,7 +94,8 @@ fn clamp_expiry_epoch(current_epoch: EpochId, expiry_horizon_epochs: Option<u64>
 fn publish_stealth_announcements(
     node_addr: SocketAddr,
     announcements: Vec<PreparedStealthAnnouncement>,
-) {
+) -> io::Result<()> {
+    let mut failures = Vec::new();
     for (
         one_time_address,
         ephemeral_pub,
@@ -114,14 +114,25 @@ fn publish_stealth_announcements(
             janus_tag,
             out_ciphertext,
         };
-        let _ = rpc_call(
+        let out_bytes = out.to_bytes();
+        if let Err(e) = crate::transfers::announce_stealth_output_with_retry(
             node_addr,
-            &NodeRpcRequest::AnnounceStealthOutputV3 {
-                output_bytes: out.to_bytes(),
-                encrypted_memo,
-            },
-            Duration::from_millis(2_500),
-        );
+            out_bytes,
+            encrypted_memo,
+            Hash32::ZERO,
+            out.one_time_address,
+        ) {
+            failures.push(format!("{}: {e}", out.one_time_address.short_hex()));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "failed to publish {} stealth announcement(s): {}",
+            failures.len(),
+            failures.join("; ")
+        )))
     }
 }
 
@@ -146,12 +157,16 @@ fn batch_output_ephemeral_seed(master: &[u8; 32], nonce: u64, output_index: u32)
 }
 
 /// Builds a signed expiring 1-RTT `BatchFastTransfer` (`1..=8` stealth outputs under one
-/// `(from, nonce)` lock and one account signature, `IFR-12` / `IFR-13`) offline without network I/O.
+/// `(from, nonce)` lock and one account signature, `IFR-12` / `IFR-13`) offline using an explicit
+/// `(from, signer_kp)` pair (supporting both initial and rotated accounts, `C-30`).
 ///
 /// Returns `(tx, plain_wire_value_commitment(&tx.id), stealth_announcements)`.
-pub fn build_signed_batch_fast_transfer(
+#[allow(clippy::too_many_arguments)]
+pub fn build_signed_batch_fast_transfer_for_account(
     chain: &ChainDomain,
-    master_seed: &[u8; 32],
+    from: Address,
+    signer_kp: &mut xcr_crypto::Keypair,
+    entropy_seed: &[u8; 32],
     nonce: u64,
     expires_epoch: EpochId,
     resolved_outputs: &[(StealthMetaAddress, Amount, String)],
@@ -183,13 +198,10 @@ pub fn build_signed_batch_fast_transfer(
         })?;
     }
 
-    let mut kp = xcr_sdk::account_keypair(master_seed);
-    let from = kp.address();
-
     let mut outputs = Vec::with_capacity(resolved_outputs.len());
     let mut announcements = Vec::with_capacity(resolved_outputs.len());
     for (idx, (target_meta, amount, memo)) in resolved_outputs.iter().enumerate() {
-        let eph_seed = batch_output_ephemeral_seed(master_seed, nonce, idx as u32);
+        let eph_seed = batch_output_ephemeral_seed(entropy_seed, nonce, idx as u32);
         let (stealth_out, _stealth_tweak, memo_key) =
             derive_stealth_output_with_memo_key(target_meta, &eph_seed).ok_or_else(|| {
                 io::Error::new(
@@ -214,18 +226,10 @@ pub fn build_signed_batch_fast_transfer(
         ));
     }
 
-    let provisional = Transaction::new(
-        Hash32::ZERO,
-        TransactionKind::BatchFastTransfer {
-            from,
-            outputs: outputs.clone(),
-            fee: Amount::ZERO,
-            nonce,
-            expires_epoch,
-        },
-        Vec::new(),
+    let min_fee_bits = xcr_state_transition::consensus_dispatch::required_min_fee_bits(
+        outputs.len(),
+        MIN_BASE_FEE_BITS,
     );
-    let min_fee_bits = provisional.required_min_fee_bits(MIN_BASE_FEE_BITS);
     let fee = match fee_override {
         Some(f) if f.bits() < min_fee_bits => {
             return Err(io::Error::new(
@@ -254,10 +258,35 @@ pub fn build_signed_batch_fast_transfer(
         expires_epoch,
     };
     let tx_id = tx_signing_digest(chain, &kind);
-    let signature_bytes = xcr_sdk::sign_self_contained(&mut kp, tx_id.as_bytes());
+    let signature_bytes = xcr_sdk::sign_self_contained(signer_kp, tx_id.as_bytes());
     let tx = Transaction::new(tx_id, kind, signature_bytes);
     let value_commitment = plain_wire_value_commitment(&tx.id);
     Ok((tx, value_commitment, announcements))
+}
+
+/// Builds a signed expiring 1-RTT `BatchFastTransfer` (`1..=8` stealth outputs under one
+/// `(from, nonce)` lock and one account signature, `IFR-12` / `IFR-13`) offline without network I/O.
+///
+/// Returns `(tx, plain_wire_value_commitment(&tx.id), stealth_announcements)`.
+pub fn build_signed_batch_fast_transfer(
+    chain: &ChainDomain,
+    master_seed: &[u8; 32],
+    nonce: u64,
+    expires_epoch: EpochId,
+    resolved_outputs: &[(StealthMetaAddress, Amount, String)],
+    fee_override: Option<Amount>,
+) -> io::Result<(Transaction, [u8; 32], Vec<PreparedStealthAnnouncement>)> {
+    let (from, mut kp) = crate::helpers::active_account_for_seed(master_seed);
+    build_signed_batch_fast_transfer_for_account(
+        chain,
+        from,
+        &mut kp,
+        master_seed,
+        nonce,
+        expires_epoch,
+        resolved_outputs,
+        fee_override,
+    )
 }
 
 /// Resolves `1..=8` recipients, builds an expiring 1-RTT `BatchFastTransfer`, submits it via
@@ -317,7 +346,8 @@ fn send_batch_fast_transfer_inner(
         ));
     }
 
-    let from = xcr_sdk::account_keypair(master).address();
+    let (from, mut signer_kp, _) =
+        crate::key_change::active_account_for_wallet(wallet_path_opt, master);
     let current_epoch = cli_node_epoch(node_addr)?;
     let expires_epoch = clamp_expiry_epoch(current_epoch, expiry_horizon_epochs);
 
@@ -339,8 +369,12 @@ fn send_batch_fast_transfer_inner(
     let mut shield_targets = Vec::with_capacity(items.len());
     let mut total_sent = Amount::ZERO;
     for item in items {
-        let (target_meta, uri_amount, uri_memo) =
-            resolve_recipient_destination(wallet_path_opt, &item.recipient, node_addr)?;
+        let (target_meta, uri_amount, uri_memo) = resolve_recipient_destination_for_seed(
+            master,
+            wallet_path_opt,
+            &item.recipient,
+            node_addr,
+        )?;
         let final_amount = uri_amount.filter(|a| !a.is_zero()).unwrap_or(item.amount);
         if final_amount.is_zero() {
             return Err(io::Error::new(
@@ -370,8 +404,10 @@ fn send_batch_fast_transfer_inner(
         resolved.push((target_meta, final_amount, final_memo));
     }
 
-    let (tx, value_commitment, announcements) = build_signed_batch_fast_transfer(
+    let (tx, value_commitment, announcements) = build_signed_batch_fast_transfer_for_account(
         &crate::cli_chain(),
+        from,
+        &mut signer_kp,
         master,
         nonce,
         expires_epoch,
@@ -399,7 +435,7 @@ fn send_batch_fast_transfer_inner(
             };
             crate::recipient_shield::remember_paid(master, &shield_to);
         }
-        publish_stealth_announcements(node_addr, announcements);
+        let ann_res = publish_stealth_announcements(node_addr, announcements);
         if let Some(wp) = wallet_path_opt {
             let summary_memo = if resolved.len() == 1 && !resolved[0].2.is_empty() {
                 resolved[0].2.clone()
@@ -415,8 +451,36 @@ fn send_batch_fast_transfer_inner(
                 &summary_memo,
             );
         }
+        ann_res?;
     }
     Ok(resp)
+}
+
+/// Builds a signed `0`-output `BatchFastTransfer` priority self-cancel advancing `(from, nonce)`
+/// by `+1` with zero transferred value and `fee >= 2 * MIN_BASE_FEE_BITS` (`IFR-14`), using an
+/// explicit `(from, signer_kp)` pair (supporting rotated accounts, `C-30`).
+pub fn build_signed_cancel_pending_nonce_for_account(
+    chain: &ChainDomain,
+    from: Address,
+    signer_kp: &mut xcr_crypto::Keypair,
+    nonce: u64,
+    expires_epoch: EpochId,
+    fee_override: Option<Amount>,
+) -> Transaction {
+    let min_cancel_fee = Amount::from_bits(MIN_BASE_FEE_BITS.saturating_mul(2));
+    let fee = fee_override.unwrap_or(min_cancel_fee).max(min_cancel_fee);
+    let kind = TransactionKind::BatchFastTransfer {
+        from,
+        outputs: Vec::new(),
+        fee,
+        nonce,
+        expires_epoch,
+    };
+    let tx_id = tx_signing_digest(chain, &kind);
+    let signature_bytes = xcr_sdk::sign_self_contained(signer_kp, tx_id.as_bytes());
+    let tx = Transaction::new(tx_id, kind, signature_bytes);
+    debug_assert!(tx.is_nonce_cancel());
+    tx
 }
 
 /// Builds a signed `0`-output `BatchFastTransfer` priority self-cancel advancing `(from, nonce)`
@@ -428,22 +492,15 @@ pub fn build_signed_cancel_pending_nonce(
     expires_epoch: EpochId,
     fee_override: Option<Amount>,
 ) -> Transaction {
-    let mut kp = xcr_sdk::account_keypair(master_seed);
-    let from = kp.address();
-    let min_cancel_fee = Amount::from_bits(MIN_BASE_FEE_BITS.saturating_mul(2));
-    let fee = fee_override.unwrap_or(min_cancel_fee).max(min_cancel_fee);
-    let kind = TransactionKind::BatchFastTransfer {
+    let (from, mut kp) = crate::helpers::active_account_for_seed(master_seed);
+    build_signed_cancel_pending_nonce_for_account(
+        chain,
         from,
-        outputs: Vec::new(),
-        fee,
+        &mut kp,
         nonce,
         expires_epoch,
-    };
-    let tx_id = tx_signing_digest(chain, &kind);
-    let signature_bytes = xcr_sdk::sign_self_contained(&mut kp, tx_id.as_bytes());
-    let tx = Transaction::new(tx_id, kind, signature_bytes);
-    debug_assert!(tx.is_nonce_cancel());
-    tx
+        fee_override,
+    )
 }
 
 /// Queries live `epoch` and current `nonce`, then submits a `0`-output priority self-cancel
@@ -490,7 +547,8 @@ fn cancel_pending_nonce_inner(
         ));
     }
 
-    let from = xcr_sdk::account_keypair(master).address();
+    let (from, mut signer_kp, _) =
+        crate::key_change::active_account_for_wallet(wallet_path_opt, master);
     let current_epoch = cli_node_epoch(node_addr)?;
     let expires_epoch = clamp_expiry_epoch(current_epoch, Some(DEFAULT_TX_EXPIRY_EPOCHS));
 
@@ -508,9 +566,10 @@ fn cancel_pending_nonce_inner(
         ));
     };
 
-    let tx = build_signed_cancel_pending_nonce(
+    let tx = build_signed_cancel_pending_nonce_for_account(
         &crate::cli_chain(),
-        master,
+        from,
+        &mut signer_kp,
         nonce,
         expires_epoch,
         fee_override,
@@ -604,7 +663,6 @@ pub fn build_signed_direct_stealth_transfer(
     }
 
     let sender_meta = sender_stealth_kp.meta_address();
-    let spend_pub = sender_meta.spend_pub;
     let claim_check = xcr_sdk::ColdClaimRequest::new(
         Address::ZERO,
         vec![xcr_sdk::ColdClaim {
@@ -623,8 +681,10 @@ pub fn build_signed_direct_stealth_transfer(
         ));
     }
 
-    let one_out_min_bits = MIN_BASE_FEE_BITS;
-    let two_out_min_bits = MIN_BASE_FEE_BITS.saturating_add(MIN_BASE_FEE_BITS / 2);
+    let one_out_min_bits =
+        xcr_state_transition::consensus_dispatch::required_min_fee_bits(1, MIN_BASE_FEE_BITS);
+    let two_out_min_bits =
+        xcr_state_transition::consensus_dispatch::required_min_fee_bits(2, MIN_BASE_FEE_BITS);
     let one_out_min_fee = Amount::from_bits(one_out_min_bits);
     let two_out_min_fee = Amount::from_bits(two_out_min_bits);
 
@@ -748,24 +808,24 @@ pub fn build_signed_direct_stealth_transfer(
         ));
     }
 
+    // `C-11`: Publish zeroed `spend_pub` and `stealth_tweak` with an unlinkable PQ-bound
+    // `StealthClaim::Unlinkable` signature so neither static `spend_pub` nor raw memo-decrypting
+    // shared secret (`ss`) leaks on chain.
     let kind = TransactionKind::DirectStealthTransfer {
         input_one_time_address,
         input_amount,
-        spend_pub,
-        stealth_tweak,
+        spend_pub: [0u8; 32],
+        stealth_tweak: [0u8; 32],
         outputs,
         fee,
         expires_epoch,
     };
     let tx_id = tx_signing_digest(chain, &kind);
+    let mut tweak_z = stealth_tweak;
     let signature_bytes = sender_stealth_kp
-        .sign_claim(
-            chain,
-            &input_one_time_address,
-            &Address(tx_id.0),
-            &stealth_tweak,
-        )
+        .sign_claim(chain, &input_one_time_address, &Address(tx_id.0), &tweak_z)
         .to_bytes();
+    zeroize_bytes(&mut tweak_z);
     let tx = Transaction::new(tx_id, kind, signature_bytes);
     debug_assert_eq!(
         tx.checked_output_sum().and_then(|s| s.checked_add(fee)),
@@ -829,7 +889,7 @@ fn send_direct_stealth_transfer_inner(
 ) -> io::Result<NodeRpcResponse> {
     let stealth_kp = xcr_sdk::stealth_keypair(master);
     let (target_meta, uri_amount, uri_memo) =
-        resolve_recipient_destination(wallet_path_opt, recipient_str, node_addr)?;
+        resolve_recipient_destination_for_seed(master, wallet_path_opt, recipient_str, node_addr)?;
     let final_amount = uri_amount.filter(|a| !a.is_zero()).unwrap_or(amount);
     if final_amount.is_zero() {
         return Err(io::Error::new(
@@ -907,7 +967,7 @@ fn send_direct_stealth_transfer_inner(
     } = &resp
     {
         crate::recipient_shield::remember_paid(master, &shield_to);
-        publish_stealth_announcements(node_addr, announcements);
+        let ann_res = publish_stealth_announcements(node_addr, announcements);
         if let Some(wp) = wallet_path_opt {
             EncryptedActivityLog::append_and_persist(
                 &cli_sidecar_path(wp, "history"),
@@ -918,6 +978,7 @@ fn send_direct_stealth_transfer_inner(
                 &final_memo,
             );
         }
+        ann_res?;
     }
     Ok(resp)
 }
@@ -927,6 +988,7 @@ mod tests {
     use super::*;
     use std::collections::BTreeSet;
     use std::sync::mpsc;
+    use std::time::Duration;
     use xcr_crypto::{Signature, StealthOutput, open_stealth_memo, verify_account_spend};
     use xcr_p2p::{ChannelTag, DatagramEndpoint};
     use xcr_primitives::DEFAULT_ACCOUNT_DAILY_LIMIT;
@@ -1574,5 +1636,237 @@ mod tests {
         let history = crate::cli_read_activity_history(&wallet).unwrap();
         assert_eq!(history.len(), 3);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn direct_stealth_transfer_never_leaks_spend_pub_or_tweak_and_uses_canonical_fee() {
+        // `C-11` & `BI-H06`: `build_signed_direct_stealth_transfer` emits zeroed `spend_pub` &
+        // `stealth_tweak` (unlinkable PQ-bound claim) and computes its fee via canonical
+        // `xcr_state_transition::consensus_dispatch::required_min_fee_bits`!
+        let chain = ChainDomain::new("xcr-direct-c11-test", Hash32::from_bytes([0x61; 32]));
+        let sender_seed = [0x62; 32];
+        let recipient_meta = xcr_sdk::stealth_keypair(&[0x63; 32]).meta_address();
+        let sender_skp = xcr_sdk::stealth_keypair(&sender_seed);
+        let (in_out, tweak, _mk) = xcr_crypto::derive_stealth_output_with_memo_key(
+            &sender_skp.meta_address(),
+            &[0x64; 32],
+        )
+        .unwrap();
+        let (tx, _vcommit, _anns) = build_signed_direct_stealth_transfer(
+            &chain,
+            &sender_skp,
+            in_out.one_time_address,
+            Amount::from_credits(10).unwrap(),
+            tweak,
+            &recipient_meta,
+            Amount::from_credits(3).unwrap(),
+            "c11-unlinkable",
+            EpochId(99),
+            None,
+            &[0x65; 32],
+        )
+        .expect("unlinkable DirectStealthTransfer must build");
+        assert_eq!(
+            tx.fee().bits(),
+            xcr_state_transition::consensus_dispatch::required_min_fee_bits(2, MIN_BASE_FEE_BITS)
+        );
+        match tx.kind {
+            TransactionKind::DirectStealthTransfer {
+                spend_pub,
+                stealth_tweak,
+                ..
+            } => {
+                assert_eq!(
+                    spend_pub, [0u8; 32],
+                    "must never leak static spend_pub on-chain"
+                );
+                assert_eq!(
+                    stealth_tweak, [0u8; 32],
+                    "must never leak raw stealth_tweak on-chain"
+                );
+            }
+            other => panic!("expected DirectStealthTransfer, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rotated_account_batch_fast_transfer_and_cancel_sign_with_active_rotated_key() {
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_batch_rotated_{}_{}",
+            std::process::id(),
+            xcr_crypto::os_random_32()[0]
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let master_seed = [0x74; 32];
+        let net_seed = crate::wallet_file::cli_keys_seed(&master_seed);
+        let legacy_addr = xcr_sdk::account_keypair(&net_seed).address();
+        let rotated_kp =
+            xcr_sdk::account_keypair_for_scheme(&net_seed, xcr_crypto::SignatureScheme::SlhDsa256s)
+                .unwrap();
+        let rotated_pk = rotated_kp.public_key();
+        let rotated_addr = Address::from_bytes([0x9a; 32]);
+
+        let wallet_path = dir.join("rotated.wallet");
+        let wallet = WalletFile::new(&wallet_path);
+        crate::wallet_file::save_wallet_seed(&wallet, &master_seed).unwrap();
+        crate::key_change::save_rotated_account_binding(
+            &wallet_path,
+            &xcr_sdk::RotatedAccountBinding {
+                account_address: rotated_addr,
+                active_scheme: xcr_crypto::SignatureScheme::SlhDsa256s,
+                generation: 1,
+            },
+        )
+        .unwrap();
+
+        let bob_stealth = xcr_sdk::stealth_keypair(&[0x75; 32]);
+        let mut ep = DatagramEndpoint::bind_loopback(0xc761, Duration::from_millis(100)).unwrap();
+        let node_addr = ep.local_addr();
+        let (done_tx, done_rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let mut saw_batch = false;
+            let mut saw_cancel = false;
+            let mut saw_ann = false;
+            let deadline = std::time::Instant::now() + Duration::from_secs(90);
+            while std::time::Instant::now() < deadline && !(saw_batch && saw_cancel && saw_ann) {
+                let Ok((src, pkt)) = ep.recv_packet() else {
+                    continue;
+                };
+                let Some(req) = NodeRpcRequest::decode(&pkt.frame.payload) else {
+                    continue;
+                };
+                let resp = match req {
+                    NodeRpcRequest::GetStatus => NodeRpcResponse::Status {
+                        epoch: EpochId(20),
+                        circulating_supply: Amount::from_credits(1_000).unwrap(),
+                        total_burned: Amount::ZERO,
+                        finalized_tx_count: 1,
+                        state_root: Hash32::ZERO,
+                        validator_address: Address::ZERO,
+                    },
+                    NodeRpcRequest::GetAccount { address } => {
+                        assert_eq!(address, rotated_addr, "must query rotated account address");
+                        assert_ne!(address, legacy_addr);
+                        NodeRpcResponse::AccountInfo {
+                            found: true,
+                            balance: Amount::from_credits(500).unwrap(),
+                            nonce: 7,
+                            daily_limit: DEFAULT_ACCOUNT_DAILY_LIMIT,
+                        }
+                    }
+                    NodeRpcRequest::SubmitBulletproofFastPay { tx, .. } => {
+                        let sig = Signature::from_bytes(&tx.signature_bytes).unwrap();
+                        assert!(
+                            verify_account_spend(&rotated_pk, tx.id.as_bytes(), &sig, None).is_ok(),
+                            "must sign with active rotated SLH-DSA-256s key"
+                        );
+                        match &tx.kind {
+                            TransactionKind::BatchFastTransfer { from, outputs, .. } => {
+                                assert_eq!(*from, rotated_addr);
+                                if outputs.is_empty() {
+                                    saw_cancel = true;
+                                } else {
+                                    saw_batch = true;
+                                }
+                            }
+                            other => panic!("unexpected tx kind: {other:?}"),
+                        }
+                        NodeRpcResponse::FastPayReceipt {
+                            accepted: true,
+                            tx_id: tx.id,
+                            finality_latency_ms: 100,
+                            fee_worker: Amount::from_bits(7),
+                            fee_burned: Amount::from_bits(2),
+                            new_state_root: Hash32::ZERO,
+                            message: "accepted".into(),
+                        }
+                    }
+                    NodeRpcRequest::AnnounceStealthOutputV3 { .. } => {
+                        saw_ann = true;
+                        NodeRpcResponse::AckStealthAnnounce
+                    }
+                    other => panic!("unexpected RPC: {other:?}"),
+                };
+                let _ = ep.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+            }
+            let _ = done_tx.send((saw_batch, saw_cancel, saw_ann));
+        });
+
+        let batch_resp = cli_send_batch_fast_transfer(
+            &wallet,
+            &[BatchPaymentItem {
+                recipient: bob_stealth.meta_address().to_uri(),
+                amount: Amount::from_bits(1_000),
+                memo: "rotated batch".into(),
+            }],
+            Some(5),
+            None,
+            node_addr,
+        )
+        .unwrap();
+        assert!(matches!(
+            batch_resp,
+            NodeRpcResponse::FastPayReceipt { accepted: true, .. }
+        ));
+
+        let cancel_resp = cli_cancel_pending_nonce(&wallet, None, node_addr).unwrap();
+        assert!(matches!(
+            cancel_resp,
+            NodeRpcResponse::FastPayReceipt { accepted: true, .. }
+        ));
+
+        let (saw_batch, saw_cancel, saw_ann) =
+            done_rx.recv_timeout(Duration::from_secs(4)).unwrap();
+        server.join().unwrap();
+        assert!(saw_batch && saw_cancel && saw_ann);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn publish_stealth_announcements_propagates_error_instead_of_swallowing() {
+        let mut ep = DatagramEndpoint::bind_loopback(0xc762, Duration::from_millis(100)).unwrap();
+        let node_addr = ep.local_addr();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = std::sync::Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                let Ok((src, pkt)) = ep.recv_packet() else {
+                    continue;
+                };
+                let Some(NodeRpcRequest::AnnounceStealthOutputV3 { .. }) =
+                    NodeRpcRequest::decode(&pkt.frame.payload)
+                else {
+                    continue;
+                };
+                let resp = NodeRpcResponse::Error("stealth announcement rejected".into());
+                let _ = ep.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+            }
+        });
+
+        let bob = xcr_sdk::stealth_keypair(&[0x76; 32]);
+        let (out, _, _) =
+            derive_stealth_output_with_memo_key(&bob.meta_address(), &[0x77; 32]).unwrap();
+        let err = publish_stealth_announcements(
+            node_addr,
+            vec![(
+                out.one_time_address,
+                out.ephemeral_pub,
+                out.view_tag,
+                Vec::new(),
+                out.kem_ciphertext,
+                out.janus_tag,
+                out.out_ciphertext,
+            )],
+        )
+        .expect_err("rejected stealth announcement must return Err instead of being swallowed");
+        assert!(
+            err.to_string()
+                .contains("failed to publish 1 stealth announcement")
+        );
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        srv.join().unwrap();
     }
 }

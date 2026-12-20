@@ -56,7 +56,7 @@ impl NodeState {
             unreachable!("dispatched by message type")
         };
         let now = Instant::now();
-        if self.standby_locked || !self.p2p_request_budget.allow_request(src, now) {
+        if self.consensus.standby_locked || !self.peers.p2p_request_budget.allow_request(src, now) {
             return Ok(Flow::Continue);
         }
         // Only a snapshot whose root the next seal's certificate attests is served: a joiner
@@ -69,28 +69,89 @@ impl NodeState {
                 total_pages: 0,
                 items: Vec::new(),
             };
-            let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, src, &not_ready);
+            let _ = send_encrypted(
+                &mut self.peers.endpoint,
+                &mut self.peers.sessions,
+                src,
+                &not_ready,
+            );
             return Ok(Flow::Continue);
         };
         // O(1) cache key check — NEVER clones the entire seal chain per sync packet (`[S2-EXIST-5]`)!
-        let Some((_, chain_key)) = self.seal_chain.chain_shape_key(at) else {
+        let Some((_, chain_key)) = self.durability.seal_chain.chain_shape_key(at) else {
             return Ok(Flow::Continue);
         };
-        let next_served_id = self.sync_snapshots.next_id;
-        let data_dir = self.cfg.data_dir.clone();
-        let seal_chain = &self.seal_chain;
-        let snapshot_ref = &self.seal_snapshots[snapshot_idx];
-        let circulating_supply = self.ledger.circulating_supply;
-        let total_burned = self.ledger.total_burned;
-        let served = self.sync_snapshots.serve_with_limits(
+        let next_served_id = self.durability.sync_snapshots.next_id;
+        let data_dir = self.config.cfg.data_dir.clone();
+        let seal_chain = &self.durability.seal_chain;
+        let snapshot_ref = &self.durability.seal_snapshots[snapshot_idx];
+        let circulating_supply = self.durability.ledger.circulating_supply;
+        let total_burned = self.durability.ledger.total_burned;
+        // C-10: Collect live V3 stealth outputs (preserving `janus_tag`, `out_ciphertext`, and
+        // `memo_encrypted`) so joining nodes can scan multi-node V3 stealth payments immediately.
+        let mut live_stealth_v3_items: Vec<SyncItem> = Vec::new();
+        for (&addr, (eph, vt, kem_ct)) in &self.durability.stealth_announcements {
+            if self
+                .durability
+                .ledger
+                .stealth_utxos
+                .get(&addr)
+                .is_none_or(|a| a.is_zero())
+            {
+                continue;
+            }
+            let key = stealth_v3_meta_key(eph, *vt, kem_ct);
+            if let Some((janus_tag, out_ct)) = self.durability.stealth_v3_meta.get(&(addr, key)) {
+                let memo_encrypted = self
+                    .durability
+                    .stealth_memos
+                    .get(&addr)
+                    .cloned()
+                    .unwrap_or_default();
+                live_stealth_v3_items.push(SyncItem::StealthOutputV3 {
+                    one_time_address: addr,
+                    kem_ciphertext: kem_ct.clone(),
+                    ephemeral_x25519: *eph,
+                    view_tag: *vt,
+                    memo_encrypted,
+                    janus_tag: *janus_tag,
+                    out_ciphertext: out_ct.clone(),
+                    epoch: at,
+                });
+            }
+            if let Some(extras) = self.durability.stealth_extra_candidates.get(&addr) {
+                for ((ex_eph, ex_vt, ex_ct), ex_memo) in extras {
+                    let ex_key = stealth_v3_meta_key(ex_eph, *ex_vt, ex_ct);
+                    if let Some((janus_tag, out_ct)) =
+                        self.durability.stealth_v3_meta.get(&(addr, ex_key))
+                    {
+                        live_stealth_v3_items.push(SyncItem::StealthOutputV3 {
+                            one_time_address: addr,
+                            kem_ciphertext: ex_ct.clone(),
+                            ephemeral_x25519: *ex_eph,
+                            view_tag: *ex_vt,
+                            memo_encrypted: ex_memo.clone(),
+                            janus_tag: *janus_tag,
+                            out_ciphertext: out_ct.clone(),
+                            epoch: at,
+                        });
+                    }
+                }
+            }
+            if live_stealth_v3_items.len() >= MAX_SYNC_STEALTH_V3_ITEMS {
+                break;
+            }
+        }
+        let served = self.durability.sync_snapshots.serve_with_limits(
             snapshot_id,
             now,
             DISK_SYNC_SNAPSHOT_IDLE,
             MAX_PINNED_DISK_SYNC_SNAPSHOTS,
             || (at, commitment, chain_key),
             || {
-                // Stream ValidatorKeyBundles + SealLinks + snapshot state directly into an
-                // immutable `XCRSNP01` DiskSnapshotHandle in `O(48 KiB)` RAM (`[S2-EXIST-4]`).
+                // Stream ValidatorKeyBundles + SealLinks + snapshot state + live V3 stealth outputs
+                // directly into an immutable `XCRSNP01` DiskSnapshotHandle in `O(48 KiB)` RAM
+                // (`[S2-EXIST-4]`, `[C-10]`).
                 let path =
                     seal_snapshot_store::served_disk_snapshot_path(&data_dir, next_served_id);
                 if let Ok(mut writer) = SyncItemDiskPageWriter::create(
@@ -109,7 +170,13 @@ impl NodeState {
                                 writer.push(&SyncItem::ValidatorKeyBundle(bundle.clone()))?;
                             }
                         }
-                        writer.push(&seal_chain_store::link_item(link))
+                        writer.push(&seal_chain_store::link_item(link))?;
+                        if let Some(witness) =
+                            seal_chain.convergence_witnesses().get(&link.header.epoch)
+                        {
+                            writer.push(&encode_work_witness_item(link.header.epoch, witness))?;
+                        }
+                        Ok(())
                     });
                     let state_ok = chain_ok.and_then(|ok| {
                         if !ok {
@@ -118,12 +185,16 @@ impl NodeState {
                                 "missing seal link while streaming snapshot",
                             ));
                         }
-                        snapshot_ref.stream_items_into(|item| writer.push(&item))
+                        snapshot_ref.stream_items_into(|item| writer.push(&item))?;
+                        for v3_item in &live_stealth_v3_items {
+                            writer.push(v3_item)?;
+                        }
+                        Ok(())
                     });
                     if state_ok.is_ok()
-                        && let Ok(handle) = writer.finish()
+                        && let Ok((handle, manifest)) = writer.finish_with_manifest()
                     {
-                        return SyncPages::from_disk_handle(handle, true);
+                        return SyncPages::from_disk_handle_with_manifest(handle, true, manifest);
                     }
                     let _ = fs::remove_file(&path);
                 }
@@ -139,12 +210,18 @@ impl NodeState {
                         }
                     }
                     all.push(seal_chain_store::link_item(link));
+                    if let Some(witness) =
+                        seal_chain.convergence_witnesses().get(&link.header.epoch)
+                    {
+                        all.push(encode_work_witness_item(link.header.epoch, witness));
+                    }
                     Ok(())
                 });
                 let _ = snapshot_ref.stream_items_into(|item| {
                     all.push(item);
                     Ok(())
                 });
+                all.extend(live_stealth_v3_items);
                 SyncPages::new(all)
             },
         );
@@ -152,19 +229,47 @@ impl NodeState {
         let Some(items) = served.items.page(page) else {
             return Ok(Flow::Continue);
         };
+        let mut out_items = items.into_owned();
+        // C-25: Attach a non-critical per-page `SnapshotPageProof` (`SnapshotPageManifest`) so
+        // joining peers verify every page immediately on arrival via `verify_page_with_proof`.
+        let manifest_root = served.items.manifest_root();
+        if manifest_root != Hash32::ZERO
+            && let Some(proof) = served.items.page_proof(page)
+            && let Some(proof_item) = encode_page_proof_item(&manifest_root, &proof)
+        {
+            let used_bytes = out_items
+                .iter()
+                .fold(0usize, |acc, item| acc.saturating_add(item.framed_len()));
+            const SYNC_PAGE_HEADER_BUDGET: usize = 64;
+            if out_items.len() < xcr_wire_protocol::p2p::MAX_SYNC_PAGE_ITEMS
+                && SYNC_PAGE_HEADER_BUDGET
+                    .saturating_add(used_bytes)
+                    .saturating_add(proof_item.framed_len())
+                    <= xcr_wire_protocol::p2p::MAX_SYNC_PAGE_BYTES
+            {
+                out_items.push(proof_item);
+            }
+        }
         let resp = P2pMessage::SyncChunkResponse {
             snapshot_id: served.id,
             page,
             total_pages: served.items.page_count(),
-            items: items.into_owned(),
+            items: out_items,
         };
-        if !self
-            .p2p_request_budget
-            .allow_response_bytes(src, resp.encoded_size_hint(), true, now)
-        {
+        if !self.peers.p2p_request_budget.allow_response_bytes(
+            src,
+            resp.encoded_size_hint(),
+            true,
+            now,
+        ) {
             return Ok(Flow::Continue);
         }
-        let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, src, &resp);
+        let _ = send_encrypted(
+            &mut self.peers.endpoint,
+            &mut self.peers.sessions,
+            src,
+            &resp,
+        );
         Ok(Flow::Continue)
     }
 
@@ -187,11 +292,14 @@ impl NodeState {
             unreachable!("dispatched by message type")
         };
         let now = Instant::now();
-        if self.standby_locked || !self.p2p_request_budget.allow_request(src, now) {
+        if self.consensus.standby_locked || !self.peers.p2p_request_budget.allow_request(src, now) {
             return Ok(Flow::Continue);
         }
-        let current_root = self.ledger.state_merkle_root();
-        if root != Hash32::ZERO && root != current_root && root != self.seal_chain.last_root() {
+        let current_root = self.durability.ledger.state_merkle_root();
+        if root != Hash32::ZERO
+            && root != current_root
+            && root != self.durability.seal_chain.last_root()
+        {
             return Ok(Flow::Continue);
         }
         let item_cap = (max_items as usize).clamp(1, xcr_wire_protocol::p2p::MAX_SYNC_RANGE_ITEMS);
@@ -201,24 +309,25 @@ impl NodeState {
         let start_addr = Address::from_bytes(*start_key.as_bytes());
         let end_addr = Address::from_bytes(*end_key.as_bytes());
         let mut merged: BTreeMap<Address, StoredAccount> = BTreeMap::new();
-        for (&addr, stored) in self.ledger.accounts.range(start_addr..=end_addr) {
+        for (&addr, stored) in self.durability.ledger.accounts.range(start_addr..=end_addr) {
             merged.insert(addr, stored.clone());
             if merged.len() > item_cap {
                 break;
             }
         }
         let mut disk_has_more = false;
-        if self.ledger.has_cold_evicted_accounts() {
+        if self.durability.ledger.has_cold_evicted_accounts() {
             let mut k_start = Vec::with_capacity(37);
             k_start.extend_from_slice(xcr_wal_store::COLD_ACCOUNT_PREFIX);
             k_start.extend_from_slice(start_addr.as_bytes());
             let mut k_end = Vec::with_capacity(37);
             k_end.extend_from_slice(xcr_wal_store::COLD_ACCOUNT_PREFIX);
             k_end.extend_from_slice(end_addr.as_bytes());
-            if let Ok(page) =
-                self.ledger
-                    .snapshot_range_stream(Some(&k_start), Some(&k_end), item_cap + 1)
-            {
+            if let Ok(page) = self.durability.ledger.snapshot_range_stream(
+                Some(&k_start),
+                Some(&k_end),
+                item_cap + 1,
+            ) {
                 disk_has_more = page.has_more;
                 for (_k, v) in page.entries {
                     if let Some(WalRecord::UpsertAccount {
@@ -268,26 +377,37 @@ impl NodeState {
             boundary_proof: range_root.as_bytes().to_vec(),
             has_more,
         };
-        if !self
-            .p2p_request_budget
-            .allow_response_bytes(src, resp.encoded_size_hint(), true, now)
-        {
+        if !self.peers.p2p_request_budget.allow_response_bytes(
+            src,
+            resp.encoded_size_hint(),
+            true,
+            now,
+        ) {
             return Ok(Flow::Continue);
         }
-        let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, src, &resp);
+        let _ = send_encrypted(
+            &mut self.peers.endpoint,
+            &mut self.peers.sessions,
+            src,
+            &resp,
+        );
         Ok(Flow::Continue)
     }
 
     /// Index into `self.seal_snapshots` of the newest snapshot whose commitment the certificate
     /// of the next seal attests, without forcing materialization of `Vec<SyncItem>`.
     fn attested_seal_snapshot_index(&self) -> Option<(EpochId, StateCommitment, usize)> {
-        self.seal_snapshots
+        self.durability
+            .seal_snapshots
             .iter()
             .enumerate()
             .rev()
             .find_map(|(idx, snapshot)| {
-                let next = self.seal_chain.get(EpochId(snapshot.epoch.0 + 1))?;
-                let at = self.seal_chain.get(snapshot.epoch)?;
+                let next = self
+                    .durability
+                    .seal_chain
+                    .get(EpochId(snapshot.epoch.0 + 1))?;
+                let at = self.durability.seal_chain.get(snapshot.epoch)?;
                 let SealProof::Certified(certificate) = &next.proof else {
                     return None;
                 };
@@ -304,7 +424,11 @@ impl NodeState {
         &self,
     ) -> Option<(EpochId, StateCommitment, Arc<Vec<SyncItem>>)> {
         let (epoch, commitment, idx) = self.attested_seal_snapshot_index()?;
-        Some((epoch, commitment, self.seal_snapshots[idx].items()))
+        Some((
+            epoch,
+            commitment,
+            self.durability.seal_snapshots[idx].items(),
+        ))
     }
 
     /// Keeps the ledger as it stands right after the seal of `epoch` (just applied, with these
@@ -333,29 +457,29 @@ impl NodeState {
         let width = ledger_commitment.digest_width();
         let items_digest = digest_seal_snapshot_for_width(
             width,
-            self.active_epoch,
-            self.active_epoch_seed,
-            &self.endurance_pool,
-            self.unsettled_fee_bits,
+            self.consensus.active_epoch,
+            self.consensus.active_epoch_seed,
+            &self.consensus.endurance_pool,
+            self.settlement.unsettled_fee_bits,
             time_unix,
-            &self.ledger,
+            &self.durability.ledger,
             &body,
         );
         let commitment = attested_snapshot_commitment(&ledger_commitment, &items_digest);
 
         // Stream directly to an immutable `XCRSNP01` disk snapshot in `O(48 KiB)` RAM (`[S2-EXIST-4]`,
         // `[MED-2]`), eliminating full-`LedgerState` cloning and async `SIGKILL` snapshot loss!
-        let disk_path = seal_snapshot_store::disk_snapshot_path(&self.cfg.data_dir, epoch);
+        let disk_path = seal_snapshot_store::disk_snapshot_path(&self.config.cfg.data_dir, epoch);
         let pinned_snap = match stream_seal_snapshot_to_disk(
             &disk_path,
             epoch,
             commitment,
-            self.active_epoch,
-            self.active_epoch_seed,
-            &self.endurance_pool,
-            self.unsettled_fee_bits,
+            self.consensus.active_epoch,
+            self.consensus.active_epoch_seed,
+            &self.consensus.endurance_pool,
+            self.settlement.unsettled_fee_bits,
             time_unix,
-            &self.ledger,
+            &self.durability.ledger,
             &body,
         ) {
             Ok(handle) => SealSnapshot::from_disk_handle(epoch, commitment, handle),
@@ -367,30 +491,38 @@ impl NodeState {
                 build_seal_snapshot(
                     epoch,
                     commitment,
-                    self.active_epoch,
-                    self.active_epoch_seed,
-                    &self.endurance_pool,
-                    self.unsettled_fee_bits,
+                    self.consensus.active_epoch,
+                    self.consensus.active_epoch_seed,
+                    &self.consensus.endurance_pool,
+                    self.settlement.unsettled_fee_bits,
                     time_unix,
-                    &self.ledger,
+                    &self.durability.ledger,
                     body,
                 )
             }
         };
         let wrote_disk_snp = pinned_snap.disk_handle.is_some();
-        self.seal_snapshots.push_back(pinned_snap);
-        while self.seal_snapshots.len() > SEAL_SNAPSHOTS_KEPT {
-            self.seal_snapshots.pop_front();
+        self.durability.seal_snapshots.push_back(pinned_snap);
+        while self.durability.seal_snapshots.len() > SEAL_SNAPSHOTS_KEPT {
+            self.durability.seal_snapshots.pop_front();
         }
-        let keep_epochs: Vec<EpochId> = self.seal_snapshots.iter().map(|s| s.epoch).collect();
-        seal_snapshot_store::prune_disk_snapshots_except(&self.cfg.data_dir, &keep_epochs);
+        let keep_epochs: Vec<EpochId> = self
+            .durability
+            .seal_snapshots
+            .iter()
+            .map(|s| s.epoch)
+            .collect();
+        seal_snapshot_store::prune_disk_snapshots_except(&self.config.cfg.data_dir, &keep_epochs);
         // Certified payments this sealed state has passed are dropped once every snapshot
         // served holds them.
-        let ledger = &self.ledger;
-        self.commit_tracker
+        let ledger = &self.durability.ledger;
+        self.settlement
+            .commit_tracker
             .note_sealed_state(|sender| ledger.accounts.get(sender).map(|p| p.state.nonce));
-        if !wrote_disk_snp && let Some(pinned) = self.seal_snapshots.back() {
-            self.seal_snapshot_writer.save(pinned, &self.seal_snapshots);
+        if !wrote_disk_snp && let Some(pinned) = self.durability.seal_snapshots.back() {
+            self.durability
+                .seal_snapshot_writer
+                .save(pinned, &self.durability.seal_snapshots);
         }
         commitment
     }
@@ -410,26 +542,26 @@ impl NodeState {
             unreachable!("dispatched by message type")
         };
         {
-            if (self.standby_locked && !self.can_transitively_unlock_now())
-                || !self.wan_sync.accepts_peer(src)
+            if (self.consensus.standby_locked && !self.can_transitively_unlock_now())
+                || !self.peers.wan_sync.accepts_peer(src)
             {
                 return Ok(Flow::Continue);
             }
             // C-3: Handle mirror-peer probe response (page 0) separately without disturbing primary.
-            if self.wan_sync.peer != Some(src) {
-                if self.wan_sync.mirror_probes.remove(&src) {
+            if self.peers.wan_sync.peer != Some(src) {
+                if self.peers.wan_sync.mirror_probes.remove(&src) {
                     if snapshot_id != 0
                         && page == 0
-                        && total_pages == self.wan_sync.total_pages
-                        && self.wan_sync.page0_digest
+                        && total_pages == self.peers.wan_sync.total_pages
+                        && self.peers.wan_sync.page0_digest
                             == Some(InFlightWanSync::page_items_digest(&items))
                     {
-                        self.wan_sync.mirror_peers.insert(src, snapshot_id);
+                        self.peers.wan_sync.mirror_peers.insert(src, snapshot_id);
                     }
                     return Ok(Flow::Continue);
                 }
-                if self.wan_sync.mirror_peers.get(&src) != Some(&snapshot_id) {
-                    self.wan_sync.mirror_peers.remove(&src);
+                if self.peers.wan_sync.mirror_peers.get(&src) != Some(&snapshot_id) {
+                    self.peers.wan_sync.mirror_peers.remove(&src);
                     return Ok(Flow::Continue);
                 }
             }
@@ -438,22 +570,23 @@ impl NodeState {
                 // on Epoch 0 and only held `proven_behind` from this peer's provisional Epoch 0
                 // link, clear it so we are never permanently deadlocked waiting for a snapshot
                 // that cannot be certified without Epoch 0 peers progressing.
-                self.wan_sync = InFlightWanSync::default();
+                self.peers.wan_sync = InFlightWanSync::default();
                 self.clear_provisional_epoch0_behind(src);
                 let retry = self
+                    .config
                     .cfg
                     .epoch_interval
                     .clamp(Duration::from_secs(1), Duration::from_secs(30));
                 self.back_off_sync_peer(src, retry);
                 return Ok(Flow::Continue);
             }
-            let effective_snapshot_id = if self.wan_sync.peer == Some(src) {
+            let effective_snapshot_id = if self.peers.wan_sync.peer == Some(src) {
                 snapshot_id
             } else {
-                self.wan_sync.snapshot_id
+                self.peers.wan_sync.snapshot_id
             };
             let now_page = Instant::now();
-            let byte_cap = if self.wan_sync.chain_verified {
+            let byte_cap = if self.peers.wan_sync.chain_verified {
                 MAX_IN_FLIGHT_UNVERIFIED_RAM_BYTES
             } else {
                 MAX_PRE_CERT_SYNC_BYTES
@@ -463,9 +596,9 @@ impl NodeState {
             // this handler, so the stall timer stays put until a state page has a verified
             // seal-link chain. `drive_sync` then drops a peer that never sends one.
             let state_page = sync_page_carries_state(&items);
-            let stall_before = self.wan_sync.last_progress_at;
-            let verified_links_before = self.wan_sync.verified_links;
-            let progress = self.wan_sync.accept_bounded(
+            let stall_before = self.peers.wan_sync.last_progress_at;
+            let verified_links_before = self.peers.wan_sync.verified_links;
+            let progress = self.peers.wan_sync.accept_bounded(
                 effective_snapshot_id,
                 page,
                 total_pages,
@@ -481,7 +614,7 @@ impl NodeState {
                         "[sync] not adopting the state {src} sent: it is larger than this node will hold before a certificate proves it"
                     );
                     self.record_failed_sync_peer(src, Instant::now());
-                    self.wan_sync = InFlightWanSync::default();
+                    self.peers.wan_sync = InFlightWanSync::default();
                     return Ok(Flow::Continue);
                 }
                 SyncProgress::Progress | SyncProgress::Complete => {}
@@ -489,26 +622,38 @@ impl NodeState {
             // C-1: Verify absorbed `SealLink`s incrementally against the running `ChainTip` as
             // pages arrive, deducting verified link/bundle bytes from the `MAX_PRE_CERT_SYNC_BYTES`
             // unverified budget so long Mainnet chains (>78 hybrid links) stream cleanly.
-            if !self.wan_sync.chain_verified
-                && self.wan_sync.verified_links < self.wan_sync.links.len()
+            if !self.peers.wan_sync.chain_verified
+                && self.peers.wan_sync.verified_links < self.peers.wan_sync.links.len()
             {
-                let trusted = if self.standby_locked && self.can_transitively_unlock_now() {
+                let trusted = if self.consensus.standby_locked && self.can_transitively_unlock_now()
+                {
                     let seed = self
+                        .peers
                         .wan_sync
                         .links
                         .first()
                         .filter(|l| l.header.epoch == EpochId(0))
-                        .map_or(self.epoch0_seed, |l| l.header.epoch_seed);
+                        .map_or(self.consensus.epoch0_seed, |l| l.header.epoch_seed);
                     vec![ChainTip::genesis(seed)]
                 } else {
-                    self.seal_chain.trusted_tips(&self.chain, self.epoch0_seed)
+                    self.durability
+                        .seal_chain
+                        .trusted_tips(&self.config.chain, self.consensus.epoch0_seed)
                 };
-                let provisional_own = self.provisional_committee(&self.wan_sync.validator_bundles);
-                let seal_chain = &self.seal_chain;
-                if let Err(reason) = self.wan_sync.verify_pending_links(
-                    &self.chain,
-                    &self.rules,
-                    self.cfg.min_quorum_peers,
+                let provisional_own =
+                    self.provisional_committee(&self.peers.wan_sync.validator_bundles);
+                let seal_chain = &self.durability.seal_chain;
+                let expected_pin = self
+                    .config
+                    .operational_pins
+                    .expected_genesis_seal_id(self.config.cfg.network);
+                if let Err(reason) = self.peers.wan_sync.verify_pending_links_with_clock(
+                    &self.config.chain,
+                    &self.config.rules,
+                    self.config.cfg.min_quorum_peers,
+                    expected_pin,
+                    self.consensus.btc_genesis_unlock_unix,
+                    current_unix_secs(),
                     &trusted,
                     provisional_own.as_ref(),
                     |epoch| seal_chain.get(epoch),
@@ -521,40 +666,54 @@ impl NodeState {
                             "[sync] refusing uncertified sync stream from {src} during link verification: {reason}"
                         );
                         self.record_failed_sync_peer(src, Instant::now());
-                        self.wan_sync = InFlightWanSync::default();
+                        self.peers.wan_sync = InFlightWanSync::default();
                         return Ok(Flow::Continue);
                     }
                 }
             }
             // `NODE-06`: Verify the target `SealHeader` / `SealLink` quorum certificate chain as
             // soon as state items begin arriving, BEFORE buffering or staging multi-megabyte chunks!
-            if !self.wan_sync.chain_verified
-                && (self.wan_sync.saw_state_item || matches!(progress, SyncProgress::Complete))
+            if !self.peers.wan_sync.chain_verified
+                && (self.peers.wan_sync.saw_state_item
+                    || matches!(progress, SyncProgress::Complete))
             {
-                match self.verify_sync_seal_chain_pre_stage(&self.wan_sync) {
+                match self.verify_sync_seal_chain_pre_stage(&self.peers.wan_sync) {
                     Ok(()) => {
-                        self.wan_sync.chain_verified = true;
-                        // Attach a disk-backed staging `DiskStateStore` so verified state records
-                        // stream directly to `XCRSST02` SSTables on disk (`[S2-EXIST-3]`),
-                        // bounding RAM to `<= 64 MiB` with zero 16 GiB total-state abort.
-                        if self.wan_sync.staging_store.is_none() {
-                            let stage_dir = self.cfg.data_dir.join("sync_stage_sst");
+                        self.peers.wan_sync.chain_verified = true;
+                        // Attach an RAII `TempStagingDiskStateStore` so verified state records
+                        // stream directly to `XCRSST02` SSTables on disk (`[S2-EXIST-3]`, `C-C01`),
+                        // bounded strictly by `MAX_STAGED_SYNC_DISK_BYTES` (`[C-25]`) and cleaned
+                        // up automatically on drop / abort / panic!
+                        if self.peers.wan_sync.staging_store.is_none() {
+                            let stage_dir = self.config.cfg.data_dir.join("sync_stage_sst");
                             let _ = fs::remove_dir_all(&stage_dir);
-                            if let Ok(store) = xcr_wal_store::DiskStateStore::open(
+                            if let Ok(temp_store) = xcr_wal_store::TempStagingDiskStateStore::open(
                                 &stage_dir,
                                 xcr_wal_store::DiskStateStoreConfig::default(),
                             ) {
-                                self.wan_sync.attach_staging_store(
-                                    Arc::new(store),
+                                self.peers.wan_sync.attach_temp_staging_store(
+                                    temp_store,
                                     DEFAULT_STAGING_FLUSH_THRESHOLD_BYTES,
                                 );
-                                let _ = self.wan_sync.flush_verified_records_to_staging_sst();
+                                if self
+                                    .peers
+                                    .wan_sync
+                                    .flush_verified_records_to_staging_sst()
+                                    .is_err()
+                                {
+                                    self.peers.wan_sync.cleanup_staged_ssts();
+                                    let _ = fs::remove_dir_all(&stage_dir);
+                                    self.record_peer_misbehavior(src, 2);
+                                    self.record_failed_sync_peer(src, Instant::now());
+                                    self.peers.wan_sync = InFlightWanSync::default();
+                                    return Ok(Flow::Continue);
+                                }
                             }
                         }
                     }
                     Err(SyncRefused::NotNewer) => {
                         self.back_off_sync_peer(src, Duration::from_secs(3));
-                        self.wan_sync = InFlightWanSync::default();
+                        self.peers.wan_sync = InFlightWanSync::default();
                         return Ok(Flow::Continue);
                     }
                     Err(SyncRefused::Invalid(reason)) => {
@@ -562,35 +721,43 @@ impl NodeState {
                             "[sync] refusing uncertified sync stream from {src} before staging: {reason}"
                         );
                         self.record_failed_sync_peer(src, Instant::now());
-                        self.wan_sync = InFlightWanSync::default();
+                        self.peers.wan_sync = InFlightWanSync::default();
                         return Ok(Flow::Continue);
                     }
                 }
             }
             let local_next_epoch = self
+                .durability
                 .seal_chain
-                .tip(&self.chain, self.epoch0_seed)
+                .tip(&self.config.chain, self.consensus.epoch0_seed)
                 .next_epoch;
-            let verified_new_link = self.wan_sync.verified_links > verified_links_before
-                && self.wan_sync.verified_matches_trusted
+            let verified_new_link = self.peers.wan_sync.verified_links > verified_links_before
+                && self.peers.wan_sync.verified_matches_trusted
                 && self
+                    .peers
                     .wan_sync
                     .verified_tip
                     .as_ref()
                     .is_some_and(|tip| tip.next_epoch > local_next_epoch);
             if !verified_new_link
-                && !sync_page_advances_stall(state_page, self.wan_sync.chain_verified)
+                && !sync_page_advances_stall(state_page, self.peers.wan_sync.chain_verified)
             {
-                self.wan_sync.last_progress_at = stall_before;
+                self.peers.wan_sync.last_progress_at = stall_before;
+            } else {
+                self.peers
+                    .wan_sync
+                    .note_verified_large_page_progress(now_page);
             }
             if matches!(progress, SyncProgress::Progress) {
                 let eligible = self.eligible_sync_peers();
-                for (target_peer, request) in
-                    self.wan_sync.requests_due_multi_peer(now_page, &eligible)
+                for (target_peer, request) in self
+                    .peers
+                    .wan_sync
+                    .requests_due_multi_peer(now_page, &eligible)
                 {
                     let _ = send_encrypted(
-                        &mut self.endpoint,
-                        &mut self.sessions,
+                        &mut self.peers.endpoint,
+                        &mut self.peers.sessions,
                         target_peer,
                         &request,
                     );
@@ -598,20 +765,53 @@ impl NodeState {
                 return Ok(Flow::Continue);
             }
             // Every page is in: check the snapshot and adopt it only if certified seals prove it.
-            let finished = std::mem::take(&mut self.wan_sync);
+            let finished = std::mem::take(&mut self.peers.wan_sync);
+            let primary_peer = finished.peer;
+            let mirror_contribs = finished.mirror_contributors();
             let r = self.adopt_certified_snapshot(finished);
             match r {
                 Ok(()) => {
                     // `NODE-06`: Clear `awaiting_initial_sync` ONLY after certified snapshot check
                     // AND `import_synced_state` / `adopt_staged_wal` succeed!
-                    self.awaiting_initial_sync = false;
+                    self.peers.awaiting_initial_sync = false;
                 }
                 Err(SyncRefused::NotNewer) => {
                     self.back_off_sync_peer(src, Duration::from_secs(3));
                 }
                 Err(SyncRefused::Invalid(reason)) => {
                     eprintln!("[sync] not adopting the state {src} sent: {reason}");
-                    self.record_failed_sync_peer(src, Instant::now());
+                    let now = Instant::now();
+                    if !mirror_contribs.is_empty() {
+                        // C-25 / NODE-C3: Multi-peer mirror sync failed — quarantine ONLY the
+                        // mirror peers that contributed pages (NEVER the honest primary peer that
+                        // merely delivered the final page) and immediately retry solo on primary!
+                        for mirror in mirror_contribs {
+                            self.record_peer_misbehavior(mirror, 2);
+                            self.record_failed_sync_peer(mirror, now);
+                        }
+                        if let Some(primary) = primary_peer
+                            && self
+                                .peers
+                                .sessions
+                                .get(&primary)
+                                .is_some_and(|p| p.hello.is_some())
+                        {
+                            self.peers.wan_sync.begin_with_mirror_mode(primary, true);
+                            let _ = send_encrypted(
+                                &mut self.peers.endpoint,
+                                &mut self.peers.sessions,
+                                primary,
+                                &P2pMessage::SyncChunkRequest {
+                                    snapshot_id: 0,
+                                    page: 0,
+                                },
+                            );
+                        }
+                    } else {
+                        let guilty = primary_peer.unwrap_or(src);
+                        self.record_peer_misbehavior(guilty, 3);
+                        self.record_failed_sync_peer(guilty, now);
+                    }
                 }
             }
         }
@@ -620,11 +820,13 @@ impl NodeState {
 
     /// Ready peer sockets not currently quarantined from sync (`C-3`).
     pub(super) fn eligible_sync_peers(&self) -> Vec<SocketAddr> {
-        self.sessions
+        self.peers
+            .sessions
             .iter()
             .filter_map(|(&addr, p)| {
                 (p.hello.is_some()
                     && !self
+                        .peers
                         .failed_sync_peers
                         .get(&addr)
                         .is_some_and(|t| t.elapsed() < Duration::from_secs(120)))
@@ -645,22 +847,24 @@ impl NodeState {
     /// Inserts `peer` into `self.failed_sync_peers` under a strict `MAX_FAILED_SYNC_PEERS` cap (`H-4`).
     pub(super) fn record_failed_sync_peer(&mut self, peer: SocketAddr, since: Instant) {
         const MAX_FAILED_SYNC_PEERS: usize = 4_096;
-        if !self.failed_sync_peers.contains_key(&peer)
-            && self.failed_sync_peers.len() >= MAX_FAILED_SYNC_PEERS
+        if !self.peers.failed_sync_peers.contains_key(&peer)
+            && self.peers.failed_sync_peers.len() >= MAX_FAILED_SYNC_PEERS
         {
-            self.failed_sync_peers
+            self.peers
+                .failed_sync_peers
                 .retain(|_, t| t.elapsed() < Duration::from_secs(120));
-            if self.failed_sync_peers.len() >= MAX_FAILED_SYNC_PEERS
+            if self.peers.failed_sync_peers.len() >= MAX_FAILED_SYNC_PEERS
                 && let Some(oldest) = self
+                    .peers
                     .failed_sync_peers
                     .iter()
                     .min_by_key(|(_, t)| **t)
                     .map(|(&k, _)| k)
             {
-                self.failed_sync_peers.remove(&oldest);
+                self.peers.failed_sync_peers.remove(&oldest);
             }
         }
-        self.failed_sync_peers.insert(peer, since);
+        self.peers.failed_sync_peers.insert(peer, since);
     }
 
     /// Resolves trusted starting tips for verifying an incoming sync seal chain, handling:
@@ -670,7 +874,7 @@ impl NodeState {
     /// - `[LB-2]` Bitcoin 6th-confirmation `min_genesis_open_secs` window validation.
     ///
     /// Returns `(trusted_tips, is_convergence_reorg, transitive_epoch0_seed)`.
-    fn sync_trusted_tips_at(
+    pub(super) fn sync_trusted_tips_at(
         &self,
         sync: &InFlightWanSync,
         now_unix: u64,
@@ -678,15 +882,14 @@ impl NodeState {
         if sync.links.is_empty() {
             return Err(SyncRefused::Invalid("missing certified seal chain"));
         }
-        let expected_pin = if self.cfg.network == NetworkProfile::Mainnet {
-            xcr_epoch_kernel::seal_chain::MAINNET_GENESIS_SEAL_ID
-        } else {
-            None
-        };
+        let expected_pin = self
+            .config
+            .operational_pins
+            .expected_genesis_seal_id(self.config.cfg.network);
         // [CRIT-5]: Fresh Mainnet node in Year 1–1000 booting in standby without 2026 Bitcoin
         // headers can transitively unlock ONLY from a certified chain spanning Epoch 0 -> Epoch > 0
         // under the canonical `ChainDomain` (never before `MAINNET_GENESIS_UNIX`).
-        if self.standby_locked {
+        if self.consensus.standby_locked {
             if !self.can_transitively_unlock_at(now_unix) {
                 return Err(SyncRefused::Invalid(
                     "node is in pre-genesis standby and cannot transitively unlock yet",
@@ -711,51 +914,85 @@ impl NodeState {
             return Ok((vec![ChainTip::genesis(e0_seed)], false, Some(e0_seed)));
         }
 
-        let mut trusted = self.seal_chain.trusted_tips(&self.chain, self.epoch0_seed);
+        let mut trusted = self
+            .durability
+            .seal_chain
+            .trusted_tips(&self.config.chain, self.consensus.epoch0_seed);
         let rival_epoch0 = sync.links.first().is_some_and(|first| {
             first.header.epoch == EpochId(0)
-                && Some(first.seal_id(&self.chain))
+                && Some(first.seal_id(&self.config.chain))
                     != self
+                        .durability
                         .seal_chain
                         .get(EpochId(0))
-                        .map(|l| l.seal_id(&self.chain))
+                        .map(|l| l.seal_id(&self.config.chain))
         });
 
-        // [LB-1]: Inside the Genesis Convergence Window, disjoint zero-seed islands converge
-        // deterministically onto the strictly heavier physical-PoNC-work chain using protocol
-        // `SealChain::replace_chain_if_better`!
+        // [LB-1] / [RB3-CRIT-05]: Inside the Genesis Convergence Window, disjoint zero-seed
+        // islands converge deterministically onto the strictly heavier CRYPTOGRAPHICALLY WITNESSED
+        // physical-PoNC-work chain using protocol `SealChain::replace_chain_if_better_with_witnesses_at`
+        // with real local/incoming `EpochWorkWitness`es and real fork-point MESS `delay_secs`!
         if rival_epoch0 && self.in_genesis_convergence_window() {
             let mut local_links = Vec::new();
-            let _ = self.seal_chain.stream_chain_for(self.active_epoch, |link| {
-                local_links.push(link.clone());
-                Ok(())
-            });
+            let _ =
+                self.durability
+                    .seal_chain
+                    .stream_chain_for(self.consensus.active_epoch, |link| {
+                        local_links.push(link.clone());
+                        Ok(())
+                    });
             let mut proto_chain = xcr_epoch_kernel::seal_chain::SealChain::new(
-                self.chain,
-                self.rules.clone(),
-                self.cfg.min_quorum_peers,
-                self.epoch0_seed,
+                self.config.chain,
+                self.config.rules.clone(),
+                self.config.cfg.min_quorum_peers,
+                self.consensus.epoch0_seed,
             )
             .with_expected_genesis_seal(expected_pin)
-            .with_genesis_convergence_epochs(self.cfg.network.genesis_convergence_epochs());
-            if let Some(unlock_unix) = self.btc_genesis_unlock_unix {
+            .with_genesis_convergence_epochs(self.config.cfg.network.genesis_convergence_epochs());
+            if let Some(unlock_unix) = self.consensus.btc_genesis_unlock_unix {
                 proto_chain = proto_chain.with_btc_genesis_unlock_unix(unlock_unix);
             }
-            let mut merged_bundles = self.seal_chain.bundles.clone();
-            for (addr, b) in &self.validator_bundles {
+            let mut merged_bundles = self.durability.seal_chain.bundles.clone();
+            for (addr, b) in &self.consensus.validator_bundles {
                 merged_bundles.entry(*addr).or_insert_with(|| b.clone());
             }
             for (addr, b) in &sync.validator_bundles {
                 merged_bundles.entry(*addr).or_insert_with(|| b.clone());
             }
+            let local_witnesses = self.durability.seal_chain.convergence_witnesses();
+            let incoming_witnesses = build_incoming_work_witnesses(sync, &self.config.rules);
+            // Compute real conservative fork-point MESS delay (`now_unix - fork_seal_time_unix`),
+            // never hardcoded `0` (`RB3-CRIT-05`, `RA2-MED-01`).
+            let fork_delay_secs = compute_sync_fork_delay_secs(
+                &self.config.chain,
+                &local_links,
+                &sync.links,
+                now_unix,
+            );
             if !local_links.is_empty()
                 && proto_chain
-                    .replace_chain_if_better(&local_links, &merged_bundles, 0)
+                    .replace_chain_if_better_with_witnesses_at(
+                        &local_links,
+                        local_witnesses,
+                        &merged_bundles,
+                        0,
+                        now_unix,
+                    )
                     .is_ok()
             {
-                match proto_chain.replace_chain_if_better(&sync.links, &merged_bundles, 0) {
+                match proto_chain.replace_chain_if_better_with_witnesses_at(
+                    &sync.links,
+                    &incoming_witnesses,
+                    &merged_bundles,
+                    fork_delay_secs,
+                    now_unix,
+                ) {
                     Ok(true) => {
-                        return Ok((vec![ChainTip::genesis(self.epoch0_seed)], true, None));
+                        return Ok((
+                            vec![ChainTip::genesis(self.consensus.epoch0_seed)],
+                            true,
+                            None,
+                        ));
                     }
                     Ok(false) => return Err(SyncRefused::NotNewer),
                     Err(rejected) => return Err(SyncRefused::Invalid(rejected.0)),
@@ -767,9 +1004,9 @@ impl NodeState {
         // `backs_rival_genesis` (`> 1/3` own-committee overlap) for unfinalized Epoch 0 only.
         if let Some(own) = self.provisional_committee(&sync.validator_bundles)
             && rival_epoch0
-            && backs_rival_genesis(&self.chain, &own, &sync.links)
+            && backs_rival_genesis(&self.config.chain, &own, &sync.links)
         {
-            trusted = vec![ChainTip::genesis(self.epoch0_seed)];
+            trusted = vec![ChainTip::genesis(self.consensus.epoch0_seed)];
         }
         Ok((trusted, false, None))
     }
@@ -788,29 +1025,32 @@ impl NodeState {
         sync: &InFlightWanSync,
         now_unix: u64,
     ) -> Result<(), SyncRefused> {
-        let from = self.seal_chain.tip(&self.chain, self.epoch0_seed);
+        let from = self
+            .durability
+            .seal_chain
+            .tip(&self.config.chain, self.consensus.epoch0_seed);
         let (trusted, convergence_reorg, transitive_e0) =
             self.sync_trusted_tips_at(sync, now_unix)?;
-        let expected_pin = if self.cfg.network == NetworkProfile::Mainnet {
-            xcr_epoch_kernel::seal_chain::MAINNET_GENESIS_SEAL_ID
-        } else {
-            None
-        };
+        let expected_pin = self
+            .config
+            .operational_pins
+            .expected_genesis_seal_id(self.config.cfg.network);
         let chain_end = if !convergence_reorg
             && transitive_e0.is_none()
-            && self.btc_genesis_unlock_unix.is_none()
+            && self.consensus.btc_genesis_unlock_unix.is_none()
             && sync.verified_links == sync.links.len()
             && sync.verified_matches_trusted
             && let Some(tip) = sync.verified_tip.clone()
         {
             tip
         } else {
-            let tips = xcr_epoch_kernel::seal_chain::check_seal_chain_with_genesis_unlock_time(
-                &self.chain,
-                &self.rules,
-                self.cfg.min_quorum_peers,
+            let tips = xcr_epoch_kernel::seal_chain::check_seal_chain_with_clock(
+                &self.config.chain,
+                &self.config.rules,
+                self.config.cfg.min_quorum_peers,
                 expected_pin,
-                self.btc_genesis_unlock_unix,
+                self.consensus.btc_genesis_unlock_unix,
+                now_unix,
                 &trusted,
                 &sync.links,
                 &sync.validator_bundles,
@@ -826,8 +1066,9 @@ impl NodeState {
         }
         if sync.saw_state_item && sync.active_epoch > EpochId(0) {
             let newer = convergence_reorg
-                || sync.active_epoch > self.active_epoch
-                || (self.committee.is_none() && sync.active_epoch >= self.active_epoch);
+                || sync.active_epoch > self.consensus.active_epoch
+                || (self.consensus.committee.is_none()
+                    && sync.active_epoch >= self.consensus.active_epoch);
             if !newer || (!convergence_reorg && sync.active_epoch <= from.next_epoch) {
                 return Err(SyncRefused::NotNewer);
             }
@@ -855,34 +1096,232 @@ impl NodeState {
     /// of post-genesis transitive standby unlock (`[CRIT-5]`) and convergence-window reorgs (`[LB-1]`).
     pub(super) fn adopt_certified_snapshot_at(
         &mut self,
-        finished: InFlightWanSync,
+        mut finished: InFlightWanSync,
         now_unix: u64,
     ) -> Result<(), SyncRefused> {
+        let stage_sst_dir = self.config.cfg.data_dir.join("sync_stage_sst");
+        let cleanup_stage_sst = |sync: &mut InFlightWanSync, dir: &Path| {
+            sync.cleanup_staged_ssts();
+            let _ = fs::remove_dir_all(dir);
+        };
         if let Some(tag) = finished.unrecognized_critical_tag {
+            cleanup_stage_sst(&mut finished, &stage_sst_dir);
             eprintln!(
                 "[upgrade] UPGRADE REQUIRED: a peer sent catch-up state (sync item tag {tag}) that this release can't read, so none of it was imported. Update this node (docs/UPGRADES.md)."
             );
             return Err(SyncRefused::Invalid("state this release can't read"));
         }
+        // `C-25`: Verify pinned `SnapshotPageManifest` completeness BEFORE touching disk or RAM.
+        if !finished.verify_completed_page_manifest() {
+            cleanup_stage_sst(&mut finished, &stage_sst_dir);
+            return Err(SyncRefused::Invalid("snapshot page manifest root mismatch"));
+        }
         // `NODE-06`: Verify quorum certificates on `finished.links` FIRST, before parsing contract
-        // state, touching `credit.sync_stage.wal` on disk, or rebuilding Merkle roots!
-        self.verify_sync_seal_chain_pre_stage_at(&finished, now_unix)?;
+        // state, rehydrating `sync_stage_sst`, touching `credit.sync_stage.wal`, or rebuilding roots!
+        if let Err(err) = self.verify_sync_seal_chain_pre_stage_at(&finished, now_unix) {
+            cleanup_stage_sst(&mut finished, &stage_sst_dir);
+            return Err(err);
+        }
         // Nothing newer than what this node holds: no need to look further.
-        let from = self.seal_chain.tip(&self.chain, self.epoch0_seed);
+        let from = self
+            .durability
+            .seal_chain
+            .tip(&self.config.chain, self.consensus.epoch0_seed);
         let (trusted, convergence_reorg, transitive_e0_seed) =
-            self.sync_trusted_tips_at(&finished, now_unix)?;
+            match self.sync_trusted_tips_at(&finished, now_unix) {
+                Ok(v) => v,
+                Err(err) => {
+                    cleanup_stage_sst(&mut finished, &stage_sst_dir);
+                    return Err(err);
+                }
+            };
         let newer = convergence_reorg
-            || finished.active_epoch > self.active_epoch
-            || (self.committee.is_none() && finished.active_epoch >= self.active_epoch);
+            || finished.active_epoch > self.consensus.active_epoch
+            || (self.consensus.committee.is_none()
+                && finished.active_epoch >= self.consensus.active_epoch);
         if !newer || (!convergence_reorg && finished.active_epoch <= from.next_epoch) {
+            cleanup_stage_sst(&mut finished, &stage_sst_dir);
             return Err(SyncRefused::NotNewer);
         }
-        let mut finished = finished;
-        // Rehydrate any verified records that were streamed to staging SSTs during multi-GB
-        // download so full validation & atomic adoption operate on the complete state (`[S2-EXIST-3]`).
+
+        // `C-25` PRE-REHYDRATION VERIFICATION: Verify the certified seal chain tip, header fields,
+        // `contract_records`, `seal_body_digest_v3`, non-zero `items_digest`, header `state_root`
+        // commitment (when non-zero), AND strict `MAX_STAGED_SYNC_DISK_BYTES` /
+        // `MAX_STAGED_SYNC_RECORDS` caps BEFORE rehydrating ANY `sync_stage_sst` record into RAM!
+        let Some(contract_records) = parse_synced_contracts(&finished.contract_records) else {
+            cleanup_stage_sst(&mut finished, &stage_sst_dir);
+            eprintln!(
+                "[upgrade] UPGRADE REQUIRED: a peer sent contract state this release can't read, so none of its catch-up state was imported. Update this node (docs/UPGRADES.md)."
+            );
+            return Err(SyncRefused::Invalid(
+                "contract state this release can't read",
+            ));
+        };
+        let Some((body_epoch, ops, reserves, settled_fees, body_shares)) =
+            finished.seal_body.clone()
+        else {
+            cleanup_stage_sst(&mut finished, &stage_sst_dir);
+            return Err(SyncRefused::Invalid("no seal contents"));
+        };
+        if finished.digest == Hash32::ZERO {
+            cleanup_stage_sst(&mut finished, &stage_sst_dir);
+            return Err(SyncRefused::Invalid("missing snapshot items digest"));
+        }
+        let attesting_epoch = finished
+            .links
+            .last()
+            .map_or(finished.active_epoch, |l| l.header.epoch);
+        let expected_width = self
+            .config
+            .rules
+            .rules_at(attesting_epoch)
+            .state_commitment_width;
+        let items_digest = finished.items_digest_for_width(expected_width);
+        let pre_fee_year_bits = contract_records
+            .iter()
+            .rev()
+            .find_map(|rec| match rec {
+                WalRecord::SetTrailingFeeEms {
+                    trailing_fee_ems_bits,
+                    ..
+                } => Some(*trailing_fee_ems_bits),
+                _ => None,
+            })
+            .unwrap_or(0);
+        let expected_pin = self
+            .config
+            .operational_pins
+            .expected_genesis_seal_id(self.config.cfg.network);
+        let pre_tips = match xcr_epoch_kernel::seal_chain::check_seal_chain_with_clock(
+            &self.config.chain,
+            &self.config.rules,
+            self.config.cfg.min_quorum_peers,
+            expected_pin,
+            self.consensus.btc_genesis_unlock_unix,
+            now_unix,
+            &trusted,
+            &finished.links,
+            &finished.validator_bundles,
+        ) {
+            Ok(tips) => tips,
+            Err(rejected) => {
+                cleanup_stage_sst(&mut finished, &stage_sst_dir);
+                return Err(SyncRefused::Invalid(rejected.0));
+            }
+        };
+        let (Some(cert_link), true) = (finished.links.last(), pre_tips.len() >= 2) else {
+            cleanup_stage_sst(&mut finished, &stage_sst_dir);
+            return Err(SyncRefused::Invalid(
+                "the chain does not reach past the seals this node has applied",
+            ));
+        };
+        let pre_at = &pre_tips[pre_tips.len() - 2];
+        let SealProof::Certified(certificate) = &cert_link.proof else {
+            cleanup_stage_sst(&mut finished, &stage_sst_dir);
+            return Err(SyncRefused::Invalid("no certificate attests the snapshot"));
+        };
+        let Some(pre_committee) = pre_at.committee.as_ref() else {
+            cleanup_stage_sst(&mut finished, &stage_sst_dir);
+            return Err(SyncRefused::Invalid("no committee attests the snapshot"));
+        };
+        if pre_at.next_epoch != finished.active_epoch
+            || pre_at.next_epoch_seed != finished.active_epoch_seed
+            || pre_at.endurance != finished.endurance_balance
+            || pre_at.time_unix != finished.seal_time_unix
+        {
+            cleanup_stage_sst(&mut finished, &stage_sst_dir);
+            return Err(SyncRefused::Invalid(
+                "snapshot header does not match certified seal chain tip",
+            ));
+        }
+        let Some(snap_link) = finished
+            .links
+            .iter()
+            .find(|link| link.header.epoch.0 + 1 == pre_at.next_epoch.0)
+        else {
+            cleanup_stage_sst(&mut finished, &stage_sst_dir);
+            return Err(SyncRefused::Invalid(
+                "the snapshot's seal is not in its chain",
+            ));
+        };
+        let expected_body_pre = seal_body_digest_v3(
+            &ops,
+            &reserves,
+            settled_fees,
+            &body_shares,
+            self.config
+                .rules
+                .rules_at(body_epoch)
+                .supply_line
+                .then_some(pre_fee_year_bits),
+            snap_link.header.relay_context_digest,
+            snap_link.header.payout_root,
+            snap_link.header.cumulative_ponc_work,
+            snap_link.header.shard_id,
+            snap_link.header.chain_domain_hash,
+            snap_link.header.state_root,
+        );
+        if body_epoch.0 + 1 != pre_at.next_epoch.0
+            || expected_body_pre != snap_link.header.body_digest
+        {
+            cleanup_stage_sst(&mut finished, &stage_sst_dir);
+            return Err(SyncRefused::Invalid(
+                "the seal the snapshot follows is not the one its header names",
+            ));
+        }
+        // When the certified seal header commits to a non-zero `state_root`, verify the attested
+        // snapshot commitment (`H(header.state_root || items_digest)`) against the quorum
+        // certificate BEFORE touching `sync_stage_sst`!
+        if snap_link.header.state_root != Hash32::ZERO
+            && expected_width == xcr_primitives::DigestWidth::Bits256
+        {
+            let header_commitment = attested_snapshot_commitment(
+                &StateCommitment::v1(snap_link.header.state_root),
+                &items_digest,
+            );
+            if !certificate.attests_state_commitment(pre_committee, &header_commitment) {
+                cleanup_stage_sst(&mut finished, &stage_sst_dir);
+                return Err(SyncRefused::Invalid(
+                    "snapshot items digest fails certified seal header commitment",
+                ));
+            }
+        }
+
+        // Enforce strict total disk-staging byte & record caps BEFORE ingesting or rehydrating
+        // `sync_stage_sst` into RAM (`[C-25]`).
+        let max_staged_disk_bytes = finished.effective_max_staged_disk_bytes();
+        let max_staged_records = finished.effective_max_staged_records();
         let staged_sst_paths = std::mem::take(&mut finished.staged_sst_paths);
         let staging_store = finished.staging_store.take();
-        let stage_sst_dir = self.cfg.data_dir.join("sync_stage_sst");
+        if !staged_sst_paths.is_empty() {
+            let mut actual_disk_bytes = 0u64;
+            for p in &staged_sst_paths {
+                let Ok(meta) = fs::metadata(p) else {
+                    drop(staging_store);
+                    let _ = fs::remove_dir_all(&stage_sst_dir);
+                    return Err(SyncRefused::Invalid(
+                        "missing staged state SSTable before rehydration",
+                    ));
+                };
+                actual_disk_bytes = actual_disk_bytes.saturating_add(meta.len());
+                if actual_disk_bytes > max_staged_disk_bytes {
+                    drop(staging_store);
+                    let _ = fs::remove_dir_all(&stage_sst_dir);
+                    return Err(SyncRefused::Invalid(
+                        "staged sync disk bytes exceed MAX_STAGED_SYNC_DISK_BYTES",
+                    ));
+                }
+            }
+            if finished.staged_records_count > max_staged_records {
+                drop(staging_store);
+                let _ = fs::remove_dir_all(&stage_sst_dir);
+                return Err(SyncRefused::Invalid(
+                    "staged sync record count exceeds MAX_STAGED_SYNC_RECORDS",
+                ));
+            }
+        }
+        // Rehydrate bounded verified records streamed to staging SSTs during download so full
+        // validation & atomic adoption operate on the complete state (`[S2-EXIST-3]`, `[C-25]`).
         if !staged_sst_paths.is_empty()
             && let Some(store) = staging_store.as_ref()
         {
@@ -893,7 +1332,19 @@ impl NodeState {
                     "could not ingest verified staging state SSTables",
                 ));
             }
+            let mut rehydrated_records = 0u64;
+            let mut rehydrated_bytes = 0u64;
             let rehydrate_res = store.for_each_range(None, None, |k, v| {
+                rehydrated_records = rehydrated_records.saturating_add(1);
+                rehydrated_bytes = rehydrated_bytes.saturating_add((k.len() + v.len()) as u64);
+                if rehydrated_records > max_staged_records
+                    || rehydrated_bytes > max_staged_disk_bytes
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::FileTooLarge,
+                        "rehydrated staged sync records exceed cap",
+                    ));
+                }
                 if let Some(addr_bytes) = k.strip_prefix(xcr_wal_store::COLD_ACCOUNT_PREFIX)
                     && addr_bytes.len() == 32
                     && let Some(WalRecord::UpsertAccount {
@@ -909,25 +1360,25 @@ impl NodeState {
                 } else if let Some(addr_bytes) = k.strip_prefix(STAGING_UTXO_PREFIX)
                     && addr_bytes.len() == 32
                     && v.len() == 16
+                    && let (Ok(addr_arr), Ok(bits_arr)) =
+                        (<[u8; 32]>::try_from(addr_bytes), <[u8; 16]>::try_from(v))
                 {
-                    let addr = Address::from_bytes(addr_bytes.try_into().unwrap());
-                    let bits = u128::from_le_bytes(v.try_into().unwrap());
+                    let addr = Address::from_bytes(addr_arr);
+                    let bits = u128::from_le_bytes(bits_arr);
                     finished
                         .stealth_utxos
                         .entry(addr)
                         .or_insert(Amount::from_bits(bits));
                 } else if let Some(nf_bytes) = k.strip_prefix(STAGING_NULLIFIER_PREFIX)
                     && nf_bytes.len() == 32
+                    && let Ok(nf_arr) = <[u8; 32]>::try_from(nf_bytes)
                 {
-                    finished
-                        .spent_nullifiers
-                        .insert(Hash32::from_bytes(nf_bytes.try_into().unwrap()));
+                    finished.spent_nullifiers.insert(Hash32::from_bytes(nf_arr));
                 } else if let Some(tx_bytes) = k.strip_prefix(STAGING_TX_PREFIX)
                     && tx_bytes.len() == 32
+                    && let Ok(tx_arr) = <[u8; 32]>::try_from(tx_bytes)
                 {
-                    finished
-                        .finalized_txs
-                        .insert(Hash32::from_bytes(tx_bytes.try_into().unwrap()));
+                    finished.finalized_txs.insert(Hash32::from_bytes(tx_arr));
                 }
                 Ok(true)
             });
@@ -942,57 +1393,46 @@ impl NodeState {
             drop(staging_store);
             let _ = fs::remove_dir_all(&stage_sst_dir);
         }
-        let Some(contract_records) = parse_synced_contracts(&finished.contract_records) else {
-            eprintln!(
-                "[upgrade] UPGRADE REQUIRED: a peer sent contract state this release can't read, so none of its catch-up state was imported. Update this node (docs/UPGRADES.md)."
-            );
-            return Err(SyncRefused::Invalid(
-                "contract state this release can't read",
-            ));
-        };
         // Every synced Account's key must be the one that may act for its address (and meet
         // quantum-safe rules): the key that hashes to it, or, for an account that changed its
         // key, the active key of the key record synced with it. Its reserved slot must hold
         // that record's commitment (zero without one), so the root the certificate attests
         // commits to who may spend (`docs/KEY_ROTATION_PLAN.md` §4, problem 2).
-        let target_rules = self.rules.rules_at(finished.active_epoch);
+        let target_rules = self.config.rules.rules_at(finished.active_epoch);
         xcr_epoch_kernel::snapshot_commitment::validate_synced_accounts_with_records(
             &finished.accounts,
             &contract_records,
             target_rules,
         )
         .map_err(|_| SyncRefused::Invalid("a Pocket whose key is not its own"))?;
-        let Some((body_epoch, ops, reserves, settled_fees, body_shares)) =
-            finished.seal_body.clone()
-        else {
-            return Err(SyncRefused::Invalid("no seal contents"));
-        };
-        let attesting_epoch = finished
-            .links
-            .last()
-            .map_or(finished.active_epoch, |l| l.header.epoch);
-        let expected_width = self.rules.rules_at(attesting_epoch).state_commitment_width;
-        let items_digest = finished.items_digest_for_width(expected_width);
 
         // Stage the peer's state into a temporary WAL and compute its root BEFORE touching
         // `self.ledger` (`credit.wal`).
-        let stage_wal = self.cfg.data_dir.join("credit.sync_stage.wal");
+        let stage_wal = self.config.cfg.data_dir.join("credit.sync_stage.wal");
         let _ = fs::remove_file(&stage_wal);
         let stage_result = (|| -> io::Result<PersistentLedger> {
             let mut staged = PersistentLedger::open(&stage_wal)?;
-            for (&addr, bundle) in &self.ledger.key_bundles {
+            for (&addr, bundle) in &self.durability.ledger.key_bundles {
                 staged.key_bundles.insert(addr, bundle.clone());
             }
             // Open HTLC snapshot records re-insert their `htlc_opened_marker` when replayed by
             // `import_synced_contracts`, and `apply_upsert_htlc` refuses an open HTLC whose
             // marker is already in `spent_nullifiers`. Defer those markers until the HTLCs apply.
+            // Also extract canonical `(EpochId, Hash32)` finalized tx epochs (`C-09`) from
+            // `WalRecord::RestoreFinalizedTxOrder` so `import_synced_state_ordered` preserves
+            // exact per-tx epochs for daily archival pruning and `state_merkle_root()`.
             let mut synced_nullifiers = finished.spent_nullifiers;
+            let mut finalized_tx_epochs: BTreeSet<(EpochId, Hash32)> = BTreeSet::new();
             for rec in &contract_records {
-                if let WalRecord::UpsertHtlc { htlc, .. } = rec
-                    && htlc.status == 0
-                {
-                    synced_nullifiers
-                        .remove(&xcr_state::htlc_opened_marker(htlc.escrow_id.as_bytes()));
+                match rec {
+                    WalRecord::UpsertHtlc { htlc, .. } if htlc.status == 0 => {
+                        synced_nullifiers
+                            .remove(&xcr_state::htlc_opened_marker(htlc.escrow_id.as_bytes()));
+                    }
+                    WalRecord::RestoreFinalizedTxOrder { entries } => {
+                        finalized_tx_epochs.extend(entries.iter().copied());
+                    }
+                    _ => {}
                 }
             }
             staged.import_synced_state_ordered(
@@ -1004,7 +1444,7 @@ impl NodeState {
                 finished.stealth_utxos,
                 synced_nullifiers,
                 finished.finalized_txs,
-                None,
+                (!finalized_tx_epochs.is_empty()).then_some(&finalized_tx_epochs),
             )?;
             for (address, bundle) in finished.key_bundles {
                 if staged.key_bundle_fits(&address, &bundle) {
@@ -1030,24 +1470,33 @@ impl NodeState {
                 .map_err(|reason| io::Error::new(io::ErrorKind::InvalidData, reason))?;
             Ok(staged)
         })();
-        let (staged_commitment, staged_fee_year_bits) = match stage_result {
-            Ok(staged) => (
-                attested_snapshot_commitment(
-                    &staged.state_commitment(expected_width),
-                    &items_digest,
-                ),
-                staged.trailing_fee_ems_bits,
-            ),
-            Err(e) => {
-                eprintln!("[sync] invalid synced state ({e})");
-                let _ = fs::remove_file(&stage_wal);
-                return Err(SyncRefused::Invalid("state that does not import"));
-            }
-        };
+        let (staged_commitment, staged_fee_year_bits, staged_state_root, staged_true_384) =
+            match stage_result {
+                Ok(staged) => {
+                    let ledger_sc = staged.state_commitment(expected_width);
+                    // [RB3-CRIT-02]: ALWAYS bind `adopt_staged_wal_verified` to the native
+                    // 384-bit `RadixMerkleSet384` root (`state_commitment_true_384()`) across
+                    // BOTH `Bits256` and `Bits384` eras — NEVER pass `StateCommitment::V2_384`
+                    // (which is `compute_wide_state_commitment_384()`), which mismatches and
+                    // bricks 100% of `Bits384` syncs!
+                    let true_384 = Some(staged.state_commitment_true_384());
+                    (
+                        attested_snapshot_commitment(&ledger_sc, &items_digest),
+                        staged.trailing_fee_ems_bits,
+                        staged.state_merkle_root(),
+                        true_384,
+                    )
+                }
+                Err(e) => {
+                    eprintln!("[sync] invalid synced state ({e})");
+                    let _ = fs::remove_file(&stage_wal);
+                    return Err(SyncRefused::Invalid("state that does not import"));
+                }
+            };
         let checked = check_certified_snapshot_commitment(
-            &self.chain,
-            &self.rules,
-            self.cfg.min_quorum_peers,
+            &self.config.chain,
+            &self.config.rules,
+            self.config.cfg.min_quorum_peers,
             &trusted,
             &finished.links,
             &finished.validator_bundles,
@@ -1064,7 +1513,8 @@ impl NodeState {
                 &reserves,
                 settled_fees,
                 &body_shares,
-                self.rules
+                self.config
+                    .rules
                     .rules_at(body_epoch)
                     .supply_line
                     .then_some(staged_fee_year_bits),
@@ -1095,40 +1545,84 @@ impl NodeState {
             }
         };
 
-        // Proven: record the chain first (a crash before the ledger is adopted drops the
-        // links past the ledger again), then adopt the state.
+        // Proven: filter `validator_bundles` strictly to attested committee members elected by the
+        // verified `SealLink` chain (`C-25`) before recording on disk or in RAM, preventing rogue
+        // peers from injecting unattested bundles past `MAX_VALIDATOR_BUNDLES`.
         let mut links = finished.links;
         links.retain(|link| link.header.epoch < at.next_epoch);
-        if let Err(e) = self.seal_chain.adopt(
-            &self.cfg.data_dir,
+        let mut attested_pks: BTreeMap<Address, PublicKey> = BTreeMap::new();
+        for link in &links {
+            for &(addr, pk, _) in &link.next_committee {
+                attested_pks.insert(addr, pk);
+            }
+        }
+        if let Some(comm) = &at.committee {
+            for m in comm.members() {
+                attested_pks.insert(m.address, m.public_key);
+            }
+        }
+        let attested_bundles: BTreeMap<Address, HybridKeyBundle> = finished
+            .validator_bundles
+            .into_iter()
+            .filter(|(addr, bundle)| {
+                attested_pks
+                    .get(addr)
+                    .is_some_and(|pk| pk.merkle_root == bundle.commitment())
+            })
+            .take(MAX_VALIDATOR_BUNDLES)
+            .collect();
+        let adopted_work_witnesses = finished.work_witnesses;
+        // [C-C01] / [RB3-CRIT-02]: Verify staged WAL's `state_merkle_root()` AND native 384-bit
+        // `RadixMerkleSet384` root and swap `credit.wal` BEFORE mutating/persisting `seal_chain`
+        // on disk, cleaning up `stage_wal` on every error path so a tampered/failing staged WAL
+        // can NEVER leave `seal_chain` ahead of `credit.wal` or leave `stage_wal` behind!
+        if self
+            .durability
+            .adopt_staged_wal_verified(&stage_wal, staged_state_root, staged_true_384)
+            .is_err()
+        {
+            let _ = fs::remove_file(&stage_wal);
+            return Err(SyncRefused::Invalid(
+                "the staged state could not be adopted",
+            ));
+        }
+        let _ = fs::remove_file(&stage_wal);
+        if let Err(e) = self.durability.seal_chain.adopt(
+            &self.config.cfg.data_dir,
             links,
             staged_commitment,
-            &finished.validator_bundles,
+            &attested_bundles,
         ) {
             eprintln!("[sync] could not record the chain of seals ({e})");
-            let _ = fs::remove_file(&stage_wal);
             return Err(SyncRefused::NotNewer);
         }
-        self.ledger
-            .adopt_staged_wal(&stage_wal)
-            .map_err(|_| SyncRefused::Invalid("the staged state could not be adopted"))?;
-        install_persisted_signal_tally(&mut self.rules, &self.ledger);
+        for (ep, witness) in adopted_work_witnesses {
+            if ep < at.next_epoch {
+                self.durability
+                    .seal_chain
+                    .record_convergence_witness(ep, witness);
+            }
+        }
+        install_persisted_signal_tally(&mut self.config.rules, &self.durability.ledger);
         // A snapshot taken after the handover says so: the release keys retire here too.
-        self.swarm_updater
-            .adopt_ledger_handover(self.ledger.release_keys_retired_at_epoch());
+        self.updater
+            .swarm_updater
+            .adopt_ledger_handover(self.durability.ledger.release_keys_retired_at_epoch());
         // Repopulate stealth announcements for any finalized Legacy Splits so recipients on
         // catching-up nodes can scan and claim their stealth UTXOs too.
-        for st in self.ledger.finalized_legacies() {
+        for st in self.durability.ledger.finalized_legacies() {
             if let Some(pol) = &st.policy {
                 for alloc in &pol.allocations {
                     if alloc.kem_ciphertext.len() == STEALTH_KEM_CT_BYTES
                         && self
+                            .durability
                             .ledger
                             .stealth_utxos
                             .get(&alloc.destination)
                             .is_some_and(|a| !a.is_zero())
                     {
-                        self.stealth_announcements
+                        self.durability
+                            .stealth_announcements
                             .entry(alloc.destination)
                             .or_insert((
                                 alloc.ephemeral_pub,
@@ -1139,107 +1633,279 @@ impl NodeState {
                 }
             }
         }
-        save_last_seal_shares(&self.cfg.data_dir, body_epoch, at.time_unix, &body_shares);
-        self.seal.reset_after_sync(at.time_unix);
-        let (reconstructed_clock, reconstructed_prev_mtp) = self
-            .seal_chain
-            .reconstruct_consensus_clock(at.time_unix, at.next_epoch, self.cfg.epoch_interval);
-        self.consensus_clock = reconstructed_clock;
-        self.seal.prev_cert_mtp_unix = reconstructed_prev_mtp;
-        self.seal_snapshots.clear();
-        self.seal_snapshot_writer.clear();
-        seal_snapshot_store::clear_disk_snapshots(&self.cfg.data_dir);
+        save_last_seal_shares(
+            &self.config.cfg.data_dir,
+            body_epoch,
+            at.time_unix,
+            &body_shares,
+        );
+        self.consensus.seal.reset_after_sync(at.time_unix);
+        let (reconstructed_clock, reconstructed_prev_mtp) =
+            self.durability.seal_chain.reconstruct_consensus_clock(
+                at.time_unix,
+                at.next_epoch,
+                self.config.cfg.epoch_interval,
+            );
+        self.consensus.consensus_clock = reconstructed_clock;
+        self.consensus.seal.prev_cert_mtp_unix = reconstructed_prev_mtp;
+        self.durability.seal_snapshots.clear();
+        self.durability.seal_snapshot_writer.clear();
+        seal_snapshot_store::clear_disk_snapshots(&self.config.cfg.data_dir);
         self.prune_payment_guards();
         // Payments certified in the epoch the snapshot's seal closed are dated by the seal
         // before it.
         if let Some(before) = body_epoch
             .0
             .checked_sub(1)
-            .and_then(|e| self.seal_chain.get(EpochId(e)))
+            .and_then(|e| self.durability.seal_chain.get(EpochId(e)))
         {
-            self.commit_tracker
+            self.settlement
+                .commit_tracker
                 .note_epoch_opened(body_epoch, before.header.time_unix);
         }
-        self.commit_tracker
+        self.settlement
+            .commit_tracker
             .note_epoch_opened(at.next_epoch, at.time_unix);
-        self.last_seal_shares = body_shares;
-        for (address, bundle) in &finished.validator_bundles {
-            self.validator_bundles
-                .entry(*address)
-                .or_insert_with(|| bundle.clone());
+        self.consensus.last_seal_shares = body_shares;
+        for (address, bundle) in &attested_bundles {
+            if self.consensus.validator_bundles.len() < MAX_VALIDATOR_BUNDLES
+                || self.consensus.validator_bundles.contains_key(address)
+            {
+                self.consensus
+                    .validator_bundles
+                    .entry(*address)
+                    .or_insert_with(|| bundle.clone());
+            }
         }
-        self.active_epoch = at.next_epoch;
+        self.consensus.active_epoch = at.next_epoch;
+        self.peers.sync_kademlia_epoch(self.consensus.active_epoch);
         if let Some(e0_seed) = transitive_e0_seed {
-            self.epoch0_seed = e0_seed;
-            self.standby_locked = false;
-            self.btc_poll_stop.store(true, Ordering::Relaxed);
+            self.consensus.epoch0_seed = e0_seed;
+            self.consensus.standby_locked = false;
+            self.consensus.btc_poll_stop.store(true, Ordering::Relaxed);
             println!(
                 "[GENESIS] Transitively unlocked standby via certified SealChain at epoch {} (seed {})",
-                self.active_epoch.0, e0_seed
+                self.consensus.active_epoch.0, e0_seed
             );
         }
-        seal_agreement::clear_proposed_seal(&self.cfg.data_dir);
-        let r_next = self.rules.rules_at(self.active_epoch);
-        self.fee_rooms.reconfigure_for_rules(
-            r_next.min_base_fee_bits,
-            r_next.elastic_fee_rooms,
-            r_next.fast_path_lane_capacity as usize,
-            r_next.seal_lane_capacity as usize,
-            r_next.shielded_lane_capacity as usize,
-        );
-        self.epoch_start_tx_count = self.ledger.finalized_txs.len();
-        self.active_epoch_seed = at.next_epoch_seed;
-        self.endurance_pool.balance = at.endurance;
+        seal_agreement::clear_proposed_seal(&self.config.cfg.data_dir);
+        // C-24: Restore canonical persisted `LaneFeeMarket` from the adopted ledger rather than
+        // resetting local fee rooms to genesis defaults.
+        self.sync_fee_rooms_from_ledger();
+        // C-02: Restore canonical persisted `last_epoch_difficulty_q8` from the adopted ledger.
+        self.consensus.last_epoch_difficulty_q8 =
+            self.durability.ledger.last_epoch_difficulty_q8_opt();
+        self.consensus.epoch_start_tx_count = self.durability.ledger.finalized_txs.len();
+        self.consensus.active_epoch_seed = at.next_epoch_seed;
+        self.consensus.endurance_pool.balance = at.endurance;
         // The fees paid since the last seal that the next one may settle: part of the attested
         // root like everything else the snapshot carries.
-        self.unsettled_fee_bits = finished.unsettled_fee_bits;
+        self.settlement.unsettled_fee_bits = finished.unsettled_fee_bits;
         let mut committee = at.committee.clone();
         if let Some(committee) = committee.as_mut() {
             for member in committee.members_missing_key_bundles() {
-                if let Some(bundle) = self.validator_bundles.get(&member) {
+                if let Some(bundle) = self.consensus.validator_bundles.get(&member) {
                     committee.attach_key_bundle(bundle);
                 }
             }
         }
-        self.committee = committee;
-        self.stealth_announcements.retain(|addr, _| {
-            self.ledger
+        self.consensus.committee = committee;
+        self.durability.stealth_announcements.retain(|addr, _| {
+            self.durability
+                .ledger
                 .stealth_utxos
                 .get(addr)
                 .is_some_and(|a| !a.is_zero())
         });
-        self.stealth_memos.retain(|addr, _| {
-            self.ledger
+        // NODE-M2: Prune stale extra stealth candidates alongside primary announcements & memos.
+        self.durability.stealth_extra_candidates.retain(|addr, _| {
+            self.durability
+                .ledger
                 .stealth_utxos
                 .get(addr)
                 .is_some_and(|a| !a.is_zero())
         });
-        self.stealth_v3_meta.retain(|(addr, _), _| {
-            self.ledger
+        self.durability.stealth_memos.retain(|addr, _| {
+            self.durability
+                .ledger
                 .stealth_utxos
                 .get(addr)
                 .is_some_and(|a| !a.is_zero())
         });
-        self.share_dag = new_share_dag_with_history(
-            &self.rules,
-            self.active_epoch,
-            self.active_epoch_seed,
-            &self.last_seal_shares,
+        self.durability.stealth_v3_meta.retain(|(addr, _), _| {
+            self.durability
+                .ledger
+                .stealth_utxos
+                .get(addr)
+                .is_some_and(|a| !a.is_zero())
+        });
+        // C-10: Absorb synced V3 stealth outputs (`janus_tag` + `out_ciphertext` + `memo_encrypted`)
+        // for funded `stealth_utxos` so joining nodes immediately serve full V3 scan metadata!
+        let mut imported_v3 = false;
+        for v3 in finished.stealth_outputs_v3 {
+            if self
+                .durability
+                .ledger
+                .stealth_utxos
+                .get(&v3.one_time_address)
+                .is_some_and(|a| !a.is_zero())
+                && self.record_funded_stealth_announcement_v3(
+                    v3.one_time_address,
+                    v3.ephemeral_x25519,
+                    v3.view_tag,
+                    &v3.memo_encrypted,
+                    &v3.kem_ciphertext,
+                    v3.janus_tag,
+                    &v3.out_ciphertext,
+                )
+            {
+                imported_v3 = true;
+            }
+        }
+        if imported_v3 {
+            // [RB3-HIGH-01]: Flush WAL strictly BEFORE syncing imported V3 stealth sidecars and
+            // propagate any durability / `sync_data()` error fail-closed.
+            let ready_receipts = self
+                .durability
+                .flush_wal_before_stealth(&self.config.cfg.data_dir, true)
+                .map_err(|_| {
+                    SyncRefused::Invalid("could not durably flush imported stealth outputs")
+                })?;
+            for (client_addr, reply) in ready_receipts {
+                let _ = self.send_rpc_reply_budgeted(client_addr, &reply);
+            }
+        }
+        let synced_rules = *self.config.rules.rules_at(self.consensus.active_epoch);
+        let synced_prev_q8 = xcr_epoch_kernel::epoch::effective_prev_difficulty_q8(
+            &synced_rules,
+            self.consensus.active_epoch,
+            self.canonical_prev_difficulty_q8(),
         );
-        self.share_meta.clear();
+        let synced_base_q8 = xcr_epoch_kernel::derive_epoch_difficulty_bounded_q8(
+            &synced_rules,
+            synced_prev_q8,
+            &self.consensus.last_seal_shares,
+        );
+        self.consensus.share_dag = new_share_dag(
+            &self.config.rules,
+            self.consensus.active_epoch,
+            self.consensus.active_epoch_seed,
+        )
+        .with_min_difficulty_q8(synced_base_q8)
+        .with_weight_base_q8(synced_base_q8);
+        self.consensus.share_meta.clear();
         self.clear_epoch_verify_caches();
         self.sync_committee_transport_priority();
         self.prune_validator_bundles();
-        self.has_mined_current_epoch = false;
+        self.consensus.has_mined_current_epoch = false;
         self.refresh_reward_pubkey();
-        self.relay_book.reset_for_epoch(self.active_epoch);
-        self.relay_book
-            .seed_peer_reward_addrs(&self.last_seal_shares);
-        self.bft_dag.reset_for_epoch(self.active_epoch);
+        self.consensus
+            .relay_book
+            .reset_for_epoch(self.consensus.active_epoch);
+        self.consensus
+            .relay_book
+            .seed_peer_reward_addrs(&self.consensus.last_seal_shares);
+        self.consensus
+            .bft_dag
+            .reset_for_epoch(self.consensus.active_epoch);
         self.reconcile_held_contract_ops_after_sync();
-        self.epoch_started_at = Instant::now();
+        self.consensus.epoch_started_at = Instant::now();
         Ok(())
     }
+}
+
+/// Assembles incoming convergence-window [`xcr_epoch_kernel::seal_chain::EpochWorkWitness`]es
+/// from `sync.work_witnesses` plus any Epoch 1 witness derivable directly from `sync.seal_body`
+/// + `sync.links[0]` (`Genesis` shares, `RB3-CRIT-05`).
+fn build_incoming_work_witnesses(
+    sync: &InFlightWanSync,
+    rules: &RuleSchedule,
+) -> BTreeMap<EpochId, xcr_epoch_kernel::seal_chain::EpochWorkWitness> {
+    let mut out = sync.work_witnesses.clone();
+    if let Some((body_epoch, ops, reserves, settled_fees, shares)) = &sync.seal_body
+        && *body_epoch == EpochId(1)
+        && !out.contains_key(body_epoch)
+        && let Some(first) = sync.links.first()
+        && first.header.epoch == EpochId(0)
+        && let SealProof::Genesis(e0_shares) = &first.proof
+    {
+        let trailing_fee_ems_after_bits = rules.rules_at(*body_epoch).supply_line.then(|| {
+            parse_synced_contracts(&sync.contract_records)
+                .and_then(|recs| {
+                    recs.into_iter().rev().find_map(|rec| match rec {
+                        WalRecord::SetTrailingFeeEms {
+                            trailing_fee_ems_bits,
+                            ..
+                        } => Some(trailing_fee_ems_bits),
+                        _ => None,
+                    })
+                })
+                .unwrap_or(0)
+        });
+        out.insert(
+            *body_epoch,
+            xcr_epoch_kernel::seal_chain::EpochWorkWitness {
+                ops: ops.clone(),
+                reserves: reserves.clone(),
+                settled_fees: *settled_fees,
+                shares: shares.clone(),
+                trailing_fee_ems_after_bits,
+                prev_difficulty_q8: None,
+                prev_seal_shares: e0_shares.clone(),
+                silent_intervals: 0,
+            },
+        );
+    }
+    out
+}
+
+/// Computes the conservative MESS fork-point surprise delay (`max(now - incoming_tip_time,
+/// now - fork_seal_time_unix)`) between `local_links` and `incoming` (`RB3-CRIT-05`, `RA2-MED-01`).
+pub(super) fn compute_sync_fork_delay_secs(
+    chain: &ChainDomain,
+    local_links: &[SealLink],
+    incoming: &[SealLink],
+    now_unix: u64,
+) -> u64 {
+    if local_links.is_empty() || incoming.is_empty() {
+        return 0;
+    }
+    let local_tip_time = local_links.last().map_or(0, |l| l.header.time_unix);
+    let reference_unix = now_unix.max(local_tip_time);
+    let incoming_tip_time = incoming.last().map_or(0, |l| l.header.time_unix);
+    let tip_delay = reference_unix.saturating_sub(incoming_tip_time);
+
+    let mut common_ancestor_time: Option<u64> = None;
+    let mut first_divergent_time: Option<u64> = None;
+    for link in incoming {
+        let matches_local = local_links
+            .iter()
+            .find(|l| l.header.epoch == link.header.epoch)
+            .is_some_and(|local| local.seal_id(chain) == link.seal_id(chain));
+        if matches_local {
+            common_ancestor_time = Some(link.header.time_unix);
+        } else {
+            first_divergent_time = Some(link.header.time_unix);
+            break;
+        }
+    }
+    // [RB5-HIGH-01]: When there is no common ancestor (e.g. rival Epoch 0 forks inside the
+    // Genesis Convergence Window), bound `fork_point_time` by `min(local[0].time, incoming[0].time)`
+    // so an attacker cannot zero `fork_delay` with a forged recent `incoming[0].header.time_unix`.
+    let fork_point_time = match common_ancestor_time {
+        Some(t) => t,
+        None => match (
+            local_links.first().map(|l| l.header.time_unix),
+            first_divergent_time,
+        ) {
+            (Some(local_t), Some(inc_t)) => local_t.min(inc_t),
+            (Some(local_t), None) => local_t,
+            (None, Some(inc_t)) => inc_t,
+            (None, None) => incoming_tip_time,
+        },
+    };
+    let fork_delay = reference_unix.saturating_sub(fork_point_time);
+    tip_delay.max(fork_delay)
 }
 
 /// A page that carries ledger state, as opposed to seal links, key bundles, or
@@ -1249,24 +1915,7 @@ fn sync_page_carries_state(items: &[SyncItem]) -> bool {
 }
 
 fn sync_item_is_state_progress(item: &SyncItem) -> bool {
-    match item {
-        SyncItem::Header { .. }
-        | SyncItem::CommitteeMember { .. }
-        | SyncItem::ActiveShare { .. }
-        | SyncItem::Account { .. }
-        | SyncItem::StealthUtxo { .. }
-        | SyncItem::SpentNullifier(_)
-        | SyncItem::FinalizedTx(_)
-        | SyncItem::ContractRecord(_)
-        | SyncItem::MinerBalance { .. }
-        | SyncItem::SealBody { .. } => true,
-        SyncItem::KeyBundle { .. }
-        | SyncItem::ValidatorKeyBundle(_)
-        | SyncItem::GenesisSealLink { .. }
-        | SyncItem::SealLink { .. }
-        | SyncItem::HandoverSealLink { .. }
-        | SyncItem::Unrecognized { .. } => false,
-    }
+    xcr_wire_protocol::sync_machine::sync_item_covered_by_digest(item)
 }
 
 /// The stall timer moves only for a state page whose seal-link chain is already verified.

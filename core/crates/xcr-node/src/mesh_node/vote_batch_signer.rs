@@ -41,9 +41,11 @@ use super::*;
 pub(super) const VOTE_BATCH_WINDOW: Duration = Duration::from_millis(20);
 /// Committees kept for checking certificates from recent epochs (commits re-sent to peers that
 /// lag behind an epoch rotation).
-pub(super) const COMMITTEE_HISTORY: usize = 4;
+pub(super) const COMMITTEE_HISTORY: usize =
+    xcr_epoch_kernel::node_consensus_rules::COMMITTEE_HISTORY_EPOCHS;
 /// Validator key bundles kept for validators we don't yet know of; known ones are always kept.
-pub(super) const MAX_VALIDATOR_BUNDLES: usize = 4_096;
+pub(super) const MAX_VALIDATOR_BUNDLES: usize =
+    xcr_epoch_kernel::node_consensus_rules::MAX_VALIDATOR_BUNDLES_CACHE;
 
 /// A vote this validator owes: to a peer coordinating `request_id`, or to itself
 /// (`reply_to: None`) for transactions it coordinates.
@@ -63,7 +65,8 @@ pub(super) struct SignedVote {
     pub(super) signature: Vec<u8>,
 }
 
-/// Signs everything in `queue` with one signature per [`MAX_VOTE_BATCH`] distinct transactions.
+/// Signs everything in `queue` with one signature per [`MAX_VOTE_BATCH`] distinct transactions,
+/// delegating canonical batch planning & Merkle proofs to `xcr-protocol` (`11 HIGH-08`).
 pub(super) fn sign_vote_queue(
     queue: &mut Vec<QueuedVote>,
     committee: &QuorumCommittee,
@@ -71,25 +74,13 @@ pub(super) fn sign_vote_queue(
     chain: &ChainDomain,
 ) -> Vec<SignedVote> {
     let queued = std::mem::take(queue);
-    let mut distinct: Vec<Hash32> = Vec::new();
-    let mut seen = BTreeSet::new();
-    for q in &queued {
-        if seen.insert(q.tx_id) {
-            distinct.push(q.tx_id);
-        }
-    }
-    let mut signed_for: BTreeMap<Hash32, (InclusionProof, Vec<u8>)> = BTreeMap::new();
-    for chunk in distinct.chunks(MAX_VOTE_BATCH) {
-        let Some(batch) = VoteBatch::new(chunk.to_vec()) else {
-            continue;
-        };
-        let signature = batch.sign(validator_kp, chain, committee.epoch);
-        for (i, tx_id) in chunk.iter().enumerate() {
-            if let Some(proof) = batch.proof(i) {
-                signed_for.insert(*tx_id, (proof, signature.clone()));
-            }
-        }
-    }
+    let tx_ids: Vec<Hash32> = queued.iter().map(|q| q.tx_id).collect();
+    let signed_for = xcr_epoch_kernel::node_consensus_rules::sign_vote_batches_with(
+        &tx_ids,
+        chain,
+        committee.epoch,
+        |msg| validator_kp.sign(msg.as_bytes()).to_bytes(),
+    );
     queued
         .into_iter()
         .filter_map(|q| {
@@ -106,16 +97,18 @@ pub(super) fn sign_vote_queue(
         .collect()
 }
 
-/// The committee that a certificate for `epoch` must be checked against, if still known.
+/// The committee that a certificate for `epoch` must be checked against, if still known
+/// (`11 HIGH-08`).
 pub(super) fn committee_for_epoch<'a>(
     current: &'a Option<QuorumCommittee>,
     history: &'a VecDeque<QuorumCommittee>,
     epoch: EpochId,
 ) -> Option<&'a QuorumCommittee> {
-    current
-        .as_ref()
-        .filter(|c| c.epoch == epoch)
-        .or_else(|| history.iter().rev().find(|c| c.epoch == epoch))
+    xcr_epoch_kernel::node_consensus_rules::committee_for_epoch_iter(
+        current.as_ref(),
+        history.iter().rev(),
+        epoch,
+    )
 }
 
 /// `true` if `commit` may be applied: its transaction content matches its id, its fee split is
@@ -195,7 +188,8 @@ pub(super) fn record_vote(
     let completed = pending_votes
         .remove(&request_id)
         .expect("pending request present");
-    let rtt_ms = (completed.started_at.elapsed().as_millis() as u16).max(1);
+    let raw_ms = completed.started_at.elapsed().as_millis();
+    let rtt_ms = u16::try_from(raw_ms).unwrap_or(u16::MAX).max(1);
     crate::self_update::health::note_confirmation_ms(u64::from(rtt_ms));
     let voters = completed.votes.len();
     // Split as the rules of the certificate's epoch charge it, which is what every node checks
@@ -204,22 +198,35 @@ pub(super) fn record_vote(
         rules.rules_at(comm.epoch).effective_legacy_floor_bps(),
         completed.tx.fee(),
     );
+    // Keep heaviest votes first (`QuorumCertificate::minimal`) validated through `xcr-protocol`'s
+    // canonical `assemble_batch_vote_certificate` (`11 HIGH-08`).
+    let minimal = QuorumCertificate::minimal(comm.epoch, completed.votes, comm.quorum_threshold());
+    let certificate = xcr_epoch_kernel::node_consensus_rules::assemble_batch_vote_certificate(
+        comm.epoch,
+        &completed.tx.id,
+        chain,
+        comm,
+        &minimal.votes,
+        Some(vote_cache),
+    )
+    .unwrap_or(minimal);
     let commit = CertifiedCommit {
         tx: completed.tx,
         fee_worker: fee_split.worker_reward,
         fee_burned: fee_split.burned,
-        // Heaviest votes only: keeps hybrid certificates within one transport packet.
-        certificate: QuorumCertificate::minimal(
-            comm.epoch,
-            completed.votes,
-            comm.quorum_threshold(),
-        ),
+        certificate,
     };
-    let _ = commit_tracker.apply_or_defer(&commit, ledger, locks, unsettled_fee_bits, rules)?;
+    let applied =
+        commit_tracker.apply_or_defer(&commit, ledger, locks, unsettled_fee_bits, rules)?;
     // Broadcast the quorum-certified commit immediately across peers while holding the client
     // `FastPayReceipt` in `pending_durable_receipts` until `flush_pending_group_commit()` confirms
     // WAL durability (`fsync`, `[S3-05]`): zero un-fsynced receipts, 1 fsync per 25ms batch!
     broadcast_encrypted(endpoint, sessions, None, &commit.to_message());
+    let status_msg = if applied {
+        format!("1-RTT P2P quorum finalized ({voters} independent validators)")
+    } else {
+        format!("1-RTT P2P quorum certified; awaiting prior state ({voters} validators)")
+    };
     let client_reply = NodeRpcResponse::FastPayReceipt {
         accepted: true,
         tx_id: commit.tx.id,
@@ -227,7 +234,7 @@ pub(super) fn record_vote(
         fee_worker: commit.fee_worker,
         fee_burned: commit.fee_burned,
         new_state_root: ledger.state_merkle_root(),
-        message: format!("1-RTT P2P quorum finalized ({voters} independent validators)"),
+        message: status_msg,
     };
     if NodeState::is_real_client(completed.client_addr) {
         pending_durable_receipts.push((completed.client_addr, client_reply));

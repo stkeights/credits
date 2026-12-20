@@ -41,48 +41,59 @@ use std::net::SocketAddr;
 use crate::node_rpc::rpc_call;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::{Amount, Hash32, MIN_BASE_FEE_BITS};
-use xcr_sdk::sign_burn_receipt_with_fee;
+use xcr_sdk::{burn_receipt_digest, burn_receipt_signing_digest};
 
-use crate::helpers::decode_hex32_cli;
+use crate::helpers::{
+    HYBRID_CONTRACT_OP_FEE_BITS, active_account_for_role, build_weight_fee_request,
+    decode_hex32_cli,
+};
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
-use crate::wallet_file::load_wallet_seed;
+use crate::wallet_file::load_wallet_seed_with_role_zeroizing;
 
 /// Executes a verifiable deflationary `BurnReceipt` (`XCR` or `Token`).
 pub fn cli_burn_with_receipt(
     wallet_path: &WalletFile,
     asset_id_hex: Option<&str>,
-    amount_bits_or_units: u64,
+    amount_bits_or_units: u128,
     memo: &str,
     salt: [u8; 16],
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let seed = load_wallet_seed(wallet_path)?;
+    if amount_bits_or_units == 0 || memo.len() > 48 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "burn amount must be > 0 and memo <= 48 bytes",
+        ));
+    }
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let (burner, mut kp) = active_account_for_role(wallet_path.path(), seed.as_bytes(), role);
+    let burner_pubkey = kp.public_key();
     let asset_id = match asset_id_hex {
         Some(h) if !h.is_empty() => Some(Hash32::from_bytes(decode_hex32_cli(h).ok_or_else(
             || io::Error::new(io::ErrorKind::InvalidInput, "asset-id must be 64 hex chars"),
         )?)),
         _ => None,
     };
-    let (req, _) = crate::helpers::build_weight_fee_request(
+    let burn_id = burn_receipt_digest(
+        &burner,
+        asset_id.as_ref(),
+        amount_bits_or_units,
+        memo,
+        &salt,
+    );
+    let chain = crate::cli_chain();
+    let (req, _) = build_weight_fee_request(
         MIN_BASE_FEE_BITS,
-        Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS),
+        Amount::from_bits(HYBRID_CONTRACT_OP_FEE_BITS),
         |fee| {
-            let (burner, burner_pubkey, burn_id, signature_bytes) = sign_burn_receipt_with_fee(
-                &crate::cli_chain(),
-                &seed,
-                asset_id.as_ref(),
-                u128::from(amount_bits_or_units),
-                memo,
-                fee,
-                salt,
-            )
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            let sign_msg = burn_receipt_signing_digest(&chain, &burn_id, fee);
+            let signature_bytes = xcr_sdk::sign_self_contained(&mut kp, sign_msg.as_bytes());
             Ok::<_, io::Error>(NodeRpcRequest::BurnWithReceipt {
                 burn_id,
                 burner,
                 burner_pubkey,
                 asset_id,
-                amount_bits_or_units: u128::from(amount_bits_or_units),
+                amount_bits_or_units,
                 memo: memo.to_owned(),
                 fee,
                 salt,

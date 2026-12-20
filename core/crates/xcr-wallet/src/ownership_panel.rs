@@ -222,7 +222,7 @@ pub fn run(cmd: OwnershipCommand, ctx: &OwnershipCtx<'_>) -> OwnershipUpdate {
         now_unix,
         needs_load,
     } = *ctx;
-    let me = xcr_sdk::account_keypair(seed).address();
+    let (me, _) = crate::helpers::active_account_for_seed(seed);
     let mut u = OwnershipUpdate::default();
     let mut reload = true;
     match cmd {

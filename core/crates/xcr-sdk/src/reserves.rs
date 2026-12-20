@@ -45,40 +45,47 @@
 //! A V3 report ([`ReservesReport`], `xcrreserves1_...`) is 100% curve-free and constant-size with
 //! respect to customer count:
 //!
-//! - **What it owes.** Each customer's salted tag, balance (`< 2^60`), and salt commit inside a
-//!   quantum-binding `RPO-256` Merkle-sum tree ([`xcr_stark_circuits::PqCustomerTree`]). Every
-//!   internal node binds its child digests together with their non-negative 60-bit subtree sums so
-//!   no branch can carry a negative debt to cancel a real customer balance.
+//! - **What it owes.** Each customer's salted tag, 120-bit balance (`< 2^120`), and salt commit
+//!   inside a quantum-binding `RPO-256` Merkle-sum tree
+//!   ([`xcr_stark_circuits::pq_reserves::PqCustomerTreeV3`]). Every internal node binds its child
+//!   digests together with their non-negative 120-bit subtree sums so no branch can carry a
+//!   negative debt to cancel a real customer balance.
 //! - **What it holds.** A list of public accounts, each with a hybrid post-quantum ownership proof
 //!   (`xcrown1_`) signed over [`ReservesReport::challenge`], which binds the report label,
-//!   timestamp, `PqCustomerTree` root, entry count, and claimed asset total so a proof cannot be
+//!   timestamp, `PqCustomerTreeV3` root, entry count, and claimed asset total so a proof cannot be
 //!   lifted from another report. Their live balances are on chain for anyone to read.
 //! - **Solvency proof.** A zero-knowledge Goldilocks STARK
-//!   ([`xcr_stark_circuits::PqSolvencyProof`]) proves directly against the signed
-//!   `customer_tree_root` that `0 <= total_liabilities <= asset_total < 2^60` without revealing
-//!   the total owed.
+//!   ([`xcr_stark_circuits::pq_reserves::PqSolvencyProofV3`], defaulting to PQ-128 suite `0x02`
+//!   SHA3-384) proves directly against the signed `customer_tree_root` and report `epoch` that
+//!   `0 <= total_liabilities <= asset_total < 2^120` without revealing the total owed. Legacy V2
+//!   60-bit (`PqSolvencyProof`) reports remain readable and verifiable for backwards compatibility.
 //!
 //! Each customer gets an entry ([`ReservesEntry`], `xcrreserve1_...`) carrying their `RPO-256`
 //! Merkle-sum sibling path so they can check their own balance against the signed report root.
 //!
-//! Anyone can run [`verify_reserves`]; a customer also runs [`check_entry`]. Neither needs
-//! anything from the shop beyond the report, plus a node to read the accounts' balances.
+//! Anyone can run [`verify_reserves`] or [`verify_reserves_at_epoch`]; a customer also runs
+//! [`check_entry`]. Neither needs anything from the shop beyond the report, plus a node to read
+//! the accounts' balances.
 
 use std::fmt;
 
+use xcr_consensus::MAINNET_GENESIS_UNIX;
 use xcr_crypto::domain_hash;
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 use xcr_stark::field::Fp;
 use xcr_stark::rpo::Digest;
+pub use xcr_stark::{PROOF_SUITE_GOLDILOCKS_SHA3_384_V1, PROOF_SUITE_GOLDILOCKS_SHA256_V1};
 use xcr_stark_circuits::pool::{MAX_NOTE_VALUE, digest_bytes, digest_from_bytes};
 pub use xcr_stark_circuits::pq_reserves::{
-    MAX_CUSTOMER_TREE_DEPTH, PqCustomerReserveEntryV3, PqCustomerSumSiblingV3, PqCustomerTreeV3,
-    PqSolvencyProofV3, PqSolvencyStatementV3,
+    MAX_CUSTOMER_TREE_DEPTH, MAX_SOLVENCY_VALUE, PQ_CUSTOMER_SUM_SIBLING_V3_BYTES,
+    PqCustomerReserveEntryV3, PqCustomerSumSiblingV3, PqCustomerTreeV3, PqSolvencyProofV3,
+    PqSolvencyStatementV3,
 };
-use xcr_stark_circuits::{
-    PqCustomerReserveEntry, PqCustomerSumSibling, PqCustomerTree, PqSolvencyProof,
-    build_pq_customer_tree, prove_pq_solvency, verify_pq_solvency,
+use xcr_stark_circuits::pq_reserves::{
+    build_pq_customer_tree_v3, prove_solvency_v3, prove_solvency_v3_pq128, verify_pq_solvency,
+    verify_pq_solvency_pq128, verify_solvency_v3, verify_solvency_v3_pq128,
 };
+use xcr_stark_circuits::{PqCustomerReserveEntry, PqCustomerSumSibling, PqSolvencyProof};
 use xcr_wire_protocol::cold_sign_wire::{
     self as wire, RESERVES_ORDER_DOMAIN, RESERVES_PQ_SALT_DOMAIN, RESERVES_SALT_DOMAIN,
     RESERVES_SURPLUS_SEED_DOMAIN, reserves_custodian_id, reserves_customer_tag,
@@ -90,10 +97,15 @@ pub use xcr_wire_protocol::cold_sign_wire::{
     MAX_RESERVES_TREE_DEPTH, RESERVES_ENTRY_PREFIX, RESERVES_REPORT_PREFIX,
 };
 
+#[cfg(test)]
+use crate::hex::hex_decode;
 use crate::hex::hex_encode;
 use crate::ownership::{prove_account_ownership, verify_ownership};
 
 const GOLDILOCKS_63BIT_MASK: u64 = 0x7FFF_FFFF_FFFF_FFFF;
+const PQ_SOLVENCY_V2_TRACE_WIDTH: usize = 20;
+const PQ_SOLVENCY_V3_TRACE_WIDTH: usize = 32;
+const EPOCH_DURATION_SECS: u64 = 60;
 
 /// Why a report can't be built, read or trusted.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -221,9 +233,47 @@ pub struct ReservesReport {
     /// supporting `1,000,000,000+` accounts up to [`MAX_RESERVES_LEAVES`], `[H-01]`).
     pub entry_count: u64,
     pub assets: Vec<AssetClaim>,
-    /// Canonical `PqSolvencyProof::to_bytes()` proving `0 <= total_liabilities <= assets < 2^60`
-    /// directly against the signed `PqCustomerTree` root.
+    /// Canonical `PqSolvencyProofV3::to_bytes()` (defaulting to PQ-128 suite `0x02`) proving
+    /// `0 <= total_liabilities <= assets < 2^120` directly against the signed `PqCustomerTreeV3`
+    /// root and report epoch. Legacy 60-bit `PqSolvencyProof` bytes remain accepted on verify.
     pub surplus_proof: Vec<u8>,
+}
+
+/// Decoded post-quantum solvency STARK payload inside a [`ReservesReport`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ParsedSolvencyProof {
+    /// Current 120-bit V3 solvency proof (`PqSolvencyAirV3`, suite `0x01` or PQ-128 suite `0x02`).
+    V3(Box<PqSolvencyProofV3>),
+    /// Legacy 60-bit V2 solvency proof (`PqSolvencyAir`), retained for backwards-compatible
+    /// verification of previously issued reports.
+    LegacyV2(Box<PqSolvencyProof>),
+}
+
+impl ParsedSolvencyProof {
+    pub fn customer_tree_root(&self) -> Digest {
+        match self {
+            Self::V3(p) => p.statement.customer_tree_root,
+            Self::LegacyV2(p) => p.statement.customer_tree_root,
+        }
+    }
+
+    pub fn epoch(&self) -> u64 {
+        match self {
+            Self::V3(p) => p.statement.epoch,
+            Self::LegacyV2(p) => p.statement.epoch,
+        }
+    }
+
+    pub fn suite_id(&self) -> u8 {
+        match self {
+            Self::V3(p) => p.suite_id(),
+            Self::LegacyV2(p) => p.suite_id(),
+        }
+    }
+
+    pub fn is_legacy_v2(&self) -> bool {
+        matches!(self, Self::LegacyV2(_))
+    }
 }
 
 /// What a valid report shows.
@@ -240,6 +290,12 @@ pub struct ReservesSummary {
     pub addresses: Vec<Address>,
     /// The quantum-binding `RPO-256` Merkle-sum customer liability root.
     pub liabilities_root: Hash32,
+    /// Chain epoch committed inside the verified STARK solvency statement.
+    pub epoch: u64,
+    /// Active STARK proof suite (`0x01` SHA-256 or `0x02` PQ-128 SHA3-384).
+    pub proof_suite_id: u8,
+    /// `true` if verified via the legacy 60-bit V2 solvency circuit rather than 120-bit V3.
+    pub is_legacy_v2: bool,
 }
 
 /// Opens one customer's leaf in the post-quantum `RPO-256` Merkle-sum tree. Hand it to that
@@ -252,7 +308,7 @@ pub struct ReservesEntry {
     pub customer_id: String,
     pub salt: [u8; 16],
     pub balance: Amount,
-    pub siblings: Vec<PqCustomerSumSibling>,
+    pub siblings: Vec<PqCustomerSumSiblingV3>,
 }
 
 impl fmt::Debug for ReservesEntry {
@@ -293,7 +349,7 @@ pub struct LiabilitySet {
     /// One per real customer, in the order the shop listed them.
     pub entries: Vec<ReservesEntry>,
     pub total: Amount,
-    tree: PqCustomerTree,
+    tree: PqCustomerTreeV3,
 }
 
 impl fmt::Debug for LiabilitySet {
@@ -359,12 +415,37 @@ fn expected_tree_depth(entry_count: u64) -> usize {
         .unwrap_or(64)
 }
 
-fn parse_pq_solvency(raw: &[u8]) -> Result<PqSolvencyProof, ReservesError> {
-    let pq = PqSolvencyProof::from_bytes(raw).ok_or(ReservesError::BadSurplusProof)?;
-    if pq.statement.customer_tree_root == [Fp::ZERO; 4] {
+/// Derives a deterministic chain epoch from a report timestamp when the caller uses the
+/// 4-argument [`ReservesReport::build`] convenience wrapper instead of passing an explicit live
+/// finalized epoch to [`ReservesReport::build_at_epoch`].
+pub const fn default_reserves_epoch(as_of_unix: u64) -> u64 {
+    if as_of_unix >= MAINNET_GENESIS_UNIX {
+        (as_of_unix - MAINNET_GENESIS_UNIX) / EPOCH_DURATION_SECS
+    } else {
+        as_of_unix / EPOCH_DURATION_SECS
+    }
+}
+
+fn parse_solvency_proof(raw: &[u8]) -> Result<ParsedSolvencyProof, ReservesError> {
+    let v3 = PqSolvencyProofV3::from_bytes(raw).ok_or(ReservesError::BadSurplusProof)?;
+    if v3.statement.customer_tree_root == [Fp::ZERO; 4] {
         return Err(ReservesError::BadSurplusProof);
     }
-    Ok(pq)
+    let trace_width = match &v3.stark_proof_384 {
+        Some(p384) => p384.ood_trace.len(),
+        None => v3.stark_proof.ood_trace.len(),
+    };
+    match trace_width {
+        PQ_SOLVENCY_V3_TRACE_WIDTH => Ok(ParsedSolvencyProof::V3(Box::new(v3))),
+        PQ_SOLVENCY_V2_TRACE_WIDTH => {
+            let v2 = PqSolvencyProof::from_bytes(raw).ok_or(ReservesError::BadSurplusProof)?;
+            if v2.statement.customer_tree_root == [Fp::ZERO; 4] {
+                return Err(ReservesError::BadSurplusProof);
+            }
+            Ok(ParsedSolvencyProof::LegacyV2(Box::new(v2)))
+        }
+        _ => Err(ReservesError::BadSurplusProof),
+    }
 }
 
 impl LiabilitySet {
@@ -379,20 +460,20 @@ impl LiabilitySet {
         self.entry_count
     }
 
-    /// The `RPO-256` Merkle-sum root committing all customer entries and their total balance.
+    /// The V3 `RPO-256` Merkle-sum root committing all customer entries and their 120-bit total balance.
     pub fn pq_customer_tree_root(&self) -> [u8; 32] {
         digest_bytes(&self.tree.root)
     }
 
-    /// Returns the raw post-quantum Merkle-sum opening for customer `customer_index`
+    /// Returns the raw V3 post-quantum Merkle-sum opening for customer `customer_index`
     /// (matching `self.entries[customer_index]`), verifiable against
     /// [`ReservesReport::pq_customer_tree_root`].
-    pub fn pq_entry_for_customer(&self, customer_index: usize) -> Option<PqCustomerReserveEntry> {
+    pub fn pq_entry_for_customer(&self, customer_index: usize) -> Option<PqCustomerReserveEntryV3> {
         let entry = self.entries.get(customer_index)?;
-        Some(PqCustomerReserveEntry {
+        Some(PqCustomerReserveEntryV3 {
             leaf_index: entry.index,
             customer_tag: pq_canonical_digest(&entry.tag().0),
-            balance_bits: u64::try_from(entry.balance.bits()).ok()?,
+            balance_bits: entry.balance.bits(),
             salt: pq_salt_fp(&entry.salt),
             siblings: entry.siblings.clone(),
         })
@@ -400,30 +481,18 @@ impl LiabilitySet {
 }
 
 impl ReservesEntry {
-    fn to_wire(&self) -> wire::ReservesEntryWire {
-        wire::ReservesEntryWire {
-            label: self.label.clone(),
-            as_of_unix: self.as_of_unix,
-            index: self.index,
-            customer_id: self.customer_id.clone(),
-            salt: self.salt,
-            balance: self.balance,
-            siblings: self
-                .siblings
-                .iter()
-                .map(|sib| wire::ReservesSiblingWire {
-                    hash_bytes: digest_bytes(&sib.hash),
-                    sum_bits: sib.sum_bits,
-                })
-                .collect(),
-        }
-    }
-
     fn from_wire(w: wire::ReservesEntryWire) -> Result<Self, ReservesError> {
+        let _ = check_label(&w.label).map_err(|_| ReservesError::Malformed)?;
+        if w.balance.bits() > MAX_SOLVENCY_VALUE {
+            return Err(ReservesError::Malformed);
+        }
         let mut siblings = Vec::with_capacity(w.siblings.len());
         for sib in &w.siblings {
+            if sib.sum_bits > MAX_SOLVENCY_VALUE {
+                return Err(ReservesError::Malformed);
+            }
             let hash = digest_from_bytes(&sib.hash_bytes).ok_or(ReservesError::Malformed)?;
-            siblings.push(PqCustomerSumSibling {
+            siblings.push(PqCustomerSumSiblingV3 {
                 hash,
                 sum_bits: sib.sum_bits,
             });
@@ -437,6 +506,27 @@ impl ReservesEntry {
             balance: w.balance,
             siblings,
         })
+    }
+
+    fn to_wire(&self) -> wire::ReservesEntryWire {
+        let siblings = self
+            .siblings
+            .iter()
+            .take(MAX_RESERVES_TREE_DEPTH)
+            .map(|sib| wire::ReservesSiblingWire {
+                hash_bytes: digest_bytes(&sib.hash),
+                sum_bits: sib.sum_bits,
+            })
+            .collect();
+        wire::ReservesEntryWire {
+            label: self.label.clone(),
+            as_of_unix: self.as_of_unix,
+            index: self.index,
+            customer_id: self.customer_id.clone(),
+            salt: self.salt,
+            balance: self.balance,
+            siblings,
+        }
     }
 
     pub fn tag(&self) -> Hash32 {
@@ -454,10 +544,10 @@ impl ReservesEntry {
     }
 }
 
-/// Hides every customer's balance and builds the quantum-binding `RPO-256` Merkle-sum tree. Leaves
-/// are shuffled so their order says nothing about the customers. `pad_to` adds zero-balance leaves
-/// until there are at least that many, so the report doesn't show exactly how many customers there
-/// are.
+/// Hides every customer's balance and builds the 120-bit quantum-binding `RPO-256` Merkle-sum tree
+/// (`PqCustomerTreeV3`). Leaves are shuffled so their order says nothing about the customers.
+/// `pad_to` adds zero-balance leaves until there are at least that many, so the report doesn't
+/// show exactly how many customers there are.
 pub fn commit_liabilities(
     label: &str,
     as_of_unix: u64,
@@ -496,14 +586,14 @@ pub fn commit_liabilities(
                 "Customer {id} is listed twice. Add their balances together first."
             )));
         }
-        if l.balance.bits() > u128::from(MAX_NOTE_VALUE) {
+        if l.balance.bits() > MAX_SOLVENCY_VALUE {
             return Err(ReservesError::Invalid(
                 "A customer balance is larger than a report can prove.".into(),
             ));
         }
         total = total
             .checked_add(l.balance)
-            .filter(|t| t.bits() <= u128::from(MAX_NOTE_VALUE))
+            .filter(|t| t.bits() <= MAX_SOLVENCY_VALUE)
             .ok_or_else(|| ReservesError::Invalid("The balances add up to too much.".into()))?;
     }
 
@@ -528,7 +618,7 @@ pub fn commit_liabilities(
         salt: [u8; 16],
         balance: Amount,
     }
-    let mut pq_customers: Vec<(Digest, u64, [Fp; 3])> = Vec::with_capacity(count);
+    let mut pq_customers: Vec<(Digest, u128, [Fp; 3])> = Vec::with_capacity(count);
     let mut real_slots: Vec<Option<RealSlot>> = (0..liabilities.len()).map(|_| None).collect();
     for (slot, &(_, input)) in order.iter().enumerate() {
         let i = (input as u64).to_le_bytes();
@@ -541,7 +631,7 @@ pub fn commit_liabilities(
         let tag = reserves_customer_tag(&label, as_of_unix, &salt, &customer_id);
         pq_customers.push((
             pq_canonical_digest(&tag.0),
-            u64::try_from(balance.bits()).expect("checked <= MAX_NOTE_VALUE"),
+            balance.bits(),
             pq_salt_fp(&salt),
         ));
         if input < liabilities.len() {
@@ -556,7 +646,7 @@ pub fn commit_liabilities(
         }
     }
 
-    let built = build_pq_customer_tree(&pq_customers);
+    let built = build_pq_customer_tree_v3(&pq_customers);
     for (_, bal, salt_fp) in &mut pq_customers {
         xcr_crypto::zeroize_slice(std::slice::from_mut(bal));
         xcr_crypto::zeroize_slice(salt_fp);
@@ -626,25 +716,49 @@ impl ReservesReport {
         )
     }
 
-    /// Parses the post-quantum STARK solvency proof carried by this report.
-    pub fn solvency_proof(&self) -> Result<PqSolvencyProof, ReservesError> {
-        parse_pq_solvency(&self.surplus_proof)
+    /// Parses the 120-bit V3 post-quantum STARK solvency proof carried by this report.
+    ///
+    /// For reports that may carry a legacy 60-bit V2 proof, use [`Self::parsed_solvency_proof`].
+    pub fn solvency_proof(&self) -> Result<PqSolvencyProofV3, ReservesError> {
+        match parse_solvency_proof(&self.surplus_proof)? {
+            ParsedSolvencyProof::V3(pq) => Ok(*pq),
+            ParsedSolvencyProof::LegacyV2(_) => Err(ReservesError::BadSurplusProof),
+        }
+    }
+
+    /// Parses either a current 120-bit V3 solvency proof or a legacy 60-bit V2 solvency proof.
+    pub fn parsed_solvency_proof(&self) -> Result<ParsedSolvencyProof, ReservesError> {
+        parse_solvency_proof(&self.surplus_proof)
     }
 
     /// Extracts the post-quantum `PqCustomerTree` root committed inside this report's solvency
-    /// proof, if well-formed.
+    /// proof (V3 or legacy V2), if well-formed.
     pub fn pq_customer_tree_root(&self) -> Option<[u8; 32]> {
-        let pq = parse_pq_solvency(&self.surplus_proof).ok()?;
-        Some(digest_bytes(&pq.statement.customer_tree_root))
+        let parsed = parse_solvency_proof(&self.surplus_proof).ok()?;
+        Some(digest_bytes(&parsed.customer_tree_root()))
     }
 
-    /// Signs the asset side with each wallet seed and proves solvency with a deterministic
-    /// post-quantum STARK. `wallets` pairs a seed with its account's current balance. Fails with
-    /// [`ReservesError::Short`] when the accounts hold less than customers are owed.
-    pub fn build(
+    /// Returns the chain epoch committed inside this report's solvency proof, if well-formed.
+    pub fn solvency_epoch(&self) -> Option<u64> {
+        parse_solvency_proof(&self.surplus_proof)
+            .ok()
+            .map(|p| p.epoch())
+    }
+
+    /// Returns the STARK proof suite identifier (`0x01` SHA-256 or `0x02` PQ-128 SHA3-384), if
+    /// well-formed.
+    pub fn proof_suite_id(&self) -> Option<u8> {
+        parse_solvency_proof(&self.surplus_proof)
+            .ok()
+            .map(|p| p.suite_id())
+    }
+
+    fn build_inner(
         chain: &ChainDomain,
         set: &LiabilitySet,
         wallets: &[([u8; 32], Amount)],
+        epoch: u64,
+        pq128: bool,
         entropy: [u8; 32],
     ) -> Result<Self, ReservesError> {
         if wallets.is_empty() || wallets.len() > MAX_RESERVES_ADDRESSES {
@@ -659,7 +773,7 @@ impl ReservesReport {
         for (_, b) in wallets {
             asset_total = asset_total
                 .checked_add(*b)
-                .filter(|t| t.bits() <= u128::from(MAX_NOTE_VALUE))
+                .filter(|t| t.bits() <= MAX_SOLVENCY_VALUE)
                 .ok_or_else(|| ReservesError::Invalid("The pockets add up to too much.".into()))?;
         }
         if asset_total < set.total {
@@ -672,14 +786,25 @@ impl ReservesReport {
         let tree_root_bytes = digest_bytes(&set.tree.root);
         let mut pq_seed =
             domain_hash(RESERVES_SURPLUS_SEED_DOMAIN, &[&entropy, &tree_root_bytes]).0;
-        let pq_res = prove_pq_solvency(
-            &set.tree,
-            asset_total.bits(),
-            set.as_of_unix,
-            0,
-            reserves_custodian_id(&set.label),
-            &pq_seed,
-        );
+        let pq_res = if pq128 {
+            prove_solvency_v3_pq128(
+                &set.tree,
+                asset_total.bits(),
+                set.as_of_unix,
+                epoch,
+                reserves_custodian_id(&set.label),
+                &pq_seed,
+            )
+        } else {
+            prove_solvency_v3(
+                &set.tree,
+                asset_total.bits(),
+                set.as_of_unix,
+                epoch,
+                reserves_custodian_id(&set.label),
+                &pq_seed,
+            )
+        };
         xcr_secrets::wipe_bytes(&mut pq_seed);
         let pq_proof = pq_res.map_err(|_| ReservesError::BadSurplusProof)?;
 
@@ -715,6 +840,49 @@ impl ReservesReport {
             assets,
             surplus_proof,
         })
+    }
+
+    /// Signs the asset side with each wallet seed and proves 120-bit solvency at an explicit
+    /// chain `epoch` using PQ-128 (suite `0x02`, SHA3-384) [`PqSolvencyProofV3`].
+    pub fn build_at_epoch(
+        chain: &ChainDomain,
+        set: &LiabilitySet,
+        wallets: &[([u8; 32], Amount)],
+        epoch: u64,
+        entropy: [u8; 32],
+    ) -> Result<Self, ReservesError> {
+        Self::build_inner(chain, set, wallets, epoch, true, entropy)
+    }
+
+    /// Signs the asset side and proves 120-bit solvency at an explicit `epoch` using V3 suite
+    /// `0x01` (SHA-256). Prefer [`Self::build_at_epoch`] (PQ-128 suite `0x02`) for new reports.
+    pub fn build_v3_suite01_at_epoch(
+        chain: &ChainDomain,
+        set: &LiabilitySet,
+        wallets: &[([u8; 32], Amount)],
+        epoch: u64,
+        entropy: [u8; 32],
+    ) -> Result<Self, ReservesError> {
+        Self::build_inner(chain, set, wallets, epoch, false, entropy)
+    }
+
+    /// Signs the asset side with each wallet seed and proves 120-bit solvency with a deterministic
+    /// PQ-128 (suite `0x02`) V3 STARK at [`default_reserves_epoch`]`(set.as_of_unix)`. `wallets`
+    /// pairs a seed with its account's current balance. Fails with [`ReservesError::Short`] when
+    /// the accounts hold less than customers are owed.
+    pub fn build(
+        chain: &ChainDomain,
+        set: &LiabilitySet,
+        wallets: &[([u8; 32], Amount)],
+        entropy: [u8; 32],
+    ) -> Result<Self, ReservesError> {
+        Self::build_at_epoch(
+            chain,
+            set,
+            wallets,
+            default_reserves_epoch(set.as_of_unix),
+            entropy,
+        )
     }
 
     fn to_wire(&self) -> wire::ReservesReportWire {
@@ -783,11 +951,25 @@ impl ReservesReport {
 
 /// Checks a whole report: the report is well-formed, no account is counted twice, each account's
 /// owner signed this report's `PqCustomerTree` root and asset total, the post-quantum STARK proves
-/// the accounts cover the hidden total owed, and each account still holds at least what was
+/// the accounts cover the hidden total owed (supporting 120-bit V3 PQ-128/suite `0x01` as well as
+/// legacy 60-bit V2 reports at any real epoch), and each account still holds at least what was
 /// counted (read through `balance_now`).
 pub fn verify_reserves(
     chain: &ChainDomain,
     report: &ReservesReport,
+    balance_now: &mut dyn FnMut(&Address) -> Result<Amount, String>,
+) -> Result<ReservesSummary, ReservesError> {
+    verify_reserves_at_epoch(chain, report, None, false, balance_now)
+}
+
+/// Checks a whole report with optional pinning of the STARK statement `expected_epoch` and
+/// optional PQ-128 suite `0x02` enforcement (`require_pq128 = true` rejects suite `0x01`
+/// downgrades).
+pub fn verify_reserves_at_epoch(
+    chain: &ChainDomain,
+    report: &ReservesReport,
+    expected_epoch: Option<u64>,
+    require_pq128: bool,
     balance_now: &mut dyn FnMut(&Address) -> Result<Amount, String>,
 ) -> Result<ReservesSummary, ReservesError> {
     check_label(&report.label)?;
@@ -811,12 +993,15 @@ pub fn verify_reserves(
     }
 
     let asset_total = report.asset_total().ok_or(ReservesError::Malformed)?;
-    if asset_total.bits() > u128::from(MAX_NOTE_VALUE) {
+    if asset_total.bits() > MAX_SOLVENCY_VALUE {
         return Err(ReservesError::Malformed);
     }
 
-    let pq_proof = parse_pq_solvency(&report.surplus_proof)?;
-    let pq_root_bytes = digest_bytes(&pq_proof.statement.customer_tree_root);
+    let parsed = parse_solvency_proof(&report.surplus_proof)?;
+    if parsed.is_legacy_v2() && asset_total.bits() > u128::from(MAX_NOTE_VALUE) {
+        return Err(ReservesError::Malformed);
+    }
+    let pq_root_bytes = digest_bytes(&parsed.customer_tree_root());
 
     // Every asset account's hybrid ownership proof must sign this exact report challenge.
     let challenge = ReservesReport::challenge(
@@ -833,17 +1018,45 @@ pub fn verify_reserves(
         }
     }
 
-    // Post-quantum STARK solvency proof over the signed `pq_customer_tree_root`.
-    if pq_proof.statement.public_assets_bits != asset_total.bits()
-        || pq_proof.statement.timestamp_unix != report.as_of_unix
-        || pq_proof.statement.epoch != 0
-        || pq_proof.statement.custodian_id != reserves_custodian_id(&report.label)
-    {
-        return Err(ReservesError::BadSurplusProof);
-    }
-    if verify_pq_solvency(&pq_proof).is_err() {
-        return Err(ReservesError::BadSurplusProof);
-    }
+    let expected_custodian = reserves_custodian_id(&report.label);
+    let (epoch, proof_suite_id, is_legacy_v2) = match &parsed {
+        ParsedSolvencyProof::V3(pq_proof) => {
+            if pq_proof.statement.public_assets_bits != asset_total.bits()
+                || pq_proof.statement.timestamp_unix != report.as_of_unix
+                || pq_proof.statement.custodian_id != expected_custodian
+                || expected_epoch.is_some_and(|want| pq_proof.statement.epoch != want)
+            {
+                return Err(ReservesError::BadSurplusProof);
+            }
+            let verify_res = if require_pq128 {
+                verify_solvency_v3_pq128(pq_proof)
+            } else {
+                verify_solvency_v3(pq_proof)
+            };
+            if verify_res.is_err() {
+                return Err(ReservesError::BadSurplusProof);
+            }
+            (pq_proof.statement.epoch, pq_proof.suite_id(), false)
+        }
+        ParsedSolvencyProof::LegacyV2(pq_proof) => {
+            if pq_proof.statement.public_assets_bits != asset_total.bits()
+                || pq_proof.statement.timestamp_unix != report.as_of_unix
+                || pq_proof.statement.custodian_id != expected_custodian
+                || expected_epoch.is_some_and(|want| pq_proof.statement.epoch != want)
+            {
+                return Err(ReservesError::BadSurplusProof);
+            }
+            let verify_res = if require_pq128 {
+                verify_pq_solvency_pq128(pq_proof)
+            } else {
+                verify_pq_solvency(pq_proof)
+            };
+            if verify_res.is_err() {
+                return Err(ReservesError::BadSurplusProof);
+            }
+            (pq_proof.statement.epoch, pq_proof.suite_id(), true)
+        }
+    };
 
     // Live on-chain balances must still cover what the report counted.
     let mut addresses = Vec::with_capacity(report.assets.len());
@@ -869,11 +1082,14 @@ pub fn verify_reserves(
         asset_total_now,
         addresses,
         liabilities_root: Hash32(pq_root_bytes),
+        epoch,
+        proof_suite_id,
+        is_legacy_v2,
     })
 }
 
 /// Checks that this customer's own balance is in the report's post-quantum `RPO-256` Merkle-sum
-/// tree.
+/// tree (dispatching 120-bit V3 or legacy 60-bit V2 inclusion automatically).
 ///
 /// `expected_customer_id` is the id the customer knows themselves by at the shop (their account
 /// email or number), and `expected_min_balance` is the least the customer says they are owed.
@@ -882,7 +1098,8 @@ pub fn verify_reserves(
 /// balance must reach `expected_min_balance`. Without this a shop could count one balance once
 /// and hand the same entry to many customers.
 ///
-/// Run it with [`verify_reserves`], which checks the report as a whole.
+/// Run it with [`verify_reserves`] or [`verify_reserves_at_epoch`], which checks the report as a
+/// whole.
 pub fn check_entry(
     report: &ReservesReport,
     entry: &ReservesEntry,
@@ -903,23 +1120,54 @@ pub fn check_entry(
     {
         return Err(ReservesError::EntryNotIncluded);
     }
-    let pq_proof = parse_pq_solvency(&report.surplus_proof)?;
+    let parsed = parse_solvency_proof(&report.surplus_proof)?;
     let expected_tag =
         reserves_customer_tag(&report.label, report.as_of_unix, &entry.salt, expected_id);
-    let mut pq_entry = PqCustomerReserveEntry {
-        leaf_index: entry.index,
-        customer_tag: pq_canonical_digest(&expected_tag.0),
-        balance_bits: u64::try_from(entry.balance.bits())
-            .map_err(|_| ReservesError::EntryNotIncluded)?,
-        salt: pq_salt_fp(&entry.salt),
-        siblings: entry.siblings.clone(),
+    let included = match &parsed {
+        ParsedSolvencyProof::V3(pq_proof) => {
+            let mut pq_entry = PqCustomerReserveEntryV3 {
+                leaf_index: entry.index,
+                customer_tag: pq_canonical_digest(&expected_tag.0),
+                balance_bits: entry.balance.bits(),
+                salt: pq_salt_fp(&entry.salt),
+                siblings: entry.siblings.clone(),
+            };
+            let ok = pq_entry.verify_against_root(&pq_proof.statement.customer_tree_root);
+            xcr_crypto::zeroize_slice(&mut pq_entry.salt);
+            for sib in &mut pq_entry.siblings {
+                xcr_crypto::zeroize_slice(&mut sib.hash);
+                xcr_crypto::zeroize_slice(std::slice::from_mut(&mut sib.sum_bits));
+            }
+            ok
+        }
+        ParsedSolvencyProof::LegacyV2(pq_proof) => {
+            let balance_bits =
+                u64::try_from(entry.balance.bits()).map_err(|_| ReservesError::EntryNotIncluded)?;
+            let mut siblings = Vec::with_capacity(entry.siblings.len());
+            for sib in &entry.siblings {
+                let sum_bits =
+                    u64::try_from(sib.sum_bits).map_err(|_| ReservesError::EntryNotIncluded)?;
+                siblings.push(PqCustomerSumSibling {
+                    hash: sib.hash,
+                    sum_bits,
+                });
+            }
+            let mut pq_entry = PqCustomerReserveEntry {
+                leaf_index: entry.index,
+                customer_tag: pq_canonical_digest(&expected_tag.0),
+                balance_bits,
+                salt: pq_salt_fp(&entry.salt),
+                siblings,
+            };
+            let ok = pq_entry.verify_against_root(&pq_proof.statement.customer_tree_root);
+            xcr_crypto::zeroize_slice(&mut pq_entry.salt);
+            for sib in &mut pq_entry.siblings {
+                xcr_crypto::zeroize_slice(&mut sib.hash);
+                xcr_crypto::zeroize_slice(std::slice::from_mut(&mut sib.sum_bits));
+            }
+            ok
+        }
     };
-    let included = pq_entry.verify_against_root(&pq_proof.statement.customer_tree_root);
-    xcr_crypto::zeroize_slice(&mut pq_entry.salt);
-    for sib in &mut pq_entry.siblings {
-        xcr_crypto::zeroize_slice(&mut sib.hash);
-        xcr_crypto::zeroize_slice(std::slice::from_mut(&mut sib.sum_bits));
-    }
     if !included {
         return Err(ReservesError::EntryNotIncluded);
     }
@@ -963,7 +1211,6 @@ pub fn parse_liabilities_csv(text: &str) -> Result<Vec<Liability>, ReservesError
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hex::hex_decode;
 
     fn xcr(n: u128) -> Amount {
         Amount::from_credits(n).unwrap()
@@ -1086,11 +1333,11 @@ mod tests {
         }];
         let set = commit_liabilities("Thin Exchange", 1_800_000_000, &owed, 0, [3; 32]).unwrap();
         let claimed_total = xcr(100);
-        let pq_proof = prove_pq_solvency(
+        let pq_proof = prove_solvency_v3_pq128(
             &set.tree,
             claimed_total.bits(),
             set.as_of_unix,
-            0,
+            default_reserves_epoch(set.as_of_unix),
             reserves_custodian_id(&set.label),
             &[4; 32],
         )
@@ -1140,10 +1387,10 @@ mod tests {
     }
 
     #[test]
-    fn balances_beyond_60_bit_stark_bound_are_rejected() {
+    fn balances_beyond_120_bit_stark_bound_are_rejected() {
         let huge = vec![Liability {
             customer_id: "whale@example".into(),
-            balance: Amount::from_bits(u128::from(MAX_NOTE_VALUE) + 1),
+            balance: Amount::from_bits(MAX_SOLVENCY_VALUE + 1),
         }];
         assert!(matches!(
             commit_liabilities("Shop", 1, &huge, 0, [1; 32]),
@@ -1153,7 +1400,7 @@ mod tests {
         let sum_overflow = vec![
             Liability {
                 customer_id: "whale1@example".into(),
-                balance: Amount::from_bits(u128::from(MAX_NOTE_VALUE)),
+                balance: Amount::from_bits(MAX_SOLVENCY_VALUE),
             },
             Liability {
                 customer_id: "whale2@example".into(),
@@ -1164,6 +1411,227 @@ mod tests {
             commit_liabilities("Shop", 1, &sum_overflow, 0, [1; 32]),
             Err(ReservesError::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn v3_120_bit_balances_above_60_bit_cap_prove_in_pq128_at_nonzero_epoch_and_verify() {
+        // 5,000,000 XCR = 5 * 10^18 bits >> 2^60 (~1.15M XCR old V2 cap, `STARK-H03`).
+        let whale_books = vec![
+            Liability {
+                customer_id: "institution-a@example".into(),
+                balance: xcr(2_000_000),
+            },
+            Liability {
+                customer_id: "institution-b@example".into(),
+                balance: xcr(3_000_000),
+            },
+        ];
+        assert!(whale_books[0].balance.bits() > u128::from(MAX_NOTE_VALUE));
+        let set = commit_liabilities(
+            "Global Whale Exchange",
+            1_805_000_000,
+            &whale_books,
+            4,
+            [0x51; 32],
+        )
+        .expect("120-bit V3 commits balances above 2^60");
+        assert_eq!(set.total, xcr(5_000_000));
+
+        let epoch = 42_000u64;
+        let rep = ReservesReport::build_at_epoch(
+            &crate::TEST_CHAIN,
+            &set,
+            &[(HOT, xcr(2_500_000)), (COLD, xcr(3_000_000))],
+            epoch,
+            [0x52; 32],
+        )
+        .expect("V3 PQ-128 proves 5.5M XCR reserves at non-zero epoch");
+        assert_eq!(rep.solvency_epoch(), Some(epoch));
+        assert_eq!(
+            rep.proof_suite_id(),
+            Some(PROOF_SUITE_GOLDILOCKS_SHA3_384_V1)
+        );
+
+        let rep_back = ReservesReport::from_text(&rep.to_text()).unwrap();
+        assert_eq!(rep_back, rep);
+
+        // Pin both the real non-zero epoch and PQ-128 suite 0x02.
+        let summary = verify_reserves_at_epoch(
+            &crate::TEST_CHAIN,
+            &rep_back,
+            Some(epoch),
+            true,
+            &mut chain(&rep_back),
+        )
+        .expect("V3 PQ-128 report verifies at real non-zero epoch");
+        assert_eq!(summary.epoch, epoch);
+        assert_eq!(summary.proof_suite_id, PROOF_SUITE_GOLDILOCKS_SHA3_384_V1);
+        assert!(!summary.is_legacy_v2);
+        assert_eq!(summary.asset_total, xcr(5_500_000));
+
+        // Wrong expected epoch is rejected.
+        assert_eq!(
+            verify_reserves_at_epoch(
+                &crate::TEST_CHAIN,
+                &rep_back,
+                Some(epoch + 1),
+                true,
+                &mut chain(&rep_back),
+            ),
+            Err(ReservesError::BadSurplusProof)
+        );
+
+        // Tampering with statement.epoch inside surplus_proof breaks STARK transcript binding.
+        let mut tampered_epoch = rep_back.clone();
+        let mut proof = tampered_epoch.solvency_proof().unwrap();
+        proof.statement.epoch = epoch + 1;
+        tampered_epoch.surplus_proof = proof.to_bytes();
+        assert_eq!(
+            verify_reserves_at_epoch(
+                &crate::TEST_CHAIN,
+                &tampered_epoch,
+                Some(epoch + 1),
+                true,
+                &mut chain(&tampered_epoch),
+            ),
+            Err(ReservesError::BadSurplusProof)
+        );
+
+        // Both whale customers round-trip V4 120-bit entry codes and verify inclusion.
+        for (entry, liab) in set.entries.iter().zip(&whale_books) {
+            let decoded = ReservesEntry::from_code(&entry.to_code()).unwrap();
+            assert_eq!(&decoded, entry);
+            check_entry(&rep_back, &decoded, &liab.customer_id, liab.balance).unwrap();
+        }
+    }
+
+    #[test]
+    fn v3_suite01_downgrade_is_rejected_when_pq128_required() {
+        let set =
+            commit_liabilities("Suite01 Exchange", 1_800_000_000, &books(), 0, [0x61; 32]).unwrap();
+        let rep = ReservesReport::build_v3_suite01_at_epoch(
+            &crate::TEST_CHAIN,
+            &set,
+            &[(HOT, xcr(80))],
+            99,
+            [0x62; 32],
+        )
+        .unwrap();
+        assert_eq!(rep.proof_suite_id(), Some(PROOF_SUITE_GOLDILOCKS_SHA256_V1));
+        assert_eq!(rep.solvency_epoch(), Some(99));
+
+        let summary = verify_reserves(&crate::TEST_CHAIN, &rep, &mut chain(&rep)).unwrap();
+        assert_eq!(summary.epoch, 99);
+        assert_eq!(summary.proof_suite_id, PROOF_SUITE_GOLDILOCKS_SHA256_V1);
+        assert!(!summary.is_legacy_v2);
+
+        assert_eq!(
+            verify_reserves_at_epoch(&crate::TEST_CHAIN, &rep, Some(99), true, &mut chain(&rep),),
+            Err(ReservesError::BadSurplusProof)
+        );
+    }
+
+    #[test]
+    fn legacy_v2_60_bit_report_and_v3_wire_entry_still_decode_and_verify() {
+        use xcr_stark_circuits::{build_pq_customer_tree, prove_pq_solvency};
+
+        let label = "Legacy V2 Custodian";
+        let as_of_unix = 1_800_000_000u64;
+        let salt_a = [0xA1u8; 16];
+        let salt_b = [0xB2u8; 16];
+        let bal_a = xcr(40);
+        let bal_b = xcr(25);
+        let tag_a = reserves_customer_tag(label, as_of_unix, &salt_a, "alice@example");
+        let tag_b = reserves_customer_tag(label, as_of_unix, &salt_b, "bob@example");
+        let (legacy_tree, legacy_entries) = build_pq_customer_tree(&[
+            (
+                pq_canonical_digest(&tag_a.0),
+                u64::try_from(bal_a.bits()).unwrap(),
+                pq_salt_fp(&salt_a),
+            ),
+            (
+                pq_canonical_digest(&tag_b.0),
+                u64::try_from(bal_b.bits()).unwrap(),
+                pq_salt_fp(&salt_b),
+            ),
+        ])
+        .unwrap();
+        let assets = xcr(70);
+        let legacy_proof = prove_pq_solvency(
+            &legacy_tree,
+            assets.bits(),
+            as_of_unix,
+            7,
+            reserves_custodian_id(label),
+            &[0x77; 32],
+        )
+        .unwrap();
+        let root_bytes = digest_bytes(&legacy_proof.statement.customer_tree_root);
+        let challenge = ReservesReport::challenge(label, as_of_unix, &root_bytes, 2, assets);
+        let legacy_report = ReservesReport {
+            label: label.to_owned(),
+            as_of_unix,
+            entry_count: 2,
+            assets: vec![AssetClaim {
+                address: crate::wallet_keys::account_keypair(&HOT).address(),
+                balance: assets,
+                ownership_proof: prove_account_ownership(&crate::TEST_CHAIN, &HOT, &challenge)
+                    .unwrap(),
+            }],
+            surplus_proof: legacy_proof.to_bytes(),
+        };
+
+        let decoded_report = ReservesReport::from_text(&legacy_report.to_text()).unwrap();
+        assert!(decoded_report.solvency_proof().is_err());
+        assert!(
+            decoded_report
+                .parsed_solvency_proof()
+                .unwrap()
+                .is_legacy_v2()
+        );
+        let summary = verify_reserves(
+            &crate::TEST_CHAIN,
+            &decoded_report,
+            &mut chain(&decoded_report),
+        )
+        .expect("legacy V2 60-bit report verifies for backwards compatibility");
+        assert!(summary.is_legacy_v2);
+        assert_eq!(summary.epoch, 7);
+        assert_eq!(summary.proof_suite_id, PROOF_SUITE_GOLDILOCKS_SHA256_V1);
+
+        // Require PQ-128 rejects suite 0x01 legacy V2 report.
+        assert_eq!(
+            verify_reserves_at_epoch(
+                &crate::TEST_CHAIN,
+                &decoded_report,
+                Some(7),
+                true,
+                &mut chain(&decoded_report),
+            ),
+            Err(ReservesError::BadSurplusProof)
+        );
+
+        // Encode Alice's opening with legacy V3 60-bit wire (`wire::ReservesEntryWire`) and verify!
+        let legacy_wire_entry = wire::ReservesEntryWire {
+            label: label.to_owned(),
+            as_of_unix,
+            index: legacy_entries[0].leaf_index,
+            customer_id: "alice@example".into(),
+            salt: salt_a,
+            balance: bal_a,
+            siblings: legacy_entries[0]
+                .siblings
+                .iter()
+                .map(|s| wire::ReservesSiblingWire {
+                    hash_bytes: digest_bytes(&s.hash),
+                    sum_bits: u128::from(s.sum_bits),
+                })
+                .collect(),
+        };
+        let entry = ReservesEntry::from_code(&legacy_wire_entry.to_code())
+            .expect("legacy V3 60-bit wire entry decodes cleanly");
+        check_entry(&decoded_report, &entry, "alice@example", bal_a)
+            .expect("legacy V2 customer inclusion verifies");
     }
 
     #[test]
@@ -1329,11 +1797,11 @@ mod tests {
             [5; 32],
         )
         .unwrap();
-        let dummy_pq = prove_pq_solvency(
+        let dummy_pq = prove_solvency_v3_pq128(
             &dummy_set.tree,
             tiny_assets.bits(),
             dummy_set.as_of_unix,
-            0,
+            default_reserves_epoch(dummy_set.as_of_unix),
             reserves_custodian_id(&dummy_set.label),
             &[6; 32],
         )
@@ -1410,18 +1878,17 @@ mod tests {
 
     #[test]
     fn u64_por_entry_above_u32_max_roundtrips_wire_v4_and_verifies() {
-        use xcr_stark_circuits::pq_reserves::{
-            customer_leaf_commitment, customer_leaf_commitment_v3, rpo_merge_sum, rpo_merge_sum_v3,
-        };
+        use xcr_stark_circuits::pq_reserves::{customer_leaf_commitment_v3, rpo_merge_sum_v3};
 
-        // Construct a depth-34 Merkle-sum inclusion path (`2^34 = 17.18 billion` leaves) with
-        // `leaf_index = u32::MAX + 1_337` (`4,294,968,632 > u32::MAX`, `[H-01]`).
+        // Construct a depth-34 V3 120-bit Merkle-sum inclusion path (`2^34 = 17.18 billion` leaves)
+        // with `leaf_index = u32::MAX + 1_337` (`4,294,968,632 > u32::MAX`, `[H-01]`) and balance
+        // exceeding 60 bits (`2,000,000 XCR > 2^60`).
         let label = "Global 10B Exchange";
         let as_of_unix = 1_900_000_000u64;
         let customer_id = "alice-billion@example";
         let salt = [0x4Au8; 16];
-        let balance = xcr(42);
-        let balance_bits = u64::try_from(balance.bits()).unwrap();
+        let balance = xcr(2_000_000);
+        let balance_bits = balance.bits();
         let entry_count: u64 = 1u64 << 34;
         let leaf_index: u64 = u64::from(u32::MAX) + 1_337;
         assert!(leaf_index > u64::from(u32::MAX));
@@ -1432,8 +1899,9 @@ mod tests {
         let pq_tag = pq_canonical_digest(&tag.0);
         let pq_salt = pq_salt_fp(&salt);
 
-        // Compute the exact 34-level RPO-256 Merkle-sum root for this high-index leaf.
-        let mut cur_hash = customer_leaf_commitment(&pq_tag, balance_bits, &pq_salt);
+        // Compute the exact 34-level V3 RPO-256 Merkle-sum root for this high-index leaf.
+        let mut cur_hash = customer_leaf_commitment_v3(&pq_tag, balance_bits, &pq_salt)
+            .expect("valid v3 customer leaf commitment");
         let mut cur_sum = balance_bits;
         let mut siblings = Vec::with_capacity(34);
         let mut idx = leaf_index;
@@ -1444,15 +1912,15 @@ mod tests {
                 Fp::new(0x3000 + level),
                 Fp::new(0x4000 + level),
             ];
-            let sib_sum = 100u64 + level;
-            siblings.push(PqCustomerSumSibling {
+            let sib_sum = u128::from(100u64 + level) + (1u128 << 61);
+            siblings.push(PqCustomerSumSiblingV3 {
                 hash: sib_hash,
                 sum_bits: sib_sum,
             });
             let (parent_hash, parent_sum) = if (idx & 1) == 0 {
-                rpo_merge_sum(&cur_hash, cur_sum, &sib_hash, sib_sum).unwrap()
+                rpo_merge_sum_v3(&cur_hash, cur_sum, &sib_hash, sib_sum).unwrap()
             } else {
-                rpo_merge_sum(&sib_hash, sib_sum, &cur_hash, cur_sum).unwrap()
+                rpo_merge_sum_v3(&sib_hash, sib_sum, &cur_hash, cur_sum).unwrap()
             };
             cur_hash = parent_hash;
             cur_sum = parent_sum;
@@ -1461,8 +1929,8 @@ mod tests {
         assert_eq!(idx, 0);
         let expected_root = cur_hash;
 
-        // 1. Direct `PqCustomerReserveEntry` verifies with `leaf_index > u32::MAX`.
-        let pq_entry = PqCustomerReserveEntry {
+        // 1. Direct `PqCustomerReserveEntryV3` verifies with `leaf_index > u32::MAX`.
+        let pq_entry = PqCustomerReserveEntryV3 {
             leaf_index,
             customer_tag: pq_tag,
             balance_bits,
@@ -1471,7 +1939,7 @@ mod tests {
         };
         assert!(pq_entry.verify_against_root(&expected_root));
 
-        // 2. `ReservesEntry` wire V3 (`xcrreserve1_`) round-trips full `u64` index cleanly.
+        // 2. `ReservesEntry` wire V4 (`xcrreserve1_`) round-trips full `u64` index and 120-bit sums.
         let entry = ReservesEntry {
             label: label.to_owned(),
             as_of_unix,
@@ -1486,7 +1954,7 @@ mod tests {
         assert_eq!(decoded_entry, entry);
 
         // 3. `ReservesReport` wire V4 (`xcrreserves1_`) round-trips `u64` `entry_count > u32::MAX`
-        //    and `check_entry` verifies inclusion against the report's committed STARK root!
+        //    and `check_entry` verifies inclusion against the report's committed V3 STARK root!
         let (template_report, _) = report(0, xcr(100), xcr(100));
         let mut proof = template_report.solvency_proof().unwrap();
         proof.statement.customer_tree_root = expected_root;
@@ -1517,41 +1985,5 @@ mod tests {
             check_entry(&decoded_report, &oob_entry, customer_id, balance),
             Err(ReservesError::EntryNotIncluded)
         );
-
-        // 4. `PqCustomerReserveEntryV3` also verifies cleanly at `leaf_index > u32::MAX` (depth 34 <= 60).
-        let mut cur_h3 = customer_leaf_commitment_v3(&pq_tag, balance.bits(), &pq_salt)
-            .expect("valid v3 customer leaf commitment");
-        let mut cur_s3 = balance.bits();
-        let mut sibs_v3 = Vec::with_capacity(34);
-        let mut idx3 = leaf_index;
-        for level in 0..34u64 {
-            let sh = [
-                Fp::new(0x5000 + level),
-                Fp::new(0x6000 + level),
-                Fp::new(0x7000 + level),
-                Fp::new(0x8000 + level),
-            ];
-            let ss = u128::from(200u64 + level);
-            sibs_v3.push(PqCustomerSumSiblingV3 {
-                hash: sh,
-                sum_bits: ss,
-            });
-            let (ph, ps) = if (idx3 & 1) == 0 {
-                rpo_merge_sum_v3(&cur_h3, cur_s3, &sh, ss).unwrap()
-            } else {
-                rpo_merge_sum_v3(&sh, ss, &cur_h3, cur_s3).unwrap()
-            };
-            cur_h3 = ph;
-            cur_s3 = ps;
-            idx3 >>= 1;
-        }
-        let v3_entry = PqCustomerReserveEntryV3 {
-            leaf_index,
-            customer_tag: pq_tag,
-            balance_bits: balance.bits(),
-            salt: pq_salt,
-            siblings: sibs_v3,
-        };
-        assert!(v3_entry.verify_against_root(&cur_h3));
     }
 }

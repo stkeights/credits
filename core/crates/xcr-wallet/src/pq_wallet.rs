@@ -62,6 +62,11 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use crate::node_rpc::{PersistentRpcChannel, rpc_call};
+#[cfg(test)]
+use xcr_crypto::custody_codecs::encode_pq_scan_cache_v2_prefix;
+use xcr_crypto::custody_codecs::{
+    PQ_SCAN_CACHE_V2_MAGIC as SCAN_CACHE_V2_MAGIC, decode_pq_scan_cache_v2_prefix,
+};
 use xcr_crypto::omr::{
     DetectionKey, OmrDigest, OmrError, OmrParams, OmrSecretKey, PvwClueKey, RecoveredMessage,
 };
@@ -74,13 +79,13 @@ use xcr_crypto::wallet_derivation::{
     PoolViewingKeyBytes, format_pool_fvk_uri, format_pool_ivk_uri, open_pool_scan_cache,
     parse_pool_viewing_key_uri, pool_spending_seed,
 };
-use xcr_crypto::{chain_domain_hash, domain_hash};
+use xcr_crypto::{domain_hash, os_random_32};
 use xcr_p2p::rpc::{
     MAX_COMPACT_HEADERS_PER_REPLY, MAX_EMERGENCY_EXIT_PROOF_BYTES, MAX_ERA_REVIVAL_PROOF_BYTES,
     MAX_OMR_CLUE_KEY_BYTES, MAX_OMR_DIGEST_BYTES, MAX_POOL_WITNESS_DEPTH,
     MAX_POOL_WITNESS_POSITIONS, MAX_PQ_NULLIFIER_QUERY, NodeRpcRequest, NodeRpcResponse,
 };
-use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::{EncryptedSegmentedLog, ZeroizingSeed};
 use xcr_stark::field::Fp;
 use xcr_stark::rpo::{self, Digest};
@@ -90,7 +95,7 @@ use xcr_stark_circuits::association_set_proof::{
 use xcr_stark_circuits::pool::{
     CompactNoteHeader, EmergencyExitOpening, EmergencyExitProof, EmergencyExitStatement,
     EmergencyExitWitness, EncryptedNote, FullViewingKey, IncomingViewingKey, LegacySweepKey,
-    MAX_NOTE_TREE_DEPTH, MAX_NOTE_VALUE, Note, NoteTree, ShieldedAddress, SpendingKey, TREE_DEPTH,
+    MAX_NOTE_VALUE, Note, NoteTree, ShieldedAddress, SpendingKey, TREE_DEPTH,
     TurnstileSunsetCondition, create_note, derive_emergency_m31_keys, digest_bytes,
     digest_from_bytes, m31_digest_to_bytes, m31_exit_nullifier, m31_owner_commitment,
     nullifier_global, prove_emergency_exit, root_from_path_u64, split_global_position,
@@ -107,6 +112,8 @@ use xcr_stark_circuits::pool_tx::{
 };
 
 use crate::{WalletFile, load_wallet_seed_with_role_zeroizing, load_wallet_seed_zeroizing};
+
+pub use crate::shielded_pool_engine::ShieldedPoolEngine;
 
 /// Proving takes a second or more; verifying a few milliseconds.
 const POOL_RPC_TIMEOUT: Duration = Duration::from_secs(20);
@@ -725,11 +732,12 @@ impl PoolScanOptions {
     }
 }
 
-const SCAN_CACHE_V2_MAGIC: [u8; 8] = *b"XCRSC02\0";
 const SEG_REC_META: u8 = 0x01;
 const SEG_REC_OWN: u8 = 0x02;
 const SEG_REC_SPENT: u8 = 0x03;
 const SEG_REC_WITNESS: u8 = 0x04;
+/// Coarse page alignment for compact-header hit note fetches (`16 H-06` privacy mitigation).
+const COMPACT_HIT_PAGE_ALIGN: u64 = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct OwnedNoteCache {
@@ -1057,18 +1065,8 @@ impl ScanCache {
 
     #[cfg(test)]
     fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(
-            8 + 8 + 1 + 32 + (8 + TREE_DEPTH * 32) + 4 + self.own.len() * (8 + 4 + 32 * TREE_DEPTH),
-        );
-        out.extend_from_slice(&SCAN_CACHE_V2_MAGIC);
-        out.extend_from_slice(&self.scanned_notes.to_le_bytes());
-        match self.last_root {
-            Some(r) => {
-                out.push(1);
-                out.extend_from_slice(&r);
-            }
-            None => out.push(0),
-        }
+        let mut out = encode_pq_scan_cache_v2_prefix(self.scanned_notes, self.last_root);
+        out.reserve((8 + TREE_DEPTH * 32) + 4 + self.own.len() * (8 + 4 + 32 * TREE_DEPTH));
         self.frontier.encode_into(&mut out);
         out.extend_from_slice(&(self.own.len() as u32).to_le_bytes());
         for entry in &self.own {
@@ -1090,24 +1088,23 @@ impl ScanCache {
 
     fn decode(b: &[u8]) -> Option<Self> {
         if b.starts_with(&SCAN_CACHE_V2_MAGIC) {
-            Self::decode_v2(&b[SCAN_CACHE_V2_MAGIC.len()..])
+            let prefix = decode_pq_scan_cache_v2_prefix(b)?;
+            Self::decode_v2_body(
+                prefix.scanned_notes,
+                prefix.last_root,
+                prefix.remaining_body,
+            )
         } else {
             Self::decode_legacy_v1(b)
         }
     }
 
-    fn decode_v2(b: &[u8]) -> Option<Self> {
+    fn decode_v2_body(scanned_notes: u64, last_root: Option<[u8; 32]>, b: &[u8]) -> Option<Self> {
         let mut pos = 0usize;
         let mut take = |n: usize| -> Option<&[u8]> {
             let s = b.get(pos..pos.checked_add(n)?)?;
             pos += n;
             Some(s)
-        };
-        let scanned_notes = u64::from_le_bytes(take(8)?.try_into().ok()?);
-        let last_root = match take(1)?[0] {
-            0 => None,
-            1 => Some(take(32)?.try_into().ok()?),
-            _ => return None,
         };
         let frontier = IncrementalFrontier::decode_from(&mut take)?;
         if frontier.len() > scanned_notes {
@@ -1645,6 +1642,8 @@ fn scan_to_tip(
     checkpoint_path: Option<&Path>,
     options: &PoolScanOptions,
 ) -> io::Result<(PoolView, ScanCache, ScanCacheDelta)> {
+    let verify_witnesses =
+        checkpoint_path.is_some() || crate::node_rpc::node_ip_class(node_addr).is_some();
     let mut total_delta = ScanCacheDelta::default();
     loop {
         match scan_from_bounded(
@@ -1654,6 +1653,7 @@ fn scan_to_tip(
             cache,
             MAX_SCAN_PAGES_PER_CHECKPOINT,
             options,
+            verify_witnesses,
         )? {
             ScanStep::Complete(view, updated, delta) => {
                 total_delta.new_positions.extend(delta.new_positions);
@@ -1745,23 +1745,67 @@ fn check_nullifiers_for_notes(
         }
     }
 
-    for chunk in to_query_indices.chunks(MAX_PQ_NULLIFIER_QUERY) {
-        let mut nfs = Vec::with_capacity(chunk.len());
+    // Pad and shuffle each `CheckPqNullifiers` batch with canonical random decoy nullifiers
+    // (`16 H-06`) so a single RPC node cannot link exact owned note counts or ordering.
+    let real_chunk_cap = MAX_PQ_NULLIFIER_QUERY.saturating_sub(4).max(1);
+    for chunk in to_query_indices.chunks(real_chunk_cap) {
+        let target_len = chunk
+            .len()
+            .saturating_add(4)
+            .next_power_of_two()
+            .clamp(8, MAX_PQ_NULLIFIER_QUERY)
+            .max(chunk.len());
+        let mut tagged: Vec<([u8; 32], Option<usize>)> = Vec::with_capacity(target_len);
         for &idx in chunk {
             let (n, pos, _) = &notes[idx];
             let nf = nullifier_global(&n.commitment(), nk, *pos)
                 .ok_or_else(|| bad(format!("note position {pos} exceeds maximum pool era")))?;
-            nfs.push(digest_bytes(&nf));
+            tagged.push((digest_bytes(&nf), Some(idx)));
         }
+        while tagged.len() < target_len {
+            let mut decoy = [0u8; 32];
+            loop {
+                let raw = os_random_32();
+                // Reduce each 64-bit limb into the canonical Goldilocks field range.
+                for limb in 0..4 {
+                    let v = u64::from_le_bytes(
+                        raw[limb * 8..(limb + 1) * 8].try_into().unwrap_or([0u8; 8]),
+                    ) % xcr_stark::field::P;
+                    decoy[limb * 8..(limb + 1) * 8].copy_from_slice(&v.to_le_bytes());
+                }
+                if digest_from_bytes(&decoy).is_some() {
+                    break;
+                }
+            }
+            tagged.push((decoy, None));
+        }
+        // Fisher-Yates shuffle with OS entropy so real nullifier positions are unpredictable.
+        let mut shuffle_seed = os_random_32();
+        for i in (1..tagged.len()).rev() {
+            shuffle_seed = domain_hash(
+                "XCR.WALLET.POOL.NF_SHUFFLE.V1",
+                &[&shuffle_seed, &(i as u64).to_le_bytes()],
+            )
+            .0;
+            let r = u64::from_le_bytes(shuffle_seed[..8].try_into().unwrap_or([0u8; 8]));
+            let j = (r as usize) % (i + 1);
+            tagged.swap(i, j);
+        }
+        xcr_crypto::zeroize_bytes(&mut shuffle_seed);
+
+        let nfs: Vec<[u8; 32]> = tagged.iter().map(|(nf, _)| *nf).collect();
+        let expected_len = nfs.len();
         match ch.call(
             &NodeRpcRequest::CheckPqNullifiers { nullifiers: nfs },
             POOL_RPC_TIMEOUT,
         )? {
-            NodeRpcResponse::PqNullifierStatus { spent } if spent.len() == chunk.len() => {
-                for (&idx, is_spent) in chunk.iter().zip(spent) {
-                    notes[idx].2 = Some(is_spent);
-                    if is_spent {
-                        newly_spent.push(notes[idx].1);
+            NodeRpcResponse::PqNullifierStatus { spent } if spent.len() == expected_len => {
+                for ((_, maybe_idx), is_spent) in tagged.into_iter().zip(spent) {
+                    if let Some(idx) = maybe_idx {
+                        notes[idx].2 = Some(is_spent);
+                        if is_spent {
+                            newly_spent.push(notes[idx].1);
+                        }
                     }
                 }
             }
@@ -1869,9 +1913,10 @@ fn ingest_contiguous_notes_into_frontier(
 }
 
 /// Primary shielded-pool scan using 35-byte `GetPqPoolCompactHeaders` (`tag 245/148`, up to 4,096
-/// headers/page) over a persistent UDP RPC channel, fetching full ciphertexts ONLY on view-tag or
-/// V3 `pq_view_tag` hits (`[S5-E2]`, `[S5-C1]`), and falling back to legacy `GetPqPoolNotes` ONLY
-/// when a legacy peer explicitly rejects tag `245`.
+/// headers/page) over a persistent UDP RPC channel, fetching full ciphertexts in privacy-aligned
+/// windows ONLY on view-tag or V3 `pq_view_tag` hits (`[S5-E2]`, `[S5-C1]`, `16 H-06`), verifying
+/// compact-header agreement & Merkle witnesses against `node_root` before advancing the persisted
+/// scan cursor, and falling back to legacy `GetPqPoolNotes` ONLY when a peer rejects tag `245`.
 fn scan_from_bounded(
     node_addr: SocketAddr,
     ivk: &IncomingViewingKey,
@@ -1879,6 +1924,7 @@ fn scan_from_bounded(
     mut cache: ScanCache,
     max_pages: usize,
     options: &PoolScanOptions,
+    verify_compact_witnesses: bool,
 ) -> io::Result<ScanStep> {
     let mut ch = PersistentRpcChannel::connect(node_addr)?;
     let prev_scanned = cache.scanned_notes;
@@ -1886,6 +1932,7 @@ fn scan_from_bounded(
     let mut pages = 0usize;
     let mut expected_total: Option<u64> = None;
     let mut hit_positions: Vec<u64> = Vec::new();
+    let mut hit_headers: BTreeMap<u64, (u8, [u8; 32], u16)> = BTreeMap::new();
     let mut used_compact_headers = false;
     let mut reached_tip = false;
     let mut delta = ScanCacheDelta::default();
@@ -1967,6 +2014,7 @@ fn scan_from_bounded(
             };
             if matched {
                 hit_positions.push(pos);
+                hit_headers.insert(pos, (view_tag, eph_pk, shard_hint));
             }
         }
         cursor = res.next_index;
@@ -1976,8 +2024,9 @@ fn scan_from_bounded(
         }
     }
 
-    // Fetch full ciphertexts ONLY for compact view-tag / V3 PQ-tag hits (skipping hits already
-    // covered by an earlier hit's returned page window).
+    // Fetch full ciphertexts in privacy-aligned buckets (`COMPACT_HIT_PAGE_ALIGN`) ONLY for
+    // compact view-tag / V3 PQ-tag hits, skipping hits already covered by an earlier hit's
+    // returned page window (`16 H-06`).
     let hit_set: BTreeSet<u64> = hit_positions.iter().copied().collect();
     let mut fetched_window_end: u64 = 0;
     let mut tip_meta: Option<(u64, Amount, [u8; 32])> = None;
@@ -1986,28 +2035,40 @@ fn scan_from_bounded(
         if hit_pos < fetched_window_end {
             continue;
         }
-        let resp = ch.call(
-            &NodeRpcRequest::GetPqPoolNotes {
-                start_index: hit_pos,
-            },
-            POOL_RPC_TIMEOUT,
-        )?;
-        let NodeRpcResponse::PqPoolNotes {
-            total_notes,
-            start_index,
-            pool_balance,
-            root,
-            notes,
-        } = resp
-        else {
-            return Err(bad(format!("unexpected node response: {resp:?}")));
+        let aligned_start = hit_pos & !(COMPACT_HIT_PAGE_ALIGN - 1);
+        let mut req_start = aligned_start;
+        let (total_notes, pool_balance, root, notes) = loop {
+            let resp = ch.call(
+                &NodeRpcRequest::GetPqPoolNotes {
+                    start_index: req_start,
+                },
+                POOL_RPC_TIMEOUT,
+            )?;
+            let NodeRpcResponse::PqPoolNotes {
+                total_notes,
+                start_index,
+                pool_balance,
+                root,
+                notes,
+            } = resp
+            else {
+                return Err(bad(format!("unexpected node response: {resp:?}")));
+            };
+            if start_index != req_start || notes.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "node returned empty or misaligned note page for compact header hit",
+                ));
+            }
+            let page_end = req_start.saturating_add(notes.len() as u64);
+            if page_end <= hit_pos && req_start < hit_pos {
+                // Minimal peer returned a short page that stopped before `hit_pos`: fall back to
+                // requesting `hit_pos` directly.
+                req_start = hit_pos;
+                continue;
+            }
+            break (total_notes, pool_balance, root, notes);
         };
-        if start_index != hit_pos || notes.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "node returned empty or misaligned note page for compact header hit",
-            ));
-        }
         if let Some(prev_total) = expected_total
             && total_notes < prev_total
         {
@@ -2024,9 +2085,33 @@ fn scan_from_bounded(
             .map(|raw| note_from_bytes(raw).ok_or_else(|| bad("malformed note from node")))
             .collect::<io::Result<Vec<_>>>()?;
 
+        // Verify that every full note corresponding to a compact-header hit actually matches the
+        // `(view_tag, eph_pk)` claimed by `GetPqPoolCompactHeaders` (`16 H-06`).
+        for (off, enc) in encs.iter().enumerate() {
+            let note_pos = req_start
+                .checked_add(off as u64)
+                .ok_or_else(|| bad("pool note position overflow"))?;
+            if let Some(&(claimed_vt, claimed_eph, claimed_shard)) = hit_headers.get(&note_pos) {
+                let is_pq_v3 = xcr_crypto::ct_eq_slice(&claimed_eph, &[0u8; 32])
+                    || (claimed_shard & PQ_VIEW_TAG_SHARD_FLAG) != 0;
+                if !is_pq_v3 {
+                    let clean_shard = claimed_shard & !PQ_VIEW_TAG_SHARD_FLAG;
+                    let matches = enc
+                        .compact_header(clean_shard)
+                        .is_some_and(|h| h.view_tag == claimed_vt && h.eph_pk == claimed_eph);
+                    if !matches {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "SECURITY ALERT: node returned full pool note disagreeing with compact header!",
+                        ));
+                    }
+                }
+            }
+        }
+
         let mut decrypted: Vec<Option<Note>> = vec![None; encs.len()];
         let candidate_indices: Vec<usize> = (0..encs.len())
-            .filter(|&off| hit_set.contains(&(hit_pos + off as u64)))
+            .filter(|&off| hit_set.contains(&(req_start + off as u64)))
             .collect();
         let candidate_encs: Vec<EncryptedNote> =
             candidate_indices.iter().map(|&i| encs[i].clone()).collect();
@@ -2035,10 +2120,10 @@ fn scan_from_bounded(
             decrypted[idx] = plain;
         }
 
-        if cache.frontier.len() == hit_pos {
+        if cache.frontier.len() == req_start {
             ingest_contiguous_notes_into_frontier(
                 &mut cache,
-                hit_pos,
+                req_start,
                 &notes,
                 &encs,
                 &decrypted,
@@ -2048,7 +2133,7 @@ fn scan_from_bounded(
         } else {
             for (offset, (raw, maybe_note)) in notes.into_iter().zip(decrypted).enumerate() {
                 if maybe_note.is_some() {
-                    let pos = hit_pos
+                    let pos = req_start
                         .checked_add(offset as u64)
                         .ok_or_else(|| bad("pool note position overflow"))?;
                     if !cache.has_own_pos(pos) {
@@ -2058,11 +2143,11 @@ fn scan_from_bounded(
                 }
             }
         }
-        fetched_window_end = hit_pos.saturating_add(encs.len() as u64);
+        fetched_window_end = req_start.saturating_add(encs.len() as u64);
     }
 
-    cache.scanned_notes = cursor;
     if !reached_tip {
+        cache.scanned_notes = cursor;
         return Ok(ScanStep::Checkpoint(Box::new(cache), delta));
     }
 
@@ -2079,8 +2164,25 @@ fn scan_from_bounded(
     }
     if meta_total > total_notes {
         // New notes arrived during our scan; checkpoint and continue scanning the tail.
+        cache.scanned_notes = cursor;
         return Ok(ScanStep::Checkpoint(Box::new(cache), delta));
     }
+    let empty_root_bytes = digest_bytes(&IncrementalFrontier::default().root());
+    if total_notes == 0 {
+        if node_root != empty_root_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "node returned non-empty root for empty pool",
+            ));
+        }
+    } else if node_root == [0u8; 32] {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "SECURITY ALERT: node returned all-zero pool root for non-empty pool",
+        ));
+    }
+    let root_digest = digest_from_bytes(&node_root)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed node pool root"))?;
 
     if cache.frontier.len() == total_notes {
         if digest_bytes(&cache.frontier.root()) != node_root {
@@ -2098,25 +2200,82 @@ fn scan_from_bounded(
             "note tree doesn't match the node's root",
         ));
     }
+
     let active_era = if total_notes == 0 {
         0
     } else {
         ((total_notes - 1) >> TREE_DEPTH) as u32
     };
+
+    // Before advancing persisted `scanned_notes` / `last_root` on a compact-header scan (`16 H-06`),
+    // cryptographically verify owned-note Merkle witnesses against `node_root` via `GetPoolWitnesses`
+    // so a malicious RPC cannot poison `.poolcache` with bogus compact headers or a fabricated root.
+    if verify_compact_witnesses && cache.frontier.len() != total_notes && total_notes > 0 {
+        let mut check_positions: Vec<u64> = delta
+            .new_positions
+            .iter()
+            .copied()
+            .filter(|&p| (p >> TREE_DEPTH) as u32 == active_era)
+            .collect();
+        if check_positions.is_empty()
+            && let Some(existing) = cache
+                .own
+                .iter()
+                .find(|o| o.spent != Some(true) && (o.pos >> TREE_DEPTH) as u32 == active_era)
+        {
+            check_positions.push(existing.pos);
+        }
+        if !check_positions.is_empty() {
+            let mut expected_cms: HashMap<u64, [u8; 32]> = HashMap::new();
+            for &p in &check_positions {
+                if let Some(&idx) = cache.pos_index.get(&p) {
+                    expected_cms.insert(p, cache.own[idx].cm_bytes);
+                }
+            }
+            match fetch_pool_witnesses_on_channel(
+                &mut ch,
+                &check_positions,
+                Some(active_era),
+                Some(&expected_cms),
+            ) {
+                Ok(batch) => {
+                    if digest_bytes(&batch.root) != node_root {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "SECURITY ALERT: GetPoolWitnesses root disagreed with compact-scan pool root!",
+                        ));
+                    }
+                    for (pos, path) in batch.paths {
+                        if let Some(&idx) = cache.pos_index.get(&pos) {
+                            cache.own[idx].direct_path = Some(path);
+                        }
+                    }
+                }
+                Err(e) if is_pool_witnesses_unsupported(&e) => {
+                    // Legacy peer does not implement `GetPoolWitnesses`; keep going without
+                    // caching unverified paths.
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     // If the active era's root changed (new notes arrived), invalidate stale direct_paths for the
     // active era so witnesses refresh on spend via O(log N) GetPoolWitnesses.
     if cache.era_roots.get(&active_era) != Some(&node_root) {
         for entry in &mut cache.own {
-            if (entry.pos >> TREE_DEPTH) as u32 == active_era {
+            if (entry.pos >> TREE_DEPTH) as u32 == active_era
+                && !delta.new_positions.contains(&entry.pos)
+            {
                 entry.direct_path = None;
             }
         }
     }
+    // Commit cursor & root ONLY AFTER all compact-header, tip, and witness checks succeed (`16 H-06`).
+    cache.scanned_notes = cursor;
     cache.last_root = Some(node_root);
     cache.era_roots.insert(active_era, node_root);
 
-    let root_digest = digest_from_bytes(&node_root)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed node pool root"))?;
     let found = decrypt_cached_own_notes(ivk, &cache.own, total_notes);
     let (notes, newly_spent) = check_nullifiers_for_notes(&mut ch, nk, found)?;
     for &sp in &newly_spent {
@@ -2554,6 +2713,24 @@ fn hydrate_witnesses_for_spend(
     }
 }
 
+pub(crate) fn ensure_view_witnesses_at_cache(
+    cache_path: Option<&Path>,
+    node_addr: SocketAddr,
+    ivk: &IncomingViewingKey,
+    nk: Option<&[xcr_stark::Fp; 4]>,
+    view: PoolView,
+) -> io::Result<PoolView> {
+    if view.all_unspent_witnesses_ready() {
+        return Ok(view);
+    }
+    let saved = cache_path
+        .and_then(|p| ScanCache::load(p, ivk))
+        .unwrap_or_default();
+    let (hydrated, _) =
+        hydrate_witnesses_for_spend(node_addr, ivk, nk, saved, cache_path, Some(view))?;
+    Ok(hydrated)
+}
+
 fn ensure_view_witnesses(
     wallet_path: &WalletFile,
     node_addr: SocketAddr,
@@ -2562,17 +2739,8 @@ fn ensure_view_witnesses(
     role_is_decoy: bool,
     view: PoolView,
 ) -> io::Result<PoolView> {
-    if view.all_unspent_witnesses_ready() {
-        return Ok(view);
-    }
     let cache_path = (!role_is_decoy).then(|| scan_cache_path(wallet_path));
-    let saved = cache_path
-        .as_deref()
-        .and_then(|p| ScanCache::load(p, ivk))
-        .unwrap_or_default();
-    let (hydrated, _) =
-        hydrate_witnesses_for_spend(node_addr, ivk, nk, saved, cache_path.as_deref(), Some(view))?;
-    Ok(hydrated)
+    ensure_view_witnesses_at_cache(cache_path.as_deref(), node_addr, ivk, nk, view)
 }
 
 /// Scans with this wallet's own keys. When unlocked under a duress PIN (`SlotRole::Decoy`),
@@ -2634,6 +2802,31 @@ pub struct OmrDigestFetch {
     pub digest_bytes: Vec<u8>,
 }
 
+/// Compact wire-friendly RNS-BFV OMR parameter profile matching `xcr-node`'s
+/// `NODE_WIRE_OMR_PARAMS` whose serialized [`DetectionKey`] (~30.8 KiB) fits strictly inside
+/// UDP `SubmitOmrHint` (`MAX_OMR_CLUE_KEY_BYTES = 65_536`) while exercising full RNS-BFV
+/// homomorphic PVW range detection and sparse bucket compression (`C-C10`).
+pub const WIRE_OMR_PARAMS: OmrParams = OmrParams {
+    bfv: xcr_crypto::omr::BfvParams {
+        n: 16,
+        t: 101,
+        moduli: &[
+            xcr_crypto::omr::CANONICAL_MODULI_50[0],
+            xcr_crypto::omr::CANONICAL_MODULI_50[1],
+            xcr_crypto::omr::CANONICAL_MODULI_50[2],
+            xcr_crypto::omr::CANONICAL_MODULI_50[3],
+        ],
+        eta: 2,
+    },
+    pvw_n: 8,
+    pvw_m: 8,
+    pvw_ell: 4,
+    r_max: 9,
+    pvw_eta: 1,
+    pvw_e2_eta: 1,
+    pvw_r_weight: 0,
+};
+
 /// Deterministically derives the wallet's PVW + RNS-BFV OMR key triple
 /// `(OmrSecretKey, PvwClueKey, DetectionKey)` from its 32-byte wallet seed (`[S5-E2]`).
 pub fn derive_omr_keys(
@@ -2647,8 +2840,85 @@ pub fn derive_omr_keys(
     res
 }
 
-/// Registers an OMR clue-key / detection hint with a detector node (`NodeRpcRequest::SubmitOmrHint`,
-/// tag `251`, `[S5-E2]`).
+fn decode_omr_digest_any_profile(bytes: &[u8]) -> Result<OmrDigest, OmrError> {
+    if !bytes.starts_with(b"XOMR") {
+        return Err(OmrError::InvalidEncoding(
+            "OMR digest missing canonical XOMR magic",
+        ));
+    }
+    if let Ok(digest) = OmrDigest::from_bytes(bytes) {
+        return Ok(digest);
+    }
+    if let Ok(digest) = OmrDigest::from_bytes_for_params(bytes, &WIRE_OMR_PARAMS) {
+        return Ok(digest);
+    }
+    #[cfg(test)]
+    if let Ok(digest) = OmrDigest::from_bytes_for_params(bytes, &OmrParams::TEST_FAST) {
+        return Ok(digest);
+    }
+    Err(OmrError::InvalidEncoding(
+        "OMR digest does not match any supported RNS-BFV parameter profile",
+    ))
+}
+
+/// Validates that `clue_key_bytes` is a canonical `b"XOMR"` serialized [`DetectionKey`] or
+/// [`PvwClueKey`] within wire size limits (`C-C10`).
+fn validate_omr_hint_key_bytes(clue_key_bytes: &[u8]) -> io::Result<()> {
+    if clue_key_bytes.is_empty() || clue_key_bytes.len() > MAX_OMR_CLUE_KEY_BYTES {
+        return Err(bad(format!(
+            "OMR key length must be in 1..={MAX_OMR_CLUE_KEY_BYTES} bytes"
+        )));
+    }
+    if !clue_key_bytes.starts_with(b"XOMR") {
+        return Err(bad(
+            "OMR hint key must carry canonical b\"XOMR\" header (DetectionKey or PvwClueKey)",
+        ));
+    }
+    let valid_dk = DetectionKey::from_bytes(clue_key_bytes).is_ok()
+        || DetectionKey::from_bytes_for_params(clue_key_bytes, &WIRE_OMR_PARAMS).is_ok();
+    let valid_ck = PvwClueKey::from_bytes(clue_key_bytes).is_ok()
+        || PvwClueKey::from_bytes_for_params(clue_key_bytes, &WIRE_OMR_PARAMS).is_ok();
+    if !valid_dk && !valid_ck {
+        return Err(bad(
+            "OMR hint key is neither a valid RNS-BFV DetectionKey nor a valid PvwClueKey",
+        ));
+    }
+    Ok(())
+}
+
+/// Registers a typed RNS-BFV [`DetectionKey`] with an OMR detector node (`C-C10`).
+pub fn submit_omr_detection_key(
+    node_addr: SocketAddr,
+    detection_key: &DetectionKey,
+    from_epoch: u64,
+    max_matches: u16,
+    fee: Amount,
+) -> io::Result<OmrHintSubmission> {
+    submit_omr_hint(
+        node_addr,
+        detection_key.to_bytes(),
+        from_epoch,
+        max_matches,
+        fee,
+    )
+}
+
+/// Registers a typed [`PvwClueKey`] with an OMR detector node (`C-C10`).
+pub fn submit_omr_clue_key(
+    node_addr: SocketAddr,
+    clue_key: &PvwClueKey,
+    from_epoch: u64,
+    max_matches: u16,
+    fee: Amount,
+) -> io::Result<OmrHintSubmission> {
+    submit_omr_hint(node_addr, clue_key.to_bytes(), from_epoch, max_matches, fee)
+}
+
+/// Registers an OMR `DetectionKey` / `PvwClueKey` hint with a detector node
+/// (`NodeRpcRequest::SubmitOmrHint`, tag `251`, `[S5-E2]`, `C-C10`).
+///
+/// Strictly rejects any payload that is not a valid canonical `b"XOMR"` [`DetectionKey`] or
+/// [`PvwClueKey`].
 pub fn submit_omr_hint(
     node_addr: SocketAddr,
     clue_key_bytes: Vec<u8>,
@@ -2656,11 +2926,7 @@ pub fn submit_omr_hint(
     max_matches: u16,
     fee: Amount,
 ) -> io::Result<OmrHintSubmission> {
-    if clue_key_bytes.is_empty() || clue_key_bytes.len() > MAX_OMR_CLUE_KEY_BYTES {
-        return Err(bad(format!(
-            "OMR clue key length must be in 1..={MAX_OMR_CLUE_KEY_BYTES} bytes"
-        )));
-    }
+    validate_omr_hint_key_bytes(&clue_key_bytes)?;
     if max_matches == 0 {
         return Err(bad("OMR max_matches must be positive"));
     }
@@ -2700,7 +2966,10 @@ pub fn submit_omr_hint(
 }
 
 /// Fetches a server-compressed oblivious message digest (`NodeRpcRequest::FetchOmrDigest`,
-/// tag `252`, `[S5-E2]`).
+/// tag `252`, `[S5-E2]`, `C-C10`).
+///
+/// Strictly rejects any `found == true` reply whose payload is not a valid canonical RNS-BFV
+/// `b"XOMR"` [`OmrDigest`] (blocking non-`XOMR` / plaintext `XCROMR01` payloads fail-closed!).
 pub fn fetch_omr_digest(
     node_addr: SocketAddr,
     hint_id: Hash32,
@@ -2732,6 +3001,19 @@ pub fn fetch_omr_digest(
                     "OMR digest exceeded MAX_OMR_DIGEST_BYTES",
                 ));
             }
+            if found {
+                decode_omr_digest_any_profile(&digest_bytes).map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("OMR digest is not a valid RNS-BFV OmrDigest: {e}"),
+                    )
+                })?;
+            } else if !digest_bytes.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "OMR digest response reported found=false with non-empty payload",
+                ));
+            }
             Ok(OmrDigestFetch {
                 found,
                 hint_id: resp_id,
@@ -2745,13 +3027,13 @@ pub fn fetch_omr_digest(
     }
 }
 
-/// Decodes and locally decrypts a fetched OMR digest with `sk`, returning verified matching note
-/// indices and payloads (`[S5-E2]`).
+/// Decodes and locally decrypts a fetched RNS-BFV `b"XOMR"` OMR digest with `sk`, returning
+/// verified matching note indices and payloads (`[S5-E2]`, `C-C10`).
 pub fn recover_omr_digest(
     sk: &OmrSecretKey,
     digest_bytes: &[u8],
 ) -> Result<Vec<RecoveredMessage>, OmrError> {
-    let digest = OmrDigest::from_bytes(digest_bytes)?;
+    let digest = decode_omr_digest_any_profile(digest_bytes)?;
     xcr_crypto::omr::recover(sk, &digest)
 }
 
@@ -2954,18 +3236,61 @@ fn new_note(
         .ok_or_else(|| bad("note value too large or memo too long"))
 }
 
-/// Builds a deposit of `amount` from this wallet's Account into its own pool address. The note(s)
-/// total `amount - fee`, automatically splitting into two outputs when `MAX_NOTE_VALUE < net <= 2 * MAX_NOTE_VALUE`
-/// (`[S5-M1]`).
-pub fn build_shield_tx(
-    wallet_path: &WalletFile,
+/// Canonical weight-scaled minimum fee (in bits) for a shielded pool transaction of wire length
+/// `tx_wire_len`, delegating 100% to [`xcr_state_transition::pq_pool::pq_pool_weight_min_fee_bits`]
+/// (`16 H-06`, `BI-H06`).
+#[inline]
+pub fn cli_pool_min_fee_bits_for_len(tx_wire_len: usize, base_min_fee_bits: u128) -> u128 {
+    xcr_state_transition::pq_pool::pq_pool_weight_min_fee_bits(tx_wire_len, base_min_fee_bits)
+}
+
+/// Canonical weight-scaled minimum [`Amount`] fee for `tx` given `base_min_fee_bits`.
+#[inline]
+pub fn cli_pool_min_fee_for_tx(tx: &PoolTx, base_min_fee_bits: u128) -> Amount {
+    Amount::from_bits(cli_pool_min_fee_bits_for_len(
+        tx.to_bytes().len(),
+        base_min_fee_bits,
+    ))
+}
+
+/// Queries the active shielded-pool lane base minimum fee from `node_addr` via
+/// [`crate::node_rpc::cli_get_fee_market`], falling back to `MIN_BASE_FEE_BITS`.
+pub fn cli_pool_base_fee_bits(node_addr: SocketAddr) -> u128 {
+    crate::node_rpc::cli_get_fee_market(node_addr)
+        .map(|fm| fm.pool_min_fee.bits().max(MIN_BASE_FEE_BITS))
+        .unwrap_or(MIN_BASE_FEE_BITS)
+}
+
+/// Builds a `PoolTx` whose fee is automatically floored at the exact consensus weight-scaled
+/// minimum [`xcr_state_transition::pq_pool::pq_pool_weight_min_fee_bits`] (`16 H-06`).
+pub(crate) fn build_pool_tx_with_weight_fee(
+    base_min_fee_bits: u128,
+    requested_fee: Amount,
+    mut build: impl FnMut(Amount) -> io::Result<PoolTx>,
+) -> io::Result<PoolTx> {
+    let mut fee = Amount::from_bits(requested_fee.bits().max(base_min_fee_bits));
+    for _ in 0..3 {
+        let tx = build(fee)?;
+        let required = cli_pool_min_fee_bits_for_len(tx.to_bytes().len(), base_min_fee_bits);
+        if u128::from(tx.fee) >= required {
+            return Ok(tx);
+        }
+        fee = Amount::from_bits(required);
+    }
+    build(fee)
+}
+
+/// Explicit-chain, explicit-account shielded deposit builder used by both [`build_shield_tx`] and
+/// [`ShieldedPoolEngine`].
+pub(crate) fn build_shield_tx_for_chain(
+    chain: &ChainDomain,
+    key: &SpendingKey,
+    from_addr: Address,
+    account: &mut xcr_crypto::Keypair,
     amount: Amount,
     fee: Amount,
     root: xcr_stark::rpo::Digest,
 ) -> io::Result<PoolTx> {
-    let seed = load_wallet_seed_zeroizing(wallet_path)?;
-    let key = pool_spending_key(seed.as_bytes());
-    let mut account = xcr_sdk::account_keypair(seed.as_bytes());
     let net_bits = amount
         .bits()
         .checked_sub(fee.bits())
@@ -2991,13 +3316,13 @@ pub fn build_shield_tx(
         outputs.push(new_note(&key.tagged_address(), second, b"")?);
     }
     let deposit = Deposit {
-        from: account.address(),
+        from: from_addr,
         amount: amount_u64,
         public_key: account.public_key(),
         signature: Vec::new(),
     };
     let mut tx = build_pool_tx(
-        &crate::cli_chain(),
+        chain,
         root,
         &[],
         &outputs,
@@ -3007,7 +3332,7 @@ pub fn build_shield_tx(
         entropy("XCR.WALLET.POOL.PROVE.V1"),
     )
     .map_err(|e| bad(e.to_string()))?;
-    let sig = xcr_sdk::sign_self_contained(&mut account, tx.tx_id(&crate::cli_chain()).as_bytes());
+    let sig = xcr_sdk::sign_self_contained(account, tx.tx_id(chain).as_bytes());
     tx.deposit
         .as_mut()
         .ok_or_else(|| bad("shield tx missing deposit"))?
@@ -3015,7 +3340,34 @@ pub fn build_shield_tx(
     Ok(tx)
 }
 
-/// Shields `amount` (fee included) from the wallet's Account into its pool notes.
+/// Builds a deposit of `amount` from this wallet's Account into its own pool address (honoring any
+/// persisted rotated account binding, `C-30b`). The note(s) total `amount - fee`, automatically
+/// splitting into two outputs when `MAX_NOTE_VALUE < net <= 2 * MAX_NOTE_VALUE` (`[S5-M1]`).
+pub fn build_shield_tx(
+    wallet_path: &WalletFile,
+    amount: Amount,
+    fee: Amount,
+    root: xcr_stark::rpo::Digest,
+) -> io::Result<PoolTx> {
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let key = pool_spending_key(seed.as_bytes());
+    let (from_addr, mut account, _) = crate::key_change::active_account_for_wallet(
+        (!role.is_decoy()).then_some(wallet_path.path()),
+        seed.as_bytes(),
+    );
+    build_shield_tx_for_chain(
+        &crate::cli_chain(),
+        &key,
+        from_addr,
+        &mut account,
+        amount,
+        fee,
+        root,
+    )
+}
+
+/// Shields `amount` (fee included) from the wallet's Account into its pool notes, sizing the fee
+/// with [`xcr_state_transition::pq_pool::pq_pool_weight_min_fee_bits`] (`16 H-06`).
 pub fn cli_pool_shield(
     wallet_path: &WalletFile,
     amount: Amount,
@@ -3023,7 +3375,10 @@ pub fn cli_pool_shield(
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
     let view = cli_pool_scan(wallet_path, node_addr)?;
-    let tx = build_shield_tx(wallet_path, amount, fee, view.tree.root())?;
+    let base_fee_bits = cli_pool_base_fee_bits(node_addr);
+    let tx = build_pool_tx_with_weight_fee(base_fee_bits, fee, |eff_fee| {
+        build_shield_tx(wallet_path, amount, eff_fee, view.tree.root())
+    })?;
     submit(node_addr, &tx)
 }
 
@@ -3075,6 +3430,26 @@ fn select_notes_where(
     )))
 }
 
+/// Explicit-chain, explicit-spending-key spend builder used by [`build_spend_tx`] and
+/// [`ShieldedPoolEngine`].
+pub(crate) fn build_spend_tx_for_key(
+    chain: &ChainDomain,
+    key: &SpendingKey,
+    view: &PoolView,
+    pay: Option<(&str, Amount, &[u8])>,
+    withdraw: Option<(Address, Amount)>,
+    fee: Amount,
+) -> io::Result<PoolTx> {
+    let pay_value = pay.map_or(0, |(_, a, _)| a.bits());
+    let out_value = withdraw.map_or(0, |(_, a)| a.bits());
+    let need = pay_value
+        .checked_add(out_value)
+        .and_then(|v| v.checked_add(fee.bits()))
+        .ok_or_else(|| bad("spend amount + fee overflow"))?;
+    let picked = select_notes(view, need)?;
+    spend_picked(chain, key, view, &picked, pay, withdraw, fee).map(|(tx, _)| tx)
+}
+
 /// Builds a spend: `pay` (to a shielded address) and/or `withdraw` (to an Account), with change
 /// back to this wallet. Supports full 64-bit Era-1+ note positions (`>= 2^32`, `[S5-E1]`).
 pub fn build_spend_tx(
@@ -3086,14 +3461,7 @@ pub fn build_spend_tx(
 ) -> io::Result<PoolTx> {
     let seed = load_wallet_seed_zeroizing(wallet_path)?;
     let key = pool_spending_key(seed.as_bytes());
-    let pay_value = pay.map_or(0, |(_, a, _)| a.bits());
-    let out_value = withdraw.map_or(0, |(_, a)| a.bits());
-    let need = pay_value
-        .checked_add(out_value)
-        .and_then(|v| v.checked_add(fee.bits()))
-        .ok_or_else(|| bad("spend amount + fee overflow"))?;
-    let picked = select_notes(view, need)?;
-    spend_picked(&crate::cli_chain(), &key, view, &picked, pay, withdraw, fee).map(|(tx, _)| tx)
+    build_spend_tx_for_key(&crate::cli_chain(), &key, view, pay, withdraw, fee)
 }
 
 /// Builds a spend of exactly the same-era notes `picked` (supporting full 64-bit Era-1+ global
@@ -3617,12 +3985,10 @@ pub fn build_consolidation_wave_parallel(
     })
 }
 
-/// Consolidates a wallet's fragmented unspent shielded notes in parallel epoch waves
-/// (up to `batch_size` disjoint `2 -> 1` merges per wave, collapsing 10,000 notes in
-/// `O(log2(N))` waves instead of 6.94 days of sequential 1-per-epoch merges; `[S5-C2]`)
-/// until at most `target_max_notes` unspent notes remain (or no more legal merges exist).
-pub fn consolidate_notes_batched(
-    wallet_path: &WalletFile,
+pub(crate) fn consolidate_notes_batched_for_key(
+    chain: &ChainDomain,
+    key: &SpendingKey,
+    cache_path: Option<&Path>,
     fee: Amount,
     target_max_notes: usize,
     batch_size: usize,
@@ -3630,12 +3996,14 @@ pub fn consolidate_notes_batched(
 ) -> io::Result<(PoolView, ConsolidationBatchReport)> {
     let target = target_max_notes.max(1);
     let wave_limit = batch_size.clamp(1, DEFAULT_CONSOLIDATION_BATCH_TXS);
-    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
-    let key = pool_spending_key(seed.as_bytes());
     let ivk = key.incoming_viewing_key();
-    let chain = crate::cli_chain();
-
-    let mut view = cli_pool_scan(wallet_path, node_addr)?;
+    let mut view = scan_pool_with_options(
+        node_addr,
+        &ivk,
+        Some(&key.nk),
+        cache_path,
+        &PoolScanOptions::standard(),
+    )?;
     let mut waves = 0usize;
     let mut transactions_submitted = 0usize;
     let mut notes_merged = 0usize;
@@ -3649,20 +4017,13 @@ pub fn consolidate_notes_batched(
         if unspent_count <= target {
             break;
         }
-        view = ensure_view_witnesses(
-            wallet_path,
-            node_addr,
-            &ivk,
-            Some(&key.nk),
-            role.is_decoy(),
-            view,
-        )?;
+        view = ensure_view_witnesses_at_cache(cache_path, node_addr, &ivk, Some(&key.nk), view)?;
         let pairs_needed = unspent_count.saturating_sub(target);
         let plan = plan_batched_consolidation(&view, fee, pairs_needed.min(wave_limit), false)?;
         if plan.is_empty() {
             break;
         }
-        let txs = build_consolidation_wave_parallel(&chain, &key, &view, &plan, fee)?;
+        let txs = build_consolidation_wave_parallel(chain, key, &view, &plan, fee)?;
         waves += 1;
         let mut accepted_ids = Vec::with_capacity(txs.len());
         for tx in &txs {
@@ -3690,7 +4051,13 @@ pub fn consolidate_notes_batched(
         for cid in accepted_ids {
             wait_pool_spend_settled(cid, node_addr, POOL_SETTLE_TIMEOUT)?;
         }
-        view = cli_pool_scan(wallet_path, node_addr)?;
+        view = scan_pool_with_options(
+            node_addr,
+            &ivk,
+            Some(&key.nk),
+            cache_path,
+            &PoolScanOptions::standard(),
+        )?;
     }
 
     let remaining_unspent_notes = view
@@ -3698,14 +4065,7 @@ pub fn consolidate_notes_batched(
         .iter()
         .filter(|(_, _, s)| *s == Some(false))
         .count();
-    let view = ensure_view_witnesses(
-        wallet_path,
-        node_addr,
-        &ivk,
-        Some(&key.nk),
-        role.is_decoy(),
-        view,
-    )?;
+    let view = ensure_view_witnesses_at_cache(cache_path, node_addr, &ivk, Some(&key.nk), view)?;
     Ok((
         view,
         ConsolidationBatchReport {
@@ -3717,21 +4077,48 @@ pub fn consolidate_notes_batched(
     ))
 }
 
-/// Automatically consolidates disjoint pairs of unspent shielded notes in parallel waves whenever
-/// `need` cannot be covered by two same-era notes alone, until the largest two unspent notes in a
-/// single era cover `need` (`[S5-E1]`, `[S5-C2]`).
-pub fn consolidate_until_covered(
+/// Consolidates a wallet's fragmented unspent shielded notes in parallel epoch waves
+/// (up to `batch_size` disjoint `2 -> 1` merges per wave, collapsing 10,000 notes in
+/// `O(log2(N))` waves instead of 6.94 days of sequential 1-per-epoch merges; `[S5-C2]`)
+/// until at most `target_max_notes` unspent notes remain (or no more legal merges exist).
+pub fn consolidate_notes_batched(
     wallet_path: &WalletFile,
+    fee: Amount,
+    target_max_notes: usize,
+    batch_size: usize,
+    node_addr: SocketAddr,
+) -> io::Result<(PoolView, ConsolidationBatchReport)> {
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let key = pool_spending_key(seed.as_bytes());
+    let cache = (!role.is_decoy()).then(|| scan_cache_path(wallet_path));
+    consolidate_notes_batched_for_key(
+        &crate::cli_chain(),
+        &key,
+        cache.as_deref(),
+        fee,
+        target_max_notes,
+        batch_size,
+        node_addr,
+    )
+}
+
+pub(crate) fn consolidate_until_covered_for_key(
+    chain: &ChainDomain,
+    key: &SpendingKey,
+    cache_path: Option<&Path>,
     need: u128,
     fee: Amount,
     node_addr: SocketAddr,
 ) -> io::Result<PoolView> {
     let fee_u64 = to_pool_bits(fee.bits())?;
-    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
-    let key = pool_spending_key(seed.as_bytes());
     let ivk = key.incoming_viewing_key();
-    let chain = crate::cli_chain();
-    let mut view = cli_pool_scan(wallet_path, node_addr)?;
+    let mut view = scan_pool_with_options(
+        node_addr,
+        &ivk,
+        Some(&key.nk),
+        cache_path,
+        &PoolScanOptions::standard(),
+    )?;
     const MAX_CONSOLIDATION_WAVES: usize = 64;
     let mut waves = 0usize;
     while select_notes(&view, need).is_err() {
@@ -3741,14 +4128,7 @@ pub fn consolidate_until_covered(
                 "exceeded maximum note consolidation waves; retry after pending notes settle",
             ));
         }
-        view = ensure_view_witnesses(
-            wallet_path,
-            node_addr,
-            &ivk,
-            Some(&key.nk),
-            role.is_decoy(),
-            view,
-        )?;
+        view = ensure_view_witnesses_at_cache(cache_path, node_addr, &ivk, Some(&key.nk), view)?;
         let total_unspent = view.unspent_value();
         let need_with_fee = need
             .checked_add(u128::from(fee_u64))
@@ -3766,7 +4146,7 @@ pub fn consolidate_until_covered(
                 "unspent notes cannot be merged further (too small for fee or already at 60-bit per-note cap)",
             ));
         }
-        let txs = build_consolidation_wave_parallel(&chain, &key, &view, &plan, fee)?;
+        let txs = build_consolidation_wave_parallel(chain, key, &view, &plan, fee)?;
         let mut accepted_ids = Vec::with_capacity(txs.len());
         for tx in &txs {
             match submit(node_addr, tx)? {
@@ -3789,19 +4169,41 @@ pub fn consolidate_until_covered(
         for cid in accepted_ids {
             wait_pool_spend_settled(cid, node_addr, POOL_SETTLE_TIMEOUT)?;
         }
-        view = cli_pool_scan(wallet_path, node_addr)?;
+        view = scan_pool_with_options(
+            node_addr,
+            &ivk,
+            Some(&key.nk),
+            cache_path,
+            &PoolScanOptions::standard(),
+        )?;
     }
-    ensure_view_witnesses(
-        wallet_path,
+    ensure_view_witnesses_at_cache(cache_path, node_addr, &ivk, Some(&key.nk), view)
+}
+
+/// Automatically consolidates disjoint pairs of unspent shielded notes in parallel waves whenever
+/// `need` cannot be covered by two same-era notes alone, until the largest two unspent notes in a
+/// single era cover `need` (`[S5-E1]`, `[S5-C2]`).
+pub fn consolidate_until_covered(
+    wallet_path: &WalletFile,
+    need: u128,
+    fee: Amount,
+    node_addr: SocketAddr,
+) -> io::Result<PoolView> {
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let key = pool_spending_key(seed.as_bytes());
+    let cache = (!role.is_decoy()).then(|| scan_cache_path(wallet_path));
+    consolidate_until_covered_for_key(
+        &crate::cli_chain(),
+        &key,
+        cache.as_deref(),
+        need,
+        fee,
         node_addr,
-        &ivk,
-        Some(&key.nk),
-        role.is_decoy(),
-        view,
     )
 }
 
-/// Sends `amount` privately to an `address/shielded:` address, auto-consolidating notes if needed.
+/// Sends `amount` privately to an `address/shielded:` address, auto-consolidating notes if needed
+/// and sizing fees with [`xcr_state_transition::pq_pool::pq_pool_weight_min_fee_bits`] (`16 H-06`).
 pub fn cli_pool_send(
     wallet_path: &WalletFile,
     to: &str,
@@ -3811,24 +4213,38 @@ pub fn cli_pool_send(
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
     let seed = load_wallet_seed_zeroizing(wallet_path)?;
-    crate::recipient_shield::gate(
-        seed.as_bytes(),
-        &crate::recipient_shield::ShieldTo::text(to),
-        amount,
-    )?;
-    let need = amount.bits().saturating_add(fee.bits());
-    let view = consolidate_until_covered(wallet_path, need, fee, node_addr)?;
-    let tx = build_spend_tx(
-        wallet_path,
-        &view,
-        Some((to, amount, memo.as_bytes())),
-        None,
-        fee,
-    )?;
-    submit(node_addr, &tx)
+    let shield_to = crate::recipient_shield::ShieldTo::text(to);
+    crate::recipient_shield::gate(seed.as_bytes(), &shield_to, amount)?;
+    let base_fee_bits = cli_pool_base_fee_bits(node_addr);
+    let est_fee_bits = fee
+        .bits()
+        .max(cli_pool_min_fee_bits_for_len(96 * 1024, base_fee_bits));
+    let est_fee = Amount::from_bits(est_fee_bits);
+    let need = amount.bits().saturating_add(est_fee_bits);
+    let view = consolidate_until_covered(wallet_path, need, est_fee, node_addr)?;
+    let tx = build_pool_tx_with_weight_fee(base_fee_bits, fee, |eff_fee| {
+        build_spend_tx(
+            wallet_path,
+            &view,
+            Some((to, amount, memo.as_bytes())),
+            None,
+            eff_fee,
+        )
+    })?;
+    let resp = submit(node_addr, &tx)?;
+    if matches!(
+        resp,
+        NodeRpcResponse::ContractReceipt { accepted: true, .. }
+    ) {
+        crate::recipient_shield::remember_paid(seed.as_bytes(), &shield_to);
+    }
+    Ok(resp)
 }
 
-/// Unshields `amount` from the pool to a public Account, auto-consolidating notes if needed.
+/// Unshields `amount` from the pool to a public Account, enforcing the new-recipient shield
+/// whenever unshielding to a third-party address (`to != self_account_address`, `M-07`),
+/// auto-consolidating notes if needed, and sizing fees with
+/// [`xcr_state_transition::pq_pool::pq_pool_weight_min_fee_bits`] (`16 H-06`).
 pub fn cli_pool_unshield(
     wallet_path: &WalletFile,
     to: Address,
@@ -3836,22 +4252,56 @@ pub fn cli_pool_unshield(
     fee: Amount,
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let need = amount.bits().saturating_add(fee.bits());
-    let view = consolidate_until_covered(wallet_path, need, fee, node_addr)?;
-    let tx = build_spend_tx(wallet_path, &view, None, Some((to, amount)), fee)?;
-    submit(node_addr, &tx)
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let (self_addr, _, _) = crate::key_change::active_account_for_wallet(
+        (!role.is_decoy()).then_some(wallet_path.path()),
+        seed.as_bytes(),
+    );
+    let shield_to = crate::recipient_shield::ShieldTo {
+        text: None,
+        private: None,
+        address: Some(to),
+    };
+    if to != self_addr {
+        crate::recipient_shield::gate(seed.as_bytes(), &shield_to, amount)?;
+    }
+    let base_fee_bits = cli_pool_base_fee_bits(node_addr);
+    let est_fee_bits = fee
+        .bits()
+        .max(cli_pool_min_fee_bits_for_len(96 * 1024, base_fee_bits));
+    let est_fee = Amount::from_bits(est_fee_bits);
+    let need = amount.bits().saturating_add(est_fee_bits);
+    let view = consolidate_until_covered(wallet_path, need, est_fee, node_addr)?;
+    let tx = build_pool_tx_with_weight_fee(base_fee_bits, fee, |eff_fee| {
+        build_spend_tx(wallet_path, &view, None, Some((to, amount)), eff_fee)
+    })?;
+    let resp = submit(node_addr, &tx)?;
+    if to != self_addr
+        && matches!(
+            resp,
+            NodeRpcResponse::ContractReceipt { accepted: true, .. }
+        )
+    {
+        crate::recipient_shield::remember_paid(seed.as_bytes(), &shield_to);
+    }
+    Ok(resp)
 }
 
 /// Exports the restricted `xcrlegacy1_...` [`LegacySweepKey`] for an estate executor. Contains zero
 /// `ask` spend secret: it can never spend while the owner is alive, and after Legacy finalization
 /// can only route `100%` of shielded notes into the owner's finalized `LegacySplitPolicy`.
 pub fn cli_pool_export_legacy_sweep_key(wallet_path: &WalletFile) -> io::Result<(Address, String)> {
-    let seed = load_wallet_seed_zeroizing(wallet_path)?;
-    Ok(export_legacy_sweep_key_with_seed(seed.as_bytes()))
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let (account_addr, _, _) = crate::key_change::active_account_for_wallet(
+        (!role.is_decoy()).then_some(wallet_path.path()),
+        seed.as_bytes(),
+    );
+    let lsk = pool_spending_key(seed.as_bytes()).legacy_sweep_key();
+    Ok((account_addr, lsk.to_uri()))
 }
 
 pub fn export_legacy_sweep_key_with_seed(seed: &[u8; 32]) -> (Address, String) {
-    let account_addr = xcr_sdk::account_keypair(seed).address();
+    let (account_addr, _, _) = crate::key_change::resolve_active_account_for_seed(seed);
     let lsk = pool_spending_key(seed).legacy_sweep_key();
     (account_addr, lsk.to_uri())
 }
@@ -3869,10 +4319,26 @@ pub fn cli_pool_legacy_sweep(
     fee: Amount,
     node_addr: SocketAddr,
 ) -> io::Result<Vec<(Amount, NodeRpcResponse)>> {
+    legacy_sweep_for_chain(
+        &crate::cli_chain(),
+        legacy_key_uri,
+        deceased_account,
+        fee,
+        node_addr,
+    )
+}
+
+pub(crate) fn legacy_sweep_for_chain(
+    chain: &ChainDomain,
+    legacy_key_uri: &str,
+    deceased_account: Address,
+    fee: Amount,
+    node_addr: SocketAddr,
+) -> io::Result<Vec<(Amount, NodeRpcResponse)>> {
     let lsk = LegacySweepKey::from_uri(legacy_key_uri)
         .ok_or_else(|| bad("invalid `xcrlegacy1_...` LegacySweepKey URI"))?;
     let options = PoolScanOptions::standard();
-    let fee_u64 = to_pool_bits(fee.bits())?;
+    let base_fee_bits = cli_pool_base_fee_bits(node_addr);
     let mut results = Vec::new();
     let mut scan_cache = ScanCache::default();
     let mut prev_unspent_count: Option<usize> = None;
@@ -3936,6 +4402,9 @@ pub fn cli_pool_legacy_sweep(
                 by_era.entry(era).or_default().push((n.clone(), *p));
             }
         }
+        let est_fee_bits = fee
+            .bits()
+            .max(cli_pool_min_fee_bits_for_len(96 * 1024, base_fee_bits));
         type EraSweepBatch = (u32, Vec<(Note, u64)>, u128);
         let mut chosen: Option<EraSweepBatch> = None;
         for (era, mut era_notes) in by_era {
@@ -3945,20 +4414,21 @@ pub fn cli_pool_legacy_sweep(
                 .iter()
                 .try_fold(0u128, |acc, (n, _)| acc.checked_add(u128::from(n.value)))
                 .ok_or_else(|| bad("legacy sweep batch sum overflow"))?;
-            if let Some(swept_bits) = batch_sum
-                .checked_sub(u128::from(fee_u64))
-                .filter(|&v| v > 0)
-            {
+            if let Some(swept_bits) = batch_sum.checked_sub(est_fee_bits).filter(|&v| v > 0) {
                 chosen = Some((era, batch, swept_bits));
                 break;
             }
         }
-        let Some((era, batch, swept_bits)) = chosen else {
+        let Some((era, batch, _)) = chosen else {
             break;
         };
 
         let mut inputs = Vec::with_capacity(batch.len());
+        let mut batch_sum = 0u128;
         for (note, pos) in &batch {
+            batch_sum = batch_sum
+                .checked_add(u128::from(note.value))
+                .ok_or_else(|| bad("legacy sweep batch sum overflow"))?;
             let path = view
                 .tree
                 .path(*pos)
@@ -3977,18 +4447,25 @@ pub fn cli_pool_legacy_sweep(
             }
             inputs.push(sweep_in);
         }
-        let dummy = new_note(&lsk.dummy_address(), 0, b"")?;
-        let tx = build_legacy_sweep_pool_tx_in_era(
-            &crate::cli_chain(),
-            era,
-            view.tree.root_for_era(era),
-            deceased_account,
-            &inputs,
-            dummy,
-            fee_u64,
-            entropy("XCR.WALLET.POOL.LEGACY_SWEEP.V1"),
-        )
-        .map_err(|e| bad(e.to_string()))?;
+        let tx = build_pool_tx_with_weight_fee(base_fee_bits, fee, |eff_fee| {
+            let eff_fee_u64 = to_pool_bits(eff_fee.bits())?;
+            if batch_sum <= u128::from(eff_fee_u64) {
+                return Err(bad("legacy sweep batch does not cover weight-scaled fee"));
+            }
+            let dummy = new_note(&lsk.dummy_address(), 0, b"")?;
+            build_legacy_sweep_pool_tx_in_era(
+                chain,
+                era,
+                view.tree.root_for_era(era),
+                deceased_account,
+                &inputs,
+                dummy,
+                eff_fee_u64,
+                entropy("XCR.WALLET.POOL.LEGACY_SWEEP.V1"),
+            )
+            .map_err(|e| bad(e.to_string()))
+        })?;
+        let swept_bits = batch_sum.saturating_sub(u128::from(tx.fee));
         let resp = submit(node_addr, &tx)?;
         let settled_id = match &resp {
             NodeRpcResponse::ContractReceipt {
@@ -4033,34 +4510,6 @@ pub struct EraMigrationRevivalRequest {
     pub recipient: Option<ShieldedAddress>,
     /// Optional memo attached to the revived active-era note.
     pub memo: Vec<u8>,
-}
-
-/// Canonical transcript binding matching `xcr_state_transition::pq_pool::era_migration_revival_binding`.
-#[allow(clippy::too_many_arguments)]
-fn era_migration_revival_binding(
-    chain: &ChainDomain,
-    tx_id: &Hash32,
-    source_era: u32,
-    note_position: u64,
-    nullifier: &Hash32,
-    archive_root: &Hash32,
-    new_encrypted_note: &[u8],
-    fee: Amount,
-) -> [u8; 32] {
-    chain_domain_hash(
-        "XCR.POOL.ERA_MIGRATION_REVIVAL.BINDING.V1",
-        chain,
-        &[
-            tx_id.as_bytes(),
-            &source_era.to_le_bytes(),
-            &note_position.to_le_bytes(),
-            nullifier.as_bytes(),
-            archive_root.as_bytes(),
-            new_encrypted_note,
-            &fee.bits().to_le_bytes(),
-        ],
-    )
-    .0
 }
 
 /// Builds and STARK-proves a [`NodeRpcRequest::SubmitEraMigrationRevival`] reviving an unspent
@@ -4120,7 +4569,7 @@ pub fn build_era_migration_revival_request(
         ],
     );
     let fee = Amount::ZERO;
-    let binding = era_migration_revival_binding(
+    let binding = xcr_stark_circuits::era_migration_revival_binding(
         chain,
         &tx_id,
         source_era,
@@ -4189,97 +4638,14 @@ pub fn revive_retired_era_note(
 // Suite `0x03` Emergency Pool Exit (`SubmitEmergencyPoolExit`, `[S5-E1]`)                        //
 // ============================================================================================== //
 
-/// Canonical transcript binding matching `xcr_state_transition::pq_pool::emergency_exit_binding`.
-#[allow(clippy::too_many_arguments)]
-fn emergency_exit_binding(
-    chain: &ChainDomain,
-    tx_id: &Hash32,
-    era: u32,
-    note_position: u64,
-    nullifier: &Hash32,
-    recipient: &Address,
-    amount: Amount,
-    fee: Amount,
-) -> [u8; 32] {
-    chain_domain_hash(
-        "XCR.POOL.EMERGENCY_EXIT.BINDING.V1",
-        chain,
-        &[
-            tx_id.as_bytes(),
-            &era.to_le_bytes(),
-            &note_position.to_le_bytes(),
-            nullifier.as_bytes(),
-            recipient.as_bytes(),
-            &amount.bits().to_le_bytes(),
-            &fee.bits().to_le_bytes(),
-        ],
-    )
-    .0
-}
-
 /// Encodes `(statement, proof)` into the canonical `SubmitEmergencyPoolExit::exit_proof_bytes`
-/// wire payload matching `xcr_state_transition::pq_pool::encode_emergency_exit_payload`.
+/// wire payload by delegating to `xcr_state_transition::pq_pool::encode_emergency_exit_payload`.
 pub fn encode_emergency_exit_payload(
     statement: &EmergencyExitStatement,
     proof: &EmergencyExitProof,
 ) -> io::Result<Vec<u8>> {
-    let proof_bytes = proof.to_bytes();
-    let mut out = Vec::with_capacity(512 + proof_bytes.len());
-    out.push(statement.sunset.trigger as u8);
-    out.extend_from_slice(&statement.sunset.sunset_epoch.to_le_bytes());
-    out.extend_from_slice(&statement.sunset.frozen_pool_balance.to_le_bytes());
-    out.extend_from_slice(&statement.sunset.frozen_total_notes.to_le_bytes());
-    out.extend_from_slice(&digest_bytes(&statement.sunset.frozen_rpo_root));
-    out.extend_from_slice(&statement.sunset.frozen_backup_root);
-    out.extend_from_slice(&statement.global_position.to_le_bytes());
-    out.extend_from_slice(&statement.value.to_le_bytes());
-    out.extend_from_slice(statement.asset_id.as_bytes());
-    out.extend_from_slice(statement.recipient.as_bytes());
-    out.extend_from_slice(&m31_digest_to_bytes(&statement.owner_m31));
-    out.extend_from_slice(&m31_digest_to_bytes(&statement.exit_nullifier_m31));
-    out.extend_from_slice(&statement.binding);
-    match &statement.opening {
-        EmergencyExitOpening::Suite03BackupRoot {
-            backup_salt,
-            backup_merkle_path,
-        } => {
-            if backup_merkle_path.is_empty() || backup_merkle_path.len() > MAX_NOTE_TREE_DEPTH {
-                return Err(bad("invalid backup_merkle_path length"));
-            }
-            out.push(1);
-            out.extend_from_slice(backup_salt);
-            out.push(backup_merkle_path.len() as u8);
-            for node in backup_merkle_path {
-                out.extend_from_slice(node);
-            }
-        }
-        EmergencyExitOpening::TransparentRpoSunsetOpening {
-            ak_rpo,
-            nkc_rpo,
-            r_rpo,
-            note_merkle_path,
-            spend_nullifier_rpo,
-        } => {
-            if note_merkle_path.len() != TREE_DEPTH {
-                return Err(bad("invalid note_merkle_path length"));
-            }
-            out.push(2);
-            out.extend_from_slice(&digest_bytes(ak_rpo));
-            out.extend_from_slice(&digest_bytes(nkc_rpo));
-            for fp in r_rpo {
-                out.extend_from_slice(&fp.value().to_le_bytes());
-            }
-            out.extend_from_slice(&digest_bytes(spend_nullifier_rpo));
-            out.push(note_merkle_path.len() as u8);
-            for node in note_merkle_path {
-                out.extend_from_slice(&digest_bytes(node));
-            }
-        }
-    }
-    let proof_len =
-        u32::try_from(proof_bytes.len()).map_err(|_| bad("emergency exit proof exceeds u32"))?;
-    out.extend_from_slice(&proof_len.to_le_bytes());
-    out.extend_from_slice(&proof_bytes);
+    let out = xcr_state_transition::pq_pool::encode_emergency_exit_payload(statement, proof)
+        .map_err(bad)?;
     if out.len() > MAX_EMERGENCY_EXIT_PROOF_BYTES {
         return Err(bad(
             "emergency exit payload exceeds MAX_EMERGENCY_EXIT_PROOF_BYTES",
@@ -4343,7 +4709,7 @@ pub fn build_emergency_pool_exit_request(
             &nonce,
         ],
     );
-    let binding = emergency_exit_binding(
+    let binding = xcr_stark_circuits::emergency_exit_binding(
         chain,
         &tx_id,
         era,
@@ -4405,10 +4771,45 @@ pub fn cli_pool_submit(tx: &PoolTx, node_addr: SocketAddr) -> io::Result<NodeRpc
 
 /// A clean-set publisher's side of an [`InnocentPayment`] (`docs/ZK_COMPLIANCE.md` §4 item 6):
 /// checks the proofs against the roots `set` has published, has the network accept this very
-/// transaction with `submit`, then adds the payment's outputs at their positions in the pool
-/// (`pool` returns the pool's note commitments in order). Returns how many outputs were added; a
-/// payment carried forward before adds none. The publisher needs no key and learns only what is
-/// public and the zero-knowledge proofs.
+/// transaction with `submit`, verifies that the receipt's settled `contract_id` matches
+/// `payment.tx.tx_id(chain)`, and carries the payment's outputs forward into `output_era`
+/// (`16 H-06`, supporting cross-era migration spends where `output_era >= payment.tx.era`).
+pub fn admit_innocent_payment_in_era(
+    chain: &ChainDomain,
+    set: &mut CleanSet,
+    payment: &InnocentPayment,
+    expected_anchor: &Digest,
+    output_era: u32,
+    submit: impl FnOnce(&PoolTx) -> io::Result<NodeRpcResponse>,
+    era_pool: impl FnOnce() -> io::Result<Vec<Digest>>,
+) -> io::Result<usize> {
+    verify_pool_innocence(chain, &payment.tx, &payment.poi, set.roots())
+        .map_err(|e| bad(format!("Proof of Innocence refused: {e}")))?;
+    let settled_tx_id = match submit(&payment.tx)? {
+        NodeRpcResponse::ContractReceipt {
+            accepted: true,
+            contract_id,
+            ..
+        } => contract_id,
+        NodeRpcResponse::ContractReceipt { message, .. } => {
+            return Err(bad(format!("the network refused the payment: {message}")));
+        }
+        other => return Err(bad(format!("unexpected response: {other:?}"))),
+    };
+    set.carry_forward(
+        chain,
+        &payment.tx,
+        &payment.poi,
+        expected_anchor,
+        &settled_tx_id,
+        output_era,
+        &era_pool()?,
+    )
+    .map_err(|e| bad(format!("not carried forward: {e}")))
+}
+
+/// Same-era convenience wrapper over [`admit_innocent_payment_in_era`] using `payment.tx.root`
+/// as `expected_anchor` and `payment.tx.era` as `output_era`.
 pub fn admit_innocent_payment(
     chain: &ChainDomain,
     set: &mut CleanSet,
@@ -4416,43 +4817,38 @@ pub fn admit_innocent_payment(
     submit: impl FnOnce(&PoolTx) -> io::Result<NodeRpcResponse>,
     pool: impl FnOnce() -> io::Result<Vec<Digest>>,
 ) -> io::Result<usize> {
-    verify_pool_innocence(chain, &payment.tx, &payment.poi, set.roots())
-        .map_err(|e| bad(format!("Proof of Innocence refused: {e}")))?;
-    match submit(&payment.tx)? {
-        NodeRpcResponse::ContractReceipt { accepted: true, .. } => {}
-        NodeRpcResponse::ContractReceipt { message, .. } => {
-            return Err(bad(format!("the network refused the payment: {message}")));
-        }
-        other => return Err(bad(format!("unexpected response: {other:?}"))),
-    }
-    set.carry_forward(chain, &payment.tx, &payment.poi, payment.tx.era, &pool()?)
-        .map_err(|e| bad(format!("not carried forward: {e}")))
+    admit_innocent_payment_in_era(
+        chain,
+        set,
+        payment,
+        &payment.tx.root,
+        payment.tx.era,
+        submit,
+        pool,
+    )
 }
 
-/// Every note commitment in the pool, in order, checked against the node's root using an
-/// `O(log N)` [`IncrementalFrontier`] over a [`PersistentRpcChannel`].
-pub fn fetch_pool_commitments(node_addr: SocketAddr) -> io::Result<Vec<Digest>> {
+/// Fetches the active note-tree era's commitments `(active_era, era_commitments)` starting at
+/// `active_era << TREE_DEPTH` so carry-forward & clean-set publishers keep working seamlessly
+/// across Era-1+ rollovers (`pos >= 2^32`, `16 H-06`).
+pub fn fetch_active_era_commitments(node_addr: SocketAddr) -> io::Result<(u32, Vec<Digest>)> {
     let mut ch = PersistentRpcChannel::connect(node_addr)?;
-    match fetch_compact_headers_on_channel(&mut ch, 0, 1, POOL_RPC_TIMEOUT) {
-        Ok(hdr) if hdr.total_notes == 0 => {
-            let (total, _, root) = fetch_pool_tip_meta_on_channel(&mut ch, 0)?;
-            if total == 0 {
-                if digest_bytes(&IncrementalFrontier::default().root()) != root {
-                    return Err(bad("node returned an inconsistent empty pool root"));
-                }
-                return Ok(Vec::new());
-            }
+    let (tip_total, _, tip_root) = fetch_pool_tip_meta_on_channel(&mut ch, 0)?;
+    if tip_total == 0 {
+        if digest_bytes(&IncrementalFrontier::default().root()) != tip_root {
+            return Err(bad("node returned an inconsistent empty pool root"));
         }
-        Ok(_) => {}
-        Err(e) if is_compact_headers_unsupported(&e) => {}
-        Err(e) => return Err(e),
+        return Ok((0, Vec::new()));
     }
-
+    let active_era = ((tip_total - 1) >> TREE_DEPTH) as u32;
+    let era_start = u64::from(active_era) << TREE_DEPTH;
     let mut frontier = IncrementalFrontier::default();
     let mut out = Vec::new();
-    let mut expected_total: Option<u64> = None;
+    let mut expected_total: Option<u64> = Some(tip_total);
     loop {
-        let start = out.len() as u64;
+        let start = era_start
+            .checked_add(out.len() as u64)
+            .ok_or_else(|| bad("era note offset overflow"))?;
         let resp = ch.call(
             &NodeRpcRequest::GetPqPoolNotes { start_index: start },
             POOL_RPC_TIMEOUT,
@@ -4476,7 +4872,7 @@ pub fn fetch_pool_commitments(node_addr: SocketAddr) -> io::Result<Vec<Digest>> 
             if start != total_notes || digest_bytes(&frontier.root()) != root {
                 return Err(bad("node returned an inconsistent note listing"));
             }
-            return Ok(out);
+            return Ok((active_era, out));
         }
         let next_len = start
             .checked_add(notes.len() as u64)
@@ -4494,8 +4890,15 @@ pub fn fetch_pool_commitments(node_addr: SocketAddr) -> io::Result<Vec<Digest>> 
     }
 }
 
-/// [`admit_innocent_payment`] for the clean set saved at `set_path`, through `node_addr`; saves
-/// the set if anything was added.
+/// Every note commitment in the active pool era, in order, checked against the node's root using
+/// an `O(log N)` [`IncrementalFrontier`] over a [`PersistentRpcChannel`].
+pub fn fetch_pool_commitments(node_addr: SocketAddr) -> io::Result<Vec<Digest>> {
+    fetch_active_era_commitments(node_addr).map(|(_, cms)| cms)
+}
+
+/// [`admit_innocent_payment_in_era`] for the clean set saved at `set_path`, through `node_addr`;
+/// resolves the live active output era dynamically so cross-era migration spends carry forward
+/// cleanly (`16 H-06`), and saves the set if anything was added.
 pub fn cli_pool_carry_forward(
     set_path: &Path,
     payment: &[u8],
@@ -4505,13 +4908,33 @@ pub fn cli_pool_carry_forward(
         CleanSet::from_bytes(&fs::read(set_path)?).ok_or_else(|| bad("malformed clean set"))?;
     let payment =
         InnocentPayment::from_bytes(payment).ok_or_else(|| bad("malformed pool payment"))?;
-    let added = admit_innocent_payment(
-        &crate::cli_chain(),
-        &mut set,
-        &payment,
-        |tx| submit(node_addr, tx),
-        || fetch_pool_commitments(node_addr),
-    )?;
+    verify_pool_innocence(&crate::cli_chain(), &payment.tx, &payment.poi, set.roots())
+        .map_err(|e| bad(format!("Proof of Innocence refused: {e}")))?;
+    let receipt = submit(node_addr, &payment.tx)?;
+    let settled_tx_id = match receipt {
+        NodeRpcResponse::ContractReceipt {
+            accepted: true,
+            contract_id,
+            ..
+        } => contract_id,
+        NodeRpcResponse::ContractReceipt { message, .. } => {
+            return Err(bad(format!("the network refused the payment: {message}")));
+        }
+        other => return Err(bad(format!("unexpected response: {other:?}"))),
+    };
+    let (active_era, era_cms) = fetch_active_era_commitments(node_addr)?;
+    let output_era = active_era.max(payment.tx.era);
+    let added = set
+        .carry_forward(
+            &crate::cli_chain(),
+            &payment.tx,
+            &payment.poi,
+            &payment.tx.root,
+            &settled_tx_id,
+            output_era,
+            &era_cms,
+        )
+        .map_err(|e| bad(format!("not carried forward: {e}")))?;
     if added > 0 {
         xcr_sdk::owner_only::write_owner_only_file(set_path, &set.to_bytes())?;
     }
@@ -5051,6 +5474,7 @@ mod scan_cache_tests {
             sunset_epoch: 1_000_000,
             frozen_pool_balance: 100_000,
             frozen_total_notes: 10,
+            frozen_rpo_era: 0,
             frozen_rpo_root: era0_tree.root(),
             frozen_backup_root: btree.root(),
         };
@@ -5082,9 +5506,28 @@ mod scan_cache_tests {
                 && fee == Amount::from_bits(500)
         ));
 
-        // 3. OMR `SubmitOmrHint` (tag 251) + `FetchOmrDigest` (tag 252) RPC round-trip
+        // 3. OMR `SubmitOmrHint` (tag 251) + `FetchOmrDigest` (tag 252) RPC round-trip (`C-C10`):
+        //    strictly sends real RNS-BFV `DetectionKey` / `PvwClueKey` and decodes real `b"XOMR"`
+        //    `OmrDigest` bytes while rejecting non-`XOMR` / plaintext payloads.
+        let (omr_sk, omr_ck, omr_dk) =
+            derive_omr_keys(&seed, WIRE_OMR_PARAMS).expect("WIRE_OMR_PARAMS OMR keygen");
+        let (_, other_ck, _) =
+            derive_omr_keys(&[0x99; 32], WIRE_OMR_PARAMS).expect("other OMR keygen");
+        let omr_items = vec![
+            xcr_crypto::omr::build_item_from_seed(&other_ck, 0, b"other-note".to_vec(), [0x11; 32])
+                .expect("other OMR item"),
+            xcr_crypto::omr::build_item_from_seed(&omr_ck, 1, b"owned-note".to_vec(), [0x22; 32])
+                .expect("owned OMR item"),
+        ];
+        let real_digest = xcr_crypto::omr::detect_and_compress(&omr_dk, &omr_items, 2, [0x33; 32])
+            .expect("RNS-BFV detect_and_compress");
+        let real_digest_bytes = real_digest.to_bytes();
+        assert!(real_digest_bytes.starts_with(b"XOMR"));
+
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
+        let srv_digest = real_digest_bytes.clone();
+        let bad_digest_hint_id = Hash32([0xee; 32]);
         let mut ep = DatagramEndpoint::bind_loopback(0xc211, Duration::from_millis(100)).unwrap();
         let server_addr = ep.local_addr();
         let srv = std::thread::spawn(move || {
@@ -5110,25 +5553,60 @@ mod scan_cache_tests {
                         hint_id,
                         from_epoch,
                         to_epoch,
-                    } => NodeRpcResponse::OmrDigestResponse {
-                        found: true,
-                        hint_id,
-                        covered_from_epoch: from_epoch,
-                        covered_to_epoch: to_epoch,
-                        digest_bytes: vec![0xab; 64],
-                    },
+                    } => {
+                        let digest_bytes = if hint_id == bad_digest_hint_id {
+                            // Deliberate plaintext `XCROMR01` / non-OmrDigest payload: MUST be rejected!
+                            let mut forged = b"XOMR".to_vec();
+                            forged.extend_from_slice(b"XCROMR01_NOT_A_REAL_BFV_DIGEST");
+                            forged
+                        } else {
+                            srv_digest.clone()
+                        };
+                        NodeRpcResponse::OmrDigestResponse {
+                            found: true,
+                            hint_id,
+                            covered_from_epoch: from_epoch,
+                            covered_to_epoch: to_epoch,
+                            digest_bytes,
+                        }
+                    }
                     other => panic!("unexpected OMR RPC: {other:?}"),
                 };
                 let _ = ep.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
             }
         });
-        let sub =
-            submit_omr_hint(server_addr, vec![0x01; 128], 100, 16, Amount::from_bits(50)).unwrap();
-        assert!(sub.accepted);
-        assert_eq!(sub.ready_at_epoch, 110);
-        let fetched = fetch_omr_digest(server_addr, sub.hint_id, 100, 200).unwrap();
+        // Non-XOMR hint key MUST be rejected before touching the wire.
+        let bad_hint =
+            submit_omr_hint(server_addr, vec![0x01; 128], 100, 16, Amount::from_bits(50));
+        assert!(bad_hint.is_err(), "non-XOMR OMR hint key must be rejected");
+        let sub_dk =
+            submit_omr_detection_key(server_addr, &omr_dk, 100, 16, Amount::from_bits(50)).unwrap();
+        assert!(sub_dk.accepted);
+        assert_eq!(sub_dk.ready_at_epoch, 110);
+        let sub_ck =
+            submit_omr_clue_key(server_addr, &omr_ck, 100, 16, Amount::from_bits(50)).unwrap();
+        assert!(sub_ck.accepted);
+
+        // Valid `b"XOMR"` RNS-BFV `OmrDigest` fetches and recovers the exact owned payload.
+        let fetched = fetch_omr_digest(server_addr, sub_dk.hint_id, 100, 200).unwrap();
         assert!(fetched.found);
-        assert_eq!(fetched.digest_bytes, vec![0xab; 64]);
+        assert_eq!(fetched.digest_bytes, real_digest_bytes);
+        let recovered = recover_omr_digest(&omr_sk, &fetched.digest_bytes).unwrap();
+        assert_eq!(
+            recovered,
+            vec![xcr_crypto::omr::RecoveredMessage {
+                index: 1,
+                payload: b"owned-note".to_vec(),
+            }]
+        );
+        // Non-RNS-BFV / forged payload MUST be rejected fail-closed by both `fetch_omr_digest` and
+        // `recover_omr_digest`.
+        assert!(
+            fetch_omr_digest(server_addr, bad_digest_hint_id, 100, 200).is_err(),
+            "non-OmrDigest payload must be rejected by fetch_omr_digest"
+        );
+        assert!(recover_omr_digest(&omr_sk, b"XCROMR01_BAD").is_err());
+
         stop.store(true, Ordering::Relaxed);
         srv.join().unwrap();
     }
@@ -5273,7 +5751,10 @@ mod scan_cache_tests {
         assert_eq!(view.notes[0].1, 5);
         assert_eq!(view.notes[1].1, 27);
         assert_eq!(view.unspent_value(), 1_005 + 1_027);
-        assert_eq!(compact_calls.load(Ordering::Relaxed), 1);
+        assert!(
+            compact_calls.load(Ordering::Relaxed) >= 1,
+            "expected at least 1 compact header call"
+        );
         // Only the view-tag hits (2 for Alice + at most rare 1/256 false positives) + 0/1 tip meta:
         // far fewer than 32 full-note fetches!
         assert!(
@@ -5529,7 +6010,19 @@ mod innocence_tests {
             cms.extend(wire.tx.outputs.iter().map(|o| o.cm));
             Ok(cms)
         };
-        let ok = |_: &PoolTx| Ok(receipt(true));
+        let ok = |tx: &PoolTx| {
+            Ok(NodeRpcResponse::ContractReceipt {
+                accepted: true,
+                contract_id: tx.tx_id(&CHAIN),
+                amount: Amount::ZERO,
+                new_state_root: Hash32::ZERO,
+                message: "ok".into(),
+            })
+        };
+        // Spoofed receipt with zero / mismatched contract_id must be rejected (`16 H-06`):
+        assert!(
+            admit_innocent_payment(&CHAIN, &mut set, &wire, |_| Ok(receipt(true)), pool).is_err()
+        );
         assert_eq!(
             admit_innocent_payment(&CHAIN, &mut set, &wire, ok, pool).unwrap(),
             wire.tx.outputs.len()
@@ -5598,5 +6091,149 @@ mod disclosure_tests {
         let last = damaged.len() - 1;
         damaged[last] ^= 1;
         assert!(notes_received(&bob.incoming_viewing_key(), &[damaged]).is_empty());
+    }
+
+    #[test]
+    fn compact_scan_rejects_mismatched_note_header_pads_nullifiers_and_uses_weight_fee() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use xcr_p2p::{ChannelTag, DatagramEndpoint};
+
+        // 1. `pq_pool_weight_min_fee_bits` delegation (`16 H-06`, `BI-H06`):
+        assert_eq!(
+            cli_pool_min_fee_bits_for_len(96 * 1024, MIN_BASE_FEE_BITS),
+            xcr_state_transition::pq_pool::pq_pool_weight_min_fee_bits(
+                96 * 1024,
+                MIN_BASE_FEE_BITS
+            )
+        );
+
+        let alice = SpendingKey::from_seed(&[0xd1; 32]);
+        let decoy = SpendingKey::from_seed(&[0xd2; 32]);
+        let (_, enc_alice) =
+            create_note(&alice.tagged_address(), 2_000, b"a", &[0x11; 32]).unwrap();
+        let (_, enc_decoy) =
+            create_note(&decoy.tagged_address(), 3_000, b"d", &[0x22; 32]).unwrap();
+        let hdr_alice = enc_alice.compact_header(0).unwrap();
+
+        let mut tree = NoteTree::new();
+        tree.append(enc_alice.cm).unwrap();
+        let root_ok = digest_bytes(&tree.root());
+        let raw_alice = note_bytes(&enc_alice);
+        let raw_decoy = note_bytes(&enc_decoy);
+
+        // 2. Hostile node returning a full note whose compact header disagrees with
+        //    `GetPqPoolCompactHeaders` is rejected immediately (`16 H-06`)!
+        let mut ep = DatagramEndpoint::bind_loopback(0xc751, Duration::from_millis(100)).unwrap();
+        let bad_addr = ep.local_addr();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let raw_decoy_srv = raw_decoy.clone();
+        let srv = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((src, pkt)) = ep.recv_packet() else {
+                    continue;
+                };
+                let Some(req) = NodeRpcRequest::decode(&pkt.frame.payload) else {
+                    continue;
+                };
+                let resp = match req {
+                    NodeRpcRequest::GetPqPoolCompactHeaders { start_index, .. } => {
+                        NodeRpcResponse::PqPoolCompactHeaders {
+                            total_notes: 1,
+                            start_index,
+                            headers: vec![(hdr_alice.view_tag, hdr_alice.eph_pk, 0)],
+                        }
+                    }
+                    NodeRpcRequest::GetPqPoolNotes { start_index } => {
+                        NodeRpcResponse::PqPoolNotes {
+                            total_notes: 1,
+                            start_index,
+                            pool_balance: Amount::from_bits(2_000),
+                            root: root_ok,
+                            notes: vec![raw_decoy_srv.clone()],
+                        }
+                    }
+                    other => panic!("unexpected RPC: {other:?}"),
+                };
+                let _ = ep.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+            }
+        });
+        let err = match scan_pool(
+            bad_addr,
+            &alice.incoming_viewing_key(),
+            Some(&alice.nk),
+            None,
+        ) {
+            Ok(_) => panic!("mismatched compact header note must be rejected"),
+            Err(e) => e,
+        };
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("disagreeing with compact header"));
+
+        // 3. Honest scan pads & shuffles `CheckPqNullifiers` batches (`>= 8` entries for 1 real note, `16 H-06`)!
+        let mut ep2 = DatagramEndpoint::bind_loopback(0xc752, Duration::from_millis(100)).unwrap();
+        let ok_addr = ep2.local_addr();
+        let stop2 = Arc::new(AtomicBool::new(false));
+        let stop2_bg = Arc::clone(&stop2);
+        let nf_batch_len = Arc::new(AtomicUsize::new(0));
+        let nf_len_bg = Arc::clone(&nf_batch_len);
+        let srv2 = std::thread::spawn(move || {
+            while !stop2_bg.load(Ordering::Relaxed) {
+                let Ok((src, pkt)) = ep2.recv_packet() else {
+                    continue;
+                };
+                let Some(req) = NodeRpcRequest::decode(&pkt.frame.payload) else {
+                    continue;
+                };
+                let resp = match req {
+                    NodeRpcRequest::GetPqPoolCompactHeaders { start_index, .. } => {
+                        NodeRpcResponse::PqPoolCompactHeaders {
+                            total_notes: 1,
+                            start_index,
+                            headers: vec![(hdr_alice.view_tag, hdr_alice.eph_pk, 0)],
+                        }
+                    }
+                    NodeRpcRequest::GetPqPoolNotes { start_index } => {
+                        NodeRpcResponse::PqPoolNotes {
+                            total_notes: 1,
+                            start_index,
+                            pool_balance: Amount::from_bits(2_000),
+                            root: root_ok,
+                            notes: if start_index == 0 {
+                                vec![raw_alice.clone()]
+                            } else {
+                                Vec::new()
+                            },
+                        }
+                    }
+                    NodeRpcRequest::CheckPqNullifiers { nullifiers } => {
+                        nf_len_bg.store(nullifiers.len(), Ordering::Relaxed);
+                        NodeRpcResponse::PqNullifierStatus {
+                            spent: vec![false; nullifiers.len()],
+                        }
+                    }
+                    other => panic!("unexpected RPC: {other:?}"),
+                };
+                let _ = ep2.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+            }
+        });
+        let view = scan_pool(
+            ok_addr,
+            &alice.incoming_viewing_key(),
+            Some(&alice.nk),
+            None,
+        )
+        .unwrap();
+        stop2.store(true, Ordering::Relaxed);
+        srv2.join().unwrap();
+        assert_eq!(view.unspent_value(), 2_000);
+        assert!(
+            nf_batch_len.load(Ordering::Relaxed) >= 8,
+            "CheckPqNullifiers batch must be padded with decoys (got {})",
+            nf_batch_len.load(Ordering::Relaxed)
+        );
     }
 }

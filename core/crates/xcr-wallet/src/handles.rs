@@ -39,56 +39,227 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use crate::node_rpc::rpc_call;
-use xcr_crypto::StealthMetaAddress;
+use crate::node_rpc::{DEFAULT_RPC_TIMEOUT, cli_get_status, rpc_call};
+use crate::transfers::cli_resolve_account_address_for_wallet;
+use crate::wallet_file::{cli_network, load_wallet_seed_with_role_zeroizing, network_file_name};
+use xcr_consensus::NetworkProfile;
+use xcr_contracts::handles::{
+    DEFAULT_HANDLE_LAUNCH_DUTCH_EPOCHS, handle_registration_fee_at, handle_release_digest,
+    handle_transfer_digest, sign_handle_register_with_keypair_and_fee,
+};
+use xcr_contracts::keys::sign_self_contained;
+use xcr_crypto::{Keypair, StealthMetaAddress};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::{Address, Amount, MIN_BASE_FEE_BITS};
-use xcr_sdk::handles::sign_handle_register_with_salt;
-use xcr_sdk::{format_xcr_handle, normalize_xcr_handle, sign_handle_release, sign_handle_transfer};
+use xcr_sdk::{format_xcr_handle, normalize_xcr_handle};
 
-use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
-use crate::transfers::cli_resolve_account_address;
-use crate::wallet_file::{
-    cli_network, load_wallet_seed_with_role_zeroizing, load_wallet_seed_zeroizing,
-    network_file_name,
-};
-
-pub fn cli_register_handle(
-    wallet_path: &WalletFile,
-    raw_handle: &str,
-    node_addr: SocketAddr,
-) -> io::Result<(String, NodeRpcResponse)> {
-    let seed = load_wallet_seed_zeroizing(wallet_path)?;
-    cli_register_handle_with_seed(seed.as_bytes(), raw_handle, node_addr)
+fn launch_dutch_epochs_for_active_network() -> u64 {
+    match cli_network() {
+        NetworkProfile::LocalDevnet => 0,
+        NetworkProfile::TestnetBeta | NetworkProfile::Mainnet => DEFAULT_HANDLE_LAUNCH_DUTCH_EPOCHS,
+    }
 }
 
-pub fn cli_register_handle_with_seed(
-    seed: &[u8; 32],
+fn query_live_epoch_for_handle_fee(node_addr: SocketAddr) -> io::Result<u64> {
+    match cli_get_status(node_addr)? {
+        NodeRpcResponse::Status { epoch, .. } | NodeRpcResponse::NetworkTelemetry { epoch, .. } => {
+            Ok(epoch.0)
+        }
+        NodeRpcResponse::Error(msg) => Err(io::Error::other(msg)),
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unexpected GetStatus reply while computing handle fee: {other:?}"),
+        )),
+    }
+}
+
+fn register_handle_with_keypair_and_fee_inner(
+    owner: Address,
+    owner_kp: &mut Keypair,
+    stealth_uri: String,
     raw_handle: &str,
+    fee: Amount,
     node_addr: SocketAddr,
 ) -> io::Result<(String, NodeRpcResponse)> {
-    let stealth_uri = xcr_sdk::stealth_keypair(seed).meta_address().to_uri();
-    let salt = xcr_sdk::random_salt16("XCR.HANDLE.REGISTER.SALT.V1");
-    let (norm, owner, pk, fee, tx_id, signature_bytes) =
-        sign_handle_register_with_salt(&crate::cli_chain(), seed, raw_handle, &stealth_uri, salt)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let salt = xcr_crypto::custody_codecs::random_handle_register_salt();
+    let (norm, actor, pk, signed_fee, tx_id, signature_bytes) =
+        sign_handle_register_with_keypair_and_fee(
+            &crate::cli_chain(),
+            owner,
+            owner_kp,
+            raw_handle,
+            &stealth_uri,
+            fee,
+            salt,
+        )
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let resp = rpc_call(
         node_addr,
         &NodeRpcRequest::RegisterOrTransferHandle {
             is_transfer: false,
             tx_id,
             normalized_name: norm.clone(),
-            actor: owner,
+            actor,
             actor_pubkey: pk,
-            target_owner: owner,
+            target_owner: actor,
             stealth_uri,
-            fee,
+            fee: signed_fee,
             salt,
             signature_bytes,
         },
         DEFAULT_RPC_TIMEOUT,
     )?;
     Ok((format_xcr_handle(&norm), resp))
+}
+
+/// Registers `raw_handle` on-chain for `wallet_path`, automatically honoring rotated account
+/// bindings (`C-30b`) and the active network's Launch-Month 50× Dutch-auction decay fee schedule
+/// (`20 HIGH-11`).
+pub fn cli_register_handle(
+    wallet_path: &WalletFile,
+    raw_handle: &str,
+    node_addr: SocketAddr,
+) -> io::Result<(String, NodeRpcResponse)> {
+    cli_register_handle_with_active_count(wallet_path, raw_handle, 0, node_addr)
+}
+
+/// Registers `raw_handle` on-chain for `wallet_path` using the live node epoch and explicit
+/// `active_handle_count` (supporting >100k namespace density tiers as well as Launch-Month 50×
+/// Dutch decay, `20 HIGH-11`).
+pub fn cli_register_handle_with_active_count(
+    wallet_path: &WalletFile,
+    raw_handle: &str,
+    active_handle_count: usize,
+    node_addr: SocketAddr,
+) -> io::Result<(String, NodeRpcResponse)> {
+    if normalize_xcr_handle(raw_handle).is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "handle must be 3..=24 chars of [a-z0-9_-] (e.g. `@alice.xcr`)",
+        ));
+    }
+    let launch_dutch = launch_dutch_epochs_for_active_network();
+    let current_epoch = if launch_dutch > 0 {
+        query_live_epoch_for_handle_fee(node_addr)?
+    } else {
+        0
+    };
+    cli_register_handle_at_epoch(
+        wallet_path,
+        raw_handle,
+        current_epoch,
+        active_handle_count,
+        node_addr,
+    )
+}
+
+/// Registers `raw_handle` on-chain at an explicit `(current_epoch, active_handle_count)` fee
+/// quote (`20 HIGH-11`, `C-30b`).
+pub fn cli_register_handle_at_epoch(
+    wallet_path: &WalletFile,
+    raw_handle: &str,
+    current_epoch: u64,
+    active_handle_count: usize,
+    node_addr: SocketAddr,
+) -> io::Result<(String, NodeRpcResponse)> {
+    let launch_dutch = launch_dutch_epochs_for_active_network();
+    let fee =
+        handle_registration_fee_at(raw_handle, current_epoch, launch_dutch, active_handle_count)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "handle must be 3..=24 chars of [a-z0-9_-] (e.g. `@alice.xcr`)",
+                )
+            })?;
+    cli_register_handle_with_fee(wallet_path, raw_handle, fee, node_addr)
+}
+
+/// Registers `raw_handle` on-chain with an explicit consensus `fee` (`20 HIGH-11`, `C-30b`).
+pub fn cli_register_handle_with_fee(
+    wallet_path: &WalletFile,
+    raw_handle: &str,
+    fee: Amount,
+    node_addr: SocketAddr,
+) -> io::Result<(String, NodeRpcResponse)> {
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let (owner, mut kp, _) = crate::key_change::active_account_for_wallet(
+        (!role.is_decoy()).then_some(wallet_path.path()),
+        seed.as_bytes(),
+    );
+    let stealth_uri = xcr_sdk::stealth_keypair(seed.as_bytes())
+        .meta_address()
+        .to_uri();
+    register_handle_with_keypair_and_fee_inner(
+        owner,
+        &mut kp,
+        stealth_uri,
+        raw_handle,
+        fee,
+        node_addr,
+    )
+}
+
+/// In-memory seed variant of [`cli_register_handle`], applying the active network's Launch-Month
+/// Dutch decay fee schedule (`20 HIGH-11`).
+pub fn cli_register_handle_with_seed(
+    seed: &[u8; 32],
+    raw_handle: &str,
+    node_addr: SocketAddr,
+) -> io::Result<(String, NodeRpcResponse)> {
+    if normalize_xcr_handle(raw_handle).is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "handle must be 3..=24 chars of [a-z0-9_-] (e.g. `@alice.xcr`)",
+        ));
+    }
+    let launch_dutch = launch_dutch_epochs_for_active_network();
+    let current_epoch = if launch_dutch > 0 {
+        query_live_epoch_for_handle_fee(node_addr)?
+    } else {
+        0
+    };
+    cli_register_handle_with_seed_at_epoch(
+        seed,
+        raw_handle,
+        current_epoch,
+        launch_dutch,
+        0,
+        node_addr,
+    )
+}
+
+/// In-memory seed handle registration with explicit `(current_epoch, launch_dutch_epochs,
+/// active_handle_count)` (`20 HIGH-11`).
+pub fn cli_register_handle_with_seed_at_epoch(
+    seed: &[u8; 32],
+    raw_handle: &str,
+    current_epoch: u64,
+    launch_dutch_epochs: u64,
+    active_handle_count: usize,
+    node_addr: SocketAddr,
+) -> io::Result<(String, NodeRpcResponse)> {
+    let fee = handle_registration_fee_at(
+        raw_handle,
+        current_epoch,
+        launch_dutch_epochs,
+        active_handle_count,
+    )
+    .ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "handle must be 3..=24 chars of [a-z0-9_-] (e.g. `@alice.xcr`)",
+        )
+    })?;
+    let (owner, mut kp) = crate::helpers::active_account_for_seed(seed);
+    let stealth_uri = xcr_sdk::stealth_keypair(seed).meta_address().to_uri();
+    register_handle_with_keypair_and_fee_inner(
+        owner,
+        &mut kp,
+        stealth_uri,
+        raw_handle,
+        fee,
+        node_addr,
+    )
 }
 
 pub fn cli_transfer_handle(
@@ -106,28 +277,39 @@ pub fn cli_transfer_handle(
             "new stealth URI is not a valid address/private:... stealth meta-address",
         ));
     }
-    let seed = load_wallet_seed_zeroizing(wallet_path)?;
-    let new_owner = cli_resolve_account_address(new_owner_str, node_addr)?;
+    if trimmed_uri.len() > xcr_crypto::STEALTH_URI_MAX_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "stealth URI exceeds STEALTH_URI_MAX_LEN",
+        ));
+    }
+    let norm = normalize_xcr_handle(raw_handle)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid handle name"))?;
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let wallet_opt = (!role.is_decoy()).then_some(wallet_path.path());
+    let (actor, mut kp, _) =
+        crate::key_change::active_account_for_wallet(wallet_opt, seed.as_bytes());
+    let new_owner = cli_resolve_account_address_for_wallet(wallet_opt, new_owner_str, node_addr)?;
     let (req, _) = crate::helpers::build_weight_fee_request(
         MIN_BASE_FEE_BITS,
         Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS),
         |fee| {
-            let (norm, actor, pk, tx_id, signature_bytes) = sign_handle_transfer(
+            let tx_id = handle_transfer_digest(
                 &crate::cli_chain(),
-                seed.as_bytes(),
-                raw_handle,
+                &norm,
+                &actor,
                 &new_owner,
                 trimmed_uri,
                 fee,
-                salt,
-            )
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+                &salt,
+            );
+            let signature_bytes = sign_self_contained(&mut kp, tx_id.as_bytes());
             Ok::<_, io::Error>(NodeRpcRequest::RegisterOrTransferHandle {
                 is_transfer: true,
                 tx_id,
-                normalized_name: norm,
+                normalized_name: norm.clone(),
                 actor,
-                actor_pubkey: pk,
+                actor_pubkey: kp.public_key(),
                 target_owner: new_owner,
                 stealth_uri: trimmed_uri.to_owned(),
                 fee,
@@ -146,18 +328,23 @@ pub fn cli_release_handle(
     salt: [u8; 16],
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let seed = load_wallet_seed_zeroizing(wallet_path)?;
+    let norm = normalize_xcr_handle(raw_handle)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid handle name"))?;
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let (owner, mut kp, _) = crate::key_change::active_account_for_wallet(
+        (!role.is_decoy()).then_some(wallet_path.path()),
+        seed.as_bytes(),
+    );
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
-    let (normalized_name, owner, owner_pubkey, tx_id, signature_bytes) =
-        sign_handle_release(&crate::cli_chain(), seed.as_bytes(), raw_handle, fee, salt)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let tx_id = handle_release_digest(&crate::cli_chain(), &norm, &owner, fee, &salt);
+    let signature_bytes = sign_self_contained(&mut kp, tx_id.as_bytes());
     rpc_call(
         node_addr,
         &NodeRpcRequest::ReleaseHandle {
             tx_id,
-            normalized_name,
+            normalized_name: norm,
             owner,
-            owner_pubkey,
+            owner_pubkey: kp.public_key(),
             fee,
             salt,
             signature_bytes,
@@ -243,6 +430,34 @@ pub fn handle_pins_path(wallet_path: &Path) -> PathBuf {
     let mut name = wallet_path.as_os_str().to_owned();
     name.push(".handlepins");
     PathBuf::from(name)
+}
+
+/// Returns the isolated `<wallet>.decoy.handlepins` sidecar path beside `wallet_path` so duress
+/// decoy sessions NEVER share, disclose, or pollute the real wallet's `<wallet>.handlepins` TOFU
+/// pins (`IFR-05`).
+pub fn decoy_handle_pins_path(wallet_path: &Path) -> PathBuf {
+    let mut name = wallet_path.as_os_str().to_owned();
+    name.push(".decoy.handlepins");
+    PathBuf::from(name)
+}
+
+/// Returns the anchor path `<wallet>.decoy` whose [`handle_pins_path`] resolves to
+/// `<wallet>.decoy.handlepins` (`IFR-05`).
+pub fn decoy_handle_pins_anchor(wallet_path: &Path) -> PathBuf {
+    let mut name = wallet_path.as_os_str().to_owned();
+    name.push(".decoy");
+    PathBuf::from(name)
+}
+
+/// Returns the handle-pin wallet anchor for `(wallet_path, role)`:
+/// - Real sessions (`Alone` / `Guarded`) -> `wallet_path` (`<wallet>.handlepins`)
+/// - Duress decoy sessions (`Decoy`) -> `<wallet>.decoy` (`<wallet>.decoy.handlepins`)
+pub fn handle_pins_anchor_for_role(wallet_path: &Path, role: xcr_sdk::SlotRole) -> PathBuf {
+    if role.is_decoy() {
+        decoy_handle_pins_anchor(wallet_path)
+    } else {
+        wallet_path.to_path_buf()
+    }
 }
 
 fn open_handle_pins_store(wallet_path: &Path) -> io::Result<xcr_sdk::SegmentedOwnerOnlyStore> {
@@ -420,6 +635,7 @@ pub(crate) fn check_or_record_handle_tofu_pin(
     };
     if let Some(parent) = lock_path.parent()
         && !parent.as_os_str().is_empty()
+        && !parent.exists()
     {
         xcr_sdk::owner_only::create_owner_only_dir(parent)?;
     }
@@ -520,21 +736,90 @@ impl SeedHandlePinLru {
 static SEED_HANDLE_PINS: std::sync::OnceLock<std::sync::Mutex<SeedHandlePinLru>> =
     std::sync::OnceLock::new();
 
+static SEED_HANDLE_PIN_WALLETS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<Address, PathBuf>>,
+> = std::sync::OnceLock::new();
+
 fn seed_handle_pins() -> &'static std::sync::Mutex<SeedHandlePinLru> {
     SEED_HANDLE_PINS.get_or_init(|| {
         std::sync::Mutex::new(SeedHandlePinLru::with_capacity(MAX_SEED_HANDLE_PINS))
     })
 }
 
-/// Enforces Trust-On-First-Use (`TOFU`) handle pinning for in-memory seed callers (such as
-/// `safe_send`), checking BOTH the resolved `owner` and `StealthMetaAddress::id()` with bounded
-/// LRU eviction (`<= MAX_SEED_HANDLE_PINS`, `[S5-H4]`).
-pub(crate) fn check_or_record_seed_handle_tofu_pin(
-    seed: &[u8; 32],
+fn seed_handle_pin_wallets()
+-> &'static std::sync::Mutex<std::collections::HashMap<Address, PathBuf>> {
+    SEED_HANDLE_PIN_WALLETS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Associates a non-decoy wallet file's `seed` with its on-disk `<wallet>.handlepins` store so
+/// seed-only helpers (`safe_send`, `merchant`, `batch_fast_pay`, etc.) persist TOFU pins across
+/// process restarts (`16 H-02`).
+pub(crate) fn register_handle_pin_wallet(seed: &[u8; 32], wallet_path: PathBuf) {
+    let (wallet_addr, _) = crate::helpers::active_account_for_seed(seed);
+    if let Ok(mut map) = seed_handle_pin_wallets().lock() {
+        map.insert(wallet_addr, wallet_path);
+    }
+}
+
+fn registered_handle_pin_wallet_for_addr(addr: &Address) -> Option<PathBuf> {
+    seed_handle_pin_wallets()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(addr).cloned())
+}
+
+#[cfg(not(test))]
+fn default_global_handle_pins_anchor() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("XCR_HANDLE_PINS_DIR").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir).join("default.wallet"));
+    }
+    #[cfg(windows)]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(local).join("xcr").join("default.wallet"));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(xdg).join("xcr").join("default.wallet"));
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return Some(
+                PathBuf::from(home)
+                    .join(".local")
+                    .join("share")
+                    .join("xcr")
+                    .join("default.wallet"),
+            );
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+fn default_global_handle_pins_anchor() -> Option<PathBuf> {
+    None
+}
+
+/// Enforces persistent Trust-On-First-Use (`TOFU`) handle pinning for callers that do not pass an
+/// explicit wallet path (such as `cli_resolve_account_address` and `lookup_onchain_handle`,
+/// `16 H-02`). Persists to disk in production builds and enforces process-wide TOFU in-memory.
+pub(crate) fn check_or_record_default_handle_tofu_pin(
     normalized_name: &str,
     owner: &Address,
     stealth_uri: &str,
+    owner_since_epoch: u64,
 ) -> io::Result<()> {
+    if let Some(anchor) = default_global_handle_pins_anchor() {
+        check_or_record_handle_tofu_pin(
+            &anchor,
+            normalized_name,
+            owner,
+            stealth_uri,
+            owner_since_epoch,
+        )?;
+    }
     let meta = StealthMetaAddress::from_uri(stealth_uri).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -544,7 +829,64 @@ pub(crate) fn check_or_record_seed_handle_tofu_pin(
     let meta_id_hex = meta.id().to_hex();
     let owner_hex = owner.to_hex();
     let net = network_file_name(cli_network()).to_owned();
-    let wallet_addr = xcr_sdk::account_keypair(seed).address();
+    let key = (net, Address([0u8; 32]), normalized_name.to_owned());
+
+    let mut pins = seed_handle_pins()
+        .lock()
+        .map_err(|_| io::Error::other("handle pin lock poisoned"))?;
+    if let Some((pinned_meta, pinned_owner)) = pins.get_and_touch(&key) {
+        if pinned_meta != meta_id_hex || pinned_owner != owner_hex {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "SECURITY ALERT: @{normalized_name}.xcr changed its owner or stealth receiving key since first seen; verify with the recipient or call approve_handle_key_change"
+                ),
+            ));
+        }
+        return Ok(());
+    }
+    pins.insert(key, meta_id_hex, owner_hex);
+    Ok(())
+}
+
+/// Enforces Trust-On-First-Use (`TOFU`) handle pinning for in-memory seed callers (such as
+/// `safe_send`), persisting to `<wallet>.handlepins` whenever `seed` is associated with an on-disk
+/// wallet (or the user's persistent handle-pin store in non-test builds) and checking BOTH the
+/// resolved `owner` and `StealthMetaAddress::id()` (`16 H-02`, `[S5-H4]`).
+pub(crate) fn check_or_record_seed_handle_tofu_pin(
+    seed: &[u8; 32],
+    normalized_name: &str,
+    owner: &Address,
+    stealth_uri: &str,
+    owner_since_epoch: u64,
+) -> io::Result<()> {
+    let (wallet_addr, _) = crate::helpers::active_account_for_seed(seed);
+    if let Some(wp) = registered_handle_pin_wallet_for_addr(&wallet_addr) {
+        check_or_record_handle_tofu_pin(
+            &wp,
+            normalized_name,
+            owner,
+            stealth_uri,
+            owner_since_epoch,
+        )?;
+    } else if let Some(anchor) = default_global_handle_pins_anchor() {
+        check_or_record_handle_tofu_pin(
+            &anchor,
+            normalized_name,
+            owner,
+            stealth_uri,
+            owner_since_epoch,
+        )?;
+    }
+    let meta = StealthMetaAddress::from_uri(stealth_uri).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid stealth URI for `@{normalized_name}.xcr`"),
+        )
+    })?;
+    let meta_id_hex = meta.id().to_hex();
+    let owner_hex = owner.to_hex();
+    let net = network_file_name(cli_network()).to_owned();
     let key = (net, wallet_addr, normalized_name.to_owned());
 
     let mut pins = seed_handle_pins()
@@ -586,7 +928,7 @@ pub fn approve_seed_handle_key_change(
         )
     })?;
     let net = network_file_name(cli_network()).to_owned();
-    let wallet_addr = xcr_sdk::account_keypair(seed).address();
+    let (wallet_addr, _) = crate::helpers::active_account_for_seed(seed);
     let mut pins = seed_handle_pins()
         .lock()
         .map_err(|_| io::Error::other("handle pin lock poisoned"))?;
@@ -599,23 +941,19 @@ pub fn approve_seed_handle_key_change(
 }
 
 /// Loads recorded `@handle.xcr` TOFU pins for an unlocked `WalletFile`.
-/// Under a duress decoy PIN (`SlotRole::Decoy`), returns an empty list so real wallet pins are
-/// never disclosed.
+/// Under a duress decoy PIN (`SlotRole::Decoy`), reads strictly from the isolated
+/// `<wallet>.decoy.handlepins` store so real wallet pins are never disclosed (`IFR-05`).
 pub fn cli_load_handle_pins(wallet_path: &WalletFile) -> io::Result<Vec<HandlePinRecord>> {
     let (_seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
-    if role.is_decoy() {
-        return Ok(Vec::new());
-    }
-    load_handle_pins(wallet_path.path())
+    let anchor = handle_pins_anchor_for_role(wallet_path.path(), role);
+    load_handle_pins(&anchor)
 }
 
-/// Explicitly approves and updates the pinned stealth receiving key for `raw_handle` in
-/// `<wallet>.handlepins` after out-of-band verification with the recipient, returning the newly
-/// pinned `stealth_uri`.
-pub fn cli_approve_handle_key_change(
+fn approve_handle_key_change_with_ambient_anchor(
     wallet_path: &WalletFile,
     raw_handle: &str,
     node_addr: SocketAddr,
+    ambient_anchor: Option<&Path>,
 ) -> io::Result<String> {
     let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
     let canon = normalize_xcr_handle(raw_handle).ok_or_else(|| {
@@ -643,23 +981,59 @@ pub fn cli_approve_handle_key_change(
             format!("RPC returned invalid stealth URI for handle `@{canon}.xcr`"),
         )
     })?;
-    if role.is_decoy() {
-        approve_seed_handle_key_change(seed.as_bytes(), &canon, &owner, &stealth_uri)?;
-        return Ok(stealth_uri);
-    }
     let meta_id_hex = meta.id().to_hex();
     let owner_hex = owner.to_hex();
     let net = network_file_name(cli_network());
 
     let rec = HandlePinRecord {
         network: net.to_owned(),
-        normalized_name: canon,
+        normalized_name: canon.clone(),
         stealth_meta_id_hex: meta_id_hex,
         owner_hex,
         owner_since_epoch,
     };
+
+    if role.is_decoy() {
+        // Duress decoy wallets update ONLY `<wallet>.decoy.handlepins` and decoy seed cache,
+        // NEVER touching `<wallet>.handlepins` or `default.wallet.handlepins` (`IFR-05`).
+        let decoy_anchor = decoy_handle_pins_anchor(wallet_path.path());
+        append_handle_pin_locked(&decoy_anchor, &rec)?;
+        approve_seed_handle_key_change(seed.as_bytes(), &canon, &owner, &stealth_uri)?;
+        return Ok(stealth_uri);
+    }
+
     append_handle_pin_locked(wallet_path.path(), &rec)?;
+    if let Some(anchor) = ambient_anchor {
+        append_handle_pin_locked(anchor, &rec)?;
+    }
+    // Keep the seed & default TOFU caches in sync with the explicitly approved key rotation.
+    let _ = approve_seed_handle_key_change(seed.as_bytes(), &canon, &owner, &stealth_uri);
+    if let Ok(mut pins) = seed_handle_pins().lock() {
+        pins.insert(
+            (net.to_owned(), Address([0u8; 32]), canon),
+            rec.stealth_meta_id_hex,
+            rec.owner_hex,
+        );
+    }
     Ok(stealth_uri)
+}
+
+/// Explicitly approves and updates the pinned stealth receiving key for `raw_handle` in
+/// `<wallet>.handlepins` (and `default.wallet.handlepins` when the ambient store is active)
+/// after out-of-band verification with the recipient, returning the newly pinned `stealth_uri`.
+/// Under a duress decoy PIN, updates ONLY `<wallet>.decoy.handlepins` (`IFR-05`).
+pub fn cli_approve_handle_key_change(
+    wallet_path: &WalletFile,
+    raw_handle: &str,
+    node_addr: SocketAddr,
+) -> io::Result<String> {
+    let ambient = default_global_handle_pins_anchor();
+    approve_handle_key_change_with_ambient_anchor(
+        wallet_path,
+        raw_handle,
+        node_addr,
+        ambient.as_deref(),
+    )
 }
 
 /// Resolves `raw_handle` across multiple distinct `peers`, requiring at least `2` reachable peers
@@ -987,10 +1361,26 @@ mod tests {
         let captured_srv = Arc::clone(&captured);
 
         let srv = thread::spawn(move || {
-            for _ in 0..2 {
+            let mut registrations = 0usize;
+            while registrations < 2 {
                 let (src, pkt) = server.recv_packet().unwrap();
                 let req = NodeRpcRequest::decode(&pkt.frame.payload).unwrap();
                 match req {
+                    NodeRpcRequest::GetStatus => {
+                        let resp = NodeRpcResponse::Status {
+                            epoch: xcr_primitives::EpochId(DEFAULT_HANDLE_LAUNCH_DUTCH_EPOCHS),
+                            circulating_supply: Amount::from_credits(1_000).unwrap(),
+                            total_burned: Amount::ZERO,
+                            finalized_tx_count: 1,
+                            state_root: xcr_primitives::Hash32::from_bytes([0x11; 32]),
+                            validator_address: Address::from_bytes([0x01; 32]),
+                        };
+                        let _ = server.send_1rtt_raw(
+                            src,
+                            ChannelTag::ClientRpcResponse,
+                            &resp.encode(),
+                        );
+                    }
                     NodeRpcRequest::RegisterOrTransferHandle {
                         is_transfer: false,
                         tx_id,
@@ -1003,6 +1393,7 @@ mod tests {
                         signature_bytes,
                         ..
                     } => {
+                        registrations += 1;
                         let expected_tx_id = xcr_sdk::handle_register_digest(
                             &crate::cli_chain(),
                             &normalized_name,
@@ -1138,6 +1529,222 @@ mod tests {
         assert_eq!(pins.len(), 2);
         assert_eq!(pins[0].normalized_name, "legacy");
         assert_eq!(pins[1].normalized_name, "fresh");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handle_registration_signs_launch_month_50x_dutch_decay_and_density_tier_fees() {
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+        use std::time::Duration;
+        use xcr_p2p::{ChannelTag, DatagramEndpoint};
+
+        let mut server =
+            DatagramEndpoint::bind_loopback(0xa312, Duration::from_millis(500)).unwrap();
+        let server_addr = server.local_addr();
+        let fees = Arc::new(Mutex::new(Vec::<Amount>::new()));
+        let fees_srv = Arc::clone(&fees);
+
+        let srv = thread::spawn(move || {
+            for _ in 0..2 {
+                let (src, pkt) = server.recv_packet().unwrap();
+                let req = NodeRpcRequest::decode(&pkt.frame.payload).unwrap();
+                match req {
+                    NodeRpcRequest::RegisterOrTransferHandle {
+                        is_transfer: false,
+                        tx_id,
+                        normalized_name,
+                        actor,
+                        actor_pubkey,
+                        stealth_uri,
+                        fee,
+                        salt,
+                        signature_bytes,
+                        ..
+                    } => {
+                        let expected_tx_id = xcr_sdk::handle_register_digest(
+                            &crate::cli_chain(),
+                            &normalized_name,
+                            &actor,
+                            &stealth_uri,
+                            fee,
+                            &salt,
+                        );
+                        assert_eq!(tx_id, expected_tx_id);
+                        assert!(xcr_sdk::verify_handle_sig(
+                            &actor_pubkey,
+                            &actor,
+                            &tx_id,
+                            &signature_bytes
+                        ));
+                        fees_srv.lock().unwrap().push(fee);
+                        let resp = NodeRpcResponse::ContractReceipt {
+                            accepted: true,
+                            contract_id: tx_id,
+                            amount: fee,
+                            new_state_root: xcr_primitives::Hash32::ZERO,
+                            message: "registered".to_owned(),
+                        };
+                        let _ = server.send_1rtt_raw(
+                            src,
+                            ChannelTag::ClientRpcResponse,
+                            &resp.encode(),
+                        );
+                    }
+                    other => panic!("unexpected handle RPC: {other:?}"),
+                }
+            }
+        });
+
+        let seed = [0x49u8; 32];
+        // 1. Launch-month Epoch 0 scarce 3-char handle signs 50.0 XCR (`20 HIGH-11`).
+        let (h1, _) = cli_register_handle_with_seed_at_epoch(
+            &seed,
+            "@dao.xcr",
+            0,
+            DEFAULT_HANDLE_LAUNCH_DUTCH_EPOCHS,
+            0,
+            server_addr,
+        )
+        .unwrap();
+        assert_eq!(h1, "@dao.xcr");
+        // 2. Post-launch >100k density tier for 5+ char handle signs 2x = 0.20 XCR (`20 HIGH-11`).
+        let (h2, _) = cli_register_handle_with_seed_at_epoch(
+            &seed,
+            "@alice.xcr",
+            DEFAULT_HANDLE_LAUNCH_DUTCH_EPOCHS,
+            DEFAULT_HANDLE_LAUNCH_DUTCH_EPOCHS,
+            100_000,
+            server_addr,
+        )
+        .unwrap();
+        assert_eq!(h2, "@alice.xcr");
+        srv.join().unwrap();
+
+        let recorded = fees.lock().unwrap();
+        assert_eq!(recorded[0], Amount::from_credits(50).unwrap());
+        assert_eq!(recorded[1], Amount::from_chips(20).unwrap());
+    }
+
+    #[test]
+    fn ifr05_approve_handle_key_change_syncs_ambient_store_and_isolates_decoy_handlepins() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::thread;
+        use std::time::Duration;
+        use xcr_p2p::{ChannelTag, DatagramEndpoint};
+
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_ifr05_handlepins_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let wallet_disk_path = dir.join("paired.wallet");
+        let ambient_anchor = dir.join("default.wallet");
+        let real_seed = xcr_sdk::new_master_seed();
+        let real_wallet = WalletFile::with_passphrase(
+            &wallet_disk_path,
+            xcr_sdk::ZeroizingPassphrase::from("real-pass-99"),
+        );
+        crate::wallet_file::save_wallet_seed(&real_wallet, &real_seed).unwrap();
+        crate::duress_pin::set_duress_pin(&wallet_disk_path, "real-pass-99", "decoy-pass-99", None)
+            .unwrap();
+        let decoy_wallet = WalletFile::with_passphrase(
+            &wallet_disk_path,
+            xcr_sdk::ZeroizingPassphrase::from("decoy-pass-99"),
+        );
+
+        let owner_v1 = xcr_sdk::account_keypair(&[0x31; 32]).address();
+        let uri_v1 = xcr_sdk::stealth_keypair(&[0x31; 32])
+            .meta_address()
+            .to_uri();
+        let owner_v2 = xcr_sdk::account_keypair(&[0x32; 32]).address();
+        let uri_v2 = xcr_sdk::stealth_keypair(&[0x32; 32])
+            .meta_address()
+            .to_uri();
+
+        // Seed initial pin in both real `<wallet>.handlepins` and ambient `default.wallet.handlepins`.
+        check_or_record_handle_tofu_pin(&wallet_disk_path, "bob", &owner_v1, &uri_v1, 10).unwrap();
+        check_or_record_handle_tofu_pin(&ambient_anchor, "bob", &owner_v1, &uri_v1, 10).unwrap();
+
+        let mut ep = DatagramEndpoint::bind_loopback(0xa319, Duration::from_millis(50)).unwrap();
+        let node_addr = ep.local_addr();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_srv = Arc::clone(&calls);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let uri_v2_srv = uri_v2.clone();
+        let srv = thread::spawn(move || {
+            while !stop_srv.load(Ordering::Relaxed) {
+                let Ok((src, pkt)) = ep.recv_packet() else {
+                    continue;
+                };
+                let req = NodeRpcRequest::decode(&pkt.frame.payload).unwrap();
+                assert!(matches!(req, NodeRpcRequest::ResolveHandle { .. }));
+                calls_srv.fetch_add(1, Ordering::Relaxed);
+                let resp = NodeRpcResponse::HandleResolution {
+                    found: true,
+                    normalized_name: "bob".into(),
+                    owner: owner_v2,
+                    stealth_uri: uri_v2_srv.clone(),
+                    owner_since_epoch: 20,
+                };
+                let _ = ep.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+            }
+        });
+
+        // 1. Approving under decoy wallet writes ONLY `<wallet>.decoy.handlepins` and MUST NOT
+        //    overwrite real `<wallet>.handlepins` or `default.wallet.handlepins`!
+        let decoy_approved = approve_handle_key_change_with_ambient_anchor(
+            &decoy_wallet,
+            "@bob.xcr",
+            node_addr,
+            Some(&ambient_anchor),
+        )
+        .unwrap();
+        assert_eq!(decoy_approved, uri_v2);
+        assert_eq!(
+            cli_load_handle_pins(&decoy_wallet).unwrap()[0].owner_hex,
+            owner_v2.to_hex()
+        );
+        assert_eq!(
+            cli_load_handle_pins(&real_wallet).unwrap()[0].owner_hex,
+            owner_v1.to_hex(),
+            "decoy approval MUST NOT pollute real wallet <wallet>.handlepins"
+        );
+        assert_eq!(
+            load_handle_pins(&ambient_anchor).unwrap()[0].owner_hex,
+            owner_v1.to_hex(),
+            "decoy approval MUST NOT pollute ambient default.wallet.handlepins"
+        );
+
+        // 2. Approving under real wallet updates BOTH `<wallet>.handlepins` AND ambient store!
+        let real_approved = approve_handle_key_change_with_ambient_anchor(
+            &real_wallet,
+            "@bob.xcr",
+            node_addr,
+            Some(&ambient_anchor),
+        )
+        .unwrap();
+        assert_eq!(real_approved, uri_v2);
+        assert_eq!(
+            cli_load_handle_pins(&real_wallet).unwrap()[0].owner_hex,
+            owner_v2.to_hex()
+        );
+        assert_eq!(
+            load_handle_pins(&ambient_anchor).unwrap()[0].owner_hex,
+            owner_v2.to_hex()
+        );
+        assert!(
+            check_or_record_handle_tofu_pin(&ambient_anchor, "bob", &owner_v2, &uri_v2, 20).is_ok()
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+        assert!(calls.load(Ordering::Relaxed) >= 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

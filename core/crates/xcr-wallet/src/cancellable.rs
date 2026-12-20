@@ -53,16 +53,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::node_rpc::rpc_call;
 use xcr_p2p::{CancellableSendWireRecord, NodeRpcRequest, NodeRpcResponse};
-use xcr_primitives::{Address, Amount, Hash32};
+use xcr_primitives::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::cancellable_sends::{
     CancellableStatus, DEFAULT_NEW_RECIPIENT_THRESHOLD_BITS, SignedCancellableSend,
-    cancellable_send_cancel_id, cancellable_send_settle_id, offer_window_by_default,
-    sign_cancellable_send, sign_cancellable_send_cancel,
+    cancellable_send_cancel_id, cancellable_send_id, cancellable_send_settle_id,
+    offer_window_by_default,
 };
 use xcr_sdk::{EncryptedActivityLog, hex_decode_array, hex_encode};
 
 use crate::DEFAULT_RPC_TIMEOUT;
 use crate::community::{held_payment_recipient, is_on_chain};
+use crate::helpers::{active_account_for_seed, build_weight_fee_request};
 
 pub use xcr_sdk::cancellable_sends::{
     DEFAULT_WINDOW_SECS, WINDOW_CHOICES_SECS, time_left_label, window_label,
@@ -135,35 +136,56 @@ pub fn send_cancellable_with_seed(
             ),
         ));
     }
+    if amount.is_zero() {
+        return Err(invalid("a cancellable send must move more than 0 XCR"));
+    }
+    let (sender, mut kp) = active_account_for_seed(seed);
+    if sender == recipient {
+        return Err(invalid("you can't send to yourself"));
+    }
+    let sender_pubkey = kp.public_key();
     let entropy = xcr_crypto::os_random_32();
     let mut salt = [0u8; 16];
     salt.copy_from_slice(&entropy[..16]);
     let cancel_until = now_unix().saturating_add(window_secs);
-    let s = sign_cancellable_send(
-        &crate::cli_chain(),
-        seed,
-        &recipient,
-        amount,
-        cancel_until,
-        fee(),
-        salt,
-    )
-    .map_err(invalid)?;
-    let resp = rpc_call(
-        node_addr,
-        &NodeRpcRequest::CreateCancellableSend {
-            send_id: s.send_id,
-            sender: s.sender,
-            sender_pubkey: s.sender_pubkey,
-            recipient: s.recipient,
-            amount: s.amount,
-            cancel_until_unix: s.cancel_until_unix,
-            fee: s.fee,
-            salt: s.salt,
-            sig: s.sig.clone(),
-        },
-        DEFAULT_RPC_TIMEOUT,
-    )?;
+    let chain = crate::cli_chain();
+    let mut built_signed: Option<SignedCancellableSend> = None;
+    let (req, _) = build_weight_fee_request(MIN_BASE_FEE_BITS, fee(), |eff_fee| {
+        let send_id = cancellable_send_id(
+            &chain,
+            &sender,
+            &recipient,
+            amount,
+            cancel_until,
+            eff_fee,
+            &salt,
+        );
+        let sig = xcr_sdk::sign_self_contained(&mut kp, send_id.as_bytes());
+        built_signed = Some(SignedCancellableSend {
+            send_id,
+            sender,
+            sender_pubkey,
+            recipient,
+            amount,
+            cancel_until_unix: cancel_until,
+            fee: eff_fee,
+            salt,
+            sig: sig.clone(),
+        });
+        Ok::<_, io::Error>(NodeRpcRequest::CreateCancellableSend {
+            send_id,
+            sender,
+            sender_pubkey,
+            recipient,
+            amount,
+            cancel_until_unix: cancel_until,
+            fee: eff_fee,
+            salt,
+            sig,
+        })
+    })?;
+    let s = built_signed.ok_or_else(|| invalid("failed to sign cancellable send"))?;
+    let resp = rpc_call(node_addr, &req, DEFAULT_RPC_TIMEOUT)?;
     if shielded.is_some()
         && matches!(
             resp,
@@ -182,8 +204,10 @@ pub fn cancel_send_with_seed(
     send_id: &Hash32,
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let (sender, sender_pubkey, _, sig) =
-        sign_cancellable_send_cancel(&crate::cli_chain(), seed, send_id);
+    let (sender, mut kp) = active_account_for_seed(seed);
+    let sender_pubkey = kp.public_key();
+    let cancel_id = cancellable_send_cancel_id(&crate::cli_chain(), send_id, &sender);
+    let sig = xcr_sdk::sign_self_contained(&mut kp, cancel_id.as_bytes());
     let resp = rpc_call(
         node_addr,
         &NodeRpcRequest::CancelCancellableSend {
@@ -608,7 +632,7 @@ mod tests {
         assert!(book.window_on_by_default(&to_text, Amount::from_credits(101).unwrap()));
         assert!(!book.window_on_by_default(&to_text, Amount::from_credits(100).unwrap()));
 
-        let s = sign_cancellable_send(
+        let s = xcr_sdk::cancellable_sends::sign_cancellable_send(
             &crate::cli_chain(),
             &seed,
             &to,

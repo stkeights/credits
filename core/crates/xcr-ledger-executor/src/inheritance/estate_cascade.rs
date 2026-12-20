@@ -64,13 +64,49 @@ pub use xcr_state_transition::estate_cascade::heir_escrow_claim_id;
 #[allow(unused_imports)]
 use xcr_wal_store::CascadingEstateEscrow;
 
+/// Small delta of stealth-announcement insertions/removals emitted by one estate cascade,
+/// allowing callers (e.g., `pq_pool::execute_pq_pool_rpc_full`, `13 H-01`) to defer in-memory map
+/// updates until conservation + WAL commit succeed without cloning the entire map.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct StealthAnnouncementDelta {
+    pub removed: Vec<Address>,
+    pub added: Vec<(Address, StealthAnnouncement)>,
+}
+
+impl StealthAnnouncementDelta {
+    pub(crate) fn apply_to_map(&self, map: &mut BTreeMap<Address, StealthAnnouncement>) {
+        for removed in &self.removed {
+            map.remove(removed);
+        }
+        for (addr, ann) in &self.added {
+            map.insert(*addr, ann.clone());
+        }
+    }
+}
+
+/// Appends the WAL records of `output` to `ledger` and returns the stealth-announcement delta
+/// without mutating external maps or writing `stealth_outputs_v2.bin`.
+pub(crate) fn apply_estate_cascade_output_staged(
+    output: xcr_state_transition::estate_cascade::EstateCascadeOutput,
+    ledger: &mut PersistentLedger,
+) -> io::Result<StealthAnnouncementDelta> {
+    if !output.records.is_empty() {
+        ledger.append_batch(output.records)?;
+    }
+    Ok(StealthAnnouncementDelta {
+        removed: output.removed_announcements,
+        added: output.new_announcements,
+    })
+}
+
 /// Atomically appends all deterministic WAL records from an
 /// [`xcr_state_transition::estate_cascade::EstateCascadeOutput`] to `ledger` and flushes all
 /// emitted stealth announcements in a single batched write + `sync_data()` instead of calling
 /// `fsync` per heir (WAL Audit H-1).
 ///
-/// Never mutates `stealth_announcements` on WAL failure and never writes `stealth_outputs_v2.bin`
-/// during a staged dry-run (`dry_run_operation`, WAL Audit H-7).
+/// Never mutates `stealth_announcements` on WAL failure or during a staged dry-run
+/// (`dry_run_operation`), and never writes `stealth_outputs_v2.bin` while an uncommitted WAL
+/// stage or group is open (`13 M-01`).
 pub(crate) fn apply_estate_cascade_output(
     output: xcr_state_transition::estate_cascade::EstateCascadeOutput,
     ledger: &mut PersistentLedger,
@@ -79,23 +115,20 @@ pub(crate) fn apply_estate_cascade_output(
 ) -> io::Result<Vec<(Address, StealthAnnouncement)>> {
     let had_records = !output.records.is_empty();
     let records_before = ledger.record_count();
-    if had_records {
-        ledger.append_batch(output.records)?;
+    let delta = apply_estate_cascade_output_staged(output, ledger)?;
+    if ledger.engine().has_open_stage() {
+        return Ok(delta.added);
     }
-    let committed_to_live_wal = !had_records || ledger.record_count() > records_before;
+    let committed_to_live_wal = (!had_records || ledger.record_count() > records_before)
+        && !ledger.engine().has_open_group();
     if committed_to_live_wal
         && let Some(dir) = data_dir
-        && !output.new_announcements.is_empty()
+        && !delta.added.is_empty()
     {
-        crate::append_stealth_announcements_batch(dir, &output.new_announcements)?;
+        crate::append_stealth_announcements_batch(dir, &delta.added)?;
     }
-    for removed in &output.removed_announcements {
-        stealth_announcements.remove(removed);
-    }
-    for (addr, ann) in &output.new_announcements {
-        stealth_announcements.insert(*addr, ann.clone());
-    }
-    Ok(output.new_announcements)
+    delta.apply_to_map(stealth_announcements);
+    Ok(delta.added)
 }
 
 /// Pays `amount` of `owner`'s estate to the heirs of `policy`. An estate without a claim window

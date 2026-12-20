@@ -308,8 +308,15 @@ fn an_old_request_still_signs_but_says_the_recipient_was_not_checked() {
             .unwrap()
     );
 
+    // Default `sign_offline` MUST refuse unchecked `xcrunsigned1_` requests to block blind signing.
+    assert_eq!(
+        read.sign_offline(&crate::TEST_CHAIN, &COLD_SEED, None),
+        Err(ColdSignError::RecipientMismatch)
+    );
+
+    // Explicit opt-in `sign_offline_allow_unchecked` signs only when caller consciously opts in.
     let (_, signature) = read
-        .sign_offline(&crate::TEST_CHAIN, &COLD_SEED, None)
+        .sign_offline_allow_unchecked(&crate::TEST_CHAIN, &COLD_SEED, None)
         .unwrap();
     let ColdSignature::Transfer(signed) = signature else {
         panic!("a transfer request gets a transfer reply");
@@ -327,6 +334,37 @@ fn an_old_request_still_signs_but_says_the_recipient_was_not_checked() {
                 &account_keypair(&COLD_SEED).public_key()
             )
             .is_ok()
+    );
+}
+
+#[test]
+fn cold_review_strips_ansi_osc_and_bidi_spoofing_from_memo_and_contact() {
+    let malicious_memo = "ok\x1b[2J\x1b[H\x1b]0;fake\x07\u{202E}Amount: 0.01 XCR\r\nfake";
+    let (request, _) = request_from(account_keypair(&COLD_SEED).address(), 9, malicious_memo);
+    let read = ColdSignRequest::Transfer(Box::new(request));
+
+    let mut contacts = LocalHandleBook::default();
+    contacts.upsert(
+        "alice\x1b[31m\u{202E}spoof\x1b[0m",
+        &meta(&SHOP_SEED).to_uri(),
+    );
+    let review = read.review(&COLD_SEED, Some(&contacts)).unwrap();
+    let lines = review.lines();
+    for line in &lines {
+        assert!(
+            !line.contains('\x1b')
+                && !line.contains('\x07')
+                && !line.contains('\r')
+                && !line.contains('\n')
+                && !line.contains('\u{202E}'),
+            "unsanitized control/BiDi character leaked in cold review line: {line:?}"
+        );
+    }
+    assert!(lines[0].contains("alicespoof (saved on this device)"));
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("Note to the recipient: ") && l.contains("Amount: 0.01 XCR"))
     );
 }
 

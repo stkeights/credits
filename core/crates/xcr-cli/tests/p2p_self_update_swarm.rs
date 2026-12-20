@@ -129,7 +129,8 @@ fn child_peer_entrypoint() -> bool {
         .filter(|s| !s.is_empty())
         .map(|s| vec![s.parse().unwrap()])
         .unwrap_or_default();
-    let rules = if env::var(ENV_SWARM_SIGNALLED).as_deref() == Ok("1") {
+    let is_signalled = env::var(ENV_SWARM_SIGNALLED).as_deref() == Ok("1");
+    let rules = if is_signalled {
         // Bit 2: signals across epochs [5..7), 2-epoch grace -> activates at epoch 9 with fee=5000!
         Some(
             RuleSchedule::for_network(NetworkProfile::LocalDevnet)
@@ -141,13 +142,21 @@ fn child_peer_entrypoint() -> bool {
     } else {
         Some(RuleSchedule::for_network(NetworkProfile::LocalDevnet))
     };
+    // The swarm binary-swap test needs `MIN_SHADOW_SEALS` (60) agreeing seals under the 5-gate
+    // `MaySwapBinary` protocol machine, so run fast epochs (`200ms`) for the swarm test while
+    // keeping `1100ms` for the signalled-activation timing test.
+    let epoch_interval = if is_signalled {
+        Duration::from_millis(1_100)
+    } else {
+        Duration::from_millis(200)
+    };
     run_mesh_peer(MeshPeerConfig {
         network: NetworkProfile::LocalDevnet,
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         data_dir: PathBuf::from(dir),
         seed_peers,
         min_quorum_peers: 1,
-        epoch_interval: Duration::from_millis(1_100),
+        epoch_interval,
         rules,
     })
     .unwrap();
@@ -172,8 +181,9 @@ fn spawn_peer_with_exe(
         .env(ENV_SWARM_DIR, dir.as_os_str())
         .env(ENV_SWARM_SIGNALLED, if signalled_rules { "1" } else { "0" })
         .env("XCR_AUTO_UPDATE", auto_update_mode)
-        // A practice network: two agreeing seals in the shadow run are enough.
-        .env("XCR_SHADOW_SEALS", "2")
+        // Under the sealed 5-gate `MaySwapBinary` machine, `authorize_binary_swap` requires at
+        // least `MIN_SHADOW_SEALS` (60) consecutive agreeing seals.
+        .env("XCR_SHADOW_SEALS", "60")
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
     if let Some(s) = seed {
@@ -627,7 +637,8 @@ fn p2p_merkle_swarm_distributes_multi_chunk_release_and_executes_live_binary_swa
     }
 
     // 5. Sign `good_bin` (`> 200 KiB`, 7 x 32 KiB chunks, empty HTTPS URL -> 100% P2P swarm!)
-    //    with post-quantum `XCR_NODE_RELEASE_V1` and seed ONLY `Peer A`!
+    //    with post-quantum `XCR_NODE_RELEASE_V1` (`required_by_epoch = Some(120)` so 5-gate
+    //    `MaySwapBinary` requires `MIN_SHADOW_SEALS` = 60 consecutive shadow seals) and seed ONLY `Peer A`!
     let good_manifest_path = root.join("good_release.manifest");
     let good_signed = cli_node_release_sign(
         &WalletFile::new(&release_wallet),
@@ -636,7 +647,7 @@ fn p2p_merkle_swarm_distributes_multi_chunk_release_and_executes_live_binary_swa
         &format!("0.4.{good_build}.0"),
         good_build,
         0,
-        None,
+        Some(120),
         10,
         "",
         "Credits P2P Merkle-Swarm Upgrade",

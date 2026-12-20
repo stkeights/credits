@@ -664,6 +664,7 @@ pub const SOS_COVERED_REQUESTS: &[(&str, &str)] = &[
     ("TokenFeeTransfer", "token send with the fee in the token"),
     ("BurnWithReceipt", "burn"),
     ("LockHtlc", "hashlocked escrow (swaps)"),
+    ("AcceptSwapOffer", "commits to an atomic swap offer"),
     ("OpenPayChannel", "payment channel deposit"),
     (
         "OpenOfflineAllowance",
@@ -704,9 +705,39 @@ pub const SOS_COVERED_REQUESTS: &[(&str, &str)] = &[
     ("RegisterOrTransferHandle", "handle transfer"),
     ("ReleaseHandle", "giving up a handle"),
     ("SetLegacySplitPolicy", "naming who inherits"),
+    ("RotateAccountKey", "handing the account to another key"),
     (
-        "RotateAccountKey",
-        "handing the account to another key (refused until key rotation is switched on)",
+        "ReplaceEscapeKey",
+        "replacing the account's emergency escape root",
+    ),
+    (
+        "PoolLiquidityWithCurve",
+        "adding to or removing from a StableSwap or constant-product liquidity pool",
+    ),
+    ("SwapStableSwap", "direct StableSwap AMM swap"),
+    (
+        "SubmitBatchAuctionCommit",
+        "batch auction order commit (locks state bond)",
+    ),
+    (
+        "SubmitAtomicOpBundle",
+        "all-or-nothing Stage-2 atomic operation bundle",
+    ),
+    (
+        "UpsertAgentQuotaPolicy",
+        "registers, updates, or revokes an autonomous agent spending quota policy",
+    ),
+    (
+        "ExecuteAgentQuotaSpend",
+        "delegated spend by an autonomous agent under its quota policy",
+    ),
+    (
+        "RotateMultisigWithEscape",
+        "rotates a multisig account's active key using escape-key shares",
+    ),
+    (
+        "SponsoredRegisterOrTransferHandle",
+        "registers or transfers a handle using a sponsor fee voucher",
     ),
 ];
 
@@ -722,7 +753,10 @@ pub const SOS_UNCOVERED_REQUESTS: &[(&str, &str)] = &[
         "AnnounceStealthOutputV3",
         "the notice of a payment already counted",
     ),
-    ("ClaimStealthUtxo", "receives"),
+    (
+        "ClaimStealthUtxoV3",
+        "receives (unlinkable PQ-bound stealth claim)",
+    ),
     ("ClaimHtlc", "receives"),
     ("RefundHtlc", "returns the wallet's own money"),
     ("ClaimOfflinePayment", "receives"),
@@ -772,9 +806,17 @@ pub const SOS_UNCOVERED_REQUESTS: &[(&str, &str)] = &[
         "PostSwapOffer",
         "an advertisement; the lock that follows is covered",
     ),
+    (
+        "CancelSwapOffer",
+        "cancels the wallet's own open swap offer; moves nothing",
+    ),
     ("IssueToken", "creates a token, moves none"),
     ("IssueOrRevokeEndorsement", "moves nothing of value"),
     ("PollAction", "a vote"),
+    (
+        "SubmitHolderSignal",
+        "constitutional holder-consent signal; moves nothing",
+    ),
     ("SubmitPriceReport", "a price report"),
     ("SetDepositFilter", "a setting about receiving"),
     ("PublishStealthAddress", "publishes an address"),
@@ -803,6 +845,38 @@ pub const SOS_UNCOVERED_REQUESTS: &[(&str, &str)] = &[
     ("ShutdownDaemon", "node administration"),
     ("UnlockGenesisWithHeaders", "node administration"),
     ("WithAdminToken", "node administration"),
+    (
+        "ReviveArchivedAccount",
+        "revives the wallet's own dormant archived account; moves money to no one",
+    ),
+    (
+        "RevealBatchAuctionOrder",
+        "reveals an already-committed batch auction order and refunds its bond",
+    ),
+    (
+        "ClearBatchAuction",
+        "triggers deterministic clearing of already-revealed batch auction orders",
+    ),
+    (
+        "ClaimDtnOfflineVoucher",
+        "receives (settles a DTN offline bearer voucher to its recipient)",
+    ),
+    (
+        "ClaimHtlcBtcSpv",
+        "receives (claims an HTLC using a Bitcoin SPV proof)",
+    ),
+    (
+        "RegisterMultisigEscapePolicy",
+        "registers a multisig account's own recovery escape policy; moves nothing",
+    ),
+    (
+        "SponsoredRegisterAccount",
+        "registers a new wallet using a sponsor fee voucher; moves nothing",
+    ),
+    (
+        "SubmitLocalityBridgeCommit",
+        "node administration (cross-zone locality bridge commitment)",
+    ),
 ];
 
 /// A payment under the duress PIN tells the guardians at most this often. A batch (pay-multi,

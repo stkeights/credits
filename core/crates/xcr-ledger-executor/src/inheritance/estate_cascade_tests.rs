@@ -375,10 +375,14 @@ fn unclaimed_estate_shares_go_to_the_heirs_who_claimed_when_the_window_closes() 
             .unwrap()
     );
 
-    // The escrow survives a restart: the log replays to the same state root.
+    // The escrow survives a restart: release the exclusive WAL lock without running `Estate::drop`.
     let root = e.ledger.state_merkle_root();
-    let reopened = PersistentLedger::open(e.dir.join("ledger.wal")).unwrap();
-    assert_eq!(reopened.estate_escrows, e.ledger.estate_escrows);
+    let expected_escrows = e.ledger.estate_escrows.clone();
+    let wal_path = e.dir.join("ledger.wal");
+    let swap_path = e.dir.join("_reopen_swap.wal");
+    e.ledger = PersistentLedger::open(&swap_path).unwrap();
+    let reopened = PersistentLedger::open(wal_path).unwrap();
+    assert_eq!(reopened.estate_escrows, expected_escrows);
     assert_eq!(reopened.state_merkle_root(), root);
 }
 

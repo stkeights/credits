@@ -54,7 +54,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::io;
 #[cfg(test)]
 use std::net::SocketAddrV6;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::time::{Duration, Instant};
 
 use xcr_crypto::os_random_fill;
@@ -64,10 +64,12 @@ use crate::DatagramEndpoint;
 use crate::kademlia_table::PeerDescriptor;
 use crate::nat_detector::{NatDetector, NatTopology};
 
+pub use crate::mainline_dht::{
+    DEFAULT_MAINLINE_DHT_ROUTERS, DEFAULT_MAINLINE_DHT_ROUTERS as PUBLIC_MAINLINE_DHT_ROUTERS,
+};
 pub use xcr_wire_protocol::discovery_wire::{
-    LAN_RENDEZVOUS_MAGIC, LAN_RENDEZVOUS_MULTICAST_IPV4, LAN_RENDEZVOUS_PORT,
-    PUBLIC_MAINLINE_DHT_ROUTERS, SECONDS_PER_UTC_DAY, active_rendezvous_info_hashes,
-    rendezvous_info_hash,
+    LAN_RENDEZVOUS_MAGIC, LAN_RENDEZVOUS_MULTICAST_IPV4, LAN_RENDEZVOUS_PORT, SECONDS_PER_UTC_DAY,
+    active_rendezvous_info_hashes, rendezvous_info_hash,
 };
 
 mod krpc_decode;

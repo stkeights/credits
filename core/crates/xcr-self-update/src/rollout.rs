@@ -46,22 +46,6 @@ use xcr_wire_protocol::release_wire::ReleaseInstallContext;
 use super::*;
 
 impl NodeSwarmUpdater {
-    /// Returns `true` when this updater holds full live pre-flight, chunk-assembler, and shadow
-    /// transcript evidence for `build` (excluding local devnet `XCR_SHADOW_SEALS` shortcuts).
-    fn has_live_swap_evidence(&self, build: u64) -> bool {
-        let Some(target) = PlatformTarget::current() else {
-            return false;
-        };
-        if self.safeguards.network == NetworkProfile::LocalDevnet
-            && env::var("XCR_SHADOW_SEALS").is_ok()
-        {
-            return false;
-        }
-        self.verified_assemblers.contains_key(&(build, target))
-            && self.safeguards.preflight_evidence.contains_key(&build)
-            && self.safeguards.shadow_transcripts.contains_key(&build)
-    }
-
     /// Runs all five `xcr-protocol` pre-swap gates atomically via
     /// [`authorize_binary_swap`] and returns the sealed [`MaySwapBinary`] capability token
     /// required by [`swap_authorized_binary`]:
@@ -69,15 +53,23 @@ impl NodeSwarmUpdater {
     /// 1. Release authority & Frozen Mainnet / Phase-2 supermajority installability;
     /// 2. Notice period and deterministic staggered rollout slot ([`NoticePeriodAndRolloutGate`]);
     /// 3. 100% verified `32 KiB` chunk assembly ([`SwarmChunkAssembler`]);
-    /// 4. Pre-flight `--self-check` banner matching `manifest.build_number`;
+    /// 4. Pre-flight `--self-check` banner matching `manifest.version` and `manifest.build_number`;
     /// 5. Complete `--constitution-report` + healthy [`TrialConductGate`] + strict consecutive
     ///    `--shadow-replay` agreement.
+    ///
+    /// Always fails closed whenever `build` is rejected/rolled back or any gate's evidence is
+    /// absent (`SC-CRIT-01`, `SC-CRIT-02`).
     pub fn authorize_swap(
         &self,
         build: u64,
         active_epoch: u64,
         rules: &RuleSchedule,
     ) -> Result<MaySwapBinary, SwapAuthorizationError> {
+        if self.rejected_builds.contains(&build) || self.rolled_back_builds().contains(&build) {
+            return Err(SwapAuthorizationError::TrialConductNotHealthy(
+                TrialVerdict::Rollback(TrialRollbackReason::CrashLoop { crashes: 2 }),
+            ));
+        }
         let manifest = self
             .manifests
             .get(&build)
@@ -122,10 +114,12 @@ impl NodeSwarmUpdater {
             candidate_rules: None,
             candidate_rule_entries: None,
             last_authority_activity_epoch: Some(EpochId(self.last_custodian_activity_epoch)),
-            compact_compute_window: Some(&self.compact_compute_window),
+            compact_compute_window: self.compact_window_for_install(&build_hash),
         };
         let rollout_gate = self.rollout_gate_for(manifest, active_epoch);
         let shadow_evidence = ShadowReplayEvidence {
+            constitution_challenge: preflight.constitution_challenge,
+            own_constitution_report_lines: &preflight.own_constitution_report_lines,
             constitution_report_lines: &preflight.constitution_report_lines,
             expected_checkpoints: &transcript.expected_checkpoints,
             observed_shadow_lines: &transcript.observed_shadow_lines,
@@ -136,7 +130,7 @@ impl NodeSwarmUpdater {
             &install_ctx,
             &rollout_gate,
             &self.local_address,
-            active_epoch,
+            active_epoch.saturating_mul(EPOCH_SECS),
             target,
             assembler,
             &preflight.self_check_stdout,
@@ -145,9 +139,8 @@ impl NodeSwarmUpdater {
     }
 
     /// Evaluates Canary Wave timing, notice period, consensus liveness, `AutoUpdateMode`, and
-    /// (whenever live swap evidence is present) all 5 `xcr-protocol` pre-swap gates via
-    /// [`authorize_binary_swap`] to decide whether a staged & verified binary should now replace
-    /// the running process.
+    /// unconditionally enforces all 5 `xcr-protocol` pre-swap gates via [`Self::authorize_swap`]
+    /// (failing closed if any gate or evidence is missing, `SC-CRIT-01`).
     pub fn ready_to_apply(
         &self,
         active_epoch: u64,
@@ -159,6 +152,9 @@ impl NodeSwarmUpdater {
         }
         let (&build, staged_path) = self.staged_verified_exes.iter().next_back()?;
         if build <= self.current_build {
+            return None;
+        }
+        if self.rejected_builds.contains(&build) || self.rolled_back_builds().contains(&build) {
             return None;
         }
         let manifest = self.manifests.get(&build)?;
@@ -207,11 +203,9 @@ impl NodeSwarmUpdater {
             }
         }
 
-        // Enforce all 5 `xcr-protocol` pre-swap gates atomically via `authorize_binary_swap`
-        // whenever live pre-flight, chunk-assembly, and shadow-replay evidence is present.
-        if self.has_live_swap_evidence(build) {
-            self.authorize_swap(build, active_epoch, rules).ok()?;
-        }
+        // Unconditionally enforce all 5 `xcr-protocol` pre-swap gates atomically via
+        // `authorize_binary_swap` — NEVER fail open when evidence is missing (`SC-CRIT-01`).
+        self.authorize_swap(build, active_epoch, rules).ok()?;
 
         Some((staged_path.clone(), manifest.clone()))
     }
@@ -286,9 +280,15 @@ impl NodeSwarmUpdater {
             let schedule = gate
                 .schedule_for_node(&self.local_address, &m.reproducible_build_hash())
                 .ok();
-            let (w, u, notice_ready) = schedule.map_or(
+            let (w, unlock_epoch, notice_ready_epoch) = schedule.map_or(
                 (CanaryWave::CanaryOnePercent, active_epoch.0, active_epoch.0),
-                |s| (s.wave, s.unlock_unix, s.notice_ready_unix),
+                |s| {
+                    (
+                        s.wave,
+                        s.unlock_unix.div_ceil(EPOCH_SECS),
+                        s.notice_ready_unix.div_ceil(EPOCH_SECS),
+                    )
+                },
             );
             let label = match w {
                 CanaryWave::CanaryOnePercent => "canary-1%",
@@ -300,12 +300,12 @@ impl NodeSwarmUpdater {
             match self.safeguard_status(latest_seen_build) {
                 Some(stage) => {
                     let soonest = match &self.safeguards.shadow {
-                        Some(s) if s.build == latest_seen_build => notice_ready,
-                        _ => u,
+                        Some(s) if s.build == latest_seen_build => notice_ready_epoch,
+                        _ => unlock_epoch,
                     };
                     (stage, soonest)
                 }
-                None => (label.to_owned(), u),
+                None => (label.to_owned(), unlock_epoch),
             }
         } else {
             ("current".to_owned(), active_epoch.0)

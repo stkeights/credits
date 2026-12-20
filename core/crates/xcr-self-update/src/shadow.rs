@@ -59,9 +59,9 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use xcr_wal_store::{LedgerState, WalFollower, WalRecord};
 use xcr_wire_protocol::update_abi::{
-    SHADOW_ALIVE_LINE, SHADOW_FAILED_PREFIX, SHADOW_FROM_EPOCH_FLAG,
-    SHADOW_MONEY_RULE_BROKEN_PREFIX, SHADOW_NETWORK_FLAG, SHADOW_REPLAY_FLAG, SHADOW_SILENCE_SECS,
-    ShadowCheckpointLine, format_shadow_alive, format_shadow_checkpoint, parse_shadow_checkpoint,
+    SHADOW_FAILED_PREFIX, SHADOW_FROM_EPOCH_FLAG, SHADOW_MONEY_RULE_BROKEN_PREFIX,
+    SHADOW_NETWORK_FLAG, SHADOW_REPLAY_FLAG, SHADOW_SILENCE_SECS, ShadowCheckpointLine,
+    format_shadow_alive, format_shadow_checkpoint, parse_shadow_alive, parse_shadow_checkpoint,
 };
 
 pub use xcr_wire_protocol::update_abi::{MIN_SHADOW_SEALS, SHADOW_SEALS, required_shadow_seals};
@@ -72,6 +72,20 @@ pub const SHADOW_SILENCE: Duration = Duration::from_secs(SHADOW_SILENCE_SECS);
 const ALIVE_EVERY: Duration = Duration::from_secs(30);
 /// How often a shadow looks for new records.
 const POLL_EVERY: Duration = Duration::from_millis(250);
+/// Maximum stdout lines drained per [`ShadowRun::poll`] call so a flooding shadow child cannot
+/// starve or hang the main consensus loop (`SC-HIGH-05`).
+const MAX_SHADOW_LINES_PER_POLL: usize = 64;
+/// Maximum stdout bytes drained per [`ShadowRun::poll`] call (`SC-HIGH-05`).
+const MAX_SHADOW_BYTES_PER_POLL: usize = 64 * 1024;
+/// Hard cap on retained observed checkpoint lines for Gate 5 (`SC-HIGH-05`).
+const MAX_SHADOW_LINES: usize = (SHADOW_SEALS as usize) + 64;
+/// Maximum consecutive `SHADOW_ALIVE` heartbeats accepted between two real checkpoints (`SC-HIGH-05`).
+const MAX_ALIVE_BETWEEN_CHECKPOINTS: u32 = 120;
+/// Maximum ignored pre-`from_epoch` or duplicate checkpoint lines tolerated before rejection.
+const MAX_IGNORED_CHECKPOINTS: u32 = 4_096;
+/// Minimum interval between Windows `netstat.exe -ano` polls so `ShadowRun::poll` stays lightweight.
+#[cfg(windows)]
+const WINDOWS_CONDUCT_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Reads at most one `\n`-terminated line from `reader`, capping memory to `max_bytes` so a
 /// buggy or adversarial child process emitting gigabytes without newlines cannot OOM the node.
@@ -166,12 +180,46 @@ fn money_rule_broken(
     }
 }
 
-/// Runs `xcr-headless-node --shadow-replay`: follows `wal` read-only and prints a checkpoint before every
-/// seal of `from_epoch` or later, until the node that started it stops reading. Returns the
-/// process exit status.
+/// Verifies that the shadow replay environment matches the current frozen Genesis protocol rules
+/// for `network` (zero legacy supply-floor override; Mainnet ships with `recursive_zk_fold_enabled`,
+/// `supply_line`, `shielded_pool_deposits`, `fast_pool_spends`, `edge_relay_rewards`,
+/// `elastic_fee_rooms`, and `certified_bft_dag_ordering` all enabled at Epoch 0) and passes the
+/// shielded-pool turnstile guards.
+pub fn verify_shadow_network_rules(network: NetworkProfile) -> Result<(), String> {
+    xcr_epoch_kernel::constitution::verify_pool_turnstile_guards()
+        .map_err(|e| format!("pool turnstile guard failed: {e}"))?;
+    let schedule = RuleSchedule::for_network(network);
+    if network == NetworkProfile::Mainnet {
+        let genesis = schedule.rules_at(EpochId(0));
+        if !genesis.recursive_zk_fold_enabled
+            || !genesis.supply_line
+            || !genesis.shielded_pool_deposits
+            || !genesis.fast_pool_spends
+            || !genesis.edge_relay_rewards
+            || !genesis.elastic_fee_rooms
+            || !genesis.certified_bft_dag_ordering
+        {
+            return Err(
+                "frozen Mainnet genesis rules drift detected during shadow replay".to_owned(),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Runs `xcr-headless-node --shadow-replay`: follows `wal` read-only (with supply-line-only
+/// accounting, `legacy_supply_floor_bps == 0`, matching live frozen Mainnet/Testnet/Devnet nodes)
+/// and prints a checkpoint before every seal of `from_epoch` or later, until the node that started
+/// it stops reading. Returns the process exit status.
 pub fn run_shadow_replay(wal: &Path, network: NetworkProfile, from_epoch: u64) -> i32 {
-    let mut follower = WalFollower::new(wal);
     let mut stdout = io::stdout();
+    if let Err(why) = verify_shadow_network_rules(network) {
+        let _ = writeln!(stdout, "{SHADOW_MONEY_RULE_BROKEN_PREFIX} {why}");
+        let _ = stdout.flush();
+        return 2;
+    }
+    let mut follower = WalFollower::new(wal);
+    debug_assert_eq!(follower.state().legacy_supply_floor_bps, 0);
     let mut last_said = Instant::now();
     let mut settled_any = false;
     loop {
@@ -314,6 +362,10 @@ pub struct ShadowRun {
     required: u64,
     last_heard: Instant,
     from_epoch: u64,
+    alive_since_checkpoint: u32,
+    ignored_checkpoints: u32,
+    #[cfg(windows)]
+    last_conduct_check: Option<Instant>,
     verdict: Option<ShadowVerdict>,
 }
 
@@ -409,6 +461,10 @@ impl ShadowRun {
             required: required.max(1),
             last_heard: Instant::now(),
             from_epoch,
+            alive_since_checkpoint: 0,
+            ignored_checkpoints: 0,
+            #[cfg(windows)]
+            last_conduct_check: None,
             verdict: None,
         }
     }
@@ -452,14 +508,20 @@ impl ShadowRun {
         v
     }
 
-    /// Reads what the shadow said since the last call and compares it.
+    /// Reads what the shadow said since the last call (bounded per tick to prevent hangs/OOM,
+    /// `SC-HIGH-05`) and compares it.
     pub fn poll(&mut self) -> ShadowVerdict {
         if let Some(v) = &self.verdict {
             return v.clone();
         }
-        loop {
+        let mut lines_drained = 0usize;
+        let mut bytes_drained = 0usize;
+        while lines_drained < MAX_SHADOW_LINES_PER_POLL && bytes_drained < MAX_SHADOW_BYTES_PER_POLL
+        {
             match self.lines.try_recv() {
                 Ok(line) => {
+                    lines_drained += 1;
+                    bytes_drained = bytes_drained.saturating_add(line.len());
                     self.last_heard = Instant::now();
                     if let Some(v) = self.take_line(&line) {
                         return v;
@@ -492,6 +554,17 @@ impl ShadowRun {
     /// Delegates conduct-breach evaluation to `xcr-protocol`'s [`TrialConductGate`].
     fn conduct_breach(&mut self) -> Option<String> {
         let pid = self.child.as_ref()?.id();
+        #[cfg(windows)]
+        {
+            let now = Instant::now();
+            if self
+                .last_conduct_check
+                .is_some_and(|t| now.saturating_duration_since(t) < WINDOWS_CONDUCT_CHECK_INTERVAL)
+            {
+                return None;
+            }
+            self.last_conduct_check = Some(now);
+        }
         match super::trial::inspect_trial_process(pid, &mut self.conduct) {
             TrialVerdict::Rollback(TrialRollbackReason::ConductBreach(
                 ConductBreachKind::OpenedNetworkSocket,
@@ -504,7 +577,6 @@ impl ShadowRun {
     }
 
     fn take_line(&mut self, line: &str) -> Option<ShadowVerdict> {
-        self.recorded_observed.push(line.to_owned());
         if line.starts_with(SHADOW_MONEY_RULE_BROKEN_PREFIX) {
             self.conduct.record_money_rule_broken();
             return Some(self.reject(line.to_owned()));
@@ -512,7 +584,15 @@ impl ShadowRun {
         if line.starts_with(SHADOW_FAILED_PREFIX) {
             return Some(self.reject(line.to_owned()));
         }
-        if line.starts_with(SHADOW_ALIVE_LINE) {
+        if parse_shadow_alive(line).is_some() {
+            self.alive_since_checkpoint = self.alive_since_checkpoint.saturating_add(1);
+            if self.alive_since_checkpoint > MAX_ALIVE_BETWEEN_CHECKPOINTS {
+                self.conduct
+                    .record_conduct_breach(ConductBreachKind::UnexpectedStdout);
+                return Some(self.reject(
+                    "the shadow run flooded heartbeat lines without checkpoint progress".to_owned(),
+                ));
+            }
             return None;
         }
         let Some(parsed) = parse_shadow_checkpoint(line) else {
@@ -535,14 +615,33 @@ impl ShadowRun {
             )));
         }
         // Seals before this node started recording, or replayed again after the log was
-        // rewritten, have nothing to compare with.
-        let expected = self.expected.remove(&epoch)?;
+        // rewritten, have nothing to compare with (never retained in `recorded_observed`).
+        let Some(expected) = self.expected.remove(&epoch) else {
+            self.ignored_checkpoints = self.ignored_checkpoints.saturating_add(1);
+            if self.ignored_checkpoints > MAX_IGNORED_CHECKPOINTS {
+                self.conduct
+                    .record_conduct_breach(ConductBreachKind::UnexpectedStdout);
+                return Some(
+                    self.reject("the shadow run flooded unrequested checkpoint lines".to_owned()),
+                );
+            }
+            return None;
+        };
         if expected != line {
             return Some(self.reject(format!(
                 "the release computes a different ledger at the seal of epoch {epoch}: it \
                  says `{line}`, this node holds `{expected}`"
             )));
         }
+        self.alive_since_checkpoint = 0;
+        if self.recorded_observed.len() >= MAX_SHADOW_LINES {
+            self.conduct
+                .record_conduct_breach(ConductBreachKind::UnexpectedStdout);
+            return Some(self.reject(
+                "the shadow run exceeded the maximum retained transcript length".to_owned(),
+            ));
+        }
+        self.recorded_observed.push(line.to_owned());
         self.recorded_expected.push(parsed);
         self.agreed += 1;
         if self.agreed >= self.required {
@@ -727,5 +826,43 @@ mod tests {
             .is_some()
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Regression test for `SC-HIGH-05`: `ShadowRun::poll` bounds lines/bytes drained per tick,
+    /// does not retain `SHADOW_ALIVE` lines in `recorded_observed`, rejects spoofed `SHADOW_ALIVE`
+    /// lines with trailing data, and rejects heartbeat floods without hanging or OOMing.
+    #[test]
+    fn shadow_poll_bounds_heartbeat_flood_and_rejects_spoofed_alive() {
+        // 1. Spoofed `SHADOW_ALIVE` with trailing text is rejected as unexpected stdout.
+        let (mut spoofed, tx) = run(1);
+        tx.send("SHADOW_ALIVE 1 evil-extra".to_owned()).unwrap();
+        assert!(matches!(
+            spoofed.poll(),
+            ShadowVerdict::Rejected(why) if why.contains("other than a checkpoint")
+        ));
+
+        // 2. Heartbeat flood (1,000 lines) is drained in bounded ticks (`<= MAX_SHADOW_LINES_PER_POLL`),
+        //    never bloats `recorded_observed`, and rejects once `> MAX_ALIVE_BETWEEN_CHECKPOINTS`.
+        let (mut flooded, tx) = run(1);
+        for seq in 0..1_000u64 {
+            tx.send(format_shadow_alive(seq)).unwrap();
+        }
+        // First poll drains only `MAX_SHADOW_LINES_PER_POLL` (64) lines and stays Running.
+        assert_eq!(
+            flooded.poll(),
+            ShadowVerdict::Running {
+                agreed: 0,
+                required: 1
+            }
+        );
+        assert!(
+            flooded.recorded_observed.is_empty(),
+            "SHADOW_ALIVE heartbeats must never accumulate in recorded_observed"
+        );
+        // Second poll crosses `MAX_ALIVE_BETWEEN_CHECKPOINTS` (120) and rejects promptly!
+        assert!(matches!(
+            flooded.poll(),
+            ShadowVerdict::Rejected(why) if why.contains("heartbeat")
+        ));
     }
 }

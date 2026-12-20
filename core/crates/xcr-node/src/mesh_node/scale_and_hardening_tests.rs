@@ -55,7 +55,7 @@ fn unique_test_dir(tag: &str) -> PathBuf {
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("xcr_cw3_scale_{tag}_{}_{n}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("create temp test dir");
+    xcr_secrets::create_owner_only_dir(&dir).expect("create temp test dir");
     dir
 }
 
@@ -82,7 +82,10 @@ fn synthetic_established_peer(
     EstablishedPeer {
         address,
         static_x25519: k,
-        cipher: SessionCipher::new(Hash32::from_bytes(k), [0x11; 32], [0x22; 32]),
+        session: xcr_p2p::Session::with_default_policy(
+            SessionCipher::new(Hash32::from_bytes(k), [0x11; 32], [0x22; 32]),
+            now,
+        ),
         last_heard: now,
         hello: Some((1, 1, 1)),
         hello_sent: true,
@@ -157,13 +160,18 @@ fn committee_or_mesh_targets_keeps_fallback_below_supermajority_and_routes_direc
             .expect("build node");
 
     // Verify prioritized worker pool boots >= 2 workers and executes highest-priority consensus jobs.
-    assert!(node.bp_pool.worker_count() >= 2);
+    assert!(node.settlement.bp_pool.worker_count() >= 2);
     let cons_id = Hash32::from_bytes([0x5a; 32]);
-    assert!(node.bp_pool.try_send_consensus(ConsensusVerifyJob {
-        id: cons_id,
-        work: Box::new(|| true),
-    }));
+    assert!(
+        node.settlement
+            .bp_pool
+            .try_send_consensus(ConsensusVerifyJob {
+                id: cons_id,
+                work: Box::new(|| true),
+            })
+    );
     let cons_res = node
+        .settlement
         .bp_pool
         .consensus_done_rx
         .recv_timeout(Duration::from_secs(5))
@@ -185,12 +193,12 @@ fn committee_or_mesh_targets_keeps_fallback_below_supermajority_and_routes_direc
         });
         comm_identities.push(id);
     }
-    node.committee = Some(QuorumCommittee::new(EpochId(1), members));
+    node.consensus.committee = Some(QuorumCommittee::new(EpochId(1), members));
 
     let now = Instant::now();
     // Connect 1 committee member + 5 non-committee relay peers.
     let comm0_sock = distinct_ula_sock(1);
-    node.sessions.insert(
+    node.peers.sessions.insert(
         comm0_sock,
         synthetic_established_peer(comm_identities[0].address(), 1, true, now),
     );
@@ -198,7 +206,7 @@ fn committee_or_mesh_targets_keeps_fallback_below_supermajority_and_routes_direc
     for r in 0..5u32 {
         let sock = distinct_ula_sock(100 + r);
         relay_socks.push(sock);
-        node.sessions.insert(
+        node.peers.sessions.insert(
             sock,
             synthetic_established_peer(
                 Address::from_bytes([0xe0 + r as u8; 32]),
@@ -248,13 +256,14 @@ fn committee_or_mesh_targets_keeps_fallback_below_supermajority_and_routes_direc
     )
     .expect("on_publish_peer_endpoint");
     assert!(
-        node.endpoint_store
+        node.peers
+            .endpoint_store
             .get(&target_addr, Instant::now())
             .is_some(),
         "valid signed PeerEndpointRecord must be stored in Kademlia endpoint store"
     );
     assert!(
-        node.committee_endpoints.contains_key(&target_addr),
+        node.peers.committee_endpoints.contains_key(&target_addr),
         "committee member endpoint must be tracked for direct committee mesh dialing"
     );
 
@@ -263,7 +272,7 @@ fn committee_or_mesh_targets_keeps_fallback_below_supermajority_and_routes_direc
     for (i, comm_id) in comm_identities.iter().enumerate().take(7).skip(1) {
         let sock = distinct_ula_sock(1 + i as u32);
         comm_socks.push(sock);
-        node.sessions.insert(
+        node.peers.sessions.insert(
             sock,
             synthetic_established_peer(comm_id.address(), 1 + i as u32, true, now),
         );
@@ -307,7 +316,8 @@ fn reconcile_and_retry_stays_strictly_bounded_at_4096_pending_and_2048_sessions(
         raw[..4].copy_from_slice(&i.to_le_bytes());
         let addr = Address::from_bytes(raw);
         let sock = distinct_ula_sock(i + 1);
-        node.sessions
+        node.peers
+            .sessions
             .insert(sock, synthetic_established_peer(addr, i + 1, i < 512, now));
         if i < 21 {
             let pk =
@@ -320,7 +330,7 @@ fn reconcile_and_retry_stays_strictly_bounded_at_4096_pending_and_2048_sessions(
             });
         }
     }
-    node.committee = Some(QuorumCommittee::new(EpochId(0), committee_members));
+    node.consensus.committee = Some(QuorumCommittee::new(EpochId(0), committee_members));
 
     // Populate 4,096 overdue pending FastPay quorum requests.
     let old_retry = now.checked_sub(Duration::from_secs(2)).unwrap_or(now);
@@ -343,7 +353,7 @@ fn reconcile_and_retry_stays_strictly_bounded_at_4096_pending_and_2048_sessions(
         let mut id = [0u8; 32];
         id[..8].copy_from_slice(&req_id.to_le_bytes());
         tx.id = Hash32::from_bytes(id);
-        node.pending_votes.insert(
+        node.settlement.pending_votes.insert(
             req_id,
             PendingQuorumRequest {
                 client_addr: "127.0.0.1:40000".parse().expect("addr"),
@@ -359,18 +369,18 @@ fn reconcile_and_retry_stays_strictly_bounded_at_4096_pending_and_2048_sessions(
         );
     }
 
-    assert_eq!(node.sessions.len(), 2_048);
-    assert_eq!(node.pending_votes.len(), 4_096);
-    assert_eq!(node.reconcile_retry_cursor, 0);
+    assert_eq!(node.peers.sessions.len(), 2_048);
+    assert_eq!(node.settlement.pending_votes.len(), 4_096);
+    assert_eq!(node.settlement.reconcile_retry_cursor, 0);
 
     node.reconcile_and_retry().expect("reconcile tick 1");
     assert!(
-        node.reconcile_sends_last_tick > 0
-            && node.reconcile_sends_last_tick <= MAX_RECONCILE_SENDS_PER_TICK,
+        node.settlement.reconcile_sends_last_tick > 0
+            && node.settlement.reconcile_sends_last_tick <= MAX_RECONCILE_SENDS_PER_TICK,
         "tick 1 emitted {} packets; must stay strictly in 1..={MAX_RECONCILE_SENDS_PER_TICK}",
-        node.reconcile_sends_last_tick
+        node.settlement.reconcile_sends_last_tick
     );
-    let cursor_after_tick1 = node.reconcile_retry_cursor;
+    let cursor_after_tick1 = node.settlement.reconcile_retry_cursor;
     assert!(
         cursor_after_tick1 > 0 && cursor_after_tick1 < 4_096,
         "round-robin cursor must advance strictly by examined slice (got {cursor_after_tick1})"
@@ -378,13 +388,13 @@ fn reconcile_and_retry_stays_strictly_bounded_at_4096_pending_and_2048_sessions(
 
     node.reconcile_and_retry().expect("reconcile tick 2");
     assert!(
-        node.reconcile_sends_last_tick > 0
-            && node.reconcile_sends_last_tick <= MAX_RECONCILE_SENDS_PER_TICK,
+        node.settlement.reconcile_sends_last_tick > 0
+            && node.settlement.reconcile_sends_last_tick <= MAX_RECONCILE_SENDS_PER_TICK,
         "tick 2 emitted {} packets; must stay strictly in 1..={MAX_RECONCILE_SENDS_PER_TICK}",
-        node.reconcile_sends_last_tick
+        node.settlement.reconcile_sends_last_tick
     );
     assert!(
-        node.reconcile_retry_cursor > cursor_after_tick1,
+        node.settlement.reconcile_retry_cursor > cursor_after_tick1,
         "round-robin cursor must continue advancing on subsequent ticks"
     );
 
@@ -611,7 +621,7 @@ fn stealth_store_crosses_35000_announcements_survives_restart_and_recovers_torn_
         assert_eq!(seq, i);
     }
     assert_eq!(log.total_seq(), 35_100);
-    sync_stealth_files(&dir);
+    sync_stealth_files(&dir).expect("sync stealth files");
 
     // Serve `GetStealthHeadersSince` past 32,768.
     let (headers, next_seq, total, has_more) = log
@@ -739,23 +749,27 @@ fn driving_crash_recovery_ordering_non_zero_root_and_sync_epoch_state() {
     assert_eq!(seal_agreement::load_proposed_seal(&dir), None);
 
     // Mine one real Epoch 0 share and apply Epoch 0 seal via `node.apply_seal`.
-    let r0 = *node.rules.rules_at(EpochId(0));
+    let r0 = *node.config.rules.rules_at(EpochId(0));
     let share = ComputeShare::mine_cpu_share(
         EpochId(0),
-        &node.active_epoch_seed,
-        node.local_address,
-        Some(node.local_reward_pk.to_address()),
+        &node.consensus.active_epoch_seed,
+        node.identity.local_address,
+        Some(node.identity.local_reward_pk.to_address()),
         Vec::new(),
         0,
         r0.min_cpu_zero_bits,
         &r0.ponc_vm,
     );
-    let shares = vec![(share, node.local_val_pk, node.local_reward_pk)];
+    let shares = vec![(
+        share,
+        node.identity.local_val_pk,
+        node.identity.local_reward_pk,
+    )];
     let verified = verify_seal_shares(
-        &node.rules,
+        &node.config.rules,
         EpochId(0),
-        &node.active_epoch_seed,
-        &node.last_seal_shares,
+        &node.consensus.active_epoch_seed,
+        &node.consensus.last_seal_shares,
         &shares,
     )
     .expect("verify e0 shares");
@@ -780,7 +794,7 @@ fn driving_crash_recovery_ordering_non_zero_root_and_sync_epoch_state() {
             .map(|m| (m.address, m.public_key, m.weight))
             .collect(),
     };
-    node.unsettled_fee_bits = 123_456;
+    node.settlement.unsettled_fee_bits = 123_456;
 
     node.apply_seal(
         EpochId(0),
@@ -796,10 +810,10 @@ fn driving_crash_recovery_ordering_non_zero_root_and_sync_epoch_state() {
 
     // Verify `[CRIT-4]` non-zero persisted commitment, `[HIGH-2]` synchronous `i128` epoch_state.bin,
     // and `[S2-EXIST-4]` zero-clone disk snapshot on disk!
-    assert_eq!(node.active_epoch, EpochId(1));
-    assert!(node.seal_chain.contains_epoch(EpochId(0)));
+    assert_eq!(node.consensus.active_epoch, EpochId(1));
+    assert!(node.durability.seal_chain.contains_epoch(EpochId(0)));
     assert_ne!(
-        node.seal_chain.last_root(),
+        node.durability.seal_chain.last_root(),
         Hash32::ZERO,
         "last_commitment MUST be non-zero after apply_seal"
     );
@@ -820,13 +834,14 @@ fn driving_crash_recovery_ordering_non_zero_root_and_sync_epoch_state() {
 
     // Simulate `[CRIT-3]` crash where `seal_chain.append(EpochId(1))` completed just BEFORE
     // `ledger.commit_group()` crashed (leaving WAL at `active_epoch == EpochId(1)`):
-    let chain = node.chain;
-    let e0_link = node.seal_chain.get(EpochId(0)).expect("e0 link");
+    let chain = node.config.chain;
+    let e0_link = node.durability.seal_chain.get(EpochId(0)).expect("e0 link");
     let uncommitted_e1 = synthetic_seal_link(&chain, Some(&e0_link), 1);
-    node.seal_chain
+    node.durability
+        .seal_chain
         .append(uncommitted_e1, &BTreeMap::new())
         .expect("simulate pre-commit append");
-    assert!(node.seal_chain.contains_epoch(EpochId(1)));
+    assert!(node.durability.seal_chain.contains_epoch(EpochId(1)));
     drop(disk_handle);
     drop(node);
 
@@ -838,14 +853,14 @@ fn driving_crash_recovery_ordering_non_zero_root_and_sync_epoch_state() {
     let restarted =
         build_mesh_node_state_with_options(test_devnet_cfg(dir.clone()), NodeRunOptions::default())
             .expect("restart node after simulated crash");
-    assert_eq!(restarted.active_epoch, EpochId(1));
-    assert!(restarted.seal_chain.contains_epoch(EpochId(0)));
+    assert_eq!(restarted.consensus.active_epoch, EpochId(1));
+    assert!(restarted.durability.seal_chain.contains_epoch(EpochId(0)));
     assert!(
-        !restarted.seal_chain.contains_epoch(EpochId(1)),
+        !restarted.durability.seal_chain.contains_epoch(EpochId(1)),
         "[CRIT-3]: uncommitted tail seal at active_epoch MUST be truncated on restart"
     );
     assert_ne!(
-        restarted.seal_chain.last_root(),
+        restarted.durability.seal_chain.last_root(),
         Hash32::ZERO,
         "[CRIT-4]: restart MUST recover non-zero last_commitment when seal_chain_root.bin is missing"
     );
@@ -974,7 +989,7 @@ fn fresh_mainnet_node_transitively_unlocks_without_btc_headers_and_testnet_cuts_
             .check_mainnet_cutover_at(MAINNET_GENESIS_UNIX)
             .expect("at cutover")
     );
-    assert!(testnet_node.btc_poll_stop.load(Ordering::Relaxed));
+    assert!(testnet_node.consensus.btc_poll_stop.load(Ordering::Relaxed));
     assert!(
         load_epoch_state(&testnet_dir).is_some(),
         "cutover must flush epoch_state.bin synchronously before exiting"
@@ -1004,43 +1019,49 @@ fn fresh_mainnet_node_transitively_unlocks_without_btc_headers_and_testnet_cuts_
     )
     .expect("build mainnet joiner");
 
-    // Fresh Mainnet node starts in standby with NO `genesis_headers.bin`.
-    assert!(joiner.standby_locked);
+    // Fresh Mainnet node starts in standby with NO `genesis_headers.bin` and NO operational pin:
+    // `C-C05` strictly refuses transitive unlock without either a pinned genesis seal ID or a
+    // cryptographically verified Bitcoin genesis proof (even at `t = MAINNET_GENESIS_UNIX`)!
+    assert!(joiner.consensus.standby_locked);
     assert!(!join_dir.join("genesis_headers.bin").exists());
     assert!(!joiner.can_transitively_unlock_at(MAINNET_GENESIS_UNIX - 1));
-    assert!(joiner.can_transitively_unlock_at(MAINNET_GENESIS_UNIX));
+    assert!(!joiner.can_transitively_unlock_at(MAINNET_GENESIS_UNIX));
 
     // Use lightweight Devnet PoNC difficulty in test memory while keeping real
     // `NetworkProfile::Mainnet`, Mainnet `ChainDomain`, and `standby_locked == true` so Epoch 0 ->
     // Epoch 1 seals verify end-to-end in milliseconds (Mainnet's own `RuleSchedule` rightfully
     // refuses `with_local_test_activation` per the Frozen Mainnet Protocol Invariant).
     let fast_rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
-    src.rules = fast_rules.clone();
-    joiner.rules = fast_rules;
-    src.cfg.min_quorum_peers = 1;
-    joiner.cfg.min_quorum_peers = 1;
+    src.config.rules = fast_rules.clone();
+    joiner.config.rules = fast_rules;
+    src.config.cfg.min_quorum_peers = 1;
+    joiner.config.cfg.min_quorum_peers = 1;
 
     // Unlock source via a synthetic Epoch 0 seed and seal Epoch 0 + Epoch 1 cleanly.
     let e0_seed = Hash32::from_bytes([0x99; 32]);
-    src.standby_locked = false;
-    src.epoch0_seed = e0_seed;
-    src.active_epoch_seed = e0_seed;
-    src.share_dag = new_share_dag(&src.rules, EpochId(0), e0_seed);
+    src.consensus.standby_locked = false;
+    src.consensus.epoch0_seed = e0_seed;
+    src.consensus.active_epoch_seed = e0_seed;
+    src.consensus.share_dag = new_share_dag(&src.config.rules, EpochId(0), e0_seed);
 
-    let r0 = *src.rules.rules_at(EpochId(0));
+    let r0 = *src.config.rules.rules_at(EpochId(0));
     let share0 = ComputeShare::mine_cpu_share(
         EpochId(0),
-        &src.active_epoch_seed,
-        src.local_address,
-        Some(src.local_reward_pk.to_address()),
+        &src.consensus.active_epoch_seed,
+        src.identity.local_address,
+        Some(src.identity.local_reward_pk.to_address()),
         Vec::new(),
         0,
         r0.min_cpu_zero_bits,
         &r0.ponc_vm,
     );
-    let shares0 = vec![(share0, src.local_val_pk, src.local_reward_pk)];
-    let ver0 =
-        verify_seal_shares(&src.rules, EpochId(0), &e0_seed, &[], &shares0).expect("verify e0");
+    let shares0 = vec![(
+        share0,
+        src.identity.local_val_pk,
+        src.identity.local_reward_pk,
+    )];
+    let ver0 = verify_seal_shares(&src.config.rules, EpochId(0), &e0_seed, &[], &shares0)
+        .expect("verify e0");
     let t0 = MAINNET_GENESIS_UNIX + 120;
     let (hdr0, next_comm0) = seal_agreement::header_of(
         &src.seal_place(),
@@ -1061,6 +1082,11 @@ fn fresh_mainnet_node_transitively_unlocks_without_btc_headers_and_testnet_cuts_
             .map(|m| (m.address, m.public_key, m.weight))
             .collect(),
     };
+    let e0_seal_id = link0.seal_id(&src.config.chain);
+    // Once post-launch operational config pins the observed Epoch 0 genesis seal ID (`C-C05`),
+    // `joiner` can safely transitively unlock from a certified Epoch 1+ chain matching that pin.
+    joiner.config.operational_pins.mainnet_genesis_seal_id = Some(e0_seal_id);
+    assert!(joiner.can_transitively_unlock_at(MAINNET_GENESIS_UNIX));
     src.apply_seal(
         EpochId(0),
         Amount::ZERO,
@@ -1074,24 +1100,28 @@ fn fresh_mainnet_node_transitively_unlocks_without_btc_headers_and_testnet_cuts_
     .expect("apply mainnet e0");
 
     // Seal Epoch 1 with a real signed quorum certificate attesting Epoch 0's post-seal snapshot root!
-    let e1_seed = src.active_epoch_seed;
-    let state_after_e0 = src.seal_chain.last_root();
+    let e1_seed = src.consensus.active_epoch_seed;
+    let state_after_e0 = src.durability.seal_chain.last_root();
     let share1 = ComputeShare::mine_cpu_share(
         EpochId(1),
         &e1_seed,
-        src.local_address,
-        Some(src.local_reward_pk.to_address()),
+        src.identity.local_address,
+        Some(src.identity.local_reward_pk.to_address()),
         Vec::new(),
         0,
         r0.min_cpu_zero_bits,
         &r0.ponc_vm,
     );
-    let shares1 = vec![(share1, src.local_val_pk, src.local_reward_pk)];
+    let shares1 = vec![(
+        share1,
+        src.identity.local_val_pk,
+        src.identity.local_reward_pk,
+    )];
     let ver1 = verify_seal_shares(
-        &src.rules,
+        &src.config.rules,
         EpochId(1),
         &e1_seed,
-        &src.last_seal_shares,
+        &src.consensus.last_seal_shares,
         &shares1,
     )
     .expect("verify e1");
@@ -1106,20 +1136,21 @@ fn fresh_mainnet_node_transitively_unlocks_without_btc_headers_and_testnet_cuts_
         &ver1,
         None,
     );
-    let seal1_id = xcr_epoch_kernel::seal::seal_header_id(&src.chain, &hdr1);
+    let seal1_id = xcr_epoch_kernel::seal::seal_header_id(&src.config.chain, &hdr1);
     let vote_stub = SealVote {
         epoch: EpochId(1),
         round: 0,
         kind: SealVoteKind::Precommit,
         seal_id: Some(seal1_id),
         state_root: state_after_e0,
-        validator: src.local_address,
+        validator: src.identity.local_address,
         signature: Vec::new(),
         reported_unix: Some(t1),
         wide_state_commitment: None,
     };
-    let precommit_msg = vote_stub.signing_bytes(&src.chain);
+    let precommit_msg = vote_stub.signing_bytes(&src.config.chain);
     let sig1 = src
+        .identity
         .identity
         .validator_keypair_mut()
         .sign(&precommit_msg)
@@ -1129,7 +1160,7 @@ fn fresh_mainnet_node_transitively_unlocks_without_btc_headers_and_testnet_cuts_
         round: 0,
         seal_id: seal1_id,
         precommits: vec![SealPrecommit {
-            validator: src.local_address,
+            validator: src.identity.local_address,
             state_root: state_after_e0,
             signature: sig1,
             reported_unix: Some(t1),
@@ -1164,11 +1195,12 @@ fn fresh_mainnet_node_transitively_unlocks_without_btc_headers_and_testnet_cuts_
     assert_eq!(at_epoch, EpochId(0));
     let mut all_sync_items = Vec::new();
     let mut emitted = BTreeSet::new();
-    src.seal_chain
+    src.durability
+        .seal_chain
         .stream_chain_for(at_epoch, |link| {
             for (address, _, _) in &link.next_committee {
                 if emitted.insert(*address)
-                    && let Some(bundle) = src.seal_chain.bundles.get(address)
+                    && let Some(bundle) = src.durability.seal_chain.bundles.get(address)
                 {
                     all_sync_items.push(SyncItem::ValidatorKeyBundle(bundle.clone()));
                 }
@@ -1202,7 +1234,10 @@ fn fresh_mainnet_node_transitively_unlocks_without_btc_headers_and_testnet_cuts_
         .adopt_certified_snapshot_at(pre_launch_sync, MAINNET_GENESIS_UNIX - 1)
         .expect_err("must refuse transitive unlock before MAINNET_GENESIS_UNIX");
     assert!(matches!(err, SyncRefused::Invalid(_)));
-    assert!(joiner.standby_locked, "must remain locked pre-launch");
+    assert!(
+        joiner.consensus.standby_locked,
+        "must remain locked pre-launch"
+    );
 
     // 2. Post-launch (Year 1–1000, e.g., `MAINNET_GENESIS_UNIX + 3_600`): unlocks transitively
     // WITHOUT any 2026 Bitcoin headers!
@@ -1211,15 +1246,15 @@ fn fresh_mainnet_node_transitively_unlocks_without_btc_headers_and_testnet_cuts_
         .adopt_certified_snapshot_at(post_launch_sync, MAINNET_GENESIS_UNIX + 3_600)
         .expect("must transitively unlock from certified Epoch 0 -> Epoch 1+ chain");
     assert!(
-        !joiner.standby_locked,
+        !joiner.consensus.standby_locked,
         "Year 1-1000 fresh node must clear standby_locked transitively"
     );
     assert!(
-        joiner.btc_poll_stop.load(Ordering::Relaxed),
+        joiner.consensus.btc_poll_stop.load(Ordering::Relaxed),
         "transitively unlocked node must stop BTC header poller thread"
     );
-    assert_eq!(joiner.active_epoch, EpochId(1));
-    assert_eq!(joiner.epoch0_seed, e0_seed);
+    assert_eq!(joiner.consensus.active_epoch, EpochId(1));
+    assert_eq!(joiner.consensus.epoch0_seed, e0_seed);
 
     drop(src);
     drop(joiner);
@@ -1243,6 +1278,7 @@ fn all_nine_new_rpc_tags_247_to_254_and_228_roundtrip_end_to_end() {
     let kem_ct = vec![0x5cu8; STEALTH_KEM_CT_BYTES];
     let stealth_addr = Address::from_bytes([0xab; 32]);
     let seq = node
+        .durability
         .stealth_log
         .append_record(&stealth_addr, &eph, 0x3c, &kem_ct, 0x7d, 0)
         .expect("seed stealth record");
@@ -1256,7 +1292,8 @@ fn all_nine_new_rpc_tags_247_to_254_and_228_roundtrip_end_to_end() {
         committee_root: Hash32::from_bytes([0x77; 32]),
         checkpoint_bytes: vec![0x04, 0x11, 0x22, 0x33],
     };
-    node.seal_chain
+    node.durability
+        .seal_chain
         .store_recursive_checkpoint_anchor(anchor.clone())
         .expect("seed recursive anchor");
 
@@ -1267,7 +1304,7 @@ fn all_nine_new_rpc_tags_247_to_254_and_228_roundtrip_end_to_end() {
         Duration::from_millis(5),
     )
     .expect("bind client endpoint");
-    let node_addr = node.actual_bind;
+    let node_addr = node.peers.actual_bind;
 
     let send_rpc = |node: &mut NodeState,
                     client: &mut DatagramEndpoint,
@@ -1279,9 +1316,9 @@ fn all_nine_new_rpc_tags_247_to_254_and_228_roundtrip_end_to_end() {
             .expect("send UDP RPC request");
         // Receive the real UDP packet on `node.endpoint` so anti-amplification & fragmentation
         // accounting match live production behavior before dispatching `on_client_rpc`.
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(10);
         let (src, req_pkt) = loop {
-            match node.endpoint.recv_packet() {
+            match node.peers.endpoint.recv_packet() {
                 Ok(pair) => break pair,
                 Err(e)
                     if e.kind() == io::ErrorKind::WouldBlock
@@ -1299,10 +1336,14 @@ fn all_nine_new_rpc_tags_247_to_254_and_228_roundtrip_end_to_end() {
         assert_eq!(req_pkt.frame.channel, ChannelTag::ClientRpcRequest);
         node.on_client_rpc(src, req_pkt.frame)
             .expect("dispatch on_client_rpc");
-        // Pump `node.endpoint` while awaiting `client.recv_packet()` so multi-fragment XQF2
-        // replies (e.g. `GetStealthAnnouncementsBySeq`) complete their fragment cookie exchange!
+        // Pump `node.endpoint` AND drain off-loop OMR worker replies (`RB3-HIGH-04`) while
+        // awaiting `client.recv_packet()` so multi-fragment XQF2 replies and async OMR digests
+        // complete their delivery!
         let (_src, pkt) = loop {
-            let _ = node.endpoint.recv_packet();
+            let _ = node.peers.endpoint.recv_packet();
+            for (dst, reply) in node.settlement.drain_ready_omr_digests() {
+                let _ = node.send_rpc_reply_budgeted(dst, &reply);
+            }
             match client.recv_packet() {
                 Ok(pair) => break pair,
                 Err(e)
@@ -1395,17 +1436,52 @@ fn all_nine_new_rpc_tags_247_to_254_and_228_roundtrip_end_to_end() {
         "tag 250 expected FinalizedLegacyByOwner, got {r250:?}"
     );
 
-    // Tag 251: SubmitOmrHint -> OmrHintAck { accepted: true, .. }
+    // Tag 251 & 252 (`C-C10`): Real RNS-BFV OMR `DetectionKey` registration + homomorphic
+    // oblivious digest retrieval over shielded-pool note OMR clues (NO plaintext tag filter!).
+    let (omr_sk, omr_clue_key, omr_det_key) =
+        xcr_crypto::omr::keygen_from_seed(settlement_coordinator::NODE_WIRE_OMR_PARAMS, [0x51; 32])
+            .expect("generate wire-profile RNS-BFV OMR keys");
+    let (_, other_clue_key, _) =
+        xcr_crypto::omr::keygen_from_seed(settlement_coordinator::NODE_WIRE_OMR_PARAMS, [0x52; 32])
+            .expect("generate decoy OMR keys");
+    let expected_payload = b"shielded-note-payload-00".to_vec();
+    let decoy_payload = b"other-wallet-payload-001".to_vec();
+    let item_mine = xcr_crypto::omr::build_item_from_seed(
+        &omr_clue_key,
+        0,
+        expected_payload.clone(),
+        [0x61; 32],
+    )
+    .expect("build matching OMR item");
+    let item_other =
+        xcr_crypto::omr::build_item_from_seed(&other_clue_key, 1, decoy_payload, [0x62; 32])
+            .expect("build decoy OMR item");
+    node.durability
+        .ledger
+        .pq_pool_notes
+        .push(settlement_coordinator::encode_pool_note_omr_item(
+            &settlement_coordinator::NODE_WIRE_OMR_PARAMS,
+            &item_mine,
+        ));
+    node.durability
+        .ledger
+        .pq_pool_notes
+        .push(settlement_coordinator::encode_pool_note_omr_item(
+            &settlement_coordinator::NODE_WIRE_OMR_PARAMS,
+            &item_other,
+        ));
+
+    let omr_fee = Amount::from_bits(node.pool_room_min_fee_bits().max(10));
     let hint_id = Hash32::from_bytes([0x51; 32]);
     let r251 = send_rpc(
         &mut node,
         &mut client,
         &NodeRpcRequest::SubmitOmrHint {
             hint_id,
-            clue_key_bytes: vec![0x3c, 0x01, 0x02, 0x03],
+            clue_key_bytes: omr_det_key.to_bytes(),
             from_epoch: 0,
-            max_matches: 16,
-            fee: Amount::from_bits(10),
+            max_matches: 4,
+            fee: omr_fee,
         },
     );
     match r251 {
@@ -1420,7 +1496,7 @@ fn all_nine_new_rpc_tags_247_to_254_and_228_roundtrip_end_to_end() {
         other => panic!("tag 251 expected OmrHintAck, got {other:?}"),
     }
 
-    // Tag 252: FetchOmrDigest -> OmrDigestResponse { found: true, .. } matching seeded stealth seq 0!
+    // Tag 252: FetchOmrDigest -> real `b"XOMR"` `OmrDigest` that decrypts to our exact note!
     let r252 = send_rpc(
         &mut node,
         &mut client,
@@ -1439,9 +1515,17 @@ fn all_nine_new_rpc_tags_247_to_254_and_228_roundtrip_end_to_end() {
         } => {
             assert!(found);
             assert_eq!(got_id, hint_id);
-            assert!(digest_bytes.starts_with(b"XCROMR01"));
-            // 60-byte header + 1 matched 8-byte seq (seq 0 matches view_tag 0x3c).
-            assert_eq!(digest_bytes.len(), 68);
+            assert!(digest_bytes.starts_with(&xcr_wire_protocol::rpc::OMR_WIRE_MAGIC));
+            let digest = xcr_crypto::omr::OmrDigest::from_bytes_for_params(
+                &digest_bytes,
+                &settlement_coordinator::NODE_WIRE_OMR_PARAMS,
+            )
+            .expect("canonical RNS-BFV OmrDigest bytes");
+            let recovered =
+                xcr_crypto::omr::recover(&omr_sk, &digest).expect("recover matching OMR note");
+            assert_eq!(recovered.len(), 1);
+            assert_eq!(recovered[0].index, 0);
+            assert_eq!(recovered[0].payload, expected_payload);
         }
         other => panic!("tag 252 expected OmrDigestResponse, got {other:?}"),
     }

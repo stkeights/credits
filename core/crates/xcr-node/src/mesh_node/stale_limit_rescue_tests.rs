@@ -119,17 +119,18 @@ fn deposit(signer: &[u8; 32], vault_owner: Address, amount: Amount) -> NodeRpcRe
 
 /// Runs `req` as an operation of the seal opened in [`world`], at the seal's time.
 fn run_op(ledger: &mut PersistentLedger, req: &NodeRpcRequest) -> io::Result<bool> {
+    let exec =
+        xcr_ledger_executor::LedgerExecutor::new(crate::test_chain(), NetworkProfile::LocalDevnet);
     run_contract_request(
-        &crate::test_chain(),
+        &exec,
+        None,
         req,
         ledger,
         &mut BTreeMap::new(),
         None,
         &mut 0,
-        &mut BTreeMap::new(),
         SEAL_EPOCH,
         &crate::test_genesis_rules(),
-        NetworkProfile::LocalDevnet,
         None,
         SEAL_TIME,
     )

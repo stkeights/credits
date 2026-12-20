@@ -47,9 +47,9 @@ use std::time::Duration;
 
 use xcr_consensus::NetworkProfile;
 use xcr_node::{
-    AutoUpdateMode, MeshPeerConfig, check_startup_boot_watchdog, current_ponc_miner_threads,
-    execute_local_self_check, is_gpu_zk_boost_enabled, run_mesh_peer, run_node_daemon,
-    set_gpu_zk_boost_enabled, set_node_auto_update_mode, set_ponc_miner_threads,
+    AutoUpdateMode, MeshPeerConfig, current_ponc_miner_threads, execute_local_self_check,
+    is_gpu_zk_boost_enabled, run_mesh_peer, run_node_daemon, set_gpu_zk_boost_enabled,
+    set_node_auto_update_mode, set_ponc_miner_threads,
 };
 
 fn resolve_peer_endpoint(spec: &str) -> Result<Vec<SocketAddr>, String> {
@@ -116,6 +116,36 @@ fn main() {
         process::exit(xcr_node::self_update::shadow::shadow_replay_command(
             &args[1..],
         ));
+    }
+    if matches!(
+        args.first().map(String::as_str),
+        Some("--boot-watchdog-test")
+    ) {
+        let Some(dir_arg) = args.get(1) else {
+            eprintln!("usage: xcr-testnet-node --boot-watchdog-test <data-dir>");
+            process::exit(2);
+        };
+        let data_dir = PathBuf::from(dir_arg);
+        let _ = fs::create_dir_all(&data_dir);
+        match xcr_node::self_update::check_startup_boot_watchdog_path(&data_dir) {
+            Err(err) => {
+                eprintln!("WATCHDOG_ERROR: {err}");
+                process::exit(1);
+            }
+            Ok(Some(restored_exe)) => {
+                println!("WATCHDOG_ROLLED_BACK {}", restored_exe.display());
+                return;
+            }
+            Ok(None) => {
+                if let Ok(code_str) = env::var("XCR_TESTNET_CRASH_EXIT_CODE")
+                    && let Ok(code) = code_str.trim().parse::<i32>()
+                {
+                    process::exit(code);
+                }
+                println!("WATCHDOG_BOOT_OK");
+                return;
+            }
+        }
     }
     if matches!(
         args.first().map(String::as_str),
@@ -269,20 +299,13 @@ fn main() {
         }
 
         let _ = fs::create_dir_all(&data_dir);
-        match check_startup_boot_watchdog(&data_dir) {
+        match xcr_node::self_update::check_startup_boot_watchdog_path(&data_dir) {
             Err(err) => {
                 eprintln!("boot watchdog failed: {err}");
                 process::exit(1);
             }
-            Ok(false) => {}
-            Ok(true) => {
-                let restored_exe = match env::current_exe() {
-                    Ok(exe) => exe,
-                    Err(err) => {
-                        eprintln!("failed re-launching rolled-back node binary: {err}");
-                        process::exit(1);
-                    }
-                };
+            Ok(None) => {}
+            Ok(Some(restored_exe)) => {
                 if let Err(err) = xcr_node::self_update::exec_or_spawn_updated_node(&restored_exe) {
                     eprintln!("failed re-launching rolled-back node binary: {err}");
                     process::exit(1);

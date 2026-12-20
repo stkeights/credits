@@ -36,13 +36,111 @@
 
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-/// Largest HTTP response a wallet reads.
+/// Largest HTTP response body a wallet reads.
 pub const MAX_HTTP_RESPONSE_BYTES: usize = 256 * 1024;
+
+/// Largest HTTP response header block accepted before `\r\n\r\n` (`16 KiB`), bounding header-flood
+/// and Slow-Loris attacks.
+pub const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 
 /// Maximum nesting depth permitted by the strict JSON parser.
 const MAX_JSON_DEPTH: usize = 32;
+
+fn remaining_until(deadline: Instant) -> io::Result<Duration> {
+    let now = Instant::now();
+    if now >= deadline {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "HTTP request exceeded total wall-clock deadline",
+        ))
+    } else {
+        Ok(deadline
+            .saturating_duration_since(now)
+            .max(Duration::from_millis(1)))
+    }
+}
+
+/// Reads an HTTP/1.1 response from `stream` enforcing a strict total wall-clock `deadline`,
+/// per-read remaining timeout, header size cap ([`MAX_HTTP_HEADER_BYTES`]), and body size cap
+/// (`max_body_bytes`). Defeats Slow-Loris trickle attacks that drip bytes inside per-read timeouts.
+pub(crate) fn read_http_response_bounded(
+    stream: &mut TcpStream,
+    deadline: Instant,
+    max_body_bytes: usize,
+) -> io::Result<(Vec<u8>, Vec<u8>)> {
+    let total_cap = max_body_bytes.saturating_add(MAX_HTTP_HEADER_BYTES + 4);
+    let mut raw = Vec::new();
+    let mut header_end: Option<usize> = None;
+    let mut buf = [0u8; 4096];
+
+    loop {
+        let rem = remaining_until(deadline)?;
+        stream.set_read_timeout(Some(rem))?;
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if raw.len().saturating_add(n) > total_cap {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "reply too large",
+                    ));
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        if pos > MAX_HTTP_HEADER_BYTES {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "HTTP response headers too large",
+                            ));
+                        }
+                        header_end = Some(pos);
+                    } else if raw.len() > MAX_HTTP_HEADER_BYTES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "HTTP response headers too large",
+                        ));
+                    }
+                }
+                if let Some(pos) = header_end
+                    && raw.len().saturating_sub(pos + 4) > max_body_bytes
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "reply too large",
+                    ));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "HTTP request exceeded total wall-clock deadline",
+                ));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    let pos = header_end
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed HTTP reply"))?;
+    let head = raw[..pos].to_vec();
+    let body = raw[pos + 4..].to_vec();
+    if body.len() > max_body_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "reply too large",
+        ));
+    }
+    Ok((head, body))
+}
 
 /// Returns `true` iff `host` is a literal loopback authority (`localhost`, `127.0.0.1`, or `::1`).
 pub(crate) fn is_literal_loopback_host(host: &str) -> bool {
@@ -173,8 +271,9 @@ pub fn http_request_limited(
     } else {
         format!("{host_only}:{port}")
     };
+    let deadline = Instant::now() + timeout;
     let literal_loopback = is_literal_loopback_host(host_only);
-    let addrs = resolve_socket_addrs_timeout(&addr_spec, timeout)?;
+    let addrs = resolve_socket_addrs_timeout(&addr_spec, remaining_until(deadline)?)?;
     if addrs.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -185,9 +284,8 @@ pub fn http_request_limited(
         validate_http_target_ip(sa.ip(), literal_loopback)?;
     }
     let sock = addrs[0];
-    let mut stream = TcpStream::connect_timeout(&sock, timeout)?;
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
+    let mut stream = TcpStream::connect_timeout(&sock, remaining_until(deadline)?)?;
+    stream.set_write_timeout(Some(remaining_until(deadline)?))?;
     let body = body.unwrap_or("");
     let req = format!(
         "{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nAccept: application/json\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -195,18 +293,10 @@ pub fn http_request_limited(
     );
     stream.write_all(req.as_bytes())?;
     stream.flush()?;
-    let mut raw = Vec::new();
-    stream.take(max_bytes as u64 + 1).read_to_end(&mut raw)?;
-    if raw.len() > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "reply too large",
-        ));
-    }
-    let text = String::from_utf8_lossy(&raw);
-    let (head, body) = text
-        .split_once("\r\n\r\n")
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed HTTP reply"))?;
+
+    let (head_bytes, body_bytes) = read_http_response_bounded(&mut stream, deadline, max_bytes)?;
+    let head = std::str::from_utf8(&head_bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 HTTP headers"))?;
     let status = head
         .split_whitespace()
         .nth(1)
@@ -217,11 +307,13 @@ pub fn http_request_limited(
             .replace(' ', "")
             .starts_with("transfer-encoding:chunked")
     });
-    let body = if chunked {
-        dechunk(body).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad chunks"))?
+    let decoded_body = if chunked {
+        dechunk_bytes(&body_bytes, max_bytes)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad chunks"))?
     } else {
-        body.to_owned()
+        body_bytes
     };
+    let body = String::from_utf8_lossy(&decoded_body).into_owned();
     Ok((status, body))
 }
 
@@ -313,18 +405,32 @@ pub(crate) fn is_blocked_ssrf_ip(ip: IpAddr) -> bool {
     }
 }
 
-/// Decodes HTTP/1.1 `Transfer-Encoding: chunked` body chunks.
-pub fn dechunk(mut s: &str) -> Option<String> {
-    let mut out = String::new();
+/// Decodes HTTP/1.1 `Transfer-Encoding: chunked` raw bytes while strictly capping output length.
+fn dechunk_bytes(mut raw: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
     loop {
-        let (size_line, rest) = s.split_once("\r\n")?;
+        let crlf = raw.windows(2).position(|w| w == b"\r\n")?;
+        let size_line = std::str::from_utf8(&raw[..crlf]).ok()?;
         let size = usize::from_str_radix(size_line.split(';').next()?.trim(), 16).ok()?;
+        raw = &raw[crlf + 2..];
         if size == 0 {
             return Some(out);
         }
-        out.push_str(rest.get(..size)?);
-        s = rest.get(size..)?.strip_prefix("\r\n")?;
+        if out.len().checked_add(size)? > max_bytes || raw.len() < size + 2 {
+            return None;
+        }
+        out.extend_from_slice(&raw[..size]);
+        if &raw[size..size + 2] != b"\r\n" {
+            return None;
+        }
+        raw = &raw[size + 2..];
     }
+}
+
+/// Decodes HTTP/1.1 `Transfer-Encoding: chunked` body chunks.
+pub fn dechunk(s: &str) -> Option<String> {
+    let bytes = dechunk_bytes(s.as_bytes(), s.len())?;
+    String::from_utf8(bytes).ok()
 }
 
 /// Lightweight strict RFC 8259 JSON AST used by `xcr-sdk` parsers (zero external crates).
@@ -872,6 +978,79 @@ mod tests {
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn slow_loris_trickle_and_oversized_headers_are_terminated_by_wall_clock_and_size_caps() {
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::thread;
+
+        // 1. Slow-Loris trickle server: drips 1 byte every 25ms (well below the 150ms socket
+        //    read timeout, so an unhardened per-read timeout client would hang indefinitely).
+        let slow_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow_port = slow_listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let slow_srv = thread::spawn(move || {
+            if let Ok((mut sock, _)) = slow_listener.accept() {
+                let mut req = [0u8; 512];
+                let _ = sock.read(&mut req);
+                let _ = sock.write_all(b"HTTP/1.1 200 OK\r\n");
+                for _ in 0..40 {
+                    if stop_bg.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if sock.write_all(b"X-Slow: a\r\n").is_err() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+            }
+        });
+        let started = Instant::now();
+        let err = http_request(
+            "GET",
+            &format!("http://127.0.0.1:{slow_port}/slow"),
+            None,
+            Duration::from_millis(150),
+        )
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        stop.store(true, Ordering::Relaxed);
+        let _ = slow_srv.join();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "unexpected err: {err}");
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "Slow-Loris client must terminate at wall-clock deadline, took {elapsed:?}"
+        );
+
+        // 2. Oversized HTTP header flood (> MAX_HTTP_HEADER_BYTES without `\r\n\r\n`) fails closed.
+        let flood_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let flood_port = flood_listener.local_addr().unwrap().port();
+        let flood_srv = thread::spawn(move || {
+            if let Ok((mut sock, _)) = flood_listener.accept() {
+                let mut req = [0u8; 512];
+                let _ = sock.read(&mut req);
+                let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nX-Pad: ");
+                let pad = vec![b'A'; MAX_HTTP_HEADER_BYTES + 1024];
+                let _ = sock.write_all(&pad);
+            }
+        });
+        let err = http_request(
+            "GET",
+            &format!("http://127.0.0.1:{flood_port}/flood"),
+            None,
+            Duration::from_secs(2),
+        )
+        .unwrap_err();
+        let _ = flood_srv.join();
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::InvalidData,
+            "oversized header flood must fail with InvalidData, got: {err}"
         );
     }
 }

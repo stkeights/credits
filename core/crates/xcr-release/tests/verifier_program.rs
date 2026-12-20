@@ -359,6 +359,19 @@ fn the_verifier_checks_a_desktop_build_against_its_signed_update_manifest() {
         ]),
         "not release desktop-0.6.4",
     );
+    // Strict `^desktop-[0-9]+\.[0-9]+\.[0-9]+$` rejects signed integer syntax (`SC-MED-05`).
+    for bad_tag in [
+        "desktop-+0.6.42",
+        "desktop-0.+6.42",
+        "desktop-0.6.+42",
+        "desktop-0.6.42-testnet",
+        "desktop-0.6.42.1",
+    ] {
+        refused(
+            &r.verify(&["--os", "linux", "--arch", "x86_64", "--tag", bad_tag]),
+            &format!("not release {bad_tag}"),
+        );
+    }
     refused(
         &r.verify(&["--os", "macos", "--arch", "aarch64"]),
         "signs no build for macos-aarch64",
@@ -473,4 +486,62 @@ fn the_verifier_enforces_min_tag_floor_and_caps_oversized_archives() {
         "too big to be a release archive",
     );
     let _ = std::fs::remove_dir_all(&r.dir);
+}
+
+#[test]
+fn build_sums_uses_hardened_unsigned_form_and_refuses_smuggled_pe_overlays() {
+    let dir = std::env::temp_dir().join(format!("xcr-build-sums-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Valid unsigned PE32+ image succeeds under `--build-sums`.
+    let mut pe = vec![0u8; 0x400];
+    pe[..2].copy_from_slice(b"MZ");
+    pe[60..64].copy_from_slice(&0x80u32.to_le_bytes());
+    pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+    let opt_size: u16 = 112 + 16 * 8;
+    pe[0x80 + 6..0x80 + 8].copy_from_slice(&1u16.to_le_bytes());
+    pe[0x80 + 20..0x80 + 22].copy_from_slice(&opt_size.to_le_bytes());
+    let opt = 0x80 + 24;
+    pe[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+    pe[opt + 60..opt + 64].copy_from_slice(&0x200u32.to_le_bytes());
+    pe[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
+    let sec = opt + usize::from(opt_size);
+    pe[sec..sec + 5].copy_from_slice(b".text");
+    pe[sec + 16..sec + 20].copy_from_slice(&0x200u32.to_le_bytes());
+    pe[sec + 20..sec + 24].copy_from_slice(&0x200u32.to_le_bytes());
+    let good_path = dir.join("good.exe");
+    std::fs::write(&good_path, &pe).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_xcr-release-verify"))
+        .args(["--build-sums", good_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .starts_with(&xcr_codec::hex::hex_encode(&sha256(&pe)))
+    );
+
+    // Forged SECURITY_DIRECTORY containing arbitrary non-DER overlay bytes is refused!
+    let mut bad = pe;
+    let offset = bad.len() as u32;
+    bad.extend_from_slice(b"SMUGGLED-UNHASHED-PAYLOAD-BYTES!");
+    let entry = opt + 112 + 4 * 8;
+    bad[entry..entry + 4].copy_from_slice(&offset.to_le_bytes());
+    bad[entry + 4..entry + 8].copy_from_slice(&32u32.to_le_bytes());
+    let bad_path = dir.join("smuggled.exe");
+    std::fs::write(&bad_path, &bad).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_xcr-release-verify"))
+        .args(["--build-sums", bad_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

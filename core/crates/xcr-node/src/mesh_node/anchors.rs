@@ -147,7 +147,8 @@ impl AnchorSet {
 impl NodeState {
     /// The sessions as anchor selection sees them.
     fn anchor_session_views(&self) -> Vec<SessionView> {
-        self.sessions
+        self.peers
+            .sessions
             .iter()
             .map(|(addr, p)| SessionView {
                 addr: *addr,
@@ -164,17 +165,17 @@ impl NodeState {
     /// in the transport, and saves them when they change. Run with the periodic peer sweep.
     pub(super) fn refresh_anchors(&mut self) {
         let views = self.anchor_session_views();
-        let (dropped, changed) = self.anchors.refresh(&views, Instant::now());
+        let (dropped, changed) = self.peers.anchors.refresh(&views, Instant::now());
         for addr in dropped {
-            self.endpoint.set_peer_protected(addr, false);
+            self.peers.endpoint.set_peer_protected(addr, false);
         }
-        for addr in self.anchors.addrs() {
-            self.endpoint.set_peer_protected(addr, true);
+        for addr in self.peers.anchors.addrs() {
+            self.peers.endpoint.set_peer_protected(addr, true);
             // An anchor stays on the dial list whatever else the list holds.
-            self.known_targets.insert(addr);
+            self.peers.known_targets.insert(addr);
         }
         if changed {
-            self.anchors.save(&self.cfg.data_dir);
+            self.peers.anchors.save(&self.config.cfg.data_dir);
         }
     }
 }

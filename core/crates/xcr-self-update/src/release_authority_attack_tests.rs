@@ -73,9 +73,14 @@ fn other_target() -> PlatformTarget {
     }
 }
 
-/// A manifest for `build`, signed by the classical key `classical_seed` alone.
-fn unsigned_manifest(classical_seed: u8, build: u64) -> NodeReleaseManifest {
-    let art = NodeBinaryArtifact::from_binary(other_target(), &[build as u8; 1_000], None).unwrap();
+/// A manifest for `build` carrying `target` + `payload`, signed by the classical key alone.
+fn unsigned_manifest_for_target(
+    classical_seed: u8,
+    build: u64,
+    target: PlatformTarget,
+    payload: &[u8],
+) -> NodeReleaseManifest {
+    let art = NodeBinaryArtifact::from_binary(target, payload, None).unwrap();
     NodeReleaseManifest::sign(
         &[classical_seed; 32],
         format!("0.9.{build}.0"),
@@ -89,6 +94,11 @@ fn unsigned_manifest(classical_seed: u8, build: u64) -> NodeReleaseManifest {
     )
     .unwrap()
     .0
+}
+
+/// A manifest for `build`, signed by the classical key `classical_seed` alone.
+fn unsigned_manifest(classical_seed: u8, build: u64) -> NodeReleaseManifest {
+    unsigned_manifest_for_target(classical_seed, build, other_target(), &[build as u8; 1_000])
 }
 
 /// `manifest` with the combined signature of `signers` under (`classical_seed`, `policy`).
@@ -361,23 +371,31 @@ fn keys_send_the_update_and_a_concentrated_window_cannot_veto_it() {
         .collect();
 
     // The keys allow the update to be sent. It is staged, and its shadow run has passed.
+    let target = PlatformTarget::current().unwrap_or_else(other_target);
+    let payload = [build(1) as u8; 1_000];
     let staged_bin = dir.join("staged-xcr-headless-node");
-    fs::write(&staged_bin, b"bin").unwrap();
-    let keyed = policy_signed(unsigned_manifest(9, build(1)), 9, &p0, &[1, 2]).unwrap();
+    fs::write(&staged_bin, payload).unwrap();
+    let keyed = policy_signed(
+        unsigned_manifest_for_target(9, build(1), target, &payload),
+        9,
+        &p0,
+        &[1, 2],
+    )
+    .unwrap();
     assert_eq!(
         node.ingest_release_document(&keyed.to_manifest_text(), 5),
         Ok(true)
     );
     node.staged_verified_exes
         .insert(build(1), staged_bin.clone());
-    node.pass_safeguards_for_test(build(1), 5);
+    node.pass_safeguards_for_test(build(1), 1_500);
 
     // One author holds half the window, so the compute vote does not count. The keys sent it
     // and the shadow run passed, so it installs. Compute cannot veto.
     seal(&mut node, 1..11, &shares);
     assert_eq!(node.release_phase(), ReleaseAuthorityPhase::Keyholders);
     assert!(!node.compute_window().requires_supermajority());
-    let (path, applied) = node.ready_to_apply(10, &schedule, &[]).unwrap();
+    let (path, applied) = node.ready_to_apply(1_500, &schedule, &[]).unwrap();
     assert_eq!((path, applied.build_number), (staged_bin.clone(), build(1)));
 
     // The ledger records the Phase 2 thresholds. The keys still decide when an update is sent.
@@ -444,19 +462,27 @@ fn a_broad_window_installs_only_after_a_real_rebuild_and_the_grace_period() {
         .map(|s| Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [s; 32]))
         .collect();
     let shares: Vec<(Address, u64)> = miners.iter().map(|m| (m.address(), 5)).collect();
+    let target = PlatformTarget::current().unwrap_or_else(other_target);
+    let payload = [build(1) as u8; 1_000];
     let staged_bin = dir.join("staged-xcr-headless-node");
-    fs::write(&staged_bin, b"bin").unwrap();
-    let keyed = policy_signed(unsigned_manifest(9, build(1)), 9, &p0, &[1, 2]).unwrap();
+    fs::write(&staged_bin, payload).unwrap();
+    let keyed = policy_signed(
+        unsigned_manifest_for_target(9, build(1), target, &payload),
+        9,
+        &p0,
+        &[1, 2],
+    )
+    .unwrap();
     assert_eq!(
         node.ingest_release_document(&keyed.to_manifest_text(), 5),
         Ok(true)
     );
     node.staged_verified_exes
         .insert(build(1), staged_bin.clone());
-    node.pass_safeguards_for_test(build(1), 5);
-    seal(&mut node, 1..11, &shares);
+    node.pass_safeguards_for_test(build(1), 1_500);
+    seal(&mut node, 1_491..1_501, &shares);
     assert!(node.compute_window().requires_supermajority());
-    assert!(node.ready_to_apply(10, &schedule, &[]).is_none());
+    assert!(node.ready_to_apply(1_500, &schedule, &[]).is_none());
 
     let build_hash = keyed.reproducible_build_hash();
     let source = Hash32([4; 32]);
@@ -464,15 +490,15 @@ fn a_broad_window_installs_only_after_a_real_rebuild_and_the_grace_period() {
     let blank = ReleaseBuildSignal::sign(&mut miners[0], build_hash, Hash32::ZERO, toolchain)
         .unwrap()
         .to_text();
-    assert!(node.ingest_release_document(&blank, 10).is_err());
+    assert!(node.ingest_release_document(&blank, 1_500).is_err());
     for miner in miners.iter_mut().take(17) {
         let signal = ReleaseBuildSignal::sign(miner, build_hash, source, toolchain)
             .unwrap()
             .to_text();
-        assert_eq!(node.ingest_release_document(&signal, 10), Ok(true));
+        assert_eq!(node.ingest_release_document(&signal, 1_500), Ok(true));
     }
-    assert!(node.ready_to_apply(29, &schedule, &[]).is_none());
-    let (path, applied) = node.ready_to_apply(30, &schedule, &[]).unwrap();
+    assert!(node.ready_to_apply(1_519, &schedule, &[]).is_none());
+    let (path, applied) = node.ready_to_apply(1_520, &schedule, &[]).unwrap();
     assert_eq!((path, applied.build_number), (staged_bin, build(1)));
     let _ = fs::remove_dir_all(&dir);
 }

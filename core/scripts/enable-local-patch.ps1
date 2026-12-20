@@ -76,16 +76,17 @@ $ProtoRepo = Resolve-SiblingRepo "xcr-protocol" "xcr-immutable"
 $ProtoEntries = Get-PackageEntries $ProtoRepo
 if ($ProtoEntries.Count -eq 0) {
     $ProtoEntries = @(
-        "xcr-types = { path = `"../$ProtoRepo/crates/money/xcr-types`" }",
+        "xcr-primitives = { path = `"../$ProtoRepo/crates/primitives/xcr-primitives`" }",
         "xcr-codec = { path = `"../$ProtoRepo/crates/messages/xcr-codec`" }",
-        "xcr-net-protocol = { path = `"../$ProtoRepo/crates/messages/xcr-net-protocol`" }",
-        "xcr-os-rng = { path = `"../$ProtoRepo/crates/crypto/xcr-os-rng`" }",
+        "xcr-wire-protocol = { path = `"../$ProtoRepo/crates/messages/xcr-wire-protocol`" }",
+        "xcr-csprng = { path = `"../$ProtoRepo/crates/sys/xcr-csprng`" }",
         "xcr-crypto = { path = `"../$ProtoRepo/crates/crypto/xcr-crypto`" }",
-        "xcr-zk = { path = `"../$ProtoRepo/crates/proofs/xcr-zk`" }",
+        "xcr-bulletproofs = { path = `"../$ProtoRepo/crates/proofs/xcr-bulletproofs`" }",
         "xcr-stark = { path = `"../$ProtoRepo/crates/proofs/xcr-stark`" }",
+        "xcr-stark-circuits = { path = `"../$ProtoRepo/crates/proofs/xcr-stark-circuits`" }",
         "xcr-ponc = { path = `"../$ProtoRepo/crates/consensus/xcr-ponc`" }",
         "xcr-consensus = { path = `"../$ProtoRepo/crates/consensus/xcr-consensus`" }",
-        "xcr-net-operator = { path = `"../$ProtoRepo/crates/seal/xcr-net-operator`" }",
+        "xcr-epoch-kernel = { path = `"../$ProtoRepo/crates/consensus/xcr-epoch-kernel`" }",
         "xcr-state = { path = `"../$ProtoRepo/crates/ledger/xcr-state`" }",
         "xcr-contracts = { path = `"../$ProtoRepo/crates/contracts/xcr-contracts`" }",
         "xcr-state-transition = { path = `"../$ProtoRepo/crates/contracts/xcr-state-transition`" }"

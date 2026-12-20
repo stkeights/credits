@@ -362,6 +362,25 @@ impl PaymentGuards {
         Ok(())
     }
 
+    /// Drops expired or applied payment votes (test hook for `11 HIGH-05`).
+    #[cfg(test)]
+    pub(super) fn release_applied_for_test(
+        &mut self,
+        chain: &ChainDomain,
+        ledger: &PersistentLedger,
+        active_epoch: EpochId,
+        equivocation: &mut BTreeMap<(Address, u64), Hash32>,
+    ) {
+        release_applied_payment_votes(
+            chain,
+            ledger,
+            active_epoch,
+            &mut self.locked,
+            equivocation,
+            &mut self.adopted_at,
+        );
+    }
+
     /// Writes the journal out afresh, holding exactly what is held now.
     fn rewrite(&mut self, data_dir: &Path) -> io::Result<()> {
         self.journal = None;
@@ -404,10 +423,12 @@ pub(crate) fn check_reserves(
     xcr_state_transition::fast_pay::check_reserves(reserves, ledger)
 }
 
-/// Drops payment votes that have been applied or can no longer be applied.
+/// Drops payment votes that have been applied, can no longer be applied, or have expired past
+/// `expires_epoch + COMMITTEE_HISTORY_EPOCHS` (`11 HIGH-05`).
 fn release_applied_payment_votes(
     chain: &ChainDomain,
     ledger: &PersistentLedger,
+    active_epoch: EpochId,
     locked: &mut BTreeMap<(Address, u64), LockedPayment>,
     equivocation: &mut BTreeMap<(Address, u64), Hash32>,
     adopted_at: &mut BTreeMap<(Address, u64), Instant>,
@@ -415,12 +436,18 @@ fn release_applied_payment_votes(
     let superseded: Vec<((Address, u64), Hash32)> = locked
         .iter()
         .filter(|((addr, _), payment)| {
-            xcr_state_transition::fast_pay::locked_payment_superseded(
-                chain,
-                ledger,
-                addr,
-                &payment.tx,
-            )
+            let expired = payment.tx.expires_epoch().is_some_and(|exp| {
+                exp.0.saturating_add(
+                    xcr_epoch_kernel::node_consensus_rules::COMMITTEE_HISTORY_EPOCHS as u64,
+                ) < active_epoch.0
+            });
+            expired
+                || xcr_state_transition::fast_pay::locked_payment_superseded(
+                    chain,
+                    ledger,
+                    addr,
+                    &payment.tx,
+                )
         })
         .map(|(slot, payment)| (*slot, payment.tx.id))
         .collect();
@@ -454,7 +481,7 @@ impl NodeState {
         value_commitment: [u8; 32],
         bulletproof_672: &[u8],
     ) {
-        self.payment_guards.lock(LockedPayment {
+        self.settlement.payment_guards.lock(LockedPayment {
             tx: tx.clone(),
             value_commitment,
             bulletproof_672: bulletproof_672.to_vec(),
@@ -465,16 +492,21 @@ impl NodeState {
     /// Drops applied payment votes from memory once the in-memory lock table grows past its tidy
     /// threshold.
     pub(super) fn tidy_locked_payments_if_needed(&mut self) {
-        if self.payment_guards.locked.len() >= self.payment_guards.tidy_at.max(TIDY_LOCKED_AT) {
+        if self.settlement.payment_guards.locked.len()
+            >= self.settlement.payment_guards.tidy_at.max(TIDY_LOCKED_AT)
+        {
             self.forget_applied_payment_votes();
-            self.payment_guards.tidy_at = self.payment_guards.locked.len() * 2;
+            self.settlement.payment_guards.tidy_at =
+                self.settlement.payment_guards.locked.len() * 2;
         }
     }
 
     /// Puts this validator's guards on disk. Called before any payment vote is signed and
     /// before any seal vote is sent; if it fails, the vote must not go out.
     pub(super) fn save_payment_guards(&mut self) -> io::Result<()> {
-        self.payment_guards.save(&self.cfg.data_dir)
+        self.settlement
+            .payment_guards
+            .save(&self.config.cfg.data_dir)
     }
 
     /// Drops from memory the payment votes that no longer bind: the payment has been applied,
@@ -493,11 +525,12 @@ impl NodeState {
     /// spent again or claimed in a seal.
     fn forget_applied_payment_votes(&mut self) {
         release_applied_payment_votes(
-            &self.chain,
-            &self.ledger,
-            &mut self.payment_guards.locked,
-            &mut self.non_equivocation_locks,
-            &mut self.payment_guards.adopted_at,
+            &self.config.chain,
+            &self.durability.ledger,
+            self.consensus.active_epoch,
+            &mut self.settlement.payment_guards.locked,
+            &mut self.settlement.non_equivocation_locks,
+            &mut self.settlement.payment_guards.adopted_at,
         );
     }
 
@@ -506,20 +539,25 @@ impl NodeState {
     /// them. Called after each seal.
     pub(super) fn prune_payment_guards(&mut self) {
         self.forget_applied_payment_votes();
-        if self.payment_guards.frozen_epoch != self.active_epoch {
-            self.payment_guards.frozen.clear();
-            self.payment_guards.frozen_stealth.clear();
-            self.payment_guards.frozen_epoch = self.active_epoch;
+        if self.settlement.payment_guards.frozen_epoch != self.consensus.active_epoch {
+            self.settlement.payment_guards.frozen.clear();
+            self.settlement.payment_guards.frozen_stealth.clear();
+            self.settlement.payment_guards.frozen_epoch = self.consensus.active_epoch;
         }
-        if let Err(e) = self.payment_guards.rewrite(&self.cfg.data_dir) {
+        if let Err(e) = self
+            .settlement
+            .payment_guards
+            .rewrite(&self.config.cfg.data_dir)
+        {
             eprintln!("[guards] could not save this validator's payment votes ({e})");
         }
     }
 
     /// Restores, after a restart, the votes this validator is bound by.
     pub(super) fn restore_payment_guards(&mut self) {
-        for (slot, payment) in &self.payment_guards.locked {
-            self.non_equivocation_locks
+        for (slot, payment) in &self.settlement.payment_guards.locked {
+            self.settlement
+                .non_equivocation_locks
                 .entry(*slot)
                 .or_insert(payment.tx.id);
         }
@@ -534,8 +572,8 @@ impl NodeState {
         from_number: u64,
     ) -> Option<(u64, Hash32)> {
         xcr_state_transition::fast_pay::unapplied_payment_vote(
-            &self.ledger,
-            &self.non_equivocation_locks,
+            &self.durability.ledger,
+            &self.settlement.non_equivocation_locks,
             account,
             from_number,
         )
@@ -545,9 +583,15 @@ impl NodeState {
     /// holds a lock for, and has not yet seen applied (`IFR-10`, rule 1).
     pub(super) fn unapplied_stealth_payment_vote(&self, stealth_addr: Address) -> Option<Hash32> {
         xcr_state_transition::fast_pay::unapplied_stealth_payment_vote_with(
-            &self.ledger,
-            &self.non_equivocation_locks,
-            |slot| self.payment_guards.locked.get(slot).map(|p| p.tx.id),
+            &self.durability.ledger,
+            &self.settlement.non_equivocation_locks,
+            |slot| {
+                self.settlement
+                    .payment_guards
+                    .locked
+                    .get(slot)
+                    .map(|p| p.tx.id)
+            },
             stealth_addr,
         )
     }
@@ -560,10 +604,16 @@ impl NodeState {
         reserves: &xcr_p2p::SealReserves,
     ) -> Option<(Address, u64)> {
         xcr_state_transition::fast_pay::reserve_blocked_by_payment_with(
-            &self.ledger,
+            &self.durability.ledger,
             reserves,
-            &self.non_equivocation_locks,
-            |slot| self.payment_guards.locked.get(slot).map(|p| p.tx.id),
+            &self.settlement.non_equivocation_locks,
+            |slot| {
+                self.settlement
+                    .payment_guards
+                    .locked
+                    .get(slot)
+                    .map(|p| p.tx.id)
+            },
         )
     }
 
@@ -575,8 +625,11 @@ impl NodeState {
         accounts: impl IntoIterator<Item = Address>,
         stealth: impl IntoIterator<Item = Address>,
     ) -> io::Result<()> {
-        self.payment_guards
-            .freeze_reserves(self.active_epoch, accounts, stealth);
+        self.settlement.payment_guards.freeze_reserves(
+            self.consensus.active_epoch,
+            accounts,
+            stealth,
+        );
         self.save_payment_guards()
     }
 
@@ -587,6 +640,7 @@ impl NodeState {
         let slot = (account, number);
         let now = Instant::now();
         if self
+            .settlement
             .payment_guards
             .adopted_at
             .get(&slot)
@@ -594,38 +648,45 @@ impl NodeState {
         {
             return;
         }
-        let Some(payment) = self.payment_guards.locked.get(&slot).cloned() else {
+        let Some(payment) = self.settlement.payment_guards.locked.get(&slot).cloned() else {
             return;
         };
-        if self.ledger.finalized_txs.contains(&payment.tx.id)
+        if self
+            .durability
+            .ledger
+            .finalized_txs
+            .contains(&payment.tx.id)
             || self
+                .settlement
                 .pending_votes
                 .values()
                 .any(|pending| pending.tx.id == payment.tx.id)
         {
             return;
         }
-        let Some(committee) = &self.committee else {
+        let Some(committee) = &self.consensus.committee else {
             return;
         };
-        self.payment_guards.adopted_at.insert(slot, now);
-        let request_id = self.next_vote_req_id;
-        self.next_vote_req_id += 1;
-        if committee.get_member(&self.local_address).is_some() {
-            self.vote_queue.push(QueuedVote {
+        self.settlement.payment_guards.adopted_at.insert(slot, now);
+        let request_id = self.settlement.next_vote_req_id;
+        self.settlement.next_vote_req_id += 1;
+        if committee.get_member(&self.identity.local_address).is_some() {
+            self.settlement.vote_queue.push(QueuedVote {
                 reply_to: None,
                 request_id,
                 tx_id: payment.tx.id,
             });
-            self.vote_queue_since.get_or_insert_with(Instant::now);
+            self.settlement
+                .vote_queue_since
+                .get_or_insert_with(Instant::now);
         }
         broadcast_encrypted(
-            &mut self.endpoint,
-            &mut self.sessions,
+            &mut self.peers.endpoint,
+            &mut self.peers.sessions,
             None,
             &payment.to_message(request_id),
         );
-        self.pending_votes.insert(
+        self.settlement.pending_votes.insert(
             request_id,
             PendingQuorumRequest {
                 client_addr: NO_CLIENT,
@@ -658,11 +719,12 @@ impl NodeState {
             unreachable!("dispatched by message type")
         };
         let now = Instant::now();
-        if self.standby_locked || !self.p2p_request_budget.allow_request(src, now) {
+        if self.consensus.standby_locked || !self.peers.p2p_request_budget.allow_request(src, now) {
             return Ok(Flow::Continue);
         }
         let wanted: BTreeSet<Address> = one_time_addresses.into_iter().take(64).collect();
         let replies: Vec<P2pMessage> = self
+            .settlement
             .commit_tracker
             .by_id
             .values()
@@ -675,7 +737,7 @@ impl NodeState {
             .map(CertifiedCommit::to_message)
             .collect();
         for reply in &replies {
-            if !self.p2p_request_budget.allow_response_bytes(
+            if !self.peers.p2p_request_budget.allow_response_bytes(
                 src,
                 reply.encoded_size_hint(),
                 false,
@@ -683,7 +745,12 @@ impl NodeState {
             ) {
                 break;
             }
-            let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, src, reply);
+            let _ = send_encrypted(
+                &mut self.peers.endpoint,
+                &mut self.peers.sessions,
+                src,
+                reply,
+            );
         }
         Ok(Flow::Continue)
     }
@@ -698,12 +765,13 @@ impl NodeState {
     ) {
         let now = Instant::now();
         if self
+            .settlement
             .last_reserve_request
             .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(200))
         {
             return;
         }
-        self.last_reserve_request = Some(now);
+        self.settlement.last_reserve_request = Some(now);
         let mut requests: Vec<P2pMessage> = check
             .accounts_behind
             .iter()
@@ -721,9 +789,19 @@ impl NodeState {
         for request in &requests {
             match from {
                 Some(peer) => {
-                    let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, peer, request);
+                    let _ = send_encrypted(
+                        &mut self.peers.endpoint,
+                        &mut self.peers.sessions,
+                        peer,
+                        request,
+                    );
                 }
-                None => broadcast_encrypted(&mut self.endpoint, &mut self.sessions, None, request),
+                None => broadcast_encrypted(
+                    &mut self.peers.endpoint,
+                    &mut self.peers.sessions,
+                    None,
+                    request,
+                ),
             }
         }
     }
@@ -926,10 +1004,12 @@ mod tests {
 
         let signed = Amount::from_credits(5).unwrap();
         let extra = Amount::from_credits(1).unwrap();
+        let reduced = Amount::from_credits(4).unwrap();
         let credited = Address::from_bytes([0x11; 32]);
         let exact = Address::from_bytes([0x22; 32]);
         let pending = Address::from_bytes([0x33; 32]);
         let spent = Address::from_bytes([0x44; 32]);
+        let shrunk = Address::from_bytes([0x55; 32]);
         ledger
             .append_batch(vec![
                 WalRecord::KeepStealthRemainder {
@@ -944,6 +1024,10 @@ mod tests {
                     one_time_address: exact,
                     amount: signed,
                 },
+                WalRecord::KeepStealthRemainder {
+                    one_time_address: shrunk,
+                    amount: reduced,
+                },
                 WalRecord::RecordSpentNullifiers {
                     nullifiers: vec![domain_hash(
                         "XCR.STEALTH.CLAIM_NULL.V1",
@@ -955,6 +1039,7 @@ mod tests {
         let live = signed.checked_add(extra).unwrap();
         assert_eq!(ledger.stealth_utxos.get(&credited).copied(), Some(live));
         assert_eq!(ledger.stealth_utxos.get(&exact).copied(), Some(signed));
+        assert_eq!(ledger.stealth_utxos.get(&shrunk).copied(), Some(reduced));
         assert!(!ledger.stealth_utxos.contains_key(&pending));
         assert!(!ledger.stealth_utxos.contains_key(&spent));
 
@@ -962,6 +1047,7 @@ mod tests {
         let exact_vote = direct_locked(exact, signed, 0x72);
         let pending_vote = direct_locked(pending, signed, 0x73);
         let spent_vote = direct_locked(spent, signed, 0x74);
+        let shrunk_vote = direct_locked(shrunk, signed, 0x75);
         let account_vote = payment(1, 5);
         let mut guards = PaymentGuards::default();
         let mut equivocation = BTreeMap::new();
@@ -970,6 +1056,7 @@ mod tests {
             exact_vote.clone(),
             pending_vote.clone(),
             spent_vote.clone(),
+            shrunk_vote.clone(),
             account_vote.clone(),
         ] {
             let slot = vote.slot().unwrap();
@@ -978,7 +1065,7 @@ mod tests {
             guards.lock(vote);
         }
 
-        let replacement = direct_locked(credited, live, 0x99);
+        let replacement = direct_locked(shrunk, reduced, 0x99);
         let chain = crate::test_chain();
         let judge = |locks: &mut BTreeMap<(Address, u64), Hash32>| {
             validate_fast_transfer_state(
@@ -1004,18 +1091,26 @@ mod tests {
         release_applied_payment_votes(
             &chain,
             &ledger,
+            EpochId(1),
             &mut guards.locked,
             &mut equivocation,
             &mut guards.adopted_at,
         );
 
-        assert!(!guards.has_locked_stealth(&credited));
-        assert!(!equivocation.contains_key(&(credited, 0)));
-        assert!(!guards.adopted_at.contains_key(&(credited, 0)));
+        // Under C-22 commutative residual, a live balance `live >= signed` keeps the lock so the
+        // in-flight spend of `signed` cannot be equivocated while the residual stays intact.
+        assert!(guards.has_locked_stealth(&credited));
+        assert_eq!(equivocation.get(&(credited, 0)), Some(&credited_vote.tx.id));
+
+        // When the live output drops strictly below `signed` (`reduced < signed`), the spend can
+        // no longer apply, so its lock MUST drop cleanly.
+        assert!(!guards.has_locked_stealth(&shrunk));
+        assert!(!equivocation.contains_key(&(shrunk, 0)));
+        assert!(!guards.adopted_at.contains_key(&(shrunk, 0)));
         assert_eq!(
             guards.blocked_stealth_reserve(&xcr_p2p::SealReserves {
                 account_nonce_pins: Vec::new(),
-                stealth: vec![(credited, live)],
+                stealth: vec![(shrunk, reduced)],
                 ..xcr_p2p::SealReserves::default()
             }),
             None
@@ -1025,7 +1120,7 @@ mod tests {
                 judge(&mut equivocation),
                 Err(PaymentRejection::EquivocationLock)
             ),
-            "a replacement spend of the credited output is no longer refused"
+            "a replacement spend of the shrunk output is no longer refused"
         );
 
         // The output still holds the signed amount, so that vote stays.

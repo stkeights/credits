@@ -966,7 +966,7 @@ fn a_payment_and_an_operation_never_both_spend_the_same_balance() {
                 let _ = cli_burn_with_receipt(
                     &WalletFile::new(&wallet),
                     None,
-                    u64::try_from(spend.bits()).unwrap(),
+                    spend.bits(),
                     "race",
                     [i as u8; 16],
                     op_node,

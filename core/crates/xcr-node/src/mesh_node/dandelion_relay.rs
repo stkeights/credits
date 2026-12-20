@@ -97,6 +97,11 @@ impl PrivateRelay {
         self.pending_broadcast.is_empty()
     }
 
+    #[inline]
+    pub(crate) fn is_pending(&self, id: &Hash32) -> bool {
+        self.pending_broadcast.contains_key(id)
+    }
+
     /// Selects or rotates the preferred outbound relay peer when `>= 2` outbound peers are live.
     pub(crate) fn select_outbound_peer(
         &mut self,
@@ -217,8 +222,9 @@ impl NodeState {
     #[allow(deprecated)]
     pub(super) fn relay_local_gossip(&mut self, id: Hash32, msg: P2pMessage) {
         let now = Instant::now();
-        let outbound = outbound_relay_peers(&self.sessions);
+        let outbound = outbound_relay_peers(&self.peers.sessions);
         match self
+            .peers
             .private_relay
             .submit_local(id, msg.clone(), &outbound, now)
         {
@@ -230,30 +236,38 @@ impl NodeState {
                         self.broadcast_contract_op_gossip(None, &evicted_pair.1);
                     } else {
                         broadcast_reliable(
-                            &mut self.endpoint,
-                            &mut self.sessions,
-                            &mut self.gossip_outbox,
+                            &mut self.peers.endpoint,
+                            &mut self.peers.sessions,
+                            &mut self.peers.gossip_outbox,
                             None,
                             &evicted_pair.1,
                         );
                     }
                 }
                 let payload = Arc::new(msg.encode());
-                let gossip_id = self.gossip_outbox.track(peer, Arc::clone(&payload), now);
+                let gossip_id = self
+                    .peers
+                    .gossip_outbox
+                    .track(peer, Arc::clone(&payload), now);
                 let wrapped = P2pMessage::ReliableGossip {
                     id: gossip_id,
                     payload: (*payload).clone(),
                 };
-                let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, peer, &wrapped);
+                let _ = send_encrypted(
+                    &mut self.peers.endpoint,
+                    &mut self.peers.sessions,
+                    peer,
+                    &wrapped,
+                );
             }
             RelayRoute::ImmediateBroadcast => {
                 if matches!(msg, P2pMessage::ContractOp { .. }) {
                     self.broadcast_contract_op_gossip(None, &msg);
                 } else {
                     broadcast_reliable(
-                        &mut self.endpoint,
-                        &mut self.sessions,
-                        &mut self.gossip_outbox,
+                        &mut self.peers.endpoint,
+                        &mut self.peers.sessions,
+                        &mut self.peers.gossip_outbox,
                         None,
                         &msg,
                     );
@@ -263,28 +277,28 @@ impl NodeState {
     }
 
     fn is_relay_item_confirmed(&self, id: &Hash32) -> bool {
-        self.contract_ops.receipt(id).is_some()
-            || self.ledger.spent_nullifiers.contains(id)
-            || self.pool_book.certs.contains_key(id)
-            || self.ledger.finalized_txs.contains(id)
+        self.settlement.contract_ops.receipt(id).is_some()
+            || self.durability.ledger.spent_nullifiers.contains(id)
+            || self.settlement.pool_book.certs.contains_key(id)
+            || self.durability.ledger.finalized_txs.contains(id)
     }
 
     /// Broadcasts any locally originated messages whose `350 ms` single-peer relay window elapsed
     /// without confirmation (`SR-21`).
     #[allow(deprecated)]
     pub(super) fn flush_private_relay(&mut self, now: Instant) {
-        if self.private_relay.is_empty() {
+        if self.peers.private_relay.is_empty() {
             return;
         }
-        for (id, msg) in self.private_relay.drain_due_broadcasts(now) {
+        for (id, msg) in self.peers.private_relay.drain_due_broadcasts(now) {
             if !self.is_relay_item_confirmed(&id) {
                 if matches!(msg, P2pMessage::ContractOp { .. }) {
                     self.broadcast_contract_op_gossip(None, &msg);
                 } else {
                     broadcast_reliable(
-                        &mut self.endpoint,
-                        &mut self.sessions,
-                        &mut self.gossip_outbox,
+                        &mut self.peers.endpoint,
+                        &mut self.peers.sessions,
+                        &mut self.peers.gossip_outbox,
                         None,
                         &msg,
                     );

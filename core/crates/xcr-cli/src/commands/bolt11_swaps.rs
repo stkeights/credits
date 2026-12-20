@@ -44,8 +44,7 @@ use std::time::Duration;
 use xcr_cli::{
     LndRestBackend, LoopbackSelfCustodyLnBackend, MAX_SWAP_SPREAD_BPS, SwapMakerConfig,
     SwapMakerEngine, cli_build_btc_p2wsh_swap_address_u64, cli_decode_bolt11,
-    cli_generate_bolt11_swap_invoice, cli_lock_xcr_to_bolt11, load_wallet_seed_zeroizing,
-    run_swap_maker_http_with_shutdown,
+    cli_generate_bolt11_swap_invoice, cli_lock_xcr_to_bolt11, run_swap_maker_http_with_shutdown,
 };
 use xcr_crypto::domain_hash;
 use xcr_p2p::NodeRpcResponse;
@@ -55,6 +54,15 @@ use xcr_sdk::{ZeroizingSeed, parse_decimal_xcr};
 use crate::passphrase_input::{PassphraseInput, ZeroizingBytes, ZeroizingString};
 use crate::session;
 use crate::{CliOpts, clean_term, clean_term_multiline, fail};
+
+/// Canonical BOLT-11 network HRP for the active Credits network (`17 M-02`).
+pub(crate) fn bolt11_hrp_for_network(network: xcr_consensus::NetworkProfile) -> &'static str {
+    match network {
+        xcr_consensus::NetworkProfile::Mainnet => "lnbc",
+        xcr_consensus::NetworkProfile::TestnetBeta => "lntb",
+        xcr_consensus::NetworkProfile::LocalDevnet => "lnbcrt",
+    }
+}
 
 /// `xcr-cli ln-gen-invoice`.
 pub(crate) fn cmd_ln_gen_invoice(opts: &CliOpts) {
@@ -73,8 +81,9 @@ pub(crate) fn cmd_ln_gen_invoice(opts: &CliOpts) {
         } else {
             memo.as_str()
         };
+        let hrp = bolt11_hrp_for_network(xcr_cli::cli_network());
         match cli_generate_bolt11_swap_invoice(
-            "lnbc",
+            hrp,
             asset_supply,
             desc,
             timelock_secs,
@@ -162,13 +171,22 @@ pub(crate) fn cmd_ln_swap_lock(opts: &CliOpts) {
 }
 
 /// `xcr-cli btc-htlc-script` (supports full BIP-65 5-byte `u64` CLTV locktimes past Year 2106,
-/// `[S5-M2]`).
+/// `[S5-M2]`, with checked timestamp arithmetic and `17 H-06` locktime validation).
 pub(crate) fn cmd_btc_htlc_script(opts: &CliOpts) {
-    let locktime: u64 = opts
-        .locktime_unix
-        .unwrap_or_else(|| opts.now_unix.saturating_add(opts.timelock_secs));
+    let locktime: u64 = match opts.locktime_unix {
+        Some(lt) => lt,
+        None => opts
+            .now_unix
+            .checked_add(opts.timelock_secs)
+            .unwrap_or_else(|| fail("btc-htlc-script failed: locktime overflow")),
+    };
+    if locktime < 500_000_000 {
+        fail(
+            "btc-htlc-script failed: Unix CLTV locktime must be >= 500000000 (smaller values are interpreted as Bitcoin block heights)",
+        );
+    }
     match cli_build_btc_p2wsh_swap_address_u64(
-        !opts.use_testnet,
+        xcr_cli::cli_network() == xcr_consensus::NetworkProfile::Mainnet,
         &opts.hashlock_hex,
         &opts.pubkey_hex,
         &opts.memo,
@@ -200,6 +218,7 @@ pub(crate) struct SwapMakerCliArgs {
     pub min_spread_bps: u16,
     pub htlc_timelock_secs: u64,
     pub lnd_rest: Option<String>,
+    pub simulate_ln: bool,
     pub macaroon_hex: Option<ZeroizingString>,
     pub macaroon_file: Option<PathBuf>,
     pub max_requests: Option<usize>,
@@ -221,6 +240,7 @@ impl SwapMakerCliArgs {
         let mut min_spread_bps = defaults.min_spread_bps;
         let mut htlc_timelock_secs = defaults.htlc_timelock_secs;
         let mut lnd_rest: Option<String> = None;
+        let mut simulate_ln = false;
         let mut macaroon_hex: Option<ZeroizingString> = None;
         let mut macaroon_file: Option<PathBuf> = None;
         let mut max_requests: Option<usize> = None;
@@ -250,6 +270,10 @@ impl SwapMakerCliArgs {
                 }
                 "--shutdown-on-eof" => {
                     shutdown_on_eof = true;
+                    i += 1;
+                }
+                "--simulate-ln" | "--allow-simulated-ln" => {
+                    simulate_ln = true;
                     i += 1;
                 }
                 flag @ ("--bind"
@@ -329,13 +353,10 @@ impl SwapMakerCliArgs {
                                 })?;
                         }
                         "--htlc-timelock-secs" | "--timelock-secs" => {
-                            htlc_timelock_secs = val
-                                .parse::<u64>()
-                                .ok()
-                                .filter(|&s| s >= 120)
-                                .ok_or_else(|| {
-                                    String::from("--htlc-timelock-secs must be >= 120")
-                                })?;
+                            htlc_timelock_secs =
+                                val.parse::<u64>().ok().filter(|&s| s >= 2_100).ok_or_else(
+                                    || String::from("--htlc-timelock-secs must be >= 2100"),
+                                )?;
                         }
                         "--lnd-rest" => lnd_rest = Some(val.clone()),
                         "--macaroon-hex" => macaroon_hex = Some(ZeroizingString::new(val.clone())),
@@ -380,6 +401,7 @@ impl SwapMakerCliArgs {
             min_spread_bps,
             htlc_timelock_secs,
             lnd_rest,
+            simulate_ln,
             macaroon_hex,
             macaroon_file,
             max_requests,
@@ -428,9 +450,13 @@ pub(crate) fn run_swap_maker_cli_with_shutdown(
     let wallet = input
         .wallet(parsed.wallet_path.clone())
         .map_err(|e| e.to_string())?;
-    let seed = load_wallet_seed_zeroizing(&wallet)
+    session::enforce_mainnet_current_seed(&wallet)?;
+    let (seed, role) = xcr_cli::load_wallet_seed_with_role_zeroizing(&wallet)
         .map_err(|e| format!("could not unlock {}: {e}", wallet.display()))?;
-    let maker_address = xcr_sdk::account_keypair(seed.as_bytes()).address();
+    let (maker_address, _, _) = xcr_cli::active_account_for_wallet(
+        (!role.is_decoy()).then_some(wallet.path()),
+        seed.as_bytes(),
+    );
 
     let resolved_node = session::resolve_node_addr_for_network(
         xcr_cli::cli_network(),
@@ -523,10 +549,13 @@ pub(crate) fn run_swap_maker_cli_with_shutdown(
                 .resolve_secret_arg("--macaroon-hex", raw_mac.as_str())
                 .map_err(|e| e.to_string())?
         };
+        // `RB2-H01`: Base timeout for fast LND REST calls; `pay_bolt11_invoice_bounded`
+        // automatically extends HTTP deadlines to `>= timeout_seconds + 15s` and reconciles
+        // via `GET /v2/router/track/{payment_hash}` on transport timeout or ambiguous responses.
         let mut backend = LndRestBackend::new(
             host_port.clone(),
             mac_hex.as_str().to_owned(),
-            Duration::from_secs(8),
+            Duration::from_secs(15),
         )
         .map_err(|e| e.to_string())?;
         println!("Lightning Backend  : LND REST ({})", clean_term(&host_port));
@@ -543,15 +572,21 @@ pub(crate) fn run_swap_maker_cli_with_shutdown(
         if xcr_cli::cli_network() == xcr_consensus::NetworkProfile::Mainnet {
             done_flag.store(true, Ordering::SeqCst);
             return Err(String::from(
-                "Mainnet swap-maker requires `--lnd-rest <HOST:PORT>` with a real LND backend (LoopbackSelfCustodyLnBackend is disallowed on Mainnet)",
+                "Mainnet swap-maker requires `--lnd-rest <HOST:PORT>` with a real LND backend (LoopbackSelfCustodyLnBackend is unconditionally disallowed on Mainnet)",
+            ));
+        }
+        if !parsed.simulate_ln {
+            done_flag.store(true, Ordering::SeqCst);
+            return Err(String::from(
+                "swap-maker requires `--lnd-rest <HOST:PORT>` (or explicit `--simulate-ln` on --devnet/--testnet to run the simulated LoopbackSelfCustodyLnBackend)",
             ));
         }
         let mut raw_loop_seed = domain_hash("XCR.CLI.SWAP_MAKER_LOOPBACK.V1", &[seed.as_bytes()]).0;
         let loop_seed = ZeroizingSeed::new(raw_loop_seed);
         xcr_sdk::wipe_bytes(&mut raw_loop_seed);
-        let hrp = "lntb";
+        let hrp = bolt11_hrp_for_network(xcr_cli::cli_network());
         let mut backend = LoopbackSelfCustodyLnBackend::with_network(*loop_seed.as_bytes(), hrp);
-        println!("Lightning Backend  : LoopbackSelfCustodyLnBackend ({hrp})");
+        println!("Lightning Backend  : LoopbackSelfCustodyLnBackend ({hrp}, --simulate-ln)");
         run_swap_maker_http_with_shutdown(
             parsed.bind_addr,
             &wallet,
@@ -571,19 +606,6 @@ pub(crate) fn run_swap_maker_cli_with_shutdown(
     let bound = serve_result?;
     println!("Swap-maker finished cleanly on {bound}");
     Ok(())
-}
-
-/// `xcr-cli swap-maker` entry point when invoked via `CliOpts`.
-#[allow(dead_code)]
-pub(crate) fn cmd_swap_maker(_opts: &CliOpts) {
-    let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    if let Some(code) = main_command(&raw_args) {
-        if code != 0 {
-            std::process::exit(code);
-        }
-    } else {
-        fail("expected `swap-maker` subcommand");
-    }
 }
 
 #[cfg(test)]
@@ -624,6 +646,15 @@ mod tests {
         assert!(SwapMakerCliArgs::parse(&vec_args(&["--lnd-rest", "127.0.0.1:8080"])).is_err());
         // Spread > 2500 bps is rejected:
         assert!(SwapMakerCliArgs::parse(&vec_args(&["--min-spread-bps", "3000"])).is_err());
+        // `C-28`: HTLC timelock below SwapMakerConfig minimum (2100s) is rejected by CLI parser:
+        assert!(SwapMakerCliArgs::parse(&vec_args(&["--htlc-timelock-secs", "120"])).is_err());
+        assert!(SwapMakerCliArgs::parse(&vec_args(&["--htlc-timelock-secs", "2099"])).is_err());
+        assert_eq!(
+            SwapMakerCliArgs::parse(&vec_args(&["--htlc-timelock-secs", "2100"]))
+                .unwrap()
+                .htlc_timelock_secs,
+            2_100
+        );
 
         // Shutdown flags & legacy `--practice` alias parse cleanly:
         let with_shutdown = SwapMakerCliArgs::parse(&vec_args(&[
@@ -643,14 +674,15 @@ mod tests {
     #[test]
     fn btc_htlc_u64_cltv_supports_year_2106_and_swap_maker_shuts_down_cleanly() {
         let hashlock = "22".repeat(32);
-        let claim_pub = format!("02{}", "11".repeat(32));
-        let refund_pub = format!("03{}", "33".repeat(32));
+        // Valid on-curve compressed secp256k1 points (`G` and `2G`).
+        let claim_pub = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+        let refund_pub = "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
         // Year 2128 (`5_000_000_000 > u32::MAX`) must succeed without u32 truncation:
         let (script_hex, addr) = cli_build_btc_p2wsh_swap_address_u64(
             true,
             &hashlock,
-            &claim_pub,
-            &refund_pub,
+            claim_pub,
+            refund_pub,
             5_000_000_000,
         )
         .unwrap();
@@ -665,7 +697,7 @@ mod tests {
             xcr_crypto::os_random_32()[0]
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        xcr_secrets::create_owner_only_dir(&dir).unwrap();
         let wallet_path = dir.join("maker.wallet");
         let wf = xcr_cli::WalletFile::new(wallet_path.clone());
         let seed = xcr_sdk::new_master_seed();
@@ -674,6 +706,7 @@ mod tests {
 
         let parsed = SwapMakerCliArgs::parse(&vec_args(&[
             "--devnet",
+            "--simulate-ln",
             "--wallet",
             wallet_path.to_str().unwrap(),
             "--bind",
@@ -692,6 +725,58 @@ mod tests {
         });
         run_swap_maker_cli_with_shutdown(parsed, shutdown).unwrap();
         stopper.join().unwrap();
+
+        // 17 H-02 regression: devnet/testnet WITHOUT --simulate-ln refuses simulated LN backend,
+        // and Mainnet refuses simulated LN backend EVEN WITH --simulate-ln!
+        let devnet_no_sim = SwapMakerCliArgs::parse(&vec_args(&[
+            "--devnet",
+            "--wallet",
+            wallet_path.to_str().unwrap(),
+            "--bind",
+            "127.0.0.1:0",
+            "--node",
+            "127.0.0.1:9400",
+        ]))
+        .unwrap();
+        assert!(
+            run_swap_maker_cli_with_shutdown(devnet_no_sim, Arc::new(AtomicBool::new(false)))
+                .unwrap_err()
+                .contains("--simulate-ln")
+        );
+
+        xcr_cli::set_cli_network(xcr_consensus::NetworkProfile::Mainnet);
+        let mainnet_with_sim = SwapMakerCliArgs::parse(&vec_args(&[
+            "--mainnet",
+            "--simulate-ln",
+            "--wallet",
+            wallet_path.to_str().unwrap(),
+            "--bind",
+            "127.0.0.1:0",
+            "--node",
+            "127.0.0.1:9400",
+        ]))
+        .unwrap();
+        assert!(
+            run_swap_maker_cli_with_shutdown(mainnet_with_sim, Arc::new(AtomicBool::new(false)))
+                .unwrap_err()
+                .contains("Mainnet")
+        );
+        xcr_cli::set_cli_network(xcr_consensus::NetworkProfile::LocalDevnet);
+
+        // 17 M-02 regression: BOLT-11 HRP tracks active network instead of hardcoding "lnbc".
+        assert_eq!(
+            bolt11_hrp_for_network(xcr_consensus::NetworkProfile::Mainnet),
+            "lnbc"
+        );
+        assert_eq!(
+            bolt11_hrp_for_network(xcr_consensus::NetworkProfile::TestnetBeta),
+            "lntb"
+        );
+        assert_eq!(
+            bolt11_hrp_for_network(xcr_consensus::NetworkProfile::LocalDevnet),
+            "lnbcrt"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

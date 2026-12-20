@@ -68,9 +68,11 @@ use xcr_consensus::{
     QuorumMember, RuleSchedule, VerifiableGenesisBeacon, VerifiedVoteCache, VoteBatch,
     tx_signing_digest,
 };
+#[cfg(test)]
+use xcr_crypto::SessionCipher;
 use xcr_crypto::{
     HybridKeyBundle, InitiatorHandshake, Keypair, PeerIdentity, PublicKey, STEALTH_KEM_CT_BYTES,
-    STEALTH_META_ADDRESS_BYTES, SessionCipher, SignatureScheme, StealthMetaAddress, domain_hash,
+    STEALTH_META_ADDRESS_BYTES, SignatureScheme, StealthMetaAddress, domain_hash,
     handshake_network_id, stealth_address_id,
 };
 use xcr_epoch_kernel::seal_chain::{SealLink, SealProof};
@@ -128,11 +130,15 @@ pub use identity::{
     resolve_epoch_reward_pubkey, reward_policy_digest, save_reward_policy_to_dir,
 };
 mod compute;
+mod consensus_coordinator;
 mod dandelion_relay;
+mod durability_engine;
 mod fast_path_coordinator;
 mod fast_path_gossip;
+mod operational_pins;
 mod payment_guards;
 mod payment_verify;
+mod peer_fabric;
 mod peer_handlers;
 mod peers;
 mod ponc_miner;
@@ -145,6 +151,7 @@ mod seal_apply;
 mod seal_chain_store;
 pub use seal_chain_store::retained_seal_epochs;
 mod seal_snapshot_store;
+mod settlement_coordinator;
 mod share_gossip;
 mod side_log;
 mod snapshot_server;
@@ -163,22 +170,32 @@ mod vote_batch_signer;
 use alt_transports::AltTransportManager;
 use anchors::*;
 use commits::*;
+use consensus_coordinator::{ConsensusCoordinator, VerifiedSealExecution};
 use contract_routing::*;
 pub use data_folder::*;
+use durability_engine::{
+    NodeDurabilityEngine, RecursiveCheckpointJob, RecursiveCheckpointProver,
+    derive_checkpoint_rpo_seed,
+};
 use epoch_shares::*;
 use epoch_state::*;
+pub(in crate::mesh_node) use fast_pay::apply_finalized_tx_to_wal;
 use fast_pay::*;
 use gossip_outbox::*;
 pub use gpu_prover::*;
+pub(in crate::mesh_node) use identity::load_or_create_node_identity;
 use identity::*;
+use operational_pins::MainnetOperationalPins;
 use payment_guards::check_reserves;
 use payment_verify::*;
+use peer_fabric::{PeerFabric, RpcReplyTarget};
 pub use peers::*;
 pub use ponc_miner::*;
 use pool_spend_handlers::*;
 pub(crate) use pool_spends::*;
 use rate_limits::*;
 pub(crate) use seal_apply::*;
+use settlement_coordinator::SettlementCoordinator;
 use snapshot_server::*;
 pub use startup::*;
 use state_sync_client::*;
@@ -210,18 +227,6 @@ pub(super) struct VerifiedShareEntry {
     pub(super) weight_base_q8: u32,
 }
 
-/// Bounded OMR (Oblivious Message Retrieval) detection hint entry (`[S5-E2]`, `[E-07]`).
-#[derive(Clone, Debug)]
-pub(super) struct OmrHintEntry {
-    pub(super) clue_key_bytes: Vec<u8>,
-    pub(super) from_epoch: u64,
-    pub(super) max_matches: u16,
-    #[allow(dead_code)]
-    pub(super) fee: Amount,
-    #[allow(dead_code)]
-    pub(super) registered_at_epoch: u64,
-}
-
 pub(super) const MAX_OMR_HINTS: usize = 1_024;
 
 /// Maximum verified PoNC shares cached per epoch (`[S3-02]`).
@@ -241,290 +246,184 @@ pub(super) const MAX_RECONCILE_SENDS_PER_TICK: usize = 256;
 /// Hard per-tx peer target cap in `reconcile_and_retry` (`[S3-06]`).
 pub(super) const MAX_RECONCILE_TARGETS_PER_TX: usize = 8;
 
-/// Everything the mesh node's event loop works on, owned by the loop (`NodeState::step`).
-struct NodeState {
-    active_epoch: EpochId,
-    active_epoch_seed: Hash32,
-    actual_bind: SocketAddr,
-    admin_token: xcr_secrets::ZeroizingSeed,
-    alt_transports: AltTransportManager,
-    awaiting_initial_sync: bool,
-    beacon_file: PathBuf,
-    /// Three-round pipelined BFT DAG ordering coordinator for shared contract state (`CLAIM-CONS-01`).
-    bft_dag: bft_dag_ordering::BftDagCoordinator,
-    bg_gpu_zk_pool: BackgroundGpuZkPool,
-    bg_ponc_pool: BackgroundPoncPool,
-    boot_instant: Instant,
-    bp_pool: BulletproofVerifierPool,
-    btc_proof_rx: Option<mpsc::Receiver<BitcoinGenesisChainProof>>,
-    /// Cooperative cancellation flag terminating the background Bitcoin header poller once
-    /// unlocked or on node shutdown (`[CRIT-5]`).
-    btc_poll_stop: Arc<AtomicBool>,
-    /// Verified Bitcoin 6th-confirmation unlock Unix timestamp persisted in `genesis_unlock_unix.txt`
-    /// (`[LB-2]`).
-    btc_genesis_unlock_unix: Option<u64>,
+/// Pending stealth gossip awaiting the target UTXO's appearance in the ledger (preserving optional
+/// V3 `janus_tag` + `out_ciphertext` metadata across deferred promotion, `[C-10]`).
+pub(super) struct PendingStealthGossip {
+    pub(super) one_time_address: Address,
+    pub(super) announcement: StealthAnnouncement,
+    pub(super) memo: Vec<u8>,
+    pub(super) v3_meta: Option<([u8; 16], Vec<u8>, EpochId)>,
+    pub(super) received_at: Instant,
+}
+
+/// Name of the owner-only file recording the dedicated loopback admin UDP port on public nodes
+/// (`NODE-H1`).
+pub const ADMIN_PORT_FILE: &str = "admin_port.txt";
+
+/// Immutable and operational runtime configuration for one mesh node.
+pub(super) struct NodeRuntimeConfig {
+    pub(super) cfg: MeshPeerConfig,
+    /// The network every signature this node checks or makes is bound to, from `cfg.network`.
+    pub(super) chain: ChainDomain,
+    /// The protocol rules this release defines for the network, looked up by epoch.
+    pub(super) rules: RuleSchedule,
+    pub(super) boot_instant: Instant,
     /// Automatic midnight cutover flag (`TestnetBeta` -> `Mainnet` at `MAINNET_GENESIS_UNIX`,
     /// `[CRIT-1]`).
-    auto_cutover_to_mainnet: bool,
-    /// Maximum hot accounts retained in RAM before cold eviction to `DiskStateStore` (`[S2-EXIST-2]`).
-    max_hot_accounts: usize,
-    /// Autonomous horizontal address-prefix shard-splitting controller (`1..=65_536` shards).
-    shard_controller: xcr_consensus::sharding::ShardSplitController,
-    /// Active shard owned by this node (`0` at genesis until `shard_controller` splits).
-    active_shard_id: u16,
-    bundle_sent_to: BTreeSet<SocketAddr>,
-    cfg: MeshPeerConfig,
-    /// The network every signature this node checks or makes is bound to, from `cfg.network`.
-    chain: ChainDomain,
-    commit_tracker: CommitTracker,
-    committee: Option<QuorumCommittee>,
-    committee_history: VecDeque<QuorumCommittee>,
-    consensus_clock: xcr_consensus::bft_median_clock::ConsensusClock,
-    dht: KademliaRoutingTable,
-    dial_cursor: usize,
-    dial_failures: BTreeMap<SocketAddr, (u32, Instant)>,
-    cookie_requested_at: BTreeMap<SocketAddr, Instant>,
-    discovered_candidates: DiscoveredCandidatePool,
-    /// Eclipse-hardened `new`/`tried` candidate reservoir pool (`/24` IPv4 / `/56` IPv6, `[S3-13]`).
-    eclipse_pool: xcr_p2p::EclipseSafeCandidatePool,
-    /// Bounded OMR detection hint registry (`SubmitOmrHint` / `FetchOmrDigest`, tags `251`/`252`).
-    omr_hints: BTreeMap<Hash32, OmrHintEntry>,
-    omr_hint_order: VecDeque<Hash32>,
-    endpoint: DatagramEndpoint,
-    endurance_pool: SecurityEndurancePool,
-    epoch_start_tx_count: usize,
-    epoch_started_at: Instant,
-    epoch_state_writer: EpochStateWriter,
-    fee_rooms: xcr_primitives::LaneFeeMarket,
-    failed_sync_peers: BTreeMap<SocketAddr, Instant>,
-    genesis_headers_file: PathBuf,
-    /// The proof this node unlocked `Epoch 0` with, in its shortest form, kept to hand to peers
-    /// still in standby.
-    genesis_proof: Option<GenesisUnlock>,
-    /// When each peer was last sent `genesis_proof` on request, so one peer cannot have the
-    /// whole proof sent to it over and over.
-    genesis_proof_served: BTreeMap<SocketAddr, Instant>,
-    /// When this node, in standby, last asked a peer for the genesis proof, and how many times
-    /// it has asked (the peers are asked in turn).
-    genesis_proof_asked: (Instant, usize),
-    gossip_outbox: GossipOutbox,
-    handshake_counter: u64,
-    has_mined_current_epoch: bool,
-    identity: PeerIdentity,
-    in_flight_client_txs: BTreeSet<Hash32>,
-    in_flight_peer_votes: BTreeMap<Hash32, Vec<(SocketAddr, u64)>>,
-    in_flight_pool_spends: BTreeMap<Hash32, PendingPoolVerify>,
-    in_flight_sender_nonces: BTreeSet<(Address, u64)>,
-    /// Handshakes other nodes started with us that haven't proven an identity yet. A peer gets
-    /// a session only once its handshake has (`xcr_p2p::handshake`).
-    inbound_handshakes: InboundHandshakes,
-    /// Peers dropped for not saying `Hello` in time, and when: not dialled again until
-    /// [`HELLO_BACKOFF`] has passed.
-    hello_backoff: BTreeMap<SocketAddr, Instant>,
-    /// The peers last written to `peers.txt` ([`PEERS_FILE`]).
-    saved_peers: Vec<SocketAddr>,
-    /// A few long-standing outbound peers kept across restarts, dialled first and never
-    /// evicted for newcomers ([`ANCHORS_FILE`]).
-    anchors: AnchorSet,
-    known_targets: BTreeSet<SocketAddr>,
-    /// When this node last handshook again with a known peer because of a packet it could
-    /// not open ([`NodeState::rehandshake_after_unreadable_frame`]).
-    rehandshake_at: BTreeMap<SocketAddr, Instant>,
-    lan_beacon: Option<LanRendezvousBeacon>,
-    last_anti_entropy: Instant,
-    last_epoch_difficulty_q8: Option<u32>,
-    last_maintenance: Instant,
-    last_peer_gossip: Instant,
-    last_peer_sweep: Instant,
-    last_seal_shares: Vec<(ComputeShare, PublicKey, PublicKey)>,
-    /// When `check_peer_versions` last warned that an upgrade is needed.
-    last_upgrade_warning: Option<Instant>,
-    last_stealth_flush: Instant,
-    last_wal_flush: Instant,
-    ledger: PersistentLedger,
-    local_address: Address,
-    fallback_node_pubkey: PublicKey,
-    local_reward_pk: PublicKey,
-    local_val_pk: PublicKey,
-    last_reward_policy_check: Instant,
-    last_peer_discovery_refresh: Option<Instant>,
-    peer_discovery_rx: Option<mpsc::Receiver<Vec<SocketAddr>>>,
-    main_loop_mine_epoch: EpochId,
-    main_loop_mine_nonce: u64,
-    nat_detector: NatDetector,
-    next_vote_req_id: u64,
-    non_equivocation_locks: BTreeMap<(Address, u64), Hash32>,
-    /// Pure Sans-I/O peer admission, IPv4 `/24` + IPv6 `/32` subnet cap, and misbehavior/ban table
-    /// (`xcr_wire_protocol::session_machine::PeerAdmissionTable`).
-    peer_admission: PeerAdmissionTable,
-    peers_seen: BTreeMap<Address, Instant>,
-    pending_handshakes: BTreeMap<SocketAddr, (InitiatorHandshake, Instant)>,
-    /// Short-lived local hole-punch plans awaiting matching probes (`C-5`).
-    pending_hole_punch_plans: BTreeMap<SocketAddr, (HolePunchPlan, Instant)>,
-    /// Per-peer rate limit for inbound `HolePunchRendezvous` messages (`H-7`).
-    hole_punch_rendezvous_limits: BTreeMap<SocketAddr, (Instant, u32)>,
-    pending_votes: BTreeMap<u64, PendingQuorumRequest>,
-    /// Pool spends this node collects committee votes for (`pool_spend_handlers.rs`).
-    pending_pool_votes: BTreeMap<u64, PendingPoolSpend>,
-    pending_stealth_gossip: VecDeque<(Address, StealthAnnouncement, Vec<u8>, Instant)>,
-    pool_bad_proof_sources: BTreeMap<std::net::IpAddr, Instant>,
-    /// Pool spends, their certificates, this member's votes and seals' lists (`pool_spends.rs`).
-    pool_book: PoolSpendBook,
-    /// Single-hop outbound peer forwarding with `350 ms` fallback broadcast (`dandelion_relay.rs`).
-    private_relay: dandelion_relay::PrivateRelay,
-    /// Epoch-scoped verified forwarding/relay receipts and confirmation latency book (`CLAIM-MINE-02`).
-    relay_book: relay_rewards::RelayBook,
-    reserved_seal_accounts: Option<BTreeSet<Address>>,
-    /// The protocol rules this release defines for the network, looked up by epoch.
-    rules: RuleSchedule,
-    saved_epoch_state: Option<EpochStateSnapshot>,
-    /// How this node and its epoch's committee agree on each seal (`seal_agreement.rs`).
-    seal: seal_agreement::SealAgreement,
-    /// Every seal this node applied, with what proves it (`seal_chain.bin`).
-    seal_chain: seal_chain_store::SealChainStore,
-    /// Handovers to checkpoint seals heard and not yet certified (`handovers.rs`).
-    handovers: handovers::HandoverGossip,
-    /// Epoch 0's seed, where a chain of seals from a peer starts when this node holds none.
-    epoch0_seed: Hash32,
-    /// The ledger as it stood right after each of the last two seals this node applied, for
-    /// joiners: a snapshot is served once the next seal's certificate attests its root.
-    seal_snapshots: VecDeque<snapshot_server::SealSnapshot>,
-    /// Puts each pinned snapshot on disk, so a restarted node serves joiners at once.
-    seal_snapshot_writer: seal_snapshot_store::SealSnapshotWriter,
-    sessions: BTreeMap<SocketAddr, EstablishedPeer>,
-    share_dag: EpochShareDag,
-    share_meta: BTreeMap<Address, (PublicKey, PublicKey)>,
-    sketch_tracker: xcr_p2p::GossipSketchTracker,
-    sketch_peer_cursor: usize,
-    last_sketch_flush: Instant,
-    sketch_peer_sent: BTreeMap<SocketAddr, (EpochId, usize, usize, u64, u64)>,
-    inbound_sketch_limits: BTreeMap<SocketAddr, (Instant, u32)>,
-    rpc_rate_limiter: RpcRateLimiter,
-    p2p_request_budget: P2pRequestBudget,
-    standby_locked: bool,
-    stark_pool: PoolStarkVerifierPool,
-    stealth_announcements: BTreeMap<Address, StealthAnnouncement>,
-    /// FIFO/LRU order for bounded `MAX_HOT_STEALTH_CACHE` RAM eviction (`[S2-CRIT-2]`).
-    stealth_hot_order: VecDeque<Address>,
-    /// Unbounded disk-indexed stealth log (`stealth_outputs_v2.bin` + 16-byte `stealth_headers.idx`).
-    stealth_log: stealth_store::StealthIndexedLog,
-    stealth_dir_order: VecDeque<Hash32>,
-    stealth_directory: BTreeMap<Hash32, Vec<u8>>,
-    stealth_disk_dirty: bool,
-    stealth_extra_candidates: StealthExtraCandidates,
-    stealth_id_requests: BTreeMap<Hash32, Instant>,
-    stealth_memos: BTreeMap<Address, Vec<u8>>,
-    stealth_v3_meta: StealthV3Meta,
-    swap_offers: BTreeMap<Hash32, (u64, Vec<u8>)>,
-    /// Contract operations waiting for a seal, and the receipts of those that ran.
-    contract_ops: contract_ops::ContractOps,
-    /// While a seal's operations run: what the seal reserved of each stealth output and no
-    /// claim has taken yet.
-    sealed_stealth: Option<BTreeMap<Address, Amount>>,
-    /// The payment and seal votes this validator is bound by.
-    payment_guards: payment_guards::PaymentGuards,
-    last_reserve_request: Option<Instant>,
-    swarm_updater: crate::self_update::NodeSwarmUpdater,
-    sync_snapshots: SyncSnapshotCache<SyncSnapshotKey, SyncPages>,
-    unsettled_fee_bits: i128,
-    validator_bundles: BTreeMap<Address, HybridKeyBundle>,
-    verified_cache: BTreeMap<Hash32, ([u8; 32], Hash32)>,
-    /// Bounded per-epoch cache of PoNC shares already verified once (`[S3-02]`).
-    verified_shares_cache: HashMap<Hash32, VerifiedShareEntry>,
-    /// Inbound `GossipShare` IDs currently being verified off-loop in `CryptoVerifyPool`.
-    in_flight_ponc_shares: BTreeSet<Hash32>,
-    /// Bounded per-epoch cache of verified `SealProposal` share sets (`[S3-02]`).
-    verified_seal_cache: BTreeMap<(EpochId, Hash32, Hash32), VerifiedSeal>,
-    /// Iterative Kademlia lookup driver for O(log N) committee discovery (`[S3-02]`, `[S3-09]`).
-    kademlia_driver: xcr_p2p::KademliaQueryDriver,
-    /// Local Kademlia store for cryptographically signed `PeerEndpointRecord`s (`[S3-02]`).
-    endpoint_store: xcr_p2p::PeerEndpointStore,
-    /// Resolved committee member signed endpoints for direct committee mesh dialing (`[S3-02]`).
-    committee_endpoints: BTreeMap<Address, xcr_p2p::PeerEndpointRecord>,
-    /// Monotonic sequence number for local signed `PeerEndpointRecord` publications.
-    endpoint_publish_seq: u64,
-    /// Last time this node published its signed `PeerEndpointRecord`.
-    last_endpoint_publish: Option<Instant>,
-    /// Last Kademlia routing-table liveness prune timestamp.
-    last_kademlia_prune: Option<Instant>,
-    /// Per-bucket Kademlia refresh timestamps.
-    kademlia_bucket_refreshed: [Option<Instant>; 256],
-    /// Last time this node polled missing committee endpoints via Kademlia.
-    last_committee_lookup: Instant,
-    /// Symmetric-NAT hole-punch & circuit-relay coordinator (`[S3-09]`, `[S3-10]`).
-    hole_punch_relay: xcr_p2p::HolePunchRelay,
-    /// Multi-hop FastPay dedup table (`tx_id -> (forwarded_at, best_ttl_forwarded)`, `[S3-02]`).
-    forwarded_vote_requests: BTreeMap<Hash32, (Instant, u8)>,
-    /// Multi-hop FastPay return routes (`relay_req_id -> (origin_peer, origin_req_id, created_at)`).
-    relayed_vote_origins: BTreeMap<u64, (SocketAddr, u64, Instant)>,
-    /// Round-robin cursor across `pending_votes` inside `reconcile_and_retry` (`[S3-06]`).
-    reconcile_retry_cursor: usize,
-    /// Diagnostic count of packets emitted by the most recent `reconcile_and_retry` tick (`[S3-06]`).
-    #[cfg_attr(not(test), allow(dead_code))]
-    reconcile_sends_last_tick: usize,
-    /// Finalized FastPay receipts waiting for the current 25 ms WAL group-commit `fsync` before
-    /// being sent to clients (`[S3-05]`: zero un-fsynced receipts, 1 fsync per batch!).
-    pending_durable_receipts: Vec<(SocketAddr, NodeRpcResponse)>,
-    vote_cache: VerifiedVoteCache,
-    /// Per-(peer, tx) cooldown on re-signing quorum votes for already-finalized active txs (`M-4`).
-    vote_reissue_guard: BTreeMap<(SocketAddr, Hash32), Instant>,
-    vote_queue: Vec<QueuedVote>,
-    vote_queue_since: Option<Instant>,
-    wan_sync: InFlightWanSync,
+    pub(super) auto_cutover_to_mainnet: bool,
+    /// Configured hot-account RAM target (retained for option inspection; cold eviction remains
+    /// disabled by default until full parity is explicitly enabled, `C-C01`).
+    #[allow(dead_code)]
+    pub(super) max_hot_accounts: usize,
+    /// `xcr-core`-owned operational post-launch pins passed into `xcr-protocol` hooks (`C-C05`).
+    pub(super) operational_pins: MainnetOperationalPins,
+}
+
+/// Cryptographic identities, suite-agile Handshake V4 key, and pinned reward-routing policy.
+pub(super) struct NodeIdentityState {
+    pub(super) identity: PeerIdentity,
+    /// Suite-agile Handshake V4 identity matching this node's configured scheme (`Item 10`).
+    pub(super) agile_identity: xcr_crypto::AgilePeerIdentity,
+    /// When `true`, outbound dials initiate Handshake V4 (`SLH-DSA-256s` / `ML-KEM-1024`/`768`).
+    pub(super) prefer_handshake_v4: bool,
+    pub(super) local_address: Address,
+    pub(super) fallback_node_pubkey: PublicKey,
+    pub(super) local_reward_pk: PublicKey,
+    pub(super) local_val_pk: PublicKey,
+    /// Pinned `(owner_pubkey, monotonic_revision)` from the last verified `pay_to.policy` so
+    /// tampering, corruption, rollback, or deletion fails closed (`NODE-H6`).
+    pub(super) pinned_reward_policy: Option<(PublicKey, u64)>,
+    pub(super) last_reward_policy_check: Instant,
+}
+
+/// Self-update swarm coordinator and transient error backoff.
+pub(super) struct UpdaterState {
+    pub(super) swarm_updater: crate::self_update::NodeSwarmUpdater,
+    /// Backoff timestamp after a transient self-update I/O failure (`NODE-H4`).
+    pub(super) last_self_update_error: Option<Instant>,
+}
+
+/// Everything the mesh node's event loop works on, decomposed into 7 cohesive Deep Modules
+/// (`NodeState::step`).
+struct NodeState {
+    config: NodeRuntimeConfig,
+    identity: NodeIdentityState,
+    durability: NodeDurabilityEngine,
+    peers: PeerFabric,
+    consensus: ConsensusCoordinator,
+    settlement: SettlementCoordinator,
+    updater: UpdaterState,
 }
 
 impl NodeState {
     /// Monotonic milliseconds elapsed since this node booted (for Sans-I/O session/sync machines).
     pub(super) fn elapsed_boot_ms(&self) -> u64 {
-        u64::try_from(self.boot_instant.elapsed().as_millis()).unwrap_or(u64::MAX)
+        u64::try_from(self.config.boot_instant.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Returns `true` strictly when the active RPC request arrived from a loopback peer on a
+    /// loopback-bound UDP socket (either `self.peers.admin_endpoint` or a loopback-bound
+    /// `self.peers.endpoint`, `NODE-H1`, `C-5`).
+    pub(super) fn admin_received_on_loopback(&self, src: SocketAddr) -> bool {
+        self.peers.admin_received_on_loopback(src)
+    }
+
+    /// Synchronizes `self.settlement.fee_rooms` strictly from canonical persisted
+    /// `self.durability.ledger.lane_fee_market` (or the active epoch's protocol rule defaults
+    /// before Epoch 0 seals, `[C-24]`), guaranteeing identical fee floors across restarts, replay,
+    /// and snapshot catch-up.
+    pub(super) fn sync_fee_rooms_from_ledger(&mut self) {
+        let r_now = self.config.rules.rules_at(self.consensus.active_epoch);
+        self.settlement.fee_rooms = match self.durability.ledger.lane_fee_market {
+            Some(stored) => {
+                let mut market = stored.to_lane_fee_market();
+                market.reconfigure_for_rules(
+                    r_now.min_base_fee_bits,
+                    r_now.elastic_fee_rooms,
+                    r_now.fast_path_lane_capacity as usize,
+                    r_now.seal_lane_capacity as usize,
+                    r_now.shielded_lane_capacity as usize,
+                );
+                market
+            }
+            None => xcr_primitives::LaneFeeMarket::new_with_capacities(
+                r_now.min_base_fee_bits,
+                r_now.elastic_fee_rooms,
+                r_now.fast_path_lane_capacity as usize,
+                r_now.seal_lane_capacity as usize,
+                r_now.shielded_lane_capacity as usize,
+            ),
+        };
+    }
+
+    /// Records peer misbehavior points in `PeerAdmissionTable` using current epoch-ms time (`NODE-H9`).
+    pub(super) fn record_peer_misbehavior(&mut self, peer: SocketAddr, points: u32) {
+        let now_ms = current_unix_secs().saturating_mul(1_000);
+        let _ = self
+            .peers
+            .peer_admission
+            .record_misbehavior(peer, points, now_ms);
+    }
+
+    /// Returns the canonical previous-epoch PoNC admission difficulty (`[C-02]`), reading from
+    /// persisted `self.durability.ledger.last_epoch_difficulty_q8_opt()` and falling back to
+    /// cached `self.consensus.last_epoch_difficulty_q8` only when the ledger has not recorded one.
+    pub(super) fn canonical_prev_difficulty_q8(&self) -> Option<u32> {
+        self.durability
+            .ledger
+            .last_epoch_difficulty_q8_opt()
+            .or(self.consensus.last_epoch_difficulty_q8)
     }
 
     /// Returns whether this node holds direct authenticated sessions with at least a supermajority
     /// (`>= ceil(2/3 * committee_size)`, counting self if on committee) of the active committee.
     pub(super) fn has_direct_committee_supermajority(&self) -> bool {
-        let Some(comm) = &self.committee else {
+        let Some(comm) = &self.consensus.committee else {
             return false;
         };
         let comm_len = comm.members().len();
         if comm_len == 0 {
             return false;
         }
-        let self_in = usize::from(comm.get_member(&self.local_address).is_some());
+        let self_in = usize::from(comm.get_member(&self.identity.local_address).is_some());
         if comm_len == 1 {
             return self_in == 1;
         }
         let needed_total = (comm_len * 2).div_ceil(3);
         let needed_remote = needed_total.saturating_sub(self_in);
         let direct_remote = self
+            .peers
             .sessions
-            .values()
-            .filter(|peer| peer.hello.is_some() && comm.get_member(&peer.address).is_some())
+            .iter()
+            .filter(|(sock, peer)| {
+                peer.hello.is_some() && self.session_matches_committee(sock, &peer.address, comm)
+            })
             .count();
         direct_remote >= needed_remote
     }
 
     /// Returns active committee member sessions (excluding `exclude`), skipping epidemic fallback
     /// **ONLY** once direct authenticated committee sessions reach supermajority (`>= ceil(2/3 *
-    /// committee_size)`, `[S3-02]`). Whenever direct committee connectivity is below supermajority
-    /// (including `1` connected committee peer out of `64`), returns ALL connected committee peers
-    /// PLUS a deduplicated bounded epidemic fanout so consensus and FastPay never stall!
+    /// committee_size)`, `[S3-02]`).
     pub(super) fn committee_or_mesh_targets(
         &mut self,
         exclude: Option<SocketAddr>,
     ) -> Vec<SocketAddr> {
         let mut targets: Vec<SocketAddr> = Vec::new();
         let mut have_supermajority = false;
-        if let Some(comm) = &self.committee {
+        if let Some(comm) = &self.consensus.committee {
             let comm_len = comm.members().len();
-            let self_in = usize::from(comm.get_member(&self.local_address).is_some());
+            let self_in = usize::from(comm.get_member(&self.identity.local_address).is_some());
             let needed_remote = if comm_len <= 1 {
                 usize::from(self_in == 0)
             } else {
                 (comm_len * 2).div_ceil(3).saturating_sub(self_in)
             };
             let mut total_direct_comm = 0usize;
-            for (&sock, peer) in &self.sessions {
-                if peer.hello.is_some() && comm.get_member(&peer.address).is_some() {
+            for (&sock, peer) in &self.peers.sessions {
+                if peer.hello.is_some()
+                    && self.session_matches_committee(&sock, &peer.address, comm)
+                {
                     total_direct_comm += 1;
                     if Some(sock) != exclude {
                         targets.push(sock);
@@ -537,10 +436,10 @@ impl NodeState {
             return targets;
         }
         let fallback = select_epidemic_targets(
-            &self.sessions,
+            &self.peers.sessions,
             exclude,
             EPIDEMIC_GOSSIP_FANOUT,
-            &mut self.gossip_outbox.broadcast_cursor,
+            &mut self.peers.gossip_outbox.broadcast_cursor,
         );
         for sock in fallback {
             if !targets.contains(&sock) {
@@ -550,31 +449,52 @@ impl NodeState {
         targets
     }
 
-    /// Synchronizes priority receive & reassembly queue protection on `self.endpoint` with the
-    /// currently connected active (and trailing) committee member sockets (`[S3-02]`, `[S3-14]`).
+    /// Synchronizes priority receive & reassembly queue protection on `self.peers.endpoint` with
+    /// the currently connected active (and trailing) committee member sockets (`[S3-02]`, `[S3-14]`).
     pub(super) fn sync_committee_transport_priority(&mut self) {
         let comm_socks: Vec<SocketAddr> = self
+            .peers
             .sessions
             .iter()
-            .filter(|(_, peer)| {
-                self.committee
+            .filter(|(sock, peer)| {
+                self.consensus
+                    .committee
                     .as_ref()
-                    .is_some_and(|c| c.get_member(&peer.address).is_some())
+                    .is_some_and(|c| self.session_matches_committee(sock, &peer.address, c))
                     || self
+                        .consensus
                         .committee_history
                         .back()
-                        .is_some_and(|c| c.get_member(&peer.address).is_some())
+                        .is_some_and(|c| self.session_matches_committee(sock, &peer.address, c))
             })
             .map(|(&sock, _)| sock)
             .collect();
-        self.endpoint.set_committee_peers(comm_socks);
+        self.peers.endpoint.set_committee_peers(comm_socks);
     }
 
     /// Clears epoch-scoped PoNC share and seal verification caches on epoch transition (`[S3-02]`).
     pub(super) fn clear_epoch_verify_caches(&mut self) {
-        self.verified_shares_cache.clear();
-        self.in_flight_ponc_shares.clear();
-        self.verified_seal_cache.clear();
+        self.consensus.clear_epoch_verify_caches();
+    }
+
+    /// Canonical previous finalized `state_root` for `C-01` ZK fold batch proof binding.
+    pub(super) fn expected_zk_prev_state_root(&self) -> Option<Hash32> {
+        let root = self.durability.ledger.state_merkle_root();
+        if root != Hash32::ZERO {
+            Some(root)
+        } else {
+            let chain_root = self.durability.seal_chain.last_root();
+            (chain_root != Hash32::ZERO).then_some(chain_root)
+        }
+    }
+
+    /// Returns verified [`xcr_ponc::ZkFoldBatchProof`]s cached for `(epoch, epoch_seed)`.
+    pub(super) fn epoch_zk_batch_proofs(
+        &self,
+        epoch: EpochId,
+        epoch_seed: &Hash32,
+    ) -> Vec<xcr_ponc::ZkFoldBatchProof> {
+        self.consensus.epoch_zk_batch_proofs(epoch, epoch_seed)
     }
 
     /// Records a verified PoNC share in the bounded per-epoch cache (`[S3-02]`).
@@ -589,21 +509,27 @@ impl NodeState {
         difficulty_q8: u32,
         weight_base_q8: u32,
     ) {
-        if epoch != self.active_epoch {
+        if epoch != self.consensus.active_epoch {
             return;
         }
-        if !self.verified_shares_cache.contains_key(&share.id)
-            && self.verified_shares_cache.len() >= MAX_VERIFIED_SHARE_CACHE
+        if !self.consensus.verified_shares_cache.contains_key(&share.id)
+            && self.consensus.verified_shares_cache.len() >= MAX_VERIFIED_SHARE_CACHE
         {
-            // Keep shares currently resident in `self.share_dag` and evict non-DAG entries first.
-            let live_ids: BTreeSet<Hash32> = self.share_dag.shares().iter().map(|s| s.id).collect();
-            self.verified_shares_cache
+            let live_ids: BTreeSet<Hash32> = self
+                .consensus
+                .share_dag
+                .shares()
+                .iter()
+                .map(|s| s.id)
+                .collect();
+            self.consensus
+                .verified_shares_cache
                 .retain(|id, _| live_ids.contains(id));
-            if self.verified_shares_cache.len() >= MAX_VERIFIED_SHARE_CACHE {
+            if self.consensus.verified_shares_cache.len() >= MAX_VERIFIED_SHARE_CACHE {
                 return;
             }
         }
-        self.verified_shares_cache.insert(
+        self.consensus.verified_shares_cache.insert(
             share.id,
             VerifiedShareEntry {
                 epoch,
@@ -619,40 +545,65 @@ impl NodeState {
 
     /// Evicts stale `validator_bundles` beyond the trailing active/recent window while keeping
     /// local, active committee, `committee_history`, `seal_chain.bundles`, and active `share_meta`
-    /// members pinned (`[S2-HIGH-2]`).
+    /// members pinned (`[S2-HIGH-2]`, `[C-25]`).
     pub(super) fn prune_validator_bundles(&mut self) {
-        if self.validator_bundles.len() <= MAX_VALIDATOR_BUNDLES {
+        let cap = MAX_VALIDATOR_BUNDLES
+            .min(xcr_epoch_kernel::node_consensus_rules::MAX_VALIDATOR_BUNDLES_CACHE);
+        if self.consensus.validator_bundles.len() <= cap {
             return;
         }
         let mut keep: BTreeSet<Address> = BTreeSet::new();
-        keep.insert(self.local_address);
-        if let Some(c) = &self.committee {
+        keep.insert(self.identity.local_address);
+        if let Some(c) = &self.consensus.committee {
             for m in c.members() {
                 keep.insert(m.address);
             }
         }
-        for c in &self.committee_history {
+        for c in &self.consensus.committee_history {
             for m in c.members() {
                 keep.insert(m.address);
             }
         }
-        for addr in self.seal_chain.bundles.keys() {
+        for addr in self.durability.seal_chain.bundles.keys() {
             keep.insert(*addr);
         }
-        for addr in self.share_meta.keys() {
+        for addr in self.consensus.share_meta.keys() {
             keep.insert(*addr);
         }
-        for peer in self.sessions.values() {
+        for peer in self.peers.sessions.values() {
             keep.insert(peer.address);
         }
-        self.validator_bundles.retain(|addr, _| keep.contains(addr));
+        self.consensus
+            .validator_bundles
+            .retain(|addr, _| keep.contains(addr));
+        while self.consensus.validator_bundles.len() > cap {
+            let evict = self
+                .consensus
+                .validator_bundles
+                .keys()
+                .copied()
+                .find(|addr| {
+                    *addr != self.identity.local_address
+                        && !self
+                            .consensus
+                            .committee
+                            .as_ref()
+                            .is_some_and(|c| c.get_member(addr).is_some())
+                });
+            match evict {
+                Some(addr) => {
+                    self.consensus.validator_bundles.remove(&addr);
+                }
+                None => break,
+            }
+        }
     }
 
-    /// Attempts to satisfy `verify_seal_shares_with_decay` in `O(|shares|)` microseconds without
-    /// re-executing 2-MiB PoNC VMs when every share is already verified in `self.share_dag` +
-    /// `self.verified_shares_cache`, or when this exact `(epoch, seal_id, shares_digest)` was
-    /// already verified (`[S3-02]`). Falls back to full `verify_seal_shares_with_decay` on miss
-    /// and caches the result.
+    /// Attempts to satisfy `verify_seal_shares_with_zk_proofs_bound` in `O(|shares|)` microseconds
+    /// without re-executing 2-MiB PoNC VMs when every share is already verified in
+    /// `self.consensus.share_dag` + `self.consensus.verified_shares_cache` (and none requires ZK
+    /// fold batch binding), or when this exact `(epoch, seal_id, shares_digest)` was already
+    /// verified (`[S3-02]`, `[C-01]`, `[C-02]`).
     pub(super) fn verify_seal_shares_cached(
         &mut self,
         sealing_epoch: EpochId,
@@ -660,9 +611,18 @@ impl NodeState {
         shares: &[(ComputeShare, PublicKey, PublicKey)],
         max_silence: u64,
     ) -> io::Result<VerifiedSeal> {
-        let mut id_bytes = Vec::with_capacity(shares.len() * 32 + 16);
+        let prev_q8 = self.canonical_prev_difficulty_q8();
+        let expected_prev_root = self.expected_zk_prev_state_root();
+        let zk_proofs =
+            self.epoch_zk_batch_proofs(sealing_epoch, &self.consensus.active_epoch_seed);
+        let mut id_bytes = Vec::with_capacity(shares.len() * 96 + zk_proofs.len() * 32 + 56);
         id_bytes.extend_from_slice(&sealing_epoch.0.to_le_bytes());
         id_bytes.extend_from_slice(&max_silence.to_le_bytes());
+        id_bytes.extend_from_slice(&prev_q8.unwrap_or(0).to_le_bytes());
+        id_bytes.extend_from_slice(expected_prev_root.unwrap_or(Hash32::ZERO).as_bytes());
+        for bp in &zk_proofs {
+            id_bytes.extend_from_slice(bp.transcript_digest().as_bytes());
+        }
         for (sh, val_pk, rew_pk) in shares {
             id_bytes.extend_from_slice(sh.id.as_bytes());
             id_bytes.extend_from_slice(val_pk.merkle_root.as_bytes());
@@ -670,7 +630,7 @@ impl NodeState {
         }
         let shares_digest = domain_hash("XCR.SEAL.SHARES_CACHE_KEY.V1", &[&id_bytes]);
         let cache_key = (sealing_epoch, seal_id, shares_digest);
-        if let Some(hit) = self.verified_seal_cache.get(&cache_key) {
+        if let Some(hit) = self.consensus.verified_seal_cache.get(&cache_key) {
             return Ok(VerifiedSeal {
                 dag: hit.dag.clone(),
                 directory: hit.directory.clone(),
@@ -678,25 +638,40 @@ impl NodeState {
             });
         }
 
-        // Fast O(|shares|) zero-VM path: if `shares` matches our already-verified local
-        // `self.share_dag` with identical epoch/seed/difficulty parameters, clone the verified DAG
-        // directly instead of re-running up to 512 2-MiB PoNC VMs!
-        if sealing_epoch == self.active_epoch
-            && shares.len() == self.share_dag.shares().len()
+        let has_zk_share = shares
+            .iter()
+            .any(|(sh, _, _)| matches!(sh.work, WorkProof::RecursiveZkState { .. }));
+        if !has_zk_share
+            && zk_proofs.is_empty()
+            && sealing_epoch == self.consensus.active_epoch
+            && shares.len() == self.consensus.share_dag.shares().len()
             && !shares.is_empty()
-            && self.share_dag.epoch == sealing_epoch
-            && self.share_dag.epoch_seed == self.active_epoch_seed
+            && self.consensus.share_dag.epoch == sealing_epoch
+            && self.consensus.share_dag.epoch_seed == self.consensus.active_epoch_seed
         {
-            let r_sealing = self.rules.rules_at(sealing_epoch);
+            let r_sealing = self.config.rules.rules_at(sealing_epoch);
             let max_k = max_silence.min(64);
-            let base_q8 = derive_epoch_difficulty_q8(r_sealing, &self.last_seal_shares);
-            let effective_q8 =
-                derive_decayed_difficulty_q8(r_sealing, &self.last_seal_shares, max_k);
-            if self.share_dag.weight_base_q8 == base_q8
-                && self.share_dag.min_difficulty_q8 == effective_q8
+            let base_q8 = xcr_epoch_kernel::derive_epoch_difficulty_bounded_q8(
+                r_sealing,
+                prev_q8,
+                &self.consensus.last_seal_shares,
+            );
+            let effective_q8 = xcr_epoch_kernel::epoch::derive_decayed_difficulty_bounded_q8(
+                r_sealing,
+                prev_q8,
+                &self.consensus.last_seal_shares,
+                max_k,
+            );
+            if self.consensus.share_dag.weight_base_q8 == base_q8
+                && self.consensus.share_dag.min_difficulty_q8 == effective_q8
             {
-                let dag_by_id: HashMap<Hash32, &ComputeShare> =
-                    self.share_dag.shares().iter().map(|s| (s.id, s)).collect();
+                let dag_by_id: HashMap<Hash32, &ComputeShare> = self
+                    .consensus
+                    .share_dag
+                    .shares()
+                    .iter()
+                    .map(|s| (s.id, s))
+                    .collect();
                 let mut seen_ids = BTreeSet::new();
                 let mut all_match = true;
                 let mut keys_named: BTreeMap<Address, PublicKey> = BTreeMap::new();
@@ -735,16 +710,17 @@ impl NodeState {
                 if all_match {
                     directory.sort_by_key(|(addr, _, _)| *addr);
                     let verified = VerifiedSeal {
-                        dag: self.share_dag.clone(),
+                        dag: self.consensus.share_dag.clone(),
                         directory,
                         reward_pks,
                     };
-                    if self.verified_seal_cache.len() >= MAX_VERIFIED_SEAL_CACHE
-                        && let Some(oldest) = self.verified_seal_cache.keys().next().cloned()
+                    if self.consensus.verified_seal_cache.len() >= MAX_VERIFIED_SEAL_CACHE
+                        && let Some(oldest) =
+                            self.consensus.verified_seal_cache.keys().next().cloned()
                     {
-                        self.verified_seal_cache.remove(&oldest);
+                        self.consensus.verified_seal_cache.remove(&oldest);
                     }
-                    self.verified_seal_cache.insert(
+                    self.consensus.verified_seal_cache.insert(
                         cache_key,
                         VerifiedSeal {
                             dag: verified.dag.clone(),
@@ -757,19 +733,21 @@ impl NodeState {
             }
         }
 
-        let verified = verify_seal_shares_with_decay(
-            &self.rules,
+        let verified = verify_seal_shares_with_zk_proofs_bound(
+            &self.config.rules,
             sealing_epoch,
-            &self.active_epoch_seed,
-            &self.last_seal_shares,
+            &self.consensus.active_epoch_seed,
+            prev_q8,
+            expected_prev_root,
+            &self.consensus.last_seal_shares,
             shares,
             max_silence,
+            &zk_proofs,
         )?;
-        // Populate per-share cache and proposal cache so repeated rounds/relays hit in O(1).
         for (sh, val_pk, rew_pk) in shares {
             self.record_verified_share(
                 sealing_epoch,
-                self.active_epoch_seed,
+                self.consensus.active_epoch_seed,
                 sh,
                 *val_pk,
                 *rew_pk,
@@ -777,12 +755,12 @@ impl NodeState {
                 verified.dag.weight_base_q8,
             );
         }
-        if self.verified_seal_cache.len() >= MAX_VERIFIED_SEAL_CACHE
-            && let Some(oldest) = self.verified_seal_cache.keys().next().cloned()
+        if self.consensus.verified_seal_cache.len() >= MAX_VERIFIED_SEAL_CACHE
+            && let Some(oldest) = self.consensus.verified_seal_cache.keys().next().cloned()
         {
-            self.verified_seal_cache.remove(&oldest);
+            self.consensus.verified_seal_cache.remove(&oldest);
         }
-        self.verified_seal_cache.insert(
+        self.consensus.verified_seal_cache.insert(
             cache_key,
             VerifiedSeal {
                 dag: verified.dag.clone(),
@@ -793,58 +771,80 @@ impl NodeState {
         Ok(verified)
     }
 
-    /// Routes a committee consensus message (`SealProposal`, `SealVote`, `SealCommit`, BFT DAG
-    /// vertex/vote/cert, quorum/pool vote requests) strictly to active committee sessions, falling
-    /// back to bounded eager mesh only when committee mapping is missing (`C-2`).
+    /// Routes a committee consensus message strictly to active committee sessions, falling back to
+    /// bounded eager mesh only when committee connectivity is below supermajority (`C-2`).
     pub(super) fn broadcast_to_committee(&mut self, exclude: Option<SocketAddr>, msg: &P2pMessage) {
         let targets = self.committee_or_mesh_targets(exclude);
-        broadcast_encrypted_to_targets(&mut self.endpoint, &mut self.sessions, &targets, msg);
+        broadcast_encrypted_to_targets(
+            &mut self.peers.endpoint,
+            &mut self.peers.sessions,
+            &targets,
+            msg,
+        );
     }
 
-    /// Records `addr` in `self.peers_seen` under a strict `MAX_PEERS_SEEN` cap (`H-4`).
+    /// Records `addr` in `self.peers.peers_seen` under a strict `MAX_PEERS_SEEN` cap (`H-4`).
     pub(super) fn record_peer_seen(&mut self, addr: Address, now: Instant) {
         const MAX_PEERS_SEEN: usize = 16_384;
-        if !self.peers_seen.contains_key(&addr) && self.peers_seen.len() >= MAX_PEERS_SEEN {
-            self.peers_seen
+        if !self.peers.peers_seen.contains_key(&addr)
+            && self.peers.peers_seen.len() >= MAX_PEERS_SEEN
+        {
+            self.peers
+                .peers_seen
                 .retain(|_, t| now.saturating_duration_since(*t) < PEER_SEEN_WINDOW);
-            if self.peers_seen.len() >= MAX_PEERS_SEEN
+            if self.peers.peers_seen.len() >= MAX_PEERS_SEEN
                 && let Some(oldest) = self
+                    .peers
                     .peers_seen
                     .iter()
                     .min_by_key(|(_, t)| **t)
                     .map(|(&k, _)| k)
             {
-                self.peers_seen.remove(&oldest);
+                self.peers.peers_seen.remove(&oldest);
             }
         }
-        self.peers_seen.insert(addr, now);
+        self.peers.peers_seen.insert(addr, now);
     }
 
-    /// Pushes a vote onto `self.vote_queue` under a strict `MAX_VOTE_QUEUE` bound (`H-4`).
+    /// Pushes a vote onto `self.settlement.vote_queue` under a strict `MAX_VOTE_QUEUE` bound (`H-4`).
     pub(super) fn push_vote_queue(&mut self, vote: QueuedVote, now: Instant) -> bool {
         const MAX_VOTE_QUEUE: usize = 4_096;
-        if self.vote_queue.len() >= MAX_VOTE_QUEUE {
+        if self.settlement.vote_queue.len() >= MAX_VOTE_QUEUE {
             return false;
         }
-        self.vote_queue.push(vote);
-        self.vote_queue_since.get_or_insert(now);
+        self.settlement.vote_queue.push(vote);
+        self.settlement.vote_queue_since.get_or_insert(now);
         true
     }
 
-    /// Re-evaluates `pay_to.policy` and `pay_to.pub` against `self.ledger` for `self.active_epoch`
-    /// whenever this epoch has not yet committed a local share into `self.share_dag`.
+    /// Re-evaluates `pay_to.policy` and `pay_to.pub` against `self.durability.ledger` for
+    /// `self.consensus.active_epoch` whenever this epoch has not yet committed a local share.
     pub(super) fn refresh_reward_pubkey(&mut self) -> bool {
-        if self.has_mined_current_epoch || self.share_meta.contains_key(&self.local_address) {
+        if self.consensus.has_mined_current_epoch
+            || self
+                .consensus
+                .share_meta
+                .contains_key(&self.identity.local_address)
+        {
             return false;
         }
-        let resolved = resolve_epoch_reward_pubkey(
-            &self.cfg.data_dir,
-            self.active_epoch,
-            &self.ledger,
-            &self.fallback_node_pubkey,
-        );
-        if resolved != self.local_reward_pk {
-            self.local_reward_pk = resolved;
+        let resolved = match resolve_epoch_reward_pubkey_pinned(
+            &self.config.cfg.data_dir,
+            self.consensus.active_epoch,
+            &self.durability.ledger,
+            &self.identity.fallback_node_pubkey,
+            &mut self.identity.pinned_reward_policy,
+        ) {
+            Ok(pk) => pk,
+            Err(e) => {
+                eprintln!(
+                    "[SECURITY] refusing reward target reload (keeping last verified reward key): {e}"
+                );
+                return false;
+            }
+        };
+        if resolved != self.identity.local_reward_pk {
+            self.identity.local_reward_pk = resolved;
             true
         } else {
             false
@@ -852,66 +852,72 @@ impl NodeState {
     }
 
     pub(super) fn fast_pay_min_fee_bits(&self) -> u128 {
-        let r = self.rules.rules_at(self.active_epoch);
+        let r = self.config.rules.rules_at(self.consensus.active_epoch);
         if r.elastic_fee_rooms {
-            self.fee_rooms.fast_pay.base_fee().bits()
+            self.settlement.fee_rooms.fast_pay.base_fee().bits()
         } else {
             r.min_base_fee_bits
         }
     }
 
     pub(super) fn contract_min_fee_bits(&self) -> u128 {
-        let r = self.rules.rules_at(self.active_epoch);
+        let r = self.config.rules.rules_at(self.consensus.active_epoch);
         if r.elastic_fee_rooms {
-            self.fee_rooms.contract_seal.base_fee().bits()
+            self.settlement.fee_rooms.contract_seal.base_fee().bits()
         } else {
             r.min_base_fee_bits
         }
     }
 
     pub(super) fn pool_room_min_fee_bits(&self) -> u128 {
-        let r = self.rules.rules_at(self.active_epoch);
+        let r = self.config.rules.rules_at(self.consensus.active_epoch);
         if r.elastic_fee_rooms {
-            self.fee_rooms.shielded_pool.base_fee().bits()
+            self.settlement.fee_rooms.shielded_pool.base_fee().bits()
         } else {
             r.min_base_fee_bits
         }
     }
 
     /// Local proposed `seal_time_unix` kept strictly monotonic above `consensus_clock.current_mtp_unix`
-    /// (`>= current_mtp_unix + 1`, `SR-21`) and within the active `seal_time_cap` window. When
-    /// `median_seal_clock` is active and a prior certified median exists (`CLAIM-SAFE-10b`),
-    /// anchors directly to `proposed_seal_time(prev_cert_mtp_unix, last_seal_time_unix, cap)`.
+    /// (`>= current_mtp_unix + 1`, `SR-21`) and within the active `seal_time_cap` window.
     pub(super) fn next_proposed_seal_time(&self) -> u64 {
         let cap = self
             .seal_time_cap_epoch()
             .map(seal_agreement::epoch_interval_ms);
-        if self.rules.rules_at(self.active_epoch).median_seal_clock
-            && let Some(mtp) = self.seal.prev_cert_mtp_unix
+        if self
+            .config
+            .rules
+            .rules_at(self.consensus.active_epoch)
+            .median_seal_clock
+            && let Some(mtp) = self.consensus.seal.prev_cert_mtp_unix
         {
             return xcr_epoch_kernel::seal::proposed_seal_time(
                 mtp,
-                self.seal.last_seal_time_unix,
+                self.consensus.seal.last_seal_time_unix,
                 cap,
             );
         }
         let now = current_unix_secs();
-        let effective_now = if self.consensus_clock.current_mtp_unix > 0 {
-            let mtp_floor = self.consensus_clock.current_mtp_unix.saturating_add(1);
-            if self.cfg.epoch_interval >= Duration::from_secs(1)
+        let effective_now = if self.consensus.consensus_clock.current_mtp_unix > 0 {
+            let mtp_floor = self
+                .consensus
+                .consensus_clock
+                .current_mtp_unix
+                .saturating_add(1);
+            if self.config.cfg.epoch_interval >= Duration::from_secs(1)
                 || mtp_floor
                     <= now.saturating_add(xcr_epoch_kernel::seal::SEAL_TIME_MAX_AHEAD_SECS / 2)
             {
                 now.max(mtp_floor)
             } else {
-                now.max(self.consensus_clock.current_mtp_unix)
+                now.max(self.consensus.consensus_clock.current_mtp_unix)
             }
         } else {
             now
         };
         xcr_epoch_kernel::seal::proposed_seal_time(
             effective_now,
-            self.seal.last_seal_time_unix,
+            self.consensus.seal.last_seal_time_unix,
             cap,
         )
     }
@@ -919,7 +925,10 @@ impl NodeState {
 
 impl Drop for NodeState {
     fn drop(&mut self) {
-        self.btc_poll_stop.store(true, Ordering::Relaxed);
+        self.consensus.btc_poll_stop.store(true, Ordering::Relaxed);
+        if self.peers.admin_endpoint.is_some() {
+            let _ = fs::remove_file(self.config.cfg.data_dir.join(ADMIN_PORT_FILE));
+        }
     }
 }
 
@@ -940,6 +949,8 @@ mod edge_case_seal_order_tests;
 mod edge_case_snapshot_tests;
 #[cfg(test)]
 mod epoch_state_tests;
+#[cfg(test)]
+mod fb4_node_remediation_tests;
 #[cfg(test)]
 mod fee_conservation_tests;
 #[cfg(test)]
@@ -962,6 +973,8 @@ mod payment_rejection_tests;
 mod pool_spend_attack_tests;
 #[cfg(test)]
 mod pool_spend_tests;
+#[cfg(test)]
+mod rb3_node_remediation_tests;
 #[cfg(test)]
 mod reward_binding_tests;
 #[cfg(test)]
@@ -988,5 +1001,7 @@ mod sync_snapshot_tests;
 mod tally_tests;
 #[cfg(test)]
 mod vote_tests;
+#[cfg(test)]
+mod wave_d2a_hardening_tests;
 #[cfg(test)]
 mod work_credit_tests;

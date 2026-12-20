@@ -49,7 +49,7 @@ $ConsoleSha = Get-RepoHead "xcr-console"
 
 $Revs = [ordered]@{
     "https://github.com/xcr-org/xcr-protocol.git"      = $ProtoSha
-    "https://github.com/xcr-org/xcr-protocol.git"     = $ProtoSha
+    "https://github.com/xcr-org/xcr-immutable.git"     = $ProtoSha
     "https://github.com/xcr-org/xcr-core.git"          = $CoreSha
     "https://github.com/xcr-org/xcr-client-shared.git" = $SharedSha
     "https://github.com/xcr-org/xcr-ui.git"            = $SharedSha
@@ -88,9 +88,18 @@ foreach ($repo in $Repos) {
         foreach ($kv in $Revs.GetEnumerator()) {
             if (-not $kv.Value) { continue }
             $escapedUrl = [regex]::Escape($kv.Key)
-            $pattern = '(git\s*=\s*"' + $escapedUrl + '"\s*,\s*)(?:tag|rev)\s*=\s*"[^"]+"'
-            $replacement = '${1}rev = "' + $kv.Value + '"'
-            $text = [regex]::Replace($text, $pattern, $replacement)
+            $sha = $kv.Value
+            # Match every inline dependency table `{ ... git = "<url>" ... }` and either update an
+            # existing `rev`/`tag`/`branch` attribute or insert `, rev = "<sha>"` when absent.
+            $tablePattern = '\{[^{}\r\n]*git\s*=\s*"' + $escapedUrl + '"[^{}\r\n]*\}'
+            $text = [regex]::Replace($text, $tablePattern, {
+                param($match)
+                $table = $match.Value
+                if ($table -match '\b(?:rev|tag|branch)\s*=\s*"[^"]*"') {
+                    return [regex]::Replace($table, '\b(?:rev|tag|branch)\s*=\s*"[^"]*"', ('rev = "' + $sha + '"'))
+                }
+                return [regex]::Replace($table, '(git\s*=\s*"' + $escapedUrl + '")', ('${1}, rev = "' + $sha + '"'))
+            })
         }
         if ($text -ne $orig) {
             [System.IO.File]::WriteAllText($m.FullName, $text)

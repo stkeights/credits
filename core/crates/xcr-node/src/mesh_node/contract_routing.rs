@@ -35,68 +35,86 @@
 //! Which RPC requests are contract operations or queries, and running one against the ledger.
 //!
 //! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
-//! - `[CONSENSUS-FROZEN]`: Pure contract-request classification (`is_contract_request`,
-//!   `is_contract_query`, `is_contract_operation`) delegates to
-//!   `xcr_state_transition::epoch_ordering`; this module retains local executor dispatch.
+//! - `[CONSENSUS-FROZEN]`: Pure contract-request classification delegates to
+//!   `xcr_state_transition::epoch_ordering` (extended here for Stage-2 protocol RPCs `102..=119`
+//!   and shielded-pool exits/revivals `228`/`254`), while live execution routes 100% through
+//!   `xcr_ledger_executor::LedgerExecutor::execute_rpc_at_with_env`.
 
 use super::*;
-#[cfg(test)]
-pub(super) use xcr_state_transition::epoch_ordering::is_contract_operation;
-pub(super) use xcr_state_transition::epoch_ordering::{is_contract_query, is_contract_request};
 
-/// Runs a contract request with whichever handler takes it: vaults and legacy plans, the
-/// quantum-safe pool, or the general contracts. Returns the answer, whether anything changed,
-/// and the stealth outputs it announced.
+/// Returns `true` iff `req` is one of the 18 Stage-2 additive protocol RPCs (`tags 102..=119`)
+/// routed through [`xcr_ledger_executor::LedgerExecutor`] (`Item 13`).
+pub(super) const fn is_stage2_rpc(req: &NodeRpcRequest) -> bool {
+    matches!(
+        req,
+        NodeRpcRequest::SubmitConsensusTx { .. }
+            | NodeRpcRequest::PoolLiquidityWithCurve { .. }
+            | NodeRpcRequest::SwapStableSwap { .. }
+            | NodeRpcRequest::SubmitBatchAuctionCommit { .. }
+            | NodeRpcRequest::RevealBatchAuctionOrder { .. }
+            | NodeRpcRequest::ClearBatchAuction { .. }
+            | NodeRpcRequest::SubmitAtomicOpBundle { .. }
+            | NodeRpcRequest::UpsertAgentQuotaPolicy { .. }
+            | NodeRpcRequest::ExecuteAgentQuotaSpend { .. }
+            | NodeRpcRequest::ClaimDtnOfflineVoucher { .. }
+            | NodeRpcRequest::ClaimHtlcBtcSpv { .. }
+            | NodeRpcRequest::RegisterMultisigEscapePolicy { .. }
+            | NodeRpcRequest::RotateMultisigWithEscape { .. }
+            | NodeRpcRequest::ClaimCrossShardReceipt { .. }
+            | NodeRpcRequest::RegisterExtensionRollup { .. }
+            | NodeRpcRequest::SubmitExtensionBatchWithDa { .. }
+            | NodeRpcRequest::GetFeeMarket4D { .. }
+            | NodeRpcRequest::ReviveArchivedAccount { .. }
+    )
+}
+
+/// Returns `true` iff `req` is a read-only contract or Stage-2 query (never queued into a seal).
+pub(super) fn is_contract_query(req: &NodeRpcRequest) -> bool {
+    matches!(req, NodeRpcRequest::GetFeeMarket4D { .. })
+        || xcr_state_transition::epoch_ordering::is_contract_query(req)
+}
+
+/// Returns `true` iff `req` is a Layer-1 contract, shielded-pool exit/revival (`228`, `254`),
+/// holder-consent (`219`, `220`), or Stage-2 protocol (`102..=119`) request (`C-C06`, `Item 13`).
+pub(super) fn is_contract_request(req: &NodeRpcRequest) -> bool {
+    is_stage2_rpc(req)
+        || matches!(
+            req,
+            NodeRpcRequest::SubmitEraMigrationRevival { .. }
+                | NodeRpcRequest::SubmitEmergencyPoolExit { .. }
+        )
+        || xcr_state_transition::epoch_ordering::is_contract_request(req)
+}
+
+/// Returns `true` iff `req` is a mutating contract or Stage-2 operation that MUST flow through
+/// sealed consensus ordering (`C-C06`, `Item 13`).
+pub(super) fn is_contract_operation(req: &NodeRpcRequest) -> bool {
+    is_contract_request(req) && !is_contract_query(req)
+}
+
+/// Decodes `encoded` as a mutating contract or Stage-2 (`102..=117`, `119`) operation, returning
+/// `None` for read-only queries or non-contract RPCs (`Item 13`).
+pub(super) fn decode_contract_op_with_stage2(encoded: &[u8]) -> Option<NodeRpcRequest> {
+    NodeRpcRequest::decode(encoded).filter(is_contract_operation)
+}
+
+/// Runs a contract, shielded-pool (`228`, `254`), holder-consent (`219`, `220`), or Stage-2
+/// (`102..=119`) request strictly through the unified Deep-Module
+/// [`xcr_ledger_executor::LedgerExecutor::execute_rpc_at_with_env`] (`Item 13`, `C-C06`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_contract_request(
-    chain: &ChainDomain,
+    executor: &xcr_ledger_executor::LedgerExecutor,
+    commit_reveal_pool: Option<&mut xcr_consensus::CommitRevealOrderPool>,
     req: &NodeRpcRequest,
     ledger: &mut PersistentLedger,
     stealth_announcements: &mut BTreeMap<Address, StealthAnnouncement>,
     data_dir: Option<&Path>,
     unsettled_fee_bits: &mut i128,
-    swap_offers: &mut BTreeMap<Hash32, (u64, Vec<u8>)>,
     active_epoch: EpochId,
     rules_now: &ProtocolRules,
-    network: NetworkProfile,
     reserved_stealth: Option<&mut BTreeMap<Address, Amount>>,
     now_unix: u64,
 ) -> io::Result<crate::pq_pool::PoolRpcOutcome> {
-    if let Some(outcome) = crate::account_ops::execute_account_rpc(
-        chain,
-        req,
-        ledger,
-        stealth_announcements,
-        unsettled_fee_bits,
-        rules_now,
-        network,
-        reserved_stealth,
-        now_unix,
-    )? {
-        return Ok(outcome);
-    }
-    if let Some(outcome) = crate::vault::execute_vault_rpc(
-        chain,
-        req,
-        ledger,
-        unsettled_fee_bits,
-        active_epoch,
-        now_unix,
-        rules_now,
-    )? {
-        return Ok(outcome);
-    }
-    if let Some(outcome) = crate::inheritance::execute_legacy_rpc(
-        chain,
-        req,
-        ledger,
-        unsettled_fee_bits,
-        active_epoch,
-        now_unix,
-        rules_now,
-    )? {
-        return Ok(outcome);
-    }
     // Where pool spends are confirmed by committee vote, a pool transaction that spends notes
     // runs only where a seal lists it as one (`docs/CONSENSUS_PONC.md` §4.3.1), never as a
     // contract operation, which could spend a nullifier the committee certified for another.
@@ -117,25 +135,25 @@ pub(super) fn run_contract_request(
             Vec::new(),
         ));
     }
-    if let Some(outcome) = crate::pq_pool::execute_pq_pool_rpc_full(
-        chain,
-        req,
-        ledger,
-        stealth_announcements,
+    let mut env = xcr_ledger_executor::RpcExecutionEnv {
+        unsettled_fee_bits,
+        stealth_announcements: Some(stealth_announcements),
         data_dir,
-        unsettled_fee_bits,
-        rules_now,
-    )? {
-        return Ok(outcome);
-    }
-    let (resp, mutated) = crate::contracts::execute_contract_rpc_at(
-        chain,
-        req,
+        reserved_stealth,
+        commit_reveal_pool,
+        certified_source_shard_roots: None,
+    };
+    let outcome = executor.execute_rpc_at_with_env(
         ledger,
-        swap_offers,
-        unsettled_fee_bits,
-        rules_now,
+        req,
+        active_epoch,
         now_unix,
+        rules_now,
+        &mut env,
     )?;
-    Ok((resp, mutated, Vec::new()))
+    Ok((
+        outcome.response,
+        outcome.mutated,
+        outcome.new_stealth_announcements,
+    ))
 }

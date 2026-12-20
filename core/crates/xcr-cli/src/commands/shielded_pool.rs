@@ -38,13 +38,12 @@ use std::collections::BTreeMap;
 use std::fs;
 
 use xcr_cli::pq_wallet::{
-    EmergencyPoolExitRequest, EraMigrationRevivalRequest, PoolScanOptions, cli_pool_audit,
-    cli_pool_keys, cli_pool_received, cli_pool_scan_with_options, cli_pool_send, cli_pool_shield,
-    cli_pool_unshield, consolidate_notes_batched, derive_omr_keys, emergency_exit_pool_note,
-    fetch_omr_digest, load_wallet_birthday_epoch, recover_omr_digest, revive_retired_era_note,
-    set_wallet_birthday_epoch, submit_omr_hint,
+    EmergencyPoolExitRequest, EraMigrationRevivalRequest, PoolScanOptions, WIRE_OMR_PARAMS,
+    cli_pool_audit, cli_pool_keys, cli_pool_received, cli_pool_scan_with_options, cli_pool_send,
+    cli_pool_shield, cli_pool_unshield, consolidate_notes_batched, derive_omr_keys,
+    emergency_exit_pool_note, fetch_omr_digest, load_wallet_birthday_epoch, recover_omr_digest,
+    revive_retired_era_note, set_wallet_birthday_epoch, submit_omr_detection_key,
 };
-use xcr_crypto::omr::OmrParams;
 use xcr_p2p::NodeRpcResponse;
 use xcr_primitives::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::{hex_decode, hex_decode_array, parse_payable_address};
@@ -130,10 +129,9 @@ pub(crate) fn cmd_pool_balance(opts: &CliOpts) {
     }
 }
 
-/// Why `pool-shield` can't work on `network` with this release, if it can't: no entry of the
-/// network's rule table opens shielded-pool deposits (Mainnet until the external audit of the
-/// pool's proof system). Said before anything is proven or sent. Once a release schedules the
-/// opening, the node answers for the epoch it is at.
+/// Why `pool-shield` can't work on `network` with this release, if it can't: returns
+/// `SHIELDED_DEPOSITS_CLOSED` only if no entry in `network`'s rule schedule opens shielded-pool
+/// deposits. On Mainnet, deposits ship open from Epoch 0 (`CLAIM-PRIV-04`).
 fn shield_refusal(network: xcr_consensus::NetworkProfile) -> Option<&'static str> {
     (!xcr_consensus::RuleSchedule::for_network(network).shielded_pool_deposits_scheduled())
         .then_some(xcr_consensus::SHIELDED_DEPOSITS_CLOSED)
@@ -164,8 +162,12 @@ pub(crate) fn cmd_pool_shield(opts: &CliOpts) {
             )
         }),
         _ => opts.call_rpc(|peer| {
-            xcr_cli::cli_resolve_account_address(&opts.recipient, peer)
-                .and_then(|to| cli_pool_unshield(&opts.wallet_path, to, amount, fee, peer))
+            xcr_cli::cli_resolve_account_address_for_wallet(
+                Some(opts.wallet_path.path()),
+                &opts.recipient,
+                peer,
+            )
+            .and_then(|to| cli_pool_unshield(&opts.wallet_path, to, amount, fee, peer))
         }),
     };
     match result {
@@ -411,6 +413,11 @@ pub(crate) fn parse_revival_request_text(
             .map(|s| s.as_bytes().to_vec())
             .unwrap_or_default(),
     };
+    let diversifier = match map.get("note_diversifier").map(String::as_str) {
+        Some(h) if !h.is_empty() => hex_decode_array::<16>(h)
+            .ok_or_else(|| String::from("`note_diversifier` must be 32 hex characters"))?,
+        _ => [0u8; 16],
+    };
     let old_note = Note {
         owner,
         value,
@@ -418,6 +425,7 @@ pub(crate) fn parse_revival_request_text(
         memo: note_memo,
         asset_id,
         script_root,
+        diversifier,
     };
 
     let retired_era_note_root = parse_rpo(
@@ -654,7 +662,21 @@ pub(crate) fn parse_emergency_exit_request_text(
         "transparent_rpo" | "transparent_rpo_sunset" | "2" => {
             let ak_rpo = parse_rpo(req_field(&map, "ak_rpo")?, "ak_rpo")?;
             let nkc_rpo = parse_rpo(req_field(&map, "nkc_rpo")?, "nkc_rpo")?;
+            let nk_rpo = match map.get("nk_rpo") {
+                Some(v) => parse_rpo(v, "nk_rpo")?,
+                None => parse_rpo(&"00".repeat(32), "nk_rpo")?,
+            };
             let r_rpo = parse_r3(req_field(&map, "r_rpo")?, "r_rpo")?;
+            let diversifier = match map.get("diversifier") {
+                Some(v) => xcr_sdk::hex_decode_array::<16>(v.trim())
+                    .ok_or_else(|| String::from("`diversifier` must be 32 hex chars"))?,
+                None => [0u8; 16],
+            };
+            let ask_auth_proof = match map.get("ask_auth_proof") {
+                Some(v) if !v.trim().is_empty() => xcr_sdk::hex_decode(v.trim())
+                    .ok_or_else(|| String::from("`ask_auth_proof` must be valid hex"))?,
+                _ => Vec::new(),
+            };
             let spend_nullifier_rpo = parse_rpo(
                 req_field(&map, "spend_nullifier_rpo")?,
                 "spend_nullifier_rpo",
@@ -668,9 +690,12 @@ pub(crate) fn parse_emergency_exit_request_text(
             EmergencyExitOpening::TransparentRpoSunsetOpening {
                 ak_rpo,
                 nkc_rpo,
+                nk_rpo,
                 r_rpo,
+                diversifier,
                 note_merkle_path,
                 spend_nullifier_rpo,
+                ask_auth_proof,
             }
         }
         other => {
@@ -679,6 +704,13 @@ pub(crate) fn parse_emergency_exit_request_text(
             ));
         }
     };
+    let frozen_rpo_era = match map.get("frozen_rpo_era") {
+        Some(v) => v
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| format!("invalid `frozen_rpo_era` `{v}`"))?,
+        None => 0,
+    };
 
     Ok(EmergencyPoolExitRequest {
         sunset: TurnstileSunsetCondition {
@@ -686,6 +718,7 @@ pub(crate) fn parse_emergency_exit_request_text(
             sunset_epoch,
             frozen_pool_balance,
             frozen_total_notes,
+            frozen_rpo_era,
             frozen_rpo_root,
             frozen_backup_root,
         },
@@ -746,27 +779,20 @@ pub(crate) fn cmd_emergency_exit_pool(opts: &CliOpts) {
 }
 
 /// `xcr-cli pool-omr-hint [--from-epoch N] [--max-matches N]`: derives this wallet's PVW +
-/// RNS-BFV Oblivious Message Retrieval clue key and submits a detector hint (`SubmitOmrHint`,
-/// `[S5-E2]`).
+/// RNS-BFV Oblivious Message Retrieval [`xcr_crypto::omr::DetectionKey`] under [`WIRE_OMR_PARAMS`]
+/// and submits it to a detector node (`SubmitOmrHint`, `[S5-E2]`, `C-C10`).
 pub(crate) fn cmd_pool_omr_hint(opts: &CliOpts) {
     let unlocked = opts
         .unlock_wallet()
         .unwrap_or_else(|e| fail(&format!("pool-omr-hint failed: {e}")));
-    let (_sk, clue_key, _dk) = derive_omr_keys(unlocked.network_seed(), OmrParams::PRODUCTION)
+    let (_sk, _clue_key, detection_key) = derive_omr_keys(unlocked.network_seed(), WIRE_OMR_PARAMS)
         .unwrap_or_else(|e| fail(&format!("pool-omr-hint keygen failed: {e}")));
-    let clue_bytes = clue_key.to_bytes();
     let from_epoch = opts.from_epoch.or(opts.birthday_epoch).unwrap_or(0);
     let fee = opts
         .amount_override
         .unwrap_or_else(|| Amount::from_bits(MIN_BASE_FEE_BITS));
     match opts.call_rpc(|peer| {
-        submit_omr_hint(
-            peer,
-            clue_bytes.clone(),
-            from_epoch,
-            opts.omr_max_matches,
-            fee,
-        )
+        submit_omr_detection_key(peer, &detection_key, from_epoch, opts.omr_max_matches, fee)
     }) {
         Ok(sub) => {
             println!("OMR Hint Accepted : {}", sub.accepted);
@@ -779,8 +805,9 @@ pub(crate) fn cmd_pool_omr_hint(opts: &CliOpts) {
 }
 
 /// `xcr-cli pool-omr-digest --contract-id <64-hex-hint-id> [--from-epoch N] [--to-epoch N]`:
-/// fetches a server-compressed oblivious message digest (`FetchOmrDigest`, `[S5-E2]`) and
-/// decrypts matching note indices locally with this wallet's OMR secret key.
+/// fetches a server-compressed RNS-BFV `b"XOMR"` oblivious message digest (`FetchOmrDigest`,
+/// `[S5-E2]`, `C-C10`) and decrypts matching note indices locally with this wallet's OMR secret
+/// key derived under [`WIRE_OMR_PARAMS`].
 pub(crate) fn cmd_pool_omr_digest(opts: &CliOpts) {
     let hint_hex = opts.contract_id_hex.trim();
     let Some(bytes) = hex_decode_array::<32>(hint_hex) else {
@@ -803,7 +830,7 @@ pub(crate) fn cmd_pool_omr_digest(opts: &CliOpts) {
         let unlocked = opts
             .unlock_wallet()
             .unwrap_or_else(|e| fail(&format!("pool-omr-digest failed unlocking wallet: {e}")));
-        let (sk, _, _) = derive_omr_keys(unlocked.network_seed(), OmrParams::PRODUCTION)
+        let (sk, _, _) = derive_omr_keys(unlocked.network_seed(), WIRE_OMR_PARAMS)
             .unwrap_or_else(|e| fail(&format!("pool-omr-digest keygen failed: {e}")));
         match recover_omr_digest(&sk, &fetched.digest_bytes) {
             Ok(msgs) => {
@@ -847,6 +874,7 @@ mod tests {
              note_owner={zero32}\n\
              note_value=500000\n\
              note_r={zero24}\n\
+             note_diversifier={div_hex}\n\
              retired_era_note_root={zero32}\n\
              note_merkle_path={zero32},{zero32}\n\
              retired_nullifier_root={zero32}\n\
@@ -854,16 +882,24 @@ mod tests {
              gap_next=3:4\n\
              gap_position=9\n\
              gap_siblings={zero32}\n\
-             memo=cold-storage\n"
+             memo=cold-storage\n",
+            div_hex = "a5".repeat(16),
         );
         let rev = parse_revival_request_text(&rev_txt, None, None, "", "").unwrap();
         assert_eq!(rev.retired_global_position, 7);
         assert_eq!(rev.active_era, 1);
         assert_eq!(rev.old_note.value, 500_000);
+        assert_eq!(rev.old_note.diversifier, [0xa5; 16]);
         assert_eq!(rev.note_merkle_path.len(), 2);
         assert_eq!(rev.gap_witness.low, (1, 2));
         assert_eq!(rev.gap_witness.next, (3, 4));
         assert_eq!(rev.memo, b"cold-storage");
+
+        // Malformed note_diversifier and malformed numeric fields fail closed.
+        let bad_div = rev_txt.replace(&"a5".repeat(16), "abcd");
+        assert!(parse_revival_request_text(&bad_div, None, None, "", "").is_err());
+        let bad_val = rev_txt.replace("note_value=500000", "note_value=500k");
+        assert!(parse_revival_request_text(&bad_val, None, None, "", "").is_err());
 
         let recip_hex = "11".repeat(32);
         let exit_txt = format!(
@@ -892,5 +928,41 @@ mod tests {
                 ..
             } if backup_merkle_path.len() == 2
         ));
+    }
+
+    #[test]
+    fn wire_omr_detection_key_fits_wire_cap_and_recovers_xomr_digest() {
+        let (sk, clue_key, detection_key) = derive_omr_keys(&[0x61; 32], WIRE_OMR_PARAMS).unwrap();
+        let (_, decoy_clue_key, _) = derive_omr_keys(&[0x62; 32], WIRE_OMR_PARAMS).unwrap();
+        let dk_bytes = detection_key.to_bytes();
+        assert!(dk_bytes.starts_with(b"XOMR"));
+        assert!(dk_bytes.len() <= xcr_p2p::rpc::MAX_OMR_CLUE_KEY_BYTES);
+
+        let decoy = xcr_crypto::omr::build_item_from_seed(
+            &decoy_clue_key,
+            0,
+            b"other-wallet".to_vec(),
+            [0x22; 32],
+        )
+        .expect("build decoy OMR item");
+        let mine = xcr_crypto::omr::build_item_from_seed(
+            &clue_key,
+            1,
+            b"cli-omr-hit!".to_vec(),
+            [0x11; 32],
+        )
+        .expect("build matching OMR item");
+        let digest =
+            xcr_crypto::omr::detect_and_compress(&detection_key, &[decoy, mine], 4, [0x33; 32])
+                .expect("RNS-BFV OMR detect_and_compress");
+        let digest_bytes = digest.to_bytes();
+        assert!(digest_bytes.starts_with(b"XOMR"));
+        let recovered = recover_omr_digest(&sk, &digest_bytes).expect("recover matching note");
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].index, 1);
+        assert_eq!(recovered[0].payload, b"cli-omr-hit!");
+
+        // Forged non-XOMR bytes fail closed.
+        assert!(recover_omr_digest(&sk, b"NOT_XOMR_BYTES").is_err());
     }
 }

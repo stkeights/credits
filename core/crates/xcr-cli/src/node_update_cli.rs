@@ -51,115 +51,11 @@ use xcr_sdk::{
     NODE_RELEASE_CHUNK_BYTES, NodeBinaryArtifact, NodeReleaseManifest, PlatformTarget,
 };
 use xcr_secrets::read_owner_only_file_capped;
+#[cfg(unix)]
+use xcr_secrets::{unix_o_nofollow, unix_o_nonblock};
 
 const SEED_RPC_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_NODE_IDENTITY_FILE_BYTES: usize = 4_096;
-
-#[cfg(unix)]
-const fn unix_o_nofollow() -> Option<i32> {
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        Some(0x0100)
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(
-            target_arch = "arm",
-            target_arch = "aarch64",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        )
-    ))]
-    {
-        Some(0x8000)
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        not(any(
-            target_arch = "arm",
-            target_arch = "aarch64",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        ))
-    ))]
-    {
-        Some(0x20000)
-    }
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-        target_os = "linux",
-        target_os = "android"
-    )))]
-    {
-        None
-    }
-}
-
-#[cfg(unix)]
-const fn unix_o_nonblock() -> Option<i32> {
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        Some(0x0004)
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(target_arch = "mips", target_arch = "mips64")
-    ))]
-    {
-        Some(0x0080)
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(target_arch = "sparc", target_arch = "sparc64")
-    ))]
-    {
-        Some(0x4000)
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_arch = "sparc",
-            target_arch = "sparc64"
-        ))
-    ))]
-    {
-        Some(0x0800)
-    }
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-        target_os = "linux",
-        target_os = "android"
-    )))]
-    {
-        None
-    }
-}
 
 #[cfg(unix)]
 fn open_regular_nofollow(path: &Path) -> io::Result<File> {
@@ -795,9 +691,9 @@ pub fn cli_node_release_seed(
     ))
 }
 
-/// The node identity file a node keeps in its data folder: `XCRNKEY1` and a 32-byte seed.
+/// The node identity file a node keeps in its data folder: canonical 40-byte `XCRNKEY1`
+/// record decoded by [`xcr_crypto::operator_keys::decode_node_key_bytes`].
 const NODE_IDENTITY_FILE: &str = "node_identity.bin";
-const NODE_KEY_MAGIC: &[u8; 8] = b"XCRNKEY1";
 
 /// Signs a build signal for the release at `manifest_path` with the key this node's shares are
 /// authored with: the validator key of the node whose data folder is `node_data_dir`. The
@@ -856,18 +752,16 @@ pub fn cli_node_release_signal(
     }
     let key_path = node_data_dir.join(NODE_IDENTITY_FILE);
     let mut raw = read_owner_only_file_capped(&key_path, MAX_NODE_IDENTITY_FILE_BYTES)?;
-    if raw.len() != 40 || &raw[..8] != NODE_KEY_MAGIC {
-        xcr_sdk::wipe_vec(&mut raw);
+    let decoded_seed = xcr_crypto::operator_keys::decode_node_key_bytes(&raw);
+    xcr_sdk::wipe_vec(&mut raw);
+    let Some(seed) = decoded_seed else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("{} is not a node identity file", key_path.display()),
         ));
-    }
-    let mut seed = [0u8; 32];
-    seed.copy_from_slice(&raw[8..40]);
-    xcr_sdk::wipe_vec(&mut raw);
-    let identity = xcr_crypto::PeerIdentity::from_seed(seed);
-    xcr_sdk::wipe_bytes(&mut seed);
+    };
+    let identity = xcr_crypto::PeerIdentity::from_seed(*seed.as_bytes());
+    drop(seed);
     let mut key = identity.validator_keypair_clone();
     let signal = xcr_sdk::ReleaseBuildSignal::sign(
         &mut key,
@@ -1040,11 +934,10 @@ mod tests {
 
         let node_dir = dir.join("node");
         xcr_secrets::create_owner_only_dir(&node_dir).unwrap();
-        let mut key_bytes = b"XCRNKEY1".to_vec();
-        key_bytes.extend_from_slice(&[0x22u8; 32]);
+        let key_bytes = xcr_crypto::operator_keys::encode_node_key_bytes(&[0x22u8; 32]);
         let key_path = node_dir.join(NODE_IDENTITY_FILE);
         // Plain fs::write leaves world-readable / inherited permissions -> MUST be refused!
-        fs::write(&key_path, &key_bytes).unwrap();
+        fs::write(&key_path, key_bytes).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

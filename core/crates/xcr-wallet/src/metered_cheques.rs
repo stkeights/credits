@@ -58,12 +58,16 @@ use xcr_primitives::{Address, Amount, Hash32};
 use xcr_sdk::hex::{hex_decode_array, hex_encode};
 use xcr_sdk::history::EncryptedActivityLog;
 use xcr_sdk::metered_cheques::{
-    MeterReading, MeteredCheque, meter_keypair, sign_metered_cancel, sign_metered_cash,
+    MeterReading, MeteredCheque, meter_keypair, metered_cancel_digest, metered_cash_digest,
 };
 
+use crate::handles::handle_pins_anchor_for_role;
+use crate::helpers::{active_account_for_role, active_account_for_seed};
 use crate::node_rpc::{DEFAULT_RPC_TIMEOUT, rpc_call};
-use crate::transfers::cli_resolve_account_address;
-use crate::wallet_file::{cli_sidecar_path, load_wallet_seed};
+use crate::transfers::cli_resolve_account_address_for_wallet;
+use crate::wallet_file::{
+    cli_sidecar_path, cli_sidecar_path_for_role, load_wallet_seed_with_role_zeroizing,
+};
 
 const KIND_WRITTEN: &str = "metered_check";
 const KIND_READING: &str = "meter_reading";
@@ -85,20 +89,60 @@ pub struct WrittenMeteredCheck {
     pub last_reading: Option<Amount>,
 }
 
+fn issue_metered_cheque_with_keypair(
+    drawer: Address,
+    kp: &mut xcr_crypto::Keypair,
+    payee: Address,
+    max_amount: Amount,
+    expiry_unix: u64,
+    meter_pubkey: xcr_crypto::PublicKey,
+    salt: [u8; 16],
+) -> io::Result<MeteredCheque> {
+    if max_amount.is_zero() {
+        return Err(invalid("metered cheque ceiling must be > 0"));
+    }
+    if meter_pubkey.to_address() == payee {
+        return Err(invalid("meter key cannot be the payee"));
+    }
+    let drawer_pubkey = kp.public_key();
+    let check_id = MeteredCheque::compute_id(
+        &crate::cli_chain(),
+        &drawer,
+        &drawer_pubkey,
+        &payee,
+        max_amount,
+        expiry_unix,
+        &meter_pubkey,
+        &salt,
+    );
+    let drawer_sig = xcr_sdk::sign_self_contained(kp, check_id.as_bytes());
+    Ok(MeteredCheque {
+        check_id,
+        drawer,
+        drawer_pubkey,
+        payee,
+        max_amount,
+        expiry_unix,
+        meter_pubkey,
+        salt,
+        drawer_sig,
+    })
+}
+
 impl WrittenMeteredCheck {
     /// Signs the cheque again from what the book holds. The id it gets is compared with the
     /// one stored, so a damaged entry is refused and never signed for.
     pub fn rebuild(&self, seed: &[u8; 32]) -> io::Result<MeteredCheque> {
-        let check = MeteredCheque::issue(
-            &crate::cli_chain(),
-            seed,
+        let (drawer, mut kp) = active_account_for_seed(seed);
+        let check = issue_metered_cheque_with_keypair(
+            drawer,
+            &mut kp,
             self.payee,
             self.max_amount,
             self.expiry_unix,
             meter_keypair(&self.meter_secret).public_key(),
             self.salt,
-        )
-        .map_err(|e| invalid(e.to_string()))?;
+        )?;
         if check.check_id != self.check_id {
             return Err(invalid(
                 "this wallet's record of that metered cheque is damaged",
@@ -210,25 +254,27 @@ pub fn cli_metered_check_issue(
     expiry_unix: u64,
     node_addr: SocketAddr,
 ) -> io::Result<(Hash32, String)> {
-    let seed = load_wallet_seed(wallet_path)?;
-    let payee = cli_resolve_account_address(payee_str, node_addr)?;
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let pin_anchor = handle_pins_anchor_for_role(wallet_path.path(), role);
+    let payee =
+        cli_resolve_account_address_for_wallet(Some(pin_anchor.as_path()), payee_str, node_addr)?;
     crate::recipient_shield::gate(
-        &seed,
+        seed.as_bytes(),
         &crate::recipient_shield::ShieldTo::both(payee_str, payee),
         max_amount,
     )?;
     let meter_secret = os_random_32();
     let salt = os_random_16();
-    let check = MeteredCheque::issue(
-        &crate::cli_chain(),
-        &seed,
+    let (drawer, mut kp) = active_account_for_role(wallet_path.path(), seed.as_bytes(), role);
+    let check = issue_metered_cheque_with_keypair(
+        drawer,
+        &mut kp,
         payee,
         max_amount,
         expiry_unix,
         meter_keypair(&meter_secret).public_key(),
         salt,
-    )
-    .map_err(|e| invalid(e.to_string()))?;
+    )?;
     let reference = format!(
         "{}:{}:{}:{}:{}",
         check.check_id.to_hex(),
@@ -237,9 +283,11 @@ pub fn cli_metered_check_issue(
         hex_encode(&salt),
         hex_encode(&meter_secret),
     );
+    let meters_path =
+        cli_sidecar_path_for_role(wallet_path.path(), seed.as_bytes(), role, "meters");
     append(
-        &meter_book_path(wallet_path),
-        &seed,
+        &meters_path,
+        seed.as_bytes(),
         KIND_WRITTEN,
         max_amount,
         reference,
@@ -249,11 +297,11 @@ pub fn cli_metered_check_issue(
 
 /// The cheque `reference` names in this wallet's meter book, signed again in full.
 fn written_check(
-    wallet_path: &Path,
+    meters_path: &Path,
     seed: &[u8; 32],
     reference: &str,
 ) -> io::Result<(WrittenMeteredCheck, MeteredCheque)> {
-    let book = MeterBook::load(&meter_book_path(wallet_path), seed);
+    let book = MeterBook::load(meters_path, seed);
     let written = book.find(reference).cloned().ok_or_else(|| {
         invalid(
             "this wallet did not write that metered cheque (give its xcrmeter1_ text or its id \
@@ -272,8 +320,10 @@ pub fn cli_metered_check_reading(
     check_reference: &str,
     total: Amount,
 ) -> io::Result<(MeterReading, Option<Amount>)> {
-    let seed = load_wallet_seed(wallet_path)?;
-    let (written, check) = written_check(wallet_path, &seed, check_reference)?;
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let meters_path =
+        cli_sidecar_path_for_role(wallet_path.path(), seed.as_bytes(), role, "meters");
+    let (written, check) = written_check(&meters_path, seed.as_bytes(), check_reference)?;
     let reading = MeterReading::sign(
         &crate::cli_chain(),
         &written.meter_secret,
@@ -285,8 +335,8 @@ pub fn cli_metered_check_reading(
     // The total is on record before the reading leaves the wallet.
     if written.last_reading != Some(total) {
         append(
-            &meter_book_path(wallet_path),
-            &seed,
+            &meters_path,
+            seed.as_bytes(),
             KIND_READING,
             total,
             check.check_id.to_hex(),
@@ -304,15 +354,25 @@ pub fn cli_metered_check_cash(
     amount: Option<Amount>,
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let seed = load_wallet_seed(payee_wallet)?;
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(payee_wallet)?;
     let check = MeteredCheque::from_uri(&crate::cli_chain(), check_uri)
         .ok_or_else(|| invalid("that is not a valid xcrmeter1_ metered cheque"))?;
     let reading = MeterReading::from_uri(reading_uri)
         .ok_or_else(|| invalid("that is not a valid xcrreading1_ meter reading"))?;
     let amount = amount.unwrap_or(reading.cumulative_amount);
-    let (actor_pubkey, actor_sig) =
-        sign_metered_cash(&crate::cli_chain(), &seed, &check, &reading, amount)
-            .map_err(|e| invalid(e.to_string()))?;
+    if amount.is_zero() || amount > reading.cumulative_amount || amount > check.max_amount {
+        return Err(invalid(
+            "cash amount must be in 1..=min(reading, max_amount)",
+        ));
+    }
+    let chain = crate::cli_chain();
+    reading
+        .verify_for(&chain, &check)
+        .map_err(|e| invalid(e.to_string()))?;
+    let (_, mut kp) = active_account_for_role(payee_wallet.path(), seed.as_bytes(), role);
+    let actor_pubkey = kp.public_key();
+    let digest = metered_cash_digest(&chain, &check.check_id, reading.cumulative_amount, amount);
+    let actor_sig = xcr_sdk::sign_self_contained(&mut kp, digest.as_bytes());
     rpc_call(
         node_addr,
         &NodeRpcRequest::CashOrCancelMeteredCheck {
@@ -336,13 +396,17 @@ pub fn cli_metered_check_cancel(
     check_reference: &str,
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let seed = load_wallet_seed(drawer_wallet)?;
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(drawer_wallet)?;
+    let meters_path =
+        cli_sidecar_path_for_role(drawer_wallet.path(), seed.as_bytes(), role, "meters");
     let check = match MeteredCheque::from_uri(&crate::cli_chain(), check_reference) {
         Some(check) => check,
-        None => written_check(drawer_wallet, &seed, check_reference)?.1,
+        None => written_check(&meters_path, seed.as_bytes(), check_reference)?.1,
     };
-    let (actor_pubkey, actor_sig) =
-        sign_metered_cancel(&crate::cli_chain(), &seed, &check.check_id);
+    let (_, mut kp) = active_account_for_role(drawer_wallet.path(), seed.as_bytes(), role);
+    let actor_pubkey = kp.public_key();
+    let digest = metered_cancel_digest(&crate::cli_chain(), &check.check_id);
+    let actor_sig = xcr_sdk::sign_self_contained(&mut kp, digest.as_bytes());
     rpc_call(
         node_addr,
         &NodeRpcRequest::CashOrCancelMeteredCheck {

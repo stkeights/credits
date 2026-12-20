@@ -53,111 +53,21 @@ use std::sync::{Arc, Mutex};
 use xcr_crypto::{Sha3_256, sha3_256};
 use xcr_durable_fs::{open_unique_sibling_tmp, rename_durably};
 use xcr_primitives::{Amount, EpochId, Hash32};
+use xcr_state::disk_formats::{
+    DISK_SNAPSHOT_DIGEST_DOMAIN, DISK_SNAPSHOT_PAGE_INDEX_ENTRY_BYTES, DISK_SNAPSHOT_TRAILER_BYTES,
+    DiskFormatError, DiskSnapshotPageIndexEntry, DiskSnapshotTrailer, MAX_DISK_SNAPSHOT_PAGE_BYTES,
+};
 
-/// Magic footer identifying an immutable disk-backed paged snapshot (`XCRSNP01`).
-pub const DISK_SNAPSHOT_MAGIC: [u8; 8] = *b"XCRSNP01";
+pub use xcr_state::disk_formats::{DISK_SNAPSHOT_MAGIC, DiskSnapshotHeader};
 
 /// Default target snapshot page payload size (`48 KiB`, aligned with `MAX_SYNC_PAGE_BYTES`).
 pub const DEFAULT_SNAPSHOT_PAGE_BYTES: usize = 48 * 1024;
 
-/// Fixed byte size of one on-disk page index entry:
-/// `offset (8) + len (4) + sha3_256 (32) = 44 bytes`.
-const PAGE_INDEX_ENTRY_BYTES: usize = 8 + 4 + 32;
-
-/// Fixed byte size of the EOF snapshot trailer:
-/// `header_offset (8) + page_index_offset (8) + page_count (8) + snapshot_digest (32) + magic (8) = 64 bytes`.
-const SNAPSHOT_TRAILER_BYTES: usize = 8 * 3 + 32 + 8;
-
-/// Upper bound on encoded `DiskSnapshotHeader` metadata (`1 MiB`).
-const MAX_SNAPSHOT_HEADER_BYTES: u64 = 1024 * 1024;
-/// Upper bound on a single snapshot page payload (`16 MiB`).
-const MAX_SNAPSHOT_PAGE_BYTES: u32 = 16 * 1024 * 1024;
-
-/// Immutable metadata header committed inside an `XCRSNP01` checkpoint file.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DiskSnapshotHeader {
-    pub epoch: EpochId,
-    pub state_root: Hash32,
-    pub state_commitment_bytes: Vec<u8>,
-    pub circulating_supply: Amount,
-    pub total_burned: Amount,
-    pub item_count: u64,
-    pub page_count: u64,
-    pub total_payload_bytes: u64,
-    pub page_size_bytes: u32,
-    pub snapshot_digest: Hash32,
-}
-
-impl DiskSnapshotHeader {
-    fn encode_body(&self) -> io::Result<Vec<u8>> {
-        let comm_len = u32::try_from(self.state_commitment_bytes.len()).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "state_commitment_bytes exceeds u32",
-            )
-        })?;
-        let mut out = Vec::with_capacity(128 + self.state_commitment_bytes.len());
-        out.extend_from_slice(&self.epoch.0.to_le_bytes());
-        out.extend_from_slice(self.state_root.as_bytes());
-        out.extend_from_slice(&comm_len.to_le_bytes());
-        out.extend_from_slice(&self.state_commitment_bytes);
-        out.extend_from_slice(&self.circulating_supply.bits().to_le_bytes());
-        out.extend_from_slice(&self.total_burned.bits().to_le_bytes());
-        out.extend_from_slice(&self.item_count.to_le_bytes());
-        out.extend_from_slice(&self.page_count.to_le_bytes());
-        out.extend_from_slice(&self.total_payload_bytes.to_le_bytes());
-        out.extend_from_slice(&self.page_size_bytes.to_le_bytes());
-        Ok(out)
-    }
-
-    fn decode_body(bytes: &[u8], snapshot_digest: Hash32) -> io::Result<Self> {
-        let mut pos = 0usize;
-        let take = |pos: &mut usize, n: usize| -> io::Result<&[u8]> {
-            let end = pos
-                .checked_add(n)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "header overflow"))?;
-            let s = bytes
-                .get(*pos..end)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "truncated header"))?;
-            *pos = end;
-            Ok(s)
-        };
-        let epoch = EpochId(u64::from_le_bytes(take(&mut pos, 8)?.try_into().unwrap()));
-        let state_root = Hash32::from_bytes(take(&mut pos, 32)?.try_into().unwrap());
-        let comm_len = u32::from_le_bytes(take(&mut pos, 4)?.try_into().unwrap()) as usize;
-        if comm_len > 4096 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "state_commitment_bytes exceeds 4 KiB bound",
-            ));
-        }
-        let state_commitment_bytes = take(&mut pos, comm_len)?.to_vec();
-        let circulating_supply =
-            Amount::from_bits(u128::from_le_bytes(take(&mut pos, 16)?.try_into().unwrap()));
-        let total_burned =
-            Amount::from_bits(u128::from_le_bytes(take(&mut pos, 16)?.try_into().unwrap()));
-        let item_count = u64::from_le_bytes(take(&mut pos, 8)?.try_into().unwrap());
-        let page_count = u64::from_le_bytes(take(&mut pos, 8)?.try_into().unwrap());
-        let total_payload_bytes = u64::from_le_bytes(take(&mut pos, 8)?.try_into().unwrap());
-        let page_size_bytes = u32::from_le_bytes(take(&mut pos, 4)?.try_into().unwrap());
-        if pos != bytes.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "trailing bytes in snapshot header",
-            ));
-        }
-        Ok(Self {
-            epoch,
-            state_root,
-            state_commitment_bytes,
-            circulating_supply,
-            total_burned,
-            item_count,
-            page_count,
-            total_payload_bytes,
-            page_size_bytes,
-            snapshot_digest,
-        })
+#[inline]
+fn disk_format_err(err: DiskFormatError) -> io::Error {
+    match err {
+        DiskFormatError::InvalidInput(msg) => io::Error::new(io::ErrorKind::InvalidInput, msg),
+        DiskFormatError::InvalidData(msg) => io::Error::new(io::ErrorKind::InvalidData, msg),
     }
 }
 
@@ -205,7 +115,7 @@ impl StreamingSnapshotWriter {
         {
             fs::create_dir_all(parent)?;
         }
-        let page_size_bytes = page_size_bytes.clamp(1024, MAX_SNAPSHOT_PAGE_BYTES as usize);
+        let page_size_bytes = page_size_bytes.clamp(1024, MAX_DISK_SNAPSHOT_PAGE_BYTES as usize);
         let (data_file, data_tmp_path) = open_unique_sibling_tmp(&dest_path)?;
         let idx_base = {
             let mut s = dest_path.as_os_str().to_owned();
@@ -221,7 +131,7 @@ impl StreamingSnapshotWriter {
             }
         };
         let mut digest_hasher = Sha3_256::new();
-        digest_hasher.update(b"XCR.DISK_SNAPSHOT.V1");
+        digest_hasher.update(DISK_SNAPSHOT_DIGEST_DOMAIN);
         Ok(Self {
             dest_path,
             data_tmp_path,
@@ -250,7 +160,7 @@ impl StreamingSnapshotWriter {
         let framed_len = 4usize.checked_add(item_bytes.len()).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "snapshot item length overflow")
         })?;
-        if framed_len > MAX_SNAPSHOT_PAGE_BYTES as usize {
+        if framed_len > MAX_DISK_SNAPSHOT_PAGE_BYTES as usize {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "snapshot item exceeds maximum page bound",
@@ -279,7 +189,7 @@ impl StreamingSnapshotWriter {
         if !self.page_buf.is_empty() {
             self.flush_current_page()?;
         }
-        if page_bytes.len() > MAX_SNAPSHOT_PAGE_BYTES as usize {
+        if page_bytes.len() > MAX_DISK_SNAPSHOT_PAGE_BYTES as usize {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "raw snapshot page exceeds maximum bound",
@@ -311,15 +221,15 @@ impl StreamingSnapshotWriter {
         self.bytes_written = self.bytes_written.saturating_add(page.len() as u64);
         self.total_payload_bytes = self.total_payload_bytes.saturating_add(page.len() as u64);
 
-        let mut idx_entry = [0u8; PAGE_INDEX_ENTRY_BYTES];
-        idx_entry[0..8].copy_from_slice(&offset.to_le_bytes());
-        idx_entry[8..12].copy_from_slice(&len.to_le_bytes());
-        idx_entry[12..44].copy_from_slice(&page_hash);
+        let idx_entry = DiskSnapshotPageIndexEntry {
+            offset,
+            len,
+            sha3_256: page_hash,
+        }
+        .encode();
         self.index_writer.write_all(&idx_entry)?;
 
-        self.digest_hasher.update(&offset.to_le_bytes());
-        self.digest_hasher.update(&len.to_le_bytes());
-        self.digest_hasher.update(&page_hash);
+        self.digest_hasher.update(&idx_entry);
         self.page_count = self.page_count.saturating_add(1);
         Ok(())
     }
@@ -358,20 +268,22 @@ impl StreamingSnapshotWriter {
             page_size_bytes: self.page_size_bytes as u32,
             snapshot_digest: Hash32::ZERO,
         };
-        let header_bytes = header_placeholder.encode_body()?;
+        let header_bytes = header_placeholder.encode_body().map_err(disk_format_err)?;
         self.digest_hasher.update(&header_bytes);
         let snapshot_digest = Hash32::from_bytes(self.digest_hasher.clone().finalize());
 
         self.data_writer.write_all(&header_bytes)?;
         self.bytes_written = self.bytes_written.saturating_add(header_bytes.len() as u64);
 
-        // Write fixed 64-byte trailer.
-        self.data_writer.write_all(&header_offset.to_le_bytes())?;
-        self.data_writer
-            .write_all(&page_index_offset.to_le_bytes())?;
-        self.data_writer.write_all(&self.page_count.to_le_bytes())?;
-        self.data_writer.write_all(snapshot_digest.as_bytes())?;
-        self.data_writer.write_all(&DISK_SNAPSHOT_MAGIC)?;
+        // Write fixed 64-byte trailer via canonical `xcr_state::disk_formats::DiskSnapshotTrailer`.
+        let trailer_bytes = DiskSnapshotTrailer {
+            header_offset,
+            page_index_offset,
+            page_count: self.page_count,
+            snapshot_digest,
+        }
+        .encode();
+        self.data_writer.write_all(&trailer_bytes)?;
         self.data_writer.flush()?;
 
         // Close handles before rename/cleanup (required on Windows).
@@ -424,58 +336,33 @@ impl DiskSnapshotHandle {
         let path = path.as_ref().to_path_buf();
         let mut file = File::open(&path)?;
         let file_bytes = file.metadata()?.len();
-        if file_bytes < SNAPSHOT_TRAILER_BYTES as u64 {
+        if file_bytes < DISK_SNAPSHOT_TRAILER_BYTES as u64 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "snapshot file shorter than XCRSNP01 trailer",
             ));
         }
 
-        let trailer_start = file_bytes - SNAPSHOT_TRAILER_BYTES as u64;
+        let trailer_start = file_bytes - DISK_SNAPSHOT_TRAILER_BYTES as u64;
         file.seek(SeekFrom::Start(trailer_start))?;
-        let mut tbuf = [0u8; SNAPSHOT_TRAILER_BYTES];
+        let mut tbuf = [0u8; DISK_SNAPSHOT_TRAILER_BYTES];
         file.read_exact(&mut tbuf)?;
 
-        if tbuf[56..64] != DISK_SNAPSHOT_MAGIC {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid XCRSNP01 snapshot magic",
-            ));
-        }
-        let header_offset = u64::from_le_bytes(tbuf[0..8].try_into().unwrap());
-        let page_index_offset = u64::from_le_bytes(tbuf[8..16].try_into().unwrap());
-        let page_count = u64::from_le_bytes(tbuf[16..24].try_into().unwrap());
-        let snapshot_digest = Hash32::from_bytes(tbuf[24..56].try_into().unwrap());
-
-        let expected_index_bytes = page_count
-            .checked_mul(PAGE_INDEX_ENTRY_BYTES as u64)
+        let trailer = DiskSnapshotTrailer::decode(&tbuf, file_bytes).map_err(disk_format_err)?;
+        let expected_index_bytes = trailer
+            .page_count
+            .checked_mul(DISK_SNAPSHOT_PAGE_INDEX_ENTRY_BYTES as u64)
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "page index size overflow")
             })?;
-        let expected_header_offset = page_index_offset
-            .checked_add(expected_index_bytes)
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "page index offset overflow")
-            })?;
-        if expected_header_offset != header_offset || header_offset > trailer_start {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "XCRSNP01 section offsets are inconsistent",
-            ));
-        }
 
-        let header_len = trailer_start - header_offset;
-        if header_len > MAX_SNAPSHOT_HEADER_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "XCRSNP01 header exceeds maximum bound",
-            ));
-        }
+        let header_len = trailer_start - trailer.header_offset;
         let mut header_bytes = vec![0u8; header_len as usize];
-        file.seek(SeekFrom::Start(header_offset))?;
+        file.seek(SeekFrom::Start(trailer.header_offset))?;
         file.read_exact(&mut header_bytes)?;
-        let header = DiskSnapshotHeader::decode_body(&header_bytes, snapshot_digest)?;
-        if header.page_count != page_count {
+        let header = DiskSnapshotHeader::decode_body(&header_bytes, trailer.snapshot_digest)
+            .map_err(disk_format_err)?;
+        if header.page_count != trailer.page_count {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "XCRSNP01 header page_count does not match trailer",
@@ -484,8 +371,8 @@ impl DiskSnapshotHandle {
 
         // Verify the snapshot digest over the page index + header in streaming 64 KiB chunks (`O(1)` RAM).
         let mut hasher = Sha3_256::new();
-        hasher.update(b"XCR.DISK_SNAPSHOT.V1");
-        file.seek(SeekFrom::Start(page_index_offset))?;
+        hasher.update(DISK_SNAPSHOT_DIGEST_DOMAIN);
+        file.seek(SeekFrom::Start(trailer.page_index_offset))?;
         let mut remaining = expected_index_bytes;
         let mut reader = BufReader::with_capacity(64 * 1024, &mut file);
         let mut buf = [0u8; 64 * 1024];
@@ -497,7 +384,7 @@ impl DiskSnapshotHandle {
         }
         drop(reader);
         hasher.update(&header_bytes);
-        if Hash32::from_bytes(hasher.finalize()) != snapshot_digest {
+        if Hash32::from_bytes(hasher.finalize()) != trailer.snapshot_digest {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "XCRSNP01 snapshot index/header digest mismatch",
@@ -509,7 +396,7 @@ impl DiskSnapshotHandle {
                 path,
                 file: Mutex::new(file),
                 file_bytes,
-                page_index_offset,
+                page_index_offset: trailer.page_index_offset,
                 header,
             }),
         })
@@ -550,36 +437,42 @@ impl DiskSnapshotHandle {
         let idx_pos = self
             .inner
             .page_index_offset
-            .checked_add(page_index.saturating_mul(PAGE_INDEX_ENTRY_BYTES as u64))
+            .checked_add(page_index.saturating_mul(DISK_SNAPSHOT_PAGE_INDEX_ENTRY_BYTES as u64))
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "page index seek overflow")
             })?;
-        let mut idx_entry = [0u8; PAGE_INDEX_ENTRY_BYTES];
-        let mut page = {
+        let mut idx_entry_raw = [0u8; DISK_SNAPSHOT_PAGE_INDEX_ENTRY_BYTES];
+        let (entry, mut page) = {
             let mut f = self
                 .inner
                 .file
                 .lock()
                 .map_err(|_| io::Error::other("DiskSnapshotHandle lock poisoned"))?;
             f.seek(SeekFrom::Start(idx_pos))?;
-            f.read_exact(&mut idx_entry)?;
-            let offset = u64::from_le_bytes(idx_entry[0..8].try_into().unwrap());
-            let len = u32::from_le_bytes(idx_entry[8..12].try_into().unwrap());
-            if len > MAX_SNAPSHOT_PAGE_BYTES
-                || offset.saturating_add(u64::from(len)) > self.inner.page_index_offset
-            {
+            f.read_exact(&mut idx_entry_raw)?;
+            let entry =
+                DiskSnapshotPageIndexEntry::decode(&idx_entry_raw).map_err(disk_format_err)?;
+            let page_end = entry
+                .offset
+                .checked_add(u64::from(entry.len))
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "XCRSNP01 page entry offset overflow",
+                    )
+                })?;
+            if page_end > self.inner.page_index_offset {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "XCRSNP01 page entry points outside data section",
                 ));
             }
-            let mut buf = vec![0u8; len as usize];
-            f.seek(SeekFrom::Start(offset))?;
+            let mut buf = vec![0u8; entry.len as usize];
+            f.seek(SeekFrom::Start(entry.offset))?;
             f.read_exact(&mut buf)?;
-            buf
+            (entry, buf)
         };
-        let expected_hash: [u8; 32] = idx_entry[12..44].try_into().unwrap();
-        if sha3_256(&page) != expected_hash {
+        if sha3_256(&page) != entry.sha3_256 {
             page.clear();
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -609,7 +502,9 @@ impl DiskSnapshotHandle {
             let len_slice = page_bytes
                 .get(pos..len_end)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "truncated item len"))?;
-            let item_len = u32::from_le_bytes(len_slice.try_into().unwrap()) as usize;
+            let item_len =
+                u32::from_le_bytes([len_slice[0], len_slice[1], len_slice[2], len_slice[3]])
+                    as usize;
             pos = len_end;
             let item_end = pos
                 .checked_add(item_len)

@@ -159,7 +159,7 @@ fn quantum_safe_pool_on_a_real_daemon() {
         let alice_start = account_balance(&alice, node);
         let bob_start = account_balance(&bob, node);
 
-        // Alice shields 10 credits (the 500-bit fee comes out of it).
+        // Alice shields 10 credits (weight-scaled pool fee >= MIN_BASE_FEE_BITS comes out of it).
         let msg = accepted(cli_pool_shield(&alice, credits(10), fee, node).unwrap());
         assert!(msg.contains("shielded"), "{msg}");
         assert_eq!(
@@ -167,8 +167,15 @@ fn quantum_safe_pool_on_a_real_daemon() {
             alice_start - credits(10).bits()
         );
         let alice_view = cli_pool_scan(&alice, node).unwrap();
-        assert_eq!(alice_view.unspent_value(), credits(10).bits() - FEE);
-        assert_eq!(alice_view.pool_balance.bits(), credits(10).bits() - FEE);
+        let shield_fee = credits(10).bits() - alice_view.unspent_value();
+        assert!(
+            shield_fee >= FEE,
+            "weight-scaled shield fee ({shield_fee}) must be >= MIN_BASE_FEE_BITS ({FEE})"
+        );
+        assert_eq!(
+            alice_view.pool_balance.bits(),
+            credits(10).bits() - shield_fee
+        );
 
         // Alice pays Bob 4 credits privately.
         let (bob_address, _, _) = cli_pool_keys(&bob).unwrap();
@@ -191,24 +198,30 @@ fn quantum_safe_pool_on_a_real_daemon() {
             "{status:?}"
         );
         assert_eq!(paid, Some(credits(4).bits()));
-        assert_eq!(
-            cli_pool_received(&alice, tx_id, node).unwrap().1,
-            Some(credits(6).bits() - 2 * FEE)
+        let alice_change = cli_pool_received(&alice, tx_id, node)
+            .unwrap()
+            .1
+            .expect("Alice receives change output");
+        let send_fee = (credits(10).bits() - shield_fee - credits(4).bits()) - alice_change;
+        assert!(
+            send_fee >= FEE,
+            "weight-scaled send fee ({send_fee}) must be >= MIN_BASE_FEE_BITS ({FEE})"
         );
         wait_receipt_settled(sent, node).unwrap();
         let bob_view = cli_pool_scan(&bob, node).unwrap();
         assert_eq!(bob_view.unspent_value(), credits(4).bits());
         assert_eq!(bob_view.notes[0].0.memo, b"rent");
         let alice_after = cli_pool_scan(&alice, node).unwrap();
-        assert_eq!(alice_after.unspent_value(), credits(6).bits() - 2 * FEE);
+        assert_eq!(alice_after.unspent_value(), alice_change);
 
-        // Spending the same note again, from Alice's stale view, is refused.
+        // Spending the same note again, from Alice's stale view, is refused as a double spend
+        // (supplying the weight-scaled fee so it clears the fee gate and hits the nullifier check).
         let replay = build_spend_tx(
             &alice,
             &alice_view,
             Some((&bob_address, credits(1), b"")),
             None,
-            fee,
+            Amount::from_bits(send_fee.saturating_mul(2)),
         )
         .unwrap();
         match cli_pool_submit(&replay, node).unwrap() {
@@ -231,8 +244,12 @@ fn quantum_safe_pool_on_a_real_daemon() {
         );
         assert_eq!(account_balance(&bob, node), bob_start + credits(3).bits());
         let bob_view = cli_pool_scan(&bob, node).unwrap();
-        bob_left = credits(1).bits() - FEE;
-        assert_eq!(bob_view.unspent_value(), bob_left);
+        bob_left = bob_view.unspent_value();
+        let unshield_fee = credits(1).bits() - bob_left;
+        assert!(
+            unshield_fee >= FEE,
+            "weight-scaled unshield fee ({unshield_fee}) must be >= MIN_BASE_FEE_BITS ({FEE})"
+        );
 
         // Turnstile: the pool holds exactly the unspent notes.
         assert_eq!(
@@ -245,12 +262,12 @@ fn quantum_safe_pool_on_a_real_daemon() {
         let (_, alice_ivk, alice_fvk) = cli_pool_keys(&alice).unwrap();
         assert_eq!(
             cli_pool_audit(&alice_fvk, node).unwrap().unspent_value(),
-            credits(6).bits() - 2 * FEE
+            alice_change
         );
         let incoming = cli_pool_audit(&alice_ivk, node).unwrap();
         assert_eq!(
             incoming.received_value(),
-            (credits(10).bits() - FEE) + (credits(6).bits() - 2 * FEE)
+            (credits(10).bits() - shield_fee) + alice_change
         );
         assert!(incoming.notes.iter().all(|(_, _, spent)| spent.is_none()));
 
@@ -272,9 +289,11 @@ fn quantum_safe_pool_on_a_real_daemon() {
             )
             .unwrap(),
         );
-        assert_eq!(
-            cli_pool_scan(&bob, node).unwrap().unspent_value(),
-            bob_left - small.bits() - FEE
+        let bob_after_restart_send = cli_pool_scan(&bob, node).unwrap().unspent_value();
+        let post_restart_fee = bob_left - small.bits() - bob_after_restart_send;
+        assert!(
+            post_restart_fee >= FEE,
+            "weight-scaled post-restart fee ({post_restart_fee}) must be >= MIN_BASE_FEE_BITS ({FEE})"
         );
         cli_shutdown_daemon(node).unwrap();
         d.wait_clean_exit();

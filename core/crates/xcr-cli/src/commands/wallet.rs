@@ -38,14 +38,17 @@ use std::path::{Path, PathBuf};
 use std::process;
 
 use xcr_cli::{
-    cli_combine_shamir_backup, cli_decrypt_wallet_file, cli_encrypt_wallet_file,
-    cli_export_watch_descriptor, cli_import_watch_descriptor, cli_init_wallet,
-    cli_recover_from_century_backup, cli_recover_from_words, cli_split_shamir_backup,
-    cli_watch_audit_report, cli_watch_export_tax_csv,
+    CompletedWalletPairingKind, cli_approve_device_pairing, cli_approve_device_pairing_full_seed,
+    cli_combine_shamir_backup, cli_complete_device_pairing_into_wallet, cli_decrypt_wallet_file,
+    cli_encrypt_wallet_file, cli_export_watch_descriptor, cli_import_watch_descriptor,
+    cli_init_wallet, cli_recover_from_century_backup, cli_recover_from_words,
+    cli_send_compact_fast_payment_for_binding, cli_split_shamir_backup, cli_watch_audit_report,
+    cli_watch_export_tax_csv, prove_address_for_active_account,
 };
 use xcr_crypto::domain_hash;
-use xcr_p2p::NodeRpcResponse;
-use xcr_sdk::ZeroizingSeed;
+use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
+use xcr_primitives::{Amount, MIN_BASE_FEE_BITS};
+use xcr_sdk::{DevicePairingReceiver, ZeroizingSeed};
 
 use crate::passphrase_input::{PassphraseInput, ZeroizingString};
 use crate::session;
@@ -147,14 +150,22 @@ pub(crate) fn cmd_encrypt_wallet(opts: &CliOpts) {
         .unwrap_or_else(|e| fail(&format!("encrypt-wallet failed: {e}")));
     let encrypted = xcr_sdk::is_encrypted_wallet_bytes(&raw);
     xcr_sdk::wipe_vec(&mut raw);
-    // An unencrypted wallet's "own" passphrase is the one it is about to get.
-    let new_pass = match (encrypted, wallet_path.new_file_passphrase()) {
-        (false, Some(given)) => xcr_sdk::ZeroizingPassphrase::from(given),
-        _ => passphrases
-            .new_passphrase(&wallet_path.display().to_string())
-            .unwrap_or_else(|e| fail(&format!("encrypt-wallet failed: {e}"))),
+    // An unencrypted wallet's "own" passphrase is the one it is about to get; pass a
+    // passphrase-less source handle when opening the plaintext `XCRSEED1` file so the
+    // plaintext-downgrade guard is satisfied while sealing the new `XCRENC06` file.
+    let (source_wallet, new_pass) = match (encrypted, wallet_path.new_file_passphrase()) {
+        (false, Some(given)) => (
+            xcr_cli::WalletFile::new(wallet_path.path().to_path_buf()),
+            xcr_sdk::ZeroizingPassphrase::from(given),
+        ),
+        _ => (
+            wallet_path.clone(),
+            passphrases
+                .new_passphrase(&wallet_path.display().to_string())
+                .unwrap_or_else(|e| fail(&format!("encrypt-wallet failed: {e}"))),
+        ),
     };
-    match cli_encrypt_wallet_file(&wallet_path, new_pass.as_str()) {
+    match cli_encrypt_wallet_file(&source_wallet, new_pass.as_str()) {
         Ok(()) => println!(
             "Encrypted wallet {} (two-slot XCRENC06, Argon2id 64 MiB).",
             wallet_path.display()
@@ -224,15 +235,18 @@ pub(crate) fn cmd_move_wallet(opts: &CliOpts) {
     // sealed with a new passphrase when the old wallet has one (asked for, or the second
     // `--password-stdin` line), with the given one under `--password-stdin` otherwise, and
     // left unencrypted when no passphrase is involved at all.
-    let new_wallet = if new_path.exists() {
-        opts.passphrases.other_wallet(new_path.clone())
-    } else if wallet_path.is_file()
+    let old_encrypted = wallet_path.is_file()
         && xcr_cli::duress_pin::read_wallet_file(wallet_path.path()).is_ok_and(|mut raw| {
             let enc = xcr_sdk::is_encrypted_wallet_bytes(&raw);
             xcr_sdk::wipe_vec(&mut raw);
             enc
-        })
-    {
+        });
+    let (source_wallet, new_wallet) = if new_path.exists() {
+        (
+            wallet_path.clone(),
+            opts.passphrases.other_wallet(new_path.clone()),
+        )
+    } else if old_encrypted {
         // Open the old wallet first (cached in session), so its passphrase is asked first.
         let _ = opts
             .unlock_wallet()
@@ -241,14 +255,23 @@ pub(crate) fn cmd_move_wallet(opts: &CliOpts) {
             .passphrases
             .new_passphrase(&new_path.display().to_string())
             .unwrap_or_else(|e| fail(&format!("move-wallet failed: {e}")));
-        xcr_cli::WalletFile::with_passphrase(new_path.clone(), pass)
+        (
+            wallet_path.clone(),
+            xcr_cli::WalletFile::with_passphrase(new_path.clone(), pass),
+        )
     } else if let Some(given) = wallet_path.new_file_passphrase() {
         // `--password-stdin` with an unencrypted old wallet: its line seals the new one.
-        xcr_cli::WalletFile::with_passphrase(new_path.clone(), given.into())
+        (
+            xcr_cli::WalletFile::new(wallet_path.path().to_path_buf()),
+            xcr_cli::WalletFile::with_passphrase(new_path.clone(), given.into()),
+        )
     } else {
-        xcr_cli::WalletFile::new(new_path.clone())
+        (
+            wallet_path.clone(),
+            xcr_cli::WalletFile::new(new_path.clone()),
+        )
     };
-    match opts.call_rpc(|peer| xcr_cli::cli_move_wallet(wallet_path, &new_wallet, peer)) {
+    match opts.call_rpc(|peer| xcr_cli::cli_move_wallet(&source_wallet, &new_wallet, peer)) {
         Ok(report) => {
             println!("New wallet : {}", new_path.display());
             println!("Address    : {}", report.new_address.short_hex());
@@ -281,19 +304,32 @@ pub(crate) fn cmd_prove_address(opts: &CliOpts) {
     let unlocked = opts
         .unlock_wallet()
         .unwrap_or_else(|e| fail(&format!("prove-address failed: {e}")));
-    let proof = xcr_sdk::prove_account_ownership(
-        &xcr_wallet::cli_chain(),
+    let (canonical_addr, mut kp, binding) = xcr_cli::key_change::active_account_for_wallet(
+        (!unlocked.role().is_decoy()).then_some(opts.wallet_path.path()),
         unlocked.network_seed(),
+    );
+    let key_addr = kp.address();
+    let (address, effective_challenge, proof) = prove_address_for_active_account(
+        &xcr_wallet::cli_chain(),
+        canonical_addr,
+        &mut kp,
         &opts.challenge_arg,
     )
     .unwrap_or_else(|e| fail(&format!("prove-address failed: {e}")));
-    let address = xcr_sdk::account_keypair(unlocked.network_seed()).address();
     println!(
         "Address  : {} ({})",
         address.short_hex(),
         xcr_sdk::hex_encode(address.as_bytes())
     );
-    println!("Challenge: {}", clean_term(opts.challenge_arg.trim()));
+    if let Some(ref b) = binding {
+        println!(
+            "ActiveKey: {} ({}, gen {})",
+            key_addr.short_hex(),
+            session::scheme_display_name(b.active_scheme),
+            b.generation
+        );
+    }
+    println!("Challenge: {}", clean_term(&effective_challenge));
     match &opts.out_path {
         Some(p) => match std::fs::write(p, format!("{proof}\n")) {
             Ok(()) => println!(
@@ -409,6 +445,41 @@ pub(crate) fn cmd_century_recover(opts: &CliOpts) {
     }
 }
 
+/// Resolves `(account_address, public_key, binding)` for `account-id` strictly inside
+/// `SidecarScope::for_role` (`RB2-H03`): a duress decoy PIN NEVER reads or discloses the primary
+/// wallet's `.accountbinding` sidecar.
+pub(crate) fn resolve_account_id_for_role(
+    wallet_path: &Path,
+    net_seed: &[u8; 32],
+    role: xcr_sdk::SlotRole,
+    network: xcr_consensus::NetworkProfile,
+) -> (
+    xcr_primitives::Address,
+    xcr_crypto::PublicKey,
+    Option<xcr_sdk::RotatedAccountBinding>,
+) {
+    let scope = xcr_cli::SidecarScope::for_role(wallet_path, net_seed, role);
+    let binding_path =
+        scope.resolve_path(wallet_path, network, xcr_cli::SidecarKind::AccountBinding);
+    let binding = xcr_secrets::read_owner_only_file(&binding_path)
+        .ok()
+        .and_then(|raw| xcr_crypto::custody_codecs::sidecars::decode_account_binding(&raw))
+        .map(|rec| xcr_sdk::RotatedAccountBinding {
+            account_address: rec.account_address,
+            active_scheme: rec.active_scheme,
+            generation: rec.generation,
+        });
+    let scheme = binding
+        .as_ref()
+        .map_or(xcr_sdk::ACCOUNT_SCHEME, |b| b.active_scheme);
+    let kp = xcr_sdk::account_keypair_for_scheme(net_seed, scheme)
+        .unwrap_or_else(|| xcr_sdk::account_keypair(net_seed));
+    let addr = binding
+        .as_ref()
+        .map_or_else(|| kp.address(), |b| b.account_address);
+    (addr, kp.public_key(), binding)
+}
+
 /// `xcr-cli account-id`.
 pub(crate) fn cmd_account_id(opts: &CliOpts) {
     if !opts.wallet_path.exists() {
@@ -422,16 +493,12 @@ pub(crate) fn cmd_account_id(opts: &CliOpts) {
     let unlocked = opts
         .unlock_wallet()
         .unwrap_or_else(|e| fail(&format!("pocket-id failed: {e}")));
-    let binding = xcr_cli::key_change::load_any_rotated_account_binding(opts.wallet_path.path());
-    let scheme = binding
-        .as_ref()
-        .map_or(xcr_sdk::ACCOUNT_SCHEME, |b| b.active_scheme);
-    let kp = xcr_sdk::account_keypair_for_scheme(unlocked.network_seed(), scheme)
-        .unwrap_or_else(|| xcr_sdk::account_keypair(unlocked.network_seed()));
-    let addr = binding
-        .as_ref()
-        .map_or_else(|| kp.address(), |b| b.account_address);
-    let pk = kp.public_key();
+    let (addr, pk, binding) = resolve_account_id_for_role(
+        opts.wallet_path.path(),
+        unlocked.network_seed(),
+        unlocked.role(),
+        xcr_cli::cli_network(),
+    );
     let pk_hex66 = format!("{:02x}{}", pk.scheme as u8, pk.merkle_root);
     println!("Pocket Address : {}", xcr_primitives::Hash32(addr.0));
     println!("Short Pocket   : {}", addr.short_hex());
@@ -550,6 +617,7 @@ fn run_watch_cli(cmd: &str, tail: &[String]) -> Result<(), String> {
     match cmd {
         "export-watch-key" => {
             let wallet = input.wallet(wallet_path).map_err(|e| e.to_string())?;
+            session::enforce_mainnet_current_seed(&wallet)?;
             let hint = handle_hint
                 .as_deref()
                 .or_else(|| positionals.first().map(String::as_str));
@@ -770,5 +838,534 @@ pub(crate) fn cmd_watch_tax_export(opts: &CliOpts) {
             csv_path.display()
         ),
         Err(e) => fail(&format!("watch-tax-export failed: {e}")),
+    }
+}
+
+/// Opens an untrusted or external wallet file (`node.wallet`, `miner.wallet`, or imported
+/// keystore) through [`xcr_wallet::WalletVault::open_untrusted_file`], validating untrusted
+/// `XCRENC05`/`XCRENC06` KDF cost and slot bounds strictly BEFORE prompting for a passphrase.
+pub(crate) fn open_untrusted_wallet_for_cli(
+    wallet_path: &Path,
+    passphrases: &PassphraseInput,
+    network: xcr_consensus::NetworkProfile,
+) -> std::io::Result<xcr_cli::WalletSession> {
+    let raw_bytes = crate::passphrase_input::ZeroizingBytes::from_vec(
+        xcr_secrets::read_owner_only_file(wallet_path)?,
+    );
+    let passphrase = if xcr_sdk::is_encrypted_wallet_bytes(raw_bytes.as_slice()) {
+        // Validate untrusted XCRENC05/XCRENC06 KDF work factor & slot ceiling BEFORE prompting.
+        if raw_bytes.as_slice().len() >= 8
+            && (&raw_bytes.as_slice()[..8]
+                == xcr_crypto::keystore_codec::PAIRED_ARGON2_WALLET_MAGIC.as_slice()
+                || &raw_bytes.as_slice()[..8]
+                    == xcr_crypto::keystore_codec::ONE_SLOT_WALLET_MAGIC.as_slice())
+        {
+            xcr_secrets::parse_untrusted_keystore_header(raw_bytes.as_slice()).map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("untrusted keystore header rejected ({e:?})"),
+                )
+            })?;
+        }
+        Some(passphrases.next(&format!("Passphrase for {}: ", wallet_path.display()))?)
+    } else {
+        None
+    };
+    drop(raw_bytes);
+    xcr_cli::WalletVault::open_untrusted_file(
+        wallet_path,
+        passphrase.as_ref().map(|p| p.as_str()),
+        network,
+    )
+}
+
+/// `xcr-cli sweep-node-wallet --data-dir <node-dir> --wallet <destination-wallet> [--memo TEXT]`
+/// (`IFR-02`): reads a node/miner wallet file (`node.wallet` or `miner.wallet`) from `--data-dir`
+/// with owner-only permissions via [`xcr_cli::WalletVault::open_untrusted_file`] and sweeps its
+/// entire spendable balance to `--wallet`'s stealth receiving address.
+pub(crate) fn cmd_sweep_node_wallet(opts: &CliOpts) {
+    let Some(ref data_dir) = opts.node_data_dir else {
+        fail("sweep-node-wallet requires `--data-dir <NODE_DATA_DIR>`");
+    };
+    let node_wallet_path = if data_dir.is_file() {
+        data_dir.clone()
+    } else if data_dir.join("node.wallet").is_file() {
+        data_dir.join("node.wallet")
+    } else if data_dir.join("miner.wallet").is_file() {
+        data_dir.join("miner.wallet")
+    } else {
+        fail(&format!(
+            "sweep-node-wallet: neither `node.wallet` nor `miner.wallet` found in {}",
+            data_dir.display()
+        ));
+    };
+
+    let dest_unlocked = opts.unlock_wallet().unwrap_or_else(|e| {
+        fail(&format!(
+            "sweep-node-wallet failed opening destination wallet: {e}"
+        ))
+    });
+    let dest_account = dest_unlocked.account_address(opts.wallet_path.path());
+    let dest_stealth_uri = xcr_sdk::stealth_keypair(dest_unlocked.network_seed())
+        .meta_address()
+        .to_uri();
+
+    let node_session =
+        open_untrusted_wallet_for_cli(&node_wallet_path, &opts.passphrases, xcr_cli::cli_network())
+            .unwrap_or_else(|e| {
+                fail(&format!(
+                    "sweep-node-wallet failed opening node wallet {}: {e}",
+                    node_wallet_path.display()
+                ))
+            });
+    let node_net_seed = ZeroizingSeed::new(*node_session.network_seed());
+    let node_active = node_session.active_account();
+    let node_addr_acct = node_active.address;
+    let node_binding = node_active.binding;
+    if node_addr_acct == dest_account {
+        fail(
+            "sweep-node-wallet refused: source node wallet and destination --wallet have the same account address",
+        );
+    }
+
+    let (peer, bal_resp) = opts
+        .call_with_failover(|peer| {
+            xcr_p2p::rpc_call(
+                peer,
+                &NodeRpcRequest::GetAccount {
+                    address: node_addr_acct,
+                },
+                std::time::Duration::from_secs(8),
+            )
+        })
+        .unwrap_or_else(|e| fail(&format!("sweep-node-wallet balance query failed: {e}")));
+    let balance = match bal_resp {
+        NodeRpcResponse::AccountInfo {
+            found: true,
+            balance,
+            ..
+        } => balance,
+        NodeRpcResponse::AccountInfo { found: false, .. } => {
+            println!(
+                "Node wallet {} ({node_addr_acct}) has no registered on-chain balance.",
+                node_wallet_path.display()
+            );
+            return;
+        }
+        other => fail(&format!(
+            "sweep-node-wallet unexpected reply: {}",
+            clean_term(&format!("{other:?}"))
+        )),
+    };
+
+    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    let Some(sweep_amount) = balance.checked_sub(fee) else {
+        println!(
+            "Node wallet {} balance ({}) does not exceed network fee ({}); nothing to sweep.",
+            node_wallet_path.display(),
+            balance.format_symbolic(),
+            fee.format_symbolic()
+        );
+        return;
+    };
+    if sweep_amount.is_zero() {
+        println!("Node wallet has 0 sweepable balance after fee.");
+        return;
+    }
+
+    let memo = if opts.memo.trim().is_empty() {
+        "node-wallet-sweep"
+    } else {
+        opts.memo.as_str()
+    };
+    match cli_send_compact_fast_payment_for_binding(
+        node_net_seed.as_bytes(),
+        node_session.primary_wallet_path(),
+        &node_binding,
+        dest_stealth_uri.as_bytes(),
+        sweep_amount,
+        fee,
+        memo,
+        peer,
+    ) {
+        Ok(NodeRpcResponse::FastPayReceipt {
+            accepted: true,
+            tx_id,
+            finality_latency_ms,
+            new_state_root,
+            message,
+            ..
+        }) => {
+            println!("Node Wallet Swept : true ({})", clean_term(&message));
+            println!("From Node Pocket  : {node_addr_acct}");
+            println!(
+                "To Wallet         : {} ({dest_account})",
+                opts.wallet_path.display()
+            );
+            println!("Swept Amount      : {}", sweep_amount.format_symbolic());
+            println!("Tx ID             : {tx_id} ({finality_latency_ms} ms)");
+            println!("WAL State Root    : {new_state_root}");
+            println!(
+                "Run `xcr-cli claim-stealth --wallet {}` to collect the swept stealth output.",
+                opts.wallet_path.display()
+            );
+        }
+        Ok(NodeRpcResponse::FastPayReceipt {
+            accepted: false,
+            message,
+            ..
+        }) => fail(&format!(
+            "sweep-node-wallet refused: {}",
+            clean_term(&message)
+        )),
+        Ok(other) => fail(&format!(
+            "sweep-node-wallet unexpected reply: {}",
+            clean_term(&format!("{other:?}"))
+        )),
+        Err(e) => fail(&format!("sweep-node-wallet failed: {e}")),
+    }
+}
+
+/// `xcr-cli verify-backup [--wallet <file>] [--password-stdin]` (`IFR-04`):
+/// verifies a 24-word paper backup or `RS(44,36)` Century Backup plate/URI strictly in memory
+/// (never via CLI argv and never writing to disk), confirming it matches `--wallet` when present.
+pub(crate) fn cmd_verify_backup(opts: &CliOpts) {
+    let raw = opts
+        .passphrases
+        .recovery_words(
+            "Enter 24 recovery words or RS(44,36) century backup (never written to disk): ",
+        )
+        .unwrap_or_else(|e| fail(&format!("verify-backup failed: {e}")));
+    let trimmed = raw.as_str().trim();
+    let (format_label, recovered_master) = if let Ok(mut seed) =
+        xcr_sdk::decode_mnemonic_24(trimmed)
+    {
+        let zs = ZeroizingSeed::new(seed);
+        xcr_sdk::wipe_bytes(&mut seed);
+        ("24-word checksummed recovery phrase", zs)
+    } else if let Ok(zs) = xcr_sdk::recover_century_backup(trimmed) {
+        ("RS(44,36) Century Backup plate/URI", zs)
+    } else {
+        fail(
+            "verify-backup failed: input is neither a valid 24-word recovery phrase nor a valid RS(44,36) Century Backup",
+        );
+    };
+
+    let recovered_net = xcr_sdk::wallet_keys::network_seed_zeroizing(
+        recovered_master.as_bytes(),
+        xcr_cli::cli_network(),
+    );
+    let recovered_addr = xcr_sdk::account_keypair(recovered_net.as_bytes()).address();
+    let recovered_stealth = xcr_sdk::stealth_keypair(recovered_net.as_bytes())
+        .meta_address()
+        .short_code();
+
+    println!("Backup Format      : {format_label}");
+    println!("Backup Checksum    : VALID");
+    println!(
+        "Derived Address    : {recovered_addr} ({})",
+        recovered_addr.short_hex()
+    );
+    println!("Stealth Short Code : {recovered_stealth}");
+
+    if opts.wallet_path.exists() {
+        let unlocked = opts
+            .unlock_wallet()
+            .unwrap_or_else(|e| fail(&format!("verify-backup failed opening wallet: {e}")));
+        let expected_addr = xcr_sdk::account_keypair(unlocked.network_seed()).address();
+        if recovered_addr == expected_addr {
+            println!(
+                "Wallet Match       : MATCH ({} matches this backup)",
+                opts.wallet_path.display()
+            );
+        } else {
+            fail(&format!(
+                "verify-backup MISMATCH: backup derives {} but {} derives {}",
+                recovered_addr.short_hex(),
+                opts.wallet_path.display(),
+                expected_addr.short_hex()
+            ));
+        }
+    } else {
+        println!(
+            "Wallet Match       : skipped ({} not present; backup syntax and checksum verified)",
+            opts.wallet_path.display()
+        );
+    }
+}
+
+/// `xcr-cli pair-approve --pair-request <xcrpair2:...> --words <6-words> [--handle @name.xcr]
+/// [--full-seed] [--out <file>]` (`C-29a` mutually-authenticated V2 device pairing):
+/// approves a new device's `xcrpair2:` request with a revocable scoped companion grant by default
+/// (or full root master-seed migration ONLY when `--full-seed` is explicitly passed).
+pub(crate) fn cmd_pair_approve(opts: &CliOpts) {
+    let request_uri = opts.pair_request.trim();
+    if request_uri.is_empty() {
+        fail("pair-approve requires `--pair-request <xcrpair2:...>`");
+    }
+    let words = opts.words_sas.trim();
+    if words.is_empty() {
+        fail("pair-approve requires `--sas-words \"<6 verification words shown on new device>\"`");
+    }
+    let handle_hint = (!opts.handle_arg.trim().is_empty()).then_some(opts.handle_arg.as_str());
+    let res = if opts.full_seed {
+        cli_approve_device_pairing_full_seed(&opts.wallet_path, request_uri, words, handle_hint)
+    } else {
+        cli_approve_device_pairing(&opts.wallet_path, request_uri, words, handle_hint)
+    };
+    match res {
+        Ok(approved) => {
+            println!(
+                "Pairing Mode        : {}",
+                if opts.full_seed {
+                    "FULL ROOT MASTER-SEED MIGRATION (--full-seed)"
+                } else {
+                    "Scoped revocable companion grant (25 XCR / 30d default; root seed NOT exposed)"
+                }
+            );
+            println!("Confirmation 6-Word : {}", approved.confirmation_words);
+            println!(
+                "  (Show these 6 words on this device so the new device verifies mutual SAS!)"
+            );
+            if let Some(ref out) = opts.out_path {
+                xcr_secrets::write_owner_only_file(out, approved.bundle_uri.as_bytes())
+                    .unwrap_or_else(|e| {
+                        fail(&format!("pair-approve writing {}: {e}", out.display()))
+                    });
+                println!("Paired Bundle Saved : {}", out.display());
+            } else {
+                println!("Paired Bundle URI   : {}", approved.bundle_uri);
+            }
+        }
+        Err(e) => fail(&format!("pair-approve failed: {e}")),
+    }
+}
+
+/// `xcr-cli pair-receive --wallet <new-wallet-path> [--sender-address <64-hex>]` (`C-29a` V2):
+/// starts a fresh single-use `ML-KEM-768` pairing session on the new device, prints `xcrpair2:`
+/// and its 6 request words, then reads the `xcrpaired2:` bundle and 6 confirmation words from
+/// stdin to verify mutual SAS + sender PQ signature and save the paired wallet.
+pub(crate) fn cmd_pair_receive(opts: &CliOpts) {
+    let receiver = DevicePairingReceiver::new();
+    println!("Pairing Request URI : {}", receiver.request_uri());
+    println!("Request 6-Word SAS  : {}", receiver.verification_words());
+    println!(
+        "On your existing device, run:\n  xcr-cli pair-approve --pair-request <URI> --sas-words \"{}\"",
+        receiver.verification_words()
+    );
+
+    let bundle_uri = if !opts.pair_bundle.trim().is_empty() {
+        opts.pair_bundle.as_str().trim().to_owned()
+    } else {
+        opts.passphrases
+            .recovery_words("Paste xcrpaired2:... bundle from approving device: ")
+            .unwrap_or_else(|e| fail(&format!("pair-receive failed reading bundle: {e}")))
+            .as_str()
+            .trim()
+            .to_owned()
+    };
+    let confirm_words = if !opts.words_sas.trim().is_empty() {
+        opts.words_sas.trim().to_owned()
+    } else {
+        opts.passphrases
+            .recovery_words("Enter 6 confirmation words shown on approving device: ")
+            .unwrap_or_else(|e| {
+                fail(&format!(
+                    "pair-receive failed reading confirmation words: {e}"
+                ))
+            })
+            .as_str()
+            .trim()
+            .to_owned()
+    };
+    let expected_sender = if opts.sender_address_hex.trim().is_empty() {
+        None
+    } else {
+        let bytes = xcr_sdk::hex_decode_array::<32>(opts.sender_address_hex.trim())
+            .unwrap_or_else(|| fail("pair-receive: `--sender-address` must be 64 hex characters"));
+        Some(xcr_primitives::Address::from_bytes(bytes))
+    };
+
+    match cli_complete_device_pairing_into_wallet(
+        receiver,
+        &bundle_uri,
+        &confirm_words,
+        expected_sender.as_ref(),
+        &opts.wallet_path,
+    ) {
+        Ok(done) => {
+            println!("Device Pairing      : VERIFIED (mutual 6-word SAS + PQ sender signature)");
+            println!("Saved Wallet        : {}", opts.wallet_path.display());
+            println!("Approving Sender    : {}", done.sender_address);
+            if let Some(ref h) = done.handle_hint {
+                println!("Handle Hint         : {}", clean_term(h));
+            }
+            match done.kind {
+                CompletedWalletPairingKind::FullMasterSeed => {
+                    println!("Authority           : Full root master seed imported");
+                }
+                CompletedWalletPairingKind::ScopedDeviceGrant { grant_uri } => {
+                    println!("Authority           : Scoped revocable companion device grant");
+                    println!("Grant URI           : {grant_uri}");
+                }
+            }
+        }
+        Err(e) => fail(&format!("pair-receive failed: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xcr_consensus::NetworkProfile;
+
+    #[test]
+    fn open_untrusted_wallet_opens_valid_files_and_rejects_kdf_dos_before_prompting() {
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_cli_untrusted_wallet_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        xcr_secrets::create_owner_only_dir(&dir).unwrap();
+
+        let seed = xcr_sdk::new_master_seed();
+        let plain_path = dir.join("plain.wallet");
+        let plain_bytes = xcr_crypto::operator_keys::encode_wallet_seed_bytes(&seed);
+        xcr_secrets::write_owner_only_file(&plain_path, &plain_bytes).unwrap();
+
+        let plain_session = open_untrusted_wallet_for_cli(
+            &plain_path,
+            &PassphraseInput::Terminal,
+            NetworkProfile::Mainnet,
+        )
+        .unwrap();
+        assert_eq!(plain_session.master_seed(), &seed);
+
+        let enc_path = dir.join("enc.wallet");
+        let sealed = xcr_sdk::seal_paired_wallet(&seed, "good-pass-2027").unwrap();
+        xcr_secrets::write_owner_only_file(&enc_path, &sealed).unwrap();
+        let enc_input = PassphraseInput::from_lines_for_test(&["good-pass-2027"]);
+        let enc_session =
+            open_untrusted_wallet_for_cli(&enc_path, &enc_input, NetworkProfile::Mainnet).unwrap();
+        assert_eq!(enc_session.master_seed(), &seed);
+
+        // Adversarial 2 GiB Argon2id memory bomb MUST be rejected before prompting or KDF!
+        let mut dos_bytes = sealed;
+        dos_bytes[8..12].copy_from_slice(&(2 * 1024 * 1024u32).to_le_bytes());
+        dos_bytes[12..16].copy_from_slice(&1u32.to_le_bytes());
+        let dos_path = dir.join("dos.wallet");
+        xcr_secrets::write_owner_only_file(&dos_path, &dos_bytes).unwrap();
+        let empty_input = PassphraseInput::from_lines_for_test(&[]);
+        let err = open_untrusted_wallet_for_cli(&dos_path, &empty_input, NetworkProfile::Mainnet)
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rb2_h03_and_m05_decoy_account_id_never_leaks_primary_binding_and_node_wallet_loads_slh_dsa_256s()
+     {
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_cli_rb2_h03_m05_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        xcr_secrets::create_owner_only_dir(&dir).unwrap();
+
+        let wallet_path = dir.join("owner.wallet");
+        let real_seed = xcr_sdk::new_master_seed();
+        let wf = xcr_cli::WalletFile::with_passphrase(
+            &wallet_path,
+            xcr_secrets::ZeroizingPassphrase::new("primary-pass-2027".to_owned()),
+        );
+        xcr_wallet::save_wallet_seed(&wf, &real_seed).unwrap();
+        let decoy_master = xcr_cli::duress_pin::set_duress_pin(
+            &wallet_path,
+            "primary-pass-2027",
+            "24681357",
+            None,
+        )
+        .unwrap();
+
+        let real_net =
+            xcr_sdk::wallet_keys::network_seed_zeroizing(&real_seed, NetworkProfile::Mainnet);
+        let decoy_net =
+            xcr_sdk::wallet_keys::network_seed_zeroizing(&decoy_master, NetworkProfile::Mainnet);
+        let real_genesis_addr = xcr_sdk::account_keypair(real_net.as_bytes()).address();
+        let decoy_addr = xcr_sdk::account_keypair(decoy_net.as_bytes()).address();
+        let decoy_pk = xcr_sdk::account_keypair(decoy_net.as_bytes()).public_key();
+
+        // Persist a rotated `SLH-DSA-256s` `.accountbinding` beside the primary wallet.
+        let binding = xcr_sdk::RotatedAccountBinding {
+            account_address: real_genesis_addr,
+            active_scheme: xcr_crypto::SignatureScheme::SlhDsa256s,
+            generation: 2,
+        };
+        let binding_bytes = xcr_crypto::custody_codecs::sidecars::encode_account_binding(
+            &xcr_crypto::custody_codecs::sidecars::AccountBindingRecord {
+                account_address: binding.account_address,
+                active_scheme: binding.active_scheme,
+                generation: binding.generation,
+            },
+        )
+        .unwrap();
+        xcr_secrets::write_owner_only_file(
+            &xcr_cli::SidecarKind::AccountBinding.path_for(&wallet_path, NetworkProfile::Mainnet),
+            &binding_bytes,
+        )
+        .unwrap();
+
+        // 1. `RB2-H03`: Decoy PIN MUST return ONLY decoy address/pubkey and `None` binding —
+        //    NEVER leaking primary rotated `.accountbinding`!
+        let (got_decoy_addr, got_decoy_pk, got_decoy_binding) = resolve_account_id_for_role(
+            &wallet_path,
+            decoy_net.as_bytes(),
+            xcr_sdk::SlotRole::Decoy,
+            NetworkProfile::Mainnet,
+        );
+        assert_eq!(got_decoy_addr, decoy_addr);
+        assert_eq!(got_decoy_pk, decoy_pk);
+        assert!(
+            got_decoy_binding.is_none(),
+            "RB2-H03: decoy account-id MUST NEVER disclose primary .accountbinding"
+        );
+        assert_ne!(got_decoy_addr, real_genesis_addr);
+
+        // 2. Primary PIN resolves canonical rotated `SLH-DSA-256s` binding cleanly!
+        let (got_real_addr, got_real_pk, got_real_binding) = resolve_account_id_for_role(
+            &wallet_path,
+            real_net.as_bytes(),
+            xcr_sdk::SlotRole::Guarded,
+            NetworkProfile::Mainnet,
+        );
+        assert_eq!(got_real_addr, real_genesis_addr);
+        assert_eq!(got_real_pk.scheme, xcr_crypto::SignatureScheme::SlhDsa256s);
+        assert_eq!(got_real_binding, Some(binding));
+
+        // 3. `RB2-M05`: `open_untrusted_wallet_for_cli` on a rotated `SLH-DSA-256s` node wallet
+        //    loads the rotated `SLH-DSA-256s` `ActiveAccount` (while decoy PIN stays isolated)!
+        let primary_input = PassphraseInput::from_lines_for_test(&["primary-pass-2027"]);
+        let node_sess =
+            open_untrusted_wallet_for_cli(&wallet_path, &primary_input, NetworkProfile::Mainnet)
+                .unwrap();
+        let active = node_sess.active_account();
+        assert_eq!(active.address, real_genesis_addr);
+        assert_eq!(active.scheme(), xcr_crypto::SignatureScheme::SlhDsa256s);
+
+        let decoy_input = PassphraseInput::from_lines_for_test(&["24681357"]);
+        let decoy_node_sess =
+            open_untrusted_wallet_for_cli(&wallet_path, &decoy_input, NetworkProfile::Mainnet)
+                .unwrap();
+        assert!(decoy_node_sess.is_decoy());
+        assert_eq!(decoy_node_sess.active_account().address, decoy_addr);
+        assert_eq!(
+            decoy_node_sess.active_account().scheme(),
+            xcr_crypto::SignatureScheme::HybridSchnorr25519MlDsa65
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

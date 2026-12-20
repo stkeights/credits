@@ -115,14 +115,34 @@ const EXCEPTIONS: &[(&str, &str, &str)] = &[
         "revival checks a never-rotated leaf; a rotated one is checked against its key record",
     ),
     (
-        "xcr-state/src/disk_formats.rs",
+        "xcr-state-transition/src/key_rotation.rs",
+        "if !new_pubkey.verify(id.as_bytes(), new_key_pop_sig) {",
+        "verifies proof-of-possession on the replacement key itself, not current-account authorization",
+    ),
+    (
+        "xcr-state-transition/src/restricted_keys.rs",
+        "let agent = policy.agent_key.to_address();",
+        "looks up or stores a delegated AgentQuotaPolicy under its delegated agent key hash",
+    ),
+    (
+        "xcr-state/src/ledger_state.rs",
+        "let agent = policy.agent_key.to_address();",
+        "stores a delegated AgentQuotaPolicy under its delegated agent key hash",
+    ),
+    (
+        "xcr-state/src/disk_formats/node_envelopes.rs",
         "let owner_addr = self.owner_pubkey.to_address();",
         "local pay_to.policy file signature is self-contained and verified against owner_pubkey on disk before ledger load",
     ),
     (
-        "xcr-state/src/disk_formats.rs",
+        "xcr-state/src/disk_formats/node_envelopes.rs",
         "xcr_contracts::handles::verify_handle_sig(",
         "verifies self-contained hybrid signature of local pay_to.policy against owner_pubkey",
+    ),
+    (
+        "xcr-state/src/undo.rs",
+        "let agent = policy.agent_key.to_address();",
+        "records undo entry for a delegated AgentQuotaPolicy stored under its delegated agent key hash",
     ),
     (
         "xcr-state/src/undo.rs",
@@ -137,11 +157,26 @@ const EXCEPTIONS: &[(&str, &str, &str)] = &[
     (
         "xcr-node/src/mesh_node/identity.rs",
         "let addr = pk.to_address();",
-        "looks up the account and key_records entry for a configured reward key so rotated spend keys are followed",
+        "looks up the canonical genesis account for a configured reward key so mining rewards credit the rotated account instead of an orphan",
+    ),
+    (
+        "xcr-node/src/mesh_node/identity.rs",
+        ".find(|h| h.owner == genesis_addr && h.owner_pubkey.to_address() == genesis_addr)",
+        "recovers a handle's canonical genesis reward pubkey whose to_address matches the genesis account address, never authorizing spends",
+    ),
+    (
+        "xcr-node/src/mesh_node/identity.rs",
+        "let direct = pk.to_address();",
+        "maps a mining reward pubkey to its canonical genesis account address, never authorizing spends",
+    ),
+    (
+        "xcr-node/src/mesh_node/identity.rs",
+        "if handle.owner_pubkey.to_address() == handle.owner {",
+        "keeps a handle's canonical genesis reward pubkey for mining payouts so rotated accounts receive rewards without creating orphans",
     ),
     (
         "xcr-node/src/mesh_node/share_gossip.rs",
-        "if self.wan_sync.peer.is_none() && author_pubkey.to_address() == share.author {",
+        "if self.peers.wan_sync.peer.is_none() && author_pubkey.to_address() == share.author",
         "a share's author is a node identity, not an account",
     ),
     (
@@ -163,11 +198,6 @@ const EXCEPTIONS: &[(&str, &str, &str)] = &[
         "xcr-node/src/mesh_node/seal_agreement/messages.rs",
         "|| !proposal.verify_signature(&chain, state.engine.committee())",
         "a seal proposal's committee signature, not an account's",
-    ),
-    (
-        "xcr-state-transition/src/session_keys.rs",
-        "|| !actor_pubkey.verify(expected_spend.as_bytes(), &actor_sig)",
-        "a limited key's spend: the session key is delegated and compared with the grant",
     ),
     (
         "xcr-state/src/light_client.rs",

@@ -52,7 +52,9 @@ fn hybrid_sized_frames_cross_real_udp_as_fragments() {
     let mut a = DatagramEndpoint::bind_loopback(0x1001, timeout).unwrap();
     let mut b = DatagramEndpoint::bind_loopback(0x2002, timeout).unwrap();
     let (addr_a, addr_b) = (a.local_addr(), b.local_addr());
-    b.mark_peer_authenticated(addr_a);
+    let shared_secret = [0x42u8; 32];
+    a.set_peer_session_keys(addr_b, shared_secret, true);
+    b.set_peer_session_keys(addr_a, shared_secret, false);
 
     // A first hybrid spend (~5.4 KB signature) and a 40 KB frame.
     for size in [5_600usize, 40_000] {
@@ -252,10 +254,12 @@ fn spoofed_xqf1_flood_from_200_random_ips_cannot_evict_established_peer_40kb_pac
     assert_eq!(from, addr_a);
     assert_eq!(rx_hello.frame, hello);
     assert!(!peer_b.is_known_peer(&addr_a));
-    peer_b.mark_peer_authenticated(addr_a);
+    let shared_secret = [0x61u8; 32];
+    peer_a.set_peer_session_keys(addr_b, shared_secret, true);
+    peer_b.set_peer_session_keys(addr_a, shared_secret, false);
     assert!(peer_b.is_known_peer(&addr_a));
 
-    // 2. Build a 40 KB packet from `peer_a`, split into `XQF2` fragments (~34 chunks),
+    // 2. Build a 40 KB packet from `peer_a`, split into authenticated `XQF3` fragments (~34 chunks),
     // and deliver the first half so it sits in-flight inside `peer_b.reassembler.known_pending`:
     let big_frame = WireFrame {
         channel: ChannelTag::FinalityCertificate,
@@ -267,7 +271,12 @@ fn spoofed_xqf1_flood_from_200_random_ips_cannot_evict_established_peer_40kb_pac
         frame: big_frame.clone(),
     }
     .encode();
-    let frags = fragment_packet(0x7788_99aa, FragmentCookies::default(), &raw_quic).unwrap();
+    let frag_key = peer_a
+        .peers
+        .get(&addr_b)
+        .and_then(|s| s.frag_tx_key)
+        .expect("session frag tx key active");
+    let frags = fragment_packet_authenticated(0x7788_99aa, &frag_key, &raw_quic).unwrap();
     assert!(frags.len() > 30);
     let mid = frags.len() / 2;
 
@@ -1283,4 +1292,309 @@ fn inbound_cookie_flood_cannot_evict_outbound_cookies() {
         Some([0xab; 8]),
         "inbound cookie flood MUST NEVER evict an outbound handshake cookie"
     );
+}
+
+#[test]
+fn per_peer_xqf3_fragment_ids_prevent_broadcast_replay_window_drop_10_f02() {
+    let mut sender = DatagramEndpoint::bind_loopback(0x9001, Duration::from_millis(50)).unwrap();
+    let mut receiver = DatagramEndpoint::bind_loopback(0x9002, Duration::from_millis(200)).unwrap();
+    let sender_addr = sender.local_addr();
+    let receiver_addr = receiver.local_addr();
+
+    let secret = [0x42u8; 32];
+    sender.set_peer_session_keys(receiver_addr, secret, true);
+    receiver.set_peer_session_keys(sender_addr, secret, false);
+
+    // Register 200 distinct peers on `sender` (simulating a >128-peer consensus broadcast).
+    let blackhole_socks: Vec<UdpSocket> = (0..200)
+        .map(|_| UdpSocket::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let peer_addrs: Vec<SocketAddr> = blackhole_socks
+        .iter()
+        .map(|s| s.local_addr().unwrap())
+        .collect();
+    for (i, &peer) in peer_addrs.iter().enumerate() {
+        let mut s = [0u8; 32];
+        s[0..2].copy_from_slice(&(i as u16).to_le_bytes());
+        s[31] = 0x77;
+        sender.set_peer_session_keys(peer, s, true);
+    }
+
+    // Intercept two multi-fragment `XQF3` packets sent to `receiver` via a raw capture socket
+    // so we can deliver packet 2 BEFORE packet 1 (reordering across a 200-peer fanout!).
+    let capture = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let capture_addr = capture.local_addr().unwrap();
+    capture
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    sender.set_peer_session_keys(capture_addr, secret, true);
+
+    let payload_1 = vec![0x11u8; MAX_DATAGRAM_BYTES * 2 + 123];
+    let payload_2 = vec![0x22u8; MAX_DATAGRAM_BYTES * 2 + 456];
+    let fanout_payload = vec![0x33u8; MAX_DATAGRAM_BYTES * 2 + 17];
+
+    // 1. Send packet 1 to `capture_addr`.
+    sender
+        .send_1rtt_raw(capture_addr, ChannelTag::ShareDagGossip, &payload_1)
+        .unwrap();
+    let mut pkt1_frags = Vec::new();
+    let mut buf = [0u8; 2_048];
+    while let Ok((n, _)) = capture.recv_from(&mut buf) {
+        pkt1_frags.push(buf[..n].to_vec());
+        capture
+            .set_read_timeout(Some(Duration::from_millis(25)))
+            .unwrap();
+    }
+    assert!(pkt1_frags.len() >= 3);
+    let msg_id_1 = super::fragments::fragment_message_id(&pkt1_frags[0]).unwrap();
+
+    // 2. Broadcast multi-fragment `XQF3` messages to 200 OTHER peers!
+    // Under the old single global `next_fragment_id`, this incremented the counter by 200,
+    // advancing `receiver`'s 128-ID `FragReplayWindow` past `msg_id_1` and dropping packet 1!
+    for &peer in &peer_addrs {
+        sender
+            .send_1rtt_raw(peer, ChannelTag::ShareDagGossip, &fanout_payload)
+            .unwrap();
+    }
+
+    // 3. Send packet 2 to `capture_addr`.
+    capture
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    sender
+        .send_1rtt_raw(capture_addr, ChannelTag::ShareDagGossip, &payload_2)
+        .unwrap();
+    let mut pkt2_frags = Vec::new();
+    while let Ok((n, _)) = capture.recv_from(&mut buf) {
+        pkt2_frags.push(buf[..n].to_vec());
+        capture
+            .set_read_timeout(Some(Duration::from_millis(25)))
+            .unwrap();
+    }
+    assert!(pkt2_frags.len() >= 3);
+    let msg_id_2 = super::fragments::fragment_message_id(&pkt2_frags[0]).unwrap();
+    assert_eq!(
+        msg_id_2,
+        msg_id_1.wrapping_add(1),
+        "per-peer XQF3 message_id must advance by +1 regardless of 200-peer fanout"
+    );
+
+    // 4. Deliver packet 2 FIRST, then out-of-order packet 1 to `receiver` -> BOTH MUST SUCCEED!
+    let now = Instant::now();
+    let mut got_2 = None;
+    for f in &pkt2_frags {
+        if let Some(pkt) = receiver.on_datagram(sender_addr, f, now) {
+            got_2 = Some(pkt);
+        }
+    }
+    assert_eq!(
+        got_2.expect("packet 2 must reassemble").frame.payload,
+        payload_2
+    );
+
+    let mut got_1 = None;
+    for f in &pkt1_frags {
+        if let Some(pkt) = receiver.on_datagram(sender_addr, f, now) {
+            got_1 = Some(pkt);
+        }
+    }
+    assert_eq!(
+        got_1
+            .expect("out-of-order packet 1 must NOT be dropped by FragReplayWindow after 200-peer broadcast")
+            .frame
+            .payload,
+        payload_1
+    );
+}
+
+#[test]
+fn single_ip_port_spraying_capped_for_reassembly_cookies_and_preauth_10_f03() {
+    let mut ep = DatagramEndpoint::bind_loopback(0x9003, Duration::from_millis(30)).unwrap();
+    let now = Instant::now();
+
+    // 1. Spray 64 UDP source ports from ONE IPv4 address PLUS 32 IPv4-mapped IPv6 aliases.
+    for port in 30_000..30_064u16 {
+        let src = SocketAddr::from(([198, 51, 100, 77], port));
+        let echo = ep.cookie_guard.cookie_for_at(src, now);
+        let reply = super::retry_cookie::encode_cookie_reply(echo, [0xaa; 8]);
+        assert!(ep.on_datagram(src, &reply, now).is_none());
+
+        let frag = super::fragments::encode_xqf2_fragment(
+            FragmentCookies {
+                echo,
+                ret: [0xbb; 8],
+            },
+            u64::from(port),
+            0,
+            4,
+            &[0x55; FRAG_CHUNK_BYTES],
+        )
+        .unwrap();
+        assert!(ep.on_datagram(src, &frag, now).is_none());
+    }
+    for port in 40_000..40_032u16 {
+        let mapped: SocketAddr = format!("[::ffff:198.51.100.77]:{port}").parse().unwrap();
+        let echo = ep.cookie_guard.cookie_for_at(mapped, now);
+        let reply = super::retry_cookie::encode_cookie_reply(echo, [0xcc; 8]);
+        assert!(ep.on_datagram(mapped, &reply, now).is_none());
+
+        let frag = super::fragments::encode_xqf2_fragment(
+            FragmentCookies {
+                echo,
+                ret: [0xdd; 8],
+            },
+            u64::from(port),
+            0,
+            4,
+            &[0x66; FRAG_CHUNK_BYTES],
+        )
+        .unwrap();
+        assert!(ep.on_datagram(mapped, &frag, now).is_none());
+    }
+
+    assert!(
+        ep.inbound_preauth_cookie_count() <= MAX_INBOUND_COOKIES_PER_IP,
+        "single-IP port spray must be capped at MAX_INBOUND_COOKIES_PER_IP ({MAX_INBOUND_COOKIES_PER_IP}), got {}",
+        ep.inbound_preauth_cookie_count()
+    );
+    assert!(
+        ep.reassembler.unknown_pending.len() <= MAX_UNKNOWN_REASSEMBLIES_PER_IP,
+        "single-IP port spray must be capped at MAX_UNKNOWN_REASSEMBLIES_PER_IP ({MAX_UNKNOWN_REASSEMBLIES_PER_IP}), got {}",
+        ep.reassembler.unknown_pending.len()
+    );
+}
+
+#[test]
+fn sparse_reassembly_prevents_single_final_fragment_heap_amplification_10_f03() {
+    let mut r = Reassembler::default();
+    let now = Instant::now();
+    let max_count = super::fragments::MAX_FRAGMENTS as u16;
+    assert!(max_count > 3_000);
+
+    // Send 100 tiny 33-byte final fragments (`index = max_count - 1, count = max_count, len = 1`)
+    // from 100 distinct `/24` subnets. Previously each allocated `vec![None; 3591]` (~86 KiB =
+    // 2,611x amplification!) while charging only 1 byte.
+    for i in 0..100u8 {
+        let src = SocketAddr::from(([45, 80, i, 10], 9501));
+        let tiny_final = super::fragments::encode_xqf2_fragment(
+            FragmentCookies::default(),
+            u64::from(i) + 1,
+            max_count - 1,
+            max_count,
+            &[0xee],
+        )
+        .unwrap();
+        assert_eq!(tiny_final.len(), 33);
+        assert!(r.absorb(src, false, &tiny_final, now).is_none());
+    }
+
+    assert_eq!(r.unknown_pending.len(), 100);
+    // Every assembly holds strictly 1 sparse chunk (NOT `max_count` Option slots!), and byte
+    // accounting charges entry + chunk overhead (>= 193 bytes each, never 1 byte).
+    for assembly in r.unknown_pending.values() {
+        assert_eq!(assembly.parts.len(), 1);
+        assert!(assembly.stored_bytes > 128 + 64);
+    }
+    assert!(
+        r.total_unknown_bytes() >= 100 * (128 + 64 + 1),
+        "heap overhead must be charged into total_unknown_bytes, got {}",
+        r.total_unknown_bytes()
+    );
+
+    // Verify legitimate out-of-order reassembly still produces exact byte-for-byte payload.
+    let honest = SocketAddr::from(([45, 81, 1, 1], 9501));
+    let payload: Vec<u8> = (0..(FRAG_CHUNK_BYTES * 3 + 77))
+        .map(|i| (i % 251) as u8)
+        .collect();
+    let frags = fragment_packet(0x5555, FragmentCookies::default(), &payload).unwrap();
+    assert_eq!(frags.len(), 4);
+    assert!(r.absorb(honest, false, &frags[3], now).is_none());
+    assert!(r.absorb(honest, false, &frags[1], now).is_none());
+    assert!(r.absorb(honest, false, &frags[0], now).is_none());
+    let rebuilt = r
+        .absorb(honest, false, &frags[2], now)
+        .expect("out-of-order sparse reassembly must complete");
+    assert_eq!(rebuilt, payload);
+}
+
+#[test]
+fn xqf2_cannot_contaminate_xqf3_committee_buffer_and_remove_peer_clears_unknown_pending() {
+    let mut r = Reassembler::default();
+    let now = Instant::now();
+    let peer = SocketAddr::from(([198, 51, 100, 44], 9501));
+    let msg_id = 0x4242_1337u64;
+    let frag_key = [0x9au8; 32];
+
+    let auth_payload: Vec<u8> = (0..(FRAG_CHUNK_BYTES * 2 + 123))
+        .map(|i| ((i * 19) % 251) as u8)
+        .collect();
+    let xqf3_frags = fragment_packet_authenticated(msg_id, &frag_key, &auth_payload).unwrap();
+    assert_eq!(xqf3_frags.len(), 3);
+
+    let spoof_payload = vec![0xffu8; auth_payload.len()];
+    let xqf2_frags = fragment_packet(msg_id, FragmentCookies::default(), &spoof_payload).unwrap();
+    assert_eq!(xqf2_frags.len(), 3);
+
+    // 1. Authenticated `XQF3` opens `(peer, msg_id)` in `Committee` pool.
+    assert!(
+        r.absorb_tiered(peer, ReassemblyTier::Committee, &xqf3_frags[0], now)
+            .is_none()
+    );
+    assert_eq!(r.committee_pending.len(), 1);
+    assert_eq!(r.unknown_pending.len(), 0);
+
+    // 2. Unauthenticated `XQF2` with the EXACT SAME `(peer, msg_id)` routed to `Unauthenticated`
+    //    must stay strictly isolated in `unknown_pending` and NEVER contaminate `committee_pending`!
+    assert!(
+        r.absorb_tiered(peer, ReassemblyTier::Unauthenticated, &xqf2_frags[1], now)
+            .is_none()
+    );
+    assert_eq!(r.committee_pending.len(), 1);
+    assert_eq!(r.unknown_pending.len(), 1);
+
+    // Even if `XQF2` were offered directly to `Committee` tier for the same `(peer, msg_id)`,
+    // `is_authenticated` mismatch rejects it cleanly!
+    assert!(
+        r.absorb_tiered(peer, ReassemblyTier::Committee, &xqf2_frags[1], now)
+            .is_none()
+    );
+
+    // Remaining `XQF3` fragments reassemble `auth_payload` bit-for-bit untouched!
+    assert!(
+        r.absorb_tiered(peer, ReassemblyTier::Committee, &xqf3_frags[1], now)
+            .is_none()
+    );
+    let rebuilt = r
+        .absorb_tiered(peer, ReassemblyTier::Committee, &xqf3_frags[2], now)
+        .expect("authenticated XQF3 must reassemble intact");
+    assert_eq!(rebuilt, auth_payload);
+    assert_eq!(r.committee_pending.len(), 0);
+    // The isolated `XQF2` entry is still sitting separately in `unknown_pending`.
+    assert_eq!(r.unknown_pending.len(), 1);
+
+    // 3. Reverse order: `XQF2` already sits in `unknown_pending` for `(peer, msg_id)`, then a
+    //    new authenticated `XQF3` arrives for `(peer, msg_id)` in `Committee` -> MUST open cleanly
+    //    in `committee_pending` instead of being hijacked into `unknown_pending`!
+    assert!(
+        r.absorb_tiered(peer, ReassemblyTier::Committee, &xqf3_frags[0], now)
+            .is_none()
+    );
+    assert_eq!(r.committee_pending.len(), 1);
+    assert_eq!(r.unknown_pending.len(), 1);
+
+    // 4. `remove_peer(peer)` MUST clear `committee_pending`, `known_pending`, AND `unknown_pending`!
+    assert!(
+        r.absorb_tiered(peer, ReassemblyTier::Established, &xqf3_frags[0], now)
+            .is_none()
+    );
+    assert_eq!(r.known_pending.len(), 1);
+    r.remove_peer(peer);
+    assert_eq!(r.committee_pending.len(), 0);
+    assert_eq!(r.known_pending.len(), 0);
+    assert_eq!(
+        r.unknown_pending.len(),
+        0,
+        "remove_peer must clear unknown_pending as well as committee/known pools"
+    );
+    assert_eq!(r.total_unknown_bytes(), 0);
 }

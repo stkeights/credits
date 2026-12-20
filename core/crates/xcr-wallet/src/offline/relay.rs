@@ -579,28 +579,36 @@ pub(super) fn sign_for_relay(
     while used.contains(&lane_id) {
         lane_id = lane_id % MAX_LANE_ID + 1;
     }
-    let fee = Amount::from_bits(s.rules.min_base_fee_bits.saturating_mul(12));
-    let (sender, sender_pubkey, tx_id, signature_bytes) = sign_parallel_lane_pay(
-        &crate::cli_chain(),
-        &s.seed,
-        &recipient,
-        lane_id,
-        0,
-        amount,
-        fee,
-    )
-    .map_err(|e| format!("Couldn't sign: {e}."))?;
-    let req = NodeRpcRequest::ParallelLanePay {
-        tx_id,
-        sender,
-        sender_pubkey,
-        recipient,
-        lane_id,
-        lane_seq: 0,
-        amount,
-        fee,
-        signature_bytes,
-    };
+    let base_fee = s
+        .rules
+        .min_base_fee_bits
+        .max(xcr_primitives::MIN_BASE_FEE_BITS);
+    let (sender, mut kp) = crate::helpers::active_account_for_seed(&s.seed);
+    let sender_pubkey = kp.public_key();
+    let chain = crate::cli_chain();
+    let mut tx_id = Hash32::ZERO;
+    let (req, _) = crate::helpers::build_weight_fee_request(
+        base_fee,
+        Amount::from_bits(base_fee.saturating_mul(12)),
+        |fee| {
+            let tid = xcr_sdk::lanes::parallel_lane_pay_digest(
+                &chain, &sender, &recipient, lane_id, 0, amount, fee,
+            );
+            tx_id = tid;
+            let signature_bytes = xcr_sdk::sign_self_contained(&mut kp, tid.as_bytes());
+            Ok::<_, String>(NodeRpcRequest::ParallelLanePay {
+                tx_id: tid,
+                sender,
+                sender_pubkey,
+                recipient,
+                lane_id,
+                lane_seq: 0,
+                amount,
+                fee,
+                signature_bytes,
+            })
+        },
+    )?;
     let code = relay_code(&req);
     s.book.outbox.push(OutboxRecord {
         code: code.clone(),
@@ -708,7 +716,6 @@ pub(super) fn cancel_relayed(s: &mut Session<'_>, tx_id: &Hash32) -> Result<Stri
     let node = s.ctx.node;
     let me = s.me;
     let seed = s.seed;
-    let fee = Amount::from_bits(s.rules.min_base_fee_bits.saturating_mul(12));
     let o = outbox_item(&mut s.book, tx_id)?;
     if o.from != me || o.offline_payment {
         return Err(
@@ -717,37 +724,53 @@ pub(super) fn cancel_relayed(s: &mut Session<'_>, tx_id: &Hash32) -> Result<Stri
                 .into(),
         );
     }
-    if is_settled(node, tx_id) == Some(true) {
+    let already_settled = read_relay_code(&o.code)
+        .ok()
+        .and_then(|r| relay_state_io(node, &r, QUICK_TIMEOUT).ok())
+        == Some(RelayState::Settled)
+        || is_settled(node, tx_id) == Some(true);
+    if already_settled {
         o.status = "settled".into();
         let _ = s.save();
         return Err("Too late: it has already settled.".into());
     }
     // Use up its lane slot with the smallest payment to yourself.
-    let (sender, sender_pubkey, cancel_id, signature_bytes) = sign_parallel_lane_pay(
-        &crate::cli_chain(),
-        &seed,
-        &me,
-        o.lane_id,
-        0,
-        Amount::from_bits(1),
-        fee,
-    )
-    .map_err(|e| format!("Couldn't sign: {e}."))?;
-    let res = rpc_call(
-        node,
-        &NodeRpcRequest::ParallelLanePay {
-            tx_id: cancel_id,
-            sender,
-            sender_pubkey,
-            recipient: me,
-            lane_id: o.lane_id,
-            lane_seq: 0,
-            amount: Amount::from_bits(1),
-            fee,
-            signature_bytes,
+    let base_fee = s
+        .rules
+        .min_base_fee_bits
+        .max(xcr_primitives::MIN_BASE_FEE_BITS);
+    let (sender, mut kp) = crate::helpers::active_account_for_seed(&seed);
+    let sender_pubkey = kp.public_key();
+    let chain = crate::cli_chain();
+    let lane_id = o.lane_id;
+    let (req, _) = crate::helpers::build_weight_fee_request(
+        base_fee,
+        Amount::from_bits(base_fee.saturating_mul(12)),
+        |eff_fee| {
+            let cancel_id = xcr_sdk::lanes::parallel_lane_pay_digest(
+                &chain,
+                &sender,
+                &me,
+                lane_id,
+                0,
+                Amount::from_bits(1),
+                eff_fee,
+            );
+            let signature_bytes = xcr_sdk::sign_self_contained(&mut kp, cancel_id.as_bytes());
+            Ok::<_, String>(NodeRpcRequest::ParallelLanePay {
+                tx_id: cancel_id,
+                sender,
+                sender_pubkey,
+                recipient: me,
+                lane_id,
+                lane_seq: 0,
+                amount: Amount::from_bits(1),
+                fee: eff_fee,
+                signature_bytes,
+            })
         },
-        RPC_TIMEOUT,
-    );
+    )?;
+    let res = rpc_call(node, &req, RPC_TIMEOUT);
     let out = match res {
         Ok(NodeRpcResponse::ContractReceipt { accepted: true, .. }) => {
             o.status = "cancelled".into();
@@ -756,7 +779,12 @@ pub(super) fn cancel_relayed(s: &mut Session<'_>, tx_id: &Hash32) -> Result<Stri
             ))
         }
         Ok(NodeRpcResponse::ContractReceipt { .. }) => {
-            if is_settled(node, tx_id) == Some(true) {
+            let settled_now = read_relay_code(&o.code)
+                .ok()
+                .and_then(|r| relay_state_io(node, &r, QUICK_TIMEOUT).ok())
+                == Some(RelayState::Settled)
+                || is_settled(node, tx_id) == Some(true);
+            if settled_now {
                 o.status = "settled".into();
                 Err("Too late: it settled first.".into())
             } else {
@@ -780,8 +808,8 @@ pub fn received_relay_code(ctx: &OfflineCtx<'_>, payment_id: &Hash32) -> Result<
     let seed = ctx
         .seed
         .ok_or_else(|| String::from("Unlock your wallet first."))?;
-    let kp = xcr_sdk::account_keypair(&seed);
-    let path = offline_book_path(ctx.dir, &kp.address(), ctx.network);
+    let (me, kp, _) = crate::key_change::resolve_active_account_for_seed(&seed);
+    let path = offline_book_path(ctx.dir, &me, ctx.network);
     let BookLoad::Loaded(book) = OfflineBook::load(&path, &seed) else {
         return Err("No offline payments received yet.".into());
     };

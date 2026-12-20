@@ -51,10 +51,7 @@ use xcr_primitives::{Address, Amount, Hash32};
 use xcr_sdk::http_client::{json_bool_field, json_string_field};
 use xcr_sdk::merchant_checkout::{FeeCoverRequest, LocalCurrencyInvoice, PayButton, fee_cover_url};
 use xcr_sdk::presigned_transfers::SignedPresignedTransfer;
-use xcr_sdk::{
-    LimitedKeyGrant, PresignedTransfer, hex_decode, hex_encode, sign_limited_key_revoke,
-    url_decode, url_encode,
-};
+use xcr_sdk::{LimitedKeyGrant, PresignedTransfer, hex_decode, hex_encode, url_decode, url_encode};
 
 use crate::cli_resolve_account_address;
 

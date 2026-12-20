@@ -169,17 +169,18 @@ const MAINNET: [(&str, &str); 13] = [
         "escape (FORS) root",
         "6b924d2d6d3412feeee41d432e22361694247c3e6cf89e1ff6c0a986965302db",
     ),
+    // V2 diversified shielded address (`Note::diversifier`) is the canonical Mainnet Genesis standard.
     (
         "shielded address sha256",
-        "1f9dc70c61588eb90f5d466c74638b95f75cc734bccf57c54436c95e8ee85a7e",
+        "2247345fb9e95c29c6b4f12daa4a4b43e21f1115ee77c64f7c57a5d11e067adc",
     ),
     (
         "shielded incoming viewing key sha256",
-        "5b41c70f6536a491420cc28657615bf441a5489d65996b520734b9565d0ab740",
+        "4bf30cd7592b896c2b34f3b4c87762d3fb34c77f4b3ca76b4abbb922c2254691",
     ),
     (
         "shielded full viewing key sha256",
-        "0203df7f046c258db2d2b7b2126f4c6f9352c1a420b3d9a0aae6cb3010b0a3af",
+        "574573aec118a56284338a89a4fac288f7438b5c59d32be6031a7dbb025836e1",
     ),
 ];
 
@@ -225,17 +226,18 @@ const PRACTICE: [(&str, &str); 13] = [
         "escape (FORS) root",
         "349234a4af16321a371d1a805154d02b6c82138591b1e5df16f5c9ee04e152a8",
     ),
+    // V2 diversified shielded address (`Note::diversifier`) is the canonical Mainnet Genesis standard.
     (
         "shielded address sha256",
-        "24bd8488f69e8d72f6f9cd28a037722de18a13841b1a31aea5e1b8dd2d443b04",
+        "672623126b0a86c96d1bb9a9f2c092746e660540a08d7a22f5817342df9aef1e",
     ),
     (
         "shielded incoming viewing key sha256",
-        "d57ce7138aacbd9e191b7fc89ef583d804047efbd914670efbcb09d93fca0216",
+        "e652549c04879d646820f0ea1d7cc4f0a9788a475e78d85c75168a7262dbe22b",
     ),
     (
         "shielded full viewing key sha256",
-        "5876dd1148843aa35e87f910d17d3e54599a2cc37f9b0fd8a0e7da44f6a2cc1d",
+        "f254028ba703ac64f9cf3cf99c4d11a206782acbf38255f7e1542a2f846fb59b",
     ),
 ];
 

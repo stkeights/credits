@@ -91,7 +91,7 @@ pub fn accept_receipt(
             true
         }
         PaymentEvidence::Public { to, .. } => {
-            if *to != xcr_sdk::account_keypair(seed).address() {
+            if *to != crate::helpers::active_account_for_seed(seed).0 {
                 return Err(String::from(
                     "The transfer this receipt describes wasn't to this wallet.",
                 ));

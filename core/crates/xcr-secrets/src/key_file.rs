@@ -49,7 +49,10 @@ use std::io;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
-use crate::owner_only::write_owner_only_file;
+use crate::owner_only::{
+    DEFAULT_MAX_OWNER_ONLY_FILE_BYTES, open_or_create_lock_file, read_owner_only_file_capped,
+    read_regular_file_capped_nofollow, write_owner_only_file,
+};
 
 /// One family of key files: thin OS-I/O wrapper around
 /// [`xcr_crypto::keystore_codec::KeyFileFamily`].
@@ -154,10 +157,14 @@ pub fn backup_path(path: &Path, family: &KeyFileFamily, old_version: u32) -> Pat
 /// Migrates the key file at `path` from `old` (its bytes, which the caller has just opened and
 /// decrypted) to `new` (the same keys in the current version), keeping `old` as a backup.
 ///
-/// 1. `path` is read again; if it no longer holds `old`, nothing is written.
-/// 2. `old` is written, owner-only, to [`backup_path`].
-/// 3. `new` is written over `path` owner-only and atomically ([`write_owner_only_file`]: a
-///    temporary file, `fsync`, rename, folder `fsync`), and read back.
+/// 1. Validates `path` has a file name and `old` is an older version of `family`.
+/// 2. Acquires an exclusive OS lock on a sibling `<name>.migrate.lock` file so concurrent
+///    migrations cannot race.
+/// 3. Reads `path` via a capped, non-symlink-following read and immediately wipes the buffer;
+///    if `path` no longer holds `old`, nothing is written.
+/// 4. Writes `old`, owner-only, to [`backup_path`].
+/// 5. Atomically replaces `path` with `new` owner-only ([`write_owner_only_file`]), reads it
+///    back strictly via [`read_owner_only_file_capped`], and immediately wipes the readback buffer.
 ///
 /// Returns the backup's path. `old` must be a version of `family` older than its newest.
 pub fn replace_keeping_backup(
@@ -166,6 +173,9 @@ pub fn replace_keeping_backup(
     old: &[u8],
     new: &[u8],
 ) -> io::Result<PathBuf> {
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
     let old_version = family
         .version(old)
         .filter(|v| *v < family.newest)
@@ -175,26 +185,48 @@ pub fn replace_keeping_backup(
                 format!("{} is not an older {} version", path.display(), family.what),
             )
         })?;
-    if fs::read(path)? != old {
-        return Err(io::Error::new(
-            io::ErrorKind::Interrupted,
-            format!(
-                "{} changed while it was being opened; it was left as it is",
-                path.display()
-            ),
-        ));
-    }
-    let backup = backup_path(path, family, old_version);
-    write_owner_only_file(&backup, old)?;
-    write_owner_only_file(path, new)?;
-    if fs::read(path)? != new {
-        return Err(io::Error::other(format!(
-            "{} did not read back as written; the previous file is kept at {}",
-            path.display(),
-            backup.display()
-        )));
-    }
-    Ok(backup)
+
+    let mut lock_name = file_name.to_os_string();
+    lock_name.push(".migrate.lock");
+    let lock_path = path.with_file_name(lock_name);
+    let lock_file = open_or_create_lock_file(&lock_path)?;
+    lock_file.lock()?;
+
+    let res = (|| {
+        let old_cap = old.len().max(DEFAULT_MAX_OWNER_ONLY_FILE_BYTES);
+        let mut current = read_regular_file_capped_nofollow(path, old_cap)?;
+        let matches_old = current.as_slice() == old;
+        crate::wipe_vec(&mut current);
+        if !matches_old {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                format!(
+                    "{} changed while it was being opened; it was left as it is",
+                    path.display()
+                ),
+            ));
+        }
+
+        let backup = backup_path(path, family, old_version);
+        write_owner_only_file(&backup, old)?;
+        write_owner_only_file(path, new)?;
+
+        let new_cap = new.len().max(DEFAULT_MAX_OWNER_ONLY_FILE_BYTES);
+        let mut readback = read_owner_only_file_capped(path, new_cap)?;
+        let matches_new = readback.as_slice() == new;
+        crate::wipe_vec(&mut readback);
+        if !matches_new {
+            return Err(io::Error::other(format!(
+                "{} did not read back as written; the previous file is kept at {}",
+                path.display(),
+                backup.display()
+            )));
+        }
+        Ok(backup)
+    })();
+
+    let _ = lock_file.unlock();
+    res
 }
 
 /// Deletes the migration backups (`<name>.v<digits>.bak`) beside `path`. Call it only after the
@@ -330,6 +362,55 @@ mod tests {
         assert!(dir.join("my.wallet.vx.bak").exists());
         assert!(dir.join("other.wallet.v03.bak").exists());
         assert_eq!(remove_migration_backups(&path).unwrap(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_keeping_backup_rejects_nameless_paths_and_migrates_owner_only_files_m06() {
+        // Nameless path `..` must be refused upfront before creating any stray `.v03.bak`.
+        let err = replace_keeping_backup(
+            Path::new(".."),
+            &SEALED_WALLET,
+            b"XCRENC03old",
+            b"XCRENC06new",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_key_file_m06_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        crate::owner_only::create_owner_only_dir(&dir).unwrap();
+        let path = dir.join("wallet.dat");
+        write_owner_only_file(&path, b"XCRENC03secret").unwrap();
+
+        #[cfg(unix)]
+        {
+            let link = dir.join("wallet_link.dat");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            let err =
+                replace_keeping_backup(&link, &SEALED_WALLET, b"XCRENC03secret", b"XCRENC06new")
+                    .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        }
+
+        let backup =
+            replace_keeping_backup(&path, &SEALED_WALLET, b"XCRENC03secret", b"XCRENC06new")
+                .unwrap();
+        assert!(is_owner_only(&backup));
+        assert!(is_owner_only(&path));
+        assert_eq!(
+            read_owner_only_file_capped(&backup, 64).unwrap(),
+            b"XCRENC03secret"
+        );
+        assert_eq!(
+            read_owner_only_file_capped(&path, 64).unwrap(),
+            b"XCRENC06new"
+        );
+        assert_eq!(remove_migration_backups(&path).unwrap(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 }

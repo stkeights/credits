@@ -43,8 +43,7 @@
 //! party.
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -55,13 +54,16 @@ use crate::atomic_swaps::{
 };
 use crate::cli_post_swap_offer_with_seed;
 use crate::node_rpc::rpc_call;
-use xcr_crypto::{Keypair, PublicKey, Signature, SignatureScheme, domain_hash};
+use xcr_crypto::custody_codecs::{
+    FIAT_ESCROW_TICKET_PREFIX, devnet_fiat_community_mediator_seed, fiat_escrow_offer_tag,
+};
+use xcr_crypto::{Keypair, PublicKey, Signature, SignatureScheme};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::{Address, Amount, Hash32};
 use xcr_sdk::{
     AtomicSwapOffer, CredScript, CredWitnessItem, compute_claim_commitment, decode_hex_32,
-    encode_witness_stack, hex_decode_array, hex_encode, random_salt16, script_vault_spend_digest,
-    sign_endorsement_issue, sign_script_vault_lock,
+    encode_witness_stack, endorsement_issue_digest, hex_decode_array, hex_encode, random_salt16,
+    script_vault_lock_digest, script_vault_spend_digest,
 };
 
 /// Endorsement schema recorded for a buyer after each completed fiat trade.
@@ -92,13 +94,10 @@ fn fee() -> Amount {
     Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS)
 }
 
-/// The default dispute mediator's key. Each trade records the mediator it was made with.
+/// The default dispute mediator's key (Devnet/Testnet only; disabled on Mainnet).
+/// Delegates canonically to `xcr_crypto::custody_codecs::devnet_fiat_community_mediator_seed`.
 pub fn default_community_mediator_pubkey() -> PublicKey {
-    let med_seed = domain_hash(
-        "XCR.P2P_FIAT.COMMUNITY_MEDIATOR.V1",
-        &[b"xcr-mainnet-2027-bisq-mediator-council"],
-    )
-    .0;
+    let med_seed = devnet_fiat_community_mediator_seed();
     Keypair::from_seed(SignatureScheme::AccountSchnorr25519, med_seed).public_key()
 }
 
@@ -230,16 +229,18 @@ pub fn decode_signature_hex(s: &str) -> Option<Vec<u8>> {
         .filter(|b| !b.is_empty() && b.len() <= xcr_crypto::HYBRID_SIGNATURE_WITH_KEY_BYTES)
 }
 
-/// This wallet's public key as the 66-character hex a seller asks a buyer for.
+/// This wallet's public key as the 66-character hex a seller asks a buyer for (honoring any
+/// persisted rotated-account binding registered for `seed`).
 pub fn my_trade_pubkey_hex(seed: &[u8; 32]) -> String {
-    encode_pubkey_hex66(&xcr_sdk::account_keypair(seed).public_key())
+    let (_, kp, _) = crate::key_change::resolve_active_account_for_seed(seed);
+    encode_pubkey_hex66(&kp.public_key())
 }
 
 /// The `xcrfiat1_…` ticket the seller sends the buyer: everything needed to check the vault
 /// and co-sign its release.
 pub fn encode_fiat_escrow_ticket(esc: &LocalFiatEscrow) -> String {
     format!(
-        "xcrfiat1_{}|{}|{}|{}|{}|{}|{}|{}",
+        "{FIAT_ESCROW_TICKET_PREFIX}{}|{}|{}|{}|{}|{}|{}|{}",
         esc.vault_id.to_hex(),
         esc.script_uri,
         encode_pubkey_hex66(&esc.buyer_pubkey),
@@ -251,10 +252,25 @@ pub fn encode_fiat_escrow_ticket(esc: &LocalFiatEscrow) -> String {
     )
 }
 
-/// Parses a ticket, rejecting it unless its script is exactly the 2-of-3 escrow of the keys
-/// it names.
+/// Parses a ticket, rejecting it unless:
+/// 1. Its script is exactly the 2-of-3 escrow of `(buyer, seller, mediator)`.
+/// 2. All three public keys are pairwise distinct (`buyer != seller`, `seller != mediator`,
+///    `buyer != mediator`, preventing a malicious seller from setting `mediator = seller` and
+///    unilaterally draining the vault; `C-29b`).
+/// 3. On Mainnet, the mediator is NOT [`default_community_mediator_pubkey`] AND all three keys
+///    are quantum-safe hybrid account keys (`is_quantum_safe_account()`; `C-29b`).
 pub fn decode_fiat_escrow_ticket(ticket: &str) -> Option<LocalFiatEscrow> {
-    let body = ticket.trim().strip_prefix("xcrfiat1_")?;
+    decode_fiat_escrow_ticket_for_network(ticket, crate::cli_network())
+}
+
+/// Network-parameterized variant of [`decode_fiat_escrow_ticket`] (`C-29b`), enforcing distinct
+/// `(buyer, seller, mediator)` keys on all networks and rejecting the demo community mediator and
+/// non-PQ classical keys on Mainnet.
+pub fn decode_fiat_escrow_ticket_for_network(
+    ticket: &str,
+    network: xcr_consensus::NetworkProfile,
+) -> Option<LocalFiatEscrow> {
+    let body = ticket.trim().strip_prefix(FIAT_ESCROW_TICKET_PREFIX)?;
     let parts: Vec<&str> = body.splitn(8, '|').collect();
     if parts.len() != 8 {
         return None;
@@ -264,6 +280,24 @@ pub fn decode_fiat_escrow_ticket(ticket: &str) -> Option<LocalFiatEscrow> {
     let buyer_pubkey = decode_pubkey_hex66(parts[2])?;
     let seller_pubkey = decode_pubkey_hex66(parts[3])?;
     let mediator_pubkey = decode_pubkey_hex66(parts[4])?;
+    // Pairwise distinct keys mandatory on all networks (`C-29b`).
+    if buyer_pubkey == seller_pubkey
+        || buyer_pubkey == mediator_pubkey
+        || seller_pubkey == mediator_pubkey
+    {
+        return None;
+    }
+    if network == xcr_consensus::NetworkProfile::Mainnet {
+        if mediator_pubkey == default_community_mediator_pubkey() {
+            return None;
+        }
+        if !buyer_pubkey.scheme.is_quantum_safe_account()
+            || !seller_pubkey.scheme.is_quantum_safe_account()
+            || !mediator_pubkey.scheme.is_quantum_safe_account()
+        {
+            return None;
+        }
+    }
     let trade_bits = parts[5].parse::<u128>().ok()?;
     let bond_bits = parts[6].parse::<u128>().ok()?;
     let expected = CredScript::two_of_three_escrow(buyer_pubkey, seller_pubkey, mediator_pubkey);
@@ -286,7 +320,12 @@ pub fn decode_fiat_escrow_ticket(ticket: &str) -> Option<LocalFiatEscrow> {
     })
 }
 
-pub fn save_fiat_escrows(app_dir: &Path, escrows: &[LocalFiatEscrow]) {
+/// Atomically persists `escrows` with owner-only permissions (`write_owner_only_file`),
+/// propagating all I/O errors instead of truncating in place or silently dropping failures (`C-29b`).
+pub fn save_fiat_escrows(app_dir: &Path, escrows: &[LocalFiatEscrow]) -> io::Result<()> {
+    if !app_dir.exists() {
+        xcr_sdk::owner_only::create_owner_only_dir(app_dir)?;
+    }
     let out: String = escrows
         .iter()
         .map(|e| {
@@ -298,19 +337,15 @@ pub fn save_fiat_escrows(app_dir: &Path, escrows: &[LocalFiatEscrow]) {
             )
         })
         .collect();
-    if let Ok(mut f) = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(app_dir.join(ESCROWS_FILE))
-    {
-        let _ = f.write_all(out.as_bytes());
-        let _ = f.sync_all();
-    }
+    xcr_sdk::owner_only::write_owner_only_file(&app_dir.join(ESCROWS_FILE), out.as_bytes())
 }
 
 pub fn load_fiat_escrows(app_dir: &Path) -> Vec<LocalFiatEscrow> {
-    let Ok(raw) = fs::read_to_string(app_dir.join(ESCROWS_FILE)) else {
+    let Ok(raw_bytes) = xcr_sdk::owner_only::read_owner_only_file(&app_dir.join(ESCROWS_FILE))
+    else {
+        return Vec::new();
+    };
+    let Ok(raw) = String::from_utf8(raw_bytes) else {
         return Vec::new();
     };
     raw.lines()
@@ -336,10 +371,7 @@ pub fn post_fiat_offer(
     node: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
     let now = now_secs();
-    let tag = domain_hash(
-        "XCR.SWAPS.FIAT_OFFER_TAG.V1",
-        &[seed, &now.to_le_bytes(), rail.as_bytes()],
-    );
+    let tag = fiat_escrow_offer_tag(seed, now, rail);
     cli_post_swap_offer_with_seed(
         seed,
         xcr,
@@ -387,15 +419,29 @@ pub fn lock_fiat_escrow_with_mediator(
     fiat_label: &str,
     node: SocketAddr,
 ) -> io::Result<(LocalFiatEscrow, NodeRpcResponse)> {
-    let seller_pubkey = xcr_sdk::account_keypair(seller_seed).public_key();
+    let (depositor, mut seller_kp, _) =
+        crate::key_change::resolve_active_account_for_seed(seller_seed);
+    let seller_pubkey = seller_kp.public_key();
     let demo_med = default_community_mediator_pubkey();
     let mediator_pubkey = custom_mediator_pubkey.unwrap_or(demo_med);
-    if crate::cli_network() == xcr_consensus::NetworkProfile::Mainnet
-        && (mediator_pubkey == demo_med || !mediator_pubkey.scheme.is_quantum_safe_account())
+    if buyer_pubkey == seller_pubkey
+        || buyer_pubkey == mediator_pubkey
+        || seller_pubkey == mediator_pubkey
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "Mainnet P2P fiat escrow requires an explicit Hybrid post-quantum mediator public key (the Testnet demo mediator is disabled on Mainnet)",
+            "P2P fiat escrow requires three distinct public keys (buyer, seller, mediator)",
+        ));
+    }
+    if crate::cli_network() == xcr_consensus::NetworkProfile::Mainnet
+        && (mediator_pubkey == demo_med
+            || !buyer_pubkey.scheme.is_quantum_safe_account()
+            || !seller_pubkey.scheme.is_quantum_safe_account()
+            || !mediator_pubkey.scheme.is_quantum_safe_account())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Mainnet P2P fiat escrow requires explicit quantum-safe Hybrid keys for buyer, seller, and mediator (the Testnet demo mediator is disabled on Mainnet)",
         ));
     }
     let script = CredScript::two_of_three_escrow(buyer_pubkey, seller_pubkey, mediator_pubkey);
@@ -403,14 +449,17 @@ pub fn lock_fiat_escrow_with_mediator(
         .checked_add(seller_bond_xcr)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "escrow amount overflow"))?;
     let salt = random_salt16("XCR.SWAPS.FIAT_ESCROW_LOCK.V1");
-    let (depositor, depositor_pubkey, vault_id, signature_bytes) = sign_script_vault_lock(
+    let lock_fee = fee();
+    let vault_id = script_vault_lock_digest(
         &crate::cli_chain(),
-        seller_seed,
+        &depositor,
         &script.script_hash(),
         total,
-        fee(),
-        salt,
+        lock_fee,
+        &salt,
     );
+    let signature_bytes = xcr_sdk::sign_self_contained(&mut seller_kp, vault_id.as_bytes());
+    let depositor_pubkey = seller_pubkey;
     let resp = rpc_call(
         node,
         &NodeRpcRequest::LockScriptVault {
@@ -419,7 +468,7 @@ pub fn lock_fiat_escrow_with_mediator(
             depositor_pubkey,
             script_hash: script.script_hash(),
             amount: total,
-            fee: fee(),
+            fee: lock_fee,
             salt,
             signature_bytes,
         },
@@ -448,7 +497,7 @@ pub fn buyer_sign_fiat_sent(
     buyer_seed: &[u8; 32],
     escrow: &LocalFiatEscrow,
 ) -> Result<String, &'static str> {
-    let mut kp = xcr_sdk::account_keypair(buyer_seed);
+    let (_, mut kp, _) = crate::key_change::resolve_active_account_for_seed(buyer_seed);
     if kp.public_key() != escrow.buyer_pubkey {
         return Err("This wallet isn't the buyer in this trade.");
     }
@@ -484,7 +533,8 @@ pub fn seller_release_fiat_escrow(
             "The buyer's signature doesn't match this trade.",
         ));
     }
-    let mut seller_kp = xcr_sdk::account_keypair(seller_seed);
+    let (seller_addr, mut seller_kp, _) =
+        crate::key_change::resolve_active_account_for_seed(seller_seed);
     if seller_kp.public_key() != escrow.seller_pubkey {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -513,42 +563,45 @@ pub fn seller_release_fiat_escrow(
         let salt = random_salt16("XCR.SWAPS.P2P_REP_ENDORSE.V1");
         let claim = compute_claim_commitment(&escrow.vault_id.to_hex(), &salt);
         let exp = now_secs() + 86_400 * 365 * 5;
-        if let Ok((endorser, endorser_pubkey, endorsement_id, signature_bytes)) =
-            sign_endorsement_issue(
-                &crate::cli_chain(),
-                seller_seed,
-                &escrow.buyer_address,
-                P2P_REPUTATION_SCHEMA,
-                claim,
-                exp,
-                fee(),
+        let endorse_fee = fee();
+        let endorsement_id = endorsement_issue_digest(
+            &crate::cli_chain(),
+            &seller_addr,
+            &escrow.buyer_address,
+            P2P_REPUTATION_SCHEMA,
+            &claim,
+            exp,
+            endorse_fee,
+            &salt,
+        );
+        let signature_bytes =
+            xcr_sdk::sign_self_contained(&mut seller_kp, endorsement_id.as_bytes());
+        let _ = rpc_call(
+            node,
+            &NodeRpcRequest::IssueOrRevokeEndorsement {
+                is_revoke: false,
+                tx_id: endorsement_id,
+                endorsement_id,
+                endorser: seller_addr,
+                endorser_pubkey: seller_kp.public_key(),
+                subject: escrow.buyer_address,
+                schema: String::from(P2P_REPUTATION_SCHEMA),
+                claim_commitment: claim,
+                expiry_unix: exp,
+                fee: endorse_fee,
                 salt,
-            )
-        {
-            let _ = rpc_call(
-                node,
-                &NodeRpcRequest::IssueOrRevokeEndorsement {
-                    is_revoke: false,
-                    tx_id: endorsement_id,
-                    endorsement_id,
-                    endorser,
-                    endorser_pubkey,
-                    subject: escrow.buyer_address,
-                    schema: String::from(P2P_REPUTATION_SCHEMA),
-                    claim_commitment: claim,
-                    expiry_unix: exp,
-                    fee: fee(),
-                    salt,
-                    signature_bytes,
-                },
-                Duration::from_secs(2),
-            );
-        }
+                signature_bytes,
+            },
+            Duration::from_secs(2),
+        );
     }
     Ok(spend)
 }
 
 /// Completed-trade counts: `(mine, everyone's)`.
+///
+/// Rejects self-endorsements (`endorser == subject`), expired endorsements (`exp != 0 && exp <= now`),
+/// and duplicate `(endorser, subject)` inflation (`C-29b`).
 pub fn extract_p2p_reputation_from_response(
     owner: Address,
     resp: NodeRpcResponse,
@@ -556,9 +609,21 @@ pub fn extract_p2p_reputation_from_response(
     let NodeRpcResponse::LaneAndDeedSnapshot { endorsements, .. } = resp else {
         return None;
     };
+    let now = now_secs();
+    let mut seen_pairs: std::collections::BTreeSet<(Address, Address)> =
+        std::collections::BTreeSet::new();
     let mut counts: BTreeMap<Address, u32> = BTreeMap::new();
-    for (_id, _endorser, subject, schema, _commit, _exp, revoked) in endorsements {
-        if !revoked && schema == P2P_REPUTATION_SCHEMA {
+    for (_id, endorser, subject, schema, _commit, exp, revoked) in endorsements {
+        if revoked || schema != P2P_REPUTATION_SCHEMA {
+            continue;
+        }
+        if endorser == subject {
+            continue;
+        }
+        if exp != 0 && exp <= now {
+            continue;
+        }
+        if seen_pairs.insert((endorser, subject)) {
             *counts.entry(subject).or_insert(0) += 1;
         }
     }
@@ -622,13 +687,21 @@ impl SwapBoard {
 
 #[cfg(test)]
 mod tests {
-    use crate::atomic_swaps::{claimable_htlcs, create_and_persist_swap_secret, load_swap_secrets};
+    use crate::atomic_swaps::{
+        claimable_htlcs, create_and_persist_swap_secret,
+        create_and_persist_swap_secret_with_expectation, load_swap_secrets,
+    };
     use xcr_sdk::{CredEvalContext, verify_htlc_preimage};
 
     use super::*;
+    use std::fs;
+
+    fn pq_mediator_kp() -> Keypair {
+        xcr_sdk::account_keypair(&[0x33; 32])
+    }
 
     fn escrow(buyer: &Keypair, seller: &Keypair) -> LocalFiatEscrow {
-        let med = default_community_mediator_pubkey();
+        let med = pq_mediator_kp().public_key();
         let script = CredScript::two_of_three_escrow(buyer.public_key(), seller.public_key(), med);
         LocalFiatEscrow {
             vault_id: Hash32([0x77; 32]),
@@ -650,12 +723,7 @@ mod tests {
     fn two_of_three_escrow_enforces_exact_payouts_and_mediation() {
         let mut buyer_kp = xcr_sdk::account_keypair(&[0x11; 32]);
         let mut seller_kp = xcr_sdk::account_keypair(&[0x22; 32]);
-        let med_seed = domain_hash(
-            "XCR.P2P_FIAT.COMMUNITY_MEDIATOR.V1",
-            &[b"xcr-mainnet-2027-bisq-mediator-council"],
-        )
-        .0;
-        let mut med_kp = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, med_seed);
+        let mut med_kp = pq_mediator_kp();
         let esc = escrow(&buyer_kp, &seller_kp);
         let script = CredScript::from_uri(&esc.script_uri).unwrap();
 
@@ -762,14 +830,161 @@ mod tests {
     }
 
     #[test]
+    fn ticket_rejects_duplicate_keys_demo_mediator_and_non_pq_keys_on_mainnet() {
+        let buyer = xcr_sdk::account_keypair(&[0x11; 32]);
+        let seller = xcr_sdk::account_keypair(&[0x22; 32]);
+
+        // 1. Malicious seller sets mediator == seller (matching both ticket and script) -> REJECTED (`C-29b`)!
+        let self_med = LocalFiatEscrow {
+            vault_id: Hash32([0x77; 32]),
+            script_uri: CredScript::two_of_three_escrow(
+                buyer.public_key(),
+                seller.public_key(),
+                seller.public_key(),
+            )
+            .to_uri(),
+            seller_address: seller.address(),
+            buyer_address: buyer.address(),
+            buyer_pubkey: buyer.public_key(),
+            seller_pubkey: seller.public_key(),
+            mediator_pubkey: seller.public_key(),
+            trade_xcr: Amount::from_credits(100).unwrap(),
+            seller_bond_xcr: Amount::from_credits(15).unwrap(),
+            fiat_label: String::from("USD:Wire"),
+            buyer_cosig_hex: String::new(),
+            settled: false,
+        };
+        assert!(
+            decode_fiat_escrow_ticket_for_network(
+                &encode_fiat_escrow_ticket(&self_med),
+                xcr_consensus::NetworkProfile::Mainnet,
+            )
+            .is_none()
+        );
+
+        // 2. Demo community mediator rejected on Mainnet (`C-29b`)!
+        let demo = default_community_mediator_pubkey();
+        let demo_esc = LocalFiatEscrow {
+            script_uri: CredScript::two_of_three_escrow(
+                buyer.public_key(),
+                seller.public_key(),
+                demo,
+            )
+            .to_uri(),
+            mediator_pubkey: demo,
+            ..self_med.clone()
+        };
+        assert!(
+            decode_fiat_escrow_ticket_for_network(
+                &encode_fiat_escrow_ticket(&demo_esc),
+                xcr_consensus::NetworkProfile::Mainnet,
+            )
+            .is_none()
+        );
+
+        // 3. Classical non-PQ mediator rejected on Mainnet (`C-29b`)!
+        let classical_med =
+            Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [0x44; 32]).public_key();
+        let non_pq = LocalFiatEscrow {
+            script_uri: CredScript::two_of_three_escrow(
+                buyer.public_key(),
+                seller.public_key(),
+                classical_med,
+            )
+            .to_uri(),
+            mediator_pubkey: classical_med,
+            ..self_med
+        };
+        assert!(
+            decode_fiat_escrow_ticket_for_network(
+                &encode_fiat_escrow_ticket(&non_pq),
+                xcr_consensus::NetworkProfile::Mainnet,
+            )
+            .is_none()
+        );
+
+        // 4. Reputation rejects self-endorsements, duplicates, and expired endorsements (`C-29b`)!
+        let alice = buyer.address();
+        let bob = seller.address();
+        let resp = NodeRpcResponse::LaneAndDeedSnapshot {
+            next_lane_seq: 0,
+            deeds: Vec::new(),
+            endorsements: vec![
+                // Self-endorsement -> ignored
+                (
+                    Hash32([1; 32]),
+                    alice,
+                    alice,
+                    P2P_REPUTATION_SCHEMA.into(),
+                    Hash32([1; 32]),
+                    0,
+                    false,
+                ),
+                // Duplicate from bob -> counted only once
+                (
+                    Hash32([2; 32]),
+                    bob,
+                    alice,
+                    P2P_REPUTATION_SCHEMA.into(),
+                    Hash32([2; 32]),
+                    0,
+                    false,
+                ),
+                (
+                    Hash32([3; 32]),
+                    bob,
+                    alice,
+                    P2P_REPUTATION_SCHEMA.into(),
+                    Hash32([3; 32]),
+                    0,
+                    false,
+                ),
+                // Expired endorsement -> ignored
+                (
+                    Hash32([4; 32]),
+                    Address([9; 32]),
+                    alice,
+                    P2P_REPUTATION_SCHEMA.into(),
+                    Hash32([4; 32]),
+                    1,
+                    false,
+                ),
+            ],
+        };
+        let (mine, _) = extract_p2p_reputation_from_response(alice, resp).unwrap();
+        assert_eq!(mine, 1);
+    }
+
+    #[test]
     fn secrets_and_escrows_survive_a_restart() {
         let dir = std::env::temp_dir().join(format!("xcr-swaps-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let s = create_and_persist_swap_secret(&dir, &[9; 32], "BTC:0.01");
+        let s_no_exp = create_and_persist_swap_secret(&dir, &[8; 32], "BTC:0.001").unwrap();
+        let s = create_and_persist_swap_secret_with_expectation(
+            &dir,
+            &[9; 32],
+            "BTC:0.01",
+            Amount::from_credits(5).unwrap().bits(),
+        )
+        .unwrap();
         assert!(verify_htlc_preimage(&s.preimage, &s.hashlock));
-        assert_eq!(load_swap_secrets(&dir), vec![s.clone()]);
+        assert_eq!(load_swap_secrets(&dir), vec![s_no_exp.clone(), s.clone()]);
 
         let me = Address([1; 32]);
+        // Without a recorded expectation, `claimable_htlcs` fails closed (`16 H-08`).
+        let h_no_exp = HtlcView {
+            escrow_id: Hash32([5; 32]),
+            sender: Address([3; 32]),
+            recipient: me,
+            amount: Amount::from_credits(5).unwrap(),
+            hashlock: s_no_exp.hashlock,
+            expiry_unix: 10,
+            status: HtlcView::OPEN,
+            revealed_preimage: None,
+        };
+        assert!(claimable_htlcs(&[h_no_exp], &me, &[s_no_exp]).is_empty());
+
         let h = HtlcView {
             escrow_id: Hash32([2; 32]),
             sender: Address([3; 32]),
@@ -790,7 +1005,7 @@ mod tests {
         let mut esc = escrow(&buyer, &seller);
         esc.buyer_cosig_hex = String::from("abcd");
         esc.settled = true;
-        save_fiat_escrows(&dir, std::slice::from_ref(&esc));
+        save_fiat_escrows(&dir, std::slice::from_ref(&esc)).unwrap();
         assert_eq!(load_fiat_escrows(&dir), vec![esc]);
         let _ = fs::remove_dir_all(&dir);
     }

@@ -51,19 +51,23 @@ impl NodeState {
         valid_round: Option<u32>,
         reuse: Option<Hash32>,
     ) -> Vec<SealAction> {
-        let epoch = self.active_epoch;
+        let epoch = self.consensus.active_epoch;
         // A new seal is built from the work this node holds; a seal the committee came close
         // to deciding in an earlier round is proposed again as it was.
         let fresh = match reuse {
             Some(_) => None,
             None => {
-                if self.rules.rules_at(epoch).edge_relay_rewards {
+                if self.config.rules.rules_at(epoch).edge_relay_rewards {
                     self.maybe_publish_local_relay_bundle(true);
-                    self.relay_book
-                        .restore_relay_share_meta(&self.share_dag, &mut self.share_meta);
+                    self.consensus.relay_book.restore_relay_share_meta(
+                        &self.consensus.share_dag,
+                        &mut self.consensus.share_meta,
+                    );
                 }
-                let mut shares = select_seal_shares(&self.share_dag, &self.share_meta);
+                let mut shares =
+                    select_seal_shares(&self.consensus.share_dag, &self.consensus.share_meta);
                 let relay_ref = self
+                    .config
                     .rules
                     .rules_at(epoch)
                     .edge_relay_rewards
@@ -73,40 +77,55 @@ impl NodeState {
                 // the seal is dated at the cap and consensus time catches up seal by seal.
                 let time_unix = self.next_proposed_seal_time();
                 let max_silence = consensus_silence_intervals(
-                    self.seal.last_seal_time_unix,
+                    self.consensus.seal.last_seal_time_unix,
                     time_unix,
-                    self.cfg.epoch_interval.as_secs().max(1),
+                    self.config.cfg.epoch_interval.as_secs().max(1),
                     round,
                 );
-                let Ok(verified) = verify_seal_shares_with_decay(
-                    &self.rules,
+                let prev_q8 = self.canonical_prev_difficulty_q8();
+                let expected_prev_root = self.expected_zk_prev_state_root();
+                let zk_proofs =
+                    self.epoch_zk_batch_proofs(epoch, &self.consensus.active_epoch_seed);
+                let Ok(verified) = verify_seal_shares_with_zk_proofs_bound(
+                    &self.config.rules,
                     epoch,
-                    &self.active_epoch_seed,
-                    &self.last_seal_shares,
+                    &self.consensus.active_epoch_seed,
+                    prev_q8,
+                    expected_prev_root,
+                    &self.consensus.last_seal_shares,
                     &shares,
                     max_silence,
+                    &zk_proofs,
                 ) else {
                     return Vec::new();
                 };
                 if verified.voting_author_count() == 0 {
                     return Vec::new();
                 }
-                let settled_fees = Amount::from_bits(self.unsettled_fee_bits.max(0) as u128);
-                self.bft_dag.begin_seal(epoch);
+                let settled_fees =
+                    Amount::from_bits(self.settlement.unsettled_fee_bits.max(0) as u128);
+                self.consensus.bft_dag.begin_seal(epoch);
                 let (ops, mut reserves) = self.choose_seal_ops_at(time_unix);
                 reserves.relay = relay_ref;
                 reserves.dag_batches = self.prepare_seal_dag_order_ref(epoch);
                 // Every pool spend this node holds for the epoch, its own votes first
                 // (`docs/CONSENSUS_PONC.md` §4.3.1). Proposing is voting: from now on it votes
                 // for no more pool spends of this epoch.
-                if self.rules.rules_at(epoch).fast_pool_spends {
-                    if self.pool_book.begin_seal(epoch).is_err() {
+                if self.config.rules.rules_at(epoch).fast_pool_spends {
+                    if self.settlement.pool_book.begin_seal(epoch).is_err() {
                         return Vec::new();
                     }
-                    let min_pool_fee = self.rules.rules_at(epoch).effective_sealed_min_fee_bits();
-                    let list =
-                        self.pool_book
-                            .build_list(&self.chain, epoch, &self.ledger, min_pool_fee);
+                    let min_pool_fee = self
+                        .config
+                        .rules
+                        .rules_at(epoch)
+                        .effective_sealed_min_fee_bits();
+                    let list = self.settlement.pool_book.build_list(
+                        &self.config.chain,
+                        epoch,
+                        &self.durability.ledger,
+                        min_pool_fee,
+                    );
                     reserves.pool = list.reference();
                     if !list.is_empty() {
                         let pool_msg = P2pMessage::SealPoolSpends {
@@ -114,7 +133,7 @@ impl NodeState {
                             releases: list.releases.clone(),
                         };
                         self.broadcast_to_committee(None, &pool_msg);
-                        self.pool_book.keep_list(list);
+                        self.settlement.pool_book.keep_list(list);
                     }
                 }
                 let relay_ctx = self.build_relay_seal_context(epoch, &verified, &reserves);
@@ -141,30 +160,17 @@ impl NodeState {
             }
         };
         let id = match (&fresh, reuse) {
-            (Some((.., header, _)), _) => seal_header_id(&self.chain, header),
+            (Some((.., header, _)), _) => seal_header_id(&self.config.chain, header),
             (None, Some(id)) => id,
             (None, None) => return Vec::new(),
         };
-        let signature = self.sign_seal_message(&seal_proposal_message(
-            &self.chain,
-            epoch,
-            round,
-            valid_round,
-            &id,
-        ));
-        let proposal = SealProposal {
-            epoch,
-            round,
-            valid_round,
-            seal_id: id,
-            proposer: self.local_address,
-            signature,
-        };
-        // Proposing a seal is voting for it: the same promise not to vote for payments from
-        // the Accounts it reserves comes first.
+        // [11 HIGH-03]: Bind reserved accounts/stealth inputs BEFORE signing or persisting the
+        // proposal so a failed payment-guard freeze never writes a proposal record or mints a
+        // signature.
         let reserves = match &fresh {
             Some((_, _, reserves, ..)) => Some(reserves.clone()),
             None => self
+                .consensus
                 .seal
                 .round
                 .as_ref()
@@ -174,7 +180,62 @@ impl NodeState {
         if !reserves.is_some_and(|reserves| self.bind_to_seal(&reserves)) {
             return Vec::new();
         }
-        let Some(state) = self.seal.round.as_mut() else {
+        // [11 HIGH-03] / [06 HIGH-01]: Sign and durably `fsync` `SealSafetyState::proposed[round]`
+        // through `SealVoteSafetyGuard::sign_and_persist_seal_proposal` BEFORE inserting into
+        // `bodies` or broadcasting so a crash/restart can never equivocate on `SealProposal`!
+        let prop_req = SealProposalRequest {
+            epoch,
+            round,
+            valid_round,
+            seal_id: id,
+            proposer: self.identity.local_address,
+        };
+        let (proposal, polka_prevotes) = {
+            let Some(state) = self.consensus.seal.round.as_mut() else {
+                return Vec::new();
+            };
+            let mut journal = SealVoteFileJournal(&self.config.cfg.data_dir);
+            let validator_kp = self.identity.identity.validator_keypair_mut();
+            let persisted = match state.vote_guard.sign_and_persist_seal_proposal(
+                &self.config.chain,
+                &prop_req,
+                &mut journal,
+                |msg_bytes| validator_kp.sign(msg_bytes).to_bytes(),
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!(
+                        "[seal] not proposing in epoch {} round {}: could not persist proposal ({e})",
+                        epoch.0, round
+                    );
+                    return Vec::new();
+                }
+            };
+            // [C-03]: When re-proposing a seal locked/valid at an earlier `valid_round`, extract
+            // its compact verified `PolkaCertificate` prevotes to re-gossip alongside the proposal
+            // so unlocked peers immediately see the polka justification even across > 2 rounds!
+            let polka_prevotes: Vec<xcr_consensus::SealVote> = valid_round
+                .and_then(|vr| state.engine.polka_certificate(vr, &id))
+                .map(|cert| {
+                    cert.prevotes
+                        .into_iter()
+                        .map(|pv| xcr_consensus::SealVote {
+                            epoch: cert.epoch,
+                            round: cert.round,
+                            kind: SealVoteKind::Prevote,
+                            seal_id: Some(cert.seal_id),
+                            state_root: Hash32::ZERO,
+                            validator: pv.validator,
+                            signature: pv.signature,
+                            reported_unix: None,
+                            wide_state_commitment: None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            (persisted.into_proposal(), polka_prevotes)
+        };
+        let Some(state) = self.consensus.seal.round.as_mut() else {
             return Vec::new();
         };
         if let Some((
@@ -210,17 +271,18 @@ impl NodeState {
         if let P2pMessage::SealProposal { proposal: sent, .. } = &mut message {
             *sent = proposal.clone();
         }
-        // [MED-2]: Persist our active proposal identity durably before broadcasting so a crash
-        // before Prevote never silently drops the round proposal record.
-        if let Err(e) = persist_proposed_seal(&self.cfg.data_dir, epoch, round, id) {
+        // Keep legacy `proposed_seal.bin` in sync beside `seal_votes.bin` V5 (`XCRSVS05`).
+        if let Err(e) = persist_proposed_seal(&self.config.cfg.data_dir, epoch, round, id) {
             eprintln!(
-                "[seal] not broadcasting proposal in epoch {} round {}: could not save proposal ({e})",
+                "[seal] warning: could not write auxiliary proposed_seal.bin in epoch {} round {} ({e})",
                 epoch.0, round
             );
-            return Vec::new();
         }
         state.relayed.insert((round, id));
         let actions = state.engine.on_proposal(proposal, true);
+        for pv in polka_prevotes {
+            self.broadcast_to_committee(None, &P2pMessage::seal_vote(pv));
+        }
         self.broadcast_to_committee(None, &message);
         actions
     }
@@ -251,7 +313,7 @@ impl NodeState {
                 eprintln!(
                     "[seal] not accepting a seal in epoch {}: the Pockets it reserves could \
                      not be saved ({e})",
-                    self.active_epoch.0
+                    self.consensus.active_epoch.0
                 );
                 false
             }
@@ -266,13 +328,13 @@ impl NodeState {
         kind: SealVoteKind,
         seal_id: Option<Hash32>,
     ) -> Vec<SealAction> {
-        let epoch = self.active_epoch;
-        let rules_now = *self.rules.rules_at(epoch);
-        self.bft_dag.begin_seal(epoch);
+        let epoch = self.consensus.active_epoch;
+        let rules_now = *self.config.rules.rules_at(epoch);
+        self.consensus.bft_dag.begin_seal(epoch);
         // A member that votes on the seal votes for no more pool spends of the epoch, and that
         // is on disk first (`docs/CONSENSUS_PONC.md` §4.3.1).
         if rules_now.fast_pool_spends
-            && let Err(e) = self.pool_book.begin_seal(epoch)
+            && let Err(e) = self.settlement.pool_book.begin_seal(epoch)
         {
             eprintln!(
                 "[seal] not voting in epoch {}: could not save that its vote began ({e})",
@@ -281,10 +343,10 @@ impl NodeState {
             return Vec::new();
         }
         // This validator attests the state it held right after the seal that opened the epoch.
-        let state_root = self.seal_chain.last_root();
-        let last_commitment = self.seal_chain.last_commitment();
+        let state_root = self.durability.seal_chain.last_root();
+        let last_commitment = self.durability.seal_chain.last_commitment();
         let vote = {
-            let Some(state) = self.seal.round.as_mut() else {
+            let Some(state) = self.consensus.seal.round.as_mut() else {
                 return Vec::new();
             };
             let persisted = state
@@ -330,7 +392,7 @@ impl NodeState {
                         .filter(|&(vr, vid)| vr < round && Some(vid) == seal_id)
                         .map(|(vr, _)| vr)
                 });
-            let mut journal = SealVoteFileJournal(&self.cfg.data_dir);
+            let mut journal = SealVoteFileJournal(&self.config.cfg.data_dir);
             if let Some((vr, vid)) = state.engine.valid()
                 && !(kind == SealVoteKind::Precommit && round == vr && seal_id == Some(vid))
                 && state.vote_guard.safety_state().valid != Some((vr, vid))
@@ -354,13 +416,13 @@ impl NodeState {
                 seal_id,
                 valid_round,
                 state_root,
-                validator: self.local_address,
+                validator: self.identity.local_address,
                 reported_unix,
                 wide_state_commitment,
             };
-            let validator_kp = self.identity.validator_keypair_mut();
+            let validator_kp = self.identity.identity.validator_keypair_mut();
             let persisted_vote = match state.vote_guard.sign_and_persist_seal_vote(
-                &self.chain,
+                &self.config.chain,
                 &request,
                 &mut journal,
                 |signing_bytes| validator_kp.sign(signing_bytes).to_bytes(),
@@ -383,7 +445,8 @@ impl NodeState {
             persisted_vote.into_vote()
         };
         self.broadcast_to_committee(None, &P2pMessage::seal_vote(vote.clone()));
-        self.seal
+        self.consensus
+            .seal
             .round
             .as_mut()
             .map(|state| state.engine.on_vote(vote))
@@ -397,7 +460,7 @@ impl NodeState {
         certificate: SealCertificate,
         from: Option<SocketAddr>,
     ) -> io::Result<()> {
-        let Some(mut state) = self.seal.round.take() else {
+        let Some(mut state) = self.consensus.seal.round.take() else {
             return Ok(());
         };
         let Some(body) = state.bodies.remove(&certificate.seal_id) else {
@@ -406,12 +469,22 @@ impl NodeState {
                 seal_id: certificate.seal_id,
             };
             state.certificate = Some(certificate);
-            self.seal.round = Some(state);
+            self.consensus.seal.round = Some(state);
             match from {
                 Some(peer) => {
-                    let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, peer, &request);
+                    let _ = send_encrypted(
+                        &mut self.peers.endpoint,
+                        &mut self.peers.sessions,
+                        peer,
+                        &request,
+                    );
                 }
-                None => broadcast_encrypted(&mut self.endpoint, &mut self.sessions, None, &request),
+                None => broadcast_encrypted(
+                    &mut self.peers.endpoint,
+                    &mut self.peers.sessions,
+                    None,
+                    &request,
+                ),
             }
             return Ok(());
         };
@@ -419,7 +492,12 @@ impl NodeState {
         // they stood when the committee voted: wait for payments this node has yet to apply.
         let mut held_back = self.request_missing_ops(&body.ops, from);
         // And every pool spend it lists, and the list itself.
-        if self.rules.rules_at(certificate.epoch).fast_pool_spends {
+        if self
+            .config
+            .rules
+            .rules_at(certificate.epoch)
+            .fast_pool_spends
+        {
             match self.seal_pool_list(&body.reserves) {
                 None => {
                     if let Some(named) = body.reserves.pool {
@@ -428,7 +506,7 @@ impl NodeState {
                     held_back = true;
                 }
                 Some(list) => {
-                    let missing = self.pool_book.missing(&list);
+                    let missing = self.settlement.pool_book.missing(&list);
                     if !missing.is_empty() {
                         self.request_pool_spends(&missing, from);
                         held_back = true;
@@ -445,7 +523,7 @@ impl NodeState {
             held_back = true;
         }
         if !held_back {
-            let check = check_reserves(&body.reserves, &self.ledger);
+            let check = check_reserves(&body.reserves, &self.durability.ledger);
             if let Some(account) = check.account_ahead {
                 // More than two thirds of the committee would have had to break their word for
                 // this. The node cannot run the seal on its ledger; it stays here until it
@@ -468,7 +546,7 @@ impl NodeState {
             // `drive_seal` comes back to this once what is missing is here.
             state.bodies.insert(certificate.seal_id, body);
             state.certificate = Some(certificate);
-            self.seal.round = Some(state);
+            self.consensus.seal.round = Some(state);
             return Ok(());
         }
         let epoch = certificate.epoch;
@@ -487,14 +565,19 @@ impl NodeState {
             &body.verified,
             link,
         )?;
-        self.seal.remember(DecidedSeal {
+        self.consensus.seal.remember(DecidedSeal {
             epoch,
             seal_id: certificate.seal_id,
             body: proposal,
             commit: Some(commit.clone()),
         });
         // Tell everyone: a member that missed the last votes learns the decision from this.
-        broadcast_encrypted(&mut self.endpoint, &mut self.sessions, None, &commit);
+        broadcast_encrypted(
+            &mut self.peers.endpoint,
+            &mut self.peers.sessions,
+            None,
+            &commit,
+        );
         Ok(())
     }
 }

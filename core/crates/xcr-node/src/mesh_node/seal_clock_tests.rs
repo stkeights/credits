@@ -148,17 +148,18 @@ fn free_transfer_on(day: u64, amount: Amount, slot: u8) -> NodeRpcRequest {
 
 /// Runs `req` as a seal's operation does: at the seal's time, whatever this node's clock says.
 fn run_op(ledger: &mut PersistentLedger, req: &NodeRpcRequest) -> io::Result<bool> {
+    let exec =
+        xcr_ledger_executor::LedgerExecutor::new(crate::test_chain(), NetworkProfile::LocalDevnet);
     run_contract_request(
-        &crate::test_chain(),
+        &exec,
+        None,
         req,
         ledger,
         &mut BTreeMap::new(),
         None,
         &mut 0,
-        &mut BTreeMap::new(),
         EpochId(5),
         &crate::test_genesis_rules(),
-        NetworkProfile::LocalDevnet,
         None,
         SEAL_TIME,
     )
@@ -259,17 +260,18 @@ fn a_contract_spend_over_the_daily_limit_is_refused_and_the_next_seal_day_resets
         amount: xcr(8),
         signature_bytes,
     };
+    let exec =
+        xcr_ledger_executor::LedgerExecutor::new(crate::test_chain(), NetworkProfile::LocalDevnet);
     let mutated = run_contract_request(
-        &crate::test_chain(),
+        &exec,
+        None,
         &req,
         &mut ledger,
         &mut BTreeMap::new(),
         None,
         &mut 0,
-        &mut BTreeMap::new(),
         EpochId(6),
         &crate::test_genesis_rules(),
-        NetworkProfile::LocalDevnet,
         None,
         SEAL_TIME + 86_400,
     )

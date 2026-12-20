@@ -54,20 +54,22 @@ use std::path::Path;
 
 use xcr_crypto::PublicKey;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
-use xcr_primitives::{Address, Hash32};
+use xcr_primitives::{Address, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::cosigner_cancel::{
-    CopilotChange, copilot_key_code, parse_copilot_key_code, sign_copilot_cancel,
-    sign_copilot_register,
+    CopilotChange, copilot_cancel_digest, copilot_key_code, copilot_register_digest,
+    parse_copilot_key_code,
 };
 
 use crate::cancellable::{fee, receipt_message};
+use crate::helpers::{active_account_for_seed, build_weight_fee_request};
 use crate::node_rpc::{DEFAULT_RPC_TIMEOUT, rpc_call};
 use crate::recipient_shield::load_book;
 
 /// The code this wallet gives to someone who wants it as their co-pilot (`xcrcopilot1_…`).
 /// It is a public key: it lets nobody spend or sign anything.
 pub fn my_copilot_key_code(seed: &[u8; 32]) -> String {
-    copilot_key_code(&xcr_sdk::account_keypair(seed).public_key())
+    let (_, kp) = active_account_for_seed(seed);
+    copilot_key_code(&kp.public_key())
 }
 
 fn fresh_salt() -> [u8; 16] {
@@ -82,28 +84,30 @@ fn send_registration(
     change: CopilotChange,
     node_addr: SocketAddr,
 ) -> Result<String, String> {
-    let s = sign_copilot_register(&crate::cli_chain(), seed, change, 0, fee(), fresh_salt())
-        .map_err(|e| {
-            let mut why = e.to_string();
-            if let Some(first) = why.get_mut(..1) {
-                first.make_ascii_uppercase();
-            }
-            format!("{why}.")
-        })?;
-    receipt_message(rpc_call(
-        node_addr,
-        &NodeRpcRequest::RegisterCopilot {
-            tx_id: s.tx_id,
-            owner: s.owner,
-            owner_pubkey: s.owner_pubkey,
-            copilot: s.change.target(),
-            effective_from_unix: s.effective_from_unix,
-            fee: s.fee,
-            salt: s.salt,
-            sig: s.sig,
-        },
-        DEFAULT_RPC_TIMEOUT,
-    ))
+    let (owner, mut kp) = active_account_for_seed(seed);
+    let owner_pubkey = kp.public_key();
+    if let CopilotChange::Set(key) = change
+        && key == owner_pubkey
+    {
+        return Err("You can't name yourself as your own co-pilot.".to_owned());
+    }
+    let salt = fresh_salt();
+    let chain = crate::cli_chain();
+    let (req, _) = build_weight_fee_request(MIN_BASE_FEE_BITS, fee(), |eff_fee| {
+        let tx_id = copilot_register_digest(&chain, &owner, &change, 0, eff_fee, &salt);
+        let sig = xcr_sdk::sign_self_contained(&mut kp, tx_id.as_bytes());
+        Ok::<_, String>(NodeRpcRequest::RegisterCopilot {
+            tx_id,
+            owner,
+            owner_pubkey,
+            copilot: change.target(),
+            effective_from_unix: 0,
+            fee: eff_fee,
+            salt,
+            sig,
+        })
+    })?;
+    receipt_message(rpc_call(node_addr, &req, DEFAULT_RPC_TIMEOUT))
 }
 
 /// Owner side: registers the key in `key_code` (`xcrcopilot1_…`, from the co-pilot's wallet)
@@ -201,7 +205,15 @@ pub fn copilot_cancel(
     sender: &Address,
     node_addr: SocketAddr,
 ) -> Result<String, String> {
-    let (copilot_pubkey, _, sig) = sign_copilot_cancel(&crate::cli_chain(), seed, send_id, sender);
+    let (_, mut kp) = active_account_for_seed(seed);
+    let copilot_pubkey = kp.public_key();
+    let digest = copilot_cancel_digest(
+        &crate::cli_chain(),
+        send_id,
+        sender,
+        &copilot_pubkey.to_address(),
+    );
+    let sig = xcr_sdk::sign_self_contained(&mut kp, digest.as_bytes());
     receipt_message(rpc_call(
         node_addr,
         &NodeRpcRequest::CopilotCancelSend {

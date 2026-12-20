@@ -112,7 +112,10 @@ fn epidemic_gossip_bounds_fanout_and_per_peer_outbox_prevents_saturation() {
             EstablishedPeer {
                 address: Address::from_bytes([i as u8; 32]),
                 static_x25519: [i as u8; 32],
-                cipher: SessionCipher::new(Hash32::ZERO, [1u8; 32], [2u8; 32]),
+                session: xcr_p2p::Session::with_default_policy(
+                    SessionCipher::new(Hash32::ZERO, [1u8; 32], [2u8; 32]),
+                    now,
+                ),
                 last_heard: now,
                 hello: Some((1, 1, 1)),
                 hello_sent: true,

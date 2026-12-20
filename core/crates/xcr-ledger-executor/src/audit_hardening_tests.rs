@@ -45,7 +45,9 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 
+use xcr_consensus::NetworkProfile;
 use xcr_crypto::{STEALTH_KEM_CT_BYTES, StealthKeypair, derive_stealth_output};
+use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::{AccountState, Amount, EpochId, FeeSplit, Hash32};
 use xcr_wal_store::{PersistentLedger, WalRecord};
 
@@ -54,8 +56,8 @@ use crate::{
     StealthAnnouncementLog, add_unsettled_fee, append_stealth_announcement,
     append_stealth_announcement_nosync, append_stealth_announcements_batch, conserved_bits,
     conserving, dry_run_outcome_on_state, is_valid_stealth_announcement,
-    rewrite_stealth_announcements_durably, stealth_outputs_since, sync_stealth_announcements_file,
-    try_add_unsettled_fee,
+    rewrite_stealth_announcements_durably, stealth_outputs_since, stealth_outputs_since_bounded,
+    stealth_outputs_since_indexed, sync_stealth_announcements_file, try_add_unsettled_fee,
 };
 
 fn scratch_dir(name: &str) -> PathBuf {
@@ -712,6 +714,736 @@ fn persistent_ledger_execution_matches_tx_driver_bit_for_bit() {
     let err = dry_run_outcome_on_state(&mut ledger, exec_fees, &bad_outcome).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     assert_eq!(ledger.state_merkle_root(), root_before_unknown);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Regression (`C-26a`, `BI-M02`): stealth store delegates 1,153-byte record encoding/decoding to
+/// `xcr_crypto::custody_codecs` and `O_NOFOLLOW` to `xcr_secrets::owner_only` (Linux ARM/ARM64/PPC
+/// = `0x8000`, never `0x10000` `O_DIRECT` or `0x100000` `__O_SYNC`).
+#[test]
+fn c26a_stealth_store_uses_canonical_o_nofollow_and_protocol_codec() {
+    assert_eq!(
+        STEALTH_RECORD_BYTES,
+        xcr_crypto::custody_codecs::STEALTH_OUTPUT_V2_RECORD_BYTES
+    );
+    assert_eq!(
+        xcr_secrets::owner_only::linux_o_nofollow_for_arch("aarch64"),
+        Some(0x8000)
+    );
+    assert_eq!(
+        xcr_secrets::owner_only::linux_o_nofollow_for_arch("arm"),
+        Some(0x8000)
+    );
+    assert_eq!(
+        xcr_secrets::owner_only::linux_o_nofollow_for_arch("powerpc64"),
+        Some(0x8000)
+    );
+    assert_eq!(
+        xcr_secrets::owner_only::linux_o_nofollow_for_arch("x86_64"),
+        Some(0x20000)
+    );
+
+    let dir = scratch_dir("c26a_protocol_codec");
+    let recipient = StealthKeypair::from_seed(&[0x51; 32]);
+    let (out, _) = derive_stealth_output(&recipient.meta_address(), &[0x52; 32]).unwrap();
+    let seq = append_stealth_announcement(
+        &dir,
+        &out.one_time_address,
+        &out.ephemeral_pub,
+        out.view_tag,
+        &out.kem_ciphertext,
+    )
+    .unwrap();
+    assert_eq!(seq, 0);
+
+    let raw = fs::read(dir.join(STEALTH_OUTPUTS_FILE)).unwrap();
+    assert_eq!(raw.len(), STEALTH_RECORD_BYTES);
+    let (dec_addr, dec_eph, dec_vt, dec_ct) =
+        xcr_crypto::custody_codecs::decode_stealth_output_v2_record(&raw)
+            .expect("protocol custody_codecs must decode stealth_outputs_v2.bin record");
+    assert_eq!(dec_addr, out.one_time_address);
+    assert_eq!(dec_eph, out.ephemeral_pub);
+    assert_eq!(dec_vt, out.view_tag);
+    assert_eq!(dec_ct, out.kem_ciphertext);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Regression (`13 H-01`): `execute_pq_pool_rpc_full` short-circuits non-pool RPCs and read-only
+/// pool queries BEFORE entering `conserving` or touching/cloning `stealth_announcements`.
+#[test]
+fn h01_pq_pool_rpc_short_circuits_non_pool_and_read_queries() {
+    let dir = scratch_dir("h01_pq_short_circuit");
+    let mut ledger = PersistentLedger::open(dir.join("credit.wal")).unwrap();
+    let chain = crate::test_chain();
+    let rules = crate::test_genesis_rules();
+    let mut fees = 0i128;
+
+    let recipient = StealthKeypair::from_seed(&[0x61; 32]);
+    let (out, _) = derive_stealth_output(&recipient.meta_address(), &[0x62; 32]).unwrap();
+    let mut anns = BTreeMap::new();
+    anns.insert(
+        out.one_time_address,
+        (out.ephemeral_pub, out.view_tag, out.kem_ciphertext.clone()),
+    );
+    let root_before = ledger.state_merkle_root();
+
+    // Non-pool RPC returns `Ok(None)` immediately.
+    let res = crate::pq_pool::execute_pq_pool_rpc_full(
+        &chain,
+        &NodeRpcRequest::GetPollSummary,
+        &mut ledger,
+        &mut anns,
+        Some(&dir),
+        &mut fees,
+        &rules,
+    )
+    .unwrap();
+    assert!(res.is_none());
+
+    // Read-only pool queries (`GetPqPoolNotes`, `CheckPqNullifiers`, `GetPoolWitnesses`) execute
+    // directly without opening a `conserving` stage or mutating `anns` / `ledger`.
+    for req in [
+        NodeRpcRequest::GetPqPoolNotes { start_index: 0 },
+        NodeRpcRequest::CheckPqNullifiers {
+            nullifiers: vec![[0x11; 32]],
+        },
+        NodeRpcRequest::GetPoolWitnesses {
+            positions: vec![0],
+            era: Some(0),
+        },
+    ] {
+        let (resp, mutated, emitted) = crate::pq_pool::execute_pq_pool_rpc_full(
+            &chain,
+            &req,
+            &mut ledger,
+            &mut anns,
+            Some(&dir),
+            &mut fees,
+            &rules,
+        )
+        .unwrap()
+        .expect("pool query must be handled");
+        assert!(!mutated, "{resp:?}");
+        assert!(emitted.is_empty());
+        assert_eq!(ledger.state_merkle_root(), root_before);
+        assert_eq!(anns.len(), 1);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Regression (`13 H-05`): `conserving()` commits and fsyncs inside one atomic stage boundary so
+/// any error during operation or commit rolls back BOTH `LedgerState` and `*unsettled_fee_bits`.
+#[test]
+fn h05_conserving_rolls_back_state_and_fees_on_wal_error() {
+    let dir = scratch_dir("h05_conserving_rollback");
+    let mut ledger = PersistentLedger::open(dir.join("credit.wal")).unwrap();
+    let alice = xcr_contracts::keys::account_keypair(&[0x71; 32]);
+    ledger
+        .append(WalRecord::UpsertAccount {
+            address: alice.address(),
+            public_key: alice.public_key(),
+            state: AccountState::new(
+                Amount::from_credits(10).unwrap(),
+                Amount::from_bits(u128::MAX),
+            ),
+        })
+        .unwrap();
+
+    let root_before = ledger.state_merkle_root();
+    let mut fees = 500i128;
+
+    // 1. WAL validation error (`UnknownAccount`) after bumping `fees` rolls back both.
+    let ghost = xcr_primitives::Address::from_bytes([0xEE; 32]);
+    let err = conserving(&mut ledger, &mut fees, |staged, staged_fees| {
+        *staged_fees += 250;
+        staged.append_nosync(WalRecord::UpsertPayChan {
+            channel: xcr_wal_store::StoredPayChannel {
+                channel_id: Hash32([0x44; 32]),
+                payer: ghost,
+                payer_pubkey: alice.public_key(),
+                payee: alice.address(),
+                deposit: Amount::from_bits(10),
+                expiry_unix: 2_000_000_000,
+                closed: false,
+                settled_amount: Amount::ZERO,
+            },
+            account_updates: vec![(ghost, Amount::ZERO)],
+            fee_burned: Amount::ZERO,
+        })
+    })
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(fees, 500);
+    assert_eq!(ledger.state_merkle_root(), root_before);
+
+    // 2. Conservation breach rolls back both staged records and `*unsettled_fee_bits`.
+    let err = conserving(&mut ledger, &mut fees, |staged, staged_fees| {
+        *staged_fees += 999;
+        staged.append_nosync(WalRecord::UpsertPriceOrFreeTransfer {
+            tx_id: Hash32([0x45; 32]),
+            oracle_report: None,
+            free_slot: None,
+            account_updates: vec![(alice.address(), Amount::from_credits(10).unwrap())],
+            fee_burned: Amount::ZERO,
+        })
+    })
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(fees, 500);
+    assert_eq!(ledger.state_merkle_root(), root_before);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Regression (`13 H-08`): `stealth_outputs_since_bounded` enforces a strict per-call scan record
+/// cap with monotonic cursor progress (preventing unbounded full-file linear scan DoS), and
+/// `StealthAnnouncementLog::sync_from_dir` + `stealth_outputs_since_indexed` match disk results.
+#[test]
+fn h08_stealth_outputs_since_enforces_scan_budget_and_indexed_sync_matches_disk() {
+    let dir = scratch_dir("h08_bounded_scan_and_index");
+    let recipient = StealthKeypair::from_seed(&[0x81; 32]);
+    let (sample, _) = derive_stealth_output(&recipient.meta_address(), &[0x82; 32]).unwrap();
+    let target_vt = 0xFEu8;
+    let filler_vt = 0x01u8;
+
+    let mut batch = Vec::with_capacity(250);
+    for seq in 0..250u64 {
+        let mut addr = [0u8; 32];
+        addr[..8].copy_from_slice(&seq.to_le_bytes());
+        addr[31] = 0x77;
+        let vt = if seq == 10 || seq == 220 {
+            target_vt
+        } else {
+            filler_vt
+        };
+        batch.push((
+            xcr_primitives::Address::from_bytes(addr),
+            (sample.ephemeral_pub, vt, sample.kem_ciphertext.clone()),
+        ));
+    }
+    append_stealth_announcements_batch(&dir, &batch).unwrap();
+
+    // Scan budget = 100 records per call:
+    // Page 1 inspects [0..100), finds seq 10, stops at scan budget with `next_seq = 100`.
+    let p1 = stealth_outputs_since_bounded(&dir, 0, Some(target_vt), 10, 100, |_| true).unwrap();
+    assert_eq!(p1.items.len(), 1);
+    assert_eq!(p1.items[0].seq, 10);
+    assert!(p1.has_more);
+    assert_eq!(p1.next_seq, 100);
+    assert_eq!(p1.total_seq, 250);
+
+    // Page 2 inspects [100..200), finds 0 matches, still advances `next_seq = 200` monotonically!
+    let p2 = stealth_outputs_since_bounded(&dir, p1.next_seq, Some(target_vt), 10, 100, |_| true)
+        .unwrap();
+    assert!(p2.items.is_empty());
+    assert!(p2.has_more);
+    assert_eq!(p2.next_seq, 200);
+
+    // Page 3 inspects [200..250), finds seq 220, reaches EOF (`has_more = false`).
+    let p3 = stealth_outputs_since_bounded(&dir, p2.next_seq, Some(target_vt), 10, 100, |_| true)
+        .unwrap();
+    assert_eq!(p3.items.len(), 1);
+    assert_eq!(p3.items[0].seq, 220);
+    assert!(!p3.has_more);
+    assert_eq!(p3.next_seq, 250);
+
+    // Indexed `StealthAnnouncementLog` + incremental `sync_from_dir` matches identically.
+    let mut log = StealthAnnouncementLog::open_from_dir(&dir).unwrap();
+    assert_eq!(log.len(), 250);
+    assert_eq!(log.sync_from_dir(&dir).unwrap(), 0);
+    let indexed = stealth_outputs_since_indexed(&log, 0, Some(target_vt), 10, |_| true);
+    let seqs: Vec<u64> = indexed.items.iter().map(|i| i.seq).collect();
+    assert_eq!(seqs, vec![10, 220]);
+
+    // Append 1 more target announcement and incrementally tail-sync only the delta!
+    let extra_addr = xcr_primitives::Address::from_bytes([0xDD; 32]);
+    append_stealth_announcement(
+        &dir,
+        &extra_addr,
+        &sample.ephemeral_pub,
+        target_vt,
+        &sample.kem_ciphertext,
+    )
+    .unwrap();
+    assert_eq!(log.sync_from_dir(&dir).unwrap(), 1);
+    let indexed2 = stealth_outputs_since_indexed(&log, 0, Some(target_vt), 10, |_| true);
+    let seqs2: Vec<u64> = indexed2.items.iter().map(|i| i.seq).collect();
+    assert_eq!(seqs2, vec![10, 220, 250]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Regression (`13 H-10`): a forged `ClaimStealthUtxo` targeting a seal-reserved stealth output
+/// MUST NOT remove the entry from `reserved_stealth` or `stealth_announcements`, allowing the
+/// genuine owner's claim in the same seal to succeed cleanly.
+#[test]
+fn h10_forged_stealth_claim_cannot_grief_reserved_stealth() {
+    let dir = scratch_dir("h10_reserved_stealth_grief");
+    let chain = crate::test_chain();
+    let rules = crate::test_genesis_rules();
+    let mut ledger = PersistentLedger::open(dir.join("credit.wal")).unwrap();
+
+    // Seed circulating supply so claim fee burn succeeds.
+    let total_seed = Amount::from_credits(100).unwrap();
+    ledger
+        .append(WalRecord::RecordEpochSettlement {
+            epoch: xcr_primitives::EpochId(0),
+            minted_emission: total_seed,
+            worker_fees: Amount::ZERO,
+            burned_fees: Amount::ZERO,
+            payouts: Vec::new(),
+        })
+        .unwrap();
+
+    let victim_acct = xcr_contracts::keys::account_keypair(&[0x91; 32]);
+    let attacker_acct = xcr_contracts::keys::account_keypair(&[0x92; 32]);
+    for kp in [&victim_acct, &attacker_acct] {
+        ledger
+            .append(WalRecord::UpsertAccount {
+                address: kp.address(),
+                public_key: kp.public_key(),
+                state: AccountState::new(
+                    Amount::from_credits(10).unwrap(),
+                    Amount::from_bits(u128::MAX),
+                ),
+            })
+            .unwrap();
+    }
+
+    // Derive a stealth output owned by `victim_stealth` and fund it on the ledger.
+    let victim_stealth = StealthKeypair::from_seed(&[0x93; 32]);
+    let (stealth_out, _) =
+        derive_stealth_output(&victim_stealth.meta_address(), &[0x94; 32]).unwrap();
+    let ota = stealth_out.one_time_address;
+    let stealth_amt = Amount::from_credits(5).unwrap();
+    ledger
+        .append(WalRecord::RecordFastFinality {
+            tx_id: Hash32([0x95; 32]),
+            sender: victim_acct.address(),
+            new_nonce: 1,
+            new_balance: Amount::from_credits(5).unwrap(),
+            new_daily_spent: stealth_amt,
+            day_index: 0,
+            recipient_stealth: ota,
+            stealth_amount: stealth_amt,
+            fee_worker: Amount::ZERO,
+            fee_burned: Amount::ZERO,
+            nullifier: None,
+            epoch: xcr_primitives::EpochId(0),
+        })
+        .unwrap();
+
+    let mut reserved_stealth = BTreeMap::new();
+    reserved_stealth.insert(ota, stealth_amt);
+    let mut anns = BTreeMap::new();
+    anns.insert(
+        ota,
+        (
+            stealth_out.ephemeral_pub,
+            stealth_out.view_tag,
+            stealth_out.kem_ciphertext.clone(),
+        ),
+    );
+    let mut fees = 0i128;
+
+    // 1. Attacker submits a FORGED ClaimStealthUtxo targeting `ota`.
+    let stealth_tweak = victim_stealth
+        .scan_and_open(&stealth_out)
+        .expect("victim scans own stealth output");
+    let forged = NodeRpcRequest::ClaimStealthUtxo {
+        one_time_address: ota,
+        claimant_account: attacker_acct.address(),
+        claimant_pubkey: attacker_acct.public_key(),
+        spend_pub: victim_stealth.meta_address().spend_pub,
+        stealth_tweak,
+        claim_signature: vec![0xAA; 64],
+    };
+    let (forged_resp, forged_mutated, _) = crate::account_ops::execute_account_rpc(
+        &chain,
+        &forged,
+        &mut ledger,
+        &mut anns,
+        &mut fees,
+        &rules,
+        NetworkProfile::LocalDevnet,
+        Some(&mut reserved_stealth),
+        1_800_000_000,
+    )
+    .unwrap()
+    .expect("ClaimStealthUtxo handled");
+    assert!(!forged_mutated, "{forged_resp:?}");
+    assert_eq!(
+        reserved_stealth.get(&ota),
+        Some(&stealth_amt),
+        "forged claim MUST NOT evict reserved_stealth entry"
+    );
+    assert!(anns.contains_key(&ota));
+
+    // 2. Genuine owner signs a valid ClaimStealthUtxo using the preserved reservation!
+    let genuine = NodeRpcRequest::ClaimStealthUtxo {
+        one_time_address: ota,
+        claimant_account: victim_acct.address(),
+        claimant_pubkey: victim_acct.public_key(),
+        spend_pub: victim_stealth.meta_address().spend_pub,
+        stealth_tweak,
+        claim_signature: victim_stealth
+            .sign_claim(&chain, &ota, &victim_acct.address(), &stealth_tweak)
+            .to_bytes(),
+    };
+    let (ok_resp, ok_mutated, _) = crate::account_ops::execute_account_rpc(
+        &chain,
+        &genuine,
+        &mut ledger,
+        &mut anns,
+        &mut fees,
+        &rules,
+        NetworkProfile::LocalDevnet,
+        Some(&mut reserved_stealth),
+        1_800_000_000,
+    )
+    .unwrap()
+    .expect("genuine ClaimStealthUtxo handled");
+    assert!(ok_mutated, "{ok_resp:?}");
+    assert!(!reserved_stealth.contains_key(&ota));
+    assert!(!anns.contains_key(&ota));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Regression (`13 M-01`): `dry_run_operation` and open WAL groups (`begin_group`) never leak
+/// stealth announcements to memory or `stealth_outputs_v2.bin`.
+#[test]
+fn m01_dry_run_and_open_group_estate_cascade_do_not_leak_stealth_announcements() {
+    let dir = scratch_dir("m01_estate_dry_run");
+    let mut ledger = PersistentLedger::open(dir.join("credit.wal")).unwrap();
+    let owner = xcr_contracts::keys::account_keypair(&[0xa1; 32]).address();
+    let heir_stealth = StealthKeypair::from_seed(&[0xa2; 32]);
+    let policy = xcr_primitives::LegacySplitPolicy {
+        version: xcr_primitives::LEGACY_POLICY_VERSION_V1,
+        owner,
+        allocations: vec![
+            xcr_contracts::inheritance::build_stealth_legacy_allocation(
+                &heir_stealth.meta_address(),
+                10_000,
+                "",
+                &[0xa4; 32],
+            )
+            .unwrap(),
+        ],
+        inactivity_epochs: 10,
+        grace_epochs: 2,
+        deeds_recipient_index: 0,
+        pool_owner_commitment: Hash32([0xa3; 32]),
+    };
+    let mut anns = BTreeMap::new();
+    let root_before = ledger.state_merkle_root();
+
+    // 1. Dry-run must leave `anns`, `ledger`, and disk untouched.
+    let (dry_res, count) = ledger.dry_run_operation(|l| {
+        crate::inheritance::pay_estate(
+            Hash32([0xa5; 32]),
+            owner,
+            &policy,
+            Amount::from_credits(3).unwrap(),
+            l,
+            &mut anns,
+            Some(&dir),
+        )
+    });
+    assert!(dry_res.is_ok());
+    assert!(count > 0);
+    assert!(
+        anns.is_empty(),
+        "dry-run must not mutate stealth_announcements"
+    );
+    assert!(!dir.join(STEALTH_OUTPUTS_FILE).exists());
+    assert_eq!(ledger.state_merkle_root(), root_before);
+
+    // 2. Inside an uncommitted `begin_group()`, disk must NOT receive announcements prematurely.
+    ledger.begin_group();
+    crate::inheritance::pay_estate(
+        Hash32([0xa6; 32]),
+        owner,
+        &policy,
+        Amount::from_credits(3).unwrap(),
+        &mut ledger,
+        &mut anns,
+        Some(&dir),
+    )
+    .unwrap();
+    assert!(
+        !dir.join(STEALTH_OUTPUTS_FILE).exists(),
+        "uncommitted WAL group must not write stealth_outputs_v2.bin prematurely"
+    );
+    ledger.abort_group().unwrap();
+    assert_eq!(ledger.state_merkle_root(), root_before);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Regression (`BI-H07`, `C-18`, Holder Consent, `ReplaceEscapeKey`): verifies live §3.4
+/// `tx_driver::execute_contract_op_into_wal` dispatch for `AcceptSwapOffer`, `CancelSwapOffer`,
+/// `sweep_expired_swap_offers`, `SubmitHolderSignal`, `GetHolderTally`, and `ReplaceEscapeKey`.
+#[test]
+fn bi_h07_live_swap_holder_consent_and_replace_escape_key_wire_end_to_end() {
+    let dir = scratch_dir("bi_h07_new_rpcs_e2e");
+    let chain = crate::test_chain();
+    let rules = crate::test_genesis_rules();
+    let mut ledger = PersistentLedger::open(dir.join("credit.wal")).unwrap();
+    let mut swap_offers = BTreeMap::new();
+    let mut fees = 0i128;
+
+    let maker_seed = [0xb1; 32];
+    let taker_seed = [0xb2; 32];
+    let mut maker = xcr_contracts::keys::account_keypair(&maker_seed);
+    let mut taker = xcr_contracts::keys::account_keypair(&taker_seed);
+    let t0 = 1_800_000_000u64;
+
+    ledger
+        .append(WalRecord::RecordEpochSettlement {
+            epoch: xcr_primitives::EpochId(0),
+            minted_emission: Amount::from_credits(500).unwrap(),
+            worker_fees: Amount::ZERO,
+            burned_fees: Amount::ZERO,
+            payouts: Vec::new(),
+        })
+        .unwrap();
+    for kp in [&maker, &taker] {
+        ledger
+            .append(WalRecord::UpsertAccount {
+                address: kp.address(),
+                public_key: kp.public_key(),
+                state: AccountState::new(
+                    Amount::from_credits(100).unwrap(),
+                    Amount::from_bits(u128::MAX),
+                ),
+            })
+            .unwrap();
+    }
+
+    // 1. PostSwapOffer -> AcceptSwapOffer via live `execute_contract_rpc_at` (`tx_driver`)!
+    let offer1 = xcr_contracts::atomic_swap_offers::AtomicSwapOffer::sign_new(
+        &chain,
+        &maker_seed,
+        Amount::from_credits(5).unwrap(),
+        "BTC",
+        "0.001",
+        Hash32([0xb3; 32]),
+        3_600,
+        t0 + 7_200,
+    )
+    .unwrap();
+    let post1 = NodeRpcRequest::PostSwapOffer {
+        offer_bytes: offer1.to_bytes(),
+    };
+    let (post_resp, post_mut) = crate::contracts::execute_contract_rpc_at(
+        &chain,
+        &post1,
+        &mut ledger,
+        &mut swap_offers,
+        &mut fees,
+        &rules,
+        t0,
+    )
+    .unwrap();
+    assert!(post_mut, "{post_resp:?}");
+    assert!(ledger.swap_offers.contains_key(&offer1.offer_id));
+
+    let accept_fee = Amount::from_bits(rules.min_base_fee_bits * 16);
+    let accept_digest = crate::contracts::swaps::swap_accept_digest(
+        &chain,
+        &offer1.offer_id,
+        &taker.address(),
+        accept_fee,
+    );
+    let accept_sig = xcr_sdk::sign_self_contained(&mut taker, accept_digest.as_bytes());
+    let accept_req = NodeRpcRequest::AcceptSwapOffer {
+        offer_id: offer1.offer_id,
+        taker: taker.address(),
+        taker_pubkey: taker.public_key(),
+        fee: accept_fee,
+        signature_bytes: accept_sig,
+    };
+    let (acc_resp, acc_mut) = crate::contracts::execute_contract_rpc_at(
+        &chain,
+        &accept_req,
+        &mut ledger,
+        &mut swap_offers,
+        &mut fees,
+        &rules,
+        t0 + 10,
+    )
+    .unwrap();
+    assert!(acc_mut, "{acc_resp:?}");
+    assert!(!ledger.swap_offers.contains_key(&offer1.offer_id));
+    let expected_escrow =
+        crate::contracts::swaps::swap_htlc_escrow_id(&chain, &offer1.offer_id, &taker.address());
+    assert!(ledger.htlcs.contains_key(&expected_escrow));
+
+    // 2. PostSwapOffer -> CancelSwapOffer via live `execute_contract_rpc_at`!
+    let offer2 = xcr_contracts::atomic_swap_offers::AtomicSwapOffer::sign_new(
+        &chain,
+        &maker_seed,
+        Amount::from_credits(4).unwrap(),
+        "BTC",
+        "0.002",
+        Hash32([0xb4; 32]),
+        3_600,
+        t0 + 7_200,
+    )
+    .unwrap();
+    let (_, post2_mut) = crate::contracts::execute_contract_rpc_at(
+        &chain,
+        &NodeRpcRequest::PostSwapOffer {
+            offer_bytes: offer2.to_bytes(),
+        },
+        &mut ledger,
+        &mut swap_offers,
+        &mut fees,
+        &rules,
+        t0 + 20,
+    )
+    .unwrap();
+    assert!(post2_mut);
+    let cancel_fee = Amount::from_bits(rules.min_base_fee_bits * 16);
+    let cancel_digest = crate::contracts::swaps::swap_cancel_digest(
+        &chain,
+        &offer2.offer_id,
+        &maker.address(),
+        cancel_fee,
+    );
+    let cancel_req = NodeRpcRequest::CancelSwapOffer {
+        offer_id: offer2.offer_id,
+        maker: maker.address(),
+        maker_pubkey: maker.public_key(),
+        fee: cancel_fee,
+        signature_bytes: xcr_sdk::sign_self_contained(&mut maker, cancel_digest.as_bytes()),
+    };
+    let (can_resp, can_mut) = crate::contracts::execute_contract_rpc_at(
+        &chain,
+        &cancel_req,
+        &mut ledger,
+        &mut swap_offers,
+        &mut fees,
+        &rules,
+        t0 + 30,
+    )
+    .unwrap();
+    assert!(can_mut, "{can_resp:?}");
+    assert!(!ledger.swap_offers.contains_key(&offer2.offer_id));
+
+    // 3. PostSwapOffer -> sweep_expired_swap_offers after expiry!
+    let offer3 = xcr_contracts::atomic_swap_offers::AtomicSwapOffer::sign_new(
+        &chain,
+        &maker_seed,
+        Amount::from_credits(3).unwrap(),
+        "BTC",
+        "0.003",
+        Hash32([0xb5; 32]),
+        3_600,
+        t0 + 500,
+    )
+    .unwrap();
+    let (_, post3_mut) = crate::contracts::execute_contract_rpc_at(
+        &chain,
+        &NodeRpcRequest::PostSwapOffer {
+            offer_bytes: offer3.to_bytes(),
+        },
+        &mut ledger,
+        &mut swap_offers,
+        &mut fees,
+        &rules,
+        t0 + 40,
+    )
+    .unwrap();
+    assert!(post3_mut);
+    let swept =
+        crate::contracts::swaps::sweep_expired_swap_offers(&mut ledger, &mut fees, t0 + 600)
+            .unwrap();
+    assert!(swept > 0);
+    assert!(!ledger.swap_offers.contains_key(&offer3.offer_id));
+
+    // 4. Constitutional Holder Consent (`GetHolderTally` & malformed `SubmitHolderSignal`)
+    //    routed via live `execute_contract_rpc_at` AND `execute_holder_consent_rpc`!
+    let pid = crate::holder_proposal_id_for_version(2);
+    let get_tally = NodeRpcRequest::GetHolderTally { proposal_id: pid };
+    assert!(crate::is_holder_consent_request(&get_tally));
+    let (tally_resp, tally_mut) = crate::contracts::execute_contract_rpc_at(
+        &chain,
+        &get_tally,
+        &mut ledger,
+        &mut swap_offers,
+        &mut fees,
+        &rules,
+        t0 + 700,
+    )
+    .unwrap();
+    assert!(!tally_mut);
+    assert!(matches!(
+        tally_resp,
+        NodeRpcResponse::HolderTally {
+            found: false,
+            proposal_id,
+            ..
+        } if proposal_id == pid
+    ));
+    let bad_signal = NodeRpcRequest::SubmitHolderSignal {
+        signal_bytes: vec![0xDE, 0xAD],
+    };
+    let (sig_resp, sig_mut) = crate::execute_holder_consent_rpc(
+        &chain,
+        &bad_signal,
+        &mut ledger,
+        &mut fees,
+        &rules,
+        t0 + 700,
+    )
+    .unwrap()
+    .expect("SubmitHolderSignal handled");
+    assert!(!sig_mut);
+    assert!(matches!(
+        sig_resp,
+        NodeRpcResponse::ContractReceipt {
+            accepted: false,
+            ..
+        }
+    ));
+
+    // 5. `ReplaceEscapeKey` routed via `execute_legacy_rpc` + `is_key_rotation_request`!
+    let bad_replace = NodeRpcRequest::ReplaceEscapeKey(
+        xcr_wire_protocol::rpc_key_rotation::EscapeKeyReplacementWire {
+            tx_id: Hash32([0xb9; 32]),
+            account: maker.address(),
+            old_escape_root: Hash32([0x11; 32]),
+            new_escape_root: Hash32([0x22; 32]),
+            fee: Amount::from_bits(rules.min_base_fee_bits),
+            escape_sig_slot: 0,
+            escape_sig: vec![0x00; 64],
+        },
+    );
+    assert!(crate::inheritance::is_key_rotation_request(&bad_replace));
+    let (rep_resp, rep_mut, _) = crate::inheritance::execute_legacy_rpc(
+        &chain,
+        &bad_replace,
+        &mut ledger,
+        &mut fees,
+        xcr_primitives::EpochId(1),
+        t0 + 800,
+        &rules,
+    )
+    .unwrap()
+    .expect("ReplaceEscapeKey must be routed by execute_legacy_rpc");
+    assert!(!rep_mut, "{rep_resp:?}");
+    assert!(matches!(
+        rep_resp,
+        NodeRpcResponse::ContractReceipt {
+            accepted: false,
+            ..
+        }
+    ));
 
     let _ = fs::remove_dir_all(&dir);
 }

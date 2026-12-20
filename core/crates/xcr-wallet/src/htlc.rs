@@ -40,13 +40,17 @@ use std::net::SocketAddr;
 
 use crate::node_rpc::rpc_call;
 use xcr_p2p::{HtlcWireRecord, NodeRpcRequest, NodeRpcResponse};
-use xcr_primitives::{Amount, Hash32};
-use xcr_sdk::{AtomicSwapOffer, generate_htlc_secret, sign_htlc_lock};
+use xcr_primitives::{Amount, Hash32, MIN_BASE_FEE_BITS};
+use xcr_sdk::htlc::htlc_lock_signing_digest;
+use xcr_sdk::{AtomicSwapOffer, generate_htlc_secret};
 
-use crate::helpers::decode_hex32_cli;
+use crate::helpers::{
+    HYBRID_CONTRACT_OP_FEE_BITS, active_account_for_seed, build_weight_fee_request,
+    decode_hex32_cli,
+};
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
-use crate::transfers::cli_resolve_account_address;
-use crate::wallet_file::load_wallet_seed;
+use crate::transfers::cli_resolve_account_address_for_seed;
+use crate::wallet_file::load_wallet_seed_zeroizing;
 
 pub fn cli_generate_htlc_secret(entropy: [u8; 32]) -> (String, String) {
     let (pre, hl) = generate_htlc_secret(&entropy);
@@ -62,9 +66,9 @@ pub fn cli_htlc_lock(
     salt: [u8; 16],
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let seed = load_wallet_seed(wallet_path)?;
+    let seed = load_wallet_seed_zeroizing(wallet_path)?;
     cli_htlc_lock_with_seed(
-        &seed,
+        seed.as_bytes(),
         recipient_str,
         amount,
         hashlock_hex,
@@ -83,7 +87,7 @@ pub fn cli_htlc_lock_with_seed(
     salt: [u8; 16],
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let recipient = cli_resolve_account_address(recipient_str, node_addr)?;
+    let recipient = cli_resolve_account_address_for_seed(seed, None, recipient_str, node_addr)?;
     let hl_bytes = decode_hex32_cli(hashlock_hex).ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "hashlock must be 64 hex chars")
     })?;
@@ -93,33 +97,39 @@ pub fn cli_htlc_lock_with_seed(
         &crate::recipient_shield::ShieldTo::both(recipient_str, recipient),
         amount,
     )?;
-    let fee = Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS);
-    let (sender, sender_pubkey, escrow_id, signature_bytes) = sign_htlc_lock(
-        &crate::cli_chain(),
-        seed,
-        &recipient,
-        amount,
-        fee,
-        &hashlock,
-        expiry_unix,
-        salt,
-    );
-    rpc_call(
-        node_addr,
-        &NodeRpcRequest::LockHtlc {
-            escrow_id,
-            sender,
-            sender_pubkey,
-            recipient,
-            amount,
-            fee,
-            hashlock,
-            expiry_unix,
-            salt,
-            signature_bytes,
+    let (sender, mut kp) = active_account_for_seed(seed);
+    let sender_pubkey = kp.public_key();
+    let chain = crate::cli_chain();
+    let (req, _) = build_weight_fee_request(
+        MIN_BASE_FEE_BITS,
+        Amount::from_bits(HYBRID_CONTRACT_OP_FEE_BITS),
+        |fee| {
+            let escrow_id = htlc_lock_signing_digest(
+                &chain,
+                &sender,
+                &recipient,
+                amount,
+                fee,
+                &hashlock,
+                expiry_unix,
+                &salt,
+            );
+            let signature_bytes = xcr_sdk::sign_self_contained(&mut kp, escrow_id.as_bytes());
+            Ok::<_, io::Error>(NodeRpcRequest::LockHtlc {
+                escrow_id,
+                sender,
+                sender_pubkey,
+                recipient,
+                amount,
+                fee,
+                hashlock,
+                expiry_unix,
+                salt,
+                signature_bytes,
+            })
         },
-        DEFAULT_RPC_TIMEOUT,
-    )
+    )?;
+    rpc_call(node_addr, &req, DEFAULT_RPC_TIMEOUT)
 }
 
 pub fn cli_htlc_claim(
@@ -180,9 +190,9 @@ pub fn cli_post_swap_offer(
     expiry_unix: u64,
     node_addr: SocketAddr,
 ) -> io::Result<(String, NodeRpcResponse)> {
-    let seed = load_wallet_seed(wallet_path)?;
+    let seed = load_wallet_seed_zeroizing(wallet_path)?;
     cli_post_swap_offer_with_seed(
-        &seed,
+        seed.as_bytes(),
         xcr_amount,
         counter_asset,
         counter_amount,
@@ -215,17 +225,46 @@ pub fn cli_post_swap_offer_with_seed(
             xcr_sdk::EVM_SWAPS_CLOSED_ON_MAINNET,
         ));
     }
-    let offer = AtomicSwapOffer::sign_new(
-        &crate::cli_chain(),
-        seed,
+    let asset = counter_asset.trim();
+    let c_amt = counter_amount.trim();
+    if xcr_amount.is_zero()
+        || asset.is_empty()
+        || asset.len() > 24
+        || c_amt.is_empty()
+        || c_amt.len() > 32
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid swap offer asset or amount",
+        ));
+    }
+    let chain = crate::cli_chain();
+    let (maker_address, mut kp) = active_account_for_seed(seed);
+    let maker_pubkey = kp.public_key();
+    let offer_id = AtomicSwapOffer::compute_id(
+        &chain,
+        &maker_address,
+        &maker_pubkey,
         xcr_amount,
-        counter_asset,
-        counter_amount,
-        hl,
+        asset,
+        c_amt,
+        &hl,
         timelock_secs,
         expiry_unix,
-    )
-    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    );
+    let signature_bytes = xcr_sdk::sign_self_contained(&mut kp, offer_id.as_bytes());
+    let offer = AtomicSwapOffer {
+        offer_id,
+        maker_address,
+        maker_pubkey,
+        xcr_amount,
+        counter_asset: asset.to_owned(),
+        counter_amount: c_amt.to_owned(),
+        hashlock: hl,
+        timelock_secs,
+        expiry_unix,
+        signature_bytes,
+    };
     let uri = offer.to_uri();
     let resp = rpc_call(
         node_addr,

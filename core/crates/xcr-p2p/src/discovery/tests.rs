@@ -452,7 +452,10 @@ fn hole_punch_bounds_target_validation_relay_cap_and_krpc_tx_id_verification() {
     for i in 0..(HolePunchRelay::MAX_PEERS + 128) {
         let mut id = [0u8; 32];
         id[..8].copy_from_slice(&(i as u64).to_le_bytes());
-        let sock = "8.8.4.4:9501".parse().unwrap();
+        // Spread across distinct `/24` subnets so per-subnet cap does not cap before MAX_PEERS.
+        let octet2 = ((i / 250) % 200) as u8 + 1;
+        let octet3 = (i % 250) as u8 + 1;
+        let sock = SocketAddr::from(([45, octet2, octet3, 1], 9501));
         let desc = PeerDescriptor::new(Address::from_bytes(id), [0x33; 32], sock);
         relay.register_peer(desc, NatTopology::PublicDirect(sock));
     }
@@ -911,7 +914,10 @@ fn lan_discovery_handles_wildcards_mainnet_ports_and_signed_xcl2_beacons() {
         "tampered signature must fail"
     );
 
-    // Live UDP send + `poll_discovered_peers()` returns verified `XCL2` peer!
+    // `10 F-05`: Mix unkeyed `XCL1`, tampered `XCL2`, and genuine `XCL2` on the same receiver
+    // socket — `poll_discovered_peers()` must drain all three and return ONLY the verified `XCL2`!
+    sender.send_beacon().expect("send legacy unkeyed XCL1");
+    let _ = sender.socket.send_to(&tampered, rx_target);
     sender
         .send_signed_beacon(&mut kp_a, now_unix)
         .expect("send signed XCL2 beacon");
@@ -1093,4 +1099,221 @@ fn hole_punch_nonce_survives_minute_boundary_and_circuit_relay_enforces_quotas()
         ),
         RelayForwardAction::ForwardCircuitData { .. }
     ));
+}
+
+#[test]
+fn hole_punch_relay_rate_limits_coordination_relays_and_caps_v4_v6_subnets() {
+    use xcr_wire_protocol::p2p::P2pMessage;
+
+    // 1. `is_circuit_data == false` coordination relays MUST be rate-limited per peer and recover
+    //    after the 1-second window.
+    let mut relay = HolePunchRelay::with_circuit_quotas(64 * 1024, 3, 4 * 1024 * 1024);
+    let peer_a = Address::from_bytes([0x1a; 32]);
+    let peer_b = Address::from_bytes([0x1b; 32]);
+    let sock_a: SocketAddr = "8.8.4.10:42000".parse().unwrap();
+    let sock_b: SocketAddr = "8.8.8.20:43000".parse().unwrap();
+    relay.register_peer(
+        PeerDescriptor::new(peer_a, [0xaa; 32], sock_a),
+        NatTopology::PublicDirect(sock_a),
+    );
+    relay.register_peer(
+        PeerDescriptor::new(peer_b, [0xbb; 32], sock_b),
+        NatTopology::PublicDirect(sock_b),
+    );
+    let coord_req = P2pMessage::HolePunchRelay {
+        session_nonce: 1,
+        initiator: peer_a,
+        target: peer_b,
+        initiator_addr: sock_a,
+        is_circuit_data: false,
+        payload: Vec::new(),
+    };
+    let now = Instant::now();
+    for _ in 0..3 {
+        assert!(matches!(
+            relay.handle_relay_message(peer_a, sock_a, &coord_req, now),
+            RelayForwardAction::HolePunchCoordinate { .. }
+        ));
+    }
+    assert_eq!(
+        relay.handle_relay_message(peer_a, sock_a, &coord_req, now),
+        RelayForwardAction::Denied(RelayDenyReason::QuotaExceeded),
+        "4th coordination relay in 1s must be denied by per-peer coordination quota"
+    );
+    assert!(matches!(
+        relay.handle_relay_message(peer_a, sock_a, &coord_req, now + Duration::from_secs(2)),
+        RelayForwardAction::HolePunchCoordinate { .. }
+    ));
+
+    // 2. Per-subnet cap on `register_peer` for BOTH IPv4 `/24` and IPv6 `/48` prevents one
+    //    attacker prefix from eclipsing honest peers from other subnets.
+    let mut sub_relay = HolePunchRelay::new();
+    let honest = Address::from_bytes([0xee; 32]);
+    let honest_sock: SocketAddr = "1.1.1.1:9501".parse().unwrap();
+    sub_relay.register_peer(
+        PeerDescriptor::new(honest, [0xee; 32], honest_sock),
+        NatTopology::PublicDirect(honest_sock),
+    );
+    for i in 0..64u16 {
+        let mut id = [0u8; 32];
+        id[0] = 0x40;
+        id[1..3].copy_from_slice(&i.to_le_bytes());
+        let v4 = SocketAddr::from(([45, 77, 1, (i % 250) as u8 + 1], 9501 + i));
+        sub_relay.register_peer(
+            PeerDescriptor::new(Address::from_bytes(id), [0x11; 32], v4),
+            NatTopology::PublicDirect(v4),
+        );
+    }
+    assert_eq!(
+        sub_relay.peer_count(),
+        1 + MAX_HOLE_PUNCH_RELAY_PEERS_PER_SUBNET,
+        "IPv4 /24 flood must be capped at MAX_HOLE_PUNCH_RELAY_PEERS_PER_SUBNET"
+    );
+    assert_eq!(sub_relay.registered_socket(&honest), Some(honest_sock));
+
+    for i in 0..64u16 {
+        let mut id = [0u8; 32];
+        id[0] = 0x60;
+        id[1..3].copy_from_slice(&i.to_le_bytes());
+        // Same IPv6 `/48` prefix `2001:4860:4860::/48` across different `/64`s!
+        let v6: SocketAddr = format!("[2001:4860:4860:{:x}::1]:9501", i + 1)
+            .parse()
+            .unwrap();
+        sub_relay.register_peer(
+            PeerDescriptor::new(Address::from_bytes(id), [0x22; 32], v6),
+            NatTopology::PublicDirect(v6),
+        );
+    }
+    assert_eq!(
+        sub_relay.peer_count(),
+        1 + 2 * MAX_HOLE_PUNCH_RELAY_PEERS_PER_SUBNET,
+        "IPv6 /48 flood must be capped at MAX_HOLE_PUNCH_RELAY_PEERS_PER_SUBNET"
+    );
+    assert_eq!(sub_relay.registered_socket(&honest), Some(honest_sock));
+}
+
+#[test]
+fn xcl2_lan_beacon_rejects_non_canonical_x25519_and_replayed_nonces() {
+    use xcr_crypto::{Keypair, SignatureScheme};
+
+    let mut kp_a = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0xd1; 32]);
+    let kp_b = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0xd2; 32]);
+    let now_unix = 1_800_000_000u64;
+
+    let receiver = LanRendezvousBeacon::bind_custom(
+        "127.0.0.1:0".parse().unwrap(),
+        "127.0.0.1:9".parse().unwrap(),
+        "xcr-mainnet-2027",
+        1,
+        kp_b.address(),
+        [0x22; 32],
+        9500,
+    )
+    .unwrap();
+    let rx_target = receiver.local_beacon_addr().unwrap();
+    let raw_sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+
+    // 1. Non-canonical / low-order X25519 keys are rejected even with a valid PQ signature!
+    let mut low_order_one = [0u8; 32];
+    low_order_one[0] = 1;
+    let mut non_canonical_high_bit = [0x11u8; 32];
+    non_canonical_high_bit[31] |= 0x80;
+    for bad_x25519 in [[0u8; 32], low_order_one, non_canonical_high_bit] {
+        let bad_frame = SignedLanRendezvousFrame::sign(
+            &mut kp_a,
+            "xcr-mainnet-2027",
+            1,
+            bad_x25519,
+            9501,
+            now_unix,
+            100,
+        )
+        .unwrap();
+        let bad_wire = bad_frame.encode("xcr-mainnet-2027", 1);
+        assert!(
+            decode_and_verify_signed_lan_beacon(&bad_wire, "xcr-mainnet-2027", 1, now_unix)
+                .is_none(),
+            "non-canonical/low-order X25519 key must be rejected"
+        );
+        raw_sender.send_to(&bad_wire, rx_target).unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(
+        receiver.poll_verified_lan_peers(now_unix).is_empty(),
+        "LAN beacon receiver must drop non-canonical/low-order X25519 frames"
+    );
+
+    // 2. Valid canonical X25519 beacon is accepted ONCE, then replaying the same `(addr, nonce)`
+    //    is deduplicated and dropped!
+    let good_frame = SignedLanRendezvousFrame::sign(
+        &mut kp_a,
+        "xcr-mainnet-2027",
+        1,
+        [0x11; 32],
+        9501,
+        now_unix,
+        777,
+    )
+    .unwrap();
+    let good_wire = good_frame.encode("xcr-mainnet-2027", 1);
+    raw_sender.send_to(&good_wire, rx_target).unwrap();
+    let deadline = Instant::now() + Duration::from_millis(250);
+    let mut first = Vec::new();
+    while Instant::now() < deadline && first.is_empty() {
+        first = receiver.poll_verified_lan_peers(now_unix);
+        if first.is_empty() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].address, kp_a.address());
+
+    // Exact replay of the same signed frame with nonce 777 MUST be rejected!
+    raw_sender.send_to(&good_wire, rx_target).unwrap();
+    std::thread::sleep(Duration::from_millis(25));
+    assert!(
+        receiver.poll_verified_lan_peers(now_unix).is_empty(),
+        "replayed XCL2 beacon nonce must be rejected"
+    );
+}
+
+#[test]
+fn discovery_mainline_dht_filters_private_peers_and_bounds_announces() {
+    let router = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let router_addr = router.local_addr().unwrap();
+    let info_hash = rendezvous_info_hash("credits-mainnet", 1, 21_500);
+
+    let srv = std::thread::spawn(move || {
+        let mut buf = [0u8; 1_500];
+        let (n, src) = router.recv_from(&mut buf).unwrap();
+        let q = decode_krpc_peers_and_nodes(&buf[..n]).unwrap();
+        let reply = encode_get_peers_response(
+            &q.tx_id,
+            &[0xaa; 20],
+            &[
+                "10.0.0.5:9501".parse().unwrap(),
+                "192.168.1.9:9501".parse().unwrap(),
+                "127.0.0.1:9501".parse().unwrap(),
+                "8.8.8.8:9501".parse().unwrap(),
+            ],
+            &[],
+            b"valid-tok",
+        );
+        router.send_to(&reply, src).unwrap();
+    });
+
+    let found = query_mainline_dht_endpoints(
+        &[router_addr],
+        &[0x12; 20],
+        &info_hash,
+        Some(9501),
+        Duration::from_millis(300),
+    )
+    .unwrap();
+    srv.join().unwrap();
+    assert_eq!(
+        found,
+        vec!["8.8.8.8:9501".parse::<SocketAddr>().unwrap()],
+        "private/loopback peers must be filtered from DHT walk output"
+    );
 }

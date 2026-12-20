@@ -260,43 +260,29 @@ impl CoPilotBook {
         saw_policy.then_some(book)
     }
 
-    /// Seals the book with a key from `seed`.
+    /// Seals the book with a key from `seed` under `XCRCOPL2` ChaCha20-Poly1305 AEAD (`BI-H05`).
     pub fn seal(&self, seed: &[u8; 32]) -> Vec<u8> {
-        let pt = self.encode().into_bytes();
-        let key = book_key(seed);
-        let mut nonce = [0u8; 16];
-        os_random_fill(&mut nonce);
-        let ct = xor_stream(&key, &nonce, &pt);
-        let mac = domain_hash("XCR.COPILOT.BOOK_MAC.V1", &[&key, &BOOK_MAGIC, &nonce, &ct]).0;
-        let mut out = Vec::with_capacity(8 + 16 + ct.len() + 16);
-        out.extend_from_slice(&BOOK_MAGIC);
-        out.extend_from_slice(&nonce);
-        out.extend_from_slice(&ct);
-        out.extend_from_slice(&mac[..16]);
+        let mut pt = self.encode().into_bytes();
+        let out = seal_copilot_book_v2(seed, &pt);
+        xcr_secrets::wipe_vec(&mut pt);
         out
     }
 
-    /// Opens a sealed book. `None` if it isn't one, was changed, or `seed` is another wallet's.
+    /// Opens a sealed book (`XCRCOPL2` AEAD or legacy `XCRCOPL1`). `None` if it isn't one, was
+    /// changed, or `seed` is another wallet's.
     pub fn open(raw: &[u8], seed: &[u8; 32]) -> Option<Self> {
-        if raw.len() < 40 || raw[..8] != BOOK_MAGIC {
-            return None;
-        }
-        let key = book_key(seed);
-        let nonce = &raw[8..24];
-        let ct = &raw[24..raw.len() - 16];
-        let tag = &raw[raw.len() - 16..];
-        let mac = domain_hash("XCR.COPILOT.BOOK_MAC.V1", &[&key, &BOOK_MAGIC, nonce, ct]).0;
-        if !ct_eq_slice(tag, &mac[..16]) {
-            return None;
-        }
-        Self::decode(&String::from_utf8(xor_stream(&key, nonce, ct)).ok()?)
+        let mut pt = open_copilot_book_envelope(seed, raw)?;
+        let decoded = std::str::from_utf8(&pt).ok().and_then(Self::decode);
+        xcr_secrets::wipe_vec(&mut pt);
+        decoded
     }
 
-    /// Reads the book at `path`. No file is an empty book (shield off). A file that is there
-    /// but can't be opened with `seed` is an error, never "shield off": the caller must not
-    /// send on the strength of settings it couldn't read.
+    /// Reads the book at `path` via bounded owner-only I/O. No file is an empty book (shield off).
+    /// A file that is there but can't be opened with `seed` is an error, never "shield off": the
+    /// caller must not send on the strength of settings it couldn't read.
     pub fn load(path: &Path, seed: &[u8; 32]) -> io::Result<Self> {
-        match fs::read(path) {
+        const MAX_COPILOT_BOOK_BYTES: usize = 4 * 1024 * 1024;
+        match xcr_secrets::owner_only::read_owner_only_file_capped(path, MAX_COPILOT_BOOK_BYTES) {
             Ok(raw) => Self::open(&raw, seed).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -315,25 +301,6 @@ impl CoPilotBook {
     pub fn save(&self, path: &Path, seed: &[u8; 32]) -> io::Result<()> {
         xcr_secrets::write_owner_only_file(path, &self.seal(seed))
     }
-}
-
-const BOOK_MAGIC: [u8; 8] = *b"XCRCOPL1";
-
-fn book_key(seed: &[u8; 32]) -> [u8; 32] {
-    domain_hash("XCR.COPILOT.BOOK_KEY.V1", &[seed]).0
-}
-
-fn xor_stream(key: &[u8; 32], nonce: &[u8], data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len());
-    for (i, chunk) in data.chunks(32).enumerate() {
-        let ks = domain_hash(
-            "XCR.COPILOT.BOOK_STREAM.V1",
-            &[key, nonce, &(i as u64).to_le_bytes()],
-        )
-        .0;
-        out.extend(chunk.iter().zip(ks).map(|(b, k)| b ^ k));
-    }
-    out
 }
 
 /// Text as one tab-free, newline-free field: hex of its bytes, `=` for empty.

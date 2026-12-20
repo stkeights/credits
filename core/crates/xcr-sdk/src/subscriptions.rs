@@ -32,25 +32,33 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! **Pull-Free Recurring Subscriptions & Scoped Allowances** (`XCRSUBS1` AEAD-Encrypted Store).
+//! **Pull-Free Recurring Subscriptions & Scoped Allowances** (`XCRSUBS2` ChaCha20-Poly1305 AEAD
+//! Store, with read-only migration from legacy `XCRSUBS1`).
+//!
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[CUSTODY-STORAGE-FROZEN]`: `XCRSUBS2` ChaCha20-Poly1305 AEAD sealing (CSPRNG 96-bit nonce,
+//!   eliminating `16 H-11` timestamp stream-cipher nonce reuse) and legacy `XCRSUBS1` read-only
+//!   decoding delegate directly to `xcr-protocol` (`xcr_crypto::custody_codecs`).
 //!
 //! Solves recurring SaaS, creator, and utility billing without credit-card pull-authority or
 //! smart-contract custody risk:
 //! - Users authorize a local `SubscriptionMandate` (`merchant`, `recipient`, `amount_per_cycle`,
-//!   `interval_secs`, optional `max_cycles`), stored AEAD-encrypted in `<wallet>.subs`.
+//!   `interval_secs`), stored AEAD-encrypted in `<wallet>.subs`.
 //! - Merchants have **zero pull access** to the user's `Account` or `Vault`.
 //! - Cancelling is an **instant 1-click local state toggle** (`cancel(id)`), immediately stopping
 //!   all future cycles without asking the merchant's permission.
 
-use std::fs;
 use std::io;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use xcr_crypto::{ct_eq_slice, domain_hash};
+use xcr_crypto::custody_codecs::{open_subscriptions_envelope, seal_subscriptions_v2};
 use xcr_primitives::Amount;
 
-const SUBS_MAGIC: [u8; 8] = *b"XCRSUBS1";
+/// Maximum number of recurring mandates stored in one subscription book (`L-01`).
+pub const MAX_SUBSCRIPTION_MANDATES: usize = 256;
+
+/// Upper bound on `<wallet>.subs` file size read from disk (`2 MiB`).
+const MAX_SUBS_FILE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Sovereign client-pushed recurring payment mandate.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,25 +80,53 @@ pub struct SubscriptionBook {
 }
 
 impl SubscriptionBook {
-    pub fn load(path: &Path, master_seed: &[u8; 32]) -> Self {
-        let Ok(raw) = fs::read(path) else {
-            return Self {
-                next_id: 1,
-                mandates: Vec::new(),
+    /// Loads `<wallet>.subs` via bounded owner-only I/O, failing closed on authentication or
+    /// corruption errors and returning an empty book **only** when the file does not exist.
+    pub fn load_checked(path: &Path, master_seed: &[u8; 32]) -> io::Result<Self> {
+        let raw =
+            match xcr_secrets::owner_only::read_owner_only_file_capped(path, MAX_SUBS_FILE_BYTES) {
+                Ok(b) => b,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    return Ok(Self {
+                        next_id: 1,
+                        mandates: Vec::new(),
+                    });
+                }
+                Err(e) => return Err(e),
             };
-        };
-        Self::decrypt_bytes(&raw, master_seed).unwrap_or(Self {
+        Self::decrypt_bytes(&raw, master_seed).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "subscriptions store at {} failed authentication or is malformed",
+                    path.display()
+                ),
+            )
+        })
+    }
+
+    /// Best-effort loader retained for legacy call sites; prefer [`Self::load_checked`] so
+    /// corruption or duress unlocks never silently reset the book to empty.
+    pub fn load(path: &Path, master_seed: &[u8; 32]) -> Self {
+        Self::load_checked(path, master_seed).unwrap_or(Self {
             next_id: 1,
             mandates: Vec::new(),
         })
     }
 
+    /// Seals and writes the subscription book as an owner-only `XCRSUBS2` ChaCha20-Poly1305 AEAD
+    /// file using a fresh CSPRNG 96-bit nonce (`16 H-11`).
     pub fn save(&self, path: &Path, master_seed: &[u8; 32]) -> io::Result<()> {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(1);
-        xcr_secrets::write_owner_only_file(path, &self.encrypt_bytes(master_seed, nonce))
+        if self.mandates.len() > MAX_SUBSCRIPTION_MANDATES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "subscription book exceeds maximum of {MAX_SUBSCRIPTION_MANDATES} mandates"
+                ),
+            ));
+        }
+        let sealed = self.encrypt_bytes(master_seed);
+        xcr_secrets::write_owner_only_file(path, &sealed)
     }
 
     pub fn add_mandate(
@@ -147,7 +183,7 @@ impl SubscriptionBook {
         &self.mandates
     }
 
-    fn encrypt_bytes(&self, master_seed: &[u8; 32], nonce: u64) -> Vec<u8> {
+    fn encode_plain(&self) -> Vec<u8> {
         let mut pt = Vec::new();
         pt.extend_from_slice(&self.next_id.to_le_bytes());
         pt.extend_from_slice(&(self.mandates.len() as u32).to_le_bytes());
@@ -161,78 +197,55 @@ impl SubscriptionBook {
             push_str(&mut pt, &m.label);
             push_str(&mut pt, &m.recipient);
         }
+        pt
+    }
 
-        let key = domain_hash("XCR.WALLET.SUBS_KEY.V1", &[master_seed]).0;
-        let nb = nonce.to_le_bytes();
-        let mut ct = vec![0u8; pt.len()];
-        for (blk_idx, chunk) in pt.chunks(32).enumerate() {
-            let blk = (blk_idx as u64).to_le_bytes();
-            let ks = domain_hash("XCR.WALLET.SUBS_KS.V1", &[&key, &nb, &blk]).0;
-            let base = blk_idx * 32;
-            for (i, &b) in chunk.iter().enumerate() {
-                ct[base + i] = b ^ ks[i];
-            }
-        }
-        let mac = domain_hash("XCR.WALLET.SUBS_MAC.V1", &[&key, &SUBS_MAGIC, &nb, &ct]).0;
-        let mut out = Vec::with_capacity(16 + ct.len() + 16);
-        out.extend_from_slice(&SUBS_MAGIC);
-        out.extend_from_slice(&nb);
-        out.extend_from_slice(&ct);
-        out.extend_from_slice(&mac[..16]);
-        out
+    fn encrypt_bytes(&self, master_seed: &[u8; 32]) -> Vec<u8> {
+        let mut pt = self.encode_plain();
+        let sealed = seal_subscriptions_v2(master_seed, &pt);
+        xcr_secrets::wipe_vec(&mut pt);
+        sealed
     }
 
     fn decrypt_bytes(raw: &[u8], master_seed: &[u8; 32]) -> Option<Self> {
-        if raw.len() < 44 || raw[..8] != SUBS_MAGIC {
-            return None;
-        }
-        let nb = &raw[8..16];
-        let ct_end = raw.len() - 16;
-        let ct = &raw[16..ct_end];
-        let tag = &raw[ct_end..];
-
-        let key = domain_hash("XCR.WALLET.SUBS_KEY.V1", &[master_seed]).0;
-        let expected_mac = domain_hash("XCR.WALLET.SUBS_MAC.V1", &[&key, &SUBS_MAGIC, nb, ct]).0;
-        if !ct_eq_slice(tag, &expected_mac[..16]) {
-            return None;
-        }
-
-        let mut pt = vec![0u8; ct.len()];
-        for (blk_idx, chunk) in ct.chunks(32).enumerate() {
-            let blk = (blk_idx as u64).to_le_bytes();
-            let ks = domain_hash("XCR.WALLET.SUBS_KS.V1", &[&key, nb, &blk]).0;
-            let base = blk_idx * 32;
-            for (i, &b) in chunk.iter().enumerate() {
-                pt[base + i] = b ^ ks[i];
+        let mut pt = open_subscriptions_envelope(master_seed, raw)?;
+        let parsed = (|| {
+            let mut pos = 0usize;
+            let next_id = take_u64(&pt, &mut pos)?;
+            let count = take_u32(&pt, &mut pos)? as usize;
+            // Reject excess mandate counts rather than silently truncating (`L-01`).
+            if count > MAX_SUBSCRIPTION_MANDATES {
+                return None;
             }
-        }
-
-        let mut pos = 0usize;
-        let next_id = take_u64(&pt, &mut pos)?;
-        let count = take_u32(&pt, &mut pos)?.min(256) as usize;
-        let mut mandates = Vec::with_capacity(count);
-        for _ in 0..count {
-            let id = take_u64(&pt, &mut pos)?;
-            let amount = Amount::from_bits(take_u128(&pt, &mut pos)?);
-            let interval_secs = take_u64(&pt, &mut pos)?;
-            let next_due_unix = take_u64(&pt, &mut pos)?;
-            let completed_cycles = take_u32(&pt, &mut pos)?;
-            let active = *pt.get(pos)? != 0;
-            pos += 1;
-            let label = take_str(&pt, &mut pos)?;
-            let recipient = take_str(&pt, &mut pos)?;
-            mandates.push(SubscriptionMandate {
-                id,
-                label,
-                recipient,
-                amount,
-                interval_secs,
-                next_due_unix,
-                completed_cycles,
-                active,
-            });
-        }
-        Some(Self { next_id, mandates })
+            let mut mandates = Vec::with_capacity(count);
+            for _ in 0..count {
+                let id = take_u64(&pt, &mut pos)?;
+                let amount = Amount::from_bits(take_u128(&pt, &mut pos)?);
+                let interval_secs = take_u64(&pt, &mut pos)?;
+                let next_due_unix = take_u64(&pt, &mut pos)?;
+                let completed_cycles = take_u32(&pt, &mut pos)?;
+                let active = *pt.get(pos)? != 0;
+                pos += 1;
+                let label = take_str(&pt, &mut pos)?;
+                let recipient = take_str(&pt, &mut pos)?;
+                mandates.push(SubscriptionMandate {
+                    id,
+                    label,
+                    recipient,
+                    amount,
+                    interval_secs,
+                    next_due_unix,
+                    completed_cycles,
+                    active,
+                });
+            }
+            if pos != pt.len() {
+                return None;
+            }
+            Some(Self { next_id, mandates })
+        })();
+        xcr_secrets::wipe_vec(&mut pt);
+        parsed
     }
 }
 
@@ -243,20 +256,23 @@ fn push_str(out: &mut Vec<u8>, s: &str) {
 }
 
 fn take_u32(bytes: &[u8], pos: &mut usize) -> Option<u32> {
-    let s = bytes.get(*pos..*pos + 4)?;
-    *pos += 4;
+    let end = pos.checked_add(4)?;
+    let s = bytes.get(*pos..end)?;
+    *pos = end;
     Some(u32::from_le_bytes(s.try_into().ok()?))
 }
 
 fn take_u64(bytes: &[u8], pos: &mut usize) -> Option<u64> {
-    let s = bytes.get(*pos..*pos + 8)?;
-    *pos += 8;
+    let end = pos.checked_add(8)?;
+    let s = bytes.get(*pos..end)?;
+    *pos = end;
     Some(u64::from_le_bytes(s.try_into().ok()?))
 }
 
 fn take_u128(bytes: &[u8], pos: &mut usize) -> Option<u128> {
-    let s = bytes.get(*pos..*pos + 16)?;
-    *pos += 16;
+    let end = pos.checked_add(16)?;
+    let s = bytes.get(*pos..end)?;
+    *pos = end;
     Some(u128::from_le_bytes(s.try_into().ok()?))
 }
 
@@ -265,17 +281,22 @@ fn take_str(bytes: &[u8], pos: &mut usize) -> Option<String> {
     if len > 2048 {
         return None;
     }
-    let s = bytes.get(*pos..*pos + len)?;
-    *pos += len;
+    let end = pos.checked_add(len)?;
+    let s = bytes.get(*pos..end)?;
+    *pos = end;
     String::from_utf8(s.to_vec()).ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xcr_crypto::custody_codecs::{
+        SUBS_KEY_DOMAIN_V1, SUBS_KS_DOMAIN_V1, SUBS_MAC_DOMAIN_V1, SUBS_MAGIC_V1, SUBS_MAGIC_V2,
+    };
+    use xcr_crypto::domain_hash;
 
     #[test]
-    fn subscription_mandates_encrypt_schedule_and_one_click_cancel() {
+    fn subscription_mandates_encrypt_v2_aead_schedule_and_one_click_cancel() {
         let seed = [0x6B; 32];
         let mut book = SubscriptionBook::default();
         let id = book.add_mandate(
@@ -292,13 +313,89 @@ mod tests {
         assert_eq!(book.due_mandates(1_010).len(), 0);
         assert_eq!(book.mandates()[0].completed_cycles, 1);
 
-        // Encrypt & decrypt roundtrip:
-        let ct = book.encrypt_bytes(&seed, 42);
-        let mut restored = SubscriptionBook::decrypt_bytes(&ct, &seed).unwrap();
+        // Encrypt & decrypt roundtrip under XCRSUBS2 AEAD with distinct CSPRNG nonces (H-11):
+        let ct1 = book.encrypt_bytes(&seed);
+        let ct2 = book.encrypt_bytes(&seed);
+        assert_eq!(&ct1[..8], &SUBS_MAGIC_V2);
+        assert_ne!(ct1, ct2, "every save must use a fresh random CSPRNG nonce");
+        let mut restored = SubscriptionBook::decrypt_bytes(&ct1, &seed).unwrap();
         assert_eq!(restored.mandates(), book.mandates());
+
+        // Wrong seed or ciphertext tampering fails authentication:
+        assert!(SubscriptionBook::decrypt_bytes(&ct1, &[0x6C; 32]).is_none());
+        let mut tampered = ct1.clone();
+        tampered[22] ^= 0x01;
+        assert!(SubscriptionBook::decrypt_bytes(&tampered, &seed).is_none());
 
         // Instant 1-click cancel stops all future cycles:
         assert!(restored.cancel(id));
         assert!(restored.due_mandates(99_999_999).is_empty());
+    }
+
+    #[test]
+    fn legacy_xcrsubs1_reads_cleanly_and_excess_mandates_or_corruption_fail_closed() {
+        let seed = [0x7Au8; 32];
+        let mut book = SubscriptionBook::default();
+        book.add_mandate(
+            "VPN",
+            "vpn-merchant",
+            Amount::from_chips(500).unwrap(),
+            86_400,
+            5_000,
+        );
+        let pt = book.encode_plain();
+
+        // Synthesize a legacy XCRSUBS1 blob to prove read-only migration compatibility.
+        let nb = 1_700_000_000u64.to_le_bytes();
+        let key = domain_hash(SUBS_KEY_DOMAIN_V1, &[&seed]).0;
+        let mut legacy_ct = vec![0u8; pt.len()];
+        for (blk_idx, chunk) in pt.chunks(32).enumerate() {
+            let blk = (blk_idx as u64).to_le_bytes();
+            let ks = domain_hash(SUBS_KS_DOMAIN_V1, &[&key, &nb, &blk]).0;
+            for (i, &b) in chunk.iter().enumerate() {
+                legacy_ct[blk_idx * 32 + i] = b ^ ks[i];
+            }
+        }
+        let mac = domain_hash(SUBS_MAC_DOMAIN_V1, &[&key, &SUBS_MAGIC_V1, &nb, &legacy_ct]).0;
+        let mut legacy_blob = Vec::new();
+        legacy_blob.extend_from_slice(&SUBS_MAGIC_V1);
+        legacy_blob.extend_from_slice(&nb);
+        legacy_blob.extend_from_slice(&legacy_ct);
+        legacy_blob.extend_from_slice(&mac[..16]);
+
+        let migrated = SubscriptionBook::decrypt_bytes(&legacy_blob, &seed).unwrap();
+        assert_eq!(migrated.mandates(), book.mandates());
+
+        // Plaintext claiming count > 256 is rejected rather than silently truncated (`L-01`).
+        let mut over_count_pt = Vec::new();
+        over_count_pt.extend_from_slice(&1u64.to_le_bytes());
+        over_count_pt.extend_from_slice(&((MAX_SUBSCRIPTION_MANDATES as u32) + 1).to_le_bytes());
+        let sealed_over = seal_subscriptions_v2(&seed, &over_count_pt);
+        assert!(SubscriptionBook::decrypt_bytes(&sealed_over, &seed).is_none());
+
+        // `load_checked` fails closed on wrong key / tampered file, returns empty on NotFound.
+        let dir = std::env::temp_dir().join(format!("xcr-subs-h11-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("wallet.subs");
+        assert!(
+            SubscriptionBook::load_checked(&path, &seed)
+                .unwrap()
+                .mandates()
+                .is_empty()
+        );
+        book.save(&path, &seed).unwrap();
+        assert_eq!(
+            SubscriptionBook::load_checked(&path, &seed)
+                .unwrap()
+                .mandates(),
+            book.mandates()
+        );
+        assert_eq!(
+            SubscriptionBook::load_checked(&path, &[0xFF; 32])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -122,7 +122,7 @@ pub fn execute_agent_quota_spend_tracked(
                     &ctx,
                 );
             let (resp, mutated) =
-                crate::contracts::write_outcome(ledger, unsettled_fee_bits, outcome)?;
+                crate::contracts::commit_outcome_into_wal(ledger, unsettled_fee_bits, outcome)?;
             Ok((resp, mutated, next_spent))
         })?;
     crate::refresh_receipt_state_root(&mut resp, mutated, ledger);

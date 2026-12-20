@@ -95,16 +95,21 @@ pub mod recipient_shield;
 pub mod restricted;
 pub mod safe_send;
 pub mod session_keys;
+pub mod shielded_pool_engine;
 pub mod silent_sos;
+pub mod stage2;
 pub mod stealth;
+pub mod stealth_sync_engine;
 pub mod subscriptions;
 pub mod swap_schedule;
 pub mod tokens;
 pub mod trading;
 pub mod transfers;
 pub mod vault;
+pub mod vault_session;
 pub mod vouchers;
 pub mod wallet_file;
+pub mod wallet_http;
 pub mod wallet_safety;
 pub mod watch_only;
 
@@ -144,6 +149,10 @@ pub const CLI_UI_MESSAGE_SOURCES: &[(&str, &str)] = &[
     ("key_change.rs", include_str!("key_change.rs")),
 ];
 
+pub use atomic_swaps::{
+    cli_accept_swap_offer, cli_accept_swap_offer_with_keypair, cli_accept_swap_offer_with_seed,
+    cli_cancel_swap_offer, cli_cancel_swap_offer_with_keypair, cli_cancel_swap_offer_with_seed,
+};
 pub use backup::*;
 pub use batch_fast_pay::*;
 pub use bolt11_swaps::*;
@@ -171,6 +180,11 @@ pub use inheritance::{
     encode_presigned_heartbeat_schedule, select_due_presigned_heartbeat,
 };
 pub use invoices::*;
+pub use key_change::{
+    active_account_for_wallet, cli_active_account_address, cli_replace_escape_key,
+    cli_replace_escape_key_shake256, cli_replace_escape_key_with_suite,
+    resolve_active_account_for_seed,
+};
 pub use lanes::*;
 pub use metered_cheques::*;
 pub use milestone_pledges::*;
@@ -186,7 +200,14 @@ pub use raw_lane_export::*;
 pub use restricted::*;
 pub use safe_send::*;
 pub use session_keys::*;
+pub use shielded_pool_engine::ShieldedPoolEngine;
+pub use stage2::*;
 pub use stealth::*;
+pub use stealth_sync_engine::{
+    MAX_STEALTH_SCAN_PAGES, PendingStealthAnnouncement, StealthSyncEngine,
+    load_pending_stealth_announcements, record_pending_stealth_announcement,
+    remove_pending_stealth_announcement, replay_pending_stealth_announcements_at,
+};
 pub use subscriptions::*;
 pub use swap_schedule::{CounterLock, SwapChain, refuse_unsafe_counter_lock};
 pub use tokens::{
@@ -195,6 +216,11 @@ pub use tokens::{
 };
 pub use trading::*;
 pub use transfers::*;
+pub use vault_session::{ActiveAccount, SidecarKind, SidecarScope, WalletSession, WalletVault};
 pub use vouchers::*;
 pub use wallet_file::*;
+pub use wallet_http::{
+    Http402PaidResource, fetch_http402_challenge, fetch_http402_challenge_with_policy,
+    pay_http402_resource, pay_http402_resource_with_policy,
+};
 pub use watch_only::*;

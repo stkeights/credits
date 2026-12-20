@@ -38,9 +38,9 @@
 //! UDP datagrams (`XQ02`), the Kademlia DHT, NAT traversal, the encrypted peer
 //! handshake, Bitcoin genesis header fetching, and the wallet's request caller.
 //!
-//! The formats of the messages they carry are in `xcr-net-protocol` (rules layer); they are re-exported
-//! here under their old paths, so `xcr_p2p::p2p::P2pMessage` and `xcr_p2p::NodeRpcRequest` still
-//! work.
+//! The formats of the messages they carry are in `xcr-wire-protocol` (rules layer); they are
+//! re-exported here under their old paths, so `xcr_p2p::p2p::P2pMessage` and
+//! `xcr_p2p::NodeRpcRequest` still work.
 
 pub mod alt_transport;
 pub mod btc_genesis_fetch;
@@ -76,26 +76,30 @@ pub use alt_transport::{
     AltTransportDriver, BLE_MTU, BRIDGE_COMMIT_WIRE_LEN, DEFAULT_DTN_TTL_SECS, DTN_BUNDLE_MAGIC,
     DTN_BUNDLE_VERSION, DTN_MTU, DtnBundle, DtnBundleSpoolDriver, KISS_DATA_CMD, KISS_FEND,
     KISS_FESC, KISS_TFEND, KISS_TFESC, KissDecoder, LORA_MTU, MAX_ALT_ENVELOPE_PAYLOAD,
-    MAX_OVERLAY_ROUTES, MAX_PENDING_RADIO_REASSEMBLIES, MAX_RADIO_FRAGMENTS, OVERLAY_MTU,
+    MAX_DTN_BUNDLE_BYTES, MAX_DTN_DELIVERED_IDS, MAX_OVERLAY_ROUTES,
+    MAX_PENDING_RADIO_REASSEMBLIES, MAX_RADIO_FRAGMENTS, OVERLAY_AUTH_KEY_DOMAIN, OVERLAY_MTU,
     OverlayBridgeDriver, PacketRadioKissDriver, RADIO_FRAG_HEADER_LEN, RADIO_FRAG_MAGIC,
     RADIO_REASSEMBLY_TIMEOUT, RadioFragment, RadioReassembler, compute_alt_link_mac,
-    decode_bridge_commit, decode_radio_fragment, derive_overlay_link_key, encode_bridge_commit,
-    encode_radio_fragment, fragment_for_radio, is_non_ip_locator, kiss_decode_frame, kiss_encode,
-    non_ip_locator_tag, same_non_ip_kind,
+    decode_bridge_commit, decode_radio_fragment, derive_overlay_link_key_from_shared_secret,
+    derive_overlay_link_key_from_shared_secret_raw, encode_bridge_commit, encode_radio_fragment,
+    fragment_for_radio, is_non_ip_locator, kiss_decode_frame, kiss_encode, non_ip_locator_tag,
+    same_non_ip_kind,
 };
 pub use delay_tolerant_bridge::LocalityBridgeCommit;
 pub use discovery::{
     DEFAULT_CIRCUIT_BYTES_PER_PEER_PER_SEC, DEFAULT_CIRCUIT_GLOBAL_BYTES_PER_SEC,
-    DEFAULT_CIRCUIT_PACKETS_PER_PEER_PER_SEC, HOLE_PUNCH_NONCE_SLOT_SECS, HolePunchPlan,
+    DEFAULT_CIRCUIT_PACKETS_PER_PEER_PER_SEC, DEFAULT_COORDINATION_GLOBAL_PER_SEC,
+    DEFAULT_COORDINATION_REQUESTS_PER_PEER_PER_SEC, HOLE_PUNCH_NONCE_SLOT_SECS, HolePunchPlan,
     HolePunchRelay, KrpcDecodedResponse, LAN_RENDEZVOUS_MAGIC, LAN_RENDEZVOUS_MULTICAST_IPV4,
-    LAN_RENDEZVOUS_PORT, LanRendezvousBeacon, LanRendezvousFrame, MainlineDhtNode,
-    MainlineDhtNode6, PUBLIC_MAINLINE_DHT_ROUTERS, RelayDenyReason, RelayForwardAction,
-    SECONDS_PER_UTC_DAY, SIGNED_LAN_BEACON_MAGIC, SignedLanRendezvousFrame,
-    active_rendezvous_info_hashes, active_slot_hole_punch_nonces, decode_krpc_peers_and_nodes,
-    derive_slot_hole_punch_nonce, discover_via_public_mainline_dht, encode_announce_peer,
-    encode_find_node, encode_get_peers, encode_get_peers_response, encode_get_peers_response_v6,
-    is_lan_discovery_bind_eligible, is_lan_or_loopback_ip, query_mainline_dht_endpoints,
-    rendezvous_info_hash,
+    LAN_RENDEZVOUS_PORT, LanRendezvousBeacon, LanRendezvousFrame, MAX_HOLE_PUNCH_RELAY_PEERS,
+    MAX_HOLE_PUNCH_RELAY_PEERS_PER_SUBNET, MainlineDhtNode, MainlineDhtNode6,
+    PUBLIC_MAINLINE_DHT_ROUTERS, RelayDenyReason, RelayForwardAction, SECONDS_PER_UTC_DAY,
+    SIGNED_LAN_BEACON_DOMAIN, SIGNED_LAN_BEACON_MAGIC, SignedLanRendezvousFrame,
+    active_rendezvous_info_hashes, active_slot_hole_punch_nonces,
+    decode_and_verify_signed_lan_beacon, decode_krpc_peers_and_nodes, derive_slot_hole_punch_nonce,
+    discover_via_public_mainline_dht, encode_announce_peer, encode_find_node, encode_get_peers,
+    encode_get_peers_response, encode_get_peers_response_v6, is_lan_discovery_bind_eligible,
+    is_lan_or_loopback_ip, query_mainline_dht_endpoints, rendezvous_info_hash,
 };
 pub use eclipse_guard::{
     AnchorEntry, AnchorSessionView, DEFAULT_ANCHOR_GRACE, DEFAULT_ANCHOR_MIN_AGE,
@@ -113,7 +117,9 @@ pub use handshake::{
 pub use kademlia_driver::{
     KADEMLIA_ALPHA, KADEMLIA_HOP_TIMEOUT, KADEMLIA_K, KADEMLIA_QUERY_TIMEOUT, KademliaQueryDriver,
     KademliaQueryKind, KademliaQueryResult, MAX_CONCURRENT_KADEMLIA_QUERIES,
-    MAX_ENDPOINT_RECORDS_PER_SUBNET, MAX_STORED_ENDPOINT_RECORDS, OutboundKademliaRpc,
+    MAX_ENDPOINT_RECORD_EPOCH_LAG, MAX_ENDPOINT_RECORD_EPOCH_LEAD,
+    MAX_ENDPOINT_RECORDS_PER_RELAY_PEER, MAX_ENDPOINT_RECORDS_PER_SUBNET,
+    MAX_RELAY_ONLY_ENDPOINT_RECORDS, MAX_STORED_ENDPOINT_RECORDS, OutboundKademliaRpc,
     PEER_ENDPOINT_RECORD_TTL, PeerEndpointStore,
 };
 pub use kademlia_table::{
@@ -123,15 +129,19 @@ pub use kademlia_table::{
 };
 pub use loopback_link::{LoopbackEndpoint, LoopbackMessage};
 pub use mainline_dht::{
-    DEFAULT_DHT_SHARDS, DEFAULT_TARGET_SHARD_ANNOUNCERS, DHT_MIDNIGHT_LOOKAHEAD_SECS,
-    DHT_ROUTERS_FILE, DHT_SHARD_COUNT_MAINNET, DHT_SHARD_COUNT_TESTNET, DHT_SHARD_EPOCH_SECS,
-    DhtBootstrapShardPlan, DhtDiscoveryConfig, MAINLINE_DHT_ROUTERS, MAX_DHT_SHARDS,
-    MAX_PERSISTED_DHT_ROUTERS, MAX_TARGET_SHARD_ANNOUNCERS, MIN_ADAPTIVE_DHT_SHARDS,
-    MIN_TARGET_SHARD_ANNOUNCERS, active_dht_utc_days, adaptive_dht_shard_count, dht_shard_count,
-    encode_get_peers_bep32, find_and_announce_mainline_dht_peers,
+    BOOTSTRAP_QUERY_SHARDS, DEFAULT_DHT_SHARDS, DEFAULT_MAINLINE_DHT_ROUTERS,
+    DEFAULT_TARGET_SHARD_ANNOUNCERS, DHT_MIDNIGHT_LOOKAHEAD_SECS, DHT_ROUTERS_FILE,
+    DHT_SHARD_COUNT_MAINNET, DHT_SHARD_COUNT_TESTNET, DHT_SHARD_EPOCH_SECS, DhtBootstrapShardPlan,
+    DhtDiscoveryConfig, MAINLINE_DHT_ROUTERS, MANDATORY_BOOTSTRAP_SHARD, MAX_DHT_FRONTIER,
+    MAX_DHT_FRONTIER_PER_SUBNET, MAX_DHT_SHARDS, MAX_PERSISTED_DHT_ROUTERS,
+    MAX_TARGET_SHARD_ANNOUNCERS, MIN_ADAPTIVE_DHT_SHARDS, MIN_TARGET_SHARD_ANNOUNCERS,
+    XCR_DHT_ROUTERS_ENV, active_dht_utc_days, adaptive_dht_shard_count,
+    configured_mainline_dht_routers, dht_shard_count, encode_get_peers_bep32,
+    encode_get_peers_response_dual, find_and_announce_mainline_dht_peers,
     find_and_announce_mainline_dht_peers_with_config, load_dht_routers, network_dht_infohash,
-    network_dht_shard_infohash, network_dht_shard_infohash_for_count, save_dht_routers,
-    select_adaptive_bootstrap_shard_plan, select_bootstrap_shard_plan, should_announce_to_dht,
+    network_dht_shard_infohash, network_dht_shard_infohash_for_count, parse_dht_router_list,
+    save_dht_routers, select_adaptive_bootstrap_shard_plan, select_bootstrap_shard_plan,
+    should_announce_to_dht,
 };
 pub use nat_detector::{
     MAX_NAT_OBSERVATIONS, NAT_OBSERVATION_WINDOW, NAT_QUORUM_MIN_PEERS, NatDetector, NatTopology,
@@ -150,15 +160,17 @@ pub use rpc::CONTRACT_SEAL_PATIENCE;
 #[allow(deprecated)]
 pub use rpc::contract_op_id;
 pub use rpc::{
-    AssetWireRecord, CancellableSendWireRecord, DeedWireRecord, EndorsementWireRecord,
+    AssetWireRecord, CancellableSendWireRecord, ContractWaitPolicy, DEFAULT_DEAD_PEER_BASE_BACKOFF,
+    DEFAULT_DEAD_PEER_MAX_BACKOFF, DeedWireRecord, EndorsementWireRecord, FnRpcObserver,
     GroupPledgeWireRecord, HtlcWireRecord, LiquidityPoolWireRecord, MAX_COMPACT_HEADERS_PER_REPLY,
     MAX_CONTRACT_RETRY_MS, MAX_STEALTH_OUTPUTS_SINCE_PER_PAGE, MIN_CONTRACT_RETRY_MS,
-    NodeRpcRequest, NodeRpcResponse, OrderWireRecord, PayChanWireRecord, PersistentRpcChannel,
-    PollWireRecord, PqPoolCompactHeadersResult, PriceFeedWireRecord, STEALTH_OUTPUTS_PER_PAGE,
-    StealthOutputRecord, StealthOutputRecordV2, StealthOutputRecordV3, StealthOutputWire,
-    StealthOutputsSinceResult, fetch_all_stealth_outputs, fetch_all_stealth_outputs_v3,
+    NodeRpcRequest, NodeRpcResponse, NoopRpcObserver, OrderWireRecord, PayChanWireRecord,
+    PersistentRpcChannel, PollWireRecord, PqPoolCompactHeadersResult, PriceFeedWireRecord,
+    RpcEvent, RpcObserver, RpcTransport, STEALTH_OUTPUTS_PER_PAGE, StealthOutputRecord,
+    StealthOutputRecordV2, StealthOutputRecordV3, StealthOutputWire, StealthOutputsSinceResult,
+    encode_send_and_zeroize, fetch_all_stealth_outputs, fetch_all_stealth_outputs_v3,
     fetch_pq_pool_compact_headers, fetch_stealth_outputs_since, request_accepts_contract_pending,
-    rpc_call,
+    rpc_call, rpc_call_bounded_patience, zeroize_request_secrets,
 };
 pub use rpc::{
     MAX_CANCELLABLE_SENDS_REPLY, MAX_LIMITED_KEY_QUERY, MAX_MILESTONE_PLEDGE_LIST,
@@ -195,13 +207,16 @@ pub use sketch_reconcile::{
 };
 pub use transport::{
     COMMITTEE_RECEIVE_QUEUE_DATAGRAMS, DatagramEndpoint, ESTABLISHED_RECEIVE_QUEUE_DATAGRAMS,
-    MAX_COMMITTEE_REASSEMBLIES, MAX_COMMITTEE_REASSEMBLY_BYTES, MAX_INBOUND_COOKIES_PER_SUBNET,
-    MAX_KNOWN_PEER_REASSEMBLIES, MAX_KNOWN_REASSEMBLY_BYTES, MAX_PREAUTH_COOKIES,
-    MAX_UNKNOWN_PEER_REASSEMBLIES, MAX_UNKNOWN_REASSEMBLIES_PER_SUBNET,
-    MAX_UNKNOWN_REASSEMBLY_BYTES, PREAUTH_RPC_RESPONSE_AMPLIFICATION, QUIC_UDP_MAGIC,
-    ReassemblyTier, ReceivePriority, ReceiveQueueStats, Session, SessionOpenError,
+    MAX_COMMITTEE_QUEUED_PER_PEER, MAX_COMMITTEE_REASSEMBLIES, MAX_COMMITTEE_REASSEMBLY_BYTES,
+    MAX_INBOUND_COOKIES_PER_IP, MAX_INBOUND_COOKIES_PER_SUBNET, MAX_KNOWN_PEER_REASSEMBLIES,
+    MAX_KNOWN_REASSEMBLY_BYTES, MAX_PHASE1_PACKETS_PER_TICK, MAX_PHASE1_PER_PEER_PER_TICK,
+    MAX_PREAUTH_COOKIES, MAX_UNKNOWN_PEER_REASSEMBLIES, MAX_UNKNOWN_REASSEMBLIES_PER_IP,
+    MAX_UNKNOWN_REASSEMBLIES_PER_SUBNET, MAX_UNKNOWN_REASSEMBLY_BYTES,
+    PREAUTH_RPC_RESPONSE_AMPLIFICATION, ParsedFragment, QUIC_UDP_MAGIC, ReassemblyTier,
+    ReceivePriority, ReceiveQueueStats, Session, SessionOpenError, SessionRekeyError,
     UNAUTH_RECEIVE_QUEUE_DATAGRAMS, Xq02Header, can_dial, can_dial_from, can_dial_mode,
-    canonical_peer_addr, wire_peer_addr,
+    canonical_peer_addr, encode_xqf2_fragment, encode_xqf3_fragment, parse_fragment,
+    wire_peer_addr,
 };
 pub use wallet_peers::{
     MAX_NEARBY_NODES, PeerBook, PeerSource, find_nearby_nodes, find_nearby_nodes_for_network,

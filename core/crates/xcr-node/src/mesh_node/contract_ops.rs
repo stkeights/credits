@@ -73,7 +73,8 @@ use xcr_state::disk_formats::{
 };
 pub(super) use xcr_state_transition::epoch_ordering::is_safety_contract_op;
 use xcr_state_transition::epoch_ordering::{
-    EligibleOpMeta, SealOpSpenderCheck, classify_encoded_contract_op, decode_contract_op,
+    EligibleOpMeta, SealOpReserveCaps, SealOpSpenderCheck, SelectedSealOps,
+    classify_encoded_contract_op, select_runnable_seal_ops_with_ctx,
     verify_canonical_seal_reserves_with_ctx,
 };
 
@@ -95,6 +96,11 @@ const OP_REQUEST_EVERY: Duration = Duration::from_millis(200);
 
 struct HeldOp {
     encoded: Vec<u8>,
+    /// True when `encoded` is a canonical [`xcr_contracts::consensus_tx::ConsensusTx`] envelope
+    /// (gossiped via `P2pMessage::ConsensusTxOp` and executed via
+    /// `xcr_ledger_executor::consensus_dispatch::execute_consensus_tx_on_shard` with full
+    /// `builder_tip`, `access_list`, and `paymaster_voucher` semantics).
+    is_consensus_tx: bool,
     /// Where this operation stands in the order this node received them.
     arrival: u64,
     since: Instant,
@@ -118,8 +124,8 @@ pub(crate) struct ContractOps {
     receipt_order: VecDeque<Hash32>,
     /// Where the receipts are kept across a restart; none in tests that run no node.
     receipt_log: Option<side_log::SideLog>,
-    /// The operations recent seals ran, for peers catching up.
-    sealed: VecDeque<(EpochId, Hash32, Vec<u8>)>,
+    /// The operations recent seals ran, for peers catching up (`(epoch, id, encoded, is_consensus_tx)`).
+    sealed: VecDeque<(EpochId, Hash32, Vec<u8>, bool)>,
     last_request: Option<Instant>,
 }
 
@@ -203,16 +209,43 @@ impl ContractOps {
         log.rewrite(bodies.iter().map(Vec::as_slice));
     }
 
+    pub(super) fn contains_held(&self, id: &Hash32) -> bool {
+        self.held.contains_key(id)
+    }
+
     pub(crate) fn body(&self, id: &Hash32) -> Option<&[u8]> {
+        self.body_with_kind(id).map(|(encoded, _)| encoded)
+    }
+
+    pub(crate) fn body_with_kind(&self, id: &Hash32) -> Option<(&[u8], bool)> {
         self.held
             .get(id)
-            .map(|op| op.encoded.as_slice())
+            .map(|op| (op.encoded.as_slice(), op.is_consensus_tx))
             .or_else(|| {
                 self.sealed
                     .iter()
-                    .find(|(_, sealed, _)| sealed == id)
-                    .map(|(_, _, encoded)| encoded.as_slice())
+                    .find(|(_, sealed, _, _)| sealed == id)
+                    .map(|(_, _, encoded, is_ctx)| (encoded.as_slice(), *is_ctx))
             })
+    }
+
+    /// Decodes a held/sealed operation into its executable [`NodeRpcRequest`], wrapping full
+    /// `ConsensusTx` envelopes (including `OP_ATOMIC_BUNDLE` and `OP_VERIFY_EXTENSION_BATCH`,
+    /// `Item 13`) into [`NodeRpcRequest::SubmitConsensusTx`] so `builder_tip`, `access_list`, and
+    /// `paymaster_voucher` are preserved end-to-end.
+    pub(super) fn decode_held_request(
+        encoded: &[u8],
+        is_consensus_tx: bool,
+    ) -> Option<NodeRpcRequest> {
+        if is_consensus_tx {
+            let ctx = xcr_contracts::consensus_tx::ConsensusTx::decode(encoded)?;
+            validate_consensus_tx_payload(&ctx)?;
+            Some(NodeRpcRequest::SubmitConsensusTx {
+                tx_bytes: encoded.to_vec(),
+            })
+        } else {
+            decode_contract_op_with_stage2(encoded)
+        }
     }
 
     /// The ids among `ids` whose operations this node does not hold.
@@ -225,12 +258,38 @@ impl ContractOps {
 
     /// Takes in an operation. Returns whether it is new here, or newly eligible.
     fn admit(&mut self, id: Hash32, encoded: Vec<u8>, eligible: bool, now: Instant) -> bool {
+        self.admit_with_kind(id, encoded, false, None, eligible, now)
+    }
+
+    /// Takes in a full [`xcr_contracts::consensus_tx::ConsensusTx`] envelope, classifying its
+    /// priority from `inner_payload` (and any `builder_tip`) while retaining the full outer
+    /// envelope bytes untouched.
+    pub(super) fn admit_consensus_tx(
+        &mut self,
+        id: Hash32,
+        encoded_tx: Vec<u8>,
+        inner_payload: &[u8],
+        eligible: bool,
+        now: Instant,
+    ) -> bool {
+        self.admit_with_kind(id, encoded_tx, true, Some(inner_payload), eligible, now)
+    }
+
+    fn admit_with_kind(
+        &mut self,
+        id: Hash32,
+        encoded: Vec<u8>,
+        is_consensus_tx: bool,
+        classify_payload: Option<&[u8]>,
+        eligible: bool,
+        now: Instant,
+    ) -> bool {
         if let Some(op) = self.held.get_mut(&id) {
             let newly_eligible = eligible && !op.eligible;
             op.eligible |= eligible;
             return newly_eligible;
         }
-        let classified = classify_encoded_contract_op(&encoded);
+        let classified = classify_encoded_contract_op(classify_payload.unwrap_or(&encoded));
         let is_safety = classified.is_safety;
         let fee_density_key = classified.fee_density_key;
         let market_asset = classified.market_asset;
@@ -298,6 +357,7 @@ impl ContractOps {
             id,
             HeldOp {
                 encoded,
+                is_consensus_tx,
                 arrival: self.next_arrival,
                 since: now,
                 eligible,
@@ -313,9 +373,13 @@ impl ContractOps {
     }
 
     fn forget(&mut self, id: &Hash32) -> Option<Vec<u8>> {
+        self.forget_with_kind(id).map(|(encoded, _)| encoded)
+    }
+
+    pub(super) fn forget_with_kind(&mut self, id: &Hash32) -> Option<(Vec<u8>, bool)> {
         let op = self.held.remove(id)?;
         self.held_bytes -= op.encoded.len();
-        Some(op.encoded)
+        Some((op.encoded, op.is_consensus_tx))
     }
 
     /// The eligible operations in priority order (`SR-05`, `SR-17`): delegates to
@@ -332,7 +396,7 @@ impl ContractOps {
     /// All held and recently sealed operation IDs whose bodies this node already has (`IFR-20`).
     pub(crate) fn known_ids(&self) -> Vec<Hash32> {
         let mut ids: Vec<Hash32> = self.held.keys().copied().collect();
-        for (_, id, _) in &self.sealed {
+        for (_, id, _, _) in &self.sealed {
             if !self.held.contains_key(id) {
                 ids.push(*id);
             }
@@ -359,17 +423,29 @@ impl ContractOps {
         xcr_state_transition::epoch_ordering::eligible_in_order_for_epoch(&eligible, epoch_seed)
     }
 
+    #[cfg(test)]
     fn record(&mut self, epoch: EpochId, id: Hash32, encoded: Vec<u8>, receipt: NodeRpcResponse) {
+        self.record_with_kind(epoch, id, encoded, false, receipt);
+    }
+
+    pub(super) fn record_with_kind(
+        &mut self,
+        epoch: EpochId,
+        id: Hash32,
+        encoded: Vec<u8>,
+        is_consensus_tx: bool,
+        receipt: NodeRpcResponse,
+    ) {
         if let Some(log) = &mut self.receipt_log {
             log.append(&receipt_record(&id, &receipt));
         }
         self.keep_receipt(id, receipt);
         self.compact_receipts();
-        self.sealed.push_back((epoch, id, encoded));
+        self.sealed.push_back((epoch, id, encoded, is_consensus_tx));
         while self
             .sealed
             .front()
-            .is_some_and(|(sealed, _, _)| sealed.0.saturating_add(SEALED_OPS_EPOCHS) < epoch.0)
+            .is_some_and(|(sealed, _, _, _)| sealed.0.saturating_add(SEALED_OPS_EPOCHS) < epoch.0)
         {
             self.sealed.pop_front();
         }
@@ -381,7 +457,34 @@ impl ContractOps {
 }
 
 fn receipt_record(id: &Hash32, receipt: &NodeRpcResponse) -> Vec<u8> {
-    encode_receipt_keep_body(id, &receipt.encode())
+    encode_receipt_keep_body(id, &client_rpc::encode_rpc_response_safe(receipt))
+}
+
+/// Validates a [`xcr_contracts::consensus_tx::ConsensusTx`] inner payload without dropping
+/// specialized Stage-2 opcodes (`OP_ATOMIC_BUNDLE`, `OP_VERIFY_EXTENSION_BATCH`) whose payloads
+/// are canonical structs rather than `NodeRpcRequest` frames (`Item 13`).
+///
+/// Returns `Some(Some(req))` for RPC-backed contract opcodes, `Some(None)` for valid non-RPC
+/// Stage-2 opcodes (`OP_ATOMIC_BUNDLE` / `OP_VERIFY_EXTENSION_BATCH`), and `None` when malformed
+/// or non-mutating.
+pub(super) fn validate_consensus_tx_payload(
+    ctx: &xcr_contracts::consensus_tx::ConsensusTx,
+) -> Option<Option<NodeRpcRequest>> {
+    if ctx.opcode == xcr_contracts::bundles::OP_ATOMIC_BUNDLE {
+        return xcr_state_transition::bundles::decode_atomic_bundle_payload(&ctx.payload)
+            .map(|_| None);
+    }
+    if ctx.opcode == xcr_contracts::consensus_tx::opcodes::OP_VERIFY_EXTENSION_BATCH {
+        return xcr_state_transition::extension_rollup::decode_extension_batch_payload(
+            &ctx.payload,
+        )
+        .map(|_| None);
+    }
+    let inner = NodeRpcRequest::decode(&ctx.payload)?;
+    if !is_contract_operation(&inner) {
+        return None;
+    }
+    Some(Some(inner))
 }
 
 /// What an operation would do as the ledger stands.
@@ -394,25 +497,6 @@ pub(super) enum OpCheck {
     WouldRun { spenders: BTreeSet<Address> },
 }
 
-/// The seal's reserves while a proposer is choosing its operations.
-#[derive(Default)]
-struct ReservesInProgress {
-    accounts: BTreeMap<Address, u64>,
-    stealth: BTreeMap<Address, Amount>,
-}
-
-impl ReservesInProgress {
-    fn finish(self) -> xcr_p2p::SealReserves {
-        xcr_p2p::SealReserves {
-            account_nonce_pins: self.accounts.into_iter().collect(),
-            stealth: self.stealth.into_iter().collect(),
-            pool: None,
-            relay: None,
-            dag_batches: None,
-        }
-    }
-}
-
 /// Explicit Pocket actors whose spendable state or upfront XCR fee/budget is touched by `req`
 /// even if a composite operation (`ExecuteBundle`, `BestPriceSwap`, `PoolLiquidity`, `CancelOrder`)
 /// credits `>=` XCR back within the same record (`NODE-01`).
@@ -421,6 +505,22 @@ pub(super) fn explicit_operation_spenders(
     req: &NodeRpcRequest,
     ledger: &PersistentLedger,
 ) -> BTreeSet<Address> {
+    if let NodeRpcRequest::SubmitConsensusTx { tx_bytes } = req {
+        let mut spenders = BTreeSet::new();
+        if let Some(ctx) = xcr_contracts::consensus_tx::ConsensusTx::decode(tx_bytes) {
+            if let Some(inner) = NodeRpcRequest::decode(&ctx.payload) {
+                spenders.extend(
+                    xcr_state_transition::epoch_ordering::explicit_operation_spenders(
+                        chain, &inner, ledger,
+                    ),
+                );
+            }
+            if let Some(voucher) = &ctx.paymaster_voucher {
+                spenders.insert(voucher.sponsor);
+            }
+        }
+        return spenders;
+    }
     xcr_state_transition::epoch_ordering::explicit_operation_spenders(chain, req, ledger)
 }
 
@@ -431,7 +531,7 @@ impl NodeState {
     }
 
     /// What `req` would do as the ledger stands, without doing it.
-    fn check_contract_op(
+    pub(super) fn check_contract_op(
         &mut self,
         req: &NodeRpcRequest,
         encoded_len: usize,
@@ -448,41 +548,43 @@ impl NodeState {
         _encoded_len: usize,
         now_unix: u64,
     ) -> io::Result<OpCheck> {
-        let mut rules_now =
-            xcr_state_transition::sealed_execution_rules(self.rules.rules_at(self.active_epoch));
+        let mut rules_now = xcr_state_transition::sealed_execution_rules(
+            self.config.rules.rules_at(self.consensus.active_epoch),
+        );
         if !is_safety_contract_op(req) {
             rules_now.min_base_fee_bits = self.contract_min_fee_bits();
         }
-        let active_epoch = self.active_epoch;
-        let network = self.cfg.network;
-        let explicit = explicit_operation_spenders(&self.chain, req, &self.ledger);
+        let active_epoch = self.consensus.active_epoch;
+        let explicit =
+            explicit_operation_spenders(&self.config.chain, req, &self.durability.ledger);
         // Whatever the operation touches besides the ledger is given a copy.
-        let mut fee_bits = self.unsettled_fee_bits;
-        let mut swap_offers = self.swap_offers.clone();
+        let mut fee_bits = self.settlement.unsettled_fee_bits;
+        let mut staged_crp = self.settlement.commit_reveal_pool.clone();
         let mut announcements = BTreeMap::new();
-        self.ledger.track_debited_accounts();
+        let executor = &self.settlement.executor;
+        self.durability.ledger.track_debited_accounts();
         // Evaluate ALL emitted records sequentially on staged state (`NODE-01`):
         let (outcome, emitted_records) =
-            self.ledger
+            self.durability
+                .ledger
                 .with_seal_clock(active_epoch, now_unix, |ledger| {
                     ledger.dry_run_operation(|ledger| {
                         run_contract_request(
-                            &self.chain,
+                            executor,
+                            Some(&mut staged_crp),
                             req,
                             ledger,
                             &mut announcements,
                             None,
                             &mut fee_bits,
-                            &mut swap_offers,
                             active_epoch,
                             &rules_now,
-                            network,
                             None,
                             now_unix,
                         )
                     })
                 });
-        let mut spenders = self.ledger.end_spend_guard();
+        let mut spenders = self.durability.ledger.end_spend_guard();
         spenders.extend(explicit);
         match outcome {
             Err(e) if xcr_wal_store::is_preflight_stop(&e) => Ok(OpCheck::WouldRun { spenders }),
@@ -491,7 +593,7 @@ impl NodeState {
                     || xcr_wal_store::free_transfer_off_seal_day(&e).is_some()
                     || xcr_wal_store::unknown_account(&e).is_some() =>
             {
-                Ok(OpCheck::Answer(NodeRpcResponse::Error(format!(
+                Ok(OpCheck::Answer(NodeRpcResponse::error_clamped(&format!(
                     "this operation cannot run: {e}"
                 ))))
             }
@@ -511,7 +613,98 @@ impl NodeState {
         self.choose_seal_ops_at(now_unix)
     }
 
-    /// Chooses eligible operations and their exact canonical `SealReserves` at `seal_time_unix` (`NODE-01`, `NODE-02`).
+    /// Canonical seal-op selector shared identically by BOTH proposal construction
+    /// (`choose_seal_ops_at`) and BFT DAG certified-op verification (`runnable_certified_ops_for_seal`,
+    /// `judge_seal_dag_order`) via `xcr_state_transition::epoch_ordering::select_runnable_seal_ops_with_ctx`
+    /// (`C-05`).
+    pub(super) fn select_runnable_seal_ops_canonical(
+        &mut self,
+        candidates: &[Hash32],
+        seal_time_unix: u64,
+        adopt_blocked: bool,
+    ) -> SelectedSealOps {
+        let chain = self.config.chain;
+        let mut to_adopt_acct: Vec<(Address, u64)> = Vec::new();
+        let mut to_adopt_stealth: Vec<Address> = Vec::new();
+        let mut ineligible: Vec<Hash32> = Vec::new();
+        let selected = select_runnable_seal_ops_with_ctx(
+            self,
+            &chain,
+            candidates,
+            SealOpReserveCaps::CANONICAL,
+            |node| &node.durability.ledger,
+            |node, id| {
+                node.settlement
+                    .contract_ops
+                    .body_with_kind(id)
+                    .and_then(|(enc, is_ctx)| {
+                        ContractOps::decode_held_request(enc, is_ctx).map(|r| (enc.len(), r))
+                    })
+            },
+            |node, req, encoded_len| match node.check_contract_op_at(
+                req,
+                encoded_len,
+                seal_time_unix,
+            ) {
+                Ok(OpCheck::WouldRun { spenders }) => SealOpSpenderCheck::WouldRun(spenders),
+                Ok(OpCheck::Answer(_)) => SealOpSpenderCheck::Answer,
+                Err(_) => SealOpSpenderCheck::Error,
+            },
+            |node, addr| {
+                let Some(payments_made) = node
+                    .durability
+                    .ledger
+                    .accounts
+                    .get(addr)
+                    .map(|p| p.state.nonce)
+                else {
+                    return true;
+                };
+                if let Some((number, _)) = node.unapplied_payment_vote(*addr, payments_made) {
+                    if adopt_blocked {
+                        to_adopt_acct.push((*addr, number));
+                    }
+                    true
+                } else {
+                    false
+                }
+            },
+            |node, stealth_addr| {
+                if node.unapplied_stealth_payment_vote(*stealth_addr).is_some() {
+                    if adopt_blocked {
+                        to_adopt_stealth.push(*stealth_addr);
+                    }
+                    true
+                } else {
+                    false
+                }
+            },
+        );
+        if adopt_blocked {
+            for (addr, num) in to_adopt_acct {
+                self.adopt_unfinished_payment(addr, num);
+            }
+            for stealth_addr in to_adopt_stealth {
+                self.adopt_unfinished_payment(stealth_addr, 0);
+            }
+            for &id in candidates {
+                if !selected.ops.contains(&id)
+                    && self.settlement.contract_ops.body_with_kind(&id).is_none_or(
+                        |(enc, is_ctx)| ContractOps::decode_held_request(enc, is_ctx).is_none(),
+                    )
+                {
+                    ineligible.push(id);
+                }
+            }
+            for id in ineligible {
+                self.settlement.contract_ops.forget(&id);
+            }
+        }
+        selected
+    }
+
+    /// Chooses eligible operations and their exact canonical `SealReserves` at `seal_time_unix`
+    /// (`NODE-01`, `NODE-02`, `C-05`) through `xcr_state_transition::epoch_ordering::select_runnable_seal_ops_with_ctx`.
     ///
     /// When `certified_bft_dag_ordering` is active (`CLAIM-CONS-01`), quorum-certified BFT DAG
     /// wave operations are placed FIRST in exact `(wave asc, position asc)` DAG-certified order
@@ -520,52 +713,57 @@ impl NodeState {
         &mut self,
         seal_time_unix: u64,
     ) -> (Vec<Hash32>, xcr_p2p::SealReserves) {
-        let mut ops = Vec::new();
-        let mut reserves = ReservesInProgress::default();
-        let epoch_seed = self.active_epoch_seed;
+        let epoch_seed = self.consensus.active_epoch_seed;
         let mut candidate_order = Vec::new();
         let mut seen_candidates = BTreeSet::new();
         if self.bft_dag_active() {
-            for id in bft_dag_ordering::flatten_certified_ops(&self.bft_dag.certified_waves) {
+            for id in
+                bft_dag_ordering::flatten_certified_ops(&self.consensus.bft_dag.certified_waves)
+            {
                 if seen_candidates.insert(id) {
                     candidate_order.push(id);
                 }
             }
         }
-        for id in self.contract_ops.eligible_in_order_for_epoch(&epoch_seed) {
+        for id in self
+            .settlement
+            .contract_ops
+            .eligible_in_order_for_epoch(&epoch_seed)
+        {
             if seen_candidates.insert(id) {
                 candidate_order.push(id);
             }
         }
-        for id in candidate_order {
-            if ops.len() >= xcr_p2p::p2p::MAX_SEAL_OPS {
-                break;
-            }
-            let Some((encoded_len, req)) = self
-                .contract_ops
-                .body(&id)
-                .and_then(|enc| decode_contract_op(enc).map(|r| (enc.len(), r)))
-            else {
-                self.contract_ops.forget(&id);
-                continue;
-            };
-            let spenders = match self.check_contract_op_at(&req, encoded_len, seal_time_unix) {
-                Ok(OpCheck::WouldRun { spenders }) => spenders,
-                Ok(OpCheck::Answer(_)) => {
-                    // Something that ran since it arrived left it nothing to do.
-                    if let Some(op) = self.contract_ops.held.get_mut(&id) {
-                        op.eligible = false;
-                    }
-                    continue;
+        let selected =
+            self.select_runnable_seal_ops_canonical(&candidate_order, seal_time_unix, true);
+        let mut estate_adoptions: Vec<(Address, u64)> = Vec::new();
+        let active_epoch = self.consensus.active_epoch;
+        let (ops, reserves) = selected.into_seal_reserves(
+            &self.durability.ledger,
+            active_epoch,
+            SealOpReserveCaps::CANONICAL,
+            |owner| {
+                let Some(payments_made) = self
+                    .durability
+                    .ledger
+                    .accounts
+                    .get(owner)
+                    .map(|p| p.state.nonce)
+                else {
+                    return true;
+                };
+                if let Some((number, _)) = self.unapplied_payment_vote(*owner, payments_made) {
+                    estate_adoptions.push((*owner, number));
+                    true
+                } else {
+                    false
                 }
-                Err(_) => continue,
-            };
-            if self.reserve_for_op(&req, &spenders, &mut reserves) {
-                ops.push(id);
-            }
+            },
+        );
+        for (owner, number) in estate_adoptions {
+            self.adopt_unfinished_payment(owner, number);
         }
-        self.reserve_due_estates(&mut reserves);
-        (ops, reserves.finish())
+        (ops, reserves)
     }
 
     /// Verifies that a proposed seal's `reserves` contains **only** Pockets and stealth UTXOs
@@ -577,19 +775,22 @@ impl NodeState {
         reserves: &xcr_p2p::SealReserves,
         seal_time_unix: u64,
     ) -> bool {
-        let chain = self.chain;
-        let active_epoch = self.active_epoch;
+        let chain = self.config.chain;
+        let active_epoch = self.consensus.active_epoch;
         verify_canonical_seal_reserves_with_ctx(
             self,
             &chain,
             active_epoch,
             ops,
             reserves,
-            |node| &node.ledger,
+            |node| &node.durability.ledger,
             |node, id| {
-                node.contract_ops
-                    .body(id)
-                    .and_then(|enc| decode_contract_op(enc).map(|r| (enc.len(), r)))
+                node.settlement
+                    .contract_ops
+                    .body_with_kind(id)
+                    .and_then(|(enc, is_ctx)| {
+                        ContractOps::decode_held_request(enc, is_ctx).map(|r| (enc.len(), r))
+                    })
             },
             |node, req, encoded_len| match node.check_contract_op_at(
                 req,
@@ -603,89 +804,109 @@ impl NodeState {
         )
     }
 
-    /// Reserves the Account of each owner whose estate the seal will pay out
-    /// ([`crate::inheritance::advance_legacy_policies_at_epoch`] pays out only estates
-    /// whose Account the seal reserves), as for an operation spending from it. An estate left
-    /// out (a payment from it still unapplied here, or no room) is paid out by a later seal.
-    fn reserve_due_estates(&mut self, reserves: &mut ReservesInProgress) {
-        let next_epoch = EpochId(self.active_epoch.0.saturating_add(1));
-        for owner in crate::inheritance::estates_due_at(&self.ledger, next_epoch) {
-            if reserves.accounts.contains_key(&owner) {
-                continue;
-            }
-            if reserves.accounts.len() >= xcr_p2p::p2p::MAX_SEAL_RESERVED_ACCOUNTS {
-                break;
-            }
-            let Some(payments_made) = self.ledger.accounts.get(&owner).map(|p| p.state.nonce)
-            else {
-                continue;
-            };
-            if let Some((number, _)) = self.unapplied_payment_vote(owner, payments_made) {
-                self.adopt_unfinished_payment(owner, number);
-                continue;
-            }
-            reserves.accounts.insert(owner, payments_made);
-        }
-    }
-
-    /// Adds to `reserves` what one operation needs. Returns whether the seal can take the
-    /// operation; if not, `reserves` is unchanged.
-    fn reserve_for_op(
+    /// Submits a canonical [`xcr_contracts::consensus_tx::ConsensusTx`] from a client RPC
+    /// (`NodeRpcRequest::SubmitConsensusTx`), dry-running the full envelope via
+    /// `execute_consensus_tx_on_shard`, admitting the full envelope into `self.contract_ops` keyed
+    /// by `consensus_tx_op_id`, and broadcasting `P2pMessage::ConsensusTxOp` across the mesh.
+    pub(super) fn submit_consensus_tx_op(
         &mut self,
-        req: &NodeRpcRequest,
-        spenders: &BTreeSet<Address>,
-        reserves: &mut ReservesInProgress,
-    ) -> bool {
-        let mut accounts = Vec::with_capacity(spenders.len());
-        for account in spenders {
-            let Some(payments_made) = self.ledger.accounts.get(account).map(|p| p.state.nonce)
-            else {
-                return false;
-            };
-            if let Some((number, _)) = self.unapplied_payment_vote(*account, payments_made) {
-                self.adopt_unfinished_payment(*account, number);
-                return false;
-            }
-            accounts.push((*account, payments_made));
+        src: SocketAddr,
+        tx_bytes: Vec<u8>,
+    ) -> io::Result<Flow> {
+        if self.consensus.standby_locked {
+            let _ = self.send_rpc_reply_budgeted(
+                src,
+                &NodeRpcResponse::error_clamped(&format!(
+                    "Mainnet locked in Genesis Standby until {MAINNET_GENESIS_ISO8601}"
+                )),
+            );
+            return Ok(Flow::Continue);
         }
-        let new_accounts = accounts
-            .iter()
-            .filter(|(account, _)| !reserves.accounts.contains_key(account))
-            .count();
-        if reserves.accounts.len() + new_accounts > xcr_p2p::p2p::MAX_SEAL_RESERVED_ACCOUNTS {
-            return false;
-        }
-        if let NodeRpcRequest::ClaimStealthUtxo {
-            one_time_address, ..
-        }
-        | NodeRpcRequest::ClaimStealthUtxoV3 {
-            one_time_address, ..
-        } = req
+        let Some(ctx) = xcr_contracts::consensus_tx::ConsensusTx::decode(&tx_bytes) else {
+            let _ = self.send_rpc_reply_budgeted(
+                src,
+                &NodeRpcResponse::error_clamped("malformed ConsensusTx envelope"),
+            );
+            return Ok(Flow::Continue);
+        };
+        let expected_chain =
+            xcr_contracts::consensus_tx::consensus_chain_id_hash(&self.config.chain);
+        if ctx.chain_id_hash != expected_chain
+            || ctx.shard_id != self.consensus.active_shard_id
+            || ctx.expiry_epoch < self.consensus.active_epoch
         {
-            if self
-                .unapplied_stealth_payment_vote(*one_time_address)
-                .is_some()
-            {
-                self.adopt_unfinished_payment(*one_time_address, 0);
-                return false;
-            }
-            let amount = self
-                .ledger
-                .stealth_utxos
-                .get(one_time_address)
-                .copied()
-                .unwrap_or(Amount::ZERO);
-            // Each output is claimed once in a seal, for the amount it holds here.
-            if amount.is_zero()
-                || reserves.stealth.contains_key(one_time_address)
-                || reserves.stealth.len() >= xcr_p2p::p2p::MAX_SEAL_RESERVED_STEALTH
-            {
-                return false;
-            }
-            reserves.stealth.insert(*one_time_address, amount);
+            let _ = self.send_rpc_reply_budgeted(
+                src,
+                &NodeRpcResponse::error_clamped(
+                    "ConsensusTx chain, shard, or expiry is not valid for this node",
+                ),
+            );
+            return Ok(Flow::Continue);
         }
-        reserves.accounts.extend(accounts);
-        true
+        let Some(inner_opt) = validate_consensus_tx_payload(&ctx) else {
+            let _ = self.send_rpc_reply_budgeted(
+                src,
+                &NodeRpcResponse::error_clamped(
+                    "ConsensusTx payload is not a valid mutating contract or Stage-2 payload",
+                ),
+            );
+            return Ok(Flow::Continue);
+        };
+        if !self.admin_received_on_loopback(src)
+            && matches!(
+                inner_opt,
+                Some(
+                    NodeRpcRequest::RegisterAccount { .. }
+                        | NodeRpcRequest::SponsoredRegisterAccount { .. }
+                )
+            )
+            && !account_registration_allowed(src.ip(), Instant::now())
+        {
+            let _ = self.send_rpc_reply_budgeted(
+                src,
+                &NodeRpcResponse::error_clamped(
+                    "too many Pocket registrations from this IP; try again in a minute",
+                ),
+            );
+            return Ok(Flow::Continue);
+        }
+        let Some(id) = xcr_p2p::rpc::consensus_tx_op_id(&self.config.chain, &tx_bytes) else {
+            let _ = self.send_rpc_reply_budgeted(
+                src,
+                &NodeRpcResponse::error_clamped("malformed ConsensusTx envelope"),
+            );
+            return Ok(Flow::Continue);
+        };
+        if !self
+            .settlement
+            .contract_ops
+            .held
+            .get(&id)
+            .is_some_and(|op| op.eligible)
+        {
+            let req = NodeRpcRequest::SubmitConsensusTx {
+                tx_bytes: tx_bytes.clone(),
+            };
+            if let OpCheck::Answer(resp) = self.check_contract_op(&req, tx_bytes.len())? {
+                let _ = self.send_rpc_reply_budgeted(src, &resp);
+                return Ok(Flow::Continue);
+            }
+            self.settlement.contract_ops.drop_receipt(&id);
+            if self.settlement.contract_ops.admit_consensus_tx(
+                id,
+                tx_bytes.clone(),
+                &ctx.payload,
+                true,
+                Instant::now(),
+            ) {
+                self.relay_local_gossip(id, P2pMessage::ConsensusTxOp { tx: tx_bytes });
+                if !self.peers.private_relay.is_pending(&id) {
+                    self.drive_bft_dag();
+                }
+            }
+        }
+        self.reply_contract_pending(src, id);
+        Ok(Flow::Continue)
     }
 
     /// A contract operation from a client. One that would change nothing as the ledger stands
@@ -697,9 +918,16 @@ impl NodeState {
         src: SocketAddr,
         req: &NodeRpcRequest,
     ) -> io::Result<Flow> {
-        let encoded = req.encode();
+        let Ok(encoded) = req.try_encode() else {
+            let _ = self.send_rpc_reply_budgeted(
+                src,
+                &NodeRpcResponse::error_clamped("contract operation exceeded wire size limit"),
+            );
+            return Ok(Flow::Continue);
+        };
         let id = xcr_p2p::contract_op_id(&encoded);
         if !self
+            .settlement
             .contract_ops
             .held
             .get(&id)
@@ -710,8 +938,9 @@ impl NodeState {
                 return Ok(Flow::Continue);
             }
             // Sent again after it ran, and it would run again: its old result is out of date.
-            self.contract_ops.drop_receipt(&id);
+            self.settlement.contract_ops.drop_receipt(&id);
             if self
+                .settlement
                 .contract_ops
                 .admit(id, encoded.clone(), true, Instant::now())
             {
@@ -721,7 +950,12 @@ impl NodeState {
                         encoded_rpc: encoded,
                     },
                 );
-                self.drive_bft_dag();
+                // [NODE-H5]: Defer authoring this op into a signed local `DagVertex` while it is
+                // still inside its single-hop Dandelion++ stem window so the origin validator does
+                // not immediately link its identity to the freshly submitted op!
+                if !self.peers.private_relay.is_pending(&id) {
+                    self.drive_bft_dag();
+                }
             }
         }
         self.reply_contract_pending(src, id);
@@ -730,9 +964,10 @@ impl NodeState {
 
     fn reply_contract_pending(&mut self, src: SocketAddr, op_id: Hash32) {
         let until_seal = self
+            .config
             .cfg
             .epoch_interval
-            .saturating_sub(self.epoch_started_at.elapsed());
+            .saturating_sub(self.consensus.epoch_started_at.elapsed());
         let _ = self.send_rpc_reply_budgeted(
             src,
             &NodeRpcResponse::ContractPending {
@@ -745,9 +980,9 @@ impl NodeState {
     /// A client asks for the result of an operation it sent: the result if the operation has
     /// run, and word that it is still pending if this node holds it.
     pub(super) fn rpc_contract_receipt(&mut self, src: SocketAddr, op_id: Hash32) {
-        if let Some(receipt) = self.contract_ops.receipt(&op_id).cloned() {
+        if let Some(receipt) = self.settlement.contract_ops.receipt(&op_id).cloned() {
             let _ = self.send_rpc_reply_budgeted(src, &receipt);
-        } else if self.contract_ops.held.contains_key(&op_id) {
+        } else if self.settlement.contract_ops.held.contains_key(&op_id) {
             self.reply_contract_pending(src, op_id);
         } else {
             let _ = self.send_rpc_reply_budgeted(
@@ -768,20 +1003,20 @@ impl NodeState {
         let P2pMessage::ContractOp { encoded_rpc } = msg else {
             unreachable!("dispatched by message type")
         };
-        if self.standby_locked {
+        if self.consensus.standby_locked {
             return Ok(Flow::Continue);
         }
         let id = xcr_p2p::contract_op_id(&encoded_rpc);
-        if let Some(existing) = self.contract_ops.held.get(&id) {
+        if let Some(existing) = self.settlement.contract_ops.held.get(&id) {
             if existing.eligible {
                 self.maybe_issue_relay_ack(src, xcr_ponc::RelayTrafficKind::ContractOp, 5, &id);
             }
             return Ok(Flow::Continue);
         }
-        let Some(req) = decode_contract_op(&encoded_rpc) else {
+        let Some(req) = decode_contract_op_with_stage2(&encoded_rpc) else {
             return Ok(Flow::Continue);
         };
-        if !self.endpoint.admin_received_on_loopback(src)
+        if !self.peers.endpoint.admin_received_on_loopback(src)
             && matches!(req, NodeRpcRequest::RegisterAccount { .. })
             && !account_registration_allowed(src.ip(), Instant::now())
         {
@@ -793,10 +1028,11 @@ impl NodeState {
         );
         if eligible {
             // If it ran before, it would run again: its old result is out of date.
-            self.contract_ops.drop_receipt(&id);
+            self.settlement.contract_ops.drop_receipt(&id);
             self.maybe_issue_relay_ack(src, xcr_ponc::RelayTrafficKind::ContractOp, 5, &id);
         }
         if self
+            .settlement
             .contract_ops
             .admit(id, encoded_rpc.clone(), eligible, Instant::now())
             && eligible
@@ -815,27 +1051,31 @@ impl NodeState {
         exclude: Option<SocketAddr>,
         msg: &P2pMessage,
     ) {
-        self.sketch_tracker.mark_ops_dirty();
-        if self.sessions.len() <= xcr_p2p::EAGER_GOSSIP_FANOUT + 1 {
+        self.peers.sketch_tracker.mark_ops_dirty();
+        if self.peers.sessions.len() <= xcr_p2p::EAGER_GOSSIP_FANOUT + 1 {
             broadcast_reliable(
-                &mut self.endpoint,
-                &mut self.sessions,
-                &mut self.gossip_outbox,
+                &mut self.peers.endpoint,
+                &mut self.peers.sessions,
+                &mut self.peers.gossip_outbox,
                 exclude,
                 msg,
             );
         } else {
             let ready_peers: Vec<SocketAddr> = self
+                .peers
                 .sessions
                 .iter()
                 .filter(|(_, p)| p.hello.is_some())
                 .map(|(&a, _)| a)
                 .collect();
-            let (eager_peers, _) = self.sketch_tracker.partition_peers(&ready_peers, exclude);
+            let (eager_peers, _) = self
+                .peers
+                .sketch_tracker
+                .partition_peers(&ready_peers, exclude);
             send_reliable_to_peers(
-                &mut self.endpoint,
-                &mut self.sessions,
-                &mut self.gossip_outbox,
+                &mut self.peers.endpoint,
+                &mut self.peers.sessions,
+                &mut self.peers.gossip_outbox,
                 &eager_peers,
                 msg,
             );
@@ -853,15 +1093,21 @@ impl NodeState {
             unreachable!("dispatched by message type")
         };
         let now = Instant::now();
-        if self.standby_locked || !self.p2p_request_budget.allow_request(src, now) {
+        if self.consensus.standby_locked || !self.peers.p2p_request_budget.allow_request(src, now) {
             return Ok(Flow::Continue);
         }
         for id in ids.into_iter().take(64) {
-            if let Some(encoded) = self.contract_ops.body(&id) {
-                let reply = P2pMessage::ContractOp {
-                    encoded_rpc: encoded.to_vec(),
+            if let Some((encoded, is_ctx)) = self.settlement.contract_ops.body_with_kind(&id) {
+                let reply = if is_ctx {
+                    P2pMessage::ConsensusTxOp {
+                        tx: encoded.to_vec(),
+                    }
+                } else {
+                    P2pMessage::ContractOp {
+                        encoded_rpc: encoded.to_vec(),
+                    }
                 };
-                if !self.p2p_request_budget.allow_response_bytes(
+                if !self.peers.p2p_request_budget.allow_response_bytes(
                     src,
                     reply.encoded_size_hint(),
                     false,
@@ -869,7 +1115,12 @@ impl NodeState {
                 ) {
                     break;
                 }
-                let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, src, &reply);
+                let _ = send_encrypted(
+                    &mut self.peers.endpoint,
+                    &mut self.peers.sessions,
+                    src,
+                    &reply,
+                );
             }
         }
         Ok(Flow::Continue)
@@ -878,25 +1129,36 @@ impl NodeState {
     /// Asks for the operations in `ids` this node lacks: `from` if it is known who has them,
     /// every peer otherwise. Returns whether any are lacking.
     pub(super) fn request_missing_ops(&mut self, ids: &[Hash32], from: Option<SocketAddr>) -> bool {
-        let missing = self.contract_ops.missing(ids);
+        let missing = self.settlement.contract_ops.missing(ids);
         if missing.is_empty() {
             return false;
         }
         let now = Instant::now();
         if self
+            .settlement
             .contract_ops
             .last_request
             .is_some_and(|at| now.saturating_duration_since(at) < OP_REQUEST_EVERY)
         {
             return true;
         }
-        self.contract_ops.last_request = Some(now);
+        self.settlement.contract_ops.last_request = Some(now);
         let request = P2pMessage::RequestContractOps { ids: missing };
         match from {
             Some(peer) => {
-                let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, peer, &request);
+                let _ = send_encrypted(
+                    &mut self.peers.endpoint,
+                    &mut self.peers.sessions,
+                    peer,
+                    &request,
+                );
             }
-            None => broadcast_encrypted(&mut self.endpoint, &mut self.sessions, None, &request),
+            None => broadcast_encrypted(
+                &mut self.peers.endpoint,
+                &mut self.peers.sessions,
+                None,
+                &request,
+            ),
         }
         true
     }
@@ -918,51 +1180,78 @@ impl NodeState {
     ) -> io::Result<()> {
         // A release in its shadow run replays this log and states the ledger at this same point,
         // just before the seal opens; the two must agree (docs/UPGRADES.md §12).
-        if self.swarm_updater.shadow_running() {
-            self.swarm_updater
-                .expect_shadow_checkpoint(epoch.0, &self.ledger);
+        if self.updater.swarm_updater.shadow_running() {
+            self.updater
+                .swarm_updater
+                .expect_shadow_checkpoint(epoch.0, &self.durability.ledger);
         }
         // Everything the seal does from here runs at its epoch and time (`account_spending`).
-        self.ledger
+        self.durability
+            .ledger
             .append_nosync(WalRecord::OpenSeal { epoch, time_unix })?;
         let allowed_accounts: BTreeSet<Address> = reserves
             .account_nonce_pins
             .iter()
             .map(|(account, _)| *account)
             .collect();
-        self.ledger
+        self.durability
+            .ledger
             .restrict_debited_accounts(allowed_accounts.clone());
-        self.reserved_seal_accounts = Some(allowed_accounts);
-        self.sealed_stealth = Some(reserves.stealth.iter().copied().collect());
+        self.settlement.reserved_seal_accounts = Some(allowed_accounts);
+        self.settlement.sealed_stealth = Some(reserves.stealth.iter().copied().collect());
         let ran = self.run_listed_ops(epoch, time_unix, ops);
-        self.ledger.end_spend_guard();
-        self.reserved_seal_accounts = None;
-        self.sealed_stealth = None;
+        self.durability.ledger.end_spend_guard();
+        self.settlement.reserved_seal_accounts = None;
+        self.settlement.sealed_stealth = None;
         ran?;
         self.settle_due_contracts(time_unix)?;
-        self.ledger.flush_wal()
+        self.durability.ledger.flush_wal()
     }
 
     fn run_listed_ops(&mut self, epoch: EpochId, time_unix: u64, ops: &[Hash32]) -> io::Result<()> {
+        let in_open_group = self.durability.ledger.engine().has_open_group();
         for id in ops {
-            let Some(encoded) = self
-                .contract_ops
-                .forget(id)
-                .or_else(|| self.contract_ops.body(id).map(<[u8]>::to_vec))
-            else {
+            let Some((encoded, is_ctx)) = (if in_open_group {
+                self.settlement
+                    .contract_ops
+                    .body_with_kind(id)
+                    .map(|(b, k)| (b.to_vec(), k))
+            } else {
+                self.settlement
+                    .contract_ops
+                    .forget_with_kind(id)
+                    .or_else(|| {
+                        self.settlement
+                            .contract_ops
+                            .body_with_kind(id)
+                            .map(|(b, k)| (b.to_vec(), k))
+                    })
+            }) else {
                 // The seal is applied only once every operation it lists is held.
                 return Err(io::Error::other(format!(
                     "seal of epoch {} lists a contract operation this node does not hold",
                     epoch.0
                 )));
             };
-            let receipt = match decode_contract_op(&encoded) {
+            let receipt = match ContractOps::decode_held_request(&encoded, is_ctx) {
                 Some(req) => self.run_one_sealed_op(&req, time_unix)?,
                 // Not an operation at all: it does nothing, on every node alike.
                 None => NodeRpcResponse::Error("not a contract operation".to_owned()),
             };
-            self.private_relay.cancel(id);
-            self.contract_ops.record(epoch, *id, encoded, receipt);
+            if in_open_group {
+                // [RB3-MED-03]: Defer mutating `contract_ops.held`, cancelling `private_relay`,
+                // and appending `contract_receipts.bin` until AFTER `seal_chain.append` and
+                // `ledger.commit_group()` succeed!
+                self.settlement
+                    .pending_seal_sidecars
+                    .contract_receipts
+                    .push((epoch, *id, encoded, is_ctx, receipt));
+            } else {
+                self.peers.private_relay.cancel(id);
+                self.settlement
+                    .contract_ops
+                    .record_with_kind(epoch, *id, encoded, is_ctx, receipt);
+            }
         }
         Ok(())
     }
@@ -976,8 +1265,9 @@ impl NodeState {
         req: &NodeRpcRequest,
         time_unix: u64,
     ) -> io::Result<NodeRpcResponse> {
-        if let Some(allowed) = &self.reserved_seal_accounts {
-            let explicit = explicit_operation_spenders(&self.chain, req, &self.ledger);
+        if let Some(allowed) = &self.settlement.reserved_seal_accounts {
+            let explicit =
+                explicit_operation_spenders(&self.config.chain, req, &self.durability.ledger);
             if !explicit.is_subset(allowed) {
                 return Ok(NodeRpcResponse::Error(
                     "this operation was not run: it spends from a Pocket its seal had not set \
@@ -987,28 +1277,31 @@ impl NodeState {
             }
         }
 
-        let rules_now =
-            xcr_state_transition::sealed_execution_rules(self.rules.rules_at(self.active_epoch));
-        let chain = self.chain;
-        let active_epoch = self.active_epoch;
-        let network = self.cfg.network;
-        let mut staged_fee_bits = self.unsettled_fee_bits;
-        let mut staged_swap_offers = self.swap_offers.clone();
-        let mut staged_stealth = self.sealed_stealth.clone();
-        let mut staged_announcements = self.stealth_announcements.clone();
+        let rules_now = xcr_state_transition::sealed_execution_rules(
+            self.config.rules.rules_at(self.consensus.active_epoch),
+        );
+        let active_epoch = self.consensus.active_epoch;
+        let mut staged_fee_bits = self.settlement.unsettled_fee_bits;
+        // Local non-consensus telemetry mirror only (`RB3-CRIT-03`): canonical batch-auction
+        // commit/reveal consensus state lives 100% in WAL (`state_bond_locks` +
+        // `spent_nullifiers`) inside `xcr-ledger-executor`, identical across restarts/syncs.
+        let mut staged_crp = self.settlement.commit_reveal_pool.clone();
+        let mut staged_stealth = self.settlement.sealed_stealth.clone();
+        let mut staged_announcements = self.durability.stealth_announcements.clone();
+        let executor = &self.settlement.executor;
+        let in_open_group = self.durability.ledger.engine().has_open_group();
 
-        let atomic_res = self.ledger.execute_atomic_operation(|ledger| {
+        let atomic_res = self.durability.ledger.execute_atomic_operation(|ledger| {
             run_contract_request(
-                &chain,
+                executor,
+                Some(&mut staged_crp),
                 req,
                 ledger,
                 &mut staged_announcements,
                 None,
                 &mut staged_fee_bits,
-                &mut staged_swap_offers,
                 active_epoch,
                 &rules_now,
-                network,
                 staged_stealth.as_mut(),
                 time_unix,
             )
@@ -1016,10 +1309,10 @@ impl NodeState {
 
         match atomic_res {
             Ok((receipt, mutated, new_anns)) => {
-                self.unsettled_fee_bits = staged_fee_bits;
-                self.swap_offers = staged_swap_offers;
-                self.sealed_stealth = staged_stealth;
-                self.stealth_announcements = staged_announcements;
+                self.settlement.unsettled_fee_bits = staged_fee_bits;
+                self.settlement.commit_reveal_pool = staged_crp;
+                self.settlement.sealed_stealth = staged_stealth;
+                self.durability.stealth_announcements = staged_announcements;
                 if mutated
                     && let NodeRpcRequest::ClaimStealthUtxo {
                         one_time_address, ..
@@ -1027,38 +1320,62 @@ impl NodeState {
                     | NodeRpcRequest::ClaimStealthUtxoV3 {
                         one_time_address, ..
                     } = req
-                    && !self.ledger.stealth_utxos.contains_key(one_time_address)
+                    && !self
+                        .durability
+                        .ledger
+                        .stealth_utxos
+                        .contains_key(one_time_address)
                 {
-                    self.stealth_announcements.remove(one_time_address);
-                    self.stealth_extra_candidates.remove(one_time_address);
-                    self.stealth_memos.remove(one_time_address);
-                    self.stealth_v3_meta
+                    self.durability
+                        .stealth_announcements
+                        .remove(one_time_address);
+                    self.durability
+                        .stealth_extra_candidates
+                        .remove(one_time_address);
+                    self.durability.stealth_memos.remove(one_time_address);
+                    self.durability
+                        .stealth_v3_meta
                         .retain(|(addr, _), _| addr != one_time_address);
                 }
                 for (addr, (eph, vt, kem_ct)) in new_anns {
-                    if let Err(err) = xcr_ledger_executor::append_stealth_announcement_nosync(
-                        &self.cfg.data_dir,
-                        &addr,
-                        &eph,
-                        vt,
-                        &kem_ct,
-                    ) {
-                        eprintln!("[stealth] failed to append sealed stealth announcement: {err}");
+                    if in_open_group {
+                        // [RB3-MED-03]: Defer disk sidecar append and gossip broadcast until
+                        // AFTER `seal_chain.append` and `ledger.commit_group()` succeed!
+                        self.settlement
+                            .pending_seal_sidecars
+                            .stealth_announcements
+                            .push((addr, (eph, vt, kem_ct)));
                     } else {
-                        self.stealth_disk_dirty = true;
+                        if let Err(err) = xcr_ledger_executor::append_stealth_announcement_nosync(
+                            &self.config.cfg.data_dir,
+                            &addr,
+                            &eph,
+                            vt,
+                            &kem_ct,
+                        ) {
+                            eprintln!(
+                                "[stealth] failed to append sealed stealth announcement: {err}"
+                            );
+                        } else {
+                            self.durability.stealth_disk_dirty = true;
+                            let _ = self
+                                .durability
+                                .stealth_log
+                                .sync_out_of_band_appends(active_epoch);
+                        }
+                        broadcast_reliable(
+                            &mut self.peers.endpoint,
+                            &mut self.peers.sessions,
+                            &mut self.peers.gossip_outbox,
+                            None,
+                            &P2pMessage::GossipStealthOutput {
+                                one_time_address: addr,
+                                ephemeral_pub: eph,
+                                view_tag: vt,
+                                kem_ciphertext: kem_ct,
+                            },
+                        );
                     }
-                    broadcast_reliable(
-                        &mut self.endpoint,
-                        &mut self.sessions,
-                        &mut self.gossip_outbox,
-                        None,
-                        &P2pMessage::GossipStealthOutput {
-                            one_time_address: addr,
-                            ephemeral_pub: eph,
-                            view_tag: vt,
-                            kem_ciphertext: kem_ct,
-                        },
-                    );
                 }
                 Ok(receipt)
             }
@@ -1087,6 +1404,7 @@ impl NodeState {
     /// `ContractPending`.
     pub(super) fn reconcile_held_contract_ops_after_sync(&mut self) {
         let ids: Vec<(Hash32, bool)> = self
+            .settlement
             .contract_ops
             .held
             .iter()
@@ -1094,25 +1412,35 @@ impl NodeState {
             .collect();
         for (id, was_eligible) in ids {
             let Some((encoded_len, req)) = self
+                .settlement
                 .contract_ops
-                .body(&id)
-                .and_then(|enc| decode_contract_op(enc).map(|r| (enc.len(), r)))
+                .body_with_kind(&id)
+                .and_then(|(enc, is_ctx)| {
+                    ContractOps::decode_held_request(enc, is_ctx).map(|r| (enc.len(), r))
+                })
             else {
-                self.contract_ops.forget(&id);
+                self.settlement.contract_ops.forget(&id);
                 continue;
             };
             match self.check_contract_op(&req, encoded_len) {
                 Ok(OpCheck::WouldRun { .. }) => {
-                    if let Some(op) = self.contract_ops.held.get_mut(&id) {
+                    if let Some(op) = self.settlement.contract_ops.held.get_mut(&id) {
                         op.eligible = true;
                     }
                 }
                 Ok(OpCheck::Answer(resp)) => {
-                    if let Some(encoded) = self.contract_ops.forget(&id) {
-                        self.private_relay.cancel(&id);
+                    if let Some((encoded, is_ctx)) =
+                        self.settlement.contract_ops.forget_with_kind(&id)
+                    {
+                        self.peers.private_relay.cancel(&id);
                         if was_eligible {
-                            self.contract_ops
-                                .record(self.active_epoch, id, encoded, resp);
+                            self.settlement.contract_ops.record_with_kind(
+                                self.consensus.active_epoch,
+                                id,
+                                encoded,
+                                is_ctx,
+                                resp,
+                            );
                         }
                     }
                 }
@@ -1127,6 +1455,7 @@ impl NodeState {
     pub(super) fn tend_contract_ops(&mut self) {
         let now = Instant::now();
         let expired: Vec<Hash32> = self
+            .settlement
             .contract_ops
             .held
             .iter()
@@ -1134,38 +1463,64 @@ impl NodeState {
             .map(|(id, _)| *id)
             .collect();
         for id in expired {
-            self.contract_ops.forget(&id);
+            self.settlement.contract_ops.forget(&id);
         }
         let mut resend = Vec::new();
-        for op in self.contract_ops.held.values_mut() {
+        for op in self.settlement.contract_ops.held.values_mut() {
             if op.eligible && now.saturating_duration_since(op.last_sent) >= HELD_OP_RESEND_EVERY {
                 op.last_sent = now;
-                resend.push(op.encoded.clone());
+                resend.push((op.encoded.clone(), op.is_consensus_tx));
             }
         }
         if resend.is_empty() {
             return;
         }
-        if self.sessions.len() <= xcr_p2p::EAGER_GOSSIP_FANOUT + 1 {
-            for encoded_rpc in resend {
+        if self.peers.sessions.len() <= xcr_p2p::EAGER_GOSSIP_FANOUT + 1 {
+            for (encoded, is_ctx) in resend {
                 #[allow(deprecated)]
-                let msg = P2pMessage::ContractOp { encoded_rpc };
-                broadcast_encrypted(&mut self.endpoint, &mut self.sessions, None, &msg);
+                let msg = if is_ctx {
+                    P2pMessage::ConsensusTxOp { tx: encoded }
+                } else {
+                    P2pMessage::ContractOp {
+                        encoded_rpc: encoded,
+                    }
+                };
+                broadcast_encrypted(
+                    &mut self.peers.endpoint,
+                    &mut self.peers.sessions,
+                    None,
+                    &msg,
+                );
             }
         } else {
-            self.sketch_tracker.mark_ops_dirty();
+            self.peers.sketch_tracker.mark_ops_dirty();
             let ready_peers: Vec<SocketAddr> = self
+                .peers
                 .sessions
                 .iter()
                 .filter(|(_, p)| p.hello.is_some())
                 .map(|(&a, _)| a)
                 .collect();
-            let (eager_peers, _) = self.sketch_tracker.partition_peers(&ready_peers, None);
-            for encoded_rpc in resend {
+            let (eager_peers, _) = self
+                .peers
+                .sketch_tracker
+                .partition_peers(&ready_peers, None);
+            for (encoded, is_ctx) in resend {
                 #[allow(deprecated)]
-                let msg = P2pMessage::ContractOp { encoded_rpc };
+                let msg = if is_ctx {
+                    P2pMessage::ConsensusTxOp { tx: encoded }
+                } else {
+                    P2pMessage::ContractOp {
+                        encoded_rpc: encoded,
+                    }
+                };
                 for &peer_addr in &eager_peers {
-                    let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, peer_addr, &msg);
+                    let _ = send_encrypted(
+                        &mut self.peers.endpoint,
+                        &mut self.peers.sessions,
+                        peer_addr,
+                        &msg,
+                    );
                 }
             }
         }

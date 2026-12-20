@@ -36,19 +36,28 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Configure private xcr-org git authentication
+      - name: Classify release channel (strict canonical testnet tag)
+        id: channel
         shell: bash
-        env:
-          ORG_TOKEN: ${{ secrets.XCR_ORG_CHECKOUT_TOKEN }}
         run: |
-          if [ -n "$ORG_TOKEN" ]; then
-            git config --global "url.https://x-access-token:${ORG_TOKEN}@github.com/xcr-org/.insteadOf" "https://github.com/xcr-org/"
+          if [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-testnet([.-][0-9A-Za-z]+)?$ ]]; then
+            echo "is_testnet=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_testnet=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Checkout the rules (pinned 40-hex commit SHA)
         shell: bash
+        env:
+          ORG_TOKEN: ${{ secrets.XCR_ORG_CHECKOUT_TOKEN }}
         run: |
           set -eu
+          if [ -n "${ORG_TOKEN:-}" ]; then
+            auth_b64="$(printf 'x-access-token:%s' "$ORG_TOKEN" | base64 | tr -d '\r\n')"
+            export GIT_CONFIG_COUNT=1
+            export GIT_CONFIG_KEY_0="http.https://github.com/xcr-org/.extraheader"
+            export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth_b64}"
+          fi
           rev="$(sed -e 's/#.*//' -e 's/[[:space:]]//g' contrib/repro/xcr-immutable.rev | grep -v '^$' | head -n 1)"
           if [[ "$rev" =~ ^[0-9a-f]{40}$ ]]; then
             git init ../xcr-immutable
@@ -61,43 +70,67 @@ jobs:
             exit 1
           fi
 
-      # The compiler the release is built with (contrib/repro/Dockerfile).
-      - name: Install Rust 1.100.1
+      # The compiler the release is built with (contrib/repro/Dockerfile, matching rust-toolchain.toml).
+      - name: Install Rust 1.100.0
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-12-04
         with:
-          toolchain: 1.100.1
+          toolchain: 1.100.0
 
-      # Mainnet readiness gate: any release tag that is not a testnet tag is a Mainnet release and
-      # must have the Bitcoin genesis checkpoint and the release authority key pinned.
+      - name: Fetch locked Cargo dependencies (ephemeral auth)
+        shell: bash
+        env:
+          ORG_TOKEN: ${{ secrets.XCR_ORG_CHECKOUT_TOKEN }}
+        run: |
+          set -eu
+          if [ -n "${ORG_TOKEN:-}" ]; then
+            auth_b64="$(printf 'x-access-token:%s' "$ORG_TOKEN" | base64 | tr -d '\r\n')"
+            export GIT_CONFIG_COUNT=1
+            export GIT_CONFIG_KEY_0="http.https://github.com/xcr-org/.extraheader"
+            export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth_b64}"
+          fi
+          cargo fetch --locked
+
+      # Mainnet readiness gate: any release tag that is not a canonical testnet tag is a Mainnet
+      # release and must have the Bitcoin genesis checkpoint and the release authority key pinned.
       - name: Mainnet readiness gate
-        if: ${{ !contains(github.ref_name, 'testnet') }}
+        if: steps.channel.outputs.is_testnet != 'true'
         run: >-
-          cargo test -p xcr-node -p xcr-release --lib -- --ignored --exact
+          cargo test --locked --offline -p xcr-node -p xcr-release --lib -- --ignored --exact
           btc_genesis::tests::mainnet_bitcoin_genesis_checkpoint_is_pinned
           release_authority::tests::official_release_authority_is_pinned
 
       # Mainnet ships only when every claim required for launch is active and proven
       # (docs/TESTING.md, launch readiness).
       - name: Checkout the document library
-        if: ${{ !contains(github.ref_name, 'testnet') }}
+        if: steps.channel.outputs.is_testnet != 'true'
         shell: bash
+        env:
+          ORG_TOKEN: ${{ secrets.XCR_ORG_CHECKOUT_TOKEN }}
         run: |
           set -eu
+          if [ -n "${ORG_TOKEN:-}" ]; then
+            auth_b64="$(printf 'x-access-token:%s' "$ORG_TOKEN" | base64 | tr -d '\r\n')"
+            export GIT_CONFIG_COUNT=1
+            export GIT_CONFIG_KEY_0="http.https://github.com/xcr-org/.extraheader"
+            export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth_b64}"
+          fi
           if [ ! -f ../.github/docs/CLAIMS.md ]; then
             git clone --depth 1 https://github.com/xcr-org/.github.git ../.github
           fi
 
       - name: Launch readiness gate (claims ledger)
-        if: ${{ !contains(github.ref_name, 'testnet') }}
-        run: cargo run -q -p xcr-claims -- report --require-launch
+        if: steps.channel.outputs.is_testnet != 'true'
+        run: cargo run --locked --offline -q -p xcr-claims -- report --require-launch
 
       - name: Run the test suite before packaging
         shell: bash
         run: |
+          set -eu
+          cargo test --locked --offline --manifest-path ../xcr-immutable/Cargo.toml --workspace
           if [ "$RUNNER_ARCH" = ARM64 ]; then
-            cargo test -p xcr-node
+            cargo test --locked --offline -p xcr-node
           else
-            cargo test --workspace --lib
+            cargo test --locked --offline --workspace
           fi
 
   # All release binaries, built once in the locked environment.
@@ -112,19 +145,18 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Configure private xcr-org git authentication
+      - name: Checkout the rules (pinned 40-hex commit SHA)
         shell: bash
         env:
           ORG_TOKEN: ${{ secrets.XCR_ORG_CHECKOUT_TOKEN }}
         run: |
-          if [ -n "$ORG_TOKEN" ]; then
-            git config --global "url.https://x-access-token:${ORG_TOKEN}@github.com/xcr-org/.insteadOf" "https://github.com/xcr-org/"
-          fi
-
-      - name: Checkout the rules (pinned 40-hex commit SHA)
-        shell: bash
-        run: |
           set -eu
+          if [ -n "${ORG_TOKEN:-}" ]; then
+            auth_b64="$(printf 'x-access-token:%s' "$ORG_TOKEN" | base64 | tr -d '\r\n')"
+            export GIT_CONFIG_COUNT=1
+            export GIT_CONFIG_KEY_0="http.https://github.com/xcr-org/.extraheader"
+            export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth_b64}"
+          fi
           rev="$(sed -e 's/#.*//' -e 's/[[:space:]]//g' contrib/repro/xcr-immutable.rev | grep -v '^$' | head -n 1)"
           if [[ "$rev" =~ ^[0-9a-f]{40}$ ]]; then
             git init ../xcr-immutable
@@ -236,7 +268,7 @@ jobs:
           cp dist/windows-x86_64/*.exe bin/
           if [ -n "$ACCOUNT" ]; then
             echo "sign=true" >> "$GITHUB_OUTPUT"
-          elif [[ "$GITHUB_REF_NAME" == *testnet* ]]; then
+          elif [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-testnet([.-][0-9A-Za-z]+)?$ ]]; then
             echo "::warning::Windows signing is not configured (ARTIFACT_SIGNING_ACCOUNT is unset): publishing unsigned testnet binaries."
             echo "sign=false" >> "$GITHUB_OUTPUT"
           else

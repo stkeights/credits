@@ -250,12 +250,17 @@ fn quantum_safe_pool_across_a_mesh() {
     // Alice pays Bob through Peer 2 (it builds from Peer 2's view of the pool).
     let (bob_address, _, _) = cli_pool_keys(&bob).unwrap();
     let stale = cli_pool_scan(&alice, p2.addr).unwrap();
+    let shield_fee = credits(10).bits() - stale.unspent_value();
+    assert!(shield_fee >= FEE, "shield_fee={shield_fee} < {FEE}");
     accepted(cli_pool_send(&alice, &bob_address, credits(4), "via peer 2", fee, p2.addr).unwrap());
     for &p in &peers {
         wait_until("the transfer on every peer", || {
             pool_state(p).is_some_and(|s| s.0 == 3)
         });
     }
+    let alice_after_send = cli_pool_scan(&alice, p2.addr).unwrap().unspent_value();
+    let send_fee = (credits(10).bits() - shield_fee - credits(4).bits()) - alice_after_send;
+    assert!(send_fee >= FEE, "send_fee={send_fee} < {FEE}");
 
     // The same note spent again is refused by every peer, not just the one that saw it first.
     let replay = build_spend_tx(
@@ -263,7 +268,7 @@ fn quantum_safe_pool_across_a_mesh() {
         &stale,
         Some((&bob_address, credits(1), b"")),
         None,
-        fee,
+        Amount::from_bits(send_fee),
     )
     .unwrap();
     for &p in &peers {
@@ -321,7 +326,11 @@ fn quantum_safe_pool_across_a_mesh() {
     }
 
     // All three peers hold the same pool and the same state.
-    let expected_pool = credits(10).bits() - 3 * FEE - credits(3).bits();
+    let bob_left = cli_pool_scan(&bob, p3.addr).unwrap().unspent_value();
+    let unshield_fee = credits(1).bits() - bob_left;
+    assert!(unshield_fee >= FEE, "unshield_fee={unshield_fee} < {FEE}");
+    let expected_pool =
+        credits(10).bits() - shield_fee - send_fee - unshield_fee - credits(3).bits();
     for &p in &peers {
         wait_until("identical pools", || pool_state(p) == pool_state(p1.addr));
         assert_eq!(pool_state(p).unwrap().1, expected_pool);
@@ -344,7 +353,6 @@ fn quantum_safe_pool_across_a_mesh() {
         cli_htlc_list(p4.addr).unwrap(),
         cli_htlc_list(p2.addr).unwrap()
     );
-    let bob_left = credits(1).bits() - FEE;
     assert_eq!(
         cli_pool_scan(&bob, p4.addr).unwrap().unspent_value(),
         bob_left
@@ -373,7 +381,12 @@ fn quantum_safe_pool_across_a_mesh() {
     for &p in &peers {
         // Notes: the deposit, two from the transfer, the unshield's change, and two now.
         wait_until("the late joiner's spend on every peer", || {
-            pool_state(p) == Some((6, expected_pool - FEE, pool_state(p4.addr).unwrap().2))
+            let Some(p4_st) = pool_state(p4.addr) else {
+                return false;
+            };
+            p4_st.0 == 6
+                && p4_st.1 <= expected_pool.saturating_sub(FEE)
+                && pool_state(p) == Some(p4_st)
         });
     }
 

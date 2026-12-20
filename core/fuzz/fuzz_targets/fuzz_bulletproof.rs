@@ -32,49 +32,37 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Oracle price-feed reports and local-currency payments (`SubmitPriceReport`,
-//! `LocalCurrencyPayment`).
-//!
-//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
-//! - `[CONSENSUS-FROZEN]`: Oracle-feed execution and indivisible WAL batch commits delegate to
-//!   `xcr_state_transition::tx_driver` semantics (via `crate::contracts::execute_from_state_transition`)
-//!   + `xcr_state::wal_engine::WalEngine` (`PersistentLedger::append_batch`).
-//!
-//! The sealed rules live in `xcr_state_transition::prices`.
+#![no_main]
+#![forbid(unsafe_code)]
 
-use std::io;
-use xcr_consensus::ProtocolRules;
-use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
-use xcr_primitives::ChainDomain;
-use xcr_wal_store::PersistentLedger;
+//! Coverage-guided `libFuzzer` harness for `BulletproofRange64::from_bytes` + `verify`,
+//! `PedersenCommitment`, `EdwardsPoint`, and `Scalar` canonical decoding.
 
-/// Whether `req` is a reference-price report or local-currency payment request.
-pub fn is_oracle_feed_request(req: &NodeRpcRequest) -> bool {
-    matches!(
-        req,
-        NodeRpcRequest::SubmitPriceReport { .. } | NodeRpcRequest::LocalCurrencyPayment { .. }
-    )
-}
+use libfuzzer_sys::fuzz_target;
+use xcr_bulletproofs::{BulletproofRange64, PedersenCommitment};
+use xcr_crypto::{EdwardsPoint, Scalar};
+use xcr_primitives::Amount;
 
-/// Runs a reference-price or local-currency payment request at `now_unix`, returning `None` if
-/// `req` is another kind.
-pub fn execute_oracle_feeds_rpc_at(
-    chain: &ChainDomain,
-    req: &NodeRpcRequest,
-    ledger: &mut PersistentLedger,
-    unsettled_fee_bits: &mut i128,
-    rules: &ProtocolRules,
-    now_unix: u64,
-) -> io::Result<Option<(NodeRpcResponse, bool)>> {
-    if !is_oracle_feed_request(req) {
-        return Ok(None);
+fuzz_target!(|data: &[u8]| {
+    let default_commit = PedersenCommitment::commit(Amount::from_bits(500), Scalar::from_u64(9));
+
+    // 1. Direct BulletproofRange64 decode + verify across 64-bit and smaller bit-widths.
+    if let Some(bp) = BulletproofRange64::from_bytes(data, 64) {
+        let _ = bp.verify(&default_commit, 64);
     }
-    crate::contracts::execute_from_state_transition(
-        chain,
-        req,
-        ledger,
-        unsettled_fee_bits,
-        rules,
-        now_unix,
-    )
-}
+
+    // 2. Input-supplied commitment point (first 32B) + proof bytes (remainder).
+    if data.len() >= 32 {
+        let arr: [u8; 32] = match data[..32].try_into() {
+            Ok(a) => a,
+            Err(_) => return,
+        };
+        let _ = Scalar::from_canonical_bytes(&arr);
+        if let Some(pt) = EdwardsPoint::from_bytes(&arr) {
+            let commit = PedersenCommitment(pt);
+            if let Some(bp) = BulletproofRange64::from_bytes(&data[32..], 64) {
+                let _ = bp.verify(&commit, 64);
+            }
+        }
+    }
+});

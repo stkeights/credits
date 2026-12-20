@@ -56,6 +56,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::node_rpc::rpc_call;
+use crate::wallet_http::{http_request, http_request_limited};
 use xcr_bulletproofs::BulletproofRange64;
 use xcr_crypto::{
     Scalar, StealthMetaAddress, StealthOutput, derive_stealth_output_with_memo_key, domain_hash,
@@ -63,9 +64,7 @@ use xcr_crypto::{
 };
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::{Address, Amount, Hash32, MIN_BASE_FEE_BITS, Transaction, TransactionKind};
-use xcr_sdk::http_client::{
-    http_request, http_request_limited, json_bool_field, json_string_field,
-};
+use xcr_sdk::http_client::{json_bool_field, json_string_field};
 use xcr_sdk::payment_receipts::{
     PaymentEvidence, PaymentReceipt, ReturnAddress, TravelRuleData, TravelRuleParty,
     asks_travel_rule, link_vasp_name, open_for_wallet, party_from_bytes, party_to_bytes,
@@ -73,11 +72,11 @@ use xcr_sdk::payment_receipts::{
 };
 use xcr_sdk::reserves::{
     RESERVES_REPORT_PREFIX, ReservesEntry, ReservesReport, check_entry, commit_liabilities,
-    parse_liabilities_csv, verify_reserves,
+    parse_liabilities_csv, verify_reserves_at_epoch,
 };
 use xcr_sdk::{PaymentRequestUri, Recipient, hex_decode, parse_recipient};
 
-use crate::{cli_free_transfer_with_seed, cli_resolve_account_address, lookup_onchain_handle};
+use crate::{cli_free_transfer_with_seed, lookup_onchain_handle};
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(8);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);

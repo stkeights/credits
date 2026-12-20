@@ -119,7 +119,7 @@ fn a_double_spend_raced_across_two_halves_of_a_committee_settles_at_most_once() 
             &chain(),
             &to_self,
             &w.ledger,
-            u128::from(FEE),
+            rules().min_base_fee_bits,
             &anchors,
             true
         )
@@ -134,7 +134,12 @@ fn a_double_spend_raced_across_two_halves_of_a_committee_settles_at_most_once() 
     keeper.hold(to_shop.clone(), EPOCH);
     keeper.hold(to_self.clone(), EPOCH);
     keeper.certify(to_shop.id, cert);
-    let release = keeper.build_list(&chain(), EpochId(EPOCH.0 + 1), &w.ledger, u128::from(FEE));
+    let release = keeper.build_list(
+        &chain(),
+        EpochId(EPOCH.0 + 1),
+        &w.ledger,
+        rules().min_base_fee_bits,
+    );
     assert_eq!(release.releases, vec![to_shop.id]);
     assert!(release.spends.is_empty());
     let outcomes = apply(&mut w, &release, &[&to_shop, &to_self]);
@@ -149,7 +154,7 @@ fn a_double_spend_raced_across_two_halves_of_a_committee_settles_at_most_once() 
             &chain(),
             &to_self,
             &w.ledger,
-            u128::from(FEE),
+            rules().min_base_fee_bits,
             &anchors,
             true
         )
@@ -179,7 +184,14 @@ fn a_spend_against_a_stale_root_is_refused_at_the_vote_and_at_the_seal() {
     let fresh = pay_bob(&w, pos, 600, 0x61);
     let anchors = w.ledger.pq_pool_fast.anchors.clone();
     assert_eq!(
-        check_spend(&chain(), &fresh, &w.ledger, u128::from(FEE), &anchors, true),
+        check_spend(
+            &chain(),
+            &fresh,
+            &w.ledger,
+            rules().min_base_fee_bits,
+            &anchors,
+            true
+        ),
         Ok(())
     );
     // The window moves on by POOL_ANCHOR_WINDOW seals, each with a new root.
@@ -188,7 +200,14 @@ fn a_spend_against_a_stale_root_is_refused_at_the_vote_and_at_the_seal() {
     }
     let anchors = w.ledger.pq_pool_fast.anchors.clone();
     assert_eq!(anchors.len(), POOL_ANCHOR_WINDOW);
-    let stale = check_spend(&chain(), &fresh, &w.ledger, u128::from(FEE), &anchors, true);
+    let stale = check_spend(
+        &chain(),
+        &fresh,
+        &w.ledger,
+        rules().min_base_fee_bits,
+        &anchors,
+        true,
+    );
     assert!(stale.is_err_and(|why| why.contains("stale")), "{stale:?}");
     let mut member = book(&w, 0);
     assert!(!member_votes(&w, &mut member, &fresh));
@@ -238,7 +257,14 @@ fn a_certificate_replayed_on_another_network_or_genesis_proves_nothing() {
         assert_ne!(moved.id, spend.id);
         let anchors = w.ledger.pq_pool_fast.anchors.clone();
         assert_eq!(
-            check_spend(&there, &moved, &w.ledger, u128::from(FEE), &anchors, true),
+            check_spend(
+                &there,
+                &moved,
+                &w.ledger,
+                rules().min_base_fee_bits,
+                &anchors,
+                true
+            ),
             Err("invalid spend proof")
         );
     }
@@ -299,7 +325,17 @@ fn a_deposit_cannot_enter_the_pool_through_the_fast_path() {
         tx,
     };
     let anchors = w.ledger.pq_pool_fast.anchors.clone();
-    assert!(check_spend(&c, &forged, &w.ledger, u128::from(FEE), &anchors, true).is_err());
+    assert!(
+        check_spend(
+            &c,
+            &forged,
+            &w.ledger,
+            rules().min_base_fee_bits,
+            &anchors,
+            true
+        )
+        .is_err()
+    );
     let account = w.ledger.accounts[&w.account.address()].state.balance;
     let pool = w.ledger.pq_pool_balance;
     let outcomes = apply(&mut w, &list_of(&[&forged]), &[&forged]);
@@ -318,7 +354,14 @@ fn a_deposit_cannot_enter_the_pool_through_the_fast_path() {
     let spend = pay_bob(&w, pos, 600, 0x73);
     let anchors = w.ledger.pq_pool_fast.anchors.clone();
     assert_eq!(
-        check_spend(&c, &spend, &w.ledger, u128::from(FEE), &anchors, true),
+        check_spend(
+            &c,
+            &spend,
+            &w.ledger,
+            rules().min_base_fee_bits,
+            &anchors,
+            true
+        ),
         Ok(())
     );
 }

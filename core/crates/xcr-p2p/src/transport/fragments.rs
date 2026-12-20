@@ -49,21 +49,26 @@
 //!
 //! [`StatelessCookieGuard`]: crate::transport::StatelessCookieGuard
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
 use crate::kademlia_table::{SubnetBucket, subnet_bucket};
 
 pub use xcr_wire_protocol::MAX_FRAGMENTED_PACKET_BYTES;
 pub(crate) use xcr_wire_protocol::transport_frame::{
-    FRAG_AUTH_MAGIC, FRAG_CHUNK_BYTES, FRAG_HEADER_LEN, FRAG_MAGIC, FragReplayWindow,
-    FragmentCookies, FragmentHeader, MAX_FRAGMENTS, MAX_PENDING_PER_PEER, fragment_message_id,
-    is_unicast_peer, verify_authenticated_fragment,
+    FRAG_AUTH_MAGIC, FRAG_MAGIC, FragReplayWindow, FragmentCookies, FragmentHeader,
+    MAX_PENDING_PER_PEER, fragment_message_id, is_unicast_peer, verify_authenticated_fragment,
+};
+#[cfg(test)]
+pub(crate) use xcr_wire_protocol::transport_frame::{
+    FRAG_CHUNK_BYTES, FRAG_HEADER_LEN, MAX_FRAGMENTS,
 };
 pub use xcr_wire_protocol::transport_frame::{
-    MAX_DATAGRAM_BYTES, can_dial, can_dial_from, can_dial_mode, canonical_peer_addr, wire_peer_addr,
+    MAX_DATAGRAM_BYTES, ParsedFragment, can_dial, can_dial_from, can_dial_mode,
+    canonical_peer_addr, encode_xqf2_fragment, encode_xqf3_fragment, parse_fragment,
+    wire_peer_addr,
 };
 
 // Compile-time guard ensuring the unified 4 MiB transport packet ceiling (`[E-04]`) is active so
@@ -91,6 +96,14 @@ pub const MAX_UNKNOWN_REASSEMBLY_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum concurrent unauthenticated in-flight assemblies admitted from any single non-loopback
 /// `/24` IPv4 or `/56` IPv6 subnet (`[S3-07]`, `[S3-12]`).
 pub const MAX_UNKNOWN_REASSEMBLIES_PER_SUBNET: usize = 4;
+/// Maximum concurrent unauthenticated in-flight assemblies admitted from any single non-loopback
+/// canonical IP address across all UDP source ports (`10 F-03`).
+pub const MAX_UNKNOWN_REASSEMBLIES_PER_IP: usize = 2;
+
+/// Fixed heap accounting overhead charged per open [`Reassembly`] entry (`10 F-03`).
+const REASSEMBLY_ENTRY_OVERHEAD_BYTES: usize = 128;
+/// Fixed heap accounting overhead charged per buffered fragment chunk inside `BTreeMap` (`10 F-03`).
+const REASSEMBLY_CHUNK_OVERHEAD_BYTES: usize = 64;
 
 #[cfg(test)]
 pub(crate) const MAX_PENDING_REASSEMBLIES: usize = MAX_UNKNOWN_PEER_REASSEMBLIES;
@@ -139,11 +152,12 @@ pub(crate) fn send_to_peer(
     socket.send_to(buf, wire_peer_addr(socket_is_ipv6, peer))
 }
 
-/// Sends `packet` to `peer`, fragmenting as `XQF3` when `frag_key` is provided (`NODE-04`).
-pub(crate) fn send_packet_authenticated(
+/// Sends `packet` to `peer` using caller-supplied per-peer `message_id`, fragmenting as `XQF3`
+/// when it exceeds [`MAX_DATAGRAM_BYTES`] (`NODE-04`, `10 F-02`).
+pub(crate) fn send_packet_authenticated_with_id(
     socket: &UdpSocket,
     socket_is_ipv6: bool,
-    next_fragment_id: &mut u64,
+    message_id: u64,
     packet: &[u8],
     peer: SocketAddr,
     frag_key: &[u8; 32],
@@ -152,19 +166,18 @@ pub(crate) fn send_packet_authenticated(
         send_to_peer(socket, socket_is_ipv6, packet, peer)?;
         return Ok(());
     }
-    let id = *next_fragment_id;
-    *next_fragment_id = id.wrapping_add(1);
-    for datagram in fragment_packet_authenticated(id, frag_key, packet)? {
+    for datagram in fragment_packet_authenticated(message_id, frag_key, packet)? {
         send_to_peer(socket, socket_is_ipv6, &datagram, peer)?;
     }
     Ok(())
 }
 
-/// Sends `packet` to `peer`, fragmenting it first if it exceeds [`MAX_DATAGRAM_BYTES`].
-pub(crate) fn send_packet(
+/// Sends `packet` to `peer` using caller-supplied per-peer `message_id`, fragmenting as `XQF2`
+/// when it exceeds [`MAX_DATAGRAM_BYTES`] (`10 F-02`).
+pub(crate) fn send_packet_with_id(
     socket: &UdpSocket,
     socket_is_ipv6: bool,
-    next_fragment_id: &mut u64,
+    message_id: u64,
     packet: &[u8],
     peer: SocketAddr,
     cookies: FragmentCookies,
@@ -173,17 +186,22 @@ pub(crate) fn send_packet(
         send_to_peer(socket, socket_is_ipv6, packet, peer)?;
         return Ok(());
     }
-    let id = *next_fragment_id;
-    *next_fragment_id = id.wrapping_add(1);
-    for datagram in fragment_packet(id, cookies, packet)? {
+    for datagram in fragment_packet(message_id, cookies, packet)? {
         send_to_peer(socket, socket_is_ipv6, &datagram, peer)?;
     }
     Ok(())
 }
 
 pub(crate) struct Reassembly {
-    pub(super) parts: Vec<Option<Vec<u8>>>,
-    pub(super) received: usize,
+    /// Sparse chunk map (`index -> chunk`) avoiding eager `vec![None; count]` heap amplification
+    /// when an attacker sends a single 1-byte final fragment with `count = MAX_FRAGMENTS` (`10 F-03`).
+    pub(super) parts: BTreeMap<u16, Vec<u8>>,
+    pub(super) expected_count: u16,
+    /// `true` iff this reassembly was initiated by an authenticated `XQF3` fragment; strictly
+    /// isolates `XQF2` vs `XQF3` so unauthenticated fragments can never contaminate `XQF3` buffers.
+    pub(super) is_authenticated: bool,
+    pub(super) payload_bytes: usize,
+    /// Total memory budget charged for this assembly (entry overhead + per-chunk overhead + payload).
     pub(super) stored_bytes: usize,
     pub(super) started: Instant,
 }
@@ -191,6 +209,7 @@ pub(crate) struct Reassembly {
 #[derive(Default)]
 pub(super) struct PoolMeta {
     per_peer: HashMap<SocketAddr, VecDeque<u64>>,
+    per_ip: HashMap<IpAddr, VecDeque<(SocketAddr, u64)>>,
     per_subnet: HashMap<SubnetBucket, VecDeque<(SocketAddr, u64)>>,
     expiry_queue: VecDeque<(Instant, SocketAddr, u64)>,
     total_bytes: usize,
@@ -259,23 +278,16 @@ impl Reassembler {
         datagram: &[u8],
         now: Instant,
     ) -> Option<Vec<u8>> {
-        if datagram.len() <= FRAG_HEADER_LEN
-            || (datagram[0..4] != FRAG_MAGIC && datagram[0..4] != FRAG_AUTH_MAGIC)
-        {
+        let parsed = parse_fragment(datagram)?;
+        if parsed.is_authenticated && tier == ReassemblyTier::Unauthenticated {
             return None;
         }
-        let message_id = u64::from_le_bytes(datagram[20..28].try_into().ok()?);
-        let index = u16::from_le_bytes(datagram[28..30].try_into().ok()?) as usize;
-        let count = u16::from_le_bytes(datagram[30..32].try_into().ok()?) as usize;
-        let chunk = &datagram[FRAG_HEADER_LEN..];
-        let is_last = index + 1 == count;
-        if !(2..=MAX_FRAGMENTS).contains(&count)
-            || index >= count
-            || chunk.len() > FRAG_CHUNK_BYTES
-            || (!is_last && chunk.len() != FRAG_CHUNK_BYTES)
-        {
-            return None;
-        }
+        let src = canonical_peer_addr(src);
+        let message_id = parsed.message_id;
+        let index = parsed.index;
+        let count = parsed.count;
+        let chunk = parsed.chunk;
+        let is_authenticated = parsed.is_authenticated;
 
         // O(1) amortized head-expiry of timed-out entries on all 3 isolated pools.
         Self::expire_stale(&mut self.committee_pending, &mut self.committee_meta, now);
@@ -283,22 +295,16 @@ impl Reassembler {
         Self::expire_stale(&mut self.unknown_pending, &mut self.unknown_meta, now);
 
         let key = (src, message_id);
-        let active_tier = if self.committee_pending.contains_key(&key) {
-            ReassemblyTier::Committee
-        } else if self.known_pending.contains_key(&key) {
-            ReassemblyTier::Established
-        } else if self.unknown_pending.contains_key(&key) {
-            ReassemblyTier::Unauthenticated
-        } else {
-            tier
-        };
-
-        let (pool, meta, pool_cap, byte_budget, subnet_cap) = match active_tier {
+        // Strictly honor caller-selected tier — never cross-lookup across pools so unauthenticated
+        // `XQF2` fragments in `unknown_pending` can never contaminate or hijack authenticated
+        // `XQF3` assemblies in `committee_pending` / `known_pending` (or vice versa).
+        let (pool, meta, pool_cap, byte_budget, ip_cap, subnet_cap) = match tier {
             ReassemblyTier::Committee => (
                 &mut self.committee_pending,
                 &mut self.committee_meta,
                 MAX_COMMITTEE_REASSEMBLIES,
                 MAX_COMMITTEE_REASSEMBLY_BYTES,
+                None,
                 None,
             ),
             ReassemblyTier::Established => (
@@ -307,42 +313,54 @@ impl Reassembler {
                 MAX_KNOWN_PEER_REASSEMBLIES,
                 MAX_KNOWN_REASSEMBLY_BYTES,
                 None,
+                None,
             ),
             ReassemblyTier::Unauthenticated => (
                 &mut self.unknown_pending,
                 &mut self.unknown_meta,
                 MAX_UNKNOWN_PEER_REASSEMBLIES,
                 MAX_UNKNOWN_REASSEMBLY_BYTES,
+                Some(MAX_UNKNOWN_REASSEMBLIES_PER_IP),
                 Some(MAX_UNKNOWN_REASSEMBLIES_PER_SUBNET),
             ),
         };
 
+        let chunk_cost = REASSEMBLY_CHUNK_OVERHEAD_BYTES.saturating_add(chunk.len());
         if !pool.contains_key(&key) {
+            let new_entry_cost = REASSEMBLY_ENTRY_OVERHEAD_BYTES.saturating_add(chunk_cost);
             Self::make_room_for_new(
                 pool,
                 meta,
                 src,
-                chunk.len(),
+                new_entry_cost,
                 pool_cap,
                 byte_budget,
+                ip_cap,
                 subnet_cap,
             );
-            if pool.len() >= pool_cap || meta.total_bytes.saturating_add(chunk.len()) > byte_budget
+            if pool.len() >= pool_cap
+                || meta.total_bytes.saturating_add(new_entry_cost) > byte_budget
             {
                 return None;
             }
             pool.insert(
                 key,
                 Reassembly {
-                    parts: vec![None; count],
-                    received: 0,
-                    stored_bytes: 0,
+                    parts: BTreeMap::new(),
+                    expected_count: count,
+                    is_authenticated,
+                    payload_bytes: 0,
+                    stored_bytes: REASSEMBLY_ENTRY_OVERHEAD_BYTES,
                     started: now,
                 },
             );
+            meta.total_bytes = meta
+                .total_bytes
+                .saturating_add(REASSEMBLY_ENTRY_OVERHEAD_BYTES);
             meta.per_peer.entry(src).or_default().push_back(message_id);
             let sb = subnet_bucket(&src.ip());
             if sb != SubnetBucket::Loopback {
+                meta.per_ip.entry(src.ip()).or_default().push_back(key);
                 meta.per_subnet.entry(sb).or_default().push_back(key);
             }
             meta.expiry_queue.push_back((now, src, message_id));
@@ -350,53 +368,55 @@ impl Reassembler {
 
         let need_insert = {
             let entry = pool.get(&key)?;
-            if entry.parts.len() != count {
+            if entry.expected_count != count || entry.is_authenticated != is_authenticated {
                 return None;
             }
-            entry.parts[index].is_none()
+            !entry.parts.contains_key(&index)
         };
 
         if need_insert {
-            if meta.total_bytes.saturating_add(chunk.len()) > byte_budget {
+            if meta.total_bytes.saturating_add(chunk_cost) > byte_budget {
                 Self::free_bytes_excluding(
                     pool,
                     meta,
                     key,
-                    chunk.len(),
+                    chunk_cost,
                     byte_budget,
                     subnet_cap.is_some(),
                 );
-                if meta.total_bytes.saturating_add(chunk.len()) > byte_budget {
+                if meta.total_bytes.saturating_add(chunk_cost) > byte_budget {
                     return None;
                 }
             }
             let entry = pool.get_mut(&key)?;
-            entry.parts[index] = Some(chunk.to_vec());
-            entry.received += 1;
-            entry.stored_bytes = entry.stored_bytes.saturating_add(chunk.len());
-            meta.total_bytes = meta.total_bytes.saturating_add(chunk.len());
-            if entry.received < count {
+            entry.parts.insert(index, chunk.to_vec());
+            entry.payload_bytes = entry.payload_bytes.saturating_add(chunk.len());
+            entry.stored_bytes = entry.stored_bytes.saturating_add(chunk_cost);
+            meta.total_bytes = meta.total_bytes.saturating_add(chunk_cost);
+            if entry.parts.len() < usize::from(count) {
                 return None;
             }
         } else {
             let entry = pool.get(&key)?;
-            if entry.received < count {
+            if entry.parts.len() < usize::from(count) {
                 return None;
             }
         }
 
         let done = Self::remove_entry(pool, meta, key)?;
-        let mut packet = Vec::with_capacity(done.stored_bytes);
-        for part in done.parts {
-            packet.extend_from_slice(&part?);
+        let mut packet = Vec::with_capacity(done.payload_bytes);
+        for (_, part) in done.parts {
+            packet.extend_from_slice(&part);
         }
         Some(packet)
     }
 
-    /// Removes all in-flight committee and established-peer assemblies for `peer`.
+    /// Removes all in-flight committee, established-peer, and unauthenticated assemblies for `peer`.
     pub(super) fn remove_peer(&mut self, peer: SocketAddr) {
+        let peer = canonical_peer_addr(peer);
         Self::remove_peer_from_pool(&mut self.committee_pending, &mut self.committee_meta, peer);
         Self::remove_peer_from_pool(&mut self.known_pending, &mut self.known_meta, peer);
+        Self::remove_peer_from_pool(&mut self.unknown_pending, &mut self.unknown_meta, peer);
     }
 
     fn remove_peer_from_pool(
@@ -410,12 +430,18 @@ impl Reassembler {
                 if let Some(removed) = pool.remove(&(peer, msg_id)) {
                     meta.total_bytes = meta.total_bytes.saturating_sub(removed.stored_bytes);
                 }
-                if sb != SubnetBucket::Loopback
-                    && let Some(sq) = meta.per_subnet.get_mut(&sb)
-                {
-                    sq.retain(|&k| k != (peer, msg_id));
-                    if sq.is_empty() {
-                        meta.per_subnet.remove(&sb);
+                if sb != SubnetBucket::Loopback {
+                    if let Some(iq) = meta.per_ip.get_mut(&peer.ip()) {
+                        iq.retain(|&k| k != (peer, msg_id));
+                        if iq.is_empty() {
+                            meta.per_ip.remove(&peer.ip());
+                        }
+                    }
+                    if let Some(sq) = meta.per_subnet.get_mut(&sb) {
+                        sq.retain(|&k| k != (peer, msg_id));
+                        if sq.is_empty() {
+                            meta.per_subnet.remove(&sb);
+                        }
                     }
                 }
             }
@@ -438,14 +464,22 @@ impl Reassembler {
             }
         }
         let sb = subnet_bucket(&key.0.ip());
-        if sb != SubnetBucket::Loopback
-            && let Some(squeue) = meta.per_subnet.get_mut(&sb)
-        {
-            if let Some(pos) = squeue.iter().position(|&k| k == key) {
-                squeue.remove(pos);
+        if sb != SubnetBucket::Loopback {
+            if let Some(iqueue) = meta.per_ip.get_mut(&key.0.ip()) {
+                if let Some(pos) = iqueue.iter().position(|&k| k == key) {
+                    iqueue.remove(pos);
+                }
+                if iqueue.is_empty() {
+                    meta.per_ip.remove(&key.0.ip());
+                }
             }
-            if squeue.is_empty() {
-                meta.per_subnet.remove(&sb);
+            if let Some(squeue) = meta.per_subnet.get_mut(&sb) {
+                if let Some(pos) = squeue.iter().position(|&k| k == key) {
+                    squeue.remove(pos);
+                }
+                if squeue.is_empty() {
+                    meta.per_subnet.remove(&sb);
+                }
             }
         }
         Some(removed)
@@ -514,9 +548,27 @@ impl Reassembler {
             return Self::remove_entry(pool, meta, victim).is_some();
         }
 
-        // 2. Per-subnet fairness on unauthenticated pool (`[S3-07]`): evict from the heaviest
-        //    non-loopback `/24` IPv4 or `/56` IPv6 subnet holding > 1 assembly.
+        // 2. Per-IP & per-subnet fairness on unauthenticated pool (`10 F-03`, `[S3-07]`): first
+        //    evict from the heaviest non-loopback canonical IP holding > 1 assembly across ports,
+        //    then from the heaviest `/24` IPv4 or `/56` IPv6 subnet holding > 1 assembly.
         if subnet_fair_random {
+            let heavy_ip_victim = meta
+                .per_ip
+                .values()
+                .filter_map(|keys| {
+                    if keys.len() <= 1 {
+                        return None;
+                    }
+                    let victim_key = keys.iter().copied().find(|&k| exclude != Some(k))?;
+                    let started = pool.get(&victim_key)?.started;
+                    Some((keys.len(), std::cmp::Reverse(started), victim_key))
+                })
+                .max_by_key(|&(cnt, rev_started, _)| (cnt, rev_started))
+                .map(|(_, _, key)| key);
+            if let Some(victim) = heavy_ip_victim {
+                return Self::remove_entry(pool, meta, victim).is_some();
+            }
+
             let heavy_subnet_victim = meta
                 .per_subnet
                 .values()
@@ -588,6 +640,7 @@ impl Reassembler {
         false
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn make_room_for_new(
         pool: &mut HashMap<(SocketAddr, u64), Reassembly>,
         meta: &mut PoolMeta,
@@ -595,6 +648,7 @@ impl Reassembler {
         incoming_bytes: usize,
         pool_cap: usize,
         byte_budget: usize,
+        ip_cap: Option<usize>,
         subnet_cap: Option<usize>,
     ) {
         // 1. Enforce strict per-peer quota (`<= MAX_PENDING_PER_PEER = 8`) by evicting only
@@ -614,22 +668,40 @@ impl Reassembler {
             }
         }
 
-        // 2. Enforce strict per-subnet quota on unauthenticated pool (`<= 4` per `/24` IPv4 or
+        // 2. Enforce strict per-canonical-IP quota on unauthenticated pool (`<= 2` across all UDP
+        //    source ports, loopback exempt) so port-spraying from a single IP cannot crowd out
+        //    other hosts in the same subnet or global pool (`10 F-03`).
+        let sb = subnet_bucket(&src.ip());
+        if let Some(cap) = ip_cap
+            && sb != SubnetBucket::Loopback
+        {
+            let ip = src.ip();
+            while meta.per_ip.get(&ip).is_some_and(|q| q.len() >= cap) {
+                let Some(oldest_key) = meta.per_ip.get(&ip).and_then(|q| q.front().copied()) else {
+                    break;
+                };
+                if Self::remove_entry(pool, meta, oldest_key).is_none()
+                    && let Some(q) = meta.per_ip.get_mut(&ip)
+                {
+                    q.pop_front();
+                }
+            }
+        }
+
+        // 3. Enforce strict per-subnet quota on unauthenticated pool (`<= 4` per `/24` IPv4 or
         //    `/56` IPv6, loopback exempt) by evicting ONLY from the same subnet (`[S3-07]`).
-        if let Some(cap) = subnet_cap {
-            let sb = subnet_bucket(&src.ip());
-            if sb != SubnetBucket::Loopback {
-                while meta.per_subnet.get(&sb).is_some_and(|q| q.len() >= cap) {
-                    let Some(oldest_key) =
-                        meta.per_subnet.get(&sb).and_then(|q| q.front().copied())
-                    else {
-                        break;
-                    };
-                    if Self::remove_entry(pool, meta, oldest_key).is_none()
-                        && let Some(q) = meta.per_subnet.get_mut(&sb)
-                    {
-                        q.pop_front();
-                    }
+        if let Some(cap) = subnet_cap
+            && sb != SubnetBucket::Loopback
+        {
+            while meta.per_subnet.get(&sb).is_some_and(|q| q.len() >= cap) {
+                let Some(oldest_key) = meta.per_subnet.get(&sb).and_then(|q| q.front().copied())
+                else {
+                    break;
+                };
+                if Self::remove_entry(pool, meta, oldest_key).is_none()
+                    && let Some(q) = meta.per_subnet.get_mut(&sb)
+                {
+                    q.pop_front();
                 }
             }
         }

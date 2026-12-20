@@ -79,12 +79,6 @@ impl<'a> Reader<'a> {
         Some(out)
     }
 
-    pub(super) fn rest(&mut self) -> &'a [u8] {
-        let out = &self.raw[self.pos..];
-        self.pos = self.raw.len();
-        out
-    }
-
     pub(super) fn done(&self) -> bool {
         self.pos == self.raw.len()
     }

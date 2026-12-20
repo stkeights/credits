@@ -109,7 +109,7 @@ pub fn cli_send_to_recipient_with_seed(
     // transfers but can't see the recipient of a private payment, so check it here and stop,
     // rather than route around the recipient's own choice.
     if matches!(recipient, Recipient::Handle(_) | Recipient::Account(_)) {
-        let me = xcr_sdk::account_keypair(seed).address();
+        let (me, _) = crate::helpers::active_account_for_seed(seed);
         if let Some(why) =
             deposit_filter::check_before_paying(&me, recipient.as_str(), amount, node_addr)
         {
@@ -133,6 +133,7 @@ pub fn cli_send_to_recipient_with_seed(
                 found: true,
                 owner,
                 stealth_uri,
+                owner_since_epoch,
                 ..
             } = resp
             else {
@@ -143,6 +144,7 @@ pub fn cli_send_to_recipient_with_seed(
                 &canon,
                 &owner,
                 &stealth_uri,
+                owner_since_epoch,
             )
             .map_err(|e| SafeSendError::Rejected(e.to_string()))?;
 

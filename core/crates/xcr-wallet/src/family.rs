@@ -57,11 +57,9 @@ use xcr_p2p::{FamilyAccountWire, LimitedKeyAdjustWire, NodeRpcRequest, NodeRpcRe
 use xcr_primitives::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::family_accounts::{
     ChildKey, FamilyAsk, FamilyJoinCode, MAX_FAMILY_NAME_BYTES, clip_name, issue_family_grant,
-    key_fingerprint, sign_family_spend, sign_limited_key_adjust,
+    key_fingerprint, sign_family_spend,
 };
-use xcr_sdk::{
-    LimitedKeyGrant, hex_decode, hex_encode, sign_limited_key_revoke, url_decode, url_encode,
-};
+use xcr_sdk::{LimitedKeyGrant, hex_decode, hex_encode, url_decode, url_encode};
 
 use crate::payments::{KeyStatus, LIMITED_KEY_MAX_SECS, PaymentsCtx};
 
@@ -339,7 +337,7 @@ pub fn run(
     view: &mut FamilyView,
 ) -> Result<String, String> {
     let seed = need_seed(ctx)?;
-    let me = xcr_sdk::account_keypair(&seed).address();
+    let (me, _) = crate::helpers::active_account_for_seed(&seed);
     let path = family_file(ctx.dir, &me, ctx.network);
     let res = match action {
         FamilyAction::Refresh => Ok(String::new()),
@@ -581,9 +579,10 @@ fn pay(
             fee().format_display()
         ));
     }
-    let recipient = crate::cli_resolve_account_address(to, ctx.node).map_err(|_| {
-        String::from("Pay an @handle or an address: address that's on the network.")
-    })?;
+    let recipient = crate::transfers::cli_resolve_account_address_for_seed(
+        seed, None, to, ctx.node,
+    )
+    .map_err(|_| String::from("Pay an @handle or an address: address that's on the network."))?;
     let salt = xcr_sdk::random_salt16("XCR.FAMILY.SPEND_SALT.V1");
     let grant_bytes = grant.to_bytes();
     let (req, used_fee) =
@@ -664,7 +663,7 @@ fn set_up(
     if !(FAMILY_MIN_SECS..=LIMITED_KEY_MAX_SECS).contains(&valid_for_secs) {
         return Err("A Family Pocket lasts between a day and a year.".into());
     }
-    let me = xcr_sdk::account_keypair(seed).address();
+    let (me, mut me_kp) = crate::helpers::active_account_for_seed(seed);
     if join.child_address == me {
         return Err("That's this wallet's own join code.".into());
     }
@@ -676,15 +675,27 @@ fn set_up(
     crate::recipient_shield::gate(seed, &crate::recipient_shield::ShieldTo::nobody(), cap)
         .map_err(|e| e.to_string())?;
     let entropy = xcr_crypto::os_random_32();
-    let grant = issue_family_grant(
-        &crate::cli_chain(),
-        seed,
-        &join.child_key,
-        cap,
-        ctx.now_unix.saturating_add(valid_for_secs),
-        entropy,
-    )
-    .map_err(String::from)?;
+    let chain = crate::cli_chain();
+    let expiry_unix = ctx.now_unix.saturating_add(valid_for_secs);
+    let mut grant = issue_family_grant(&chain, seed, &join.child_key, cap, expiry_unix, entropy)
+        .map_err(String::from)?;
+    let me_pk = me_kp.public_key();
+    if me != grant.owner || me_pk != grant.owner_pubkey {
+        grant.owner = me;
+        grant.owner_pubkey = me_pk;
+        grant.session_id = LimitedKeyGrant::compute_id(
+            &chain,
+            &grant.owner,
+            &grant.owner_pubkey,
+            &grant.session_pubkey,
+            cap,
+            None,
+            expiry_unix,
+            &grant.salt,
+        );
+        grant.owner_signature_bytes =
+            xcr_sdk::sign_self_contained(&mut me_kp, grant.session_id.as_bytes());
+    }
     append_line(
         path,
         &format!(
@@ -728,17 +739,26 @@ fn change(
         .saturating_add(1);
     crate::recipient_shield::gate(seed, &crate::recipient_shield::ShieldTo::nobody(), cap)
         .map_err(|e| e.to_string())?;
-    let adj = sign_limited_key_adjust(&crate::cli_chain(), seed, &grant, version, cap, expiry_unix);
+    let (_, mut kp) = crate::helpers::active_account_for_seed(seed);
+    let owner_pubkey = kp.public_key();
+    let tx_id = xcr_sdk::session_keys::limited_key_adjust_digest(
+        &crate::cli_chain(),
+        &grant.session_id,
+        version,
+        cap,
+        expiry_unix,
+    );
+    let sig = xcr_sdk::sign_self_contained(&mut kp, tx_id.as_bytes());
     receipt(rpc_call(
         ctx.node,
         &NodeRpcRequest::AdjustLimitedKey(LimitedKeyAdjustWire {
-            tx_id: adj.tx_id,
+            tx_id,
             grant_bytes: grant.to_bytes(),
             version,
             max_spend: cap,
             expiry_unix,
-            owner_pubkey: adj.owner_pubkey,
-            sig: adj.sig,
+            owner_pubkey,
+            sig,
         }),
         RPC_TIMEOUT,
     ))
@@ -758,8 +778,10 @@ fn end(
     session_id: &Hash32,
 ) -> Result<String, String> {
     let (name, grant) = child_grant(path, session_id)?;
-    let (_, actor_pubkey, actor_signature_bytes) =
-        sign_limited_key_revoke(&crate::cli_chain(), seed, session_id);
+    let (_, mut kp) = crate::helpers::active_account_for_seed(seed);
+    let actor_pubkey = kp.public_key();
+    let digest = xcr_sdk::session_keys::limited_key_revoke_digest(&crate::cli_chain(), session_id);
+    let actor_signature_bytes = xcr_sdk::sign_self_contained(&mut kp, digest.as_bytes());
     receipt(rpc_call(
         ctx.node,
         &NodeRpcRequest::ExecuteLimitedKey {

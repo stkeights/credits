@@ -70,16 +70,19 @@ use std::path::{Path, PathBuf};
 
 use xcr_crypto::wallet_derivation::{
     GuardianKeyRecord, format_guardian_key_record, fresh_guardian_keypair,
-    parse_guardian_key_record, stateless_guardian_keypair,
+    parse_guardian_key_record, stateless_guardian_keypair_for_scheme,
 };
 use xcr_crypto::{
     Keypair, OneTimeLeafStore, OneTimeSignError, PublicKey, Signature, SignatureScheme,
-    domain_hash_shake256_256,
 };
 use xcr_primitives::{Address, ChainDomain, Hash32};
 
 pub use xcr_contracts::guardian_keys::*;
-pub use xcr_crypto::wallet_derivation::fresh_guardian_seed;
+pub use xcr_crypto::wallet_derivation::{
+    GUARDIAN_STATELESS_HYBRID87_TAG, GUARDIAN_STATELESS_SLH_DSA_256S_TAG,
+    GUARDIAN_STATELESS_SLH_DSA_TAG, STATELESS_GUARDIAN_KEY_MAGIC, fresh_guardian_seed,
+    stateless_guardian_seed_for_scheme,
+};
 
 /// The guardian key this device created, as remembered in [`GUARDIAN_KEY_FILE`]. Holds no
 /// secret: the key itself is rebuilt from the wallet seed and `device_entropy`.
@@ -175,62 +178,6 @@ impl DeviceGuardianKey {
 /// File in the wallet's folder that remembers a stateless guardian key descriptor.
 pub const STATELESS_GUARDIAN_KEY_FILE: &str = "stateless-guardian-key.txt";
 
-/// Header token of [`STATELESS_GUARDIAN_KEY_FILE`].
-pub const STATELESS_GUARDIAN_KEY_MAGIC: &str = "XCR_STATELESS_GUARDIAN_V1";
-
-/// Domain tag for a stateless NIST Level-5 `SLH-DSA-256s` (`0x07`) vault guardian key (`[S5-C4]`).
-pub const GUARDIAN_STATELESS_SLH_DSA_256S_TAG: &str = "XCR.GUARDIAN.STATELESS_SLH_DSA_256S.V1";
-
-/// Domain tag for a stateless `HybridMlDsa87` vault guardian key.
-pub const GUARDIAN_STATELESS_HYBRID87_TAG: &str = "XCR.GUARDIAN.STATELESS_HYBRID87.V1";
-
-/// Domain tag for a stateless `SLH-DSA-128s` vault guardian key.
-pub const GUARDIAN_STATELESS_SLH_DSA_TAG: &str = "XCR.GUARDIAN.STATELESS_SLH_DSA.V1";
-
-fn derive_stateless_guardian_keypair(
-    scheme: SignatureScheme,
-    guardian_seed: &[u8; 32],
-    owner: &Address,
-    generation: u32,
-) -> Option<Keypair> {
-    match scheme {
-        SignatureScheme::HybridSchnorr25519MlDsa65 => {
-            Some(stateless_guardian_keypair(guardian_seed, owner, generation))
-        }
-        SignatureScheme::SlhDsa256s => {
-            let mut derived = domain_hash_shake256_256(
-                GUARDIAN_STATELESS_SLH_DSA_256S_TAG,
-                &[guardian_seed, owner.as_bytes(), &generation.to_le_bytes()],
-            )
-            .0;
-            let kp = Keypair::from_seed(SignatureScheme::SlhDsa256s, derived);
-            xcr_secrets::wipe_bytes(&mut derived);
-            Some(kp)
-        }
-        SignatureScheme::HybridMlDsa87 => {
-            let mut derived = domain_hash_shake256_256(
-                GUARDIAN_STATELESS_HYBRID87_TAG,
-                &[guardian_seed, owner.as_bytes(), &generation.to_le_bytes()],
-            )
-            .0;
-            let kp = Keypair::from_seed(SignatureScheme::HybridMlDsa87, derived);
-            xcr_secrets::wipe_bytes(&mut derived);
-            Some(kp)
-        }
-        SignatureScheme::SlhDsa => {
-            let mut derived = domain_hash_shake256_256(
-                GUARDIAN_STATELESS_SLH_DSA_TAG,
-                &[guardian_seed, owner.as_bytes(), &generation.to_le_bytes()],
-            )
-            .0;
-            let kp = Keypair::from_seed(SignatureScheme::SlhDsa, derived);
-            xcr_secrets::wipe_bytes(&mut derived);
-            Some(kp)
-        }
-        _ => None,
-    }
-}
-
 /// **Stateless Post-Quantum Vault Guardian Key** (`HybridSchnorr25519MlDsa65`, `HybridMlDsa87`,
 /// `SlhDsa`, or NIST Level-5 post-lattice **`SlhDsa256s` (`0x07`)**,
 /// `docs/LONG_TERM_SUSTAINABILITY.md` #20, `[S5-C4]`).
@@ -283,7 +230,7 @@ impl StatelessGuardianKey {
         owner: &Address,
         generation: u32,
     ) -> Option<Self> {
-        let kp = derive_stateless_guardian_keypair(scheme, guardian_seed, owner, generation)?;
+        let kp = stateless_guardian_keypair_for_scheme(scheme, guardian_seed, owner, generation)?;
         Some(Self {
             generation,
             root: kp.public_key().merkle_root,
@@ -309,8 +256,12 @@ impl StatelessGuardianKey {
     /// Rebuilds the stateless signing [`Keypair`]. Returns `None` if `guardian_seed` does not
     /// match `self.root` for `(owner, self.generation, self.scheme)`.
     pub fn keypair(&self, guardian_seed: &[u8; 32], owner: &Address) -> Option<Keypair> {
-        let kp =
-            derive_stateless_guardian_keypair(self.scheme, guardian_seed, owner, self.generation)?;
+        let kp = stateless_guardian_keypair_for_scheme(
+            self.scheme,
+            guardian_seed,
+            owner,
+            self.generation,
+        )?;
         (kp.public_key().merkle_root == self.root).then_some(kp)
     }
 

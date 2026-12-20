@@ -44,22 +44,20 @@
 //!
 //! A proof shows control of the key at signing time and nothing else: no balance, no history.
 
-use xcr_crypto::{
-    Keypair, MAX_AGILE_SIG_BYTES, PublicKey, SLH_DSA_256S_PK_BYTES, SLH_DSA_256S_SIG_WITH_PK_BYTES,
-    Signature, SignatureScheme, SlhDsa256sPublicKey, chain_domain_hash,
+//! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
+//! - `[INTEROP-FROZEN]`: `xcrown1_` signing, digest binding (`XCR.ADDRESS_OWNERSHIP.V2`), and
+//!   verification delegate directly to `xcr-protocol` (`xcr_crypto::custody_codecs`).
+
+use xcr_crypto::Keypair;
+use xcr_crypto::custody_codecs::{
+    self as proto, MAX_OWNERSHIP_CHALLENGE_BYTES, OwnershipCodecError,
 };
 use xcr_primitives::{Address, ChainDomain};
 
-use crate::hex::{hex_decode, hex_encode};
+pub use xcr_crypto::custody_codecs::{OWNERSHIP_PROOF_PREFIX, OWNERSHIP_TAG};
 
-/// Text prefix of an encoded proof.
-pub const OWNERSHIP_PROOF_PREFIX: &str = "xcrown1_";
-/// Domain tag of the signed message.
-pub const OWNERSHIP_TAG: &str = "XCR.ADDRESS_OWNERSHIP.V2";
 /// Longest challenge accepted, in bytes.
-pub const MAX_CHALLENGE_BYTES: usize = 512;
-
-const VERSION: u8 = 1;
+pub const MAX_CHALLENGE_BYTES: usize = MAX_OWNERSHIP_CHALLENGE_BYTES;
 
 /// Why a proof couldn't be made or didn't check out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +71,19 @@ pub enum OwnershipError {
     WrongChallenge,
     /// The signature doesn't match the address in the proof.
     BadSignature,
+}
+
+impl From<OwnershipCodecError> for OwnershipError {
+    fn from(e: OwnershipCodecError) -> Self {
+        match e {
+            OwnershipCodecError::EmptyChallenge => Self::EmptyChallenge,
+            OwnershipCodecError::ChallengeTooLong => Self::ChallengeTooLong,
+            OwnershipCodecError::UnsupportedScheme => Self::NotHybridAccount,
+            OwnershipCodecError::Malformed => Self::Malformed,
+            OwnershipCodecError::WrongChallenge => Self::WrongChallenge,
+            OwnershipCodecError::BadSignature => Self::BadSignature,
+        }
+    }
 }
 
 impl std::fmt::Display for OwnershipError {
@@ -90,28 +101,6 @@ impl std::fmt::Display for OwnershipError {
 
 impl std::error::Error for OwnershipError {}
 
-/// The message a proof signs. Surrounding whitespace in the challenge is ignored, so a stray
-/// space or newline from copy and paste doesn't break a proof.
-fn message(chain: &ChainDomain, address: &Address, challenge: &str) -> [u8; 32] {
-    chain_domain_hash(
-        OWNERSHIP_TAG,
-        chain,
-        &[address.as_bytes(), challenge.trim().as_bytes()],
-    )
-    .0
-}
-
-fn check_challenge(challenge: &str) -> Result<&str, OwnershipError> {
-    let c = challenge.trim();
-    if c.is_empty() {
-        Err(OwnershipError::EmptyChallenge)
-    } else if c.len() > MAX_CHALLENGE_BYTES {
-        Err(OwnershipError::ChallengeTooLong)
-    } else {
-        Ok(c)
-    }
-}
-
 /// Signs an ownership proof for `kp`'s address (`HybridSchnorr25519MlDsa65`, `HybridMlDsa87`, or
 /// NIST Level-5 `SLH-DSA-256s` `0x07`).
 pub fn prove_ownership(
@@ -119,29 +108,7 @@ pub fn prove_ownership(
     kp: &mut Keypair,
     challenge: &str,
 ) -> Result<String, OwnershipError> {
-    let c = check_challenge(challenge)?;
-    let address = kp.address();
-    let scheme = kp.public_key().scheme;
-    if !matches!(
-        scheme,
-        SignatureScheme::HybridSchnorr25519MlDsa65
-            | SignatureScheme::HybridMlDsa87
-            | SignatureScheme::SlhDsa256s
-    ) {
-        return Err(OwnershipError::NotHybridAccount);
-    }
-    let sig = kp
-        .sign_self_contained(&message(chain, &address, c))
-        .ok_or(OwnershipError::NotHybridAccount)?
-        .to_bytes();
-    // version ‖ address (32) ‖ challenge length (u16 LE) ‖ challenge ‖ signature
-    let mut raw = Vec::with_capacity(1 + 32 + 2 + c.len() + sig.len());
-    raw.push(VERSION);
-    raw.extend_from_slice(address.as_bytes());
-    raw.extend_from_slice(&(c.len() as u16).to_le_bytes());
-    raw.extend_from_slice(c.as_bytes());
-    raw.extend_from_slice(&sig);
-    Ok(format!("{OWNERSHIP_PROOF_PREFIX}{}", hex_encode(&raw)))
+    proto::prove_ownership(chain, kp, challenge).map_err(OwnershipError::from)
 }
 
 /// Signs an ownership proof for the wallet's account address.
@@ -170,58 +137,12 @@ pub fn read_ownership_proof(
     chain: &ChainDomain,
     proof: &str,
 ) -> Result<VerifiedOwnership, OwnershipError> {
-    let hex = proof
-        .trim()
-        .strip_prefix(OWNERSHIP_PROOF_PREFIX)
-        .ok_or(OwnershipError::Malformed)?;
-    let raw = hex_decode(hex).ok_or(OwnershipError::Malformed)?;
-    if raw.len() < 35 || raw[0] != VERSION {
-        return Err(OwnershipError::Malformed);
-    }
-    let mut addr = [0u8; 32];
-    addr.copy_from_slice(&raw[1..33]);
-    let address = Address(addr);
-    let clen = u16::from_le_bytes([raw[33], raw[34]]) as usize;
-    let rest = &raw[35..];
-    if clen > MAX_CHALLENGE_BYTES || rest.len() < clen {
-        return Err(OwnershipError::Malformed);
-    }
-    let challenge = std::str::from_utf8(&rest[..clen])
-        .map_err(|_| OwnershipError::Malformed)?
-        .to_string();
-    let sig_bytes = &rest[clen..];
-    if sig_bytes.len() > MAX_AGILE_SIG_BYTES {
-        return Err(OwnershipError::Malformed);
-    }
-    let sig = Signature::from_bytes(sig_bytes).ok_or(OwnershipError::Malformed)?;
-    let key = match &sig {
-        Signature::Hybrid {
-            key_bundle: Some(bundle),
-            ..
-        } => PublicKey {
-            scheme: SignatureScheme::HybridSchnorr25519MlDsa65,
-            merkle_root: bundle.commitment(),
-        },
-        Signature::Hybrid87 {
-            key_bundle: Some(bundle),
-            ..
-        } => PublicKey {
-            scheme: SignatureScheme::HybridMlDsa87,
-            merkle_root: bundle.commitment(),
-        },
-        Signature::SlhDsa(body) if body.len() == SLH_DSA_256S_SIG_WITH_PK_BYTES => {
-            let pk_bytes: [u8; SLH_DSA_256S_PK_BYTES] = body[..SLH_DSA_256S_PK_BYTES]
-                .try_into()
-                .map_err(|_| OwnershipError::Malformed)?;
-            let pk = SlhDsa256sPublicKey::from_bytes(pk_bytes);
-            PublicKey::from_slh_dsa_256s(&pk)
-        }
-        _ => return Err(OwnershipError::Malformed),
-    };
-    if key.to_address() != address || !key.verify(&message(chain, &address, &challenge), &sig) {
-        return Err(OwnershipError::BadSignature);
-    }
-    Ok(VerifiedOwnership { address, challenge })
+    proto::read_ownership_proof(chain, proof)
+        .map(|v| VerifiedOwnership {
+            address: v.address,
+            challenge: v.challenge,
+        })
+        .map_err(OwnershipError::from)
 }
 
 /// Checks a proof against the challenge you issued and returns the address it proves.
@@ -230,16 +151,13 @@ pub fn verify_ownership(
     proof: &str,
     challenge: &str,
 ) -> Result<Address, OwnershipError> {
-    let v = read_ownership_proof(chain, proof)?;
-    if v.challenge != challenge.trim() {
-        return Err(OwnershipError::WrongChallenge);
-    }
-    Ok(v.address)
+    proto::verify_ownership(chain, proof, challenge).map_err(OwnershipError::from)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hex::{hex_decode, hex_encode};
     use crate::wallet_keys::{account_keypair, legacy_account_keypair};
 
     const SEED: [u8; 32] = [9u8; 32];

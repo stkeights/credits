@@ -66,20 +66,20 @@ pub(super) use xcr_state::disk_formats::{NODE_KEY_MAGIC, WALLET_FILE_MAGIC};
 /// identity at all is moved aside to `node_identity.unreadable.bin`, never overwritten. The key
 /// is written so only this user can read it ([`xcr_secrets::write_owner_only_file`]). A key an
 /// older build left readable by others is rewritten the same way the next time it loads.
-pub(super) fn load_or_create_node_identity(data_dir: &Path) -> io::Result<PeerIdentity> {
+/// Loads this node's peer/validator identity and master seed, or creates one.
+pub(super) fn load_or_create_node_identity_with_seed(
+    data_dir: &Path,
+) -> io::Result<(PeerIdentity, [u8; 32])> {
     let key_path = data_dir.join(NODE_IDENTITY_FILE);
     if key_path.exists() {
         let raw = fs::read(&key_path)?;
         NODE_IDENTITY.refuse_newer(&key_path, &raw)?;
         if let Some(seed) = decode_node_key_file(&raw) {
             if xcr_secrets::is_current_seed(&seed) {
-                // An identity from before this write was a normal file (readable by every
-                // user on the machine). Replace it with the same bytes, owner-only. One that
-                // is already private is left where it is.
                 if !xcr_secrets::is_owner_only(&key_path) {
                     xcr_secrets::write_owner_only_file(&key_path, &raw)?;
                 }
-                return Ok(PeerIdentity::from_seed(seed));
+                return Ok((PeerIdentity::from_seed(seed), seed));
             }
             let old = data_dir.join("node_identity.earlier-build.bin");
             fs::rename(&key_path, &old)?;
@@ -99,11 +99,39 @@ pub(super) fn load_or_create_node_identity(data_dir: &Path) -> io::Result<PeerId
     }
     let seed = xcr_secrets::new_master_seed();
     let out = encode_node_key_file(&seed);
-    // Owner-only from the moment the file exists, and the folder is synced, so the move of
-    // an old key aside above is durable too: a power cut never leaves the node without a
-    // key file it already announced, and never leaves the seed readable by another user.
     xcr_secrets::write_owner_only_file(&key_path, &out)?;
-    Ok(PeerIdentity::from_seed(seed))
+    Ok((PeerIdentity::from_seed(seed), seed))
+}
+
+pub(super) fn load_or_create_node_identity(data_dir: &Path) -> io::Result<PeerIdentity> {
+    Ok(load_or_create_node_identity_with_seed(data_dir)?.0)
+}
+
+/// Builds the node's suite-agile Handshake V4 identity matching the operator's configured scheme
+/// (`XCR_NODE_HANDSHAKE_SCHEME`: `slh-dsa-256s` | `slh-dsa` | `hybrid-mldsa87` | `hybrid65`),
+/// defaulting to [`SignatureScheme::HybridSchnorr25519MlDsa65`] (`Item 10`).
+pub(super) fn agile_identity_for_seed(
+    seed: [u8; 32],
+    fallback: &PeerIdentity,
+) -> (xcr_crypto::AgilePeerIdentity, bool) {
+    let configured_scheme = std::env::var("XCR_NODE_HANDSHAKE_SCHEME")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase());
+    let (scheme, prefer_v4) = match configured_scheme.as_deref() {
+        Some("slh-dsa-256s" | "slh_dsa_256s" | "slhdsa256s") => (SignatureScheme::SlhDsa256s, true),
+        Some("slh-dsa" | "slh_dsa" | "slhdsa") => (SignatureScheme::SlhDsa, true),
+        Some("hybrid-mldsa87" | "hybrid_mldsa87" | "mldsa87") => {
+            (SignatureScheme::HybridMlDsa87, true)
+        }
+        Some("hybrid65" | "hybrid-mldsa65") => (SignatureScheme::HybridSchnorr25519MlDsa65, true),
+        _ => (
+            SignatureScheme::HybridSchnorr25519MlDsa65,
+            std::env::var_os("XCR_PREFER_HANDSHAKE_V4").is_some_and(|v| v == "1"),
+        ),
+    };
+    let agile = xcr_crypto::AgilePeerIdentity::from_seed_with_scheme(seed, scheme)
+        .unwrap_or_else(|| xcr_crypto::AgilePeerIdentity::from_peer_identity(fallback));
+    (agile, prefer_v4)
 }
 
 const EARLIER_NODE_WALLET_FILE: &str = "miner.wallet";
@@ -191,17 +219,28 @@ pub fn load_node_wallet_seed(data_dir: &Path) -> io::Result<Option<[u8; 32]>> {
     Ok(Some(seed))
 }
 
-/// Reads `<data_dir>/pay_to.pub` as either a 33-byte [`PublicKey`] or a UTF-8 `@handle.xcr` target.
+/// Maximum size accepted for `<data_dir>/pay_to.pub` (`NODE-H6`).
+const MAX_PAY_TO_FILE_BYTES: usize = 1024;
+/// Maximum size accepted for `<data_dir>/pay_to.policy` (`NODE-H6`).
+const MAX_PAY_TO_POLICY_BYTES: usize = 64 * 1024;
+
+/// Reads `<data_dir>/pay_to.pub` via owner-only bounded read as either a 33-byte [`PublicKey`]
+/// or a UTF-8 `@handle.xcr` target (`NODE-H6`).
 pub fn read_pay_to_target(data_dir: &Path) -> Option<RewardTarget> {
-    let raw = fs::read(data_dir.join(PAY_TO_FILE)).ok()?;
+    let raw = xcr_secrets::read_owner_only_file_capped(
+        &data_dir.join(PAY_TO_FILE),
+        MAX_PAY_TO_FILE_BYTES,
+    )
+    .ok()?;
     pay_to_target(&raw)
 }
 
-/// Loads and cryptographically verifies `<data_dir>/pay_to.policy`, returning `Ok(None)` when the
-/// file is absent.
+/// Loads and cryptographically verifies `<data_dir>/pay_to.policy` via owner-only bounded read
+/// (`NODE-H6`), returning `Ok(None)` strictly when the file is absent and failing closed on
+/// symlinks, permissive ACLs, oversized files, or invalid signatures.
 pub fn load_reward_policy_from_dir(data_dir: &Path) -> io::Result<Option<SignedRewardPolicy>> {
     let path = data_dir.join(PAY_TO_POLICY_FILE);
-    let raw = match fs::read(&path) {
+    let raw = match xcr_secrets::read_owner_only_file_capped(&path, MAX_PAY_TO_POLICY_BYTES) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
@@ -213,9 +252,10 @@ pub fn load_reward_policy_from_dir(data_dir: &Path) -> io::Result<Option<SignedR
 
 /// Verifies and persists `policy` to `<data_dir>/pay_to.policy` with owner-only permissions.
 ///
-/// When an existing valid `pay_to.policy` is already on disk, updates are refused with
-/// [`io::ErrorKind::PermissionDenied`] unless `policy.owner_pubkey == existing.owner_pubkey` and
-/// `policy.revision > existing.revision`.
+/// Fails closed (`NODE-H6`): if `<data_dir>/pay_to.policy` already exists and is corrupt,
+/// unreadable, or tampered, refuses to overwrite it. When an existing valid `pay_to.policy` is
+/// on disk, updates are refused with [`io::ErrorKind::PermissionDenied`] unless
+/// `policy.owner_pubkey == existing.owner_pubkey` and `policy.revision > existing.revision`.
 pub fn save_reward_policy_to_dir(data_dir: &Path, policy: &SignedRewardPolicy) -> io::Result<()> {
     if !policy.verify() {
         return Err(io::Error::new(
@@ -224,7 +264,7 @@ pub fn save_reward_policy_to_dir(data_dir: &Path, policy: &SignedRewardPolicy) -
         ));
     }
     fs::create_dir_all(data_dir)?;
-    if let Ok(Some(existing)) = load_reward_policy_from_dir(data_dir) {
+    if let Some(existing) = load_reward_policy_from_dir(data_dir)? {
         if policy.owner_pubkey != existing.owner_pubkey {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -242,24 +282,47 @@ pub fn save_reward_policy_to_dir(data_dir: &Path, policy: &SignedRewardPolicy) -
     xcr_secrets::write_owner_only_file(&path, &policy.to_bytes())
 }
 
-fn active_ledger_pubkey_for_key(ledger: &PersistentLedger, pk: &PublicKey) -> PublicKey {
+/// Preserves the canonical genesis [`PublicKey`] whose `to_address()` equals the target account
+/// address (`C-C07`).
+///
+/// `xcr_epoch_kernel::seal_apply_plan::reward_upserts` computes `rew_addr = rew_pk.to_address()`
+/// and automatically preserves `ledger.key_records.get(&rew_addr).active_pubkey` (including
+/// rotated `SLH-DSA-256s` spend keys!) on the credited account. Substituting `account.public_key`
+/// or `record.active_pubkey` here would hash the rotated key into a brand-new orphan address and
+/// strand 100% of mining rewards!
+fn canonical_reward_pubkey_for_key(ledger: &PersistentLedger, pk: &PublicKey) -> PublicKey {
     let addr = pk.to_address();
-    if let Some(account) = ledger.accounts.get(&addr) {
-        account.public_key
-    } else if let Some(record) = ledger.key_records.get(&addr) {
-        record.active_pubkey
-    } else {
-        *pk
+    if ledger.accounts.contains_key(&addr) || ledger.key_records.contains_key(&addr) {
+        return *pk;
     }
+    // If the operator accidentally supplied a rotated active spend key directly, recover the
+    // canonical genesis `PublicKey` when an on-chain handle records `(owner, owner_pubkey)` with
+    // `owner_pubkey.to_address() == owner`.
+    if let Some((&genesis_addr, _)) = ledger
+        .key_records
+        .iter()
+        .find(|(_, rec)| rec.active_pubkey == *pk)
+        && let Some(handle) = ledger
+            .handles
+            .values()
+            .find(|h| h.owner == genesis_addr && h.owner_pubkey.to_address() == genesis_addr)
+    {
+        return handle.owner_pubkey;
+    }
+    *pk
 }
 
-/// Resolves the ledger account address currently controlled by reward key `pk` (honoring rotated
-/// `key_records` entries before falling back to the unrotated address).
-#[allow(clippy::let_and_return)]
+/// Resolves the ledger account address currently controlled by reward key `pk` (honoring canonical
+/// genesis keys first, then rotated `key_records` active spend keys).
+#[allow(dead_code)]
 pub(super) fn reward_account_address_for_pubkey(
     ledger: &PersistentLedger,
     pk: &PublicKey,
 ) -> Address {
+    let direct = pk.to_address();
+    if ledger.accounts.contains_key(&direct) || ledger.key_records.contains_key(&direct) {
+        return direct;
+    }
     if let Some((addr, _)) = ledger
         .key_records
         .iter()
@@ -267,8 +330,7 @@ pub(super) fn reward_account_address_for_pubkey(
     {
         return *addr;
     }
-    let addr = pk.to_address();
-    addr
+    direct
 }
 
 fn resolve_target_in_ledger(
@@ -277,19 +339,84 @@ fn resolve_target_in_ledger(
     unsettled_handle_fallback: &PublicKey,
 ) -> PublicKey {
     match target {
-        RewardTarget::Pubkey(pk) => active_ledger_pubkey_for_key(ledger, pk),
+        RewardTarget::Pubkey(pk) => canonical_reward_pubkey_for_key(ledger, pk),
         RewardTarget::Handle(norm) => {
             if let Some(handle) = ledger.handles.get(norm) {
-                if let Some(account) = ledger.accounts.get(&handle.owner) {
-                    account.public_key
-                } else if let Some(record) = ledger.key_records.get(&handle.owner) {
-                    record.active_pubkey
-                } else {
+                // `C-C07`: ALWAYS return the handle's canonical genesis `owner_pubkey` whose
+                // `to_address() == handle.owner`, NEVER replacing it with a rotated
+                // `account.public_key` / `record.active_pubkey`!
+                if handle.owner_pubkey.to_address() == handle.owner {
                     handle.owner_pubkey
+                } else {
+                    canonical_reward_pubkey_for_key(ledger, &handle.owner_pubkey)
                 }
             } else {
-                active_ledger_pubkey_for_key(ledger, unsettled_handle_fallback)
+                canonical_reward_pubkey_for_key(ledger, unsettled_handle_fallback)
             }
+        }
+    }
+}
+
+/// Resolves the reward account [`PublicKey`] for `epoch` against `data_dir` and `ledger` while
+/// pinning `(owner_pubkey, monotonic revision)` once a valid `pay_to.policy` has been observed
+/// (`NODE-H6`).
+///
+/// Fails closed with `Err(...)` whenever:
+/// - `pay_to.policy` exists but is corrupt, non-owner-only, or carries an invalid signature;
+/// - a pinned `pay_to.policy` disappears (preventing downgrade to unauthenticated `pay_to.pub` or
+///   `node.wallet`);
+/// - a replacement `pay_to.policy` switches `owner_pubkey` or rolls back `revision`.
+pub(super) fn resolve_epoch_reward_pubkey_pinned(
+    data_dir: &Path,
+    epoch: EpochId,
+    ledger: &PersistentLedger,
+    fallback_node_pubkey: &PublicKey,
+    pinned_policy: &mut Option<(PublicKey, u64)>,
+) -> io::Result<PublicKey> {
+    match load_reward_policy_from_dir(data_dir)? {
+        Some(policy) => {
+            if let Some((pinned_owner, pinned_rev)) = *pinned_policy {
+                if policy.owner_pubkey != pinned_owner {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "pay_to.policy owner_pubkey changed from pinned owner",
+                    ));
+                }
+                if policy.revision < pinned_rev {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "pay_to.policy revision rolled back below pinned revision",
+                    ));
+                }
+            }
+            let Some(spec) = policy.select_target(epoch) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "pay_to.policy selected no target",
+                ));
+            };
+            *pinned_policy = Some((policy.owner_pubkey, policy.revision));
+            Ok(resolve_target_in_ledger(
+                &spec.target,
+                ledger,
+                &policy.owner_pubkey,
+            ))
+        }
+        None => {
+            if pinned_policy.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "pinned pay_to.policy was removed; refusing unauthenticated downgrade",
+                ));
+            }
+            if let Some(target) = read_pay_to_target(data_dir) {
+                return Ok(resolve_target_in_ledger(
+                    &target,
+                    ledger,
+                    fallback_node_pubkey,
+                ));
+            }
+            Ok(*fallback_node_pubkey)
         }
     }
 }
@@ -301,21 +428,29 @@ fn resolve_target_in_ledger(
 /// 2. Else [`PAY_TO_FILE`]: resolves 33-byte `PublicKey` or UTF-8 `@handle.xcr` against `ledger`
 ///    (falling back to `fallback_node_pubkey` while a handle is not yet settled).
 /// 3. Else `*fallback_node_pubkey` (`node.wallet`).
+///
+/// Fails closed if `pay_to.policy` is present but corrupt/tampered (does NOT fall back to
+/// `pay_to.pub` — returns `*fallback_node_pubkey` only when no policy exists or after logging).
 pub fn resolve_epoch_reward_pubkey(
     data_dir: &Path,
     epoch: EpochId,
     ledger: &PersistentLedger,
     fallback_node_pubkey: &PublicKey,
 ) -> PublicKey {
-    if let Ok(Some(policy)) = load_reward_policy_from_dir(data_dir)
-        && let Some(spec) = policy.select_target(epoch)
-    {
-        return resolve_target_in_ledger(&spec.target, ledger, &policy.owner_pubkey);
+    let mut unpinned = None;
+    match resolve_epoch_reward_pubkey_pinned(
+        data_dir,
+        epoch,
+        ledger,
+        fallback_node_pubkey,
+        &mut unpinned,
+    ) {
+        Ok(pk) => pk,
+        Err(e) => {
+            eprintln!("[SECURITY] refusing corrupt pay_to.policy: {e}");
+            *fallback_node_pubkey
+        }
     }
-    if let Some(target) = read_pay_to_target(data_dir) {
-        return resolve_target_in_ledger(&target, ledger, fallback_node_pubkey);
-    }
-    *fallback_node_pubkey
 }
 
 #[cfg(test)]
@@ -475,9 +610,9 @@ mod pay_to_tests {
 
         // 2. `pay_to.pub` with `@alice.xcr` falls back to `fallback_pk` before handle registration,
         // then resolves to Alice's ledger account key (and follows key rotation!).
-        fs::write(
-            dir.join(PAY_TO_FILE),
-            pay_to_handle_bytes("@alice.xcr").unwrap(),
+        xcr_secrets::write_owner_only_file(
+            &dir.join(PAY_TO_FILE),
+            &pay_to_handle_bytes("@alice.xcr").unwrap(),
         )
         .unwrap();
         assert_eq!(
@@ -512,7 +647,10 @@ mod pay_to_tests {
             alice_pk
         );
 
-        // Simulate rotated spend key on Alice's account in the ledger.
+        // Simulate rotated spend key on Alice's account in the ledger (`C-C07`):
+        // `resolve_epoch_reward_pubkey` MUST keep Alice's canonical genesis `alice_pk` (whose
+        // `to_address() == alice_addr`) so `seal_apply_plan::reward_upserts` credits `alice_addr`
+        // (preserving `alice_rotated_pk` as active spend key) instead of an orphan address!
         ledger
             .append(WalRecord::UpsertAccount {
                 address: alice_addr,
@@ -522,14 +660,15 @@ mod pay_to_tests {
             .unwrap();
         assert_eq!(
             resolve_epoch_reward_pubkey(&dir, EpochId(0), &ledger, &fallback_pk),
-            alice_rotated_pk
+            alice_pk
         );
 
-        // Direct `Pubkey(alice_pk)` in `pay_to.pub` also follows Alice's rotated account key.
-        fs::write(dir.join(PAY_TO_FILE), pay_to_bytes(&alice_pk)).unwrap();
+        // Direct `Pubkey(alice_pk)` in `pay_to.pub` also keeps Alice's canonical genesis key.
+        xcr_secrets::write_owner_only_file(&dir.join(PAY_TO_FILE), &pay_to_bytes(&alice_pk))
+            .unwrap();
         assert_eq!(
             resolve_epoch_reward_pubkey(&dir, EpochId(0), &ledger, &fallback_pk),
-            alice_rotated_pk
+            alice_pk
         );
 
         // 3. `SignedRewardPolicy` overrides `pay_to.pub` and alternates 50/50 `[50, 50]` cleanly
@@ -549,7 +688,7 @@ mod pay_to_tests {
         // `@bob.xcr` unsettled -> odd epochs fall back to `owner_pk`.
         assert_eq!(
             resolve_epoch_reward_pubkey(&dir, EpochId(0), &ledger, &fallback_pk),
-            alice_rotated_pk
+            alice_pk
         );
         assert_eq!(
             resolve_epoch_reward_pubkey(&dir, EpochId(1), &ledger, &fallback_pk),
@@ -581,11 +720,7 @@ mod pay_to_tests {
             .unwrap();
 
         for ep in 0..8u64 {
-            let expected = if ep % 2 == 0 {
-                alice_rotated_pk
-            } else {
-                bob_pk
-            };
+            let expected = if ep % 2 == 0 { alice_pk } else { bob_pk };
             assert_eq!(
                 resolve_epoch_reward_pubkey(&dir, EpochId(ep), &ledger, &fallback_pk),
                 expected,
@@ -611,13 +746,17 @@ mod pay_to_tests {
             rules: None,
         };
         let mut node = build_mesh_node_state(cfg, None).unwrap();
-        assert_eq!(node.local_reward_pk, node.fallback_node_pubkey);
+        assert_eq!(
+            node.identity.local_reward_pk,
+            node.identity.fallback_node_pubkey
+        );
 
         // Hot-write `pay_to.pub` while node is live -> `refresh_reward_pubkey` switches live!
         let wallet_pk = xcr_contracts::keys::account_keypair(&[0x55; 32]).public_key();
-        fs::write(dir.join(PAY_TO_FILE), pay_to_bytes(&wallet_pk)).unwrap();
+        xcr_secrets::write_owner_only_file(&dir.join(PAY_TO_FILE), &pay_to_bytes(&wallet_pk))
+            .unwrap();
         assert!(node.refresh_reward_pubkey());
-        assert_eq!(node.local_reward_pk, wallet_pk);
+        assert_eq!(node.identity.local_reward_pk, wallet_pk);
 
         // Hot-write a 50/50 `SignedRewardPolicy` -> switches live and rotates across epochs!
         let owner_seed = [0x66; 32];
@@ -634,32 +773,144 @@ mod pay_to_tests {
         .unwrap();
         save_reward_policy_to_dir(&dir, &policy).unwrap();
 
-        node.active_epoch = EpochId(0);
+        node.consensus.active_epoch = EpochId(0);
         assert!(node.refresh_reward_pubkey());
-        assert_eq!(node.local_reward_pk, alice_pk);
+        assert_eq!(node.identity.local_reward_pk, alice_pk);
 
-        node.active_epoch = EpochId(1);
+        node.consensus.active_epoch = EpochId(1);
         assert!(node.refresh_reward_pubkey());
-        assert_eq!(node.local_reward_pk, bob_pk);
+        assert_eq!(node.identity.local_reward_pk, bob_pk);
 
-        node.active_epoch = EpochId(2);
+        node.consensus.active_epoch = EpochId(2);
         assert!(node.refresh_reward_pubkey());
-        assert_eq!(node.local_reward_pk, alice_pk);
+        assert_eq!(node.identity.local_reward_pk, alice_pk);
 
         // C-1: Background peer discovery stores discovered endpoints in `discovered_candidates`
         // and `known_targets` without ever promoting untrusted DHT/LAN peers into `cfg.seed_peers`.
         let new_seed: SocketAddr = "127.0.0.1:19502".parse().unwrap();
         let (tx, rx) = mpsc::channel();
-        tx.send(vec![new_seed, node.actual_bind]).unwrap();
-        node.peer_discovery_rx = Some(rx);
-        node.last_peer_discovery_refresh = Some(Instant::now());
+        tx.send(vec![new_seed, node.peers.actual_bind]).unwrap();
+        node.peers.peer_discovery_rx = Some(rx);
+        node.peers.last_peer_discovery_refresh = Some(Instant::now());
         node.poll_peer_discovery_refresh();
-        assert!(!node.cfg.seed_peers.contains(&new_seed));
-        assert!(node.discovered_candidates.contains(&new_seed));
-        assert!(node.known_targets.contains(&new_seed));
-        assert!(!node.cfg.seed_peers.contains(&node.actual_bind));
+        assert!(!node.config.cfg.seed_peers.contains(&new_seed));
+        assert!(node.peers.discovered_candidates.contains(&new_seed));
+        assert!(node.peers.known_targets.contains(&new_seed));
+        assert!(!node.config.cfg.seed_peers.contains(&node.peers.actual_bind));
 
         drop(node);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_or_replaced_reward_policy_fails_closed_without_downgrading_to_pay_to_pub() {
+        let dir = temp_test_dir("policy_fail_closed");
+        let ledger = PersistentLedger::open(dir.join("credit.wal")).unwrap();
+        let fallback_pk = xcr_contracts::keys::account_keypair(&[0x01; 32]).public_key();
+        let pub_target = xcr_contracts::keys::account_keypair(&[0x02; 32]).public_key();
+        let alice_pk = xcr_contracts::keys::account_keypair(&[0x21; 32]).public_key();
+        let mallory_pk = xcr_contracts::keys::account_keypair(&[0x99; 32]).public_key();
+
+        // Install a valid `pay_to.pub` AND a valid `pay_to.policy` v2.
+        xcr_secrets::write_owner_only_file(&dir.join(PAY_TO_FILE), &pay_to_bytes(&pub_target))
+            .unwrap();
+        let owner_seed = [0x44; 32];
+        let v2 = SignedRewardPolicy::sign(
+            &owner_seed,
+            2,
+            vec![RewardTargetSpec::pubkey(alice_pk, 1).unwrap()],
+        )
+        .unwrap();
+        save_reward_policy_to_dir(&dir, &v2).unwrap();
+
+        let mut pinned = None;
+        let resolved = resolve_epoch_reward_pubkey_pinned(
+            &dir,
+            EpochId(0),
+            &ledger,
+            &fallback_pk,
+            &mut pinned,
+        )
+        .unwrap();
+        assert_eq!(resolved, alice_pk);
+        assert_eq!(pinned, Some((v2.owner_pubkey, 2)));
+
+        // Corrupting `pay_to.policy` blocks `save_reward_policy_to_dir` AND fails closed on reload
+        // (must NEVER fall back to `pay_to.pub` or allow guest overwrite!).
+        xcr_secrets::write_owner_only_file(&dir.join(PAY_TO_POLICY_FILE), b"corrupt-policy")
+            .unwrap();
+        let guest_policy = SignedRewardPolicy::sign(
+            &[0x99; 32],
+            99,
+            vec![RewardTargetSpec::pubkey(mallory_pk, 1).unwrap()],
+        )
+        .unwrap();
+        assert!(
+            save_reward_policy_to_dir(&dir, &guest_policy).is_err(),
+            "corrupt pay_to.policy must fail closed and refuse overwrite"
+        );
+        assert!(
+            resolve_epoch_reward_pubkey_pinned(
+                &dir,
+                EpochId(1),
+                &ledger,
+                &fallback_pk,
+                &mut pinned
+            )
+            .is_err(),
+            "corrupt pay_to.policy must fail closed instead of downgrading to pay_to.pub"
+        );
+
+        // Deleting `pay_to.policy` while pinned also fails closed.
+        fs::remove_file(dir.join(PAY_TO_POLICY_FILE)).unwrap();
+        assert!(
+            resolve_epoch_reward_pubkey_pinned(
+                &dir,
+                EpochId(2),
+                &ledger,
+                &fallback_pk,
+                &mut pinned
+            )
+            .is_err(),
+            "deleting pinned pay_to.policy must refuse unauthenticated downgrade"
+        );
+
+        // Rolling back to revision 1 fails closed against pinned revision 2.
+        let v1 = SignedRewardPolicy::sign(
+            &owner_seed,
+            1,
+            vec![RewardTargetSpec::pubkey(mallory_pk, 1).unwrap()],
+        )
+        .unwrap();
+        xcr_secrets::write_owner_only_file(&dir.join(PAY_TO_POLICY_FILE), &v1.to_bytes()).unwrap();
+        assert!(
+            resolve_epoch_reward_pubkey_pinned(
+                &dir,
+                EpochId(3),
+                &ledger,
+                &fallback_pk,
+                &mut pinned
+            )
+            .is_err(),
+            "revision rollback below pinned revision must fail closed"
+        );
+
+        // Switching owner while pinned fails closed.
+        xcr_secrets::write_owner_only_file(&dir.join(PAY_TO_POLICY_FILE), &guest_policy.to_bytes())
+            .unwrap();
+        assert!(
+            resolve_epoch_reward_pubkey_pinned(
+                &dir,
+                EpochId(4),
+                &ledger,
+                &fallback_pk,
+                &mut pinned
+            )
+            .is_err(),
+            "owner switch against pinned policy must fail closed"
+        );
+
+        drop(ledger);
         let _ = fs::remove_dir_all(&dir);
     }
 }

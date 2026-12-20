@@ -42,11 +42,12 @@
 use super::*;
 
 #[cfg(test)]
+pub(super) use xcr_epoch_kernel::epoch::derive_epoch_difficulty_q8;
+#[cfg(test)]
 pub(super) use xcr_epoch_kernel::epoch::share_reward_key_allowed;
 pub(super) use xcr_epoch_kernel::epoch::{
-    consensus_silence_intervals, derive_decayed_difficulty_q8, derive_epoch_difficulty_q8,
-    derive_epoch_seed, new_share_dag, new_share_dag_with_history, own_share_reward,
-    take_peer_share,
+    consensus_silence_intervals, derive_epoch_seed, new_share_dag, new_share_dag_with_history,
+    own_share_reward, take_peer_share,
 };
 
 #[cfg(test)]
@@ -88,7 +89,14 @@ pub(super) fn save_last_seal_shares(
         shares: shares.to_vec(),
     };
     let out = encode_last_seal_shares_envelope(epoch, &contents.encode());
-    let _ = xcr_durable_fs::replace_file_durably(&data_dir.join(LAST_SEAL_SHARES_FILE), &out);
+    if let Err(e) =
+        xcr_durable_fs::replace_file_durably(&data_dir.join(LAST_SEAL_SHARES_FILE), &out)
+    {
+        eprintln!(
+            "[seal] failed to durably persist {LAST_SEAL_SHARES_FILE} for epoch {}: {e}",
+            epoch.0
+        );
+    }
 }
 
 /// The last applied seal's time and shares, or nothing if none was saved by this release.

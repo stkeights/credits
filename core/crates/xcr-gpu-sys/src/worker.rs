@@ -54,7 +54,61 @@
 //! A frame of any other length or type, or a value out of range, is a protocol error: the node
 //! stops the worker and carries on with CPU work.
 
+use std::ffi::OsString;
 use std::io::{self, Read, Write};
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+/// Windows `CreateProcessW` flag (`CREATE_NO_WINDOW`) preventing worker subprocesses from
+/// allocating or inheriting a console window (`14 M-05`).
+pub const WINDOWS_CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Builds a hardened [`Command`] for spawning the stdio-framed `gpu-worker` subprocess with full
+/// cross-platform isolation parity (`14 M-05`):
+/// - clears the inherited environment (`env_clear()`) and copies ONLY variables in `allowed_env`;
+/// - pipes `stdin` and `stdout` for framed binary IPC and sends `stderr` to `Stdio::null()`;
+/// - sets `current_dir("/")` on Unix;
+/// - sets `CREATE_NO_WINDOW` (`0x0800_0000`) on Windows.
+pub fn configure_worker_command(
+    program: &Path,
+    args: &[OsString],
+    allowed_env: &[&str],
+) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    for key in allowed_env {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    #[cfg(unix)]
+    cmd.current_dir("/");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(WINDOWS_CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+/// Builds a fully stdio-isolated [`Command`] (`env_clear()`, allowlisted env only,
+/// `stdin(Stdio::null())`, `stdout(Stdio::null())`, `stderr(Stdio::null())`, Unix `current_dir("/")`,
+/// and Windows `CREATE_NO_WINDOW`).
+pub fn configure_isolated_command(
+    program: &Path,
+    args: &[OsString],
+    allowed_env: &[&str],
+) -> Command {
+    let mut cmd = configure_worker_command(program, args, allowed_env);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd
+}
 
 /// The `xcr-headless-node` command that runs this worker.
 pub const WORKER_COMMAND: &str = "gpu-worker";
@@ -279,7 +333,7 @@ pub fn serve(
         output,
         &WorkerMessage::Ready {
             version: PROTOCOL_VERSION,
-            device_name: device.device_name().to_owned(),
+            device_name: crate::sanitize_device_name(device.device_name()),
         },
     )?;
     while let Some(msg) = read_message(input)? {
@@ -455,5 +509,49 @@ mod tests {
         let not_work = frame(&WorkerMessage::Found(None));
         let mut output = Vec::new();
         assert!(serve(Some(&FakeGpu), &mut not_work.as_slice(), &mut output).is_err());
+    }
+
+    #[test]
+    fn serve_sanitizes_control_chars_in_vendor_device_name_while_decode_rejects_raw_controls() {
+        struct NoisyGpu;
+        impl BatchSearch for NoisyGpu {
+            fn device_name(&self) -> &str {
+                "Vendor\tGPU\x1b[31m\r\n"
+            }
+            fn search(&self, _req: &SearchRequest) -> Option<(u64, u32)> {
+                None
+            }
+        }
+        let mut output = Vec::new();
+        serve(Some(&NoisyGpu), &mut [].as_slice(), &mut output).unwrap();
+        let msg = read_message(&mut output.as_slice()).unwrap().unwrap();
+        assert_eq!(
+            msg,
+            WorkerMessage::Ready {
+                version: PROTOCOL_VERSION,
+                device_name: "Vendor GPU [31m".to_owned(),
+            }
+        );
+
+        // Raw wire frames carrying control characters are still rejected on decode.
+        let raw_bad = frame(&WorkerMessage::Ready {
+            version: PROTOCOL_VERSION,
+            device_name: "Bad\x1bName".to_owned(),
+        });
+        assert!(read_message(&mut raw_bad.as_slice()).is_err());
+    }
+
+    #[test]
+    fn configure_isolated_command_clears_ambient_env_and_applies_allowlist() {
+        let cmd = configure_isolated_command(
+            Path::new("dummy-worker"),
+            &[OsString::from(WORKER_COMMAND)],
+            &["XCR_NONEXISTENT_ALLOW_KEY"],
+        );
+        assert_eq!(cmd.get_envs().count(), 0);
+        assert_eq!(
+            cmd.get_args().collect::<Vec<_>>(),
+            vec![std::ffi::OsStr::new(WORKER_COMMAND)]
+        );
     }
 }

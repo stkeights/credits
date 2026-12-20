@@ -83,8 +83,9 @@ pub use xcr_release::{
     CompactSealedComputeWindow, EpochReleaseWorkTally, ReleaseAuthorityCheckpoint,
 };
 pub use xcr_wire_protocol::p2p::SwarmBitfieldWire;
+pub use xcr_wire_protocol::release_wire::{PreSunsetAnchor, verify_authority_chain_at_epoch};
 pub use xcr_wire_protocol::update_machine::{
-    ChunkAssemblyError, ChunkIngestStatus, ConductBreachKind, MaySwapBinary,
+    ChunkAssemblyError, ChunkIngestStatus, ConductBreachKind, EPOCH_SECS, MaySwapBinary,
     NoticePeriodAndRolloutGate, RolloutGateRefused, RolloutSchedule, ShadowReplayEvidence,
     SwapAuthorizationError, SwarmChunkAssembler, TrialConductGate, TrialConductPolicy,
     TrialRollbackReason, TrialVerdict, authorize_binary_swap,
@@ -141,14 +142,16 @@ mod safeguards;
 mod self_check;
 mod settings;
 pub mod shadow;
+pub mod supervisor;
 mod swarm;
 mod swarm_chunks;
 mod trial;
 
 pub use binary_swap::*;
-pub use handover::is_release_side_document;
+pub use handover::{SealedShareWork, is_release_side_document};
 pub use self_check::*;
 pub use settings::*;
+pub use supervisor::*;
 pub use swarm::*;
 pub use swarm_chunks::{
     HTTPS_CANARY_STALL_MAX_SECS, HTTPS_CANARY_STALL_MIN_SECS, HTTPS_STALL_MAX_SECS,

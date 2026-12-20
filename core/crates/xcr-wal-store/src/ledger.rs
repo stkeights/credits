@@ -49,19 +49,23 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use std::{fs, io};
 
-use xcr_primitives::Address;
+use xcr_primitives::{Address, DigestWidth, StateCommitment};
 use xcr_state::LedgerState;
 use xcr_state::account_spending::{DailyLimitExceeded, FreeTransferOffSealDay, SealClock};
-use xcr_state::disk_formats::{WAL_FRAME_CHECKSUM_LEN, WAL_FRAME_HEADER_LEN};
+use xcr_state::archival::ArchiveRecord;
+use xcr_state::disk_formats::{
+    DiskFormatError, WAL_FRAME_CHECKSUM_LEN, WAL_FRAME_HEADER_LEN, WAL_PENDING_V2_MAGIC,
+    decode_pending_wal_group_v2, encode_pending_wal_group_v2,
+};
 use xcr_state::store::BatchOp;
-use xcr_state::wal_engine::{WalByteSink, WalEngine, WalEngineError, WalReplayError};
+use xcr_state::wal_engine::{WalByteSink, WalEngine, WalEngineError};
 use xcr_state::wal_header::record_checksum_16;
 use xcr_state::wal_record::TAG_UPSERT_ACCOUNT;
 
@@ -176,8 +180,10 @@ pub(crate) fn rebase_wal_frames(bytes: &[u8], seq_offset: i128) -> io::Result<Co
                 "truncated WAL frame during rebase",
             )
         })?;
-        let orig_seq = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
-        let payload_len = u32::from_le_bytes(hdr[8..12].try_into().unwrap()) as usize;
+        let orig_seq = u64::from_le_bytes([
+            hdr[0], hdr[1], hdr[2], hdr[3], hdr[4], hdr[5], hdr[6], hdr[7],
+        ]);
+        let payload_len = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
         let tag = hdr[12];
         let payload_end = hdr_end
             .checked_add(payload_len)
@@ -346,18 +352,21 @@ impl WalByteSink for NoopWalSink {
 }
 
 /// Thin OS `File` + `sync_data` durability adapter implementing [`WalByteSink`].
-/// Automatically rebases frame sequence numbers after streaming compaction and drains any
+/// Automatically rebases frame sequence numbers after streaming replay/compaction and drains any
 /// buffered group-commit frames ahead of the new frames so on-disk sequence numbers remain
 /// strictly contiguous.
-struct FileWalSink<'a> {
+pub struct PersistentWalSink<'a> {
     wal_file: &'a mut Option<File>,
     pending_batch_bytes: &'a mut Vec<u8>,
     pending_batch_records: &'a mut usize,
     pending_batch_since: &'a mut Option<Instant>,
+    unflushed_since: &'a mut Option<Instant>,
     seq_offset: i128,
 }
 
-impl WalByteSink for FileWalSink<'_> {
+type FileWalSink<'a> = PersistentWalSink<'a>;
+
+impl WalByteSink for PersistentWalSink<'_> {
     type Error = io::Error;
 
     fn append_bytes(&mut self, bytes: &[u8], sync_now: bool) -> io::Result<()> {
@@ -387,6 +396,11 @@ impl WalByteSink for FileWalSink<'_> {
             *self.pending_batch_records = 0;
             *self.pending_batch_since = None;
         }
+        if sync_now {
+            *self.unflushed_since = None;
+        } else if self.unflushed_since.is_none() {
+            *self.unflushed_since = Some(Instant::now());
+        }
         Ok(())
     }
 
@@ -412,8 +426,94 @@ impl WalByteSink for FileWalSink<'_> {
             *self.pending_batch_records = 0;
             *self.pending_batch_since = None;
         }
+        *self.unflushed_since = None;
         Ok(())
     }
+}
+
+/// Group-commit aware [`WalByteSink`] for Sans-I/O drivers (`with_engine_and_buffered_sink`):
+/// buffers `sync_now == false` frames in RAM (zero syscalls) while IMMEDIATELY draining and
+/// `sync_data()`ing whenever `sync_now == true` so write-before-sign durability is never weakened.
+pub struct BufferedGroupCommitSink<'a> {
+    wal_file: &'a mut Option<File>,
+    pending_batch_bytes: &'a mut Vec<u8>,
+    pending_batch_records: &'a mut usize,
+    pending_batch_since: &'a mut Option<Instant>,
+    unflushed_since: &'a mut Option<Instant>,
+    seq_offset: i128,
+}
+
+impl WalByteSink for BufferedGroupCommitSink<'_> {
+    type Error = io::Error;
+
+    fn append_bytes(&mut self, bytes: &[u8], sync_now: bool) -> io::Result<()> {
+        if sync_now {
+            let mut direct = PersistentWalSink {
+                wal_file: self.wal_file,
+                pending_batch_bytes: self.pending_batch_bytes,
+                pending_batch_records: self.pending_batch_records,
+                pending_batch_since: self.pending_batch_since,
+                unflushed_since: self.unflushed_since,
+                seq_offset: self.seq_offset,
+            };
+            return direct.append_bytes(bytes, true);
+        }
+        let rebased = rebase_wal_frames(bytes, self.seq_offset)?;
+        let frame_count = count_encoded_wal_frames(&rebased)?;
+        self.pending_batch_bytes.extend_from_slice(&rebased);
+        *self.pending_batch_records = self.pending_batch_records.saturating_add(frame_count);
+        let now = Instant::now();
+        if self.pending_batch_since.is_none() {
+            *self.pending_batch_since = Some(now);
+        }
+        if self.unflushed_since.is_none() {
+            *self.unflushed_since = Some(now);
+        }
+        Ok(())
+    }
+
+    fn sync_durably(&mut self) -> io::Result<()> {
+        let mut direct = PersistentWalSink {
+            wal_file: self.wal_file,
+            pending_batch_bytes: self.pending_batch_bytes,
+            pending_batch_records: self.pending_batch_records,
+            pending_batch_since: self.pending_batch_since,
+            unflushed_since: self.unflushed_since,
+            seq_offset: self.seq_offset,
+        };
+        direct.sync_durably()
+    }
+}
+
+/// Counts how many complete `XCRWAL02` frames are packed in `bytes` (used by
+/// [`BufferedGroupCommitSink`] to keep `pending_batch_records` exact).
+fn count_encoded_wal_frames(bytes: &[u8]) -> io::Result<usize> {
+    let mut pos = 0usize;
+    let mut count = 0usize;
+    while pos < bytes.len() {
+        let hdr_end = pos.checked_add(WAL_FRAME_HEADER_LEN).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "WAL frame header overflow")
+        })?;
+        let hdr = bytes.get(pos..hdr_end).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "truncated buffered WAL frame")
+        })?;
+        let payload_len = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
+        let frame_end = hdr_end
+            .checked_add(payload_len)
+            .and_then(|v| v.checked_add(WAL_FRAME_CHECKSUM_LEN))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "WAL frame length overflow")
+            })?;
+        if frame_end > bytes.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated buffered WAL frame body",
+            ));
+        }
+        pos = frame_end;
+        count = count.saturating_add(1);
+    }
+    Ok(count)
 }
 
 /// Zero-syscall in-memory buffer sink for high-throughput batched WAL group-commit
@@ -423,6 +523,7 @@ struct BufferedGroupWalSink<'a> {
     pending_batch_bytes: &'a mut Vec<u8>,
     pending_batch_records: &'a mut usize,
     pending_batch_since: &'a mut Option<Instant>,
+    unflushed_since: &'a mut Option<Instant>,
     seq_offset: i128,
     record_count_in_call: usize,
 }
@@ -436,8 +537,12 @@ impl WalByteSink for BufferedGroupWalSink<'_> {
         *self.pending_batch_records = self
             .pending_batch_records
             .saturating_add(self.record_count_in_call);
+        let now = Instant::now();
         if self.pending_batch_since.is_none() {
-            *self.pending_batch_since = Some(Instant::now());
+            *self.pending_batch_since = Some(now);
+        }
+        if self.unflushed_since.is_none() {
+            *self.unflushed_since = Some(now);
         }
         Ok(())
     }
@@ -447,8 +552,196 @@ impl WalByteSink for BufferedGroupWalSink<'_> {
     }
 }
 
-/// Crash-safe multi-frame group commit sink: persists `<wal>.pending` durably before writing the
-/// group bytes to the WAL and removes `<wal>.pending` once `sync_data()` completes.
+/// Collects every [`Address`] whose entry in `LedgerState::accounts` may be read, mutated,
+/// upserted, rewarded, rotated, archived, or revived by `record` (`C-C01`).
+fn collect_record_account_addresses(record: &WalRecord, out: &mut Vec<Address>) {
+    for &(addr, _) in record.account_updates() {
+        out.push(addr);
+    }
+    match record {
+        WalRecord::UpsertAccount { address, .. }
+        | WalRecord::PublishKeyBundle { address, .. }
+        | WalRecord::SetKeyRecord { address, .. } => out.push(*address),
+        WalRecord::RecordFastFinality { sender, .. } => {
+            if *sender != Address::from_bytes([0u8; 32]) {
+                out.push(*sender);
+            }
+        }
+        WalRecord::ClaimStealthUtxo {
+            claimant_account, ..
+        } => out.push(*claimant_account),
+        WalRecord::SettleCheck {
+            auto_onboard_account: Some((addr, _, _)),
+            ..
+        }
+        | WalRecord::UpsertHeldFundsOrBurn {
+            auto_onboard_account: Some((addr, _, _)),
+            ..
+        }
+        | WalRecord::UpsertOfflineAllowance {
+            auto_onboard_account: Some((addr, _, _)),
+            ..
+        } => out.push(*addr),
+        WalRecord::Archive(ArchiveRecord::Archive { addresses, .. })
+        | WalRecord::ArchiveRootOnly { addresses, .. } => out.extend_from_slice(addresses),
+        WalRecord::Archive(ArchiveRecord::Revive { leaf, .. })
+        | WalRecord::ReviveRootOnly { leaf, .. } => out.push(leaf.address),
+        WalRecord::UpsertVault { owner, .. }
+        | WalRecord::UpsertVaultState { owner, .. }
+        | WalRecord::UpsertLegacyState { owner, .. }
+        | WalRecord::UpsertEstateEscrow { owner, .. }
+        | WalRecord::UpsertAgentQuotaPolicy { owner, .. }
+        | WalRecord::RecordAgentQuotaSpend { owner, .. } => out.push(*owner),
+        _ => {}
+    }
+}
+
+/// Collects every [`Address`] removed from hot `LedgerState::accounts` by an archival record so
+/// [`DiskStateStore`] can tombstone any cold copy and prevent resurrection (`C-C01`).
+fn collect_archived_account_addresses(record: &WalRecord, out: &mut Vec<Address>) {
+    match record {
+        WalRecord::Archive(ArchiveRecord::Archive { addresses, .. })
+        | WalRecord::ArchiveRootOnly { addresses, .. } => out.extend_from_slice(addresses),
+        _ => {}
+    }
+}
+
+/// Companion exclusive OS lock file `<wal_path>.lock` (`13 H-02`).
+pub fn wal_lock_path(wal_path: &Path) -> PathBuf {
+    let mut name = wal_path.as_os_str().to_owned();
+    name.push(".lock");
+    PathBuf::from(name)
+}
+
+/// Opens (or creates) `lock_path` without following symlinks and acquires a non-blocking
+/// exclusive OS file lock (`13 H-02`). Returns `io::ErrorKind::WouldBlock` when another live
+/// writer or maintenance tool already holds the lock.
+pub(crate) fn open_and_lock_exclusively(lock_path: &Path) -> io::Result<File> {
+    if let Ok(meta) = fs::symlink_metadata(lock_path)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to acquire WAL lock on non-regular/symlink path {}",
+                lock_path.display()
+            ),
+        ));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        let mut flags = 0i32;
+        if let Some(nofollow) = xcr_secrets::owner_only::unix_o_nofollow() {
+            flags |= nofollow;
+        }
+        if let Some(nonblock) = xcr_secrets::owner_only::unix_o_nonblock() {
+            flags |= nonblock;
+        }
+        if flags != 0 {
+            opts.custom_flags(flags);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT (0x0020_0000): refuse following symlinks/junctions.
+        opts.custom_flags(0x0020_0000);
+    }
+    let lock_file = opts.open(lock_path)?;
+    let opened = lock_file.metadata()?;
+    if !opened.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "WAL lock path {} is not a regular file",
+                lock_path.display()
+            ),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let seen = fs::symlink_metadata(lock_path)?;
+        if seen.file_type().is_symlink() || (opened.dev(), opened.ino()) != (seen.dev(), seen.ino())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "WAL lock path {} changed or became a symlink while opening",
+                    lock_path.display()
+                ),
+            ));
+        }
+    }
+    match lock_file.try_lock() {
+        Ok(()) => Ok(lock_file),
+        Err(TryLockError::WouldBlock) => Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!(
+                "lock {} is already held by another open writer or maintenance tool",
+                lock_path.display()
+            ),
+        )),
+        Err(TryLockError::Error(e)) => Err(e),
+    }
+}
+
+/// Acquires a non-blocking exclusive OS file lock on [`wal_lock_path`] using safe stdlib
+/// `File::try_lock()` (`13 H-02`). Returns `io::ErrorKind::WouldBlock` if another process already
+/// holds the lock.
+pub(crate) fn acquire_wal_lock(wal_path: &Path) -> io::Result<File> {
+    if let Some(parent) = wal_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let lock_path = wal_lock_path(wal_path);
+    open_and_lock_exclusively(&lock_path)
+}
+
+/// Deterministic crash-recovery backup sidecar `<wal_path>.bak` used ONLY if direct atomic
+/// overwrite-rename fails on Windows (`13 H-06`), ensuring `open()` never sees a missing WAL and
+/// boots an empty Genesis log after a mid-swap crash.
+pub(crate) fn wal_backup_path(wal_path: &Path) -> PathBuf {
+    let mut name = wal_path.as_os_str().to_owned();
+    name.push(".bak");
+    PathBuf::from(name)
+}
+
+/// Restores `<wal_path>.bak` -> `wal_path` if a Windows mid-swap crash left `wal_path` absent or
+/// zero-length while `<wal_path>.bak` holds a complete WAL; cleans up any leftover `.bak` once
+/// `wal_path` is intact (`13 H-06`).
+pub(crate) fn recover_wal_backup_if_missing(wal_path: &Path) -> io::Result<()> {
+    let bak = wal_backup_path(wal_path);
+    let bak_len = match fs::symlink_metadata(&bak) {
+        Ok(meta) if meta.file_type().is_file() => meta.len(),
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let wal_len = match fs::symlink_metadata(wal_path) {
+        Ok(meta) if meta.file_type().is_file() => Some(meta.len()),
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    if wal_len.is_none_or(|len| len == 0) && bak_len >= WAL_MAGIC.len() as u64 {
+        xcr_durable_fs::rename_durably(&bak, wal_path)?;
+    } else if wal_len.is_some_and(|len| len >= WAL_MAGIC.len() as u64) {
+        let _ = fs::remove_file(&bak);
+        let _ = xcr_durable_fs::sync_parent_dir(wal_path);
+    }
+    Ok(())
+}
+
+/// Crash-safe multi-frame group commit sink: persists an authenticated V2 `<wal>.pending` durably
+/// before writing the group bytes to the WAL, durably unlinks + directory-syncs `.pending` on
+/// failure so rolled-back groups can never resurrect on reboot (`13 H-04`), and removes
+/// `<wal>.pending` once `sync_data()` completes.
 struct GroupPendingWalSink<'a> {
     wal_path: &'a Path,
     wal_file: &'a mut Option<File>,
@@ -460,16 +753,35 @@ impl WalByteSink for GroupPendingWalSink<'_> {
 
     fn append_bytes(&mut self, frames: &[u8], _sync_now: bool) -> io::Result<()> {
         let rebased = rebase_wal_frames(frames, self.seq_offset)?;
-        let len_before = self
-            .wal_file
-            .as_mut()
-            .ok_or_else(|| io::Error::other("WAL file handle is closed"))?
-            .metadata()?
-            .len();
+        let (len_before, pre_tail_len, pre_tail) = {
+            let file = self
+                .wal_file
+                .as_mut()
+                .ok_or_else(|| io::Error::other("WAL file handle is closed"))?;
+            let len_before = file.metadata()?.len();
+            let tail_len = if len_before >= WAL_FRAME_CHECKSUM_LEN as u64 {
+                WAL_FRAME_CHECKSUM_LEN
+            } else {
+                len_before as usize
+            };
+            let mut tail = [0u8; WAL_FRAME_CHECKSUM_LEN];
+            if tail_len > 0 {
+                file.seek(SeekFrom::Start(len_before - tail_len as u64))?;
+                file.read_exact(&mut tail[..tail_len])?;
+                file.seek(SeekFrom::End(0))?;
+            }
+            (len_before, tail_len as u8, tail)
+        };
         let pending = group_pending_path(self.wal_path);
-        let mut staged = Vec::with_capacity(8 + rebased.len());
-        staged.extend_from_slice(&len_before.to_le_bytes());
-        staged.extend_from_slice(&rebased);
+        let staged = encode_pending_wal_group_v2(
+            len_before,
+            &pre_tail[..usize::from(pre_tail_len)],
+            &rebased,
+        )
+        .map_err(|err| match err {
+            DiskFormatError::InvalidInput(msg) => io::Error::new(io::ErrorKind::InvalidInput, msg),
+            DiskFormatError::InvalidData(msg) => io::Error::new(io::ErrorKind::InvalidData, msg),
+        })?;
         xcr_durable_fs::replace_file_durably(&pending, &staged)?;
         let write_sync = {
             let file = self
@@ -480,16 +792,26 @@ impl WalByteSink for GroupPendingWalSink<'_> {
         };
         if let Err(e) = write_sync {
             if let Some(file) = self.wal_file.as_mut() {
-                let _ = file.set_len(len_before);
+                let _ = file.set_len(len_before).and_then(|()| file.sync_data());
                 let _ = file.seek(SeekFrom::End(0));
             }
-            // Remove `.pending` so a rolled-back group is never replayed on next open.
-            let _ = fs::remove_file(&pending);
+            // `13 H-04`: Durably unlink `.pending` AND sync parent directory so a rolled-back
+            // group cannot resurrect on reboot. If cleanup itself fails, fail closed loudly.
+            let unlink_res = match fs::remove_file(&pending) {
+                Ok(()) => Ok(()),
+                Err(rm_err) if rm_err.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(rm_err) => Err(rm_err),
+            }
+            .and_then(|()| xcr_durable_fs::sync_parent_dir(self.wal_path));
+            if let Err(cleanup_err) = unlink_res {
+                return Err(io::Error::other(format!(
+                    "WAL group commit failed ({e}) and failed to durably remove .pending sidecar ({cleanup_err})"
+                )));
+            }
             return Err(e);
         }
-        // Trailing `sync_parent_dir` after unlinking `.pending` is unnecessary because
-        // `recover_pending_group` is a safe no-op once the WAL holds all group bytes.
         let _ = fs::remove_file(&pending);
+        let _ = xcr_durable_fs::sync_parent_dir(self.wal_path);
         Ok(())
     }
 
@@ -581,58 +903,9 @@ impl BatchErrorHints {
     }
 }
 
-/// Maps a [`WalReplayError`] from [`WalEngine::from_replayed_wal_bytes_with_supply_floor`] into
-/// the exact [`io::ErrorKind`] and operator-facing diagnostic message expected by callers.
-fn map_replay_error(err: WalReplayError, wal_path: &Path) -> io::Error {
-    match err {
-        WalReplayError::InvalidMagic => {
-            io::Error::new(io::ErrorKind::InvalidData, "invalid XCRWAL02 header magic")
-        }
-        WalReplayError::UnrecoverableParity(e) => {
-            io::Error::new(io::ErrorKind::InvalidData, e.to_string())
-        }
-        WalReplayError::MidLogDamage(d) => wal_damage::WalDamage {
-            offset: d.offset as u64,
-            expected_seq: d.expected_seq,
-            intact_offset: d.intact_offset as u64,
-            intact_seq: d.intact_seq,
-            file_len: d.wal_len as u64,
-        }
-        .into_error(wal_path),
-        WalReplayError::DamageScanBudgetExceeded {
-            offset,
-            remaining_bytes,
-        } => io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "WAL damage scan at byte offset {offset} exceeded maximum scan bound \
-                 ({remaining_bytes} unverified bytes remaining); refusing to truncate \
-                 automatically — file left untouched"
-            ),
-        ),
-        WalReplayError::RetiredTag { offset, seq, tag }
-        | WalReplayError::UnknownTag { offset, seq, tag }
-        | WalReplayError::UndecodablePayload { offset, seq, tag } => {
-            undecodable_wal_frame(wal_path, offset as u64, seq, tag)
-        }
-        WalReplayError::PqPoolRefused {
-            offset,
-            seq,
-            reason,
-        }
-        | WalReplayError::EpochSettlementRefused {
-            offset,
-            seq,
-            reason,
-        } => io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "WAL {} record seq {seq} (byte offset {offset}): {reason}; the file has been \
-                 left untouched",
-                wal_path.display()
-            ),
-        ),
-    }
+#[inline]
+fn is_unrecoverable_parity_io_err(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::InvalidData && err.to_string().contains("exceeds 2")
 }
 
 /// Maps a sink-free or `io::Error`-sink [`WalEngineError`] into the exact [`io::Error`] expected
@@ -708,6 +981,10 @@ pub struct PersistentLedger {
     /// Open handle to `wal_path`; temporarily taken (`None`) during atomic file replacement so
     /// Windows allows replacing the path without sharing-violation errors (`WAL Audit C-4`).
     pub(crate) wal_file: Option<File>,
+    /// Exclusive OS kernel lock handle on `<wal_path>.lock` held for the lifetime of this ledger
+    /// (`13 H-02`), preventing concurrent processes or `repair-wal`/`compact-wal` from corrupting
+    /// the live WAL.
+    pub(crate) wal_lock: Option<File>,
     /// Active stop counter for [`Self::preflight`], tracking whether an operation attempted any
     /// append while [`WalEngine::is_preflight`] was enabled.
     pub(crate) preflight_stopped: Option<usize>,
@@ -723,15 +1000,28 @@ pub struct PersistentLedger {
     /// Optional disk-backed LSM cold-state store (`[S2-EXIST-2]`) enabling bounded-RAM hot sets
     /// and streaming Merkle-range sync at 1B+ accounts.
     pub(crate) disk_state: Option<Arc<DiskStateStore>>,
+    /// Explicit safety guard controlling whether [`Self::evict_cold_accounts_keeping_hot`] may
+    /// evict accounts out of hot `LedgerState::accounts` (`C-C01`, `RB1-CRIT-04`). Defaults to
+    /// `false` everywhere (including [`Self::open_with_disk_state`] and
+    /// [`Self::attach_disk_state`]) until explicitly opted in via
+    /// [`Self::set_cold_eviction_enabled`].
+    pub(crate) cold_eviction_enabled: bool,
     /// True once [`Self::evict_cold_accounts_keeping_hot`] has evicted at least one account from
     /// hot RAM into `disk_state`, signaling checkpoint/snapshot streamers to merge cold accounts.
     pub(crate) has_cold_evicted_accounts: bool,
+    /// Archived addresses pending cold-store deletion once the active stage commits (`C-C01`).
+    pub(crate) pending_staged_cold_tombstones: Vec<Address>,
+    /// Archived addresses pending cold-store deletion once the active group commits (`C-C01`).
+    pub(crate) pending_group_cold_tombstones: Vec<Address>,
     /// Accumulated encoded `XCRWAL02` frames awaiting batched group-commit flush (`[S2-EXIST-4]`).
     pub(crate) pending_batch_bytes: Vec<u8>,
     /// Number of WAL records buffered inside `pending_batch_bytes`.
     pub(crate) pending_batch_records: usize,
     /// Timestamp when the oldest buffered frame entered `pending_batch_bytes`.
     pub(crate) pending_batch_since: Option<Instant>,
+    /// Timestamp when the oldest unflushed frame (`append_nosync` or buffered group-commit)
+    /// became pending for `sync_data()`.
+    pub(crate) unflushed_since: Option<Instant>,
 }
 
 impl std::ops::Deref for PersistentLedger {
@@ -771,7 +1061,12 @@ impl PersistentLedger {
 
     /// Opens the WAL at `wal_path` and attaches a disk-backed V2 LSM [`DiskStateStore`] at
     /// `disk_state_dir` for cold-account spillover, bounded hot-set eviction, and streaming
-    /// Merkle-range state sync (`[S2-EXIST-2]`).
+    /// Merkle-range state sync (`[S2-EXIST-2]`, `RB1-CRIT-04`).
+    ///
+    /// Reconciles and purges any stale `b"acct:*"` keys in `DiskStateStore` not present in the
+    /// authoritative replayed WAL (preventing resurrection of archived or pre-sync cold accounts
+    /// after a crash between WAL swap/commit and disk purge). Keeps `cold_eviction_enabled = false`
+    /// by default until explicitly enabled via [`Self::set_cold_eviction_enabled`].
     pub fn open_with_disk_state(
         wal_path: impl AsRef<Path>,
         disk_state_dir: impl AsRef<Path>,
@@ -780,13 +1075,80 @@ impl PersistentLedger {
         let mut ledger = Self::open(wal_path)?;
         let store = Arc::new(DiskStateStore::open(disk_state_dir, config)?);
         ledger.disk_state = Some(store);
+        ledger.cold_eviction_enabled = false;
+        let _ = ledger.reconcile_disk_state_accounts()?;
         Ok(ledger)
     }
 
-    /// Attaches an already-open [`DiskStateStore`] to this ledger (`[S2-EXIST-2]`).
+    /// Attaches an already-open [`DiskStateStore`] to this ledger (`[S2-EXIST-2]`, `RB1-CRIT-04`).
+    /// Keeps `cold_eviction_enabled = false` by default; call
+    /// [`Self::reconcile_disk_state_accounts`] before enabling eviction if `store` may contain
+    /// pre-crash keys.
     #[inline]
     pub fn attach_disk_state(&mut self, store: Arc<DiskStateStore>) {
         self.disk_state = Some(store);
+        self.cold_eviction_enabled = false;
+    }
+
+    /// Reconciles `b"acct:*"` entries in the attached [`DiskStateStore`] against the authoritative
+    /// replayed WAL accounts currently resident in hot RAM, deleting any stale archived, reverted,
+    /// malformed, or pre-sync keys in bounded paginated batches so they can NEVER resurrect after
+    /// a crash between WAL commit/swap and disk purge (`RB1-CRIT-04`).
+    ///
+    /// Safe no-op (`Ok(0)`) if no [`DiskStateStore`] is attached or if cold accounts have already
+    /// been evicted out of hot RAM in the current session.
+    pub fn reconcile_disk_state_accounts(&self) -> io::Result<usize> {
+        if self.has_cold_evicted_accounts {
+            return Ok(0);
+        }
+        let Some(store) = self.disk_state.as_ref() else {
+            return Ok(0);
+        };
+        let live_accounts = &self.engine.state().accounts;
+        let mut cursor: Option<Vec<u8>> = Some(COLD_ACCOUNT_PREFIX.to_vec());
+        let mut purged = 0usize;
+        const PAGE_LIMIT: usize = 2048;
+        loop {
+            let page =
+                store.scan_range_stream(cursor.as_deref(), Some(COLD_ACCOUNT_END), PAGE_LIMIT)?;
+            let mut ops: Vec<BatchOp> = Vec::new();
+            for (key, _val) in page.entries {
+                let is_live = if key.len() == 37 && key.starts_with(COLD_ACCOUNT_PREFIX) {
+                    let mut raw = [0u8; 32];
+                    raw.copy_from_slice(&key[5..37]);
+                    let addr = Address::from_bytes(raw);
+                    live_accounts.contains_key(&addr)
+                } else {
+                    false
+                };
+                if !is_live {
+                    ops.push(BatchOp::Delete(key));
+                }
+            }
+            if !ops.is_empty() {
+                purged = purged.saturating_add(ops.len());
+                store.try_put_batch(&ops)?;
+            }
+            if !page.has_more {
+                break;
+            }
+            cursor = page.next_start_key;
+        }
+        Ok(purged)
+    }
+
+    /// Returns whether cold-account eviction into [`DiskStateStore`] is currently enabled (`C-C01`).
+    #[inline]
+    pub fn cold_eviction_enabled(&self) -> bool {
+        self.cold_eviction_enabled && self.disk_state.is_some()
+    }
+
+    /// Explicitly enables or disables cold-account eviction into [`DiskStateStore`] (`C-C01`).
+    /// When disabled (or when no [`DiskStateStore`] is attached),
+    /// [`Self::evict_cold_accounts_keeping_hot`] is a safe no-op returning `Ok(0)`.
+    #[inline]
+    pub fn set_cold_eviction_enabled(&mut self, enabled: bool) {
+        self.cold_eviction_enabled = enabled;
     }
 
     /// Returns the attached [`DiskStateStore`], if configured (`[S2-EXIST-2]`).
@@ -804,17 +1166,47 @@ impl PersistentLedger {
     /// Opens the log the way [`Self::open`] does, and checks each settlement against the supply
     /// floor `legacy_supply_floor_bps` from `legacy_supply_floor_from_epoch` onward. `0` is the
     /// networks that have no floor: their settlements replay exactly as before.
+    ///
+    /// Acquires an exclusive non-blocking OS file lock (`<wal_path>.lock`, `13 H-02`) and streams
+    /// both RAID-6 healing and `XCRWAL02` frame replay in bounded `64 KiB` chunks (`13 H-03`).
     pub fn open_with_legacy_supply_floor(
         wal_path: impl AsRef<Path>,
         legacy_supply_floor_bps: u16,
         legacy_supply_floor_from_epoch: u64,
     ) -> io::Result<Self> {
-        let wal_path = wal_path.as_ref().to_path_buf();
+        Self::open_internal(
+            wal_path.as_ref(),
+            legacy_supply_floor_bps,
+            legacy_supply_floor_from_epoch,
+            true,
+        )
+    }
+
+    /// Internal streaming open helper used by [`Self::open_with_legacy_supply_floor`] (with
+    /// `acquire_lock = true`) and pre-swap staging verification (`acquire_lock = false`, avoiding
+    /// leftover `.lock` sidecars next to temporary staging files).
+    pub(crate) fn open_internal(
+        wal_path: &Path,
+        legacy_supply_floor_bps: u16,
+        legacy_supply_floor_from_epoch: u64,
+        acquire_lock: bool,
+    ) -> io::Result<Self> {
+        let wal_path = wal_path.to_path_buf();
         if let Some(parent) = wal_path.parent()
             && !parent.as_os_str().is_empty()
         {
             fs::create_dir_all(parent)?;
         }
+
+        // `13 H-02`: Hold exclusive OS lock before touching or recovering the WAL file.
+        let wal_lock = if acquire_lock {
+            Some(acquire_wal_lock(&wal_path)?)
+        } else {
+            None
+        };
+
+        // `13 H-06`: Restore `<wal_path>.bak` if a Windows mid-swap crash left `wal_path` absent.
+        recover_wal_backup_if_missing(&wal_path)?;
 
         let mut file = OpenOptions::new()
             .read(true)
@@ -844,54 +1236,123 @@ impl PersistentLedger {
                 engine,
                 wal_path,
                 wal_file: Some(file),
+                wal_lock,
                 preflight_stopped: None,
                 nested_stage_tainted: false,
                 pruned_at_unix: 0,
                 seq_offset: 0,
                 disk_state: None,
+                cold_eviction_enabled: false,
                 has_cold_evicted_accounts: false,
+                pending_staged_cold_tombstones: Vec::new(),
+                pending_group_cold_tombstones: Vec::new(),
                 pending_batch_bytes: Vec::new(),
                 pending_batch_records: 0,
                 pending_batch_since: None,
+                unflushed_since: None,
             });
         }
 
-        file.seek(SeekFrom::Start(0))?;
-        let mut wal_bytes = Vec::with_capacity(file_len as usize);
-        file.read_to_end(&mut wal_bytes)?;
-
-        let parity_path = wal_raid6_ecc::parity_sidecar_path(&wal_path);
-        let parity_bytes = match fs::read(&parity_path) {
-            Ok(bytes) => Some(bytes),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
-        };
-
-        let report = WalEngine::from_replayed_wal_bytes_with_supply_floor(
-            &wal_bytes,
-            parity_bytes.as_deref(),
-            legacy_supply_floor_bps,
-            legacy_supply_floor_from_epoch,
-        )
-        .map_err(|err| map_replay_error(err, &wal_path))?;
-
-        if let Some(healed_bytes) = report.healed_wal_bytes {
-            // Close open handle on `wal_path` before replacing it (required on Windows).
-            drop(file);
-            let clean_bytes = &healed_bytes[..report.clean_truncate_offset];
-            xcr_durable_fs::replace_file_durably(&wal_path, clean_bytes)?;
-            file = OpenOptions::new().read(true).write(true).open(&wal_path)?;
-            file.seek(SeekFrom::End(0))?;
-            file.sync_data()?;
-        } else {
-            if report.truncated_tail_bytes > 0 {
-                file.set_len(report.clean_truncate_offset as u64)?;
+        // `13 H-03`: Stream RAID-6 parity scrub/heal in bounded 64 KiB stripes without loading the
+        // entire WAL + `.parity` + `.to_vec()` clone (`2.14x |WAL|`) into RAM. Close `file` first
+        // so Windows permits atomic replacement if sectors are healed.
+        drop(file);
+        let mut parity_err: Option<io::Error> = None;
+        match wal_raid6_ecc::verify_and_heal_wal_file(&wal_path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                // Defer surfacing parity errors until the streaming WAL walk finishes so a stale
+                // or corrupt parity sidecar never blocks startup when the WAL itself verifies.
+                parity_err = Some(e);
             }
-            file.seek(SeekFrom::End(0))?;
-            file.sync_data()?;
+            Err(e) => return Err(e),
         }
 
-        if report.parity_sidecar_stale_or_corrupt {
+        let mut file = OpenOptions::new().read(true).write(true).open(&wal_path)?;
+        let file_len = file.metadata()?.len();
+        let unrecoverable_parity = parity_err
+            .as_ref()
+            .is_some_and(is_unrecoverable_parity_io_err);
+
+        let mut engine = WalEngine::new_empty_with_supply_floor(
+            legacy_supply_floor_bps,
+            legacy_supply_floor_from_epoch,
+        );
+        let mut replayed_records = 0u64;
+        let walk_res = wal_damage::walk_wal(&file, file_len, |frame| {
+            let Some(record) = WalRecord::decode(frame.tag, frame.payload) else {
+                return Err(undecodable_wal_frame(
+                    &wal_path,
+                    frame.offset,
+                    frame.seq,
+                    frame.tag,
+                ));
+            };
+            if matches!(record, WalRecord::SnapshotPqPool { .. }) {
+                engine.state_mut().apply_snapshot_record(record, false);
+            } else {
+                engine.state().check_pq_pool_record(&record).map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "WAL {} record seq {} (byte offset {}): {e}; the file has been left untouched",
+                            wal_path.display(),
+                            frame.seq,
+                            frame.offset,
+                        ),
+                    )
+                })?;
+                engine
+                    .state()
+                    .refuse_epoch_settlement(&record)
+                    .and_then(|()| engine.state().refuse_unburnable_record(&record))
+                    .map_err(|e| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "WAL {} record seq {} (byte offset {}): {e}; the file has been left untouched",
+                                wal_path.display(),
+                                frame.seq,
+                                frame.offset,
+                            ),
+                        )
+                    })?;
+                engine.state_mut().apply_in_memory(record, false);
+            }
+            replayed_records = replayed_records.saturating_add(1);
+            Ok(())
+        });
+
+        let walk = match walk_res {
+            Ok(w) => w,
+            Err(e) => {
+                if unrecoverable_parity && let Some(pe) = parity_err {
+                    return Err(pe);
+                }
+                return Err(e);
+            }
+        };
+
+        if let Some(damage) = walk.damage {
+            if unrecoverable_parity && let Some(pe) = parity_err {
+                return Err(pe);
+            }
+            return Err(damage.into_error(&wal_path));
+        }
+
+        if walk.valid_end < file_len {
+            if unrecoverable_parity && let Some(pe) = parity_err {
+                return Err(pe);
+            }
+            file.set_len(walk.valid_end)?;
+        }
+
+        engine.state_mut().recompute_state_tree();
+        file.seek(SeekFrom::End(0))?;
+        file.sync_data()?;
+
+        if parity_err.is_some() {
             eprintln!(
                 "[xcr-wal-store] WAL {} verified cleanly despite stale/corrupt parity sidecar; \
                  rebuilding parity",
@@ -900,20 +1361,86 @@ impl PersistentLedger {
             let _ = wal_raid6_ecc::write_wal_parity_sidecar(&wal_path);
         }
 
+        let seq_offset = replayed_records as i128;
+
         Ok(Self {
-            engine: report.engine,
+            engine,
             wal_path,
             wal_file: Some(file),
+            wal_lock,
             preflight_stopped: None,
             nested_stage_tainted: false,
             pruned_at_unix: 0,
-            seq_offset: 0,
+            seq_offset,
             disk_state: None,
+            cold_eviction_enabled: false,
             has_cold_evicted_accounts: false,
+            pending_staged_cold_tombstones: Vec::new(),
+            pending_group_cold_tombstones: Vec::new(),
             pending_batch_bytes: Vec::new(),
             pending_batch_records: 0,
             pending_batch_since: None,
+            unflushed_since: None,
         })
+    }
+
+    /// Runs a pure `#![no_std]` `xcr-protocol` Sans-I/O driver closure directly against this
+    /// ledger's underlying [`WalEngine`] and OS durability [`PersistentWalSink`] (`BI-H07`),
+    /// preserving sequence rebasing and group-commit draining.
+    pub fn with_engine_and_sink<T, E>(
+        &mut self,
+        f: impl FnOnce(&mut WalEngine, &mut PersistentWalSink<'_>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let mut sink = PersistentWalSink {
+            wal_file: &mut self.wal_file,
+            pending_batch_bytes: &mut self.pending_batch_bytes,
+            pending_batch_records: &mut self.pending_batch_records,
+            pending_batch_since: &mut self.pending_batch_since,
+            unflushed_since: &mut self.unflushed_since,
+            seq_offset: self.seq_offset,
+        };
+        f(&mut self.engine, &mut sink)
+    }
+
+    /// Like [`Self::with_engine_and_sink`], routing `sync_now == false` frames through
+    /// [`BufferedGroupCommitSink`] (zero syscalls until [`Self::flush_pending_group_commit`])
+    /// while immediately draining and `sync_data()`ing any `sync_now == true` write so
+    /// write-before-sign durability is strictly preserved.
+    pub fn with_engine_and_buffered_sink<T, E>(
+        &mut self,
+        f: impl FnOnce(&mut WalEngine, &mut BufferedGroupCommitSink<'_>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let mut sink = BufferedGroupCommitSink {
+            wal_file: &mut self.wal_file,
+            pending_batch_bytes: &mut self.pending_batch_bytes,
+            pending_batch_records: &mut self.pending_batch_records,
+            pending_batch_since: &mut self.pending_batch_since,
+            unflushed_since: &mut self.unflushed_since,
+            seq_offset: self.seq_offset,
+        };
+        f(&mut self.engine, &mut sink)
+    }
+
+    /// Maps a [`WalEngineError<io::Error>`] returned by a direct Sans-I/O driver invocation (via
+    /// [`Self::with_engine_and_sink`]) into the exact structured [`io::Error`] expected by
+    /// `xcr-wal-store` callers (`over_daily_limit`, `free_transfer_off_seal_day`,
+    /// `is_preflight_stop`, `undeclared_debit`, `unknown_account`).
+    pub fn map_wal_engine_error_with_hint(
+        &mut self,
+        err: WalEngineError<io::Error>,
+        off_seal_day: Option<FreeTransferOffSealDay>,
+    ) -> io::Error {
+        let hints = BatchErrorHints {
+            off_seal_day,
+            inline_addrs: [None; 4],
+            extra_addrs: Vec::new(),
+        };
+        map_engine_error(
+            err,
+            self.engine.state(),
+            Some(&hints),
+            &mut self.preflight_stopped,
+        )
     }
 
     /// Returns a shared reference to the underlying pure [`WalEngine`].
@@ -990,6 +1517,7 @@ impl PersistentLedger {
     /// Aborts the open staged operation, restoring materialized state bit-for-bit via
     /// [`WalEngine::abort_stage`].
     pub fn abort_stage(&mut self) -> io::Result<()> {
+        self.pending_staged_cold_tombstones.clear();
         self.engine.abort_stage().map_err(|e| {
             map_engine_error(
                 e.widen(),
@@ -1008,13 +1536,16 @@ impl PersistentLedger {
             pending_batch_bytes: &mut self.pending_batch_bytes,
             pending_batch_records: &mut self.pending_batch_records,
             pending_batch_since: &mut self.pending_batch_since,
+            unflushed_since: &mut self.unflushed_since,
             seq_offset: self.seq_offset,
         };
         self.engine
             .commit_stage_into(&mut sink, sync_now)
             .map_err(|e| {
                 map_engine_error(e, self.engine.state(), None, &mut self.preflight_stopped)
-            })
+            })?;
+        self.flush_or_promote_staged_cold_tombstones()?;
+        Ok(())
     }
 
     /// Commits all buffered records from the open staged operation into the in-memory group-commit
@@ -1027,6 +1558,7 @@ impl PersistentLedger {
             pending_batch_bytes: &mut self.pending_batch_bytes,
             pending_batch_records: &mut self.pending_batch_records,
             pending_batch_since: &mut self.pending_batch_since,
+            unflushed_since: &mut self.unflushed_since,
             seq_offset: self.seq_offset,
             record_count_in_call: staged_count,
         };
@@ -1035,6 +1567,7 @@ impl PersistentLedger {
             .map_err(|e| {
                 map_engine_error(e, self.engine.state(), None, &mut self.preflight_stopped)
             })?;
+        self.flush_or_promote_staged_cold_tombstones()?;
         Ok(staged_count)
     }
 
@@ -1051,10 +1584,32 @@ impl PersistentLedger {
         let out = operation(self);
         let count = self.engine.staged_record_count();
         self.nested_stage_tainted = false;
+        self.pending_staged_cold_tombstones.clear();
         self.engine
             .abort_stage()
             .expect("dry_run_operation stage initialized");
         (out, count)
+    }
+
+    /// Non-panicking variant of [`Self::dry_run_operation`] returning `Err(InvalidInput)` if a
+    /// staged operation is already open (`13 M-02`).
+    pub fn try_dry_run_operation<T>(
+        &mut self,
+        operation: impl FnOnce(&mut Self) -> T,
+    ) -> io::Result<(T, usize)> {
+        if self.engine.has_open_stage() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "dry_run_operation called while a stage is already open",
+            ));
+        }
+        self.nested_stage_tainted = false;
+        self.begin_stage()?;
+        let out = operation(self);
+        let count = self.engine.staged_record_count();
+        self.nested_stage_tainted = false;
+        self.abort_stage()?;
+        Ok((out, count))
     }
 
     /// Runs `operation` against an `O(k)` [`xcr_state::LedgerUndoLog`] and, only if `operation`
@@ -1064,6 +1619,25 @@ impl PersistentLedger {
     pub fn execute_atomic_operation<T>(
         &mut self,
         operation: impl FnOnce(&mut Self) -> io::Result<T>,
+    ) -> io::Result<T> {
+        self.execute_atomic_operation_inner(operation, false)
+    }
+
+    /// Like [`Self::execute_atomic_operation`], committing with `sync_now = true` inside the same
+    /// atomic [`WalEngine::commit_stage_into`] boundary (`13 H-05`): if `sync_data()` fails when
+    /// running outside an open group, the WAL is truncated and in-memory state rolls back
+    /// bit-for-bit before returning `Err`, eliminating memory/disk split-brain.
+    pub fn execute_atomic_operation_synced<T>(
+        &mut self,
+        operation: impl FnOnce(&mut Self) -> io::Result<T>,
+    ) -> io::Result<T> {
+        self.execute_atomic_operation_inner(operation, true)
+    }
+
+    fn execute_atomic_operation_inner<T>(
+        &mut self,
+        operation: impl FnOnce(&mut Self) -> io::Result<T>,
+        sync_now: bool,
     ) -> io::Result<T> {
         if self.engine.has_open_stage() {
             let res = operation(self);
@@ -1079,7 +1653,7 @@ impl PersistentLedger {
         self.nested_stage_tainted = false;
         match result {
             Ok(val) if !tainted => {
-                self.commit_stage(false)?;
+                self.commit_stage(sync_now)?;
                 Ok(val)
             }
             Ok(_) => {
@@ -1152,6 +1726,7 @@ impl PersistentLedger {
     /// Aborts the open atomic group without touching disk, restoring in-memory state and
     /// `next_seq` bit-for-bit via [`WalEngine::abort_group`].
     pub fn abort_group(&mut self) -> io::Result<()> {
+        self.pending_group_cold_tombstones.clear();
         self.engine.abort_group().map_err(|e| {
             map_engine_error(
                 e.widen(),
@@ -1165,6 +1740,7 @@ impl PersistentLedger {
     /// Discards an open group without touching disk, restoring in-memory state and `next_seq`
     /// bit-for-bit via [`WalEngine::abort_group`].
     pub fn rollback_group(&mut self) {
+        self.pending_group_cold_tombstones.clear();
         let _ = self.engine.abort_group();
     }
 
@@ -1179,12 +1755,13 @@ impl PersistentLedger {
         if !self.engine.has_open_group() {
             return Ok(());
         }
-        if self.engine.pending_group_record_count() <= 1 {
+        let commit_res = if self.engine.pending_group_record_count() <= 1 {
             let mut sink = FileWalSink {
                 wal_file: &mut self.wal_file,
                 pending_batch_bytes: &mut self.pending_batch_bytes,
                 pending_batch_records: &mut self.pending_batch_records,
                 pending_batch_since: &mut self.pending_batch_since,
+                unflushed_since: &mut self.unflushed_since,
                 seq_offset: self.seq_offset,
             };
             self.engine.commit_group(&mut sink).map_err(|e| {
@@ -1193,6 +1770,7 @@ impl PersistentLedger {
         } else {
             // H-1: Flush prior `append_nosync` / buffered frames before snapshotting `len_before`.
             if let Err(e) = self.flush_wal() {
+                self.pending_group_cold_tombstones.clear();
                 let _ = self.engine.abort_group();
                 return Err(e);
             }
@@ -1204,7 +1782,17 @@ impl PersistentLedger {
             self.engine.commit_group(&mut sink).map_err(|e| {
                 map_engine_error(e, self.engine.state(), None, &mut self.preflight_stopped)
             })
+        };
+        if let Err(e) = commit_res {
+            self.pending_group_cold_tombstones.clear();
+            return Err(e);
         }
+        self.unflushed_since = None;
+        let tombstones = std::mem::take(&mut self.pending_group_cold_tombstones);
+        if !tombstones.is_empty() {
+            self.tombstone_cold_accounts(&tombstones)?;
+        }
+        Ok(())
     }
 
     /// Appends `record` to the WAL, waits for it to reach the disk (`fsync`), and updates the
@@ -1237,6 +1825,7 @@ impl PersistentLedger {
             pending_batch_bytes: &mut self.pending_batch_bytes,
             pending_batch_records: &mut self.pending_batch_records,
             pending_batch_since: &mut self.pending_batch_since,
+            unflushed_since: &mut self.unflushed_since,
             seq_offset: self.seq_offset,
         };
         let engine_seq = self
@@ -1262,12 +1851,17 @@ impl PersistentLedger {
         if records.is_empty() {
             return Ok(0);
         }
+        // `C-C01`: Automatically promote any cold-evicted accounts touched by `records` BEFORE
+        // validation/mutation so balances are never wiped and `state_tree` never gets duplicates.
+        self.promote_cold_accounts_for_records(&records)?;
+        let archived_addrs = self.collect_archived_if_disk_attached(&records);
         let count = records.len();
         let hints = BatchErrorHints::from_records(self.engine.state(), &records);
         let mut sink = BufferedGroupWalSink {
             pending_batch_bytes: &mut self.pending_batch_bytes,
             pending_batch_records: &mut self.pending_batch_records,
             pending_batch_since: &mut self.pending_batch_since,
+            unflushed_since: &mut self.unflushed_since,
             seq_offset: self.seq_offset,
             record_count_in_call: count,
         };
@@ -1281,17 +1875,20 @@ impl PersistentLedger {
                     &mut self.preflight_stopped,
                 )
             })?;
+        self.record_committed_or_pending_cold_tombstones(archived_addrs)?;
         Ok(count)
     }
 
     /// Writes all frames accumulated by [`Self::append_group_buffered`] /
-    /// [`Self::commit_stage_buffered`] in a single `write_all` + single `sync_data()` (`fsync`)
-    /// and returns the number of buffered records flushed (`[S2-EXIST-4]`, `[S3-05]`).
+    /// [`Self::commit_stage_buffered`] (and any unflushed `append_nosync` frames) in a single
+    /// `write_all` + single `sync_data()` (`fsync`) and returns the number of flushed records
+    /// (`[S2-EXIST-4]`, `[S3-05]`).
     pub fn flush_pending_group_commit(&mut self) -> io::Result<usize> {
         let buffered_records = self.pending_batch_records;
+        let unflushed_engine = self.engine.unflushed_count();
         if self.pending_batch_bytes.is_empty() {
             self.flush_wal()?;
-            return Ok(0);
+            return Ok(unflushed_engine);
         }
         let file = self
             .wal_file
@@ -1309,10 +1906,11 @@ impl PersistentLedger {
         self.pending_batch_bytes.clear();
         self.pending_batch_records = 0;
         self.pending_batch_since = None;
+        self.unflushed_since = None;
         if self.engine.unflushed_count() > 0 {
             let _ = self.engine.flush(&mut NoopWalSink);
         }
-        Ok(buffered_records)
+        Ok(buffered_records.max(unflushed_engine))
     }
 
     /// Returns `(pending_record_count, pending_byte_len)` currently queued for the next
@@ -1322,23 +1920,27 @@ impl PersistentLedger {
         (self.pending_batch_records, self.pending_batch_bytes.len())
     }
 
-    /// Returns `true` when buffered group-commit frames should be flushed based on record count,
-    /// byte volume, or maximum batch latency (e.g. `Duration::from_millis(25)`).
+    /// Returns `true` when buffered group-commit frames or unflushed `append_nosync` records
+    /// should be flushed based on record count, byte volume, or maximum batch latency (e.g.
+    /// `Duration::from_millis(25)`).
     pub fn should_flush_pending_group_commit(
         &self,
         max_records: usize,
         max_bytes: usize,
         max_age: Duration,
     ) -> bool {
-        if self.pending_batch_bytes.is_empty() {
+        let total_records = self
+            .pending_batch_records
+            .max(self.engine.unflushed_count());
+        if self.pending_batch_bytes.is_empty() && total_records == 0 {
             return false;
         }
-        if self.pending_batch_records >= max_records.max(1)
-            || self.pending_batch_bytes.len() >= max_bytes.max(1)
+        if total_records >= max_records.max(1) || self.pending_batch_bytes.len() >= max_bytes.max(1)
         {
             return true;
         }
         self.pending_batch_since
+            .or(self.unflushed_since)
             .is_some_and(|since| since.elapsed() >= max_age)
     }
 
@@ -1355,12 +1957,14 @@ impl PersistentLedger {
                 pending_batch_bytes: &mut self.pending_batch_bytes,
                 pending_batch_records: &mut self.pending_batch_records,
                 pending_batch_since: &mut self.pending_batch_since,
+                unflushed_since: &mut self.unflushed_since,
                 seq_offset: self.seq_offset,
             };
             self.engine.flush(&mut sink).map_err(|e| {
                 map_engine_error(e, self.engine.state(), None, &mut self.preflight_stopped)
             })?;
         }
+        self.unflushed_since = None;
         Ok(())
     }
 
@@ -1376,12 +1980,17 @@ impl PersistentLedger {
         if records.is_empty() {
             return Ok(());
         }
+        // `C-C01`: Automatically promote any cold-evicted accounts touched by `records` BEFORE
+        // validation/mutation so balances are never wiped and `state_tree` never gets duplicates.
+        self.promote_cold_accounts_for_records(&records)?;
+        let archived_addrs = self.collect_archived_if_disk_attached(&records);
         let hints = BatchErrorHints::from_records(self.engine.state(), &records);
         let mut sink = FileWalSink {
             wal_file: &mut self.wal_file,
             pending_batch_bytes: &mut self.pending_batch_bytes,
             pending_batch_records: &mut self.pending_batch_records,
             pending_batch_since: &mut self.pending_batch_since,
+            unflushed_since: &mut self.unflushed_since,
             seq_offset: self.seq_offset,
         };
         self.engine
@@ -1393,7 +2002,9 @@ impl PersistentLedger {
                     Some(&hints),
                     &mut self.preflight_stopped,
                 )
-            })
+            })?;
+        self.record_committed_or_pending_cold_tombstones(archived_addrs)?;
+        Ok(())
     }
 
     // ------------------------------------------------------------------------------------------ //
@@ -1468,26 +2079,29 @@ impl PersistentLedger {
 
     /// Durably spills the coldest non-pinned accounts into the attached [`DiskStateStore`] and
     /// evicts them from hot `LedgerState::accounts` RAM until at most `max_hot_accounts` (plus any
-    /// `pinned` addresses) remain in RAM (`[S2-EXIST-2]`).
+    /// `pinned` addresses) remain in RAM (`[S2-EXIST-2]`, `C-C01`).
+    ///
+    /// Safe no-op (`Ok(0)`) when [`Self::cold_eviction_enabled`] is `false`, when no
+    /// [`DiskStateStore`] is attached, or while an atomic stage or group is open.
     ///
     /// Preserves `state_merkle_root()` and `accounts_total_bits` bit-for-bit because `state_tree`
-    /// and incremental balance totals remain exact. Call [`Self::promote_cold_account`] before
-    /// executing a state mutation against a cold address.
+    /// and incremental balance totals remain exact; subsequent WAL mutations, archivals, and
+    /// revivals automatically promote touched cold accounts via
+    /// [`Self::promote_cold_account_if_needed`] before executing.
     pub fn evict_cold_accounts_keeping_hot(
         &mut self,
         max_hot_accounts: usize,
         pinned: &BTreeSet<Address>,
     ) -> io::Result<usize> {
-        let store = self
-            .disk_state
-            .as_ref()
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "DiskStateStore is not attached to PersistentLedger",
-                )
-            })?
-            .clone();
+        if !self.cold_eviction_enabled
+            || self.engine.has_open_stage()
+            || self.engine.has_open_group()
+        {
+            return Ok(0);
+        }
+        let Some(store) = self.disk_state.as_ref().cloned() else {
+            return Ok(0);
+        };
         let current_len = self.engine.state().accounts.len();
         if current_len <= max_hot_accounts {
             return Ok(0);
@@ -1565,12 +2179,14 @@ impl PersistentLedger {
         Ok(Some(stored))
     }
 
-    /// Promotes a cold-evicted account from [`DiskStateStore`] back into hot `LedgerState::accounts`
-    /// RAM so subsequent mutations see it with zero change to `accounts_total_bits` or
-    /// `state_merkle_root()`. Returns `Ok(true)` if promoted from disk, `Ok(false)` if already hot
-    /// or nonexistent.
-    pub fn promote_cold_account(&mut self, address: &Address) -> io::Result<bool> {
-        if self.engine.state().accounts.contains_key(address) {
+    /// Deterministically promotes a cold-evicted account from [`DiskStateStore`] back into hot
+    /// `LedgerState::accounts` RAM if it is not already hot (`C-C01`), preserving
+    /// `accounts_total_bits`, `dormancy_index`, and `state_merkle_root()` bit-for-bit.
+    ///
+    /// Fast `O(1)` no-op returning `Ok(false)` when no cold accounts have been evicted or when
+    /// `address` is already resident in hot RAM.
+    pub fn promote_cold_account_if_needed(&mut self, address: &Address) -> io::Result<bool> {
+        if !self.has_cold_evicted_accounts || self.engine.state().accounts.contains_key(address) {
             return Ok(false);
         }
         let Some(stored) = self.load_account_cold_or_hot(address)? else {
@@ -1580,16 +2196,485 @@ impl PersistentLedger {
         Ok(true)
     }
 
-    /// Convenience batch variant of [`Self::promote_cold_account`], returning the count of
-    /// addresses promoted from disk.
-    pub fn promote_cold_accounts(&mut self, addresses: &[Address]) -> io::Result<usize> {
+    /// Promotes a cold-evicted account from [`DiskStateStore`] back into hot `LedgerState::accounts`
+    /// RAM so subsequent mutations see it with zero change to `accounts_total_bits` or
+    /// `state_merkle_root()`. Returns `Ok(true)` if promoted from disk, `Ok(false)` if already hot
+    /// or nonexistent.
+    pub fn promote_cold_account(&mut self, address: &Address) -> io::Result<bool> {
+        self.promote_cold_account_if_needed(address)
+    }
+
+    /// Convenience batch variant of [`Self::promote_cold_account_if_needed`], returning the count
+    /// of addresses promoted from disk (`C-C01`).
+    pub fn promote_cold_accounts_if_needed(&mut self, addresses: &[Address]) -> io::Result<usize> {
+        if !self.has_cold_evicted_accounts || addresses.is_empty() {
+            return Ok(0);
+        }
         let mut promoted = 0usize;
         for addr in addresses {
-            if self.promote_cold_account(addr)? {
+            if self.promote_cold_account_if_needed(addr)? {
                 promoted += 1;
             }
         }
         Ok(promoted)
+    }
+
+    /// Convenience batch variant of [`Self::promote_cold_account`], returning the count of
+    /// addresses promoted from disk.
+    pub fn promote_cold_accounts(&mut self, addresses: &[Address]) -> io::Result<usize> {
+        self.promote_cold_accounts_if_needed(addresses)
+    }
+
+    /// Promotes any cold-evicted accounts referenced by `records` into hot RAM before validation
+    /// or WAL application (`C-C01`), preventing balance wipes, `UnknownAccount` refusals, and
+    /// duplicate `state_tree` leaves.
+    pub fn promote_cold_accounts_for_records(
+        &mut self,
+        records: &[WalRecord],
+    ) -> io::Result<usize> {
+        if !self.has_cold_evicted_accounts || records.is_empty() {
+            return Ok(0);
+        }
+        let mut touched: Vec<Address> = Vec::new();
+        for rec in records {
+            collect_record_account_addresses(rec, &mut touched);
+        }
+        self.promote_cold_accounts_if_needed(&touched)
+    }
+
+    /// Promotes `address` from [`DiskStateStore`] if currently cold and returns a shared reference
+    /// to its hot [`StoredAccount`] (`C-C01`).
+    pub fn get_account_or_promote(
+        &mut self,
+        address: &Address,
+    ) -> io::Result<Option<&StoredAccount>> {
+        let _ = self.promote_cold_account_if_needed(address)?;
+        Ok(self.engine.state().accounts.get(address))
+    }
+
+    /// Promotes cold-evicted accounts currently eligible in `LedgerState::dormancy_index` so a
+    /// proportional cold-archival sweep sees the exact same dormant candidate set as a full-RAM
+    /// node (`C-C01`, `RB1-CRIT-04`), iterating past protected/excluded accounts so protected cold
+    /// accounts never starve archivable cold accounts.
+    #[allow(clippy::too_many_arguments)]
+    pub fn promote_cold_accounts_for_dormancy_sweep(
+        &mut self,
+        epoch: u64,
+        dormancy_epochs: u64,
+        empty_account_epochs: u64,
+        dust_threshold_bits: u128,
+        dust_archival_epochs: u64,
+        max_select: usize,
+    ) -> io::Result<usize> {
+        self.promote_cold_accounts_for_dormancy_sweep_excluding(
+            epoch,
+            dormancy_epochs,
+            empty_account_epochs,
+            dust_threshold_bits,
+            dust_archival_epochs,
+            max_select,
+            &BTreeSet::new(),
+        )
+    }
+
+    /// Like [`Self::promote_cold_accounts_for_dormancy_sweep`], also honoring the consensus
+    /// `excluded` set and continuing past protected or not-yet-inactive cold accounts until all
+    /// `max_select` earliest archivable accounts (hot or cold) are resident in hot RAM
+    /// (`RB1-CRIT-04`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn promote_cold_accounts_for_dormancy_sweep_excluding(
+        &mut self,
+        epoch: u64,
+        dormancy_epochs: u64,
+        empty_account_epochs: u64,
+        dust_threshold_bits: u128,
+        dust_archival_epochs: u64,
+        max_select: usize,
+        excluded: &BTreeSet<Address>,
+    ) -> io::Result<usize> {
+        if !self.has_cold_evicted_accounts || max_select == 0 {
+            return Ok(0);
+        }
+        let effective_dust_epochs = if dust_threshold_bits > 0 && dust_archival_epochs > 0 {
+            if dormancy_epochs > 0 {
+                dust_archival_epochs.min(dormancy_epochs)
+            } else {
+                dust_archival_epochs
+            }
+        } else {
+            0
+        };
+        let funded_ready = dormancy_epochs > 0 && epoch >= dormancy_epochs;
+        let dust_ready = effective_dust_epochs > 0 && epoch >= effective_dust_epochs;
+        let empty_ready = empty_account_epochs > 0 && epoch >= empty_account_epochs;
+        if !funded_ready && !dust_ready && !empty_ready {
+            return Ok(0);
+        }
+        let dust_cutoff = dust_ready.then(|| epoch - effective_dust_epochs);
+        let funded_cutoff = funded_ready.then(|| epoch - dormancy_epochs);
+        let max_opt = |a: Option<u64>, b: Option<u64>| match (a, b) {
+            (Some(x), Some(y)) => Some(x.max(y)),
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (None, None) => None,
+        };
+        let cutoffs: [(u8, Option<u64>); 3] = [
+            (
+                0,
+                if empty_account_epochs > 0 {
+                    empty_ready.then(|| epoch - empty_account_epochs)
+                } else {
+                    funded_cutoff
+                },
+            ),
+            (
+                1,
+                if effective_dust_epochs > 0 {
+                    max_opt(dust_cutoff, funded_cutoff)
+                } else {
+                    funded_cutoff
+                },
+            ),
+            (
+                2,
+                if dust_threshold_bits > xcr_state::archival::DUST_ACCOUNT_THRESHOLD_BITS {
+                    max_opt(dust_cutoff, funded_cutoff)
+                } else {
+                    funded_cutoff
+                },
+            ),
+        ];
+
+        let min_addr = Address::from_bytes([0x00; 32]);
+        let max_addr = Address::from_bytes([0xFF; 32]);
+        let chunk_limit = max_select.max(16);
+        let mut total_promoted = 0usize;
+
+        for (tier, cutoff_opt) in cutoffs {
+            let Some(cutoff) = cutoff_opt else {
+                continue;
+            };
+            let upper = (tier, cutoff, max_addr);
+            let mut lower = std::ops::Bound::Included((tier, 0u64, min_addr));
+            loop {
+                let mut scanned = 0usize;
+                let mut chunk_end_key: Option<(u8, u64, Address)> = None;
+                let mut to_promote: Vec<Address> = Vec::new();
+                {
+                    let state = self.engine.state();
+                    for &entry in state
+                        .dormancy_index
+                        .range((lower, std::ops::Bound::Included(upper)))
+                    {
+                        scanned += 1;
+                        chunk_end_key = Some(entry);
+                        let addr = entry.2;
+                        if !excluded.contains(&addr)
+                            && !state.accounts.contains_key(&addr)
+                            && !state.vaults.contains_key(&addr)
+                            && !state.legacy_states.contains_key(&addr)
+                            && !state.estate_escrows.contains_key(&addr)
+                        {
+                            to_promote.push(addr);
+                        }
+                        if scanned >= chunk_limit {
+                            break;
+                        }
+                    }
+                }
+                let Some(end_key) = chunk_end_key else {
+                    break;
+                };
+                if !to_promote.is_empty() {
+                    total_promoted = total_promoted
+                        .saturating_add(self.promote_cold_accounts_if_needed(&to_promote)?);
+                }
+                // Stop early ONLY once `select_dormant_archivable_bucketed` has filled `max_select`
+                // victims whose last selected victim lies at or before `end_key`, guaranteeing
+                // every earlier cold candidate in `dormancy_index` has already been promoted and
+                // evaluated identically to a full-RAM node.
+                let victims = self.engine.state().select_dormant_archivable_bucketed(
+                    epoch,
+                    dormancy_epochs,
+                    empty_account_epochs,
+                    dust_threshold_bits,
+                    dust_archival_epochs,
+                    max_select,
+                    excluded,
+                );
+                if victims.len() >= max_select
+                    && let Some(last_victim) = victims.last()
+                {
+                    let state = self.engine.state();
+                    let last_in_scanned_prefix =
+                        state.accounts.get(last_victim).is_some_and(|sp| {
+                            let ep = sp.state.last_touched_epoch.0;
+                            (0u8..=2u8).any(|t| {
+                                let k = (t, ep, *last_victim);
+                                k <= end_key && state.dormancy_index.contains(&k)
+                            })
+                        });
+                    if last_in_scanned_prefix {
+                        return Ok(total_promoted);
+                    }
+                }
+                if scanned < chunk_limit {
+                    break;
+                }
+                lower = std::ops::Bound::Excluded(end_key);
+            }
+        }
+        Ok(total_promoted)
+    }
+
+    /// Durably writes delete tombstones into the attached [`DiskStateStore`] for every archived
+    /// account address present on disk (`C-C01`), guaranteeing that neither LSM compaction nor
+    /// WAL checkpoint compaction / snapshot streaming can ever resurrect an archived account.
+    pub fn tombstone_cold_accounts(&self, addresses: &[Address]) -> io::Result<usize> {
+        let Some(store) = self.disk_state.as_ref() else {
+            return Ok(0);
+        };
+        if addresses.is_empty() {
+            return Ok(0);
+        }
+        let mut unique: BTreeSet<Address> = BTreeSet::new();
+        let mut ops: Vec<BatchOp> = Vec::new();
+        let mut ops_bytes = 0usize;
+        let mut deleted = 0usize;
+        for &addr in addresses {
+            if !unique.insert(addr) {
+                continue;
+            }
+            let key = cold_account_key(&addr);
+            if store.try_get(&key)?.is_some() {
+                ops_bytes = ops_bytes.saturating_add(key.len());
+                ops.push(BatchOp::Delete(key.to_vec()));
+                deleted = deleted.saturating_add(1);
+                if ops_bytes >= COLD_SPILL_BATCH_TARGET_BYTES {
+                    let batch = std::mem::take(&mut ops);
+                    store.try_put_batch(&batch)?;
+                    ops_bytes = 0;
+                }
+            }
+        }
+        if !ops.is_empty() {
+            store.try_put_batch(&ops)?;
+        }
+        Ok(deleted)
+    }
+
+    fn collect_archived_if_disk_attached(&self, records: &[WalRecord]) -> Vec<Address> {
+        if self.disk_state.is_none() {
+            return Vec::new();
+        }
+        let mut archived = Vec::new();
+        for rec in records {
+            collect_archived_account_addresses(rec, &mut archived);
+        }
+        archived
+    }
+
+    fn record_committed_or_pending_cold_tombstones(
+        &mut self,
+        archived: Vec<Address>,
+    ) -> io::Result<()> {
+        // Only tombstone addresses that were actually evicted from hot `accounts` (if a record
+        // such as `ArchiveRootOnly` with a mismatched root failed closed as a no-op, never delete
+        // a still-live account from `DiskStateStore`).
+        let archived: Vec<Address> = archived
+            .into_iter()
+            .filter(|addr| !self.engine.state().accounts.contains_key(addr))
+            .collect();
+        if archived.is_empty() {
+            return Ok(());
+        }
+        if self.engine.has_open_stage() {
+            self.pending_staged_cold_tombstones.extend(archived);
+            Ok(())
+        } else if self.engine.has_open_group() {
+            self.pending_group_cold_tombstones.extend(archived);
+            Ok(())
+        } else {
+            let _ = self.tombstone_cold_accounts(&archived)?;
+            Ok(())
+        }
+    }
+
+    fn flush_or_promote_staged_cold_tombstones(&mut self) -> io::Result<()> {
+        if self.pending_staged_cold_tombstones.is_empty() {
+            return Ok(());
+        }
+        let staged = std::mem::take(&mut self.pending_staged_cold_tombstones);
+        if self.engine.has_open_group() {
+            self.pending_group_cold_tombstones.extend(staged);
+            Ok(())
+        } else {
+            let _ = self.tombstone_cold_accounts(&staged)?;
+            Ok(())
+        }
+    }
+
+    /// Streams every live `(Address, &StoredAccount)` in strictly ascending canonical `Address`
+    /// order, merging hot RAM accounts with any cold-evicted accounts stored in [`DiskStateStore`]
+    /// using `O(1)` extra RAM (`C-C01`).
+    ///
+    /// Hot RAM accounts always supersede any stale copy in `DiskStateStore`, and archived accounts
+    /// tombstoned via [`Self::tombstone_cold_accounts`] are never emitted. Snapshot commitment
+    /// digesters (`digest_seal_snapshot_for_width`) and disk snapshot streamers
+    /// (`stream_seal_snapshot_to_disk`) MUST iterate accounts through this exact merged stream so
+    /// cold-evicted nodes produce bit-identical commitments and snapshot pages to full-RAM nodes.
+    pub fn for_each_account_hot_and_cold<F>(&self, mut visitor: F) -> io::Result<u64>
+    where
+        F: FnMut(Address, &StoredAccount) -> io::Result<()>,
+    {
+        let accounts = &self.engine.state().accounts;
+        let mut count = 0u64;
+        if self.has_cold_evicted_accounts
+            && let Some(store) = self.disk_state.as_ref()
+        {
+            let mut hot_iter = accounts.iter().peekable();
+            store.for_each_range(
+                Some(COLD_ACCOUNT_PREFIX),
+                Some(COLD_ACCOUNT_END),
+                |_k, val| {
+                    let (cold_addr, cold_stored) = decode_cold_account(val)?;
+                    while let Some(&(&hot_addr, hot_stored)) = hot_iter.peek() {
+                        if hot_addr < cold_addr {
+                            visitor(hot_addr, hot_stored)?;
+                            count = count.saturating_add(1);
+                            hot_iter.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    if hot_iter
+                        .peek()
+                        .is_some_and(|&(&hot_addr, _)| hot_addr == cold_addr)
+                    {
+                        if let Some((&hot_addr, hot_stored)) = hot_iter.next() {
+                            visitor(hot_addr, hot_stored)?;
+                            count = count.saturating_add(1);
+                        }
+                    } else {
+                        visitor(cold_addr, &cold_stored)?;
+                        count = count.saturating_add(1);
+                    }
+                    Ok(true)
+                },
+            )?;
+            for (&hot_addr, hot_stored) in hot_iter {
+                visitor(hot_addr, hot_stored)?;
+                count = count.saturating_add(1);
+            }
+        } else {
+            for (&addr, stored) in accounts {
+                visitor(addr, stored)?;
+                count = count.saturating_add(1);
+            }
+        }
+        Ok(count)
+    }
+
+    /// Returns the exact count of all live accounts across hot RAM and cold [`DiskStateStore`]
+    /// (`C-C01`).
+    pub fn total_account_count_hot_and_cold(&self) -> io::Result<u64> {
+        if !self.has_cold_evicted_accounts {
+            return Ok(self.engine.state().accounts.len() as u64);
+        }
+        self.for_each_account_hot_and_cold(|_, _| Ok(()))
+    }
+
+    /// Computes the genuine 384-bit (`SHAKE256-384`) Merkle state commitment over all live state
+    /// INCLUDING any cold-evicted accounts stored in [`DiskStateStore`] (`C-C01`), matching a
+    /// full-RAM node's `LedgerState::state_commitment_true_384()` bit-for-bit.
+    pub fn state_commitment_true_384_hot_and_cold(&self) -> io::Result<[u8; 48]> {
+        let state = self.engine.state();
+        let mut tree_384 = state.build_state_tree_384();
+        if self.has_cold_evicted_accounts
+            && let Some(store) = self.disk_state.as_ref()
+        {
+            store.for_each_range(
+                Some(COLD_ACCOUNT_PREFIX),
+                Some(COLD_ACCOUNT_END),
+                |_k, val| {
+                    let (addr, stored) = decode_cold_account(val)?;
+                    if !state.accounts.contains_key(&addr) {
+                        tree_384.insert(xcr_state::state_leaves::account_leaf_hash_384(
+                            &addr,
+                            &stored.public_key,
+                            &stored.state,
+                        ));
+                    }
+                    Ok(true)
+                },
+            )?;
+        }
+        Ok(state.compute_true_wide_state_commitment_384(&tree_384))
+    }
+
+    /// Computes a deterministic [`StateCommitment`] over every live account (hot RAM merged with
+    /// cold [`DiskStateStore`] in canonical ascending `Address` order) at `width`, matching a
+    /// full-RAM node bit-for-bit (`C-C01`).
+    pub fn digest_accounts_for_width(&self, width: DigestWidth) -> io::Result<StateCommitment> {
+        const DOMAIN: &[u8] = b"XCR.WAL.ACCOUNTS_STREAM.V1";
+        let mut enc = Vec::with_capacity(256);
+        match width {
+            DigestWidth::Bits256 => {
+                let mut h = xcr_crypto::Sha256::new();
+                h.update(DOMAIN);
+                self.for_each_account_hot_and_cold(|addr, stored| {
+                    enc.clear();
+                    let rec = WalRecord::UpsertAccount {
+                        address: addr,
+                        public_key: stored.public_key,
+                        state: stored.state.clone(),
+                    };
+                    let tag = rec.encode_payload_into(&mut enc);
+                    h.update(&[tag]);
+                    h.update(&(enc.len() as u64).to_le_bytes());
+                    h.update(&enc);
+                    Ok(())
+                })?;
+                Ok(StateCommitment::V1_256(xcr_primitives::Hash32::from_bytes(
+                    h.finalize(),
+                )))
+            }
+            DigestWidth::Bits384 => {
+                let mut h = xcr_crypto::Sha3_384::new();
+                h.update(DOMAIN);
+                self.for_each_account_hot_and_cold(|addr, stored| {
+                    enc.clear();
+                    let rec = WalRecord::UpsertAccount {
+                        address: addr,
+                        public_key: stored.public_key,
+                        state: stored.state.clone(),
+                    };
+                    let tag = rec.encode_payload_into(&mut enc);
+                    h.update(&[tag]);
+                    h.update(&(enc.len() as u64).to_le_bytes());
+                    h.update(&enc);
+                    Ok(())
+                })?;
+                Ok(StateCommitment::V2_384(h.finalize()))
+            }
+            DigestWidth::Bits512 => {
+                let mut h = xcr_crypto::Sha3_512::new();
+                h.update(DOMAIN);
+                self.for_each_account_hot_and_cold(|addr, stored| {
+                    enc.clear();
+                    let rec = WalRecord::UpsertAccount {
+                        address: addr,
+                        public_key: stored.public_key,
+                        state: stored.state.clone(),
+                    };
+                    let tag = rec.encode_payload_into(&mut enc);
+                    h.update(&[tag]);
+                    h.update(&(enc.len() as u64).to_le_bytes());
+                    h.update(&enc);
+                    Ok(())
+                })?;
+                Ok(StateCommitment::V3_512(h.finalize()))
+            }
+        }
     }
 
     /// Reads shielded-pool note `global_index` from hot RAM if inside the retained window,
@@ -1659,11 +2744,23 @@ pub(crate) fn group_pending_path(wal_path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Finishes a group commit a crash interrupted. The pending file holds the log's length
-/// before the group and the group's bytes. When the log already ends with those bytes, the
-/// pending file is only removed. When the log holds a prefix of them, it is cut back and the
-/// whole group is written. A pending file that does not match this log is removed and the
-/// log is left as it is.
+fn unlink_pending_durably(pending: &Path, wal_path: &Path) -> io::Result<()> {
+    match fs::remove_file(pending) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    xcr_durable_fs::sync_parent_dir(wal_path)
+}
+
+/// Finishes a group commit a crash interrupted (`13 H-04`).
+///
+/// V2 `.pending` files (`XCRPND02`) authenticate `(len_before, pre_tail, group_len, group)` with
+/// SHA-256 and anchor against the pre-group WAL tail ending at `len_before`, so power loss that
+/// leaves zero-filled or torn trailing blocks inside `[len_before .. len_before + group.len()]`
+/// still completes the full atomic group instead of silently discarding `.pending` and leaving
+/// half a seal group committed. Legacy V1 `.pending` files (`len_before[8] || group`) remain
+/// backwards-supported.
 fn recover_pending_group(wal_path: &Path, file: &mut File) -> io::Result<()> {
     let pending = group_pending_path(wal_path);
     let raw = match fs::read(&pending) {
@@ -1671,43 +2768,105 @@ fn recover_pending_group(wal_path: &Path, file: &mut File) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
-    if raw.len() < 8 {
-        let _ = fs::remove_file(&pending);
+    let wal_len = file.metadata()?.len();
+
+    if raw.starts_with(&WAL_PENDING_V2_MAGIC) {
+        let Ok(pending_v2) = decode_pending_wal_group_v2(&raw) else {
+            let _ = unlink_pending_durably(&pending, wal_path);
+            return Ok(());
+        };
+        let len_before = pending_v2.len_before;
+        let pre_tail_len = usize::from(pending_v2.pre_tail_len);
+        let group = pending_v2.group;
+        let end = len_before.saturating_add(group.len() as u64);
+        if wal_len < len_before || wal_len > end {
+            let _ = unlink_pending_durably(&pending, wal_path);
+            return Ok(());
+        }
+        let mut actual_tail = [0u8; WAL_FRAME_CHECKSUM_LEN];
+        file.seek(SeekFrom::Start(len_before - pre_tail_len as u64))?;
+        file.read_exact(&mut actual_tail[..pre_tail_len])?;
+        if actual_tail[..pre_tail_len] != pending_v2.pre_tail[..pre_tail_len] {
+            let _ = unlink_pending_durably(&pending, wal_path);
+            return Ok(());
+        }
+        let already_complete = if wal_len == end {
+            let mut got = vec![0u8; group.len()];
+            file.seek(SeekFrom::Start(len_before))?;
+            file.read_exact(&mut got)?;
+            got == group
+        } else {
+            false
+        };
+        if !already_complete {
+            file.set_len(len_before)?;
+            file.seek(SeekFrom::Start(len_before))?;
+            file.write_all(group)?;
+            file.sync_data()?;
+        }
+        unlink_pending_durably(&pending, wal_path)?;
         return Ok(());
     }
-    let len_before = u64::from_le_bytes(raw[..8].try_into().expect("8 bytes"));
+
+    // Legacy V1 `.pending` format (`len_before[8] || group`).
+    let Some(len_bytes) = raw.get(..8).and_then(|s| s.try_into().ok()) else {
+        let _ = unlink_pending_durably(&pending, wal_path);
+        return Ok(());
+    };
+    let len_before = u64::from_le_bytes(len_bytes);
     let group = &raw[8..];
-    let wal_len = file.metadata()?.len();
-    if group.is_empty() || !pending_group_matches(file, wal_len, len_before, group)? {
-        let _ = fs::remove_file(&pending);
+    if group.is_empty()
+        || len_before < WAL_MAGIC.len() as u64
+        || !pending_group_matches_v1(file, wal_len, len_before, group)?
+    {
+        let _ = unlink_pending_durably(&pending, wal_path);
         return Ok(());
     }
     let end = len_before.saturating_add(group.len() as u64);
-    if wal_len < end {
+    let already_complete = if wal_len == end {
+        let mut got = vec![0u8; group.len()];
+        file.seek(SeekFrom::Start(len_before))?;
+        file.read_exact(&mut got)?;
+        got == group
+    } else {
+        false
+    };
+    if !already_complete {
         file.set_len(len_before)?;
         file.seek(SeekFrom::Start(len_before))?;
         file.write_all(group)?;
         file.sync_data()?;
     }
-    let _ = fs::remove_file(&pending);
-    let _ = xcr_durable_fs::sync_parent_dir(wal_path);
+    unlink_pending_durably(&pending, wal_path)?;
     Ok(())
 }
 
-/// `true` when every byte of the log past `len_before`, up to the group's length, is that
-/// group's prefix. A log shorter than `len_before` does not match.
-fn pending_group_matches(
+/// `true` when the bytes in `[len_before .. wal_len]` match a V1 pending group: either an exact
+/// prefix of `group`, or a valid prefix followed by zero-filled blocks from power loss (`13 H-04`).
+fn pending_group_matches_v1(
     file: &mut File,
     wal_len: u64,
     len_before: u64,
     group: &[u8],
 ) -> io::Result<bool> {
-    if wal_len < len_before {
+    let end = len_before.saturating_add(group.len() as u64);
+    if wal_len < len_before || wal_len > end {
         return Ok(false);
     }
-    let have = ((wal_len - len_before) as usize).min(group.len());
+    let have = (wal_len - len_before) as usize;
+    if have == 0 {
+        return Ok(true);
+    }
     file.seek(SeekFrom::Start(len_before))?;
     let mut got = vec![0u8; have];
     file.read_exact(&mut got)?;
-    Ok(got == group[..have])
+    if got == group[..have] {
+        return Ok(true);
+    }
+    let first_diff = got
+        .iter()
+        .zip(group[..have].iter())
+        .position(|(a, b)| a != b)
+        .unwrap_or(have);
+    Ok(got[first_diff..].iter().all(|&b| b == 0))
 }

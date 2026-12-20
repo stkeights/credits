@@ -39,19 +39,21 @@
 //! - `[CONSENSUS-FROZEN]`: Canonical envelope decoding, fee checking, and opcode dispatch delegate
 //!   to `xcr_state_transition::consensus_dispatch` + `xcr_state_transition::tx_driver`, and
 //!   indivisible WAL batch commits delegate to `xcr_state::wal_engine::WalEngine` (via
-//!   `crate::contracts::write_outcome` / `PersistentLedger::append_batch`).
+//!   `crate::contracts::commit_outcome_into_wal` / `PersistentLedger::append_batch`).
 
 use std::io;
 
 use xcr_consensus::ProtocolRules;
 use xcr_contracts::consensus_tx::{ConsensusTx, opcodes};
 use xcr_contracts::cross_shard::{CrossShardReceipt, CrossShardReceiptProof};
+use xcr_crypto::PublicKey;
 use xcr_p2p::NodeRpcResponse;
-use xcr_primitives::{ChainDomain, Hash32, ShardId};
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32, ShardId};
 use xcr_wal_store::PersistentLedger;
 
 pub use xcr_state_transition::consensus_dispatch::{
-    ACCESS_LIST_DISCOUNT_BPS, required_consensus_fee,
+    ACCESS_LIST_DISCOUNT_BPS, cross_shard_bridge_id, cross_shard_outbound_lock_digest,
+    required_consensus_fee,
 };
 
 /// Executes a canonical [`ConsensusTx`] on default shard `0` via
@@ -79,7 +81,9 @@ pub fn execute_consensus_tx_on_shard(
     rules: &ProtocolRules,
     now_unix: u64,
 ) -> io::Result<(NodeRpcResponse, bool)> {
-    if tx.opcode == opcodes::OP_ACCOUNT_REGISTRATION {
+    if tx.opcode == opcodes::OP_ACCOUNT_REGISTRATION
+        && *chain != xcr_consensus::NetworkProfile::Mainnet.chain_domain()
+    {
         let ctx = xcr_state_transition::Ctx::new(rules, now_unix);
         let outcome = xcr_state_transition::consensus_dispatch::execute_consensus_tx_on_shard(
             chain,
@@ -88,7 +92,7 @@ pub fn execute_consensus_tx_on_shard(
             ledger,
             &ctx,
         );
-        return crate::contracts::write_outcome(ledger, unsettled_fee_bits, outcome);
+        return crate::contracts::commit_outcome_into_wal(ledger, unsettled_fee_bits, outcome);
     }
     let (mut resp, mutated) =
         crate::conserving(ledger, unsettled_fee_bits, |ledger, unsettled_fee_bits| {
@@ -100,16 +104,60 @@ pub fn execute_consensus_tx_on_shard(
                 ledger,
                 &ctx,
             );
-            crate::contracts::write_outcome(ledger, unsettled_fee_bits, outcome)
+            crate::contracts::commit_outcome_into_wal(ledger, unsettled_fee_bits, outcome)
+        })?;
+    crate::refresh_receipt_state_root(&mut resp, mutated, ledger);
+    Ok((resp, mutated))
+}
+
+/// Locks outbound native XCR or token value from `sender` into the `(source_shard -> dest_shard)`
+/// bridge turnstile (`A3-HIGH-12`), enforcing exact bit-for-bit monetary conservation.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_cross_shard_outbound_lock(
+    chain: &ChainDomain,
+    source_shard: ShardId,
+    dest_shard: ShardId,
+    sequence: u64,
+    sender: Address,
+    sender_pubkey: &PublicKey,
+    recipient: Address,
+    asset_id: Hash32,
+    amount: Amount,
+    fee: Amount,
+    signature_bytes: &[u8],
+    ledger: &mut PersistentLedger,
+    unsettled_fee_bits: &mut i128,
+    rules: &ProtocolRules,
+    now_unix: u64,
+) -> io::Result<(NodeRpcResponse, bool)> {
+    let (mut resp, mutated) =
+        crate::conserving(ledger, unsettled_fee_bits, |ledger, unsettled_fee_bits| {
+            let ctx = xcr_state_transition::Ctx::new(rules, now_unix);
+            let outcome =
+                xcr_state_transition::consensus_dispatch::execute_cross_shard_outbound_lock(
+                    chain,
+                    source_shard,
+                    dest_shard,
+                    sequence,
+                    sender,
+                    sender_pubkey,
+                    recipient,
+                    asset_id,
+                    amount,
+                    fee,
+                    signature_bytes,
+                    ledger,
+                    &ctx,
+                );
+            crate::contracts::commit_outcome_into_wal(ledger, unsettled_fee_bits, outcome)
         })?;
     crate::refresh_receipt_state_root(&mut resp, mutated, ledger);
     Ok((resp, mutated))
 }
 
 /// Verifies and settles an inbound [`CrossShardReceipt`] on `expected_dest_shard` against the
-/// source shard's finalized outbound receipt Merkle root (`[E-07]`), atomically enforcing exact
-/// inbound conservation (`after == before + receipt.amount` for native XCR receipts, or
-/// `after == before` for token receipts).
+/// source shard's finalized outbound receipt Merkle root (`[E-07]`, `A3-HIGH-12`), atomically
+/// releasing locked bridge turnstile funds with strict zero-delta supply conservation.
 pub fn execute_cross_shard_receipt_claim(
     expected_dest_shard: ShardId,
     receipt: &CrossShardReceipt,
@@ -118,59 +166,18 @@ pub fn execute_cross_shard_receipt_claim(
     ledger: &mut PersistentLedger,
     unsettled_fee_bits: &mut i128,
 ) -> io::Result<(NodeRpcResponse, bool)> {
-    let fees_before = *unsettled_fee_bits;
-    let records_before = ledger.record_count();
-    let before = crate::conserved_bits(ledger, fees_before).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "conserved supply overflow/underflow before cross-shard receipt claim",
-        )
-    })?;
-    let mut staged_fees = fees_before;
-    let res = ledger.execute_atomic_operation(|staged| {
-        let outcome = xcr_state_transition::consensus_dispatch::execute_cross_shard_receipt_claim(
-            expected_dest_shard,
-            receipt,
-            proof,
-            expected_source_outbound_root,
-            staged,
-        );
-        let (resp, mutated) = crate::contracts::write_outcome(staged, &mut staged_fees, outcome)?;
-        let expected_delta = if mutated && receipt.asset_id == Hash32::ZERO {
-            receipt.amount.bits()
-        } else {
-            0
-        };
-        let expected_after = before.checked_add(expected_delta).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "cross-shard receipt inbound supply overflow",
-            )
+    let (mut resp, mutated) =
+        crate::conserving(ledger, unsettled_fee_bits, |staged, staged_fees| {
+            let outcome =
+                xcr_state_transition::consensus_dispatch::execute_cross_shard_receipt_claim(
+                    expected_dest_shard,
+                    receipt,
+                    proof,
+                    expected_source_outbound_root,
+                    staged,
+                );
+            crate::contracts::commit_outcome_into_wal(staged, staged_fees, outcome)
         })?;
-        let after = crate::conserved_bits(staged, staged_fees);
-        if after != Some(expected_after) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "cross-shard receipt conservation violated: before={before}, \
-                     expected_after={expected_after}, after={after:?}"
-                ),
-            ));
-        }
-        Ok((resp, mutated))
-    });
-    match res {
-        Ok((mut resp, mutated)) => {
-            *unsettled_fee_bits = staged_fees;
-            if ledger.record_count() > records_before {
-                ledger.flush_wal()?;
-            }
-            crate::refresh_receipt_state_root(&mut resp, mutated, ledger);
-            Ok((resp, mutated))
-        }
-        Err(e) => {
-            *unsettled_fee_bits = fees_before;
-            Err(e)
-        }
-    }
+    crate::refresh_receipt_state_root(&mut resp, mutated, ledger);
+    Ok((resp, mutated))
 }

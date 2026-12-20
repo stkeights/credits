@@ -76,11 +76,13 @@ fn temp(tag: &str) -> PathBuf {
     d
 }
 
-/// The names in `dir`, sorted.
+/// The data file names in `dir`, sorted (excluding advisory `.migrate.lock` lockfiles created
+/// by `xcr_secrets::key_file::replace_keeping_backup` to serialize concurrent migrations).
 fn names(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| !name.ends_with(".migrate.lock"))
         .collect();
     v.sort();
     v

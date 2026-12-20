@@ -77,12 +77,12 @@ fn seal_with_shares(
     time_unix: u64,
     shares: Vec<(ComputeShare, PublicKey, PublicKey)>,
 ) {
-    let epoch = node.active_epoch;
+    let epoch = node.consensus.active_epoch;
     let verified = verify_seal_shares(
-        &node.rules,
+        &node.config.rules,
         epoch,
-        &node.active_epoch_seed,
-        &node.last_seal_shares,
+        &node.consensus.active_epoch_seed,
+        &node.consensus.last_seal_shares,
         &shares,
     )
     .unwrap();
@@ -97,15 +97,15 @@ fn seal_with_shares(
         &verified,
         None,
     );
-    let seal_id = seal_header_id(&node.chain, &header);
+    let seal_id = seal_header_id(&node.config.chain, &header);
     let proof = if epoch == EpochId(0) {
         SealProof::Genesis(shares.clone())
     } else {
-        let r = *node.rules.rules_at(epoch);
-        let state_root = node.seal_chain.last_root();
+        let r = *node.config.rules.rules_at(epoch);
+        let state_root = node.durability.seal_chain.last_root();
         let reported_unix = r.median_seal_clock.then_some(time_unix);
         let vote_msg = seal_vote_signing_bytes(
-            &node.chain,
+            &node.config.chain,
             epoch,
             0,
             SealVoteKind::Precommit,
@@ -116,6 +116,7 @@ fn seal_with_shares(
         );
         let sig = node
             .identity
+            .identity
             .validator_keypair_mut()
             .sign(&vote_msg)
             .to_bytes();
@@ -124,7 +125,7 @@ fn seal_with_shares(
             round: 0,
             seal_id,
             precommits: vec![SealPrecommit {
-                validator: node.local_address,
+                validator: node.identity.local_address,
                 state_root,
                 signature: sig,
                 reported_unix,
@@ -179,28 +180,28 @@ fn work_per_credit_ema_updates_on_real_seals_persists_and_bounds_volatility() {
     )
     .unwrap();
 
-    assert_eq!(node.ledger.work_per_credit_micros_ema, 0);
+    assert_eq!(node.durability.ledger.work_per_credit_micros_ema, 0);
     let base_time = 1_800_000_000u64;
 
     // Seal Epoch 0 with a normal base-difficulty share (weight in [100, 250] for min_zero_bits=1).
-    let r0 = *node.rules.rules_at(EpochId(0));
+    let r0 = *node.config.rules.rules_at(EpochId(0));
     let sh0 = mine_share_in_weight_band(
         EpochId(0),
-        &node.active_epoch_seed,
-        node.local_address,
-        own_share_reward(&r0, &node.local_reward_pk),
-        node.rules.share_signal_bits_at(EpochId(0)),
+        &node.consensus.active_epoch_seed,
+        node.identity.local_address,
+        own_share_reward(&r0, &node.identity.local_reward_pk),
+        node.config.rules.share_signal_bits_at(EpochId(0)),
         r0.min_cpu_zero_bits,
         100,
         250,
         &r0.ponc_vm,
     );
-    let (val_pk, reward_pk) = (node.local_val_pk, node.local_reward_pk);
+    let (val_pk, reward_pk) = (node.identity.local_val_pk, node.identity.local_reward_pk);
     seal_with_shares(&mut node, base_time, vec![(sh0, val_pk, reward_pk)]);
 
-    let ema_0 = node.ledger.work_per_credit_micros_ema;
-    let work_0 = node.ledger.last_epoch_verified_work;
-    let dist_0 = node.ledger.last_epoch_distributed_bits;
+    let ema_0 = node.durability.ledger.work_per_credit_micros_ema;
+    let work_0 = node.durability.ledger.last_epoch_verified_work;
+    let dist_0 = node.durability.ledger.last_epoch_distributed_bits;
     assert!(
         ema_0 > 0,
         "EMA must be populated after sealing with records_work_rate=true"
@@ -209,8 +210,8 @@ fn work_per_credit_ema_updates_on_real_seals_persists_and_bounds_volatility() {
     assert!(dist_0 > 0, "distributed bits must be recorded");
 
     // Verify `state_merkle_root()` commits to the work-rate leaf (changing it mutates the root).
-    let root_with_work_rate = node.ledger.state_merkle_root();
-    let mut stripped = (*node.ledger).clone();
+    let root_with_work_rate = node.durability.ledger.state_merkle_root();
+    let mut stripped = (*node.durability.ledger).clone();
     stripped.work_per_credit_micros_ema = 0;
     stripped.last_epoch_verified_work = 0;
     stripped.last_epoch_distributed_bits = 0;
@@ -233,7 +234,7 @@ fn work_per_credit_ema_updates_on_real_seals_persists_and_bounds_volatility() {
     );
 
     // Verify persistence across `contract_snapshot_records()`, `compact_checkpoint()`, and WAL reopen.
-    let snap_recs = node.ledger.contract_snapshot_records(None);
+    let snap_recs = node.durability.ledger.contract_snapshot_records(None);
     assert!(snap_recs.iter().any(|rec| matches!(
         rec,
         WalRecord::SetWorkRate {
@@ -244,14 +245,20 @@ fn work_per_credit_ema_updates_on_real_seals_persists_and_bounds_volatility() {
             && *last_verified_work == work_0
             && *last_distributed_bits == dist_0
     )));
-    node.ledger.compact_checkpoint().unwrap();
-    let wal_path = dir.join("credit.wal");
-    let reopened = PersistentLedger::open(&wal_path).unwrap();
+    node.durability.ledger.compact_checkpoint().unwrap();
+    // Copy compacted WAL to an isolated reopen dir because `node` holds the exclusive
+    // `credit.wal.lock` writer lock while continuing to run below.
+    let reopen_dir = dir.join("reopen_check");
+    fs::create_dir_all(&reopen_dir).unwrap();
+    let wal_copy = reopen_dir.join("credit.wal");
+    fs::copy(dir.join("credit.wal"), &wal_copy).unwrap();
+    let reopened = PersistentLedger::open(&wal_copy).unwrap();
     assert_eq!(reopened.work_per_credit_micros_ema, ema_0);
     assert_eq!(reopened.last_epoch_verified_work, work_0);
     assert_eq!(reopened.last_epoch_distributed_bits, dist_0);
     assert_eq!(reopened.state_merkle_root(), root_with_work_rate);
     drop(reopened);
+    let _ = fs::remove_dir_all(&reopen_dir);
 
     // CLAIM-SAFE-24: Inject a huge work spike (>=50,000 weight, >250x normal) followed by a
     // sudden collapse back to base weight ([100, 250]) across consecutive seals, asserting
@@ -266,14 +273,14 @@ fn work_per_credit_ema_updates_on_real_seals_persists_and_bounds_volatility() {
     .into_iter()
     .enumerate()
     {
-        let ep = node.active_epoch;
-        let r = *node.rules.rules_at(ep);
+        let ep = node.consensus.active_epoch;
+        let r = *node.config.rules.rules_at(ep);
         let sh = mine_share_in_weight_band(
             ep,
-            &node.active_epoch_seed,
-            node.local_address,
-            own_share_reward(&r, &node.local_reward_pk),
-            node.rules.share_signal_bits_at(ep),
+            &node.consensus.active_epoch_seed,
+            node.identity.local_address,
+            own_share_reward(&r, &node.identity.local_reward_pk),
+            node.config.rules.share_signal_bits_at(ep),
             r.min_cpu_zero_bits,
             min_w,
             max_w,
@@ -284,7 +291,7 @@ fn work_per_credit_ema_updates_on_real_seals_persists_and_bounds_volatility() {
             base_time + (idx as u64 + 1) * 60,
             vec![(sh, val_pk, reward_pk)],
         );
-        let next_ema = node.ledger.work_per_credit_micros_ema;
+        let next_ema = node.durability.ledger.work_per_credit_micros_ema;
         let max_step = (prev_ema / 100).max(1);
         let diff = next_ema.abs_diff(prev_ema);
         assert!(
@@ -295,10 +302,10 @@ fn work_per_credit_ema_updates_on_real_seals_persists_and_bounds_volatility() {
         assert_eq!(
             rpc_round_trip(&mut node, &NodeRpcRequest::GetWorkCreditRate),
             NodeRpcResponse::WorkCreditRate {
-                epoch: node.active_epoch,
+                epoch: node.consensus.active_epoch,
                 work_per_credit_micros_ema: next_ema,
-                last_verified_work: node.ledger.last_epoch_verified_work,
-                last_distributed_bits: node.ledger.last_epoch_distributed_bits,
+                last_verified_work: node.durability.ledger.last_epoch_verified_work,
+                last_distributed_bits: node.durability.ledger.last_epoch_distributed_bits,
             }
         );
         prev_ema = next_ema;

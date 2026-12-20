@@ -88,20 +88,29 @@ pub(super) fn load_btc_unlock_unix(data_dir: &Path) -> Option<u64> {
 impl NodeState {
     /// Returns `true` iff this standby node is eligible to transitively unlock Epoch 0 from a
     /// peer's certified `epoch > 0` `SealChain` without downloading 2026 Bitcoin headers
-    /// (`[CRIT-5]`: Year 1–1000 & firewalled/offline boot).
+    /// (`[CRIT-5]`: Year 1–1000 & firewalled/offline boot, `C-C05`).
     ///
-    /// Strictly refuses pre-launch unlock (`now_unix < MAINNET_GENESIS_UNIX`) unless either a
-    /// post-launch `MAINNET_GENESIS_SEAL_ID` is compiled in or `LocalDevnet` rehearsal is active.
+    /// Security invariant (`C-C05`): NEVER unlock unpinned Mainnet standby solely because the
+    /// local clock reached `MAINNET_GENESIS_UNIX` — an unpinned node without a cryptographically
+    /// verified `BitcoinGenesisChainProof` would blindly follow an attacker's forged `epoch > 0`
+    /// genesis chain! Require EITHER an explicit pinned `mainnet_genesis_seal_id` (from
+    /// `self.config.operational_pins`), OR a cryptographically verified `genesis_proof` once
+    /// `now_unix >= MAINNET_GENESIS_UNIX`, OR explicit `LocalDevnet` rehearsal.
     pub(in crate::mesh_node) fn can_transitively_unlock_at(&self, now_unix: u64) -> bool {
-        if !self.standby_locked || self.active_epoch != EpochId(0) {
+        if !self.consensus.standby_locked || self.consensus.active_epoch != EpochId(0) {
             return false;
         }
-        if devnet_genesis_standby_rehearsal(self.cfg.network) {
+        if devnet_genesis_standby_rehearsal(self.config.cfg.network) {
             return true;
         }
-        self.cfg.network == NetworkProfile::Mainnet
-            && (now_unix >= MAINNET_GENESIS_UNIX
-                || xcr_epoch_kernel::seal_chain::MAINNET_GENESIS_SEAL_ID.is_some())
+        if self.config.cfg.network != NetworkProfile::Mainnet || now_unix < MAINNET_GENESIS_UNIX {
+            return false;
+        }
+        self.config
+            .operational_pins
+            .expected_genesis_seal_id(NetworkProfile::Mainnet)
+            .is_some()
+            || self.consensus.genesis_proof.is_some()
     }
 
     pub(in crate::mesh_node) fn can_transitively_unlock_now(&self) -> bool {
@@ -110,34 +119,48 @@ impl NodeState {
 
     /// Starts `Epoch 0` from a verified genesis beacon and keeps the proof behind it.
     pub(super) fn unlock_epoch0(&mut self, b: &VerifiableGenesisBeacon, unlock: GenesisUnlock) {
-        self.active_epoch = EpochId(0);
-        self.active_epoch_seed = b.derive_epoch0_seed();
-        self.epoch0_seed = self.active_epoch_seed;
-        self.share_dag = new_share_dag(&self.rules, self.active_epoch, self.active_epoch_seed);
-        self.share_meta.clear();
-        self.has_mined_current_epoch = false;
-        self.epoch_started_at = Instant::now();
-        self.standby_locked = false;
-        self.btc_poll_stop.store(true, Ordering::Relaxed);
+        self.consensus.active_epoch = EpochId(0);
+        self.consensus.active_epoch_seed = b.derive_epoch0_seed();
+        self.consensus.epoch0_seed = self.consensus.active_epoch_seed;
+        self.consensus.share_dag = new_share_dag(
+            &self.config.rules,
+            self.consensus.active_epoch,
+            self.consensus.active_epoch_seed,
+        );
+        self.consensus.share_meta.clear();
+        self.consensus.has_mined_current_epoch = false;
+        self.consensus.epoch_started_at = Instant::now();
+        self.consensus.standby_locked = false;
+        self.consensus.btc_poll_stop.store(true, Ordering::Relaxed);
         let unlock_unix = extract_btc_unlock_unix(b, &unlock.proof);
-        self.btc_genesis_unlock_unix = Some(unlock_unix);
-        // [CRIT-5] / [LB-2]: Persist genesis files atomically via `replace_file_durably` so power
-        // loss mid-write can never leave a truncated `genesis_headers.bin`.
+        self.consensus.btc_genesis_unlock_unix = Some(unlock_unix);
+        // [CRIT-5] / [LB-2] / [11 HIGH-09]: Persist genesis files atomically via
+        // `replace_file_durably` so power loss mid-write can never leave a truncated
+        // `genesis_headers.bin`, and surface any durability failure cleanly.
         let beacon_note = format!("{}\n{}\n", b.external_randomness_hex, b.public_headline);
-        let _ = xcr_durable_fs::replace_file_durably(&self.beacon_file, beacon_note.as_bytes());
-        let _ = xcr_durable_fs::replace_file_durably(
-            &self.genesis_headers_file,
+        if let Err(err) = xcr_durable_fs::replace_file_durably(
+            &self.consensus.beacon_file,
+            beacon_note.as_bytes(),
+        ) {
+            eprintln!("[GENESIS] failed to persist beacon file: {err}");
+        }
+        if let Err(err) = xcr_durable_fs::replace_file_durably(
+            &self.consensus.genesis_headers_file,
             &unlock.proof.to_bytes(),
-        );
-        let _ = xcr_durable_fs::replace_file_durably(
-            &self.cfg.data_dir.join(GENESIS_UNLOCK_UNIX_FILE),
+        ) {
+            eprintln!("[GENESIS] failed to persist genesis_headers.bin: {err}");
+        }
+        if let Err(err) = xcr_durable_fs::replace_file_durably(
+            &self.config.cfg.data_dir.join(GENESIS_UNLOCK_UNIX_FILE),
             format!("{unlock_unix}\n").as_bytes(),
-        );
+        ) {
+            eprintln!("[GENESIS] failed to persist {GENESIS_UNLOCK_UNIX_FILE}: {err}");
+        }
         println!(
             "[GENESIS] Mainnet Epoch 0 unlocked: {} (seed {})",
-            b.public_headline, self.active_epoch_seed
+            b.public_headline, self.consensus.active_epoch_seed
         );
-        self.genesis_proof = Some(unlock);
+        self.consensus.genesis_proof = Some(unlock);
     }
 
     /// Hands this node a genesis proof, from a peer (`heard_from`), the operator or the node's
@@ -149,10 +172,10 @@ impl NodeState {
         proof: &BitcoinGenesisChainProof,
         heard_from: Option<SocketAddr>,
     ) -> Result<GenesisProofVerdict, &'static str> {
-        let rehearse = devnet_genesis_standby_rehearsal(self.cfg.network);
+        let rehearse = devnet_genesis_standby_rehearsal(self.config.cfg.network);
         let verdict = judge_genesis_proof(
-            self.standby_locked,
-            self.genesis_proof.as_ref(),
+            self.consensus.standby_locked,
+            self.consensus.genesis_proof.as_ref(),
             proof,
             |p| {
                 if rehearse {
@@ -161,16 +184,18 @@ impl NodeState {
                         p,
                     )
                 } else {
-                    VerifiableGenesisBeacon::from_mainnet_bitcoin_chain(current_unix_secs(), p)
+                    self.config
+                        .operational_pins
+                        .verify_mainnet_bitcoin_chain(current_unix_secs(), p)
                 }
             },
         )?;
         if let GenesisProofVerdict::Unlock { beacon, unlock, .. } = &verdict {
             self.unlock_epoch0(beacon, unlock.clone());
             broadcast_reliable(
-                &mut self.endpoint,
-                &mut self.sessions,
-                &mut self.gossip_outbox,
+                &mut self.peers.endpoint,
+                &mut self.peers.sessions,
+                &mut self.peers.gossip_outbox,
                 heard_from,
                 &P2pMessage::AnnounceGenesisProof {
                     headers: unlock.proof.headers.clone(),
@@ -189,7 +214,7 @@ impl NodeState {
             unreachable!("dispatched by message type")
         };
         // Once out of standby there is nothing a proof could change, so it is not even checked.
-        if self.standby_locked {
+        if self.consensus.standby_locked {
             let _ = self.apply_genesis_proof(&BitcoinGenesisChainProof { headers }, Some(src));
         }
         Ok(Flow::Continue)
@@ -198,51 +223,66 @@ impl NodeState {
     /// A peer in standby asks for the genesis proof: send it, at most once per
     /// [`GENESIS_PROOF_SERVE_INTERVAL`] to the same peer.
     pub(super) fn on_request_genesis_proof(&mut self, src: SocketAddr) {
-        let Some(unlock) = &self.genesis_proof else {
+        let Some(unlock) = &self.consensus.genesis_proof else {
             return;
         };
         let now = Instant::now();
-        if !self.p2p_request_budget.allow_request(src, now) {
+        if !self.peers.p2p_request_budget.allow_request(src, now) {
             return;
         }
-        self.genesis_proof_served
+        self.peers
+            .genesis_proof_served
             .retain(|_, at| now.saturating_duration_since(*at) < GENESIS_PROOF_SERVE_INTERVAL);
-        if self.genesis_proof_served.contains_key(&src) {
+        if self.peers.genesis_proof_served.contains_key(&src) {
             return;
         }
         let reply = P2pMessage::AnnounceGenesisProof {
             headers: unlock.proof.headers.clone(),
         };
-        if !self
-            .p2p_request_budget
-            .allow_response_bytes(src, reply.encoded_size_hint(), false, now)
-        {
+        if !self.peers.p2p_request_budget.allow_response_bytes(
+            src,
+            reply.encoded_size_hint(),
+            false,
+            now,
+        ) {
             return;
         }
-        if self.genesis_proof_served.len() >= MAX_ESTABLISHED_SESSIONS
+        if self.peers.genesis_proof_served.len() >= MAX_ESTABLISHED_SESSIONS
             && let Some(oldest) = self
+                .peers
                 .genesis_proof_served
                 .iter()
                 .min_by_key(|(_, at)| **at)
                 .map(|(&k, _)| k)
         {
-            self.genesis_proof_served.remove(&oldest);
+            self.peers.genesis_proof_served.remove(&oldest);
         }
-        self.genesis_proof_served.insert(src, now);
-        let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, src, &reply);
+        self.peers.genesis_proof_served.insert(src, now);
+        let _ = send_encrypted(
+            &mut self.peers.endpoint,
+            &mut self.peers.sessions,
+            src,
+            &reply,
+        );
     }
 
-    /// While in standby after the genesis time, asks one peer at a time, in turn, for the
-    /// genesis proof. The proof is some tens of kilobytes, so unlocked nodes send it when asked
-    /// and once when they unlock, not on a timer.
+    /// While in standby after the genesis time (with 5-minute clock slack or devnet standby
+    /// rehearsal, `11 HIGH-09`), asks one peer at a time, in turn, for the genesis proof. The
+    /// proof is some tens of kilobytes, so unlocked nodes send it when asked and once when they
+    /// unlock, not on a timer.
     pub(super) fn ask_for_genesis_proof(&mut self) {
-        if !self.standby_locked
-            || current_unix_secs() < MAINNET_GENESIS_UNIX
-            || self.genesis_proof_asked.0.elapsed() < GENESIS_PROOF_ASK_INTERVAL
+        const GENESIS_ASK_CLOCK_SLACK_SECS: u64 = 300;
+        let rehearse = devnet_genesis_standby_rehearsal(self.config.cfg.network);
+        if !self.consensus.standby_locked
+            || (!rehearse
+                && current_unix_secs().saturating_add(GENESIS_ASK_CLOCK_SLACK_SECS)
+                    < MAINNET_GENESIS_UNIX)
+            || self.peers.genesis_proof_asked.0.elapsed() < GENESIS_PROOF_ASK_INTERVAL
         {
             return;
         }
         let peers: Vec<SocketAddr> = self
+            .peers
             .sessions
             .iter()
             .filter(|(_, peer)| peer.hello.is_some())
@@ -251,11 +291,11 @@ impl NodeState {
         if peers.is_empty() {
             return;
         }
-        let turn = self.genesis_proof_asked.1;
-        self.genesis_proof_asked = (Instant::now(), turn.wrapping_add(1));
+        let turn = self.peers.genesis_proof_asked.1;
+        self.peers.genesis_proof_asked = (Instant::now(), turn.wrapping_add(1));
         let _ = send_encrypted(
-            &mut self.endpoint,
-            &mut self.sessions,
+            &mut self.peers.endpoint,
+            &mut self.peers.sessions,
             peers[turn % peers.len()],
             &P2pMessage::RequestGenesisProof,
         );
@@ -270,11 +310,11 @@ impl NodeState {
         let NodeRpcRequest::UnlockGenesisWithHeaders { headers } = req else {
             unreachable!("dispatched by message type")
         };
-        if !self.endpoint.admin_received_on_loopback(src) || !admin_verified {
+        if !self.admin_received_on_loopback(src) || !admin_verified {
             let _ = self.send_rpc_reply_budgeted(
                 src,
-                &NodeRpcResponse::Error(
-                    "UnlockGenesisWithHeaders requires loopback and valid admin.cookie".to_owned(),
+                &NodeRpcResponse::error_clamped(
+                    "UnlockGenesisWithHeaders requires loopback and valid admin.cookie",
                 ),
             );
             return Ok(Flow::Continue);
@@ -303,8 +343,8 @@ impl NodeState {
             };
         let resp = NodeRpcResponse::GenesisUnlocked {
             unlocked,
-            active_epoch: self.active_epoch,
-            epoch0_seed: self.active_epoch_seed,
+            active_epoch: self.consensus.active_epoch,
+            epoch0_seed: self.consensus.active_epoch_seed,
             message,
         };
         let _ = self.send_rpc_reply_budgeted(src, &resp);

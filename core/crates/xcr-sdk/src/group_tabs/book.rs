@@ -251,20 +251,27 @@ impl GroupTabBook {
 
     /// Seals the book with a key from the wallet's `seed`. `entropy` is fresh randomness.
     pub fn seal(&self, seed: &[u8; 32], entropy: [u8; 32]) -> Vec<u8> {
-        crate::payment_receipts::seal_for_wallet(seed, BOOK_PURPOSE, &self.encode(), entropy)
+        let mut plain = self.encode();
+        let out = crate::payment_receipts::seal_for_wallet(seed, BOOK_PURPOSE, &plain, entropy);
+        xcr_secrets::wipe_vec(&mut plain);
+        out
     }
 
     /// Opens a sealed book. Refused if it was changed or `seed` is another wallet's.
     pub fn open(sealed: &[u8], seed: &[u8; 32]) -> Result<Self, TabError> {
-        let plain = crate::payment_receipts::open_for_wallet(seed, BOOK_PURPOSE, sealed)
+        let mut plain = crate::payment_receipts::open_for_wallet(seed, BOOK_PURPOSE, sealed)
             .ok_or(TabError::BadBook)?;
-        Self::decode(&plain)
+        let res = Self::decode(&plain);
+        xcr_secrets::wipe_vec(&mut plain);
+        res
     }
 
-    /// Reads the book at `path`: empty if there is no file yet, an error if the file is there
-    /// but can't be opened (so a damaged book is never silently replaced by an empty one).
+    /// Reads the book at `path` via bounded owner-only I/O: empty if there is no file yet, an
+    /// error if the file is there but can't be opened (so a damaged book is never silently
+    /// replaced by an empty one).
     pub fn load(path: &Path, seed: &[u8; 32]) -> io::Result<Self> {
-        match fs::read(path) {
+        const MAX_GROUP_TAB_BOOK_BYTES: usize = 16 * 1024 * 1024;
+        match xcr_secrets::owner_only::read_owner_only_file_capped(path, MAX_GROUP_TAB_BOOK_BYTES) {
             Ok(raw) => Self::open(&raw, seed)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string())),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),

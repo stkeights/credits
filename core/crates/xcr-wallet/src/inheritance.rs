@@ -45,25 +45,24 @@ use crate::payments::PaymentsCtx;
 use crate::pq_wallet::{
     cli_pool_legacy_sweep, export_legacy_sweep_key_with_seed, pool_spending_key,
 };
-use crate::wallet_file::{WalletFile, load_wallet_seed_zeroizing};
-use crate::{cli_resolve_account_address, cli_sidecar_path, resolve_recipient_destination};
-use xcr_crypto::{PublicKey, SignatureScheme, StealthMetaAddress, os_random_16, os_random_32};
+use crate::wallet_file::WalletFile;
+use crate::{cli_sidecar_path, resolve_recipient_destination};
+use xcr_crypto::{StealthMetaAddress, os_random_16, os_random_32};
 use xcr_p2p::{
     FinalizedLegacyEntryWire, LegacyCancelClaimWire, LegacyOwnerStatusWire, LegacySetPolicyWire,
-    LegacyStatusQueryWire, MAX_FINALIZED_LEGACY_PAGE, MAX_VAULT_OR_LEGACY_SIG_BYTES,
-    NodeRpcRequest, NodeRpcResponse, ProofOfLifeWire,
+    LegacyStatusQueryWire, MAX_FINALIZED_LEGACY_PAGE, NodeRpcRequest, NodeRpcResponse,
+    ProofOfLifeWire,
 };
 use xcr_primitives::{
-    Address, Amount, EpochId, Hash32, LEGACY_BPS_TOTAL, LEGACY_POLICY_VERSION_V1,
-    LegacySplitPolicy, MAX_LEGACY_RECIPIENTS, MIN_BASE_FEE_BITS,
+    Address, Amount, EpochId, LEGACY_BPS_TOTAL, LEGACY_POLICY_VERSION_V1, LegacySplitPolicy,
+    MAX_LEGACY_RECIPIENTS, MIN_BASE_FEE_BITS,
 };
 use xcr_sdk::{
     EncryptedActivityLog, HEARTBEAT_FUTURE_SLACK_EPOCHS, HEARTBEAT_PAST_WINDOW_EPOCHS,
-    MAX_LEGACY_NOTE_TEXT_BYTES, MAX_PRESIGNED_HEARTBEAT_BATCH, PreSignedHeartbeat,
-    build_direct_legacy_allocation, build_presigned_heartbeat_batch,
-    build_stealth_legacy_allocation, heartbeat_ping_digest, heir_escrow_claim_id, hex_decode,
-    legacy_cancel_claim_digest, legacy_set_policy_digest, legacy_status_query_digest,
-    scan_finalized_legacy_allocation, sign_held_payment_claim, sign_legacy_owner,
+    MAX_LEGACY_NOTE_TEXT_BYTES, PreSignedHeartbeat, build_direct_legacy_allocation,
+    build_presigned_heartbeat_batch, build_stealth_legacy_allocation, heartbeat_ping_digest,
+    heir_escrow_claim_id, hex_decode, legacy_cancel_claim_digest, legacy_set_policy_digest,
+    legacy_status_query_digest, scan_finalized_legacy_allocation, sign_legacy_owner,
 };
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(8);
@@ -210,7 +209,7 @@ pub fn build_legacy_policy_from_specs(
     if specs.is_empty() || specs.len() > MAX_LEGACY_RECIPIENTS {
         return Err(bad_input("invalid Legacy Split recipient count"));
     }
-    let owner = xcr_sdk::account_keypair(seed).address();
+    let (owner, _, _) = crate::key_change::active_account_for_wallet(wallet_path_opt, seed);
     let pool_owner_commitment = pool_spending_key(seed).legacy_pool_commitment();
     let mut allocations = Vec::with_capacity(specs.len());
     for spec in specs {
@@ -242,7 +241,16 @@ pub fn build_legacy_policy_from_specs(
                     "recipient `{trimmed}` is a public Pocket address, not a stealth address (`address/private:...` or `@handle`): use their stealth address to attach an encrypted personal message"
                 )));
             }
-            let addr = cli_resolve_account_address(trimmed, node)?;
+            let addr = match wallet_path_opt {
+                Some(wp) => crate::transfers::cli_resolve_account_address_for_wallet(
+                    Some(wp),
+                    trimmed,
+                    node,
+                )?,
+                None => crate::transfers::cli_resolve_account_address_for_seed(
+                    seed, None, trimmed, node,
+                )?,
+            };
             let alloc = build_direct_legacy_allocation(addr, spec.share_bps)
                 .ok_or_else(|| bad_input("invalid direct allocation share_bps"))?;
             allocations.push(alloc);
@@ -267,8 +275,7 @@ pub fn set_legacy_policy_with_seed(
     fee: Amount,
     node: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let mut kp = xcr_sdk::account_keypair(seed);
-    let owner = kp.address();
+    let (owner, mut kp, _) = crate::key_change::resolve_active_account_for_seed(seed);
     let clear = policy.is_none();
     let salt = os_random_16();
     let tx_id = legacy_set_policy_digest(
@@ -315,8 +322,7 @@ pub fn fetch_legacy_owner_status_with_seed(
     seed: &[u8; 32],
     node: SocketAddr,
 ) -> io::Result<LegacyOwnerStatusWire> {
-    let mut kp = xcr_sdk::account_keypair(seed);
-    let owner = kp.address();
+    let (owner, mut kp, _) = crate::key_change::resolve_active_account_for_seed(seed);
     let epoch = node_epoch(node)?;
     let digest = legacy_status_query_digest(&crate::cli_chain(), &owner, epoch);
     let sig = sign_legacy_owner(&mut kp, &digest);
@@ -550,8 +556,7 @@ fn stream_finalized_legacies_since_on_channel(
 /// Sends a zero-fee signed `ProofOfLife` resetting `last_active_epoch` (and cancelling any
 /// pending claim).
 pub fn heartbeat_ping_with_seed(seed: &[u8; 32], node: SocketAddr) -> io::Result<NodeRpcResponse> {
-    let mut kp = xcr_sdk::account_keypair(seed);
-    let owner = kp.address();
+    let (owner, mut kp, _) = crate::key_change::resolve_active_account_for_seed(seed);
     let epoch = node_epoch(node)?;
     let salt = os_random_16();
     let tx_id = heartbeat_ping_digest(&crate::cli_chain(), &owner, epoch, &salt);
@@ -577,8 +582,7 @@ pub fn cancel_legacy_claim_with_seed(
     guardian_ctx: Option<&PaymentsCtx<'_>>,
     node: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let mut kp = xcr_sdk::account_keypair(seed);
-    let owner = kp.address();
+    let (owner, mut kp, _) = crate::key_change::resolve_active_account_for_seed(seed);
     let epoch = node_epoch(node)?;
     let salt = os_random_16();
     let is_guardian_wots = guardian_ctx.is_some();
@@ -627,8 +631,8 @@ fn scan_and_claim_finalized_entries(
     node: SocketAddr,
     found: &mut Vec<DiscoveredFinalizedLegacy>,
 ) {
-    let account_kp = xcr_sdk::account_keypair(seed);
-    let account_addr = account_kp.address();
+    let (account_addr, mut account_kp, _) =
+        crate::key_change::active_account_for_wallet(wallet_path_opt, seed);
     let stealth_kp = xcr_sdk::stealth_keypair(seed);
 
     for entry in entries {
@@ -641,8 +645,15 @@ fn scan_and_claim_finalized_entries(
                         break;
                     }
                     let claim_id = heir_escrow_claim_id(&entry.deceased_owner, idx, wave);
-                    let (actor, actor_pubkey, _, signature_bytes) =
-                        sign_held_payment_claim(&crate::cli_chain(), seed, &claim_id);
+                    let claim_digest = xcr_sdk::held_payment_claim_digest(
+                        &crate::cli_chain(),
+                        &claim_id,
+                        &account_addr,
+                    );
+                    let actor = account_addr;
+                    let actor_pubkey = account_kp.public_key();
+                    let signature_bytes =
+                        xcr_sdk::sign_self_contained(&mut account_kp, claim_digest.as_bytes());
                     let Ok(NodeRpcResponse::ContractReceipt {
                         accepted: true,
                         amount,
@@ -680,7 +691,7 @@ fn scan_and_claim_finalized_entries(
                 let mut claimed_amount = Amount::ZERO;
                 let mut claimed = false;
                 if claim_now {
-                    let claim_sig = stealth_kp
+                    let claim_bytes = stealth_kp
                         .sign_claim(
                             &crate::cli_chain(),
                             &one_time_address,
@@ -688,19 +699,19 @@ fn scan_and_claim_finalized_entries(
                             &stealth_tweak,
                         )
                         .to_bytes();
+                    // `C-11`: Submit unlinkable `ClaimStealthUtxoV3` (tag 242) without leaking
+                    // static `spend_pub` or raw `stealth_tweak` on chain.
                     if let Ok(NodeRpcResponse::StealthClaimReceipt {
                         accepted: true,
                         claimed_amount: amt,
                         ..
                     }) = rpc_call(
                         node,
-                        &NodeRpcRequest::ClaimStealthUtxo {
+                        &NodeRpcRequest::ClaimStealthUtxoV3 {
                             one_time_address,
                             claimant_account: account_addr,
                             claimant_pubkey: account_kp.public_key(),
-                            spend_pub: stealth_kp.meta_address().spend_pub,
-                            stealth_tweak,
-                            claim_signature: claim_sig,
+                            claim_bytes,
                         },
                         RPC_TIMEOUT,
                     ) {
@@ -818,33 +829,32 @@ pub fn sweep_legacy_pool(
 // 3. Portable Watch-Only Pre-Signed `HeartbeatPing` Schedule (`IFR-14`)
 // ============================================================================
 
-/// Magic header (`XCRHBS01`) for portable watch-only pre-signed `ProofOfLife` schedules (`IFR-14`).
-/// Schedule files hold ONLY public [`PreSignedHeartbeat`] envelopes and zero secret key material.
-pub const PRESIGNED_HEARTBEAT_SCHEDULE_MAGIC: [u8; 8] = *b"XCRHBS01";
+/// Magic header (`XCRHBS01`) for portable watch-only pre-signed `ProofOfLife` schedules (`IFR-14`),
+/// delegated to `xcr-protocol`'s canonical [`xcr_crypto::custody_codecs::PRESIGNED_HEARTBEAT_SCHEDULE_MAGIC`]
+/// (`BI-H05`).
+pub const PRESIGNED_HEARTBEAT_SCHEDULE_MAGIC: [u8; 8] =
+    xcr_crypto::custody_codecs::PRESIGNED_HEARTBEAT_SCHEDULE_MAGIC;
 
 /// Serializes a slice of public [`PreSignedHeartbeat`] envelopes into a portable binary schedule
-/// prefixed with [`PRESIGNED_HEARTBEAT_SCHEDULE_MAGIC`] (`XCRHBS01`, zero secret key material).
+/// prefixed with [`PRESIGNED_HEARTBEAT_SCHEDULE_MAGIC`] (`XCRHBS01`) via `xcr-protocol`'s
+/// canonical codec (`BI-H05`).
 pub fn encode_presigned_heartbeat_schedule(batch: &[PreSignedHeartbeat]) -> Vec<u8> {
-    const FIXED_RECORD_HEAD: usize = 32 + 1 + 32 + 8 + 16 + 32 + 4;
-    let total_sig_bytes: usize = batch.iter().map(|h| h.sig.len()).sum();
-    let mut out = Vec::with_capacity(8 + 4 + batch.len() * FIXED_RECORD_HEAD + total_sig_bytes);
-    out.extend_from_slice(&PRESIGNED_HEARTBEAT_SCHEDULE_MAGIC);
-    out.extend_from_slice(&(batch.len() as u32).to_le_bytes());
-    for item in batch {
-        out.extend_from_slice(item.owner.as_bytes());
-        out.push(item.owner_pubkey.scheme as u8);
-        out.extend_from_slice(item.owner_pubkey.merkle_root.as_bytes());
-        out.extend_from_slice(&item.target_epoch.0.to_le_bytes());
-        out.extend_from_slice(&item.salt);
-        out.extend_from_slice(item.tx_id.as_bytes());
-        out.extend_from_slice(&(item.sig.len() as u32).to_le_bytes());
-        out.extend_from_slice(&item.sig);
-    }
-    out
+    let records: Vec<xcr_crypto::custody_codecs::PresignedHeartbeatRecord> = batch
+        .iter()
+        .map(|h| xcr_crypto::custody_codecs::PresignedHeartbeatRecord {
+            owner: h.owner,
+            owner_pubkey: h.owner_pubkey,
+            target_epoch: h.target_epoch,
+            salt: h.salt,
+            tx_id: h.tx_id,
+            sig: h.sig.clone(),
+        })
+        .collect();
+    xcr_crypto::custody_codecs::encode_presigned_heartbeat_schedule(&records)
 }
 
 /// Decodes a portable watch-only [`PreSignedHeartbeat`] schedule (`XCRHBS01` binary or ASCII hex
-/// encoding of it), enforcing [`MAX_PRESIGNED_HEARTBEAT_BATCH`] and signature size bounds.
+/// encoding of it) via `xcr-protocol`'s canonical codec (`BI-H05`).
 pub fn decode_presigned_heartbeat_schedule(bytes: &[u8]) -> io::Result<Vec<PreSignedHeartbeat>> {
     let hex_buf;
     let raw: &[u8] = if bytes.starts_with(&PRESIGNED_HEARTBEAT_SCHEDULE_MAGIC) {
@@ -860,91 +870,24 @@ pub fn decode_presigned_heartbeat_schedule(bytes: &[u8]) -> io::Result<Vec<PreSi
         bytes
     };
 
-    if raw.len() < 12 || raw[..8] != PRESIGNED_HEARTBEAT_SCHEDULE_MAGIC {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid pre-signed heartbeat schedule header (expected XCRHBS01)",
-        ));
-    }
-    let count = u32::from_le_bytes(raw[8..12].try_into().expect("4-byte count")) as usize;
-    if count > MAX_PRESIGNED_HEARTBEAT_BATCH {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "pre-signed heartbeat schedule count ({count}) exceeds maximum ({MAX_PRESIGNED_HEARTBEAT_BATCH})"
-            ),
-        ));
-    }
-
-    const MIN_RECORD_BYTES: usize = 32 + 1 + 32 + 8 + 16 + 32 + 4 + 1;
-    let rem_total = raw.len() - 12;
-    if count > rem_total / MIN_RECORD_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "truncated pre-signed heartbeat schedule",
-        ));
-    }
-
-    let mut pos = 12usize;
-    let mut batch = Vec::with_capacity(count);
-    for _ in 0..count {
-        let Some(head) = raw.get(pos..pos.saturating_add(125)) else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "truncated pre-signed heartbeat entry header",
-            ));
-        };
-        pos += 125;
-
-        let owner = Address::from_bytes(head[0..32].try_into().expect("32-byte owner"));
-        let scheme = SignatureScheme::from_u8(head[32]).ok_or_else(|| {
+    let records =
+        xcr_crypto::custody_codecs::decode_presigned_heartbeat_schedule(raw).map_err(|e| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                "invalid signature scheme in pre-signed heartbeat schedule",
+                format!("invalid or corrupt XCRHBS01 pre-signed heartbeat schedule: {e}"),
             )
         })?;
-        let merkle_root = Hash32::from_bytes(head[33..65].try_into().expect("32-byte merkle_root"));
-        let owner_pubkey = PublicKey {
-            scheme,
-            merkle_root,
-        };
-        let target_epoch = EpochId(u64::from_le_bytes(
-            head[65..73].try_into().expect("8-byte epoch"),
-        ));
-        let salt: [u8; 16] = head[73..89].try_into().expect("16-byte salt");
-        let tx_id = Hash32::from_bytes(head[89..121].try_into().expect("32-byte tx_id"));
-        let sig_len =
-            u32::from_le_bytes(head[121..125].try_into().expect("4-byte sig_len")) as usize;
-        if sig_len == 0 || sig_len > MAX_VAULT_OR_LEGACY_SIG_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid signature length in pre-signed heartbeat schedule",
-            ));
-        }
-        let Some(sig_slice) = raw.get(pos..pos.saturating_add(sig_len)) else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "truncated signature in pre-signed heartbeat schedule",
-            ));
-        };
-        pos += sig_len;
-        batch.push(PreSignedHeartbeat {
-            owner,
-            owner_pubkey,
-            target_epoch,
-            salt,
-            tx_id,
-            sig: sig_slice.to_vec(),
-        });
-    }
-
-    if pos != raw.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "trailing bytes after pre-signed heartbeat schedule",
-        ));
-    }
-    Ok(batch)
+    Ok(records
+        .into_iter()
+        .map(|r| PreSignedHeartbeat {
+            owner: r.owner,
+            owner_pubkey: r.owner_pubkey,
+            target_epoch: r.target_epoch,
+            salt: r.salt,
+            tx_id: r.tx_id,
+            sig: r.sig,
+        })
+        .collect())
 }
 
 /// Generates `count` (`1..=120`) epoch-gated [`PreSignedHeartbeat`] check-ins spaced
@@ -957,19 +900,63 @@ pub fn cli_export_presigned_heartbeats(
     count: usize,
     out_path: &Path,
 ) -> io::Result<usize> {
-    let seed = load_wallet_seed_zeroizing(wallet_path)?;
-    let mut kp = xcr_sdk::account_keypair(seed.as_bytes());
+    let (seed, role) = crate::wallet_file::load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let (owner, mut kp, _) = crate::key_change::active_account_for_wallet(
+        (!role.is_decoy()).then_some(wallet_path.path()),
+        seed.as_bytes(),
+    );
 
     let mut salt_seed = os_random_32();
-    let batch = build_presigned_heartbeat_batch(
-        &crate::cli_chain(),
-        &mut kp,
-        first_target_epoch,
-        interval_epochs,
-        count,
-        &salt_seed,
-    )
-    .map_err(bad_input)?;
+    let batch = if owner == kp.address() {
+        build_presigned_heartbeat_batch(
+            &crate::cli_chain(),
+            &mut kp,
+            first_target_epoch,
+            interval_epochs,
+            count,
+            &salt_seed,
+        )
+        .map_err(bad_input)?
+    } else {
+        if count == 0 || count > xcr_sdk::MAX_PRESIGNED_HEARTBEAT_BATCH {
+            xcr_sdk::wipe_bytes(&mut salt_seed);
+            return Err(bad_input(
+                "presigned heartbeat batch count must be between 1 and 120",
+            ));
+        }
+        if interval_epochs < 60 {
+            xcr_sdk::wipe_bytes(&mut salt_seed);
+            return Err(bad_input(
+                "presigned heartbeat interval must be >= 60 epochs",
+            ));
+        }
+        let chain = crate::cli_chain();
+        let owner_pubkey = kp.public_key();
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let offset = (i as u64)
+                .checked_mul(interval_epochs)
+                .ok_or_else(|| bad_input("presigned heartbeat epoch overflow"))?;
+            let target_epoch = EpochId(
+                first_target_epoch
+                    .0
+                    .checked_add(offset)
+                    .ok_or_else(|| bad_input("presigned heartbeat epoch overflow"))?,
+            );
+            let salt = os_random_16();
+            let tx_id = heartbeat_ping_digest(&chain, &owner, target_epoch, &salt);
+            let sig = sign_legacy_owner(&mut kp, &tx_id);
+            out.push(PreSignedHeartbeat {
+                owner,
+                owner_pubkey,
+                target_epoch,
+                salt,
+                tx_id,
+                sig,
+            });
+        }
+        out
+    };
     xcr_sdk::wipe_bytes(&mut salt_seed);
 
     let encoded = encode_presigned_heartbeat_schedule(&batch);
@@ -1039,6 +1026,7 @@ pub fn cli_submit_due_presigned_heartbeat(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xcr_primitives::Hash32;
 
     #[test]
     fn parses_multi_recipient_percentages_and_personal_messages() {

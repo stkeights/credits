@@ -47,10 +47,12 @@
 //!   introduced by someone else, to check an answer against.
 //! - **Saved.** The list is written to a file, so the next start needs no introductions at all.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use crate::kademlia_table::{is_public_ip, subnet_bucket, varied_sample};
@@ -87,9 +89,38 @@ const MAX_PEERS: usize = 64;
 const PER_INTRODUCER: usize = 8;
 /// Most public peers from one network range.
 const PER_RANGE: usize = 2;
-/// Introducers asked at a time.
+/// Most introducers asked at a time.
 const INTRODUCERS: usize = 3;
 const DROP_AFTER_FAILURES: u32 = 3;
+/// Hard cap on peer-book file size read from disk (`64 KiB`, `10 F-13`).
+const MAX_PEER_BOOK_FILE_BYTES: u64 = 64 * 1024;
+/// Maximum concurrent DNS host specs resolved per bootstrap call (`10 F-13`).
+const MAX_DNS_BOOTSTRAP_JOBS: usize = 16;
+/// Global cap on live background DNS resolver threads across concurrent callers (`10 F-13`).
+const MAX_ACTIVE_DNS_WORKERS: usize = 32;
+static ACTIVE_DNS_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+struct DnsWorkerGuard;
+
+impl Drop for DnsWorkerGuard {
+    fn drop(&mut self) {
+        ACTIVE_DNS_WORKERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn read_bounded_utf8(path: &std::path::Path, max_bytes: u64) -> Option<String> {
+    let file = fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let mut raw = Vec::with_capacity((meta.len() as usize).min(max_bytes as usize));
+    file.take(max_bytes + 1).read_to_end(&mut raw).ok()?;
+    if raw.len() as u64 > max_bytes {
+        return None;
+    }
+    String::from_utf8(raw).ok()
+}
 
 /// A wallet's list of nodes on one network. Not shared between threads by itself: wrap it in a
 /// mutex where several need it.
@@ -105,13 +136,22 @@ impl PeerBook {
     /// The list saved in `file` (if any), with `built_in` for introductions. With no file the
     /// list lives only in memory.
     pub fn open(file: Option<PathBuf>, built_in: &[SocketAddr]) -> Self {
+        let canonical_built_in: Vec<SocketAddr> = built_in
+            .iter()
+            .map(|&a| crate::canonical_peer_addr(a))
+            .filter(crate::transport::is_unicast_peer)
+            .collect();
         let mut book = Self {
             file,
-            built_in: built_in.to_vec(),
+            built_in: canonical_built_in.clone(),
             peers: Vec::new(),
             current: None,
         };
-        if let Some(text) = book.file.as_ref().and_then(|f| fs::read_to_string(f).ok()) {
+        if let Some(text) = book
+            .file
+            .as_ref()
+            .and_then(|f| read_bounded_utf8(f, MAX_PEER_BOOK_FILE_BYTES))
+        {
             for line in text.lines() {
                 let mut parts = line.split_whitespace();
                 let (Some(addr), source) =
@@ -124,20 +164,32 @@ impl PeerBook {
                     Some("nearby") => PeerSource::Nearby,
                     Some(by) => by
                         .strip_prefix("via=")
-                        .and_then(|a| a.parse().ok())
+                        .and_then(|a| a.parse::<SocketAddr>().ok())
+                        .map(crate::canonical_peer_addr)
+                        .filter(crate::transport::is_unicast_peer)
                         .map_or(PeerSource::Nearby, PeerSource::IntroducedBy),
                     None => PeerSource::Nearby,
                 };
                 book.insert(addr, source);
             }
         }
-        for addr in built_in {
-            book.insert(*addr, PeerSource::BuiltIn);
+        for addr in canonical_built_in {
+            book.insert(addr, PeerSource::BuiltIn);
         }
         book
     }
 
     fn insert(&mut self, addr: SocketAddr, source: PeerSource) -> bool {
+        let addr = crate::canonical_peer_addr(addr);
+        if !crate::transport::is_unicast_peer(&addr) {
+            return false;
+        }
+        let source = match source {
+            PeerSource::IntroducedBy(by) => {
+                PeerSource::IntroducedBy(crate::canonical_peer_addr(by))
+            }
+            other => other,
+        };
         if let Some(p) = self.peers.iter_mut().find(|p| p.addr == addr) {
             // Being added by hand outranks any other way of hearing of a node.
             if source == PeerSource::AddedByHand {
@@ -277,6 +329,7 @@ impl PeerBook {
     /// A node to check an answer from `than` against: introduced by someone else and in another
     /// network range where possible.
     pub fn second_opinion(&self, than: SocketAddr, entropy: &[u8; 32]) -> Option<SocketAddr> {
+        let than = crate::canonical_peer_addr(than);
         let source_of = |a: SocketAddr| self.peers.iter().find(|p| p.addr == a).map(|p| p.source);
         let than_source = source_of(than);
         let than_range = subnet_bucket(&than.ip());
@@ -302,6 +355,7 @@ impl PeerBook {
 
     /// `addr` answered.
     pub fn worked(&mut self, addr: SocketAddr) {
+        let addr = crate::canonical_peer_addr(addr);
         if let Some(p) = self.peers.iter_mut().find(|p| p.addr == addr) {
             p.failures = 0;
         }
@@ -311,6 +365,7 @@ impl PeerBook {
     /// (for non-built-in peers or when no other usable peer exists). Callers may follow up with
     /// [`Self::save`] to persist.
     pub fn succeeded(&mut self, addr: SocketAddr) {
+        let addr = crate::canonical_peer_addr(addr);
         let mut is_non_builtin = false;
         if let Some(p) = self.peers.iter_mut().find(|p| p.addr == addr) {
             p.failures = 0;
@@ -376,6 +431,7 @@ impl PeerBook {
     /// `addr` didn't answer, or answered wrongly: move off it, and forget it after a few times
     /// (built-in and hand-added nodes are only set aside).
     pub fn failed(&mut self, addr: SocketAddr) {
+        let addr = crate::canonical_peer_addr(addr);
         if self.current == Some(addr) {
             self.current = None;
         }
@@ -433,36 +489,136 @@ pub const MAX_NEARBY_NODES: usize = 32;
 const MAX_NEARBY_RX_PACKETS: usize = 256;
 /// Maximum distinct ports probed in a single [`find_nearby_nodes`] sweep.
 const MAX_NEARBY_PROBE_PORTS: usize = 16;
+/// Maximum unicast `WithCookie` follow-up challenges issued during a single LAN sweep (`10 F-05`).
+const MAX_NEARBY_COOKIE_CHALLENGES: usize = MAX_NEARBY_NODES;
 
-/// Validates a single LAN discovery reply (`M-1`):
+/// Outcome of classifying a single LAN discovery reply (`M-1`, `10 F-05`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NearbyReplyOutcome {
+    /// Reject: non-LAN source IP, unprobed port, wrong channel, or unexpected response.
+    Reject,
+    /// Honest LAN node issued a return-routability cookie challenge (`RetryWithCookie`).
+    RetryWithCookie([u8; 8]),
+    /// Node replied with `NodeRpcResponse::Peers`.
+    Peers,
+}
+
+/// Classifies a single LAN discovery reply (`M-1`, `10 F-05`):
 /// - Source IP MUST be strictly LAN / RFC 1918 / link-local / loopback (rejects all WAN/public IPs).
 /// - Source port MUST be non-zero and match one of the probed `ports`.
-/// - Frame MUST use explicit `XQ02`/`XCR1` `ClientRpcResponse` framing carrying `NodeRpcResponse::Peers`.
-pub(crate) fn accept_nearby_reply(
+/// - Frame MUST use explicit `XQ02`/`XCR1` `ClientRpcResponse` framing carrying either
+///   `NodeRpcResponse::Peers` or `NodeRpcResponse::RetryWithCookie`.
+pub(crate) fn classify_nearby_reply(
     src: SocketAddr,
     frame: &crate::WireFrame,
     probed_ports: &[u16],
-) -> bool {
+) -> NearbyReplyOutcome {
     let src = crate::canonical_peer_addr(src);
     if src.port() == 0
         || !crate::discovery::is_lan_or_loopback_ip(src.ip())
         || !probed_ports.contains(&src.port())
     {
-        return false;
+        return NearbyReplyOutcome::Reject;
     }
-    frame.channel == ChannelTag::ClientRpcResponse
-        && matches!(
-            NodeRpcResponse::decode(&frame.payload),
-            Some(NodeRpcResponse::Peers { .. })
-        )
+    if frame.channel != ChannelTag::ClientRpcResponse {
+        return NearbyReplyOutcome::Reject;
+    }
+    match NodeRpcResponse::decode(&frame.payload) {
+        Some(NodeRpcResponse::Peers { .. }) => NearbyReplyOutcome::Peers,
+        Some(NodeRpcResponse::RetryWithCookie { cookie }) => {
+            NearbyReplyOutcome::RetryWithCookie(cookie)
+        }
+        _ => NearbyReplyOutcome::Reject,
+    }
 }
 
-/// Asks every node on the local network for introductions (an IPv4 broadcast to `ports`), and
-/// returns up to [`MAX_NEARBY_NODES`] LAN/RFC1918/link-local nodes that answered within `wait`.
+/// Validates a single LAN discovery `Peers` reply (`M-1`).
+#[cfg(test)]
+pub(crate) fn accept_nearby_reply(
+    src: SocketAddr,
+    frame: &crate::WireFrame,
+    probed_ports: &[u16],
+) -> bool {
+    classify_nearby_reply(src, frame, probed_ports) == NearbyReplyOutcome::Peers
+}
+
+/// Runs the bounded LAN discovery probe/cookie-challenge sweep against `probe_targets`, returning
+/// cookie-verified LAN peers ranked ahead of unchallenged LAN replies (`10 F-05`).
+fn find_nearby_nodes_with_targets(
+    ep: &mut DatagramEndpoint,
+    probe_targets: &[SocketAddr],
+    probed_ports: &[u16],
+    wait: Duration,
+) -> Vec<SocketAddr> {
+    // Asking for no peers: the answer itself shows a node is there.
+    let payload = NodeRpcRequest::GetPeers { limit: 0 }.encode();
+    for &target in probe_targets {
+        let _ = ep.send_1rtt_raw(target, ChannelTag::ClientRpcRequest, &payload);
+    }
+    let deadline = std::time::Instant::now() + wait;
+    let mut verified_found: Vec<SocketAddr> = Vec::new();
+    let mut unchallenged_found: Vec<SocketAddr> = Vec::new();
+    let mut challenged: HashSet<SocketAddr> = HashSet::new();
+    let mut rx_packets = 0usize;
+    while std::time::Instant::now() < deadline
+        && verified_found.len() < MAX_NEARBY_NODES
+        && rx_packets < MAX_NEARBY_RX_PACKETS
+    {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let _ = ep.set_read_timeout(Some(remaining.min(Duration::from_millis(80))));
+        let Ok((src, pkt)) = ep.recv_packet() else {
+            continue;
+        };
+        rx_packets += 1;
+        let src = crate::canonical_peer_addr(src);
+        match classify_nearby_reply(src, &pkt.frame, probed_ports) {
+            NearbyReplyOutcome::Reject => {}
+            NearbyReplyOutcome::RetryWithCookie(cookie) => {
+                // Complete the return-routability challenge once per honest LAN responder
+                // (`10 F-05`) so cookie-enforcing LAN nodes are discovered reliably!
+                if challenged.len() < MAX_NEARBY_COOKIE_CHALLENGES && challenged.insert(src) {
+                    let retry_req = NodeRpcRequest::WithCookie {
+                        cookie,
+                        inner: Box::new(NodeRpcRequest::GetPeers { limit: 0 }),
+                    }
+                    .encode();
+                    let _ = ep.send_1rtt_raw(src, ChannelTag::ClientRpcRequest, &retry_req);
+                }
+            }
+            NearbyReplyOutcome::Peers => {
+                if challenged.contains(&src) {
+                    if !verified_found.contains(&src) {
+                        verified_found.push(src);
+                    }
+                    unchallenged_found.retain(|a| *a != src);
+                } else if !verified_found.contains(&src)
+                    && !unchallenged_found.contains(&src)
+                    && unchallenged_found.len() < MAX_NEARBY_NODES
+                {
+                    unchallenged_found.push(src);
+                }
+            }
+        }
+    }
+    // Rank cookie-verified LAN peers strictly ahead of unchallenged LAN replies (`10 F-05`).
+    shuffle_addrs(&mut verified_found);
+    shuffle_addrs(&mut unchallenged_found);
+    verified_found.extend(unchallenged_found);
+    verified_found.truncate(MAX_NEARBY_NODES);
+    verified_found
+}
+
+/// Asks every node on the local network for introductions (an IPv4 broadcast to `ports`),
+/// completes `RetryWithCookie` return-routability challenges against honest LAN nodes (`10 F-05`),
+/// and returns up to [`MAX_NEARBY_NODES`] LAN/RFC1918/link-local nodes that answered within
+/// `wait`, ranking cookie-verified peers ahead of unchallenged replies.
 ///
 /// Uses explicit `XQ02`/`XCR1` `ChannelTag::ClientRpcRequest` framing (`GetPeers { limit: 0 }`)
 /// cleanly separated from `ChannelTag::P2p*` mesh traffic and from `LAN_RENDEZVOUS_PORT` (`9509`,
-/// `XCL1` multicast beacons), and strictly rejects non-LAN source IPs (`M-1`).
+/// `XCL1`/`XCL2` multicast beacons), and strictly rejects non-LAN source IPs (`M-1`).
 pub fn find_nearby_nodes(ports: &[u16], wait: Duration) -> Vec<SocketAddr> {
     let probed_ports: Vec<u16> = ports
         .iter()
@@ -473,7 +629,7 @@ pub fn find_nearby_nodes(ports: &[u16], wait: Duration) -> Vec<SocketAddr> {
     if probed_ports.is_empty() || wait.is_zero() {
         return Vec::new();
     }
-    let read_timeout = wait.clamp(Duration::from_millis(10), Duration::from_millis(200));
+    let read_timeout = wait.clamp(Duration::from_millis(10), Duration::from_millis(80));
     let Ok(mut ep) = DatagramEndpoint::bind(
         SocketAddr::from(([0, 0, 0, 0], 0)),
         0xc11e_0002,
@@ -484,32 +640,11 @@ pub fn find_nearby_nodes(ports: &[u16], wait: Duration) -> Vec<SocketAddr> {
     if ep.set_broadcast(true).is_err() {
         return Vec::new();
     }
-    // Asking for no peers: the answer itself shows a node is there.
-    let payload = NodeRpcRequest::GetPeers { limit: 0 }.encode();
-    for &port in &probed_ports {
-        let _ = ep.send_1rtt_raw(
-            SocketAddr::from(([255, 255, 255, 255], port)),
-            ChannelTag::ClientRpcRequest,
-            &payload,
-        );
-    }
-    let deadline = std::time::Instant::now() + wait;
-    let mut found = Vec::new();
-    let mut rx_packets = 0usize;
-    while std::time::Instant::now() < deadline
-        && found.len() < MAX_NEARBY_NODES
-        && rx_packets < MAX_NEARBY_RX_PACKETS
-    {
-        let Ok((src, pkt)) = ep.recv_packet() else {
-            continue;
-        };
-        rx_packets += 1;
-        let src = crate::canonical_peer_addr(src);
-        if accept_nearby_reply(src, &pkt.frame, &probed_ports) && !found.contains(&src) {
-            found.push(src);
-        }
-    }
-    found
+    let targets: Vec<SocketAddr> = probed_ports
+        .iter()
+        .map(|&port| SocketAddr::from(([255, 255, 255, 255], port)))
+        .collect();
+    find_nearby_nodes_with_targets(&mut ep, &targets, &probed_ports, wait)
 }
 
 /// Shuffles `addrs` in place using OS randomness so fresh installs spread across live peers
@@ -560,34 +695,58 @@ pub fn resolve_bootstrap_specs_bounded(
         if trimmed.is_empty() {
             continue;
         }
-        if let Ok(addr) = trimmed.parse::<SocketAddr>() {
-            if !primary_literals.contains(&addr) {
+        if let Ok(raw_addr) = trimmed.parse::<SocketAddr>() {
+            let addr = crate::canonical_peer_addr(raw_addr);
+            if crate::transport::is_unicast_peer(&addr) && !primary_literals.contains(&addr) {
                 primary_literals.push(addr);
             }
-        } else if !dns_jobs.iter().any(|s: &String| s == trimmed) {
+        } else if dns_jobs.len() < MAX_DNS_BOOTSTRAP_JOBS
+            && !dns_jobs.iter().any(|s: &String| s == trimmed)
+        {
             dns_jobs.push(trimmed.to_owned());
         }
     }
 
     let mut dns_resolved = Vec::new();
-    if !dns_jobs.is_empty() {
+    if !dns_jobs.is_empty() && !timeout.is_zero() {
         let (tx, rx) = mpsc::channel::<(usize, Vec<SocketAddr>)>();
-        let pending = dns_jobs.len();
+        let mut spawned = 0usize;
+        let total_slots = dns_jobs.len();
         for (idx, host_spec) in dns_jobs.into_iter().enumerate() {
+            // Bound global live DNS worker threads (`10 F-13`) so stalled resolvers cannot exhaust
+            // OS thread quotas.
+            let prev = ACTIVE_DNS_WORKERS.fetch_add(1, Ordering::AcqRel);
+            if prev >= MAX_ACTIVE_DNS_WORKERS {
+                ACTIVE_DNS_WORKERS.fetch_sub(1, Ordering::AcqRel);
+                break;
+            }
             let worker_tx = tx.clone();
-            let _ = std::thread::spawn(move || {
-                let addrs = host_spec
-                    .to_socket_addrs()
-                    .map(Iterator::collect)
-                    .unwrap_or_default();
-                let _ = worker_tx.send((idx, addrs));
-            });
+            if std::thread::Builder::new()
+                .name("xcr-dns".to_owned())
+                .spawn(move || {
+                    let _guard = DnsWorkerGuard;
+                    let addrs = host_spec
+                        .to_socket_addrs()
+                        .map(|it| {
+                            it.map(crate::canonical_peer_addr)
+                                .filter(crate::transport::is_unicast_peer)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let _ = worker_tx.send((idx, addrs));
+                })
+                .is_ok()
+            {
+                spawned += 1;
+            } else {
+                ACTIVE_DNS_WORKERS.fetch_sub(1, Ordering::AcqRel);
+            }
         }
         drop(tx);
         let deadline = Instant::now() + timeout;
-        let mut slots: Vec<Option<Vec<SocketAddr>>> = vec![None; pending];
+        let mut slots: Vec<Option<Vec<SocketAddr>>> = vec![None; total_slots];
         let mut received = 0usize;
-        while received < pending {
+        while received < spawned {
             let now = Instant::now();
             if now >= deadline {
                 break;
@@ -679,16 +838,18 @@ pub fn find_nearby_nodes_for_network(
 
 /// Discovers peers for `network` without any hardcoded Credits seed servers or Credits DNS domains:
 /// 1. Any explicit operator-supplied peers in `XCR_SEED_PEERS` (if set).
-/// 2. Live peers discovered on the local network via LAN UDP broadcast ([`find_nearby_nodes`]).
-/// 3. Live global peers discovered via the ownerless BitTorrent Mainline DHT
+/// 2. Live global peers discovered via the ownerless BitTorrent Mainline DHT
 ///    ([`crate::mainline_dht::find_and_announce_mainline_dht_peers`]).
+/// 3. Live peers discovered on the local network via LAN UDP broadcast ([`find_nearby_nodes`]),
+///    placed after global DHT peers so an unauthenticated hostile Wi-Fi responder cannot outrank
+///    diverse public DHT peers (`10 F-05`).
 ///
 /// Returns empty on `LocalDevnet`.
 pub fn resolve_network_bootstrap_peers(
     network: xcr_consensus::NetworkProfile,
     timeout: Duration,
 ) -> Vec<SocketAddr> {
-    if matches!(network, xcr_consensus::NetworkProfile::LocalDevnet) {
+    if matches!(network, xcr_consensus::NetworkProfile::LocalDevnet) || timeout.is_zero() {
         return Vec::new();
     }
     let deadline = std::time::Instant::now() + timeout;
@@ -707,22 +868,32 @@ pub fn resolve_network_bootstrap_peers(
     } else {
         resolve_bootstrap_specs_bounded(&[], &extra, &[], timeout)
     };
-    let lan_wait = timeout.min(Duration::from_millis(500));
-    let mut nearby = find_nearby_nodes(network_lan_discovery_ports(network), lan_wait);
-    shuffle_addrs(&mut nearby);
-    for addr in nearby {
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    let lan_wait = remaining.min(Duration::from_millis(500));
+    let (dht_peers, nearby_peers) = std::thread::scope(|scope| {
+        let lan_handle = scope.spawn(move || {
+            if lan_wait.is_zero() {
+                Vec::new()
+            } else {
+                find_nearby_nodes(network_lan_discovery_ports(network), lan_wait)
+            }
+        });
+        let dht = if remaining.is_zero() {
+            Vec::new()
+        } else {
+            crate::mainline_dht::find_and_announce_mainline_dht_peers(network, None, remaining)
+        };
+        let lan = lan_handle.join().unwrap_or_default();
+        (dht, lan)
+    });
+    for addr in dht_peers {
         if !peers.contains(&addr) {
             peers.push(addr);
         }
     }
-    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-    if !remaining.is_zero() {
-        for addr in
-            crate::mainline_dht::find_and_announce_mainline_dht_peers(network, None, remaining)
-        {
-            if !peers.contains(&addr) {
-                peers.push(addr);
-            }
+    for addr in nearby_peers {
+        if !peers.contains(&addr) {
+            peers.push(addr);
         }
     }
     peers
@@ -946,5 +1117,120 @@ mod tests {
             &wrong_payload,
             main_ports
         ));
+
+        // `10 F-05`: `RetryWithCookie` from a LAN node is recognized as a cookie challenge!
+        let cookie_frame = crate::WireFrame {
+            channel: ChannelTag::ClientRpcResponse,
+            payload: NodeRpcResponse::RetryWithCookie { cookie: [0x5a; 8] }.encode(),
+        };
+        assert_eq!(
+            classify_nearby_reply(
+                "192.168.1.20:9500".parse().unwrap(),
+                &cookie_frame,
+                main_ports
+            ),
+            NearbyReplyOutcome::RetryWithCookie([0x5a; 8])
+        );
+        // Public WAN `RetryWithCookie` is still rejected!
+        assert_eq!(
+            classify_nearby_reply("8.8.8.8:9500".parse().unwrap(), &cookie_frame, main_ports),
+            NearbyReplyOutcome::Reject
+        );
+    }
+
+    #[test]
+    fn find_nearby_nodes_completes_retry_with_cookie_and_ranks_verified_above_unchallenged_10_f05()
+    {
+        let mut honest_cookie_node =
+            DatagramEndpoint::bind_loopback(0x7001, Duration::from_millis(400)).unwrap();
+        let mut unchallenged_node =
+            DatagramEndpoint::bind_loopback(0x7002, Duration::from_millis(400)).unwrap();
+        let honest_addr = honest_cookie_node.local_addr();
+        let unchallenged_addr = unchallenged_node.local_addr();
+
+        let t1 = std::thread::spawn(move || {
+            // 1. Initial GetPeers -> reply with `RetryWithCookie` (simulating real wildcard node!).
+            let (src1, pkt1) = honest_cookie_node.recv_packet().unwrap();
+            assert!(matches!(
+                NodeRpcRequest::decode(&pkt1.frame.payload),
+                Some(NodeRpcRequest::GetPeers { limit: 0 })
+            ));
+            let challenge = NodeRpcResponse::RetryWithCookie { cookie: [0x77; 8] }.encode();
+            honest_cookie_node
+                .send_1rtt_raw(src1, ChannelTag::ClientRpcResponse, &challenge)
+                .unwrap();
+
+            // 2. Client completes `WithCookie { cookie: [0x77; 8], GetPeers }` -> reply `Peers`!
+            let (src2, pkt2) = honest_cookie_node.recv_packet().unwrap();
+            match NodeRpcRequest::decode(&pkt2.frame.payload) {
+                Some(NodeRpcRequest::WithCookie { cookie, inner }) => {
+                    assert_eq!(cookie, [0x77; 8]);
+                    assert!(matches!(*inner, NodeRpcRequest::GetPeers { limit: 0 }));
+                }
+                other => panic!("expected WithCookie follow-up, got {other:?}"),
+            }
+            let reply = NodeRpcResponse::Peers { peers: Vec::new() }.encode();
+            honest_cookie_node
+                .send_1rtt_raw(src2, ChannelTag::ClientRpcResponse, &reply)
+                .unwrap();
+        });
+
+        let t2 = std::thread::spawn(move || {
+            // Unchallenged LAN responder immediately replies `Peers` without cookie challenge.
+            let (src, pkt) = unchallenged_node.recv_packet().unwrap();
+            assert!(matches!(
+                NodeRpcRequest::decode(&pkt.frame.payload),
+                Some(NodeRpcRequest::GetPeers { limit: 0 })
+            ));
+            let reply = NodeRpcResponse::Peers { peers: Vec::new() }.encode();
+            unchallenged_node
+                .send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &reply)
+                .unwrap();
+        });
+
+        let mut client =
+            DatagramEndpoint::bind_loopback(0x7003, Duration::from_millis(50)).unwrap();
+        let probed_ports = [unchallenged_addr.port(), honest_addr.port()];
+        let discovered = find_nearby_nodes_with_targets(
+            &mut client,
+            &[unchallenged_addr, honest_addr],
+            &probed_ports,
+            Duration::from_millis(350),
+        );
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        assert_eq!(
+            discovered,
+            vec![honest_addr, unchallenged_addr],
+            "cookie-verified LAN peer MUST be discovered and ranked ahead of unchallenged reply"
+        );
+    }
+
+    #[test]
+    fn peer_book_canonicalizes_and_rejects_non_unicast_addrs_10_f13() {
+        let mut book = PeerBook::open(
+            None,
+            &[
+                "0.0.0.0:9501".parse().unwrap(),
+                "255.255.255.255:9501".parse().unwrap(),
+                "8.8.8.8:0".parse().unwrap(),
+                "[::ffff:1.1.1.1]:9501".parse().unwrap(),
+            ],
+        );
+        assert_eq!(
+            book.known(),
+            vec![("1.1.1.1:9501".parse().unwrap(), PeerSource::BuiltIn)]
+        );
+        book.add_nearby("239.255.88.67:9509".parse().unwrap());
+        book.add_nearby("[::ffff:8.8.8.8]:9501".parse().unwrap());
+        book.add_nearby("8.8.8.8:9501".parse().unwrap());
+        assert_eq!(
+            book.known(),
+            vec![
+                ("8.8.8.8:9501".parse().unwrap(), PeerSource::Nearby),
+                ("1.1.1.1:9501".parse().unwrap(), PeerSource::BuiltIn),
+            ]
+        );
     }
 }

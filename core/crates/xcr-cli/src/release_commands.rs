@@ -518,6 +518,17 @@ fn verify_archive_manifest(
     Ok(report)
 }
 
+/// Returns `true` when `raw_text` begins (ignoring leading blank/comment lines and both LF and
+/// Windows CRLF line endings) with an `XCR_ARCHIVES_V1` archive manifest header (`17 M-04`).
+fn is_archive_manifest_text(raw_text: &str) -> bool {
+    let expected = format!("format={}", xcr_sdk::ARCHIVE_MANIFEST_FORMAT);
+    raw_text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        == Some(expected.as_str())
+}
+
 /// Verifies a signed `DesktopUpdateManifest` (`XCR_UPDATE_V1`) and optionally a local desktop
 /// binary's SHA-256 digest. The manifest must carry valid classical signatures AND a valid
 /// quantum-safe signature under the release authority: the official one, or the one named by
@@ -533,7 +544,7 @@ pub fn cli_release_verify_manifest(
         release_cli::release_authority_from_args(pubkey_override_hex, authority_key_hex)?;
 
     let raw_text = fs::read_to_string(manifest_path)?;
-    if raw_text.starts_with(&format!("format={}\n", xcr_sdk::ARCHIVE_MANIFEST_FORMAT)) {
+    if is_archive_manifest_text(&raw_text) {
         return verify_archive_manifest(&raw_text, &authority, binary_path, os_arch_override);
     }
     let manifest =
@@ -680,4 +691,22 @@ pub fn cli_node_release_verify_manifest(
     }
 
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archive_manifest_header_detected_with_crlf_and_comments() {
+        let lf = format!("format={}\ntag=v1.0.0\n", xcr_sdk::ARCHIVE_MANIFEST_FORMAT);
+        let crlf = format!(
+            "# Credits release\r\n\r\nformat={}\r\ntag=v1.0.0\r\n",
+            xcr_sdk::ARCHIVE_MANIFEST_FORMAT
+        );
+        let other = "format=XCR_UPDATE_V1\r\nversion=1.0.0\r\n";
+        assert!(is_archive_manifest_text(&lf));
+        assert!(is_archive_manifest_text(&crlf));
+        assert!(!is_archive_manifest_text(other));
+    }
 }

@@ -407,11 +407,13 @@ fn multi_recipient_legacy_splits_hide_living_plans_veto_premature_claims_and_spl
         ledger.accounts[&charity_account_kp.address()].state.balance,
         expected_charity
     );
-    assert_eq!(ledger.asset_balances[&(sp_dest, asset_id)], 5_000);
-    assert_eq!(ledger.asset_balances[&(fr_dest, asset_id)], 3_000);
+    // `08 HIGH-03`: Tokens route exclusively to claimable non-stealth heirs rather than stranding
+    // them permanently on stealth one-time addresses.
+    assert!(!ledger.asset_balances.contains_key(&(sp_dest, asset_id)));
+    assert!(!ledger.asset_balances.contains_key(&(fr_dest, asset_id)));
     assert_eq!(
         ledger.asset_balances[&(charity_account_kp.address(), asset_id)],
-        2_000
+        10_000
     );
 
     // XCR that reaches the finalized account later is paid out at the next seal, on every

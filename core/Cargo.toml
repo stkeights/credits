@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+exclude = ["fuzz"]
 members = [
     "crates/xcr-net-socket",
     "crates/xcr-p2p",
@@ -54,6 +55,9 @@ unsafe_code = "forbid"
 
 # Optimize finite-field, Curve25519, and Bulletproof IPA math in dev/test builds.
 [profile.dev.package.xcr-crypto]
+opt-level = 2
+
+[profile.dev.package.xcr-crypto-simd]
 opt-level = 2
 
 [profile.dev.package.xcr-bulletproofs]

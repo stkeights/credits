@@ -215,8 +215,8 @@ fn all_five_features_preserve_exact_supply_prune_cleanly_and_survive_wal_checkpo
     for (seed, price, expect_ok) in [
         (&alice_seed, 2_500_000u64, true),
         (&bob_seed, 2_500_000u64, true),
-        (&rep3_seed, 999_000_000u64, false), // Byzantine outlier rejected by 15% circuit breaker!
-        (&rep3_seed, 2_600_000u64, true),    // Within 15% bound; median remains $2.50/XCR.
+        (&rep3_seed, 2_600_000u64, true), // 3rd active bonded reporter activates 15% circuit breaker (`C-20`).
+        (&rep4_seed, 999_000_000u64, false), // Byzantine outlier rejected by 15% circuit breaker!
         (&rep4_seed, 2_500_000u64, true),
         (&rep5_seed, 2_500_000u64, true),
         (&rep6_seed, 2_500_000u64, true),
@@ -1152,7 +1152,7 @@ impl TradeKeyWorld {
             &asset,
             side,
             units,
-            price_bits,
+            u128::from(price_bits),
             fee,
             [salt; 16],
         );

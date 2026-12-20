@@ -113,34 +113,40 @@ pub fn read_presigned_any(code: &str) -> Result<PresignedTransfer, String> {
 pub(super) fn cancel_presigned(ctx: &PaymentsCtx<'_>, code: &str) -> Result<String, String> {
     let seed = need_seed(ctx)?;
     let t = read_presigned_any(code)?;
-    let (me, pk, tx_id, signature_bytes) = xcr_sdk::sign_parallel_lane_pay(
-        &crate::cli_chain(),
-        seed.as_bytes(),
-        &t.sender,
-        t.lane_id,
-        t.lane_seq,
-        Amount::from_bits(1),
-        t.fee,
-    )
-    .map_err(str::to_owned)?;
+    let (me, mut kp) = crate::helpers::active_account_for_seed(seed.as_bytes());
     if me != t.sender {
         return Err("Only the wallet a transfer is from can cancel it.".into());
     }
-    let res = rpc_call(
-        ctx.node,
-        &NodeRpcRequest::ParallelLanePay {
-            tx_id,
-            sender: me,
-            sender_pubkey: pk,
-            recipient: me,
-            lane_id: t.lane_id,
-            lane_seq: t.lane_seq,
-            amount: Amount::from_bits(1),
-            fee: t.fee,
-            signature_bytes,
+    let pk = kp.public_key();
+    let chain = crate::cli_chain();
+    let (req, _) = crate::helpers::build_weight_fee_request(
+        xcr_primitives::MIN_BASE_FEE_BITS,
+        t.fee,
+        |eff_fee| {
+            let tx_id = xcr_sdk::lanes::parallel_lane_pay_digest(
+                &chain,
+                &me,
+                &me,
+                t.lane_id,
+                t.lane_seq,
+                Amount::from_bits(1),
+                eff_fee,
+            );
+            let signature_bytes = xcr_sdk::sign_self_contained(&mut kp, tx_id.as_bytes());
+            Ok::<_, String>(NodeRpcRequest::ParallelLanePay {
+                tx_id,
+                sender: me,
+                sender_pubkey: pk,
+                recipient: me,
+                lane_id: t.lane_id,
+                lane_seq: t.lane_seq,
+                amount: Amount::from_bits(1),
+                fee: eff_fee,
+                signature_bytes,
+            })
         },
-        RPC_TIMEOUT,
-    );
+    )?;
+    let res = rpc_call(ctx.node, &req, RPC_TIMEOUT);
     match receipt(res) {
         Ok(_) => Ok(format!(
             "Cancelled: the {} transfer to {} can no longer be sent.",

@@ -297,15 +297,16 @@ fn overlay_pubkey_locator_announcement_and_payload_delivery() {
     let pk_b = [0xb2u8; 32];
     let pk_a_hex = hex32(0xa1);
     let pk_b_hex = hex32(0xb2);
+    let overlay_key_hex = hex32(0x55);
 
     fs::write(
         dir_a.join(ALT_CONFIG_FILE),
-        format!("overlay {pk_a_hex} {ov_addr_a} {pk_b_hex}={ov_addr_b}\n"),
+        format!("overlay {pk_a_hex} {ov_addr_a} {pk_b_hex}={ov_addr_b} key={overlay_key_hex}\n"),
     )
     .unwrap();
     fs::write(
         dir_b.join(ALT_CONFIG_FILE),
-        format!("overlay {pk_b_hex} {ov_addr_b} {pk_a_hex}={ov_addr_a}\n"),
+        format!("overlay {pk_b_hex} {ov_addr_b} {pk_a_hex}={ov_addr_a} key={overlay_key_hex}\n"),
     )
     .unwrap();
 

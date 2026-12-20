@@ -74,7 +74,6 @@ use super::*;
 use xcr_consensus::SealSafetyState;
 use xcr_consensus::{
     SealAction, SealCertificate, SealEngine, SealProposal, SealStep, SealTimeouts, SealVoteKind,
-    seal_proposal_message,
 };
 #[cfg(test)]
 use xcr_p2p::MAX_SEAL_SHARES_WIRE_BYTES;
@@ -85,13 +84,14 @@ use xcr_epoch_kernel::seal::SEAL_TIME_MAX_BEHIND_SECS;
 pub(crate) use xcr_epoch_kernel::seal::seal_body_digest;
 pub(crate) use xcr_epoch_kernel::seal::seal_header_id;
 use xcr_epoch_kernel::seal::{SEAL_TIME_MAX_AHEAD_SECS, SealShares};
-use xcr_epoch_kernel::vote_safety::{DurableVoteJournal, SealVoteRequest, SealVoteSafetyGuard};
+use xcr_epoch_kernel::vote_safety::{
+    DurableVoteJournal, SealProposalRequest, SealVoteRequest, SealVoteSafetyGuard,
+};
 
 /// Where a validator keeps what it has voted for in the epoch being sealed.
 const SEAL_VOTES_FILE: &str = "seal_votes.bin";
 /// Durable write-before-broadcast record of this node's active round proposal (`[MED-2]`).
-const PROPOSED_SEAL_FILE: &str = "proposed_seal.bin";
-const PROPOSED_SEAL_MAGIC: &[u8; 8] = b"XCRPROP1";
+use xcr_state::disk_formats::{PROPOSED_SEAL_FILE, decode_proposed_seal, encode_proposed_seal};
 /// Decided seals kept for peers that missed them.
 const DECIDED_SEALS_KEPT: usize = 8;
 /// Proposed seals a node keeps the contents of in one epoch.
@@ -285,47 +285,45 @@ impl NodeState {
     /// The epoch length that bounds how far the active epoch's seal may move consensus time,
     /// where the rules turn that on (`ProtocolRules::seal_time_cap`, §4.2.5).
     pub(in crate::mesh_node) fn seal_time_cap_epoch(&self) -> Option<Duration> {
-        self.rules
-            .rules_at(self.active_epoch)
+        self.config
+            .rules
+            .rules_at(self.consensus.active_epoch)
             .seal_time_cap
-            .then_some(self.cfg.epoch_interval)
+            .then_some(self.config.cfg.epoch_interval)
     }
 
     /// Where a seal for the active epoch sits: its epoch and seed, the seal before it (the last
     /// one this node applied) and the Security Endurance Pool before it.
     pub(in crate::mesh_node) fn seal_place(&self) -> SealPlace<'_> {
         SealPlace {
-            chain: self.chain,
-            shard_id: self.active_shard_id,
-            rules: &self.rules,
-            epoch: self.active_epoch,
-            epoch_seed: self.active_epoch_seed,
-            prev_seal_id: self.seal_chain.last_seal_id(&self.chain),
+            chain: self.config.chain,
+            shard_id: self.consensus.active_shard_id,
+            rules: &self.config.rules,
+            epoch: self.consensus.active_epoch,
+            epoch_seed: self.consensus.active_epoch_seed,
+            prev_seal_id: self.durability.seal_chain.last_seal_id(&self.config.chain),
             prev_cumulative_ponc_work: self
+                .durability
                 .seal_chain
                 .last()
                 .map_or(0, |link| link.header.cumulative_ponc_work),
-            endurance: self.endurance_pool,
-            supply: supply_before_seal(&self.ledger),
-            current_committee: self.committee.as_ref(),
-            proven_miners: proven_miners_of(&self.ledger),
+            endurance: self.consensus.endurance_pool,
+            supply: supply_before_seal(&self.durability.ledger),
+            current_committee: self.consensus.committee.as_ref(),
+            proven_miners: proven_miners_of(&self.durability.ledger),
         }
     }
 }
 
 /// Durably persists this validator's proposed `(epoch, round, seal_id)` to `proposed_seal.bin`
-/// BEFORE broadcasting `SealProposal` (`[MED-2]`).
+/// BEFORE broadcasting `SealProposal` (`[MED-2]`, delegated to `xcr_state::disk_formats`).
 pub(super) fn persist_proposed_seal(
     data_dir: &Path,
     epoch: EpochId,
     round: u32,
     seal_id: Hash32,
 ) -> io::Result<()> {
-    let mut buf = Vec::with_capacity(8 + 8 + 4 + 32);
-    buf.extend_from_slice(PROPOSED_SEAL_MAGIC);
-    buf.extend_from_slice(&epoch.0.to_le_bytes());
-    buf.extend_from_slice(&round.to_le_bytes());
-    buf.extend_from_slice(seal_id.as_bytes());
+    let buf = encode_proposed_seal(epoch, round, seal_id);
     xcr_durable_fs::replace_file_durably(&data_dir.join(PROPOSED_SEAL_FILE), &buf)
 }
 
@@ -333,13 +331,7 @@ pub(super) fn persist_proposed_seal(
 #[allow(dead_code)]
 pub(super) fn load_proposed_seal(data_dir: &Path) -> Option<(EpochId, u32, Hash32)> {
     let raw = fs::read(data_dir.join(PROPOSED_SEAL_FILE)).ok()?;
-    if raw.len() != 52 || &raw[..8] != PROPOSED_SEAL_MAGIC {
-        return None;
-    }
-    let epoch = EpochId(u64::from_le_bytes(raw[8..16].try_into().ok()?));
-    let round = u32::from_le_bytes(raw[16..20].try_into().ok()?);
-    let seal_id = Hash32::from_bytes(raw[20..52].try_into().ok()?);
-    Some((epoch, round, seal_id))
+    decode_proposed_seal(&raw).ok()
 }
 
 /// Removes any persisted proposal record after the epoch closes or syncs forward.

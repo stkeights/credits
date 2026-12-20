@@ -117,23 +117,16 @@ use core::fmt;
 use xcr_primitives::ChainDomain;
 
 use xcr_codec::base64url::{b64url_decode, b64url_encode};
+use xcr_crypto::custody_codecs::{self as proto, CashLinkCodecError, CashLinkRecord};
 use xcr_crypto::{PublicKey, domain_hash};
 use xcr_primitives::{Address, Amount, Hash32};
 
+pub use xcr_crypto::custody_codecs::{
+    CASH_LINK_DEFAULT_KDF_ROUNDS, CASH_LINK_KDF_MEMORY_KIB, CASH_LINK_MAX_KDF_ROUNDS,
+    CASH_LINK_MAX_PIN_BYTES, CASH_LINK_MIN_PIN_CHARS, CASH_LINK_PREFIX, CASH_LINK_VERSION,
+};
+
 use crate::keystore_v6::ZeroizingSeed;
-
-/// Prefix of a cash link's text form. Not to be confused with `xcrclaim1_`, an endorsement
-/// proof ([`crate::ENDORSEMENT_PROOF_PREFIX`]): neither parser accepts the other's prefix.
-pub const CASH_LINK_PREFIX: &str = "xcrcash1_";
-
-/// Version of the link code and of the seed derivation it names. A link with any other version
-/// is refused rather than guessed at. Version 1 (a chain of the old home-made keystore KDF) is
-/// retired: its links are refused with [`CashLinkError::RetiredVersion`] and go back to their
-/// senders at expiry.
-pub const CASH_LINK_VERSION: u8 = 2;
-
-/// Memory of each cash-link Argon2id run, in KiB (64 MiB), fixed by [`CASH_LINK_VERSION`].
-pub const CASH_LINK_KDF_MEMORY_KIB: u32 = 64 * 1024;
 
 /// Host used for the URL form when the caller names none.
 pub const CASH_LINK_DEFAULT_HOST: &str = "xcr-credits.com";
@@ -144,19 +137,6 @@ pub const CASH_LINK_URL_PATH: &str = "/claim";
 /// How long a cash link can be claimed before the sender may take it back: 7 days.
 pub const CASH_LINK_DEFAULT_EXPIRY_SECS: u64 = 7 * 24 * 60 * 60;
 
-/// Default number of Argon2id passes (`t`) per derivation: about 0.4 s on a desktop core.
-pub const CASH_LINK_DEFAULT_KDF_ROUNDS: u8 = 8;
-
-/// Most passes a link may ask for. A link is untrusted input: without a cap, a hostile link
-/// could make a wallet work for a long time before it finds out the link is worthless.
-pub const CASH_LINK_MAX_KDF_ROUNDS: u8 = 32;
-
-/// Shortest PIN, in characters.
-pub const CASH_LINK_MIN_PIN_CHARS: usize = 4;
-
-/// Longest PIN or passphrase, in bytes.
-pub const CASH_LINK_MAX_PIN_BYTES: usize = 128;
-
 /// Expiry of the sweep's held payment: never. Only its recipient (the claimer's real address)
 /// can ever take it; the one-time account that made it can never reclaim it.
 pub const CASH_LINK_SWEEP_EXPIRY: u64 = u64::MAX;
@@ -164,11 +144,6 @@ pub const CASH_LINK_SWEEP_EXPIRY: u64 = u64::MAX;
 /// Bounded lifetime added past a link's own expiry when sweeping into the claimer's wallet so
 /// the sweep respects protocol contract expiry bounds while staying deterministic from the link.
 pub const CASH_LINK_SWEEP_GRACE_SECS: u64 = 365 * 24 * 60 * 60;
-
-/// Bytes of a link code before base64url: version, flags, rounds, secret, claim id, sender,
-/// amount, expiry, checksum.
-const CODE_LEN: usize = 1 + 1 + 1 + 32 + 32 + 32 + 16 + 8 + 4;
-const FLAG_PIN_REQUIRED: u8 = 1;
 
 /// Why a cash link, its PIN or its parameters were refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -257,78 +232,41 @@ impl fmt::Display for CashLinkError {
     }
 }
 
+impl From<CashLinkCodecError> for CashLinkError {
+    fn from(e: CashLinkCodecError) -> Self {
+        match e {
+            CashLinkCodecError::Malformed => Self::Malformed,
+            CashLinkCodecError::BadChecksum => Self::BadChecksum,
+            CashLinkCodecError::UnsupportedVersion(v) => Self::UnsupportedVersion(v),
+            CashLinkCodecError::RetiredVersion(v) => Self::RetiredVersion(v),
+            CashLinkCodecError::BadKdfRounds(r) => Self::BadKdfRounds(r),
+            CashLinkCodecError::PinTooShort => Self::PinTooShort,
+            CashLinkCodecError::PinTooLong => Self::PinTooLong,
+            CashLinkCodecError::PinNotPlainText => Self::PinNotPlainText,
+        }
+    }
+}
+
 impl std::error::Error for CashLinkError {}
 
 /// The PIN as it enters the derivation: surrounding whitespace removed, then
 /// [`CASH_LINK_MIN_PIN_CHARS`] to [`CASH_LINK_MAX_PIN_BYTES`] printable ASCII characters,
 /// compared exactly (upper and lower case differ).
 ///
-/// Only printable ASCII is accepted because the same accented or non-Latin text can be typed
-/// as different byte sequences on different devices, and a PIN that derives a different
-/// account on the claimer's phone than on the sender's would make the link unclaimable until
-/// it expires.
+/// Delegates to `xcr_crypto::custody_codecs::normalize_cash_link_pin`.
 pub fn normalize_cash_link_pin(pin: &str) -> Result<&str, CashLinkError> {
-    let pin = pin.trim();
-    if !pin.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
-        return Err(CashLinkError::PinNotPlainText);
-    }
-    if pin.len() < CASH_LINK_MIN_PIN_CHARS {
-        return Err(CashLinkError::PinTooShort);
-    }
-    if pin.len() > CASH_LINK_MAX_PIN_BYTES {
-        return Err(CashLinkError::PinTooLong);
-    }
-    Ok(pin)
+    proto::normalize_cash_link_pin(pin).map_err(CashLinkError::from)
 }
 
 /// Derives a cash link's one-time claim seed from its secret and optional PIN.
 ///
-/// One Argon2id run (RFC 9106) with [`CASH_LINK_KDF_MEMORY_KIB`] of memory and `kdf_rounds`
-/// passes: the password is a PIN-or-none tag and the PIN, the salt is a hash of the link version,
-/// the round count and the secret, Argon2's secret input is the link secret itself, and the
-/// associated data names this purpose. So the output is unrelated to a wallet keystore's key for
-/// the same passphrase, to the same secret under another round count, and to any other
-/// derivation in Credits. A link without a PIN and a link with one never derive the same seed.
+/// Delegates to `xcr_crypto::custody_codecs::derive_cash_link_seed`.
 pub fn derive_cash_link_seed(
     secret: &[u8; 32],
     pin: Option<&str>,
     kdf_rounds: u8,
 ) -> Result<ZeroizingSeed, CashLinkError> {
-    if kdf_rounds == 0 || kdf_rounds > CASH_LINK_MAX_KDF_ROUNDS {
-        return Err(CashLinkError::BadKdfRounds(kdf_rounds));
-    }
-    let pin = pin.map(normalize_cash_link_pin).transpose()?;
-    let (pin_tag, pin_bytes) = match pin {
-        Some(p) => (1u8, p.as_bytes()),
-        None => (0u8, &[][..]),
-    };
-    let mut password = Vec::with_capacity(1 + pin_bytes.len());
-    password.push(pin_tag);
-    password.extend_from_slice(pin_bytes);
-    let salt = domain_hash(
-        "XCR.CASH_LINK.KDF_SALT.V2",
-        &[&[CASH_LINK_VERSION], &[kdf_rounds], secret],
-    )
-    .0;
-    let mut state = [0u8; 32];
-    let run = xcr_crypto::argon2(
-        xcr_crypto::Argon2Variant::Id,
-        xcr_crypto::Argon2Params {
-            m_kib: CASH_LINK_KDF_MEMORY_KIB,
-            t: u32::from(kdf_rounds),
-            p: 1,
-        },
-        &password,
-        &salt,
-        secret,
-        b"XCR.CASH_LINK.ARGON2ID.V2",
-        &mut state,
-    );
-    xcr_secrets::wipe_vec(&mut password);
-    run.map_err(|_| CashLinkError::BadKdfRounds(kdf_rounds))?;
-    let seed = domain_hash("XCR.CASH_LINK.CLAIM_SEED.V2", &[&state]).0;
-    xcr_secrets::wipe_bytes(&mut state);
-    Ok(ZeroizingSeed::new(seed))
+    proto::derive_cash_link_seed(secret, pin, kdf_rounds).map_err(CashLinkError::from)
 }
 
 /// The address of the one-time account a claim seed controls.
@@ -370,31 +308,81 @@ impl fmt::Debug for CashLink {
     }
 }
 
+impl Drop for CashLink {
+    fn drop(&mut self) {
+        xcr_secrets::wipe_bytes(&mut self.secret);
+    }
+}
+
+fn is_valid_cash_link_host(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    let (name, port) = match host.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (host, None),
+    };
+    if name.is_empty()
+        || !name
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+        || !name
+            .bytes()
+            .last()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        || name.contains("..")
+    {
+        return false;
+    }
+    if let Some(p) = port
+        && (p.is_empty()
+            || !p.bytes().all(|b| b.is_ascii_digit())
+            || p.parse::<u16>().ok().is_none_or(|n| n == 0))
+    {
+        return false;
+    }
+    true
+}
+
 impl CashLink {
+    fn to_record(&self) -> CashLinkRecord {
+        CashLinkRecord {
+            secret: self.secret,
+            claim_id: self.claim_id,
+            sender: self.sender,
+            amount: self.amount,
+            expiry_unix: self.expiry_unix,
+            pin_required: self.pin_required,
+            kdf_rounds: self.kdf_rounds,
+        }
+    }
+
+    fn from_record(r: CashLinkRecord) -> Self {
+        Self {
+            secret: r.secret,
+            claim_id: r.claim_id,
+            sender: r.sender,
+            amount: r.amount,
+            expiry_unix: r.expiry_unix,
+            pin_required: r.pin_required,
+            kdf_rounds: r.kdf_rounds,
+        }
+    }
+
     fn code(&self) -> String {
-        let mut raw = Vec::with_capacity(CODE_LEN);
-        raw.push(CASH_LINK_VERSION);
-        raw.push(if self.pin_required {
-            FLAG_PIN_REQUIRED
-        } else {
-            0
-        });
-        raw.push(self.kdf_rounds);
-        raw.extend_from_slice(&self.secret);
-        raw.extend_from_slice(self.claim_id.as_bytes());
-        raw.extend_from_slice(self.sender.as_bytes());
-        raw.extend_from_slice(&self.amount.bits().to_le_bytes());
-        raw.extend_from_slice(&self.expiry_unix.to_le_bytes());
-        let sum = checksum(&raw);
-        raw.extend_from_slice(&sum);
+        let mut raw = self.to_record().to_code_bytes();
         let text = b64url_encode(&raw);
-        xcr_secrets::wipe_vec(&mut raw);
+        xcr_secrets::wipe_bytes(&mut raw);
         text
     }
 
     /// The text form, `xcrcash1_<code>`, for channels that do not carry URLs.
     pub fn to_text(&self) -> String {
-        format!("{CASH_LINK_PREFIX}{}", self.code())
+        self.to_record().to_text()
     }
 
     /// The URL form, `https://<host>/claim#k=<code>`. The code is in the fragment, which is
@@ -402,16 +390,7 @@ impl CashLink {
     /// else.
     pub fn to_url(&self, host: &str) -> Result<String, CashLinkError> {
         let host = host.trim();
-        let plain = !host.is_empty()
-            && host.len() <= 253
-            && host
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
-            && host
-                .bytes()
-                .next()
-                .is_some_and(|b| b.is_ascii_alphanumeric());
-        if !plain {
+        if !is_valid_cash_link_host(host) {
             return Err(CashLinkError::BadHost);
         }
         Ok(format!(
@@ -452,47 +431,9 @@ impl CashLink {
     }
 
     fn from_code_bytes(raw: &[u8]) -> Result<Self, CashLinkError> {
-        // The version comes first so that a longer, newer code is reported as newer, not damaged.
-        match raw.first() {
-            Some(&CASH_LINK_VERSION) => {}
-            Some(&v) if v < CASH_LINK_VERSION && raw.len() == CODE_LEN => {
-                return Err(CashLinkError::RetiredVersion(v));
-            }
-            Some(&v) if raw.len() >= CODE_LEN => return Err(CashLinkError::UnsupportedVersion(v)),
-            _ => return Err(CashLinkError::Malformed),
-        }
-        if raw.len() != CODE_LEN {
-            return Err(CashLinkError::Malformed);
-        }
-        let (body, sum) = raw.split_at(CODE_LEN - 4);
-        if checksum(body) != sum {
-            return Err(CashLinkError::BadChecksum);
-        }
-        let flags = body[1];
-        if flags & !FLAG_PIN_REQUIRED != 0 {
-            return Err(CashLinkError::Malformed);
-        }
-        let kdf_rounds = body[2];
-        if kdf_rounds == 0 || kdf_rounds > CASH_LINK_MAX_KDF_ROUNDS {
-            return Err(CashLinkError::BadKdfRounds(kdf_rounds));
-        }
-        let arr32 = |at: usize| -> [u8; 32] { body[at..at + 32].try_into().expect("32 bytes") };
-        let u64_at = |at: usize| u64::from_le_bytes(body[at..at + 8].try_into().expect("8 bytes"));
-        let u128_at =
-            |at: usize| u128::from_le_bytes(body[at..at + 16].try_into().expect("16 bytes"));
-        let amount = Amount::from_bits(u128_at(99));
-        if amount.is_zero() {
-            return Err(CashLinkError::Malformed);
-        }
-        Ok(Self {
-            secret: arr32(3),
-            claim_id: Hash32::from_bytes(arr32(35)),
-            sender: Address::from_bytes(arr32(67)),
-            amount,
-            expiry_unix: u64_at(115),
-            pin_required: flags & FLAG_PIN_REQUIRED != 0,
-            kdf_rounds,
-        })
+        CashLinkRecord::from_code_bytes(raw)
+            .map(Self::from_record)
+            .map_err(CashLinkError::from)
     }
 
     /// The one-time claim seed for this link and `pin`. Refuses a missing PIN on a link that
@@ -515,9 +456,12 @@ impl CashLink {
     }
 }
 
+#[cfg(test)]
+const CODE_LEN: usize = proto::CASH_LINK_CODE_BYTES;
+
+#[cfg(test)]
 fn checksum(body: &[u8]) -> [u8; 4] {
-    let h = domain_hash("XCR.CASH_LINK.CHECKSUM.V1", &[body]).0;
-    [h[0], h[1], h[2], h[3]]
+    proto::cash_link_checksum(body)
 }
 
 /// A cash link and the signed held payment that funds it, ready to send to a node as a
@@ -772,6 +716,13 @@ mod tests {
             "host?x",
             "-host",
             ".host",
+            "host:",
+            "a:b:c",
+            "a:::",
+            "host:0",
+            "host:70000",
+            "host..com",
+            "host.",
         ] {
             assert_eq!(link.to_url(bad), Err(CashLinkError::BadHost), "{bad}");
         }
@@ -786,13 +737,9 @@ mod tests {
         let b = sample(Some("9999")).link;
         assert_eq!(a.secret, b.secret);
         assert_ne!(a.claim_id, b.claim_id);
-        assert_eq!(
-            CashLink {
-                claim_id: b.claim_id,
-                ..a.clone()
-            },
-            b
-        );
+        let mut expected = a.clone();
+        expected.claim_id = b.claim_id;
+        assert_eq!(expected, b);
         // Deriving with a wrong PIN succeeds and gives some other account: no error, no signal.
         let right = a.claim_seed(Some("4821")).unwrap();
         let wrong = a.claim_seed(Some("4822")).unwrap();

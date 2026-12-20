@@ -88,6 +88,19 @@ pub fn is_legacy_read_rpc(req: &NodeRpcRequest) -> bool {
     )
 }
 
+/// Whether `req` is an account key-rotation or escape-key management request
+/// (`RotateAccountKey`, `RegisterEscapeKey`, `ReplaceEscapeKey`, `GetKeyRecord`), all routed
+/// through [`execute_legacy_rpc`].
+pub fn is_key_rotation_request(req: &NodeRpcRequest) -> bool {
+    matches!(
+        req,
+        NodeRpcRequest::RotateAccountKey(_)
+            | NodeRpcRequest::RegisterEscapeKey(_)
+            | NodeRpcRequest::ReplaceEscapeKey(_)
+            | NodeRpcRequest::GetKeyRecord { .. }
+    )
+}
+
 /// `O(log N)` query answering [`NodeRpcRequest::GetFinalizedLegacyByOwner`] (`[S5-E4]`),
 /// eliminating the 4,096-estate global scan brick while preserving "Never Inform While Alive"
 /// privacy (living or grace-period plans return zero entries).
@@ -171,7 +184,7 @@ pub fn execute_register_multisig_escape_policy(
                 &ctx,
                 active_epoch,
             );
-            crate::contracts::write_outcome(ledger, unsettled_fee_bits, outcome)
+            crate::contracts::commit_outcome_into_wal(ledger, unsettled_fee_bits, outcome)
         })?;
     crate::refresh_receipt_state_root(&mut resp, mutated, ledger);
     Ok((resp, mutated))
@@ -213,7 +226,7 @@ pub fn execute_rotate_multisig_with_escape(
                 &ctx,
                 active_epoch,
             );
-            crate::contracts::write_outcome(ledger, unsettled_fee_bits, outcome)
+            crate::contracts::commit_outcome_into_wal(ledger, unsettled_fee_bits, outcome)
         })?;
     crate::refresh_receipt_state_root(&mut resp, mutated, ledger);
     Ok((resp, mutated))
@@ -268,7 +281,8 @@ pub fn execute_legacy_rpc(
         }) else {
             return Ok(None);
         };
-        let (resp, mutated) = crate::contracts::write_outcome(ledger, unsettled_fee_bits, outcome)?;
+        let (resp, mutated) =
+            crate::contracts::commit_outcome_into_wal(ledger, unsettled_fee_bits, outcome)?;
         Ok(Some((resp, mutated, Vec::new())))
     })?;
     if let Some((ref mut resp, mutated, _)) = out {
@@ -280,7 +294,9 @@ pub fn execute_legacy_rpc(
 mod estate_cascade;
 mod legacy_distribution;
 
+#[allow(unused_imports)]
 pub(crate) use estate_cascade::apply_estate_cascade_output;
+pub(crate) use estate_cascade::{StealthAnnouncementDelta, apply_estate_cascade_output_staged};
 pub use estate_cascade::{close_due_estate_windows, heir_escrow_claim_id, pay_estate};
 pub use legacy_distribution::*;
 

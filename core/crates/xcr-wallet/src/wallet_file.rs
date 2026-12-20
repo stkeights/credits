@@ -48,8 +48,10 @@ use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_sdk::{
     ActivityEntry, EncryptedActivityLog, OpenedWallet, SlotRole, ZeroizingPassphrase,
     ZeroizingSeed, is_encrypted_wallet_bytes, is_paired_wallet_bytes, keystore_needs_upgrade,
-    open_and_pair, open_any_wallet, reseal_slot, seal_paired_wallet,
+    open_and_pair, open_any_wallet, open_untrusted_keystore_v6, open_untrusted_wallet_bytes,
+    reseal_slot, seal_paired_wallet,
 };
+use xcr_secrets::ZeroizingBytes;
 
 use crate::duress_pin::{
     forget_migration_backups, keystore_io_err as keystore_err, migrate_wallet_file,
@@ -61,8 +63,8 @@ use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
 use crate::safe_send::{SafeSendError, cli_move_to_new_wallet_with_seeds};
 
 /// Persisted 32-byte wallet master seed stored locally on disk (`XCRSEED1` + 32 bytes). The
-/// magic is the plain format and its version ([`xcr_sdk::key_file::PLAIN_WALLET`]).
-pub const WALLET_FILE_MAGIC: [u8; 8] = *b"XCRSEED1";
+/// magic is delegated to `xcr-protocol`'s canonical [`xcr_crypto::keystore_codec::PLAIN_WALLET_MAGIC`].
+pub const WALLET_FILE_MAGIC: [u8; 8] = xcr_crypto::keystore_codec::PLAIN_WALLET_MAGIC;
 
 /// Asks for the passphrase of the wallet file at the path given, when it turns out to be
 /// encrypted. `xcr-cli` passes a no-echo terminal prompt; an app passes nothing and gives the
@@ -166,20 +168,25 @@ impl WalletFile {
         }
     }
 
-    /// The passphrase to open a file whose bytes are `raw`: `None` for a plain file, otherwise the
-    /// given one or the prompt's answer (asked once).
+    /// The passphrase to open a file whose bytes are `raw`:
+    /// - If a passphrase was explicitly provided (`WalletFile::with_passphrase`), ALWAYS returns
+    ///   `Some(passphrase)` — even when `raw` is plaintext `XCRSEED1` — so `open_any_wallet`
+    ///   rejects plaintext downgrade attacks (`UnexpectedPlaintext`) instead of silently dropping
+    ///   the passphrase (`V1` sibling hardening).
+    /// - Otherwise (`None` or interactive `Ask`), returns `None` for plain files without prompting,
+    ///   and prompts once for encrypted files.
     pub fn passphrase_for(&self, raw: &[u8]) -> io::Result<Option<&str>> {
-        if !is_encrypted_wallet_bytes(raw) {
-            return Ok(None);
-        }
         match &self.source {
-            PassphraseSource::None => Ok(None),
             PassphraseSource::Given(p) => Ok(Some(p.as_str())),
+            PassphraseSource::None => Ok(None),
             PassphraseSource::Ask {
                 prompt,
                 answer,
                 asking,
             } => {
+                if !is_encrypted_wallet_bytes(raw) {
+                    return Ok(None);
+                }
                 let _one_at_a_time = asking.lock().unwrap_or_else(|e| e.into_inner());
                 if answer.get().is_none() {
                     let typed = prompt(&self.path)?;
@@ -245,8 +252,9 @@ impl WalletSource for PathBuf {
 pub(crate) fn write_wallet_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
+        && !parent.exists()
     {
-        fs::create_dir_all(parent)?;
+        xcr_sdk::owner_only::create_owner_only_dir(parent)?;
     }
     crate::duress_pin::write_wallet_file(path, bytes)
 }
@@ -268,24 +276,6 @@ pub fn new_wallet_file_bytes(seed: &[u8; 32], passphrase: Option<&str>) -> io::R
     }
 }
 
-/// Wallet-file bytes. A plain `XCRSEED1` file is the seed, so these are wiped on drop, including
-/// when a function returns early.
-struct WipedWalletBytes(Vec<u8>);
-
-impl Drop for WipedWalletBytes {
-    fn drop(&mut self) {
-        xcr_sdk::wipe_vec(&mut self.0);
-    }
-}
-
-impl Deref for WipedWalletBytes {
-    type Target = [u8];
-
-    fn deref(&self) -> &[u8] {
-        &self.0
-    }
-}
-
 /// Saves `seed` as the new wallet file `wallet`: sealed in the two-slot `XCRENC06` format when
 /// a passphrase was given for it ([`WalletFile::new_file_passphrase`]), so the seed never
 /// touches the disk in the clear; a plain `XCRSEED1` file otherwise.
@@ -299,7 +289,7 @@ pub fn save_wallet_seed(wallet: &WalletFile, seed: &[u8; 32]) -> io::Result<()> 
     let path = wallet.path();
     if fs::symlink_metadata(path).is_ok() {
         match read_wallet_file(path) {
-            Ok(mut raw) => xcr_sdk::wipe_vec(&mut raw),
+            Ok(raw) => drop(ZeroizingBytes::new(raw)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
@@ -311,8 +301,8 @@ pub fn save_wallet_seed(wallet: &WalletFile, seed: &[u8; 32]) -> io::Result<()> 
             ),
         ));
     }
-    let bytes = WipedWalletBytes(new_wallet_file_bytes(seed, wallet.new_file_passphrase())?);
-    write_wallet_bytes(wallet.path(), &bytes)
+    let bytes = ZeroizingBytes::new(new_wallet_file_bytes(seed, wallet.new_file_passphrase())?);
+    write_wallet_bytes(wallet.path(), bytes.as_slice())
 }
 
 /// Opens the wallet file `wallet`.
@@ -325,24 +315,49 @@ pub fn save_wallet_seed(wallet: &WalletFile, seed: &[u8; 32]) -> io::Result<()> 
 /// - A file a newer version of Credits wrote is refused and left as it is ([`read_wallet_file`]).
 pub fn open_wallet_file<W: WalletSource + ?Sized>(wallet: &W) -> io::Result<OpenedWallet> {
     let path = wallet.wallet_path();
-    let raw = WipedWalletBytes(read_wallet_file(path)?);
-    let pass = wallet.passphrase_for(&raw)?;
+    let raw = ZeroizingBytes::new(read_wallet_file(path)?);
+    let pass = wallet.passphrase_for(raw.as_slice())?;
     match pass {
-        Some(pw) if keystore_needs_upgrade(&raw) => {
-            let (opened, upgraded) = open_and_pair(&raw, pw).map_err(keystore_err)?;
+        Some(pw) if keystore_needs_upgrade(raw.as_slice()) => {
+            let (opened, upgraded) = open_and_pair(raw.as_slice(), pw).map_err(keystore_err)?;
             if let Some(file) = upgraded {
-                migrate_wallet_file(path, &raw, &file)?;
+                migrate_wallet_file(path, raw.as_slice(), &file)?;
             }
             Ok(opened)
         }
         _ => {
-            let opened = open_any_wallet(&raw, pass).map_err(keystore_err)?;
+            let opened = open_any_wallet(raw.as_slice(), pass).map_err(keystore_err)?;
             if pass.is_some() {
                 forget_migration_backups(path);
             }
             Ok(opened)
         }
     }
+}
+
+/// Opens **untrusted / imported** raw wallet bytes under `xcr-sdk`'s DoS-bounded KDF work ceilings
+/// ([`xcr_sdk::open_untrusted_wallet_bytes`] / [`xcr_sdk::open_untrusted_keystore_v6`]), preventing
+/// attacker-supplied Argon2id cost bombs from hanging or exhausting RAM during wallet import.
+pub fn open_untrusted_wallet_bytes_checked(
+    raw: &[u8],
+    passphrase: Option<&str>,
+) -> io::Result<OpenedWallet> {
+    match passphrase {
+        Some(pw) if is_encrypted_wallet_bytes(raw) => {
+            open_untrusted_keystore_v6(raw, pw).map_err(keystore_err)
+        }
+        other => open_untrusted_wallet_bytes(raw, other).map_err(keystore_err),
+    }
+}
+
+/// Reads an untrusted / imported wallet file from `path` (still enforcing owner-only checks and
+/// wiping raw bytes on drop via [`ZeroizingBytes`]) and opens it under untrusted KDF work ceilings.
+pub fn open_untrusted_wallet_file(
+    path: &Path,
+    passphrase: Option<&str>,
+) -> io::Result<OpenedWallet> {
+    let raw = ZeroizingBytes::new(read_wallet_file(path)?);
+    open_untrusted_wallet_bytes_checked(raw.as_slice(), passphrase)
 }
 
 static CLI_NETWORK: Mutex<NetworkProfile> = Mutex::new(NetworkProfile::Mainnet);
@@ -607,6 +622,58 @@ pub fn cli_sidecar_path(wallet_path: &Path, ext: &str) -> PathBuf {
     sidecar_path_for_network(wallet_path, cli_network(), ext)
 }
 
+/// Slot-isolated, network-scoped sidecar path for `(wallet_path, seed, role, ext)` (`H-04`).
+///
+/// - Real (`Alone` / `Guarded`) sessions use [`cli_sidecar_path`].
+/// - `SlotRole::Decoy` sessions are routed into a slot-fingerprinted owner-only scratch directory
+///   under `std::env::temp_dir()`, so opening a duress PIN NEVER exposes, corrupts, or overwrites
+///   the real wallet's `.rootpin`, `.stealthcursor`, `.subs`, `.meters`, `.history`, `.copilot`,
+///   `.handlepins`, `.pending_handle`, `.aliases`, or `.contacts` sidecars, and NEVER leaves a
+///   forensic second-slot tell (like `.copilot2`) beside the real wallet file.
+pub fn cli_sidecar_path_for_role(
+    wallet_path: &Path,
+    seed: &[u8; 32],
+    role: SlotRole,
+    ext: &str,
+) -> PathBuf {
+    if !role.is_decoy() {
+        return cli_sidecar_path(wallet_path, ext);
+    }
+    decoy_isolated_sidecar_path(wallet_path, seed, ext)
+}
+
+/// Deterministic, owner-only isolated sidecar directory inside `std::env::temp_dir()` for a
+/// secondary (decoy) wallet slot keyed by `(seed, wallet_path)`.
+pub(crate) fn decoy_slot_dir(wallet_path: &Path, seed: &[u8; 32]) -> PathBuf {
+    let slot_tag = xcr_crypto::domain_hash(
+        "XCR.WALLET.DECOY_SIDECAR_SLOT.V1",
+        &[seed, wallet_path.to_string_lossy().as_bytes()],
+    );
+    let dir = std::env::temp_dir().join(format!(
+        "xcr-slot-{}",
+        xcr_sdk::hex_encode(&slot_tag.0[..12])
+    ));
+    if !dir.exists() {
+        let _ = xcr_sdk::owner_only::create_owner_only_dir(&dir);
+    }
+    dir
+}
+
+/// Deterministic, owner-only isolated sidecar path inside `std::env::temp_dir()` for a secondary
+/// (decoy) wallet slot keyed by `(seed, wallet_path)` (`H-04`).
+pub(crate) fn decoy_isolated_sidecar_path(
+    wallet_path: &Path,
+    seed: &[u8; 32],
+    ext: &str,
+) -> PathBuf {
+    let dir = decoy_slot_dir(wallet_path, seed);
+    let stem = wallet_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("wallet");
+    cli_sidecar_path(&dir.join(stem), ext)
+}
+
 /// The seed `master_seed` gives on this run's network: what every key comes from.
 ///
 /// Derived through [`xcr_sdk::wallet_keys::network_seed_zeroizing`]. The wiping temporary is
@@ -628,6 +695,13 @@ pub fn load_wallet_seed_with_role_zeroizing<W: WalletSource + ?Sized>(
         crate::recipient_shield::register_shield_store(
             seed.as_bytes(),
             crate::recipient_shield::cli_co_pilot_path_for(path, seed.as_bytes()),
+        );
+        crate::handles::register_handle_pin_wallet(seed.as_bytes(), path.to_path_buf());
+        crate::key_change::register_active_account_wallet(seed.as_bytes(), path.to_path_buf());
+    } else {
+        crate::handles::register_handle_pin_wallet(
+            seed.as_bytes(),
+            crate::handles::decoy_handle_pins_anchor(path),
         );
     }
     // Every wallet, the same call: see `silent_sos::arm`.
@@ -697,8 +771,8 @@ pub fn load_wallet_seed_with_password(
     path: &Path,
     password: Option<&str>,
 ) -> io::Result<ZeroizingSeed> {
-    let raw = WipedWalletBytes(read_wallet_file(path)?);
-    open_any_wallet(&raw, password)
+    let raw = ZeroizingBytes::new(read_wallet_file(path)?);
+    open_any_wallet(raw.as_slice(), password)
         .map(|o| o.seed)
         .map_err(keystore_err)
 }
@@ -716,11 +790,12 @@ pub fn cli_encrypt_wallet_file(wallet: &WalletFile, new_password: &str) -> io::R
             "the new passphrase must not be empty",
         ));
     }
-    let raw = WipedWalletBytes(read_wallet_file(wallet.path())?);
-    let opened = open_any_wallet(&raw, wallet.passphrase_for(&raw)?).map_err(keystore_err)?;
+    let raw = ZeroizingBytes::new(read_wallet_file(wallet.path())?);
+    let opened = open_any_wallet(raw.as_slice(), wallet.passphrase_for(raw.as_slice())?)
+        .map_err(keystore_err)?;
     let mut file = match opened.slot {
-        Some(slot) if is_paired_wallet_bytes(&raw) => reseal_slot(
-            &raw,
+        Some(slot) if is_paired_wallet_bytes(raw.as_slice()) => reseal_slot(
+            raw.as_slice(),
             slot,
             opened.seed.as_bytes(),
             new_password,
@@ -743,8 +818,8 @@ pub fn cli_encrypt_wallet_file(wallet: &WalletFile, new_password: &str) -> io::R
 /// encrypted original, is overwritten). The new file is created private to this user on Windows
 /// and on Unix ([`xcr_sdk::owner_only::write_owner_only_file`]).
 pub fn cli_decrypt_wallet_file(wallet: &WalletFile, out: &Path) -> io::Result<()> {
-    let raw = WipedWalletBytes(read_wallet_file(wallet.path())?);
-    if !is_encrypted_wallet_bytes(&raw) {
+    let raw = ZeroizingBytes::new(read_wallet_file(wallet.path())?);
+    if !is_encrypted_wallet_bytes(raw.as_slice()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("{} is not encrypted", wallet.path().display()),
@@ -764,9 +839,10 @@ pub fn cli_decrypt_wallet_file(wallet: &WalletFile, out: &Path) -> io::Result<()
             ),
         ));
     }
-    let opened = open_any_wallet(&raw, wallet.passphrase_for(&raw)?).map_err(keystore_err)?;
-    let plain = WipedWalletBytes(new_wallet_file_bytes(opened.seed.as_bytes(), None)?);
-    xcr_sdk::owner_only::write_owner_only_file(out, &plain)
+    let opened = open_any_wallet(raw.as_slice(), wallet.passphrase_for(raw.as_slice())?)
+        .map_err(keystore_err)?;
+    let plain = ZeroizingBytes::new(new_wallet_file_bytes(opened.seed.as_bytes(), None)?);
+    xcr_sdk::owner_only::write_owner_only_file(out, plain.as_slice())
 }
 
 /// Reads and decrypts the local AEAD-encrypted `<wallet>.history` receipt log.
@@ -782,19 +858,67 @@ pub fn cli_read_activity_history(wallet_path: &WalletFile) -> io::Result<Vec<Act
     Ok(log.entries().to_vec())
 }
 
-/// Signs an `xcrown1_` proof that this wallet controls its account address, for an exchange that
+/// Canonical ownership-proof challenge string binding a rotated account's canonical on-chain
+/// `account_address` (`binding.account_address`) into the `xcrown1_` proof signed by its rotated
+/// post-quantum key (e.g. `SLH-DSA-256s` `0x07`) (`RB2-M05`).
+pub fn canonical_rotated_ownership_challenge(account: &Address, challenge: &str) -> String {
+    let trimmed = challenge.trim();
+    let tag = format!("account:{}", xcr_sdk::hex_encode(account.as_bytes()));
+    if trimmed.contains(&tag) {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed} [{tag}]")
+    }
+}
+
+/// Signs an `xcrown1_` ownership proof using `kp` for `account_address`.
+///
+/// - When unrotated (`account_address == kp.address()`), signs `challenge` verbatim.
+/// - When rotated (`account_address != kp.address()`, e.g. `SLH-DSA-256s` `0x07` after key
+///   rotation), binds `account:<hex(account_address)>` into the signed challenge via
+///   [`canonical_rotated_ownership_challenge`] so the `SLH-DSA-256s` proof cryptographically
+///   commits to canonical `binding.account_address` (`RB2-M05`).
+///
+/// Returns `(canonical_account_address, signed_challenge, xcrown1_proof)`.
+pub fn prove_address_for_active_account(
+    chain: &xcr_primitives::ChainDomain,
+    account_address: Address,
+    kp: &mut xcr_crypto::Keypair,
+    challenge: &str,
+) -> io::Result<(Address, String, String)> {
+    let trimmed = challenge.trim();
+    if trimmed.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            xcr_sdk::OwnershipError::EmptyChallenge.to_string(),
+        ));
+    }
+    let effective_challenge = if account_address != kp.address() {
+        canonical_rotated_ownership_challenge(&account_address, trimmed)
+    } else {
+        trimmed.to_owned()
+    };
+    let proof = xcr_sdk::prove_ownership(chain, kp, &effective_challenge)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+    Ok((account_address, effective_challenge, proof))
+}
+
+/// Signs an `xcrown1_` proof that this wallet controls its active account address (honoring any
+/// rotated `SLH-DSA-256s` / `HybridMlDsa87` `.accountbinding`, binding rotated proofs to
+/// canonical `binding.account_address`, and isolating `SlotRole::Decoy`), for an exchange that
 /// must check a self-hosted wallet (`docs/FINANCIAL_REGULATION.md` 2.2).
 pub fn cli_prove_address(
     wallet_path: &WalletFile,
     challenge: &str,
 ) -> io::Result<(Address, String)> {
-    let master = load_wallet_seed_zeroizing(wallet_path)?;
-    let proof = xcr_sdk::prove_account_ownership(&crate::cli_chain(), master.as_bytes(), challenge)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-    Ok((
-        xcr_sdk::wallet_keys::account_keypair(master.as_bytes()).address(),
-        proof,
-    ))
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let (address, mut kp, _) = crate::key_change::active_account_for_wallet(
+        (!role.is_decoy()).then_some(wallet_path.path()),
+        seed.as_bytes(),
+    );
+    let (canonical_addr, _effective_challenge, proof) =
+        prove_address_for_active_account(&crate::cli_chain(), address, &mut kp, challenge)?;
+    Ok((canonical_addr, proof))
 }
 
 /// Whether a wallet file's seed is safe to keep (see `xcr_sdk::is_current_seed`).
@@ -812,13 +936,17 @@ pub struct SeedCheck {
 /// Checks whether the wallet at `wallet_path` was made by this version or by an earlier build
 /// whose seeds can be guessed.
 pub fn cli_check_seed(wallet_path: &WalletFile) -> io::Result<SeedCheck> {
-    let raw = WipedWalletBytes(read_wallet_file(wallet_path)?);
-    let seed = load_master_seed_zeroizing(wallet_path)?;
+    let raw = ZeroizingBytes::new(read_wallet_file(wallet_path)?);
+    let (seed, role) = load_master_seed_with_role_zeroizing(wallet_path)?;
     let keys = xcr_sdk::wallet_keys::network_seed_zeroizing(seed.as_bytes(), cli_network());
+    let (address, _, _) = crate::key_change::active_account_for_wallet(
+        (!role.is_decoy()).then_some(wallet_path.path()),
+        keys.as_bytes(),
+    );
     Ok(SeedCheck {
-        address: xcr_sdk::account_keypair(keys.as_bytes()).address(),
+        address,
         current: xcr_sdk::is_current_seed(seed.as_bytes()),
-        file_leaks_seed: xcr_sdk::keystore_leaks_seed(&raw, seed.as_bytes()),
+        file_leaks_seed: xcr_sdk::keystore_leaks_seed(raw.as_slice(), seed.as_bytes()),
     })
 }
 
@@ -846,7 +974,11 @@ pub fn cli_move_wallet(
     node_addr: SocketAddr,
 ) -> io::Result<MoveWalletReport> {
     let new_path = new_wallet.path();
-    let old_seed = load_wallet_seed_zeroizing(old_wallet)?;
+    let (old_seed, old_role) = load_wallet_seed_with_role_zeroizing(old_wallet)?;
+    let (old_addr, _, _) = crate::key_change::active_account_for_wallet(
+        (!old_role.is_decoy()).then_some(old_wallet.path()),
+        old_seed.as_bytes(),
+    );
     let (new_master, created) = if new_path.exists() {
         let seed = load_master_seed_zeroizing(new_wallet)?;
         if !xcr_sdk::is_current_seed(seed.as_bytes()) {
@@ -877,9 +1009,7 @@ pub fn cli_move_wallet(
     }
     let spendable = match rpc_call(
         node_addr,
-        &NodeRpcRequest::GetAccount {
-            address: xcr_sdk::account_keypair(old_seed.as_bytes()).address(),
-        },
+        &NodeRpcRequest::GetAccount { address: old_addr },
         DEFAULT_RPC_TIMEOUT,
     )? {
         NodeRpcResponse::AccountInfo { balance, .. } => balance,
@@ -1190,6 +1320,90 @@ mod tests {
             known.contains(&live_3),
             "live_3 should be persisted: {known:?}"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn passphrase_rejects_plaintext_xcrseed1_downgrade_and_decoy_sidecars_isolate() {
+        // V1 sibling regression: supplying `Some(passphrase)` on a plaintext `XCRSEED1` file must
+        // NEVER silently drop the passphrase — `passphrase_for` returns `Ok(Some(...))` so
+        // `open_any_wallet` rejects the plaintext downgrade!
+        let mut plain_bytes = Vec::with_capacity(40);
+        plain_bytes.extend_from_slice(&WALLET_FILE_MAGIC);
+        plain_bytes.extend_from_slice(&[0x55; 32]);
+        let wf = WalletFile::with_passphrase(Path::new("dummy.wallet"), "strong-pass".into());
+        let pass = wf.passphrase_for(&plain_bytes).unwrap();
+        assert_eq!(pass, Some("strong-pass"));
+        assert!(xcr_sdk::open_any_wallet(&plain_bytes, pass).is_err());
+
+        // Without a passphrase, plaintext opens normally.
+        let wf_plain = WalletFile::new(Path::new("dummy.wallet"));
+        let no_pass = wf_plain.passphrase_for(&plain_bytes).unwrap();
+        assert_eq!(no_pass, None);
+        assert!(xcr_sdk::open_any_wallet(&plain_bytes, no_pass).is_ok());
+
+        // H-04 decoy sidecar isolation: decoy `.subs`/`.meters`/`.rootpin` never touch real paths.
+        let real_seed = [0x11; 32];
+        let decoy_seed = [0x22; 32];
+        let base = Path::new("C:/vault/owner.wallet");
+        for ext in ["subs", "meters", "rootpin", "copilot"] {
+            let real_p = cli_sidecar_path_for_role(base, &real_seed, SlotRole::Guarded, ext);
+            let decoy_p = cli_sidecar_path_for_role(base, &decoy_seed, SlotRole::Decoy, ext);
+            assert_ne!(
+                real_p, decoy_p,
+                "decoy {ext} sidecar must not collide with real"
+            );
+            assert!(
+                decoy_p.parent() != base.parent(),
+                "decoy {ext} sidecar must not sit beside real wallet"
+            );
+        }
+    }
+
+    #[test]
+    fn rb2_m05_cli_prove_address_binds_rotated_slh_dsa_256s_to_canonical_account_address() {
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_rb2_m05_prove_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rotated.wallet");
+        let master = xcr_sdk::new_master_seed();
+        let wf = WalletFile::new(&path);
+        save_wallet_seed(&wf, &master).unwrap();
+
+        let net_seed = xcr_sdk::wallet_keys::network_seed_zeroizing(&master, cli_network());
+        let genesis_addr = xcr_sdk::account_keypair(net_seed.as_bytes()).address();
+        let slh_kp = xcr_sdk::wallet_keys::slh_dsa_256s_account_keypair(net_seed.as_bytes());
+        let slh_addr = slh_kp.address();
+        assert_ne!(genesis_addr, slh_addr);
+
+        crate::key_change::save_rotated_account_binding(
+            &path,
+            &xcr_sdk::RotatedAccountBinding {
+                account_address: genesis_addr,
+                active_scheme: xcr_crypto::SignatureScheme::SlhDsa256s,
+                generation: 1,
+            },
+        )
+        .unwrap();
+
+        let (proved_acct, proof) = cli_prove_address(&wf, "ExchangeX-nonce-99").unwrap();
+        assert_eq!(
+            proved_acct, genesis_addr,
+            "cli_prove_address must return canonical binding.account_address"
+        );
+        let expected_challenge =
+            canonical_rotated_ownership_challenge(&genesis_addr, "ExchangeX-nonce-99");
+        let verified_key_addr =
+            xcr_sdk::verify_ownership(&cli_chain(), &proof, &expected_challenge)
+                .expect("SLH-DSA-256s proof must verify with canonical account-bound challenge");
+        assert_eq!(verified_key_addr, slh_addr);
+        // Proof must NOT verify under an unbound challenge or another account's address!
+        assert!(xcr_sdk::verify_ownership(&cli_chain(), &proof, "ExchangeX-nonce-99").is_err());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

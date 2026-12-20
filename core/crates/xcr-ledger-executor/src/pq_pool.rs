@@ -64,7 +64,7 @@ pub use xcr_state_transition::pq_pool::{
 };
 
 use crate::StealthAnnouncement;
-use crate::inheritance::apply_estate_cascade_output;
+use crate::inheritance::{StealthAnnouncementDelta, apply_estate_cascade_output_staged};
 
 // For the tests, which `use super::*`.
 #[cfg(test)]
@@ -141,10 +141,26 @@ pub fn build_pool_witnesses_response(
         });
     }
 
+    // `RB1-HIGH-01`: Check local availability of `era_base` FIRST and strictly cap in-memory
+    // note-tree reconstruction to `MAX_HOT_POOL_NOTE_CIPHERTEXTS` (NEVER allocate
+    // `Vec::with_capacity(era_note_count as usize)` with `era_note_count == 2^32`, which would
+    // trigger a 128 GiB OOM abort on a single RPC!).
+    if era_note_count > xcr_state::MAX_HOT_POOL_NOTE_CIPHERTEXTS as u64
+        || ledger.load_pq_pool_note_cold_or_hot(era_base)?.is_none()
+    {
+        return Ok(NodeRpcResponse::PoolWitnesses {
+            era: target_era,
+            root: era_root,
+            total_notes,
+            witnesses: Vec::new(),
+        });
+    }
+
     // Reconstruct the target era's `NoteTree` from available hot + disk-backed note commitments.
+    let bounded_count = (era_note_count as usize).min(xcr_state::MAX_HOT_POOL_NOTE_CIPHERTEXTS);
     let mut tree = NoteTree::new();
-    let mut leaf_cms: Vec<Hash32> = Vec::with_capacity(era_note_count as usize);
-    for local_idx in 0..era_note_count {
+    let mut leaf_cms: Vec<Hash32> = Vec::with_capacity(bounded_count);
+    for local_idx in 0..bounded_count as u64 {
         let global_idx = era_base.saturating_add(local_idx);
         let Some(raw_note) = ledger.load_pq_pool_note_cold_or_hot(global_idx)? else {
             // Historical notes before the retained window are not locally available on disk;
@@ -213,17 +229,19 @@ pub fn execute_era_migration_revival(
     unsettled_fee_bits: &mut i128,
     rules: &ProtocolRules,
 ) -> io::Result<(NodeRpcResponse, bool)> {
-    let (mut resp, mutated) =
-        crate::conserving(ledger, unsettled_fee_bits, |ledger, unsettled_fee_bits| {
-            let ctx = xcr_state_transition::Ctx::new(rules, 0);
-            let outcome = xcr_state_transition::pq_pool::submit_era_migration_revival(
-                chain, req, ledger, &ctx,
-            )
-            .map_err(corrupt)?;
-            crate::contracts::write_outcome(ledger, unsettled_fee_bits, outcome)
-        })?;
-    crate::refresh_receipt_state_root(&mut resp, mutated, ledger);
-    Ok((resp, mutated))
+    if !ledger.pq_pool_frontier.is_empty()
+        && NoteFrontier::from_bytes(&ledger.pq_pool_frontier).is_none()
+    {
+        return Err(corrupt(CorruptFrontier));
+    }
+    crate::contracts::execute_contract_op_conserving(
+        chain,
+        req,
+        ledger,
+        unsettled_fee_bits,
+        rules,
+        0,
+    )
 }
 
 /// Executes [`NodeRpcRequest::SubmitEmergencyPoolExit`] (`[E-06]`) under release-enforced
@@ -237,6 +255,21 @@ pub fn execute_emergency_pool_exit(
     rules: &ProtocolRules,
     params: Option<&StarkParams>,
 ) -> io::Result<(NodeRpcResponse, bool)> {
+    if !ledger.pq_pool_frontier.is_empty()
+        && NoteFrontier::from_bytes(&ledger.pq_pool_frontier).is_none()
+    {
+        return Err(corrupt(CorruptFrontier));
+    }
+    if params.is_none() {
+        return crate::contracts::execute_contract_op_conserving(
+            chain,
+            req,
+            ledger,
+            unsettled_fee_bits,
+            rules,
+            0,
+        );
+    }
     let (mut resp, mutated) =
         crate::conserving(ledger, unsettled_fee_bits, |ledger, unsettled_fee_bits| {
             let ctx = xcr_state_transition::Ctx::new(rules, 0);
@@ -244,7 +277,7 @@ pub fn execute_emergency_pool_exit(
                 chain, req, ledger, &ctx, params,
             )
             .map_err(corrupt)?;
-            crate::contracts::write_outcome(ledger, unsettled_fee_bits, outcome)
+            crate::contracts::commit_outcome_into_wal(ledger, unsettled_fee_bits, outcome)
         })?;
     crate::refresh_receipt_state_root(&mut resp, mutated, ledger);
     Ok((resp, mutated))
@@ -282,6 +315,11 @@ pub type PoolRpcOutcome = (NodeRpcResponse, bool, Vec<(Address, StealthAnnouncem
 /// Full quantum-safe pool RPC handler (the rules are `xcr_state_transition::pq_pool`), supporting Branch-B
 /// `LegacyPoolSweep` stealth announcements: a legacy sweep's estate is paid out here, after
 /// the pool record and before the reply.
+///
+/// Short-circuits non-pool and read-only pool RPCs BEFORE opening a WAL stage or touching
+/// `stealth_announcements` (`13 H-01`), and applies only the small emitted announcement delta
+/// after conservation + durable WAL commit succeed (zero full-map clones, zero dry-run side
+/// effects `13 M-01`).
 #[allow(clippy::too_many_arguments)]
 pub fn execute_pq_pool_rpc_full(
     chain: &ChainDomain,
@@ -292,85 +330,98 @@ pub fn execute_pq_pool_rpc_full(
     unsettled_fee_bits: &mut i128,
     rules: &ProtocolRules,
 ) -> io::Result<Option<PoolRpcOutcome>> {
+    // Fast reject before entering `conserving` or allocating (`13 H-01`).
+    if !is_pq_pool_request(req) {
+        return Ok(None);
+    }
+
+    // Read-only pool queries never mutate state, WAL, or stealth announcements (`13 H-01`).
+    match req {
+        NodeRpcRequest::GetPqPoolNotes { start_index } => {
+            let outcome =
+                xcr_state_transition::pq_pool::notes(*start_index, ledger).map_err(corrupt)?;
+            let (resp, mutated) =
+                crate::contracts::commit_outcome_into_wal(ledger, unsettled_fee_bits, outcome)?;
+            return Ok(Some((resp, mutated, Vec::new())));
+        }
+        NodeRpcRequest::CheckPqNullifiers { nullifiers } => {
+            let outcome = xcr_state_transition::pq_pool::nullifier_status(nullifiers, ledger);
+            let (resp, mutated) =
+                crate::contracts::commit_outcome_into_wal(ledger, unsettled_fee_bits, outcome)?;
+            return Ok(Some((resp, mutated, Vec::new())));
+        }
+        NodeRpcRequest::GetPoolWitnesses { positions, era } => {
+            let resp = build_pool_witnesses_response(ledger, positions, *era)?;
+            return Ok(Some((resp, false, Vec::new())));
+        }
+        _ => {}
+    }
+
     let records_before = ledger.record_count();
-    let mut staged_announcements = stealth_announcements.clone();
     let mut out = crate::conserving(ledger, unsettled_fee_bits, |ledger, unsettled_fee_bits| {
         execute_pq_pool_rpc_full_unchecked(
             chain,
             req,
             ledger,
-            &mut staged_announcements,
-            // Defer disk persistence until conservation succeeds and commits outside dry-run.
-            None,
             unsettled_fee_bits,
+            rules,
             // The pool's rules read no clock (a deposit's daily limit is the ledger's), so the
             // context's time is never used here.
             &xcr_state_transition::Ctx::new(rules, 0),
         )
     })?;
-    if let Some((ref mut resp, mutated, ref new_announcements)) = out {
+    if let Some((ref mut resp, mutated, ref delta)) = out {
         crate::refresh_receipt_state_root(resp, mutated, ledger);
-        if mutated {
-            *stealth_announcements = staged_announcements;
+        if mutated && !ledger.engine().has_open_stage() {
+            delta.apply_to_map(stealth_announcements);
             if ledger.record_count() > records_before
+                && !ledger.engine().has_open_group()
                 && let Some(dir) = data_dir
-                && !new_announcements.is_empty()
+                && !delta.added.is_empty()
             {
-                crate::append_stealth_announcements_batch(dir, new_announcements)?;
+                crate::append_stealth_announcements_batch(dir, &delta.added)?;
             }
         }
     }
-    Ok(out)
+    Ok(out.map(|(resp, mutated, delta)| (resp, mutated, delta.added)))
 }
 
 fn execute_pq_pool_rpc_full_unchecked(
     chain: &ChainDomain,
     req: &NodeRpcRequest,
     ledger: &mut PersistentLedger,
-    stealth_announcements: &mut BTreeMap<Address, StealthAnnouncement>,
-    data_dir: Option<&Path>,
     unsettled_fee_bits: &mut i128,
+    rules: &ProtocolRules,
     ctx: &xcr_state_transition::Ctx,
-) -> io::Result<Option<PoolRpcOutcome>> {
-    let (outcome, estate) = match req {
+) -> io::Result<Option<(NodeRpcResponse, bool, StealthAnnouncementDelta)>> {
+    match req {
         NodeRpcRequest::PqPoolTransact { tx_bytes } => {
             let t = xcr_state_transition::pq_pool::transact(chain, tx_bytes, ledger, ctx)
                 .map_err(corrupt)?;
-            (t.outcome, t.estate)
+            commit_pool_outcome_staged(t.outcome, t.estate, ledger, unsettled_fee_bits).map(Some)
         }
-        NodeRpcRequest::GetPqPoolNotes { start_index } => (
-            xcr_state_transition::pq_pool::notes(*start_index, ledger).map_err(corrupt)?,
-            None,
-        ),
-        NodeRpcRequest::CheckPqNullifiers { nullifiers } => (
-            xcr_state_transition::pq_pool::nullifier_status(nullifiers, ledger),
-            None,
-        ),
-        NodeRpcRequest::GetPoolWitnesses { positions, era } => {
-            let resp = build_pool_witnesses_response(ledger, positions, *era)?;
-            return Ok(Some((resp, false, Vec::new())));
+        NodeRpcRequest::SubmitEraMigrationRevival { .. }
+        | NodeRpcRequest::SubmitEmergencyPoolExit { .. } => {
+            if !ledger.pq_pool_frontier.is_empty()
+                && NoteFrontier::from_bytes(&ledger.pq_pool_frontier).is_none()
+            {
+                return Err(corrupt(CorruptFrontier));
+            }
+            let Some((resp, mutated)) = crate::contracts::execute_from_state_transition(
+                chain,
+                req,
+                ledger,
+                unsettled_fee_bits,
+                rules,
+                0,
+            )?
+            else {
+                return Ok(None);
+            };
+            Ok(Some((resp, mutated, StealthAnnouncementDelta::default())))
         }
-        NodeRpcRequest::SubmitEraMigrationRevival { .. } => (
-            xcr_state_transition::pq_pool::submit_era_migration_revival(chain, req, ledger, ctx)
-                .map_err(corrupt)?,
-            None,
-        ),
-        NodeRpcRequest::SubmitEmergencyPoolExit { .. } => (
-            xcr_state_transition::pq_pool::submit_emergency_pool_exit(chain, req, ledger, ctx)
-                .map_err(corrupt)?,
-            None,
-        ),
-        _ => return Ok(None),
-    };
-    write_outcome(
-        outcome,
-        estate,
-        ledger,
-        stealth_announcements,
-        data_dir,
-        unsettled_fee_bits,
-    )
-    .map(Some)
+        _ => Ok(None),
+    }
 }
 
 pub use xcr_state_transition::pq_pool::RootCheck;
@@ -391,6 +442,7 @@ pub fn apply_decoded_pool_tx(
     roots: RootCheck<'_>,
     proof_verified: bool,
 ) -> io::Result<PoolRpcOutcome> {
+    let records_before = ledger.record_count();
     let ctx = xcr_state_transition::Ctx::new(rules, 0);
     let t = xcr_state_transition::pq_pool::transact_decoded(
         chain,
@@ -401,35 +453,41 @@ pub fn apply_decoded_pool_tx(
         proof_verified,
     )
     .map_err(corrupt)?;
-    write_outcome(
-        t.outcome,
-        t.estate,
-        ledger,
-        stealth_announcements,
-        data_dir,
-        unsettled_fee_bits,
-    )
+    let (resp, mutated, delta) =
+        commit_pool_outcome_staged(t.outcome, t.estate, ledger, unsettled_fee_bits)?;
+    if mutated && !ledger.engine().has_open_stage() {
+        delta.apply_to_map(stealth_announcements);
+        if ledger.record_count() > records_before
+            && !ledger.engine().has_open_group()
+            && let Some(dir) = data_dir
+            && !delta.added.is_empty()
+        {
+            crate::append_stealth_announcements_batch(dir, &delta.added)?;
+        }
+    }
+    Ok((resp, mutated, delta.added))
 }
 
-/// Writes what the pool's rules decided, pays a legacy sweep's estate, and returns the reply.
-fn write_outcome(
+/// Writes what the pool's rules decided, expands any legacy sweep's estate cascade into the WAL
+/// batch, and returns the reply plus the small `StealthAnnouncementDelta` to commit after
+/// conservation succeeds (zero full-map clones, `13 H-01`).
+fn commit_pool_outcome_staged(
     outcome: xcr_state_transition::Outcome,
     estate: Option<xcr_state_transition::pq_pool::EstatePayout>,
     ledger: &mut PersistentLedger,
-    stealth_announcements: &mut BTreeMap<Address, StealthAnnouncement>,
-    data_dir: Option<&Path>,
     unsettled_fee_bits: &mut i128,
-) -> io::Result<PoolRpcOutcome> {
+) -> io::Result<(NodeRpcResponse, bool, StealthAnnouncementDelta)> {
     let Some(e) = estate else {
-        let (resp, mutated) = crate::contracts::write_outcome(ledger, unsettled_fee_bits, outcome)?;
-        return Ok((resp, mutated, Vec::new()));
+        let (resp, mutated) =
+            crate::contracts::commit_outcome_into_wal(ledger, unsettled_fee_bits, outcome)?;
+        return Ok((resp, mutated, StealthAnnouncementDelta::default()));
     };
     let change = match outcome {
         xcr_state_transition::Outcome::Answer(response) => {
             return Ok((
                 crate::contracts::clamp_wire_response(response),
                 false,
-                Vec::new(),
+                StealthAnnouncementDelta::default(),
             ));
         }
         xcr_state_transition::Outcome::Write(change) => change,
@@ -444,15 +502,14 @@ fn write_outcome(
         ledger,
     );
     let mutated = !expanded.records.is_empty();
-    let new_announcements =
-        apply_estate_cascade_output(expanded, ledger, stealth_announcements, data_dir)?;
+    let delta = apply_estate_cascade_output_staged(expanded, ledger)?;
     *unsettled_fee_bits = next_fees;
     Ok((
         crate::contracts::clamp_wire_response(
             change.reply.into_response(ledger.state_merkle_root()),
         ),
         mutated,
-        new_announcements,
+        delta,
     ))
 }
 
@@ -481,7 +538,9 @@ mod tests {
 
     fn pool_rules() -> ProtocolRules {
         ProtocolRules {
-            min_base_fee_bits: u128::from(FEE),
+            // Synthetic 1,000-bit unit tests pay `FEE = 10` bits per tx; disable base-fee scaling
+            // here so proof-verification/replay/era logic runs with small note values.
+            min_base_fee_bits: 0,
             ..crate::test_genesis_rules()
         }
     }
@@ -1149,6 +1208,46 @@ mod tests {
         assert!(!accepted);
         assert!(msg.contains("double spend"), "{msg}");
         assert_eq!(w.ledger.pq_pool_balance, pool);
+    }
+
+    #[test]
+    fn get_pool_witnesses_caps_huge_retired_era_without_oom_rb1_high_01() {
+        let mut w = world("witness_oom_cap");
+        // Simulate an era rollover where Era 0 had 2^32 notes (`era_note_count == 4_294_967_296`)
+        // and Era 1 is active: previously `Vec::with_capacity(era_note_count as usize)` attempted
+        // a 128 GiB allocation and aborted the node immediately!
+        let retired_root = [0x42u8; 32];
+        w.ledger.pq_pool_active_era = 1;
+        w.ledger.pq_pool_total_notes = 1u64 << TREE_DEPTH;
+        w.ledger.retired_era_note_roots.insert(0, retired_root);
+        w.ledger.pq_pool_notes.clear();
+        w.ledger.pq_pool_notes_window_start = 1u64 << TREE_DEPTH;
+
+        let resp = build_pool_witnesses_response(&w.ledger, &[0], Some(0)).unwrap();
+        assert_eq!(
+            resp,
+            NodeRpcResponse::PoolWitnesses {
+                era: 0,
+                root: retired_root,
+                total_notes: 1u64 << TREE_DEPTH,
+                witnesses: Vec::new(),
+            }
+        );
+
+        // Even if `era_base` note 0 is present in hot window, `era_note_count > MAX_HOT_POOL_NOTE_CIPHERTEXTS`
+        // MUST still return empty witnesses cleanly without trying to allocate a 2^32 tree.
+        w.ledger.pq_pool_notes_window_start = 0;
+        w.ledger.pq_pool_notes.push(vec![0xAB; 64]);
+        let resp2 = build_pool_witnesses_response(&w.ledger, &[0], Some(0)).unwrap();
+        assert_eq!(
+            resp2,
+            NodeRpcResponse::PoolWitnesses {
+                era: 0,
+                root: retired_root,
+                total_notes: 1u64 << TREE_DEPTH,
+                witnesses: Vec::new(),
+            }
+        );
     }
 }
 

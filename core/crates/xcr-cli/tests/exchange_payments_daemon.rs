@@ -245,9 +245,9 @@ fn converting_payments_settle_the_quoted_limits_on_a_live_node() {
         node,
     ));
     // Bob bids 0.05 XCR for USDX; Carol asks 0.02 XCR for USDY.
-    let bid_5c = u64::try_from(Amount::from_chips(5).unwrap().bits()).unwrap();
-    let ask_2c = u64::try_from(Amount::from_chips(2).unwrap().bits()).unwrap();
-    let one_xcr_bits = u64::try_from(Amount::from_credits(1).unwrap().bits()).unwrap();
+    let bid_5c = Amount::from_chips(5).unwrap().bits();
+    let ask_2c = Amount::from_chips(2).unwrap().bits();
+    let one_xcr_bits = Amount::from_credits(1).unwrap().bits();
     accepted(cli_place_order_with_seed(
         &bob.seed,
         &usdx.to_hex(),
@@ -320,7 +320,7 @@ fn converting_payments_settle_the_quoted_limits_on_a_live_node() {
         salt(7),
         node,
     ));
-    assert_eq!(units(&dave, &usdy, node), q.expected_out);
+    assert_eq!(u128::from(units(&dave, &usdy, node)), q.expected_out);
     assert_eq!(units(&alice, &usdx, node), 1_000 - 20 - 5);
 
     // 3. A payment the book can't cover is refused, and nothing moves.
@@ -386,8 +386,8 @@ fn bundles_settle_every_step_or_none_on_a_live_node() {
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS * 12);
 
     // Alice issues USDX. Bob bids 0.05 XCR for 100; Carol asks 0.06 XCR for 50.
-    let bid_5c = u64::try_from(Amount::from_chips(5).unwrap().bits()).unwrap();
-    let ask_6c = u64::try_from(Amount::from_chips(6).unwrap().bits()).unwrap();
+    let bid_5c = Amount::from_chips(5).unwrap().bits();
+    let ask_6c = Amount::from_chips(6).unwrap().bits();
     let usdx = issue(&alice, "USDX", 1_000, 1, node);
     accepted(cli_send_token_with_seed(
         &alice.seed,

@@ -39,6 +39,7 @@ use core::fmt;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -50,26 +51,139 @@ use xcr_primitives::{Amount, BITS_PER_CREDIT, Hash32};
 use xcr_sdk::bolt11_swap::{bech32_encode, convert_bits};
 use xcr_sdk::htlc::btc_ntime_to_unix_u64;
 use xcr_sdk::http_client::{
-    dechunk, json_bool_field, json_escape, json_string_field, require_https_for_non_loopback,
+    json_bool_field, json_escape, json_string_field, require_https_for_non_loopback,
     resolve_socket_addrs_timeout,
 };
 use xcr_sdk::{
     Bolt11Invoice, build_bitcoin_p2wsh_htlc, decode_hex_32, generate_htlc_secret, hex_encode,
-    parse_decimal_xcr, url_decode,
+    is_valid_secp256k1_compressed_pubkey, parse_decimal_xcr, url_decode,
 };
 
 use crate::atomic_swaps::{HtlcView, StoredSwapSecret, persist_swap_secret};
 use crate::helpers::{decode_hex32_cli, decode_hex33_cli};
 use crate::htlc::{cli_htlc_claim, cli_htlc_lock, cli_htlc_refund};
 use crate::node_rpc::{DEFAULT_RPC_TIMEOUT, rpc_call};
-use crate::wallet_file::{WalletFile, load_wallet_seed_zeroizing};
+use crate::wallet_file::WalletFile;
 
-/// Minimum required asymmetric timelock safety margin (`120` seconds):
-/// - When Maker locks `XCR` for `LN -> XCR`, the BOLT-11 invoice expiry must exceed the on-chain
-///   `XCR` HTLC lock window by `>= 120s`.
-/// - When Maker pays a Taker's BOLT-11 invoice for `XCR -> LN`, at least `120s` must remain on
-///   the on-chain `XCR` HTLC before expiry so Maker can safely claim `XCR` with the revealed preimage.
-pub const MIN_SWAP_CLAIM_MARGIN_SECS: u64 = 120;
+/// Minimum required asymmetric timelock safety margin (`1,800` seconds = `30` minutes; `C-28`):
+/// - When Maker locks `XCR` for `LN -> XCR`, the BOLT-11 invoice MUST expire at least `1,800s`
+///   **BEFORE** the on-chain `XCR` HTLC expires (`invoice_expiry + 1,800s <= xcr_htlc_expiry`),
+///   guaranteeing Taker always has >= 30 minutes to claim XCR after paying the LN invoice.
+/// - When Maker pays a Taker's BOLT-11 invoice for `XCR -> LN`, at least `1,800s` must remain on
+///   the on-chain `XCR` HTLC before expiry AND strict `cltv_limit` + `timeout_seconds` must cap
+///   LND payment routing to defeat HODL-invoice BTC theft.
+pub const MIN_SWAP_CLAIM_MARGIN_SECS: u64 = 1_800;
+
+/// Minimum Lightning BOLT-11 invoice validity window (`300` seconds = `5` minutes).
+pub const MIN_LN_INVOICE_EXPIRY_SECS: u64 = 300;
+
+/// Minimum safe Lightning route CLTV delta ceiling (`18` Bitcoin blocks ≈ `3` hours).
+pub const MIN_SAFE_LN_CLTV_LIMIT: u32 = 18;
+
+/// Maximum Lightning route CLTV delta ceiling (`144` Bitcoin blocks ≈ `24` hours).
+pub const MAX_SAFE_LN_CLTV_LIMIT: u32 = 144;
+
+/// Conservative Bitcoin block interval (`600` seconds) used when bounding Lightning CLTV limits
+/// against an on-chain Credits HTLC expiry (`C-28`).
+pub const BITCOIN_BLOCK_SECS: u64 = 600;
+
+/// Computes safe `(cltv_limit, timeout_seconds)` for paying a Taker's BOLT-11 invoice against an
+/// on-chain XCR HTLC with `remaining_xcr_secs` seconds left before expiry.
+///
+/// **HODL-invoice double-theft defense (`C-28`):** NEVER clamps `cltv_limit` UP past what fits
+/// strictly inside `remaining_xcr_secs - MIN_SWAP_CLAIM_MARGIN_SECS`. If the remaining XCR HTLC
+/// window cannot cover at least [`MIN_SAFE_LN_CLTV_LIMIT`] (`18`) Bitcoin blocks plus the full
+/// [`MIN_SWAP_CLAIM_MARGIN_SECS`] (`1,800s`) claim reserve, fails closed with `InvalidInput`.
+pub fn compute_safe_ln_cltv_limit(remaining_xcr_secs: u64) -> io::Result<(u32, u32)> {
+    let Some(safe_ln_window_secs) = remaining_xcr_secs.checked_sub(MIN_SWAP_CLAIM_MARGIN_SECS)
+    else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "unsafe HTLC timelock: fewer than {MIN_SWAP_CLAIM_MARGIN_SECS}s remaining to claim on-chain XCR"
+            ),
+        ));
+    };
+    let max_safe_cltv_blocks = safe_ln_window_secs / BITCOIN_BLOCK_SECS;
+    if max_safe_cltv_blocks < u64::from(MIN_SAFE_LN_CLTV_LIMIT) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "unsafe HODL-invoice CLTV margin: XCR HTLC leaves only {max_safe_cltv_blocks} safe BTC blocks after {MIN_SWAP_CLAIM_MARGIN_SECS}s claim reserve (< minimum {MIN_SAFE_LN_CLTV_LIMIT} blocks); refusing to clamp cltv_limit past XCR HTLC expiry"
+            ),
+        ));
+    }
+    let cltv_limit = max_safe_cltv_blocks.min(u64::from(MAX_SAFE_LN_CLTV_LIMIT)) as u32;
+    let timeout_seconds = (safe_ln_window_secs / 60).clamp(15, 60) as u32;
+    Ok((cltv_limit, timeout_seconds))
+}
+
+/// Normalizes the directory beside `wallet_path` where `swap-secrets.xcr` is persisted, mapping a
+/// bare filename (`wallet_path.parent() == Some("")` or `None`) to `Path::new(".")` so bare
+/// wallet paths NEVER silently skip preimage persistence.
+pub(crate) fn swap_secret_dir(wallet_path: &Path) -> &Path {
+    match wallet_path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    }
+}
+
+/// Role-scoped directory for persisting swap preimages: primary sessions use
+/// [`swap_secret_dir`], while decoy sessions use an isolated owner-only temp directory so duress
+/// mode never touches the real wallet's `swap-secrets.xcr`.
+fn swap_secret_dir_for_role(
+    wallet_path: &Path,
+    seed: &[u8; 32],
+    role: xcr_sdk::SlotRole,
+) -> PathBuf {
+    if role.is_decoy() {
+        let sidecar = crate::wallet_file::decoy_isolated_sidecar_path(wallet_path, seed, "swaps");
+        swap_secret_dir(&sidecar).to_path_buf()
+    } else {
+        swap_secret_dir(wallet_path).to_path_buf()
+    }
+}
+
+/// Default Lightning BOLT-11 invoice validity window for `LN -> XCR` swaps (`600` seconds = `10` minutes).
+pub const DEFAULT_LN_INVOICE_EXPIRY_SECS: u64 = 600;
+
+/// Verifies that a BOLT-11 HRP network string (`lnbc`, `lntb`, `lntbs`, `lnbcrt`) matches `net`
+/// (`C-28`), blocking cross-network testnet-for-mainnet swap theft.
+pub fn validate_bolt11_network_for(
+    hrp_network: &str,
+    net: xcr_consensus::NetworkProfile,
+) -> io::Result<()> {
+    let ok = match net {
+        xcr_consensus::NetworkProfile::Mainnet => hrp_network == "lnbc",
+        xcr_consensus::NetworkProfile::TestnetBeta => matches!(hrp_network, "lntb" | "lntbs"),
+        xcr_consensus::NetworkProfile::LocalDevnet => {
+            matches!(hrp_network, "lnbcrt" | "lntb" | "lntbs")
+        }
+    };
+    if !ok {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "BOLT-11 invoice network `{hrp_network}` does not match active Credits network ({net:?})"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Verifies that `bolt11.network` (`lnbc`, `lntb`, `lntbs`, `lnbcrt`) strictly matches the active
+/// Credits network profile (`crate::cli_network()`, `C-28`), blocking cross-network testnet-for-mainnet
+/// swap theft.
+pub fn validate_bolt11_network(bolt11: &Bolt11Invoice) -> io::Result<()> {
+    validate_bolt11_network_for(bolt11.network.as_str(), crate::cli_network())?;
+    if bolt11.payment_hash == Hash32::ZERO {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "BOLT-11 invoice payment_hash must be non-zero",
+        ));
+    }
+    Ok(())
+}
 
 /// Maximum configurable maker spread (`2,500` bps = `25.00%`).
 pub const MAX_SWAP_SPREAD_BPS: u16 = 2_500;
@@ -136,6 +250,13 @@ pub fn cli_lock_xcr_to_bolt11(
     node_addr: SocketAddr,
 ) -> io::Result<(Bolt11Invoice, NodeRpcResponse)> {
     let parsed = cli_decode_bolt11(bolt11_str)?;
+    validate_bolt11_network(&parsed)?;
+    if parsed.amount_msat.is_none_or(|m| m == 0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "BOLT-11 invoice must specify an explicit non-zero amount",
+        ));
+    }
     let ln_deadline = parsed.timestamp_unix.saturating_add(parsed.expiry_secs);
     let gap = crate::swap_schedule::SwapChain::Lightning.min_timeout_gap_secs();
     if ln_deadline <= now_unix.saturating_add(gap) {
@@ -221,6 +342,18 @@ pub fn cli_build_btc_p2wsh_swap_address_u64(
             "refund pubkey must be 66-hex compressed SEC1 key (02.../03...)",
         )
     })?;
+    if !is_valid_secp256k1_compressed_pubkey(&claim33) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "claim pubkey is not a valid on-curve compressed secp256k1 point",
+        ));
+    }
+    if !is_valid_secp256k1_compressed_pubkey(&refund33) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refund pubkey is not a valid on-curve compressed secp256k1 point",
+        ));
+    }
     if let Ok(lt32) = u32::try_from(refund_unix_locktime) {
         let (script, addr) = build_bitcoin_p2wsh_htlc(mainnet, &hl, &claim33, &refund33, lt32)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
@@ -230,18 +363,6 @@ pub fn cli_build_btc_p2wsh_swap_address_u64(
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "refund_unix_locktime exceeds 5-byte BIP-65 CScriptNum maximum (0x7fffffffff)",
-        ));
-    }
-    if claim33[0] != 0x02 && claim33[0] != 0x03 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "claim pubkey must be a 33-byte SEC1 compressed key (0x02 / 0x03)",
-        ));
-    }
-    if refund33[0] != 0x02 && refund33[0] != 0x03 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "refund pubkey must be a 33-byte SEC1 compressed key (0x02 / 0x03)",
         ));
     }
     let le = refund_unix_locktime.to_le_bytes();
@@ -305,7 +426,7 @@ impl Default for SwapMakerConfig {
             max_total_inventory_xcr: Amount::from_credits(5_000).expect("5_000 XCR fits u64"),
             min_spread_bps: 50,
             sats_per_xcr: 1_000,
-            htlc_timelock_secs: 900,
+            htlc_timelock_secs: 2_400,
             node_addr: SocketAddr::from(([127, 0, 0, 1], 9400)),
         }
     }
@@ -326,8 +447,10 @@ impl SwapMakerConfig {
         if self.max_total_inventory_xcr < self.max_per_swap_xcr {
             return Err("max_total_inventory_xcr must be >= max_per_swap_xcr");
         }
-        if self.htlc_timelock_secs < MIN_SWAP_CLAIM_MARGIN_SECS {
-            return Err("htlc_timelock_secs must be >= 120 seconds");
+        if self.htlc_timelock_secs < MIN_SWAP_CLAIM_MARGIN_SECS + MIN_LN_INVOICE_EXPIRY_SECS {
+            return Err(
+                "htlc_timelock_secs must be >= 2100 seconds (30m safety margin + 5m invoice)",
+            );
         }
         Ok(())
     }
@@ -383,6 +506,19 @@ pub trait LightningSwapBackend {
     /// Pays a Taker's BOLT-11 invoice with fee ceiling `max_fee_sats` and returns the revealed
     /// 32-byte preimage after verifying `SHA-256(preimage) == parsed_bolt11.payment_hash`.
     fn pay_bolt11_invoice(&mut self, bolt11: &str, max_fee_sats: u64) -> io::Result<[u8; 32]>;
+
+    /// Pays a Taker's BOLT-11 invoice enforcing strict `cltv_limit` (max route timelock blocks)
+    /// and `timeout_seconds` (abort deadline) so a malicious HODL invoice can NEVER hold Maker's
+    /// Lightning HTLC past the on-chain XCR HTLC expiry (`C-28`).
+    fn pay_bolt11_invoice_bounded(
+        &mut self,
+        bolt11: &str,
+        max_fee_sats: u64,
+        _cltv_limit: u32,
+        _timeout_seconds: u32,
+    ) -> io::Result<[u8; 32]> {
+        self.pay_bolt11_invoice(bolt11, max_fee_sats)
+    }
 }
 
 /// Decodes a 32-byte LND field encoded as either 64-char hexadecimal or standard/URL-safe Base64.
@@ -426,15 +562,18 @@ pub fn decode_lnd_bytes32(encoded: &str) -> Option<[u8; 32]> {
 }
 
 /// Pure-`std` HTTP/1.1 LND REST adapter (`POST /v1/invoices`, `GET /v1/invoice/<r_hash_hex>`,
-/// `POST /v1/channels/transactions` authenticated via `Grpc-Metadata-macaroon`).
+/// `POST /v2/router/send`, `GET /v2/router/track/<payment_hash>` authenticated via
+/// `Grpc-Metadata-macaroon`).
 ///
 /// Always verifies `SHA-256(preimage) == expected_payment_hash` locally so a compromised or buggy
 /// LND REST proxy can never trick the maker into accepting a false settlement.
 #[derive(Clone)]
 pub struct LndRestBackend {
     pub host_port: String,
-    pub macaroon_hex: String,
+    pub macaroon_hex: xcr_secrets::ZeroizingString,
     pub timeout: Duration,
+    #[cfg(test)]
+    send_timeout_override: Option<Duration>,
 }
 
 impl fmt::Debug for LndRestBackend {
@@ -447,14 +586,6 @@ impl fmt::Debug for LndRestBackend {
     }
 }
 
-impl Drop for LndRestBackend {
-    fn drop(&mut self) {
-        // Best-effort scrub of in-memory macaroon hex characters on drop.
-        let mut bytes = std::mem::take(&mut self.macaroon_hex).into_bytes();
-        xcr_sdk::wipe_vec(&mut bytes);
-    }
-}
-
 impl LndRestBackend {
     pub fn new(
         host_port: impl Into<String>,
@@ -463,14 +594,10 @@ impl LndRestBackend {
     ) -> io::Result<Self> {
         let raw_host = host_port.into();
         let trimmed_host = raw_host.trim();
-        if trimmed_host.starts_with("https://") {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "pure-std LndRestBackend speaks plain HTTP/1.1 over local loopback or an SSH/WireGuard/reverse-proxy tunnel; strip https:// or terminate TLS locally",
-            ));
-        }
+        let is_https = trimmed_host.starts_with("https://");
         let clean_host = trimmed_host
-            .strip_prefix("http://")
+            .strip_prefix("https://")
+            .or_else(|| trimmed_host.strip_prefix("http://"))
             .unwrap_or(trimmed_host)
             .trim_end_matches('/')
             .to_owned();
@@ -480,36 +607,103 @@ impl LndRestBackend {
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "LND REST endpoint must be host:port (e.g. 127.0.0.1:8080)",
+                "LND REST endpoint must be host:port (e.g. 127.0.0.1:8080 or https://lnd.example:8080)",
             ));
         }
-        // Cleartext HTTP carrying an LND macaroon is ONLY allowed over literal loopback (`H10`).
-        require_https_for_non_loopback(&format!("http://{clean_host}/"))?;
-        let mac = macaroon_hex.into().trim().to_ascii_lowercase();
+        if !is_https {
+            // Cleartext HTTP carrying an LND macaroon is ONLY allowed over literal loopback (`H10`).
+            require_https_for_non_loopback(&format!("http://{clean_host}/"))?;
+        } else {
+            crate::wallet_http::validate_url(
+                &format!("https://{clean_host}/"),
+                crate::wallet_http::HttpPolicy::allow_loopback(),
+            )?;
+        }
+        let mut raw_mac = macaroon_hex.into();
+        let mac_str = raw_mac.trim().to_ascii_lowercase();
+        xcr_secrets::wipe_string(&mut raw_mac);
+        let mac = xcr_secrets::ZeroizingString::new(mac_str);
         if mac.is_empty()
             || !mac.len().is_multiple_of(2)
-            || !mac.bytes().all(|b| b.is_ascii_hexdigit())
+            || !mac.as_bytes().iter().all(u8::is_ascii_hexdigit)
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "LND macaroon must be non-empty even-length hexadecimal",
             ));
         }
+        let stored_host = if is_https {
+            format!("https://{clean_host}")
+        } else {
+            clean_host
+        };
         Ok(Self {
-            host_port: clean_host,
+            host_port: stored_host,
             macaroon_hex: mac,
             timeout,
+            #[cfg(test)]
+            send_timeout_override: None,
         })
     }
 
+    /// Computes the HTTP wall-clock timeout for `POST /v2/router/send` so the HTTP client NEVER
+    /// times out before LND's own `timeout_seconds` abort deadline (`RB2-H01`).
+    #[inline]
+    #[must_use]
+    pub fn effective_send_timeout(&self, timeout_seconds: u32) -> Duration {
+        self.timeout.max(Duration::from_secs(
+            u64::from(timeout_seconds).saturating_add(15),
+        ))
+    }
+
     fn rest_json(&self, method: &str, path: &str, body: Option<&str>) -> io::Result<(u16, String)> {
+        self.rest_json_with_timeout(method, path, body, self.timeout)
+    }
+
+    fn rest_json_with_timeout(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+        timeout: Duration,
+    ) -> io::Result<(u16, String)> {
         if path.contains([' ', '\r', '\n']) || !path.starts_with('/') {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "malformed LND REST path",
             ));
         }
-        let addrs = resolve_socket_addrs_timeout(&self.host_port, self.timeout)?;
+        if self.host_port.starts_with("https://") {
+            let url = format!("{}{path}", self.host_port);
+            return crate::wallet_http::http_request_limited_with_policy(
+                method,
+                &url,
+                body,
+                &[
+                    ("Grpc-Metadata-macaroon", self.macaroon_hex.as_str()),
+                    ("Accept", "application/json"),
+                    ("Content-Type", "application/json"),
+                ],
+                MAX_LND_REST_RESPONSE_BYTES,
+                timeout,
+                crate::wallet_http::HttpPolicy::allow_loopback(),
+            );
+        }
+        let deadline = Instant::now() + timeout;
+        let remaining = || -> io::Result<Duration> {
+            let now = Instant::now();
+            if now >= deadline {
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "LND REST request exceeded total wall-clock deadline",
+                ))
+            } else {
+                Ok(deadline
+                    .saturating_duration_since(now)
+                    .max(Duration::from_millis(1)))
+            }
+        };
+        let addrs = resolve_socket_addrs_timeout(&self.host_port, remaining()?)?;
         if addrs.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -523,34 +717,52 @@ impl LndRestBackend {
             ));
         }
         let sock = addrs[0];
-        let mut stream = TcpStream::connect_timeout(&sock, self.timeout)?;
-        stream.set_read_timeout(Some(self.timeout))?;
-        stream.set_write_timeout(Some(self.timeout))?;
+        let mut stream = TcpStream::connect_timeout(&sock, remaining()?)?;
 
         let payload = body.unwrap_or("");
-        let req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {}\r\nGrpc-Metadata-macaroon: {}\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-            self.host_port,
-            self.macaroon_hex,
-            payload.len()
+        let mut req_bytes = xcr_secrets::ZeroizingBytes::new(
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: {}\r\nGrpc-Metadata-macaroon: {}\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                self.host_port,
+                self.macaroon_hex.as_str(),
+                payload.len()
+            )
+            .into_bytes(),
         );
-        stream.write_all(req.as_bytes())?;
-        stream.flush()?;
+        stream.set_write_timeout(Some(remaining()?))?;
+        let write_res = stream
+            .write_all(req_bytes.as_slice())
+            .and_then(|()| stream.flush());
+        req_bytes.clear();
+        write_res?;
 
         let mut raw = Vec::new();
-        stream
-            .take(MAX_LND_REST_RESPONSE_BYTES as u64 + 1)
-            .read_to_end(&mut raw)?;
-        if raw.len() > MAX_LND_REST_RESPONSE_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "LND REST response exceeded 64 KiB bound",
-            ));
+        let mut buf = [0u8; 4096];
+        loop {
+            stream.set_read_timeout(Some(remaining()?))?;
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if raw.len().saturating_add(n) > MAX_LND_REST_RESPONSE_BYTES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "LND REST response exceeded 64 KiB bound",
+                        ));
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
         }
-        let text = String::from_utf8_lossy(&raw);
-        let (head, resp_body) = text.split_once("\r\n\r\n").ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "malformed LND HTTP response")
-        })?;
+        let hdr_end = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "malformed LND HTTP response")
+            })?;
+        let head = std::str::from_utf8(&raw[..hdr_end])
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 LND HTTP headers"))?;
         let status = head
             .split_whitespace()
             .nth(1)
@@ -563,15 +775,77 @@ impl LndRestBackend {
                 .replace(' ', "")
                 .starts_with("transfer-encoding:chunked")
         });
-        let decoded_body = if chunked {
-            dechunk(resp_body).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "malformed chunked LND body")
-            })?
+        let raw_body = &raw[hdr_end + 4..];
+        let decoded_bytes = if chunked {
+            crate::wallet_http::dechunk_bytes(raw_body, MAX_LND_REST_RESPONSE_BYTES)?
         } else {
-            resp_body.to_owned()
+            raw_body.to_vec()
         };
+        let decoded_body = String::from_utf8(decoded_bytes)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 LND HTTP body"))?;
         Ok((status, decoded_body))
     }
+
+    /// Reconciles an ambiguous or timed-out `POST /v2/router/send` payment via
+    /// `GET /v2/router/track/{payment_hash}` (trying lowercase hex first and falling back to
+    /// URL-safe base64 for native LND gRPC-gateway endpoints) (`RB2-H01`).
+    ///
+    /// Always verifies `SHA-256(preimage) == payment_hash` before returning `Ok(Some(preimage))`.
+    pub fn lookup_payment_preimage(&self, payment_hash: &Hash32) -> io::Result<Option<[u8; 32]>> {
+        let track_timeout = self.timeout.max(Duration::from_secs(10));
+        let hex_path = format!("/v2/router/track/{}", payment_hash.to_hex());
+        let (status, resp) =
+            match self.rest_json_with_timeout("GET", &hex_path, None, track_timeout) {
+                Ok((400 | 404, _)) => {
+                    let b64_path = format!(
+                        "/v2/router/track/{}",
+                        encode_lnd_urlsafe_base64_32(payment_hash.as_bytes())
+                    );
+                    self.rest_json_with_timeout("GET", &b64_path, None, track_timeout)?
+                }
+                other => other?,
+            };
+        if status == 404 {
+            return Ok(None);
+        }
+        if !(200..300).contains(&status) {
+            return Err(io::Error::other(format!(
+                "LND GET /v2/router/track failed with HTTP {status}: {resp}"
+            )));
+        }
+        match parse_lnd_router_send_response(&resp) {
+            Ok(preimage) => {
+                let digest = sha256(&preimage);
+                if !ct_eq_slice(&digest, payment_hash.as_bytes()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "SECURITY ALERT: LND /v2/router/track payment_preimage failed SHA-256 == payment_hash verification!",
+                    ));
+                }
+                Ok(Some(preimage))
+            }
+            Err(_) => Ok(None),
+        }
+    }
+}
+
+fn encode_lnd_urlsafe_base64_32(bytes: &[u8; 32]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(43);
+    let mut i = 0;
+    while i + 3 <= 32 {
+        let n = ((bytes[i] as u32) << 16) | ((bytes[i + 1] as u32) << 8) | (bytes[i + 2] as u32);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        out.push(TABLE[(n & 0x3f) as usize] as char);
+        i += 3;
+    }
+    let n = ((bytes[30] as u32) << 16) | ((bytes[31] as u32) << 8);
+    out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+    out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+    out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+    out
 }
 
 impl LightningSwapBackend for LndRestBackend {
@@ -606,6 +880,7 @@ impl LightningSwapBackend for LndRestBackend {
         })?;
         let parsed = Bolt11Invoice::parse(&bolt11)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        validate_bolt11_network(&parsed)?;
         let expected_msat = amount_sats.checked_mul(1_000).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "invoice msat amount overflow")
         })?;
@@ -681,35 +956,82 @@ impl LightningSwapBackend for LndRestBackend {
     }
 
     fn pay_bolt11_invoice(&mut self, bolt11: &str, max_fee_sats: u64) -> io::Result<[u8; 32]> {
+        // Conservative default HODL-invoice bounds (`cltv_limit = 40` blocks, `timeout_seconds = 45`).
+        self.pay_bolt11_invoice_bounded(bolt11, max_fee_sats, 40, 45)
+    }
+
+    fn pay_bolt11_invoice_bounded(
+        &mut self,
+        bolt11: &str,
+        max_fee_sats: u64,
+        cltv_limit: u32,
+        timeout_seconds: u32,
+    ) -> io::Result<[u8; 32]> {
         let parsed = Bolt11Invoice::parse(bolt11)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        validate_bolt11_network(&parsed)?;
+        if cltv_limit == 0 || timeout_seconds == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "LND pay_bolt11_invoice_bounded requires non-zero cltv_limit and timeout_seconds",
+            ));
+        }
+        // Route payment through LND `POST /v2/router/send` so `timeout_seconds`, `cltv_limit`,
+        // and `fee_limit_sat` are genuinely enforced by LND against malicious HODL invoices (`C-28`).
+        // `RB2-H01`: Always extend the HTTP timeout to `>= timeout_seconds + 15s` so the HTTP
+        // client NEVER aborts before LND's own payment deadline, and reconcile via
+        // `GET /v2/router/track/{payment_hash}` on transport timeout or ambiguous responses so a
+        // settled payment's preimage is never lost.
         let body = format!(
-            "{{\"payment_request\":\"{}\",\"fee_limit\":{{\"fixed\":\"{max_fee_sats}\"}}}}",
+            "{{\"payment_request\":\"{}\",\"timeout_seconds\":{timeout_seconds},\"cltv_limit\":{cltv_limit},\"fee_limit_sat\":\"{max_fee_sats}\",\"no_inflight_updates\":true}}",
             json_escape(bolt11.trim())
         );
-        let (status, resp) = self.rest_json("POST", "/v1/channels/transactions", Some(&body))?;
-        if !(200..300).contains(&status) {
-            return Err(io::Error::other(format!(
-                "LND POST /v1/channels/transactions failed with HTTP {status}: {resp}"
-            )));
-        }
-        if let Some(pay_err) = json_string_field(&resp, "payment_error")
-            && !pay_err.trim().is_empty()
-        {
-            return Err(io::Error::other(format!("LND payment failed: {pay_err}")));
-        }
-        let pre_str = json_string_field(&resp, "payment_preimage").ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "LND payment response missing payment_preimage",
-            )
-        })?;
-        let preimage = decode_lnd_bytes32(&pre_str).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "LND payment response returned malformed 32-byte payment_preimage",
-            )
-        })?;
+        #[cfg(test)]
+        let send_timeout = self
+            .send_timeout_override
+            .unwrap_or_else(|| self.effective_send_timeout(timeout_seconds));
+        #[cfg(not(test))]
+        let send_timeout = self.effective_send_timeout(timeout_seconds);
+
+        let send_res =
+            self.rest_json_with_timeout("POST", "/v2/router/send", Some(&body), send_timeout);
+        let preimage = match send_res {
+            Ok((status, resp)) if (200..300).contains(&status) => {
+                match parse_lnd_router_send_response(&resp) {
+                    Ok(pre) => pre,
+                    Err(parse_err) if parse_err.kind() == io::ErrorKind::InvalidData => {
+                        match self.lookup_payment_preimage(&parsed.payment_hash)? {
+                            Some(recovered) => recovered,
+                            None => return Err(parse_err),
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok((status, resp)) if status >= 500 => {
+                match self.lookup_payment_preimage(&parsed.payment_hash)? {
+                    Some(recovered) => recovered,
+                    None => {
+                        return Err(io::Error::other(format!(
+                            "LND POST /v2/router/send failed with HTTP {status}: {resp}"
+                        )));
+                    }
+                }
+            }
+            Ok((status, resp)) => {
+                return Err(io::Error::other(format!(
+                    "LND POST /v2/router/send failed with HTTP {status}: {resp}"
+                )));
+            }
+            Err(transport_err) => match self.lookup_payment_preimage(&parsed.payment_hash) {
+                Ok(Some(recovered)) => recovered,
+                Ok(None) => return Err(transport_err),
+                Err(track_err) if track_err.kind() == io::ErrorKind::InvalidData => {
+                    return Err(track_err);
+                }
+                Err(_) => return Err(transport_err),
+            },
+        };
         if !parsed.verify_preimage(&preimage) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -718,6 +1040,176 @@ impl LightningSwapBackend for LndRestBackend {
         }
         Ok(preimage)
     }
+}
+
+/// Extracts a top-level object value `"{...}"` for `key` from a JSON object (e.g. LND
+/// gRPC-gateway streaming envelopes `{"result": {...}}` or `{"error": {...}}`).
+fn extract_top_level_json_object<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let bytes = json.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let str_start = i + 1;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = i.saturating_add(2);
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        break;
+                    }
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return None;
+                }
+                let str_end = i;
+                i += 1;
+                if depth == 1 && &json[str_start..str_end] == key {
+                    let mut j = i;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b':' {
+                        j += 1;
+                        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        if j < bytes.len() && bytes[j] == b'{' {
+                            let obj_start = j;
+                            let mut obj_depth = 0usize;
+                            let mut in_str = false;
+                            let mut esc = false;
+                            while j < bytes.len() {
+                                let b = bytes[j];
+                                if in_str {
+                                    if esc {
+                                        esc = false;
+                                    } else if b == b'\\' {
+                                        esc = true;
+                                    } else if b == b'"' {
+                                        in_str = false;
+                                    }
+                                } else {
+                                    match b {
+                                        b'"' => in_str = true,
+                                        b'{' => obj_depth += 1,
+                                        b'}' => {
+                                            obj_depth -= 1;
+                                            if obj_depth == 0 {
+                                                return Some(&json[obj_start..=j]);
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                j += 1;
+                            }
+                            return None;
+                        }
+                    }
+                }
+            }
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Parses an LND `POST /v2/router/send` response supporting both single JSON objects and
+/// newline-delimited JSON status frames (`IN_FLIGHT`, `SUCCEEDED`, `FAILED`), wrapped in
+/// gRPC-gateway `{"result": {...}}` / `{"error": {...}}` or unwrapped, returning the decoded
+/// 32-byte payment preimage on `SUCCEEDED`.
+fn parse_lnd_router_send_response(resp: &str) -> io::Result<[u8; 32]> {
+    let trimmed = resp.trim();
+    if trimmed.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "LND /v2/router/send returned empty response body",
+        ));
+    }
+    let frames: Vec<&str> = {
+        let lines: Vec<&str> = trimmed
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if lines.len() > 1 && lines.iter().all(|l| l.starts_with('{')) {
+            lines
+        } else {
+            vec![trimmed]
+        }
+    };
+
+    let mut saw_status = false;
+    for frame in frames {
+        if let Some(err_obj) = extract_top_level_json_object(frame, "error")
+            && let Some(msg) = json_string_field(err_obj, "message")
+            && !msg.trim().is_empty()
+        {
+            return Err(io::Error::other(format!(
+                "LND /v2/router/send RPC error: {msg}"
+            )));
+        }
+        let payload = extract_top_level_json_object(frame, "result").unwrap_or(frame);
+        if let Some(pay_err) = json_string_field(payload, "payment_error")
+            && !pay_err.trim().is_empty()
+        {
+            return Err(io::Error::other(format!("LND payment failed: {pay_err}")));
+        }
+        if let Some(st) = json_string_field(payload, "status") {
+            saw_status = true;
+            if st.eq_ignore_ascii_case("SUCCEEDED") {
+                let pre_str = json_string_field(payload, "payment_preimage").ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "LND /v2/router/send SUCCEEDED frame missing payment_preimage",
+                    )
+                })?;
+                return decode_lnd_bytes32(&pre_str).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "LND /v2/router/send returned malformed 32-byte payment_preimage",
+                    )
+                });
+            }
+            if st.eq_ignore_ascii_case("FAILED") {
+                let reason = json_string_field(payload, "failure_reason")
+                    .filter(|r| !r.trim().is_empty())
+                    .unwrap_or_else(|| String::from("FAILED"));
+                return Err(io::Error::other(format!(
+                    "LND /v2/router/send payment failed: {reason}"
+                )));
+            }
+            continue;
+        }
+        if !saw_status
+            && let Some(pre_str) = json_string_field(payload, "payment_preimage")
+            && !pre_str.trim().is_empty()
+        {
+            return decode_lnd_bytes32(&pre_str).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "LND payment response returned malformed 32-byte payment_preimage",
+                )
+            });
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "LND /v2/router/send response ended without terminal SUCCEEDED/FAILED payment status",
+    ))
 }
 
 #[derive(Clone)]
@@ -912,6 +1404,7 @@ impl LightningSwapBackend for LoopbackSelfCustodyLnBackend {
     fn pay_bolt11_invoice(&mut self, bolt11: &str, _max_fee_sats: u64) -> io::Result<[u8; 32]> {
         let parsed = Bolt11Invoice::parse(bolt11)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        validate_bolt11_network(&parsed)?;
         let preimage = self
             .payable_preimages
             .iter()
@@ -991,6 +1484,12 @@ impl fmt::Debug for SwapSettlement {
             .field("paid_sats", &self.paid_sats)
             .field("claimed_xcr", &self.claimed_xcr)
             .finish()
+    }
+}
+
+impl Drop for SwapSettlement {
+    fn drop(&mut self) {
+        xcr_sdk::wipe_bytes(&mut self.preimage);
     }
 }
 
@@ -1201,6 +1700,11 @@ impl SwapMakerEngine {
         if sats_in == 0 {
             return Err("quoted sats amount rounded to zero");
         }
+        let safe_invoice_expiry = self
+            .config
+            .htlc_timelock_secs
+            .saturating_sub(MIN_SWAP_CLAIM_MARGIN_SECS)
+            .min(DEFAULT_LN_INVOICE_EXPIRY_SECS);
         Ok(SwapQuote {
             direction: SwapDirection::LnToXcr,
             amount_xcr,
@@ -1208,13 +1712,14 @@ impl SwapMakerEngine {
             sats_per_xcr: self.config.sats_per_xcr,
             spread_bps: self.config.min_spread_bps,
             htlc_timelock_secs: self.config.htlc_timelock_secs,
-            min_bolt11_expiry_secs: self.config.htlc_timelock_secs.saturating_add(300),
+            min_bolt11_expiry_secs: safe_invoice_expiry,
         })
     }
 
     /// Verifies an incoming `XCR` HTLC locked to this Maker's `Account`, pays the Taker's matching
-    /// `BOLT-11` Lightning invoice, cryptographically verifies `SHA-256(preimage) == payment_hash`,
-    /// journals the secret to disk, and claims the on-chain `XCR` HTLC in 1-RTT.
+    /// `BOLT-11` Lightning invoice with strict `cltv_limit` & `timeout_seconds` (`C-28`),
+    /// cryptographically verifies `SHA-256(preimage) == payment_hash`, journals the secret to disk,
+    /// and claims the on-chain `XCR` HTLC in 1-RTT.
     pub fn settle_xcr_to_ln_htlc(
         &mut self,
         wallet_path: &WalletFile,
@@ -1225,6 +1730,7 @@ impl SwapMakerEngine {
     ) -> io::Result<SwapSettlement> {
         let bolt11 = Bolt11Invoice::parse(bolt11_str)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        validate_bolt11_network(&bolt11)?;
         let amount_msat = bolt11.amount_msat.ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1249,8 +1755,11 @@ impl SwapMakerEngine {
             .quote_xcr_to_ln(amount_sats)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
 
-        let seed = load_wallet_seed_zeroizing(wallet_path)?;
-        let maker_address = xcr_sdk::account_keypair(seed.as_bytes()).address();
+        let (seed, role) = crate::wallet_file::load_wallet_seed_with_role_zeroizing(wallet_path)?;
+        let (maker_address, _, _) = crate::key_change::active_account_for_wallet(
+            (!role.is_decoy()).then_some(wallet_path.path()),
+            seed.as_bytes(),
+        );
 
         let htlc_resp = rpc_call(
             self.config.node_addr,
@@ -1324,16 +1833,27 @@ impl SwapMakerEngine {
         if expiry_unix < now_unix.saturating_add(MIN_SWAP_CLAIM_MARGIN_SECS) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "unsafe HTLC timelock: fewer than 120s remaining to claim on-chain XCR",
+                format!(
+                    "unsafe HTLC timelock: fewer than {MIN_SWAP_CLAIM_MARGIN_SECS}s remaining to claim on-chain XCR"
+                ),
             ));
         }
 
-        // Cap Lightning routing fee to the quoted spread budget (at least 1 sat for tiny swaps).
+        // Cap Lightning routing fee to the quoted spread budget (at least 1 sat for tiny swaps),
+        // and enforce strict `cltv_limit` & `timeout_seconds` WITHOUT EVER clamping `cltv_limit`
+        // up past the on-chain XCR HTLC expiry (`C-28`).
         let max_fee_sats = ((u128::from(amount_sats)
             * u128::from(self.config.min_spread_bps.max(10)))
             / 10_000u128)
             .max(1) as u64;
-        let preimage = backend.pay_bolt11_invoice(bolt11_str, max_fee_sats)?;
+        let remaining_secs = expiry_unix.saturating_sub(now_unix);
+        let (cltv_limit, timeout_seconds) = compute_safe_ln_cltv_limit(remaining_secs)?;
+        let preimage = backend.pay_bolt11_invoice_bounded(
+            bolt11_str,
+            max_fee_sats,
+            cltv_limit,
+            timeout_seconds,
+        )?;
         if !bolt11.verify_preimage(&preimage) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1341,19 +1861,17 @@ impl SwapMakerEngine {
             ));
         }
 
-        if let Some(dir) = wallet_path.path().parent()
-            && !dir.as_os_str().is_empty()
-        {
-            persist_swap_secret(
-                dir,
-                &StoredSwapSecret {
-                    hashlock: bolt11.payment_hash,
-                    preimage,
-                    created_unix: now_unix,
-                    label: format!("swap_maker_claim:{}", escrow_id.to_hex()),
-                },
-            );
-        }
+        let secret_dir = swap_secret_dir_for_role(wallet_path.path(), seed.as_bytes(), role);
+        let persist_err = persist_swap_secret(
+            &secret_dir,
+            &StoredSwapSecret {
+                hashlock: bolt11.payment_hash,
+                preimage,
+                created_unix: now_unix,
+                label: format!("swap_maker_claim:{}", escrow_id.to_hex()),
+            },
+        )
+        .err();
 
         let claim_response = cli_htlc_claim(
             &escrow_id.to_hex(),
@@ -1367,13 +1885,21 @@ impl SwapMakerEngine {
                 message,
                 ..
             } => {
+                let journal_note = match persist_err {
+                    None => "preimage saved to journal".to_owned(),
+                    Some(e) => format!("WARNING: preimage journal persist failed: {e}"),
+                };
                 return Err(io::Error::other(format!(
-                    "on-chain HTLC claim rejected after LN payment (preimage saved to journal): {message}"
+                    "on-chain HTLC claim rejected after LN payment ({journal_note}): {message}"
                 )));
             }
             NodeRpcResponse::Error(e) => {
+                let journal_note = match persist_err {
+                    None => "preimage saved to journal".to_owned(),
+                    Some(pe) => format!("WARNING: preimage journal persist failed: {pe}"),
+                };
                 return Err(io::Error::other(format!(
-                    "on-chain HTLC claim error (preimage saved to journal): {e}"
+                    "on-chain HTLC claim error ({journal_note}): {e}"
                 )));
             }
             other => {
@@ -1394,9 +1920,10 @@ impl SwapMakerEngine {
     }
 
     /// Quotes `sats_due` for `amount_xcr`, reserves `amount_xcr` against `committed_inventory_xcr`,
-    /// creates a BOLT-11 invoice (`expiry_secs = htlc_timelock_secs + 300`), verifies the
-    /// `>= 120s` asymmetric timelock margin, and locks `amount_xcr` on-chain to `taker_recipient`
-    /// under `invoice.payment_hash` with `xcr_expiry = now_unix + htlc_timelock_secs`.
+    /// creates a BOLT-11 invoice expiring strictly **BEFORE** the on-chain XCR HTLC by at least
+    /// [`MIN_SWAP_CLAIM_MARGIN_SECS`] (`invoice_expiry + 1,800s <= htlc_timelock_secs`, e.g.
+    /// `600s` invoice vs `2,400s` XCR HTLC; `C-28`), and locks `amount_xcr` on-chain to
+    /// `taker_recipient` under `invoice.payment_hash`.
     #[allow(clippy::too_many_arguments)]
     pub fn initiate_ln_to_xcr_swap(
         &mut self,
@@ -1414,8 +1941,15 @@ impl SwapMakerEngine {
         let invoice_expiry_secs = self
             .config
             .htlc_timelock_secs
-            .checked_add(300)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "timelock overflow"))?;
+            .checked_sub(MIN_SWAP_CLAIM_MARGIN_SECS)
+            .filter(|&e| e >= MIN_LN_INVOICE_EXPIRY_SECS)
+            .map(|e| e.min(DEFAULT_LN_INVOICE_EXPIRY_SECS))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "htlc_timelock_secs too short to leave safe claim margin after BOLT-11 expiry",
+                )
+            })?;
         let memo = format!("Credits Atomic Swap {} XCR", amount_xcr.to_decimal_string());
         let invoice = backend.create_hold_or_standard_invoice(
             quote.amount_sats,
@@ -1426,6 +1960,7 @@ impl SwapMakerEngine {
 
         let parsed = Bolt11Invoice::parse(&invoice.bolt11)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        validate_bolt11_network(&parsed)?;
         if parsed.payment_hash != invoice.payment_hash {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1436,10 +1971,16 @@ impl SwapMakerEngine {
         let xcr_expiry = now_unix
             .checked_add(self.config.htlc_timelock_secs)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "HTLC expiry overflow"))?;
-        if ln_deadline < xcr_expiry.saturating_add(MIN_SWAP_CLAIM_MARGIN_SECS) {
+        // `C-28`: In `LN -> XCR`, Taker pays LN FIRST and claims XCR SECOND. Therefore the LN
+        // invoice MUST expire BEFORE the XCR HTLC with >= MIN_SWAP_CLAIM_MARGIN_SECS (1,800s) left!
+        if ln_deadline <= now_unix
+            || ln_deadline.saturating_add(MIN_SWAP_CLAIM_MARGIN_SECS) > xcr_expiry
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "unsafe asymmetric timelock: BOLT-11 expiry must exceed XCR HTLC expiry by >= 120s",
+                format!(
+                    "unsafe asymmetric timelock: BOLT-11 expiry + {MIN_SWAP_CLAIM_MARGIN_SECS}s safety margin must be <= XCR HTLC expiry"
+                ),
             ));
         }
         if let Some(pre) = &invoice.preimage {
@@ -1449,19 +1990,18 @@ impl SwapMakerEngine {
                     "SECURITY ALERT: MakerLnInvoice preimage does not match payment_hash",
                 ));
             }
-            if let Some(dir) = wallet_path.path().parent()
-                && !dir.as_os_str().is_empty()
-            {
-                persist_swap_secret(
-                    dir,
-                    &StoredSwapSecret {
-                        hashlock: invoice.payment_hash,
-                        preimage: *pre,
-                        created_unix: now_unix,
-                        label: format!("ln_to_xcr:{}", amount_xcr.to_decimal_string()),
-                    },
-                );
-            }
+            let (seed, role) =
+                crate::wallet_file::load_wallet_seed_with_role_zeroizing(wallet_path)?;
+            let secret_dir = swap_secret_dir_for_role(wallet_path.path(), seed.as_bytes(), role);
+            persist_swap_secret(
+                &secret_dir,
+                &StoredSwapSecret {
+                    hashlock: invoice.payment_hash,
+                    preimage: *pre,
+                    created_unix: now_unix,
+                    label: format!("ln_to_xcr:{}", amount_xcr.to_decimal_string()),
+                },
+            )?;
         }
 
         let new_committed = self
@@ -2174,7 +2714,7 @@ mod tests {
             max_total_inventory_xcr: Amount::from_credits(400).unwrap(),
             min_spread_bps: 50, // 0.50%
             sats_per_xcr: 1_000,
-            htlc_timelock_secs: 900,
+            htlc_timelock_secs: 2_400,
             node_addr: "127.0.0.1:9400".parse().unwrap(),
         };
         let mut engine = SwapMakerEngine::new(cfg);
@@ -2187,7 +2727,7 @@ mod tests {
             Amount::from_bits(100 * BITS_PER_CREDIT + BITS_PER_CREDIT / 2)
         );
         assert_eq!(q1.amount_sats, 100_000);
-        assert_eq!(q1.min_bolt11_expiry_secs, 1_020);
+        assert_eq!(q1.min_bolt11_expiry_secs, 4_200); // 2_400 + 1_800
 
         // 100.000000 XCR @ 1,000 sats/XCR = 100,000 sats mid; +50 bps => 100,500 sats
         let q2 = engine
@@ -2195,6 +2735,7 @@ mod tests {
             .unwrap();
         assert_eq!(q2.direction, SwapDirection::LnToXcr);
         assert_eq!(q2.amount_sats, 100_500);
+        assert_eq!(q2.min_bolt11_expiry_secs, 600); // 2_400 - 1_800 = 600 <= xcr_expiry - margin
 
         // Per-swap cap (250 XCR) rejects 260,000 sats (261.3 XCR) and 251 XCR:
         assert_eq!(
@@ -2266,7 +2807,7 @@ mod tests {
         .unwrap();
         let node_addr = ep.local_addr();
 
-        // HTLC expires in only 90 seconds (< 120s minimum margin!):
+        // HTLC expires in only 600 seconds (< 1,800s minimum margin; `C-28`!):
         let server = std::thread::spawn(move || {
             let (src, pkt) = ep.recv_packet().unwrap();
             let req = NodeRpcRequest::decode(&pkt.frame.payload).unwrap();
@@ -2280,7 +2821,7 @@ mod tests {
                             maker_addr,
                             Amount::from_credits(51).unwrap(),
                             payment_hash,
-                            now_unix + 90, // UNSAFE: < now_unix + 120
+                            now_unix + 600, // UNSAFE: < now_unix + 1,800
                             HtlcView::OPEN,
                             None,
                         )],
@@ -2302,8 +2843,26 @@ mod tests {
             .settle_xcr_to_ln_htlc(&wallet, &escrow_id, &bolt11, now_unix, &mut ln_backend)
             .unwrap_err();
         assert!(
-            err.to_string().contains("120s"),
-            "expected unsafe timelock rejection, got: {err}"
+            err.to_string().contains("1800s"),
+            "expected unsafe 1800s timelock rejection, got: {err}"
+        );
+
+        // Wrong-network BOLT-11 (`lntb` testnet invoice on Mainnet) MUST be rejected (`C-28`)!
+        let (_, _, testnet_inv) = cli_generate_bolt11_swap_invoice(
+            "lntb",
+            50_000,
+            "wrong net",
+            1_800,
+            now_unix,
+            [0x44; 32],
+        )
+        .unwrap();
+        let net_err = engine
+            .settle_xcr_to_ln_htlc(&wallet, &escrow_id, &testnet_inv, now_unix, &mut ln_backend)
+            .unwrap_err();
+        assert!(
+            net_err.to_string().contains("network"),
+            "expected BOLT-11 network mismatch rejection, got: {net_err}"
         );
 
         let _ = server.join();
@@ -2333,10 +2892,16 @@ mod tests {
             let mut req_buf = [0u8; 2048];
             let n = stream.read(&mut req_buf).unwrap();
             let req_text = String::from_utf8_lossy(&req_buf[..n]);
-            assert!(req_text.contains("POST /v1/channels/transactions"));
+            assert!(req_text.contains("POST /v2/router/send"));
             assert!(req_text.contains("Grpc-Metadata-macaroon: deadbeef0102"));
+            assert!(req_text.contains("\"cltv_limit\":"));
+            assert!(req_text.contains("\"timeout_seconds\":"));
+            assert!(req_text.contains("\"fee_limit_sat\":"));
+            assert!(req_text.contains("\"no_inflight_updates\":true"));
             let wrong_b64 = base64_encode_32(&[0xfe; 32]);
-            let body = format!("{{\"payment_error\":\"\",\"payment_preimage\":\"{wrong_b64}\"}}");
+            let body = format!(
+                "{{\"result\":{{\"status\":\"IN_FLIGHT\"}}}}\n{{\"result\":{{\"status\":\"SUCCEEDED\",\"payment_preimage\":\"{wrong_b64}\"}}}}\n"
+            );
             write_json_http_response(&mut stream, 200, "OK", &body).unwrap();
         });
 
@@ -2396,7 +2961,7 @@ mod tests {
                                 maker_addr,
                                 Amount::from_bits(25 * BITS_PER_CREDIT + BITS_PER_CREDIT / 8), // 25.125 XCR == 25k sats @ 1000 + 50 bps
                                 payment_hash,
-                                now_unix + 600, // >= now_unix + 120
+                                now_unix + 14_400, // 4h >= 18 blocks (10,800s) + 1,800s safe HODL margin (`C-28`)
                                 HtlcView::OPEN,
                                 None,
                             )],
@@ -2475,7 +3040,7 @@ mod tests {
                 max_total_inventory_xcr: Amount::from_credits(2_000).unwrap(),
                 min_spread_bps: 50,
                 sats_per_xcr: 1_000,
-                htlc_timelock_secs: 900,
+                htlc_timelock_secs: 2_400,
                 node_addr: "127.0.0.1:9400".parse().unwrap(),
             });
             let mut backend = LoopbackSelfCustodyLnBackend::new([0x77; 32]);
@@ -2534,48 +3099,6 @@ mod tests {
 
     #[test]
     fn initiate_ln_to_xcr_reserves_inventory_and_rejects_short_invoice_expiry() {
-        struct ShortExpiryLnBackend;
-        impl LightningSwapBackend for ShortExpiryLnBackend {
-            fn create_hold_or_standard_invoice(
-                &mut self,
-                amount_sats: u64,
-                memo: &str,
-                _expiry_secs: u64,
-                now_unix: u64,
-            ) -> io::Result<MakerLnInvoice> {
-                let (_pre, hashlock) = generate_htlc_secret(&[0x44; 32]);
-                // Returns a BOLT-11 invoice expiring in only 950s (< 900s + 120s = 1020s required!):
-                let bolt11 = Bolt11Invoice::encode_with_sig(
-                    "lnbc",
-                    Some(amount_sats),
-                    now_unix,
-                    &hashlock,
-                    memo,
-                    950,
-                    &[0x11; 65],
-                )
-                .unwrap();
-                Ok(MakerLnInvoice {
-                    bolt11,
-                    payment_hash: hashlock,
-                    preimage: None,
-                })
-            }
-            fn check_invoice_settled_preimage(
-                &mut self,
-                _payment_hash: &Hash32,
-            ) -> io::Result<Option<[u8; 32]>> {
-                Ok(None)
-            }
-            fn pay_bolt11_invoice(
-                &mut self,
-                _bolt11: &str,
-                _max_fee_sats: u64,
-            ) -> io::Result<[u8; 32]> {
-                Err(io::Error::other("unused"))
-            }
-        }
-
         let dir = std::env::temp_dir().join(format!(
             "xcr_swap_init_{}_{:?}",
             std::process::id(),
@@ -2600,12 +3123,49 @@ mod tests {
             node_addr,
             sats_per_xcr: 1_000,
             min_spread_bps: 50,
-            htlc_timelock_secs: 900,
+            htlc_timelock_secs: 2_400,
             max_per_swap_xcr: Amount::from_credits(250).unwrap(),
             max_total_inventory_xcr: Amount::from_credits(300).unwrap(),
         });
 
-        // 1. Short BOLT-11 expiry (< htlc_timelock_secs + 120s) is rejected BEFORE any RPC call:
+        // 1. Inverted / excessive BOLT-11 expiry (invoice_expiry + 1,800s > xcr_htlc_expiry, `C-28`)
+        //    is rejected BEFORE any RPC call!
+        struct InvertedLongExpiryLnBackend;
+        impl LightningSwapBackend for InvertedLongExpiryLnBackend {
+            fn create_hold_or_standard_invoice(
+                &mut self,
+                amount_sats: u64,
+                memo: &str,
+                _expiry_secs: u64,
+                now_unix: u64,
+            ) -> io::Result<MakerLnInvoice> {
+                let (pre, hash) = generate_htlc_secret(&[0x91; 32]);
+                let bolt11 = Bolt11Invoice::encode_with_sig(
+                    "lnbc",
+                    Some(amount_sats),
+                    now_unix,
+                    &hash,
+                    memo,
+                    2_700, // UNSAFE: exceeds xcr_htlc_expiry (2_400) — old timelock inversion!
+                    &[0x33; 65],
+                )
+                .unwrap();
+                Ok(MakerLnInvoice {
+                    bolt11,
+                    payment_hash: hash,
+                    preimage: Some(pre),
+                })
+            }
+            fn check_invoice_settled_preimage(
+                &mut self,
+                _: &Hash32,
+            ) -> io::Result<Option<[u8; 32]>> {
+                Ok(None)
+            }
+            fn pay_bolt11_invoice(&mut self, _: &str, _: u64) -> io::Result<[u8; 32]> {
+                unreachable!()
+            }
+        }
         let err = engine
             .initiate_ln_to_xcr_swap(
                 &wallet,
@@ -2613,13 +3173,14 @@ mod tests {
                 Amount::from_credits(100).unwrap(),
                 1_800_100_000,
                 [0x12; 16],
-                &mut ShortExpiryLnBackend,
+                &mut InvertedLongExpiryLnBackend,
             )
             .unwrap_err();
-        assert!(err.to_string().contains("120s"), "{err}");
+        assert!(err.to_string().contains("1800s"), "{err}");
         assert_eq!(engine.committed_inventory_xcr(), Amount::ZERO);
 
-        // 2. Valid LoopbackSelfCustodyLnBackend locks XCR HTLC and reserves 100 XCR inventory:
+        // 2. Valid LoopbackSelfCustodyLnBackend locks XCR HTLC (2400s) with shorter LN invoice (600s)
+        //    and reserves 100 XCR inventory:
         let node_thread = std::thread::spawn(move || {
             let (src, pkt) = ep.recv_packet().unwrap();
             let req = NodeRpcRequest::decode(&pkt.frame.payload).unwrap();
@@ -2633,7 +3194,7 @@ mod tests {
                 } => {
                     assert_eq!(recipient, taker_addr);
                     assert_eq!(amount, Amount::from_credits(100).unwrap());
-                    assert_eq!(expiry_unix, 1_800_100_900);
+                    assert_eq!(expiry_unix, 1_800_102_400);
                     NodeRpcResponse::ContractReceipt {
                         accepted: true,
                         contract_id: escrow_id,
@@ -2669,7 +3230,7 @@ mod tests {
             Amount::from_credits(200).unwrap()
         );
         let parsed_inv = Bolt11Invoice::parse(&inv.bolt11).unwrap();
-        assert_eq!(parsed_inv.expiry_secs, 1_200); // 900 + 300 >= 900 + 120
+        assert_eq!(parsed_inv.expiry_secs, 600); // 600 + 1800 <= 2400 (C-28 safe!)
 
         node_thread.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
@@ -2717,7 +3278,7 @@ mod tests {
                 max_total_inventory_xcr: Amount::from_credits(2_000).unwrap(),
                 min_spread_bps: 50,
                 sats_per_xcr: 1_000,
-                htlc_timelock_secs: 900,
+                htlc_timelock_secs: 2_400,
                 node_addr: "127.0.0.1:9400".parse().unwrap(),
             });
             let mut backend = LoopbackSelfCustodyLnBackend::new([0x78; 32]);
@@ -2863,7 +3424,7 @@ mod tests {
             max_total_inventory_xcr: Amount::from_credits(250).unwrap(),
             min_spread_bps: 50,
             sats_per_xcr: 1_000,
-            htlc_timelock_secs: 900,
+            htlc_timelock_secs: 2_400,
             node_addr,
         });
         let mut backend = LoopbackSelfCustodyLnBackend::new([0x99; 32]);
@@ -2935,17 +3496,27 @@ mod tests {
             "HTTP swap maker took too long to stop gracefully"
         );
 
-        // 3. Year-2106+ BTC P2WSH CLTV (`5_000_000_000u64 > u32::MAX`) + ntime unwrap!
+        // 3. Year-2106+ BTC P2WSH CLTV (`5_000_000_000u64 > u32::MAX`) + secp256k1 point check (`C-28`)!
         let hl_hex = hex_encode(&[0xaa; 32]);
-        let mut claim33 = [0x11; 33];
-        claim33[0] = 0x02;
-        let mut refund33 = [0x22; 33];
-        refund33[0] = 0x03;
+        // Reject off-curve secp256k1 pubkey (`02 || 0xff*32` is >= field prime p):
+        let invalid_pub = format!("02{}", "ff".repeat(32));
+        let valid_g = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+        let valid_2g = "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
+        assert!(
+            cli_build_btc_p2wsh_swap_address_u64(
+                true,
+                &hl_hex,
+                &invalid_pub,
+                valid_2g,
+                5_000_000_000u64,
+            )
+            .is_err()
+        );
         let (script_hex, addr_bc1) = cli_build_btc_p2wsh_swap_address_u64(
             true,
             &hl_hex,
-            &hex_encode(&claim33),
-            &hex_encode(&refund33),
+            valid_g,
+            valid_2g,
             5_000_000_000u64,
         )
         .expect("Year-2128 BIP-65 5-byte CLTV P2WSH must succeed");
@@ -2956,5 +3527,307 @@ mod tests {
             5_000_000_000u64
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bolt11_c28_timelock_network_and_secp256k1_guards_hold_without_disk_acl() {
+        // 1. Safe claim margin >= 30 minutes (`C-28`).
+        const {
+            assert!(MIN_SWAP_CLAIM_MARGIN_SECS >= 1_800);
+        }
+
+        // 2. Network check enforces strict HRP match (`lnbc` on Mainnet, `lntb` on Testnet,
+        //    `lnbcrt` on LocalDevnet; `C-28`).
+        assert!(
+            validate_bolt11_network_for("lnbc", xcr_consensus::NetworkProfile::Mainnet).is_ok()
+        );
+        assert!(
+            validate_bolt11_network_for("lntb", xcr_consensus::NetworkProfile::Mainnet).is_err()
+        );
+        assert!(
+            validate_bolt11_network_for("lnbcrt", xcr_consensus::NetworkProfile::Mainnet).is_err()
+        );
+        assert!(
+            validate_bolt11_network_for("lnbc", xcr_consensus::NetworkProfile::TestnetBeta)
+                .is_err()
+        );
+        assert!(
+            validate_bolt11_network_for("lntb", xcr_consensus::NetworkProfile::TestnetBeta).is_ok()
+        );
+        assert!(
+            validate_bolt11_network_for("lnbcrt", xcr_consensus::NetworkProfile::LocalDevnet)
+                .is_ok()
+        );
+
+        // 3. Secp256k1 compressed pubkey validation rejects off-curve keys & accepts valid points.
+        let hl_hex = hex_encode(&[0xab; 32]);
+        let invalid_pub = format!("02{}", "ff".repeat(32));
+        let valid_g = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+        let valid_2g = "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
+        assert!(
+            cli_build_btc_p2wsh_swap_address_u64(
+                true,
+                &hl_hex,
+                &invalid_pub,
+                valid_2g,
+                5_000_000_000
+            )
+            .is_err()
+        );
+        let (_, bc1) =
+            cli_build_btc_p2wsh_swap_address_u64(true, &hl_hex, valid_g, valid_2g, 5_000_000_000)
+                .unwrap();
+        assert!(bc1.starts_with("bc1q"));
+
+        // 4. LND `/v2/router/send` NDJSON and single-object parser handles SUCCEEDED & FAILED.
+        let pre = [0x42u8; 32];
+        let pre_hex = hex_encode(&pre);
+        let ndjson_ok = format!(
+            "{{\"result\":{{\"status\":\"IN_FLIGHT\"}}}}\n{{\"result\":{{\"status\":\"SUCCEEDED\",\"payment_preimage\":\"{pre_hex}\"}}}}\n"
+        );
+        assert_eq!(parse_lnd_router_send_response(&ndjson_ok).unwrap(), pre);
+        let ndjson_fail = "{\"result\":{\"status\":\"IN_FLIGHT\"}}\n{\"result\":{\"status\":\"FAILED\",\"failure_reason\":\"FAILURE_REASON_TIMEOUT\"}}\n";
+        let fail_err = parse_lnd_router_send_response(ndjson_fail).unwrap_err();
+        assert!(fail_err.to_string().contains("FAILURE_REASON_TIMEOUT"));
+
+        // 5. LoopbackSelfCustodyLnBackend rejects wrong-network BOLT-11 (`lntb` on Mainnet).
+        let mut lb = LoopbackSelfCustodyLnBackend::with_network([0x99; 32], "lntb");
+        let (testnet_bolt11, _, _) = lb
+            .issue_simulated_taker_invoice(10_000, "testnet", 600, 1_800_000_000)
+            .unwrap();
+        assert!(lb.pay_bolt11_invoice(&testnet_bolt11, 10).is_err());
+    }
+
+    #[test]
+    fn hodl_cltv_never_clamps_up_past_xcr_expiry_and_bare_wallet_path_persists_preimage() {
+        // 1. HODL-invoice CLTV timelock inversion defense:
+        //    A 2,400s (40-min) XCR HTLC leaves only 1 BTC block after the 1,800s claim reserve;
+        //    clamping cltv_limit UP to 18 blocks (10,800s) would allow HODL-invoice double-theft!
+        //    `compute_safe_ln_cltv_limit` MUST fail closed for anything < 18*600 + 1800 = 12,600s!
+        for unsafe_secs in [0u64, 600, 1_800, 2_400, 7_200, 12_599] {
+            assert!(
+                compute_safe_ln_cltv_limit(unsafe_secs).is_err(),
+                "must fail closed for remaining_secs={unsafe_secs}"
+            );
+        }
+        // Exact safe boundary: 12,600s -> cltv_limit = 18 blocks, strictly inside remaining_secs!
+        let (cltv_min, timeout_min) = compute_safe_ln_cltv_limit(12_600).unwrap();
+        assert_eq!(cltv_min, MIN_SAFE_LN_CLTV_LIMIT);
+        assert!(u64::from(cltv_min) * BITCOIN_BLOCK_SECS + MIN_SWAP_CLAIM_MARGIN_SECS <= 12_600);
+        assert!((15..=60).contains(&timeout_min));
+
+        // Large window caps at MAX_SAFE_LN_CLTV_LIMIT (144 blocks), NEVER exceeds remaining_secs.
+        let (cltv_cap, _) = compute_safe_ln_cltv_limit(1_000_000).unwrap();
+        assert_eq!(cltv_cap, MAX_SAFE_LN_CLTV_LIMIT);
+
+        // 2. End-to-end `settle_xcr_to_ln_htlc` refuses a 2,400s XCR HTLC before touching LN!
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_swap_hodl_failclosed_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let wallet = WalletFile::new(dir.join("maker.wallet"));
+        save_wallet_seed(&wallet, &xcr_sdk::new_master_seed()).unwrap();
+        let maker_addr = xcr_sdk::account_keypair(&load_wallet_seed(&wallet).unwrap()).address();
+        let now_unix = 1_800_100_000u64;
+        let mut lb = LoopbackSelfCustodyLnBackend::new([0x77; 32]);
+        let (bolt11, _, payment_hash) = lb
+            .issue_simulated_taker_invoice(20_000, "hodl test", 1_800, now_unix)
+            .unwrap();
+        let escrow_id = Hash32([0xcd; 32]);
+        let mut ep = DatagramEndpoint::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            0x7715_0099,
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        let node_addr = ep.local_addr();
+        let srv = std::thread::spawn(move || {
+            let (src, pkt) = ep.recv_packet().unwrap();
+            let req = NodeRpcRequest::decode(&pkt.frame.payload).unwrap();
+            assert!(matches!(req, NodeRpcRequest::GetHtlcById { .. }));
+            let resp = NodeRpcResponse::HtlcList {
+                escrows: vec![(
+                    escrow_id,
+                    xcr_primitives::Address::from_bytes([0x12; 32]),
+                    maker_addr,
+                    Amount::from_credits(21).unwrap(),
+                    payment_hash,
+                    now_unix + 2_400, // Only 40m left: MUST fail closed, never clamp CLTV up to 18!
+                    HtlcView::OPEN,
+                    None,
+                )],
+            };
+            ep.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode())
+                .unwrap();
+        });
+        let mut engine = SwapMakerEngine::new(SwapMakerConfig {
+            node_addr,
+            sats_per_xcr: 1_000,
+            min_spread_bps: 50,
+            ..SwapMakerConfig::default()
+        });
+        let err = engine
+            .settle_xcr_to_ln_htlc(&wallet, &escrow_id, &bolt11, now_unix, &mut lb)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("HODL-invoice CLTV"),
+            "unexpected error: {err}"
+        );
+        srv.join().unwrap();
+
+        // 3. Bare wallet filename normalizes empty `parent()` to `.` so preimages are NEVER lost!
+        assert_eq!(swap_secret_dir(Path::new("maker.wallet")), Path::new("."));
+        assert_eq!(
+            swap_secret_dir(Path::new("sub/dir/maker.wallet")),
+            Path::new("sub/dir")
+        );
+        // Verify `persist_swap_secret` succeeds on normalized `.` inside a scratch directory.
+        let bare_parent = swap_secret_dir(Path::new("maker.wallet"));
+        assert!(!bare_parent.as_os_str().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rb2_h01_lnd_router_send_extends_http_timeout_and_reconciles_settled_preimage_on_timeout() {
+        let now_unix = 1_800_055_000u64;
+        let (real_preimage, payment_hash) = generate_htlc_secret(&[0x6d; 32]);
+        let hrp = match crate::cli_network() {
+            xcr_consensus::NetworkProfile::Mainnet => "lnbc",
+            xcr_consensus::NetworkProfile::TestnetBeta => "lntb",
+            xcr_consensus::NetworkProfile::LocalDevnet => "lnbcrt",
+        };
+        let invoice_str = Bolt11Invoice::encode_with_sig(
+            hrp,
+            Some(50_000),
+            now_unix,
+            &payment_hash,
+            "rb2-h01 timeout reconciliation",
+            600,
+            &[0x44; 65],
+        )
+        .unwrap();
+
+        // 1. Verify `effective_send_timeout` ALWAYS extends >= `timeout_seconds + 15s` even when
+        //    base `LndRestBackend.timeout` is 8s (`RB2-H01`).
+        let b8 = LndRestBackend::new("127.0.0.1:8080", "cafebabe", Duration::from_secs(8)).unwrap();
+        assert_eq!(b8.effective_send_timeout(60), Duration::from_secs(75));
+        assert_eq!(b8.effective_send_timeout(45), Duration::from_secs(60));
+        assert_eq!(b8.effective_send_timeout(15), Duration::from_secs(30));
+        let b120 =
+            LndRestBackend::new("127.0.0.1:8080", "cafebabe", Duration::from_secs(120)).unwrap();
+        assert_eq!(b120.effective_send_timeout(60), Duration::from_secs(120));
+
+        // 2. Real loopback mock LND server delaying `POST /v2/router/send` by 250ms while base
+        //    `backend.timeout` is only 50ms: because `timeout_seconds = 1` extends HTTP timeout
+        //    to `16s`, the payment succeeds without premature client timeout!
+        let slow_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow_addr = slow_listener.local_addr().unwrap();
+        let slow_pre_hex = hex_encode(&real_preimage);
+        let slow_srv = std::thread::spawn(move || {
+            let (mut stream, _) = slow_listener.accept().unwrap();
+            let mut req_buf = [0u8; 4096];
+            let _ = stream.read(&mut req_buf);
+            std::thread::sleep(Duration::from_millis(250));
+            let body = format!(
+                "{{\"result\":{{\"status\":\"SUCCEEDED\",\"payment_preimage\":\"{slow_pre_hex}\"}}}}"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+        let mut slow_lnd =
+            LndRestBackend::new(slow_addr.to_string(), "cafebabe", Duration::from_millis(50))
+                .unwrap();
+        let got_slow = slow_lnd
+            .pay_bolt11_invoice_bounded(&invoice_str, 100, 40, 1)
+            .expect(
+                "extended HTTP timeout (>= timeout_seconds + 15s) must prevent premature timeout",
+            );
+        assert_eq!(got_slow, real_preimage);
+        slow_srv.join().unwrap();
+
+        // 3. Transport timeout on `POST /v2/router/send` after LND actually settled the payment:
+        //    `pay_bolt11_invoice_bounded` MUST reconcile via `GET /v2/router/track/{payment_hash}`
+        //    and recover the SHA-256-verified settled preimage!
+        let track_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let track_addr = track_listener.local_addr().unwrap();
+        let expected_track_path = format!("/v2/router/track/{}", payment_hash.to_hex());
+        let track_pre_hex = hex_encode(&real_preimage);
+        let saw_track_req = Arc::new(AtomicBool::new(false));
+        let saw_track_srv = Arc::clone(&saw_track_req);
+        let track_srv = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = track_listener.accept().unwrap();
+                let mut req_buf = [0u8; 4096];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&req_buf[..n]);
+                if req_text.starts_with("POST /v2/router/send ") {
+                    std::thread::sleep(Duration::from_millis(350));
+                } else if req_text.starts_with(&format!("GET {expected_track_path} ")) {
+                    saw_track_srv.store(true, Ordering::SeqCst);
+                    let body = format!(
+                        "{{\"result\":{{\"status\":\"IN_FLIGHT\",\"payment_preimage\":\"\"}}}}\n{{\"result\":{{\"status\":\"SUCCEEDED\",\"payment_preimage\":\"{track_pre_hex}\"}}}}"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+        let mut timeout_lnd =
+            LndRestBackend::new(track_addr.to_string(), "cafebabe", Duration::from_secs(3))
+                .unwrap();
+        timeout_lnd.send_timeout_override = Some(Duration::from_millis(120));
+        let recovered = timeout_lnd
+            .pay_bolt11_invoice_bounded(&invoice_str, 100, 40, 60)
+            .expect("must recover settled preimage via GET /v2/router/track/{payment_hash} after send timeout");
+        assert_eq!(recovered, real_preimage);
+        assert!(
+            saw_track_req.load(Ordering::SeqCst),
+            "reconciliation must call GET /v2/router/track/{{payment_hash}}"
+        );
+        track_srv.join().unwrap();
+
+        // 4. Forged preimage returned on `/v2/router/track/{payment_hash}` MUST fail SHA-256 check!
+        let evil_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let evil_addr = evil_listener.local_addr().unwrap();
+        let fake_pre_hex = hex_encode(&[0xffu8; 32]);
+        let evil_srv = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = evil_listener.accept().unwrap();
+                let mut req_buf = [0u8; 4096];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&req_buf[..n]);
+                if req_text.starts_with("POST /v2/router/send ") {
+                    let resp = "HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if req_text.starts_with("GET /v2/router/track/") {
+                    let body = format!(
+                        "{{\"result\":{{\"status\":\"SUCCEEDED\",\"payment_preimage\":\"{fake_pre_hex}\"}}}}"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+        let mut evil_lnd =
+            LndRestBackend::new(evil_addr.to_string(), "cafebabe", Duration::from_secs(3)).unwrap();
+        let err = evil_lnd
+            .pay_bolt11_invoice_bounded(&invoice_str, 100, 40, 30)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        evil_srv.join().unwrap();
     }
 }

@@ -50,9 +50,10 @@ use xcr_primitives::{
     Address, Amount, DEPOSIT_FILTER_BELOW_MINIMUM, DEPOSIT_FILTER_NOT_APPROVED,
     DEPOSIT_FILTER_REFUSAL,
 };
-use xcr_sdk::sign_deposit_filter;
+use xcr_sdk::deposit_filter::deposit_filter_digest;
 
-use crate::wallet_file::{WalletFile, load_wallet_seed};
+use crate::helpers::active_account_for_seed;
+use crate::wallet_file::{WalletFile, load_wallet_seed_zeroizing};
 use crate::{DEFAULT_RPC_TIMEOUT, cli_resolve_account_address};
 
 /// The most senders an allowlist holds.
@@ -199,15 +200,17 @@ pub fn set_deposit_filter_with_seed(
     for item in items {
         resolved.push(cli_resolve_account_address(item, node)?);
     }
-    let (owner, owner_pubkey, tx_id, signature_bytes) = sign_deposit_filter(
+    let (owner, mut kp) = active_account_for_seed(seed);
+    let owner_pubkey = kp.public_key();
+    let tx_id = deposit_filter_digest(
         &crate::cli_chain(),
-        seed,
+        &owner,
         min_deposit,
         only_approved,
         &resolved,
-        salt,
-    )
-    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        &salt,
+    );
+    let signature_bytes = xcr_sdk::sign_self_contained(&mut kp, tx_id.as_bytes());
     rpc_call(
         node,
         &NodeRpcRequest::SetDepositFilter {
@@ -251,10 +254,10 @@ pub fn cli_set_deposit_filter(
     salt: [u8; 16],
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let seed = load_wallet_seed(wallet_path)?;
+    let seed = load_wallet_seed_zeroizing(wallet_path)?;
     let allowlist: Vec<String> = allowlist_csv.split(',').map(str::to_owned).collect();
     set_deposit_filter_with_seed(
-        &seed,
+        seed.as_bytes(),
         min_deposit,
         strict_allowlist_only,
         &allowlist,

@@ -168,7 +168,7 @@ fn handshake() -> Result<(), String> {
     let network = Hash32::from_bytes([4; 32]);
     let (_, init) = InitiatorHandshake::start(&who, &network, &[5; 32]);
     let init_raw = init.to_bytes();
-    if HandshakeInit::from_bytes(&init_raw) != Some(init) {
+    if HandshakeInit::from_bytes(&init_raw).as_ref() != Some(&init) {
         return fail("xcr-bench-fuzz.handshake a flight this probe built was refused");
     }
     if HandshakeInit::from_bytes(&init_raw[..init_raw.len() - 1]).is_some() {
@@ -187,10 +187,19 @@ fn handshake() -> Result<(), String> {
         return fail("xcr-bench-fuzz.handshake an unreduced encapsulation key was accepted");
     }
 
-    let mut resp = vec![0u8; HandshakeResp::WIRE_LEN];
-    resp[0] = HANDSHAKE_VERSION;
-    if HandshakeResp::from_bytes(&resp).is_none() {
-        return fail("xcr-bench-fuzz.handshake a flight of the right length was refused");
+    let responder = PeerIdentity::from_seed([8; 32]);
+    let (_, valid_resp) =
+        xcr_crypto::ResponderHandshake::accept_with_entropy(&responder, &network, &init, &[6; 32])
+            .ok_or("xcr-bench-fuzz.handshake responder refused a valid flight 1")?;
+    let mut resp = valid_resp.to_bytes();
+    if HandshakeResp::from_bytes(&resp) != Some(valid_resp) {
+        return fail("xcr-bench-fuzz.handshake a valid flight 2 was refused");
+    }
+    // An all-zero response carries a low-order X25519 ephemeral point and must be refused.
+    let mut zero_resp = vec![0u8; HandshakeResp::WIRE_LEN];
+    zero_resp[0] = HANDSHAKE_VERSION;
+    if HandshakeResp::from_bytes(&zero_resp).is_some() {
+        return fail("xcr-bench-fuzz.handshake a low-order zero flight 2 was accepted");
     }
     resp[0] = 0;
     if HandshakeResp::from_bytes(&resp).is_some() || HandshakeResp::from_bytes(&resp[..1]).is_some()

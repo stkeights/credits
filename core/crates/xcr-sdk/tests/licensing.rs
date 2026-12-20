@@ -202,8 +202,8 @@ fn workspace_crates_and_policy_docs_are_apache_2_0() {
     check_set("workspace crates", &ws);
     assert_eq!(
         ws.ours.len(),
-        31,
-        "expected all 31 core + immutable workspace crates in dependency closure, got: {:?}",
+        32,
+        "expected all 32 core + protocol workspace crates in dependency closure, got: {:?}",
         ws.ours
     );
 

@@ -94,8 +94,22 @@ fn covered_fee_and_pay_button_reject_cleartext_non_loopback_http() {
     );
 
     let loopback_cover = format!("xcr:{addr}?amount=1&cover=http%3A%2F%2F127.0.0.1%3A8080%2Fcover");
+    // Under remote-only policy, loopback SSRF is refused (`16 H-09`); explicit loopback policy
+    // allows it for local dev.
+    assert!(
+        read_covered_link_with_policy(
+            &loopback_cover,
+            crate::wallet_http::HttpPolicy::remote_only()
+        )
+        .is_err()
+    );
     assert_eq!(
-        read_covered_link(&loopback_cover).unwrap().cover_host,
+        read_covered_link_with_policy(
+            &loopback_cover,
+            crate::wallet_http::HttpPolicy::allow_loopback()
+        )
+        .unwrap()
+        .cover_host,
         "127.0.0.1:8080"
     );
 

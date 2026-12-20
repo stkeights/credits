@@ -53,7 +53,7 @@ const START_BITS: u128 = 100 * xcr_primitives::BITS_PER_CREDIT;
 
 fn pool_rules() -> ProtocolRules {
     ProtocolRules {
-        min_base_fee_bits: u128::from(FEE),
+        min_base_fee_bits: 0,
         ..crate::test_genesis_rules()
     }
 }

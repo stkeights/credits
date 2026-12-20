@@ -518,13 +518,13 @@ fn work_counts_as_known_only_after_the_grace_period() {
     let t0 = Instant::now();
     let mut known = KnownWork::default();
     known.refresh(EpochId(0), &b.dag, &b.meta, t0, grace);
-    assert!(known.authors.values().all(|w| w.settled == 0));
+    assert!(known.tracker.authors.values().all(|w| w.settled == 0));
     known.refresh(EpochId(0), &b.dag, &b.meta, t0 + grace / 2, grace);
-    assert!(known.authors.values().all(|w| w.settled == 0));
+    assert!(known.tracker.authors.values().all(|w| w.settled == 0));
     known.refresh(EpochId(0), &b.dag, &b.meta, t0 + grace, grace);
     let author = b.keys[0].address();
     let first_weight = b.dag.worker_weight(&author);
-    assert_eq!(known.authors[&author].settled, first_weight);
+    assert_eq!(known.tracker.authors[&author].settled, first_weight);
 
     // More work from the author: the new total is not insisted on until it too has aged,
     // but the old one still is.
@@ -540,14 +540,14 @@ fn work_counts_as_known_only_after_the_grace_period() {
     let more = b.dag.worker_weight(&author);
     assert!(more > first_weight);
     known.refresh(EpochId(0), &b.dag, &b.meta, t0 + grace * 2, grace);
-    assert_eq!(known.authors[&author].settled, first_weight);
+    assert_eq!(known.tracker.authors[&author].settled, first_weight);
     known.refresh(EpochId(0), &b.dag, &b.meta, t0 + grace * 3, grace);
-    assert_eq!(known.authors[&author].settled, more);
+    assert_eq!(known.tracker.authors[&author].settled, more);
 
     // A new epoch starts from nothing.
     let next = new_share_dag(&b.rules, EpochId(1), b.seed);
     known.refresh(EpochId(1), &next, &BTreeMap::new(), t0 + grace * 4, grace);
-    assert!(known.authors.is_empty());
+    assert!(known.tracker.authors.is_empty());
 }
 
 #[test]
@@ -662,6 +662,8 @@ fn judge_genesis_seal_before_open_keeps_known_work_and_freshness() {
             .expect("the bench's shares verify");
         let authors = author_shares(shares, |author| verified.author_weight(author));
         judge_genesis_seal(
+            NetworkProfile::LocalDevnet,
+            None,
             time,
             &verified,
             &authors,
@@ -830,6 +832,7 @@ fn a_validators_votes_survive_a_restart() {
         valid: None,
         signed: BTreeMap::new(),
         signed_metadata: BTreeMap::new(),
+        proposed: BTreeMap::new(),
     };
     state.signed.insert((0, SealVoteKind::Prevote), None);
     state.signed.insert((1, SealVoteKind::Prevote), Some(id));
@@ -940,7 +943,7 @@ fn multi_validator_median_seal_clock_resists_outliers_forgeries_and_restarts() {
         None,
     )
     .unwrap();
-    let chain = node.chain;
+    let chain = node.config.chain;
 
     // 4 validators: local node + 3 peers. Register all hybrid bundles on `node`.
     let mut peers: Vec<PeerIdentity> = [0x41u8, 0x42, 0x43]
@@ -948,32 +951,37 @@ fn multi_validator_median_seal_clock_resists_outliers_forgeries_and_restarts() {
         .map(|b| PeerIdentity::from_seed([b; 32]))
         .collect();
     for p in &peers {
-        node.validator_bundles
+        node.consensus
+            .validator_bundles
             .insert(p.address(), p.validator_key_bundle().clone());
     }
 
     // Seal Epoch 0 (Genesis) with all 4 validators so all 4 sit on Epoch 1's committee!
     let t0 = 1_800_000_000u64;
-    let r0 = *node.rules.rules_at(EpochId(0));
-    let sig0 = node.rules.share_signal_bits_at(EpochId(0));
+    let r0 = *node.config.rules.rules_at(EpochId(0));
+    let sig0 = node.config.rules.share_signal_bits_at(EpochId(0));
     let mut shares0 = Vec::new();
     let local_sh0 = ComputeShare::mine_cpu_share_with_signals(
         EpochId(0),
-        &node.active_epoch_seed,
-        node.local_address,
-        own_share_reward(&r0, &node.local_reward_pk),
+        &node.consensus.active_epoch_seed,
+        node.identity.local_address,
+        own_share_reward(&r0, &node.identity.local_reward_pk),
         Vec::new(),
         0,
         sig0,
         r0.min_cpu_zero_bits,
         &r0.ponc_vm,
     );
-    shares0.push((local_sh0, node.local_val_pk, node.local_reward_pk));
+    shares0.push((
+        local_sh0,
+        node.identity.local_val_pk,
+        node.identity.local_reward_pk,
+    ));
     for p in &peers {
         let pk = p.validator_public_key();
         let sh = ComputeShare::mine_cpu_share_with_signals(
             EpochId(0),
-            &node.active_epoch_seed,
+            &node.consensus.active_epoch_seed,
             p.address(),
             own_share_reward(&r0, &pk),
             Vec::new(),
@@ -985,9 +993,9 @@ fn multi_validator_median_seal_clock_resists_outliers_forgeries_and_restarts() {
         shares0.push((sh, pk, pk));
     }
     let verified0 = verify_seal_shares(
-        &node.rules,
+        &node.config.rules,
         EpochId(0),
-        &node.active_epoch_seed,
+        &node.consensus.active_epoch_seed,
         &[],
         &shares0,
     )
@@ -1019,41 +1027,45 @@ fn multi_validator_median_seal_clock_resists_outliers_forgeries_and_restarts() {
         link0,
     )
     .unwrap();
-    assert_eq!(node.active_epoch, EpochId(1));
-    assert_eq!(node.consensus_clock.current_mtp_unix, t0);
-    assert_eq!(node.seal.prev_cert_mtp_unix, None);
+    assert_eq!(node.consensus.active_epoch, EpochId(1));
+    assert_eq!(node.consensus.consensus_clock.current_mtp_unix, t0);
+    assert_eq!(node.consensus.seal.prev_cert_mtp_unix, None);
 
     // Attach all hybrid bundles onto Epoch 1's committee so policy verification succeeds.
-    if let Some(comm) = node.committee.as_mut() {
+    if let Some(comm) = node.consensus.committee.as_mut() {
         for p in &peers {
             comm.attach_key_bundle(p.validator_key_bundle());
         }
-        comm.attach_key_bundle(node.identity.validator_key_bundle());
+        comm.attach_key_bundle(node.identity.identity.validator_key_bundle());
     }
-    let comm1 = node.committee.clone().unwrap();
+    let comm1 = node.consensus.committee.clone().unwrap();
 
     // Build Epoch 1 seal candidate and drive a 4-validator `SealEngine` with `.with_clock_policy(true)`
     // where two honest validators report `t0 + 60` and two Byzantine outliers report `0` and `u64::MAX`
     // (or 1 low outlier `0`, 2 honest `t0 + 60`, 1 high outlier `u64::MAX`).
     let t1_honest = t0 + 60;
-    let r1 = *node.rules.rules_at(EpochId(1));
+    let r1 = *node.config.rules.rules_at(EpochId(1));
     let sh1 = ComputeShare::mine_cpu_share_with_signals(
         EpochId(1),
-        &node.active_epoch_seed,
-        node.local_address,
-        own_share_reward(&r1, &node.local_reward_pk),
+        &node.consensus.active_epoch_seed,
+        node.identity.local_address,
+        own_share_reward(&r1, &node.identity.local_reward_pk),
         Vec::new(),
         0,
-        node.rules.share_signal_bits_at(EpochId(1)),
+        node.config.rules.share_signal_bits_at(EpochId(1)),
         r1.min_cpu_zero_bits,
         &r1.ponc_vm,
     );
-    let shares1 = vec![(sh1, node.local_val_pk, node.local_reward_pk)];
+    let shares1 = vec![(
+        sh1,
+        node.identity.local_val_pk,
+        node.identity.local_reward_pk,
+    )];
     let verified1 = verify_seal_shares(
-        &node.rules,
+        &node.config.rules,
         EpochId(1),
-        &node.active_epoch_seed,
-        &node.last_seal_shares,
+        &node.consensus.active_epoch_seed,
+        &node.consensus.last_seal_shares,
         &shares1,
     )
     .unwrap();
@@ -1068,12 +1080,12 @@ fn multi_validator_median_seal_clock_resists_outliers_forgeries_and_restarts() {
         None,
     );
     let seal_id1 = seal_header_id(&chain, &header1);
-    let state_root1 = node.seal_chain.last_root();
+    let state_root1 = node.durability.seal_chain.last_root();
 
     let mut engine1 = SealEngine::new(
         chain,
         comm1.clone(),
-        &node.active_epoch_seed,
+        &node.consensus.active_epoch_seed,
         None,
         SealTimeouts::default(),
     )
@@ -1098,7 +1110,7 @@ fn multi_validator_median_seal_clock_resists_outliers_forgeries_and_restarts() {
         kind: SealVoteKind::Precommit,
         seal_id: Some(seal_id1),
         state_root: state_root1,
-        validator: node.local_address,
+        validator: node.identity.local_address,
         signature: node.sign_seal_bytes(&missing_clock_bytes),
         reported_unix: None,
         wide_state_commitment: None,
@@ -1138,7 +1150,7 @@ fn multi_validator_median_seal_clock_resists_outliers_forgeries_and_restarts() {
             wide_state_commitment: None,
         }
     };
-    let v_local = make_v2_vote(&mut node.identity, t1_honest);
+    let v_local = make_v2_vote(&mut node.identity.identity, t1_honest);
     let v_p0 = make_v2_vote(&mut peers[0], t1_honest);
     let v_p1 = make_v2_vote(&mut peers[1], 0);
     let v_p2 = make_v2_vote(&mut peers[2], u64::MAX);
@@ -1202,9 +1214,9 @@ fn multi_validator_median_seal_clock_resists_outliers_forgeries_and_restarts() {
     )
     .unwrap();
 
-    assert_eq!(node.active_epoch, EpochId(2));
-    assert_eq!(node.consensus_clock.current_mtp_unix, t1_honest);
-    assert_eq!(node.seal.prev_cert_mtp_unix, Some(t1_honest));
+    assert_eq!(node.consensus.active_epoch, EpochId(2));
+    assert_eq!(node.consensus.consensus_clock.current_mtp_unix, t1_honest);
+    assert_eq!(node.consensus.seal.prev_cert_mtp_unix, Some(t1_honest));
 
     // Next seal proposal uses clamped median (`proposed_seal_time(prev_cert_mtp_unix, last, cap)`)
     // instead of raw local wall clock!
@@ -1266,6 +1278,7 @@ fn multi_validator_median_seal_clock_resists_outliers_forgeries_and_restarts() {
             ((0, SealVoteKind::Precommit), Some(target_seal)),
         ]),
         signed_metadata: BTreeMap::new(),
+        proposed: BTreeMap::new(),
     };
     pre_crash_state.record_signed_vote_metadata(0, SealVoteKind::Precommit, Some(pinned_ts), None);
     save_seal_safety_state(&dir, &pre_crash_state).unwrap();
@@ -1277,6 +1290,7 @@ fn multi_validator_median_seal_clock_resists_outliers_forgeries_and_restarts() {
         Some((Some(pinned_ts), None))
     );
     let resume_actions = node
+        .consensus
         .seal
         .round
         .as_mut()
@@ -1292,10 +1306,17 @@ fn multi_validator_median_seal_clock_resists_outliers_forgeries_and_restarts() {
         } if *id == target_seal
     )));
     let _ = node.cast_seal_vote(0, SealVoteKind::Precommit, Some(target_seal));
-    let (_, gossiped_votes) = node.seal.round.as_ref().unwrap().engine.gossip_messages();
+    let (_, gossiped_votes) = node
+        .consensus
+        .seal
+        .round
+        .as_ref()
+        .unwrap()
+        .engine
+        .gossip_messages();
     let resumed_precommit = gossiped_votes
         .iter()
-        .find(|v| v.kind == SealVoteKind::Precommit && v.validator == node.local_address)
+        .find(|v| v.kind == SealVoteKind::Precommit && v.validator == node.identity.local_address)
         .expect("resumed precommit present in engine");
     assert_eq!(
         resumed_precommit.reported_unix,
@@ -1340,13 +1361,13 @@ fn not_ready_sync_clears_provisional_epoch0_proven_behind_deadlock() {
         None,
     )
     .unwrap();
-    assert_eq!(node.active_epoch, EpochId(0));
+    assert_eq!(node.consensus.active_epoch, EpochId(0));
     assert!(node.attested_seal_snapshot().is_none());
 
     let peer: SocketAddr = "198.51.100.11:9501".parse().unwrap();
     node.note_proven_behind(EpochId(0), peer);
-    node.wan_sync.begin(peer);
-    assert_eq!(node.seal.proven_behind, Some((EpochId(0), peer)));
+    node.peers.wan_sync.begin(peer);
+    assert_eq!(node.consensus.seal.proven_behind, Some((EpochId(0), peer)));
 
     let flow = node
         .on_sync_chunk_response(
@@ -1361,10 +1382,10 @@ fn not_ready_sync_clears_provisional_epoch0_proven_behind_deadlock() {
         .unwrap();
     assert_eq!(flow, Flow::Continue);
     assert_eq!(
-        node.seal.proven_behind, None,
+        node.consensus.seal.proven_behind, None,
         "a peer with no attested snapshot must not leave an Epoch 0 node permanently proven_behind"
     );
-    assert!(node.wan_sync.peer.is_none());
+    assert!(node.peers.wan_sync.peer.is_none());
 
     drop(node);
     let _ = fs::remove_dir_all(&dir);

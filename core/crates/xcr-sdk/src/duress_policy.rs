@@ -61,7 +61,12 @@ pub enum DuressError {
     PinIsPassword,
     /// The decoy's recovery words are this wallet's own.
     SameWallet,
-    /// Only the real wallet can set or remove a duress PIN.
+    /// Deprecated legacy variant; `set_decoy` and `clear_decoy` now return [`Self::WrongPassword`]
+    /// uniformly when invoked with a duress PIN so no caller can distinguish a duress PIN from a
+    /// wrong passphrase (`16 H-04`).
+    #[deprecated(
+        note = "no longer returned by set_decoy/clear_decoy; DuressError::WrongPassword is returned uniformly"
+    )]
     NotTheWallet,
     Keystore(KeystoreError),
 }
@@ -80,6 +85,7 @@ impl fmt::Display for DuressError {
             Self::SameWallet => {
                 f.write_str("Those are this wallet's own recovery words. Use a different wallet.")
             }
+            #[allow(deprecated)]
             Self::NotTheWallet => f.write_str("That isn't this wallet's password."),
             Self::Keystore(e) => fmt::Display::fmt(e, f),
         }
@@ -170,7 +176,9 @@ pub fn set_decoy(
         _ => DuressError::WrongPassword,
     })?;
     if opened.role.is_decoy() {
-        return Err(DuressError::NotTheWallet);
+        // Uniform error indistinguishable from a wrong password: never leak whether `password`
+        // matched a decoy slot (`16 H-04`).
+        return Err(DuressError::WrongPassword);
     }
     if opened.seed.as_bytes() == decoy_seed {
         return Err(DuressError::SameWallet);
@@ -202,7 +210,9 @@ pub fn clear_decoy(raw: &[u8], password: &str) -> Result<[u8; PAIRED_WALLET_LEN]
         _ => DuressError::WrongPassword,
     })?;
     if opened.role.is_decoy() {
-        return Err(DuressError::NotTheWallet);
+        // Uniform error indistinguishable from a wrong password: never leak whether `password`
+        // matched a decoy slot (`16 H-04`).
+        return Err(DuressError::WrongPassword);
     }
     let mine = opened.slot.expect("two-slot file");
     Ok(seal_alone_in_slot(opened.seed.as_bytes(), password, mine)?)
@@ -342,17 +352,23 @@ mod tests {
     }
 
     #[test]
-    fn the_decoy_can_never_replace_the_wallet() {
+    fn the_decoy_can_never_replace_the_wallet_and_leaks_no_oracle() {
         let f = seal_paired_wallet(&MAIN, "pw-one").unwrap();
         let f = set_decoy(&f, "pw-one", &DECOY, "13572468").unwrap();
-        assert_eq!(
-            set_decoy(&f, "13572468", &[0x33; 32], "24681357").err(),
-            Some(DuressError::NotTheWallet)
-        );
-        assert_eq!(
-            clear_decoy(&f, "13572468").err(),
-            Some(DuressError::NotTheWallet)
-        );
+        // Both a duress PIN and a wrong password MUST produce the exact same generic error
+        // variant and message (eliminating the `NotTheWallet` duress-PIN oracle).
+        let decoy_set_err = set_decoy(&f, "13572468", &[0x33; 32], "24681357").unwrap_err();
+        let wrong_set_err = set_decoy(&f, "wrong-pw", &[0x33; 32], "24681357").unwrap_err();
+        assert_eq!(decoy_set_err, DuressError::WrongPassword);
+        assert_eq!(decoy_set_err, wrong_set_err);
+        assert_eq!(decoy_set_err.to_string(), wrong_set_err.to_string());
+
+        let decoy_clear_err = clear_decoy(&f, "13572468").unwrap_err();
+        let wrong_clear_err = clear_decoy(&f, "wrong-pw").unwrap_err();
+        assert_eq!(decoy_clear_err, DuressError::WrongPassword);
+        assert_eq!(decoy_clear_err, wrong_clear_err);
+        assert_eq!(decoy_clear_err.to_string(), wrong_clear_err.to_string());
+
         assert_eq!(
             open_paired_wallet(&f, "pw-one").unwrap().seed.as_bytes(),
             &MAIN

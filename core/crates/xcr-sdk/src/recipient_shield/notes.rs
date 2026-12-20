@@ -58,10 +58,10 @@ pub struct Ward {
 /// The token a co-pilot hands back with a request to undo `send_id`: only the owner's wallet
 /// can make it, and only someone who read the owner's note has it.
 pub fn undo_token(owner_seed: &[u8; 32], send_id: &Hash32) -> [u8; UNDO_TOKEN_BYTES] {
-    let secret = domain_hash("XCR.COPILOT.UNDO_SECRET.V1", &[owner_seed]).0;
-    let h = domain_hash("XCR.COPILOT.UNDO_TOKEN.V1", &[&secret, send_id.as_bytes()]).0;
+    let mut full = derive_copilot_undo_token(owner_seed, send_id);
     let mut out = [0u8; UNDO_TOKEN_BYTES];
-    out.copy_from_slice(&h[..UNDO_TOKEN_BYTES]);
+    out.copy_from_slice(&full[..UNDO_TOKEN_BYTES]);
+    xcr_secrets::wipe_bytes(&mut full);
     out
 }
 

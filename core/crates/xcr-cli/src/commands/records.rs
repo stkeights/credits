@@ -50,9 +50,6 @@ use xcr_secrets::{read_owner_only_file, write_owner_only_file};
 
 use crate::{CliOpts, clean_term, fail};
 
-const STEALTH_CURSOR_MAGIC: [u8; 8] = *b"XCRSCUR1";
-const STEALTH_CURSOR_BYTES: usize = 8 + 32 + 8;
-
 const WATCH_BASE_INTERVAL_MS: u64 = 2_500;
 const WATCH_IDLE_MAX_MS: u64 = 30_000;
 const WATCH_ERROR_MAX_MS: u64 = 60_000;
@@ -220,21 +217,18 @@ fn load_persisted_watch_cursor(wallet_path: &Path, account_addr: &Address) -> u6
     let Ok(bytes) = read_owner_only_file(&stealth_cursor_path(wallet_path)) else {
         return 0;
     };
-    if bytes.len() != STEALTH_CURSOR_BYTES || bytes[..8] != STEALTH_CURSOR_MAGIC {
-        return 0;
-    }
-    if &bytes[8..40] != account_addr.as_bytes() {
-        return 0;
-    }
-    u64::from_le_bytes(bytes[40..48].try_into().expect("8 bytes"))
+    xcr_crypto::custody_codecs::decode_stealth_cursor(&bytes, account_addr).unwrap_or(0)
 }
 
 fn save_persisted_watch_cursor(wallet_path: &Path, account_addr: &Address, next_seq: u64) {
-    let mut buf = [0u8; STEALTH_CURSOR_BYTES];
-    buf[..8].copy_from_slice(&STEALTH_CURSOR_MAGIC);
-    buf[8..40].copy_from_slice(account_addr.as_bytes());
-    buf[40..48].copy_from_slice(&next_seq.to_le_bytes());
-    let _ = write_owner_only_file(&stealth_cursor_path(wallet_path), &buf);
+    let buf = xcr_crypto::custody_codecs::encode_stealth_cursor(account_addr, next_seq);
+    let cursor_path = stealth_cursor_path(wallet_path);
+    if let Err(e) = write_owner_only_file(&cursor_path, &buf) {
+        eprintln!(
+            "warning: failed to persist stealth watch cursor {}: {e}",
+            cursor_path.display()
+        );
+    }
 }
 
 /// Cursor and jittered exponential backoff state for `xcr-cli watch` (`C3`).

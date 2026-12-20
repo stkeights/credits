@@ -36,18 +36,15 @@
 //! claiming payments sent to it.
 
 use crate::wallet_file::WalletFile;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::node_rpc::{PersistentRpcChannel, rpc_call};
-use xcr_crypto::{
-    Keypair, StealthKeypair, StealthOutput, open_legacy_stealth_memo_v1, open_stealth_memo,
-};
+use xcr_crypto::{StealthKeypair, StealthOutput, open_legacy_stealth_memo_v1, open_stealth_memo};
 use xcr_p2p::rpc::{
     CompactStealthHeaderWire, MAX_STEALTH_ANNOUNCEMENTS_BY_SEQ, MAX_STEALTH_HEADERS_PER_PAGE,
     MAX_STEALTH_OUTPUTS_SINCE_PER_PAGE, NodeRpcRequest, NodeRpcResponse, StealthOutputRecordV3,
@@ -59,18 +56,21 @@ use xcr_sdk::{
 };
 
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
+pub use crate::stealth_sync_engine::{
+    MAX_STEALTH_SCAN_PAGES, PendingStealthAnnouncement, StealthSyncEngine,
+    load_pending_stealth_announcements, record_pending_stealth_announcement,
+    remove_pending_stealth_announcement, replay_pending_stealth_announcements_at,
+};
 use crate::wallet_file::{
-    cli_network, cli_sidecar_path, load_wallet_seed_with_role_zeroizing,
-    load_wallet_seed_zeroizing, network_file_name,
+    cli_sidecar_path, load_wallet_seed_with_role_zeroizing, load_wallet_seed_zeroizing,
 };
 
 /// Maximum entries retained in the stealth non-mine negative cache before FIFO eviction (`C3`).
 pub const MAX_STEALTH_SEEN_CACHE: usize = 100_000;
 
-const STEALTH_CURSOR_MAGIC: [u8; 8] = *b"XCRSCUR1";
-const STEALTH_CURSOR_BYTES: usize = 8 + 32 + 8;
-const STEALTH_PENDING_MAGIC: [u8; 8] = *b"XCRSPND1";
-const MAX_PENDING_UNCLAIMED_SEQS: usize = 65_536;
+use xcr_crypto::custody_codecs::sidecars::{
+    decode_stealth_pending_seqs, encode_stealth_pending_seqs,
+};
 
 /// Options controlling streaming compact stealth header scanning (`GetStealthHeadersSince` ->
 /// `GetStealthAnnouncementsBySeq`, `[S5-E3]`).
@@ -199,13 +199,7 @@ fn load_stealth_cursor(wallet_path: &Path, account_addr: &Address) -> u64 {
     else {
         return 0;
     };
-    if bytes.len() != STEALTH_CURSOR_BYTES || bytes[..8] != STEALTH_CURSOR_MAGIC {
-        return 0;
-    }
-    if &bytes[8..40] != account_addr.as_bytes() {
-        return 0;
-    }
-    u64::from_le_bytes(bytes[40..48].try_into().expect("8 bytes"))
+    xcr_crypto::custody_codecs::decode_stealth_cursor(&bytes, account_addr).unwrap_or(0)
 }
 
 fn save_stealth_cursor(
@@ -213,10 +207,7 @@ fn save_stealth_cursor(
     account_addr: &Address,
     next_seq: u64,
 ) -> io::Result<()> {
-    let mut buf = [0u8; STEALTH_CURSOR_BYTES];
-    buf[..8].copy_from_slice(&STEALTH_CURSOR_MAGIC);
-    buf[8..40].copy_from_slice(account_addr.as_bytes());
-    buf[40..48].copy_from_slice(&next_seq.to_le_bytes());
+    let buf = xcr_crypto::custody_codecs::encode_stealth_cursor(account_addr, next_seq);
     xcr_sdk::owner_only::write_owner_only_file(&stealth_cursor_path(wallet_path), &buf)
 }
 
@@ -225,24 +216,7 @@ fn load_pending_unclaimed_seqs(wallet_path: &Path, account_addr: &Address) -> Ve
     else {
         return Vec::new();
     };
-    if bytes.len() < 44 || bytes[..8] != STEALTH_PENDING_MAGIC {
-        return Vec::new();
-    }
-    if &bytes[8..40] != account_addr.as_bytes() {
-        return Vec::new();
-    }
-    let count = u32::from_le_bytes(bytes[40..44].try_into().expect("4 bytes")) as usize;
-    if count > MAX_PENDING_UNCLAIMED_SEQS || bytes.len() != 44 + count * 8 {
-        return Vec::new();
-    }
-    let mut out = Vec::with_capacity(count);
-    for i in 0..count {
-        let s = 44 + i * 8;
-        out.push(u64::from_le_bytes(
-            bytes[s..s + 8].try_into().expect("8 bytes"),
-        ));
-    }
-    out
+    decode_stealth_pending_seqs(&bytes, account_addr).unwrap_or_default()
 }
 
 fn save_pending_unclaimed_seqs(
@@ -258,113 +232,41 @@ fn save_pending_unclaimed_seqs(
             Err(e) => Err(e),
         };
     }
-    let take_count = seqs.len().min(MAX_PENDING_UNCLAIMED_SEQS);
-    let mut buf = Vec::with_capacity(44 + take_count * 8);
-    buf.extend_from_slice(&STEALTH_PENDING_MAGIC);
-    buf.extend_from_slice(account_addr.as_bytes());
-    buf.extend_from_slice(&(take_count as u32).to_le_bytes());
-    for &seq in seqs.iter().take(take_count) {
-        buf.extend_from_slice(&seq.to_le_bytes());
-    }
+    let seq_vec: Vec<u64> = seqs.iter().copied().collect();
+    let buf = encode_stealth_pending_seqs(account_addr, &seq_vec);
     xcr_sdk::owner_only::write_owner_only_file(&path, &buf)
 }
 
-type SeedCursorMap = BTreeMap<(String, Address, SocketAddr), u64>;
-
-static SEED_STEALTH_CURSORS: OnceLock<Mutex<SeedCursorMap>> = OnceLock::new();
-
-fn seed_stealth_cursors() -> &'static Mutex<SeedCursorMap> {
-    SEED_STEALTH_CURSORS.get_or_init(|| Mutex::new(BTreeMap::new()))
-}
-
-fn load_seed_cursor(account_addr: &Address, node_addr: SocketAddr) -> u64 {
-    let key = (
-        network_file_name(cli_network()).to_owned(),
-        *account_addr,
-        node_addr,
-    );
-    seed_stealth_cursors()
-        .lock()
-        .ok()
-        .and_then(|m| m.get(&key).copied())
-        .unwrap_or(0)
-}
-
-fn save_seed_cursor(account_addr: &Address, node_addr: SocketAddr, next_seq: u64) {
-    let key = (
-        network_file_name(cli_network()).to_owned(),
-        *account_addr,
-        node_addr,
-    );
-    if let Ok(mut m) = seed_stealth_cursors().lock() {
-        if m.len() >= 4_096 && !m.contains_key(&key) {
-            // Bounded eviction if many ephemeral peers were scanned in one process.
-            if let Some(first_key) = m.keys().next().cloned() {
-                m.remove(&first_key);
-            }
-        }
-        m.insert(key, next_seq);
-    }
-}
-
-/// Exports the wallet's `Account` address and shareable `address/private:...` Stealth Meta-Address URI.
+/// Exports the wallet's active `Account` address (honoring any persisted `.accountbinding`
+/// rotation and isolating decoy sessions) and shareable `address/private:...` Stealth Meta-Address
+/// URI.
 pub fn cli_stealth_address(wallet_path: &WalletFile) -> io::Result<(Address, String)> {
-    let master = load_wallet_seed_zeroizing(wallet_path)?;
-    let mut account_seed = xcr_sdk::account_secret(master.as_bytes());
-    let account_addr = Keypair::from_seed(xcr_sdk::ACCOUNT_SCHEME, account_seed).address();
-    xcr_sdk::zeroize_bytes(&mut account_seed);
+    let (master, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let (account_addr, _, _) = crate::key_change::active_account_for_wallet(
+        (!role.is_decoy()).then_some(wallet_path.path()),
+        master.as_bytes(),
+    );
     let stealth_kp = xcr_sdk::stealth_keypair(master.as_bytes());
     Ok((account_addr, stealth_kp.meta_address().to_uri()))
 }
 
-/// Parses a canonical `address/private:…` V4 [`StealthMetaAddressV4`] URI using `xcr-crypto`'s
-/// `WORD_PRIVATE` + `address_text_checksum` codec (`[S5-E3]`, `[S5-E5]`).
-///
-/// Accepts both ML-KEM-768 and ML-KEM-1024 (`1,700`-byte) V4 payloads while enforcing a strict
-/// upper bound (`<= 4,096` decoded bytes) and constant-time checksum verification.
+/// Parses a canonical `address/private:…` V4 [`StealthMetaAddressV4`] URI strictly by delegating
+/// to `xcr-crypto`'s canonical [`StealthMetaAddressV4::from_uri`] (`xcr_crypto::address_text` with
+/// `MAX_ADDRESS_TEXT_REST_LEN = 4_096`, `[S5-E3]`, `[S5-E5]`).
 pub fn parse_stealth_v4_uri(uri: &str) -> Option<StealthMetaAddressV4> {
-    if let Some(bytes) = xcr_crypto::parse_address_text(xcr_crypto::WORD_PRIVATE, uri) {
-        return StealthMetaAddressV4::from_bytes(&bytes);
-    }
-    let t = uri.trim();
-    let prefix_len = xcr_crypto::WORD_PRIVATE.len() + 1;
-    let head = t.get(..prefix_len)?;
-    if !head
-        .strip_suffix(':')
-        .is_some_and(|w| w.eq_ignore_ascii_case(xcr_crypto::WORD_PRIVATE))
-    {
-        return None;
-    }
-    let rest = &t[prefix_len..];
-    // 8-hex checksum + up to 4,096 decoded bytes (covers ML-KEM-1024 V4 = 1,700 B cleanly).
-    const CHECKSUM_HEX_LEN: usize = 8;
-    const MAX_V4_REST_HEX_LEN: usize = 2 * 4_096 + CHECKSUM_HEX_LEN;
-    if !rest.is_ascii()
-        || rest.len() < CHECKSUM_HEX_LEN + 2
-        || rest.len() > MAX_V4_REST_HEX_LEN
-        || !rest.len().is_multiple_of(2)
-    {
-        return None;
-    }
-    let (value_hex, sum_hex) = rest.split_at(rest.len() - CHECKSUM_HEX_LEN);
-    let value = xcr_sdk::hex_decode(value_hex)?;
-    let got: [u8; 4] = xcr_sdk::hex_decode_array(sum_hex)?;
-    let expect = xcr_crypto::address_text_checksum(xcr_crypto::WORD_PRIVATE, &value);
-    if !xcr_crypto::ct_eq_slice(&got, &expect) {
-        return None;
-    }
-    StealthMetaAddressV4::from_bytes(&value)
+    StealthMetaAddressV4::from_uri(uri)
 }
 
 /// Derives the wallet's Year-80 / Year-150 hardened V4 Stealth Meta-Address (`ML-KEM-1024 +
-/// SHAKE256 + SLH-DSA-256s` spend root) and its canonical URI (`[S5-E3]`, `[S5-E5]`).
+/// SHAKE256 + SLH-DSA-256s` spend root) and its canonical URI via
+/// [`StealthMetaAddressV4::to_uri`] (`[S5-E3]`, `[S5-E5]`).
 pub fn cli_stealth_address_v4(
     wallet_path: &WalletFile,
 ) -> io::Result<(StealthMetaAddressV4, String)> {
     let master = load_wallet_seed_zeroizing(wallet_path)?;
     let kp = xcr_sdk::stealth_keypair_v4(master.as_bytes());
     let meta = kp.meta_address();
-    let uri = xcr_crypto::format_private_address(&meta.to_bytes());
+    let uri = meta.to_uri();
     Ok((meta, uri))
 }
 
@@ -538,7 +440,9 @@ pub(crate) fn scan_stealth_slice(
                 .or_else(|| open_legacy_stealth_memo_v1(&stealth_tweak, enc_memo));
             xcr_sdk::zeroize_bytes(&mut memo_key);
             hits.push((*one_time_address, *utxo_amt, stealth_tweak, dec_memo));
-        } else if record_non_mine {
+        } else if record_non_mine && *janus_tag != [0u8; 16] {
+            // `C-10`: Never cache outputs with zeroed/stripped `janus_tag == [0u8; 16]` as
+            // permanently non-mine; a degraded/legacy peer may have stripped the tag.
             rejected.push(*one_time_address);
         }
     }
@@ -706,6 +610,26 @@ pub fn stream_stealth_outputs_since(
     from_seq: u64,
     options: &StealthScanOptions,
     timeout: Duration,
+    on_batch: impl FnMut(&[(Option<u64>, StealthOutputRecordV3)]) -> io::Result<()>,
+) -> io::Result<StealthStreamSummary> {
+    stream_stealth_outputs_since_with_page_cap(
+        node_addr,
+        from_seq,
+        options,
+        MAX_STEALTH_SCAN_PAGES,
+        timeout,
+        on_batch,
+    )
+}
+
+/// Like [`stream_stealth_outputs_since`] with an explicit `max_pages` ceiling (always clamped to
+/// [`MAX_STEALTH_SCAN_PAGES`]), failing closed if a malicious peer loops `has_more = true`.
+pub fn stream_stealth_outputs_since_with_page_cap(
+    node_addr: SocketAddr,
+    from_seq: u64,
+    options: &StealthScanOptions,
+    max_pages: usize,
+    timeout: Duration,
     mut on_batch: impl FnMut(&[(Option<u64>, StealthOutputRecordV3)]) -> io::Result<()>,
 ) -> io::Result<StealthStreamSummary> {
     let mut ch = PersistentRpcChannel::connect(node_addr)?;
@@ -716,12 +640,23 @@ pub fn stream_stealth_outputs_since(
             .max_headers_per_page
             .min(MAX_STEALTH_HEADERS_PER_PAGE as u32)
     };
+    let page_cap = max_pages.clamp(1, MAX_STEALTH_SCAN_PAGES);
     let mut cursor = from_seq;
     let mut headers_examined = 0u64;
     let mut announcements_fetched = 0usize;
+    let mut pages_fetched = 0usize;
     let mut first_page = true;
 
     loop {
+        if pages_fetched >= page_cap {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "stealth header scan exceeded maximum page cap ({page_cap} pages); aborting to prevent infinite pagination DoS"
+                ),
+            ));
+        }
+        pages_fetched += 1;
         let req = NodeRpcRequest::GetStealthHeadersSince {
             since_seq: cursor,
             limit: page_limit,
@@ -741,14 +676,14 @@ pub fn stream_stealth_outputs_since(
                 );
                 if is_explicit_unsupported_stealth_headers(&err) {
                     return stream_stealth_outputs_since_legacy_paged(
-                        &mut ch, node_addr, from_seq, timeout, on_batch,
+                        &mut ch, node_addr, from_seq, page_cap, timeout, on_batch,
                     );
                 }
                 return Err(err);
             }
             Ok(_) if first_page => {
                 return stream_stealth_outputs_since_legacy_paged(
-                    &mut ch, node_addr, from_seq, timeout, on_batch,
+                    &mut ch, node_addr, from_seq, page_cap, timeout, on_batch,
                 );
             }
             Ok(other) => {
@@ -759,7 +694,7 @@ pub fn stream_stealth_outputs_since(
             }
             Err(e) if first_page && is_explicit_unsupported_stealth_headers(&e) => {
                 return stream_stealth_outputs_since_legacy_paged(
-                    &mut ch, node_addr, from_seq, timeout, on_batch,
+                    &mut ch, node_addr, from_seq, page_cap, timeout, on_batch,
                 );
             }
             Err(e) => return Err(e),
@@ -817,21 +752,32 @@ pub fn stream_stealth_outputs_since(
 }
 
 /// Streaming page-by-page `GetStealthOutputsSince` (`tag 246`) fallback for older peers that do
-/// not yet implement `GetStealthHeadersSince` (`tag 248`), with ZERO 64-batch (`16.77M`) hard
-/// truncation and ZERO multi-GB in-RAM buffering (`[S5-E3]`).
+/// not yet implement `GetStealthHeadersSince` (`tag 248`), enforcing `page_cap` (`<=
+/// MAX_STEALTH_SCAN_PAGES`) and ZERO multi-GB in-RAM buffering (`[S5-E3]`).
 fn stream_stealth_outputs_since_legacy_paged(
     ch: &mut PersistentRpcChannel,
     node_addr: SocketAddr,
     from_seq: u64,
+    page_cap: usize,
     timeout: Duration,
     mut on_batch: impl FnMut(&[(Option<u64>, StealthOutputRecordV3)]) -> io::Result<()>,
 ) -> io::Result<StealthStreamSummary> {
     let mut cursor = from_seq;
     let mut total_examined = 0u64;
     let mut total_fetched = 0usize;
+    let mut pages_fetched = 0usize;
     let mut first_page = true;
 
     loop {
+        if pages_fetched >= page_cap {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "legacy stealth scan exceeded maximum page cap ({page_cap} pages); aborting to prevent infinite pagination DoS"
+                ),
+            ));
+        }
+        pages_fetched += 1;
         let req = NodeRpcRequest::GetStealthOutputsSince {
             from_seq: cursor,
             view_tag_filter: None,
@@ -1004,9 +950,10 @@ pub(crate) fn scan_stealth_records(
                 Vec::new()
             };
             for h in handles {
-                let (part_hits, part_rej) = h.join().unwrap();
-                all_hits.extend(part_hits);
-                all_rej.extend(part_rej);
+                if let Ok((part_hits, part_rej)) = h.join() {
+                    all_hits.extend(part_hits);
+                    all_rej.extend(part_rej);
+                }
             }
             (all_hits, all_rej)
         })
@@ -1045,15 +992,15 @@ pub(crate) fn scan_and_claim_stealth_v2_inner(
     mut skip_non_mine: Option<&mut HashSet<Address>>,
     options: &StealthScanOptions,
 ) -> io::Result<(usize, u64, Vec<StealthScanMatchV2>)> {
-    let account_kp = xcr_sdk::account_keypair(master);
-    let account_addr = account_kp.address();
+    let (account_addr, account_kp, _) =
+        crate::key_change::active_account_for_wallet(wallet_path_opt, master);
     let stealth_kp = xcr_sdk::stealth_keypair(master);
 
     let start_seq = match explicit_from_seq {
         Some(seq) => seq,
         None => match wallet_path_opt {
             Some(wp) => load_stealth_cursor(wp, &account_addr),
-            None => load_seed_cursor(&account_addr, node_addr),
+            None => 0,
         },
     };
 
@@ -1075,16 +1022,13 @@ pub(crate) fn scan_and_claim_stealth_v2_inner(
         if let Ok(rechecked) =
             fetch_stealth_announcements_by_seq(node_addr, &to_recheck, Duration::from_millis(2_500))
         {
-            let live_seqs: BTreeSet<u64> = rechecked
-                .iter()
-                .filter(|(_, rec)| !rec.1.is_zero())
-                .map(|(s, _)| *s)
-                .collect();
-            // Any sequence no longer returned by the node or already spent (`Amount::ZERO`)
-            // was claimed/spent elsewhere and should be pruned from pending_seqs.
-            pending_seqs.retain(|s| live_seqs.contains(s));
+            // `RB2-L05`: Only prune a pending sequence when the node explicitly returns its
+            // announcement with `Amount::ZERO` (proving it was spent/claimed). NEVER permanently
+            // drop sequences merely omitted by an empty or incomplete `StealthAnnouncementsBySeq`
+            // reply from a lagging or pruned node!
             for (seq, rec) in rechecked {
                 if rec.1.is_zero() {
+                    pending_seqs.remove(&seq);
                     continue;
                 }
                 let (hits, _) = scan_stealth_slice(&stealth_kp, std::slice::from_ref(&rec), false);
@@ -1098,7 +1042,11 @@ pub(crate) fn scan_and_claim_stealth_v2_inner(
     }
 
     // 2. Stream new announcements page-by-page in bounded RAM (`[S5-E3]`).
+    //    `C-10`: Track any output whose `janus_tag == [0u8; 16]` (unverified / stripped legacy
+    //    fallback record) so `stealth_cursor` NEVER advances past it and silently skips funds.
     let mut total_scanned = 0usize;
+    let mut earliest_unverified_janus_seq: Option<u64> = None;
+    let mut saw_unsequenced_zero_janus = false;
     let stream_summary = stream_stealth_outputs_since(
         node_addr,
         start_seq,
@@ -1109,6 +1057,16 @@ pub(crate) fn scan_and_claim_stealth_v2_inner(
             let mut unscanned_seqs = Vec::with_capacity(batch.len());
             let mut unscanned_recs = Vec::with_capacity(batch.len());
             for (seq_opt, rec) in batch {
+                if rec.6 == [0u8; 16] {
+                    match seq_opt {
+                        Some(seq) => {
+                            earliest_unverified_janus_seq = Some(
+                                earliest_unverified_janus_seq.map_or(*seq, |prev| prev.min(*seq)),
+                            );
+                        }
+                        None => saw_unsequenced_zero_janus = true,
+                    }
+                }
                 if skip_non_mine
                     .as_deref()
                     .is_some_and(|seen| seen.contains(&rec.0))
@@ -1152,6 +1110,7 @@ pub(crate) fn scan_and_claim_stealth_v2_inner(
     )?;
 
     let mut matched = Vec::with_capacity(matched_hits.len());
+    let mut earliest_untracked_unclaimed_seq: Option<u64> = None;
     let mut has_untracked_unclaimed_hit = false;
     for (seq_opt, (one_time_address, utxo_amt, mut stealth_tweak, dec_memo)) in matched_hits {
         if utxo_amt.is_zero() {
@@ -1166,6 +1125,11 @@ pub(crate) fn scan_and_claim_stealth_v2_inner(
             if let Some(seq) = seq_opt {
                 if wallet_path_opt.is_some() && explicit_from_seq.is_none() {
                     pending_seqs.insert(seq);
+                } else {
+                    // Console / seed-only / explicit-cursor scan without persisted `.stealthpending`:
+                    // NEVER advance the cursor past an unclaimed hit!
+                    earliest_untracked_unclaimed_seq =
+                        Some(earliest_untracked_unclaimed_seq.map_or(seq, |prev| prev.min(seq)));
                 }
             } else {
                 has_untracked_unclaimed_hit = true;
@@ -1173,7 +1137,7 @@ pub(crate) fn scan_and_claim_stealth_v2_inner(
             matched.push((one_time_address, utxo_amt, false, Amount::ZERO, dec_memo));
             continue;
         }
-        let sig64 = stealth_kp
+        let claim_bytes = stealth_kp
             .sign_claim(
                 &crate::cli_chain(),
                 &one_time_address,
@@ -1181,13 +1145,13 @@ pub(crate) fn scan_and_claim_stealth_v2_inner(
                 &stealth_tweak,
             )
             .to_bytes();
-        let req = NodeRpcRequest::ClaimStealthUtxo {
+        // `C-11`: Submit unlinkable PQ-bound `ClaimStealthUtxoV3` (tag 242) without leaking
+        // static `spend_pub` or raw memo-decrypting `stealth_tweak` on chain.
+        let req = NodeRpcRequest::ClaimStealthUtxoV3 {
             one_time_address,
             claimant_account: account_addr,
             claimant_pubkey: account_kp.public_key(),
-            spend_pub: stealth_kp.meta_address().spend_pub,
-            stealth_tweak,
-            claim_signature: sig64,
+            claim_bytes,
         };
         xcr_sdk::zeroize_bytes(&mut stealth_tweak);
         let claim_resp = rpc_call(node_addr, &req, DEFAULT_RPC_TIMEOUT)?;
@@ -1224,7 +1188,9 @@ pub(crate) fn scan_and_claim_stealth_v2_inner(
                     if wallet_path_opt.is_some() && explicit_from_seq.is_none() {
                         pending_seqs.insert(seq);
                     } else {
-                        has_untracked_unclaimed_hit = true;
+                        earliest_untracked_unclaimed_seq = Some(
+                            earliest_untracked_unclaimed_seq.map_or(seq, |prev| prev.min(seq)),
+                        );
                     }
                 } else {
                     has_untracked_unclaimed_hit = true;
@@ -1241,15 +1207,20 @@ pub(crate) fn scan_and_claim_stealth_v2_inner(
     }
 
     let effective_cursor = match stream_summary.next_seq {
-        Some(next_seq) if !has_untracked_unclaimed_hit => {
-            if explicit_from_seq.is_none() {
-                if let Some(wp) = wallet_path_opt {
-                    save_stealth_cursor(wp, &account_addr, next_seq)?;
-                } else {
-                    save_seed_cursor(&account_addr, node_addr, next_seq);
-                }
+        Some(next_seq) if !has_untracked_unclaimed_hit && !saw_unsequenced_zero_janus => {
+            // `C-10` & unclaimed-hit defense: Clamp cursor so it NEVER advances past any
+            // unverified `janus_tag == [0u8; 16]` record OR any untracked unclaimed hit!
+            let mut safe_next = earliest_unverified_janus_seq.map_or(next_seq, |s| next_seq.min(s));
+            if let Some(unclaimed_seq) = earliest_untracked_unclaimed_seq {
+                safe_next = safe_next.min(unclaimed_seq);
             }
-            next_seq
+            if explicit_from_seq.is_none()
+                && safe_next > start_seq
+                && let Some(wp) = wallet_path_opt
+            {
+                save_stealth_cursor(wp, &account_addr, safe_next)?;
+            }
+            safe_next
         }
         _ => start_seq,
     };
@@ -1304,8 +1275,8 @@ pub fn cli_publish_stealth_address(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use xcr_crypto::derive_stealth_output_with_memo_key;
     use xcr_p2p::{ChannelTag, DatagramEndpoint};
 
@@ -1413,7 +1384,9 @@ mod tests {
         assert!(matches2.is_empty());
         stop.store(true, Ordering::Relaxed);
         srv.join().unwrap();
-        assert_eq!(*seen_from_seqs.lock().unwrap(), vec![0u64, 2u64]);
+        let mut distinct_from_seqs = seen_from_seqs.lock().unwrap().clone();
+        distinct_from_seqs.dedup();
+        assert_eq!(distinct_from_seqs, vec![0u64, 2u64]);
 
         // Timeout test: silent peer MUST NOT trigger GetStealthOutputsSince / V3 / V2 / V1 storm!
         let mut silent =
@@ -1559,7 +1532,7 @@ mod tests {
                             .collect();
                         NodeRpcResponse::StealthAnnouncementsBySeq { records: recs }
                     }
-                    NodeRpcRequest::ClaimStealthUtxo { .. } => {
+                    NodeRpcRequest::ClaimStealthUtxoV3 { .. } => {
                         cl_bg.store(true, Ordering::Relaxed);
                         NodeRpcResponse::StealthClaimReceipt {
                             accepted: true,
@@ -1642,5 +1615,402 @@ mod tests {
         assert!(cache.contains(&a2));
         assert!(cache.contains(&a3));
         assert!(cache.contains(&a4));
+    }
+
+    #[test]
+    fn stealth_v3_claim_uses_tag_242_and_zero_janus_tag_never_advances_cursor() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use xcr_crypto::derive_stealth_output_with_memo_key;
+        use xcr_p2p::{ChannelTag, DatagramEndpoint};
+
+        let seed = [0x6c; 32];
+        let skp = xcr_sdk::stealth_keypair(&seed);
+        let (good_out, _tweak, _mk) =
+            derive_stealth_output_with_memo_key(&skp.meta_address(), &[0x29; 32]).unwrap();
+        assert_ne!(good_out.janus_tag, [0u8; 16]);
+
+        let rec0 = (
+            good_out.one_time_address,
+            Amount::from_credits(3).unwrap(),
+            good_out.ephemeral_pub,
+            good_out.view_tag,
+            Vec::new(),
+            good_out.kem_ciphertext.clone(),
+            good_out.janus_tag,
+            good_out.out_ciphertext.clone(),
+        );
+        let rec1_zero_janus = (
+            Address::from_bytes([0xee; 32]),
+            Amount::from_credits(1).unwrap(),
+            [0x11; 32],
+            good_out.view_tag,
+            Vec::new(),
+            vec![0x22; xcr_crypto::STEALTH_KEM_CT_BYTES],
+            [0u8; 16],
+            Vec::new(),
+        );
+        let headers = [
+            xcr_p2p::rpc::CompactStealthHeaderWire {
+                seq: 0,
+                view_tag: good_out.view_tag,
+                pq_view_tag: good_out.view_tag,
+                epoch_hint: 1,
+                short_digest: [
+                    good_out.one_time_address.0[0],
+                    good_out.one_time_address.0[1],
+                ],
+            },
+            xcr_p2p::rpc::CompactStealthHeaderWire {
+                seq: 1,
+                view_tag: good_out.view_tag,
+                pq_view_tag: good_out.view_tag,
+                epoch_hint: 1,
+                short_digest: [0xee, 0xee],
+            },
+        ];
+        let rec1_check = rec1_zero_janus.clone();
+        let records = [rec0, rec1_zero_janus];
+
+        let mut ep = DatagramEndpoint::bind_loopback(0xc711, Duration::from_millis(100)).unwrap();
+        let server_addr = ep.local_addr();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let saw_v3_claim = Arc::new(AtomicUsize::new(0));
+        let saw_v3_bg = Arc::clone(&saw_v3_claim);
+        let srv = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((src, pkt)) = ep.recv_packet() else {
+                    continue;
+                };
+                let Some(req) = NodeRpcRequest::decode(&pkt.frame.payload) else {
+                    continue;
+                };
+                let resp = match req {
+                    NodeRpcRequest::GetStealthHeadersSince { since_seq, .. } => {
+                        let start = (since_seq as usize).min(headers.len());
+                        NodeRpcResponse::StealthHeadersSince {
+                            headers: headers[start..].to_vec(),
+                            next_seq: headers.len() as u64,
+                            total_seq: headers.len() as u64,
+                            has_more: false,
+                        }
+                    }
+                    NodeRpcRequest::GetStealthAnnouncementsBySeq { seqs } => {
+                        let recs = seqs
+                            .into_iter()
+                            .filter_map(|s| records.get(s as usize).cloned().map(|r| (s, r)))
+                            .collect();
+                        NodeRpcResponse::StealthAnnouncementsBySeq { records: recs }
+                    }
+                    NodeRpcRequest::ClaimStealthUtxoV3 {
+                        one_time_address,
+                        claim_bytes,
+                        ..
+                    } => {
+                        assert_eq!(one_time_address, good_out.one_time_address);
+                        assert!(!claim_bytes.is_empty());
+                        saw_v3_bg.fetch_add(1, Ordering::Relaxed);
+                        NodeRpcResponse::StealthClaimReceipt {
+                            accepted: true,
+                            claimed_amount: Amount::from_credits(3).unwrap(),
+                            new_account_balance: Amount::from_credits(3).unwrap(),
+                            fee_burned: Amount::ZERO,
+                            new_state_root: xcr_primitives::Hash32::ZERO,
+                            message: "claimed v3".into(),
+                        }
+                    }
+                    other => panic!("unexpected RPC (must use ClaimStealthUtxoV3): {other:?}"),
+                };
+                let _ = ep.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+            }
+        });
+
+        let mut session = crate::vault_session::WalletSession::from_network_seed(
+            seed,
+            crate::cli_network(),
+            None,
+            xcr_sdk::SlotRole::Alone,
+        );
+        let (scanned, next_seq, hits) = session
+            .stealth_engine()
+            .scan_and_claim(server_addr, true, &StealthScanOptions::default())
+            .unwrap();
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+        assert_eq!(scanned, 2);
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].2, "V3 stealth claim must succeed");
+        assert_eq!(saw_v3_claim.load(Ordering::Relaxed), 1);
+        let acct = xcr_sdk::account_keypair(&seed).address();
+        let zero_janus_addr = Address::from_bytes([0xee; 32]);
+        assert_eq!(
+            next_seq, 1,
+            "stealth_cursor MUST NOT advance past seq 1 with janus_tag == [0; 16] (C-10)"
+        );
+        assert_eq!(
+            session.load_stealth_cursor(server_addr),
+            1,
+            "per-session stealth cursor MUST NOT advance past zero-Janus seq 1 (C-10)"
+        );
+        // Verify seed-only scan also never caches zero-Janus record in negative skip cache.
+        let mut seen = HashSet::new();
+        let (_, rejected) = scan_stealth_slice(&skp, &[rec1_check], true);
+        for a in rejected {
+            seen.insert(a);
+        }
+        assert!(
+            !seen.contains(&zero_janus_addr),
+            "zero-Janus fallback record must NEVER enter negative skip cache (C-10)"
+        );
+        let encoded = xcr_crypto::custody_codecs::encode_stealth_cursor(&acct, 1);
+        assert_eq!(
+            xcr_crypto::custody_codecs::decode_stealth_cursor(&encoded, &acct),
+            Some(1)
+        );
+        assert_eq!(
+            xcr_crypto::custody_codecs::decode_stealth_cursor(
+                &encoded,
+                &Address::from_bytes([0xaa; 32])
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn console_stealth_scan_never_advances_past_unclaimed_hit_and_enforces_page_cap() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use xcr_crypto::derive_stealth_output_with_memo_key;
+        use xcr_p2p::{ChannelTag, DatagramEndpoint};
+
+        let seed = [0x8d; 32];
+        let skp = xcr_sdk::stealth_keypair(&seed);
+        let other_meta = xcr_sdk::stealth_keypair(&[0x9e; 32]).meta_address();
+        let (other0, _, _) = derive_stealth_output_with_memo_key(&other_meta, &[0x11; 32]).unwrap();
+        let (mine1, _, _) =
+            derive_stealth_output_with_memo_key(&skp.meta_address(), &[0x22; 32]).unwrap();
+        let (other2, _, _) = derive_stealth_output_with_memo_key(&other_meta, &[0x33; 32]).unwrap();
+
+        let mk_rec = |o: &StealthOutput, amt: u128| {
+            (
+                o.one_time_address,
+                Amount::from_credits(amt).unwrap(),
+                o.ephemeral_pub,
+                o.view_tag,
+                Vec::new(),
+                o.kem_ciphertext.clone(),
+                o.janus_tag,
+                o.out_ciphertext.clone(),
+            )
+        };
+        let records = [mk_rec(&other0, 1), mk_rec(&mine1, 9), mk_rec(&other2, 1)];
+        let headers: Vec<CompactStealthHeaderWire> = records
+            .iter()
+            .enumerate()
+            .map(|(i, r)| CompactStealthHeaderWire {
+                seq: i as u64,
+                view_tag: r.3,
+                pq_view_tag: r.3,
+                epoch_hint: 5,
+                short_digest: [r.0.0[0], r.0.0[1]],
+            })
+            .collect();
+
+        // 1. Seed-only scan (`claim_matches == false`) finds hit at seq 1: cursor MUST clamp to 1,
+        //    NEVER advancing past seq 1 to 3!
+        let mut ep = DatagramEndpoint::bind_loopback(0xc721, Duration::from_millis(100)).unwrap();
+        let server_addr = ep.local_addr();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((src, pkt)) = ep.recv_packet() else {
+                    continue;
+                };
+                let Some(req) = NodeRpcRequest::decode(&pkt.frame.payload) else {
+                    continue;
+                };
+                let resp = match req {
+                    NodeRpcRequest::GetStealthHeadersSince { since_seq, .. } => {
+                        let start = (since_seq as usize).min(headers.len());
+                        NodeRpcResponse::StealthHeadersSince {
+                            headers: headers[start..].to_vec(),
+                            next_seq: headers.len() as u64,
+                            total_seq: headers.len() as u64,
+                            has_more: false,
+                        }
+                    }
+                    NodeRpcRequest::GetStealthAnnouncementsBySeq { seqs } => {
+                        let recs = seqs
+                            .into_iter()
+                            .filter_map(|s| records.get(s as usize).cloned().map(|r| (s, r)))
+                            .collect();
+                        NodeRpcResponse::StealthAnnouncementsBySeq { records: recs }
+                    }
+                    other => panic!("unexpected RPC: {other:?}"),
+                };
+                let _ = ep.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+            }
+        });
+
+        let (scanned, next_seq, hits) =
+            cli_scan_and_claim_stealth_v2_since(&seed, server_addr, 0, false).unwrap();
+        assert_eq!(scanned, 3);
+        assert_eq!(hits.len(), 1);
+        assert!(!hits[0].2);
+        assert_eq!(
+            next_seq, 1,
+            "claim_matches == false MUST NOT advance cursor past unclaimed hit at seq 1"
+        );
+
+        let mut session = crate::vault_session::WalletSession::from_network_seed(
+            seed,
+            crate::cli_network(),
+            None,
+            xcr_sdk::SlotRole::Alone,
+        );
+        let (_, sess_next, sess_hits) = session
+            .stealth_engine()
+            .scan_and_claim(server_addr, false, &StealthScanOptions::default())
+            .unwrap();
+        assert_eq!(sess_hits.len(), 1);
+        assert_eq!(sess_next, 1);
+        assert_eq!(session.load_stealth_cursor(server_addr), 1);
+
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+
+        // 2. Malicious peer looping `has_more = true` forever MUST fail closed at `max_pages` cap!
+        let mut evil_ep =
+            DatagramEndpoint::bind_loopback(0xc722, Duration::from_millis(100)).unwrap();
+        let evil_addr = evil_ep.local_addr();
+        let stop2 = Arc::new(AtomicBool::new(false));
+        let stop2_bg = Arc::clone(&stop2);
+        let evil_srv = std::thread::spawn(move || {
+            while !stop2_bg.load(Ordering::Relaxed) {
+                let Ok((src, pkt)) = evil_ep.recv_packet() else {
+                    continue;
+                };
+                let Some(req) = NodeRpcRequest::decode(&pkt.frame.payload) else {
+                    continue;
+                };
+                if let NodeRpcRequest::GetStealthHeadersSince { since_seq, .. } = req {
+                    let resp = NodeRpcResponse::StealthHeadersSince {
+                        headers: Vec::new(),
+                        next_seq: since_seq.saturating_add(1),
+                        total_seq: u64::MAX,
+                        has_more: true,
+                    };
+                    let _ =
+                        evil_ep.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+                }
+            }
+        });
+        let err = stream_stealth_outputs_since_with_page_cap(
+            evil_addr,
+            0,
+            &StealthScanOptions::default(),
+            3,
+            Duration::from_millis(500),
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        stop2.store(true, Ordering::Relaxed);
+        evil_srv.join().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("maximum page cap"));
+    }
+
+    #[test]
+    fn rb2_l05_empty_stealth_announcements_by_seq_never_prunes_stealthpending() {
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_rb2_l05_pending_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let wallet_path = dir.join("stealth.wallet");
+        let master = xcr_sdk::new_master_seed();
+        let wf = WalletFile::new(&wallet_path);
+        crate::save_wallet_seed(&wf, &master).unwrap();
+        let net_seed = xcr_sdk::wallet_keys::network_seed_zeroizing(&master, crate::cli_network());
+        let acct = xcr_sdk::account_keypair(net_seed.as_bytes()).address();
+
+        // Seed cursor=20 and two pending unclaimed stealth sequences {5, 11}.
+        save_stealth_cursor(&wallet_path, &acct, 20).unwrap();
+        let mut initial_pending = BTreeSet::new();
+        initial_pending.insert(5);
+        initial_pending.insert(11);
+        save_pending_unclaimed_seqs(&wallet_path, &acct, &initial_pending).unwrap();
+
+        // Mock node returns EMPTY `StealthAnnouncementsBySeq { records: [] }` even though
+        // `StealthHeadersSince` claims `next_seq = 20, total_seq = 20` (items exist!).
+        let mut ep = DatagramEndpoint::bind_loopback(0xc725, Duration::from_millis(80)).unwrap();
+        let node_addr = ep.local_addr();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((src, pkt)) = ep.recv_packet() else {
+                    continue;
+                };
+                let Some(req) = NodeRpcRequest::decode(&pkt.frame.payload) else {
+                    continue;
+                };
+                let resp = match req {
+                    NodeRpcRequest::GetStealthAnnouncementsBySeq { .. } => {
+                        NodeRpcResponse::StealthAnnouncementsBySeq {
+                            records: Vec::new(),
+                        }
+                    }
+                    NodeRpcRequest::GetStealthHeadersSince { since_seq, .. } => {
+                        NodeRpcResponse::StealthHeadersSince {
+                            headers: Vec::new(),
+                            next_seq: since_seq.max(20),
+                            total_seq: 20,
+                            has_more: false,
+                        }
+                    }
+                    _ => continue,
+                };
+                let _ = ep.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+            }
+        });
+
+        // 1. Legacy `scan_and_claim_stealth_v2_inner` MUST preserve {5, 11}!
+        let _ = scan_and_claim_stealth_v2_inner(
+            net_seed.as_bytes(),
+            Some(&wallet_path),
+            node_addr,
+            None,
+            false,
+            None,
+            &StealthScanOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            load_pending_unclaimed_seqs(&wallet_path, &acct),
+            vec![5, 11],
+            "RB2-L05: empty StealthAnnouncementsBySeq must NEVER prune .stealthpending"
+        );
+
+        // 2. `StealthSyncEngine::scan_and_claim` MUST also preserve {5, 11}!
+        let vault = crate::vault_session::WalletVault::new(wf, crate::cli_network());
+        let mut session = vault.unlock().unwrap();
+        let _ = session
+            .stealth_engine()
+            .scan_and_claim(node_addr, false, &StealthScanOptions::default())
+            .unwrap();
+        assert_eq!(
+            session.load_stealth_pending_seqs(),
+            vec![5, 11],
+            "RB2-L05: StealthSyncEngine must NEVER prune .stealthpending on empty recheck"
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

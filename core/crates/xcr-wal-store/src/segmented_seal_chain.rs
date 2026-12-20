@@ -53,63 +53,39 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use xcr_crypto::{Sha3_256, sha3_256};
 use xcr_durable_fs::{replace_file_durably, sync_parent_dir};
-use xcr_primitives::Hash32;
+use xcr_state::disk_formats::{
+    DiskFormatError, SEAL_INDEX_ENTRY_BYTES, SEAL_INDEX_OP_REMOVE, SEAL_INDEX_OP_TRUNCATE_FROM,
+    SEAL_INDEX_OP_UPSERT, SEAL_SEGMENT_RECORD_CHECKSUM_BYTES, SEAL_SEGMENT_RECORD_HEADER_BYTES,
+    SEAL_SEGMENT_RECORD_MAGIC, decode_recursive_anchors as decode_recursive_anchors_proto,
+    decode_seal_index_entry, decode_seal_segment_record_frame,
+    encode_recursive_anchors as encode_recursive_anchors_proto, encode_seal_index_entry,
+    encode_seal_segment_record_frame,
+};
 
-/// File header magic for `seal_chain.idx`.
-pub const SEAL_INDEX_MAGIC: [u8; 8] = *b"XCRSCI01";
-/// Per-record framing magic inside `seg-NNNNNN.bin`.
-const SEAL_RECORD_MAGIC: [u8; 4] = *b"XSCL";
-/// File header magic for `recursive_anchors.bin`.
-pub const RECURSIVE_ANCHORS_MAGIC: [u8; 8] = *b"XCRRCA01";
-
-/// Canonical index filename inside the segmented seal-chain directory.
-pub const SEAL_INDEX_FILE_NAME: &str = "seal_chain.idx";
-/// Canonical recursive checkpoint anchors filename.
-pub const RECURSIVE_ANCHORS_FILE_NAME: &str = "recursive_anchors.bin";
-
-/// Fixed byte length of one `seal_chain.idx` journal entry (`32 bytes`).
-const INDEX_ENTRY_BYTES: usize = 32;
-/// Fixed header bytes of one record frame inside `seg-NNNNNN.bin` (`4 + 8 + 1 + 1 + 4 = 18`).
-const RECORD_HEADER_BYTES: usize = 18;
-/// Trailing SHA3-256 checksum bytes per record frame (`32`).
-const RECORD_CHECKSUM_BYTES: usize = 32;
-/// Maximum payload size of one seal-chain record (`16 MiB`).
-pub const MAX_SEAL_CHAIN_RECORD_BYTES: usize = 16 * 1024 * 1024;
-/// Maximum serialized byte size of one Suite-`0x04` recursive checkpoint anchor (`2 MiB`).
-pub const MAX_RECURSIVE_ANCHOR_BYTES: usize = 2 * 1024 * 1024;
+pub use xcr_state::disk_formats::{
+    MAX_RECURSIVE_ANCHOR_BYTES, MAX_SEAL_CHAIN_SEGMENT_RECORD_BYTES as MAX_SEAL_CHAIN_RECORD_BYTES,
+    RECURSIVE_ANCHORS_FILE_NAME, RECURSIVE_ANCHORS_MAGIC, RecursiveCheckpointAnchorRecord,
+    SEAL_INDEX_FILE_NAME, SEAL_INDEX_MAGIC, SealChainIndexEntry, SealChainRecordKind,
+};
 
 /// Default maximum size of one segment file (`64 MiB`).
 pub const DEFAULT_SEAL_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
 /// Default number of recent records cached in RAM (`256` entries ≈ ~13 MB worst-case).
 pub const DEFAULT_SEAL_LRU_ENTRIES: usize = 256;
+/// Hard retention cap on persisted Suite-`0x04` recursive checkpoint anchors in `XCRRCA01`,
+/// preventing unbounded disk growth and OOM on load (`RB3-CRIT-04`).
+pub const MAX_RECURSIVE_ANCHORS: usize = 64;
+/// Hard byte cap on `XCRRCA01` on disk before decoding (`MAX_RECURSIVE_ANCHORS` entries plus
+/// envelope framing overhead).
+const MAX_RECURSIVE_ANCHORS_FILE_BYTES: u64 =
+    (MAX_RECURSIVE_ANCHORS as u64) * (MAX_RECURSIVE_ANCHOR_BYTES as u64 + 256) + 1024;
 
-const INDEX_OP_UPSERT: u8 = 1;
-const INDEX_OP_REMOVE: u8 = 2;
-const INDEX_OP_TRUNCATE_FROM: u8 = 3;
-
-/// Classification of a seal-chain record stored in [`SegmentedSealChainLog`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum SealChainRecordKind {
-    GenesisLink = 1,
-    CertifiedLink = 2,
-    HandoverLink = 3,
-    ValidatorBundles = 4,
-    RecursiveCheckpointAnchor = 5,
-}
-
-impl SealChainRecordKind {
-    pub fn from_u8(v: u8) -> Option<Self> {
-        match v {
-            1 => Some(Self::GenesisLink),
-            2 => Some(Self::CertifiedLink),
-            3 => Some(Self::HandoverLink),
-            4 => Some(Self::ValidatorBundles),
-            5 => Some(Self::RecursiveCheckpointAnchor),
-            _ => None,
-        }
+#[inline]
+fn disk_format_err(err: DiskFormatError) -> io::Error {
+    match err {
+        DiskFormatError::InvalidInput(msg) => io::Error::new(io::ErrorKind::InvalidInput, msg),
+        DiskFormatError::InvalidData(msg) => io::Error::new(io::ErrorKind::InvalidData, msg),
     }
 }
 
@@ -134,16 +110,6 @@ impl Default for SegmentedSealChainConfig {
     }
 }
 
-/// Compact 24-byte in-memory offset pointer for one live epoch entry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SealChainIndexEntry {
-    pub kind: SealChainRecordKind,
-    pub flags: u8,
-    pub segment_id: u32,
-    pub offset: u64,
-    pub payload_len: u32,
-}
-
 /// One decoded record retrieved from [`SegmentedSealChainLog`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SealChainRecord {
@@ -160,18 +126,6 @@ pub struct SealChainRangePage {
     pub next_epoch: Option<u64>,
     pub has_more: bool,
     pub total_entries: u64,
-}
-
-/// Verified Suite-`0x04` recursive light-client checkpoint anchor (`VerifiedEpochCheckpoint` /
-/// `RecursiveLightClientCheckpoint`, `[S2-EXIST-5]`, `[S5-E6]`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RecursiveCheckpointAnchorRecord {
-    pub proof_suite_id: u8,
-    pub from_epoch: u64,
-    pub to_epoch: u64,
-    pub state_root: Hash32,
-    pub committee_root: Hash32,
-    pub checkpoint_bytes: Vec<u8>,
 }
 
 /// Operational statistics for [`SegmentedSealChainLog`].
@@ -211,94 +165,6 @@ fn anchors_path(dir: &Path) -> PathBuf {
     dir.join(RECURSIVE_ANCHORS_FILE_NAME)
 }
 
-fn index_entry_tag(body: &[u8; 28]) -> [u8; 4] {
-    let h = sha3_256(body);
-    [h[0], h[1], h[2], h[3]]
-}
-
-fn encode_index_entry(
-    op: u8,
-    epoch: u64,
-    kind: u8,
-    flags: u8,
-    seg_id: u32,
-    offset: u64,
-    payload_len: u32,
-) -> [u8; INDEX_ENTRY_BYTES] {
-    let mut body = [0u8; 28];
-    body[0..8].copy_from_slice(&epoch.to_le_bytes());
-    body[8] = op;
-    body[9] = kind;
-    body[10] = flags;
-    body[11] = 0;
-    body[12..16].copy_from_slice(&seg_id.to_le_bytes());
-    body[16..24].copy_from_slice(&offset.to_le_bytes());
-    body[24..28].copy_from_slice(&payload_len.to_le_bytes());
-    let tag = index_entry_tag(&body);
-    let mut out = [0u8; INDEX_ENTRY_BYTES];
-    out[..28].copy_from_slice(&body);
-    out[28..32].copy_from_slice(&tag);
-    out
-}
-
-fn decode_index_entry(raw: &[u8; INDEX_ENTRY_BYTES]) -> Option<(u8, u64, SealChainIndexEntry)> {
-    let body: [u8; 28] = raw[..28].try_into().ok()?;
-    if raw[28..32] != index_entry_tag(&body) {
-        return None;
-    }
-    let epoch = u64::from_le_bytes(body[0..8].try_into().ok()?);
-    let op = body[8];
-    let kind_raw = body[9];
-    let flags = body[10];
-    let seg_id = u32::from_le_bytes(body[12..16].try_into().ok()?);
-    let offset = u64::from_le_bytes(body[16..24].try_into().ok()?);
-    let payload_len = u32::from_le_bytes(body[24..28].try_into().ok()?);
-    let kind = if op == INDEX_OP_UPSERT {
-        SealChainRecordKind::from_u8(kind_raw)?
-    } else {
-        SealChainRecordKind::CertifiedLink
-    };
-    Some((
-        op,
-        epoch,
-        SealChainIndexEntry {
-            kind,
-            flags,
-            segment_id: seg_id,
-            offset,
-            payload_len,
-        },
-    ))
-}
-
-fn encode_record_frame(
-    epoch: u64,
-    kind: SealChainRecordKind,
-    flags: u8,
-    payload: &[u8],
-) -> io::Result<Vec<u8>> {
-    if payload.len() > MAX_SEAL_CHAIN_RECORD_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "seal chain record exceeds maximum byte bound",
-        ));
-    }
-    let len_u32 = u32::try_from(payload.len())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "record len > u32"))?;
-    let mut out = Vec::with_capacity(RECORD_HEADER_BYTES + payload.len() + RECORD_CHECKSUM_BYTES);
-    out.extend_from_slice(&SEAL_RECORD_MAGIC);
-    out.extend_from_slice(&epoch.to_le_bytes());
-    out.push(kind as u8);
-    out.push(flags);
-    out.extend_from_slice(&len_u32.to_le_bytes());
-    out.extend_from_slice(payload);
-    let mut h = Sha3_256::new();
-    h.update(b"XCR.SEAL_CHAIN_SEG.V1");
-    h.update(&out);
-    out.extend_from_slice(&h.finalize());
-    Ok(out)
-}
-
 fn read_verified_record_at(
     dir: &Path,
     expected_epoch: u64,
@@ -310,144 +176,35 @@ fn read_verified_record_at(
             "indexed seal record length exceeds bound",
         ));
     }
-    let frame_len = RECORD_HEADER_BYTES + entry.payload_len as usize + RECORD_CHECKSUM_BYTES;
+    let frame_len = SEAL_SEGMENT_RECORD_HEADER_BYTES
+        + entry.payload_len as usize
+        + SEAL_SEGMENT_RECORD_CHECKSUM_BYTES;
     let mut f = File::open(segment_path(dir, entry.segment_id))?;
     f.seek(SeekFrom::Start(entry.offset))?;
     let mut frame = vec![0u8; frame_len];
     f.read_exact(&mut frame)?;
 
-    let body_len = RECORD_HEADER_BYTES + entry.payload_len as usize;
-    let mut h = Sha3_256::new();
-    h.update(b"XCR.SEAL_CHAIN_SEG.V1");
-    h.update(&frame[..body_len]);
-    if frame[body_len..] != h.finalize() {
-        return Err(io::Error::new(
+    let decoded = decode_seal_segment_record_frame(&frame).map_err(|err| {
+        io::Error::new(
             io::ErrorKind::InvalidData,
-            format!(
-                "seal chain record checksum mismatch at seg {} offset {}",
-                entry.segment_id, entry.offset
-            ),
-        ));
-    }
-    if frame[0..4] != SEAL_RECORD_MAGIC {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid seal chain segment record magic",
-        ));
-    }
-    let epoch = u64::from_le_bytes(frame[4..12].try_into().unwrap());
-    let kind = SealChainRecordKind::from_u8(frame[12]).ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidData, "unknown seal chain record kind")
+            format!("{err} at seg {} offset {}", entry.segment_id, entry.offset),
+        )
     })?;
-    let flags = frame[13];
-    let payload_len = u32::from_le_bytes(frame[14..18].try_into().unwrap());
-    if epoch != expected_epoch || kind != entry.kind || payload_len != entry.payload_len {
+    if decoded.epoch != expected_epoch
+        || decoded.kind != entry.kind
+        || decoded.payload.len() != entry.payload_len as usize
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "seal chain index does not match segment frame header",
         ));
     }
     Ok(SealChainRecord {
-        epoch,
-        kind,
-        flags,
-        payload: frame[RECORD_HEADER_BYTES..body_len].to_vec(),
+        epoch: decoded.epoch,
+        kind: decoded.kind,
+        flags: decoded.flags,
+        payload: decoded.payload.to_vec(),
     })
-}
-
-fn encode_recursive_anchors(anchors: &[RecursiveCheckpointAnchorRecord]) -> io::Result<Vec<u8>> {
-    let count = u32::try_from(anchors.len())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "anchor count exceeds u32"))?;
-    let mut buf = Vec::with_capacity(64 + anchors.len() * 128);
-    buf.extend_from_slice(&RECURSIVE_ANCHORS_MAGIC);
-    buf.extend_from_slice(&count.to_le_bytes());
-    for a in anchors {
-        if a.checkpoint_bytes.len() > MAX_RECURSIVE_ANCHOR_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "recursive checkpoint anchor exceeds maximum size",
-            ));
-        }
-        buf.push(a.proof_suite_id);
-        buf.extend_from_slice(&a.from_epoch.to_le_bytes());
-        buf.extend_from_slice(&a.to_epoch.to_le_bytes());
-        buf.extend_from_slice(a.state_root.as_bytes());
-        buf.extend_from_slice(a.committee_root.as_bytes());
-        let clen = u32::try_from(a.checkpoint_bytes.len()).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidInput, "checkpoint_bytes exceeds u32")
-        })?;
-        buf.extend_from_slice(&clen.to_le_bytes());
-        buf.extend_from_slice(&a.checkpoint_bytes);
-    }
-    let checksum = sha3_256(&buf);
-    buf.extend_from_slice(&checksum);
-    Ok(buf)
-}
-
-fn decode_recursive_anchors(bytes: &[u8]) -> io::Result<Vec<RecursiveCheckpointAnchorRecord>> {
-    if bytes.len() < 8 + 4 + 32 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "recursive anchors file truncated",
-        ));
-    }
-    let body_len = bytes.len() - 32;
-    if bytes[body_len..] != sha3_256(&bytes[..body_len]) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "recursive anchors checksum mismatch",
-        ));
-    }
-    let body = &bytes[..body_len];
-    if body[0..8] != RECURSIVE_ANCHORS_MAGIC {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid recursive anchors magic",
-        ));
-    }
-    let count = u32::from_le_bytes(body[8..12].try_into().unwrap()) as usize;
-    let mut pos = 12usize;
-    let mut out = Vec::with_capacity(count.min(1024));
-    for _ in 0..count {
-        let need = |pos: &mut usize, n: usize| -> io::Result<&[u8]> {
-            let end = pos
-                .checked_add(n)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "anchor overflow"))?;
-            let s = body
-                .get(*pos..end)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "truncated anchor"))?;
-            *pos = end;
-            Ok(s)
-        };
-        let proof_suite_id = need(&mut pos, 1)?[0];
-        let from_epoch = u64::from_le_bytes(need(&mut pos, 8)?.try_into().unwrap());
-        let to_epoch = u64::from_le_bytes(need(&mut pos, 8)?.try_into().unwrap());
-        let state_root = Hash32::from_bytes(need(&mut pos, 32)?.try_into().unwrap());
-        let committee_root = Hash32::from_bytes(need(&mut pos, 32)?.try_into().unwrap());
-        let clen = u32::from_le_bytes(need(&mut pos, 4)?.try_into().unwrap()) as usize;
-        if clen > MAX_RECURSIVE_ANCHOR_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "recursive anchor checkpoint_bytes exceeds bound",
-            ));
-        }
-        let checkpoint_bytes = need(&mut pos, clen)?.to_vec();
-        out.push(RecursiveCheckpointAnchorRecord {
-            proof_suite_id,
-            from_epoch,
-            to_epoch,
-            state_root,
-            committee_root,
-            checkpoint_bytes,
-        });
-    }
-    if pos != body.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "trailing bytes in recursive anchors file",
-        ));
-    }
-    Ok(out)
 }
 
 fn parse_segment_filename(name: &str) -> Option<u32> {
@@ -455,10 +212,139 @@ fn parse_segment_filename(name: &str) -> Option<u32> {
     rest.parse::<u32>().ok()
 }
 
+/// Validates every `XSCL` frame in one segment file (`seg-NNNNNN.bin`), failing closed on any
+/// bad magic, bad CRC, or mid-file/finalized-segment truncation. Only an incomplete trailing
+/// torn tail at EOF of the active segment strictly past `required_end` may be truncated cleanly.
+fn validate_segment_file(
+    seg_path: &Path,
+    seg_id: u32,
+    is_active: bool,
+    required_end: u64,
+    sync_on_write: bool,
+) -> io::Result<u64> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(is_active)
+        .open(seg_path)?;
+    let seg_len = file.metadata()?.len();
+    if seg_len < required_end {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "seal chain segment seg-{seg_id:06}.bin truncated ({seg_len} < indexed end {required_end})"
+            ),
+        ));
+    }
+    let min_frame = (SEAL_SEGMENT_RECORD_HEADER_BYTES + SEAL_SEGMENT_RECORD_CHECKSUM_BYTES) as u64;
+    let mut off = 0u64;
+    let mut hdr = [0u8; SEAL_SEGMENT_RECORD_HEADER_BYTES];
+    let mut frame_buf = Vec::with_capacity(512);
+    let mut truncate_to: Option<u64> = None;
+
+    while off < seg_len {
+        let remaining = seg_len - off;
+        if remaining < SEAL_SEGMENT_RECORD_HEADER_BYTES as u64 {
+            if is_active && off >= required_end {
+                truncate_to = Some(off);
+                break;
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "truncated XSCL header at seg-{seg_id:06}.bin offset {off} (len {seg_len})"
+                ),
+            ));
+        }
+        file.seek(SeekFrom::Start(off))?;
+        file.read_exact(&mut hdr)?;
+
+        let magic_ok = hdr[0..4] == SEAL_SEGMENT_RECORD_MAGIC;
+        let kind_ok = SealChainRecordKind::from_u8(hdr[12]).is_some();
+        let payload_len = u32::from_le_bytes([hdr[14], hdr[15], hdr[16], hdr[17]]) as usize;
+        let len_ok = payload_len <= MAX_SEAL_CHAIN_RECORD_BYTES;
+        if !magic_ok || !kind_ok || !len_ok {
+            if is_active && off >= required_end && hdr.iter().all(|&b| b == 0) {
+                truncate_to = Some(off);
+                break;
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "corrupt XSCL frame header at seg-{seg_id:06}.bin offset {off}; refusing to truncate"
+                ),
+            ));
+        }
+
+        let Some(frame_len_u64) = min_frame.checked_add(payload_len as u64) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("XSCL frame length overflow at seg-{seg_id:06}.bin offset {off}"),
+            ));
+        };
+        let Some(frame_end) = off.checked_add(frame_len_u64) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("XSCL frame offset overflow at seg-{seg_id:06}.bin offset {off}"),
+            ));
+        };
+        if frame_end > seg_len {
+            if is_active && off >= required_end {
+                truncate_to = Some(off);
+                break;
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "truncated XSCL frame body at seg-{seg_id:06}.bin offset {off} (expected end {frame_end}, len {seg_len})"
+                ),
+            ));
+        }
+
+        let frame_len = frame_len_u64 as usize;
+        frame_buf.clear();
+        frame_buf.extend_from_slice(&hdr);
+        frame_buf.resize(frame_len, 0);
+        file.read_exact(&mut frame_buf[SEAL_SEGMENT_RECORD_HEADER_BYTES..])?;
+
+        if let Err(err) = decode_seal_segment_record_frame(&frame_buf) {
+            let tail_zero_checksum = frame_end == seg_len
+                && frame_buf[frame_len - SEAL_SEGMENT_RECORD_CHECKSUM_BYTES..]
+                    .iter()
+                    .all(|&b| b == 0);
+            if is_active && off >= required_end && tail_zero_checksum {
+                truncate_to = Some(off);
+                break;
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "corrupt XSCL frame at seg-{seg_id:06}.bin offset {off}: {err}; refusing to truncate"
+                ),
+            ));
+        }
+        off = frame_end;
+    }
+
+    if let Some(clean_len) = truncate_to {
+        file.set_len(clean_len)?;
+        if sync_on_write {
+            file.sync_data()?;
+        }
+        Ok(clean_len)
+    } else {
+        Ok(seg_len)
+    }
+}
+
 impl SegmentedSealChainLog {
-    /// Opens or creates a segmented seal-chain log in `dir`, replaying `seal_chain.idx` (with
-    /// automatic torn-tail truncation) and loading any persisted Suite-`0x04` recursive checkpoint
-    /// anchors.
+    /// Opens or creates a segmented seal-chain log in `dir`, replaying `seal_chain.idx` and
+    /// verifying segment frames.
+    ///
+    /// Only incomplete trailing torn writes at EOF of `seal_chain.idx` or unindexed trailing
+    /// torn bytes at EOF of the active segment are truncated cleanly; ANY corruption, bad magic,
+    /// or bad checksum in the middle of `seal_chain.idx`, in an indexed record, or anywhere in an
+    /// earlier finalized segment fails closed with [`io::ErrorKind::InvalidData`] without
+    /// truncating valid chain history.
     pub fn open(dir: impl AsRef<Path>, config: SegmentedSealChainConfig) -> io::Result<Self> {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;
@@ -501,28 +387,53 @@ impl SegmentedSealChainLog {
                 ));
             }
             let mut clean_len = SEAL_INDEX_MAGIC.len() as u64;
-            let mut raw_entry = [0u8; INDEX_ENTRY_BYTES];
-            while clean_len + INDEX_ENTRY_BYTES as u64 <= idx_len {
+            let mut raw_entry = [0u8; SEAL_INDEX_ENTRY_BYTES];
+            let mut truncate_zero_tail = false;
+            while clean_len + SEAL_INDEX_ENTRY_BYTES as u64 <= idx_len {
                 index_file.read_exact(&mut raw_entry)?;
-                let Some((op, epoch, entry)) = decode_index_entry(&raw_entry) else {
-                    break;
-                };
-                match op {
-                    INDEX_OP_UPSERT => {
-                        max_seg_id = max_seg_id.max(entry.segment_id);
-                        index.insert(epoch, entry);
+                let entry_end = clean_len + SEAL_INDEX_ENTRY_BYTES as u64;
+                match decode_seal_index_entry(&raw_entry) {
+                    Some((op, epoch, entry)) => match op {
+                        SEAL_INDEX_OP_UPSERT => {
+                            max_seg_id = max_seg_id.max(entry.segment_id);
+                            index.insert(epoch, entry);
+                            clean_len = entry_end;
+                        }
+                        SEAL_INDEX_OP_REMOVE => {
+                            index.remove(&epoch);
+                            clean_len = entry_end;
+                        }
+                        SEAL_INDEX_OP_TRUNCATE_FROM => {
+                            index.retain(|&ep, _| ep < epoch);
+                            clean_len = entry_end;
+                        }
+                        _ => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "unknown seal_chain.idx op {op} at byte offset {clean_len}"
+                                ),
+                            ));
+                        }
+                    },
+                    None => {
+                        // Mid-file corruption or corrupt non-zero tag MUST fail closed rather
+                        // than silently truncating valid subsequent chain history.
+                        if entry_end == idx_len && raw_entry[28..32] == [0u8; 4] {
+                            truncate_zero_tail = true;
+                            break;
+                        }
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "corrupt seal_chain.idx entry at byte offset {clean_len} (file len {idx_len}); refusing to truncate chain history"
+                            ),
+                        ));
                     }
-                    INDEX_OP_REMOVE => {
-                        index.remove(&epoch);
-                    }
-                    INDEX_OP_TRUNCATE_FROM => {
-                        index.retain(|&ep, _| ep < epoch);
-                    }
-                    _ => break,
                 }
-                clean_len += INDEX_ENTRY_BYTES as u64;
             }
-            if clean_len < idx_len {
+            let tail_rem = idx_len.saturating_sub(clean_len);
+            if tail_rem > 0 && (truncate_zero_tail || tail_rem < SEAL_INDEX_ENTRY_BYTES as u64) {
                 index_file.set_len(clean_len)?;
                 if config.sync_on_write {
                     index_file.sync_data()?;
@@ -531,15 +442,52 @@ impl SegmentedSealChainLog {
             index_file.seek(SeekFrom::End(0))?;
         }
 
-        // Also detect highest segment ID present on disk.
+        // Detect all segment IDs present on disk and compute required indexed extents per segment.
+        let mut disk_segments: BTreeSet<u32> = BTreeSet::new();
         if let Ok(rd) = fs::read_dir(&dir) {
             for ent in rd.flatten() {
                 if let Ok(name) = ent.file_name().into_string()
                     && let Some(sid) = parse_segment_filename(&name)
                 {
                     max_seg_id = max_seg_id.max(sid);
+                    disk_segments.insert(sid);
                 }
             }
+        }
+        let mut required_end_by_seg: BTreeMap<u32, u64> = BTreeMap::new();
+        let frame_overhead =
+            (SEAL_SEGMENT_RECORD_HEADER_BYTES + SEAL_SEGMENT_RECORD_CHECKSUM_BYTES) as u64;
+        for (&epoch, &entry) in &index {
+            if !disk_segments.contains(&entry.segment_id) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "seal_chain.idx references missing segment seg-{:06}.bin for epoch {epoch}",
+                        entry.segment_id
+                    ),
+                ));
+            }
+            let Some(end) = entry
+                .offset
+                .checked_add(frame_overhead)
+                .and_then(|v| v.checked_add(u64::from(entry.payload_len)))
+            else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("seal_chain.idx offset overflow for epoch {epoch}"),
+                ));
+            };
+            let slot = required_end_by_seg.entry(entry.segment_id).or_insert(0);
+            *slot = (*slot).max(end);
+        }
+
+        // Validate every finalized segment strictly and allow torn-tail truncation ONLY at the
+        // unindexed EOF of the active segment.
+        for &sid in &disk_segments {
+            let sp = segment_path(&dir, sid);
+            let is_active = sid == max_seg_id;
+            let req_end = required_end_by_seg.get(&sid).copied().unwrap_or(0);
+            let _ = validate_segment_file(&sp, sid, is_active, req_end, config.sync_on_write)?;
         }
 
         let active_seg_path = segment_path(&dir, max_seg_id);
@@ -557,8 +505,27 @@ impl SegmentedSealChainLog {
         }
 
         let anchors_file = anchors_path(&dir);
-        let recursive_anchors = match fs::read(&anchors_file) {
-            Ok(bytes) => decode_recursive_anchors(&bytes)?,
+        let recursive_anchors = match fs::metadata(&anchors_file) {
+            Ok(meta) => {
+                if meta.len() > MAX_RECURSIVE_ANCHORS_FILE_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "recursive checkpoint anchor file exceeds maximum bound ({} > {MAX_RECURSIVE_ANCHORS_FILE_BYTES} bytes)",
+                            meta.len()
+                        ),
+                    ));
+                }
+                let bytes = fs::read(&anchors_file)?;
+                let mut decoded =
+                    decode_recursive_anchors_proto(&bytes).map_err(disk_format_err)?;
+                if decoded.len() > MAX_RECURSIVE_ANCHORS {
+                    decoded.sort_by_key(|a| (a.to_epoch, a.from_epoch));
+                    let excess = decoded.len() - MAX_RECURSIVE_ANCHORS;
+                    decoded.drain(..excess);
+                }
+                decoded
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e),
         };
@@ -634,7 +601,8 @@ impl SegmentedSealChainLog {
         flags: u8,
         payload: &[u8],
     ) -> io::Result<()> {
-        let frame = encode_record_frame(epoch, kind, flags, payload)?;
+        let frame = encode_seal_segment_record_frame(epoch, kind, flags, payload)
+            .map_err(disk_format_err)?;
         self.rotate_segment_if_needed(frame.len() as u64)?;
 
         let offset = self.active_segment_bytes;
@@ -657,8 +625,8 @@ impl SegmentedSealChainLog {
         self.active_segment_bytes = self.active_segment_bytes.saturating_add(frame.len() as u64);
 
         // 2. Append fixed 32-byte index entry & sync.
-        let idx_entry = encode_index_entry(
-            INDEX_OP_UPSERT,
+        let idx_entry = encode_seal_index_entry(
+            SEAL_INDEX_OP_UPSERT,
             epoch,
             kind as u8,
             flags,
@@ -791,9 +759,17 @@ impl SegmentedSealChainLog {
         if victims.is_empty() {
             return Ok(0);
         }
-        let mut batch = Vec::with_capacity(victims.len() * INDEX_ENTRY_BYTES);
+        let mut batch = Vec::with_capacity(victims.len() * SEAL_INDEX_ENTRY_BYTES);
         for &ep in &victims {
-            batch.extend_from_slice(&encode_index_entry(INDEX_OP_REMOVE, ep, 0, 0, 0, 0, 0));
+            batch.extend_from_slice(&encode_seal_index_entry(
+                SEAL_INDEX_OP_REMOVE,
+                ep,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ));
         }
         self.index_file.write_all(&batch)?;
         if self.config.sync_on_write {
@@ -815,7 +791,8 @@ impl SegmentedSealChainLog {
         if count == 0 {
             return Ok(0);
         }
-        let entry = encode_index_entry(INDEX_OP_TRUNCATE_FROM, active_epoch, 0, 0, 0, 0, 0);
+        let entry =
+            encode_seal_index_entry(SEAL_INDEX_OP_TRUNCATE_FROM, active_epoch, 0, 0, 0, 0, 0);
         self.index_file.write_all(&entry)?;
         if self.config.sync_on_write {
             self.index_file.sync_data()?;
@@ -824,6 +801,44 @@ impl SegmentedSealChainLog {
         self.cache.retain(|(ep, _)| *ep < active_epoch);
         self.gc_unreferenced_segments();
         Ok(count)
+    }
+
+    /// Atomically adopts a strictly-ascending range of verified seal-chain records starting at
+    /// `first_adopted = records[0].epoch`.
+    ///
+    /// Preserves all prior trusted epochs `< first_adopted` untouched while truncating ALL
+    /// existing entries `>= first_adopted` (NOT `last_adopted`), ensuring sparse handover or
+    /// fork-convergence adoptions cleanly remove stale divergent interior epochs without losing
+    /// prior anchored history.
+    pub fn adopt(&mut self, records: &[SealChainRecord]) -> io::Result<usize> {
+        if records.is_empty() {
+            return Ok(0);
+        }
+        let mut prev_epoch: Option<u64> = None;
+        for rec in records {
+            if rec.payload.len() > MAX_SEAL_CHAIN_RECORD_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "adopted seal chain record exceeds maximum byte bound",
+                ));
+            }
+            if let Some(prev) = prev_epoch
+                && rec.epoch <= prev
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "adopted seal chain records must have strictly ascending epochs",
+                ));
+            }
+            prev_epoch = Some(rec.epoch);
+        }
+
+        let first_adopted = records[0].epoch;
+        let _ = self.truncate_from_epoch(first_adopted)?;
+        for rec in records {
+            self.append_record(rec.epoch, rec.kind, rec.flags, &rec.payload)?;
+        }
+        Ok(records.len())
     }
 
     /// Durably stores a verified Suite-`0x04` recursive light-client checkpoint anchor
@@ -851,7 +866,13 @@ impl SegmentedSealChainLog {
             next.push(anchor);
             next.sort_by_key(|a| (a.to_epoch, a.from_epoch));
         }
-        let encoded = encode_recursive_anchors(&next)?;
+        // Evict oldest/superseded anchors beyond `MAX_RECURSIVE_ANCHORS` BEFORE persisting
+        // `XCRRCA01` so disk usage stays strictly bounded (`RB3-CRIT-04`).
+        if next.len() > MAX_RECURSIVE_ANCHORS {
+            let excess = next.len() - MAX_RECURSIVE_ANCHORS;
+            next.drain(..excess);
+        }
+        let encoded = encode_recursive_anchors_proto(&next).map_err(disk_format_err)?;
         replace_file_durably(&anchors_path(&self.dir), &encoded)?;
         self.recursive_anchors = next;
         Ok(())
@@ -907,11 +928,11 @@ impl SegmentedSealChainLog {
 
         // Compact `seal_chain.idx` atomically so old REMOVE/UPSERT history does not accumulate.
         let mut raw_idx =
-            Vec::with_capacity(SEAL_INDEX_MAGIC.len() + next_index.len() * INDEX_ENTRY_BYTES);
+            Vec::with_capacity(SEAL_INDEX_MAGIC.len() + next_index.len() * SEAL_INDEX_ENTRY_BYTES);
         raw_idx.extend_from_slice(&SEAL_INDEX_MAGIC);
         for (&ep, &ent) in &next_index {
-            raw_idx.extend_from_slice(&encode_index_entry(
-                INDEX_OP_UPSERT,
+            raw_idx.extend_from_slice(&encode_seal_index_entry(
+                SEAL_INDEX_OP_UPSERT,
                 ep,
                 ent.kind as u8,
                 ent.flags,
@@ -1016,6 +1037,7 @@ impl SegmentedSealChainLog {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use xcr_primitives::Hash32;
 
     static DIR_SEQ: AtomicUsize = AtomicUsize::new(1);
 
@@ -1121,5 +1143,269 @@ mod tests {
         let dropped = reopened.truncate_from_epoch(195 * 1_440).unwrap();
         assert_eq!(dropped, 6);
         assert_eq!(reopened.last_epoch(), Some(194 * 1_440));
+    }
+
+    #[test]
+    fn mid_file_corruption_in_index_or_finalized_segment_fails_closed_while_torn_tail_truncates() {
+        let dir = TempDir::new("mid_file_corrupt");
+        let cfg = SegmentedSealChainConfig {
+            max_segment_bytes: 2 * 1024,
+            max_cached_entries: 16,
+            sync_on_write: false,
+        };
+        {
+            let mut log = SegmentedSealChainLog::open(&dir.0, cfg).unwrap();
+            for ep in 0..12u64 {
+                let mut payload = vec![(ep as u8).wrapping_add(1); 512];
+                payload[..8].copy_from_slice(&ep.to_le_bytes());
+                log.append_record(ep, SealChainRecordKind::CertifiedLink, 0, &payload)
+                    .unwrap();
+            }
+            assert!(
+                log.stats().segment_count >= 2,
+                "expected at least 2 segments to test finalized vs active segment corruption"
+            );
+        }
+
+        // 1. Mid-file 1-bit flip in `seal_chain.idx` (entry #2 of 12) MUST fail closed and NEVER
+        //    silently truncate entries 2..11!
+        let idx_file = index_path(&dir.0);
+        let idx_clean = fs::read(&idx_file).unwrap();
+        let mut idx_bad_mid = idx_clean.clone();
+        idx_bad_mid[SEAL_INDEX_MAGIC.len() + 2 * SEAL_INDEX_ENTRY_BYTES + 4] ^= 0x01;
+        fs::write(&idx_file, &idx_bad_mid).unwrap();
+        let err = SegmentedSealChainLog::open(&dir.0, cfg).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        // File must be left untouched (not silently truncated!).
+        assert_eq!(fs::read(&idx_file).unwrap().len(), idx_bad_mid.len());
+
+        // 2. Incomplete trailing torn tail (< 32 bytes) in `seal_chain.idx` truncates cleanly!
+        let mut idx_torn = idx_clean.clone();
+        idx_torn.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x01]);
+        fs::write(&idx_file, &idx_torn).unwrap();
+        {
+            let reopened = SegmentedSealChainLog::open(&dir.0, cfg).unwrap();
+            assert_eq!(reopened.len(), 12);
+        }
+        assert_eq!(fs::read(&idx_file).unwrap().len(), idx_clean.len());
+
+        // 3. Mid-file corruption inside an earlier finalized segment (`seg-000000.bin`) MUST fail closed!
+        let seg0 = segment_path(&dir.0, 0);
+        let seg0_clean = fs::read(&seg0).unwrap();
+        let mut seg0_bad = seg0_clean.clone();
+        seg0_bad[30] ^= 0x80; // flip payload byte -> bad SHA3-256 CRC
+        fs::write(&seg0, &seg0_bad).unwrap();
+        let err_seg0 = SegmentedSealChainLog::open(&dir.0, cfg).err().unwrap();
+        assert_eq!(err_seg0.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read(&seg0).unwrap().len(), seg0_bad.len());
+        fs::write(&seg0, &seg0_clean).unwrap();
+
+        // 4. Bad magic inside an earlier finalized segment MUST fail closed!
+        let mut seg0_bad_magic = seg0_clean.clone();
+        seg0_bad_magic[0] ^= 0xFF;
+        fs::write(&seg0, &seg0_bad_magic).unwrap();
+        let err_magic = SegmentedSealChainLog::open(&dir.0, cfg).err().unwrap();
+        assert_eq!(err_magic.kind(), io::ErrorKind::InvalidData);
+        fs::write(&seg0, &seg0_clean).unwrap();
+
+        // 5. Unindexed incomplete torn tail at EOF of the ACTIVE segment truncates cleanly,
+        //    preserving all 12 committed entries!
+        let active_id = SegmentedSealChainLog::open(&dir.0, cfg)
+            .unwrap()
+            .stats()
+            .active_segment_id;
+        let active_seg = segment_path(&dir.0, active_id);
+        let active_clean = fs::read(&active_seg).unwrap();
+        let mut active_torn = active_clean.clone();
+        active_torn.extend_from_slice(b"XSCL\x99\x00\x00"); // 7-byte torn tail past indexed end
+        fs::write(&active_seg, &active_torn).unwrap();
+        {
+            let mut reopened = SegmentedSealChainLog::open(&dir.0, cfg).unwrap();
+            assert_eq!(reopened.len(), 12);
+            assert!(reopened.get_record(11).unwrap().is_some());
+        }
+        assert_eq!(fs::read(&active_seg).unwrap().len(), active_clean.len());
+
+        // 6. Corruption inside an indexed record in the active segment MUST fail closed!
+        let mut active_bad = active_clean.clone();
+        active_bad[20] ^= 0x40;
+        fs::write(&active_seg, &active_bad).unwrap();
+        let err_active = SegmentedSealChainLog::open(&dir.0, cfg).err().unwrap();
+        assert_eq!(err_active.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read(&active_seg).unwrap().len(), active_bad.len());
+    }
+
+    #[test]
+    fn adopt_anchors_at_first_adopted_preserving_prefix_and_clearing_divergent_interiors() {
+        let dir = TempDir::new("adopt_anchor");
+        let cfg = SegmentedSealChainConfig {
+            max_segment_bytes: 8 * 1024,
+            max_cached_entries: 16,
+            sync_on_write: false,
+        };
+        let mut log = SegmentedSealChainLog::open(&dir.0, cfg).unwrap();
+
+        // Seed local chain with epochs 0..=10 (provisional fork diverging at epoch 4).
+        for ep in 0..=10u64 {
+            log.append_record(
+                ep,
+                if ep == 0 {
+                    SealChainRecordKind::GenesisLink
+                } else {
+                    SealChainRecordKind::CertifiedLink
+                },
+                0,
+                format!("local-{ep}").as_bytes(),
+            )
+            .unwrap();
+        }
+
+        // Adopt a sparse handover slice `[4 (canonical), 8 (handover)]`:
+        // - MUST anchor at `first_adopted = 4` (NOT `last_adopted = 8`!).
+        // - Prior trusted prefix `[0, 1, 2, 3]` MUST remain intact.
+        // - Divergent interior epochs `[5, 6, 7]` and tail `[9, 10]` MUST be removed!
+        let adopted_count = log
+            .adopt(&[
+                SealChainRecord {
+                    epoch: 4,
+                    kind: SealChainRecordKind::CertifiedLink,
+                    flags: 1,
+                    payload: b"canon-4".to_vec(),
+                },
+                SealChainRecord {
+                    epoch: 8,
+                    kind: SealChainRecordKind::HandoverLink,
+                    flags: 2,
+                    payload: b"canon-8-handover".to_vec(),
+                },
+            ])
+            .unwrap();
+        assert_eq!(adopted_count, 2);
+        assert_eq!(log.retained_epochs(), vec![0, 1, 2, 3, 4, 8]);
+        assert_eq!(log.get_record(3).unwrap().unwrap().payload, b"local-3");
+        assert_eq!(log.get_record(4).unwrap().unwrap().payload, b"canon-4");
+        assert_eq!(log.get_record(5).unwrap(), None);
+        assert_eq!(log.get_record(7).unwrap(), None);
+        assert_eq!(
+            log.get_record(8).unwrap().unwrap().payload,
+            b"canon-8-handover"
+        );
+        assert_eq!(log.get_record(9).unwrap(), None);
+
+        // Unsorted adoption must fail closed without touching existing state!
+        assert!(
+            log.adopt(&[
+                SealChainRecord {
+                    epoch: 6,
+                    kind: SealChainRecordKind::CertifiedLink,
+                    flags: 0,
+                    payload: b"x".to_vec(),
+                },
+                SealChainRecord {
+                    epoch: 5,
+                    kind: SealChainRecordKind::CertifiedLink,
+                    flags: 0,
+                    payload: b"y".to_vec(),
+                },
+            ])
+            .is_err()
+        );
+        assert_eq!(log.retained_epochs(), vec![0, 1, 2, 3, 4, 8]);
+
+        // Reopen from disk and verify exact persistence!
+        drop(log);
+        let mut reopened = SegmentedSealChainLog::open(&dir.0, cfg).unwrap();
+        assert_eq!(reopened.retained_epochs(), vec![0, 1, 2, 3, 4, 8]);
+        assert_eq!(reopened.get_record(4).unwrap().unwrap().payload, b"canon-4");
+        assert_eq!(
+            reopened.get_record(8).unwrap().unwrap().payload,
+            b"canon-8-handover"
+        );
+
+        // Full rival-genesis replacement starting at epoch 0 cleanly replaces entire chain.
+        reopened
+            .adopt(&[
+                SealChainRecord {
+                    epoch: 0,
+                    kind: SealChainRecordKind::GenesisLink,
+                    flags: 0,
+                    payload: b"rival-genesis".to_vec(),
+                },
+                SealChainRecord {
+                    epoch: 1,
+                    kind: SealChainRecordKind::CertifiedLink,
+                    flags: 0,
+                    payload: b"rival-1".to_vec(),
+                },
+            ])
+            .unwrap();
+        assert_eq!(reopened.retained_epochs(), vec![0, 1]);
+        assert_eq!(
+            reopened.get_record(0).unwrap().unwrap().payload,
+            b"rival-genesis"
+        );
+    }
+
+    #[test]
+    fn recursive_checkpoint_anchors_cap_at_max_and_evict_oldest_across_reopen() {
+        let dir = TempDir::new("recursive_anchors_cap");
+        let cfg = SegmentedSealChainConfig {
+            max_segment_bytes: 8 * 1024,
+            max_cached_entries: 16,
+            sync_on_write: false,
+        };
+        let mut log = SegmentedSealChainLog::open(&dir.0, cfg).unwrap();
+        let total_inserted = (MAX_RECURSIVE_ANCHORS + 16) as u64;
+        for i in 0..total_inserted {
+            let anchor = RecursiveCheckpointAnchorRecord {
+                proof_suite_id: 0x04,
+                from_epoch: i,
+                to_epoch: i + 1,
+                state_root: Hash32::from_bytes([(i as u8).wrapping_add(1); 32]),
+                committee_root: Hash32::from_bytes([(i as u8).wrapping_add(2); 32]),
+                checkpoint_bytes: vec![0x5a; 128],
+            };
+            log.store_recursive_checkpoint_anchor(anchor).unwrap();
+            assert!(
+                log.stats().recursive_anchor_count <= MAX_RECURSIVE_ANCHORS,
+                "anchor count {} exceeded MAX_RECURSIVE_ANCHORS ({MAX_RECURSIVE_ANCHORS})",
+                log.stats().recursive_anchor_count
+            );
+        }
+        assert_eq!(log.stats().recursive_anchor_count, MAX_RECURSIVE_ANCHORS);
+        // Oldest 16 anchors (to_epoch 1..=16) must be evicted; newest 64 remain.
+        assert!(log.find_recursive_checkpoint_anchor(0, Some(1)).is_none());
+        assert!(log.find_recursive_checkpoint_anchor(15, Some(16)).is_none());
+        assert!(log.find_recursive_checkpoint_anchor(16, Some(17)).is_some());
+        assert_eq!(
+            log.latest_recursive_checkpoint_anchor()
+                .expect("latest anchor")
+                .to_epoch,
+            total_inserted
+        );
+        drop(log);
+
+        let reopened = SegmentedSealChainLog::open(&dir.0, cfg).unwrap();
+        assert_eq!(
+            reopened.stats().recursive_anchor_count,
+            MAX_RECURSIVE_ANCHORS
+        );
+        assert!(
+            reopened
+                .find_recursive_checkpoint_anchor(0, Some(1))
+                .is_none()
+        );
+        assert!(
+            reopened
+                .find_recursive_checkpoint_anchor(16, Some(17))
+                .is_some()
+        );
+        assert_eq!(
+            reopened
+                .latest_recursive_checkpoint_anchor()
+                .expect("reopened latest anchor")
+                .to_epoch,
+            total_inserted
+        );
     }
 }

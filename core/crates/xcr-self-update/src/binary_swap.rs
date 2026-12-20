@@ -194,7 +194,7 @@ pub fn recover_interrupted_swap(
             && let Some(expected_sha) = xcr_release::decode_hex_32(expected_hex)
         {
             verify_regular_file_sha256(&new_exe, &expected_sha)?;
-            place_temp_over_dest(&cur_exe, &new_exe)?;
+            place_temp_over_executable(&cur_exe, &new_exe)?;
             let armed = format_boot_guard(
                 guard.target_build,
                 guard.attempts,
@@ -240,20 +240,39 @@ pub fn recover_interrupted_swap(
 
 /// Checks `<data_dir>/update_boot_guard.txt` at daemon startup: first recovers any mid-swap crash
 /// (`[HIGH-4]`), and if a newly swapped binary crashed twice before reaching the healthy mesh loop
-/// (`mark_boot_healthy`), automatically restores `<exe>.prev` and re-execs so a faulty build
-/// self-heals without human SSH!
-pub fn check_startup_boot_watchdog(data_dir: &Path) -> io::Result<bool> {
-    rollback_unhealthy_boot(data_dir, &env::current_exe()?)
+/// (`mark_boot_healthy`), automatically restores `<exe>.prev` and returns the canonical executable
+/// path captured **before** unlinking/renaming the running inode (preventing Linux
+/// `"/path (deleted)"` -> `ENOENT` on re-exec, `SC-CRIT-02`).
+///
+/// Returns `Ok(Some(restored_exe))` when a rollback occurred and the caller should immediately
+/// re-exec `restored_exe`, or `Ok(None)` when startup should proceed normally.
+pub fn check_startup_boot_watchdog_path(data_dir: &Path) -> io::Result<Option<PathBuf>> {
+    let cur_exe = canonical_node_exe(&env::current_exe()?);
+    rollback_unhealthy_boot_path(data_dir, &cur_exe)
 }
 
-/// The same boot watchdog as [`check_startup_boot_watchdog`], for an executable named by
+/// Checks `<data_dir>/update_boot_guard.txt` at daemon startup: first recovers any mid-swap crash
+/// (`[HIGH-4]`), and if a newly swapped binary crashed twice before reaching the healthy mesh loop
+/// (`mark_boot_healthy`), automatically restores `<exe>.prev` so a faulty build self-heals
+/// without human SSH. Prefer [`check_startup_boot_watchdog_path`] when re-execing on Linux so
+/// `current_exe()` is captured before the running binary is replaced.
+pub fn check_startup_boot_watchdog(data_dir: &Path) -> io::Result<bool> {
+    check_startup_boot_watchdog_path(data_dir).map(|p| p.is_some())
+}
+
+/// The same boot watchdog as [`check_startup_boot_watchdog_path`], for an executable named by
 /// `cur_exe` rather than this process. Recovers any interrupted swap (`[HIGH-4]`), and restores
-/// `<cur_exe>.prev` over `cur_exe` once two failed startups have occurred (`attempts >= 2`).
-pub fn rollback_unhealthy_boot(data_dir: &Path, cur_exe: &Path) -> io::Result<bool> {
+/// `<cur_exe>.prev` over `cur_exe` once two failed startups have occurred (`attempts >= 2`),
+/// durably quarantining `target_build` in `releases/rolled_back.txt` and `rejected.txt` before
+/// clearing the guard (`SC-CRIT-02`).
+pub fn rollback_unhealthy_boot_path(
+    data_dir: &Path,
+    cur_exe: &Path,
+) -> io::Result<Option<PathBuf>> {
     let cur_exe = canonical_node_exe(cur_exe);
     match recover_interrupted_swap(data_dir, &cur_exe)? {
-        SwapRecoveryOutcome::RestoredPreviousAfterCrash => return Ok(true),
-        SwapRecoveryOutcome::CleanedUnstartedSwap => return Ok(false),
+        SwapRecoveryOutcome::RestoredPreviousAfterCrash => return Ok(Some(cur_exe)),
+        SwapRecoveryOutcome::CleanedUnstartedSwap => return Ok(None),
         SwapRecoveryOutcome::NoInterruptedSwap
         | SwapRecoveryOutcome::CompletedStagedAfterCrash
         | SwapRecoveryOutcome::ArmedCompletedSwap => {}
@@ -263,7 +282,7 @@ pub fn rollback_unhealthy_boot(data_dir: &Path, cur_exe: &Path) -> io::Result<bo
     ensure_not_symlink(&guard_path)?;
     let raw = match fs::read_to_string(&guard_path) {
         Ok(raw) => raw,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
     let guard = parse_boot_guard(&raw);
@@ -277,7 +296,11 @@ pub fn rollback_unhealthy_boot(data_dir: &Path, cur_exe: &Path) -> io::Result<bo
         match regular_file_status(&prev_exe)? {
             None => {}
             Some(()) => {
-                restore_previous_executable(data_dir, &cur_exe)?;
+                let restored = restore_previous_executable(data_dir, &cur_exe)?;
+                // Durably quarantine `target_build` BEFORE clearing `update_boot_guard.txt` so
+                // the restored binary never re-installs the crashing build in an infinite loop
+                // (`SC-CRIT-02`).
+                crate::health::record_boot_crash_rollback(data_dir, guard.target_build)?;
                 eprintln!(
                     "[self-update] WATCHDOG ROLLBACK: build {} failed startup {} times; restoring {}",
                     guard.target_build,
@@ -285,7 +308,7 @@ pub fn rollback_unhealthy_boot(data_dir: &Path, cur_exe: &Path) -> io::Result<bo
                     prev_exe.display()
                 );
                 let _ = fs::remove_file(&guard_path);
-                return Ok(true);
+                return Ok(Some(restored));
             }
         }
     }
@@ -296,7 +319,14 @@ pub fn rollback_unhealthy_boot(data_dir: &Path, cur_exe: &Path) -> io::Result<bo
         guard.staged_sha256.as_deref(),
     );
     write_regular_file_atomically(&guard_path, next_raw.as_bytes())?;
-    Ok(false)
+    Ok(None)
+}
+
+/// The same boot watchdog as [`check_startup_boot_watchdog`], for an executable named by
+/// `cur_exe` rather than this process. Recovers any interrupted swap (`[HIGH-4]`), and restores
+/// `<cur_exe>.prev` over `cur_exe` once two failed startups have occurred (`attempts >= 2`).
+pub fn rollback_unhealthy_boot(data_dir: &Path, cur_exe: &Path) -> io::Result<bool> {
+    rollback_unhealthy_boot_path(data_dir, cur_exe).map(|p| p.is_some())
 }
 
 /// Clears `update_boot_guard.txt` once the node has replayed its WAL, bound its UDP port, and
@@ -458,7 +488,7 @@ pub(super) fn restore_previous_executable(data_dir: &Path, cur_exe: &Path) -> io
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    place_temp_over_dest(&cur_exe, &tmp)?;
+    place_temp_over_executable(&cur_exe, &tmp)?;
     Ok(cur_exe)
 }
 
@@ -512,22 +542,11 @@ fn create_unique_temp_sibling(dest: &Path, executable: bool, bytes: &[u8]) -> io
     ))
 }
 
-fn sync_parent_dir_best_effort(dest: &Path) {
-    #[cfg(unix)]
-    if let Some(parent) = dest.parent()
-        && let Ok(dir) = fs::File::open(parent)
-    {
-        let _ = dir.sync_all();
-    }
-    #[cfg(not(unix))]
-    let _ = dest;
-}
-
 #[cfg(test)]
 pub(super) fn write_executable_atomically(dest: &Path, bytes: &[u8]) -> io::Result<()> {
     ensure_not_symlink(dest)?;
     let tmp = create_unique_temp_sibling(dest, true, bytes)?;
-    place_temp_over_dest(dest, &tmp)
+    place_temp_over_executable(dest, &tmp)
 }
 
 pub(super) fn write_regular_file_atomically(dest: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -582,55 +601,30 @@ pub(super) fn create_unique_staging_exe(
     ))
 }
 
-/// `tmp` already holds a complete, synced image. `dest` stays where it is until that write has
-/// finished. A failed replacement puts `dest` back.
+/// `tmp` already holds a complete, synced regular (non-executable) file. `dest` stays where it is
+/// until that write has finished, routing replacement strictly through
+/// [`xcr_durable_fs::rename_durably`].
 pub(super) fn place_temp_over_dest(dest: &Path, tmp: &Path) -> io::Result<()> {
     ensure_not_symlink(tmp)?;
     ensure_not_symlink(dest)?;
-    match fs::rename(tmp, dest) {
-        Ok(()) => {
-            sync_parent_dir_best_effort(dest);
-            Ok(())
-        }
-        Err(replace_err) => {
-            if !matches!(regular_file_status(dest), Ok(Some(()))) {
-                let _ = fs::remove_file(tmp);
-                return Err(replace_err);
-            }
-            let aside = unique_sibling(dest, "aside");
-            if let Err(move_err) = fs::rename(dest, &aside) {
-                let _ = fs::remove_file(tmp);
-                return Err(move_err);
-            }
-            if let Err(place_err) = fs::rename(tmp, dest) {
-                let restored = fs::rename(&aside, dest);
-                let _ = fs::remove_file(tmp);
-                if let Err(restore_err) = restored {
-                    return Err(io::Error::new(
-                        place_err.kind(),
-                        format!(
-                            "failed to place replacement bytes ({place_err}) and failed to restore {}: {restore_err}",
-                            dest.display()
-                        ),
-                    ));
-                }
-                return Err(place_err);
-            }
-            sync_parent_dir_best_effort(dest);
-            let _ = fs::remove_file(&aside);
-            Ok(())
-        }
+    if let Err(e) = xcr_durable_fs::rename_durably(tmp, dest) {
+        let _ = fs::remove_file(tmp);
+        return Err(e);
     }
+    Ok(())
 }
 
-fn unique_sibling(dest: &Path, kind: &str) -> PathBuf {
-    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
-    let base = dest
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("xcr-node");
-    let token = random_temp_token();
-    parent.join(format!(".{base}.{kind}.{token}"))
+/// Replaces a potentially currently-running executable image (`cur_exe`, `<cur_exe>.prev`,
+/// `<cur_exe>.new`) strictly through [`xcr_durable_fs::rename_running_executable_durably`]
+/// (`RB2-M04`), guarded by `binary_swap.rs`'s persistent pre-swap recovery journal.
+pub(super) fn place_temp_over_executable(dest: &Path, tmp: &Path) -> io::Result<()> {
+    ensure_not_symlink(tmp)?;
+    ensure_not_symlink(dest)?;
+    if let Err(e) = xcr_durable_fs::rename_running_executable_durably(tmp, dest) {
+        let _ = fs::remove_file(tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Reads the staged binary at `staged_bin` and returns its bytes only if it is what `manifest`
@@ -676,7 +670,7 @@ pub fn verified_staged_binary(
 /// Strictly on `TestnetBeta` when `practice_network_run` increments, backs up `<data_dir>` while
 /// preserving `node_identity.bin`, `node.wallet`, an earlier `miner.wallet`, `peers.txt`, and
 /// `releases/`. Never runs on Mainnet.
-fn maybe_backup_testnet_run(
+pub(super) fn maybe_backup_testnet_run(
     network: NetworkProfile,
     data_dir: &Path,
     manifest: &NodeReleaseManifest,
@@ -757,12 +751,17 @@ pub fn swap_authorized_binary(
             ),
         ));
     }
+    // Capture canonical `current_exe()` BEFORE any backup/rename/unlink step (AGENTS.md §5.6).
+    let cur_exe = canonical_node_exe(&env::current_exe()?);
     maybe_backup_testnet_run(network, data_dir, manifest)?;
-    install_authorized_executable(authorized, &env::current_exe()?, data_dir)
+    install_authorized_executable(authorized, &cur_exe, data_dir)
 }
 
 /// Atomically installs the verified bytes carried by a sealed [`MaySwapBinary`] capability token
 /// over `cur_exe` (backing up `<cur_exe>.prev` and arming `update_boot_guard.txt`).
+///
+/// Together with [`swap_authorized_binary`] and [`NodeSwarmUpdater::apply_authorized_update`],
+/// this is the sole public executable-replacement entrypoint (`SC-CRIT-01`).
 pub fn install_authorized_executable(
     authorized: &MaySwapBinary,
     cur_exe: &Path,
@@ -776,32 +775,19 @@ pub fn install_authorized_executable(
     )
 }
 
-/// Atomically swaps `staged_bin` over the current `xcr-headless-node` executable (preserving `<exe>.prev`
-/// and arming `update_boot_guard.txt`) and, strictly on `TestnetBeta` when `practice_network_run`
-/// increments, backs up `<data_dir>` while preserving `node_identity.bin`, `node.wallet`,
-/// an earlier `miner.wallet`, `peers.txt`, and `releases/`.
-pub fn stage_atomic_binary_swap(
-    network: NetworkProfile,
+/// Test-only direct access to low-level atomic executable swap mechanics for rollback/crash-recovery
+/// unit tests (never exposed to production callers, `SC-CRIT-01`).
+#[cfg(test)]
+pub(super) fn install_staged_executable_for_test(
+    cur_exe: &Path,
+    staged_bytes: &[u8],
     data_dir: &Path,
-    staged_bin: &Path,
-    manifest: &NodeReleaseManifest,
+    target_build: u64,
 ) -> io::Result<PathBuf> {
-    // 0. The staged file again, in full, against the signed manifest, before anything changes.
-    let bytes = verified_staged_binary(staged_bin, manifest, xcr_primitives::BUILD_NUMBER)?;
-
-    // 1. Practice-network run auto-migration (NEVER on Mainnet!):
-    maybe_backup_testnet_run(network, data_dir, manifest)?;
-
-    // 2–3. Backup `<exe>` -> `<exe>.prev`, place the checked bytes, and arm the boot watchdog.
-    install_staged_executable(
-        &env::current_exe()?,
-        &bytes,
-        data_dir,
-        manifest.build_number,
-    )
+    install_staged_executable(cur_exe, staged_bytes, data_dir, target_build)
 }
 
-/// Crash-safe atomic executable replacement (`[HIGH-4]`):
+/// Crash-safe atomic executable replacement (`[HIGH-4]`, private behind `MaySwapBinary` — `SC-CRIT-01`):
 ///
 /// 1. Persists `update_boot_prev.sha256` AND a full `sync_all()`'d verified copy of `cur_exe` at
 ///    `<cur_exe>.prev` BEFORE modifying `cur_exe` (never leaving `cur_exe` absent while copying).
@@ -814,7 +800,7 @@ pub fn stage_atomic_binary_swap(
 ///    locked running `.exe` aside if needed) so [`recover_interrupted_swap`] can recover cleanly
 ///    from a power cut at any instruction.
 /// 5. Transitions `update_boot_guard.txt` atomically to `state=armed`.
-pub fn install_staged_executable(
+fn install_staged_executable(
     cur_exe: &Path,
     staged_bytes: &[u8],
     data_dir: &Path,
@@ -843,7 +829,7 @@ pub fn install_staged_executable(
         let _ = fs::remove_file(&prev_tmp);
         return Err(e);
     }
-    place_temp_over_dest(&prev_exe, &prev_tmp)?;
+    place_temp_over_executable(&prev_exe, &prev_tmp)?;
     verify_regular_file_sha256(&prev_exe, &prev_hash)?;
 
     // 2. Stage the verified new binary in the same directory with `sync_all()` and check exact SHA-256.
@@ -856,7 +842,7 @@ pub fn install_staged_executable(
     }
     #[cfg(not(unix))]
     {
-        if let Err(e) = place_temp_over_dest(&new_exe, &staged_tmp) {
+        if let Err(e) = place_temp_over_executable(&new_exe, &staged_tmp) {
             let _ = fs::remove_file(&staged_tmp);
             return Err(e);
         }
@@ -877,27 +863,27 @@ pub fn install_staged_executable(
         return Err(e);
     }
 
-    // 4. Replace `cur_exe`:
-    //    - Unix: single atomic `rename(staged_tmp, cur_exe)` syscall (ZERO `ENOENT` window!).
-    //    - Windows: `place_temp_over_dest(&cur_exe, &new_exe)` with armed sentinel + verified `.prev`
+    // 4. Replace `cur_exe` strictly through `xcr_durable_fs::rename_running_executable_durably`
+    //    (`RB2-M04`):
+    //    - Unix: single atomic `rename(staged_tmp, cur_exe)` + `sync_parent_dir` (ZERO `ENOENT` window!).
+    //    - Windows: `place_temp_over_executable(&cur_exe, &new_exe)` ->
+    //      `rename_running_executable_durably` (handling locked running `.exe` move-aside rollback
+    //      with `FlushFileBuffers` + parent-directory sync), with armed sentinel + verified `.prev`
     //      & `.new` on disk for crash recovery.
     #[cfg(unix)]
     {
-        if let Err(e) = ensure_not_symlink(&cur_exe)
-            .and_then(|()| ensure_not_symlink(&staged_tmp))
-            .and_then(|()| fs::rename(&staged_tmp, &cur_exe))
-        {
-            let _ = fs::remove_file(&staged_tmp);
+        if let Err(e) = place_temp_over_executable(&cur_exe, &staged_tmp) {
             let _ = fs::remove_file(&guard_path);
+            let _ = xcr_durable_fs::sync_parent_dir(&guard_path);
             return Err(e);
         }
-        sync_parent_dir_best_effort(&cur_exe);
     }
     #[cfg(not(unix))]
     {
-        if let Err(e) = place_temp_over_dest(&cur_exe, &new_exe) {
+        if let Err(e) = place_temp_over_executable(&cur_exe, &new_exe) {
             let _ = remove_regular_file_if_present(&new_exe);
             let _ = fs::remove_file(&guard_path);
+            let _ = xcr_durable_fs::sync_parent_dir(&guard_path);
             return Err(e);
         }
     }

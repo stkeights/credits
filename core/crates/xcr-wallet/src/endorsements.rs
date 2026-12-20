@@ -38,15 +38,15 @@ use std::io;
 use std::net::SocketAddr;
 
 use crate::deeds::DeedView;
-use crate::helpers::decode_hex32_cli;
+use crate::helpers::{active_account_for_seed, build_weight_fee_request, decode_hex32_cli};
 use crate::node_rpc::{DEFAULT_RPC_TIMEOUT, rpc_call};
-use crate::transfers::cli_resolve_account_address;
-use crate::wallet_file::{WalletFile, load_wallet_seed};
+use crate::transfers::cli_resolve_account_address_for_seed;
+use crate::wallet_file::{WalletFile, load_wallet_seed_zeroizing};
 use xcr_p2p::{EndorsementWireRecord, NodeRpcRequest, NodeRpcResponse};
-use xcr_primitives::{Address, Amount, Hash32};
+use xcr_primitives::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::{
     EndorsementProof, EndorsementVerdict, MAX_CLAIM_BYTES, check_endorsement_proof,
-    compute_claim_commitment, sign_endorsement_issue, sign_endorsement_revoke,
+    compute_claim_commitment, endorsement_issue_digest, endorsement_revoke_digest,
 };
 
 /// An endorsement as the chain holds it: no claim text, only its commitment.
@@ -112,38 +112,48 @@ pub fn issue_endorsement_with_seed(
     salt: [u8; 16],
     node: SocketAddr,
 ) -> io::Result<(EndorsementProof, NodeRpcResponse)> {
-    let subject = cli_resolve_account_address(subject, node)?;
+    let s = schema.trim();
+    if !(1..=32).contains(&s.len()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "schema must be 1..=32 bytes",
+        ));
+    }
+    let subject = cli_resolve_account_address_for_seed(seed, None, subject, node)?;
     let claim_commitment = compute_claim_commitment(claim, &salt);
-    let fee = crate::deeds::deed_fee();
-    let (endorser, endorser_pubkey, endorsement_id, signature_bytes) = sign_endorsement_issue(
-        &crate::cli_chain(),
-        seed,
-        &subject,
-        schema,
-        claim_commitment,
-        expiry_unix,
-        fee,
-        salt,
-    )
-    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let resp = rpc_call(
-        node,
-        &NodeRpcRequest::IssueOrRevokeEndorsement {
+    let (endorser, mut kp) = active_account_for_seed(seed);
+    let endorser_pubkey = kp.public_key();
+    let chain = crate::cli_chain();
+    let mut endorsement_id = Hash32::ZERO;
+    let (req, _) = build_weight_fee_request(MIN_BASE_FEE_BITS, crate::deeds::deed_fee(), |fee| {
+        let eid = endorsement_issue_digest(
+            &chain,
+            &endorser,
+            &subject,
+            s,
+            &claim_commitment,
+            expiry_unix,
+            fee,
+            &salt,
+        );
+        endorsement_id = eid;
+        let signature_bytes = xcr_sdk::sign_self_contained(&mut kp, eid.as_bytes());
+        Ok::<_, io::Error>(NodeRpcRequest::IssueOrRevokeEndorsement {
             is_revoke: false,
-            tx_id: endorsement_id,
-            endorsement_id,
+            tx_id: eid,
+            endorsement_id: eid,
             endorser,
             endorser_pubkey,
             subject,
-            schema: schema.trim().to_owned(),
+            schema: s.to_owned(),
             claim_commitment,
             expiry_unix,
             fee,
             salt,
             signature_bytes,
-        },
-        DEFAULT_RPC_TIMEOUT,
-    )?;
+        })
+    })?;
+    let resp = rpc_call(node, &req, DEFAULT_RPC_TIMEOUT)?;
     let proof = EndorsementProof {
         endorsement_id,
         claim_salt: salt,
@@ -158,8 +168,10 @@ pub fn revoke_endorsement_with_seed(
     endorsement_id: Hash32,
     node: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let (endorser, endorser_pubkey, tx_id, signature_bytes) =
-        sign_endorsement_revoke(&crate::cli_chain(), seed, &endorsement_id);
+    let (endorser, mut kp) = active_account_for_seed(seed);
+    let endorser_pubkey = kp.public_key();
+    let tx_id = endorsement_revoke_digest(&crate::cli_chain(), &endorser, &endorsement_id);
+    let signature_bytes = xcr_sdk::sign_self_contained(&mut kp, tx_id.as_bytes());
     rpc_call(
         node,
         &NodeRpcRequest::IssueOrRevokeEndorsement {
@@ -291,7 +303,7 @@ pub fn load_wallet_holdings(
     journal: &std::path::Path,
     node: SocketAddr,
 ) -> io::Result<WalletHoldings> {
-    let me = xcr_sdk::account_keypair(seed).address();
+    let (me, _) = active_account_for_seed(seed);
     let (deeds, endorsements) = list_deeds_and_endorsements(Some(me), node)?;
     let deeds: Vec<DeedView> = deeds.into_iter().filter(|d| d.holder == me).collect();
     let held: Vec<Hash32> = deeds.iter().map(|d| d.id).collect();
@@ -344,9 +356,9 @@ pub fn cli_issue_endorsement(
     salt: [u8; 16],
     node_addr: SocketAddr,
 ) -> io::Result<(xcr_sdk::EndorsementProof, NodeRpcResponse)> {
-    let seed = load_wallet_seed(wallet_path)?;
+    let seed = load_wallet_seed_zeroizing(wallet_path)?;
     issue_endorsement_with_seed(
-        &seed,
+        seed.as_bytes(),
         subject_str,
         schema,
         raw_secret_claim,
@@ -361,7 +373,7 @@ pub fn cli_revoke_endorsement(
     endorsement_hex: &str,
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let seed = load_wallet_seed(wallet_path)?;
+    let seed = load_wallet_seed_zeroizing(wallet_path)?;
     let endorsement_id =
         Hash32::from_bytes(decode_hex32_cli(endorsement_hex).ok_or_else(|| {
             io::Error::new(
@@ -369,7 +381,7 @@ pub fn cli_revoke_endorsement(
                 "endorsement-id must be 64 hex chars",
             )
         })?);
-    revoke_endorsement_with_seed(&seed, endorsement_id, node_addr)
+    revoke_endorsement_with_seed(seed.as_bytes(), endorsement_id, node_addr)
 }
 
 #[cfg(test)]

@@ -127,6 +127,15 @@ fn quantum_safe_pool_state_survives_replay_and_compaction() {
     {
         let mut ledger = PersistentLedger::open(&wal_path).unwrap();
         ledger
+            .append(WalRecord::RecordEpochSettlement {
+                epoch: xcr_primitives::EpochId(0),
+                minted_emission: Amount::from_credits(50).unwrap(),
+                worker_fees: Amount::ZERO,
+                burned_fees: Amount::ZERO,
+                payouts: Vec::new(),
+            })
+            .unwrap();
+        ledger
             .append(WalRecord::UpsertAccount {
                 address: kp.address(),
                 public_key: kp.public_key(),
@@ -345,6 +354,13 @@ fn wal_persists_replays_and_recovers_from_torn_crash_write() {
     );
     assert!(
         recovered
+            .spent_nullifiers
+            .contains(&xcr_state::fast_nullifier_key(&Hash32::from_bytes(
+                [0x77; 32]
+            )))
+    );
+    assert!(
+        !recovered
             .spent_nullifiers
             .contains(&Hash32::from_bytes([0x77; 32]))
     );
@@ -1548,11 +1564,17 @@ fn a_group_reaches_the_wal_all_at_once_when_it_is_committed() {
     ledger.append_batch(vec![record_c.clone()]).unwrap();
     // The records count in memory at once...
     assert!(ledger.accounts.contains_key(&b) && ledger.accounts.contains_key(&c));
-    // ...but a node that stops before the commit has written none of them.
-    let on_disk = PersistentLedger::open(&wal).unwrap();
+    // ...a second writer cannot open the locked WAL (`13 H-02`), and a read-only follower sees
+    // none of the uncommitted group records on disk.
+    let lock_err = PersistentLedger::open(&wal)
+        .err()
+        .expect("second writer must be refused by exclusive WAL lock");
+    assert_eq!(lock_err.kind(), io::ErrorKind::WouldBlock, "{lock_err}");
+    let mut follower = crate::WalFollower::new(&wal);
+    follower.poll(|_, _, _| Ok(())).unwrap();
+    let on_disk = follower.state();
     assert!(on_disk.accounts.contains_key(&a));
     assert!(!on_disk.accounts.contains_key(&b) && !on_disk.accounts.contains_key(&c));
-    drop(on_disk);
 
     ledger.commit_group().unwrap();
     assert!(
@@ -2586,6 +2608,15 @@ fn shielded_pool_records_that_create_money_are_refused_on_append_and_replay() {
     let next_seq;
     {
         let mut ledger = PersistentLedger::open(&wal_path).unwrap();
+        ledger
+            .append(WalRecord::RecordEpochSettlement {
+                epoch: xcr_primitives::EpochId(0),
+                minted_emission: xcr(50),
+                worker_fees: Amount::ZERO,
+                burned_fees: Amount::ZERO,
+                payouts: Vec::new(),
+            })
+            .unwrap();
         ledger
             .append(WalRecord::UpsertAccount {
                 address: kp.address(),
@@ -3813,6 +3844,9 @@ fn persistent_ledger_cold_state_eviction_promotion_and_lossless_streaming_compac
     assert_eq!(staged.entry_count, 2);
 
     // Pin the hottest account and evict 30 cold accounts out of hot RAM.
+    // `cold_eviction_enabled` defaults to `false` on `open_with_disk_state` (`RB1-CRIT-04`).
+    assert!(!ledger.cold_eviction_enabled());
+    ledger.set_cold_eviction_enabled(true);
     let mut pinned = BTreeSet::new();
     pinned.insert(addrs[39]);
     let evicted = ledger.evict_cold_accounts_keeping_hot(10, &pinned).unwrap();
@@ -4043,5 +4077,589 @@ fn batched_async_wal_group_commit_buffers_flushes_and_interleaves_monotonically(
     let reopened = PersistentLedger::open(&wal).unwrap();
     assert_eq!(reopened.accounts.len(), 14);
     assert_eq!(reopened.state_merkle_root(), expected_root);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn c_c01_cold_evicted_node_vs_full_ram_node_bit_identical_parity_no_wipe_no_resurrection() {
+    use xcr_primitives::DigestWidth;
+
+    let dir = env::temp_dir().join(format!("xcr_wal_c_c01_parity_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let ram_wal = dir.join("ram.wal");
+    let cold_wal = dir.join("cold.wal");
+    let cold_disk = dir.join("cold_disk");
+
+    let mut full_ram = PersistentLedger::open(&ram_wal).unwrap();
+    let mut cold_node = PersistentLedger::open_with_disk_state(
+        &cold_wal,
+        &cold_disk,
+        crate::DiskStateStoreConfig {
+            memtable_flush_bytes: 8 * 1024,
+            max_sstables: 2,
+            sync_on_write: false,
+        },
+    )
+    .unwrap();
+
+    // Guard check: `full_ram` has no disk store -> safe no-op returning Ok(0).
+    assert!(!full_ram.cold_eviction_enabled());
+    assert_eq!(
+        full_ram
+            .evict_cold_accounts_keeping_hot(1, &BTreeSet::new())
+            .unwrap(),
+        0
+    );
+
+    // Seed identical Epoch 5 settlement + 30 accounts on BOTH nodes.
+    let settle = WalRecord::RecordEpochSettlement {
+        epoch: EpochId(5),
+        minted_emission: Amount::from_credits(100_000).unwrap(),
+        worker_fees: Amount::ZERO,
+        burned_fees: Amount::ZERO,
+        payouts: Vec::new(),
+    };
+    full_ram.append(settle.clone()).unwrap();
+    cold_node.append(settle).unwrap();
+
+    let mut keypairs = Vec::new();
+    for i in 0..30u8 {
+        let kp = Keypair::from_seed(
+            SignatureScheme::AccountSchnorr25519,
+            [i.wrapping_add(11); 32],
+        );
+        let mut st = AccountState::new(Amount::from_credits(100).unwrap(), NO_LIMIT);
+        st.nonce = u64::from(i) + 1;
+        st.current_day = u64::from(i / 5);
+        let rec = WalRecord::UpsertAccount {
+            address: kp.address(),
+            public_key: kp.public_key(),
+            state: st,
+        };
+        full_ram.append_nosync(rec.clone()).unwrap();
+        cold_node.append_nosync(rec).unwrap();
+        keypairs.push(kp);
+    }
+    full_ram.flush_wal().unwrap();
+    cold_node.flush_wal().unwrap();
+
+    // Guard check: explicitly disabling cold eviction makes eviction a safe no-op.
+    cold_node.set_cold_eviction_enabled(false);
+    assert!(!cold_node.cold_eviction_enabled());
+    assert_eq!(
+        cold_node
+            .evict_cold_accounts_keeping_hot(5, &BTreeSet::new())
+            .unwrap(),
+        0
+    );
+    assert_eq!(cold_node.accounts.len(), 30);
+
+    // Re-enable cold eviction and evict 25 accounts out of hot RAM on `cold_node`.
+    cold_node.set_cold_eviction_enabled(true);
+    let mut pinned = BTreeSet::new();
+    pinned.insert(keypairs[29].address());
+    let evicted = cold_node
+        .evict_cold_accounts_keeping_hot(5, &pinned)
+        .unwrap();
+    assert_eq!(evicted, 25);
+    assert_eq!(cold_node.accounts.len(), 5);
+    assert_eq!(full_ram.accounts.len(), 30);
+
+    // Pick 4 cold-evicted accounts on `cold_node`:
+    let cold_addrs: Vec<Address> = keypairs
+        .iter()
+        .map(Keypair::address)
+        .filter(|a| !cold_node.accounts.contains_key(a))
+        .collect();
+    assert_eq!(cold_addrs.len(), 25);
+    let cold_upsert_kp = keypairs
+        .iter()
+        .find(|kp| kp.address() == cold_addrs[0])
+        .unwrap();
+    let cold_fastpay_addr = cold_addrs[1];
+    let cold_archive_stub_addr = cold_addrs[2];
+    let cold_archive_root_only_addr = cold_addrs[3];
+
+    let assert_full_parity = |label: &str, ram: &PersistentLedger, cold: &PersistentLedger| {
+        assert_eq!(
+            cold.state_merkle_root(),
+            ram.state_merkle_root(),
+            "{label}: state_merkle_root diverged!"
+        );
+        assert_eq!(
+            cold.state_commitment(DigestWidth::Bits384),
+            ram.state_commitment(DigestWidth::Bits384),
+            "{label}: 384-bit commitment diverged!"
+        );
+        assert_eq!(
+            cold.state_commitment(DigestWidth::Bits512),
+            ram.state_commitment(DigestWidth::Bits512),
+            "{label}: 512-bit commitment diverged!"
+        );
+        assert_eq!(
+            cold.state_commitment_true_384_hot_and_cold().unwrap(),
+            ram.state_commitment_true_384(),
+            "{label}: true 384-bit commitment diverged!"
+        );
+        assert_eq!(
+            cold.total_live_accounted_bits(),
+            ram.total_live_accounted_bits(),
+            "{label}: total_live_accounted_bits diverged!"
+        );
+        assert_eq!(
+            cold.total_account_count_hot_and_cold().unwrap(),
+            ram.accounts.len() as u64,
+            "{label}: total account count diverged!"
+        );
+        for w in [
+            DigestWidth::Bits256,
+            DigestWidth::Bits384,
+            DigestWidth::Bits512,
+        ] {
+            assert_eq!(
+                cold.digest_accounts_for_width(w).unwrap(),
+                ram.digest_accounts_for_width(w).unwrap(),
+                "{label}: digest_accounts_for_width({w:?}) diverged!"
+            );
+        }
+        // Disk snapshots (`XCRSNP01`) MUST produce bit-identical `snapshot_digest` & page streams!
+        let snap_ram_path = dir.join(format!("snap_ram_{label}.xcrsnp"));
+        let snap_cold_path = dir.join(format!("snap_cold_{label}.xcrsnp"));
+        let snap_ram = ram
+            .create_disk_snapshot(&snap_ram_path, b"parity".to_vec(), 2048)
+            .unwrap();
+        let snap_cold = cold
+            .create_disk_snapshot(&snap_cold_path, b"parity".to_vec(), 2048)
+            .unwrap();
+        assert_eq!(
+            snap_cold.header().snapshot_digest,
+            snap_ram.header().snapshot_digest,
+            "{label}: XCRSNP01 snapshot_digest diverged!"
+        );
+        assert_eq!(snap_cold.page_count(), snap_ram.page_count());
+        for p in 0..snap_ram.page_count() {
+            assert_eq!(
+                snap_cold.read_page(p).unwrap(),
+                snap_ram.read_page(p).unwrap(),
+                "{label}: XCRSNP01 page {p} bytes diverged!"
+            );
+        }
+    };
+
+    // Checkpoint 1: Immediate post-eviction parity.
+    assert_full_parity("post_evict", &full_ram, &cold_node);
+
+    // Checkpoint 2: Upsert balance/reward onto a cold-evicted account WITHOUT manual promotion!
+    // Must promote automatically -> zero balance wipe, zero double-count, zero duplicate state_tree leaf!
+    let prev_upsert = cold_node
+        .load_account_cold_or_hot(&cold_upsert_kp.address())
+        .unwrap()
+        .unwrap();
+    let mut updated_st = prev_upsert.state.clone();
+    updated_st.balance = updated_st
+        .balance
+        .checked_add(Amount::from_credits(75).unwrap())
+        .unwrap();
+    updated_st.nonce += 1;
+    let upsert_rec = WalRecord::UpsertAccount {
+        address: cold_upsert_kp.address(),
+        public_key: cold_upsert_kp.public_key(),
+        state: updated_st,
+    };
+    full_ram.append(upsert_rec.clone()).unwrap();
+    cold_node.append(upsert_rec).unwrap();
+    assert_eq!(
+        cold_node
+            .load_account_cold_or_hot(&cold_upsert_kp.address())
+            .unwrap()
+            .unwrap()
+            .state
+            .balance,
+        Amount::from_credits(175).unwrap()
+    );
+    assert_full_parity("post_cold_upsert", &full_ram, &cold_node);
+
+    // Checkpoint 3: Fast-pay spend from a cold-evicted account WITHOUT manual promotion!
+    let stealth_dst = Address::from_bytes([0xDD; 32]);
+    let fp_rec = WalRecord::RecordFastFinality {
+        tx_id: Hash32::from_bytes([0x41; 32]),
+        sender: cold_fastpay_addr,
+        new_nonce: 99,
+        new_balance: Amount::from_credits(80).unwrap(),
+        new_daily_spent: Amount::from_credits(20).unwrap(),
+        day_index: 1,
+        recipient_stealth: stealth_dst,
+        stealth_amount: Amount::from_credits(20).unwrap(),
+        fee_worker: Amount::ZERO,
+        fee_burned: Amount::ZERO,
+        nullifier: Some(Hash32::from_bytes([0x42; 32])),
+        epoch: EpochId(6),
+    };
+    full_ram.append(fp_rec.clone()).unwrap();
+    cold_node.append(fp_rec).unwrap();
+    assert_full_parity("post_cold_fastpay", &full_ram, &cold_node);
+
+    // Checkpoint 4: Archive cold-evicted accounts via BOTH `archive_accounts` (`WithStub`) AND
+    // `WalRecord::ArchiveRootOnly`, then compact `DiskStateStore` + `compact_checkpoint_streaming()`!
+    let batch_ram = full_ram
+        .archive_accounts(&[cold_archive_stub_addr], EpochId(2_000_000), false)
+        .unwrap()
+        .expect("full_ram must archive account");
+    let batch_cold = cold_node
+        .archive_accounts(&[cold_archive_stub_addr], EpochId(2_000_000), false)
+        .unwrap()
+        .expect("cold_node must automatically promote & archive cold account");
+    assert_eq!(batch_cold.tree.root(), batch_ram.tree.root());
+
+    let (root_only_rec, _, _) = full_ram
+        .archive_root_only_plan(
+            &[cold_archive_root_only_addr],
+            EpochId(2_000_001),
+            Amount::from_credits(1).unwrap(),
+            false,
+        )
+        .unwrap()
+        .expect("full_ram must plan root-only archival");
+    full_ram.append(root_only_rec.clone()).unwrap();
+    cold_node.append(root_only_rec).unwrap();
+
+    // Compact DiskStateStore and assert ZERO resurrection of either archived cold account!
+    cold_node.disk_state_store().unwrap().compact().unwrap();
+    assert_eq!(
+        cold_node
+            .load_account_cold_or_hot(&cold_archive_stub_addr)
+            .unwrap(),
+        None,
+        "archived cold account (WithStub) resurrected in DiskStateStore!"
+    );
+    assert_eq!(
+        cold_node
+            .load_account_cold_or_hot(&cold_archive_root_only_addr)
+            .unwrap(),
+        None,
+        "archived cold account (RootOnly) resurrected in DiskStateStore!"
+    );
+    assert_full_parity("post_cold_archive", &full_ram, &cold_node);
+
+    // Unconditional pre-swap state_merkle_root + 384-bit verification inside streaming compaction!
+    full_ram.compact_checkpoint_streaming().unwrap();
+    cold_node.compact_checkpoint_streaming().unwrap();
+    assert_full_parity("post_compaction", &full_ram, &cold_node);
+
+    // Reopen BOTH WALs from disk: ZERO resurrection, bit-identical state roots & 28 live accounts!
+    let expected_root = full_ram.state_merkle_root();
+    let expected_true_384 = full_ram.state_commitment_true_384();
+    drop(full_ram);
+    drop(cold_node);
+
+    let ram_reopened = PersistentLedger::open(&ram_wal).unwrap();
+    let cold_reopened = PersistentLedger::open(&cold_wal).unwrap();
+    assert_eq!(ram_reopened.accounts.len(), 28);
+    assert_eq!(cold_reopened.accounts.len(), 28);
+    assert!(!cold_reopened.accounts.contains_key(&cold_archive_stub_addr));
+    assert!(
+        !cold_reopened
+            .accounts
+            .contains_key(&cold_archive_root_only_addr)
+    );
+    assert_eq!(cold_reopened.state_merkle_root(), expected_root);
+    assert_eq!(cold_reopened.state_commitment_true_384(), expected_true_384);
+    assert_eq!(
+        cold_reopened.accounts[&cold_upsert_kp.address()]
+            .state
+            .balance,
+        Amount::from_credits(175).unwrap()
+    );
+    assert_eq!(
+        cold_reopened.accounts[&cold_fastpay_addr].state.balance,
+        Amount::from_credits(80).unwrap()
+    );
+
+    // Checkpoint 5: `adopt_staged_wal_verified` unconditionally rejects mismatched state root
+    // or 384-bit commitment BEFORE swapping, leaving live WAL untouched!
+    let mut target_ledger = PersistentLedger::open(dir.join("target.wal")).unwrap();
+    let orig_root = target_ledger.state_merkle_root();
+    let staged_copy = dir.join("staged_copy.wal");
+    fs::copy(&cold_wal, &staged_copy).unwrap();
+
+    let wrong_root = Hash32::from_bytes([0xFF; 32]);
+    assert!(
+        target_ledger
+            .adopt_staged_wal_verified(&staged_copy, wrong_root, None)
+            .is_err()
+    );
+    assert_eq!(target_ledger.state_merkle_root(), orig_root);
+
+    let mut wrong_384 = expected_true_384;
+    wrong_384[0] ^= 0x01;
+    assert!(
+        target_ledger
+            .adopt_staged_wal_verified(&staged_copy, expected_root, Some(wrong_384))
+            .is_err()
+    );
+    assert_eq!(target_ledger.state_merkle_root(), orig_root);
+
+    target_ledger
+        .adopt_staged_wal_verified(&staged_copy, expected_root, Some(expected_true_384))
+        .unwrap();
+    assert_eq!(target_ledger.state_merkle_root(), expected_root);
+    assert_eq!(target_ledger.state_commitment_true_384(), expected_true_384);
+
+    drop(ram_reopened);
+    drop(cold_reopened);
+    drop(target_ledger);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn group_commit_tracks_nosync_and_buffered_sink_honors_sync_now_true() {
+    use std::time::Duration;
+
+    let dir = env::temp_dir().join(format!("xcr_wal_group_sync_now_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let wal = dir.join("credit.wal");
+
+    let mut ledger = PersistentLedger::open(&wal).unwrap();
+    let kp1 = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [0xC1; 32]);
+    let kp2 = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [0xC2; 32]);
+
+    // 1. `append_nosync` MUST make `should_flush_pending_group_commit` trigger and return the
+    //    real flushed count from `flush_pending_group_commit()`.
+    ledger
+        .append_nosync(WalRecord::UpsertAccount {
+            address: kp1.address(),
+            public_key: kp1.public_key(),
+            state: AccountState::new(Amount::from_credits(10).unwrap(), NO_LIMIT),
+        })
+        .unwrap();
+    assert!(ledger.should_flush_pending_group_commit(1, 1_000_000, Duration::from_secs(60)));
+    assert_eq!(ledger.flush_pending_group_commit().unwrap(), 1);
+    assert!(!ledger.should_flush_pending_group_commit(1, 1, Duration::ZERO));
+
+    // 2. `with_engine_and_buffered_sink` buffers `sync_now = false` without writing to disk,
+    //    then IMMEDIATELY drains & fsyncs when `sync_now = true` (write-before-sign safety!).
+    let len_before = fs::metadata(&wal).unwrap().len();
+    ledger
+        .with_engine_and_buffered_sink(|engine, sink| {
+            engine.validate_and_append_batch(
+                sink,
+                vec![WalRecord::UpsertAccount {
+                    address: kp2.address(),
+                    public_key: kp2.public_key(),
+                    state: AccountState::new(Amount::from_credits(20).unwrap(), NO_LIMIT),
+                }],
+                false,
+            )
+        })
+        .unwrap();
+    assert_eq!(ledger.pending_group_commit_len().0, 1);
+    assert_eq!(fs::metadata(&wal).unwrap().len(), len_before);
+
+    ledger
+        .with_engine_and_buffered_sink(|engine, sink| {
+            engine.validate_and_append_batch(
+                sink,
+                vec![WalRecord::OpenSeal {
+                    epoch: EpochId(1),
+                    time_unix: 1_798_761_660,
+                }],
+                true,
+            )
+        })
+        .unwrap();
+    assert_eq!(ledger.pending_group_commit_len(), (0, 0));
+    assert!(fs::metadata(&wal).unwrap().len() > len_before);
+
+    let root = ledger.state_merkle_root();
+    drop(ledger);
+
+    let reopened = PersistentLedger::open(&wal).unwrap();
+    assert_eq!(reopened.accounts.len(), 2);
+    assert_eq!(reopened.state_merkle_root(), root);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn open_with_disk_state_purges_stale_archived_and_presync_cold_accounts_rb1_crit_04() {
+    let dir = env::temp_dir().join(format!(
+        "xcr_wal_rb1_crit_04_crash_resurrect_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let wal = dir.join("credit.wal");
+    let disk_dir = dir.join("disk_state");
+
+    let cfg = crate::DiskStateStoreConfig {
+        memtable_flush_bytes: 8 * 1024,
+        max_sstables: 4,
+        sync_on_write: false,
+    };
+
+    let mut ledger = PersistentLedger::open_with_disk_state(&wal, &disk_dir, cfg).unwrap();
+    // Default invariant: `cold_eviction_enabled` MUST be `false` by default!
+    assert!(!ledger.cold_eviction_enabled());
+
+    let settle = WalRecord::RecordEpochSettlement {
+        epoch: EpochId(1),
+        minted_emission: Amount::from_credits(1_000).unwrap(),
+        worker_fees: Amount::ZERO,
+        burned_fees: Amount::ZERO,
+        payouts: Vec::new(),
+    };
+    ledger.append(settle).unwrap();
+
+    let live_kp = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [0xA1; 32]);
+    let stale_archived_kp = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [0xA2; 32]);
+    let stale_presync_kp = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [0xA3; 32]);
+
+    ledger
+        .append(WalRecord::UpsertAccount {
+            address: live_kp.address(),
+            public_key: live_kp.public_key(),
+            state: AccountState::new(Amount::from_credits(50).unwrap(), NO_LIMIT),
+        })
+        .unwrap();
+
+    // Simulate a crash between WAL commit/swap and `DiskStateStore` purge/tombstone by injecting
+    // stale `b"acct:*"` entries directly into `DiskStateStore` for accounts absent from `credit.wal`.
+    let store = ledger.disk_state_store().unwrap().clone();
+    let stale_archived_state = StoredAccount {
+        public_key: stale_archived_kp.public_key(),
+        state: AccountState::new(Amount::from_credits(77).unwrap(), NO_LIMIT),
+    };
+    let stale_presync_state = StoredAccount {
+        public_key: stale_presync_kp.public_key(),
+        state: AccountState::new(Amount::from_credits(88).unwrap(), NO_LIMIT),
+    };
+    store
+        .try_put_batch(&[
+            xcr_state::store::BatchOp::Put(
+                crate::ledger::cold_account_key(&stale_archived_kp.address()).to_vec(),
+                crate::ledger::encode_cold_account(
+                    stale_archived_kp.address(),
+                    &stale_archived_state,
+                ),
+            ),
+            xcr_state::store::BatchOp::Put(
+                crate::ledger::cold_account_key(&stale_presync_kp.address()).to_vec(),
+                crate::ledger::encode_cold_account(
+                    stale_presync_kp.address(),
+                    &stale_presync_state,
+                ),
+            ),
+        ])
+        .unwrap();
+    drop(store);
+    drop(ledger);
+
+    // Reopen via `open_with_disk_state`: stale `b"acct:*"` keys MUST be purged automatically!
+    let mut reopened = PersistentLedger::open_with_disk_state(&wal, &disk_dir, cfg).unwrap();
+    assert!(!reopened.cold_eviction_enabled());
+    assert!(
+        reopened
+            .load_account_cold_or_hot(&stale_archived_kp.address())
+            .unwrap()
+            .is_none(),
+        "stale archived cold account must be purged on open_with_disk_state"
+    );
+    assert!(
+        reopened
+            .load_account_cold_or_hot(&stale_presync_kp.address())
+            .unwrap()
+            .is_none(),
+        "stale pre-sync cold account must be purged on open_with_disk_state"
+    );
+    assert_eq!(reopened.total_account_count_hot_and_cold().unwrap(), 1);
+
+    // Even after enabling cold eviction and evicting the live account, stale keys never resurrect
+    // across `for_each_account_hot_and_cold` or `compact_checkpoint_streaming`!
+    reopened.set_cold_eviction_enabled(true);
+    let evicted = reopened
+        .evict_cold_accounts_keeping_hot(0, &BTreeSet::new())
+        .unwrap();
+    assert_eq!(evicted, 1);
+    assert_eq!(reopened.total_account_count_hot_and_cold().unwrap(), 1);
+    reopened.compact_checkpoint_streaming().unwrap();
+    assert_eq!(reopened.total_account_count_hot_and_cold().unwrap(), 1);
+
+    drop(reopened);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn promote_cold_accounts_for_dormancy_sweep_skips_protected_cold_accounts_rb1_crit_04() {
+    let dir = env::temp_dir().join(format!(
+        "xcr_wal_rb1_crit_04_dormancy_skip_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let wal = dir.join("credit.wal");
+    let disk_dir = dir.join("disk_state");
+
+    let cfg = crate::DiskStateStoreConfig {
+        memtable_flush_bytes: 8 * 1024,
+        max_sstables: 4,
+        sync_on_write: false,
+    };
+    let mut ledger = PersistentLedger::open_with_disk_state(&wal, &disk_dir, cfg).unwrap();
+    ledger
+        .append(WalRecord::RecordEpochSettlement {
+            epoch: EpochId(1),
+            minted_emission: Amount::from_credits(1_000).unwrap(),
+            worker_fees: Amount::ZERO,
+            burned_fees: Amount::ZERO,
+            payouts: Vec::new(),
+        })
+        .unwrap();
+
+    // Seed 6 empty accounts: first 4 touched at epoch 1 (protected/excluded), last 2 touched at
+    // epoch 2 (archivable). Evict all 6 to DiskStateStore.
+    let mut kps = Vec::new();
+    for i in 0..6u8 {
+        let kp = Keypair::from_seed(
+            SignatureScheme::AccountSchnorr25519,
+            [i.wrapping_add(0x41); 32],
+        );
+        let mut st = AccountState::new(Amount::ZERO, NO_LIMIT);
+        st.last_touched_epoch = EpochId(if i < 4 { 1 } else { 2 });
+        ledger
+            .append(WalRecord::UpsertAccount {
+                address: kp.address(),
+                public_key: kp.public_key(),
+                state: st,
+            })
+            .unwrap();
+        kps.push(kp);
+    }
+
+    let mut excluded = BTreeSet::new();
+    for kp in &kps[..4] {
+        excluded.insert(kp.address());
+    }
+    // Also protect kps[0] via on-chain handle so even with empty `excluded` it tests on-chain protection.
+    ledger.set_cold_eviction_enabled(true);
+    let evicted = ledger
+        .evict_cold_accounts_keeping_hot(0, &BTreeSet::new())
+        .unwrap();
+    assert_eq!(evicted, 6);
+    assert_eq!(ledger.accounts.len(), 0);
+
+    // With max_select = 2, the 4 excluded older cold accounts MUST NOT starve the 2 archivable
+    // newer cold accounts!
+    let promoted = ledger
+        .promote_cold_accounts_for_dormancy_sweep_excluding(100, 10, 5, 0, 0, 2, &excluded)
+        .unwrap();
+    assert!(promoted >= 2);
+    let victims = ledger.select_dormant_archivable_bucketed(100, 10, 5, 0, 0, 2, &excluded);
+    assert_eq!(victims.len(), 2);
+    assert!(victims.contains(&kps[4].address()));
+    assert!(victims.contains(&kps[5].address()));
+
+    drop(ledger);
     let _ = fs::remove_dir_all(&dir);
 }

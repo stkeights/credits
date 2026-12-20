@@ -204,19 +204,17 @@ impl KademliaRoutingTable {
             return false; // Ignore self
         };
         let peer_ip = peer.socket_addr.ip();
-        let public = is_public_ip(&peer_ip);
         let peer_subnet = subnet_bucket(&peer_ip);
+        let enforce_subnet_cap = peer_subnet != SubnetBucket::Loopback;
 
         let bucket = &mut self.buckets[idx];
         if let Some(existing_pos) = bucket.iter().position(|e| e.peer.address == peer.address) {
-            if public {
+            if enforce_subnet_cap {
                 let others_in_range = bucket
                     .iter()
                     .enumerate()
                     .filter(|(i, e)| {
-                        *i != existing_pos
-                            && is_public_ip(&e.peer.socket_addr.ip())
-                            && subnet_bucket(&e.peer.socket_addr.ip()) == peer_subnet
+                        *i != existing_pos && subnet_bucket(&e.peer.socket_addr.ip()) == peer_subnet
                     })
                     .count();
                 if others_in_range >= MAX_PUBLIC_PEERS_PER_RANGE_PER_BUCKET {
@@ -233,20 +231,17 @@ impl KademliaRoutingTable {
             return true;
         }
 
-        let same_range_count = if public {
+        let same_range_count = if enforce_subnet_cap {
             bucket
                 .iter()
-                .filter(|e| {
-                    is_public_ip(&e.peer.socket_addr.ip())
-                        && subnet_bucket(&e.peer.socket_addr.ip()) == peer_subnet
-                })
+                .filter(|e| subnet_bucket(&e.peer.socket_addr.ip()) == peer_subnet)
                 .count()
         } else {
             0
         };
 
         if bucket.len() < K_BUCKET_SIZE {
-            if public && same_range_count >= MAX_PUBLIC_PEERS_PER_RANGE_PER_BUCKET {
+            if enforce_subnet_cap && same_range_count >= MAX_PUBLIC_PEERS_PER_RANGE_PER_BUCKET {
                 return false;
             }
             bucket.push(BucketEntry {
@@ -262,11 +257,10 @@ impl KademliaRoutingTable {
         // or stale (`now - last_seen >= K_BUCKET_STALE_AFTER`) contact whose removal keeps the
         // subnet diversity cap satisfied. Fresh, responsive long-lived contacts are preserved.
         let can_replace = |entry: &BucketEntry| -> bool {
-            if !public || same_range_count < MAX_PUBLIC_PEERS_PER_RANGE_PER_BUCKET {
+            if !enforce_subnet_cap || same_range_count < MAX_PUBLIC_PEERS_PER_RANGE_PER_BUCKET {
                 return true;
             }
-            is_public_ip(&entry.peer.socket_addr.ip())
-                && subnet_bucket(&entry.peer.socket_addr.ip()) == peer_subnet
+            subnet_bucket(&entry.peer.socket_addr.ip()) == peer_subnet
         };
         let victim_pos = bucket
             .iter()
@@ -657,68 +651,14 @@ pub fn is_routable_dht_ip(ip: &IpAddr) -> bool {
     }
 }
 
-/// Whether `ip` is reachable from the public internet: not loopback, private, link-local,
-/// unspecified, broadcast, multicast, CGNAT (`100.64.0.0/10`), documentation, benchmarking,
-/// reserved (`0.0.0.0/8`, `240.0.0.0/4`, `192.0.0.0/24`, `192.88.99.0/24`), 6to4 (`2002::/16`),
-/// Teredo (`2001:0000::/32`), NAT64 (`64:ff9b::/96`), discard (`100::/64`), or IPv6 unique-local.
-/// IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) are unwrapped first.
-pub fn is_public_ip(ip: &IpAddr) -> bool {
-    let mut ip = *ip;
-    if let IpAddr::V6(v6) = ip
-        && let Some(v4) = v6.to_ipv4_mapped()
-    {
-        ip = IpAddr::V4(v4);
-    }
-    match ip {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            let is_zero_net = o[0] == 0;
-            let is_reserved_class_e = o[0] >= 240;
-            let is_ietf_protocol = o[0] == 192 && o[1] == 0 && o[2] == 0;
-            let is_6to4_relay = o[0] == 192 && o[1] == 88 && o[2] == 99;
-            let is_cgnat = o[0] == 100 && (o[1] & 0xc0) == 64;
-            let is_benchmarking = o[0] == 198 && (o[1] & 0xfe) == 18;
-            !(v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.is_multicast()
-                || v4.is_documentation()
-                || is_zero_net
-                || is_reserved_class_e
-                || is_ietf_protocol
-                || is_6to4_relay
-                || is_cgnat
-                || is_benchmarking)
-        }
-        IpAddr::V6(v6) => {
-            let segs = v6.segments();
-            let first = segs[0];
-            let is_documentation = first == 0x2001 && segs[1] == 0x0db8;
-            let is_teredo = first == 0x2001 && segs[1] == 0x0000;
-            let is_6to4 = first == 0x2002;
-            let is_nat64 = first == 0x0064 && segs[1] == 0xff9b;
-            let is_discard = first == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0;
-            let is_v4_compat = segs[0..6] == [0; 6] && !v6.is_loopback() && !v6.is_unspecified();
-            !(v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || is_documentation
-                || is_teredo
-                || is_6to4
-                || is_nat64
-                || is_discard
-                || is_v4_compat
-                || (first & 0xfe00) == 0xfc00
-                || (first & 0xffc0) == 0xfe80)
-        }
-    }
-}
+/// Whether `ip` is reachable from the public internet — delegated to the canonical frozen
+/// `xcr_wire_protocol::discovery_wire::is_public_ip` implementation (`10 F-15`).
+pub use xcr_wire_protocol::discovery_wire::is_public_ip;
 
 /// Up to `limit` of `peers`, shuffled by `entropy`, taking at most `per_range` from any one
 /// aligned subnet ([`subnet_bucket`]: IPv4 `/24` or IPv6 `/56`, `[S3-12]`); `None` takes any
-/// number (for local test networks, where every node shares 127.0.0.1). Duplicates are dropped.
+/// number (for local test networks, where every node shares 127.0.0.1). Duplicates (including
+/// IPv4-mapped IPv6 aliases) are canonicalized and dropped.
 pub fn varied_sample(
     peers: &[SocketAddr],
     limit: usize,
@@ -727,12 +667,13 @@ pub fn varied_sample(
 ) -> Vec<SocketAddr> {
     let mut keyed: Vec<([u8; 32], SocketAddr)> = peers
         .iter()
-        .map(|p| {
+        .map(|raw| {
+            let p = crate::transport::canonical_peer_addr(*raw);
             let mut bytes = Vec::with_capacity(19);
-            encode_socket_addr(p, &mut bytes);
+            encode_socket_addr(&p, &mut bytes);
             (
                 xcr_crypto::domain_hash("XCR.P2P.PEER_SAMPLE.V1", &[entropy, &bytes]).0,
-                *p,
+                p,
             )
         })
         .collect();
@@ -878,6 +819,24 @@ mod tests {
             assert!(loopback_dht.upsert_peer(peer));
         }
         assert_eq!(loopback_dht.peer_count(), K_BUCKET_SIZE);
+
+        // Non-loopback RFC 1918 private LAN /24 MUST ALSO be capped per bucket (`10 F-11`).
+        let mut lan_dht = KademliaRoutingTable::new(local);
+        let mut accepted_lan = 0usize;
+        for i in 0..8u8 {
+            let mut id = [0u8; 32];
+            id[0] = 0x80;
+            id[31] = i;
+            let peer = PeerDescriptor::new(
+                Address::from_bytes(id),
+                [i; 32],
+                SocketAddr::from(([192, 168, 1, 10 + i], 9501)),
+            );
+            if lan_dht.upsert_peer(peer) {
+                accepted_lan += 1;
+            }
+        }
+        assert_eq!(accepted_lan, MAX_PUBLIC_PEERS_PER_RANGE_PER_BUCKET);
     }
 
     #[test]
@@ -904,6 +863,16 @@ mod tests {
             peers.len()
         );
         assert_eq!(varied_sample(&peers, 3, None, &[1; 32]).len(), 3);
+
+        // IPv4-mapped IPv6 duplicates MUST coalesce with native IPv4 after canonicalization.
+        let alias_peers: Vec<SocketAddr> = vec![
+            "8.8.8.8:9501".parse().unwrap(),
+            "[::ffff:8.8.8.8]:9501".parse().unwrap(),
+        ];
+        assert_eq!(
+            varied_sample(&alias_peers, 8, None, &[3; 32]),
+            vec!["8.8.8.8:9501".parse::<SocketAddr>().unwrap()]
+        );
     }
 
     #[test]

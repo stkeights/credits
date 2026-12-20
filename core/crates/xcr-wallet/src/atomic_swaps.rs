@@ -172,12 +172,25 @@ pub struct AtomicSwapSnapshot {
     pub btc_address_probe_status: String,
 }
 
-/// Appends `secret` to the owner-only secrets journal and flushes it atomically to disk.
-pub fn persist_swap_secret(app_dir: &Path, secret: &StoredSwapSecret) {
-    let _ = xcr_sdk::owner_only::ensure_owner_only_dir(app_dir);
+/// Appends `secret` to the owner-only secrets journal under an OS exclusive file lock and flushes
+/// it atomically to disk, propagating all I/O errors (`16 H-08`).
+///
+/// Only `ErrorKind::NotFound` is treated as an empty journal; any other read failure aborts so
+/// transient I/O errors can NEVER wipe existing HTLC preimages!
+pub fn persist_swap_secret(app_dir: &Path, secret: &StoredSwapSecret) -> io::Result<()> {
+    if !app_dir.exists() {
+        xcr_sdk::owner_only::create_owner_only_dir(app_dir)?;
+    }
+    let lock_path = app_dir.join("swap_secrets.lock");
+    let lock = xcr_sdk::owner_only::open_or_create_lock_file(&lock_path)?;
+    lock.lock()?;
     let path = app_dir.join(SECRETS_FILE);
     let safe_label = secret.label.replace(['\n', '\r', '|'], " ");
-    let mut existing = xcr_sdk::owner_only::read_owner_only_file(&path).unwrap_or_default();
+    let mut existing = match xcr_sdk::owner_only::read_owner_only_file(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e),
+    };
     let mut line = format!(
         "{}|{}|{}|{}\n",
         secret.hashlock.to_hex(),
@@ -188,8 +201,9 @@ pub fn persist_swap_secret(app_dir: &Path, secret: &StoredSwapSecret) {
     .into_bytes();
     existing.extend_from_slice(&line);
     xcr_sdk::wipe_vec(&mut line);
-    let _ = xcr_sdk::owner_only::write_owner_only_file(&path, &existing);
+    let write_res = xcr_sdk::owner_only::write_owner_only_file(&path, &existing);
     xcr_sdk::wipe_vec(&mut existing);
+    write_res
 }
 
 /// Persists a [`SwapExpectation`] in the owner-only expectations file and caches it in memory so
@@ -307,12 +321,12 @@ pub fn load_swap_secrets(app_dir: &Path) -> Vec<StoredSwapSecret> {
     out
 }
 
-/// Makes a new swap secret and saves it before returning.
+/// Makes a new swap secret and durably saves it before returning (`16 H-08`).
 pub fn create_and_persist_swap_secret(
     app_dir: &Path,
     master_seed: &[u8; 32],
     label: &str,
-) -> StoredSwapSecret {
+) -> io::Result<StoredSwapSecret> {
     let mut os_ent = xcr_crypto::os_random_32();
     let mut ent = domain_hash(
         "XCR.SWAPS.SECRET.V1",
@@ -333,8 +347,8 @@ pub fn create_and_persist_swap_secret(
         created_unix: now_secs(),
         label: label.to_owned(),
     };
-    persist_swap_secret(app_dir, &rec);
-    rec
+    persist_swap_secret(app_dir, &rec)?;
+    Ok(rec)
 }
 
 /// Makes a new swap secret, saves it atomically owner-only, and binds it to an expected minimum
@@ -351,7 +365,7 @@ pub fn create_and_persist_swap_secret_with_expectation(
             "expected_min_xcr_bits must be strictly greater than zero",
         ));
     }
-    let rec = create_and_persist_swap_secret(app_dir, master_seed, label);
+    let rec = create_and_persist_swap_secret(app_dir, master_seed, label)?;
     record_swap_expectation(
         app_dir,
         &SwapExpectation {
@@ -400,8 +414,8 @@ pub fn map_wire_htlcs(escrows: Vec<HtlcWireRecord>) -> Vec<HtlcView> {
         .collect()
 }
 
-/// Makes and saves a secret, then posts an offer to swap `xcr` for `counter_amount` of
-/// `counter_asset`. Returns the secret even when the post fails, since it's already on disk.
+/// Makes and durably saves a secret + expected minimum XCR payout, then posts an offer to swap
+/// `xcr` for `counter_amount` of `counter_asset` (`16 H-08`).
 #[allow(clippy::too_many_arguments)]
 pub fn post_cross_chain_offer(
     app_dir: &Path,
@@ -411,19 +425,19 @@ pub fn post_cross_chain_offer(
     counter_amount: &str,
     timelock_secs: u64,
     node: SocketAddr,
-) -> (StoredSwapSecret, io::Result<NodeRpcResponse>) {
-    let secret =
-        create_and_persist_swap_secret(app_dir, seed, &format!("{counter_asset}:{counter_amount}"));
-    if xcr.bits() > 0 {
-        let _ = record_swap_expectation(
-            app_dir,
-            &SwapExpectation {
-                hashlock: secret.hashlock,
-                expected_min_xcr_bits: xcr.bits(),
-                network: crate::cli_chain().chain_id.to_owned(),
-            },
-        );
+) -> io::Result<(StoredSwapSecret, io::Result<NodeRpcResponse>)> {
+    if xcr.bits() <= xcr_primitives::MIN_BASE_FEE_BITS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "swap offer XCR amount must exceed base fee",
+        ));
     }
+    let secret = create_and_persist_swap_secret_with_expectation(
+        app_dir,
+        seed,
+        &format!("{counter_asset}:{counter_amount}"),
+        xcr.bits(),
+    )?;
     let res = cli_post_swap_offer_with_seed(
         seed,
         xcr,
@@ -435,7 +449,122 @@ pub fn post_cross_chain_offer(
         node,
     )
     .map(|(_, resp)| resp);
-    (secret, res)
+    Ok((secret, res))
+}
+
+/// Accepts an active on-chain [`AtomicSwapOffer`] via `NodeRpcRequest::AcceptSwapOffer` (tag 217),
+/// transitioning the maker's escrowed XCR into an on-chain HTLC bound to `offer.hashlock` (`C-18`).
+pub fn cli_accept_swap_offer_with_keypair(
+    taker: Address,
+    taker_kp: &mut xcr_crypto::Keypair,
+    offer_id: Hash32,
+    node: SocketAddr,
+) -> io::Result<NodeRpcResponse> {
+    let chain = crate::cli_chain();
+    let taker_pubkey = taker_kp.public_key();
+    let (req, _) = crate::helpers::build_weight_fee_request(
+        xcr_primitives::MIN_BASE_FEE_BITS,
+        Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS),
+        |fee| {
+            let digest = xcr_state_transition::atomic_swap_offers::swap_accept_digest(
+                &chain, &offer_id, &taker, fee,
+            );
+            let signature_bytes = xcr_sdk::sign_self_contained(taker_kp, digest.as_bytes());
+            Ok::<_, io::Error>(NodeRpcRequest::AcceptSwapOffer {
+                offer_id,
+                taker,
+                taker_pubkey,
+                fee,
+                signature_bytes,
+            })
+        },
+    )?;
+    crate::node_rpc::rpc_call(node, &req, crate::node_rpc::DEFAULT_RPC_TIMEOUT)
+}
+
+/// Seed-direct variant of [`cli_accept_swap_offer`] (`C-18`).
+pub fn cli_accept_swap_offer_with_seed(
+    seed: &[u8; 32],
+    offer_id: Hash32,
+    node: SocketAddr,
+) -> io::Result<NodeRpcResponse> {
+    let (taker, mut kp) = crate::helpers::active_account_for_seed(seed);
+    cli_accept_swap_offer_with_keypair(taker, &mut kp, offer_id, node)
+}
+
+/// Accepts on-chain swap offer `offer_id_hex` from `wallet_path` (`C-18`, `NodeRpcRequest::AcceptSwapOffer`).
+pub fn cli_accept_swap_offer(
+    wallet_path: &crate::wallet_file::WalletFile,
+    offer_id_hex: &str,
+    node: SocketAddr,
+) -> io::Result<NodeRpcResponse> {
+    let offer_id = Hash32::from_bytes(crate::helpers::decode_hex32_cli(offer_id_hex).ok_or_else(
+        || io::Error::new(io::ErrorKind::InvalidInput, "offer_id must be 64 hex chars"),
+    )?);
+    let (seed, role) = crate::wallet_file::load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let (taker, mut kp, _) = crate::key_change::active_account_for_wallet(
+        (!role.is_decoy()).then_some(wallet_path.path()),
+        seed.as_bytes(),
+    );
+    cli_accept_swap_offer_with_keypair(taker, &mut kp, offer_id, node)
+}
+
+/// Cancels an active on-chain [`AtomicSwapOffer`] as its maker via `NodeRpcRequest::CancelSwapOffer`
+/// (tag 218), refunding the escrowed XCR (`C-18`).
+pub fn cli_cancel_swap_offer_with_keypair(
+    maker: Address,
+    maker_kp: &mut xcr_crypto::Keypair,
+    offer_id: Hash32,
+    node: SocketAddr,
+) -> io::Result<NodeRpcResponse> {
+    let chain = crate::cli_chain();
+    let maker_pubkey = maker_kp.public_key();
+    let (req, _) = crate::helpers::build_weight_fee_request(
+        xcr_primitives::MIN_BASE_FEE_BITS,
+        Amount::from_bits(crate::helpers::HYBRID_CONTRACT_OP_FEE_BITS),
+        |fee| {
+            let digest = xcr_state_transition::atomic_swap_offers::swap_cancel_digest(
+                &chain, &offer_id, &maker, fee,
+            );
+            let signature_bytes = xcr_sdk::sign_self_contained(maker_kp, digest.as_bytes());
+            Ok::<_, io::Error>(NodeRpcRequest::CancelSwapOffer {
+                offer_id,
+                maker,
+                maker_pubkey,
+                fee,
+                signature_bytes,
+            })
+        },
+    )?;
+    crate::node_rpc::rpc_call(node, &req, crate::node_rpc::DEFAULT_RPC_TIMEOUT)
+}
+
+/// Seed-direct variant of [`cli_cancel_swap_offer`] (`C-18`).
+pub fn cli_cancel_swap_offer_with_seed(
+    seed: &[u8; 32],
+    offer_id: Hash32,
+    node: SocketAddr,
+) -> io::Result<NodeRpcResponse> {
+    let (maker, mut kp) = crate::helpers::active_account_for_seed(seed);
+    cli_cancel_swap_offer_with_keypair(maker, &mut kp, offer_id, node)
+}
+
+/// Cancels on-chain swap offer `offer_id_hex` as its maker from `wallet_path` (`C-18`,
+/// `NodeRpcRequest::CancelSwapOffer`).
+pub fn cli_cancel_swap_offer(
+    wallet_path: &crate::wallet_file::WalletFile,
+    offer_id_hex: &str,
+    node: SocketAddr,
+) -> io::Result<NodeRpcResponse> {
+    let offer_id = Hash32::from_bytes(crate::helpers::decode_hex32_cli(offer_id_hex).ok_or_else(
+        || io::Error::new(io::ErrorKind::InvalidInput, "offer_id must be 64 hex chars"),
+    )?);
+    let (seed, role) = crate::wallet_file::load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let (maker, mut kp, _) = crate::key_change::active_account_for_wallet(
+        (!role.is_decoy()).then_some(wallet_path.path()),
+        seed.as_bytes(),
+    );
+    cli_cancel_swap_offer_with_keypair(maker, &mut kp, offer_id, node)
 }
 
 /// Locks `xcr` in an HTLC to `recipient` that they can claim with the secret behind
@@ -502,10 +631,12 @@ pub fn claimable_htlcs_checked<'a>(
 ) -> Vec<(&'a HtlcView, [u8; 32])> {
     htlcs
         .iter()
-        .filter(|h| h.is_open() && h.recipient == *me && h.amount.bits() > 0)
+        .filter(|h| {
+            h.is_open() && h.recipient == *me && h.amount.bits() > xcr_primitives::MIN_BASE_FEE_BITS
+        })
         .filter_map(|h| {
             let exp = expectations.iter().find(|e| e.hashlock == h.hashlock)?;
-            if exp.expected_min_xcr_bits == 0
+            if exp.expected_min_xcr_bits <= xcr_primitives::MIN_BASE_FEE_BITS
                 || exp.network != active_network
                 || h.amount.bits() < exp.expected_min_xcr_bits
             {
@@ -522,25 +653,30 @@ pub fn claimable_htlcs_checked<'a>(
 }
 
 /// Open HTLCs paying `me` that one of our saved secrets unlocks, with that secret.
-/// Whenever a [`SwapExpectation`] has been recorded for a hashlock (e.g. via
-/// [`post_cross_chain_offer`], [`create_and_persist_swap_secret_with_expectation`], or
-/// [`record_swap_expectation`]), strictly refuses HTLCs below `expected_min_xcr_bits` or on a
-/// different network so dust HTLCs cannot harvest preimages.
+///
+/// **Fail-closed (`16 H-08`):** Refuses ANY HTLC unless:
+/// 1. `h.amount > MIN_BASE_FEE_BITS` (blocks dust HTLC preimage harvesting), AND
+/// 2. A matching [`SwapExpectation`] exists in the cache for `h.hashlock` on `active_net` with
+///    `h.amount.bits() >= exp.expected_min_xcr_bits`.
 pub fn claimable_htlcs<'a>(
     htlcs: &'a [HtlcView],
     me: &Address,
     secrets: &[StoredSwapSecret],
 ) -> Vec<(&'a HtlcView, [u8; 32])> {
     let active_net = crate::cli_chain().chain_id;
-    let guard = swap_expectations_cache().lock().ok();
+    let Ok(guard) = swap_expectations_cache().lock() else {
+        return Vec::new();
+    };
     htlcs
         .iter()
-        .filter(|h| h.is_open() && h.recipient == *me && h.amount.bits() > 0)
+        .filter(|h| {
+            h.is_open() && h.recipient == *me && h.amount.bits() > xcr_primitives::MIN_BASE_FEE_BITS
+        })
         .filter_map(|h| {
-            if let Some(exp) = guard.as_ref().and_then(|m| m.get(&h.hashlock))
-                && (exp.expected_min_xcr_bits == 0
-                    || exp.network != active_net
-                    || h.amount.bits() < exp.expected_min_xcr_bits)
+            let exp = guard.get(&h.hashlock)?;
+            if exp.expected_min_xcr_bits <= xcr_primitives::MIN_BASE_FEE_BITS
+                || exp.network != active_net
+                || h.amount.bits() < exp.expected_min_xcr_bits
             {
                 return None;
             }
@@ -634,5 +770,87 @@ mod tests {
         assert_eq!(compat_ok[0].0.escrow_id, full_htlc.escrow_id);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn accept_and_cancel_swap_offer_roundtrip_over_mock_rpc() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::Duration;
+        use xcr_p2p::{ChannelTag, DatagramEndpoint};
+
+        let mut ep = DatagramEndpoint::bind_loopback(0xc731, Duration::from_millis(100)).unwrap();
+        let node_addr = ep.local_addr();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let saw_accept = Arc::new(AtomicUsize::new(0));
+        let saw_cancel = Arc::new(AtomicUsize::new(0));
+        let sa_bg = Arc::clone(&saw_accept);
+        let sc_bg = Arc::clone(&saw_cancel);
+        let offer_id = Hash32::from_bytes([0x88; 32]);
+
+        let srv = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((src, pkt)) = ep.recv_packet() else {
+                    continue;
+                };
+                let Some(req) = NodeRpcRequest::decode(&pkt.frame.payload) else {
+                    continue;
+                };
+                let resp = match req {
+                    NodeRpcRequest::AcceptSwapOffer {
+                        offer_id: oid,
+                        signature_bytes,
+                        ..
+                    } => {
+                        assert_eq!(oid, offer_id);
+                        assert!(!signature_bytes.is_empty());
+                        sa_bg.fetch_add(1, Ordering::Relaxed);
+                        NodeRpcResponse::ContractReceipt {
+                            accepted: true,
+                            contract_id: oid,
+                            amount: Amount::ZERO,
+                            new_state_root: Hash32::ZERO,
+                            message: "offer accepted".into(),
+                        }
+                    }
+                    NodeRpcRequest::CancelSwapOffer {
+                        offer_id: oid,
+                        signature_bytes,
+                        ..
+                    } => {
+                        assert_eq!(oid, offer_id);
+                        assert!(!signature_bytes.is_empty());
+                        sc_bg.fetch_add(1, Ordering::Relaxed);
+                        NodeRpcResponse::ContractReceipt {
+                            accepted: true,
+                            contract_id: oid,
+                            amount: Amount::ZERO,
+                            new_state_root: Hash32::ZERO,
+                            message: "offer cancelled".into(),
+                        }
+                    }
+                    other => panic!("unexpected swap RPC: {other:?}"),
+                };
+                let _ = ep.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+            }
+        });
+
+        let seed = [0x51; 32];
+        let acc = cli_accept_swap_offer_with_seed(&seed, offer_id, node_addr).unwrap();
+        assert!(matches!(
+            acc,
+            NodeRpcResponse::ContractReceipt { accepted: true, .. }
+        ));
+        let can = cli_cancel_swap_offer_with_seed(&seed, offer_id, node_addr).unwrap();
+        assert!(matches!(
+            can,
+            NodeRpcResponse::ContractReceipt { accepted: true, .. }
+        ));
+
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+        assert_eq!(saw_accept.load(Ordering::Relaxed), 1);
+        assert_eq!(saw_cancel.load(Ordering::Relaxed), 1);
     }
 }

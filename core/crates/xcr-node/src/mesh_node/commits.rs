@@ -45,7 +45,7 @@ use xcr_state::disk_formats::{
     COMMIT_DROP, COMMIT_KEEP, COMMITS_DOMAIN, COMMITS_MAGIC, encode_commit_drop_body,
     encode_commit_keep_body,
 };
-use xcr_state_transition::fast_pay::{day_index, stealth_claim_nullifier_v1};
+use xcr_state_transition::fast_pay::{day_index, next_stealth_claim_nullifier};
 
 /// A transaction finalized by a quorum, kept with the certificate that proves it so it can be
 /// re-sent to peers that missed it (`docs/QUANTUM_READINESS.md` item 7).
@@ -427,7 +427,7 @@ impl CommitTracker {
                 let legacy_supply_floor_bps = rules
                     .rules_at(queued.certificate.epoch)
                     .effective_legacy_floor_bps();
-                if !apply_finalized_tx_to_wal_buffered(
+                if !apply_finalized_tx_to_wal(
                     &queued.tx,
                     queued.certificate.epoch,
                     day,
@@ -435,12 +435,14 @@ impl CommitTracker {
                     ledger,
                     locks,
                 )? {
-                    // Drop only if this input stealth output was already emptied and its base
-                    // nullifier spent (overtaken by an earlier claim).
-                    if !ledger.stealth_utxos.contains_key(&input_addr)
-                        && ledger
-                            .spent_nullifiers
-                            .contains(&stealth_claim_nullifier_v1(&input_addr))
+                    // [C-22]: Wave `>= 1` `DirectStealthTransfer` reuses `input_addr` after Wave-0
+                    // nullifier is already spent. Only drop a deferred stealth spend once ALL
+                    // stealth claim waves are permanently exhausted (or the tx itself expired),
+                    // never simply because Wave-0 `stealth_claim_nullifier_v1` is in
+                    // `spent_nullifiers`!
+                    if (!ledger.stealth_utxos.contains_key(&input_addr)
+                        && next_stealth_claim_nullifier(ledger, &input_addr).is_none())
+                        || queued.tx.check_expiry_at(ledger.latest_epoch).is_err()
                     {
                         self.deferred_stealth.remove(&input_addr);
                     }
@@ -488,7 +490,7 @@ impl CommitTracker {
             let legacy_supply_floor_bps = rules
                 .rules_at(queued.certificate.epoch)
                 .effective_legacy_floor_bps();
-            if !apply_finalized_tx_to_wal_buffered(
+            if !apply_finalized_tx_to_wal(
                 &queued.tx,
                 queued.certificate.epoch,
                 day,

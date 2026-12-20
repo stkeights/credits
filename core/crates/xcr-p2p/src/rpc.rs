@@ -36,6 +36,8 @@
 //! sends them over `DatagramEndpoint` (`XQ02` + `XCR1` framing).
 
 mod client;
+mod transport;
 
 pub use client::*;
+pub use transport::*;
 pub use xcr_wire_protocol::rpc::*;

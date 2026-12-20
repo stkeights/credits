@@ -44,6 +44,7 @@ pub mod credscript;
 pub mod deeds;
 pub mod deposit_filter;
 pub mod drops;
+pub mod fiat_escrow;
 pub mod free_transfers;
 pub mod group_pledges;
 pub mod guardian;
@@ -57,6 +58,7 @@ pub mod metered_cheques;
 pub mod milestone_pledges;
 pub mod multisig;
 pub mod node;
+pub mod offline;
 pub mod oracle_feeds;
 pub mod pay;
 pub mod paychan;
@@ -70,6 +72,7 @@ pub mod release;
 pub mod restricted;
 pub mod session_keys;
 pub mod shielded_pool;
+pub mod stage2;
 pub mod stealth;
 pub mod subscriptions;
 pub mod tokens;
@@ -79,12 +82,14 @@ pub mod wallet;
 
 /// Early command dispatcher for subcommands that accept dedicated flags or positional arguments
 /// (`export-watch-key`, `import-watch-key`, `watch-balance`, `watch-tax-export`, `swap-maker`,
-/// `mandate-create`, `mandate-pull`, `mandate-undo`, `mandate-cancel`, `mandate-list`).
+/// `mandate-create`, `mandate-pull`, `mandate-undo`, `mandate-cancel`, `mandate-list`,
+/// `guardian`, and Stage-2 protocol / archival / revival commands).
 pub(crate) fn main_command(args: &[String]) -> Option<i32> {
     wallet::main_command(args)
         .or_else(|| bolt11_swaps::main_command(args))
         .or_else(|| subscriptions::main_command(args))
         .or_else(|| guardian::main_command(args))
+        .or_else(|| stage2::main_command(args))
 }
 
 #[cfg(test)]
@@ -120,6 +125,17 @@ mod tests {
             "guardian-status",
             "guardian-rotate",
             "guardian-authorize",
+            "revive-account",
+            "stableswap-pool",
+            "stableswap",
+            "batch-auction",
+            "atomic-bundle",
+            "agent-quota",
+            "dtn-voucher",
+            "htlc-claim-spv",
+            "multisig-escape",
+            "fee-market-4d",
+            "legacy-revive",
         ] {
             assert!(
                 main_command(&vec_args(&[routed, "--definitely-unknown-flag"])).is_some(),

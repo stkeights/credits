@@ -61,7 +61,11 @@
 //! A child's key is a hybrid Schnorr + ML-DSA-65 key like every account key, so a Family Account
 //! is quantum-safe from the start.
 
-use xcr_crypto::{Keypair, PublicKey, Signature, domain_hash};
+use xcr_crypto::custody_codecs::{
+    FAMILY_ASK_PREFIX, FAMILY_JOIN_PREFIX, derive_family_child_seed, derive_family_grant_salt,
+    family_ask_digest, family_key_fingerprint,
+};
+use xcr_crypto::{Keypair, PublicKey, Signature};
 use xcr_primitives::ChainDomain;
 use xcr_primitives::{Address, Amount, Hash32};
 
@@ -94,10 +98,8 @@ impl ChildKey {
     }
 
     pub fn keypair(&self, child_seed: &[u8; 32]) -> Keypair {
-        Keypair::from_seed(
-            ACCOUNT_SCHEME,
-            domain_hash("XCR.FAMILY.CHILD_KEY.V1", &[child_seed, &self.entropy]).0,
-        )
+        let derived = derive_family_child_seed(child_seed, &self.entropy);
+        Keypair::from_seed(ACCOUNT_SCHEME, *derived.as_bytes())
     }
 
     pub fn public_key(&self, child_seed: &[u8; 32]) -> PublicKey {
@@ -108,12 +110,7 @@ impl ChildKey {
 /// A short code to compare on both phones before setting up, so the parent knows the join code
 /// came from the child: four groups of four characters.
 pub fn key_fingerprint(key: &PublicKey) -> String {
-    let h = domain_hash(
-        "XCR.FAMILY.FINGERPRINT.V1",
-        &[&[key.scheme as u8], key.merkle_root.as_bytes()],
-    );
-    let hex = h.to_hex().to_uppercase();
-    [&hex[0..4], &hex[4..8], &hex[8..12], &hex[12..16]].join("-")
+    family_key_fingerprint(key)
 }
 
 /// What the child's app shows the parent: the child's name, Family Account key and own address.
@@ -125,7 +122,7 @@ pub struct FamilyJoinCode {
 }
 
 impl FamilyJoinCode {
-    pub const PREFIX: &'static str = "xcrfamilyjoin1_";
+    pub const PREFIX: &'static str = FAMILY_JOIN_PREFIX;
 
     pub fn to_code(&self) -> String {
         let mut out = Vec::with_capacity(1 + self.name.len() + 33 + 32);
@@ -189,8 +186,7 @@ pub fn issue_family_grant(
     let mut owner_kp = crate::wallet_keys::account_keypair(parent_seed);
     let owner = owner_kp.address();
     let owner_pubkey = owner_kp.public_key();
-    let mut salt = [0u8; 16];
-    salt.copy_from_slice(&domain_hash("XCR.FAMILY.GRANT_SALT.V1", &[&entropy]).0[..16]);
+    let salt = derive_family_grant_salt(&entropy);
     let session_id = LimitedKeyGrant::compute_id(
         chain,
         &owner,
@@ -266,7 +262,7 @@ pub struct FamilyAsk {
 }
 
 impl FamilyAsk {
-    pub const PREFIX: &'static str = "xcrfamilyask1_";
+    pub const PREFIX: &'static str = FAMILY_ASK_PREFIX;
 
     /// The request's id: what the child's key signs, and what the parent's app remembers so it
     /// never pays the same request twice.
@@ -277,18 +273,7 @@ impl FamilyAsk {
         note: &str,
         salt: &[u8; 16],
     ) -> Hash32 {
-        domain_hash(
-            "XCR.FAMILY.ASK.V1",
-            &[
-                session_id.as_bytes(),
-                &(recipient.len() as u16).to_le_bytes(),
-                recipient.as_bytes(),
-                &amount.bits().to_le_bytes(),
-                &[note.len() as u8],
-                note.as_bytes(),
-                salt,
-            ],
-        )
+        family_ask_digest(session_id, recipient, amount, note, salt)
     }
 
     pub fn id(&self) -> Hash32 {

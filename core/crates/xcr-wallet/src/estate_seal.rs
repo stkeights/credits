@@ -64,7 +64,6 @@ use xcr_stark_circuits::pool::LegacySweepKey;
 
 use crate::inheritance::{fetch_finalized_legacy_epoch, sweep_legacy_pool};
 use crate::pq_wallet::pool_spending_key;
-use crate::wallet_file::load_wallet_seed_zeroizing;
 
 fn refused(e: impl ToString) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, e.to_string())
@@ -80,7 +79,7 @@ pub fn split_estate_seal_with_seed(
     entropy: &[u8; 32],
 ) -> io::Result<Vec<EstateCard>> {
     let mut kit = EstateKit {
-        owner: xcr_sdk::account_keypair(seed).address(),
+        owner: crate::helpers::active_account_for_seed(seed).0,
         legacy_key: pool_spending_key(seed).legacy_sweep_key().to_bytes(),
         letter: letter.trim().to_owned(),
     };
@@ -97,7 +96,9 @@ pub fn cli_estate_seal_split(
     total_cards: u8,
     letter: &str,
 ) -> io::Result<(Address, Vec<EstateCard>)> {
-    let seed = load_wallet_seed_zeroizing(wallet_path)?;
+    let (seed, role) = crate::wallet_file::load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let (owner, _) =
+        crate::helpers::active_account_for_role(wallet_path.path(), seed.as_bytes(), role);
     let mut os_ent = os_random_32();
     let mut entropy = domain_hash("XCR.WALLET.ESTATE_SEAL.ENTROPY.V1", &[&os_ent]).0;
     zeroize_bytes(&mut os_ent);
@@ -105,7 +106,7 @@ pub fn cli_estate_seal_split(
         split_estate_seal_with_seed(seed.as_bytes(), threshold, total_cards, letter, &entropy);
     zeroize_bytes(&mut entropy);
     let cards = cards?;
-    Ok((xcr_sdk::account_keypair(seed.as_bytes()).address(), cards))
+    Ok((owner, cards))
 }
 
 /// File name of one card: `estate-<estate id>-card-<i>-of-<n>.txt`.

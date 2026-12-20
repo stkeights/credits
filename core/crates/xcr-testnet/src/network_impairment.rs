@@ -165,7 +165,7 @@ impl Relay {
     pub fn start(n: usize) -> io::Result<Self> {
         let mut sockets = Vec::with_capacity(n);
         for _ in 0..n {
-            let s = UdpSocket::bind("127.0.0.1:0")?;
+            let s = xcr_net_socket::bind_dual_stack_udp(SocketAddr::from(([127, 0, 0, 1], 0)))?;
             s.set_read_timeout(Some(POLL))?;
             sockets.push(s);
         }
@@ -429,5 +429,34 @@ mod tests {
         nodes[0].send_to(b"lost", relay.addr(1)).unwrap();
         assert_eq!(recv(&nodes[1]), None);
         assert_eq!(relay.counts().lost, 1);
+    }
+
+    #[test]
+    fn burst_of_64_mtu_datagrams_delivers_without_kernel_buffer_drops() {
+        let relay = Relay::start(2).unwrap();
+        let nodes = [bound(), bound()];
+        for (i, s) in nodes.iter().enumerate() {
+            xcr_net_socket::configure_udp_buffers(s);
+            relay.set_node_address(i, s.local_addr().unwrap());
+        }
+        const BURST: usize = 64;
+        const PAYLOAD_BYTES: usize = 1_200;
+        for seq in 0..BURST {
+            let mut pkt = vec![0xA5u8; PAYLOAD_BYTES];
+            pkt[..8].copy_from_slice(&(seq as u64).to_le_bytes());
+            nodes[0].send_to(&pkt, relay.addr(1)).unwrap();
+        }
+        let mut received = 0usize;
+        let mut buf = [0u8; 2_048];
+        while received < BURST {
+            let (n, src) = nodes[1]
+                .recv_from(&mut buf)
+                .expect("all 64 burst datagrams must arrive without Windows 64 KiB SO_RCVBUF drop");
+            assert_eq!(src, relay.addr(0));
+            assert_eq!(n, PAYLOAD_BYTES);
+            received += 1;
+        }
+        assert_eq!(received, BURST);
+        assert_eq!(relay.counts().forwarded, BURST as u64);
     }
 }

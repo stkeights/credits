@@ -135,17 +135,34 @@ fn install_and_redeploy_scripts_enforce_https_tls_root_proc_ownership_and_clean_
         uid_check < exec_ver,
         "/proc/$PID uid check must precede version_of /proc/$PID/exe"
     );
-    assert!(redeploy.contains("has_control_chars \"$work_dir\""));
+    assert!(redeploy.contains("validate_systemd_path \"working directory\" \"$work_dir\""));
+    assert!(redeploy.contains("if [ -z \"$p\" ] || has_control_chars \"$p\"; then"));
     assert!(redeploy.contains("has_control_chars \"$run_args\""));
+    assert!(redeploy.contains("require_xcr_owned_dir_if_root \"working directory\" \"$work_dir\""));
+    assert!(redeploy.contains("run_as_xcr()"));
     assert!(redeploy.contains("NoNewPrivileges=true"));
+    assert!(redeploy.contains("stat -L -c '%u' \"/proc/$PID/exe\""));
+    assert!(redeploy.contains("User=xcr"));
+    assert!(redeploy.contains("Group=xcr"));
+    assert!(redeploy.contains("ProtectSystem=strict"));
+    assert!(redeploy.contains("is_testnet_tag()"));
+    assert!(!redeploy.contains("*testnet*"));
 
     let install_sh = repo_file("scripts/install.sh");
     assert!(install_sh.contains("--proto '=https' --proto-redir '=https' --tlsv1.2 --globoff"));
+    assert!(install_sh.contains("is_testnet_tag()"));
+    assert!(!install_sh.contains("*testnet*"));
+
+    let publish_sh = repo_file("scripts/publish-node-release.sh");
+    assert!(publish_sh.contains("is_testnet_tag()"));
+    assert!(!publish_sh.contains("*testnet*"));
 
     let install_ps1 = repo_file("scripts/install.ps1");
     assert!(install_ps1.contains(
         "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12"
     ));
+    assert!(install_ps1.contains("function Test-TestnetTag"));
+    assert!(!install_ps1.contains("*testnet*"));
     assert!(install_ps1.contains("$Parts = @($UserPath -split ';' | Where-Object { $_ -ne '' })"));
     assert!(install_ps1.contains("(($Parts + $InstallDir) -join ';')"));
 
@@ -166,6 +183,30 @@ fn install_and_redeploy_scripts_enforce_https_tls_root_proc_ownership_and_clean_
     let build_inside = repo_file("contrib/repro/build-inside.sh");
     assert!(build_inside.contains("IMMUTABLE_SRC=\"${XCR_IMMUTABLE_SRC:-/xcr-immutable}\""));
     assert!(build_inside.contains("--remap-path-prefix=/build/xcr-immutable=/xcr-immutable"));
+
+    // Toolchain parity (`09 M-3`): repro Dockerfile and release workflow align to Rust 1.100.0.
+    let dockerfile = repo_file("contrib/repro/Dockerfile");
+    assert!(dockerfile.contains("ARG RUST_VERSION=1.100.0"));
+    assert!(dockerfile.contains("multirust-channel-manifest.toml"));
+    let release_yml = repo_file(".github/workflows/release.yml");
+    assert!(release_yml.contains("toolchain: 1.100.0"));
+    assert!(release_yml.contains("^v[0-9]+\\.[0-9]+\\.[0-9]+-testnet([.-][0-9A-Za-z]+)?$"));
+    assert!(!release_yml.contains("contains(github.ref_name, 'testnet')"));
+    assert!(!release_yml.contains("*testnet*"));
+
+    // CI workflows never persist `XCR_ORG_CHECKOUT_TOKEN` to `~/.gitconfig` (`SC-HIGH-06`).
+    for wf in [
+        ".github/workflows/ci.yml",
+        ".github/workflows/codeql.yml",
+        ".github/workflows/reproducible.yml",
+        ".github/workflows/release.yml",
+    ] {
+        let body = repo_file(wf);
+        assert!(
+            !body.contains("git config --global"),
+            "{wf} must not write checkout tokens into global ~/.gitconfig"
+        );
+    }
 }
 
 /// Runs `script` with `sh` and `settings`, in a fresh home folder, against an empty release
@@ -228,7 +269,9 @@ fn unsigned_mainnet_installs_are_refused() {
         "is a Mainnet updated version, and Mainnet installs one only when the authentication";
     for settings in [
         &[("XCR_CHANNEL", "mainnet")][..],
+        &[("XCR_CHANNEL", "Mainnet")][..],
         &[("XCR_VERSION", "v1.0.0")][..],
+        &[("XCR_VERSION", "v1.0.0-not-testnet")][..],
     ] {
         let (code, text, installed) = run_unpinned("scripts/install.sh", settings);
         assert_eq!(code, Some(1), "install.sh {settings:?}: {text}");
@@ -238,22 +281,28 @@ fn unsigned_mainnet_installs_are_refused() {
     let refusal = "a Mainnet node is installed or updated only when the authentication";
     for settings in [
         &[("XCR_CHANNEL", "mainnet")][..],
+        &[("XCR_CHANNEL", "Mainnet")][..],
         &[("XCR_RELEASE", "v1.0.0")][..],
+        &[("XCR_RELEASE", "v1.0.0-not-testnet")][..],
         &[("XCR_NODE_ARGS", "peer --mainnet --bind 127.0.0.1:1")][..],
         &[("XCR_NODE_ARGS", "peer --network mainnet --bind 127.0.0.1:1")][..],
+        &[(
+            "XCR_NODE_ARGS",
+            "peer --network  Mainnet --bind 127.0.0.1:1",
+        )][..],
     ] {
         let (code, text, installed) = run_unpinned("scripts/redeploy-testnet-node.sh", settings);
         assert_eq!(code, Some(1), "redeploy {settings:?}: {text}");
         assert!(text.contains(refusal), "redeploy {settings:?}: {text}");
         assert!(!installed, "redeploy {settings:?} installed something");
     }
-    // The PowerShell installer has the same rule (it can't run here; Windows CI has no test
+    // The PowerShell installer has the same strict rule (it can't run here; Windows CI has no test
     // release to run it against).
     let ps1 = repo_file("scripts/install.ps1");
     for rule in [
         "if ($Channel -eq \"mainnet\") { Stop-UnsignedMainnet",
-        "if ($Tag -and $Tag -notlike \"*testnet*\") { Stop-UnsignedMainnet",
-        "if ($ResolvedTag -notlike \"*testnet*\") { Stop-UnsignedMainnet",
+        "if ($Tag -and -not (Test-TestnetTag $Tag)) { Stop-UnsignedMainnet",
+        "if (-not (Test-TestnetTag $ResolvedTag)) { Stop-UnsignedMainnet",
     ] {
         assert!(ps1.contains(rule), "install.ps1 must keep: {rule}");
     }

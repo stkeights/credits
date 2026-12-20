@@ -177,17 +177,18 @@ fn charge_and_seal(name: &str, burned_before: u128, trailing_fee_ems_bits: u128)
         salt: s.salt,
         sig: s.sig,
     };
+    let exec =
+        xcr_ledger_executor::LedgerExecutor::new(crate::test_chain(), NetworkProfile::LocalDevnet);
     let (_, mutated, _) = run_contract_request(
-        &crate::test_chain(),
+        &exec,
+        None,
         &create,
         &mut l,
         &mut BTreeMap::new(),
         None,
         &mut fees,
-        &mut BTreeMap::new(),
         EpochId(0),
         &rules,
-        NetworkProfile::LocalDevnet,
         None,
         SEAL_TIME,
     )
@@ -409,17 +410,17 @@ fn charge_every_late_path(name: &str, rules: &ProtocolRules) -> Vec<Charge> {
     ] {
         let (held, burned) = (l.total_live_accounted_bits() + fees as u128, l.total_burned);
         let fees_before = fees;
+        let exec = xcr_ledger_executor::LedgerExecutor::new(chain, NetworkProfile::LocalDevnet);
         let (reply, mutated, _) = run_contract_request(
-            &chain,
+            &exec,
+            None,
             &req,
             &mut l,
             &mut BTreeMap::new(),
             None,
             &mut fees,
-            &mut BTreeMap::new(),
             EpochId(0),
             rules,
-            NetworkProfile::LocalDevnet,
             None,
             SEAL_TIME,
         )

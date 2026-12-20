@@ -236,9 +236,11 @@ pub(super) fn broadcast_encrypted_to_targets(
         return;
     }
     let encoded = msg.encode();
+    let now = Instant::now();
     for &addr in targets {
-        if let Some(peer) = sessions.get_mut(&addr) {
-            let sealed = peer.cipher.seal(&encoded);
+        if let Some(peer) = sessions.get_mut(&addr)
+            && let Ok(sealed) = peer.session.seal(&encoded, now)
+        {
             let _ = endpoint.send_1rtt_raw(addr, ChannelTag::P2pEncryptedMesh, &sealed);
         }
     }
@@ -261,13 +263,15 @@ pub(super) fn broadcast_encrypted(
         return;
     }
     let encoded = msg.encode();
+    let now = Instant::now();
     if eligible_count <= EPIDEMIC_GOSSIP_FANOUT {
         for (&addr, peer) in sessions.iter_mut() {
             if Some(addr) == exclude {
                 continue;
             }
-            let sealed = peer.cipher.seal(&encoded);
-            let _ = endpoint.send_1rtt_raw(addr, ChannelTag::P2pEncryptedMesh, &sealed);
+            if let Ok(sealed) = peer.session.seal(&encoded, now) {
+                let _ = endpoint.send_1rtt_raw(addr, ChannelTag::P2pEncryptedMesh, &sealed);
+            }
         }
         return;
     }
@@ -275,8 +279,9 @@ pub(super) fn broadcast_encrypted(
     let mut cursor = u64::from_le_bytes(hash.0[..8].try_into().unwrap()) as usize;
     let targets = select_epidemic_targets(sessions, exclude, EPIDEMIC_GOSSIP_FANOUT, &mut cursor);
     for addr in targets {
-        if let Some(peer) = sessions.get_mut(&addr) {
-            let sealed = peer.cipher.seal(&encoded);
+        if let Some(peer) = sessions.get_mut(&addr)
+            && let Ok(sealed) = peer.session.seal(&encoded, now)
+        {
             let _ = endpoint.send_1rtt_raw(addr, ChannelTag::P2pEncryptedMesh, &sealed);
         }
     }

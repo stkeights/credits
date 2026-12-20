@@ -59,11 +59,11 @@ use xcr_sdk::parse_decimal_xcr;
 
 use commands::{
     bolt11_swaps::*, bundles::*, burn_receipts::*, cheques::*, cold_signing::*, credscript::*,
-    deeds::*, deposit_filter::*, drops::*, free_transfers::*, group_pledges::*, handles::*,
-    held_payments::*, htlc::*, inheritance::*, key_change::*, lanes::*, multisig::*, node::*,
-    oracle_feeds::*, pay::*, paychan::*, payouts::*, polls::*, pools::*, presigned::*,
-    raw_lane_export::*, records::*, release::*, restricted::*, session_keys::*, shielded_pool::*,
-    stealth::*, subscriptions::*, tokens::*, trading::*, vault::*, wallet::*,
+    deeds::*, deposit_filter::*, drops::*, fiat_escrow::*, free_transfers::*, group_pledges::*,
+    handles::*, held_payments::*, htlc::*, inheritance::*, key_change::*, lanes::*, multisig::*,
+    node::*, offline::*, oracle_feeds::*, pay::*, paychan::*, payouts::*, polls::*, pools::*,
+    presigned::*, raw_lane_export::*, records::*, release::*, restricted::*, session_keys::*,
+    shielded_pool::*, stealth::*, subscriptions::*, tokens::*, trading::*, vault::*, wallet::*,
 };
 
 use passphrase_input::ZeroizingString;
@@ -95,7 +95,6 @@ struct CliOpts {
     node_given: bool,
     explicit_nodes: Vec<SocketAddr>,
     node_list: Vec<SocketAddr>,
-    use_testnet: bool,
     /// The `--wallet` file, with how to get its passphrase.
     wallet_path: xcr_cli::WalletFile,
     /// Single-unlock in-memory session cache avoiding redundant Argon2id KDF runs (`[S5-H5]`).
@@ -108,6 +107,7 @@ struct CliOpts {
     chips: u128,
     chips_given: bool,
     recipient: String,
+    recipient_given: bool,
     memo: String,
     viewing_key: ZeroizingString,
     invoice_id: String,
@@ -172,10 +172,10 @@ struct CliOpts {
     is_heir_role: bool,
     dex_sell: bool,
     dex_ioc: bool,
-    price_bits: u64,
+    price_bits: u128,
     fee_token_units: u64,
     out_asset_hex: String,
-    min_out_units: u64,
+    min_out_units: u128,
     lane_id: u32,
     collection_name: String,
     schema_name: String,
@@ -288,11 +288,88 @@ struct CliOpts {
     omr_max_matches: u16,
     /// `--locktime`: explicit Year-2106-safe `u64` CLTV locktime for `btc-htlc-script` (`[S5-M2]`).
     locktime_unix: Option<u64>,
+    /// `--allow-unchecked`: explicitly opt into signing unchecked `xcrunsigned1_` bundles (`17 H-07`).
+    allow_unchecked: bool,
+    /// `--cross-target-attested`: confirms cross-OS release binary passed `--release-suite` natively (`17 M-04`).
+    cross_target_attested: bool,
+    /// `--schedule`: path to watch-only `XCRHBS01` pre-signed heartbeat schedule (`IFR-14`).
+    schedule_path: Option<PathBuf>,
+    /// `--first-epoch`: first target epoch for `heartbeat-schedule`.
+    first_epoch: Option<u64>,
+    /// `--interval-epochs`: spacing between pre-signed heartbeats.
+    interval_epochs: Option<u64>,
+    /// `--count`: count of pre-signed heartbeats (`1..=120`).
+    count_arg: Option<usize>,
+    /// `--signal-file`: path to sealed constitutional holder-consent signal bytes (`UPGRADES.md §12`).
+    signal_file: Option<PathBuf>,
+    /// `--signal-hex`: hex-encoded constitutional holder-consent signal bytes.
+    signal_hex: String,
+    /// `--proposal-id`: 64-hex constitutional holder-consent proposal ID.
+    proposal_id_hex: String,
+    /// `--days`: allowance duration in days (`1`, `3`, `7`, or `30`) for `offline-set-aside`.
+    days_arg: Option<u64>,
+    /// `--mediator-pubkey`: 66-hex explicit PQ mediator public key for `fiat-escrow-lock`.
+    mediator_pubkey_hex: String,
+    /// `--bond`: seller bond XCR amount for `fiat-escrow-lock`.
+    bond_amount: Option<Amount>,
+    /// `--fiat-label`: human-readable fiat leg terms (e.g. `"USD 100 via SEPA"`).
+    fiat_label: String,
+    /// `--ticket`: `xcrfiat1_...` escrow ticket for `fiat-escrow-*`.
+    ticket_arg: String,
+    /// `--pair-request`: `xcrpair2:...` request URI for `pair-approve` (`C-29a`).
+    pair_request: String,
+    /// `--pair-bundle`: `xcrpaired2:...` bundle URI for `pair-receive` (`C-29a`).
+    pair_bundle: ZeroizingString,
+    /// `--sas-words` / `--confirm-words`: 6-word mutual SAS for V2 device pairing (`C-29a`).
+    words_sas: String,
+    /// `--full-seed`: explicit opt-in for root master-seed migration in `pair-approve` (`C-29a`).
+    full_seed: bool,
+    /// `--sender-address`: optional 64-hex expected approving sender address pin in `pair-receive`.
+    sender_address_hex: String,
+    /// `--url`: target HTTP/HTTPS URL for `http402-pay`.
+    url_arg: String,
+    /// `--spent-nullifiers-file`: optional file listing spent 64-hex raw RPO pool nullifiers for `build-holder-signal`.
+    spent_nullifiers_file: Option<PathBuf>,
+    /// `--source-zone`: source locality zone ID (`u32`) for `submit-locality-bridge` (RPC 239).
+    source_zone_id: Option<u32>,
+    /// `--target-zone`: target locality zone ID (`u32`) for `submit-locality-bridge` (RPC 239).
+    target_zone_id: Option<u32>,
+    /// `--claimable`: claimable XCR amount on target zone for `submit-locality-bridge` (RPC 239).
+    claimable_amount: Option<Amount>,
+    /// `--locator-hex`: hex-encoded target transport locator bytes for `submit-locality-bridge` (RPC 239).
+    locator_hex: String,
 }
 
 impl CliOpts {
     pub(crate) fn explicit_node(&self) -> Option<SocketAddr> {
         self.node_given.then_some(self.node_addr)
+    }
+
+    /// Resolves an explicit `--amount <XCR>` or `--chips <N>`, refusing omitted amounts so value-moving
+    /// commands never silently spend a default `1.00 XCR` (`17 H-06`).
+    pub(crate) fn require_amount(&self) -> Amount {
+        if let Some(amt) = self.amount_override {
+            return amt;
+        }
+        if self.chips_given {
+            return Amount::from_chips(self.chips).unwrap_or_else(|| fail("amount overflow"));
+        }
+        fail(&format!(
+            "{} requires an explicit `--amount <XCR>` (or `--chips <N>`)",
+            self.cmd
+        ))
+    }
+
+    /// Returns the explicit `--to <RECIPIENT>`, refusing omitted recipients instead of sending to
+    /// a hardcoded placeholder (`17 H-06`).
+    pub(crate) fn require_recipient(&self) -> &str {
+        if self.recipient_given && !self.recipient.trim().is_empty() {
+            return self.recipient.as_str();
+        }
+        fail(&format!(
+            "{} requires an explicit `--to <RECIPIENT>`",
+            self.cmd
+        ))
     }
 
     pub(crate) fn call_with_failover<T, F>(&self, call: F) -> std::io::Result<(SocketAddr, T)>
@@ -331,21 +408,38 @@ struct TradeBandArgs {
     max_fee_bits_day: Option<u64>,
 }
 
+/// Strictly parses a numeric CLI flag value, returning a sanitized error string on typos instead
+/// of falling back to a default (`17 H-06`, `17 M-05`).
+pub(crate) fn parse_strict_flag<T: std::str::FromStr>(
+    flag: &str,
+    value: &str,
+) -> Result<T, String> {
+    value
+        .parse()
+        .map_err(|_| format!("{flag} takes a whole number, got `{}`", clean_term(value)))
+}
+
 /// The number after a flag. A value that is not a whole number stops the command: these flags
 /// set limits and times, and a silently replaced typo would set the wrong one.
 fn number_flag(flag: &str, value: &str) -> Option<u64> {
-    match value.parse() {
+    match parse_strict_flag(flag, value) {
         Ok(n) => Some(n),
-        Err(_) => fail(&format!("{flag} takes a whole number, got `{value}`")),
+        Err(e) => fail(&e),
     }
 }
 
-/// Parses a required whole-number flag value. Typos must not become `0`.
+/// Parses a required whole-number flag value. Typos must not become `0` or silent defaults (`17 H-06`).
 fn parse_flag<T: std::str::FromStr>(flag: &str, value: &str) -> T {
-    match value.parse() {
+    match parse_strict_flag(flag, value) {
         Ok(n) => n,
-        Err(_) => fail(&format!("{flag} takes a whole number, got `{value}`")),
+        Err(e) => fail(&e),
     }
+}
+
+/// Ensures background Silent-SOS workers finish cleanly before exiting (`17 H-04`).
+fn exit_cli(code: i32) -> ! {
+    xcr_cli::silent_sos::finish_background();
+    process::exit(code);
 }
 
 /// The network a run is for: `--testnet` (or legacy `--practice`), `--devnet`, `--mainnet`, or
@@ -467,6 +561,16 @@ fn command_needs_network(cmd: &str) -> bool {
             | "sos-threshold"
             | "sos-remove"
             | "sos-status"
+            | "verify-backup"
+            | "heartbeat-schedule"
+            | "handle-pins"
+            | "pair-approve"
+            | "pair-receive"
+            | "offline-pay"
+            | "offline-list"
+            | "offline-relay-sign"
+            | "fiat-escrow-inspect"
+            | "fiat-escrow-buyer-sign"
     )
 }
 
@@ -480,11 +584,25 @@ fn main() {
     }
 }
 
+/// Installs the bit-exact-verified SIMD crypto backend once at CLI startup, logging loudly if
+/// parity verification ever fails instead of silently swallowing errors (`Q-05`).
+fn install_cli_simd_backend() {
+    match xcr_crypto_simd::install_simd_backend() {
+        Ok(_) | Err(xcr_crypto::backend::BackendParityError::AlreadyRegistered) => {}
+        Err(e) => {
+            eprintln!(
+                "warning: verified SIMD crypto backend parity check failed ({e:?}); continuing with ScalarBackend"
+            );
+        }
+    }
+}
+
 fn run_cli_main() {
+    install_cli_simd_backend();
     let mut args: Vec<String> = env::args().skip(1).collect();
     let Some(cmd_owned) = args.first().cloned() else {
         print_usage();
-        process::exit(2);
+        exit_cli(2);
     };
     let cmd = cmd_owned.as_str();
     if matches!(cmd, "--help" | "-h" | "help") {
@@ -500,35 +618,33 @@ fn run_cli_main() {
     match network_from_args(&args) {
         Ok(n) => xcr_cli::set_cli_network(n),
         Err(e) => {
-            eprintln!("{e}");
-            process::exit(2);
+            eprintln!("{}", clean_term_multiline(&e));
+            exit_cli(2);
         }
     }
     // Proof of reserves, receipts and refunds read their own options (`merchant_cli.rs`).
     if let Some(code) = merchant_cli::main_command(&args) {
-        process::exit(code);
+        exit_cli(code);
     }
     // PIN cash links read their own options too (`cash_link_cli.rs`).
     if let Some(code) = cash_link_cli::main_command(&args) {
-        process::exit(code);
+        exit_cli(code);
     }
     // Proofs of Innocence on pool payments read their own options (`innocence_cli.rs`).
     if let Some(code) = innocence_cli::main_command(&args) {
-        process::exit(code);
+        exit_cli(code);
     }
     // Watch-only audit descriptors (`IFR-19`), non-custodial swap-maker (`IFR-15`), and bounded
     // recurring mandates (`IFR-18`) read their own positional arguments and dedicated flags.
     if let Some(code) = commands::main_command(&args) {
-        xcr_cli::silent_sos::finish_background();
-        process::exit(code);
+        exit_cli(code);
     }
     if matches!(cmd, "release-verify" | "node-release-verify") {
-        process::exit(run_release_verify_cli(cmd, &args[1..]));
+        exit_cli(run_release_verify_cli(cmd, &args[1..]));
     }
 
     let mut node_addr: SocketAddr = "127.0.0.1:9400".parse().unwrap();
     let mut node_list: Vec<SocketAddr> = Vec::new();
-    let mut use_testnet = false;
     let mut node_given = false;
     let mut wallet_path = PathBuf::from("./credit.wallet");
     let mut from_phrase = false;
@@ -537,6 +653,7 @@ fn run_cli_main() {
     let mut chips: u128 = 100;
     let mut chips_given = false;
     let mut recipient = String::from("merchant-default");
+    let mut recipient_given = false;
     let mut memo = String::new();
     let mut viewing_key = ZeroizingString::default();
     let mut invoice_id = String::new();
@@ -593,10 +710,10 @@ fn run_cli_main() {
     let mut is_heir_role = false;
     let mut dex_sell = true;
     let mut dex_ioc = false;
-    let mut price_bits: u64 = 10_000;
+    let mut price_bits: u128 = 10_000;
     let mut fee_token_units: u64 = 1;
     let mut out_asset_hex = String::new();
-    let mut min_out_units: u64 = 1;
+    let mut min_out_units: u128 = 1;
     let mut lane_id: u32 = 1;
     let mut collection_name = String::from("CREDITS-GENESIS");
     let mut schema_name = String::from("ISO-AUDIT-V1");
@@ -676,21 +793,40 @@ fn run_cli_main() {
     let mut request_file: Option<PathBuf> = None;
     let mut omr_max_matches: u16 = 64;
     let mut locktime_unix: Option<u64> = None;
+    let mut allow_unchecked = false;
+    let mut cross_target_attested = false;
+    let mut schedule_path: Option<PathBuf> = None;
+    let mut first_epoch: Option<u64> = None;
+    let mut interval_epochs: Option<u64> = None;
+    let mut count_arg: Option<usize> = None;
+    let mut signal_file: Option<PathBuf> = None;
+    let mut signal_hex = String::new();
+    let mut proposal_id_hex = String::new();
+    let mut days_arg: Option<u64> = None;
+    let mut mediator_pubkey_hex = String::new();
+    let mut bond_amount: Option<Amount> = None;
+    let mut fiat_label = String::new();
+    let mut ticket_arg = String::new();
+    let mut pair_request = String::new();
+    let mut pair_bundle = ZeroizingString::default();
+    let mut words_sas = String::new();
+    let mut full_seed = false;
+    let mut sender_address_hex = String::new();
+    let mut url_arg = String::new();
+    let mut spent_nullifiers_file: Option<PathBuf> = None;
+    let mut source_zone_id: Option<u32> = None;
+    let mut target_zone_id: Option<u32> = None;
+    let mut claimable_amount: Option<Amount> = None;
+    let mut locator_hex = String::new();
 
     let mut i = 1usize;
     while i < args.len() {
         match args[i].as_str() {
-            "--testnet" | "--practice" => {
-                use_testnet = true;
-                i += 1;
-            }
             // The network itself was read before this loop (`network_from_args`).
-            "--devnet" | "--mainnet" => {
-                use_testnet = false;
+            "--testnet" | "--practice" | "--devnet" | "--mainnet" => {
                 i += 1;
             }
             "--network" if i + 1 < args.len() => {
-                use_testnet = xcr_cli::cli_network() == xcr_consensus::NetworkProfile::TestnetBeta;
                 i += 2;
             }
             "--node" if i + 1 < args.len() => {
@@ -708,7 +844,7 @@ fn run_cli_main() {
                     .filter(|s| !s.is_empty())
                 {
                     let parsed: SocketAddr = item.parse().unwrap_or_else(|e| {
-                        eprintln!("invalid address '{item}' in --nodes: {e}");
+                        eprintln!("invalid address '{}' in --nodes: {e}", clean_term(item));
                         process::exit(2);
                     });
                     node_list.push(parsed);
@@ -729,7 +865,10 @@ fn run_cli_main() {
             }
             "--amount" if i + 1 < args.len() => {
                 amount_override = Some(parse_decimal_xcr(&args[i + 1]).unwrap_or_else(|| {
-                    eprintln!("invalid decimal XCR --amount '{}'", args[i + 1]);
+                    eprintln!(
+                        "invalid decimal XCR --amount '{}'",
+                        clean_term(&args[i + 1])
+                    );
                     process::exit(2);
                 }));
                 i += 2;
@@ -744,6 +883,7 @@ fn run_cli_main() {
             }
             "--to" if i + 1 < args.len() => {
                 recipient = args[i + 1].clone();
+                recipient_given = true;
                 legacy_recipients.push(args[i + 1].clone());
                 i += 2;
             }
@@ -811,11 +951,11 @@ fn run_cli_main() {
                 i += 2;
             }
             "--threshold" if i + 1 < args.len() => {
-                threshold = args[i + 1].parse().unwrap_or(2);
+                threshold = parse_flag("--threshold", &args[i + 1]);
                 i += 2;
             }
             "--shares" if i + 1 < args.len() => {
-                total_shares = args[i + 1].parse().unwrap_or(3);
+                total_shares = parse_flag("--shares", &args[i + 1]);
                 i += 2;
             }
             "--shares-list" if i + 1 < args.len() => {
@@ -843,7 +983,7 @@ fn run_cli_main() {
                 i += 2;
             }
             "--ways" if i + 1 < args.len() => {
-                split_ways = args[i + 1].parse().unwrap_or(2);
+                split_ways = parse_flag("--ways", &args[i + 1]);
                 i += 2;
             }
             "--label" if i + 1 < args.len() => {
@@ -851,19 +991,19 @@ fn run_cli_main() {
                 i += 2;
             }
             "--interval-secs" if i + 1 < args.len() => {
-                sub_interval = args[i + 1].parse().unwrap_or(2_592_000);
+                sub_interval = parse_flag("--interval-secs", &args[i + 1]);
                 i += 2;
             }
             "--id" if i + 1 < args.len() => {
-                sub_id = args[i + 1].parse().unwrap_or(1);
+                sub_id = parse_flag("--id", &args[i + 1]);
                 i += 2;
             }
             "--txs" if i + 1 < args.len() => {
-                bench_txs = args[i + 1].parse().unwrap_or(300);
+                bench_txs = parse_flag("--txs", &args[i + 1]);
                 i += 2;
             }
             "--streams" if i + 1 < args.len() => {
-                bench_streams = args[i + 1].parse().unwrap_or(24);
+                bench_streams = parse_flag("--streams", &args[i + 1]);
                 i += 2;
             }
             "--policy" if i + 1 < args.len() => {
@@ -914,7 +1054,9 @@ fn run_cli_main() {
                 preimage_hex = take_arg_secret(&mut args[i + 1]);
                 i += 2;
             }
-            "--escrow-id" | "--channel-id" if i + 1 < args.len() => {
+            "--escrow-id" | "--channel-id" | "--contract-id" | "--offer-id"
+                if i + 1 < args.len() =>
+            {
                 contract_id_hex = args[i + 1].clone();
                 i += 2;
             }
@@ -946,8 +1088,9 @@ fn run_cli_main() {
                 i += 2;
             }
             "--supply" | "--units" if i + 1 < args.len() => {
-                units_arg = args[i + 1].parse().ok();
-                asset_supply = args[i + 1].parse().unwrap_or(1_000);
+                let parsed: u64 = parse_flag(&args[i], &args[i + 1]);
+                units_arg = Some(parsed);
+                asset_supply = parsed;
                 i += 2;
             }
             "--heir" => {
@@ -957,13 +1100,16 @@ fn run_cli_main() {
             "--window" if i + 1 < args.len() => {
                 timelock_secs =
                     xcr_cli::cancellable::parse_window(&args[i + 1]).unwrap_or_else(|| {
-                        eprintln!("invalid --window '{}' (try 10m, 1h or 24h)", args[i + 1]);
+                        eprintln!(
+                            "invalid --window '{}' (try 10m, 1h or 24h)",
+                            clean_term(&args[i + 1])
+                        );
                         process::exit(2);
                     });
                 i += 2;
             }
             "--timelock-secs" if i + 1 < args.len() => {
-                timelock_secs = args[i + 1].parse().unwrap_or(3_600);
+                timelock_secs = parse_flag("--timelock-secs", &args[i + 1]);
                 i += 2;
             }
             "--counter-lock" => {
@@ -1011,11 +1157,11 @@ fn run_cli_main() {
                 i += 1;
             }
             "--price-bits" if i + 1 < args.len() => {
-                price_bits = args[i + 1].parse().unwrap_or(10_000);
+                price_bits = parse_flag("--price-bits", &args[i + 1]);
                 i += 2;
             }
             "--fee-token-units" if i + 1 < args.len() => {
-                fee_token_units = args[i + 1].parse().unwrap_or(1);
+                fee_token_units = parse_flag("--fee-token-units", &args[i + 1]);
                 i += 2;
             }
             "--fee-bps" => {
@@ -1031,11 +1177,11 @@ fn run_cli_main() {
                 i += 2;
             }
             "--min-units" if i + 1 < args.len() => {
-                min_out_units = args[i + 1].parse().unwrap_or(1);
+                min_out_units = parse_flag("--min-units", &args[i + 1]);
                 i += 2;
             }
             "--lane" if i + 1 < args.len() => {
-                lane_id = args[i + 1].parse().unwrap_or(1);
+                lane_id = parse_flag("--lane", &args[i + 1]);
                 i += 2;
             }
             "--collection" if i + 1 < args.len() => {
@@ -1052,12 +1198,9 @@ fn run_cli_main() {
                 i += 2;
             }
             "--value" if i + 1 < args.len() => {
-                if let Ok(v) = args[i + 1].parse::<u64>() {
-                    param_value = v;
-                    param_value_override = Some(v);
-                } else {
-                    param_value = 500;
-                }
+                let v: u64 = parse_flag("--value", &args[i + 1]);
+                param_value = v;
+                param_value_override = Some(v);
                 i += 2;
             }
             "--choice" if i + 1 < args.len() => {
@@ -1089,7 +1232,7 @@ fn run_cli_main() {
                 i += 2;
             }
             "--cents" if i + 1 < args.len() => {
-                fiat_cents = args[i + 1].parse().unwrap_or(500);
+                fiat_cents = parse_flag("--cents", &args[i + 1]);
                 i += 2;
             }
             "--role" if i + 1 < args.len() => {
@@ -1105,26 +1248,22 @@ fn run_cli_main() {
                 i += 1;
             }
             "--inactivity-days" if i + 1 < args.len() => {
-                let days: u64 = args[i + 1].parse().unwrap_or(365);
+                let days: u64 = parse_flag("--inactivity-days", &args[i + 1]);
                 inactivity_epochs = days.saturating_mul(1_440);
                 i += 2;
             }
             "--inactivity-epochs" if i + 1 < args.len() => {
-                inactivity_epochs = args[i + 1]
-                    .parse()
-                    .unwrap_or(xcr_sdk::DEFAULT_LEGACY_INACTIVITY_EPOCHS);
+                inactivity_epochs = parse_flag("--inactivity-epochs", &args[i + 1]);
                 i += 2;
             }
             "--grace-days" if i + 1 < args.len() => {
-                let days: u64 = args[i + 1].parse().unwrap_or(30);
+                let days: u64 = parse_flag("--grace-days", &args[i + 1]);
                 grace_epochs = days.saturating_mul(1_440);
                 grace_epochs_override = Some(grace_epochs);
                 i += 2;
             }
             "--grace-epochs" if i + 1 < args.len() => {
-                grace_epochs = args[i + 1]
-                    .parse()
-                    .unwrap_or(xcr_sdk::DEFAULT_LEGACY_GRACE_EPOCHS);
+                grace_epochs = parse_flag("--grace-epochs", &args[i + 1]);
                 grace_epochs_override = Some(grace_epochs);
                 i += 2;
             }
@@ -1247,7 +1386,7 @@ fn run_cli_main() {
                 i += 2;
             }
             "--required-by-epoch" if i + 1 < args.len() => {
-                required_by_epoch_arg = args[i + 1].parse().ok();
+                required_by_epoch_arg = Some(parse_flag("--required-by-epoch", &args[i + 1]));
                 i += 2;
             }
             "--admin-cookie" if i + 1 < args.len() => {
@@ -1358,10 +1497,120 @@ fn run_cli_main() {
                 locktime_unix = Some(parse_flag("--locktime", &args[i + 1]));
                 i += 2;
             }
+            "--allow-unchecked" => {
+                allow_unchecked = true;
+                i += 1;
+            }
+            "--cross-target-attested" => {
+                cross_target_attested = true;
+                i += 1;
+            }
+            "--schedule" if i + 1 < args.len() => {
+                schedule_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--first-epoch" if i + 1 < args.len() => {
+                first_epoch = Some(parse_flag("--first-epoch", &args[i + 1]));
+                i += 2;
+            }
+            "--interval-epochs" if i + 1 < args.len() => {
+                interval_epochs = Some(parse_flag("--interval-epochs", &args[i + 1]));
+                i += 2;
+            }
+            "--count" if i + 1 < args.len() => {
+                count_arg = Some(parse_flag("--count", &args[i + 1]));
+                i += 2;
+            }
+            "--signal-file" if i + 1 < args.len() => {
+                signal_file = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--signal-hex" if i + 1 < args.len() => {
+                signal_hex = args[i + 1].clone();
+                i += 2;
+            }
+            "--proposal-id" if i + 1 < args.len() => {
+                proposal_id_hex = args[i + 1].clone();
+                i += 2;
+            }
+            "--days" if i + 1 < args.len() => {
+                days_arg = Some(parse_flag("--days", &args[i + 1]));
+                i += 2;
+            }
+            "--mediator-pubkey" if i + 1 < args.len() => {
+                mediator_pubkey_hex = args[i + 1].clone();
+                i += 2;
+            }
+            "--bond" if i + 1 < args.len() => {
+                bond_amount = Some(parse_decimal_xcr(&args[i + 1]).unwrap_or_else(|| {
+                    fail(&format!(
+                        "invalid decimal XCR --bond '{}'",
+                        clean_term(&args[i + 1])
+                    ))
+                }));
+                i += 2;
+            }
+            "--fiat-label" if i + 1 < args.len() => {
+                fiat_label = args[i + 1].clone();
+                i += 2;
+            }
+            "--ticket" if i + 1 < args.len() => {
+                ticket_arg = args[i + 1].clone();
+                i += 2;
+            }
+            "--pair-request" if i + 1 < args.len() => {
+                pair_request = args[i + 1].clone();
+                i += 2;
+            }
+            "--pair-bundle" if i + 1 < args.len() => {
+                pair_bundle = take_arg_secret(&mut args[i + 1]);
+                i += 2;
+            }
+            "--sas-words" | "--confirm-words" if i + 1 < args.len() => {
+                words_sas = args[i + 1].clone();
+                i += 2;
+            }
+            "--full-seed" => {
+                full_seed = true;
+                i += 1;
+            }
+            "--sender-address" if i + 1 < args.len() => {
+                sender_address_hex = args[i + 1].clone();
+                i += 2;
+            }
+            "--url" if i + 1 < args.len() => {
+                url_arg = args[i + 1].clone();
+                i += 2;
+            }
+            "--spent-nullifiers-file" if i + 1 < args.len() => {
+                spent_nullifiers_file = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--source-zone" if i + 1 < args.len() => {
+                source_zone_id = Some(parse_flag("--source-zone", &args[i + 1]));
+                i += 2;
+            }
+            "--target-zone" if i + 1 < args.len() => {
+                target_zone_id = Some(parse_flag("--target-zone", &args[i + 1]));
+                i += 2;
+            }
+            "--claimable" if i + 1 < args.len() => {
+                claimable_amount = Some(parse_decimal_xcr(&args[i + 1]).unwrap_or_else(|| {
+                    fail(&format!(
+                        "invalid decimal XCR --claimable '{}'",
+                        clean_term(&args[i + 1])
+                    ))
+                }));
+                i += 2;
+            }
+            "--locator-hex" if i + 1 < args.len() => {
+                locator_hex = args[i + 1].clone();
+                i += 2;
+            }
             other => {
                 eprintln!("unknown option: {}", clean_term(other));
                 print_usage();
-                process::exit(2);
+                exit_cli(2);
             }
         }
     }
@@ -1449,6 +1698,7 @@ fn run_cli_main() {
     resolve_secret("--code", &mut code_arg, false, false, false);
     resolve_secret("--duress-pin", &mut duress_pin, true, true, false);
     resolve_secret("--executor-key", &mut executor_key_uri, true, true, false);
+    resolve_secret("--pair-bundle", &mut pair_bundle, false, true, false);
 
     if node_list.is_empty() {
         if matches!(cmd, "bench" | "attack-audit") {
@@ -1480,7 +1730,6 @@ fn run_cli_main() {
         node_given,
         explicit_nodes,
         node_list: node_list.clone(),
-        use_testnet,
         wallet_path: wallet.clone(),
         wallet_session: wallet_session.clone(),
         from_phrase,
@@ -1489,6 +1738,7 @@ fn run_cli_main() {
         chips,
         chips_given,
         recipient: recipient.clone(),
+        recipient_given,
         memo: memo.clone(),
         viewing_key,
         invoice_id: invoice_id.clone(),
@@ -1628,6 +1878,31 @@ fn run_cli_main() {
         request_file,
         omr_max_matches,
         locktime_unix,
+        allow_unchecked,
+        cross_target_attested,
+        schedule_path,
+        first_epoch,
+        interval_epochs,
+        count_arg,
+        signal_file,
+        signal_hex,
+        proposal_id_hex,
+        days_arg,
+        mediator_pubkey_hex,
+        bond_amount,
+        fiat_label,
+        ticket_arg,
+        pair_request,
+        pair_bundle,
+        words_sas,
+        full_seed,
+        sender_address_hex,
+        url_arg,
+        spent_nullifiers_file,
+        source_zone_id,
+        target_zone_id,
+        claimable_amount,
+        locator_hex,
     };
     xcr_sdk::set_explicit_admin_cookie_path(admin_cookie_path);
     // On Mainnet, refuse spending/signing with pre-rotation clock-seeded wallets (`!is_current_seed`),
@@ -1675,6 +1950,19 @@ fn run_cli_main() {
                 | "node-release-seed"
                 | "node-release-signal"
                 | "node-update-status"
+                | "verify-backup"
+                | "heartbeat-submit"
+                | "fee-market"
+                | "work-credit-rate"
+                | "state-commitment"
+                | "transport-locators"
+                | "submit-locality-bridge"
+                | "locality-bridge-status"
+                | "holder-tally"
+                | "submit-holder-signal"
+                | "offline-relay-submit"
+                | "fiat-escrow-inspect"
+                | "pair-receive"
         )
         && let Ok(chk) = wallet_session.seed_check()
         && (!chk.current || chk.file_leaks_seed)
@@ -1697,7 +1985,7 @@ fn run_cli_main() {
         "export-view-key" => cmd_export_view_key(&opts),
         "cold-claim-prepare" => cmd_cold_claim_prepare(&opts),
         "cold-claim-broadcast" => cmd_cold_claim_broadcast(&opts),
-        "pay-multi" => cmd_pay_multi(&opts),
+        "pay-multi" | "batch-pay" => cmd_pay_multi(&opts),
         "split-bill" => cmd_split_bill(&opts),
         "sub-add" => cmd_sub_add(&opts),
         "sub-list" => cmd_sub_list(&opts),
@@ -1727,6 +2015,43 @@ fn run_cli_main() {
         "pool-omr-digest" => cmd_pool_omr_digest(&opts),
         "balance" => cmd_balance(&opts),
         "pay" => cmd_pay(&opts),
+        "http402-pay" => cmd_http402_pay(&opts),
+        "cancel-pending-nonce" | "cancel-nonce" => cmd_cancel_pending_nonce(&opts),
+        "direct-stealth" | "stealth-pay" => cmd_direct_stealth(&opts),
+        "sweep-node-wallet" => cmd_sweep_node_wallet(&opts),
+        "verify-backup" => cmd_verify_backup(&opts),
+        "pair-approve" => cmd_pair_approve(&opts),
+        "pair-receive" | "pair-complete" => cmd_pair_receive(&opts),
+        "fee-market" => cmd_fee_market(&opts),
+        "work-credit-rate" => cmd_work_credit_rate(&opts),
+        "state-commitment" => cmd_state_commitment(&opts),
+        "transport-locators" => cmd_transport_locators(&opts),
+        "submit-locality-bridge" => cmd_submit_locality_bridge(&opts),
+        "locality-bridge-status" => cmd_locality_bridge_status(&opts),
+        "heartbeat-schedule" => cmd_heartbeat_schedule(&opts),
+        "heartbeat-submit" => cmd_heartbeat_submit(&opts),
+        "handle-pins" => cmd_handle_pins(&opts),
+        "approve-handle-pin" | "handle-approve-change" => cmd_approve_handle_pin(&opts),
+        "sponsor-voucher" => cmd_sponsor_voucher(&opts),
+        "sponsor-register-account" => cmd_sponsor_register_account(&opts),
+        "sponsor-register-handle" => cmd_sponsor_register_handle(&opts),
+        "replace-escape-key" | "escape-key-replace" => cmd_replace_escape_key(&opts),
+        "accept-swap-offer" => cmd_accept_swap_offer(&opts),
+        "cancel-swap-offer" => cmd_cancel_swap_offer(&opts),
+        "build-holder-signal" => cmd_build_holder_signal(&opts),
+        "submit-holder-signal" | "holder-signal" => cmd_submit_holder_signal(&opts),
+        "holder-tally" => cmd_holder_tally(&opts),
+        "offline-set-aside" => cmd_offline_set_aside(&opts),
+        "offline-pay" => cmd_offline_pay(&opts),
+        "offline-accept" => cmd_offline_accept(&opts),
+        "offline-list" => cmd_offline_list(&opts),
+        "offline-refresh" => cmd_offline_refresh(&opts),
+        "offline-relay-sign" => cmd_offline_relay_sign(&opts),
+        "offline-relay-submit" => cmd_offline_relay_submit(&opts),
+        "fiat-escrow-lock" => cmd_fiat_escrow_lock(&opts),
+        "fiat-escrow-inspect" => cmd_fiat_escrow_inspect(&opts),
+        "fiat-escrow-buyer-sign" => cmd_fiat_escrow_buyer_sign(&opts),
+        "fiat-escrow-release" => cmd_fiat_escrow_release(&opts),
         "invoice" => cmd_invoice(&opts),
         "voucher-create" => cmd_voucher_create(&opts),
         "voucher-claim" => cmd_voucher_claim(&opts),
@@ -1997,11 +2322,107 @@ fn run_cli_main() {
 
 fn print_usage() {
     eprintln!(
-        "Usage: xcr-cli <status|release-keygen|release-authority|release-sign|release-archives-sign|release-policy|release-cosign|release-combine|release-verify|node-release-verify|agent-key|node-update-status|node-release-sign|node-release-seed|node-release-signal|init-wallet|encrypt-wallet|decrypt-wallet|split-backup|combine-backup|export-pubkey|export-view-key|export-watch-key|import-watch-key|watch-balance|watch-tax-export|cold-prepare|cold-sign|cold-broadcast|cold-claim-prepare|cold-claim-broadcast|pay|pay-multi|split-bill|sub-add|sub-list|sub-cancel|sub-run|mandate-create|mandate-pull|mandate-undo|mandate-cancel|mandate-list|liquidity-add|liquidity-remove|liquidity-list|swap|swap-maker|balance|history|tax-export|prove-address|check-seed|move-wallet|verify-address-proof|watch|inspect|stealth-address|reannounce-stealth|invoice|scan|claim-stealth|voucher-create|voucher-claim|backup|recover|alias-set|resolve|light-verify|light-sync|set-birthday-epoch|consolidate-pool|revive-retired-note|emergency-exit-pool|pool-omr-hint|pool-omr-digest|guardian|vault-deposit|vault-withdraw|vault-cancel|vault-status|legacy-set|legacy-clear|legacy-ping|legacy-cancel-claim|legacy-status|legacy-export-executor-card|legacy-sweep-pool|pool-pay-clean|pool-accept-clean|pool-carry-forward|legacy-scan|estate-seal-split|estate-seal-inspect|estate-seal-combine|estate-seal-claim|unlock-genesis-headers|bench|attack-audit|shutdown|reserves-build|reserves-verify|pay-with-receipt|receipt-accept|receipts|refund|send-cancellable|cancel-send|pending-sends|cash-link-create|cash-link-show|cash-link-claim|cash-link-list|cash-link-take-back|group-tab-create|group-tab-join|group-tab-invite|group-tab-list|group-tab-add|group-tab-sign|group-tab-import|group-tab-export|group-tab-balances|group-tab-settle|shield-set|shield-off|shield-keep|shield-status|shield-trust|shield-untrust|copilot-set|copilot-clear|copilot-watch|copilot-check|copilot-ask-undo|copilot-undo-code|copilot-undo|copilot-key|copilot-register|copilot-unregister|copilot-status|copilot-cancel|sos-enrol|sos-fund|sos-sweep|sos-status|sos-threshold|sos-remove|sos-drill|sos-guard-add|sos-guard-list|sos-guard-remove|sos-watch|metered-check-issue|metered-check-reading|metered-check-cash|metered-check-cancel|milestone-pledge-create|milestone-pledge-show|milestone-pledge-list|milestone-pledge-veto|milestone-pledge-unveto|key-change|rotate-key|escape-rotate-key|escape-key-register|register-escape-key|escape-policy-plan|key-record> [options]"
+        "Usage: xcr-cli <status|fee-market|fee-market-4d|work-credit-rate|state-commitment|transport-locators|submit-locality-bridge|locality-bridge-status|revive-account|stableswap-pool|stableswap|batch-auction|atomic-bundle|agent-quota|dtn-voucher|htlc-claim-spv|multisig-escape|legacy-revive|release-keygen|release-authority|release-sign|release-archives-sign|release-policy|release-cosign|release-combine|release-verify|node-release-verify|agent-key|node-update-status|node-release-sign|node-release-seed|node-release-signal|init-wallet|encrypt-wallet|decrypt-wallet|sweep-node-wallet|verify-backup|pair-approve|pair-receive|split-backup|combine-backup|export-pubkey|export-view-key|export-watch-key|import-watch-key|watch-balance|watch-tax-export|cold-prepare|cold-sign|cold-broadcast|cold-claim-prepare|cold-claim-broadcast|pay|http402-pay|batch-pay|pay-multi|direct-stealth|cancel-pending-nonce|split-bill|sub-add|sub-list|sub-cancel|sub-run|mandate-create|mandate-pull|mandate-undo|mandate-cancel|mandate-list|liquidity-add|liquidity-remove|liquidity-list|swap|swap-maker|accept-swap-offer|cancel-swap-offer|fiat-escrow-lock|fiat-escrow-inspect|fiat-escrow-buyer-sign|fiat-escrow-release|offline-set-aside|offline-pay|offline-accept|offline-list|offline-refresh|offline-relay-sign|offline-relay-submit|balance|history|tax-export|prove-address|check-seed|move-wallet|verify-address-proof|watch|inspect|stealth-address|reannounce-stealth|invoice|scan|claim-stealth|voucher-create|voucher-claim|backup|recover|alias-set|resolve|handle-pins|approve-handle-pin|sponsor-voucher|sponsor-register-account|sponsor-register-handle|light-verify|light-sync|set-birthday-epoch|consolidate-pool|revive-retired-note|emergency-exit-pool|pool-omr-hint|pool-omr-digest|guardian|vault-deposit|vault-withdraw|vault-cancel|vault-status|legacy-set|legacy-clear|legacy-ping|legacy-cancel-claim|legacy-status|heartbeat-schedule|heartbeat-submit|legacy-export-executor-card|legacy-sweep-pool|pool-pay-clean|pool-accept-clean|pool-carry-forward|legacy-scan|estate-seal-split|estate-seal-inspect|estate-seal-combine|estate-seal-claim|build-holder-signal|holder-signal|submit-holder-signal|holder-tally|unlock-genesis-headers|bench|attack-audit|shutdown|reserves-build|reserves-verify|pay-with-receipt|receipt-accept|receipts|refund|send-cancellable|cancel-send|pending-sends|cash-link-create|cash-link-show|cash-link-claim|cash-link-list|cash-link-take-back|group-tab-create|group-tab-join|group-tab-invite|group-tab-list|group-tab-add|group-tab-sign|group-tab-import|group-tab-export|group-tab-balances|group-tab-settle|shield-set|shield-off|shield-keep|shield-status|shield-trust|shield-untrust|copilot-set|copilot-clear|copilot-watch|copilot-check|copilot-ask-undo|copilot-undo-code|copilot-undo|copilot-key|copilot-register|copilot-unregister|copilot-status|copilot-cancel|sos-enrol|sos-fund|sos-sweep|sos-status|sos-threshold|sos-remove|sos-drill|sos-guard-add|sos-guard-list|sos-guard-remove|sos-watch|metered-check-issue|metered-check-reading|metered-check-cash|metered-check-cancel|milestone-pledge-create|milestone-pledge-show|milestone-pledge-list|milestone-pledge-veto|milestone-pledge-unveto|key-change|rotate-key|escape-rotate-key|escape-key-register|register-escape-key|replace-escape-key|escape-policy-plan|key-record> [options]"
     );
 }
 
 fn fail(msg: &str) -> ! {
     eprintln!("error: {}", clean_term_multiline(msg));
-    process::exit(1);
+    exit_cli(1);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use xcr_consensus::NetworkProfile;
+
+    #[test]
+    fn strict_numeric_flag_parser_rejects_typos_and_sanitizes_errors() {
+        assert_eq!(parse_strict_flag::<u64>("--min-units", "42"), Ok(42));
+        assert_eq!(
+            parse_strict_flag::<u64>("--price-bits", "10000"),
+            Ok(10_000)
+        );
+        assert_eq!(
+            parse_strict_flag::<u64>("--required-by-epoch", "120"),
+            Ok(120)
+        );
+        for (flag, bad) in [
+            ("--min-units", "100k"),
+            ("--min-units", ""),
+            ("--price-bits", "1.5"),
+            ("--fee-token-units", "one"),
+            ("--id", "abc"),
+            ("--required-by-epoch", "soon"),
+            ("--epoch", "-5"),
+            ("--from-epoch", "10x"),
+            ("--to-epoch", "latest"),
+            ("--timelock-secs", "1h"),
+            ("--locktime", "never"),
+            ("--max-matches", "9999999"),
+            ("--threshold", "-1"),
+            ("--ways", "two"),
+        ] {
+            let err = parse_strict_flag::<u16>(flag, bad).unwrap_err();
+            assert!(err.contains(flag), "error must name {flag}: {err}");
+        }
+        // Terminal escape codes in bad flag values are sanitized out of error messages.
+        let esc_err = parse_strict_flag::<u64>("--min-units", "\x1b[31mbad\x1b[0m").unwrap_err();
+        assert!(!esc_err.contains('\x1b'));
+    }
+
+    #[test]
+    fn cli_simd_backend_installer_is_idempotent_and_active() {
+        install_cli_simd_backend();
+        install_cli_simd_backend();
+        assert_eq!(
+            xcr_crypto::verify_backend_bit_exact(xcr_crypto::active_crypto_backend()),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn explicit_node_is_never_overwritten_by_testnet_profile() {
+        let pinned: SocketAddr = "127.0.0.1:19455".parse().unwrap();
+        let resolved = session::resolve_node_addr_for_network(
+            NetworkProfile::TestnetBeta,
+            Path::new("./credit.wallet"),
+            Some(pinned),
+            &[],
+        );
+        assert_eq!(resolved, pinned);
+    }
+
+    #[test]
+    fn offline_commands_do_not_trigger_network_discovery() {
+        for cmd in [
+            "verify-backup",
+            "heartbeat-schedule",
+            "handle-pins",
+            "pair-approve",
+            "pair-receive",
+            "offline-pay",
+            "offline-list",
+            "offline-relay-sign",
+            "fiat-escrow-inspect",
+            "fiat-escrow-buyer-sign",
+        ] {
+            assert!(
+                !command_needs_network(cmd),
+                "{cmd} must be offline and skip peer discovery"
+            );
+        }
+        for cmd in [
+            "fee-market",
+            "holder-tally",
+            "accept-swap-offer",
+            "direct-stealth",
+        ] {
+            assert!(
+                command_needs_network(cmd),
+                "{cmd} must enable peer discovery"
+            );
+        }
+    }
 }

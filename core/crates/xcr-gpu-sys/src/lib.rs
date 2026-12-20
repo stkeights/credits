@@ -49,11 +49,41 @@
 //!   it in a separate `xcr-console gpu-worker` process ([`worker`]), so a fault in a vendor OpenCL
 //!   compiler or driver can crash only that worker, which holds no keys or node state.
 
+#![deny(unsafe_op_in_unsafe_fn)]
+
 pub mod worker;
 
 mod release_probe;
 
 pub use release_probe::release_probe;
+
+/// Sanitizes an untrusted OpenCL vendor device-name string by replacing ASCII/Unicode control
+/// characters with spaces, collapsing whitespace, and trimming, so vendor strings containing
+/// `\t`/`\r`/`\x1b` never cause [`worker::WorkerMessage::decode`] to reject a valid GPU (`14 L-02`).
+pub(crate) fn sanitize_device_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(worker::MAX_DEVICE_NAME_BYTES));
+    let mut prev_space = false;
+    for ch in raw.chars() {
+        let mapped = if ch.is_control() { ' ' } else { ch };
+        if mapped == ' ' {
+            if !out.is_empty() && !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(mapped);
+            prev_space = false;
+        }
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "OpenCL GPU".to_owned()
+    } else {
+        out
+    }
+}
 
 /// OpenCL C99 8-round RFC 6234 SHA-256 `RecursiveZkState` folding kernel (bit-identical to
 /// `xcr_ponc::execute_zk_fold_from_context` and the `wgpu` WGSL desktop shader).
@@ -277,6 +307,21 @@ mod imp {
     ];
 
     #[cfg(target_os = "windows")]
+    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+    #[cfg(target_os = "windows")]
+    const DUPLICATE_SAME_ACCESS: u32 = 0x0000_0002;
+    #[cfg(target_os = "windows")]
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    #[cfg(target_os = "windows")]
+    const FILE_SHARE_READ_WRITE: u32 = 0x0000_0001 | 0x0000_0002;
+    #[cfg(target_os = "windows")]
+    const OPEN_EXISTING: u32 = 3;
+    #[cfg(target_os = "windows")]
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+    #[cfg(target_os = "windows")]
+    const NUL_WIDE: [u16; 4] = [b'N' as u16, b'U' as u16, b'L' as u16, 0];
+
+    #[cfg(target_os = "windows")]
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn LoadLibraryExW(
@@ -286,6 +331,28 @@ mod imp {
         ) -> *mut c_void;
         fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *mut c_void;
         fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
+        fn GetCurrentProcess() -> *mut c_void;
+        fn GetStdHandle(n_std_handle: u32) -> *mut c_void;
+        fn SetStdHandle(n_std_handle: u32, h_handle: *mut c_void) -> i32;
+        fn DuplicateHandle(
+            h_source_process_handle: *mut c_void,
+            h_source_handle: *mut c_void,
+            h_target_process_handle: *mut c_void,
+            lp_target_handle: *mut *mut c_void,
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_options: u32,
+        ) -> i32;
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *const c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: *mut c_void,
+        ) -> *mut c_void;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
     }
 
     #[cfg(target_os = "windows")]
@@ -461,6 +528,7 @@ mod imp {
     #[cfg(target_os = "linux")]
     unsafe extern "C" {
         fn prctl(option: i32, ...) -> i32;
+        fn getppid() -> i32;
         fn fcntl(fd: i32, cmd: i32, ...) -> i32;
         fn dup2(old_fd: i32, new_fd: i32) -> i32;
     }
@@ -469,7 +537,8 @@ mod imp {
     ///
     /// - `PR_SET_NO_NEW_PRIVS`: nothing the worker or a driver executes can gain privileges
     ///   (set-user-ID binaries, file capabilities).
-    /// - `PR_SET_PDEATHSIG`: the kernel kills the worker if the node that started it goes away.
+    /// - `PR_SET_PDEATHSIG`: the kernel kills the worker if the node that started it goes away;
+    ///   errors are checked and `getppid() == 1` closes the fork-to-`prctl` orphan race (`14 M-05`).
     /// - The protocol moves to a private copy of file descriptor 1, and descriptor 1 is pointed
     ///   at descriptor 2 (`/dev/null` from the node), so a driver that prints to standard output
     ///   cannot corrupt a reply.
@@ -481,8 +550,8 @@ mod imp {
         const PR_SET_NO_NEW_PRIVS: i32 = 38;
         const SIGKILL: c_ulong = 9;
         const F_DUPFD_CLOEXEC: i32 = 1030;
-        // SAFETY: `prctl`, `fcntl` and `dup2` take integers only; the descriptor returned by
-        // `fcntl` is new, owned by nobody else, and handed to exactly one `File`.
+        // SAFETY: `prctl`, `getppid`, `fcntl` and `dup2` take integers only; the descriptor
+        // returned by `fcntl` is new, owned by nobody else, and handed to exactly one `File`.
         unsafe {
             if prctl(
                 PR_SET_NO_NEW_PRIVS,
@@ -494,13 +563,22 @@ mod imp {
             {
                 return Err(std::io::Error::last_os_error());
             }
-            let _ = prctl(
+            if prctl(
                 PR_SET_PDEATHSIG,
                 SIGKILL,
                 0 as c_ulong,
                 0 as c_ulong,
                 0 as c_ulong,
-            );
+            ) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            if getppid() == 1 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "parent process exited before worker armed PR_SET_PDEATHSIG",
+                ));
+            }
             let protocol_fd = fcntl(1, F_DUPFD_CLOEXEC, 3i32);
             if protocol_fd < 0 {
                 return Err(std::io::Error::last_os_error());
@@ -513,12 +591,78 @@ mod imp {
         }
     }
 
+    /// Isolates the Windows worker protocol stream (`14 M-05`): duplicates `STD_OUTPUT_HANDLE`
+    /// into a private, non-inheritable `File` handle and redirects `STD_OUTPUT_HANDLE` to `NUL`
+    /// so vendor OpenCL driver stdout diagnostics can never corrupt binary protocol frames.
     #[cfg(target_os = "windows")]
     pub(crate) fn prepare_worker_process() -> std::io::Result<Box<dyn std::io::Write>> {
-        Ok(Box::new(std::io::stdout()))
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+
+        // SAFETY: `GetCurrentProcess` returns a valid pseudo-handle; `GetStdHandle` reads the
+        // process standard output handle.
+        let orig_stdout = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+        if orig_stdout.is_null() || orig_stdout as isize == -1 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "worker standard output handle is unavailable",
+            ));
+        }
+        let mut protocol_raw: *mut c_void = ptr::null_mut();
+        // SAFETY: `orig_stdout` is a valid handle; `b_inherit_handle = 0` keeps the duplicated
+        // protocol handle non-inheritable across any child spawned by an OpenCL compiler.
+        let dup_ok = unsafe {
+            let proc = GetCurrentProcess();
+            DuplicateHandle(
+                proc,
+                orig_stdout,
+                proc,
+                &mut protocol_raw,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            )
+        };
+        if dup_ok == 0 || protocol_raw.is_null() || protocol_raw as isize == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `DuplicateHandle` succeeded and returned a unique handle owned solely here.
+        let protocol = std::fs::File::from(unsafe { OwnedHandle::from_raw_handle(protocol_raw) });
+
+        // Redirect `STD_OUTPUT_HANDLE` to `NUL` so vendor driver prints cannot corrupt `protocol`.
+        // SAFETY: `NUL_WIDE` is a NUL-terminated static UTF-16 string.
+        let nul_handle = unsafe {
+            CreateFileW(
+                NUL_WIDE.as_ptr(),
+                GENERIC_WRITE,
+                FILE_SHARE_READ_WRITE,
+                ptr::null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                ptr::null_mut(),
+            )
+        };
+        if nul_handle.is_null() || nul_handle as isize == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `nul_handle` is a valid open write handle to `NUL`. On failure we close it;
+        // on success Windows owns it as `STD_OUTPUT_HANDLE` for the lifetime of this worker.
+        if unsafe { SetStdHandle(STD_OUTPUT_HANDLE, nul_handle) } == 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                let _ = CloseHandle(nul_handle);
+            }
+            return Err(err);
+        }
+        Ok(Box::new(protocol))
     }
 
     unsafe fn load_sym<T>(lib: *mut c_void, symbol: &CStr) -> Option<T> {
+        const {
+            assert!(
+                std::mem::size_of::<T>() == std::mem::size_of::<*mut c_void>(),
+                "OpenCL symbol target type must be pointer-sized"
+            );
+        }
         #[cfg(target_os = "linux")]
         let raw = unsafe { dlsym(lib, symbol.as_ptr()) };
         #[cfg(target_os = "windows")]
@@ -645,6 +789,9 @@ mod imp {
                 let mut chosen_plat = ptr::null_mut();
                 let mut chosen_dev = ptr::null_mut();
                 for &plat in &platforms[..(num_platforms as usize).min(8)] {
+                    if plat.is_null() {
+                        continue;
+                    }
                     let mut dev = ptr::null_mut();
                     let mut n_dev = 0u32;
                     if get_devices(plat, CL_DEVICE_TYPE_GPU, 1, &mut dev, &mut n_dev) == CL_SUCCESS
@@ -661,24 +808,28 @@ mod imp {
                     return None;
                 }
 
-                let mut name_buf = [0u8; 128];
+                let mut name_buf = [0u8; 256];
                 let mut actual_len = 0usize;
-                let _ = get_info(
+                let device_name = if get_info(
                     chosen_dev,
                     CL_DEVICE_NAME,
                     name_buf.len() - 1,
                     name_buf.as_mut_ptr().cast(),
                     &mut actual_len,
-                );
-                let end = name_buf
-                    .iter()
-                    .position(|&b| b == 0)
-                    .unwrap_or(actual_len.min(127));
-                let device_name = String::from_utf8_lossy(&name_buf[..end]).trim().to_owned();
+                ) == CL_SUCCESS
+                {
+                    let end = name_buf
+                        .iter()
+                        .position(|&b| b == 0)
+                        .unwrap_or(actual_len.min(name_buf.len() - 1));
+                    super::sanitize_device_name(&String::from_utf8_lossy(&name_buf[..end]))
+                } else {
+                    "OpenCL GPU".to_owned()
+                };
 
                 const CL_CONTEXT_PLATFORM: isize = 0x1084;
                 let ctx_props: [isize; 3] = [CL_CONTEXT_PLATFORM, chosen_plat as isize, 0];
-                let mut err = 0i32;
+                let mut err = CL_SUCCESS;
                 let ctx = create_ctx(
                     ctx_props.as_ptr(),
                     1,
@@ -688,12 +839,19 @@ mod imp {
                     &mut err,
                 );
                 if ctx.is_null() || err != CL_SUCCESS {
+                    if !ctx.is_null() {
+                        let _ = rel_ctx(ctx);
+                    }
                     close_opencl_library(lib);
                     return None;
                 }
 
+                err = CL_SUCCESS;
                 let queue = create_queue(ctx, chosen_dev, 0, &mut err);
                 if queue.is_null() || err != CL_SUCCESS {
+                    if !queue.is_null() {
+                        let _ = rel_queue(queue);
+                    }
                     let _ = rel_ctx(ctx);
                     close_opencl_library(lib);
                     return None;
@@ -701,8 +859,12 @@ mod imp {
 
                 let src_ptr = OPENCL_ZK_FOLD_KERNEL_SRC.as_ptr().cast::<c_char>();
                 let src_len = OPENCL_ZK_FOLD_KERNEL_SRC.len();
+                err = CL_SUCCESS;
                 let program = create_prog(ctx, 1, &src_ptr, &src_len, &mut err);
                 if program.is_null() || err != CL_SUCCESS {
+                    if !program.is_null() {
+                        let _ = rel_prog(program);
+                    }
                     let _ = rel_queue(queue);
                     let _ = rel_ctx(ctx);
                     close_opencl_library(lib);
@@ -724,8 +886,12 @@ mod imp {
                     return None;
                 }
 
+                err = CL_SUCCESS;
                 let kernel = create_kernel(program, c"zk_fold_search".as_ptr(), &mut err);
                 if kernel.is_null() || err != CL_SUCCESS {
+                    if !kernel.is_null() {
+                        let _ = rel_kernel(kernel);
+                    }
                     let _ = rel_prog(program);
                     let _ = rel_queue(queue);
                     let _ = rel_ctx(ctx);
@@ -762,13 +928,30 @@ mod imp {
                     (d, k) => d.min(k).min(256),
                 };
 
-                let params_buf =
-                    create_buf(ctx, CL_MEM_READ_ONLY, 12 * 4, ptr::null_mut(), &mut err);
-                let out_buf = create_buf(ctx, CL_MEM_READ_WRITE, 4 * 4, ptr::null_mut(), &mut err);
-                if params_buf.is_null() || out_buf.is_null() || err != CL_SUCCESS {
+                let mut params_err = CL_SUCCESS;
+                let params_buf = create_buf(
+                    ctx,
+                    CL_MEM_READ_ONLY,
+                    12 * 4,
+                    ptr::null_mut(),
+                    &mut params_err,
+                );
+                if params_buf.is_null() || params_err != CL_SUCCESS {
                     if !params_buf.is_null() {
                         let _ = rel_mem(params_buf);
                     }
+                    let _ = rel_kernel(kernel);
+                    let _ = rel_prog(program);
+                    let _ = rel_queue(queue);
+                    let _ = rel_ctx(ctx);
+                    close_opencl_library(lib);
+                    return None;
+                }
+                let mut out_err = CL_SUCCESS;
+                let out_buf =
+                    create_buf(ctx, CL_MEM_READ_WRITE, 4 * 4, ptr::null_mut(), &mut out_err);
+                if out_buf.is_null() || out_err != CL_SUCCESS {
+                    let _ = rel_mem(params_buf);
                     if !out_buf.is_null() {
                         let _ = rel_mem(out_buf);
                     }
@@ -1030,5 +1213,87 @@ mod tests {
             unsafe { imp::close_dll(k32) };
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn sanitize_device_name_strips_control_chars_without_self_dos() {
+        assert_eq!(
+            sanitize_device_name("  NVIDIA\tRTX\x1b[31m4090\r\n "),
+            "NVIDIA RTX [31m4090"
+        );
+        assert_eq!(sanitize_device_name("\x00\t\n\r"), "OpenCL GPU");
+        assert!(
+            !sanitize_device_name("AMD\x07Radeon\x1b[0m")
+                .chars()
+                .any(char::is_control)
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_prepare_worker_process_isolates_protocol_from_stdout_noise_m05() {
+        use std::io::Write;
+        const SUBPROC_ENV: &str = "XCR_GPU_SYS_TEST_PREPARE_SUBPROC";
+        const SENTINEL: &[u8] = b"\x00XCR_PROTO_START\x00";
+        const NOISE: &str = "DRIVER NOISE THAT MUST NOT CORRUPT FRAMES";
+        if std::env::var_os(SUBPROC_ENV).is_some() {
+            let mut protocol = imp::prepare_worker_process().expect("prepare_worker_process");
+            // Simulated noisy OpenCL driver writing directly to standard output must go to NUL.
+            println!("{NOISE}");
+            let _ = std::io::stdout().flush();
+            // Protocol writes on the duplicated private handle must arrive intact.
+            protocol.write_all(SENTINEL).expect("write sentinel");
+            worker::write_message(
+                &mut protocol,
+                &worker::WorkerMessage::NoDevice {
+                    version: worker::PROTOCOL_VERSION,
+                },
+            )
+            .expect("write protocol frame");
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let mut cmd = worker::configure_worker_command(
+            &exe,
+            &[
+                std::ffi::OsString::from("--exact"),
+                std::ffi::OsString::from(
+                    "tests::windows_prepare_worker_process_isolates_protocol_from_stdout_noise_m05",
+                ),
+            ],
+            &["SystemRoot", "WINDIR"],
+        );
+        cmd.env(SUBPROC_ENV, "1");
+        cmd.stdin(std::process::Stdio::null());
+        let output = cmd.output().expect("spawn isolated worker subproc");
+        assert!(output.status.success(), "subproc failed: {output:?}");
+        assert!(
+            !output
+                .stdout
+                .windows(NOISE.len())
+                .any(|w| w == NOISE.as_bytes()),
+            "stdout noise must be redirected to NUL, got {:?}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        // Skip libtest's pre-test header (`running 1 test\n`) printed before our test ran.
+        let pos = output
+            .stdout
+            .windows(SENTINEL.len())
+            .position(|w| w == SENTINEL)
+            .expect("protocol sentinel must arrive on duplicated handle");
+        let mut slice = &output.stdout[pos + SENTINEL.len()..];
+        let msg = worker::read_message(&mut slice)
+            .expect("clean protocol frame without driver noise")
+            .expect("NoDevice message");
+        assert_eq!(
+            msg,
+            worker::WorkerMessage::NoDevice {
+                version: worker::PROTOCOL_VERSION
+            }
+        );
+        assert!(
+            slice.is_empty(),
+            "post-prepare stdout noise (including libtest summary) must go to NUL, got {slice:?}"
+        );
     }
 }

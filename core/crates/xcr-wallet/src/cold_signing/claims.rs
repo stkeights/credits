@@ -55,7 +55,7 @@ use xcr_sdk::{
 use super::{account_key_hex, parse_watch_pubkey_hex};
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
 use crate::stealth::fetch_stealth_outputs;
-use crate::wallet_file::load_wallet_seed_zeroizing;
+use crate::wallet_file::{WalletSource, load_wallet_seed_zeroizing};
 
 fn corrupt(what: &str) -> io::Error {
     io::Error::new(
@@ -71,8 +71,9 @@ pub fn cli_export_view_key_with_seed(seed: &[u8; 32]) -> String {
     view_key_to_uri(&xcr_sdk::stealth_view_key(seed))
 }
 
-/// [`cli_export_view_key_with_seed`] for the wallet at `wallet_path`.
-pub fn cli_export_view_key(wallet_path: &Path) -> io::Result<String> {
+/// [`cli_export_view_key_with_seed`] for the wallet at `wallet_path` (supporting both encrypted
+/// [`crate::WalletFile`] and plain [`Path`]; `M-07`).
+pub fn cli_export_view_key<W: WalletSource + ?Sized>(wallet_path: &W) -> io::Result<String> {
     let seed = load_wallet_seed_zeroizing(wallet_path)?;
     Ok(cli_export_view_key_with_seed(seed.as_bytes()))
 }
@@ -304,7 +305,9 @@ pub struct ColdClaimOutcome {
     pub message: String,
 }
 
-/// Sends claims a [`ColdClaimBundle::reply_collector`] completed, one by one.
+/// Sends claims a [`ColdClaimBundle::reply_collector`] completed, one by one, via
+/// `NodeRpcRequest::ClaimStealthUtxoV3` (tag 242 — unlinkable PQ claim without leaking static
+/// `spend_pub` or raw memo-decrypting `stealth_tweak` on chain; `C-11`).
 pub fn cold_claim_submit(
     bundle: &ColdClaimBundle,
     claims: &[VerifiedColdClaim],
@@ -314,13 +317,11 @@ pub fn cold_claim_submit(
     for c in claims {
         let resp = rpc_call(
             node_addr,
-            &NodeRpcRequest::ClaimStealthUtxo {
+            &NodeRpcRequest::ClaimStealthUtxoV3 {
                 one_time_address: c.claim.one_time_address,
                 claimant_account: bundle.request.claimant(),
                 claimant_pubkey: bundle.account_key,
-                spend_pub: bundle.spend_pub,
-                stealth_tweak: c.claim.stealth_tweak,
-                claim_signature: c.signature.clone(),
+                claim_bytes: c.signature.clone(),
             },
             DEFAULT_RPC_TIMEOUT,
         )?;

@@ -51,18 +51,18 @@ impl NodeState {
         let now_step = Instant::now();
         self.flush_private_relay(now_step);
         self.flush_gossip_sketches(now_step);
-        for evt in self.alt_transports.poll_inbound() {
+        for evt in self.peers.alt_transports.poll_inbound() {
             if let alt_transports::AltInboundEvent::PeerLocatorRecord {
                 record_bytes,
                 newly_updated: true,
                 ..
             } = evt
-                && !self.sessions.is_empty()
+                && !self.peers.sessions.is_empty()
             {
                 broadcast_reliable(
-                    &mut self.endpoint,
-                    &mut self.sessions,
-                    &mut self.gossip_outbox,
+                    &mut self.peers.endpoint,
+                    &mut self.peers.sessions,
+                    &mut self.peers.gossip_outbox,
                     None,
                     &P2pMessage::AnnounceTransportLocators { record_bytes },
                 );
@@ -100,34 +100,41 @@ impl NodeState {
     /// with automatic cutover enabled (`[CRIT-1]`). When triggered, flushes WAL, stealth files,
     /// and `epoch_state.bin` synchronously and stops background pollers before returning `Ok(true)`.
     pub(super) fn check_mainnet_cutover_at(&mut self, now_unix: u64) -> io::Result<bool> {
-        if !should_cutover_to_mainnet(self.cfg.network, self.auto_cutover_to_mainnet, now_unix) {
+        if !should_cutover_to_mainnet(
+            self.config.cfg.network,
+            self.config.auto_cutover_to_mainnet,
+            now_unix,
+        ) {
             return Ok(false);
         }
         eprintln!(
             "[CUTOVER] Mainnet genesis reached ({MAINNET_GENESIS_ISO8601}); cleanly flushing TestnetBeta state for Mainnet cutover."
         );
-        self.btc_poll_stop.store(true, Ordering::Relaxed);
-        let _ = self.ledger.flush_pending_group_commit()?;
-        self.ledger.flush_wal()?;
-        sync_stealth_files(&self.cfg.data_dir);
+        self.consensus.btc_poll_stop.store(true, Ordering::Relaxed);
+        let _ = self.durability.ledger.flush_pending_group_commit()?;
+        self.durability.ledger.flush_wal()?;
+        sync_stealth_files(&self.config.cfg.data_dir)?;
         let snap = EpochStateSnapshot::capture(
-            self.active_epoch,
-            self.active_epoch_seed,
-            &self.endurance_pool,
-            self.unsettled_fee_bits,
-            &self.committee,
-            &self.validator_bundles,
+            self.consensus.active_epoch,
+            self.consensus.active_epoch_seed,
+            &self.consensus.endurance_pool,
+            self.settlement.unsettled_fee_bits,
+            &self.consensus.committee,
+            &self.consensus.validator_bundles,
         );
-        let _ = save_epoch_state(&self.cfg.data_dir, &snap);
-        self.saved_epoch_state = Some(snap);
+        self.durability.save_epoch_state_sync(snap)?;
         Ok(true)
     }
 
-    /// Reads and applies waiting datagrams, draining EVERY waiting priority committee packet
-    /// first (`endpoint.drain_pending_packets(64)`, `[S3-02]`, `[S3-14]`) so volumetric floods can
-    /// never starve consensus BFT traffic.
+    /// Reads and applies waiting datagrams on the dedicated loopback admin socket (`NODE-H1`) and
+    /// drains EVERY waiting priority committee packet first (`endpoint.drain_pending_packets(64)`,
+    /// `[S3-02]`, `[S3-14]`) so volumetric floods can never starve consensus BFT traffic.
     fn drain_waiting_datagrams(&mut self) -> io::Result<Flow> {
-        let prioritized = self.endpoint.drain_pending_packets(64);
+        match self.drain_admin_datagrams()? {
+            Flow::Continue => {}
+            other => return Ok(other),
+        }
+        let prioritized = self.peers.endpoint.drain_pending_packets(64);
         if !prioritized.is_empty() {
             for (src, pkt) in prioritized {
                 match self.dispatch_frame(src, pkt.frame)? {
@@ -138,7 +145,7 @@ impl NodeState {
             return Ok(Flow::Continue);
         }
         for _ in 0..64 {
-            if !self.endpoint.has_pending_datagram() {
+            if !self.peers.endpoint.has_pending_datagram() {
                 break;
             }
             match self.recv_one()? {
@@ -152,8 +159,63 @@ impl NodeState {
         Ok(Flow::Continue)
     }
 
+    /// Drains up to 32 waiting datagrams from the dedicated loopback-only admin UDP socket
+    /// (`NODE-H1`). Only `ChannelTag::ClientRpcRequest` frames from loopback peers are accepted.
+    fn drain_admin_datagrams(&mut self) -> io::Result<Flow> {
+        if self.peers.admin_endpoint.is_none() {
+            return Ok(Flow::Continue);
+        }
+        let now = Instant::now();
+        self.peers
+            .admin_rpc_clients
+            .retain(|_, seen| now.saturating_duration_since(*seen) < Duration::from_secs(120));
+        let mut packets = Vec::new();
+        if let Some(ep) = self.peers.admin_endpoint.as_mut() {
+            for (src, pkt) in ep.drain_pending_packets(32) {
+                packets.push((src, pkt.frame));
+            }
+            while packets.len() < 32 && ep.has_pending_datagram() {
+                match ep.recv_packet() {
+                    Ok((src, pkt)) => packets.push((src, pkt.frame)),
+                    Err(e)
+                        if e.kind() == io::ErrorKind::WouldBlock
+                            || e.kind() == io::ErrorKind::TimedOut =>
+                    {
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        for (src, frame) in packets {
+            if frame.channel != ChannelTag::ClientRpcRequest {
+                continue;
+            }
+            if !self.peers.admin_rpc_clients.contains_key(&src)
+                && self.peers.admin_rpc_clients.len() >= 256
+                && let Some(oldest) = self
+                    .peers
+                    .admin_rpc_clients
+                    .iter()
+                    .min_by_key(|(_, t)| **t)
+                    .map(|(&k, _)| k)
+            {
+                self.peers.admin_rpc_clients.remove(&oldest);
+            }
+            self.peers.admin_rpc_clients.insert(src, now);
+            self.peers.active_rpc_target = RpcReplyTarget::AdminSocket;
+            let res = self.on_client_rpc(src, frame);
+            self.peers.active_rpc_target = RpcReplyTarget::UnauthenticatedUdp;
+            match res? {
+                Flow::Continue => {}
+                other => return Ok(other),
+            }
+        }
+        Ok(Flow::Continue)
+    }
+
     fn recv_one(&mut self) -> io::Result<Option<(SocketAddr, WireFrame)>> {
-        match self.endpoint.recv_packet() {
+        match self.peers.endpoint.recv_packet() {
             Ok((src, pkt)) => Ok(Some((src, pkt.frame))),
             Err(e)
                 if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
@@ -165,6 +227,9 @@ impl NodeState {
     }
 
     fn dispatch_frame(&mut self, src: SocketAddr, frame: WireFrame) -> io::Result<Flow> {
+        if frame.channel == ChannelTag::ClientRpcRequest {
+            self.peers.admin_rpc_clients.remove(&src);
+        }
         match frame.channel {
             ChannelTag::P2pHandshake => self.on_handshake(src, frame),
             ChannelTag::P2pEncryptedMesh => self.on_mesh_frame(src, frame),
@@ -177,7 +242,7 @@ impl NodeState {
     /// Finish payments and votes whose signature and Bulletproof checks came back from the verifier pool.
     pub(super) fn drain_verified_work(&mut self) -> io::Result<()> {
         // Drain completed parallel 64-bit Curve25519 Bulletproof verifications from worker pool:
-        while let Ok((completed_task, verdict)) = self.bp_pool.done_rx.try_recv() {
+        while let Ok((completed_task, verdict)) = self.settlement.bp_pool.done_rx.try_recv() {
             match completed_task {
                 VerifyTask::ClientFastPay {
                     client_addr,
@@ -186,9 +251,9 @@ impl NodeState {
                     bulletproof_672,
                     ..
                 } => {
-                    self.in_flight_client_txs.remove(&tx.id);
+                    self.settlement.in_flight_client_txs.remove(&tx.id);
                     if let Some(slot) = fast_path_slot(&tx) {
-                        self.in_flight_sender_nonces.remove(&slot);
+                        self.settlement.in_flight_sender_nonces.remove(&slot);
                     }
                     if let Err(reason) = verdict {
                         let _ = self.send_rpc_reply_budgeted(
@@ -199,22 +264,25 @@ impl NodeState {
                                 finality_latency_ms: 0,
                                 fee_worker: Amount::ZERO,
                                 fee_burned: Amount::ZERO,
-                                new_state_root: self.ledger.state_merkle_root(),
+                                new_state_root: self.durability.ledger.state_merkle_root(),
                                 message: reason.to_string(),
                             },
                         );
                         continue;
                     }
-                    if self.verified_cache.len() >= 2048 {
-                        self.verified_cache.clear();
+                    if self.settlement.verified_cache.len() >= 2048 {
+                        self.settlement.verified_cache.clear();
                     }
-                    self.verified_cache
-                        .insert(tx.id, verified_key(&tx, &value_commitment));
+                    self.settlement.verified_cache.insert(
+                        tx.id,
+                        verified_key(&tx, &value_commitment, &bulletproof_672),
+                    );
 
-                    if self.ledger.finalized_txs.contains(&tx.id) {
+                    if self.durability.ledger.finalized_txs.contains(&tx.id) {
                         let fs = crate::charge_split(
-                            self.rules
-                                .rules_at(self.active_epoch)
+                            self.config
+                                .rules
+                                .rules_at(self.consensus.active_epoch)
                                 .effective_legacy_floor_bps(),
                             tx.fee(),
                         );
@@ -226,13 +294,13 @@ impl NodeState {
                                 finality_latency_ms: 1,
                                 fee_worker: fs.worker_reward,
                                 fee_burned: fs.burned,
-                                new_state_root: self.ledger.state_merkle_root(),
+                                new_state_root: self.durability.ledger.state_merkle_root(),
                                 message: "already finalized (idempotent receipt)".to_owned(),
                             },
                         );
                         continue;
                     }
-                    let Some(comm) = &self.committee else {
+                    let Some(comm) = &self.consensus.committee else {
                         let _ = self.send_rpc_reply_budgeted(
                             client_addr,
                             &NodeRpcResponse::FastPayReceipt {
@@ -241,18 +309,18 @@ impl NodeState {
                                 finality_latency_ms: 0,
                                 fee_worker: Amount::ZERO,
                                 fee_burned: Amount::ZERO,
-                                new_state_root: self.ledger.state_merkle_root(),
+                                new_state_root: self.durability.ledger.state_merkle_root(),
                                 message: "mesh quorum still bootstrapping".to_owned(),
                             },
                         );
                         continue;
                     };
-                    let votes_itself = comm.get_member(&self.local_address).is_some();
+                    let votes_itself = comm.get_member(&self.identity.local_address).is_some();
                     let votes_epoch = comm.epoch;
                     let has_peers = comm
                         .members()
                         .iter()
-                        .any(|m| m.address != self.local_address);
+                        .any(|m| m.address != self.identity.local_address);
                     let persisted = match self.admit_and_persist_fast_pay_vote(
                         &tx,
                         &value_commitment,
@@ -270,15 +338,15 @@ impl NodeState {
                                     finality_latency_ms: 0,
                                     fee_worker: Amount::ZERO,
                                     fee_burned: Amount::ZERO,
-                                    new_state_root: self.ledger.state_merkle_root(),
+                                    new_state_root: self.durability.ledger.state_merkle_root(),
                                     message: reason.to_string(),
                                 },
                             );
                             continue;
                         }
                     };
-                    let req_id = self.next_vote_req_id;
-                    self.next_vote_req_id += 1;
+                    let req_id = self.settlement.next_vote_req_id;
+                    self.settlement.next_vote_req_id += 1;
                     let now_inst = Instant::now();
                     // Our own vote is a real signature like everyone else's (§3.3): queue it
                     // for the next batch instead of counting our weight unsigned.
@@ -293,9 +361,11 @@ impl NodeState {
                         );
                     }
                     if has_peers {
-                        self.broadcast_to_committee(
-                            None,
-                            &P2pMessage::QuorumVoteRequest {
+                        // NODE-H5: Route local fast-pay vote requests through Dandelion++
+                        // single-hop private relay before fluffing to the full committee.
+                        self.relay_local_gossip(
+                            tx.id,
+                            P2pMessage::QuorumVoteRequest {
                                 request_id: req_id,
                                 tx: tx.clone(),
                                 value_commitment,
@@ -304,16 +374,17 @@ impl NodeState {
                         );
                     }
                     const MAX_PENDING_VOTES: usize = 4_096;
-                    if self.pending_votes.len() >= MAX_PENDING_VOTES
+                    if self.settlement.pending_votes.len() >= MAX_PENDING_VOTES
                         && let Some(oldest_id) = self
+                            .settlement
                             .pending_votes
                             .iter()
                             .min_by_key(|(_, p)| p.started_at)
                             .map(|(&id, _)| id)
                     {
-                        self.pending_votes.remove(&oldest_id);
+                        self.settlement.pending_votes.remove(&oldest_id);
                     }
-                    self.pending_votes.insert(
+                    self.settlement.pending_votes.insert(
                         req_id,
                         PendingQuorumRequest {
                             client_addr,
@@ -336,9 +407,13 @@ impl NodeState {
                     bulletproof_672,
                     ..
                 } => {
-                    let mut waiters = self.in_flight_peer_votes.remove(&tx.id).unwrap_or_default();
+                    let mut waiters = self
+                        .settlement
+                        .in_flight_peer_votes
+                        .remove(&tx.id)
+                        .unwrap_or_default();
                     if let Some(slot) = fast_path_slot(&tx) {
-                        self.in_flight_sender_nonces.remove(&slot);
+                        self.settlement.in_flight_sender_nonces.remove(&slot);
                     }
                     if !waiters.contains(&(peer_addr, request_id)) {
                         waiters.push((peer_addr, request_id));
@@ -346,17 +421,29 @@ impl NodeState {
                     if verdict.is_err() {
                         continue;
                     }
-                    if self.verified_cache.len() >= 2048 {
-                        self.verified_cache.clear();
+                    if self.settlement.verified_cache.len() >= 2048 {
+                        self.settlement.verified_cache.clear();
                     }
-                    self.verified_cache
-                        .insert(tx.id, verified_key(&tx, &value_commitment));
-                    if self.committee.is_none() {
+                    self.settlement.verified_cache.insert(
+                        tx.id,
+                        verified_key(&tx, &value_commitment, &bulletproof_672),
+                    );
+                    let votes_itself = self
+                        .consensus
+                        .committee
+                        .as_ref()
+                        .is_some_and(|c| c.get_member(&self.identity.local_address).is_some());
+                    if !votes_itself {
                         continue;
                     }
-                    let applied = self.ledger.finalized_txs.contains(&tx.id);
+                    let applied = self.durability.ledger.finalized_txs.contains(&tx.id);
                     let admitted_tx_id = if applied {
-                        Some(tx.id)
+                        // [11 HIGH-07]: Verify canonical tx digest & expiry before re-issuing a
+                        // quorum vote for an already-finalized transaction, and NEVER issue new
+                        // EdgeRelay receipts for already-finalized txs.
+                        (tx.id == tx_signing_digest(&self.config.chain, &tx.kind)
+                            && tx.check_expiry_at(self.consensus.active_epoch).is_ok())
+                        .then_some(tx.id)
                     } else {
                         self.admit_and_persist_fast_pay_vote(
                             &tx,
@@ -378,7 +465,8 @@ impl NodeState {
                                     tx_id: vote_tx_id,
                                 },
                                 now_q,
-                            ) {
+                            ) && !applied
+                            {
                                 self.maybe_issue_relay_ack(
                                     wait_peer,
                                     xcr_ponc::RelayTrafficKind::FastPayment,
@@ -392,8 +480,11 @@ impl NodeState {
             }
         }
 
-        while let Ok(ponc_res) = self.bp_pool.ponc_done_rx.try_recv() {
+        while let Ok(ponc_res) = self.settlement.bp_pool.ponc_done_rx.try_recv() {
             self.on_verified_ponc_share(ponc_res);
+        }
+        for (client_addr, omr_resp) in self.settlement.drain_ready_omr_digests() {
+            let _ = self.send_rpc_reply_budgeted(client_addr, &omr_resp);
         }
         self.drain_verified_pool_spends()?;
         self.promote_pending_stealth_gossip();
@@ -402,45 +493,30 @@ impl NodeState {
     }
 
     /// Flushes the batched WAL group-commit buffer every 25 ms (or 256 records / 2 MiB /
-    /// immediately when idle with waiting client receipts, `[S3-05]`), syncs dirty stealth files
-    /// alongside the WAL flush (`[HIGH-3]`), releases waiting `FastPayReceipt`s ONLY after
-    /// `sync_data()` confirms durability, and snapshots epoch state.
+    /// immediately when idle with waiting client receipts, `[S3-05]`), flushes WAL STRICTLY BEFORE
+    /// syncing dirty stealth files (`Item 11`), releases waiting `FastPayReceipt`s ONLY after
+    /// `sync_data()` confirms durability (failing closed on WAL error), and snapshots epoch state.
     pub(super) fn flush_log(&mut self) -> io::Result<()> {
-        let group_due = self.ledger.should_flush_pending_group_commit(
-            256,
-            2 * 1024 * 1024,
-            Duration::from_millis(25),
-        );
-        let idle_receipts_due =
-            !self.pending_durable_receipts.is_empty() && !self.endpoint.has_pending_datagram();
-        let periodic_due = self.last_wal_flush.elapsed() >= Duration::from_millis(25);
-        if group_due || idle_receipts_due || periodic_due {
-            self.last_wal_flush = Instant::now();
-            if self.stealth_disk_dirty {
-                self.stealth_disk_dirty = false;
-                self.last_stealth_flush = Instant::now();
-                sync_stealth_files(&self.cfg.data_dir);
-            }
-            let _ = self.ledger.flush_pending_group_commit()?;
-            if !self.pending_durable_receipts.is_empty() {
-                let replies = std::mem::take(&mut self.pending_durable_receipts);
-                for (client_addr, reply) in replies {
-                    let _ = self.send_rpc_reply_budgeted(client_addr, &reply);
-                }
+        let (due, periodic_due) = self
+            .durability
+            .is_flush_due(self.peers.endpoint.has_pending_datagram());
+        if due {
+            let replies = self
+                .durability
+                .flush_wal_before_stealth(&self.config.cfg.data_dir, true)?;
+            for (client_addr, reply) in replies {
+                let _ = self.send_rpc_reply_budgeted(client_addr, &reply);
             }
             if periodic_due {
                 let now_state = EpochStateSnapshot::capture(
-                    self.active_epoch,
-                    self.active_epoch_seed,
-                    &self.endurance_pool,
-                    self.unsettled_fee_bits,
-                    &self.committee,
-                    &self.validator_bundles,
+                    self.consensus.active_epoch,
+                    self.consensus.active_epoch_seed,
+                    &self.consensus.endurance_pool,
+                    self.settlement.unsettled_fee_bits,
+                    &self.consensus.committee,
+                    &self.consensus.validator_bundles,
                 );
-                if self.saved_epoch_state.as_ref() != Some(&now_state) {
-                    self.epoch_state_writer.save(now_state.clone());
-                    self.saved_epoch_state = Some(now_state);
-                }
+                self.durability.save_epoch_state_if_changed(now_state);
             }
         }
 
@@ -449,19 +525,26 @@ impl NodeState {
 
     /// The periodic work, every 75 ms: retries, dialling, sync, mining, sealing, anti-entropy, gossip, and P2P self-update.
     pub(super) fn maintenance(&mut self) -> io::Result<Option<PathBuf>> {
-        if self.last_maintenance.elapsed() >= Duration::from_millis(75) {
-            self.last_maintenance = Instant::now();
-            self.flush_private_relay(self.last_maintenance);
-            self.flush_gossip_sketches(self.last_maintenance);
-            if !self.rules.rules_at(self.active_epoch).median_seal_clock
-                && self.seal.last_seal_time_unix > self.consensus_clock.current_mtp_unix
+        if self.peers.last_maintenance.elapsed() >= Duration::from_millis(75) {
+            self.peers.last_maintenance = Instant::now();
+            self.durability.drain_ready_recursive_checkpoints();
+            self.flush_private_relay(self.peers.last_maintenance);
+            self.flush_gossip_sketches(self.peers.last_maintenance);
+            if !self
+                .config
+                .rules
+                .rules_at(self.consensus.active_epoch)
+                .median_seal_clock
+                && self.consensus.seal.last_seal_time_unix
+                    > self.consensus.consensus_clock.current_mtp_unix
             {
-                self.consensus_clock.current_mtp_unix = self.seal.last_seal_time_unix;
-                self.consensus_clock.last_epoch = EpochId(self.active_epoch.0.saturating_sub(1));
-                self.last_epoch_difficulty_q8 = None;
+                self.consensus.consensus_clock.current_mtp_unix =
+                    self.consensus.seal.last_seal_time_unix;
+                self.consensus.consensus_clock.last_epoch =
+                    EpochId(self.consensus.active_epoch.0.saturating_sub(1));
             }
-            if self.last_reward_policy_check.elapsed() >= Duration::from_millis(500) {
-                self.last_reward_policy_check = Instant::now();
+            if self.identity.last_reward_policy_check.elapsed() >= Duration::from_millis(500) {
+                self.identity.last_reward_policy_check = Instant::now();
                 self.refresh_reward_pubkey();
             }
             self.check_peer_versions();
@@ -482,82 +565,141 @@ impl NodeState {
         Ok(None)
     }
 
-    /// Streams missing `32 KiB` binary chunks from peers and triggers atomic binary swap when ready.
+    /// Streams missing `32 KiB` binary chunks from peers and triggers sealed 5-gate
+    /// [`crate::self_update::MaySwapBinary`] atomic binary swap when ready (`C-27`, `BI-H01`,
+    /// `NODE-H4`).
     pub(super) fn drive_self_update(&mut self) -> io::Result<Option<PathBuf>> {
-        let connected: Vec<(SocketAddr, u64)> = self
-            .sessions
-            .iter()
-            .filter_map(|(&addr, p)| p.hello.map(|(_, _, b)| (addr, b)))
-            .collect();
-        for (peer_addr, req_msg) in self.swarm_updater.poll_swarm_requests(&connected) {
-            let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, peer_addr, &req_msg);
+        let connected: Vec<(SocketAddr, u64)> = if self.peers.sessions.is_empty() {
+            Vec::new()
+        } else {
+            self.peers
+                .sessions
+                .iter()
+                .filter_map(|(&addr, p)| p.hello.map(|(_, _, b)| (addr, b)))
+                .collect()
+        };
+        if !connected.is_empty() {
+            for (peer_addr, req_msg) in self.updater.swarm_updater.poll_swarm_requests(&connected) {
+                let _ = send_encrypted(
+                    &mut self.peers.endpoint,
+                    &mut self.peers.sessions,
+                    peer_addr,
+                    &req_msg,
+                );
+            }
         }
 
-        if self.awaiting_initial_sync || self.wan_sync.peer.is_some() {
+        if self.peers.awaiting_initial_sync || self.peers.wan_sync.peer.is_some() {
+            return Ok(None);
+        }
+        // [NODE-H4]: Back off 30s after a transient self-update I/O error rather than crashing
+        // `NodeState::step()` and halting consensus!
+        if self
+            .updater
+            .last_self_update_error
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(30))
+        {
             return Ok(None);
         }
         // A release this node switched to that made seals or confirmations clearly slower is
         // put back by the node itself, before any new rule of its activates (§12).
         if let Some(why) = self
+            .updater
             .swarm_updater
-            .health_rollback_due_with_peers(self.active_epoch.0, connected.len())
+            .health_rollback_due_with_peers(self.consensus.active_epoch.0, connected.len())
         {
-            let _ = self.ledger.flush_pending_group_commit()?;
-            self.ledger.flush_wal()?;
-            let previous = self.swarm_updater.roll_back_to_previous(&why)?;
-            return Ok(Some(previous));
+            let _ = self.durability.ledger.flush_pending_group_commit()?;
+            self.durability.ledger.flush_wal()?;
+            match self.updater.swarm_updater.roll_back_to_previous(&why) {
+                Ok(previous) => return Ok(Some(previous)),
+                Err(e) => {
+                    eprintln!("[self-update] health rollback failed (will retry in 30s): {e}");
+                    self.updater.last_self_update_error = Some(Instant::now());
+                    return Ok(None);
+                }
+            }
         }
-        let wal_path = self.cfg.data_dir.join("credit.wal");
-        self.swarm_updater
-            .drive_safeguards(self.active_epoch.0, &wal_path);
-        let peer_hellos: Vec<(u16, u16, u64)> =
-            self.sessions.values().filter_map(|p| p.hello).collect();
-        if let Some((staged_path, manifest)) =
-            self.swarm_updater
-                .ready_to_apply(self.active_epoch.0, &self.rules, &peer_hellos)
+        let wal_path = self.config.cfg.data_dir.join("credit.wal");
+        self.updater
+            .swarm_updater
+            .drive_safeguards(self.consensus.active_epoch.0, &wal_path);
+        let peer_hellos: Vec<(u16, u16, u64)> = self
+            .peers
+            .sessions
+            .values()
+            .filter_map(|p| p.hello)
+            .collect();
+        if let Some((_staged_path, manifest, token)) =
+            self.updater.swarm_updater.ready_to_apply_authorized(
+                self.consensus.active_epoch.0,
+                &self.config.rules,
+                &peer_hellos,
+            )
         {
             // A second swap of the same build would copy the new image over `<exe>.prev`.
             if crate::self_update::mainnet_build_already_staged(
-                self.cfg.network,
-                &self.cfg.data_dir,
+                self.config.cfg.network,
+                &self.config.cfg.data_dir,
                 manifest.build_number,
             ) {
                 return Ok(None);
             }
             eprintln!(
-                "[self-update] Applying verified release {} (build {}) via P2P swarm...",
+                "[self-update] Applying verified release {} (build {}) via sealed 5-gate P2P swarm...",
                 manifest.version, manifest.build_number
             );
-            let _ = self.ledger.flush_pending_group_commit()?;
-            self.ledger.flush_wal()?;
+            let _ = self.durability.ledger.flush_pending_group_commit()?;
+            self.durability.ledger.flush_wal()?;
             let snap = EpochStateSnapshot::capture(
-                self.active_epoch,
-                self.active_epoch_seed,
-                &self.endurance_pool,
-                self.unsettled_fee_bits,
-                &self.committee,
-                &self.validator_bundles,
+                self.consensus.active_epoch,
+                self.consensus.active_epoch_seed,
+                &self.consensus.endurance_pool,
+                self.settlement.unsettled_fee_bits,
+                &self.consensus.committee,
+                &self.consensus.validator_bundles,
             );
-            let _ = save_epoch_state(&self.cfg.data_dir, &snap);
+            if let Err(e) = self.durability.save_epoch_state_sync(snap) {
+                eprintln!(
+                    "[upgrade] could not flush epoch_state.bin before swap (will retry in 30s): {e}"
+                );
+                self.updater.last_self_update_error = Some(Instant::now());
+                return Ok(None);
+            }
             let first_new_rule = self
+                .updater
                 .swarm_updater
                 .first_new_rule_epoch(manifest.build_number);
-            if let Err(e) = self.swarm_updater.arm_health_watch(
+            if let Err(e) = self.updater.swarm_updater.arm_health_watch(
                 manifest.build_number,
-                self.active_epoch.0,
+                self.consensus.active_epoch.0,
                 first_new_rule,
             ) {
-                eprintln!("[upgrade] could not write the health watch for the switch: {e}");
-                return Err(e);
+                eprintln!(
+                    "[upgrade] could not write the health watch for the switch (will retry in 30s): {e}"
+                );
+                self.updater.last_self_update_error = Some(Instant::now());
+                return Ok(None);
             }
-            let new_exe = crate::self_update::stage_atomic_binary_swap(
-                self.cfg.network,
-                &self.cfg.data_dir,
-                &staged_path,
+            let new_exe = match crate::self_update::swap_authorized_binary(
+                &token,
+                self.config.cfg.network,
+                &self.config.cfg.data_dir,
                 &manifest,
-            )?;
-            // Signature checks stay inside `stage_atomic_binary_swap`. Mainnet then waits.
-            if !crate::self_update::exec_replaces_after_staged_release(self.cfg.network) {
+            ) {
+                Ok(path) => path,
+                Err(e) => {
+                    eprintln!(
+                        "[self-update] authorized binary swap failed for build {} (will retry in 30s): {e}",
+                        manifest.build_number
+                    );
+                    self.updater.last_self_update_error = Some(Instant::now());
+                    return Ok(None);
+                }
+            };
+            self.updater.last_self_update_error = None;
+            // All 5 `xcr-protocol` pre-swap gates are verified by `MaySwapBinary`. Mainnet waits
+            // for operator restart after staging.
+            if !crate::self_update::exec_replaces_after_staged_release(self.config.cfg.network) {
                 eprintln!(
                     "[self-update] Verified release {} (build {}) is staged at {}.",
                     manifest.version,
@@ -573,27 +715,29 @@ impl NodeState {
     }
 
     pub(super) fn on_post_epoch_sealed(&mut self, sealed_epoch: EpochId) {
+        self.peers.sync_kademlia_epoch(self.consensus.active_epoch);
         xcr_epoch_kernel::seal::record_seal_signals(
-            &mut self.rules,
+            &mut self.config.rules,
             sealed_epoch,
-            &self.last_seal_shares,
+            &self.consensus.last_seal_shares,
         );
-        let authors = super::seal_apply::seal_compute_by_author(&self.last_seal_shares);
-        let total_work: u128 = authors.iter().map(|(_, w)| u128::from(*w)).sum();
-        let mut weights: Vec<u128> = authors.iter().map(|(_, w)| u128::from(*w)).collect();
-        weights.sort_unstable_by(|a, b| b.cmp(a));
-        let largest_author_work = weights.first().copied().unwrap_or(0);
-        let top_six_authors_work: u128 = weights.iter().take(6).copied().sum();
-        let tally = crate::self_update::EpochReleaseWorkTally::with_concentration(
+        // [C-C04]: Feed real verified sealed compute shares into `on_epoch_sealed_from_shares` so
+        // `NodeSwarmUpdater` records active compute authors and release digest work (eliminates
+        // the Phase-2 `NotAComputeNode` self-update deadlock!).
+        let sealed_share_works: Vec<crate::self_update::SealedShareWork> = self
+            .consensus
+            .last_seal_shares
+            .iter()
+            .map(|(share, _, _)| {
+                crate::self_update::SealedShareWork::from_compute_share(share, None)
+            })
+            .collect();
+        let _ = self.updater.swarm_updater.on_epoch_sealed_from_shares(
             sealed_epoch.0,
-            total_work,
-            largest_author_work,
-            top_six_authors_work,
-            Vec::new(),
+            sealed_share_works,
+            &[],
+            self.durability.ledger.release_keys_retired_at_epoch(),
         );
-        let _ = self
-            .swarm_updater
-            .on_epoch_sealed_with_tally(tally, self.ledger.release_keys_retired_at_epoch());
     }
 
     /// Pays out what has fallen due by `time_unix` in canonical [`xcr_epoch_kernel::DUE_CONTRACT_SWEEP_ORDER`]:
@@ -602,50 +746,67 @@ impl NodeState {
     /// tranches and refunds. `time_unix` is a seal's time, so every node pays out the same things
     /// at the same point in the order (`Boundary Audit P0.3`).
     pub(super) fn settle_due_contracts(&mut self, time_unix: u64) -> io::Result<()> {
-        xcr_epoch_kernel::run_due_contract_sweep_order(time_unix, |step, t| match step {
-            xcr_epoch_kernel::DueContractSweepStep::SettleDueCancellableSends => {
-                if !self.ledger.cancellable_sends.is_empty() {
-                    crate::cancellable_sends::settle_due_cancellable_sends(
-                        &mut self.ledger,
-                        self.rules.rules_at(self.active_epoch),
-                        t,
-                    )?;
+        xcr_epoch_kernel::run_due_contract_sweep_order(time_unix, |step, t| -> io::Result<()> {
+            match step {
+                xcr_epoch_kernel::DueContractSweepStep::SettleDueCancellableSends => {
+                    if !self.durability.ledger.cancellable_sends.is_empty() {
+                        crate::cancellable_sends::settle_due_cancellable_sends(
+                            &mut self.durability.ledger,
+                            self.config.rules.rules_at(self.consensus.active_epoch),
+                            t,
+                        )?;
+                    }
+                    Ok(())
                 }
-                Ok(())
-            }
-            xcr_epoch_kernel::DueContractSweepStep::RefundExpiredHeldPayments => {
-                if !self.ledger.held_payments.is_empty() {
-                    crate::held_payments::refund_expired_held_payments(
-                        &self.chain,
-                        &mut self.ledger,
-                        t,
-                    )?;
+                xcr_epoch_kernel::DueContractSweepStep::RefundExpiredHeldPayments => {
+                    if !self.durability.ledger.held_payments.is_empty() {
+                        crate::held_payments::refund_expired_held_payments(
+                            &self.config.chain,
+                            &mut self.durability.ledger,
+                            t,
+                        )?;
+                    }
+                    Ok(())
                 }
-                Ok(())
-            }
-            xcr_epoch_kernel::DueContractSweepStep::SettleMaturedVaultWithdrawals => {
-                if !self.ledger.vaults.is_empty() {
-                    crate::vault::settle_matured_vault_withdrawals(
-                        &mut self.ledger,
-                        t.saturating_mul(1_000),
-                    )?;
+                xcr_epoch_kernel::DueContractSweepStep::SettleMaturedVaultWithdrawals => {
+                    if !self.durability.ledger.vaults.is_empty() {
+                        crate::vault::settle_matured_vault_withdrawals(
+                            &mut self.durability.ledger,
+                            t.saturating_mul(1_000),
+                        )?;
+                    }
+                    Ok(())
                 }
-                Ok(())
-            }
-            xcr_epoch_kernel::DueContractSweepStep::SettleMilestonePledges => {
-                if !self.ledger.milestone_pledges.is_empty() {
-                    crate::contracts::settle_milestone_pledges(&mut self.ledger, t)?;
+                xcr_epoch_kernel::DueContractSweepStep::SettleMilestonePledges => {
+                    if !self.durability.ledger.milestone_pledges.is_empty() {
+                        crate::contracts::settle_milestone_pledges(&mut self.durability.ledger, t)?;
+                    }
+                    Ok(())
                 }
-                Ok(())
             }
-        })
+        })?;
+        // [C-18]: Deterministically sweep expired escrowed swap offers back to their makers on
+        // every epoch seal at canonical `time_unix` so funds can never be permanently locked.
+        if !self.durability.ledger.swap_offers.is_empty() {
+            let _ = crate::contracts::swaps::sweep_expired_swap_offers(
+                &mut self.durability.ledger,
+                &mut self.settlement.unsettled_fee_bits,
+                time_unix,
+            )?;
+        }
+        Ok(())
     }
 
     /// Re-send unacknowledged state gossip, and dial discovered peers.
     pub(super) fn dial_peers(&mut self) -> io::Result<()> {
         // 0. Send again any state gossip a peer hasn't acknowledged.
-        for (peer, msg) in self.gossip_outbox.due(self.last_maintenance) {
-            let _ = send_encrypted(&mut self.endpoint, &mut self.sessions, peer, &msg);
+        for (peer, msg) in self.peers.gossip_outbox.due(self.peers.last_maintenance) {
+            let _ = send_encrypted(
+                &mut self.peers.endpoint,
+                &mut self.peers.sessions,
+                peer,
+                &msg,
+            );
         }
 
         // 1. Dial discovered DHT peers not yet connected (expiring unanswered handshakes and
@@ -668,23 +829,33 @@ impl NodeState {
             entry.0 = entry.0.saturating_add(1);
             entry.1 = now_dial;
         };
-        self.pending_handshakes.retain(|addr, (_, t)| {
+        self.peers.pending_handshakes.retain(|addr, (_, t)| {
             if t.elapsed() < Duration::from_millis(1_500) {
                 true
             } else {
-                record_dial_failure(&mut self.dial_failures, *addr);
+                record_dial_failure(&mut self.peers.dial_failures, *addr);
+                false
+            }
+        });
+        self.peers.pending_handshakes_v4.retain(|addr, pending| {
+            if pending.started.elapsed() < Duration::from_millis(3_000) {
+                true
+            } else {
+                record_dial_failure(&mut self.peers.dial_failures, *addr);
                 false
             }
         });
         // H-4: Cookie requests only count as a dial failure once they actually time out without a
         // cookie reply (never double-counted on the initial send).
-        let sessions = &self.sessions;
-        let pending_handshakes = &self.pending_handshakes;
-        let endpoint = &self.endpoint;
-        let dial_failures = &mut self.dial_failures;
-        self.cookie_requested_at.retain(|addr, t| {
+        let sessions = &self.peers.sessions;
+        let pending_handshakes = &self.peers.pending_handshakes;
+        let pending_handshakes_v4 = &self.peers.pending_handshakes_v4;
+        let endpoint = &self.peers.endpoint;
+        let dial_failures = &mut self.peers.dial_failures;
+        self.peers.cookie_requested_at.retain(|addr, t| {
             if sessions.contains_key(addr)
                 || pending_handshakes.contains_key(addr)
+                || pending_handshakes_v4.contains_key(addr)
                 || endpoint.peer_cookie(addr).is_some()
             {
                 return false;
@@ -698,13 +869,13 @@ impl NodeState {
         });
         self.poll_peer_discovery_refresh();
         self.tend_committee_kademlia_mesh();
-        let targets: Vec<SocketAddr> = self.known_targets.iter().copied().collect();
+        let targets: Vec<SocketAddr> = self.peers.known_targets.iter().copied().collect();
         // H-4: Pace outbound dialing to at most `MAX_DIALS_PER_TICK` peers per maintenance tick,
         // rotating fairly via `self.dial_cursor` so large target sets never burst-flood UDP.
         const MAX_DIALS_PER_TICK: usize = 8;
         if !targets.is_empty() {
             let total = targets.len();
-            let start = self.dial_cursor % total;
+            let start = self.peers.dial_cursor % total;
             let mut dialed = 0usize;
             let mut examined = 0usize;
             for offset in 0..total {
@@ -713,131 +884,214 @@ impl NodeState {
                 }
                 examined = offset + 1;
                 let target_addr = targets[(start + offset) % total];
-                if self.sessions.contains_key(&target_addr) {
-                    self.dial_failures.remove(&target_addr);
-                    self.cookie_requested_at.remove(&target_addr);
+                if self.peers.sessions.contains_key(&target_addr) {
+                    self.peers.dial_failures.remove(&target_addr);
+                    self.peers.cookie_requested_at.remove(&target_addr);
                     continue;
                 }
-                if self.cookie_requested_at.contains_key(&target_addr) {
+                if self.peers.cookie_requested_at.contains_key(&target_addr) {
                     continue;
                 }
-                if let Some(&(fails, last_try)) = self.dial_failures.get(&target_addr) {
-                    let is_pinned = self.anchors.contains(&target_addr)
+                if let Some(&(fails, last_try)) = self.peers.dial_failures.get(&target_addr) {
+                    let is_pinned = self.peers.anchors.contains(&target_addr)
                         || self
+                            .config
                             .cfg
                             .seed_peers
                             .iter()
                             .any(|&s| xcr_p2p::canonical_peer_addr(s) == target_addr);
                     if !is_pinned && fails >= MAX_TARGET_DIAL_FAILURES {
-                        self.known_targets.remove(&target_addr);
-                        self.dial_failures.remove(&target_addr);
+                        self.peers.known_targets.remove(&target_addr);
+                        self.peers.dial_failures.remove(&target_addr);
                         continue;
                     }
                     let backoff = Duration::from_secs(1u64 << fails.min(5));
                     if now_dial.saturating_duration_since(last_try) < backoff {
                         continue;
                     }
+                    // When direct handshakes repeatedly fail toward a peer whose identity is
+                    // known in Kademlia, attempt NAT hole-punch coordination through an active
+                    // connected relay (`RequestHolePunch` + `HolePunchRelay`).
+                    if fails >= 2
+                        && let Some(target_peer) = self
+                            .peers
+                            .dht
+                            .all_peers()
+                            .into_iter()
+                            .find(|d| xcr_p2p::canonical_peer_addr(d.socket_addr) == target_addr)
+                            .map(|d| d.address)
+                    {
+                        let _ = self.request_nat_hole_punch(target_peer, &[]);
+                    }
                 }
-                if target_addr != self.actual_bind
-                    && self.endpoint.can_dial(&target_addr)
+                if target_addr != self.peers.actual_bind
+                    && self.peers.endpoint.can_dial(&target_addr)
                     && peer_subnet_admission_allowed(
                         target_addr,
-                        self.sessions.keys(),
-                        &self.cfg.seed_peers,
+                        self.peers.sessions.keys(),
+                        &self.config.cfg.seed_peers,
                     )
-                    && !self.pending_handshakes.contains_key(&target_addr)
-                    && !self.inbound_handshakes.contains(&target_addr, now_dial)
-                    && !self.hello_backoff.contains_key(&target_addr)
+                    && !self.peers.pending_handshakes.contains_key(&target_addr)
+                    && !self.peers.pending_handshakes_v4.contains_key(&target_addr)
+                    && !self
+                        .peers
+                        .inbound_handshakes
+                        .contains(&target_addr, now_dial)
+                    && !self.peers.hello_backoff.contains_key(&target_addr)
                 {
-                    let had_cookie = self.endpoint.peer_cookie(&target_addr).is_some();
-                    let _ = initiate_handshake(
-                        &mut self.endpoint,
-                        &self.identity,
-                        self.inbound_handshakes.network_id(),
-                        target_addr,
-                        &mut self.pending_handshakes,
-                        &mut self.handshake_counter,
-                    );
+                    let had_cookie = self.peers.endpoint.peer_cookie(&target_addr).is_some();
+                    if self.identity.prefer_handshake_v4 {
+                        let _ = initiate_handshake_v4(
+                            &mut self.peers.endpoint,
+                            &self.identity.agile_identity,
+                            self.peers.inbound_handshakes.network_id(),
+                            target_addr,
+                            &mut self.peers.pending_handshakes_v4,
+                            &mut self.peers.handshake_counter,
+                        );
+                    } else {
+                        let _ = initiate_handshake(
+                            &mut self.peers.endpoint,
+                            &self.identity.identity,
+                            self.peers.inbound_handshakes.network_id(),
+                            target_addr,
+                            &mut self.peers.pending_handshakes,
+                            &mut self.peers.handshake_counter,
+                        );
+                    }
                     dialed += 1;
                     if !had_cookie {
-                        if !self.cookie_requested_at.contains_key(&target_addr)
-                            && self.cookie_requested_at.len() >= MAX_KNOWN_TARGETS
+                        if !self.peers.cookie_requested_at.contains_key(&target_addr)
+                            && self.peers.cookie_requested_at.len() >= MAX_KNOWN_TARGETS
                             && let Some(oldest) = self
+                                .peers
                                 .cookie_requested_at
                                 .iter()
                                 .min_by_key(|(_, t)| **t)
                                 .map(|(&k, _)| k)
                         {
-                            self.cookie_requested_at.remove(&oldest);
+                            self.peers.cookie_requested_at.remove(&oldest);
                         }
-                        self.cookie_requested_at.insert(target_addr, now_dial);
+                        self.peers.cookie_requested_at.insert(target_addr, now_dial);
                     }
                 }
             }
-            self.dial_cursor = (start + examined) % total;
+            self.peers.dial_cursor = (start + examined) % total;
         }
 
         Ok(())
     }
 
-    /// Keep catch-up sync moving: re-ask for late pages, and give up on stalled peers.
+    /// Keep catch-up sync moving: drive live `WanSyncMachine::on_tick`, re-ask for late pages,
+    /// and give up on stalled peers (`BI-H07`, `C-25`).
     pub(super) fn drive_sync(&mut self) -> io::Result<()> {
-        // 2. Retry in-flight `<1,200B` WAN sync cursor, and quarantine stalled/outdated sync peers:
-        if let (Some(stalled_peer), Some(last_prog)) =
-            (self.wan_sync.peer, self.wan_sync.last_progress_at)
-            && last_prog.elapsed() >= SYNC_STALL_TIMEOUT
+        let now_sync = Instant::now();
+        // 2. Drive the live Sans-I/O `WanSyncMachine` tick and quarantine stalled/aborted peers:
+        let mut machine_aborted = false;
+        let mut machine_retry_cursor: Option<u64> = None;
+        if self.peers.wan_sync.peer.is_some() {
+            match self.peers.wan_sync.poll_sync_machine_tick(now_sync) {
+                Some(xcr_wire_protocol::sync_machine::SyncAction::Abort { .. }) => {
+                    machine_aborted = true;
+                }
+                Some(xcr_wire_protocol::sync_machine::SyncAction::RequestChunk { cursor }) => {
+                    machine_retry_cursor = Some(cursor);
+                }
+                Some(xcr_wire_protocol::sync_machine::SyncAction::Complete { .. }) | None => {}
+            }
+        }
+        let stall_timed_out = self
+            .peers
+            .wan_sync
+            .last_progress_at
+            .is_some_and(|last_prog| last_prog.elapsed() >= SYNC_STALL_TIMEOUT);
+        if let Some(stalled_peer) = self.peers.wan_sync.peer
+            && (machine_aborted || stall_timed_out)
         {
             // Try the next peer; initial sync only gives up (below) once no untried peer is left.
             // During live catch-up under transient jitter, rotate away briefly instead of locking
             // out all peers for 120s (invalid/uncertified sync streams still get the full 120s ban).
-            if self.awaiting_initial_sync {
-                self.record_failed_sync_peer(stalled_peer, Instant::now());
+            if self.peers.awaiting_initial_sync {
+                self.record_failed_sync_peer(stalled_peer, now_sync);
             } else {
                 self.back_off_sync_peer(stalled_peer, Duration::from_secs(5));
             }
-            self.wan_sync = InFlightWanSync::default();
+            self.peers.wan_sync.cleanup_staged_ssts();
+            let _ = fs::remove_dir_all(self.config.cfg.data_dir.join("sync_stage_sst"));
+            self.peers.wan_sync = InFlightWanSync::default();
+        } else if let (Some(sync_peer), Some(cursor)) =
+            (self.peers.wan_sync.peer, machine_retry_cursor)
+        {
+            let can_request = (self.peers.wan_sync.snapshot_id == 0 && cursor == 0)
+                || (self.peers.wan_sync.snapshot_id != 0
+                    && cursor < self.peers.wan_sync.total_pages);
+            if can_request
+                && !self.peers.wan_sync.received.contains_key(&cursor)
+                && self
+                    .peers
+                    .wan_sync
+                    .requested
+                    .get(&cursor)
+                    .is_none_or(|asked| {
+                        now_sync.saturating_duration_since(*asked) >= SYNC_PAGE_RETRY
+                    })
+            {
+                self.peers.wan_sync.requested.insert(cursor, now_sync);
+                self.peers.wan_sync.page_assignee.insert(cursor, sync_peer);
+                let _ = send_encrypted(
+                    &mut self.peers.endpoint,
+                    &mut self.peers.sessions,
+                    sync_peer,
+                    &P2pMessage::SyncChunkRequest {
+                        snapshot_id: self.peers.wan_sync.snapshot_id,
+                        page: cursor,
+                    },
+                );
+            }
         }
-        if self.awaiting_initial_sync {
-            if self.wan_sync.peer.is_none()
-                && let Some(&first_peer) = self.sessions.iter().find_map(|(addr, p)| {
+        if self.peers.awaiting_initial_sync {
+            if self.peers.wan_sync.peer.is_none()
+                && let Some(&first_peer) = self.peers.sessions.iter().find_map(|(addr, p)| {
                     (p.hello.is_some()
                         && !self
+                            .peers
                             .failed_sync_peers
                             .get(addr)
                             .is_some_and(|t| t.elapsed() < Duration::from_secs(120)))
                     .then_some(addr)
                 })
             {
-                self.wan_sync.begin(first_peer);
+                self.peers.wan_sync.begin(first_peer);
                 let _ = send_encrypted(
-                    &mut self.endpoint,
-                    &mut self.sessions,
+                    &mut self.peers.endpoint,
+                    &mut self.peers.sessions,
                     first_peer,
                     &P2pMessage::SyncChunkRequest {
                         snapshot_id: 0,
                         page: 0,
                     },
                 );
-            } else if self.boot_instant.elapsed() >= Duration::from_millis(1_500)
-                && self.wan_sync.peer.is_none()
+            } else if self.config.boot_instant.elapsed() >= Duration::from_millis(1_500)
+                && self.peers.wan_sync.peer.is_none()
             {
                 // Every peer was tried, and none answered with a snapshot (at start-up, before
                 // Epoch 0 is sealed, none has one). Those peers are no worse for it: left set
                 // aside, none of them could bring this node back for two minutes if it then
                 // found itself behind them, or on another Epoch 0 seal than theirs.
-                self.awaiting_initial_sync = false;
-                self.failed_sync_peers.clear();
+                self.peers.awaiting_initial_sync = false;
+                self.peers.failed_sync_peers.clear();
             }
         }
-        if self.wan_sync.peer.is_some() {
+        if self.peers.wan_sync.peer.is_some() {
             let eligible = self.eligible_sync_peers();
             for (target_peer, request) in self
+                .peers
                 .wan_sync
                 .requests_due_multi_peer(Instant::now(), &eligible)
             {
                 let _ = send_encrypted(
-                    &mut self.endpoint,
-                    &mut self.sessions,
+                    &mut self.peers.endpoint,
+                    &mut self.peers.sessions,
                     target_peer,
                     &request,
                 );
