@@ -202,12 +202,17 @@ pub const KEYSTORE_KDF: Argon2Params = Argon2Params {
 /// Associated data bound into Argon2id keystore key derivation (`XCRENC05` / `XCRENC06`).
 pub const KEYSTORE_ARGON2ID_AD: &[u8] = b"XCR.KEYSTORE.ARGON2ID.V1";
 
-/// Maximum Argon2id memory accepted from an untrusted keystore header (`1 GiB`).
-pub const KEYSTORE_KDF_MAX_KIB: u32 = 1024 * 1024;
+/// Maximum Argon2id memory accepted from an untrusted keystore header (`256 MiB`, `ID-03` / `BI-M03`).
+pub const MAX_KDF_MEM_KIB: u32 = 262_144;
+/// Alias for [`MAX_KDF_MEM_KIB`] (`256 MiB`).
+pub const KEYSTORE_KDF_MAX_KIB: u32 = MAX_KDF_MEM_KIB;
 /// Maximum Argon2id passes accepted from an untrusted keystore header.
 pub const KEYSTORE_KDF_MAX_PASSES: u32 = 64;
 /// Maximum Argon2id lanes accepted from an untrusted keystore header.
 pub const KEYSTORE_KDF_MAX_LANES: u32 = 16;
+/// Maximum Argon2id work factor (`mem_kib * passes`) accepted from an untrusted keystore header
+/// (`524,288` KiB-passes = `512` MiB-passes, `ID-03` / `BI-M03`).
+pub const KEYSTORE_KDF_MAX_WORK_FACTOR: u64 = 524_288;
 
 /// Number of `u64` words in the legacy `XCRENC03` / `XCRENC04` scratchpad (`16 MiB`).
 pub const HARDENED_KDF_WORDS: usize = 2 * 1_024 * 1_024;
@@ -225,6 +230,11 @@ pub enum KeystoreError {
     EmptyPassword,
     LegacyDecoyNeedsPin,
     NewerFormat([u8; 8]),
+    /// A passphrase was supplied while opening an unencrypted `XCRSEED1` file; refused to prevent
+    /// silent file-substitution downgrade (`ID-03`).
+    UnexpectedPlaintext,
+    /// Two slots in a paired keystore shared identical passphrases or identical/zero salts (`ID-03`).
+    DuplicatePassphraseOrSalt,
 }
 
 impl fmt::Display for KeystoreError {
@@ -243,6 +253,12 @@ impl fmt::Display for KeystoreError {
                 f,
                 "this wallet file was written by a newer version of Credits (format {}); upgrade Credits to open it. The file was left as it is",
                 String::from_utf8_lossy(magic)
+            ),
+            Self::UnexpectedPlaintext => f.write_str(
+                "wallet file is unencrypted plaintext (XCRSEED1), refusing supplied passphrase to prevent downgrade",
+            ),
+            Self::DuplicatePassphraseOrSalt => f.write_str(
+                "paired keystore main and decoy slots must use distinct passphrases and distinct non-zero salts",
             ),
         }
     }
@@ -421,8 +437,15 @@ pub fn keystore_header(magic: &[u8; 8], params: Argon2Params) -> [u8; KEYSTORE_H
     h
 }
 
-/// Parses and validates a 20-byte Argon2id keystore header against RFC 9106 limits and defensive caps.
-pub fn parse_keystore_header(raw: &[u8]) -> Option<([u8; KEYSTORE_HEADER_LEN], Argon2Params)> {
+/// Parses and validates a 20-byte Argon2id keystore header against RFC 9106 limits and explicit
+/// caller-supplied DoS caps.
+pub fn parse_keystore_header_with_limits(
+    raw: &[u8],
+    max_kib: u32,
+    max_passes: u32,
+    max_lanes: u32,
+    max_work_kib_passes: u64,
+) -> Option<([u8; KEYSTORE_HEADER_LEN], Argon2Params)> {
     let h: [u8; KEYSTORE_HEADER_LEN] = raw.get(..KEYSTORE_HEADER_LEN)?.try_into().ok()?;
     let word = |i: usize| u32::from_le_bytes(h[i..i + 4].try_into().expect("4 bytes"));
     let params = Argon2Params {
@@ -430,14 +453,28 @@ pub fn parse_keystore_header(raw: &[u8]) -> Option<([u8; KEYSTORE_HEADER_LEN], A
         t: word(12),
         p: word(16),
     };
+    let work = u64::from(params.m_kib).saturating_mul(u64::from(params.t));
     if params.validate().is_err()
-        || params.m_kib > KEYSTORE_KDF_MAX_KIB
-        || params.t > KEYSTORE_KDF_MAX_PASSES
-        || params.p > KEYSTORE_KDF_MAX_LANES
+        || params.m_kib > max_kib
+        || params.t > max_passes
+        || params.p > max_lanes
+        || work > max_work_kib_passes
     {
         return None;
     }
     Some((h, params))
+}
+
+/// Parses and validates a 20-byte Argon2id keystore header against RFC 9106 limits and safe
+/// untrusted DoS caps (`m_kib <= 256 MiB`, `m_kib * t <= 512 MiB-passes`, `ID-03`).
+pub fn parse_keystore_header(raw: &[u8]) -> Option<([u8; KEYSTORE_HEADER_LEN], Argon2Params)> {
+    parse_keystore_header_with_limits(
+        raw,
+        KEYSTORE_KDF_MAX_KIB,
+        KEYSTORE_KDF_MAX_PASSES,
+        KEYSTORE_KDF_MAX_LANES,
+        KEYSTORE_KDF_MAX_WORK_FACTOR,
+    )
 }
 
 // ============================================================================================== //
@@ -540,6 +577,9 @@ pub fn seal_paired_wallet_with_entropy(
 
 /// Deterministically seals a two-slot `XCRENC06` wallet with both a `Guarded` main slot and a
 /// `Decoy` slot (`150` bytes).
+///
+/// Rejects equal passphrases, equal salts, or all-zero salts so the fixed AEAD nonce `[0u8; 12]`
+/// can never reuse a `(key, nonce)` pair across slots (`ID-03`).
 #[allow(clippy::too_many_arguments)]
 pub fn seal_paired_wallet_with_decoy_entropy(
     main_seed: &[u8; 32],
@@ -551,6 +591,16 @@ pub fn seal_paired_wallet_with_decoy_entropy(
     main_salt: [u8; 16],
     decoy_salt: [u8; 16],
 ) -> Result<[u8; PAIRED_WALLET_LEN], KeystoreError> {
+    if main_passphrase.is_empty() || decoy_passphrase.is_empty() {
+        return Err(KeystoreError::EmptyPassword);
+    }
+    if ct_eq_slice(main_passphrase.as_bytes(), decoy_passphrase.as_bytes())
+        || ct_eq_slice(&main_salt, &decoy_salt)
+        || ct_eq_slice(&main_salt, &[0u8; 16])
+        || ct_eq_slice(&decoy_salt, &[0u8; 16])
+    {
+        return Err(KeystoreError::DuplicatePassphraseOrSalt);
+    }
     let mine = main_slot_index & 1;
     let header = keystore_header(&PAIRED_ARGON2_WALLET_MAGIC, params);
     let main_slot = seal_keystore_slot_with_salt(
@@ -622,7 +672,7 @@ pub fn open_slot(
 
 /// Legacy v1/v2 KDF (`XCRENC01` / `XCRENC02`): `64 KiB` scratchpad + `1,024` SHA-256 rounds.
 pub fn derive_passphrase_kek(passphrase: &str, salt: &[u8; 16]) -> [u8; 32] {
-    let seed0 = domain_hash(
+    let mut seed0 = domain_hash(
         "XCR.KEYSTORE.KDF_INIT.V1",
         &[passphrase.as_bytes(), salt.as_slice()],
     )
@@ -668,13 +718,14 @@ pub fn derive_passphrase_kek(passphrase: &str, salt: &[u8; 16]) -> [u8; 32] {
         .0;
     }
     zeroize_slice(&mut pad);
+    zeroize_bytes(&mut seed0);
     cur
 }
 
 /// Legacy v3/v4 KDF (`XCRENC03` / `XCRENC04`): `16 MiB` scratchpad + `4,096` SHA-256 rounds.
 pub fn derive_passphrase_kek_v3(passphrase: &str, salt: &[u8; 16]) -> [u8; 32] {
     const MASK: usize = HARDENED_KDF_WORDS - 1;
-    let seed0 = domain_hash(
+    let mut seed0 = domain_hash(
         "XCR.KEYSTORE.KDF_INIT.V3",
         &[passphrase.as_bytes(), salt.as_slice()],
     )
@@ -744,6 +795,7 @@ pub fn derive_passphrase_kek_v3(passphrase: &str, salt: &[u8; 16]) -> [u8; 32] {
     }
     zeroize_slice(&mut pad);
     zeroize_bytes(&mut fold_bytes);
+    zeroize_bytes(&mut seed0);
     cur
 }
 
@@ -1045,6 +1097,10 @@ pub fn open_wallet_bytes(
         return Err(KeystoreError::NewerFormat(magic));
     }
     if raw.len() == PLAIN_WALLET_LEN && raw[..8] == PLAIN_WALLET_MAGIC {
+        // ID-03: Never silently ignore a supplied passphrase on an unencrypted plaintext file!
+        if passphrase.is_some() {
+            return Err(KeystoreError::UnexpectedPlaintext);
+        }
         let mut s = [0u8; 32];
         s.copy_from_slice(&raw[8..40]);
         let wrapped = ZeroizingSeed::new(s);
@@ -1344,6 +1400,103 @@ mod tests {
         assert_eq!(
             open_wallet_bytes(b"XCRENC07futurewallet", Some("pw")).err(),
             Some(KeystoreError::NewerFormat(*b"XCRENC07"))
+        );
+    }
+
+    #[test]
+    fn id03_rejects_passphrase_on_plaintext_dos_headers_and_duplicate_decoy_inputs() {
+        let plain = seal_plain_wallet(&FIXTURE_SEED);
+        assert_eq!(
+            open_wallet_bytes(&plain, Some("user-passphrase")).err(),
+            Some(KeystoreError::UnexpectedPlaintext)
+        );
+        assert_eq!(
+            open_any_wallet(&plain, Some("user-passphrase")).err(),
+            Some(KeystoreError::UnexpectedPlaintext)
+        );
+        assert_eq!(
+            open_wallet_bytes(&plain, None).unwrap().as_bytes(),
+            &FIXTURE_SEED
+        );
+
+        // Untrusted Argon2id DoS cap: > 256 MiB or > 512 MiB-passes must be rejected.
+        let over_mem = keystore_header(
+            &PAIRED_ARGON2_WALLET_MAGIC,
+            Argon2Params {
+                m_kib: MAX_KDF_MEM_KIB + 8,
+                t: 1,
+                p: 1,
+            },
+        );
+        assert!(parse_keystore_header(&over_mem).is_none());
+
+        let over_work = keystore_header(
+            &PAIRED_ARGON2_WALLET_MAGIC,
+            Argon2Params {
+                m_kib: MAX_KDF_MEM_KIB,
+                t: 3, // 768 MiB-passes > 512 MiB-passes cap
+                p: 1,
+            },
+        );
+        assert!(parse_keystore_header(&over_work).is_none());
+
+        let at_cap = keystore_header(
+            &PAIRED_ARGON2_WALLET_MAGIC,
+            Argon2Params {
+                m_kib: MAX_KDF_MEM_KIB,
+                t: 2, // exactly 512 MiB-passes
+                p: 1,
+            },
+        );
+        assert!(parse_keystore_header(&at_cap).is_some());
+
+        // Equal passphrases, equal salts, or zero salts under the fixed nonce must be refused.
+        let fast = Argon2Params {
+            m_kib: 64,
+            t: 1,
+            p: 1,
+        };
+        assert_eq!(
+            seal_paired_wallet_with_decoy_entropy(
+                &FIXTURE_SEED,
+                "same-pw",
+                &FIXTURE_DECOY,
+                "same-pw",
+                fast,
+                0,
+                [0x11; 16],
+                [0x22; 16],
+            )
+            .err(),
+            Some(KeystoreError::DuplicatePassphraseOrSalt)
+        );
+        assert_eq!(
+            seal_paired_wallet_with_decoy_entropy(
+                &FIXTURE_SEED,
+                "pw-main",
+                &FIXTURE_DECOY,
+                "pw-decoy",
+                fast,
+                0,
+                [0x11; 16],
+                [0x11; 16],
+            )
+            .err(),
+            Some(KeystoreError::DuplicatePassphraseOrSalt)
+        );
+        assert_eq!(
+            seal_paired_wallet_with_decoy_entropy(
+                &FIXTURE_SEED,
+                "pw-main",
+                &FIXTURE_DECOY,
+                "pw-decoy",
+                fast,
+                0,
+                [0x00; 16],
+                [0x22; 16],
+            )
+            .err(),
+            Some(KeystoreError::DuplicatePassphraseOrSalt)
         );
     }
 }

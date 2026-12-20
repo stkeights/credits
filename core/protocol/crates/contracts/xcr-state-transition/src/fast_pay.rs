@@ -56,7 +56,10 @@ use xcr_primitives::{
     AccountError, Address, Amount, ChainDomain, EpochId, FeeSplit, Hash32, Transaction,
     TransactionKind,
 };
-use xcr_state::{LedgerState, WalRecord};
+use xcr_stark_circuits::association_set_air::verify_clean_origin;
+use xcr_stark_circuits::association_set_proof::PoolInnocence;
+use xcr_stark_circuits::pool::digest_bytes;
+use xcr_state::{LedgerState, WalRecord, fast_nullifier_key};
 use xcr_wire_protocol::p2p::SealReserves;
 use xcr_wire_protocol::rpc::MAX_STEALTH_CLAIM_V3_BYTES;
 
@@ -237,6 +240,9 @@ pub enum PaymentRejection {
     HeldForSeal,
     /// The payment's `expires_epoch` has passed or exceeds the 24-hour maximum horizon (`IFR-12`).
     Expired(&'static str),
+    /// A `FastTransfer` carried a non-zero `innocence_nullifier` without a valid cryptographic
+    /// Proof-of-Innocence (`PoolInnocence`) committing to `(innocence_nullifier, tx.id)` (`C-16`).
+    InvalidInnocenceProof,
 }
 
 impl fmt::Display for PaymentRejection {
@@ -271,6 +277,9 @@ impl fmt::Display for PaymentRejection {
                     write!(f, "rejected: {msg}")
                 }
             }
+            Self::InvalidInnocenceProof => f.write_str(
+                "rejected: invalid or missing Proof-of-Innocence for innocence_nullifier",
+            ),
         }
     }
 }
@@ -331,7 +340,59 @@ pub fn plaintext_commitment_verdict(
     }
 }
 
-/// Checks a fast-path payment's sender or direct stealth-spend signature (`IFR-10`, D4).
+/// Verifies that a [`StealthClaim`] binds cleanly to a declared `spend_pub` (`C-11`/`C-12`):
+/// - `PqHybridWithSpendKey`: requires exact `claim.spend_pub == declared_spend_pub`.
+/// - `PostLatticeSpendBound`: requires `declared_spend_pub` to be all-zero (unlinkable) or equal
+///   to `claim.pq_spend_root`.
+/// - `Unlinkable`: publishes no static spend key.
+#[inline]
+pub(crate) fn stealth_claim_matches_spend_pub(
+    claim: &StealthClaim,
+    declared_spend_pub: &[u8; 32],
+) -> bool {
+    match claim {
+        StealthClaim::PqHybridWithSpendKey { spend_pub, .. } => spend_pub == declared_spend_pub,
+        StealthClaim::PostLatticeSpendBound { pq_spend_root, .. } => {
+            *declared_spend_pub == [0u8; 32] || pq_spend_root == declared_spend_pub
+        }
+        StealthClaim::Unlinkable { .. } => true,
+    }
+}
+
+/// Verifies a `FastTransfer`'s optional `innocence_nullifier` (`C-16`):
+/// 1. Rejects `Hash32::ZERO` (never emit an empty nullifier).
+/// 2. Checks replay against the domain-namespaced ledger key `fast_nullifier_key(nf)`.
+/// 3. Requires `tx.extensions` to decode as a single-proof [`PoolInnocence`] whose statement
+///    binds `exclusion_nullifier == nf` and `tx_binding == tx.id`, and passes STARK verification
+///    via [`verify_clean_origin`].
+fn verify_fast_transfer_innocence(
+    tx: &Transaction,
+    nf: &Hash32,
+    state: &LedgerState,
+) -> Result<(), PaymentRejection> {
+    if *nf == Hash32::ZERO {
+        return Err(PaymentRejection::InvalidInnocenceProof);
+    }
+    if state.spent_nullifiers.contains(&fast_nullifier_key(nf)) {
+        return Err(PaymentRejection::Duplicate);
+    }
+    let Some(poi) = PoolInnocence::from_bytes(&tx.extensions) else {
+        return Err(PaymentRejection::InvalidInnocenceProof);
+    };
+    if poi.proofs.len() != 1 {
+        return Err(PaymentRejection::InvalidInnocenceProof);
+    }
+    let (st, pf) = &poi.proofs[0];
+    if digest_bytes(&st.exclusion_nullifier) != *nf.as_bytes()
+        || st.tx_binding != *tx.id.as_bytes()
+        || verify_clean_origin(st, pf).is_err()
+    {
+        return Err(PaymentRejection::InvalidInnocenceProof);
+    }
+    Ok(())
+}
+
+/// Checks a fast-path payment's sender or direct stealth-spend signature (`IFR-10`, D4, `C-11/C-12`).
 pub fn check_fast_transfer_signature(
     chain: &ChainDomain,
     tx: &Transaction,
@@ -353,6 +414,7 @@ pub fn check_fast_transfer_signature(
         if tx.id != digest
             || !sender.public_key.scheme.is_quantum_safe_account()
             || sender.public_key.merkle_root != Hash32(*spend_pub)
+            || !stealth_claim_matches_spend_pub(&claim, spend_pub)
             || !verify_stealth_claim(chain, input_one_time_address, &Address(digest.0), &claim)
         {
             return Err(PaymentRejection::InvalidSignature);
@@ -472,13 +534,21 @@ fn validate_direct_stealth_transfer_body(
         .copied()
         .filter(|a| !a.is_zero())
         .ok_or(PaymentRejection::UnknownSender)?;
-    if held != *input_amount {
+    // `C-22`: Commutative `>=` spend check so an unordered dust top-up arriving before or after
+    // this direct stealth spend always debits `*input_amount` and leaves any dust residual intact,
+    // converging to identical `state_merkle_root()` across all nodes!
+    if held < *input_amount {
         return Err(PaymentRejection::Account(
             AccountError::InsufficientBalance {
                 available: held,
                 requested: *input_amount,
             },
         ));
+    }
+    // `08 MED-01`: Verify a wave nullifier is still available (<= MAX_STEALTH_CLAIM_WAVES) so
+    // validators never certify a wave-1,025 spend that `apply_fast_transfer_records` would drop.
+    if next_stealth_claim_nullifier(state, input_one_time_address).is_none() {
+        return Err(PaymentRejection::Duplicate);
     }
     if tx.id != tx_signing_digest(chain, &tx.kind) {
         return Err(PaymentRejection::InvalidSignature);
@@ -522,10 +592,14 @@ pub fn validate_fast_transfer_state(
             fee,
             nonce,
             commitment,
+            innocence_nullifier,
             ..
         } => {
-            if amount.checked_add(*fee).is_none() {
+            if amount.is_zero() || amount.checked_add(*fee).is_none() {
                 return Err(PaymentRejection::AmountOverflow);
+            }
+            if let Some(nf) = innocence_nullifier {
+                verify_fast_transfer_innocence(tx, nf, state)?;
             }
             if bulletproof_672.is_empty() {
                 let (expected_vc, expected_commit) =
@@ -664,6 +738,14 @@ pub fn apply_fast_transfer_records(
             innocence_nullifier,
             ..
         } => {
+            if amount.is_zero() {
+                return None;
+            }
+            if let Some(nf) = innocence_nullifier
+                && verify_fast_transfer_innocence(tx, nf, state).is_err()
+            {
+                return None;
+            }
             let stored = state.accounts.get(from)?;
             let split = charge_split(legacy_supply_floor_bps, *fee);
             let mut next_state = stored.state.clone();
@@ -764,12 +846,18 @@ pub fn apply_fast_transfer_records(
             if total_out.checked_add(*fee) != Some(*input_amount) {
                 return None;
             }
-            if state.stealth_utxos.get(input_one_time_address).copied() != Some(*input_amount) {
-                return None;
-            }
+            // `C-22`: Commutative `held >= *input_amount` debit; leave any dust top-up residual
+            // intact via `KeepStealthRemainder` so unordered dust credits commute identically.
+            let held = state
+                .stealth_utxos
+                .get(input_one_time_address)
+                .copied()
+                .filter(|a| !a.is_zero())?;
+            let residual = held.checked_sub(*input_amount)?;
             let claim_nullifier = next_stealth_claim_nullifier(state, input_one_time_address)?;
             let split = charge_split(legacy_supply_floor_bps, *fee);
-            let mut records = Vec::with_capacity(outputs.len() + 1);
+            let mut records =
+                Vec::with_capacity(outputs.len() + 1 + usize::from(!residual.is_zero()));
             records.push(WalRecord::ClaimStealthUtxo {
                 tx_id: tx.id,
                 one_time_address: *input_one_time_address,
@@ -778,6 +866,12 @@ pub fn apply_fast_transfer_records(
                 fee_burned: split.burned,
                 claim_nullifier,
             });
+            if !residual.is_zero() {
+                records.push(WalRecord::KeepStealthRemainder {
+                    one_time_address: *input_one_time_address,
+                    amount: residual,
+                });
+            }
             for out in outputs {
                 records.push(WalRecord::KeepStealthRemainder {
                     one_time_address: out.to_stealth,
@@ -842,8 +936,9 @@ pub fn check_reserves(reserves: &SealReserves, state: &LedgerState) -> ReserveCh
     check
 }
 
-/// A direct stealth spend applies only while the live output still holds the exact signed input.
-/// Returns `true` when the live output amount has changed so the spend can no longer apply.
+/// A direct stealth spend applies whenever the live output still holds at least `input_amount`
+/// (`C-22` commutative residual). Returns `true` only when the live output amount dropped strictly
+/// below `input_amount` so the spend can no longer apply.
 pub fn direct_stealth_spend_cannot_apply(state: &LedgerState, tx: &Transaction) -> bool {
     let TransactionKind::DirectStealthTransfer {
         input_one_time_address,
@@ -856,7 +951,7 @@ pub fn direct_stealth_spend_cannot_apply(state: &LedgerState, tx: &Transaction) 
     state
         .stealth_utxos
         .get(input_one_time_address)
-        .is_some_and(|live| live != input_amount)
+        .is_some_and(|live| live < input_amount)
 }
 
 /// Whether the fast-path lock slot `(addr, number)` for `tx_id` has already been spent or
@@ -1259,7 +1354,8 @@ mod tests {
             Some((input_addr, 0))
         );
         assert!(!locked_payment_superseded(&chain, &state, &input_addr, &tx));
-        // Topping up the stealth output supersedes the exact-input direct stealth spend.
+        // `C-22`: Topping up the stealth output by +1 bit MUST NOT supersede the commutative
+        // direct stealth spend; it still applies cleanly leaving the +1 bit dust residual!
         state.apply_in_memory(
             WalRecord::KeepStealthRemainder {
                 one_time_address: input_addr,
@@ -1267,7 +1363,267 @@ mod tests {
             },
             true,
         );
+        assert!(!locked_payment_superseded(&chain, &state, &input_addr, &tx));
+        // Dropping the live output strictly below `input_amount` DOES supersede it.
+        state.stealth_utxos.insert(
+            input_addr,
+            input_amount.checked_sub(Amount::from_bits(1)).unwrap(),
+        );
         assert!(locked_payment_superseded(&chain, &state, &input_addr, &tx));
+    }
+
+    #[test]
+    fn c16_blocks_arbitrary_unverified_innocence_nullifier_and_zero_amount_fast_transfer() {
+        let chain = test_chain();
+        let mut state = LedgerState::new();
+        let mut alice = seed_account(&mut state, [0x71; 32], Amount::from_credits(50).unwrap());
+        let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+        let to_stealth = Address::from_bytes([0x72; 32]);
+
+        // 1. 0-amount FastTransfer is rejected (`08 MED-01` + `C-16`).
+        let (vc0, commit0) = plaintext_fast_transfer_commitment(&alice.address(), 0, Amount::ZERO);
+        let kind0 = TransactionKind::FastTransfer {
+            from: alice.address(),
+            to_stealth,
+            stealth_view_tag: 1,
+            amount: Amount::ZERO,
+            fee,
+            nonce: 0,
+            commitment: commit0,
+            innocence_nullifier: None,
+        };
+        let tx0 = sign_account_tx(&chain, &mut alice, kind0, true);
+        let mut locks = BTreeMap::new();
+        assert_eq!(
+            validate_fast_transfer_state(
+                &chain,
+                &tx0,
+                &vc0,
+                &[],
+                &state,
+                &mut locks,
+                true,
+                MIN_BASE_FEE_BITS,
+                EpochId(1),
+                0,
+                None,
+                None,
+            ),
+            Err(PaymentRejection::AmountOverflow)
+        );
+        assert!(apply_fast_transfer_records(&tx0, EpochId(1), 0, 0, &state).is_none());
+
+        // 2. Arbitrary unverified `innocence_nullifier` (e.g., targeting a contract escrow/cheque
+        //    id!) with NO valid `PoolInnocence` STARK proof MUST be rejected in BOTH validation
+        //    and record application (`C-16`)!
+        let victim_escrow_id = Hash32([0xEE; 32]);
+        let amt = Amount::from_credits(1).unwrap();
+        let (vc1, commit1) = plaintext_fast_transfer_commitment(&alice.address(), 0, amt);
+        let kind_inj = TransactionKind::FastTransfer {
+            from: alice.address(),
+            to_stealth,
+            stealth_view_tag: 1,
+            amount: amt,
+            fee,
+            nonce: 0,
+            commitment: commit1,
+            innocence_nullifier: Some(victim_escrow_id),
+        };
+        let tx_inj = sign_account_tx(&chain, &mut alice, kind_inj, true);
+        assert_eq!(
+            validate_fast_transfer_state(
+                &chain,
+                &tx_inj,
+                &vc1,
+                &[],
+                &state,
+                &mut locks,
+                true,
+                MIN_BASE_FEE_BITS,
+                EpochId(1),
+                0,
+                None,
+                None,
+            ),
+            Err(PaymentRejection::InvalidInnocenceProof)
+        );
+        assert!(apply_fast_transfer_records(&tx_inj, EpochId(1), 0, 0, &state).is_none());
+
+        // 3. Pre-existing `fast_nullifier_key(&nf)` in `spent_nullifiers` rejects with `Duplicate`.
+        state.insert_nullifier_mem(fast_nullifier_key(&victim_escrow_id), true);
+        assert_eq!(
+            validate_fast_transfer_state(
+                &chain,
+                &tx_inj,
+                &vc1,
+                &[],
+                &state,
+                &mut locks,
+                true,
+                MIN_BASE_FEE_BITS,
+                EpochId(1),
+                0,
+                None,
+                None,
+            ),
+            Err(PaymentRejection::Duplicate)
+        );
+    }
+
+    #[test]
+    fn c22_and_c11_c12_and_med01_dust_commutativity_v4_spend_pub_binding_and_wave_1025() {
+        use xcr_crypto::{StealthKeypairV4, derive_stealth_output_v4};
+
+        let chain = test_chain();
+        let mut base = LedgerState::new();
+        let mut alice = seed_account(&mut base, [0x81; 32], Amount::from_credits(50).unwrap());
+
+        // Create a V4 post-lattice spend-bound stealth output (`C-11/C-12`).
+        let mut bob_v4 = StealthKeypairV4::from_seed(&[0x82; 32]);
+        let bob_meta_v4 = bob_v4.meta_address();
+        let (out_v4, kem_ss, _) =
+            derive_stealth_output_v4(&bob_meta_v4, &[0x83; 32], None).unwrap();
+        let s_addr = out_v4.one_time_address;
+        let input_amount = Amount::from_credits(5).unwrap();
+        let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+        let out_amount = input_amount.checked_sub(fee).unwrap();
+
+        base.apply_in_memory(
+            WalRecord::KeepStealthRemainder {
+                one_time_address: s_addr,
+                amount: input_amount,
+            },
+            true,
+        );
+
+        // Build T_spend (`DirectStealthTransfer` with V4 `PostLatticeSpendBound` claim).
+        let spend_kind = TransactionKind::DirectStealthTransfer {
+            input_one_time_address: s_addr,
+            input_amount,
+            spend_pub: bob_meta_v4.pq_spend_root,
+            stealth_tweak: [0u8; 32],
+            outputs: vec![StealthTransferOutput {
+                to_stealth: Address::from_bytes([0x84; 32]),
+                stealth_view_tag: 5,
+                amount: out_amount,
+            }],
+            fee,
+            expires_epoch: EpochId(10),
+        };
+        let spend_id = tx_signing_digest(&chain, &spend_kind);
+        let claim_v4 = bob_v4.sign_claim_v4(&chain, &out_v4, &Address(spend_id.0), &kem_ss);
+        let tx_spend = Transaction::new(spend_id, spend_kind, claim_v4.to_bytes());
+        let sender_v4 = SenderKey::of(&tx_spend, &base).unwrap();
+        assert_eq!(
+            check_fast_transfer_signature(&chain, &tx_spend, &sender_v4),
+            Ok(())
+        );
+
+        // Mismatched `spend_pub` on DirectStealthTransfer MUST be rejected (`C-11/C-12` V1 sibling)!
+        let mut bad_spend_kind = tx_spend.kind.clone();
+        if let TransactionKind::DirectStealthTransfer { spend_pub, .. } = &mut bad_spend_kind {
+            *spend_pub = [0x99; 32];
+        }
+        let bad_id = tx_signing_digest(&chain, &bad_spend_kind);
+        let bad_claim = bob_v4.sign_claim_v4(&chain, &out_v4, &Address(bad_id.0), &kem_ss);
+        let bad_tx = Transaction::new(bad_id, bad_spend_kind, bad_claim.to_bytes());
+        let bad_sender = SenderKey::of(&bad_tx, &base).unwrap();
+        assert_eq!(
+            check_fast_transfer_signature(&chain, &bad_tx, &bad_sender),
+            Err(PaymentRejection::InvalidSignature)
+        );
+
+        // Build T_dust (`FastTransfer` sending +1 bit to `s_addr`).
+        let dust = Amount::from_bits(1);
+        let (vc_dust, commit_dust) = plaintext_fast_transfer_commitment(&alice.address(), 0, dust);
+        let dust_kind = TransactionKind::FastTransfer {
+            from: alice.address(),
+            to_stealth: s_addr,
+            stealth_view_tag: 1,
+            amount: dust,
+            fee,
+            nonce: 0,
+            commitment: commit_dust,
+            innocence_nullifier: None,
+        };
+        let tx_dust = sign_account_tx(&chain, &mut alice, dust_kind, true);
+        let _ = vc_dust;
+
+        // Node A applies `T_spend` then `T_dust`.
+        let mut node_a = base.clone();
+        for rec in apply_fast_transfer_records(&tx_spend, EpochId(2), 0, 0, &node_a)
+            .unwrap()
+            .records
+        {
+            node_a.apply_in_memory(rec, true);
+        }
+        for rec in apply_fast_transfer_records(&tx_dust, EpochId(2), 0, 0, &node_a)
+            .unwrap()
+            .records
+        {
+            node_a.apply_in_memory(rec, true);
+        }
+
+        // Node B applies `T_dust` then `T_spend` (reverse arrival order!).
+        let mut node_b = base.clone();
+        for rec in apply_fast_transfer_records(&tx_dust, EpochId(2), 0, 0, &node_b)
+            .unwrap()
+            .records
+        {
+            node_b.apply_in_memory(rec, true);
+        }
+        let mut locks_b = BTreeMap::new();
+        assert_eq!(
+            validate_direct_stealth_transfer_state(
+                &chain,
+                &tx_spend,
+                &plain_wire_value_commitment(&tx_spend.id),
+                &[],
+                &node_b,
+                &mut locks_b,
+                true,
+                MIN_BASE_FEE_BITS,
+                EpochId(2),
+                None,
+            ),
+            Ok(())
+        );
+        for rec in apply_fast_transfer_records(&tx_spend, EpochId(2), 0, 0, &node_b)
+            .unwrap()
+            .records
+        {
+            node_b.apply_in_memory(rec, true);
+        }
+
+        // EXACT COMMUTATIVITY (`C-22`): identical dust residual AND identical `state_merkle_root`!
+        assert_eq!(node_a.stealth_utxos.get(&s_addr), Some(&dust));
+        assert_eq!(node_b.stealth_utxos.get(&s_addr), Some(&dust));
+        assert_eq!(node_a.state_merkle_root(), node_b.state_merkle_root());
+
+        // `08 MED-01`: Exhausting waves 0..=1024 makes `validate_direct_stealth_transfer_state`
+        // reject with `Duplicate` matching `apply_fast_transfer_records == None`!
+        let mut exhausted = base;
+        exhausted.insert_nullifier_mem(stealth_claim_nullifier_v1(&s_addr), true);
+        for w in 1..=MAX_STEALTH_CLAIM_WAVES {
+            exhausted.insert_nullifier_mem(stealth_claim_nullifier_v2(&s_addr, w), true);
+        }
+        let mut locks_ex = BTreeMap::new();
+        assert_eq!(
+            validate_direct_stealth_transfer_state(
+                &chain,
+                &tx_spend,
+                &plain_wire_value_commitment(&tx_spend.id),
+                &[],
+                &exhausted,
+                &mut locks_ex,
+                true,
+                MIN_BASE_FEE_BITS,
+                EpochId(2),
+                None,
+            ),
+            Err(PaymentRejection::Duplicate)
+        );
+        assert!(apply_fast_transfer_records(&tx_spend, EpochId(2), 0, 0, &exhausted).is_none());
     }
 
     #[test]

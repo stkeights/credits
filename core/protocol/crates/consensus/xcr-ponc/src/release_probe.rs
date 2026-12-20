@@ -16,7 +16,11 @@ use crate::share::{
     compute_share_id, share_worker,
 };
 use crate::vm::{PoncVmConfig, execute_ponc_vm, execute_ponc_vm_with_buf};
-use crate::zk_fold_vm::ZkStateVerifier;
+use crate::zk_fold_vm::{
+    CanonicalZkFoldVerifier, ZkFoldBatchProof, ZkFoldShareProof, ZkStateVerifier,
+    compute_zk_fold_final_state_for_epoch, compute_zk_tx_batch_root_for_epoch,
+    min_zk_zero_bits_for_tx_count,
+};
 use crate::{INITIAL_EPOCH_EMISSION_BITS, TAIL_EPOCH_EMISSION_BITS};
 use crate::{
     canonical_cpu_share_weight, canonical_cpu_share_weight_at_q8, canonical_zk_share_weight,
@@ -46,8 +50,128 @@ pub fn release_probe() -> Result<Vec<String>, String> {
     lines.push(vm_line()?);
     lines.push(weight_line()?);
     lines.push(share_line()?);
+    lines.push(zk_fold_stark_line()?);
     lines.push(forwarding_pay_line()?);
     Ok(lines)
+}
+
+fn zk_fold_stark_line() -> Result<String, String> {
+    use xcr_stark::{PROOF_SUITE_GOLDILOCKS_SHA3_384_V1, ProofEnvelope};
+
+    let cfg = PoncVmConfig::devnet_profile();
+    let epoch = EpochId(1);
+    let seed = Hash32([0x19; 32]);
+    let prev_root = Hash32([0x29; 32]);
+    let prover = Address::from_bytes([0x39; 32]);
+    let txs = [Hash32([0xa1; 32]), Hash32([0xa2; 32]), Hash32([0xa3; 32])];
+
+    let batch = ZkFoldBatchProof::prove(epoch, seed, prev_root, &txs)
+        .ok_or_else(|| "ponc.zk_fold_stark failed to prove 3-tx Suite-0x02 STARK".to_owned())?;
+    if !batch.verify() {
+        return Err("ponc.zk_fold_stark honest Suite-0x02 STARK proof failed to verify".into());
+    }
+    let Some(env) = ProofEnvelope::decode(&batch.proof_bytes) else {
+        return Err(
+            "ponc.zk_fold_stark proof_bytes did not decode as a STARK ProofEnvelope".into(),
+        );
+    };
+    if env.suite_id != PROOF_SUITE_GOLDILOCKS_SHA3_384_V1 {
+        return Err("ponc.zk_fold_stark proof envelope did not use Suite 0x02".into());
+    }
+    if batch.tx_batch_root != compute_zk_tx_batch_root_for_epoch(epoch, &seed, &txs)
+        || batch.new_state_root
+            != compute_zk_fold_final_state_for_epoch(epoch, &seed, &prev_root, &txs)
+    {
+        return Err("ponc.zk_fold_stark statement roots disagreed with RPO-256 helpers".into());
+    }
+
+    // Flipping any single tx digest must break verification against original STARK proof.
+    let mut flipped_txs = txs;
+    flipped_txs[1].0[7] ^= 0x01;
+    let mut bad_tx_root = batch.clone();
+    bad_tx_root.tx_batch_root = compute_zk_tx_batch_root_for_epoch(epoch, &seed, &flipped_txs);
+    bad_tx_root.step_commitments[0] = bad_tx_root.tx_batch_root;
+    if bad_tx_root.verify() {
+        return Err("ponc.zk_fold_stark accepted a proof with a mutated tx_batch_root".into());
+    }
+
+    let mut bad_state = batch.clone();
+    bad_state.new_state_root =
+        compute_zk_fold_final_state_for_epoch(epoch, &seed, &prev_root, &flipped_txs);
+    bad_state.step_commitments[1] = bad_state.new_state_root;
+    if bad_state.verify() {
+        return Err("ponc.zk_fold_stark accepted a proof with a mutated new_state_root".into());
+    }
+
+    let mut bad_bytes = batch.clone();
+    let mid = bad_bytes.proof_bytes.len() / 2;
+    bad_bytes.proof_bytes[mid] ^= 0x40;
+    if bad_bytes.verify() {
+        return Err("ponc.zk_fold_stark accepted tampered STARK proof_bytes".into());
+    }
+
+    let mut bad_count = batch.clone();
+    bad_count.verified_tx_count = 4;
+    if bad_count.verify() {
+        return Err("ponc.zk_fold_stark accepted a mutated verified_tx_count".into());
+    }
+
+    let share_proof = ZkFoldShareProof::prove_and_mine(
+        batch.clone(),
+        prover,
+        0,
+        min_zk_zero_bits_for_tx_count(batch.verified_tx_count),
+    )
+    .ok_or_else(|| "ponc.zk_fold_stark failed to mine share proof".to_owned())?;
+    let verifier =
+        CanonicalZkFoldVerifier::from_share_proof(share_proof.clone()).ok_or_else(|| {
+            "ponc.zk_fold_stark CanonicalZkFoldVerifier rejected valid share".to_owned()
+        })?;
+    if !verifier.verify_state_proof(
+        epoch,
+        &batch.new_state_root,
+        batch.verified_tx_count,
+        &share_proof.proof_digest,
+    ) {
+        return Err("ponc.zk_fold_stark CanonicalZkFoldVerifier failed verify_state_proof".into());
+    }
+
+    let mut dag = EpochShareDag::new(epoch, seed, 1, cfg).with_recursive_zk(true);
+    let share = ComputeShare {
+        id: compute_share_id(epoch, &prover, &[], &share_proof.proof_digest, 0),
+        epoch,
+        author: prover,
+        parents: vec![],
+        work: WorkProof::RecursiveZkState {
+            verified_tx_count: batch.verified_tx_count,
+            zk_nonce: share_proof.zk_nonce,
+            state_root: batch.new_state_root,
+            proof_digest: share_proof.proof_digest,
+        },
+        verified_weight: crate::canonical_zk_share_weight(
+            &share_proof.proof_digest,
+            batch.verified_tx_count,
+            dag.effective_zk_min_zero_bits(),
+        ),
+        signal_bits: 0,
+        reward: None,
+        vrf_anchor: [0u8; 32],
+        shard_id: 0,
+    };
+    if dag.submit_share(share.clone()) != Err(ShareError::InvalidZkProof) {
+        return Err("ponc.zk_fold_stark accepted a bare ZK share without a STARK proof".into());
+    }
+    if dag.submit_verified_zk_share(share.clone(), &bad_bytes) != Err(ShareError::InvalidZkProof) {
+        return Err("ponc.zk_fold_stark accepted a ZK share with a tampered STARK proof".into());
+    }
+    if dag.submit_verified_zk_share(share, &batch).is_err() {
+        return Err("ponc.zk_fold_stark refused a valid STARK-backed ZK share".into());
+    }
+
+    Ok(
+        "ponc.zk_fold_stark suite=0x02 prove=accept verify=accept tamper=refuse forged=refuse"
+            .to_owned(),
+    )
 }
 
 fn forwarding_pay_line() -> Result<String, String> {
@@ -915,35 +1039,46 @@ fn settle_lines(cfg: &PoncVmConfig, epoch: EpochId, seed: Hash32) -> Result<(), 
         return Err("ponc.settle no second zk share met six bits".into());
     };
     let verifier: Arc<dyn ZkStateVerifier> = Arc::new(ProbeAcceptAllZkVerifier);
-    let mut both = EpochShareDag::new(epoch, seed, 1, *cfg)
+    let mut zero_cap = EpochShareDag::new(epoch, seed, 1, *cfg)
         .with_recursive_zk(true)
         .with_zk_verifier(Arc::clone(&verifier))
         .with_max_zk_share_bps(0);
     let cpu = ComputeShare::mine_cpu_share(epoch, &seed, author, None, vec![], 7, 1, cfg);
-    both.submit_share(cpu)
+    zero_cap
+        .submit_share(cpu.clone())
         .map_err(|_| "ponc.settle the cpu share was refused".to_owned())?;
-    both.submit_share(zk_share)
-        .map_err(|_| "ponc.settle the zk share was refused".to_owned())?;
-    let capped = both.settle_epoch(Amount::ZERO);
+    if !matches!(
+        zero_cap.submit_share(zk_share.clone()),
+        Err(ShareError::DagFull { .. })
+    ) {
+        return Err("ponc.settle a zero zk cap admitted a zk share into the dag".into());
+    }
+    let zero_cap_settled = zero_cap.settle_epoch(Amount::ZERO);
+    if zero_cap_settled.payouts.len() != 1 || zero_cap_settled.payouts[0].0 != author {
+        return Err("ponc.settle a zero zk cap did not pay only the cpu worker".into());
+    }
+    let mut uncapped = EpochShareDag::new(epoch, seed, 1, *cfg)
+        .with_recursive_zk(true)
+        .with_zk_verifier(verifier)
+        .with_max_zk_share_bps(10_000);
+    uncapped.submit_share(cpu).map_err(|_| {
+        "ponc.settle replaying the cpu share into an uncapped dag failed".to_owned()
+    })?;
+    uncapped
+        .submit_share(zk_share)
+        .map_err(|_| "ponc.settle the zk share was refused in an uncapped dag".to_owned())?;
+    let capped = uncapped
+        .clone()
+        .with_max_zk_share_bps(0)
+        .settle_epoch(Amount::ZERO);
     if capped.payouts.len() != 1 || capped.payouts[0].0 != author {
         return Err("ponc.settle a zero zk cap still paid the zk worker".into());
     }
-    let mut wide = both.clone().with_max_zk_share_bps(10_001);
+    let mut wide = uncapped.clone().with_max_zk_share_bps(10_001);
     if wide.max_zk_share_bps != 10_000 {
         return Err("ponc.settle a zk cap above 10000 was not clamped".into());
     }
     wide.set_min_difficulty_q8(wide.min_difficulty_q8);
-    let full = EpochShareDag::new(epoch, seed, 1, *cfg)
-        .with_recursive_zk(true)
-        .with_zk_verifier(verifier)
-        .with_max_zk_share_bps(10_000);
-    // Rebuild at the uncapped default and confirm both workers are paid.
-    let mut uncapped = full;
-    for share in both.shares() {
-        uncapped
-            .submit_share(share.clone())
-            .map_err(|_| "ponc.settle replaying a share into an uncapped dag failed".to_owned())?;
-    }
     let both_paid = uncapped.settle_epoch(Amount::ZERO);
     if both_paid.payouts.len() != 2 {
         return Err("ponc.settle an uncapped dag dropped one of the two workers".into());

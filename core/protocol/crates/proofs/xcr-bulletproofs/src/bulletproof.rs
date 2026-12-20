@@ -226,9 +226,67 @@ pub struct InnerProductProof {
     pub b: Scalar,
 }
 
+/// Binds the standalone Inner-Product statement `(n, transcript_seed, P, U, G_0..G_{n-1}, H_0..H_{n-1})`
+/// into the initial Fiat-Shamir challenge seed to prevent Frozen Heart adaptive-statement forgeries.
+fn ipa_statement_seed(
+    g: &[EdwardsPoint],
+    h: &[EdwardsPoint],
+    u_pt: &EdwardsPoint,
+    p_pt: &EdwardsPoint,
+    transcript_seed: &[u8; 32],
+) -> [u8; 32] {
+    let n = g.len();
+    let mut pts = Vec::with_capacity(2 + 2 * n);
+    pts.push(*p_pt);
+    pts.push(*u_pt);
+    pts.extend_from_slice(g);
+    pts.extend_from_slice(h);
+    let encoded = EdwardsPoint::batch_to_bytes(&pts);
+    let mut buf = Vec::with_capacity(8 + 32 + encoded.len() * 32);
+    buf.extend_from_slice(&(n as u64).to_le_bytes());
+    buf.extend_from_slice(transcript_seed);
+    for pt_bytes in &encoded {
+        buf.extend_from_slice(pt_bytes);
+    }
+    domain_hash("XCR.BP.IPA_STMT.V1", &[&buf]).0
+}
+
 impl InnerProductProof {
     /// Recursive `O(log2 n)` prover for `P = <a, G> + <b, H> + <a, b> * U` accelerated via Straus MSM.
+    ///
+    /// Absorbs `(n, transcript_seed, P, U, G, H)` into the Fiat-Shamir transcript prior to round 0.
     pub fn prove(
+        g: Vec<EdwardsPoint>,
+        h: Vec<EdwardsPoint>,
+        u_pt: &EdwardsPoint,
+        a: Vec<Scalar>,
+        b: Vec<Scalar>,
+        transcript_seed: [u8; 32],
+    ) -> Self {
+        let n = a.len();
+        assert!(n.is_power_of_two() && g.len() == n && h.len() == n && b.len() == n);
+
+        let mut ab = inner_product(&a, &b);
+        let mut p_terms = Vec::with_capacity(2 * n + 1);
+        for i in 0..n {
+            p_terms.push((a[i], g[i]));
+            p_terms.push((b[i], h[i]));
+        }
+        p_terms.push((ab, *u_pt));
+        let p_pt = EdwardsPoint::vartime_multiscalar_mul_with_tables(&[], &p_terms);
+        zeroize_scalar(&mut ab);
+        for (s, _) in &mut p_terms {
+            zeroize_scalar(s);
+        }
+
+        let bound_seed = ipa_statement_seed(&g, &h, u_pt, &p_pt, &transcript_seed);
+        Self::prove_with_raw_seed(g, h, u_pt, a, b, bound_seed)
+    }
+
+    /// Internal recursive prover using a caller-supplied pre-bound transcript seed.
+    /// Used by tests cross-checking `BulletproofRange64`'s frozen 672-byte wire format,
+    /// where the range-proof transcript (`w_chal`) already commits to the full statement.
+    fn prove_with_raw_seed(
         mut g: Vec<EdwardsPoint>,
         mut h: Vec<EdwardsPoint>,
         u_pt: &EdwardsPoint,
@@ -359,6 +417,8 @@ impl InnerProductProof {
         {
             return false;
         }
+
+        transcript_seed = ipa_statement_seed(g, h, u_pt, p_pt, &transcript_seed);
 
         if n <= MAX_BP_BITS {
             let mut challenges = [Scalar::ZERO; MAX_BP_ROUNDS];
@@ -1722,7 +1782,7 @@ mod tests {
             h_prime.push(gens.h_tables[i].mul_ct(&y_inv_pows[i]));
         }
 
-        let ipa = InnerProductProof::prove(
+        let ipa = InnerProductProof::prove_with_raw_seed(
             gens.g_vec[..bit_width].to_vec(),
             h_prime,
             &u_scaled,
@@ -2248,5 +2308,89 @@ mod tests {
             Ok(true)
         );
         assert!(proof.verify_rejects_pq_l1_domain(&commit, 8, "xcr.classical.ui.preview"));
+    }
+
+    #[test]
+    fn standalone_ipa_blocks_frozen_heart_adaptive_statement_forgery() {
+        let gens = bp_generators();
+        let n = 4usize;
+        let g = gens.g_vec[..n].to_vec();
+        let h: Vec<EdwardsPoint> = (0..n).map(|i| -gens.neg_h_vec[i]).collect();
+        let u_pt = gens.u_table.0[1];
+        let static_seed = [0x19u8; 32];
+
+        // Frozen Heart exploit attempt (audit M-01):
+        // Attacker picks arbitrary (L_j, R_j, a, b), derives round challenges from `static_seed`
+        // without knowing P, then solves P = a*G_final + b*H_final + (a*b)*U - sum(u^2 L + u^-2 R).
+        let l0 = EdwardsPoint::mul_basepoint_ct(&Scalar::from_u64(17));
+        let r0 = EdwardsPoint::mul_basepoint_ct(&Scalar::from_u64(23));
+        let l1 = EdwardsPoint::mul_basepoint_ct(&Scalar::from_u64(31));
+        let r1 = EdwardsPoint::mul_basepoint_ct(&Scalar::from_u64(37));
+        let l_pts = [l0, l1];
+        let r_pts = [r0, r1];
+        let l_vec: Vec<[u8; 32]> = l_pts.iter().map(EdwardsPoint::to_bytes).collect();
+        let r_vec: Vec<[u8; 32]> = r_pts.iter().map(EdwardsPoint::to_bytes).collect();
+
+        // Simulate legacy un-bound challenge schedule from `static_seed` directly:
+        let mut seed_cursor = static_seed;
+        let mut chals = [Scalar::ZERO; 2];
+        let mut inv_chals = [Scalar::ZERO; 2];
+        for r in 0..2 {
+            let mut u = Scalar::hash_from_parts(
+                "XCR.BP.IPA_ROUND.V1",
+                &[&seed_cursor, &l_vec[r], &r_vec[r]],
+            );
+            if u == Scalar::ZERO {
+                u = Scalar::from_u64(1);
+            }
+            seed_cursor = u.0;
+            chals[r] = u;
+            inv_chals[r] = u.invert().unwrap();
+        }
+        let mut s_weights = [Scalar::ZERO; 4];
+        fill_s_weights(&mut s_weights, 2, &chals, &inv_chals);
+
+        let fake_a = Scalar::from_u64(1337);
+        let fake_b = Scalar::from_u64(4242);
+        let mut terms = Vec::new();
+        for i in 0..n {
+            let s_inv = s_weights[(n - 1) ^ i];
+            terms.push((fake_a * s_weights[i], g[i]));
+            terms.push((fake_b * s_inv, h[i]));
+        }
+        terms.push((fake_a * fake_b, u_pt));
+        for r in 0..2 {
+            terms.push((-(chals[r].square()), l_pts[r]));
+            terms.push((-(inv_chals[r].square()), r_pts[r]));
+        }
+        let forged_p = EdwardsPoint::vartime_multiscalar_mul_with_tables(&[], &terms);
+        let forged_proof = InnerProductProof {
+            l_vec,
+            r_vec,
+            a: fake_a,
+            b: fake_b,
+        };
+        // Because `verify` binds `(n, static_seed, P, U, G, H)` before round 0, the forgery fails!
+        assert!(!forged_proof.verify(&g, &h, &u_pt, &forged_p, static_seed));
+
+        // Legitimate proof for n = 4 (small branch) and n = 128 (large branch) verifies cleanly,
+        // and mutating P, U, G, or H invalidates it.
+        let a_vec: Vec<Scalar> = (0..n).map(|i| Scalar::from_u64((i as u64) + 3)).collect();
+        let b_vec: Vec<Scalar> = (0..n).map(|i| Scalar::from_u64((i as u64) + 11)).collect();
+        let ab = inner_product(&a_vec, &b_vec);
+        let mut honest_p = ab * &u_pt;
+        for i in 0..n {
+            honest_p = honest_p + (a_vec[i] * &g[i]) + (b_vec[i] * &h[i]);
+        }
+        let honest_pf =
+            InnerProductProof::prove(g.clone(), h.clone(), &u_pt, a_vec, b_vec, static_seed);
+        assert!(honest_pf.verify(&g, &h, &u_pt, &honest_p, static_seed));
+
+        // Swapping generator order or perturbing U must fail even if P is recomputed accordingly:
+        let mut g_swapped = g.clone();
+        g_swapped.swap(0, 1);
+        assert!(!honest_pf.verify(&g_swapped, &h, &u_pt, &honest_p, static_seed));
+        let u_alt = u_pt.double();
+        assert!(!honest_pf.verify(&g, &h, &u_alt, &honest_p, static_seed));
     }
 }

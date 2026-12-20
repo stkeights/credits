@@ -70,6 +70,76 @@ pub(crate) fn check_pinned_vectors() -> Result<usize, String> {
 pub use offline_wire::{MAX_OFFLINE_ALLOWANCE_QUERY, OfflineAllowanceWire, OfflineClaimWire};
 pub use wire::*;
 
+/// Canonical 8-byte magic header (`"XCROMR01"`) of the compact deterministic OMR digest reply
+/// record (`b"XCROMR01" || hint_id(32) || from_epoch(8) || to_epoch(8) || match_count(4) ||
+/// matched_seq(8)*`).
+pub const OMR_DIGEST_REPLY_MAGIC: [u8; 8] = *b"XCROMR01";
+/// Fixed 60-byte header preceding the `u64` matched sequence list in an `XCROMR01` OMR reply.
+pub const OMR_DIGEST_REPLY_HEADER_LEN: usize = 8 + 32 + 8 + 8 + 4;
+
+/// Decoded `XCROMR01` OMR digest reply payload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OmrDigestReply {
+    pub hint_id: Hash32,
+    pub covered_from_epoch: u64,
+    pub covered_to_epoch: u64,
+    pub matched_seqs: Vec<u64>,
+}
+
+/// Encodes a bounded `XCROMR01` OMR digest reply payload (truncating `matched_seqs` to fit within
+/// [`MAX_OMR_DIGEST_BYTES`]).
+#[must_use]
+pub fn encode_omr_digest_reply(
+    hint_id: &Hash32,
+    covered_from_epoch: u64,
+    covered_to_epoch: u64,
+    matched_seqs: &[u64],
+) -> Vec<u8> {
+    let max_seqs = MAX_OMR_DIGEST_BYTES.saturating_sub(OMR_DIGEST_REPLY_HEADER_LEN) / 8;
+    let take = matched_seqs.len().min(max_seqs);
+    let mut out = Vec::with_capacity(OMR_DIGEST_REPLY_HEADER_LEN + take * 8);
+    out.extend_from_slice(&OMR_DIGEST_REPLY_MAGIC);
+    out.extend_from_slice(hint_id.as_bytes());
+    out.extend_from_slice(&covered_from_epoch.to_le_bytes());
+    out.extend_from_slice(&covered_to_epoch.to_le_bytes());
+    out.extend_from_slice(&(take as u32).to_le_bytes());
+    for &seq in &matched_seqs[..take] {
+        out.extend_from_slice(&seq.to_le_bytes());
+    }
+    out
+}
+
+/// Decodes a canonical `XCROMR01` OMR digest reply payload, failing closed on bad magic, length
+/// mismatch, or oversized payloads.
+#[must_use]
+pub fn decode_omr_digest_reply(bytes: &[u8]) -> Option<OmrDigestReply> {
+    if bytes.len() < OMR_DIGEST_REPLY_HEADER_LEN
+        || bytes.len() > MAX_OMR_DIGEST_BYTES
+        || bytes[0..8] != OMR_DIGEST_REPLY_MAGIC
+    {
+        return None;
+    }
+    let hint_id = Hash32::from_bytes(bytes[8..40].try_into().ok()?);
+    let covered_from_epoch = u64::from_le_bytes(bytes[40..48].try_into().ok()?);
+    let covered_to_epoch = u64::from_le_bytes(bytes[48..56].try_into().ok()?);
+    let count = u32::from_le_bytes(bytes[56..60].try_into().ok()?) as usize;
+    let expected_len = OMR_DIGEST_REPLY_HEADER_LEN.checked_add(count.checked_mul(8)?)?;
+    if expected_len != bytes.len() {
+        return None;
+    }
+    let mut matched_seqs = Vec::with_capacity(count);
+    for i in 0..count {
+        let off = OMR_DIGEST_REPLY_HEADER_LEN + i * 8;
+        matched_seqs.push(u64::from_le_bytes(bytes[off..off + 8].try_into().ok()?));
+    }
+    Some(OmrDigestReply {
+        hint_id,
+        covered_from_epoch,
+        covered_to_epoch,
+        matched_seqs,
+    })
+}
+
 /// Unclaimed stealth outputs a node lists per page.
 pub const STEALTH_OUTPUTS_PER_PAGE: usize = 64;
 
@@ -1120,6 +1190,217 @@ pub enum NodeRpcRequest {
         fee: Amount,
         exit_proof_bytes: Vec<u8>,
     },
+    /// Accepts an open P2P atomic swap offer (`tag 217`), matching
+    /// `xcr_state_transition::atomic_swap_offers::accept`.
+    AcceptSwapOffer {
+        offer_id: Hash32,
+        taker: Address,
+        taker_pubkey: PublicKey,
+        fee: Amount,
+        signature_bytes: Vec<u8>,
+    },
+    /// Cancels an open P2P atomic swap offer by its maker (`tag 218`), matching
+    /// `xcr_state_transition::atomic_swap_offers::cancel`.
+    CancelSwapOffer {
+        offer_id: Hash32,
+        maker: Address,
+        maker_pubkey: PublicKey,
+        fee: Amount,
+        signature_bytes: Vec<u8>,
+    },
+    /// Submits a canonical encoded constitutional holder-consent signal
+    /// (`xcr_consensus::holder_consent::encode_holder_signal_op`, carrying `SealedHolderSignal`
+    /// statement + `HolderSignalProof` bytes, `tag 219`).
+    SubmitHolderSignal {
+        signal_bytes: Vec<u8>,
+    },
+    /// Queries the current constitutional holder-consent tally for `proposal_id` (`tag 220`),
+    /// answered with [`NodeRpcResponse::HolderTally`].
+    GetHolderTally {
+        proposal_id: Hash32,
+    },
+    /// Submits any canonical encoded [`xcr_contracts::consensus_tx::ConsensusTx`] envelope over
+    /// RPC (`tag 102`), unlocking `OP_ATOMIC_BUNDLE`, `OP_VERIFY_EXTENSION_BATCH`, `PaymasterVoucher`,
+    /// `AccessList`, and `BuilderTip`.
+    SubmitConsensusTx {
+        tx_bytes: Vec<u8>,
+    },
+    /// Adds or removes liquidity targeting an explicit `PoolCurve` (`curve_kind: 0 = ConstantProduct`,
+    /// `1 = StableSwap { amp: stableswap_amp }`, `tag 103`).
+    PoolLiquidityWithCurve {
+        is_remove: bool,
+        tx_id: Hash32,
+        provider: Address,
+        provider_pubkey: PublicKey,
+        asset_id: Hash32,
+        xcr_amount: Amount,
+        asset_units_or_lp_shares: u64,
+        curve_kind: u8,
+        stableswap_amp: u64,
+        fee: Amount,
+        salt: [u8; 16],
+        signature_bytes: Vec<u8>,
+    },
+    /// Executes a direct signed swap against a `PoolCurve::StableSwap` pool (`tag 104`).
+    SwapStableSwap {
+        tx_id: Hash32,
+        trader: Address,
+        trader_pubkey: PublicKey,
+        pool_key: Hash32,
+        is_buy_asset: bool,
+        amount_in: u128,
+        min_out: u128,
+        fee: Amount,
+        salt: [u8; 16],
+        signature_bytes: Vec<u8>,
+    },
+    /// Submits an encrypted commit to `CommitRevealOrderPool` for batch-auction clearing (`tag 105`).
+    SubmitBatchAuctionCommit {
+        commit_id: Hash32,
+        owner: Address,
+        owner_pubkey: PublicKey,
+        asset_id: Hash32,
+        commit_wave: u64,
+        ciphertext_hash: Hash32,
+        bond_fee: Amount,
+        signature_bytes: Vec<u8>,
+    },
+    /// Reveals a previously committed 113-byte `BatchAuctionOrder` preimage (`tag 106`).
+    RevealBatchAuctionOrder {
+        commit_id: Hash32,
+        asset_id: Hash32,
+        auction_id: Hash32,
+        reveal_wave: u64,
+        order_bytes: Vec<u8>,
+        salt: [u8; 32],
+    },
+    /// Clears a uniform-price epoch batch auction over 113-byte `BatchAuctionOrder`s (`tag 107`).
+    ClearBatchAuction {
+        asset_id: Hash32,
+        auction_id: Hash32,
+        orders: Vec<Vec<u8>>,
+    },
+    /// Submits a signed bounded [`xcr_contracts::bundles::AtomicOpBundle`] (`tag 108`).
+    SubmitAtomicOpBundle {
+        bundle_bytes: Vec<u8>,
+        sender_pubkey: PublicKey,
+        signature_bytes: Vec<u8>,
+    },
+    /// Registers or updates an on-chain [`xcr_contracts::restricted_keys::AgentQuotaPolicy`] (`tag 109`).
+    UpsertAgentQuotaPolicy {
+        tx_id: Hash32,
+        owner: Address,
+        owner_pubkey: PublicKey,
+        policy_bytes: Vec<u8>,
+        fee: Amount,
+        signature_bytes: Vec<u8>,
+    },
+    /// Executes an autonomous agent spend guarded by `AgentQuotaPolicy` (`tag 110`).
+    ExecuteAgentQuotaSpend {
+        tx_id: Hash32,
+        owner: Address,
+        agent_pubkey: PublicKey,
+        recipient: Address,
+        amount: Amount,
+        fee: Amount,
+        epoch: u64,
+        salt: [u8; 16],
+        agent_signature_bytes: Vec<u8>,
+    },
+    /// Claims a signed [`xcr_contracts::cheques::DtnOfflineVoucher`] (`tag 111`).
+    ClaimDtnOfflineVoucher {
+        voucher_bytes: Vec<u8>,
+        hop_count: u8,
+    },
+    /// Claims an open HTLC using a [`xcr_contracts::htlc::BtcSpvClaimWitness`] (`tag 112`).
+    ClaimHtlcBtcSpv {
+        escrow_id: Hash32,
+        preimage: [u8; 32],
+        witness_bytes: Vec<u8>,
+        expected_prev_block_hash_le: Option<[u8; 32]>,
+        raw_btc_tx: Vec<u8>,
+    },
+    /// Registers an on-chain [`xcr_contracts::key_rotation::MultisigEscapePolicy`] (`tag 113`).
+    RegisterMultisigEscapePolicy {
+        account: Address,
+        presented_pubkey: PublicKey,
+        policy_bytes: Vec<u8>,
+        fee: Amount,
+        multisig_sig_bytes: Vec<u8>,
+    },
+    /// Rotates a `HybridMultisig` account authorized by its `MultisigEscapePolicy` (`tag 114`).
+    RotateMultisigWithEscape {
+        account: Address,
+        previous_pubkey: PublicKey,
+        new_pubkey: PublicKey,
+        generation: u32,
+        effective_epoch: EpochId,
+        policy_bytes: Vec<u8>,
+        escape_shares_bytes: Vec<u8>,
+        new_key_pop_sig: Vec<u8>,
+    },
+    /// Claims a verified [`xcr_contracts::cross_shard::CrossShardReceipt`] (`tag 115`).
+    ClaimCrossShardReceipt {
+        dest_shard: u16,
+        receipt_bytes: Vec<u8>,
+        proof_bytes: Vec<u8>,
+        expected_source_outbound_root: Hash32,
+    },
+    /// Registers a new hard-turnstile extension rollup (`tag 116`).
+    RegisterExtensionRollup {
+        entry_bytes: Vec<u8>,
+        owner_pubkey: PublicKey,
+        fee: Amount,
+        signature_bytes: Vec<u8>,
+    },
+    /// Submits an `OP_VERIFY_EXTENSION_BATCH` proof with optional 2D Cauchy RS DA samples (`tag 117`).
+    SubmitExtensionBatchWithDa {
+        submission_bytes: Vec<u8>,
+        da_commitment_bytes: Vec<u8>,
+        matrix_k: Option<u16>,
+        da_samples_bytes: Vec<u8>,
+    },
+    /// Queries the 4D `MultidimensionalFeeMarket` prices and state-bond balance (`tag 118`),
+    /// answered with [`NodeRpcResponse::FeeMarket4DInfo`].
+    GetFeeMarket4D {
+        account: Option<Address>,
+        object_id: Option<Hash32>,
+    },
+    /// Revives a `RootOnly` cold-archived account via its Merkle inclusion proof (`tag 119`).
+    ReviveArchivedAccount {
+        tx_id: Hash32,
+        archive_root: Hash32,
+        leaf_bytes: Vec<u8>,
+        inclusion_proof_bytes: Vec<u8>,
+        key_bundle_bytes: Vec<u8>,
+        auth_signature_bytes: Vec<u8>,
+        fee: Amount,
+    },
+    /// Opens the Account of `public_key` with onboarding fee paid by a signed
+    /// [`crate::cold_sign_wire::SponsoredFeeVoucherWire`] (`tag 221`, `IFR-06`).
+    SponsoredRegisterAccount {
+        address: Address,
+        public_key: PublicKey,
+        grant_from_miner: Amount,
+        daily_limit: Amount,
+        signature: Vec<u8>,
+        sponsor_voucher_bytes: Vec<u8>,
+    },
+    /// Registers or transfers an `@name.xcr` handle with fee paid by a signed
+    /// [`crate::cold_sign_wire::SponsoredFeeVoucherWire`] (`tag 222`, `IFR-06`).
+    SponsoredRegisterOrTransferHandle {
+        is_transfer: bool,
+        tx_id: Hash32,
+        normalized_name: String,
+        actor: Address,
+        actor_pubkey: PublicKey,
+        target_owner: Address,
+        stealth_uri: String,
+        fee: Amount,
+        salt: [u8; 16],
+        signature_bytes: Vec<u8>,
+        sponsor_voucher_bytes: Vec<u8>,
+    },
 }
 
 /// `(mandate_id, payer, payee, max_amount_per_period, period_secs, expires_unix, undo_window_secs, deposit_bond, last_pulled_period, escrowed_pull: (pull_id, amount, pulled_at_unix), closed)`.
@@ -1682,4 +1963,43 @@ pub enum NodeRpcResponse {
         committee_root: Hash32,
         checkpoint_bytes: Vec<u8>,
     },
+    /// Current constitutional holder-consent tally for `proposal_id` (`tag 157`), answering
+    /// [`NodeRpcRequest::GetHolderTally`].
+    HolderTally {
+        found: bool,
+        proposal_id: Hash32,
+        version: u16,
+        yes_weight: u128,
+        no_weight: u128,
+        pool_value_at_snapshot: u128,
+        transparent_yes_weight: u128,
+        transparent_no_weight: u128,
+        snapshot_transparent_supply: Option<u128>,
+        signal_count: u64,
+        refuses: bool,
+    },
+    /// 4D `MultidimensionalFeeMarket` resource prices and state-bond info (`tag 158`), answering
+    /// [`NodeRpcRequest::GetFeeMarket4D`].
+    FeeMarket4DInfo {
+        epoch: EpochId,
+        compute_price_bits: u128,
+        bandwidth_price_bits: u128,
+        state_growth_price_bits: u128,
+        verify_price_bits: u128,
+        state_bond_per_byte_bits: u128,
+        locked_bond_bits: u128,
+    },
+}
+
+impl NodeRpcResponse {
+    /// Constructs [`Self::Error`] with `msg` clamped on a UTF-8 character boundary to at most
+    /// [`MAX_RPC_ERROR_MESSAGE_BYTES`] (`256`) bytes so wire encoding can never overflow or panic.
+    #[must_use]
+    pub fn error_clamped(msg: &str) -> Self {
+        let mut end = msg.len().min(MAX_RPC_ERROR_MESSAGE_BYTES);
+        while end > 0 && !msg.is_char_boundary(end) {
+            end -= 1;
+        }
+        Self::Error(String::from(&msg[..end]))
+    }
 }

@@ -44,16 +44,20 @@ use crate::cancellable_sends;
 use crate::ledger_state::LedgerState;
 use crate::radix_merkle::{RadixMerkleSet, RadixMerkleSet384};
 use crate::state_leaves::{
-    account_leaf_hash, account_leaf_hash_384, amm_lp_leaf_hash, amm_pool_leaf_hash,
-    asset_bal_leaf_hash, compacted_legacy_leaf_hash, deed_leaf_hash, delegate_leaf_hash,
+    account_leaf_hash, account_leaf_hash_384, agent_quota_policy_leaf_hash,
+    agent_quota_spend_leaf_hash, amm_lp_leaf_hash, amm_pool_leaf_hash, asset_bal_leaf_hash,
+    compacted_legacy_leaf_hash, cross_shard_locked_leaf_hash, deed_leaf_hash, delegate_leaf_hash,
     drop_leaf_hash, endorsement_leaf_hash, extension_leaf_hash, extension_locked_leaf_hash,
     free_transfer_slot_leaf_hash, group_pledge_leaf_hash, handle_leaf_hash, held_payment_leaf_hash,
-    htlc_leaf_hash, key_record_leaf_hash, lane_leaf_hash, max_order_seq_leaf_hash,
-    miner_balance_leaf_hash, null_leaf_hash, order_leaf_hash, paychan_leaf_hash, poll_leaf_hash,
-    pq_bal_leaf_hash, pq_frontier_leaf_hash, pq_pool_meta_leaf_hash, pq_root_leaf_hash,
-    price_feed_leaf_hash, restricted_key_leaf_hash, retired_era_note_root_leaf_hash,
-    retired_era_nullifier_root_leaf_hash, revival_nullifier_leaf_hash, script_vault_leaf_hash,
-    session_state_leaf_hash, shield_leaf_hash, state_bond_lock_leaf_hash, swap_offer_leaf_hash,
+    holder_proposal_snapshot_leaf_hash, htlc_leaf_hash, key_record_leaf_hash, lane_leaf_hash,
+    max_order_seq_leaf_hash, miner_balance_leaf_hash, null_leaf_hash, order_leaf_hash,
+    paychan_leaf_hash, poll_leaf_hash, pq_bal_leaf_hash, pq_frontier_leaf_hash,
+    pq_pool_era_nullifier_leaf_hash, pq_pool_meta_leaf_hash, pq_pool_raw_nullifier_leaf_hash,
+    pq_recent_root_edge_leaf_hash, pq_recent_root_head_leaf_hash, pq_recent_root_tail_leaf_hash,
+    pq_root_leaf_hash, price_feed_leaf_hash, restricted_key_leaf_hash,
+    retired_era_note_root_leaf_hash, retired_era_nullifier_root_leaf_hash,
+    revival_nullifier_leaf_hash, script_vault_leaf_hash, session_state_leaf_hash, shield_leaf_hash,
+    state_bond_lock_leaf_hash, state_bond_lock_owner_leaf_hash, swap_offer_leaf_hash,
     token_leaf_hash, utxo_leaf_hash, vault_leaf_hash, vault_locked_bits,
 };
 
@@ -499,10 +503,58 @@ impl LedgerState {
                 ],
             ));
         }
+        if !self.pq_pool_backup_frontier_384.is_empty() {
+            let mut subtrees =
+                Vec::with_capacity(self.pq_pool_backup_frontier_384.filled_subtrees.len() * 49);
+            for (level, hash) in &self.pq_pool_backup_frontier_384.filled_subtrees {
+                subtrees.push(*level);
+                subtrees.extend_from_slice(hash);
+            }
+            tree.insert(domain_hash_shake256_384(
+                "XCR.STATE384.PQ_BACKUP_FRONTIER_384.V1",
+                &[
+                    &self.pq_pool_backup_frontier_384.leaves_count.to_le_bytes(),
+                    &(self.pq_pool_backup_frontier_384.filled_subtrees.len() as u32).to_le_bytes(),
+                    &subtrees,
+                ],
+            ));
+        }
+        if let Some(sunset) = &self.pq_pool_sunset {
+            tree.insert(domain_hash_shake256_384(
+                "XCR.STATE384.POOL_SUNSET.V1",
+                &[
+                    &sunset.frozen_rpo_era.to_le_bytes(),
+                    &sunset.activated_epoch.0.to_le_bytes(),
+                    &sunset.frozen_pool_balance_bits.to_le_bytes(),
+                    &[sunset.reason_code],
+                ],
+            ));
+        }
         for root in &self.pq_pool_roots {
             tree.insert(domain_hash_shake256_384(
                 "XCR.STATE384.PQ_ROOT.V1",
                 &[root.as_bytes()],
+            ));
+        }
+        if let Some(first) = self.pq_pool_recent_roots.front() {
+            tree.insert(domain_hash_shake256_384(
+                "XCR.STATE384.PQ_RECENT_HEAD.V1",
+                &[first.as_bytes()],
+            ));
+        }
+        for i in 0..self.pq_pool_recent_roots.len().saturating_sub(1) {
+            tree.insert(domain_hash_shake256_384(
+                "XCR.STATE384.PQ_RECENT_EDGE.V1",
+                &[
+                    self.pq_pool_recent_roots[i].as_bytes(),
+                    self.pq_pool_recent_roots[i + 1].as_bytes(),
+                ],
+            ));
+        }
+        if let Some(last) = self.pq_pool_recent_roots.back() {
+            tree.insert(domain_hash_shake256_384(
+                "XCR.STATE384.PQ_RECENT_TAIL.V1",
+                &[last.as_bytes()],
             ));
         }
         if !self.pq_pool_frontier.is_empty() {
@@ -542,6 +594,26 @@ impl LedgerState {
                 &[nf],
             ));
         }
+        for (&era, nfs) in &self.pq_pool_era_nullifiers {
+            for nf in nfs {
+                tree.insert(domain_hash_shake256_384(
+                    "XCR.STATE384.PQ_ERA_NF.V1",
+                    &[&era.to_le_bytes(), nf.as_bytes()],
+                ));
+            }
+        }
+        for raw_nf in &self.pq_pool_raw_nullifiers {
+            tree.insert(domain_hash_shake256_384(
+                "XCR.STATE384.PQ_RAW_NF.V1",
+                &[raw_nf],
+            ));
+        }
+        for (&era, &retired_at) in &self.pq_pool_era_retired_at {
+            tree.insert(domain_hash_shake256_384(
+                "XCR.STATE384.PQ_ERA_RETIRED_AT.V1",
+                &[&era.to_le_bytes(), &retired_at.to_le_bytes()],
+            ));
+        }
         if !self.signal_tally.is_empty() {
             insert_record_384(
                 &mut tree,
@@ -555,6 +627,19 @@ impl LedgerState {
                 "XCR.STATE384.HOLDER_TALLY.V1",
                 self.holder_tally.to_record(),
             );
+        }
+        for (&version, snap) in &self.holder_proposal_snapshots {
+            tree.insert(domain_hash_shake256_384(
+                "XCR.STATE384.HOLDER_TALLY.V1",
+                &[
+                    b"HOLDER_SNAPSHOT",
+                    &version.to_le_bytes(),
+                    &snap.snapshot_root,
+                    &snap.unspent_root,
+                    &snap.pool_value_at_snapshot.to_le_bytes(),
+                    &snap.snapshot_epoch.0.to_le_bytes(),
+                ],
+            ));
         }
         if self.trailing_fee_ems_bits != 0 || self.unreplenished_archived_bits != 0 {
             tree.insert(domain_hash_shake256_384(
@@ -582,6 +667,28 @@ impl LedgerState {
             tree.insert(domain_hash_shake256_384(
                 "XCR.STATE384.FORWARDING_PHI.V1",
                 &[phi],
+            ));
+        }
+        if self.last_epoch_difficulty_q8 > 0 {
+            tree.insert(domain_hash_shake256_384(
+                "XCR.STATE384.EPOCH_DIFFICULTY.V1",
+                &[&self.last_epoch_difficulty_q8.to_le_bytes()],
+            ));
+        }
+        if let Some(m) = &self.lane_fee_market {
+            tree.insert(domain_hash_shake256_384(
+                "XCR.STATE384.LANE_FEE_MARKET.V1",
+                &[
+                    &m.fast_pay_base_fee_bits.to_le_bytes(),
+                    &m.fast_pay_min_fee_bits.to_le_bytes(),
+                    &m.contract_seal_base_fee_bits.to_le_bytes(),
+                    &m.contract_seal_min_fee_bits.to_le_bytes(),
+                    &m.shielded_pool_base_fee_bits.to_le_bytes(),
+                    &m.shielded_pool_min_fee_bits.to_le_bytes(),
+                    &m.fast_path_lane_capacity.to_le_bytes(),
+                    &m.seal_lane_capacity.to_le_bytes(),
+                    &m.shielded_lane_capacity.to_le_bytes(),
+                ],
             ));
         }
         for pool in self.liquidity_pools.values() {
@@ -854,11 +961,71 @@ impl LedgerState {
                 ));
             }
         }
+        for (&(src_shard, dst_shard, asset_id), &locked_bits) in &self.cross_shard_locked {
+            if locked_bits > 0 {
+                tree.insert(domain_hash_shake256_384(
+                    "XCR.STATE384.EXTENSION_LOCKED.V1",
+                    &[
+                        b"CROSS_SHARD_LOCKED",
+                        &src_shard.to_le_bytes(),
+                        &dst_shard.to_le_bytes(),
+                        asset_id.as_bytes(),
+                        &locked_bits.to_le_bytes(),
+                    ],
+                ));
+            }
+        }
         for (&obj_id, &locked_bits) in &self.state_bond_locks {
             if locked_bits > 0 {
                 tree.insert(domain_hash_shake256_384(
                     "XCR.STATE384.BOND_LOCK.V1",
                     &[obj_id.as_bytes(), &locked_bits.to_le_bytes()],
+                ));
+            }
+        }
+        for (&obj_id, &owner) in &self.state_bond_lock_owners {
+            if self.state_bond_locks.get(&obj_id).copied().unwrap_or(0) > 0 {
+                tree.insert(domain_hash_shake256_384(
+                    "XCR.STATE384.BOND_LOCK_OWNER.V1",
+                    &[obj_id.as_bytes(), owner.as_bytes()],
+                ));
+            }
+        }
+        for (&(owner, _), policy) in &self.agent_quota_policies {
+            let mut allow_buf = Vec::with_capacity(policy.allowed_recipients.len() * 32);
+            for addr in &policy.allowed_recipients {
+                allow_buf.extend_from_slice(addr.as_bytes());
+            }
+            let (has_expiry, expiry_val) = match policy.expiry_epoch {
+                Some(ep) => (1u8, ep),
+                None => (0u8, 0u64),
+            };
+            tree.insert(domain_hash_shake256_384(
+                "XCR.STATE384.AGENT_QUOTA_POLICY.V1",
+                &[
+                    owner.as_bytes(),
+                    &[policy.agent_key.scheme as u8],
+                    policy.agent_key.merkle_root.as_bytes(),
+                    &policy.max_bits_per_epoch.to_le_bytes(),
+                    &policy.max_bits_per_tx.to_le_bytes(),
+                    &[u8::from(policy.revoked_by_owner)],
+                    &(policy.allowed_recipients.len() as u32).to_le_bytes(),
+                    &allow_buf,
+                    &[has_expiry],
+                    &expiry_val.to_le_bytes(),
+                ],
+            ));
+        }
+        for (&(owner, agent), &(epoch, spent_bits)) in &self.agent_quota_epoch_spends {
+            if spent_bits > 0 {
+                tree.insert(domain_hash_shake256_384(
+                    "XCR.STATE384.AGENT_QUOTA_SPEND.V1",
+                    &[
+                        owner.as_bytes(),
+                        agent.as_bytes(),
+                        &epoch.0.to_le_bytes(),
+                        &spent_bits.to_le_bytes(),
+                    ],
                 ));
             }
         }
@@ -892,10 +1059,42 @@ impl LedgerState {
                 ));
             }
         }
+        for (addr, &(revival_epoch, nonce_floor)) in &self.revived_account_nonces {
+            tree.insert(domain_hash_shake256_384(
+                "XCR.STATE384.REVIVED_ACCOUNT_NONCE.V1",
+                &[
+                    addr.as_bytes(),
+                    &revival_epoch.0.to_le_bytes(),
+                    &nonce_floor.to_le_bytes(),
+                ],
+            ));
+        }
+        if self.root_only_min_post_archive_nonce > 0 || self.root_only_archive_epoch_waterline.0 > 0
+        {
+            tree.insert(domain_hash_shake256_384(
+                "XCR.STATE384.ARCHIVE_ROOT_ONLY_WATERLINE.V1",
+                &[
+                    &self.root_only_min_post_archive_nonce.to_le_bytes(),
+                    &self.root_only_archive_epoch_waterline.0.to_le_bytes(),
+                ],
+            ));
+        }
         if self.dust_swept_bits > 0 {
             tree.insert(domain_hash_shake256_384(
                 "XCR.STATE384.DUST_SWEPT.V1",
                 &[&self.dust_swept_bits.to_le_bytes()],
+            ));
+        }
+        if self.dust_swept_dripped_bits > 0 {
+            tree.insert(domain_hash_shake256_384(
+                "XCR.STATE384.DUST_SWEPT_DRIPPED.V1",
+                &[&self.dust_swept_dripped_bits.to_le_bytes()],
+            ));
+        }
+        if self.next_archive_seq > 0 {
+            tree.insert(domain_hash_shake256_384(
+                "XCR.STATE384.ARCHIVE_SEQ.V1",
+                &[&self.next_archive_seq.to_le_bytes()],
             ));
         }
         for rec in self.retired_era_archives.values() {
@@ -1089,10 +1288,16 @@ impl LedgerState {
             + self.poll_delegations.len()
             + self.deposit_filters.len()
             + self.pq_pool_roots.len()
+            + self.pq_pool_recent_roots.len()
+            + 2
             + self.retired_era_note_roots.len()
             + self.retired_era_nullifier_roots.len()
             + self.revival_nullifiers.len()
             + self.state_bond_locks.len()
+            + self.state_bond_lock_owners.len()
+            + self.agent_quota_policies.len()
+            + self.agent_quota_epoch_spends.len()
+            + self.revived_account_nonces.len()
             + self.liquidity_pools.len()
             + self.amm_lp_shares.len()
             + price_report_count
@@ -1116,6 +1321,8 @@ impl LedgerState {
             + self.extensions.len()
             + self.swap_offers.len()
             + self.extension_locked.len()
+            + self.cross_shard_locked.len()
+            + self.holder_proposal_snapshots.len()
             + self.release_handover.day_compute.len()
             + 16;
         let mut tree = RadixMerkleSet::with_capacity(approx_leaves);
@@ -1155,25 +1362,25 @@ impl LedgerState {
             tree.insert(null_leaf_hash(nullifier));
         }
         for (owner, vault) in &self.vaults {
-            locked_bits += vault_locked_bits(vault);
+            locked_bits = locked_bits.saturating_add(vault_locked_bits(vault));
             tree.insert(vault_leaf_hash(owner, vault));
         }
         for htlc in self.htlcs.values() {
             if htlc.status == 0 {
-                locked_bits += htlc.amount.bits();
+                locked_bits = locked_bits.saturating_add(htlc.amount.bits());
                 tree.insert(htlc_leaf_hash(htlc));
             }
         }
         for ch in self.pay_channels.values() {
             if !ch.closed {
-                locked_bits += ch.deposit.bits();
+                locked_bits = locked_bits.saturating_add(ch.deposit.bits());
                 tree.insert(paychan_leaf_hash(ch));
             }
         }
         for sv in self.script_vaults.values() {
             if !sv.spent {
-                open_sv_count += 1;
-                locked_bits += sv.amount.bits();
+                open_sv_count = open_sv_count.saturating_add(1);
+                locked_bits = locked_bits.saturating_add(sv.amount.bits());
                 tree.insert(script_vault_leaf_hash(sv));
             }
         }
@@ -1190,8 +1397,11 @@ impl LedgerState {
         }
         for c in self.group_pledges.values() {
             if c.status == 0 {
-                let pledged_u128: u128 = c.pledges.iter().map(|(_, a)| a.bits()).sum();
-                locked_bits += pledged_u128;
+                let pledged_u128: u128 = c
+                    .pledges
+                    .iter()
+                    .fold(0u128, |acc, (_, a)| acc.saturating_add(a.bits()));
+                locked_bits = locked_bits.saturating_add(pledged_u128);
                 tree.insert(group_pledge_leaf_hash(c));
             }
         }
@@ -1241,6 +1451,12 @@ impl LedgerState {
                 &self.pq_pool_backup_root_384,
             ));
         }
+        if !self.pq_pool_backup_frontier_384.is_empty() {
+            tree.insert(self.pq_pool_backup_frontier_384.leaf_hash());
+        }
+        if let Some(h) = self.pq_pool_sunset_leaf() {
+            tree.insert(h);
+        }
         for (&era, note_root) in &self.retired_era_note_roots {
             tree.insert(retired_era_note_root_leaf_hash(era, note_root));
         }
@@ -1250,8 +1466,28 @@ impl LedgerState {
         for nf in &self.revival_nullifiers {
             tree.insert(revival_nullifier_leaf_hash(nf));
         }
+        for (&era, nfs) in &self.pq_pool_era_nullifiers {
+            for nf in nfs {
+                tree.insert(pq_pool_era_nullifier_leaf_hash(era, nf));
+            }
+        }
+        for raw_nf in &self.pq_pool_raw_nullifiers {
+            tree.insert(pq_pool_raw_nullifier_leaf_hash(raw_nf));
+        }
         for root in &self.pq_pool_roots {
             tree.insert(pq_root_leaf_hash(root));
+        }
+        if let Some(first) = self.pq_pool_recent_roots.front() {
+            tree.insert(pq_recent_root_head_leaf_hash(first));
+        }
+        for i in 0..self.pq_pool_recent_roots.len().saturating_sub(1) {
+            tree.insert(pq_recent_root_edge_leaf_hash(
+                &self.pq_pool_recent_roots[i],
+                &self.pq_pool_recent_roots[i + 1],
+            ));
+        }
+        if let Some(last) = self.pq_pool_recent_roots.back() {
+            tree.insert(pq_recent_root_tail_leaf_hash(last));
         }
         if !self.pq_pool_frontier.is_empty() {
             tree.insert(pq_frontier_leaf_hash(&self.pq_pool_frontier));
@@ -1265,6 +1501,9 @@ impl LedgerState {
         if !self.holder_tally.is_empty() {
             tree.insert(self.holder_tally.leaf_hash());
         }
+        for (&version, snap) in &self.holder_proposal_snapshots {
+            tree.insert(holder_proposal_snapshot_leaf_hash(version, snap));
+        }
         if let Some(h) = self.fee_year_leaf() {
             tree.insert(h);
         }
@@ -1274,11 +1513,17 @@ impl LedgerState {
         if let Some(h) = self.forwarding_phi_leaf() {
             tree.insert(h);
         }
+        if let Some(h) = self.epoch_difficulty_leaf() {
+            tree.insert(h);
+        }
+        if let Some(h) = self.lane_fee_market_leaf() {
+            tree.insert(h);
+        }
         if !self.pq_pool_balance.is_zero() {
             tree.insert(pq_bal_leaf_hash(self.pq_pool_balance));
         }
         for pool in self.liquidity_pools.values() {
-            locked_bits += pool.reserve_xcr.bits();
+            locked_bits = locked_bits.saturating_add(pool.reserve_xcr.bits());
             if pool.total_lp_shares > 0 || !pool.reserve_xcr.is_zero() || pool.reserve_asset > 0 {
                 tree.insert(amm_pool_leaf_hash(pool));
             }
@@ -1295,13 +1540,17 @@ impl LedgerState {
         }
         for cl in self.held_payments.values() {
             if !cl.closed {
-                locked_bits += cl.amount.bits();
+                locked_bits = locked_bits.saturating_add(cl.amount.bits());
                 tree.insert(held_payment_leaf_hash(cl));
             }
         }
         for rp in self.drops.values() {
             if rp.remaining_claims > 0 {
-                locked_bits += rp.each_amount.bits() * (rp.remaining_claims as u128);
+                locked_bits = locked_bits.saturating_add(
+                    rp.each_amount
+                        .bits()
+                        .saturating_mul(u128::from(rp.remaining_claims)),
+                );
                 tree.insert(drop_leaf_hash(rp));
             }
         }
@@ -1311,7 +1560,7 @@ impl LedgerState {
             }
         }
         self.add_trade_key_leaves(&mut tree);
-        locked_bits += self.offline_allowances_into_tree(&mut tree);
+        locked_bits = locked_bits.saturating_add(self.offline_allowances_into_tree(&mut tree));
         self.add_guardian_leaves(&mut tree);
         self.add_family_leaves(&mut tree);
         self.add_legacy_leaves(&mut tree);
@@ -1322,11 +1571,15 @@ impl LedgerState {
             ));
         }
         self.add_estate_escrow_leaves(&mut tree);
-        locked_bits += cancellable_sends::accumulate(&self.cancellable_sends, &mut tree);
+        locked_bits = locked_bits.saturating_add(cancellable_sends::accumulate(
+            &self.cancellable_sends,
+            &mut tree,
+        ));
         self.add_copilot_leaves(&mut tree);
-        locked_bits += self.milestone_pledges_into_tree(&mut tree);
-        locked_bits += self.recurring_mandates_into_tree(&mut tree);
+        locked_bits = locked_bits.saturating_add(self.milestone_pledges_into_tree(&mut tree));
+        locked_bits = locked_bits.saturating_add(self.recurring_mandates_into_tree(&mut tree));
         for entry in self.extensions.values() {
+            locked_bits = locked_bits.saturating_add(entry.bond.bits());
             tree.insert(extension_leaf_hash(entry));
         }
         for offer in self.swap_offers.values() {
@@ -1341,11 +1594,36 @@ impl LedgerState {
                 tree.insert(extension_locked_leaf_hash(&ext_id, &asset_id, amt));
             }
         }
+        for (&(src_shard, dst_shard, asset_id), &bits) in &self.cross_shard_locked {
+            if bits > 0 {
+                if asset_id == Hash32::ZERO {
+                    locked_bits = locked_bits.saturating_add(bits);
+                }
+                tree.insert(cross_shard_locked_leaf_hash(
+                    src_shard, dst_shard, &asset_id, bits,
+                ));
+            }
+        }
         for (&obj_id, &bond_bits) in &self.state_bond_locks {
             if bond_bits > 0 {
                 state_bonds_bits = state_bonds_bits.saturating_add(bond_bits);
                 locked_bits = locked_bits.saturating_add(bond_bits);
                 tree.insert(state_bond_lock_leaf_hash(&obj_id, bond_bits));
+            }
+        }
+        for (&obj_id, &owner) in &self.state_bond_lock_owners {
+            if self.state_bond_locks.get(&obj_id).copied().unwrap_or(0) > 0 {
+                tree.insert(state_bond_lock_owner_leaf_hash(&obj_id, &owner));
+            }
+        }
+        for (&(owner, _), policy) in &self.agent_quota_policies {
+            tree.insert(agent_quota_policy_leaf_hash(&owner, policy));
+        }
+        for (&(owner, agent), &(epoch, spent_bits)) in &self.agent_quota_epoch_spends {
+            if spent_bits > 0 {
+                tree.insert(agent_quota_spend_leaf_hash(
+                    &owner, &agent, epoch, spent_bits,
+                ));
             }
         }
         self.archived_total_bits = self.add_archive_leaves(&mut tree);

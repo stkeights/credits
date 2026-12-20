@@ -204,16 +204,19 @@ pub fn spend_trace_in_era_for_asset(
             "input/output asset_id must match spend statement asset_id",
         ));
     }
-    if outputs.iter().any(|o| o.value > MAX_NOTE_VALUE) {
-        return Err(bad("output value too large"));
+    if outputs.iter().any(|o| o.value > MAX_NOTE_VALUE)
+        || inputs.iter().any(|i| i.note.value > MAX_NOTE_VALUE)
+    {
+        return Err(bad("note value too large"));
     }
     let mut nullifiers = Vec::new();
     for inp in inputs {
-        let owner = owner_of(
+        let base_owner = owner_of(
             &spend_auth_key(&inp.ask),
             &nullifier_key_commitment(&inp.nk),
         );
-        if owner != inp.note.owner || inp.path.len() != TREE_DEPTH {
+        let expected_owner = diversify_owner(&base_owner, &inp.note.diversifier);
+        if expected_owner != inp.note.owner || inp.path.len() != TREE_DEPTH {
             return Err(bad("input keys don't own the note"));
         }
         if era > MAX_NOTE_ERA {
@@ -271,11 +274,12 @@ fn build_trace(
         let digest = rpo::digest_of(&prev);
         let mut s = [Fp::ZERO; STATE_WIDTH];
         let mut bit = Fp::ZERO;
-        let mut set = |l: &[Fp], r: &[Fp], len: u64, domain: Fp| {
+        let mut set = |l: &[Fp], r: &[Fp], len: u64, domain: Fp, is_hash: bool| {
             s[..4].copy_from_slice(l);
             s[4..8].copy_from_slice(r);
             s[CAPACITY_START] = Fp::new(len);
             s[CAPACITY_START + 1] = domain;
+            s[CAPACITY_START + 2] = if is_hash { Fp::ONE } else { Fp::ZERO };
         };
         match *kind {
             Kind::Dummy => {}
@@ -286,6 +290,7 @@ fn build_trace(
                     &[Fp::new(n.value), n.r[0], n.r[1], n.r[2]],
                     0,
                     Fp::new(CM_DOMAIN),
+                    false,
                 );
                 acc -= Fp::new(n.value);
             }
@@ -293,22 +298,42 @@ fn build_trace(
                 let ad = air
                     .asset_digest
                     .expect("AssetBind only scheduled when asset_id != ZERO");
-                set(&digest, &ad, 0, Fp::new(ASSET_CM_DOMAIN));
+                set(&digest, &ad, 0, Fp::new(ASSET_CM_DOMAIN), false);
             }
             Kind::Ak(i) => {
                 nk = inputs[i].nk;
                 pos = Fp::ZERO;
-                set(&inputs[i].ask, &[Fp::ZERO; 4], 4, Fp::new(AK_DOMAIN));
+                set(&inputs[i].ask, &[Fp::ZERO; 4], 4, Fp::new(AK_DOMAIN), true);
             }
-            Kind::Nkc(_) => set(&nk, &[Fp::ZERO; 4], 4, Fp::new(NKC_DOMAIN)),
-            Kind::Owner(_) => set(&cmr, &digest, 0, Fp::new(OWNER_DOMAIN)),
-            Kind::Cm(i) => {
-                let n = &inputs[i].note;
+            Kind::Nkc(_) => set(&nk, &[Fp::ZERO; 4], 4, Fp::new(NKC_DOMAIN), true),
+            Kind::Owner(_) => set(&cmr, &digest, 0, Fp::new(OWNER_DOMAIN), false),
+            Kind::Diversify(i) => {
+                let d = &inputs[i].note.diversifier;
+                if *d != [0u8; DIVERSIFIER_BYTES] {
+                    bit = Fp::ONE;
+                }
+                let d_fps = diversifier_to_fps(d);
                 set(
                     &digest,
+                    &d_fps,
+                    0,
+                    Fp::new(DIVERSIFY_OWNER_RPO_DOMAIN),
+                    false,
+                );
+            }
+            Kind::Cm(i) => {
+                let n = &inputs[i].note;
+                let eff_owner = if n.diversifier == [0u8; DIVERSIFIER_BYTES] {
+                    cmr
+                } else {
+                    digest
+                };
+                set(
+                    &eff_owner,
                     &[Fp::new(n.value), n.r[0], n.r[1], n.r[2]],
                     0,
                     Fp::new(CM_DOMAIN),
+                    false,
                 );
                 acc += Fp::new(n.value);
             }
@@ -317,12 +342,12 @@ fn build_trace(
                 if (inputs[i].position >> l) & 1 == 1 {
                     bit = Fp::ONE;
                     pos += Fp::new(1 << l);
-                    set(&sib, &digest, 0, Fp::ZERO);
+                    set(&sib, &digest, 0, Fp::ZERO, false);
                 } else {
-                    set(&digest, &sib, 0, Fp::ZERO);
+                    set(&digest, &sib, 0, Fp::ZERO, false);
                 }
             }
-            Kind::Nf(_) => set(&cmr, &nk, 0, nf_base(era) + pos),
+            Kind::Nf(_) => set(&cmr, &nk, 0, nf_base(era) + pos, false),
         }
         let mut regs = Registers { nk, cmr, pos, acc };
         tamper(*kind, &mut s, &mut regs);
@@ -344,15 +369,19 @@ fn build_trace(
             }
         }
         let load_cmr = if air.has_asset() {
-            matches!(kind, Kind::Ak(_) | Kind::AssetBindIn(_))
+            matches!(kind, Kind::Ak(_) | Kind::Owner(_) | Kind::AssetBindIn(_))
         } else {
-            matches!(kind, Kind::Ak(_) | Kind::Cm(_))
+            matches!(kind, Kind::Ak(_) | Kind::Owner(_) | Kind::Cm(_))
         };
         if load_cmr {
             cmr = rpo::digest_of(&s);
         }
-        if let Kind::Out(o) = *kind {
-            let v = outputs[o].value;
+        let rc_val = match *kind {
+            Kind::Out(o) => Some(outputs[o].value),
+            Kind::Cm(i) => Some(inputs[i].note.value),
+            _ => None,
+        };
+        if let Some(v) = rc_val {
             let start = CYCLE * c;
             for k in 0..=VALUE_BITS {
                 t[RC][start + k] = Fp::new(v >> k);
@@ -569,6 +598,7 @@ mod cheating {
             memo: Vec::new(),
             asset_id: crate::pool::NATIVE_ASSET_ID,
             script_root: crate::pool::DEFAULT_SCRIPT_ROOT,
+            diversifier: [0u8; DIVERSIFIER_BYTES],
         }
     }
 
@@ -687,6 +717,92 @@ mod cheating {
             assert_eq!(
                 try_prove(st, std::slice::from_ref(&w.input), &outs).unwrap_err(),
                 StarkError::ConstraintsNotSatisfied
+            );
+        }
+    }
+
+    /// Regression test for STARK-M03: even if an out-of-range input note (`value >= 2^60`,
+    /// e.g. `2^60` or `P - 100`) were somehow inserted into a `NoteTree` bypassing output checks,
+    /// `SpendAir` and `LegacySweepAir` enforce an in-circuit 60-bit range decomposition on every
+    /// input note value (`Kind::Cm`), blocking modular wraparound minting.
+    #[test]
+    fn an_out_of_range_input_is_impossible_in_spend_and_legacy_sweep() {
+        use crate::pool_air::legacy_sweep::{
+            LegacySweepAir, LegacySweepInput, LegacySweepStatement, prove_legacy_sweep,
+        };
+        use xcr_stark::field::P;
+
+        let alice = SpendingKey::from_seed(&[0xAA; 32]);
+        for bad_val in [1u64 << VALUE_BITS, P - 100] {
+            let bad_note = note(alice.owner(), bad_val, 77);
+            let mut tree = NoteTree::new();
+            let pos = tree.append(bad_note.commitment()).unwrap() as u32;
+            let input = SpendInput {
+                note: bad_note.clone(),
+                position: pos,
+                path: tree.path(u64::from(pos)).unwrap(),
+                ask: alice.ask,
+                nk: alice.nk,
+            };
+            let out_val = if bad_val == P - 100 { 100 } else { 0 };
+            let outs = [note(alice.owner(), out_val, 88)];
+
+            // 1. Honest prover refuses input `> MAX_NOTE_VALUE`:
+            assert!(
+                prove_spend(
+                    tree.root(),
+                    std::slice::from_ref(&input),
+                    &outs,
+                    [0; 32],
+                    [1; 32],
+                )
+                .is_err()
+            );
+
+            // 2. Cheating prover calling raw `SpendAir` + `build_trace` directly fails AIR constraints!
+            // Choose `value_balance` so the modular balance equation holds (`bad_val - out_val == vb mod P`):
+            let vb = if bad_val == P - 100 { -200i64 } else { 0i64 };
+            let st = SpendStatement {
+                root: tree.root(),
+                era: 0,
+                asset_id: Hash32::ZERO,
+                nullifiers: vec![nullifier(&bad_note.commitment(), &alice.nk, pos)],
+                commitments: vec![outs[0].commitment()],
+                value_balance: vb,
+                binding: [0; 32],
+            };
+            assert_eq!(
+                try_prove(st, std::slice::from_ref(&input), &outs).unwrap_err(),
+                StarkError::ConstraintsNotSatisfied
+            );
+
+            // 3. LegacySweep prover also rejects out-of-range input value:
+            let sweep_key = alice.legacy_sweep_key();
+            let sweep_in = LegacySweepInput {
+                note: bad_note.clone(),
+                position: pos,
+                path: tree.path(u64::from(pos)).unwrap(),
+                ak: sweep_key.ak,
+                nk: sweep_key.fvk.nk,
+                lsk: sweep_key.lsk,
+            };
+            let zero_out = note(alice.owner(), 0, 99);
+            assert!(
+                prove_legacy_sweep(tree.root(), &[sweep_in], &zero_out, [0; 32], [2; 32]).is_err()
+            );
+            // Sanity check LegacySweepAir statement creation for valid shape:
+            assert!(
+                LegacySweepAir::new(LegacySweepStatement {
+                    root: tree.root(),
+                    era: 0,
+                    owner: alice.owner(),
+                    lk: sweep_key.lk(),
+                    nullifiers: vec![nullifier(&bad_note.commitment(), &alice.nk, pos)],
+                    commitments: vec![zero_out.commitment()],
+                    value_balance: 1,
+                    binding: [0; 32],
+                })
+                .is_some()
             );
         }
     }

@@ -39,7 +39,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use xcr_crypto::{ML_KEM_768, MlKemDecapsulationKey, domain_hash};
 
-use xcr_stark::field::{Fp, P};
+use xcr_stark::field::Fp;
 use xcr_stark::rpo::{self, Digest};
 
 use super::notes::{digest_bytes, digest_from_bytes};
@@ -51,6 +51,9 @@ pub const AK_DOMAIN: u64 = 1;
 pub const NKC_DOMAIN: u64 = 2;
 pub const OWNER_DOMAIN: u64 = 3;
 pub const LK_DOMAIN: u64 = 5;
+/// RPO domain tag separating diversified owner derivation
+/// `owner_d = RPO_merge_in_domain(base_owner, diversifier_to_fps(d), DIVERSIFY_OWNER_RPO_DOMAIN)`.
+pub const DIVERSIFY_OWNER_RPO_DOMAIN: u64 = 8;
 
 pub fn spend_auth_key(ask: &[Fp; 4]) -> Digest {
     rpo::hash_elements_in_domain(ask, Fp::new(AK_DOMAIN))
@@ -98,39 +101,55 @@ pub struct LegacySweepKey {
     pub kem_ek: Vec<u8>,
 }
 
-/// Domain tag used to derive an unlinkable diversified shielded owner digest from `(owner, d)`.
+/// Domain tag used to derive per-diversifier ML-KEM-768 and X25519 view-tag keypairs so
+/// diversified addresses never expose identical raw `kem_ek` or `scan_pub` bytes (`STARK-H02`).
 pub const DIVERSIFY_OWNER_DOMAIN: &str = "XCR.POOL.DIVERSIFY.V1";
 
 /// Length of a shielded address diversifier in bytes.
 pub const DIVERSIFIER_BYTES: usize = 16;
 
-/// Derives an unlinkable canonical 4-limb Goldilocks diversified owner digest
-/// `owner_d = H("XCR.POOL.DIVERSIFY.V1", &[owner, diversifier])` via unbiased rejection sampling.
+/// Bijectively encodes a 16-byte address diversifier as 4 canonical `u32` Goldilocks limbs.
+#[inline]
+pub fn diversifier_to_fps(diversifier: &[u8; DIVERSIFIER_BYTES]) -> [Fp; 4] {
+    let mut out = [Fp::ZERO; 4];
+    for (slot, chunk) in out.iter_mut().zip(diversifier.as_chunks::<4>().0) {
+        *slot = Fp::new(u64::from(u32::from_le_bytes(*chunk)));
+    }
+    out
+}
+
+/// Derives an unlinkable canonical 4-limb Goldilocks diversified owner digest in-circuit via
+/// RPO-256: `owner_d = RPO_merge_in_domain(owner, diversifier_to_fps(d), DIVERSIFY_OWNER_RPO_DOMAIN)`.
 ///
 /// An all-zero diversifier returns `owner` unchanged (canonical base address).
 pub fn diversify_owner(owner: &Digest, diversifier: &[u8; DIVERSIFIER_BYTES]) -> Digest {
     if diversifier == &[0u8; DIVERSIFIER_BYTES] {
         return *owner;
     }
-    let owner_bytes = digest_bytes(owner);
-    let mut out = [Fp::ZERO; 4];
-    let mut counter = 0u64;
-    let mut i = 0;
-    while i < 4 {
-        let h = domain_hash(
-            DIVERSIFY_OWNER_DOMAIN,
-            &[&owner_bytes, diversifier, &counter.to_le_bytes()],
-        );
-        counter += 1;
-        for chunk in h.0.as_chunks::<8>().0 {
-            let v = u64::from_le_bytes(*chunk);
-            if v < P && i < 4 {
-                out[i] = Fp::new(v);
-                i += 1;
-            }
-        }
-    }
-    out
+    let d_fps = diversifier_to_fps(diversifier);
+    rpo::merge_in_domain(owner, &d_fps, Fp::new(DIVERSIFY_OWNER_RPO_DOMAIN))
+}
+
+/// Deterministically derives an unlinkable per-diversifier ML-KEM-768 keypair `(kem_ek_d, kem_dk_d)`
+/// from `(base_kem_dk, diversifier)` under [`DIVERSIFY_OWNER_DOMAIN`].
+pub(crate) fn derive_diversified_kem_keypair(
+    base_kem_dk: &MlKemDecapsulationKey,
+    diversifier: &[u8; DIVERSIFIER_BYTES],
+) -> (Vec<u8>, MlKemDecapsulationKey) {
+    let mut d = domain_hash(
+        DIVERSIFY_OWNER_DOMAIN,
+        &[b"kem_d", base_kem_dk.as_bytes(), diversifier],
+    )
+    .0;
+    let mut z = domain_hash(
+        DIVERSIFY_OWNER_DOMAIN,
+        &[b"kem_z", base_kem_dk.as_bytes(), diversifier],
+    )
+    .0;
+    let pair = ML_KEM_768.keygen_internal(&d, &z);
+    zeroize_bytes(&mut d);
+    zeroize_bytes(&mut z);
+    pair
 }
 
 /// Where to send pool notes: the owner digest, an ML-KEM-768 encapsulation key, an optional
@@ -248,13 +267,22 @@ impl SpendingKey {
         }
     }
 
-    /// Diversified receiving address derived from `self.owner()` and `diversifier`, allowing a
-    /// single wallet seed to generate unlimited unlinkable receiving owner digests.
+    /// Diversified receiving address derived from `self` and `diversifier`, allowing a single
+    /// wallet seed to generate unlimited unlinkable receiving addresses with independent
+    /// `(owner_d, kem_ek_d, scan_pub_d)` tuples (`STARK-C01` + `STARK-H02`).
+    ///
+    /// An all-zero diversifier returns [`Self::tagged_address`].
     pub fn diversified_address(&self, diversifier: [u8; DIVERSIFIER_BYTES]) -> ShieldedAddress {
+        if diversifier == [0u8; DIVERSIFIER_BYTES] {
+            return self.tagged_address();
+        }
+        let (kem_ek_d, kem_dk_d) = derive_diversified_kem_keypair(&self.kem_dk, &diversifier);
+        let (mut scan_sk_d, scan_pub_d) = derive_scan_keypair(&kem_dk_d);
+        zeroize_bytes(&mut scan_sk_d);
         ShieldedAddress {
             owner: diversify_owner(&self.owner(), &diversifier),
-            kem_ek: self.kem_ek.clone(),
-            scan_pub: Some(self.scan_pub()),
+            kem_ek: kem_ek_d,
+            scan_pub: Some(scan_pub_d),
             diversifier,
         }
     }

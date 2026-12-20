@@ -68,6 +68,9 @@ macro_rules! struct_codec {
                 value: &$ty,
                 out: &mut Vec<u8>,
             ) -> Result<(), $crate::wire::WireError> {
+                $(if !$check(value) {
+                    return Err($crate::wire::WireError::InvalidDiscriminant(0));
+                })?
                 let start = out.len();
                 $(if let Err(err) = $crate::wire::Codec::try_put(&$codec, &value.$f, out) {
                     out.truncate(start);

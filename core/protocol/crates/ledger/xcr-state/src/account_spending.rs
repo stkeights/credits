@@ -416,7 +416,7 @@ mod h3_tests {
 
         // 3. Refused/replayed OfflineAllowance must NOT charge daily_spent or bump legacy liveness.
         let aid = Hash32([0xBB; 32]);
-        state.finalized_txs.insert(aid);
+        state.record_finalized_tx(aid);
         state.apply_in_memory(
             WalRecord::UpsertOfflineAllowance {
                 tx_id: aid,

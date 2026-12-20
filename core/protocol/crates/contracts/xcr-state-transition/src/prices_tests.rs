@@ -133,9 +133,8 @@ fn a_new_report_replaces_the_reporters_last_and_a_payment_uses_the_median() {
     // Within a minute of the last report: refused.
     let soon = report(&chain, &ALICE, 2_000_000, NOW + 59);
     assert!(!accepted(&run(&chain, &soon, &mut state, &ctx)));
-    // >15% deviation circuit breaker: refused even after 60s.
-    let spike = report(&chain, &ALICE, 4_000_000, NOW + 60);
-    assert!(!accepted(&run(&chain, &spike, &mut state, &ctx)));
+    // With < 3 active reporters, the circuit breaker does NOT lock the feed (`C-20`);
+    // Alice can update cleanly after the 60s rate limit.
     let later = report(&chain, &ALICE, 2_000_000, NOW + 60);
     assert!(message(run(&chain, &later, &mut state, &ctx)).contains("2.000000 (1 reporters)"));
 
@@ -367,4 +366,157 @@ fn oracle_filters_stale_and_underfunded_reporters_enforces_past_skew_and_evicts_
     let mut recomputed2 = state.clone();
     recomputed2.recompute_state_tree();
     assert_eq!(recomputed2.state_merkle_root(), root_after_feed_evict);
+}
+
+#[test]
+fn c20_single_price_1_cannot_brick_feed_get_pools_respects_now_and_v3_deadline_enforced() {
+    use xcr_contracts::fiat_indexed_pay::sign_local_currency_payment_v2;
+    use xcr_state::ledger_apply::MAX_ORACLE_AGE_SECS;
+
+    let chain = NetworkProfile::LocalDevnet.chain_domain();
+    let base_ctx = ctx(0);
+    let carol = [0xC3; 32];
+    let dave = [0xD4; 32];
+    let mut state = with_accounts(&[ALICE, BOB, carol, dave], xcr(200));
+
+    // 1. Single 100-XCR attacker submits `price_micros = 1` first on a brand-new feed.
+    //    Because active reporters < 3, honest reporters MUST NOT be bricked!
+    assert!(accepted(&run(
+        &chain,
+        &report(&chain, &ALICE, 1, NOW),
+        &mut state,
+        &base_ctx
+    )));
+    assert!(accepted(&run(
+        &chain,
+        &report(&chain, &BOB, 2_000_000, NOW),
+        &mut state,
+        &base_ctx
+    )));
+    assert!(accepted(&run(
+        &chain,
+        &report(&chain, &carol, 2_000_000, NOW),
+        &mut state,
+        &base_ctx
+    )));
+    // Now >= 3 active reporters exist (median = 2_000_000): a >15% spike IS rejected by circuit breaker!
+    assert!(!accepted(&run(
+        &chain,
+        &report(&chain, &dave, 4_000_000, NOW),
+        &mut state,
+        &base_ctx
+    )));
+    // While a legitimate report within 15% succeeds!
+    assert!(accepted(&run(
+        &chain,
+        &report(&chain, &dave, 2_100_000, NOW),
+        &mut state,
+        &base_ctx
+    )));
+
+    // 2. GetPoolsAndPrices filters expired reports against `ctx.now_unix` (`C-20`).
+    let stale_ctx = Ctx {
+        now_unix: NOW + MAX_ORACLE_AGE_SECS + 1,
+        ..base_ctx
+    };
+    let Some(Outcome::Answer(NodeRpcResponse::PoolsAndPricesSnapshot { feeds, .. })) =
+        crate::execute(
+            &chain,
+            &NodeRpcRequest::GetPoolsAndPrices,
+            &state,
+            &stale_ctx,
+        )
+    else {
+        panic!("expected snapshot");
+    };
+    assert!(
+        feeds.is_empty(),
+        "stale oracle reports older than MAX_ORACLE_AGE_SECS must not appear in GetPoolsAndPrices"
+    );
+
+    // 3. LocalCurrencyPayment V3 deadline enforcement (`validate_deadline(ctx.now_unix)`).
+    let recipient = account_keypair(&BOB).address();
+    let fee = crate::test_fee(&base_ctx);
+    let valid_deadline = NOW + 600;
+    let salt_ok =
+        crate::prices::encode_local_currency_salt_with_deadline(valid_deadline, [0x42; 8]);
+    let v3_ok = sign_local_currency_payment_v2(
+        &chain,
+        &ALICE,
+        &recipient,
+        FEED,
+        400,
+        xcr(5),
+        fee,
+        valid_deadline,
+        salt_ok,
+    )
+    .unwrap();
+    // Expired V3 payment rejected via both direct API and wire RPC:
+    let after_deadline = Ctx {
+        now_unix: valid_deadline + 1,
+        ..base_ctx
+    };
+    assert!(!accepted(&crate::prices::local_currency_payment_v3(
+        &chain,
+        &v3_ok,
+        &state,
+        &after_deadline
+    )));
+    let wire_v3 = NodeRpcRequest::LocalCurrencyPayment {
+        tx_id: v3_ok.tx_id,
+        payer: v3_ok.payer,
+        payer_pubkey: v3_ok.payer_pubkey,
+        recipient: v3_ok.recipient,
+        feed_id: v3_ok.feed_id.clone(),
+        fiat_cents: v3_ok.fiat_cents,
+        max_xcr_spend: v3_ok.max_xcr_spend,
+        fee: v3_ok.max_fee,
+        salt: v3_ok.salt,
+        signature_bytes: v3_ok.signature_bytes.clone(),
+    };
+    assert!(!accepted(&run(
+        &chain,
+        &wire_v3,
+        &mut state,
+        &after_deadline
+    )));
+    // Valid V3 payment before deadline succeeds on wire RPC (and on Mainnet!):
+    let mainnet_ctx = Ctx {
+        hybrid_accounts_only: true,
+        min_oracle_quorum: 3,
+        ..base_ctx
+    };
+    assert!(accepted(&run(&chain, &wire_v3, &mut state, &mainnet_ctx)));
+
+    // Legacy deadline-less V2 payment is rejected on Mainnet (`hybrid_accounts_only = true`):
+    let (p2, pk2, tx2, sig2) = sign_local_currency_payment(
+        &chain,
+        &ALICE,
+        &recipient,
+        FEED,
+        400,
+        xcr(5),
+        fee,
+        [0x55; 16],
+    )
+    .unwrap();
+    let legacy_wire = NodeRpcRequest::LocalCurrencyPayment {
+        tx_id: tx2,
+        payer: p2,
+        payer_pubkey: pk2,
+        recipient,
+        feed_id: FEED.to_owned(),
+        fiat_cents: 400,
+        max_xcr_spend: xcr(5),
+        fee,
+        salt: [0x55; 16],
+        signature_bytes: sig2,
+    };
+    assert!(!accepted(&run(
+        &chain,
+        &legacy_wire,
+        &mut state,
+        &mainnet_ctx
+    )));
 }

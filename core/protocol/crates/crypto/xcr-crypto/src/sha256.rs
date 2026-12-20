@@ -234,6 +234,7 @@ pub(crate) fn compress_state(state: &mut [u32; 8], block: &[u8; 64]) {
         *dst = u32::from_be_bytes(*chunk);
     }
     sha256_compress_words(state, &mut w);
+    zeroize_slice(&mut w);
 }
 
 #[inline]
@@ -245,9 +246,10 @@ pub(crate) fn state_to_bytes(state: &[u32; 8]) -> [u8; 32] {
     out
 }
 
-/// Computes RFC 6234 SHA-256 over `data`.
+/// Pure-scalar RFC 6234 SHA-256 used directly by [`crate::backend::ScalarBackend`] and
+/// bit-exact parity verification.
 #[inline]
-pub fn sha256(data: &[u8]) -> [u8; 32] {
+pub(crate) fn sha256_scalar(data: &[u8]) -> [u8; 32] {
     if data.len() <= 55 {
         let mut block = [0u8; 64];
         block[..data.len()].copy_from_slice(data);
@@ -263,6 +265,13 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(data);
     hasher.finalize()
+}
+
+/// Computes RFC 6234 SHA-256 over `data`, dispatching through
+/// [`crate::backend::active_crypto_backend`].
+#[inline]
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    crate::backend::active_crypto_backend().sha256(data)
 }
 
 pub use crate::domain_hash::{chain_domain_hash, domain_hash};

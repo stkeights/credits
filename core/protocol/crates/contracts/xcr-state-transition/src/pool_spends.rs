@@ -41,7 +41,7 @@
 //!   checks, seal-list verdicts, and seal-ordered settlement govern private-spend validity; any
 //!   unilateral edit forks Mainnet.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 use xcr_consensus::{ProtocolRules, QuorumCertificate};
@@ -57,7 +57,9 @@ use xcr_wire_protocol::p2p::{
 };
 use xcr_wire_protocol::rpc::{POOL_SPEND_FROZEN, POOL_SPEND_REFUSED, POOL_SPEND_SETTLED};
 
-use crate::pq_pool::{CorruptFrontier, PqPoolOverlay, RootCheck, transact_decoded_in};
+use crate::pq_pool::{
+    CorruptFrontier, PqPoolOverlay, RootCheck, pq_pool_weight_min_fee_bits, transact_decoded_in,
+};
 use crate::{Ctx, Outcome};
 
 /// Number of recent seal note-tree roots a fast pool spend may prove against.
@@ -149,6 +151,9 @@ fn check_spend_in(
     anchors: &[Hash32],
     verify_proof: bool,
 ) -> Result<(), &'static str> {
+    if view.base.is_pq_pool_sunset() {
+        return Err("shielded pool is sunset; fast RPO spends are frozen");
+    }
     if view.has_nullifier(&spend.id) {
         return Err("pool spend already recorded");
     }
@@ -164,8 +169,9 @@ fn check_spend_in(
     if !is_fast_spend(&spend.tx) {
         return Err("not a pool spend: deposits and legacy sweeps are contract operations");
     }
-    if u128::from(spend.tx.fee) < min_fee_bits {
-        return Err("fee below the minimum");
+    let required_fee_bits = pq_pool_weight_min_fee_bits(spend.bytes.len(), min_fee_bits);
+    if u128::from(spend.tx.fee) < required_fee_bits {
+        return Err("fee below the weight-scaled minimum");
     }
     let value_balance = spend.tx.value_balance().ok_or("amounts out of range")?;
     if value_balance > 0 && view.pq_pool_balance().bits() < (value_balance as u128) {
@@ -510,7 +516,9 @@ pub fn apply_sealed_pool_spends_on_shard(
     let anchors = state.pq_pool_fast.anchors.clone();
     let mut fast = state.pq_pool_fast.clone();
 
-    // 1. Releases: thaw frozen nullifiers for certified competitors, then apply against AnyKnown.
+    // 1. Releases: evaluate `transact_decoded_in` against a candidate thawed overlay FIRST, and
+    //    commit the thaw `WalRecord` ONLY after `transact_decoded_in` returns `Outcome::Write`
+    //    (`08 HIGH-01`), so a failing release NEVER prematurely unfreezes frozen nullifiers.
     for id in &list.releases {
         let Some(spend) = lookup(id) else {
             outcomes.push((*id, POOL_SPEND_REFUSED));
@@ -524,23 +532,29 @@ pub fn apply_sealed_pool_spends_on_shard(
             outcomes.push((*id, POOL_SPEND_REFUSED));
             continue;
         }
-        fast.frozen
+        let mut candidate_fast = fast.clone();
+        candidate_fast
+            .frozen
             .retain(|(nf, _, _)| !spend.nullifiers.contains(nf));
-        let fast_rec = fast.to_record();
-        overlay.apply_record(&fast_rec);
-        records.push(fast_rec);
+        let thaw_rec = candidate_fast.to_record();
+        let mut candidate_overlay = overlay.clone();
+        candidate_overlay.apply_record(&thaw_rec);
 
         let transacted = transact_decoded_in(
             chain,
             expected_shard_id,
             &spend.tx,
-            &overlay,
+            spend.bytes.len(),
+            &candidate_overlay,
             &ctx,
             RootCheck::AnyKnown,
             true,
         )?;
         match transacted.outcome {
             Outcome::Write(change) => {
+                fast = candidate_fast;
+                overlay.apply_record(&thaw_rec);
+                records.push(thaw_rec);
                 fees.extend(change.fees);
                 for rec in change.records {
                     overlay.apply_record(&rec);
@@ -583,15 +597,34 @@ pub fn apply_sealed_pool_spends_on_shard(
         }
     }
 
-    let mut newly_frozen = Vec::new();
+    // `08 HIGH-01`: NEVER evict existing frozen double-spend nullifiers via ascending sort +
+    // `truncate(MAX_PQ_POOL_FROZEN_ROWS)`. Track existing rows and admit new freeze rows ONLY
+    // while total capacity fits within `MAX_PQ_POOL_FROZEN_ROWS`; reject additional freeze
+    // insertions once full so certified fast-finality freezes can never be silently unfrozen.
+    let mut existing_frozen: BTreeSet<(Hash32, EpochId, Hash32)> =
+        fast.frozen.iter().copied().collect();
+    let mut frozen_dirty = false;
     for spend in &valid {
         if spend
             .nullifiers
             .iter()
             .any(|nf| uses.get(nf).copied().unwrap_or(0) > 1)
         {
-            for nf in &spend.nullifiers {
-                newly_frozen.push((*nf, epoch, spend.id));
+            let pending_rows: Vec<(Hash32, EpochId, Hash32)> = spend
+                .nullifiers
+                .iter()
+                .map(|nf| (*nf, epoch, spend.id))
+                .filter(|row| !existing_frozen.contains(row))
+                .collect();
+            if fast.frozen.len().saturating_add(pending_rows.len()) > MAX_PQ_POOL_FROZEN_ROWS {
+                outcomes.push((spend.id, POOL_SPEND_REFUSED));
+                continue;
+            }
+            for row in pending_rows {
+                if existing_frozen.insert(row) {
+                    fast.frozen.push(row);
+                    frozen_dirty = true;
+                }
             }
             outcomes.push((spend.id, POOL_SPEND_FROZEN));
             continue;
@@ -600,6 +633,7 @@ pub fn apply_sealed_pool_spends_on_shard(
             chain,
             expected_shard_id,
             &spend.tx,
+            spend.bytes.len(),
             &overlay,
             &ctx,
             RootCheck::Anchors(&anchors),
@@ -620,11 +654,9 @@ pub fn apply_sealed_pool_spends_on_shard(
         }
     }
 
-    if !newly_frozen.is_empty() {
-        fast.frozen.extend(newly_frozen);
+    if frozen_dirty {
         fast.frozen.sort();
         fast.frozen.dedup();
-        fast.frozen.truncate(MAX_PQ_POOL_FROZEN_ROWS);
     }
     if fast != *overlay.pq_pool_fast() {
         records.push(fast.to_record());
@@ -724,8 +756,9 @@ mod tests {
         let chain = test_chain();
         let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
         let rules = schedule.rules_at(EpochId(1));
-        let fee = rules.min_base_fee_bits as u64;
-        let value = fee.saturating_mul(100);
+        // Weight-scaled fee for a ~100 KB STARK shielded spend (`08 HIGH-01` / `08 HIGH-09`).
+        let fee = pq_pool_weight_min_fee_bits(160 * 1024, rules.min_base_fee_bits) as u64;
+        let value = fee.saturating_mul(10);
         let alice = SpendingKey::from_seed(&[0x31; 32]);
         let mut state = LedgerState::new();
         let (tree, note, pos) = seed_note_in_state(&mut state, &alice, value, [0x32; 32]);
@@ -898,7 +931,12 @@ mod tests {
 
         // Seed two independent notes in the pool so two spends in one seal both withdraw to
         // `recipient` (verifying overlay accumulates balances rather than overwriting!).
-        let note_val = 500u64;
+        // Under elastic_fee_rooms = true, base_min_fee = 1 bit; weight-scaled fee is
+        // `ceil((5 + tx_len)/512) + 8` bits (~200 bits for a STARK spend), refused when
+        // elastic_fee_rooms = false (base_min_fee = 10 bits -> ~2,000 bits required).
+        let fee = pq_pool_weight_min_fee_bits(160 * 1024, 1) as u64;
+        let withdraw_amt = 200u64;
+        let note_val = withdraw_amt + fee + 500;
         let (n1, e1) = create_note(&alice.address(), note_val, b"", &[0x11; 32]).unwrap();
         let (n2, e2) = create_note(&alice.address(), note_val, b"", &[0x12; 32]).unwrap();
         let mut tree = NoteTree::new();
@@ -941,9 +979,6 @@ mod tests {
         let anchor_rec = record_seal_anchor(&state).unwrap();
         state.apply_in_memory(anchor_rec, true);
 
-        // Both spends pay 1 bit (allowed under elastic_fee_rooms = true, refused when false).
-        let fee = 1u64;
-        let withdraw_amt = 200u64;
         let make_withdraw = |note: &xcr_stark_circuits::pool::Note, pos: u32, seed: u8| {
             let input = SpendInput {
                 note: note.clone(),
@@ -1072,6 +1107,135 @@ mod tests {
         assert_eq!(
             apply_zero.pq_pool_balance,
             Amount::from_bits(u128::from(note_val * 2 - withdraw_amt * 2 - fee * 2))
+        );
+    }
+
+    #[test]
+    fn high01_never_evicts_frozen_nullifiers_does_not_prematurely_thaw_and_enforces_weight_fee() {
+        let chain = test_chain();
+        let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+        let rules = schedule.rules_at(EpochId(1));
+        let weight_fee = pq_pool_weight_min_fee_bits(160 * 1024, rules.min_base_fee_bits) as u64;
+        let value = weight_fee.saturating_mul(10);
+        let alice = SpendingKey::from_seed(&[0x91; 32]);
+        let mut state = LedgerState::new();
+        let (tree, note, pos) = seed_note_in_state(&mut state, &alice, value, [0x92; 32]);
+
+        let build_spend = |fee: u64, seed: u8| {
+            let input = SpendInput {
+                note: note.clone(),
+                position: pos,
+                path: tree.path(u64::from(pos)).unwrap(),
+                ask: alice.ask,
+                nk: alice.nk,
+            };
+            let out = create_note(&alice.address(), value - fee, b"", &[seed; 32]).unwrap();
+            let tx = build_pool_tx(
+                &chain,
+                tree.root(),
+                &[input],
+                &[out],
+                fee,
+                None,
+                None,
+                [seed; 32],
+            )
+            .unwrap();
+            PoolSpend::decode(&chain, &tx.to_bytes()).unwrap()
+        };
+
+        // 1. Flat 1x min_base_fee_bits is REJECTED by weight-scaled fee check (`08 HIGH-01`/`09`).
+        let underpriced = build_spend(rules.min_base_fee_bits as u64, 0xA1);
+        assert!(
+            check_spend(
+                &chain,
+                &underpriced,
+                &state,
+                rules.min_base_fee_bits,
+                &state.pq_pool_fast.anchors,
+                false,
+            )
+            .is_err()
+        );
+
+        // 2. Premature thaw check: freeze `underpriced`'s nullifier as a candidate, then submit
+        //    `underpriced` in `list.releases`. Because `transact_decoded_in` fails on weight fee,
+        //    the nullifier MUST REMAIN FROZEN (zero thaw record emitted)!
+        let high_nf = Hash32([0xFF; 32]);
+        let mut frozen_state = state.clone();
+        frozen_state.pq_pool_fast.frozen.push((
+            underpriced.nullifiers[0],
+            EpochId(1),
+            underpriced.id,
+        ));
+        frozen_state
+            .pq_pool_fast
+            .frozen
+            .push((high_nf, EpochId(1), Hash32([0xEE; 32])));
+        let held_under = BTreeMap::from([(underpriced.id, underpriced.clone())]);
+        let rel = apply_sealed_pool_spends(
+            &chain,
+            EpochId(2),
+            &SealPoolSpendList {
+                spends: Vec::new(),
+                releases: vec![underpriced.id],
+            },
+            &|id| held_under.get(id).cloned(),
+            &frozen_state,
+            rules,
+        )
+        .unwrap();
+        assert_eq!(rel.outcomes, vec![(underpriced.id, POOL_SPEND_REFUSED)]);
+        assert!(
+            rel.records.is_empty(),
+            "failed release must NOT emit a thaw record"
+        );
+
+        // 3. Capacity overflow check: fill `fast.frozen` to `MAX_PQ_POOL_FROZEN_ROWS` including
+        //    `high_nf = [0xFF; 32]`; submitting competing spends whose nullifier sorts BELOW
+        //    `0xFF` MUST NOT evict `high_nf`!
+        let mut full_state = state;
+        full_state.pq_pool_fast.frozen.clear();
+        full_state
+            .pq_pool_fast
+            .frozen
+            .push((high_nf, EpochId(1), Hash32([0xEE; 32])));
+        for i in 1..MAX_PQ_POOL_FROZEN_ROWS {
+            let mut b = [0x80u8; 32];
+            b[0..8].copy_from_slice(&(i as u64).to_be_bytes());
+            full_state
+                .pq_pool_fast
+                .frozen
+                .push((Hash32(b), EpochId(1), Hash32([0xCC; 32])));
+        }
+        assert_eq!(
+            full_state.pq_pool_fast.frozen.len(),
+            MAX_PQ_POOL_FROZEN_ROWS
+        );
+        let s1 = build_spend(weight_fee, 0xB1);
+        let s2 = build_spend(weight_fee, 0xB2);
+        let held = BTreeMap::from([(s1.id, s1.clone()), (s2.id, s2.clone())]);
+        let mut sp_list = vec![s1.id, s2.id];
+        sp_list.sort();
+        let res = apply_sealed_pool_spends(
+            &chain,
+            EpochId(2),
+            &SealPoolSpendList {
+                spends: sp_list,
+                releases: Vec::new(),
+            },
+            &|id| held.get(id).cloned(),
+            &full_state,
+            rules,
+        )
+        .unwrap();
+        assert!(res.outcomes.iter().all(|&(_, st)| st == POOL_SPEND_REFUSED));
+        for rec in res.records {
+            full_state.apply_in_memory(rec, true);
+        }
+        assert!(
+            full_state.pq_pool_fast.is_frozen(&high_nf),
+            "existing frozen nullifier [0xFF; 32] must NEVER be evicted when freeze table is full"
         );
     }
 }

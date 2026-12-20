@@ -194,38 +194,49 @@ pub struct HandoverCertificate {
 }
 
 impl HandoverCertificate {
-    /// The certificate `votes` form, if they all name the same handover and come from distinct
-    /// members of `committee` whose weight reaches its quorum threshold. Votes that do not
-    /// verify are left out.
+    /// Assembles a verified [`HandoverCertificate`] from any subset of `votes` naming the same
+    /// handover whose distinct verified signers in `committee` reach its quorum threshold
+    /// (`MED-02`). Invalid, forged, wrong-epoch, or conflicting minority votes (including a
+    /// poisoned `votes[0]`) are ignored rather than aborting certificate assembly.
     pub fn from_votes(
         chain: &ChainDomain,
         committee: &QuorumCommittee,
         votes: &[HandoverVote],
     ) -> Option<Self> {
-        let first = votes.first()?;
-        let mut signatures: BTreeMap<Address, Vec<u8>> = BTreeMap::new();
+        if votes.is_empty() {
+            return None;
+        }
+        type HandoverKey = (EpochId, Hash32, EpochId, Hash32);
+        type HandoverGroup = (u128, BTreeMap<Address, Vec<u8>>);
+        let threshold = u128::from(committee.quorum_threshold());
+        let mut groups: BTreeMap<HandoverKey, HandoverGroup> = BTreeMap::new();
         for vote in votes {
-            if (
+            let Some(weight) = vote.verify(chain, committee) else {
+                continue;
+            };
+            let key = (
                 vote.from_epoch,
                 vote.from_seal_id,
                 vote.to_epoch,
                 vote.to_seal_id,
-            ) == (
-                first.from_epoch,
-                first.from_seal_id,
-                first.to_epoch,
-                first.to_seal_id,
-            ) && vote.verify(chain, committee).is_some()
+            );
+            let (total, sigs) = groups.entry(key).or_insert_with(|| (0, BTreeMap::new()));
+            if let alloc::collections::btree_map::Entry::Vacant(entry) = sigs.entry(vote.validator)
             {
-                signatures.insert(vote.validator, vote.signature.clone());
+                entry.insert(vote.signature.clone());
+                *total = total.saturating_add(u128::from(weight));
             }
         }
+        let ((from_epoch, from_seal_id, to_epoch, to_seal_id), (_, sigs)) = groups
+            .into_iter()
+            .filter(|(_, (total, _))| *total >= threshold)
+            .max_by(|(ka, (wa, _)), (kb, (wb, _))| wa.cmp(wb).then_with(|| kb.cmp(ka)))?;
         let certificate = Self {
-            from_epoch: first.from_epoch,
-            from_seal_id: first.from_seal_id,
-            to_epoch: first.to_epoch,
-            to_seal_id: first.to_seal_id,
-            signatures: signatures
+            from_epoch,
+            from_seal_id,
+            to_epoch,
+            to_seal_id,
+            signatures: sigs
                 .into_iter()
                 .map(|(validator, signature)| HandoverSignature {
                     validator,

@@ -46,6 +46,35 @@ pub(crate) fn btc_header_chain_encoded_len(headers: &[[u8; 80]]) -> usize {
     2 + headers.len() * BITCOIN_HEADER_BYTES
 }
 
+/// Fallible encoder for a Bitcoin header chain, enforcing
+/// `MIN_GENESIS_CHAIN_HEADERS..=MAX_GENESIS_CHAIN_HEADERS`. Leaves `out` unchanged on error.
+pub(crate) fn try_encode_btc_header_chain(
+    headers: &[[u8; 80]],
+    out: &mut Vec<u8>,
+) -> Result<(), WireError> {
+    if headers.len() < MIN_GENESIS_CHAIN_HEADERS {
+        return Err(WireError::LengthUnderflow {
+            len: headers.len(),
+            min: MIN_GENESIS_CHAIN_HEADERS,
+        });
+    }
+    if headers.len() > MAX_GENESIS_CHAIN_HEADERS {
+        return Err(WireError::LengthOverflow {
+            len: headers.len(),
+            max: MAX_GENESIS_CHAIN_HEADERS,
+        });
+    }
+    let count = u16::try_from(headers.len()).map_err(|_| WireError::LengthOverflow {
+        len: headers.len(),
+        max: usize::from(u16::MAX),
+    })?;
+    out.extend_from_slice(&count.to_le_bytes());
+    for hdr in headers {
+        out.extend_from_slice(hdr);
+    }
+    Ok(())
+}
+
 /// Writes a Bitcoin header chain as a `u16` little-endian count followed by the headers. Shared
 /// by P2P `AnnounceGenesisProof` (`tag 27`) and RPC `UnlockGenesisWithHeaders` (`tag 190`).
 pub(crate) fn encode_btc_header_chain(headers: &[[u8; 80]], out: &mut Vec<u8>) {
@@ -122,6 +151,68 @@ pub(crate) fn fast_tx_tail_encoded_len(tx: &Transaction) -> usize {
 #[inline]
 pub(super) fn fast_tx_encoded_len(tx: &Transaction) -> usize {
     fast_tx_head_encoded_len(&tx.kind) + 4 + tx.signature_bytes.len() + fast_tx_tail_encoded_len(tx)
+}
+
+pub(super) fn try_encode_share(share: &ComputeShare, out: &mut Vec<u8>) -> Result<(), WireError> {
+    let start = out.len();
+    out.extend_from_slice(share.id.as_bytes());
+    out.extend_from_slice(&share.epoch.0.to_le_bytes());
+    out.extend_from_slice(&share.shard_id.to_le_bytes());
+    out.extend_from_slice(share.author.as_bytes());
+    out.extend_from_slice(&share.vrf_anchor);
+    if let Err(err) = UniqueSorted32(0..=MAX_SHARE_PARENTS, Hash).try_put(&share.parents, out) {
+        out.truncate(start);
+        return Err(err);
+    }
+    out.extend_from_slice(&share.verified_weight.to_le_bytes());
+    out.extend_from_slice(&share.signal_bits.to_le_bytes());
+    match &share.work {
+        WorkProof::CpuVm { nonce, digest } => {
+            out.push(if share.reward.is_some() { 6 } else { 1 });
+            out.extend_from_slice(&nonce.to_le_bytes());
+            out.extend_from_slice(digest.as_bytes());
+            if let Some(reward) = &share.reward {
+                out.extend_from_slice(reward.as_bytes());
+            }
+        }
+        WorkProof::RecursiveZkState {
+            verified_tx_count,
+            zk_nonce,
+            state_root,
+            proof_digest,
+        } => {
+            out.push(if share.reward.is_some() { 7 } else { 4 });
+            out.extend_from_slice(&verified_tx_count.to_le_bytes());
+            out.extend_from_slice(&zk_nonce.to_le_bytes());
+            out.extend_from_slice(state_root.as_bytes());
+            out.extend_from_slice(proof_digest.as_bytes());
+            if let Some(reward) = &share.reward {
+                out.extend_from_slice(reward.as_bytes());
+            }
+        }
+        WorkProof::EdgeRelay {
+            relayed_packets,
+            receipt_root,
+        } => {
+            if share.reward.is_some() {
+                out.truncate(start);
+                return Err(WireError::InvalidDiscriminant(3));
+            }
+            out.push(3);
+            out.extend_from_slice(&relayed_packets.to_le_bytes());
+            out.extend_from_slice(receipt_root.as_bytes());
+        }
+        WorkProof::EarnOnlyCpu { nonce, digest } => {
+            if share.reward.is_some() {
+                out.truncate(start);
+                return Err(WireError::InvalidDiscriminant(5));
+            }
+            out.push(5);
+            out.extend_from_slice(&nonce.to_le_bytes());
+            out.extend_from_slice(digest.as_bytes());
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn encode_share(share: &ComputeShare, out: &mut Vec<u8>) {
@@ -350,15 +441,12 @@ pub(crate) fn try_encode_fast_tx_head(
             Ok(())
         }
         TransactionKind::VaultQueueWithdrawal { .. }
-        | TransactionKind::VaultEmergencyCancel { .. } => {
-            Err(WireError::LengthUnderflow { len: 0, min: 1 })
-        }
+        | TransactionKind::VaultEmergencyCancel { .. } => Err(WireError::InvalidDiscriminant(0xff)),
     }
 }
 
 pub(crate) fn encode_fast_tx_head(id: &Hash32, kind: &TransactionKind, out: &mut Vec<u8>) {
-    try_encode_fast_tx_head(id, kind, out)
-        .expect("Fast-path wire codec expects a valid fast-path TransactionKind within bounds");
+    let _ = try_encode_fast_tx_head(id, kind, out);
 }
 
 fn decode_stealth_output(bytes: &[u8], pos: &mut usize) -> Option<StealthTransferOutput> {
@@ -473,6 +561,20 @@ pub(crate) fn decode_fast_tx_head(
     Some((id, kind))
 }
 
+pub(crate) fn try_encode_fast_tx_tail(
+    tx: &Transaction,
+    out: &mut Vec<u8>,
+) -> Result<(), WireError> {
+    let start = out.len();
+    out.extend_from_slice(&tx.version.to_le_bytes());
+    out.extend_from_slice(&tx.shard_id.to_le_bytes());
+    if let Err(err) = try_push_bytes(out, &tx.extensions, MAX_FAST_TX_EXTENSIONS_BYTES) {
+        out.truncate(start);
+        return Err(err);
+    }
+    Ok(())
+}
+
 pub(crate) fn encode_fast_tx_tail(tx: &Transaction, out: &mut Vec<u8>) {
     out.extend_from_slice(&tx.version.to_le_bytes());
     out.extend_from_slice(&tx.shard_id.to_le_bytes());
@@ -487,6 +589,18 @@ pub(crate) fn decode_fast_tx_tail(
     let shard_id = take_u16(bytes, pos)?;
     let extensions = take_bytes_bounded(bytes, pos, MAX_FAST_TX_EXTENSIONS_BYTES)?;
     Some((version, shard_id, extensions))
+}
+
+pub(super) fn try_encode_fast_tx(tx: &Transaction, out: &mut Vec<u8>) -> Result<(), WireError> {
+    let start = out.len();
+    if let Err(err) = try_encode_fast_tx_head(&tx.id, &tx.kind, out)
+        .and_then(|()| try_push_bytes(out, &tx.signature_bytes, MAX_ACCOUNT_SIG_BYTES))
+        .and_then(|()| try_encode_fast_tx_tail(tx, out))
+    {
+        out.truncate(start);
+        return Err(err);
+    }
+    Ok(())
 }
 
 pub(super) fn encode_fast_tx(tx: &Transaction, out: &mut Vec<u8>) {
@@ -509,10 +623,27 @@ pub(super) fn decode_fast_tx(bytes: &[u8], pos: &mut usize) -> Option<Transactio
     })
 }
 
-pub(super) fn push_bytes(out: &mut Vec<u8>, data: &[u8]) {
-    let len = u32::try_from(data.len()).expect("wire byte slice exceeds u32::MAX");
+pub(super) fn try_push_bytes(out: &mut Vec<u8>, data: &[u8], max: usize) -> Result<(), WireError> {
+    let cap = max.min(u32::MAX as usize);
+    if data.len() > cap {
+        return Err(WireError::LengthOverflow {
+            len: data.len(),
+            max: cap,
+        });
+    }
+    let len = u32::try_from(data.len()).map_err(|_| WireError::LengthOverflow {
+        len: data.len(),
+        max: u32::MAX as usize,
+    })?;
     out.extend_from_slice(&len.to_le_bytes());
     out.extend_from_slice(data);
+    Ok(())
+}
+
+pub(super) fn push_bytes(out: &mut Vec<u8>, data: &[u8]) {
+    let len = data.len().min(u32::MAX as usize);
+    out.extend_from_slice(&(len as u32).to_le_bytes());
+    out.extend_from_slice(&data[..len]);
 }
 
 pub(super) fn take32(bytes: &[u8], pos: &mut usize) -> Option<[u8; 32]> {
@@ -554,9 +685,10 @@ pub(super) fn take_u128(bytes: &[u8], pos: &mut usize) -> Option<u128> {
 /// 28 KB; 1,024 pool roots are 32 KB).
 pub const MAX_SYNC_CONTRACT_RECORD_BYTES: usize = 96 * 1024;
 
-/// Largest contract RPC a peer gossips (a pool transaction, agile multisig vault/rotation op,
-/// or emergency exit plus its RPC framing, `[E-04]`).
-pub const MAX_GOSSIPED_CONTRACT_RPC_BYTES: usize = 384 * 1024 + 1024;
+/// Largest contract RPC a peer gossips (`768 KiB`, accommodating `SLH-DSA-256s` agile multisig
+/// vault/key rotation ops `tags 114 & 213`, extension batches with 2D DA `tag 117`, and STARK
+/// emergency exits plus RPC framing, `[E-04]`, `RA2-HIGH-02`).
+pub const MAX_GOSSIPED_CONTRACT_RPC_BYTES: usize = 768 * 1024;
 
 pub(super) fn take_bytes_bounded(bytes: &[u8], pos: &mut usize, max: usize) -> Option<Vec<u8>> {
     let len = take_u32(bytes, pos)? as usize;

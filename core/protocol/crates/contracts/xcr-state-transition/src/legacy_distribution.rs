@@ -48,17 +48,15 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use xcr_consensus::ProtocolRules;
-use xcr_crypto::{STEALTH_KEM_CT_BYTES, domain_hash};
-use xcr_primitives::{
-    Address, Amount, ChainDomain, EpochId, Hash32, LegacyAllocation, VaultState, split_bits_by_bps,
-};
+use xcr_crypto::domain_hash;
+use xcr_primitives::{Address, Amount, ChainDomain, EpochId, Hash32, LegacyAllocation, VaultState};
 use xcr_state::{LedgerState, StoredHeldPayment, WalRecord};
 
-use crate::Outcome;
 use crate::estate_cascade::{
     EstateCascadeOutput, EstateOverlay, StealthAnnouncement, close_due_estate_windows_records_in,
-    open_estate_escrow_record_in, pay_estate_records_in,
+    is_stealth_allocation, open_estate_escrow_record_in, pay_estate_records_in,
 };
+use crate::{MAX_SWEEP_ITEMS_PER_SEAL, Outcome};
 
 /// Domain-separation tag for direct held-payment onboarding payouts on estates without a claim
 /// window.
@@ -214,7 +212,7 @@ pub(crate) fn distribute_to_legacy_allocations_records_in(
         if share_amt.is_zero() {
             continue;
         }
-        if alloc.kem_ciphertext.len() == STEALTH_KEM_CT_BYTES {
+        if is_stealth_allocation(alloc) {
             let (rec, ann) = pay_stealth_share_record(tx_anchor, idx, alloc, share_amt);
             out.records.push(rec);
             out.new_announcements.push(ann);
@@ -427,48 +425,76 @@ pub(crate) fn finalize_legacy_distribution_records_in(
         new_announcements = paid.new_announcements;
     }
 
-    // 3. Distribute 100% of native Token balances by exact basis points (`O(log N + k)` range).
-    let bps_vec: Vec<u16> = policy.allocations.iter().map(|a| a.share_bps).collect();
-    let owned_assets = overlay.owned_assets(target_owner);
-    for (asset_id, units) in owned_assets {
-        let Some(shares) = split_bits_by_bps(u128::from(units), &bps_vec) else {
-            continue;
-        };
-        let mut updates_map: BTreeMap<Address, u64> = BTreeMap::from([(*target_owner, 0)]);
-        for (alloc, share_units) in policy.allocations.iter().zip(shares) {
-            if share_units == 0 {
-                continue;
+    // 3. Distribute 100% of native Token balances by exact proportional basis points across
+    //    claimable non-stealth heirs (`08 HIGH-03`): stealth allocations pay to one-time stealth
+    //    addresses that cannot sign `SendToken`, so tokens must NEVER be burned onto stealth
+    //    destinations. If every allocation is stealth-only, tokens remain safely on `target_owner`.
+    let claimable_heirs: Vec<&LegacyAllocation> = policy
+        .allocations
+        .iter()
+        .filter(|a| !is_stealth_allocation(a))
+        .collect();
+    let total_claimable_bps: u128 = claimable_heirs
+        .iter()
+        .map(|a| u128::from(a.share_bps))
+        .sum();
+    if total_claimable_bps > 0 {
+        let owned_assets = overlay.owned_assets(target_owner);
+        for (asset_id, units) in owned_assets {
+            let total_units = u128::from(units);
+            let mut shares: Vec<u128> = Vec::with_capacity(claimable_heirs.len());
+            let mut allocated = 0u128;
+            for alloc in &claimable_heirs {
+                let share = total_units
+                    .saturating_mul(u128::from(alloc.share_bps))
+                    .checked_div(total_claimable_bps)
+                    .unwrap_or(0);
+                allocated = allocated.saturating_add(share);
+                shares.push(share);
             }
-            let cur = updates_map
-                .get(&alloc.destination)
-                .copied()
-                .unwrap_or_else(|| overlay.asset_balance(&alloc.destination, &asset_id));
-            updates_map.insert(
-                alloc.destination,
-                cur.saturating_add(u64::try_from(share_units).unwrap_or(u64::MAX)),
-            );
+            if let Some(first) = shares.first_mut() {
+                *first = first.saturating_add(total_units.saturating_sub(allocated));
+            }
+            let mut updates_map: BTreeMap<Address, u64> = BTreeMap::from([(*target_owner, 0)]);
+            for (alloc, share_units) in claimable_heirs.iter().zip(shares) {
+                if share_units == 0 {
+                    continue;
+                }
+                let cur = updates_map
+                    .get(&alloc.destination)
+                    .copied()
+                    .unwrap_or_else(|| overlay.asset_balance(&alloc.destination, &asset_id));
+                updates_map.insert(
+                    alloc.destination,
+                    cur.saturating_add(u64::try_from(share_units).unwrap_or(u64::MAX)),
+                );
+            }
+            let balance_updates: Vec<(Address, Hash32, u64)> = updates_map
+                .into_iter()
+                .map(|(addr, u)| (addr, asset_id, u))
+                .collect();
+            let tok_tx = legacy_token_split_tx_id(&dist_tx_id, &asset_id);
+            let rec = WalRecord::UpsertToken {
+                tx_id: tok_tx,
+                asset: None,
+                balance_updates,
+                account_updates: Vec::new(),
+                fee_burned: Amount::ZERO,
+            };
+            overlay.apply_record(&rec);
+            records.push(rec);
         }
-        let balance_updates: Vec<(Address, Hash32, u64)> = updates_map
-            .into_iter()
-            .map(|(addr, u)| (addr, asset_id, u))
-            .collect();
-        let tok_tx = legacy_token_split_tx_id(&dist_tx_id, &asset_id);
-        let rec = WalRecord::UpsertToken {
-            tx_id: tok_tx,
-            asset: None,
-            balance_updates,
-            account_updates: Vec::new(),
-            fee_burned: Amount::ZERO,
-        };
-        overlay.apply_record(&rec);
-        records.push(rec);
     }
 
-    // 4. Transfer indivisible 1-of-1 Deeds to `policy.deeds_recipient_index`.
+    // 4. Transfer indivisible 1-of-1 Deeds to a claimable non-stealth heir (`08 HIGH-03`):
+    //    prefer `policy.deeds_recipient_index` when non-stealth, otherwise fall back to the first
+    //    claimable non-stealth heir rather than stranding the deed at an unspendable stealth address.
     if first_finalization
         && let Some(deed_recipient) = policy
             .allocations
             .get(policy.deeds_recipient_index as usize)
+            .filter(|a| !is_stealth_allocation(a))
+            .or_else(|| claimable_heirs.first().copied())
             .map(|a| a.destination)
     {
         let owned_deeds = overlay.owned_deeds(target_owner);
@@ -535,6 +561,7 @@ pub fn advance_legacy_policies_records(
         .iter()
         .filter(|(_, st)| st.can_start_claim(next_epoch.0))
         .map(|(&owner, _)| owner)
+        .take(MAX_SWEEP_ITEMS_PER_SEAL)
         .collect();
     for owner in due_claims {
         if let Outcome::Write(change) = crate::inheritance::begin_claim(&owner, state, next_epoch) {
@@ -549,6 +576,7 @@ pub fn advance_legacy_policies_records(
         .due_estates(next_epoch)
         .into_iter()
         .filter(|owner| reserved.contains(owner) || !overlay.account_exists(owner))
+        .take(MAX_SWEEP_ITEMS_PER_SEAL)
         .collect();
     for owner in due_finalizations {
         let fin = finalize_legacy_distribution_records_in(rules, &owner, &mut overlay, next_epoch);
@@ -688,7 +716,7 @@ mod tests {
                     kem_alg: 1,
                     ephemeral_pub: [0x99; 32],
                     view_tag: 7,
-                    kem_ciphertext: vec![0x88; STEALTH_KEM_CT_BYTES],
+                    kem_ciphertext: vec![0x88; xcr_primitives::LEGACY_KEM_CT_BYTES],
                     sealed_note: [0u8; xcr_primitives::LEGACY_NOTE_SEALED_BYTES],
                 },
             ],
@@ -950,5 +978,161 @@ mod tests {
         );
         // Deed cascaded owner1 -> owner2 -> shared_heir in the same epoch!
         assert_eq!(apply_zero.deeds[&deed_id].owner, shared_heir);
+    }
+
+    #[test]
+    fn high03_supports_ml_kem_1024_stealth_and_never_strands_tokens_or_deeds_on_stealth_addresses()
+    {
+        use crate::estate_cascade::{is_stealth_allocation, is_valid_kem_ct_len};
+        use xcr_primitives::{
+            KEM_ALG_ML_KEM_768, KEM_ALG_ML_KEM_1024, LEGACY_KEM_CT_BYTES,
+            LEGACY_KEM_CT_ML_KEM_1024_BYTES,
+        };
+        use xcr_state::{StoredDeed, StoredToken};
+
+        assert!(is_valid_kem_ct_len(LEGACY_KEM_CT_BYTES));
+        assert!(is_valid_kem_ct_len(LEGACY_KEM_CT_ML_KEM_1024_BYTES));
+        assert!(!is_valid_kem_ct_len(0));
+        assert!(!is_valid_kem_ct_len(128));
+
+        let mut rules =
+            *RuleSchedule::for_network(NetworkProfile::LocalDevnet).rules_at(EpochId(1));
+        rules.heir_claim_window_epochs = 0;
+
+        let owner = Address::from_bytes([0x61; 32]);
+        let stealth_1024_heir = Address::from_bytes([0x62; 32]);
+        let claimable_heir = Address::from_bytes([0x63; 32]);
+        let asset_id = Hash32([0x64; 32]);
+        let deed_id = Hash32([0x65; 32]);
+
+        let mut state = LedgerState::new();
+        for (addr, bal) in [
+            (owner, Amount::from_bits(10_000)),
+            (claimable_heir, Amount::from_bits(500)),
+        ] {
+            state.apply_in_memory(
+                WalRecord::UpsertAccount {
+                    address: addr,
+                    public_key: dummy_pk(addr.as_bytes()[0]),
+                    state: AccountState::new(bal, Amount::from_bits(100_000)),
+                },
+                true,
+            );
+        }
+        state.apply_in_memory(
+            WalRecord::UpsertToken {
+                tx_id: Hash32([0x66; 32]),
+                asset: Some(StoredToken {
+                    asset_id,
+                    issuer: owner,
+                    ticker: "GOLD".into(),
+                    total_supply: 1_000,
+                    decimals: 2,
+                }),
+                balance_updates: vec![(owner, asset_id, 1_000)],
+                account_updates: Vec::new(),
+                fee_burned: Amount::ZERO,
+            },
+            true,
+        );
+        state.apply_in_memory(
+            WalRecord::UpsertDeedOrEndorsement {
+                tx_id: Hash32([0x67; 32]),
+                deed: Some(StoredDeed {
+                    deed_id,
+                    issuer: owner,
+                    owner,
+                    collection: "RealEstate".into(),
+                    title: "House".into(),
+                    content_hash: Hash32([0x68; 32]),
+                }),
+                endorsement: None,
+                account_updates: Vec::new(),
+                fee_burned: Amount::ZERO,
+            },
+            true,
+        );
+
+        let stealth_alloc = LegacyAllocation {
+            destination: stealth_1024_heir,
+            share_bps: 6_000,
+            kem_alg: KEM_ALG_ML_KEM_1024,
+            ephemeral_pub: [0x99; 32],
+            view_tag: 0x2A,
+            kem_ciphertext: vec![0xAB; LEGACY_KEM_CT_ML_KEM_1024_BYTES],
+            sealed_note: [0u8; xcr_primitives::LEGACY_NOTE_SEALED_BYTES],
+        };
+        let direct_alloc = LegacyAllocation {
+            destination: claimable_heir,
+            share_bps: 4_000,
+            kem_alg: KEM_ALG_ML_KEM_768,
+            ephemeral_pub: [0u8; 32],
+            view_tag: 0,
+            kem_ciphertext: Vec::new(),
+            sealed_note: [0u8; xcr_primitives::LEGACY_NOTE_SEALED_BYTES],
+        };
+        assert!(is_stealth_allocation(&stealth_alloc));
+        assert!(!is_stealth_allocation(&direct_alloc));
+
+        // Note: `deeds_recipient_index = 0` points to the stealth allocation; `08 HIGH-03` must
+        // fall back to `claimable_heir` rather than stranding the deed on `stealth_1024_heir`!
+        let policy = LegacySplitPolicy {
+            version: 1,
+            owner,
+            inactivity_epochs: 10,
+            grace_epochs: 5,
+            allocations: vec![stealth_alloc, direct_alloc],
+            deeds_recipient_index: 0,
+            pool_owner_commitment: Hash32::ZERO,
+        };
+        policy
+            .validate(1, 100, 1, 100)
+            .expect("ML-KEM-1024 legacy policy valid");
+        state.apply_in_memory(
+            WalRecord::UpsertLegacyState {
+                owner,
+                state: StoredLegacyState {
+                    policy: Some(policy),
+                    last_active_epoch: 0,
+                    claim_started_epoch: Some(10),
+                    finalized_epoch: None,
+                },
+            },
+            true,
+        );
+
+        let fin = finalize_legacy_distribution_records(&rules, &owner, &state, EpochId(15));
+        assert!(fin.accepted && fin.mutated);
+        assert_eq!(fin.new_announcements.len(), 1);
+        assert_eq!(fin.new_announcements[0].0, stealth_1024_heir);
+        assert_eq!(
+            fin.new_announcements[0].1.2.len(),
+            LEGACY_KEM_CT_ML_KEM_1024_BYTES
+        );
+        for rec in fin.records {
+            state.apply_in_memory(rec, true);
+        }
+        // 1. ML-KEM-1024 stealth heir got its 60% XCR into `stealth_utxos` (NOT held_payments!).
+        assert_eq!(
+            state.stealth_utxos.get(&stealth_1024_heir),
+            Some(&Amount::from_bits(6_000))
+        );
+        // 2. Direct heir got its 40% XCR into its live Account (500 + 4_000 = 4_500).
+        assert_eq!(
+            state.accounts[&claimable_heir].state.balance,
+            Amount::from_bits(4_500)
+        );
+        // 3. Tokens routed ONLY to claimable non-stealth heir (never stranded on stealth address!).
+        assert_eq!(
+            state.asset_balances.get(&(claimable_heir, asset_id)),
+            Some(&1_000)
+        );
+        assert!(
+            !state
+                .asset_balances
+                .contains_key(&(stealth_1024_heir, asset_id))
+        );
+        // 4. Deed routed to claimable non-stealth heir (never stranded on stealth address!).
+        assert_eq!(state.deeds[&deed_id].owner, claimable_heir);
     }
 }

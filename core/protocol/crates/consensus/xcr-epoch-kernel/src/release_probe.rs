@@ -1434,7 +1434,11 @@ fn with_rule(own: &[String], network: &str, fields: &[&str]) -> Vec<String> {
             && !k.starts_with("activation.")
             && !override_keys.contains(k)
         {
-            theirs.push(format!("rule {network} {index} {k}={v}"));
+            if k == "version" {
+                theirs.push(format!("rule {network} {index} version={}", index + 1));
+            } else {
+                theirs.push(format!("rule {network} {index} {k}={v}"));
+            }
         }
     }
     for field in fields {

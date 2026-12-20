@@ -48,8 +48,8 @@ use xcr_crypto::{HybridKeyBundle, HybridKeyBundle87, PublicKey, domain_hash};
 use xcr_ponc::{
     MAX_RELAY_CREDIT_PER_PAIR_PER_EPOCH, MAX_RELAY_RECEIPT_SIGNATURE_BYTES,
     MAX_RELAY_RECEIPTS_PER_BUNDLE, MIN_DISTINCT_RELAY_PEERS_DEVNET,
-    MIN_DISTINCT_RELAY_PEERS_MAINNET, RELAY_RECEIPT_DOMAIN, RelayTrafficKind, SignedRelayReceipt,
-    TARGET_GENESIS_MS, TARGET_MAX_MS, compute_receipt_root,
+    MIN_DISTINCT_RELAY_PEERS_MAINNET, RELAY_RECEIPT_DOMAIN, SignedRelayReceipt, TARGET_GENESIS_MS,
+    TARGET_MAX_MS, compute_receipt_root,
 };
 use xcr_primitives::{Address, ChainDomain, EpochId, Hash32};
 use xcr_wire_protocol::p2p::{SealRelayRef, SealReserves};
@@ -176,61 +176,103 @@ pub fn median_confirm_ms(samples_ms: &[u64]) -> u64 {
 
 /// Selects a deterministic, wire-budgeted subset of `earned` receipts that maximizes distinct
 /// receivers first (round-robin across receivers, up to [`MAX_RELAY_CREDIT_PER_PAIR_PER_EPOCH`]
-/// per receiver) while staying within [`MAX_LOCAL_RELAY_BUNDLE_RECEIPTS`] and
-/// [`MAX_LOCAL_RELAY_BUNDLE_WIRE_BYTES`].
+/// per receiver) while enforcing global `packet_digest` uniqueness (matching
+/// [`xcr_ponc::score_relay_receipts_hardened`]), skipping `Hash32::ZERO` packet digests and
+/// empty/oversized signatures, and staying within [`MAX_LOCAL_RELAY_BUNDLE_RECEIPTS`] and
+/// [`MAX_LOCAL_RELAY_BUNDLE_WIRE_BYTES`] (`A2-HIGH-03`).
 pub fn select_publishable_bundle(
     epoch: EpochId,
     relay_node: Address,
     earned: &[SignedRelayReceipt],
 ) -> Vec<SignedRelayReceipt> {
-    let mut by_receiver: BTreeMap<Address, Vec<SignedRelayReceipt>> = BTreeMap::new();
-    let mut seen_packets: BTreeSet<(Address, RelayTrafficKind, Hash32)> = BTreeSet::new();
+    // 1. Filter structurally valid receipts and deduplicate per `(receiver, packet_digest)`
+    //    keeping the canonical lowest `receipt_digest`.
+    let mut by_receiver_pkt: BTreeMap<Address, BTreeMap<Hash32, SignedRelayReceipt>> =
+        BTreeMap::new();
     for receipt in earned {
         if receipt.epoch != epoch
             || receipt.relay_node != relay_node
             || receipt.receiver_node == relay_node
+            || receipt.packet_digest == Hash32::ZERO
+            || receipt.signature.is_empty()
+            || receipt.signature.len() > MAX_RELAY_RECEIPT_SIGNATURE_BYTES
         {
             continue;
         }
-        let dedup = (
-            receipt.receiver_node,
-            receipt.traffic_kind,
-            receipt.packet_digest,
-        );
-        if !seen_packets.insert(dedup) {
-            continue;
+        let per_recv = by_receiver_pkt.entry(receipt.receiver_node).or_default();
+        match per_recv.get(&receipt.packet_digest) {
+            Some(existing) if existing.receipt_digest() <= receipt.receipt_digest() => {}
+            _ => {
+                per_recv.insert(receipt.packet_digest, receipt.clone());
+            }
         }
-        let slot = by_receiver.entry(receipt.receiver_node).or_default();
-        if (slot.len() as u64) < MAX_RELAY_CREDIT_PER_PAIR_PER_EPOCH {
-            slot.push(receipt.clone());
-        }
-    }
-    for list in by_receiver.values_mut() {
-        list.sort_by_key(SignedRelayReceipt::receipt_digest);
     }
 
+    // 2. Count how many distinct receivers signed each `packet_digest` so receivers prefer their
+    //    unique (frequency-1) packets first and leave shared packets available for scarcer peers.
+    let mut packet_freq: BTreeMap<Hash32, usize> = BTreeMap::new();
+    for pkts in by_receiver_pkt.values() {
+        for &pkt in pkts.keys() {
+            *packet_freq.entry(pkt).or_insert(0) += 1;
+        }
+    }
+
+    let mut receivers: Vec<(Address, Vec<SignedRelayReceipt>)> = by_receiver_pkt
+        .into_iter()
+        .map(|(recv, pkts)| {
+            let mut list: Vec<SignedRelayReceipt> = pkts.into_values().collect();
+            list.sort_by_key(|r| {
+                (
+                    packet_freq.get(&r.packet_digest).copied().unwrap_or(1),
+                    r.receipt_digest(),
+                )
+            });
+            (recv, list)
+        })
+        .collect();
+    // Order scarce receivers (fewest distinct candidate packets) first so single-packet peers are
+    // not starved by multi-packet peers during round-robin selection.
+    receivers.sort_by_key(|(recv, list)| (list.len(), *recv));
+
+    // 3. Round-robin across distinct receivers with GLOBAL `packet_digest` deduplication.
     let mut selected = Vec::new();
+    let mut selected_packets: BTreeSet<Hash32> = BTreeSet::new();
+    let mut receiver_counts: Vec<u64> = alloc::vec![0u64; receivers.len()];
+    let mut cursors: Vec<usize> = alloc::vec![0usize; receivers.len()];
     let mut approx_bytes = 64usize;
-    let mut depth = 0usize;
+
     while selected.len() < MAX_LOCAL_RELAY_BUNDLE_RECEIPTS {
         let mut added_this_round = false;
-        for list in by_receiver.values() {
-            if let Some(receipt) = list.get(depth) {
+        for idx in 0..receivers.len() {
+            if selected.len() >= MAX_LOCAL_RELAY_BUNDLE_RECEIPTS {
+                break;
+            }
+            if receiver_counts[idx] >= MAX_RELAY_CREDIT_PER_PAIR_PER_EPOCH {
+                continue;
+            }
+            let list = &receivers[idx].1;
+            let mut pos = cursors[idx];
+            while pos < list.len() {
+                let receipt = &list[pos];
+                pos += 1;
+                if selected_packets.contains(&receipt.packet_digest) {
+                    continue;
+                }
                 let item_bytes = 128usize.saturating_add(receipt.signature.len());
                 if approx_bytes.saturating_add(item_bytes) <= MAX_LOCAL_RELAY_BUNDLE_WIRE_BYTES {
                     approx_bytes = approx_bytes.saturating_add(item_bytes);
+                    selected_packets.insert(receipt.packet_digest);
+                    receiver_counts[idx] += 1;
                     selected.push(receipt.clone());
                     added_this_round = true;
-                    if selected.len() >= MAX_LOCAL_RELAY_BUNDLE_RECEIPTS {
-                        break;
-                    }
+                    break;
                 }
             }
+            cursors[idx] = pos;
         }
         if !added_this_round {
             break;
         }
-        depth += 1;
     }
     selected
 }
@@ -288,6 +330,7 @@ pub fn verify_relay_receipt_bundle_with_keys(
             || receipt.epoch != epoch
             || receipt.relay_node != relay_node
             || receipt.receiver_node == relay_node
+            || receipt.packet_digest == Hash32::ZERO
             || receipt.signature.is_empty()
             || receipt.signature.len() > MAX_RELAY_RECEIPT_SIGNATURE_BYTES
         {
@@ -397,13 +440,38 @@ pub fn build_relay_seal_context(
         epoch_confirm_ms: Some(relay_ref.confirm_ms.clamp(1, TARGET_MAX_MS)),
         receiver_bundles,
         receipt_proofs: BTreeMap::new(),
+        valid_packet_digests: None,
     })
+}
+
+/// Like [`build_relay_seal_context`], attaching the epoch's set of authentic observed packet
+/// digests (`valid_packet_digests`) for [`xcr_ponc::RelayAntiCartelPolicy`] enforcement.
+pub fn build_relay_seal_context_with_packets(
+    edge_relay_active: bool,
+    chain: ChainDomain,
+    verified: &VerifiedSeal,
+    reserves: &SealReserves,
+    bundles_by_root: &BTreeMap<(Address, Hash32), Vec<SignedRelayReceipt>>,
+    receiver_bundles: BTreeMap<Address, HybridKeyBundle>,
+    valid_packet_digests: Option<BTreeSet<Hash32>>,
+) -> Option<RelaySealContext> {
+    let mut ctx = build_relay_seal_context(
+        edge_relay_active,
+        chain,
+        verified,
+        reserves,
+        bundles_by_root,
+        receiver_bundles,
+    )?;
+    ctx.valid_packet_digests = valid_packet_digests;
+    Some(ctx)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use xcr_crypto::{Keypair, SignatureScheme};
+    use xcr_ponc::RelayTrafficKind;
     use xcr_wire_protocol::p2p::SealRelayRef;
 
     #[test]
@@ -747,6 +815,71 @@ mod tests {
         assert_eq!(
             rref.receipt_bundle_digest,
             compute_seal_relay_bundle_digest(EpochId(11), &[(validator, 4, seal_id)])
+        );
+    }
+
+    #[test]
+    fn a2_high03_select_publishable_bundle_dedups_packets_globally_skips_zero_and_fits_3_slh_dsa_256s_receivers()
+     {
+        let chain = NetworkProfile::Mainnet.chain_domain();
+        let epoch = EpochId(20);
+        let relay = Address::from_bytes([0xaa; 32]);
+        let r1 = Address::from_bytes([0x01; 32]);
+        let r2 = Address::from_bytes([0x02; 32]);
+        let r3 = Address::from_bytes([0x03; 32]);
+
+        // Simulate 29,857-byte SLH-DSA-256s signatures (at most 3 fit in the 96 KiB bundle budget!).
+        let mk = |receiver: Address, kind: RelayTrafficKind, pkt: Hash32, tag: u8| {
+            let mut sig = alloc::vec![tag; 29_857];
+            sig[0] = receiver.0[0];
+            SignedRelayReceipt {
+                chain,
+                epoch,
+                relay_node: relay,
+                receiver_node: receiver,
+                traffic_kind: kind,
+                packet_digest: pkt,
+                signature: sig,
+            }
+        };
+
+        let shared_pkt = relay_packet_digest(1, &Hash32([0x10; 32]));
+        let unique_r1 = relay_packet_digest(1, &Hash32([0x11; 32]));
+        let unique_r3 = relay_packet_digest(2, &Hash32([0x33; 32]));
+
+        // r1 has Hash32::ZERO, shared_pkt (under TWO traffic kinds!), and unique_r1.
+        // r2 ONLY has shared_pkt!
+        // r3 has shared_pkt and unique_r3.
+        let earned = vec![
+            mk(r1, RelayTrafficKind::FastPayment, Hash32::ZERO, 1),
+            mk(r1, RelayTrafficKind::FastPayment, shared_pkt, 2),
+            mk(r1, RelayTrafficKind::ContractOp, shared_pkt, 3),
+            mk(r1, RelayTrafficKind::PoolSpend, unique_r1, 4),
+            mk(r2, RelayTrafficKind::FastPayment, shared_pkt, 5),
+            mk(r3, RelayTrafficKind::FastPayment, shared_pkt, 6),
+            mk(r3, RelayTrafficKind::SealConsensus, unique_r3, 7),
+        ];
+
+        let selected = select_publishable_bundle(epoch, relay, &earned);
+        assert_eq!(
+            selected.len(),
+            3,
+            "96 KiB wire cap admits 3 SLH-DSA-256s receipts"
+        );
+        // Zero packet_digest must be skipped, all 3 packet_digests globally unique, and all 3
+        // distinct receivers represented (meeting MIN_DISTINCT_RELAY_PEERS_MAINNET = 3)!
+        let unique_pkts: BTreeSet<Hash32> = selected.iter().map(|r| r.packet_digest).collect();
+        let unique_recvs: BTreeSet<Address> = selected.iter().map(|r| r.receiver_node).collect();
+        assert!(!unique_pkts.contains(&Hash32::ZERO));
+        assert_eq!(
+            unique_pkts.len(),
+            3,
+            "all selected receipts must carry globally unique packet_digests"
+        );
+        assert_eq!(
+            unique_recvs.len(),
+            3,
+            "all 3 distinct receivers must be selected (r2 must get shared_pkt while r1 & r3 take unique packets)"
         );
     }
 }

@@ -63,16 +63,20 @@ pub const SNAPSHOT_ROOT_V2_DOMAIN: &str = "XCR.NODE.SNAPSHOT_ROOT.V2";
 pub const SNAPSHOT_ITEMS_V1_DOMAIN: &str = "XCR.NODE.SNAPSHOT_ITEMS.V1";
 /// Domain tag for V2/V3 wide streamed snapshot item digests (`SHA3-384` / `SHA3-512`).
 pub const SNAPSHOT_ITEMS_V2_DOMAIN: &str = "XCR.NODE.SNAPSHOT_ITEMS.V2";
-/// Domain tag for SHA3-256 `state_diff_root` Merkle leaves (`#13a`).
-pub const STATE_DIFF_LEAF_DOMAIN: &str = "XCR.EPOCH.STATE_DIFF.LEAF.V1";
-/// Domain tag for SHA3-256 `state_diff_root` Merkle internal nodes (`#13a`).
-pub const STATE_DIFF_NODE_DOMAIN: &str = "XCR.EPOCH.STATE_DIFF.NODE.V1";
-/// Domain tag for SHA3-256 `state_diff_root` root-count sealing (`#13a`).
-pub const STATE_DIFF_ROOT_DOMAIN: &str = "XCR.EPOCH.STATE_DIFF.ROOT.V1";
+/// Domain tag for canonical `state_diff_root` Merkle leaves (`06 MEDIUM-07`, unified with `xcr-state`).
+pub const STATE_DIFF_LEAF_DOMAIN: &str = "XCR.STATE.DIFF_LEAF.V1";
+/// Domain tag for canonical `state_diff_root` Merkle internal nodes (`06 MEDIUM-07`, unified with `xcr-state`).
+pub const STATE_DIFF_NODE_DOMAIN: &str = "XCR.STATE.DIFF_NODE.V1";
+/// Domain tag for canonical `state_diff_root` empty padding leaves (`06 MEDIUM-07`, unified with `xcr-state`).
+pub const STATE_DIFF_EMPTY_DOMAIN: &str = "XCR.STATE.DIFF_EMPTY.V1";
+/// Legacy retained constant alias for backwards export compatibility.
+pub const STATE_DIFF_ROOT_DOMAIN: &str = "XCR.STATE.DIFF_NODE.V1";
 /// Domain tag binding a sealed snapshot digest to its per-epoch `state_diff_root` (`#13a`).
 pub const SNAPSHOT_WITH_DIFF_V1_DOMAIN: &str = "XCR.NODE.SNAPSHOT_WITH_DIFF.V1";
-/// Maximum supported Merkle proof depth for [`StateDiffInclusionProof`] (`2^32` unique keys).
-pub const MAX_STATE_DIFF_PROOF_DEPTH: usize = 32;
+/// Maximum supported Merkle proof depth for [`StateDiffInclusionProof`] (matches `xcr-state`).
+pub const MAX_STATE_DIFF_PROOF_DEPTH: usize = xcr_state::MAX_STATE_DIFF_PROOF_DEPTH;
+/// Maximum Merkle proof depth supported by [`SnapshotPageManifest`] (`2^32` pages).
+pub const MAX_SNAPSHOT_PAGE_PROOF_DEPTH: usize = 32;
 
 /// 32-byte legacy projection of a [`StateCommitment`] (`V1_256` directly, or the leading 32
 /// bytes of a wide `V2_384`/`V3_512` commitment).
@@ -140,32 +144,59 @@ pub fn attested_snapshot_root(ledger_root: &Hash32, items_digest: &Hash32) -> Ha
     )
 }
 
-/// Full-width versioned snapshot commitment:
+/// Full-width versioned snapshot commitment failing closed (`None`) on width mismatch
+/// (`06 MEDIUM-06`):
 /// - `V1_256`: bit-identical to [`attested_snapshot_root`];
 /// - `V2_384`: `SHA3-384` under `"XCR.NODE.SNAPSHOT_ROOT.V2"` over the 48-byte ledger commitment
 ///   and 48-byte streamed items digest (no 256-bit choke point);
 /// - `V3_512`: `SHA3-512` under `"XCR.NODE.SNAPSHOT_ROOT.V2"` over the 64-byte ledger commitment
 ///   and 64-byte streamed items digest.
+pub fn try_attested_snapshot_commitment(
+    ledger_commitment: &StateCommitment,
+    items_digest: &SnapshotItemsDigest,
+) -> Option<StateCommitment> {
+    match (ledger_commitment, items_digest) {
+        (StateCommitment::V1_256(lr), SnapshotItemsDigest::Bits256(id)) => {
+            Some(StateCommitment::V1_256(attested_snapshot_root(lr, id)))
+        }
+        (StateCommitment::V2_384(lr), SnapshotItemsDigest::Bits384(id)) => Some(
+            StateCommitment::V2_384(domain_hash_384(SNAPSHOT_ROOT_V2_DOMAIN, &[lr, id])),
+        ),
+        (StateCommitment::V3_512(lr), SnapshotItemsDigest::Bits512(id)) => Some(
+            StateCommitment::V3_512(domain_hash_512(SNAPSHOT_ROOT_V2_DOMAIN, &[lr, id])),
+        ),
+        _ => None,
+    }
+}
+
+/// Full-width versioned snapshot commitment delegating to [`try_attested_snapshot_commitment`].
+/// Callers should prefer [`try_attested_snapshot_commitment`] to fail closed explicitly on width
+/// mismatch (`06 MEDIUM-06`).
 pub fn attested_snapshot_commitment(
     ledger_commitment: &StateCommitment,
     items_digest: &SnapshotItemsDigest,
 ) -> StateCommitment {
-    match (ledger_commitment, items_digest) {
-        (StateCommitment::V1_256(lr), SnapshotItemsDigest::Bits256(id)) => {
-            StateCommitment::V1_256(attested_snapshot_root(lr, id))
-        }
-        (StateCommitment::V2_384(lr), SnapshotItemsDigest::Bits384(id)) => {
-            StateCommitment::V2_384(domain_hash_384(SNAPSHOT_ROOT_V2_DOMAIN, &[lr, id]))
-        }
-        (StateCommitment::V3_512(lr), SnapshotItemsDigest::Bits512(id)) => {
-            StateCommitment::V3_512(domain_hash_512(SNAPSHOT_ROOT_V2_DOMAIN, &[lr, id]))
-        }
-        _ => {
+    match try_attested_snapshot_commitment(ledger_commitment, items_digest) {
+        Some(c) => c,
+        None => {
             debug_assert!(
                 false,
                 "ledger_commitment and items_digest widths must match"
             );
-            *ledger_commitment
+            // Return an explicit domain-separated mismatch commitment rather than echoing
+            // `ledger_commitment` unchanged so release builds can never accidentally match a valid
+            // attested commitment when widths diverge.
+            let mismatched = domain_hash(
+                SNAPSHOT_ROOT_V1_DOMAIN,
+                &[
+                    b"width-mismatch",
+                    &[ledger_commitment.digest_width() as u8],
+                    &[items_digest.width() as u8],
+                    commitment_root_prefix(ledger_commitment).as_bytes(),
+                    items_digest.prefix_hash32().as_bytes(),
+                ],
+            );
+            StateCommitment::V1_256(mismatched)
         }
     }
 }
@@ -226,17 +257,13 @@ impl SnapshotDigest {
         }
     }
 
-    /// Whether `item` is part of the digest.
+    /// Whether `item` is part of the attested snapshot digest (`[C-25]`).
+    ///
+    /// Delegates directly to [`xcr_wire_protocol::sync_machine::sync_item_covered_by_digest`] so
+    /// streaming joiners, `digest_seal_snapshot_for_width`, and `WanSyncMachine` share one single
+    /// source of truth and can never diverge on coverage.
     pub fn covers(item: &SyncItem) -> bool {
-        !matches!(
-            item,
-            SyncItem::KeyBundle { .. }
-                | SyncItem::ValidatorKeyBundle(_)
-                | SyncItem::GenesisSealLink { .. }
-                | SyncItem::SealLink { .. }
-                | SyncItem::HandoverSealLink { .. }
-                | SyncItem::Unrecognized { .. }
-        )
+        xcr_wire_protocol::sync_machine::sync_item_covered_by_digest(item)
     }
 
     pub fn add(&mut self, item: &SyncItem) {
@@ -462,6 +489,232 @@ pub fn digest_seal_snapshot(
     }
 }
 
+// ============================================================================================== //
+// Per-page streaming snapshot commitments (`[C-25]`)
+// ============================================================================================== //
+
+/// Computes the deterministic SHA-256 commitment for one snapshot sync page (`page_index`,
+/// `items`) so catch-up clients (`WanSyncMachine` / `state_sync_client`) can verify every page
+/// immediately on arrival instead of buffering gigabytes of unverified pages (`[C-25]`).
+pub fn compute_snapshot_page_hash(page_index: u64, items: &[SyncItem]) -> Hash32 {
+    let mut hasher = Sha256::new();
+    hasher.update(&(SNAPSHOT_ITEMS_V1_DOMAIN.len() as u32).to_le_bytes());
+    hasher.update(SNAPSHOT_ITEMS_V1_DOMAIN.as_bytes());
+    hasher.update(b"page");
+    hasher.update(&page_index.to_le_bytes());
+    hasher.update(&(items.len() as u64).to_le_bytes());
+    let mut buf = Vec::new();
+    for item in items {
+        buf.clear();
+        item.encode_into(&mut buf);
+        hasher.update(&(buf.len() as u64).to_le_bytes());
+        hasher.update(&buf);
+    }
+    Hash32(hasher.finalize())
+}
+
+#[inline]
+fn snapshot_page_leaf(page_index: u64, page_hash: &Hash32) -> Hash32 {
+    domain_hash(
+        SNAPSHOT_ITEMS_V1_DOMAIN,
+        &[
+            b"page-leaf",
+            &page_index.to_le_bytes(),
+            page_hash.as_bytes(),
+        ],
+    )
+}
+
+#[inline]
+fn snapshot_page_node(left: &Hash32, right: &Hash32) -> Hash32 {
+    domain_hash(
+        SNAPSHOT_ITEMS_V1_DOMAIN,
+        &[b"page-node", left.as_bytes(), right.as_bytes()],
+    )
+}
+
+#[inline]
+fn snapshot_page_manifest_root(page_count: u64, top: &Hash32) -> Hash32 {
+    domain_hash(
+        SNAPSHOT_ITEMS_V1_DOMAIN,
+        &[b"page-root", &page_count.to_le_bytes(), top.as_bytes()],
+    )
+}
+
+/// Merkle inclusion proof showing that a snapshot page `(page_index, items)` belongs to a
+/// committed [`SnapshotPageManifest`] root (`[C-25]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotPageProof {
+    pub page_count: u64,
+    pub page_index: u64,
+    pub siblings: Vec<Hash32>,
+}
+
+/// Ordered per-page hash manifest enabling immediate on-arrival verification of streamed snapshot
+/// pages (`[C-25]`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SnapshotPageManifest {
+    pub page_hashes: Vec<Hash32>,
+}
+
+impl SnapshotPageManifest {
+    /// Builds a manifest from precomputed page hashes in ascending `page_index` order (`0..N`).
+    #[must_use]
+    pub fn from_page_hashes(page_hashes: Vec<Hash32>) -> Self {
+        Self { page_hashes }
+    }
+
+    /// Builds a manifest directly from ordered snapshot pages.
+    #[must_use]
+    pub fn from_pages(pages: &[&[SyncItem]]) -> Self {
+        let page_hashes = pages
+            .iter()
+            .enumerate()
+            .map(|(idx, items)| compute_snapshot_page_hash(idx as u64, items))
+            .collect();
+        Self { page_hashes }
+    }
+
+    /// Total number of pages committed by this manifest.
+    #[must_use]
+    #[inline]
+    pub fn page_count(&self) -> usize {
+        self.page_hashes.len()
+    }
+
+    /// Computes the canonical 32-byte Merkle root committing to `(page_count, page_hashes[0..N])`.
+    /// Returns [`Hash32::ZERO`] when the manifest is empty.
+    #[must_use]
+    pub fn root(&self) -> Hash32 {
+        if self.page_hashes.is_empty() {
+            return Hash32::ZERO;
+        }
+        let page_count = self.page_hashes.len() as u64;
+        let mut level: Vec<Hash32> = self
+            .page_hashes
+            .iter()
+            .enumerate()
+            .map(|(i, h)| snapshot_page_leaf(i as u64, h))
+            .collect();
+        while level.len() > 1 {
+            let mut next = Vec::with_capacity(level.len().div_ceil(2));
+            let mut i = 0usize;
+            while i + 1 < level.len() {
+                next.push(snapshot_page_node(&level[i], &level[i + 1]));
+                i += 2;
+            }
+            if i < level.len() {
+                next.push(level[i]);
+            }
+            level = next;
+        }
+        snapshot_page_manifest_root(page_count, &level[0])
+    }
+
+    /// Verifies an incoming snapshot page immediately against this manifest in `O(page_bytes)`.
+    #[must_use]
+    pub fn verify_page(&self, page_index: u64, items: &[SyncItem]) -> bool {
+        let Ok(idx) = usize::try_from(page_index) else {
+            return false;
+        };
+        let Some(&expected) = self.page_hashes.get(idx) else {
+            return false;
+        };
+        compute_snapshot_page_hash(page_index, items) == expected
+    }
+
+    /// Generates an `O(log N)` [`SnapshotPageProof`] proving `page_index` belongs to [`Self::root`].
+    #[must_use]
+    pub fn prove_page(&self, page_index: u64) -> Option<SnapshotPageProof> {
+        let page_count = self.page_hashes.len() as u64;
+        if page_count == 0
+            || page_index >= page_count
+            || page_count > (1u64 << MAX_SNAPSHOT_PAGE_PROOF_DEPTH)
+        {
+            return None;
+        }
+        let mut idx = usize::try_from(page_index).ok()?;
+        let mut level: Vec<Hash32> = self
+            .page_hashes
+            .iter()
+            .enumerate()
+            .map(|(i, h)| snapshot_page_leaf(i as u64, h))
+            .collect();
+        let mut siblings = Vec::new();
+        while level.len() > 1 {
+            let promoted = idx == level.len() - 1 && !level.len().is_multiple_of(2);
+            if !promoted {
+                siblings.push(level[idx ^ 1]);
+            }
+            let mut next = Vec::with_capacity(level.len().div_ceil(2));
+            let mut i = 0usize;
+            while i + 1 < level.len() {
+                next.push(snapshot_page_node(&level[i], &level[i + 1]));
+                i += 2;
+            }
+            if i < level.len() {
+                next.push(level[i]);
+            }
+            level = next;
+            idx /= 2;
+        }
+        Some(SnapshotPageProof {
+            page_count,
+            page_index,
+            siblings,
+        })
+    }
+}
+
+/// Verifies a [`SnapshotPageProof`] binding `(page_index, items)` directly to `manifest_root`
+/// (`[C-25]`) so a sync client can verify every page immediately on arrival without storing all
+/// page hashes or buffering gigabytes of unverified pages.
+#[must_use]
+pub fn verify_snapshot_page_proof(
+    manifest_root: &Hash32,
+    page_index: u64,
+    items: &[SyncItem],
+    proof: &SnapshotPageProof,
+) -> bool {
+    if *manifest_root == Hash32::ZERO
+        || proof.page_count == 0
+        || proof.page_count > (1u64 << MAX_SNAPSHOT_PAGE_PROOF_DEPTH)
+        || proof.page_index != page_index
+        || proof.page_index >= proof.page_count
+        || proof.siblings.len() > MAX_SNAPSHOT_PAGE_PROOF_DEPTH
+    {
+        return false;
+    }
+    let page_hash = compute_snapshot_page_hash(page_index, items);
+    let mut current = snapshot_page_leaf(page_index, &page_hash);
+    let mut idx = proof.page_index;
+    let mut level_len = proof.page_count;
+    let mut sibs = proof.siblings.iter();
+    while level_len > 1 {
+        let promoted = idx == level_len - 1 && !level_len.is_multiple_of(2);
+        if !promoted {
+            let Some(sibling) = sibs.next() else {
+                return false;
+            };
+            current = if idx.is_multiple_of(2) {
+                snapshot_page_node(&current, sibling)
+            } else {
+                snapshot_page_node(sibling, &current)
+            };
+        }
+        idx /= 2;
+        level_len = level_len.div_ceil(2);
+    }
+    if sibs.next().is_some() {
+        return false;
+    }
+    snapshot_page_manifest_root(proof.page_count, &current) == *manifest_root
+}
+
+// ============================================================================================== //
+// Unified per-epoch `state_diff_root` (`06 MEDIUM-07`, bit-exact with `xcr-state`)
+// ============================================================================================== //
+
 #[inline]
 fn sha3_256_domain(domain: &str, parts: &[&[u8]]) -> Hash32 {
     let mut hasher = Sha3_256::new();
@@ -477,41 +730,60 @@ fn sha3_256_domain(domain: &str, parts: &[&[u8]]) -> Hash32 {
 
 #[inline]
 fn state_diff_leaf(key: &Hash32) -> Hash32 {
-    sha3_256_domain(STATE_DIFF_LEAF_DOMAIN, &[key.as_bytes()])
+    domain_hash(STATE_DIFF_LEAF_DOMAIN, &[key.as_bytes()])
 }
 
 #[inline]
 fn state_diff_node(left: &Hash32, right: &Hash32) -> Hash32 {
-    sha3_256_domain(STATE_DIFF_NODE_DOMAIN, &[left.as_bytes(), right.as_bytes()])
+    domain_hash(STATE_DIFF_NODE_DOMAIN, &[left.as_bytes(), right.as_bytes()])
 }
 
 #[inline]
-fn state_diff_seal_root(leaf_count: u64, top: &Hash32) -> Hash32 {
-    sha3_256_domain(
-        STATE_DIFF_ROOT_DOMAIN,
-        &[&leaf_count.to_le_bytes(), top.as_bytes()],
-    )
+fn state_diff_empty() -> Hash32 {
+    domain_hash(STATE_DIFF_EMPTY_DOMAIN, &[])
+}
+
+fn build_unified_state_diff_levels(sorted_unique_keys: &[Hash32]) -> Vec<Vec<Hash32>> {
+    debug_assert!(!sorted_unique_keys.is_empty());
+    let padded = sorted_unique_keys.len().next_power_of_two();
+    let mut lvl0 = Vec::with_capacity(padded);
+    for key in sorted_unique_keys {
+        lvl0.push(state_diff_leaf(key));
+    }
+    if lvl0.len() < padded {
+        lvl0.resize(padded, state_diff_empty());
+    }
+    let mut levels = alloc::vec![lvl0];
+    while let Some(prev) = levels.last() {
+        if prev.len() <= 1 {
+            break;
+        }
+        let mut next = Vec::with_capacity(prev.len() / 2);
+        for pair in prev.as_chunks::<2>().0 {
+            next.push(state_diff_node(&pair[0], &pair[1]));
+        }
+        levels.push(next);
+    }
+    levels
 }
 
 /// Merkle inclusion proof showing that a mutated state key belongs to an epoch's canonical
-/// `state_diff_root` (`#13a`).
+/// `state_diff_root` (`06 MEDIUM-07`, unified bit-for-bit with `xcr-state`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StateDiffInclusionProof {
     /// Total number of unique mutated keys in the epoch's sorted state-diff tree.
     pub leaf_count: u64,
     /// Zero-based index of the proven key in the canonical ascending unique-key order.
     pub index: u64,
-    /// Bottom-up sibling hashes along the Merkle path (omitting levels where an unpaired trailing
-    /// node is promoted without a sibling).
+    /// Bottom-up sibling hashes along the power-of-two padded Merkle path.
     pub siblings: Vec<Hash32>,
 }
 
-/// Computes the canonical per-epoch `state_diff_root` (`#13a`): a domain-separated `SHA3-256`
-/// Merkle root over the sorted, deduplicated `mutated_keys` set, returning [`Hash32::ZERO`]
-/// (`[0; 32]`) when `mutated_keys` is empty.
+/// Computes the canonical per-epoch `state_diff_root` (`06 MEDIUM-07`), unified bit-for-bit with
+/// [`LedgerState::compute_epoch_state_diff_root`] (`XCR.STATE.DIFF_LEAF.V1` /
+/// `XCR.STATE.DIFF_NODE.V1` / `XCR.STATE.DIFF_EMPTY.V1`).
 ///
-/// Unpaired trailing nodes at odd tree levels are promoted rather than duplicated, and the root
-/// commits to `leaf_count`, preventing CVE-2012-2459 tree-shape malleability.
+/// Returns [`Hash32::ZERO`] when `mutated_keys` is empty.
 pub fn compute_state_diff_root(mutated_keys: &[Hash32]) -> Hash32 {
     if mutated_keys.is_empty() {
         return Hash32::ZERO;
@@ -519,26 +791,15 @@ pub fn compute_state_diff_root(mutated_keys: &[Hash32]) -> Hash32 {
     let mut keys = mutated_keys.to_vec();
     keys.sort_unstable();
     keys.dedup();
-    let leaf_count = keys.len() as u64;
-    let mut level: Vec<Hash32> = keys.iter().map(state_diff_leaf).collect();
-    while level.len() > 1 {
-        let mut next = Vec::with_capacity(level.len().div_ceil(2));
-        let mut i = 0usize;
-        while i + 1 < level.len() {
-            next.push(state_diff_node(&level[i], &level[i + 1]));
-            i += 2;
-        }
-        if i < level.len() {
-            next.push(level[i]);
-        }
-        level = next;
-    }
-    state_diff_seal_root(leaf_count, &level[0])
+    let levels = build_unified_state_diff_levels(&keys);
+    levels
+        .last()
+        .and_then(|top| top.first().copied())
+        .unwrap_or(Hash32::ZERO)
 }
 
 /// Constructs a [`StateDiffInclusionProof`] for `target_key` inside the canonical sorted unique
-/// set derived from `mutated_keys`, returning `None` if `target_key` is absent or the unique set
-/// exceeds `2^MAX_STATE_DIFF_PROOF_DEPTH`.
+/// set derived from `mutated_keys`, matching [`LedgerState::prove_state_diff_key`] bit-for-bit.
 pub fn prove_state_diff_inclusion(
     mutated_keys: &[Hash32],
     target_key: &Hash32,
@@ -553,35 +814,24 @@ pub fn prove_state_diff_inclusion(
     if leaf_count > (1u64 << MAX_STATE_DIFF_PROOF_DEPTH) {
         return None;
     }
-    let mut idx = keys.binary_search(target_key).ok()?;
-    let index = idx as u64;
-    let mut level: Vec<Hash32> = keys.iter().map(state_diff_leaf).collect();
-    let mut siblings = Vec::new();
-    while level.len() > 1 {
-        let promoted = idx == level.len() - 1 && !level.len().is_multiple_of(2);
-        if !promoted {
-            siblings.push(level[idx ^ 1]);
-        }
-        let mut next = Vec::with_capacity(level.len().div_ceil(2));
-        let mut i = 0usize;
-        while i + 1 < level.len() {
-            next.push(state_diff_node(&level[i], &level[i + 1]));
-            i += 2;
-        }
-        if i < level.len() {
-            next.push(level[i]);
-        }
-        level = next;
-        idx /= 2;
+    let pos = keys.binary_search(target_key).ok()?;
+    let levels = build_unified_state_diff_levels(&keys);
+    let depth = levels.len().saturating_sub(1);
+    let mut siblings = Vec::with_capacity(depth);
+    let mut idx = pos;
+    for lvl in levels.iter().take(depth) {
+        siblings.push(lvl[idx ^ 1]);
+        idx >>= 1;
     }
     Some(StateDiffInclusionProof {
         leaf_count,
-        index,
+        index: pos as u64,
         siblings,
     })
 }
 
-/// Verifies a [`StateDiffInclusionProof`] proving that `key` is included in `root` (`#13a`).
+/// Verifies a [`StateDiffInclusionProof`] proving that `key` is included in `root`, delegating
+/// directly to [`xcr_state::verify_state_diff_inclusion`] (`06 MEDIUM-07`).
 pub fn verify_state_diff_inclusion(
     root: &Hash32,
     key: &Hash32,
@@ -595,29 +845,20 @@ pub fn verify_state_diff_inclusion(
     {
         return false;
     }
-    let mut current = state_diff_leaf(key);
-    let mut idx = proof.index;
-    let mut level_len = proof.leaf_count;
-    let mut sibs = proof.siblings.iter();
-    while level_len > 1 {
-        let promoted = idx == level_len - 1 && !level_len.is_multiple_of(2);
-        if !promoted {
-            let Some(sibling) = sibs.next() else {
-                return false;
-            };
-            current = if idx.is_multiple_of(2) {
-                state_diff_node(&current, sibling)
-            } else {
-                state_diff_node(sibling, &current)
-            };
-        }
-        idx /= 2;
-        level_len = level_len.div_ceil(2);
-    }
-    if sibs.next().is_some() {
+    let Ok(leaf_count_usize) = usize::try_from(proof.leaf_count) else {
+        return false;
+    };
+    let expected_depth = leaf_count_usize.next_power_of_two().trailing_zeros() as usize;
+    if proof.siblings.len() != expected_depth {
         return false;
     }
-    state_diff_seal_root(proof.leaf_count, &current) == *root
+    let steps: Vec<(Hash32, bool)> = proof
+        .siblings
+        .iter()
+        .enumerate()
+        .map(|(lvl, &sib)| (sib, ((proof.index >> lvl) & 1) == 1))
+        .collect();
+    xcr_state::verify_state_diff_inclusion(root, key, &steps)
 }
 
 /// Digests a sealed catch-up snapshot together with the epoch's per-epoch `state_diff_root`
@@ -880,6 +1121,16 @@ mod tests {
             bundle: bundle.clone(),
         };
         let uncovered_val = SyncItem::ValidatorKeyBundle(bundle);
+        let uncovered_stealth_v3 = SyncItem::StealthOutputV3 {
+            one_time_address: addr,
+            kem_ciphertext: vec![0x55; 64],
+            ephemeral_x25519: [0x66; 32],
+            view_tag: 0x77,
+            memo_encrypted: vec![0x88; 16],
+            janus_tag: [0x99; 16],
+            out_ciphertext: vec![0xaa; 32],
+            epoch: EpochId(5),
+        };
         let uncovered_unknown = SyncItem::Unrecognized {
             critical: false,
             body: vec![1, 2, 3],
@@ -889,15 +1140,32 @@ mod tests {
         assert!(SnapshotDigest::covers(&header));
         assert!(SnapshotDigest::covers(&account));
         assert!(SnapshotDigest::covers(&tx));
-        assert!(!SnapshotDigest::covers(&uncovered_key));
         assert!(!SnapshotDigest::covers(&uncovered_val));
+        assert!(!SnapshotDigest::covers(&uncovered_stealth_v3));
+        assert!(!SnapshotDigest::covers(&uncovered_key));
         assert!(!SnapshotDigest::covers(&uncovered_unknown));
+        // Parity lock: `SnapshotDigest::covers` and `sync_item_covered_by_digest` must agree 1:1.
+        for sample in [
+            &header,
+            &account,
+            &tx,
+            &uncovered_val,
+            &uncovered_stealth_v3,
+            &uncovered_key,
+            &uncovered_unknown,
+        ] {
+            assert_eq!(
+                SnapshotDigest::covers(sample),
+                xcr_wire_protocol::sync_machine::sync_item_covered_by_digest(sample)
+            );
+        }
 
         let items_with_uncovered = vec![
             header.clone(),
             uncovered_key,
             account.clone(),
             uncovered_val,
+            uncovered_stealth_v3,
             uncovered_unknown,
             tx.clone(),
         ];
@@ -1131,10 +1399,13 @@ mod tests {
                     verify_state_diff_inclusion(&root, key, &proof),
                     "valid proof failed for count={count}"
                 );
-                // Mutating leaf_count, key, or any sibling invalidates verification.
-                let mut bad_count = proof.clone();
-                bad_count.leaf_count += 1;
-                assert!(!verify_state_diff_inclusion(&root, key, &bad_count));
+                // Mutating index out of range, depth, key, or any sibling invalidates verification.
+                let mut bad_index = proof.clone();
+                bad_index.index = bad_index.leaf_count;
+                assert!(!verify_state_diff_inclusion(&root, key, &bad_index));
+                let mut bad_depth = proof.clone();
+                bad_depth.siblings.push(Hash32([0x42; 32]));
+                assert!(!verify_state_diff_inclusion(&root, key, &bad_depth));
                 if !proof.siblings.is_empty() {
                     let mut bad_sib = proof.clone();
                     bad_sib.siblings[0].0[0] ^= 0x01;
@@ -1143,6 +1414,93 @@ mod tests {
             }
             assert!(prove_state_diff_inclusion(&keys, &Hash32([0xff; 32])).is_none());
         }
+
+        // [06 MEDIUM-07]: Cross-crate bit-exact parity with `LedgerState::compute_epoch_state_diff_root`
+        // and `LedgerState::prove_state_diff_key`.
+        let mut ledger_diff = LedgerState::new();
+        for i in 1u8..=5 {
+            let kp = Keypair::from_seed(SignatureScheme::Ed25519, [i; 32]);
+            ledger_diff.apply_in_memory(
+                WalRecord::UpsertAccount {
+                    address: kp.address(),
+                    public_key: kp.public_key(),
+                    state: AccountState::new(
+                        Amount::from_bits(u128::from(i) * 100),
+                        Amount::from_bits(1_000),
+                    ),
+                },
+                true,
+            );
+        }
+        let mutated: Vec<Hash32> = ledger_diff.epoch_mutated_keys.iter().copied().collect();
+        assert!(!mutated.is_empty());
+        let state_root_diff = ledger_diff.compute_epoch_state_diff_root();
+        let kernel_root_diff = compute_state_diff_root(&mutated);
+        assert_eq!(
+            kernel_root_diff, state_root_diff,
+            "xcr-epoch-kernel and xcr-state MUST compute bit-identical state_diff_root"
+        );
+        for key in &mutated {
+            let state_proof = ledger_diff.prove_state_diff_key(key).expect("state proof");
+            let kernel_proof = prove_state_diff_inclusion(&mutated, key).expect("kernel proof");
+            assert!(verify_state_diff_inclusion(
+                &state_root_diff,
+                key,
+                &kernel_proof
+            ));
+            assert_eq!(
+                kernel_proof.siblings.len(),
+                state_proof.len(),
+                "proof depth must match xcr-state"
+            );
+        }
+
+        // [06 MEDIUM-06]: `try_attested_snapshot_commitment` fails closed (`None`) on width mismatch.
+        assert_eq!(
+            try_attested_snapshot_commitment(
+                &StateCommitment::V2_384([0x11; 48]),
+                &SnapshotItemsDigest::Bits256(Hash32([0x22; 32])),
+            ),
+            None
+        );
+
+        // [C-25]: Per-page snapshot manifest and streaming Merkle page verification reject any
+        // tampered page, swapped page index, or injected rogue ValidatorKeyBundle immediately.
+        let p0 = vec![SyncItem::FinalizedTx(Hash32([0x01; 32]))];
+        let p1 = vec![
+            SyncItem::FinalizedTx(Hash32([0x02; 32])),
+            SyncItem::SpentNullifier(Hash32([0x03; 32])),
+        ];
+        let p2 = vec![SyncItem::FinalizedTx(Hash32([0x04; 32]))];
+        let pages: [&[SyncItem]; 3] = [&p0, &p1, &p2];
+        let manifest = SnapshotPageManifest::from_pages(&pages);
+        let mroot = manifest.root();
+        assert_ne!(mroot, Hash32::ZERO);
+        for (idx, page) in pages.iter().enumerate() {
+            assert!(manifest.verify_page(idx as u64, page));
+            let proof = manifest.prove_page(idx as u64).expect("page proof");
+            assert!(verify_snapshot_page_proof(&mroot, idx as u64, page, &proof));
+            // Wrong page index MUST fail immediately.
+            assert!(!verify_snapshot_page_proof(
+                &mroot,
+                (idx as u64 + 1) % 3,
+                page,
+                &proof
+            ));
+        }
+        // Mutating a single item on page 1 fails immediate arrival check!
+        let tampered_p1 = vec![
+            SyncItem::FinalizedTx(Hash32([0x02; 32])),
+            SyncItem::SpentNullifier(Hash32([0xff; 32])),
+        ];
+        let p1_proof = manifest.prove_page(1).unwrap();
+        assert!(!manifest.verify_page(1, &tampered_p1));
+        assert!(!verify_snapshot_page_proof(
+            &mroot,
+            1,
+            &tampered_p1,
+            &p1_proof
+        ));
 
         // Snapshot commitment with diff root binds both base snapshot digest and state_diff_root.
         let ledger = LedgerState::new();

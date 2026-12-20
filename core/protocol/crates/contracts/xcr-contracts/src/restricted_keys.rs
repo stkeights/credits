@@ -83,8 +83,9 @@ pub const MAX_AGENT_ALLOWLIST: usize = 16;
 
 /// Autonomous AI-agent spend-guardrail policy bound to an owner account (`Stage-2 #17`).
 ///
-/// Enforces immediate owner kill-switch (`revoked_by_owner`), per-transaction cap
-/// (`max_bits_per_tx`), per-epoch cumulative cap (`max_bits_per_epoch`), and an optional
+/// Enforces immediate owner kill-switch (`revoked_by_owner`), optional on-chain expiration epoch
+/// (`expiry_epoch`; once `current_epoch >= expiry_epoch`, all spends are refused), per-transaction
+/// cap (`max_bits_per_tx`), per-epoch cumulative cap (`max_bits_per_epoch`), and an optional
 /// recipient allowlist (`allowed_recipients`; when non-empty, only listed recipients are allowed;
 /// capped at [`MAX_AGENT_ALLOWLIST`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,6 +95,7 @@ pub struct AgentQuotaPolicy {
     pub max_bits_per_tx: u128,
     pub allowed_recipients: Vec<Address>,
     pub revoked_by_owner: bool,
+    pub expiry_epoch: Option<u64>,
 }
 
 impl AgentQuotaPolicy {
@@ -101,6 +103,13 @@ impl AgentQuotaPolicy {
     #[inline]
     pub const fn revoke(&mut self) {
         self.revoked_by_owner = true;
+    }
+
+    /// Returns `true` iff this policy carries an `expiry_epoch` that has been reached or passed at
+    /// `current_epoch` (`current_epoch >= expiry_epoch`).
+    #[inline]
+    pub fn is_expired_at(&self, current_epoch: u64) -> bool {
+        self.expiry_epoch.is_some_and(|exp| current_epoch >= exp)
     }
 
     /// Validates structural bounds (`max_bits_per_tx > 0`, `max_bits_per_tx <= max_bits_per_epoch`,
@@ -116,6 +125,22 @@ impl AgentQuotaPolicy {
             return Err("agent allowlist exceeds MAX_AGENT_ALLOWLIST");
         }
         Ok(())
+    }
+
+    /// Checks whether an AI agent may spend `amount_bits` to `recipient` at `current_epoch` given
+    /// `epoch_spent_bits` already consumed in `current_epoch`, enforcing [`Self::expiry_epoch`] in
+    /// addition to all checks of [`Self::check_spend`].
+    pub fn check_spend_at_epoch(
+        &self,
+        amount_bits: u128,
+        epoch_spent_bits: u128,
+        recipient: &Address,
+        current_epoch: u64,
+    ) -> Result<u128, &'static str> {
+        if self.is_expired_at(current_epoch) {
+            return Err("agent quota policy expired");
+        }
+        self.check_spend(amount_bits, epoch_spent_bits, recipient)
     }
 
     /// Checks whether an AI agent may spend `amount_bits` to `recipient` given `epoch_spent_bits`
@@ -158,10 +183,11 @@ impl AgentQuotaPolicy {
     }
 
     /// Canonical encoding:
-    /// `scheme(1) || key_root(32) || max_bits_per_epoch(16) || max_bits_per_tx(16) || revoked(1) || allowlist_len(1) || allowlist(32 * len)`.
+    /// `scheme(1) || key_root(32) || max_bits_per_epoch(16) || max_bits_per_tx(16) || revoked(1) || allowlist_len(1) || allowlist(32 * len) || has_expiry(1) [|| expiry_epoch(8)]`.
     pub fn encode(&self) -> Result<Vec<u8>, &'static str> {
         self.validate()?;
-        let mut out = Vec::with_capacity(67 + self.allowed_recipients.len() * 32);
+        let expiry_len = if self.expiry_epoch.is_some() { 9 } else { 1 };
+        let mut out = Vec::with_capacity(67 + self.allowed_recipients.len() * 32 + expiry_len);
         out.push(self.agent_key.scheme as u8);
         out.extend_from_slice(self.agent_key.merkle_root.as_bytes());
         out.extend_from_slice(&self.max_bits_per_epoch.to_le_bytes());
@@ -171,13 +197,20 @@ impl AgentQuotaPolicy {
         for addr in &self.allowed_recipients {
             out.extend_from_slice(addr.as_bytes());
         }
+        match self.expiry_epoch {
+            None => out.push(0),
+            Some(exp) => {
+                out.push(1);
+                out.extend_from_slice(&exp.to_le_bytes());
+            }
+        }
         Ok(out)
     }
 
     /// Decodes a canonical [`AgentQuotaPolicy`], rejecting unknown schemes, invalid flags,
     /// oversized allowlists, or trailing bytes.
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < 67 {
+        if bytes.len() < 68 {
             return None;
         }
         let scheme = SignatureScheme::from_u8(bytes[0])?;
@@ -190,9 +223,27 @@ impl AgentQuotaPolicy {
             _ => return None,
         };
         let n = usize::from(bytes[66]);
-        if n > MAX_AGENT_ALLOWLIST || bytes.len() != 67 + n * 32 {
+        if n > MAX_AGENT_ALLOWLIST {
             return None;
         }
+        let allow_end = 67usize.checked_add(n.checked_mul(32)?)?;
+        let has_expiry = *bytes.get(allow_end)?;
+        let expiry_epoch = match has_expiry {
+            0 => {
+                if bytes.len() != allow_end + 1 {
+                    return None;
+                }
+                None
+            }
+            1 => {
+                if bytes.len() != allow_end + 9 {
+                    return None;
+                }
+                let exp = u64::from_le_bytes(bytes[allow_end + 1..allow_end + 9].try_into().ok()?);
+                Some(exp)
+            }
+            _ => return None,
+        };
         let mut allowed_recipients = Vec::with_capacity(n);
         for i in 0..n {
             let off = 67 + i * 32;
@@ -207,6 +258,7 @@ impl AgentQuotaPolicy {
             max_bits_per_tx,
             allowed_recipients,
             revoked_by_owner,
+            expiry_epoch,
         };
         policy.validate().ok()?;
         Some(policy)
@@ -1403,13 +1455,39 @@ mod tests {
             max_bits_per_tx: 400,
             allowed_recipients: alloc::vec![api_provider, compute_vendor],
             revoked_by_owner: false,
+            expiry_epoch: Some(500),
         };
         assert_eq!(MAX_AGENT_POLICIES_PER_ACCOUNT, 16);
         assert_eq!(MAX_AGENT_ALLOWLIST, 16);
 
-        // Canonical encode/decode roundtrip.
+        // Canonical encode/decode roundtrip (both Some and None expiry_epoch).
         let raw = policy.encode().unwrap();
         assert_eq!(AgentQuotaPolicy::decode(&raw), Some(policy.clone()));
+        assert!(!policy.is_expired_at(499));
+        assert!(policy.is_expired_at(500));
+        assert!(policy.is_expired_at(501));
+        assert_eq!(
+            policy.check_spend_at_epoch(100, 0, &api_provider, 499),
+            Ok(100)
+        );
+        assert!(
+            policy
+                .check_spend_at_epoch(100, 0, &api_provider, 500)
+                .is_err()
+        );
+
+        let mut bad_flag = raw.clone();
+        bad_flag[67 + 2 * 32] = 2;
+        assert_eq!(AgentQuotaPolicy::decode(&bad_flag), None);
+        assert_eq!(AgentQuotaPolicy::decode(&raw[..raw.len() - 1]), None);
+
+        let no_expiry = AgentQuotaPolicy {
+            expiry_epoch: None,
+            ..policy.clone()
+        };
+        let raw_none = no_expiry.encode().unwrap();
+        assert_eq!(AgentQuotaPolicy::decode(&raw_none), Some(no_expiry.clone()));
+        assert!(!no_expiry.is_expired_at(u64::MAX));
 
         // Valid spends accumulate cleanly up to epoch cap.
         let s1 = policy.check_spend(400, 0, &api_provider).unwrap();

@@ -37,7 +37,10 @@
 //! Built strictly from `SHA-256` and `SHAKE256` (`K = 32` binary preimage trees of height `8`),
 //! surviving even a hypothetical algebraic break of both Curve25519 and Module-LWE (`ML-DSA-65`).
 
+use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt;
 use xcr_primitives::Hash32;
 
 use crate::{Shake256, ct_eq_slice, domain_hash, domain_hash_shake256_256, zeroize_bytes};
@@ -86,26 +89,279 @@ pub const MAX_FORS_SAFE_PQ_SIGNATURES: u32 = 1;
 /// [`MAX_FORS_SAFE_PQ_SIGNATURES`] (`1`) for 128-bit PQ security and rotate immediately after).
 pub const MAX_FORS_ESCAPE_SIGNATURES: u32 = 8;
 
-/// Error returned by [`ForsFewTimeKeypair::sign`].
+/// Header token of persisted durable FORS signature-usage counter files
+/// (`XCR_FORS_USED_SIGS_V1 <used_signatures>\n`, `ID-06`).
+pub const FORS_USAGE_FILE_MAGIC: &str = "XCR_FORS_USED_SIGS_V1";
+
+/// Error returned by [`ForsFewTimeKeypair::sign`] and [`ForsFewTimeKeypair::sign_with_reserved_slot`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ForsError {
     /// The keypair has already produced [`MAX_FORS_ESCAPE_SIGNATURES`] signatures; refusing to
     /// sign further to prevent catastrophic FORS forgery.
     Exhausted { max: u32 },
+    /// A [`ReservedForsSignature`] token was created for a different FORS public key root (`ID-06`).
+    KeyRootMismatch,
+    /// A persisted FORS usage counter file was malformed or out of bounds.
+    MalformedCounter,
 }
 
-impl core::fmt::Display for ForsError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl fmt::Display for ForsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Exhausted { max } => write!(
                 f,
                 "FORS few-time keypair exhausted ({max} signatures already issued)"
             ),
+            Self::KeyRootMismatch => {
+                f.write_str("reserved FORS signature token does not match this keypair's root")
+            }
+            Self::MalformedCounter => f.write_str("malformed FORS signature usage counter"),
         }
     }
 }
 
 impl core::error::Error for ForsError {}
+
+/// Formats a durable FORS signature-usage counter (`XCR_FORS_USED_SIGS_V1 <used_signatures>\n`).
+pub fn format_fors_usage_counter(used_signatures: u32) -> Result<String, ForsError> {
+    if used_signatures > MAX_FORS_ESCAPE_SIGNATURES {
+        return Err(ForsError::MalformedCounter);
+    }
+    Ok(format!("{FORS_USAGE_FILE_MAGIC} {used_signatures}\n"))
+}
+
+/// Parses a durable FORS signature-usage counter (`XCR_FORS_USED_SIGS_V1 <used_signatures>\n`).
+pub fn parse_fors_usage_counter(raw: &[u8]) -> Result<u32, ForsError> {
+    let text = core::str::from_utf8(raw).map_err(|_| ForsError::MalformedCounter)?;
+    let mut parts = text.split_whitespace();
+    if parts.next() != Some(FORS_USAGE_FILE_MAGIC) {
+        return Err(ForsError::MalformedCounter);
+    }
+    let value: u32 = parts
+        .next()
+        .and_then(|v| v.parse().ok())
+        .ok_or(ForsError::MalformedCounter)?;
+    if parts.next().is_some() || value > MAX_FORS_ESCAPE_SIGNATURES {
+        return Err(ForsError::MalformedCounter);
+    }
+    Ok(value)
+}
+
+/// Durable write-before-sign storage sink for [`ForsLeafGuard`] (`ID-06` / `M-02`).
+pub trait DurableForsSink {
+    type Error;
+
+    /// Atomically persists and fsyncs the incremented `XCR_FORS_USED_SIGS_V1` counter bytes
+    /// **before** a FORS signature slot is released.
+    ///
+    /// Implementations should verify `key_root` and enforce monotonic compare-and-swap against
+    /// `expected_prev_used` (`next_used == expected_prev_used + 1`).
+    fn persist_used_signatures_bytes(
+        &mut self,
+        key_root: Hash32,
+        expected_prev_used: u32,
+        next_used: u32,
+        encoded_counter: &[u8],
+    ) -> Result<(), Self::Error>;
+}
+
+/// Sealed, non-`Copy`, non-`Clone` capability token proving a FORS few-time signature slot was
+/// durably persisted before revealing FORS leaf preimages (`ID-06`).
+#[derive(Debug, PartialEq, Eq)]
+pub struct ReservedForsSignature {
+    key_root: Hash32,
+    slot_index: u32,
+}
+
+impl ReservedForsSignature {
+    /// Returns the FORS public-key root bound to this reserved slot.
+    #[must_use]
+    #[inline]
+    pub const fn key_root(&self) -> Hash32 {
+        self.key_root
+    }
+
+    /// Returns the zero-based signature slot index (`0..MAX_FORS_ESCAPE_SIGNATURES`).
+    #[must_use]
+    #[inline]
+    pub const fn slot_index(&self) -> u32 {
+        self.slot_index
+    }
+}
+
+/// Errors returned by [`ForsLeafGuard::reserve_signature`] and [`ForsFewTimeKeypair::sign_durable`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForsGuardError<E> {
+    /// All FORS signature slots (`0..max_signatures`) have been consumed.
+    Exhausted { max: u32 },
+    /// Guard key root does not match the signing keypair's root.
+    KeyRootMismatch,
+    /// The durable sink failed to persist the incremented counter before signing.
+    PersistFailed(E),
+}
+
+impl<E: fmt::Display> fmt::Display for ForsGuardError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Exhausted { max } => write!(
+                f,
+                "FORS few-time signature guard exhausted ({max} signatures already reserved)"
+            ),
+            Self::KeyRootMismatch => {
+                f.write_str("FORS guard key_root does not match keypair public root")
+            }
+            Self::PersistFailed(e) => {
+                write!(f, "failed to durably persist FORS signature counter: {e}")
+            }
+        }
+    }
+}
+
+impl<E: fmt::Debug + fmt::Display> core::error::Error for ForsGuardError<E> {}
+
+/// Pure, `#![no_std]` write-before-sign state machine enforcing a durable FORS signature count
+/// across process restarts (`ID-06` / `M-02`, mirroring [`crate::WotsLeafGuard`]).
+///
+/// Intentionally omits `Clone` and `Copy` so a caller cannot duplicate an in-memory budget.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ForsLeafGuard {
+    key_root: Hash32,
+    used_signatures: u32,
+    max_signatures: u32,
+    last_reserved: Option<u32>,
+}
+
+impl ForsLeafGuard {
+    /// Constructs a guard for `key_root` with `used_signatures` already consumed, capped at
+    /// [`MAX_FORS_ESCAPE_SIGNATURES`].
+    #[must_use]
+    #[inline]
+    pub const fn new_for_key(key_root: Hash32, used_signatures: u32) -> Self {
+        Self::new_for_key_with_max(key_root, used_signatures, MAX_FORS_ESCAPE_SIGNATURES)
+    }
+
+    /// Constructs a guard for `key_root` with an explicit `max_signatures` bound (clamped to
+    /// [`MAX_FORS_ESCAPE_SIGNATURES`]; pass [`MAX_FORS_SAFE_PQ_SIGNATURES`] = `1` for strict
+    /// 128-bit PQ security).
+    #[must_use]
+    #[inline]
+    pub const fn new_for_key_with_max(
+        key_root: Hash32,
+        used_signatures: u32,
+        max_signatures: u32,
+    ) -> Self {
+        let clamped_max = if max_signatures > MAX_FORS_ESCAPE_SIGNATURES {
+            MAX_FORS_ESCAPE_SIGNATURES
+        } else {
+            max_signatures
+        };
+        Self {
+            key_root,
+            used_signatures,
+            max_signatures: clamped_max,
+            last_reserved: None,
+        }
+    }
+
+    /// Restores a [`ForsLeafGuard`] from persisted `XCR_FORS_USED_SIGS_V1` counter bytes.
+    #[must_use]
+    pub fn from_persisted_bytes(
+        key_root: Hash32,
+        bytes: &[u8],
+        max_signatures: u32,
+    ) -> Option<Self> {
+        let clamped_max = max_signatures.min(MAX_FORS_ESCAPE_SIGNATURES);
+        let used_signatures = parse_fors_usage_counter(bytes).ok()?;
+        if used_signatures > clamped_max {
+            return None;
+        }
+        Some(Self {
+            key_root,
+            used_signatures,
+            max_signatures: clamped_max,
+            last_reserved: used_signatures.checked_sub(1),
+        })
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn key_root(&self) -> Hash32 {
+        self.key_root
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn used_signatures(&self) -> u32 {
+        self.used_signatures
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn max_signatures(&self) -> u32 {
+        self.max_signatures
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn remaining(&self) -> u32 {
+        self.max_signatures.saturating_sub(self.used_signatures)
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn is_exhausted(&self) -> bool {
+        self.used_signatures >= self.max_signatures
+    }
+
+    /// Durably persists `used_signatures + 1` via `sink` **before** advancing the in-memory
+    /// counter and returning a single-use [`ReservedForsSignature`] token.
+    pub fn reserve_signature<S: DurableForsSink>(
+        &mut self,
+        sink: &mut S,
+    ) -> Result<ReservedForsSignature, ForsGuardError<S::Error>> {
+        if self.used_signatures >= self.max_signatures {
+            return Err(ForsGuardError::Exhausted {
+                max: self.max_signatures,
+            });
+        }
+        let slot_index = self.used_signatures;
+        if let Some(prev) = self.last_reserved
+            && slot_index <= prev
+        {
+            return Err(ForsGuardError::Exhausted {
+                max: self.max_signatures,
+            });
+        }
+        let Some(next_used) = slot_index.checked_add(1) else {
+            return Err(ForsGuardError::Exhausted {
+                max: self.max_signatures,
+            });
+        };
+        if next_used > self.max_signatures {
+            return Err(ForsGuardError::Exhausted {
+                max: self.max_signatures,
+            });
+        }
+        let Ok(encoded) = format_fors_usage_counter(next_used) else {
+            return Err(ForsGuardError::Exhausted {
+                max: self.max_signatures,
+            });
+        };
+        sink.persist_used_signatures_bytes(
+            self.key_root,
+            slot_index,
+            next_used,
+            encoded.as_bytes(),
+        )
+        .map_err(ForsGuardError::PersistFailed)?;
+        self.last_reserved = Some(slot_index);
+        self.used_signatures = next_used;
+        Ok(ReservedForsSignature {
+            key_root: self.key_root,
+            slot_index,
+        })
+    }
+}
 
 const FORS_PUB_SEED_DOMAIN: &str = "XCR.FORS.PUB_SEED.V1";
 const FORS_SK_LEAF_DOMAIN: &str = "XCR.FORS.SK_LEAF.V1";
@@ -122,6 +378,7 @@ const FORS_SHAKE256_ROOT_HASH_DOMAIN: &str = "XCR.FORS.SHAKE256.ROOT.V1";
 const FORS_SHAKE256_MSG_INDEX_DOMAIN: &[u8] = b"XCR.FORS.SHAKE256.MSG_INDEX.V1";
 const FORS_LEAF_NULLIFIER_DOMAIN: &str = "XCR.FORS.LEAF_NULLIFIER.V1";
 const FORS_ESCAPE_USE_NULLIFIER_DOMAIN: &str = "XCR.FORS.ESCAPE_USE_NULLIFIER.V1";
+const FORS_ESCAPE_ROTATION_NULLIFIER_DOMAIN: &str = "XCR.FORS.ESCAPE_ROTATION_NULLIFIER.V1";
 
 #[inline]
 fn fors_pub_seed(suite: ForsHashSuite, master_seed: &[u8; 32]) -> [u8; 32] {
@@ -297,6 +554,28 @@ pub fn fors_escape_use_nullifier(
             pub_seed,
             &indices,
             message,
+        ],
+    )
+}
+
+/// Computes a deterministic SHAKE256 escape-rotation nullifier binding
+/// `(escape_root, rotation_digest, use_index)` so multi-use escape policies (such as
+/// `MultisigEscapePolicy` with monotonic `use_count <= 4`) can deduplicate by rotation digest
+/// and monotonic use slot without suffering the ~52.9% birthday leaf-index collision self-DoS
+/// across `32` height-`8` FORS trees.
+#[inline]
+#[must_use]
+pub fn fors_escape_rotation_nullifier(
+    escape_root: &Hash32,
+    rotation_digest: &Hash32,
+    use_index: u32,
+) -> Hash32 {
+    domain_hash_shake256_256(
+        FORS_ESCAPE_ROTATION_NULLIFIER_DOMAIN,
+        &[
+            escape_root.as_bytes(),
+            rotation_digest.as_bytes(),
+            &use_index.to_le_bytes(),
         ],
     )
 }
@@ -478,14 +757,7 @@ impl ForsFewTimeKeypair {
         self.used_signatures
     }
 
-    /// Signs `message`, refusing once [`MAX_FORS_ESCAPE_SIGNATURES`] have been issued.
-    pub fn sign(&mut self, message: &[u8]) -> Result<ForsFewTimeSignature, ForsError> {
-        if self.used_signatures >= MAX_FORS_ESCAPE_SIGNATURES {
-            return Err(ForsError::Exhausted {
-                max: MAX_FORS_ESCAPE_SIGNATURES,
-            });
-        }
-        self.used_signatures += 1;
+    fn sign_unchecked_inner(&self, message: &[u8]) -> ForsFewTimeSignature {
         let indices = fors_message_indices(self.suite, &self.public.root, &self.pub_seed, message);
         let mut trees = Vec::with_capacity(FORS_TREES);
         for (t, &leaf_idx) in indices.iter().enumerate() {
@@ -499,10 +771,70 @@ impl ForsFewTimeKeypair {
             }
             trees.push((sk_leaf, path));
         }
-        Ok(ForsFewTimeSignature {
+        ForsFewTimeSignature {
             pub_seed: self.pub_seed,
             trees,
-        })
+        }
+    }
+
+    /// Signs `message` consuming a durably reserved [`ReservedForsSignature`] token (`ID-06`).
+    ///
+    /// Enforces that `reserved.key_root()` matches `self.public_key().root` and that
+    /// `reserved.slot_index() < MAX_FORS_ESCAPE_SIGNATURES`. Because [`ReservedForsSignature`] is
+    /// non-`Copy` and consumed by value, each durable counter increment releases at most one FORS
+    /// signature.
+    pub fn sign_with_reserved_slot(
+        &mut self,
+        message: &[u8],
+        reserved: ReservedForsSignature,
+    ) -> Result<ForsFewTimeSignature, ForsError> {
+        if reserved.key_root != self.public.root {
+            return Err(ForsError::KeyRootMismatch);
+        }
+        if reserved.slot_index >= MAX_FORS_ESCAPE_SIGNATURES {
+            return Err(ForsError::Exhausted {
+                max: MAX_FORS_ESCAPE_SIGNATURES,
+            });
+        }
+        self.used_signatures = self.used_signatures.max(reserved.slot_index + 1);
+        Ok(self.sign_unchecked_inner(message))
+    }
+
+    /// Reserves a durable FORS signature slot via `guard` and `sink` before signing `message`
+    /// (`ID-06`). Preferred over volatile [`Self::sign`] for all production/wallet signers.
+    pub fn sign_durable<S: DurableForsSink>(
+        &mut self,
+        message: &[u8],
+        guard: &mut ForsLeafGuard,
+        sink: &mut S,
+    ) -> Result<ForsFewTimeSignature, ForsGuardError<S::Error>> {
+        if guard.key_root() != self.public.root {
+            return Err(ForsGuardError::KeyRootMismatch);
+        }
+        let reserved = guard.reserve_signature(sink)?;
+        self.sign_with_reserved_slot(message, reserved)
+            .map_err(|e| match e {
+                ForsError::KeyRootMismatch => ForsGuardError::KeyRootMismatch,
+                ForsError::Exhausted { max } => ForsGuardError::Exhausted { max },
+                ForsError::MalformedCounter => ForsGuardError::Exhausted {
+                    max: guard.max_signatures(),
+                },
+            })
+    }
+
+    /// Signs `message` using only the in-memory signature counter, refusing once
+    /// [`MAX_FORS_ESCAPE_SIGNATURES`] have been issued.
+    ///
+    /// Production callers MUST use [`Self::sign_with_reserved_slot`] / [`Self::sign_durable`]
+    /// backed by a durable [`ForsLeafGuard`] so signature counts persist across restarts (`ID-06`).
+    pub fn sign(&mut self, message: &[u8]) -> Result<ForsFewTimeSignature, ForsError> {
+        if self.used_signatures >= MAX_FORS_ESCAPE_SIGNATURES {
+            return Err(ForsError::Exhausted {
+                max: MAX_FORS_ESCAPE_SIGNATURES,
+            });
+        }
+        self.used_signatures += 1;
+        Ok(self.sign_unchecked_inner(message))
     }
 }
 
@@ -676,5 +1008,115 @@ mod tests {
             ForsHashSuite::Shake256V2,
         );
         assert_ne!(use_nf_1, use_nf_2);
+
+        // Domain-separated rotation-digest nullifier avoids ~52.9% leaf collision self-DoS over 4 uses.
+        let mut rot_nfs = Vec::new();
+        for use_idx in 0u32..4 {
+            let rot_digest = domain_hash_shake256_256(
+                "XCR.TEST.ROT_DIGEST",
+                &[b"rotation", &use_idx.to_le_bytes()],
+            );
+            let nf = fors_escape_rotation_nullifier(&root, &rot_digest, use_idx);
+            assert_eq!(
+                nf,
+                fors_escape_rotation_nullifier(&root, &rot_digest, use_idx)
+            );
+            assert_ne!(
+                nf,
+                fors_escape_rotation_nullifier(&root, &rot_digest, use_idx + 1)
+            );
+            assert_ne!(
+                nf,
+                fors_escape_rotation_nullifier(&kp_v1.public_key().root, &rot_digest, use_idx)
+            );
+            assert_ne!(nf, use_nf_1);
+            assert!(!rot_nfs.contains(&nf));
+            rot_nfs.push(nf);
+        }
+        assert_eq!(rot_nfs.len(), 4);
+    }
+
+    #[test]
+    fn fors_leaf_guard_persists_across_restarts_rejects_wrong_key_and_fails_closed() {
+        struct MemForsSink {
+            expected_root: Hash32,
+            persisted: Vec<u8>,
+            current_used: u32,
+            fail_next: bool,
+        }
+        impl DurableForsSink for MemForsSink {
+            type Error = &'static str;
+            fn persist_used_signatures_bytes(
+                &mut self,
+                key_root: Hash32,
+                expected_prev_used: u32,
+                next_used: u32,
+                encoded_counter: &[u8],
+            ) -> Result<(), Self::Error> {
+                if self.fail_next {
+                    return Err("simulated fsync failure");
+                }
+                if key_root != self.expected_root {
+                    return Err("wrong key root");
+                }
+                if expected_prev_used != self.current_used || next_used != expected_prev_used + 1 {
+                    return Err("non-monotonic counter");
+                }
+                self.current_used = next_used;
+                self.persisted = encoded_counter.to_vec();
+                Ok(())
+            }
+        }
+
+        let mut kp = ForsFewTimeKeypair::from_seed_shake256([0x55; 32]);
+        let other_kp = ForsFewTimeKeypair::from_seed_shake256([0x66; 32]);
+        let root = kp.public_key().root;
+        let mut sink = MemForsSink {
+            expected_root: root,
+            persisted: format_fors_usage_counter(0).unwrap().into_bytes(),
+            current_used: 0,
+            fail_next: false,
+        };
+
+        // Restrict budget to 2 signatures and test persistence + restart resumption.
+        let mut guard = ForsLeafGuard::new_for_key_with_max(root, 0, 2);
+        let sig0 = kp
+            .sign_durable(b"escape-0", &mut guard, &mut sink)
+            .expect("slot 0");
+        assert!(kp.public_key().verify_shake256(b"escape-0", &sig0));
+        assert_eq!(guard.used_signatures(), 1);
+        assert_eq!(parse_fors_usage_counter(&sink.persisted), Ok(1));
+
+        // Simulate failing sink: neither counter nor signature advances.
+        sink.fail_next = true;
+        assert_eq!(
+            guard.reserve_signature(&mut sink),
+            Err(ForsGuardError::PersistFailed("simulated fsync failure"))
+        );
+        assert_eq!(guard.used_signatures(), 1);
+        sink.fail_next = false;
+
+        // Simulate process restart: fresh keypair + restored guard from persisted bytes.
+        let mut restarted_kp = ForsFewTimeKeypair::from_seed_shake256([0x55; 32]);
+        let mut restored_guard =
+            ForsLeafGuard::from_persisted_bytes(root, &sink.persisted, 2).expect("restore");
+        assert_eq!(restored_guard.used_signatures(), 1);
+        assert_eq!(restored_guard.remaining(), 1);
+
+        // Wrong keypair refuses a token bound to `root`.
+        let mut wrong_kp = other_kp;
+        let reserved = restored_guard.reserve_signature(&mut sink).expect("slot 1");
+        assert_eq!(reserved.slot_index(), 1);
+        assert_eq!(
+            wrong_kp.sign_with_reserved_slot(b"wrong-key", reserved),
+            Err(ForsError::KeyRootMismatch)
+        );
+
+        // Guard is now exhausted across restarts; cannot sign a 3rd time.
+        assert!(restored_guard.is_exhausted());
+        assert_eq!(
+            restarted_kp.sign_durable(b"escape-2", &mut restored_guard, &mut sink),
+            Err(ForsGuardError::Exhausted { max: 2 })
+        );
     }
 }

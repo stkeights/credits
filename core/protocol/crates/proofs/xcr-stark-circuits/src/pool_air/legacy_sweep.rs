@@ -35,14 +35,14 @@
 //! Legacy-sweep statement, witness, AIR, prover, and verifier.
 
 use super::{
-    ACC, Air, BIT, BoundaryConstraint, CAPACITY_START, CM_DOMAIN, CMR, CYCLE, Digest, FieldElement,
-    Fp, K_AK, K_CM, K_NF, K_NKC, K_OUT, K_OWNER, K_PATH, Kind, LOAD_CMR, LVL, MAX_NOTE_ERA,
-    MAX_NOTE_VALUE, NK, NKC_DOMAIN, NUM_ROUNDS, Note, OWNER_DOMAIN, POS,
-    PROOF_SUITE_GOLDILOCKS_SHA3_384_V1, PROOF_SUITE_GOLDILOCKS_SHA256_V1, ProofEnvelope, RB, RC,
-    RC_END, RC_WIN, STATE_WIDTH, StarkError, StarkParams, StarkProof, StarkProof384, TREE_DEPTH,
-    VALUE_BITS, VerifyError, WIDTH, digest_bytes, konst, nf_base, nullifier_in_era,
-    nullifier_key_commitment, owner_of, push_era, round_constraints, round_periodic_columns, rpo,
-    schedule,
+    ACC, Air, BIT, BoundaryConstraint, CAPACITY_START, CM_DOMAIN, CMR, CYCLE, DIVERSIFIER_BYTES,
+    DIVERSIFY_OWNER_RPO_DOMAIN, Digest, FieldElement, Fp, K_AK, K_CM, K_DIV, K_NF, K_NKC, K_OUT,
+    K_OWNER, K_PATH, Kind, LOAD_CMR, LVL, MAX_NOTE_ERA, MAX_NOTE_VALUE, NK, NKC_DOMAIN, NUM_ROUNDS,
+    Note, OWNER_DOMAIN, POS, PROOF_SUITE_GOLDILOCKS_SHA3_384_V1, PROOF_SUITE_GOLDILOCKS_SHA256_V1,
+    ProofEnvelope, RB, RC, RC_END, RC_WIN, STATE_WIDTH, StarkError, StarkParams, StarkProof,
+    StarkProof384, TREE_DEPTH, VALUE_BITS, VerifyError, WIDTH, digest_bytes, diversifier_to_fps,
+    diversify_owner, konst, nf_base, nullifier_in_era, nullifier_key_commitment, owner_of,
+    push_era, round_constraints, round_periodic_columns, rpo, schedule,
 };
 use crate::pool::{LK_DOMAIN, legacy_auth_key};
 use alloc::vec;
@@ -185,7 +185,7 @@ impl Air for LegacySweepAir {
     fn periodic_columns(&self) -> Vec<Vec<Fp>> {
         let mut cols = round_periodic_columns();
         let len = self.rows().next_power_of_two();
-        let mut sel = vec![vec![Fp::ZERO; len]; 11];
+        let mut sel = vec![vec![Fp::ZERO; len]; 12];
         let mut set = |col: usize, row: usize, v: Fp| sel[col - K_AK][row] = v;
         for (c, kind) in self.sched.iter().enumerate() {
             let t = CYCLE * c;
@@ -196,6 +196,7 @@ impl Air for LegacySweepAir {
                     Kind::Ak(_) => Some(K_AK),
                     Kind::Nkc(_) => Some(K_NKC),
                     Kind::Owner(_) => Some(K_OWNER),
+                    Kind::Diversify(_) => Some(K_DIV),
                     Kind::Cm(_) => Some(K_CM),
                     Kind::Path(_, _) => Some(K_PATH),
                     Kind::Nf(_) => Some(K_NF),
@@ -207,10 +208,10 @@ impl Air for LegacySweepAir {
                     set(LVL, t - 1, Fp::new(1 << l));
                 }
             }
-            if matches!(kind, Kind::Cm(_)) {
+            if matches!(kind, Kind::Owner(_) | Kind::Cm(_)) {
                 set(LOAD_CMR, t + CYCLE - 1, Fp::ONE);
             }
-            if let Kind::Out(_) = kind {
+            if matches!(kind, Kind::Out(_) | Kind::Cm(_)) {
                 for r in t..t + VALUE_BITS {
                     set(RC_WIN, r, Fp::ONE);
                 }
@@ -225,16 +226,18 @@ impl Air for LegacySweepAir {
         let one = E::ONE;
         let f = per[0];
         let round = round_constraints(cur, next, &per[1..13], &per[13..25]);
-        let (k_lk, k_nkc, k_owner, k_cm) = (per[K_AK], per[K_NKC], per[K_OWNER], per[K_CM]);
+        let (k_lk, k_nkc, k_owner, k_div, k_cm) =
+            (per[K_AK], per[K_NKC], per[K_OWNER], per[K_DIV], per[K_CM]);
         let (k_path, lvl, k_nf, k_out) = (per[K_PATH], per[LVL], per[K_NF], per[K_OUT]);
         let b = next[BIT];
 
         for j in 0..STATE_WIDTH {
             let n = next[j];
-            let cap = |len: u64, domain: E| -> E {
+            let cap = |len: u64, domain: E, is_hash: bool| -> E {
                 match j - CAPACITY_START {
                     0 => n - konst::<E>(len),
                     1 => n - domain,
+                    2 if is_hash => n - one,
                     _ => n,
                 }
             };
@@ -242,14 +245,14 @@ impl Air for LegacySweepAir {
             let lk_step = if j < CAPACITY_START {
                 if j < 4 { zero } else { n }
             } else {
-                cap(4, konst(LK_DOMAIN))
+                cap(4, konst(LK_DOMAIN), true)
             };
             let nkc = if j < 4 {
                 n - cur[NK + j]
             } else if j < CAPACITY_START {
                 n
             } else {
-                cap(4, konst(NKC_DOMAIN))
+                cap(4, konst(NKC_DOMAIN), true)
             };
             // `left` (`ak`) is witnessed freely and locked by the `Kind::Owner` output boundary;
             // `right` is wired to `cur[0..4]` (`H_NKC(NK)`).
@@ -258,14 +261,22 @@ impl Air for LegacySweepAir {
             } else if j < CAPACITY_START {
                 n - cur[j % 4]
             } else {
-                cap(0, konst(OWNER_DOMAIN))
+                cap(0, konst(OWNER_DOMAIN), false)
             };
-            let cm = if j < 4 {
+            let div_step = if j < 4 {
                 n - cur[j]
             } else if j < CAPACITY_START {
                 zero
             } else {
-                cap(0, konst(CM_DOMAIN))
+                cap(0, konst(DIVERSIFY_OWNER_RPO_DOMAIN), false)
+            };
+            let cm = if j < 4 {
+                let eff_owner = cur[CMR + j] + cur[BIT] * (cur[j] - cur[CMR + j]);
+                n - eff_owner
+            } else if j < CAPACITY_START {
+                zero
+            } else {
+                cap(0, konst(CM_DOMAIN), false)
             };
             let path = if j < 4 {
                 (one - b) * (n - cur[j])
@@ -279,17 +290,18 @@ impl Air for LegacySweepAir {
             } else if j < CAPACITY_START {
                 n - cur[NK + j % 4]
             } else {
-                cap(0, E::from(nf_base(self.statement.era)) + cur[POS])
+                cap(0, E::from(nf_base(self.statement.era)) + cur[POS], false)
             };
             let out_note = if j < CAPACITY_START {
                 zero
             } else {
-                cap(0, konst(CM_DOMAIN))
+                cap(0, konst(CM_DOMAIN), false)
             };
             out[j] = f * round[j]
                 + k_lk * lk_step
                 + k_nkc * nkc
                 + k_owner * owner
+                + k_div * div_step
                 + k_cm * cm
                 + k_path * path
                 + k_nf * nf
@@ -317,7 +329,7 @@ impl Air for LegacySweepAir {
         out[c] = next[ACC] - cur[ACC] - k_cm * next[4] + k_out * next[4];
         c += 1;
         out[c] = per[RC_WIN] * (cur[RC] - cur[RB] - konst::<E>(2) * next[RC])
-            + k_out * (next[RC] - next[4])
+            + (k_out + k_cm) * (next[RC] - next[4])
             + per[RC_END] * cur[RC];
         c += 1;
         out[c] = cur[RB] * (cur[RB] - one);
@@ -414,14 +426,20 @@ fn legacy_sweep_trace_in_era(
     if zero_output.value != 0 {
         return Err(bad("legacy sweep dummy output note must have value 0"));
     }
-    let owner = inputs[0].note.owner;
+    if inputs.iter().any(|i| i.note.value > MAX_NOTE_VALUE) {
+        return Err(bad("legacy sweep input value exceeds 60-bit bound"));
+    }
+    // `LegacySweepStatement::owner` pins the account's canonical base owner committed in its
+    // on-chain `LegacySplitPolicy`; diversified notes derive `owner_d` in-circuit via `Diversify`.
+    let owner = owner_of(&inputs[0].ak, &nullifier_key_commitment(&inputs[0].nk));
     let lk = legacy_auth_key(&inputs[0].lsk);
     let mut nullifiers = Vec::with_capacity(inputs.len());
     let mut total_in: u64 = 0;
     for inp in inputs {
         let computed_owner = owner_of(&inp.ak, &nullifier_key_commitment(&inp.nk));
+        let expected_note_owner = diversify_owner(&owner, &inp.note.diversifier);
         if computed_owner != owner
-            || inp.note.owner != owner
+            || inp.note.owner != expected_note_owner
             || legacy_auth_key(&inp.lsk) != lk
             || inp.path.len() != TREE_DEPTH
         {
@@ -459,11 +477,12 @@ fn legacy_sweep_trace_in_era(
         let digest = rpo::digest_of(&prev);
         let mut s = [Fp::ZERO; STATE_WIDTH];
         let mut bit = Fp::ZERO;
-        let mut set = |l: &[Fp], r: &[Fp], len: u64, domain: Fp| {
+        let mut set = |l: &[Fp], r: &[Fp], len: u64, domain: Fp, is_hash: bool| {
             s[..4].copy_from_slice(l);
             s[4..8].copy_from_slice(r);
             s[CAPACITY_START] = Fp::new(len);
             s[CAPACITY_START + 1] = domain;
+            s[CAPACITY_START + 2] = if is_hash { Fp::ONE } else { Fp::ZERO };
         };
         match *kind {
             Kind::Dummy | Kind::AssetBindIn(_) | Kind::AssetBindOut(_) => {}
@@ -478,22 +497,43 @@ fn legacy_sweep_trace_in_era(
                     ],
                     0,
                     Fp::new(CM_DOMAIN),
+                    false,
                 );
             }
             Kind::Ak(i) => {
                 nk = inputs[i].nk;
                 pos = Fp::ZERO;
-                set(&inputs[i].lsk, &[Fp::ZERO; 4], 4, Fp::new(LK_DOMAIN));
+                set(&inputs[i].lsk, &[Fp::ZERO; 4], 4, Fp::new(LK_DOMAIN), true);
             }
-            Kind::Nkc(_) => set(&nk, &[Fp::ZERO; 4], 4, Fp::new(NKC_DOMAIN)),
-            Kind::Owner(i) => set(&inputs[i].ak, &digest, 0, Fp::new(OWNER_DOMAIN)),
-            Kind::Cm(i) => {
-                let n = &inputs[i].note;
+            Kind::Nkc(_) => set(&nk, &[Fp::ZERO; 4], 4, Fp::new(NKC_DOMAIN), true),
+            Kind::Owner(i) => set(&inputs[i].ak, &digest, 0, Fp::new(OWNER_DOMAIN), false),
+            Kind::Diversify(i) => {
+                let d = &inputs[i].note.diversifier;
+                if *d != [0u8; DIVERSIFIER_BYTES] {
+                    bit = Fp::ONE;
+                }
+                let d_fps = diversifier_to_fps(d);
                 set(
                     &digest,
+                    &d_fps,
+                    0,
+                    Fp::new(DIVERSIFY_OWNER_RPO_DOMAIN),
+                    false,
+                );
+            }
+            Kind::Cm(i) => {
+                let n = &inputs[i].note;
+                let eff_owner = if n.diversifier == [0u8; DIVERSIFIER_BYTES] {
+                    cmr
+                } else {
+                    digest
+                };
+                set(
+                    &eff_owner,
                     &[Fp::new(n.value), n.r[0], n.r[1], n.r[2]],
                     0,
                     Fp::new(CM_DOMAIN),
+                    false,
                 );
                 acc += Fp::new(n.value);
             }
@@ -502,12 +542,12 @@ fn legacy_sweep_trace_in_era(
                 if (inputs[i].position >> l) & 1 == 1 {
                     bit = Fp::ONE;
                     pos += Fp::new(1 << l);
-                    set(&sib, &digest, 0, Fp::ZERO);
+                    set(&sib, &digest, 0, Fp::ZERO, false);
                 } else {
-                    set(&digest, &sib, 0, Fp::ZERO);
+                    set(&digest, &sib, 0, Fp::ZERO, false);
                 }
             }
-            Kind::Nf(_) => set(&cmr, &nk, 0, nf_base(era) + pos),
+            Kind::Nf(_) => set(&cmr, &nk, 0, nf_base(era) + pos, false),
         }
         for r in 0..CYCLE {
             let row = CYCLE * c + r;
@@ -525,8 +565,18 @@ fn legacy_sweep_trace_in_era(
                 rpo::apply_round(&mut s, r);
             }
         }
-        if matches!(kind, Kind::Cm(_)) {
+        if matches!(kind, Kind::Owner(_) | Kind::Cm(_)) {
             cmr = rpo::digest_of(&s);
+        }
+        if let Kind::Cm(i) = *kind {
+            let v = inputs[i].note.value;
+            let start = CYCLE * c;
+            for k in 0..=VALUE_BITS {
+                t[RC][start + k] = Fp::new(v >> k);
+                if k < VALUE_BITS {
+                    t[RB][start + k] = Fp::new((v >> k) & 1);
+                }
+            }
         }
         prev = s;
     }

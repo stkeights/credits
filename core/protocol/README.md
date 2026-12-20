@@ -4,9 +4,9 @@ Rules every Credits node must compute identically. This repository is the only c
 
 The code that computes a rule can change. The hard-coded rule values, and the bytes each function returns for a fixed input, must stay the same. A change to either of those breaks the network.
 
-Tests that pin each output come after this move. Until then, a file here is marked `Frozen. A change here breaks the network.`
+Golden vector tests (`tests/vectors/*.txt`), `layers.rs`, `firewall.rs`, and `xcr-crypto/src/domain_inventory.rs` pin every wire, WAL, digest, and domain-separation output. This repository locks read-only before Mainnet launch (`2027-01-01T00:00:00Z`, `MAINNET_GENESIS_UNIX = 1_798_761_600`, chain ID `xcr-mainnet-2027`, 12-decimal `Amount(u128)`), holding all deterministic consensus rules, wire/custody codecs, and all 11 `#![no_std]` Sans-I/O drivers. Every crate root carries `// Frozen. A change here breaks the network.`
 
-The workspace has 14 crates. The operating-system random source (`xcr-csprng`) lives alongside `xcr-crypto` so this repository compiles standalone with zero external dependencies; `unsafe` code is forbidden across the other 13 crates (`unsafe_code = "forbid"`) and isolated to `xcr-csprng`. This repository contains zero network socket code and zero socket FFI: sockets live in `xcr-core`. The node's seal procedure also stays in `xcr-core` and calls the seal rules here.
+The workspace has 14 `#![no_std]`-compatible crates (`#![cfg_attr(not(feature = "std"), no_std)]` with `extern crate alloc;`). The operating-system random source (`xcr-csprng`) lives alongside `xcr-crypto` so this repository compiles standalone with zero external dependencies; `unsafe` code is forbidden across the other 13 crates (`unsafe_code = "forbid"`) and isolated to `xcr-csprng`. This repository contains zero network socket code, zero filesystem I/O, and zero mutable operational config: OS sockets, durable disk I/O, and post-launch crossing hints live in `xcr-core`.
 
 | Group | Crate | What it is |
 | :--- | :--- | :--- |

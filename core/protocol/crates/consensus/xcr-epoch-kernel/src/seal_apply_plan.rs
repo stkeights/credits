@@ -51,12 +51,12 @@ use xcr_crypto::PublicKey;
 use xcr_ponc::{ComputeShare, ForwardingPhi};
 use xcr_primitives::{AccountState, Address, Amount, DEFAULT_ACCOUNT_DAILY_LIMIT, EpochId, Hash32};
 use xcr_state::archival::MAX_RECENT_FAST_TX_IDS;
-use xcr_state::{HolderTallyState, LedgerState, SignalTallyState, WalRecord};
+use xcr_state::{HolderTallyState, LedgerState, SignalTallyState, StoredLaneFeeMarket, WalRecord};
 use xcr_wire_protocol::p2p::SealReserves;
 
 use crate::money::{IssuedBefore, MoneyRuleBroken, check_settlement_mint};
 use crate::seal::{
-    SealOutcome, SupplyBeforeSeal, VerifiedSeal, record_seal_signals, seal_time_cap_secs,
+    SealOutcome, SupplyBeforeSeal, VerifiedSeal, record_seal_signals_verified, seal_time_cap_secs,
     seal_time_floor_secs,
 };
 use crate::seal_chain::{SealLink, SealProof};
@@ -97,9 +97,10 @@ impl fmt::Display for SealApplyPlanError {
 }
 
 /// The money supply `ledger` holds, as the next seal finds it before its operations run
-/// ([`SupplyBeforeSeal`]).
+/// ([`SupplyBeforeSeal`]), reading `ledger.dust_swept_dripped_bits` so swept dust drips into
+/// the Security Endurance Pool at most once (`P-C10`).
 pub fn supply_before_seal(ledger: &LedgerState) -> SupplyBeforeSeal {
-    supply_before_seal_with_dust_dripped(ledger, 0)
+    supply_before_seal_with_dust_dripped(ledger, ledger.dust_swept_dripped_bits)
 }
 
 /// Same as [`supply_before_seal`], passing the cumulative `dust_swept_dripped_bits` already
@@ -121,7 +122,7 @@ pub fn supply_before_seal_with_dust_dripped(
             .and_then(|b| ForwardingPhi::from_bytes(&b))
             .unwrap_or_else(ForwardingPhi::genesis),
         dust_swept_bits: ledger.dust_swept_bits,
-        dust_swept_dripped_bits,
+        dust_swept_dripped_bits: dust_swept_dripped_bits.min(ledger.dust_swept_bits),
     }
 }
 
@@ -252,7 +253,16 @@ pub fn install_persisted_signal_tally(rules: &mut RuleSchedule, ledger: &LedgerS
     install_persisted_holder_tally(rules, ledger);
 }
 
-/// The holder-consent tally record this seal should append when sealed signals changed it.
+/// High-bit tags on `u16` version keys inside [`HolderTallyState`] (protocol versions are
+/// `1..=255`, well below `0x4000`) used to persist transparent holder-consent weights, snapshot
+/// supply, and frozen context losslessly inside `WalRecord::SetHolderTally` without changing
+/// frozen WAL record layouts or shielded-only leaf hashes.
+const HOLDER_TALLY_TAG_MASK: u16 = 0xC000;
+const HOLDER_TALLY_TRANSPARENT_WEIGHTS_TAG: u16 = 0x8000;
+const HOLDER_TALLY_TRANSPARENT_CONTEXT_TAG: u16 = 0x4000;
+
+/// The holder-consent tally record this seal should append when sealed shielded or transparent
+/// holder signals changed it.
 pub fn holder_tally_record(rules: &RuleSchedule, ledger: &LedgerState) -> Option<WalRecord> {
     let snap = rules.holder_tally_snapshot();
     if snap.is_empty() {
@@ -261,6 +271,9 @@ pub fn holder_tally_record(rules: &RuleSchedule, ledger: &LedgerState) -> Option
     let mut rows = Vec::with_capacity(snap.len());
     let mut nullifiers = Vec::new();
     for row in &snap {
+        if (row.version & HOLDER_TALLY_TAG_MASK) != 0 {
+            continue;
+        }
         rows.push((
             row.version,
             row.yes_weight,
@@ -270,37 +283,139 @@ pub fn holder_tally_record(rules: &RuleSchedule, ledger: &LedgerState) -> Option
         for nf in &row.nullifiers {
             nullifiers.push((row.version, Hash32::from_bytes(*nf)));
         }
+        if row.transparent_yes_weight > 0
+            || row.transparent_no_weight > 0
+            || row.snapshot_transparent_supply.is_some()
+        {
+            rows.push((
+                row.version | HOLDER_TALLY_TRANSPARENT_WEIGHTS_TAG,
+                row.transparent_yes_weight,
+                row.transparent_no_weight,
+                row.snapshot_transparent_supply.unwrap_or(0),
+            ));
+        }
+        if let Some((proposal, ctx_version, snapshot_epoch)) = row.transparent_context {
+            rows.push((
+                row.version | HOLDER_TALLY_TRANSPARENT_CONTEXT_TAG,
+                u128::from(ctx_version),
+                u128::from(snapshot_epoch.0),
+                1,
+            ));
+            nullifiers.push((
+                row.version | HOLDER_TALLY_TRANSPARENT_CONTEXT_TAG,
+                Hash32::from_bytes(proposal),
+            ));
+        }
     }
     let next = HolderTallyState { rows, nullifiers };
     (next != ledger.holder_tally && !next.is_empty()).then(|| next.to_record())
 }
 
-/// Restores holder tallies from the ledger after restart or catch-up.
+/// Restores both shielded and transparent holder tallies (including transparent weights,
+/// snapshot supply, and frozen context) from the ledger after restart or catch-up.
 pub fn install_persisted_holder_tally(rules: &mut RuleSchedule, ledger: &LedgerState) {
     let mut by_version: BTreeMap<u16, HolderTallyRow> = BTreeMap::new();
-    for &(version, yes, no, pool) in &ledger.holder_tally.rows {
-        by_version.insert(
-            version,
-            HolderTallyRow {
-                version,
-                yes_weight: yes,
-                no_weight: no,
-                pool_value_at_snapshot: pool,
-                nullifiers: Vec::new(),
-            },
-        );
+    let mut ctx_meta: BTreeMap<u16, (u16, EpochId)> = BTreeMap::new();
+    let mut ctx_proposals: BTreeMap<u16, [u8; 32]> = BTreeMap::new();
+
+    for &(raw_version, a, b, c) in &ledger.holder_tally.rows {
+        let tag = raw_version & HOLDER_TALLY_TAG_MASK;
+        let version = raw_version & !HOLDER_TALLY_TAG_MASK;
+        match tag {
+            0 => {
+                let entry = by_version
+                    .entry(version)
+                    .or_insert_with(|| HolderTallyRow::new_shielded(version, 0, 0, 0, Vec::new()));
+                entry.yes_weight = a;
+                entry.no_weight = b;
+                entry.pool_value_at_snapshot = c;
+            }
+            HOLDER_TALLY_TRANSPARENT_WEIGHTS_TAG => {
+                let entry = by_version
+                    .entry(version)
+                    .or_insert_with(|| HolderTallyRow::new_shielded(version, 0, 0, 0, Vec::new()));
+                entry.transparent_yes_weight = a;
+                entry.transparent_no_weight = b;
+                entry.snapshot_transparent_supply = (c > 0).then_some(c);
+            }
+            HOLDER_TALLY_TRANSPARENT_CONTEXT_TAG if c == 1 => {
+                if let (Ok(ctx_ver), Ok(snap_ep)) = (u16::try_from(a), u64::try_from(b)) {
+                    ctx_meta.insert(version, (ctx_ver, EpochId(snap_ep)));
+                }
+            }
+            _ => {}
+        }
     }
-    for &(version, nf) in &ledger.holder_tally.nullifiers {
-        if let Some(row) = by_version.get_mut(&version) {
-            row.nullifiers.push(*nf.as_bytes());
+    for &(raw_version, nf) in &ledger.holder_tally.nullifiers {
+        let tag = raw_version & HOLDER_TALLY_TAG_MASK;
+        let version = raw_version & !HOLDER_TALLY_TAG_MASK;
+        match tag {
+            0 => {
+                if let Some(row) = by_version.get_mut(&version) {
+                    row.nullifiers.push(*nf.as_bytes());
+                }
+            }
+            HOLDER_TALLY_TRANSPARENT_CONTEXT_TAG => {
+                ctx_proposals.insert(version, *nf.as_bytes());
+            }
+            _ => {}
+        }
+    }
+    for (version, (ctx_ver, snap_ep)) in ctx_meta {
+        if let (Some(&proposal), Some(row)) =
+            (ctx_proposals.get(&version), by_version.get_mut(&version))
+        {
+            row.transparent_context = Some((proposal, ctx_ver, snap_ep));
         }
     }
     let rows: Vec<_> = by_version.into_values().collect();
     rules.install_holder_tally(&rows);
 }
 
+/// Computes the deterministic post-seal [`StoredLaneFeeMarket`] for `sealing_epoch` using the
+/// active `sealing_rules`, `next_rules`, prior persisted `ledger.lane_fee_market`, and canonical
+/// sealed lane counts `(fast_pay_count, contract_op_count, pool_spend_count)` (`[C-24]`).
+///
+/// Every input is strictly consensus-derived (never local `finalized_txs.len()` or gossip pool
+/// sizes), ensuring identical `state_merkle_root()` across replay, restart, and snapshot catch-up.
+pub fn next_lane_fee_market_for_seal(
+    sealing_rules: &ProtocolRules,
+    next_rules: &ProtocolRules,
+    ledger: &LedgerState,
+    fast_pay_count: usize,
+    contract_op_count: usize,
+    pool_spend_count: usize,
+) -> StoredLaneFeeMarket {
+    let mut market = ledger.lane_fee_market.unwrap_or_else(|| {
+        StoredLaneFeeMarket::new_with_capacities(
+            sealing_rules.min_base_fee_bits,
+            sealing_rules.elastic_fee_rooms,
+            sealing_rules.fast_path_lane_capacity,
+            sealing_rules.seal_lane_capacity,
+            sealing_rules.shielded_lane_capacity,
+        )
+    });
+    market.reconfigure_for_rules(
+        sealing_rules.min_base_fee_bits,
+        sealing_rules.elastic_fee_rooms,
+        sealing_rules.fast_path_lane_capacity as usize,
+        sealing_rules.seal_lane_capacity as usize,
+        sealing_rules.shielded_lane_capacity as usize,
+    );
+    market.on_epoch_sealed(fast_pay_count, contract_op_count, pool_spend_count);
+    market.reconfigure_for_rules(
+        next_rules.min_base_fee_bits,
+        next_rules.elastic_fee_rooms,
+        next_rules.fast_path_lane_capacity as usize,
+        next_rules.seal_lane_capacity as usize,
+        next_rules.shielded_lane_capacity as usize,
+    );
+    market
+}
+
 /// Builds the exact deterministic settlement [`WalRecord`] batch for a verified epoch seal,
-/// checking the money rules (`check_settlement_mint`) and recording upgrade signals into `rules`.
+/// checking the money rules (`check_settlement_mint`) and recording verified upgrade signals into
+/// `rules`.
 ///
 /// Record order (consensus-frozen):
 /// 1. [`WalRecord::RecordEpochSettlement`]
@@ -308,9 +423,12 @@ pub fn install_persisted_holder_tally(rules: &mut RuleSchedule, ledger: &LedgerS
 /// 3. [`WalRecord::SetTrailingFeeEms`] (if `outcome.uses_supply_line_body_v2`)
 /// 4. [`WalRecord::SetWorkRate`] (if `records_work_rate && work_per_credit_micros_after > 0`)
 /// 5. [`WalRecord::SetForwardingPhi`] (if `edge_relay_rewards`)
-/// 6. [`reward_upserts`] (`WalRecord::UpsertAccount`, ascending reward-address order)
-/// 7. [`WalRecord::SetSignalTally`] (when a signalling window is active and changed)
-/// 8. [`WalRecord::SetHolderTally`] (when holder consent changed)
+/// 6. [`WalRecord::SetEpochDifficulty`] (persisting `verified.dag.min_difficulty_q8`, `[C-02]`)
+/// 7. [`WalRecord::SetLaneFeeMarket`] (deterministic stepped three-room fee market, `[C-24]`)
+/// 8. [`reward_upserts`] (`WalRecord::UpsertAccount`, ascending reward-address order)
+/// 9. [`WalRecord::SetSignalTally`] (when a signalling window is active and changed)
+/// 10. [`WalRecord::SetHolderTally`] (when holder consent changed)
+/// 11. [`WalRecord::SetDustSweptDripped`] (when pending swept dust dripped into the Endurance Pool, `P-C10`)
 #[allow(clippy::too_many_arguments)]
 pub fn build_seal_wal_records(
     rules: &mut RuleSchedule,
@@ -321,6 +439,31 @@ pub fn build_seal_wal_records(
     verified: &VerifiedSeal,
     outcome: &SealOutcome,
 ) -> Result<Vec<WalRecord>, SealApplyPlanError> {
+    build_seal_wal_records_with_lane_counts(
+        rules,
+        ledger,
+        sealing_epoch,
+        settled_fees,
+        sealed_shares,
+        verified,
+        outcome,
+        (0, 0, 0),
+    )
+}
+
+/// Like [`build_seal_wal_records`], passing explicit consensus-deterministic sealed lane counts
+/// `(fast_pay_count, contract_op_count, pool_spend_count)` to advance [`WalRecord::SetLaneFeeMarket`].
+#[allow(clippy::too_many_arguments)]
+pub fn build_seal_wal_records_with_lane_counts(
+    rules: &mut RuleSchedule,
+    ledger: &LedgerState,
+    sealing_epoch: EpochId,
+    settled_fees: Amount,
+    sealed_shares: &[(ComputeShare, PublicKey, PublicKey)],
+    verified: &VerifiedSeal,
+    outcome: &SealOutcome,
+    sealed_lane_counts: (usize, usize, usize),
+) -> Result<Vec<WalRecord>, SealApplyPlanError> {
     check_settlement_mint(
         rules.network(),
         issued_before_seal(ledger),
@@ -330,7 +473,8 @@ pub fn build_seal_wal_records(
     .map_err(SealApplyPlanError::MoneyRule)?;
 
     let r_sealing = *rules.rules_at(sealing_epoch);
-    let mut batch_records = Vec::with_capacity(1 + outcome.settlement.payouts.len());
+    let next_epoch = EpochId(sealing_epoch.0.saturating_add(1));
+    let mut batch_records = Vec::with_capacity(3 + outcome.settlement.payouts.len());
     let payouts_vec: Vec<(Address, Amount)> = outcome
         .settlement
         .payouts
@@ -375,18 +519,47 @@ pub fn build_seal_wal_records(
         });
     }
 
+    // [C-02]: Persist the canonical PoNC admission difficulty for this sealed epoch in WAL,
+    // snapshots, and `state_merkle_root()` so replay, restart, and snapshot-synced nodes step
+    // from the exact same `last_epoch_difficulty_q8`.
+    batch_records.push(WalRecord::SetEpochDifficulty {
+        difficulty_q8: verified.dag.min_difficulty_q8.max(1),
+    });
+
+    // Record verified upgrade signals BEFORE reading `rules.rules_at(next_epoch)` so any signal
+    // lock-in/activation that takes effect at `next_epoch` is reflected in `SetLaneFeeMarket`.
+    record_seal_signals_verified(rules, sealing_epoch, verified);
+    let r_next = *rules.rules_at(next_epoch);
+    let next_market = next_lane_fee_market_for_seal(
+        &r_sealing,
+        &r_next,
+        ledger,
+        sealed_lane_counts.0,
+        sealed_lane_counts.1,
+        sealed_lane_counts.2,
+    );
+    batch_records.push(WalRecord::SetLaneFeeMarket {
+        market: next_market,
+    });
+
     batch_records.extend(reward_upserts(
         ledger,
         &outcome.settlement.payouts,
         &verified.reward_pks,
     )?);
 
-    record_seal_signals(rules, sealing_epoch, sealed_shares);
     if let Some(record) = signal_tally_record(rules, ledger) {
         batch_records.push(record);
     }
     if let Some(record) = holder_tally_record(rules, ledger) {
         batch_records.push(record);
+    }
+    let newly_dripped = outcome
+        .dust_swept_dripped_after_bits
+        .min(ledger.dust_swept_bits)
+        .saturating_sub(ledger.dust_swept_dripped_bits);
+    if newly_dripped > 0 {
+        batch_records.push(ledger.dust_swept_dripped_record(newly_dripped));
     }
 
     Ok(batch_records)
@@ -940,7 +1113,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(records.len(), 6);
+        assert_eq!(records.len(), 8);
         assert!(matches!(
             records[0],
             WalRecord::RecordEpochSettlement { .. }
@@ -949,7 +1122,12 @@ mod tests {
         assert!(matches!(records[2], WalRecord::SetTrailingFeeEms { .. }));
         assert!(matches!(records[3], WalRecord::SetWorkRate { .. }));
         assert!(matches!(records[4], WalRecord::SetForwardingPhi { .. }));
-        assert!(matches!(records[5], WalRecord::UpsertAccount { .. }));
+        assert!(matches!(
+            records[5],
+            WalRecord::SetEpochDifficulty { difficulty_q8 } if difficulty_q8 == verified.dag.min_difficulty_q8
+        ));
+        assert!(matches!(records[6], WalRecord::SetLaneFeeMarket { .. }));
+        assert!(matches!(records[7], WalRecord::UpsertAccount { .. }));
     }
 
     #[test]
@@ -985,6 +1163,173 @@ mod tests {
                 trailing_fee_ems_bits: 12_345,
                 unreplenished_archived_bits: 9_500,
             }
+        );
+    }
+
+    #[test]
+    fn transparent_holder_consent_persists_losslessly_across_wal_replay_and_dust_drip_helper() {
+        use xcr_consensus::{HolderChoiceWire, TransparentHolderSignal};
+
+        let mut rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+        let proposal = [0xab; 32];
+        let voter1 = Address::from_bytes([0x11; 32]);
+        let voter2 = Address::from_bytes([0x22; 32]);
+        let supply_snap = 10_000_000u128;
+
+        // Record both shielded and transparent holder signals on version 2.
+        assert!(rules.record_holder_signal(2, [0x01; 32], 50_000, true, 1_000_000, 1_000_000));
+        let t_no = TransparentHolderSignal {
+            voter: voter1,
+            proposal,
+            version: 2,
+            choice: HolderChoiceWire::No,
+            snapshot_balance: Amount::from_bits(1_500_000),
+            snapshot_epoch: EpochId(400),
+            signature: vec![0xaa],
+        };
+        let t_yes = TransparentHolderSignal {
+            voter: voter2,
+            proposal,
+            version: 2,
+            choice: HolderChoiceWire::Yes,
+            snapshot_balance: Amount::from_bits(200_000),
+            snapshot_epoch: EpochId(400),
+            signature: vec![0xbb],
+        };
+        assert!(rules.record_transparent_holder_signal(&t_no, supply_snap));
+        assert!(rules.record_transparent_holder_signal(&t_yes, supply_snap));
+        let before = rules.holder_tally_snapshot();
+
+        // Emit WAL record, apply to LedgerState, and restore into a brand-new RuleSchedule!
+        let mut ledger = LedgerState::new();
+        let rec = holder_tally_record(&rules, &ledger).expect("transparent holder tally record");
+        ledger.apply_in_memory(rec, true);
+
+        let mut restored = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+        install_persisted_holder_tally(&mut restored, &ledger);
+        assert_eq!(restored.holder_tally_snapshot(), before);
+        assert_eq!(holder_tally_record(&restored, &ledger), None);
+        // Replay duplicate voter MUST still be rejected after restart!
+        assert!(!restored.record_transparent_holder_signal(&t_no, supply_snap));
+
+        // Verify `supply_before_seal` and `supply_before_seal_with_dust_dripped` stay in sync
+        // with `ledger.dust_swept_dripped_bits` without double-dripping (`P-C10`).
+        ledger.dust_swept_bits = 5_000;
+        assert_eq!(supply_before_seal(&ledger).pending_dust_swept_bits(), 5_000);
+        let s1 = supply_before_seal_with_dust_dripped(&ledger, 0);
+        assert_eq!(s1.pending_dust_swept_bits(), 5_000);
+        ledger.apply_in_memory(ledger.dust_swept_dripped_record(5_000), true);
+        assert_eq!(ledger.dust_swept_dripped_bits, 5_000);
+        assert_eq!(supply_before_seal(&ledger).pending_dust_swept_bits(), 0);
+        let s2 = supply_before_seal_with_dust_dripped(&ledger, 5_000);
+        assert_eq!(s2.pending_dust_swept_bits(), 0);
+        ledger.dust_swept_bits = 8_250;
+        assert_eq!(supply_before_seal(&ledger).pending_dust_swept_bits(), 3_250);
+        let s3 = supply_before_seal_with_dust_dripped(&ledger, 5_000);
+        assert_eq!(s3.pending_dust_swept_bits(), 3_250);
+    }
+
+    #[test]
+    fn build_seal_wal_records_emits_set_dust_swept_dripped_once_and_zero_thereafter() {
+        let mut rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+        let epoch0 = EpochId(0);
+        let seed0 = derive_epoch_seed(NetworkProfile::LocalDevnet, epoch0, &Hash32::ZERO);
+        let r0 = rules.rules_at(epoch0);
+        let miner = Keypair::from_seed(SignatureScheme::Ed25519, [0x73; 32]);
+        let share0 = ComputeShare::mine_cpu_share(
+            epoch0,
+            &seed0,
+            miner.address(),
+            None,
+            Vec::new(),
+            0,
+            r0.min_cpu_zero_bits,
+            &r0.ponc_vm,
+        );
+        let sealed_shares0 = vec![(share0, miner.public_key(), miner.public_key())];
+        let verified0 = verify_seal_shares(&rules, epoch0, &seed0, &[], &sealed_shares0).unwrap();
+
+        let mut ledger = LedgerState::new();
+        ledger.dust_swept_bits = 123_456;
+        assert_eq!(ledger.pending_dust_swept_bits(), 123_456);
+
+        // Epoch 0: pending dust drips into `endurance_after` and emits `SetDustSweptDripped`.
+        let supply0 = supply_before_seal(&ledger);
+        assert_eq!(supply0.pending_dust_swept_bits(), 123_456);
+        let outcome0 = seal_outcome(
+            &rules,
+            epoch0,
+            &seed0,
+            Amount::ZERO,
+            supply0,
+            &verified0,
+            SecurityEndurancePool::default(),
+        );
+        assert_eq!(outcome0.dust_swept_dripped_after_bits, 123_456);
+        assert!(outcome0.endurance_after.balance.bits() >= 123_456);
+
+        let records0 = build_seal_wal_records(
+            &mut rules,
+            &ledger,
+            epoch0,
+            Amount::ZERO,
+            &sealed_shares0,
+            &verified0,
+            &outcome0,
+        )
+        .expect("epoch 0 seal records");
+        assert!(records0.contains(&WalRecord::SetDustSweptDripped {
+            dust_swept_dripped_bits: 123_456,
+        }));
+        for rec in records0 {
+            ledger.apply_in_memory(rec, true);
+        }
+        assert_eq!(ledger.dust_swept_dripped_bits, 123_456);
+        assert_eq!(ledger.pending_dust_swept_bits(), 0);
+
+        // Epoch 1: zero pending dust -> zero extra drip and NO `SetDustSweptDripped` emitted.
+        let epoch1 = EpochId(1);
+        let seed1 = outcome0.next_epoch_seed;
+        let r1 = rules.rules_at(epoch1);
+        let share1 = ComputeShare::mine_cpu_share(
+            epoch1,
+            &seed1,
+            miner.address(),
+            None,
+            Vec::new(),
+            0,
+            r1.min_cpu_zero_bits,
+            &r1.ponc_vm,
+        );
+        let sealed_shares1 = vec![(share1, miner.public_key(), miner.public_key())];
+        let verified1 =
+            verify_seal_shares(&rules, epoch1, &seed1, &sealed_shares0, &sealed_shares1).unwrap();
+        let supply1 = supply_before_seal(&ledger);
+        assert_eq!(supply1.pending_dust_swept_bits(), 0);
+        let outcome1 = seal_outcome(
+            &rules,
+            epoch1,
+            &seed1,
+            Amount::ZERO,
+            supply1,
+            &verified1,
+            outcome0.endurance_after,
+        );
+        assert_eq!(outcome1.dust_swept_dripped_after_bits, 123_456);
+        let records1 = build_seal_wal_records(
+            &mut rules,
+            &ledger,
+            epoch1,
+            Amount::ZERO,
+            &sealed_shares1,
+            &verified1,
+            &outcome1,
+        )
+        .expect("epoch 1 seal records");
+        assert!(
+            !records1
+                .iter()
+                .any(|r| matches!(r, WalRecord::SetDustSweptDripped { .. }))
         );
     }
 }

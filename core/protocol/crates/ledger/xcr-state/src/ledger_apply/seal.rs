@@ -39,7 +39,7 @@ use xcr_primitives::{Address, Amount, EpochId, Hash32};
 
 use crate::ledger_state::LedgerState;
 use crate::release_handover::HandoverSummary;
-use crate::state_leaves::{account_leaf_hash, miner_balance_leaf_hash};
+use crate::state_leaves::{account_leaf_hash, fast_nullifier_key, miner_balance_leaf_hash};
 
 impl LedgerState {
     pub(super) fn apply_open_seal(&mut self, epoch: EpochId, time_unix: u64) {
@@ -104,8 +104,10 @@ impl LedgerState {
             sp.state.current_day = day_index;
             sp.state.touch(epoch);
             let new_touched = sp.state.last_touched_epoch;
-            self.accounts_total_bits =
-                self.accounts_total_bits - old_bal.bits() + new_balance.bits();
+            self.accounts_total_bits = self
+                .accounts_total_bits
+                .saturating_sub(old_bal.bits())
+                .saturating_add(new_balance.bits());
             if update_acc {
                 let new_h = account_leaf_hash(&sender, &sp.public_key, &sp.state);
                 self.state_tree.replace(Some(&old_h), Some(new_h));
@@ -123,7 +125,17 @@ impl LedgerState {
             unreachable!("burn preconditions were verified before mutation");
         }
         if let Some(n) = nullifier {
-            self.insert_nullifier_mem(n, update_acc);
+            // Real fast-path payments (`sender != Address::ZERO`) namespace their
+            // `innocence_nullifier` under `"XCR.STATE.FAST_NULLIFIER.V1"` (`08 CRIT-02`) so a
+            // fast-path nullifier can never collide with vault, WOTS+, FORS, stealth, pool, or
+            // contract nullifiers in `spent_nullifiers`. Synthetic compaction records emitted
+            // with `sender == Address::ZERO` carry already-namespaced keys verbatim.
+            let stored_nf = if sender != Address::from_bytes([0u8; 32]) {
+                fast_nullifier_key(&n)
+            } else {
+                n
+            };
+            self.insert_nullifier_mem(stored_nf, update_acc);
         }
         if sender != Address::from_bytes([0u8; 32]) {
             // The epoch the payment was certified in, never the epoch this node has
@@ -134,8 +146,64 @@ impl LedgerState {
         true
     }
 
+    /// Returns `true` iff supply-tracked burn enforcement applies to direct `apply_in_memory`
+    /// mutations (always `true` once any supply floor is active, any epoch has settled, or any
+    /// supply/burn counter is non-zero).
+    #[inline]
+    pub(crate) fn burn_supply_enforced(&self, epoch: EpochId) -> bool {
+        self.supply_floor_in_force(epoch)
+            || self.settled_any
+            || !self.circulating_supply.is_zero()
+            || !self.total_burned.is_zero()
+    }
+
+    /// Returns `true` iff `record`'s immediate burn can be applied atomically to this ledger.
+    pub(crate) fn can_apply_record_burn(&self, record: &crate::WalRecord) -> bool {
+        let burn = record.immediate_burn_amount();
+        if burn.is_zero() {
+            return true;
+        }
+        match record {
+            crate::WalRecord::RecordFastFinality { epoch, .. } => self.can_burn(*epoch, burn),
+            _ => {
+                let active_epoch = self.seal_clock.map_or(self.latest_epoch, |c| c.epoch);
+                !self.burn_supply_enforced(active_epoch) || self.can_burn(active_epoch, burn)
+            }
+        }
+    }
+
+    /// Refuses any burn-bearing `WalRecord` whose immediate burn violates `legacy_supply_floor_bps`
+    /// or would underflow `circulating_supply` / overflow `total_burned` (`06 HIGH-05`).
+    ///
+    /// Called by [`crate::WalEngine::validate_and_append_batch`] and WAL replay before any state
+    /// mutation or frame write occurs.
+    pub fn refuse_unburnable_record(
+        &self,
+        record: &crate::WalRecord,
+    ) -> Result<(), EpochSettlementRefused> {
+        let burn = record.immediate_burn_amount();
+        if burn.is_zero() {
+            return Ok(());
+        }
+        let epoch = match record {
+            crate::WalRecord::RecordFastFinality { epoch, .. } => *epoch,
+            _ => self.seal_clock.map_or(self.latest_epoch, |c| c.epoch),
+        };
+        if self.supply_floor_in_force(epoch) {
+            self.guard_epoch_settlement(epoch, Amount::ZERO, burn)?;
+        }
+        if self.circulating_supply.checked_sub(burn).is_none()
+            || self.total_burned.checked_add(burn).is_none()
+        {
+            return Err(EpochSettlementRefused(
+                "record burn would underflow circulating supply or overflow total_burned",
+            ));
+        }
+        Ok(())
+    }
+
     /// Returns `true` iff [`Self::apply_burn`] would succeed without modifying state.
-    pub(crate) fn can_burn(&self, epoch: EpochId, fee_burned: Amount) -> bool {
+    pub fn can_burn(&self, epoch: EpochId, fee_burned: Amount) -> bool {
         if fee_burned.is_zero() {
             return true;
         }
@@ -241,8 +309,10 @@ impl LedgerState {
                     .insert(addr, new_amt)
                     .unwrap_or(Amount::ZERO)
             };
-            self.miner_balances_total_bits =
-                self.miner_balances_total_bits - old_amt.bits() + new_amt.bits();
+            self.miner_balances_total_bits = self
+                .miner_balances_total_bits
+                .saturating_sub(old_amt.bits())
+                .saturating_add(new_amt.bits());
             if update_acc && new_amt != old_amt {
                 let old_h = (!old_amt.is_zero()).then(|| miner_balance_leaf_hash(&addr, old_amt));
                 let new_h = (!new_amt.is_zero()).then(|| miner_balance_leaf_hash(&addr, new_amt));
@@ -336,6 +406,38 @@ impl LedgerState {
         }
         self.forwarding_phi_bytes = next;
         self.mark_state_dirty();
+    }
+
+    pub(super) fn apply_set_epoch_difficulty(&mut self, difficulty_q8: u32, update_acc: bool) {
+        if update_acc && self.last_epoch_difficulty_q8 != difficulty_q8 {
+            let old_h = self.epoch_difficulty_leaf();
+            let new_h = Self::epoch_difficulty_leaf_of(difficulty_q8);
+            self.state_tree.replace(old_h.as_ref(), new_h);
+        }
+        self.last_epoch_difficulty_q8 = difficulty_q8;
+        self.mark_state_dirty();
+    }
+
+    pub(super) fn apply_set_lane_fee_market(
+        &mut self,
+        market: crate::StoredLaneFeeMarket,
+        update_acc: bool,
+    ) {
+        let next = Some(market);
+        if update_acc && self.lane_fee_market != next {
+            let old_h = self.lane_fee_market_leaf();
+            let new_h = Some(market.leaf_hash());
+            self.state_tree.replace(old_h.as_ref(), new_h);
+        }
+        self.lane_fee_market = next;
+        self.mark_state_dirty();
+    }
+
+    pub(super) fn apply_restore_finalized_tx_order(&mut self, entries: Vec<(EpochId, Hash32)>) {
+        for (epoch, tx_id) in entries {
+            self.finalized_txs.insert(tx_id);
+            self.finalized_tx_order.insert((epoch, tx_id));
+        }
     }
 }
 
@@ -574,5 +676,83 @@ mod supply_floor_tests {
         );
         assert_eq!(ledger.circulating_supply, Amount::from_bits(60));
         assert_eq!(ledger.total_burned, Amount::from_bits(40));
+    }
+
+    #[test]
+    fn fast_path_nullifiers_are_domain_namespaced_and_rollback_cleanly_crit_02() {
+        use xcr_primitives::{Address, Hash32};
+
+        let mut ledger = LedgerState::new();
+        let sender = Address::from_bytes([0x31; 32]);
+        let shared_nf = Hash32([0xAB; 32]);
+        let namespaced_nf = crate::fast_nullifier_key(&shared_nf);
+        assert_ne!(namespaced_nf, shared_nf);
+
+        let fast_rec = WalRecord::RecordFastFinality {
+            tx_id: Hash32([0x41; 32]),
+            sender,
+            new_nonce: 1,
+            new_balance: Amount::ZERO,
+            new_daily_spent: Amount::ZERO,
+            day_index: 1,
+            recipient_stealth: Address::from_bytes([0x32; 32]),
+            stealth_amount: Amount::ZERO,
+            fee_burned: Amount::ZERO,
+            fee_worker: Amount::ZERO,
+            nullifier: Some(shared_nf),
+            epoch: EpochId(5),
+        };
+
+        // Undo rollback MUST remove the domain-namespaced fast nullifier bit-for-bit.
+        let root_before = ledger.state_merkle_root();
+        let mut undo = crate::LedgerUndoLog::begin(&ledger);
+        undo.apply_in_memory(&mut ledger, fast_rec.clone(), true);
+        assert!(ledger.spent_nullifiers.contains(&namespaced_nf));
+        assert!(!ledger.spent_nullifiers.contains(&shared_nf));
+        assert_ne!(ledger.state_merkle_root(), root_before);
+        undo.rollback(&mut ledger);
+        assert!(!ledger.spent_nullifiers.contains(&namespaced_nf));
+        assert_eq!(ledger.state_merkle_root(), root_before);
+
+        // Apply for real and verify zero collision with a raw/contract/pool nullifier sharing
+        // the same 32-byte digest!
+        ledger.apply_in_memory(fast_rec, true);
+        assert!(ledger.spent_nullifiers.contains(&namespaced_nf));
+        assert!(!ledger.spent_nullifiers.contains(&shared_nf));
+
+        ledger.insert_nullifier_mem(shared_nf, true);
+        assert!(ledger.spent_nullifiers.contains(&namespaced_nf));
+        assert!(ledger.spent_nullifiers.contains(&shared_nf));
+
+        // Synthetic compaction record (`sender == Address::ZERO`) preserves an already-namespaced
+        // key verbatim (never double-hashing!).
+        let synthetic_key = Hash32([0xCD; 32]);
+        ledger.apply_in_memory(
+            WalRecord::RecordFastFinality {
+                tx_id: Hash32([0x42; 32]),
+                sender: Address::from_bytes([0u8; 32]),
+                new_nonce: 0,
+                new_balance: Amount::ZERO,
+                new_daily_spent: Amount::ZERO,
+                day_index: 0,
+                recipient_stealth: Address::from_bytes([0u8; 32]),
+                stealth_amount: Amount::ZERO,
+                fee_burned: Amount::ZERO,
+                fee_worker: Amount::ZERO,
+                nullifier: Some(synthetic_key),
+                epoch: EpochId(5),
+            },
+            true,
+        );
+        assert!(ledger.spent_nullifiers.contains(&synthetic_key));
+        assert!(
+            !ledger
+                .spent_nullifiers
+                .contains(&crate::fast_nullifier_key(&synthetic_key))
+        );
+
+        let expected = ledger.state_merkle_root();
+        ledger.recompute_state_tree();
+        assert_eq!(ledger.state_merkle_root(), expected);
     }
 }

@@ -288,6 +288,23 @@ pub(crate) fn refund_to_sender(
     {
         return reject(state, send_id, err);
     }
+    let mut bond_release = None;
+    if let Some((bond_owner, bond_bits)) = state.locked_state_bond_with_owner(&send_id) {
+        if let Err(err) = credit_account_or_archived(
+            state,
+            &mut accounts,
+            &mut stubs,
+            &bond_owner,
+            Amount::from_bits(bond_bits),
+        ) {
+            return reject(state, send_id, err);
+        }
+        bond_release = Some(WalRecord::SetStateBondLockWithOwner {
+            object_id: send_id,
+            owner: bond_owner,
+            locked_bond_bits: 0,
+        });
+    }
     let mut records = vec![WalRecord::UpsertCancellableSend {
         tx_id: cancel_id,
         send: StoredCancellableSend {
@@ -297,6 +314,9 @@ pub(crate) fn refund_to_sender(
         account_updates: accounts.into_iter().collect(),
         fee_burned: Amount::ZERO,
     }];
+    if let Some(rel) = bond_release {
+        records.push(rel);
+    }
     if let Some(id) = also_spent {
         records.push(WalRecord::RecordSpentNullifiers {
             nullifiers: vec![id],
@@ -327,16 +347,43 @@ pub fn settle_due(state: &LedgerState, settle_grace_secs: u64, now_unix: u64) ->
             continue;
         };
         let recipient = send.recipient;
-        let prev_bal = written.get(&recipient).copied();
+        let prev_recip_bal = written.get(&recipient).copied();
         if credit_account_or_archived(state, &mut written, &mut stubs, &recipient, send.amount)
             .is_err()
         {
             continue;
         }
-        let account_updates = match written.get(&recipient).copied() {
-            Some(credited) if Some(credited) != prev_bal => vec![(recipient, credited)],
-            _ => Vec::new(),
-        };
+        let mut account_updates = Vec::new();
+        let mut bond_release = None;
+        if let Some((bond_owner, bond_bits)) = state.locked_state_bond_with_owner(&send_id) {
+            let prev_owner_bal = written.get(&bond_owner).copied();
+            if credit_account_or_archived(
+                state,
+                &mut written,
+                &mut stubs,
+                &bond_owner,
+                Amount::from_bits(bond_bits),
+            )
+            .is_ok()
+            {
+                bond_release = Some(WalRecord::SetStateBondLockWithOwner {
+                    object_id: send_id,
+                    owner: bond_owner,
+                    locked_bond_bits: 0,
+                });
+                if bond_owner != recipient
+                    && let Some(credited) = written.get(&bond_owner).copied()
+                    && Some(credited) != prev_owner_bal
+                {
+                    account_updates.push((bond_owner, credited));
+                }
+            }
+        }
+        if let Some(credited) = written.get(&recipient).copied()
+            && Some(credited) != prev_recip_bal
+        {
+            account_updates.push((recipient, credited));
+        }
         records.push(WalRecord::UpsertCancellableSend {
             tx_id: cancellable_send_settle_id(&send_id),
             send: StoredCancellableSend {
@@ -346,6 +393,9 @@ pub fn settle_due(state: &LedgerState, settle_grace_secs: u64, now_unix: u64) ->
             account_updates,
             fee_burned: Amount::ZERO,
         });
+        if let Some(rel) = bond_release {
+            records.push(rel);
+        }
     }
     records.extend(archive_stub_record(stubs));
     records

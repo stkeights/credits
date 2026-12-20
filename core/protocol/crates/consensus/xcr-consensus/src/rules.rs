@@ -74,6 +74,79 @@ pub const fn is_core_module(module_id: u16) -> bool {
     module_id < 16
 }
 
+/// Strictly enumerated non-core peripheral modules permitted as targets of pre-sunset
+/// [`Activation::PauseModule`]. Every other `ProtocolRules` field (base fees, emission, supply
+/// line, quorum/committee bounds, PoNC VM/difficulty, seal-clock, signature rules, cancel/legacy
+/// windows, lane capacities, state commitment width) is unconditionally immutable under
+/// `PauseModule` (`HIGH-03`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u16)]
+pub enum PausableModule {
+    ShieldedPoolDeposits = 16,
+    EdgeRelayRewards = 17,
+    RecursiveZkFold = 18,
+    FastPoolSpends = 19,
+    KeyRotation = 20,
+}
+
+impl PausableModule {
+    #[inline]
+    pub const fn from_module_id(module_id: u16) -> Option<Self> {
+        match module_id {
+            16 => Some(Self::ShieldedPoolDeposits),
+            17 => Some(Self::EdgeRelayRewards),
+            18 => Some(Self::RecursiveZkFold),
+            19 => Some(Self::FastPoolSpends),
+            20 => Some(Self::KeyRotation),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn module_id(self) -> u16 {
+        self as u16
+    }
+
+    /// Applies a strict `enabled -> paused` (`true -> false`) transition for `self` on `rules`.
+    /// Returns `None` if the module is already paused/off so `PauseModule` can NEVER be abused
+    /// to re-enable a module or act as a no-op smuggling entry (`HIGH-03`).
+    pub const fn apply_pause(self, mut rules: ProtocolRules) -> Option<ProtocolRules> {
+        match self {
+            Self::ShieldedPoolDeposits => {
+                if !rules.shielded_pool_deposits {
+                    return None;
+                }
+                rules.shielded_pool_deposits = false;
+            }
+            Self::EdgeRelayRewards => {
+                if !rules.edge_relay_rewards {
+                    return None;
+                }
+                rules.edge_relay_rewards = false;
+            }
+            Self::RecursiveZkFold => {
+                if !rules.recursive_zk_fold_enabled {
+                    return None;
+                }
+                rules.recursive_zk_fold_enabled = false;
+            }
+            Self::FastPoolSpends => {
+                if !rules.fast_pool_spends {
+                    return None;
+                }
+                rules.fast_pool_spends = false;
+            }
+            Self::KeyRotation => {
+                if !rules.key_rotation.enabled {
+                    return None;
+                }
+                rules.key_rotation = KeyRotationRules::OFF;
+            }
+        }
+        Some(rules)
+    }
+}
+
 /// Signal bits at or above this one are not deployment bits: the top byte of a share's
 /// `signal_bits` carries the highest protocol version its miner's release knows
 /// ([`RuleSchedule::share_signal_bits_at`]). Deployments use bits `0..24`.
@@ -141,10 +214,9 @@ pub struct ProtocolRules {
     /// Always `false` on Mainnet so no public constant can ever co-sign an escrow.
     pub demo_fiat_mediator_enabled: bool,
     /// Whether `WorkProof::RecursiveZkState` shares are accepted into the Epoch Share-DAG.
-    /// `false` at genesis on Mainnet, TestnetBeta, and LocalDevnet (`[E-01]`): stays disabled
-    /// until a real verified STARK state-transition proof bound to `(prev_state_root,
-    /// new_state_root, verified_tx_count, epoch_seed)` is activated, and even when enabled is
-    /// capped strictly at `max_zk_work_share_bps: 3_000` (30%).
+    /// `true` at genesis on Mainnet (`MAINNET_TABLE`), verified cryptographically by
+    /// `CanonicalZkFoldVerifier` (`C-01`) and capped strictly at `max_zk_work_share_bps: 3_000`
+    /// (30%). Opt-in on TestnetBeta and LocalDevnet.
     pub recursive_zk_fold_enabled: bool,
     /// Whether autonomous per-epoch `Q8.8` Share-DAG difficulty scaling & Dead-Man silence decay
     /// (`xcr_ponc::DynamicDifficultyController`) are active (`docs/LONG_TERM_SUSTAINABILITY.md` §3).
@@ -648,7 +720,7 @@ static MAINNET_TABLE: &[RuleEntry] = &[RuleEntry {
         polls_enabled: false,
         legacy_window: LegacyWindowRules::MAINNET_GENERATIONAL,
         demo_fiat_mediator_enabled: false,
-        recursive_zk_fold_enabled: false,
+        recursive_zk_fold_enabled: true,
         dynamic_ponc_difficulty: true,
         max_zk_work_share_bps: 3_000,
         handle_expiry: HandleExpiryRules::FIVE_YEARS,
@@ -743,6 +815,10 @@ pub struct RuleSchedule {
     holder_tallies: alloc::collections::BTreeMap<u16, (crate::holder_consent::HolderTally, u128)>,
     /// Highest epoch already tallied into `tallies`, preventing double-counting on duplicate seals.
     last_tallied_epoch: Option<EpochId>,
+    /// Precomputed deterministic step-function timeline `(activates_at, effective_rules)` derived
+    /// strictly from `(entries, tallies)` so [`Self::rules_at`] and [`Self::effective_rules_at`]
+    /// are guaranteed 100% identical at every `EpochId` (`A2-HIGH-05`).
+    effective_timeline: Vec<(EpochId, ProtocolRules)>,
 }
 
 /// One signalled deployment's tally, as the ledger stores it (`docs/UPGRADES.md` §3, §9).
@@ -763,15 +839,90 @@ impl RuleSchedule {
             NetworkProfile::TestnetBeta => TESTNET_TABLE,
             NetworkProfile::LocalDevnet => DEVNET_TABLE,
         };
-        let schedule = Self {
+        let mut schedule = Self {
             network,
             entries: table.to_vec(),
             tallies: alloc::collections::BTreeMap::new(),
             holder_tallies: alloc::collections::BTreeMap::new(),
             last_tallied_epoch: None,
+            effective_timeline: Vec::new(),
         };
+        schedule.rebuild_effective_timeline();
         debug_assert!(schedule.check().is_ok(), "{:?}", schedule.check());
         schedule
+    }
+
+    /// Recomputes `self.effective_timeline` deterministically from `(self.entries, self.tallies)`
+    /// so [`Self::rules_at`] and [`Self::effective_rules_at`] always return bit-identical rules
+    /// even when `PauseModule` entries follow locked-in `Signalled` upgrades (`A2-HIGH-05`).
+    fn rebuild_effective_timeline(&mut self) {
+        let mut boundaries: Vec<EpochId> = Vec::with_capacity(self.entries.len() + 1);
+        boundaries.push(EpochId(0));
+        for entry in &self.entries[1..] {
+            match entry.activation {
+                Activation::Fixed { epoch: at, .. } => boundaries.push(at),
+                Activation::PauseModule { epoch: at, .. } if at.0 <= BOOTSTRAP_SUNSET_EPOCHS => {
+                    boundaries.push(at);
+                }
+                Activation::Signalled { .. } => {
+                    if let Some((_, _, Some(at), _)) = self.tallies.get(&entry.rules.version) {
+                        boundaries.push(*at);
+                    }
+                }
+                _ => {}
+            }
+        }
+        boundaries.sort_unstable();
+        boundaries.dedup();
+        self.effective_timeline = boundaries
+            .into_iter()
+            .map(|ep| (ep, self.compute_effective_rules_at(ep)))
+            .collect();
+    }
+
+    fn compute_effective_rules_at(&self, epoch: EpochId) -> ProtocolRules {
+        let mut current = self.entries[0].rules;
+        let mut unconditional_base = self.entries[0].rules;
+        for entry in &self.entries[1..] {
+            match entry.activation {
+                Activation::Fixed { epoch: at, .. } => {
+                    unconditional_base = entry.rules;
+                    if epoch >= at {
+                        current = entry.rules;
+                    }
+                }
+                Activation::PauseModule {
+                    epoch: at,
+                    module_id,
+                    ..
+                } => {
+                    if at.0 <= BOOTSTRAP_SUNSET_EPOCHS
+                        && let Some(module) = PausableModule::from_module_id(module_id)
+                        && let Some(mut expected) = module.apply_pause(unconditional_base)
+                    {
+                        expected.version = entry.rules.version;
+                        if entry.rules == expected {
+                            unconditional_base = entry.rules;
+                            if epoch >= at
+                                && let Some(mut paused) = module.apply_pause(current)
+                            {
+                                paused.version = entry.rules.version;
+                                current = paused;
+                            }
+                        }
+                    }
+                }
+                Activation::Signalled { .. } => {
+                    if let Some((_, _, Some(at), _)) = self.tallies.get(&entry.rules.version)
+                        && epoch >= *at
+                    {
+                        current = entry.rules;
+                    }
+                }
+                Activation::Genesis => {}
+            }
+        }
+        current
     }
 
     pub fn network(&self) -> NetworkProfile {
@@ -818,6 +969,7 @@ impl RuleSchedule {
             rules,
         });
         self.check()?;
+        self.rebuild_effective_timeline();
         Ok(self)
     }
 
@@ -852,6 +1004,7 @@ impl RuleSchedule {
             rules,
         });
         self.check()?;
+        self.rebuild_effective_timeline();
         Ok(self)
     }
 
@@ -928,6 +1081,7 @@ impl RuleSchedule {
                 ),
             );
         }
+        self.rebuild_effective_timeline();
     }
 
     /// Holder-consent tallies as the ledger stores them after seals (`docs/UPGRADES.md` §12).
@@ -1010,6 +1164,27 @@ impl RuleSchedule {
             signal.pool_value_at_snapshot,
             authoritative_pool_value,
         )
+    }
+
+    /// Records a verified transparent snapshot-weighted holder signal for deployment `version`
+    /// against the authoritative `authoritative_supply_at_snapshot` from `LedgerState`.
+    pub fn record_transparent_holder_signal(
+        &mut self,
+        signal: &crate::holder_consent::TransparentHolderSignal,
+        authoritative_supply_at_snapshot: u128,
+    ) -> bool {
+        let had_entry = self.holder_tallies.contains_key(&signal.version);
+        let entry = self
+            .holder_tallies
+            .entry(signal.version)
+            .or_insert_with(|| (crate::holder_consent::HolderTally::default(), 0));
+        let ok = entry
+            .0
+            .count_transparent_signal(signal, authoritative_supply_at_snapshot);
+        if !ok && !had_entry {
+            self.holder_tallies.remove(&signal.version);
+        }
+        ok
     }
 
     /// Tallies verified Share-DAG `(weight, signal_bits)` pairs from sealed `epoch` (`Phase B` of
@@ -1137,6 +1312,7 @@ impl RuleSchedule {
                 }
             }
         }
+        self.rebuild_effective_timeline();
     }
 
     /// Reports the status of every [`Activation::Signalled`] deployment in this schedule.
@@ -1196,28 +1372,24 @@ impl RuleSchedule {
         out
     }
 
-    /// The rules in force at `epoch`: the latest entry whose fixed or locked-in signalled
-    /// activation has happened by then.
+    /// The rules in force at `epoch`: the composed effective [`ProtocolRules`] accounting for
+    /// `Genesis`, `Fixed`, locked-in `Signalled`, and valid pre-sunset `PauseModule` entries.
+    ///
+    /// Guaranteed 100% aligned with [`Self::effective_rules_at`] at every `epoch` (`A2-HIGH-05`),
+    /// never leaking fields from failed or pending `Signalled` entries (`HIGH-03`) and never
+    /// letting a locked-in `Signalled` entry silently bypass a subsequent `PauseModule`.
     pub fn rules_at(&self, epoch: EpochId) -> &ProtocolRules {
-        let mut current = &self.entries[0].rules;
-        for entry in &self.entries[1..] {
-            match entry.activation {
-                Activation::Fixed { epoch: at, .. } | Activation::PauseModule { epoch: at, .. }
-                    if epoch >= at =>
-                {
-                    current = &entry.rules
-                }
-                Activation::Signalled { .. } => {
-                    if let Some((_, _, Some(at), _)) = self.tallies.get(&entry.rules.version)
-                        && epoch >= *at
-                    {
-                        current = &entry.rules;
-                    }
-                }
-                _ => {}
-            }
-        }
-        current
+        let idx = self
+            .effective_timeline
+            .partition_point(|&(at, _)| at <= epoch)
+            .saturating_sub(1);
+        &self.effective_timeline[idx].1
+    }
+
+    /// Computes the exact effective owned [`ProtocolRules`] in force at `epoch`, guaranteed
+    /// bit-identical to `*self.rules_at(epoch)` (`A2-HIGH-05`).
+    pub fn effective_rules_at(&self, epoch: EpochId) -> ProtocolRules {
+        *self.rules_at(epoch)
     }
 
     /// Fixed or locked-in signalled activations still ahead of `epoch`, as `(version, activation epoch)`.
@@ -1343,6 +1515,7 @@ impl RuleSchedule {
             return Err("handle expiry needs a grace period");
         }
         let mut prev_fixed: Option<EpochId> = None;
+        let mut last_unconditional_idx: usize = 0;
         let mut signal_windows: Vec<(u8, u64, u64)> = Vec::new();
         for (i, entry) in self.entries.iter().enumerate().skip(1) {
             if entry.rules.version as usize != i + 1 {
@@ -1360,6 +1533,7 @@ impl RuleSchedule {
                         return Err("fixed activation epochs must strictly increase");
                     }
                     prev_fixed = Some(epoch);
+                    last_unconditional_idx = i;
                 }
                 Activation::PauseModule {
                     epoch, module_id, ..
@@ -1374,20 +1548,29 @@ impl RuleSchedule {
                             "PauseModule cannot target core transfer/emission/quorum modules",
                         );
                     }
-                    let prev_rules = &self.entries[i - 1].rules;
-                    if entry.rules.min_base_fee_bits != prev_rules.min_base_fee_bits
-                        || entry.rules.max_committee_members != prev_rules.max_committee_members
-                        || entry.rules.max_zk_work_share_bps != prev_rules.max_zk_work_share_bps
-                        || entry.rules.supply_line != prev_rules.supply_line
-                    {
+                    let Some(module) = PausableModule::from_module_id(module_id) else {
+                        return Err("PauseModule must name a known pausable peripheral module");
+                    };
+                    // Compare strictly against the latest unconditional baseline (`Genesis`,
+                    // `Fixed`, or prior `PauseModule`), NEVER against an intervening `Signalled`
+                    // entry that might fail or still be pending (`HIGH-03`).
+                    let base_rules = self.entries[last_unconditional_idx].rules;
+                    let Some(mut expected) = module.apply_pause(base_rules) else {
                         return Err(
-                            "PauseModule may only disable a peripheral module and cannot alter core parameters",
+                            "PauseModule may only transition an enabled peripheral module from enabled to disabled",
+                        );
+                    };
+                    expected.version = entry.rules.version;
+                    if entry.rules != expected {
+                        return Err(
+                            "PauseModule may only disable the exact named peripheral module and cannot alter any other field",
                         );
                     }
                     if prev_fixed.is_some_and(|p| epoch <= p) {
                         return Err("fixed/pause activation epochs must strictly increase");
                     }
                     prev_fixed = Some(epoch);
+                    last_unconditional_idx = i;
                 }
                 Activation::Signalled {
                     bit,
@@ -1481,7 +1664,7 @@ mod tests {
                 reward_bound_shares: true,
                 legacy_window: LegacyWindowRules::MAINNET_GENERATIONAL,
                 demo_fiat_mediator_enabled: false,
-                recursive_zk_fold_enabled: false,
+                recursive_zk_fold_enabled: true,
                 dynamic_ponc_difficulty: true,
                 max_zk_work_share_bps: 3_000,
                 // Added before genesis (`docs/LONG_TERM_SUSTAINABILITY.md` #9).
@@ -1997,5 +2180,166 @@ mod tests {
         assert_eq!(custom.effective_sealed_min_fee_bits(), 1);
         custom.supply_line = true;
         assert_eq!(custom.effective_legacy_floor_bps(), 1);
+    }
+
+    #[test]
+    fn high03_pause_module_guards_all_fields_binds_module_id_and_ignores_failed_signalled() {
+        // 1. Valid PauseModule on Mainnet transitions ONLY the named peripheral toggle true -> false.
+        let mut valid_sched = RuleSchedule::for_network(NetworkProfile::Mainnet);
+        let mut paused = *valid_sched.rules_at(EpochId(0));
+        paused.version = 2;
+        paused.edge_relay_rewards = false;
+        valid_sched.entries.push(RuleEntry {
+            activation: Activation::PauseModule {
+                epoch: EpochId(100),
+                module_id: PausableModule::EdgeRelayRewards.module_id(),
+                reason: "pause edge relay during incident",
+            },
+            rules: paused,
+        });
+        valid_sched.rebuild_effective_timeline();
+        assert_eq!(valid_sched.check(), Ok(()));
+        assert!(valid_sched.rules_at(EpochId(99)).edge_relay_rewards);
+        assert!(!valid_sched.rules_at(EpochId(100)).edge_relay_rewards);
+        assert_eq!(
+            *valid_sched.rules_at(EpochId(100)),
+            valid_sched.effective_rules_at(EpochId(100))
+        );
+
+        // 2. Sneaking ANY other field change (e.g. min_cpu_zero_bits, hybrid_accounts_only,
+        //    seal_time_cap, or a different peripheral toggle) MUST fail `check()`!
+        for mutate in [
+            |r: &mut ProtocolRules| r.min_cpu_zero_bits = 1,
+            |r: &mut ProtocolRules| r.hybrid_accounts_only = false,
+            |r: &mut ProtocolRules| r.seal_time_cap = false,
+            |r: &mut ProtocolRules| r.median_seal_clock = false,
+            |r: &mut ProtocolRules| r.reward_bound_shares = false,
+            |r: &mut ProtocolRules| r.shielded_pool_deposits = false, // wrong toggle for module 17!
+            |r: &mut ProtocolRules| r.seal_lane_capacity = 999_999,
+        ] {
+            let mut tampered = valid_sched.clone();
+            mutate(&mut tampered.entries[1].rules);
+            assert!(
+                tampered.check().is_err(),
+                "PauseModule must reject mutating any un-targeted field"
+            );
+        }
+
+        // 3. Unknown module_id or core module_id or false -> true un-pause MUST fail `check()`.
+        let mut unknown_mod = valid_sched.clone();
+        unknown_mod.entries[1].activation = Activation::PauseModule {
+            epoch: EpochId(100),
+            module_id: 99,
+            reason: "unknown",
+        };
+        assert!(unknown_mod.check().is_err());
+
+        let mut core_mod = valid_sched.clone();
+        core_mod.entries[1].activation = Activation::PauseModule {
+            epoch: EpochId(100),
+            module_id: 0,
+            reason: "core",
+        };
+        assert!(core_mod.check().is_err());
+
+        // Attempting to re-enable (false -> true) or pause an already-disabled module fails.
+        let mut double_pause = valid_sched.clone();
+        let mut p3 = double_pause.entries[1].rules;
+        p3.version = 3;
+        double_pause.entries.push(RuleEntry {
+            activation: Activation::PauseModule {
+                epoch: EpochId(200),
+                module_id: PausableModule::EdgeRelayRewards.module_id(),
+                reason: "already paused",
+            },
+            rules: p3,
+        });
+        assert!(double_pause.check().is_err());
+
+        // 4. PauseModule after a FAILED Signalled entry MUST NOT inherit the failed Signalled fields!
+        let mut with_failed_sig = RuleSchedule::for_network(NetworkProfile::Mainnet);
+        let base = *with_failed_sig.rules_at(EpochId(0));
+        let mut sig_rules = base;
+        sig_rules.version = 2;
+        sig_rules.min_base_fee_bits = 9_999;
+        with_failed_sig.entries.push(RuleEntry {
+            activation: Activation::Signalled {
+                bit: 1,
+                start_epoch: EpochId(10),
+                window_epochs: 2,
+                grace_epochs: 2,
+            },
+            rules: sig_rules,
+        });
+
+        // A malicious PauseModule attempting to inherit `sig_rules` (min_base_fee_bits = 9_999)
+        // is rejected by `check()` AND ignored by `rules_at` / `effective_rules_at`!
+        let mut smuggling = with_failed_sig.clone();
+        let mut smuggled_rules = sig_rules;
+        smuggled_rules.version = 3;
+        smuggled_rules.edge_relay_rewards = false;
+        smuggling.entries.push(RuleEntry {
+            activation: Activation::PauseModule {
+                epoch: EpochId(50),
+                module_id: PausableModule::EdgeRelayRewards.module_id(),
+                reason: "smuggle failed signalled fee",
+            },
+            rules: smuggled_rules,
+        });
+        assert!(smuggling.check().is_err());
+        // Fail the signalled vote (0% support):
+        smuggling.record_epoch_share_signals(EpochId(10), &[(100, 0)]);
+        smuggling.record_epoch_share_signals(EpochId(11), &[(100, 0)]);
+        assert_eq!(
+            smuggling.rules_at(EpochId(50)).min_base_fee_bits,
+            base.min_base_fee_bits
+        );
+        assert_eq!(
+            smuggling.effective_rules_at(EpochId(50)).min_base_fee_bits,
+            base.min_base_fee_bits
+        );
+
+        // Clean PauseModule inheriting strictly from unconditional baseline passes `check()` and
+        // preserves base `min_base_fee_bits` when the signalled entry fails, AND composes cleanly
+        // via `effective_rules_at` when the signalled entry succeeds!
+        let mut clean = with_failed_sig.clone();
+        let mut clean_pause = base;
+        clean_pause.version = 3;
+        clean_pause.edge_relay_rewards = false;
+        clean.entries.push(RuleEntry {
+            activation: Activation::PauseModule {
+                epoch: EpochId(50),
+                module_id: PausableModule::EdgeRelayRewards.module_id(),
+                reason: "clean pause",
+            },
+            rules: clean_pause,
+        });
+        assert_eq!(clean.check(), Ok(()));
+        let mut clean_fail = clean.clone();
+        clean_fail.record_epoch_share_signals(EpochId(10), &[(100, 0)]);
+        clean_fail.record_epoch_share_signals(EpochId(11), &[(100, 0)]);
+        assert_eq!(
+            clean_fail.rules_at(EpochId(50)).min_base_fee_bits,
+            base.min_base_fee_bits
+        );
+        assert!(!clean_fail.rules_at(EpochId(50)).edge_relay_rewards);
+
+        let mut clean_pass = clean;
+        clean_pass.record_epoch_share_signals(EpochId(10), &[(100, 1 << 1)]);
+        clean_pass.record_epoch_share_signals(EpochId(11), &[(100, 1 << 1)]);
+        let eff = clean_pass.effective_rules_at(EpochId(50));
+        assert_eq!(eff.min_base_fee_bits, 9_999);
+        assert!(!eff.edge_relay_rewards);
+        // A2-HIGH-05: `rules_at` and `effective_rules_at` MUST stay 100% aligned even when
+        // `PauseModule` activates after a locked-in `Signalled` upgrade!
+        assert_eq!(*clean_pass.rules_at(EpochId(50)), eff);
+        assert_eq!(
+            *clean_pass.rules_at(EpochId(14)),
+            clean_pass.effective_rules_at(EpochId(14))
+        );
+        assert_eq!(
+            *clean_pass.rules_at(EpochId(0)),
+            clean_pass.effective_rules_at(EpochId(0))
+        );
     }
 }

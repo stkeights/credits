@@ -104,7 +104,7 @@ fn freeze_output_pin_suite_covers_money_seal_consent_forwarding_crypto_weight_ed
     // --- Crypto / weight ---
     assert_eq!(HYBRID_SPEND_AUTH_POLICY, "AND");
     assert!(mainnet_recursive_zk_class_is_capped());
-    assert!(!rules.recursive_zk_fold_enabled);
+    assert!(rules.recursive_zk_fold_enabled);
     assert_eq!(MAINNET_MAX_ZK_WORK_SHARE_BPS, 3_000);
     assert_eq!(rules.max_zk_work_share_bps, 3_000);
     assert_eq!(ZK_FOLD_ROUNDS, 8);

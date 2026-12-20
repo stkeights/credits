@@ -40,11 +40,14 @@
 
 use alloc::vec::Vec;
 use xcr_codec::struct_codec;
+use xcr_codec::wire::WireError;
 use xcr_contracts::amm_pools::{MAX_STABLESWAP_AMP, MIN_STABLESWAP_AMP, PoolCurve};
 use xcr_contracts::atomic_swap_offers::AtomicSwapOffer;
 use xcr_contracts::extension_rollup::ExtensionRegistryEntry;
+use xcr_contracts::restricted_keys::{AgentQuotaPolicy, MAX_AGENT_ALLOWLIST};
 use xcr_contracts::wire::{
-    Addr, Amt, Codec, Epoch, Flag, Hash, Opt, Pubkey, Raw, Sampler, U8, U16, U64, U128, ZeroIsUnset,
+    Addr, Amt, Codec, Epoch, Flag, Hash, Opt, Pubkey, Raw, Sampler, U8, U16, U32, U64, U128,
+    ZeroIsUnset,
 };
 use xcr_crypto::{HYBRID_SIGNATURE_WITH_KEY_BYTES, STEALTH_URI_MAX_LEN};
 use xcr_primitives::{AccountState, PendingWithdrawal, VaultState};
@@ -52,9 +55,11 @@ use xcr_primitives::{AccountState, PendingWithdrawal, VaultState};
 use crate::archival::ArchivedBatchRoot;
 
 use crate::records::{
-    MAX_POLL_VOTERS, StoredDeed, StoredDepositFilter, StoredDrop, StoredEndorsement,
-    StoredGroupPledge, StoredHeldPayment, StoredHtlc, StoredLiquidityPool, StoredOnchainHandle,
-    StoredOrder, StoredPayChannel, StoredPoll, StoredScriptVault, StoredSessionState, StoredToken,
+    BACKUP_NOTE_TREE_384_DEPTH, BackupNoteFrontier384, HolderProposalSnapshot, MAX_POLL_VOTERS,
+    PoolSunsetState, StoredDeed, StoredDepositFilter, StoredDrop, StoredEndorsement,
+    StoredGroupPledge, StoredHeldPayment, StoredHtlc, StoredLaneFeeMarket, StoredLiquidityPool,
+    StoredOnchainHandle, StoredOrder, StoredPayChannel, StoredPoll, StoredScriptVault,
+    StoredSessionState, StoredToken,
 };
 use crate::wal_fields::{ANY, Blob16, Counted16, Fixed, Many, Text8, Text16};
 
@@ -320,5 +325,212 @@ struct_codec! {
         counter_asset: Text8(1..=24), counter_amount: Text8(1..=32), hashlock: Hash,
         timelock_secs: U64, expiry_unix: U64,
         signature_bytes: Blob16(HYBRID_SIGNATURE_WITH_KEY_BYTES),
+    }
+}
+
+struct_codec! {
+    /// Persisted three-room congestion fee controller state (`[C-24]`).
+    pub LaneFeeMarketCodec for StoredLaneFeeMarket {
+        fast_pay_base_fee_bits: U128,
+        fast_pay_min_fee_bits: U128,
+        contract_seal_base_fee_bits: U128,
+        contract_seal_min_fee_bits: U128,
+        shielded_pool_base_fee_bits: U128,
+        shielded_pool_min_fee_bits: U128,
+        fast_path_lane_capacity: U32,
+        seal_lane_capacity: U32,
+        shielded_lane_capacity: U32,
+    }
+}
+
+struct_codec! {
+    /// Consensus-gated shielded-pool sunset state (`P-C03`).
+    pub PoolSunsetCodec for PoolSunsetState {
+        frozen_rpo_era: U32,
+        activated_epoch: Epoch,
+        frozen_pool_balance_bits: U128,
+        reason_code: U8,
+    }
+}
+
+/// Canonical codec for [`BackupNoteFrontier384`], enforcing structural validity on decode.
+pub struct BackupNoteFrontier384Codec;
+
+impl Codec<BackupNoteFrontier384> for BackupNoteFrontier384Codec {
+    fn put(&self, value: &BackupNoteFrontier384, out: &mut Vec<u8>) {
+        U64.put(&value.leaves_count, out);
+        let count = u8::try_from(value.filled_subtrees.len()).unwrap_or(u8::MAX);
+        U8.put(&count, out);
+        for (level, hash) in &value.filled_subtrees {
+            U8.put(level, out);
+            Raw.put(hash, out);
+        }
+    }
+
+    fn try_put(&self, value: &BackupNoteFrontier384, out: &mut Vec<u8>) -> Result<(), WireError> {
+        if !value.is_valid() {
+            return Err(WireError::InvalidDiscriminant(0));
+        }
+        if value.filled_subtrees.len() > BACKUP_NOTE_TREE_384_DEPTH {
+            return Err(WireError::LengthOverflow {
+                len: value.filled_subtrees.len(),
+                max: BACKUP_NOTE_TREE_384_DEPTH,
+            });
+        }
+        self.put(value, out);
+        Ok(())
+    }
+
+    fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<BackupNoteFrontier384> {
+        let leaves_count = U64.take(bytes, pos)?;
+        let count = usize::from(U8.take(bytes, pos)?);
+        if count > BACKUP_NOTE_TREE_384_DEPTH {
+            return None;
+        }
+        let mut filled_subtrees = Vec::with_capacity(count);
+        for _ in 0..count {
+            let level = U8.take(bytes, pos)?;
+            let hash: [u8; 48] = Raw.take(bytes, pos)?;
+            filled_subtrees.push((level, hash));
+        }
+        let frontier = BackupNoteFrontier384 {
+            leaves_count,
+            filled_subtrees,
+        };
+        if !frontier.is_valid() {
+            return None;
+        }
+        Some(frontier)
+    }
+
+    fn len(&self, value: &BackupNoteFrontier384) -> usize {
+        8 + 1 + value.filled_subtrees.len() * (1 + 48)
+    }
+
+    fn min_encoded_bytes(&self) -> usize {
+        9
+    }
+
+    fn sample(&self, s: &mut Sampler) -> BackupNoteFrontier384 {
+        let leaves_count = match s.mode {
+            xcr_contracts::wire::SampleMode::Smallest => 0u64,
+            xcr_contracts::wire::SampleMode::Typical => 5u64, // bits 0 and 2
+            xcr_contracts::wire::SampleMode::Largest => (1u64 << 12) - 1,
+        };
+        let mut filled_subtrees = Vec::new();
+        for d in 0..BACKUP_NOTE_TREE_384_DEPTH {
+            if ((leaves_count >> d) & 1) == 1 {
+                let h: [u8; 48] = Raw.sample(s);
+                filled_subtrees.push((d as u8, h));
+            }
+        }
+        BackupNoteFrontier384 {
+            leaves_count,
+            filled_subtrees,
+        }
+    }
+}
+
+/// Canonical codec for [`AgentQuotaPolicy`], rejecting invalid caps, flags, or oversized allowlists.
+pub struct AgentQuotaPolicyCodec;
+
+impl Codec<AgentQuotaPolicy> for AgentQuotaPolicyCodec {
+    fn put(&self, value: &AgentQuotaPolicy, out: &mut Vec<u8>) {
+        Pubkey.put(&value.agent_key, out);
+        U128.put(&value.max_bits_per_epoch, out);
+        U128.put(&value.max_bits_per_tx, out);
+        U8.put(&u8::from(value.revoked_by_owner), out);
+        let len = u8::try_from(value.allowed_recipients.len()).unwrap_or(u8::MAX);
+        U8.put(&len, out);
+        for addr in &value.allowed_recipients {
+            Addr.put(addr, out);
+        }
+        Opt(U64).put(&value.expiry_epoch, out);
+    }
+
+    fn try_put(&self, value: &AgentQuotaPolicy, out: &mut Vec<u8>) -> Result<(), WireError> {
+        if value.allowed_recipients.len() > MAX_AGENT_ALLOWLIST {
+            return Err(WireError::LengthOverflow {
+                len: value.allowed_recipients.len(),
+                max: MAX_AGENT_ALLOWLIST,
+            });
+        }
+        if value.validate().is_err() {
+            return Err(WireError::InvalidDiscriminant(0));
+        }
+        self.put(value, out);
+        Ok(())
+    }
+
+    fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<AgentQuotaPolicy> {
+        let agent_key = Pubkey.take(bytes, pos)?;
+        let max_bits_per_epoch = U128.take(bytes, pos)?;
+        let max_bits_per_tx = U128.take(bytes, pos)?;
+        let revoked_by_owner = match U8.take(bytes, pos)? {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        let n = usize::from(U8.take(bytes, pos)?);
+        if n > MAX_AGENT_ALLOWLIST {
+            return None;
+        }
+        let mut allowed_recipients = Vec::with_capacity(n);
+        for _ in 0..n {
+            allowed_recipients.push(Addr.take(bytes, pos)?);
+        }
+        let expiry_epoch = Opt(U64).take(bytes, pos)?;
+        let policy = AgentQuotaPolicy {
+            agent_key,
+            max_bits_per_epoch,
+            max_bits_per_tx,
+            allowed_recipients,
+            revoked_by_owner,
+            expiry_epoch,
+        };
+        policy.validate().ok()?;
+        Some(policy)
+    }
+
+    fn len(&self, value: &AgentQuotaPolicy) -> usize {
+        33 + 16
+            + 16
+            + 1
+            + 1
+            + value.allowed_recipients.len() * 32
+            + Opt(U64).len(&value.expiry_epoch)
+    }
+
+    fn min_encoded_bytes(&self) -> usize {
+        68
+    }
+
+    fn sample(&self, s: &mut Sampler) -> AgentQuotaPolicy {
+        let max_tx = 1u128 + u128::from(U64.sample(s));
+        let max_epoch = max_tx.saturating_add(u128::from(U64.sample(s)));
+        let n = match s.mode {
+            xcr_contracts::wire::SampleMode::Smallest => 0usize,
+            xcr_contracts::wire::SampleMode::Typical => 2usize,
+            xcr_contracts::wire::SampleMode::Largest => MAX_AGENT_ALLOWLIST,
+        };
+        let allowed_recipients = (0..n).map(|_| Addr.sample(s)).collect();
+        AgentQuotaPolicy {
+            agent_key: Pubkey.sample(s),
+            max_bits_per_epoch: max_epoch,
+            max_bits_per_tx: max_tx,
+            allowed_recipients,
+            revoked_by_owner: (s.next() & 1) == 1,
+            expiry_epoch: Opt(U64).sample(s),
+        }
+    }
+}
+
+struct_codec! {
+    /// Frozen shielded-pool snapshot bound to a holder-consent upgrade proposal (`RA3-CRIT-03`).
+    pub HolderProposalSnapshotCodec for HolderProposalSnapshot {
+        snapshot_root: Raw,
+        unspent_root: Raw,
+        pool_value_at_snapshot: U128,
+        snapshot_epoch: Epoch,
     }
 }

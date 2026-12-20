@@ -196,9 +196,21 @@ fn sponge_properties_from_the_upstream_tests() {
         hash_elements(&e[..2]),
         hash_elements(&[e[0], e[1], Fp::ZERO])
     );
-    // Domain 0 is the plain hash; another domain differs.
-    assert_eq!(hash_elements_in_domain(&e, Fp::ZERO), hash_elements(&e));
-    assert_ne!(hash_elements_in_domain(&e, Fp::ONE), hash_elements(&e));
+    // Domain-separated variable-length sponge is distinct from un-domained Miden hash_elements,
+    // from empty input vs 8 zeros, and from fixed-width 2-to-1 merge_in_domain.
+    assert_ne!(hash_elements_in_domain(&e, Fp::ZERO), hash_elements(&e));
+    assert_ne!(
+        hash_elements_in_domain(&e, Fp::ONE),
+        hash_elements_in_domain(&e, Fp::ZERO)
+    );
+    assert_ne!(
+        hash_elements_in_domain(&[], Fp::ZERO),
+        hash_elements_in_domain(&[Fp::ZERO; 8], Fp::ZERO)
+    );
+    assert_ne!(
+        hash_elements_in_domain(&e[..8], Fp::ZERO),
+        merge_in_domain(&left, &right, Fp::ZERO)
+    );
     assert_eq!(
         merge_in_domain(&left, &right, Fp::ZERO),
         merge(&left, &right)

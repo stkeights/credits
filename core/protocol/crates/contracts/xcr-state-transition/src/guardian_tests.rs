@@ -131,3 +131,51 @@ fn a_replacement_guardian_key_waits_a_day_from_the_seal() {
         Some(Outcome::Write(_))
     ));
 }
+
+#[test]
+fn med05_blocks_guardian_rotation_reuse_a_to_b_to_c_to_a() {
+    let chain = NetworkProfile::LocalDevnet.chain_domain();
+    let mut state = with_owner();
+    let root_a = Hash32::from_bytes([0xA1; 32]);
+    let root_b = Hash32::from_bytes([0xB2; 32]);
+    let root_c = Hash32::from_bytes([0xC3; 32]);
+
+    // Gen 1: A at NOW
+    let r1 = registration(&chain, 1, root_a, NOW);
+    let Some(Outcome::Write(c1)) = crate::execute(&chain, &r1, &state, &ctx(NOW)) else {
+        panic!("gen 1 (A) must succeed");
+    };
+    for rec in c1.records {
+        state.apply_in_memory(rec, true);
+    }
+
+    // Gen 2: B at NOW + 1*delay
+    let t2 = NOW + GUARDIAN_ROTATION_DELAY_SECS;
+    let r2 = registration(&chain, 2, root_b, t2);
+    let Some(Outcome::Write(c2)) = crate::execute(&chain, &r2, &state, &ctx(NOW)) else {
+        panic!("gen 2 (B) must succeed");
+    };
+    for rec in c2.records {
+        state.apply_in_memory(rec, true);
+    }
+
+    // Gen 3: C at t2 + delay (now = t2)
+    let t3 = t2 + GUARDIAN_ROTATION_DELAY_SECS;
+    let r3 = registration(&chain, 3, root_c, t3);
+    let Some(Outcome::Write(c3)) = crate::execute(&chain, &r3, &state, &ctx(t2)) else {
+        panic!("gen 3 (C) must succeed");
+    };
+    for rec in c3.records {
+        state.apply_in_memory(rec, true);
+    }
+
+    // Gen 4: Attempt to reuse root A (A -> B -> C -> A) MUST be rejected (`08 MED-05`)!
+    let t4 = t3 + GUARDIAN_ROTATION_DELAY_SECS;
+    let r4_reuse_a = registration(&chain, 4, root_a, t4);
+    let (accepted, msg) = receipt(crate::execute(&chain, &r4_reuse_a, &state, &ctx(t3)));
+    assert!(!accepted, "reusing retired guardian root A must be blocked");
+    assert!(
+        msg.contains("registered for this account before"),
+        "expected KeyAlreadyUsed message, got: {msg}"
+    );
+}

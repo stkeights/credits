@@ -6,6 +6,14 @@ Thank you for your interest in Credits. `xcr-protocol` contains the **14 determi
 
 Please report security vulnerabilities **privately** through [GitHub Security Advisories](https://github.com/xcr-org/xcr-core/security/advisories/new), never in a public issue or pull request (see [docs/SECURITY.md](https://github.com/xcr-org/.github/blob/main/docs/SECURITY.md) §5 and [docs/GOVERNANCE.md](https://github.com/xcr-org/.github/blob/main/docs/GOVERNANCE.md) §9).
 
+## Required reading before making changes
+
+Before editing any file in `xcr-protocol` (human contributors and AI coding agents alike), read:
+
+- **[`AGENTS.md`](AGENTS.md)** — `xcr-protocol` `#![no_std]` purity rules, 9-tier layer DAG, read-only freeze boundaries, and verification commands.
+- **[Coding Standards and Hardening (`docs/CODING_STANDARDS_AND_HARDENING.md`)](https://github.com/xcr-org/.github/blob/main/docs/CODING_STANDARDS_AND_HARDENING.md)** — mandatory defensive-Rust, consensus, cryptographic, wiring, and cross-platform hardening standards.
+- **[Post-Launch Change Boundaries (`docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`)](https://github.com/xcr-org/.github/blob/main/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md)** — standardized `Post-Launch Change Impact` tags, consolidated frozen rules/codecs, evicted mutable operational surfaces, §3.4 Sans-I/O wiring rules, and consensus traps.
+
 ## How changes are made
 
 [docs/GOVERNANCE.md](https://github.com/xcr-org/.github/blob/main/docs/GOVERNANCE.md) is the full process. In short:
@@ -33,11 +41,13 @@ Every source file starts with the 33-line, 100-column Credits banner carrying `S
 Run the same checks that CI enforces, with the pinned Rust toolchain (`1.100.0` in `rust-toolchain.toml` and `Cargo.toml` `rust-version`):
 
 ```sh
-# 1. Confirm Cargo.lock has zero external crate sources
+# 1. Confirm Cargo.lock has zero external crate sources and passes deny.toml
 ! grep -q '^source =' Cargo.lock
+cargo deny check
 
-# 2. Check formatting, Clippy (default & all features), and all tests (including layers.rs and firewall.rs)
+# 2. Check formatting, #![no_std] purity, Clippy (default & all features), and all tests (including layers.rs and firewall.rs)
 cargo fmt --all -- --check
+cargo check --workspace --no-default-features
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-features

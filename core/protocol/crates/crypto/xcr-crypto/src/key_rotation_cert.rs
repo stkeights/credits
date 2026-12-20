@@ -200,15 +200,9 @@ impl KeyRotationCert {
             return false;
         }
         match &self.auth {
-            RotationAuth::OutgoingSpendKey(sig) => match stored_bundle {
-                Some(StoredKeyBundle::Hybrid65(bundle)) => {
-                    current_pubkey.verify_with_key_bundle(digest.as_bytes(), sig, bundle)
-                }
-                Some(StoredKeyBundle::Hybrid87(bundle)) => {
-                    current_pubkey.verify_with_key_bundle87(digest.as_bytes(), sig, bundle, None)
-                }
-                None => current_pubkey.verify(digest.as_bytes(), sig),
-            },
+            RotationAuth::OutgoingSpendKey(sig) => {
+                current_pubkey.verify_account_spend_any(digest.as_bytes(), sig, stored_bundle, None)
+            }
             RotationAuth::PostLatticeEscape {
                 escape_pubkey,
                 escape_sig,
@@ -531,5 +525,60 @@ mod tests {
                 "escape rotation to {classical_scheme:?} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn id09_hybrid87_bundle_fallback_parity_and_account_spend_any_cross_suite_rejection() {
+        let mut h65 = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0xa1; 32]);
+        let mut h87 = Keypair::from_seed(SignatureScheme::HybridMlDsa87, [0xa2; 32]);
+        let mut slh = Keypair::from_slh_dsa_seed(crate::SlhDsaParams::SHAKE_128F, [0xa3; 48]);
+        let msg = b"id09-suite-agile-spend";
+
+        let sig65 = h65.sign(msg);
+        let sig87 = h87.sign(msg);
+        let sig87_pub = h87.sign_publishing_key_bundle(msg).unwrap();
+        let sig_slh = slh.sign(msg);
+        assert!(sig87.hybrid_key_bundle87().is_none());
+        assert_eq!(sig87_pub.hybrid_key_bundle87(), h87.hybrid_key_bundle87());
+
+        let b65 = h65.hybrid_key_bundle().unwrap();
+        let b87 = h87.hybrid_key_bundle87().unwrap();
+
+        // `verify_with_key_bundle87` matches `verify_with_key_bundle` fallback parity for non-Hybrid87.
+        assert!(
+            slh.public_key()
+                .verify_with_key_bundle87(msg, &sig_slh, b87, None)
+        );
+        assert!(slh.public_key().verify_with_key_bundle(msg, &sig_slh, b65));
+
+        // `verify_account_spend_any` accepts matching bundles & rejects cross-suite bundle mismatches.
+        assert!(h65.public_key().verify_account_spend_any(
+            msg,
+            &sig65,
+            Some(StoredKeyBundle::Hybrid65(b65)),
+            None
+        ));
+        assert!(h87.public_key().verify_account_spend_any(
+            msg,
+            &sig87,
+            Some(StoredKeyBundle::Hybrid87(b87)),
+            None
+        ));
+        assert!(
+            slh.public_key()
+                .verify_account_spend_any(msg, &sig_slh, None, None)
+        );
+        assert!(!h65.public_key().verify_account_spend_any(
+            msg,
+            &sig65,
+            Some(StoredKeyBundle::Hybrid87(b87)),
+            None
+        ));
+        assert!(!h87.public_key().verify_account_spend_any(
+            msg,
+            &sig87_pub,
+            Some(StoredKeyBundle::Hybrid65(b65)),
+            None
+        ));
     }
 }

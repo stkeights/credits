@@ -88,13 +88,25 @@ fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
     out
 }
 
-/// XORs `data` in place with the ChaCha20 keystream starting at block `counter` (§2.4).
-pub fn chacha20_xor(key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: &mut [u8]) {
-    let blocks = data.len().div_ceil(64);
+/// Validates that encrypting `len` bytes starting at `counter` will not overflow the RFC 8439
+/// 32-bit ChaCha20 block counter.
+///
+/// Computed in `u64` so 32-bit targets (`wasm32` / `i686`, where `usize::MAX == u32::MAX`)
+/// cannot overflow `(u32::MAX - counter) as usize + 1` when `counter == 0` (`H-02`).
+#[inline]
+pub(crate) fn check_chacha20_counter(counter: u32, len: usize) {
+    let blocks = len.div_ceil(64) as u64;
+    let remaining_blocks = u64::from(u32::MAX - counter) + 1;
     assert!(
-        blocks <= (u32::MAX - counter) as usize + 1,
+        blocks <= remaining_blocks,
         "ChaCha20 block counter overflow"
     );
+}
+
+/// Pure-scalar ChaCha20 XOR used directly by [`crate::backend::ScalarBackend`] and bit-exact
+/// parity verification.
+pub(crate) fn chacha20_xor_scalar(key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: &mut [u8]) {
+    check_chacha20_counter(counter, data.len());
     for (i, chunk) in data.chunks_mut(64).enumerate() {
         let mut ks = chacha20_block(key, counter + i as u32, nonce);
         for (d, k) in chunk.iter_mut().zip(ks.iter()) {
@@ -102,6 +114,13 @@ pub fn chacha20_xor(key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: &mut [
         }
         crate::zeroize_bytes(&mut ks);
     }
+}
+
+/// XORs `data` in place with the ChaCha20 keystream starting at block `counter` (§2.4),
+/// dispatching through [`crate::backend::active_crypto_backend`].
+#[inline]
+pub fn chacha20_xor(key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: &mut [u8]) {
+    crate::backend::active_crypto_backend().chacha20_xor(key, counter, nonce, data);
 }
 
 /// Poly1305 (§2.5) with 26-bit limbs, as in the well-known "donna" implementation.
@@ -533,5 +552,34 @@ mod tests {
                 "all-ff len {len}"
             );
         }
+    }
+
+    #[test]
+    fn chacha20_counter_bounds_handle_counter_zero_and_high_counters_without_overflow() {
+        let key = [0x33u8; 32];
+        let nonce = [0x44u8; 12];
+
+        // Counter == 0 must succeed (regression for 32-bit usize + 1 overflow, H-02).
+        check_chacha20_counter(0, 0);
+        check_chacha20_counter(0, 1);
+        check_chacha20_counter(0, 1024);
+        let mut buf = [0u8; 1024];
+        chacha20_xor(&key, 0, &nonce, &mut buf);
+        assert_ne!(buf, [0u8; 1024]);
+
+        // High counters near u32::MAX and across 0x7fff_ffff -> 0x8000_0000.
+        check_chacha20_counter(u32::MAX, 64);
+        check_chacha20_counter(u32::MAX - 7, 512);
+        check_chacha20_counter(0x7fff_fffc, 512);
+        let mut high = [0x5au8; 512];
+        chacha20_xor(&key, u32::MAX - 7, &nonce, &mut high);
+        chacha20_xor(&key, u32::MAX - 7, &nonce, &mut high);
+        assert_eq!(high, [0x5au8; 512]);
+    }
+
+    #[test]
+    #[should_panic(expected = "ChaCha20 block counter overflow")]
+    fn chacha20_counter_overflow_at_u32_max_plus_one_block_panics() {
+        check_chacha20_counter(u32::MAX, 65);
     }
 }

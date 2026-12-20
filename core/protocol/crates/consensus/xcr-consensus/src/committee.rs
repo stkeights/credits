@@ -91,26 +91,34 @@ pub const MAX_VALIDATORS_PER_SUBNET: usize = 2;
 pub const MAX_UNKNOWN_IP_VALIDATORS: usize = 2;
 
 /// Canonical routing-prefix bucket used to cap single-datacenter cloud VM concentration while
-/// exempting local loopback and unspecified addresses.
+/// exempting only local loopback addresses. Unspecified addresses (`0.0.0.0`, `[::]`) are placed
+/// in a dedicated capped bucket ([`Self::Unspecified`]) rather than uncapped [`Self::Loopback`]
+/// (`HIGH-04`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum IpSubnetBucket {
     Loopback,
+    Unspecified,
     V4Slash16([u8; 2]),
     V6Slash32([u8; 4]),
 }
 
 impl IpSubnetBucket {
     /// Classifies `ip` into its subnet diversity bucket:
-    /// - Loopback (`127.0.0.0/8`, `[::1]`) and unspecified (`0.0.0.0`, `[::]`) map to
-    ///   [`Self::Loopback`] so local multi-node test setups never throttle.
+    /// - Loopback (`127.0.0.0/8`, `[::1]`) maps to [`Self::Loopback`] so local multi-node test
+    ///   setups never throttle.
+    /// - Unspecified (`0.0.0.0`, `[::]`) maps to [`Self::Unspecified`] (`HIGH-04`) so spoofed or
+    ///   unbound listener addresses NEVER bypass subnet caps as uncapped `Loopback`.
     /// - IPv4 `a.b.c.d` and IPv4-mapped IPv6 `::ffff:a.b.c.d` (`ip.to_canonical()`) both map to
     ///   [`Self::V4Slash16([a, b])`] so dual-stack cloud hosts cannot double their seat quota.
     /// - All other IPv6 addresses map to [`Self::V6Slash32`] (first 32 bits, big-endian, matching
     ///   RIR ISP/cloud allocation granularity so a single `/32` cloud block cannot farm `/48`s).
     pub fn of_ip(ip: core::net::IpAddr) -> Self {
         let canonical = ip.to_canonical();
-        if canonical.is_loopback() || canonical.is_unspecified() {
+        if canonical.is_loopback() {
             return Self::Loopback;
+        }
+        if canonical.is_unspecified() {
+            return Self::Unspecified;
         }
         match canonical {
             core::net::IpAddr::V4(v4) => {
@@ -196,7 +204,7 @@ pub fn filter_candidates_by_subnet_cap(
             Some(IpSubnetBucket::Loopback) => {
                 admitted.push(member);
             }
-            None => {
+            None | Some(IpSubnetBucket::Unspecified) => {
                 if unknown_ip_count < unknown_cap {
                     unknown_ip_count += 1;
                     admitted.push(member);
@@ -656,6 +664,10 @@ impl QuorumCommittee {
 
     /// Elects up to `max_members` from pre-filtered/pre-weighted `candidates` by deterministic
     /// weighted lottery and enforces the single-entity `< 1/3` BFT voting weight cap.
+    ///
+    /// Deduplicates candidates by `address` (merging weights) BEFORE lottery drawing and single-
+    /// entity capping so duplicate entries can never win multiple seats or bypass the `< 1/3`
+    /// cap (`LOW-03`).
     pub fn elect_candidates_by_weighted_lottery_capped(
         next_epoch: EpochId,
         mut candidates: Vec<QuorumMember>,
@@ -663,6 +675,15 @@ impl QuorumCommittee {
         max_members: usize,
     ) -> Self {
         candidates.retain(|m| m.weight > 0);
+        candidates.sort_by_key(|m| m.address);
+        candidates.dedup_by(|b, a| {
+            if a.address == b.address {
+                a.weight = a.weight.saturating_add(b.weight);
+                true
+            } else {
+                false
+            }
+        });
         let mut members = draw_committee(candidates, next_epoch, seed, max_members.max(1));
         cap_single_entity_weights(&mut members);
         Self::new(next_epoch, members)
@@ -693,6 +714,18 @@ impl QuorumCommittee {
     ) -> Self {
         let cap = max_members.max(1);
         all_candidates.retain(|m| m.weight > 0);
+        // Deduplicate candidates by `address` (merging weights) BEFORE warmup filtering, cohort
+        // retention, lottery drawing, and `< 1/3` capping so a single validator can never occupy
+        // multiple cohort slots or bypass the single-entity weight cap.
+        all_candidates.sort_by_key(|m| m.address);
+        all_candidates.dedup_by(|b, a| {
+            if a.address == b.address {
+                a.weight = a.weight.saturating_add(b.weight);
+                true
+            } else {
+                false
+            }
+        });
 
         let candidates = if let Some(proven) = proven_miners {
             let warm: Vec<QuorumMember> = all_candidates
@@ -1172,7 +1205,7 @@ mod prolonged_silence_tests {
         );
         assert_eq!(
             IpSubnetBucket::of_ip(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
-            IpSubnetBucket::Loopback
+            IpSubnetBucket::Unspecified
         );
         assert_eq!(
             IpSubnetBucket::of_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)),
@@ -1180,7 +1213,11 @@ mod prolonged_silence_tests {
         );
         assert_eq!(
             IpSubnetBucket::of_ip(IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
-            IpSubnetBucket::Loopback
+            IpSubnetBucket::Unspecified
+        );
+        assert_eq!(
+            IpSubnetBucket::of_ip(IpAddr::V6(Ipv4Addr::UNSPECIFIED.to_ipv6_mapped())),
+            IpSubnetBucket::Unspecified
         );
         assert_eq!(
             IpSubnetBucket::of_ip(IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped())),
@@ -1309,5 +1346,89 @@ mod prolonged_silence_tests {
         assert!(lan_addrs.contains(&make_member(504, 14).address));
         assert!(lan_addrs.contains(&make_member(503, 13).address));
         assert!(lan_addrs.contains(&make_member(502, 12).address));
+
+        // 4. HIGH-04: Unspecified IPv4 (`0.0.0.0`) & IPv6 (`[::]`) Sybils MUST NOT bypass subnet
+        //    capping as uncapped `Loopback` — they share the strict `MAX_UNKNOWN_IP_VALIDATORS` cap!
+        let mut unspec_flood: Vec<(QuorumMember, Option<IpAddr>)> = Vec::new();
+        for i in 0..10u16 {
+            unspec_flood.push((
+                make_member(800 + i, 9_000 + u64::from(i)),
+                Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+            ));
+            unspec_flood.push((
+                make_member(820 + i, 9_000 + u64::from(i)),
+                Some(IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
+            ));
+        }
+        // Add 3 honest residential miners so we don't hit the <3 LAN bootstrap fallback.
+        unspec_flood.push((make_member(901, 100), Some("11.1.1.1".parse().unwrap())));
+        unspec_flood.push((make_member(902, 100), Some("22.2.2.2".parse().unwrap())));
+        unspec_flood.push((make_member(903, 100), Some("33.3.3.3".parse().unwrap())));
+        let unspec_filtered =
+            filter_candidates_by_subnet_cap(unspec_flood, MAX_VALIDATORS_PER_SUBNET);
+        // Exactly 3 honest + at most MAX_UNKNOWN_IP_VALIDATORS (2) unspecified = 5 total!
+        assert_eq!(unspec_filtered.len(), 3 + MAX_UNKNOWN_IP_VALIDATORS);
+
+        // 5. LOW-03: Duplicate addresses passed to `elect_candidates_by_weighted_lottery_capped`
+        //    are merged BEFORE drawing & `< 1/3` capping so a duplicate whale cannot bypass the cap!
+        let whale = make_member(950, 500);
+        let dup_pool = vec![
+            whale.clone(),
+            whale.clone(),
+            whale.clone(),
+            make_member(951, 100),
+            make_member(952, 100),
+            make_member(953, 100),
+        ];
+        let comm = QuorumCommittee::elect_candidates_by_weighted_lottery_capped(
+            EpochId(2),
+            dup_pool,
+            &Hash32([0x33; 32]),
+            4,
+        );
+        assert_eq!(comm.members().len(), 4);
+        let whale_w = comm.get_member(&whale.address).unwrap().weight;
+        assert!(
+            u128::from(whale_w) * 3 < u128::from(comm.total_weight()),
+            "merged duplicate whale weight {whale_w} must stay strictly < 1/3 of {}",
+            comm.total_weight()
+        );
+
+        // 6. Duplicate addresses passed to `elect_candidates_with_cohort_and_warmup` MUST be
+        //    merged BEFORE cohort retention so one incumbent cannot occupy multiple cohort seats
+        //    or bypass the `< 1/3` BFT single-entity cap!
+        let inc_whale = make_member(960, 400);
+        let prev_members: Vec<QuorumMember> = (960..966u16).map(|i| make_member(i, 100)).collect();
+        let prev_comm = QuorumCommittee::new(EpochId(1), prev_members);
+        let mut cohort_dups = vec![
+            inc_whale.clone(),
+            inc_whale.clone(),
+            inc_whale.clone(),
+            inc_whale.clone(),
+        ];
+        for i in 961..970u16 {
+            cohort_dups.push(make_member(i, 100));
+        }
+        let cohort_comm = QuorumCommittee::elect_candidates_with_cohort_and_warmup(
+            EpochId(2),
+            cohort_dups,
+            &Hash32([0x44; 32]),
+            6,
+            Some(&prev_comm),
+            None,
+        );
+        assert_eq!(
+            cohort_comm.members().len(),
+            6,
+            "duplicate incumbent entries must not shrink committee below cap"
+        );
+        if let Some(m) = cohort_comm.get_member(&inc_whale.address) {
+            assert!(
+                u128::from(m.weight) * 3 < u128::from(cohort_comm.total_weight()),
+                "merged duplicate cohort incumbent weight {} must stay strictly < 1/3 of {}",
+                m.weight,
+                cohort_comm.total_weight()
+            );
+        }
     }
 }

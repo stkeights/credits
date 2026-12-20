@@ -62,7 +62,9 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use xcr_codec::hex::{hex_decode_array, hex_encode};
-use xcr_crypto::{PublicKey, Signature, SignatureScheme, chain_domain_hash};
+use xcr_crypto::{
+    Keypair, PublicKey, SignatureScheme, chain_domain_hash, verify_agile_account_signature_bytes,
+};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
 /// What a registration asks for.
@@ -194,6 +196,43 @@ pub fn sign_copilot_register(
     })
 }
 
+/// Signs a co-pilot registration with an explicit active post-quantum account keypair
+/// (`HybridSchnorr25519MlDsa65`, `HybridMlDsa87`, `SlhDsa`, or `SlhDsa256s`), rejecting
+/// self-copilot against both the account address and the active keypair (`08 HIGH-05`).
+#[allow(clippy::too_many_arguments)]
+pub fn sign_copilot_register_with_keypair(
+    chain: &ChainDomain,
+    owner: Address,
+    owner_kp: &mut Keypair,
+    change: CopilotChange,
+    effective_from_unix: u64,
+    fee: Amount,
+    salt: [u8; 16],
+) -> Result<SignedCopilotRegistration, CopilotRegisterError> {
+    let owner_pubkey = owner_kp.public_key();
+    if !owner_pubkey.scheme.is_quantum_safe_account() {
+        return Err(CopilotRegisterError::UnsupportedKey);
+    }
+    if let CopilotChange::Set(pk) = &change
+        && *pk == owner_pubkey
+    {
+        return Err(CopilotRegisterError::OwnKey);
+    }
+    check_copilot_key(&owner, &change)?;
+    let tx_id = copilot_register_digest(chain, &owner, &change, effective_from_unix, fee, &salt);
+    let sig = crate::keys::sign_self_contained(owner_kp, tx_id.as_bytes());
+    Ok(SignedCopilotRegistration {
+        tx_id,
+        owner,
+        owner_pubkey,
+        change,
+        effective_from_unix,
+        fee,
+        salt,
+        sig,
+    })
+}
+
 impl SignedCopilotRegistration {
     /// Whether the id is the digest of these fields and the signature is the owner's over it.
     ///
@@ -218,10 +257,10 @@ impl SignedCopilotRegistration {
                 self.fee,
                 &self.salt,
             )
-            && crate::keys::verify_address_sig_in(
+            && crate::key_rotation::verify_agile_account_sig_in(
                 keys,
-                &self.owner_pubkey,
                 &self.owner,
+                &self.owner_pubkey,
                 &self.tx_id,
                 &self.sig,
             )
@@ -253,11 +292,26 @@ impl core::fmt::Display for CopilotRegisterError {
 }
 
 fn check_copilot_key(owner: &Address, change: &CopilotChange) -> Result<(), CopilotRegisterError> {
+    check_copilot_key_in(&crate::key_rotation::NotRotated, owner, change)
+}
+
+/// Validates a requested co-pilot key change against the ledger's active `keys` (`08 HIGH-05`):
+///
+/// - Accepts all stateless post-quantum account schemes (`HybridSchnorr25519MlDsa65`,
+///   `HybridMlDsa87`, `SlhDsa`, `SlhDsa256s`, `HybridMultisig`), rejecting classical or stateful
+///   schemes.
+/// - Rejects self-copilot whether `pk` matches `owner`'s genesis address (`pk.to_address() == *owner`)
+///   **or** `owner`'s current rotated active spend key (`may_act(keys, owner, pk)`).
+pub fn check_copilot_key_in(
+    keys: &dyn crate::key_rotation::AccountKeys,
+    owner: &Address,
+    change: &CopilotChange,
+) -> Result<(), CopilotRegisterError> {
     if let CopilotChange::Set(pk) = change {
         if !pk.scheme.is_quantum_safe_account() {
             return Err(CopilotRegisterError::UnsupportedKey);
         }
-        if pk.to_address() == *owner {
+        if pk.to_address() == *owner || crate::key_rotation::may_act(keys, owner, pk) {
             return Err(CopilotRegisterError::OwnKey);
         }
     }
@@ -265,8 +319,30 @@ fn check_copilot_key(owner: &Address, change: &CopilotChange) -> Result<(), Copi
 }
 
 /// The record to store when `owner`'s signed registration runs in a seal dated
-/// `seal_time_unix`. The handler has already checked the owner's signature over
-/// [`copilot_register_digest`] and that the id was not used before.
+/// `seal_time_unix`. Stateless wrapper over [`check_copilot_registration_in`] assuming the
+/// account has not rotated its key; nodes should call [`check_copilot_registration_in`] with the
+/// ledger `keys` so rotated accounts cannot register their own active key as co-pilot.
+pub fn check_copilot_registration(
+    owner: &Address,
+    record: Option<&CopilotRecord>,
+    change: &CopilotChange,
+    effective_from_unix: u64,
+    seal_time_unix: u64,
+    change_delay_secs: u64,
+) -> Result<CopilotRecord, CopilotRegisterError> {
+    check_copilot_registration_in(
+        &crate::key_rotation::NotRotated,
+        owner,
+        record,
+        change,
+        effective_from_unix,
+        seal_time_unix,
+        change_delay_secs,
+    )
+}
+
+/// [`check_copilot_registration`] checking self-copilot against the ledger's active `keys`
+/// (`08 HIGH-05`):
 ///
 /// - Adding a co-pilot where none is in force takes effect at `effective_from_unix`, or at
 ///   once if that time has passed.
@@ -277,7 +353,8 @@ fn check_copilot_key(owner: &Address, change: &CopilotChange) -> Result<(), Copi
 /// - Asking for the co-pilot already in force while another change is pending drops the
 ///   pending change at once. This is how an owner takes back a removal.
 /// - A new registration replaces a pending one, and its wait starts again.
-pub fn check_copilot_registration(
+pub fn check_copilot_registration_in(
+    keys: &dyn crate::key_rotation::AccountKeys,
     owner: &Address,
     record: Option<&CopilotRecord>,
     change: &CopilotChange,
@@ -285,7 +362,7 @@ pub fn check_copilot_registration(
     seal_time_unix: u64,
     change_delay_secs: u64,
 ) -> Result<CopilotRecord, CopilotRegisterError> {
-    check_copilot_key(owner, change)?;
+    check_copilot_key_in(keys, owner, change)?;
     let in_force = effective_copilot(record, seal_time_unix);
     let pending_ahead =
         record.is_some_and(|r| r.pending.is_some() && seal_time_unix < r.pending_effective_unix);
@@ -342,6 +419,21 @@ pub fn copilot_cancel_digest(
     )
 }
 
+/// Signs the cancel of `sender`'s send `send_id` with an explicit post-quantum co-pilot keypair
+/// (`HybridSchnorr25519MlDsa65`, `HybridMlDsa87`, `SlhDsa`, or `SlhDsa256s`):
+/// `(copilot_pubkey, cancel_id, signature)`.
+pub fn sign_copilot_cancel_with_keypair(
+    chain: &ChainDomain,
+    copilot_kp: &mut Keypair,
+    send_id: &Hash32,
+    sender: &Address,
+) -> (PublicKey, Hash32, Vec<u8>) {
+    let pk = copilot_kp.public_key();
+    let cancel_id = copilot_cancel_digest(chain, send_id, sender, &pk.to_address());
+    let sig = crate::keys::sign_self_contained(copilot_kp, cancel_id.as_bytes());
+    (pk, cancel_id, sig)
+}
+
 /// Signs the cancel of `sender`'s send `send_id` with the co-pilot's key:
 /// `(copilot_pubkey, cancel_id, signature)`.
 pub fn sign_copilot_cancel(
@@ -351,9 +443,7 @@ pub fn sign_copilot_cancel(
     sender: &Address,
 ) -> (PublicKey, Hash32, Vec<u8>) {
     let mut kp = crate::keys::account_keypair(copilot_seed);
-    let cancel_id = copilot_cancel_digest(chain, send_id, sender, &kp.address());
-    let sig = crate::keys::sign_self_contained(&mut kp, cancel_id.as_bytes());
-    (kp.public_key(), cancel_id, sig)
+    sign_copilot_cancel_with_keypair(chain, &mut kp, send_id, sender)
 }
 
 /// Where a cancellable send stands in the ledger.
@@ -441,7 +531,8 @@ pub fn check_copilot_cancel(
         send.sender,
         &copilot_pubkey.to_address(),
     );
-    if !Signature::from_bytes(sig).is_some_and(|s| copilot_pubkey.verify(cancel_id.as_bytes(), &s))
+    if verify_agile_account_signature_bytes(copilot_pubkey, cancel_id.as_bytes(), sig, None, None)
+        .is_err()
     {
         return Err(CopilotCancelError::BadSignature);
     }
@@ -1113,5 +1204,116 @@ mod tests {
             &code[COPILOT_KEY_PREFIX.len() + 2..]
         );
         assert!(parse_copilot_key_code(&unknown).is_none());
+    }
+
+    #[test]
+    fn rotated_owner_cannot_self_copilot_and_post_lattice_copilots_work() {
+        let owner_addr = owner();
+        let mut rotated_owner = Keypair::from_seed(SignatureScheme::HybridMlDsa87, [0x71; 32]);
+        let rotated_owner_pk = rotated_owner.public_key();
+        // After key rotation, `rotated_owner_pk.to_address() != owner_addr`!
+        assert_ne!(rotated_owner_pk.to_address(), owner_addr);
+
+        let rec = crate::key_rotation::KeyRecord {
+            generation: 1,
+            active_pubkey: rotated_owner_pk,
+            escape_root: None,
+            escape_signed_only: false,
+        };
+        let keys = (owner_addr, Some(rec));
+
+        // 08 HIGH-05 regression: rotated owner attempting to set their OWN active key (or genesis
+        // key) as co-pilot MUST be refused with `OwnKey`.
+        assert_eq!(
+            check_copilot_registration_in(
+                &keys,
+                &owner_addr,
+                None,
+                &CopilotChange::Set(rotated_owner_pk),
+                0,
+                T,
+                DELAY,
+            ),
+            Err(CopilotRegisterError::OwnKey)
+        );
+        assert_eq!(
+            check_copilot_registration_in(
+                &keys,
+                &owner_addr,
+                None,
+                &CopilotChange::Set(key(&OWNER_SEED)),
+                0,
+                T,
+                DELAY,
+            ),
+            Err(CopilotRegisterError::OwnKey)
+        );
+        assert_eq!(
+            sign_copilot_register_with_keypair(
+                &crate::TEST_CHAIN,
+                owner_addr,
+                &mut rotated_owner,
+                CopilotChange::Set(rotated_owner_pk),
+                0,
+                Amount::from_bits(500),
+                [9; 16],
+            ),
+            Err(CopilotRegisterError::OwnKey)
+        );
+
+        // Post-lattice co-pilots (`HybridMlDsa87`, `SlhDsa`, `SlhDsa256s`) register, encode,
+        // verify, and cancel sends cleanly!
+        for (scheme, seed) in [
+            (SignatureScheme::HybridMlDsa87, [0x81; 32]),
+            (SignatureScheme::SlhDsa, [0x82; 32]),
+            (SignatureScheme::SlhDsa256s, [0x83; 32]),
+        ] {
+            let mut copilot_kp = Keypair::from_seed(scheme, seed);
+            let copilot_pk = copilot_kp.public_key();
+            assert_eq!(
+                parse_copilot_key_code(&copilot_key_code(&copilot_pk)),
+                Some(copilot_pk)
+            );
+            let signed = sign_copilot_register_with_keypair(
+                &crate::TEST_CHAIN,
+                owner_addr,
+                &mut rotated_owner,
+                CopilotChange::Set(copilot_pk),
+                0,
+                Amount::from_bits(500),
+                [seed[0]; 16],
+            )
+            .unwrap();
+            assert!(signed.verify_in(&keys, &crate::TEST_CHAIN));
+            let reg = check_copilot_registration_in(
+                &keys,
+                &owner_addr,
+                None,
+                &CopilotChange::Set(copilot_pk),
+                0,
+                T,
+                DELAY,
+            )
+            .unwrap();
+            assert_eq!(effective_copilot(Some(&reg), T), Some(copilot_pk));
+
+            let s = a_send();
+            let (cpk, cid, csig) = sign_copilot_cancel_with_keypair(
+                &crate::TEST_CHAIN,
+                &mut copilot_kp,
+                &s.id,
+                &s.sender,
+            );
+            let pending = CopilotCancelSend {
+                send_id: &s.id,
+                sender: &s.sender,
+                cancel_until_unix: s.until,
+                state: SendState::Pending,
+                copilot_at_creation: Some(&copilot_pk),
+            };
+            let ok = check_copilot_cancel(&crate::TEST_CHAIN, &pending, &cpk, &csig, T).unwrap();
+            assert_eq!(ok.cancel_id, cid);
+            assert_eq!(ok.refund_to, s.sender);
+        }
     }
 }

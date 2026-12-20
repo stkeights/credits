@@ -70,8 +70,8 @@ use crate::seal::{
 };
 use crate::seal_apply_plan::{
     DAILY_ARCHIVAL_INTERVAL, SealApplyPlanError, advance_consensus_clock,
-    build_daily_archival_plan, build_seal_wal_records, issued_before_seal, proven_miners_of,
-    reserved_accounts_from_reserves, supply_before_seal,
+    build_daily_archival_plan, build_seal_wal_records_with_lane_counts, issued_before_seal,
+    proven_miners_of, reserved_accounts_from_reserves, supply_before_seal,
 };
 use crate::seal_chain::SealProof;
 use crate::seal_shares::author_shares;
@@ -356,162 +356,306 @@ impl<E: fmt::Display> fmt::Display for SealApplyStepError<E> {
 
 impl<E: fmt::Debug + fmt::Display> core::error::Error for SealApplyStepError<E> {}
 
-/// Executes the ENTIRE canonical epoch-seal application pipeline in one indivisible atomic step:
+/// Deep-module commit plan (`P4`) unifying verified seal settlement inputs, consensus-deterministic
+/// three-room lane counts (`fast_pay_count`, `sealed_ops_count`, `pool_spend_count`), pre-seal
+/// dust-drip tracking, consensus-only daily-archival hygiene exclusion sets, and atomic WAL commit
+/// execution via [`Self::commit_into`].
 ///
-/// 1. Extracts [`supply_before_seal`] and [`proven_miners_of`] from `engine`.
-/// 2. Computes [`seal_outcome_with_relay_context`].
-/// 3. Enforces the money-rule supply-conservation invariant ([`check_settlement_mint`]).
-/// 4. Builds the exact canonical WAL record batch via [`build_seal_wal_records`] on a cloned
-///    candidate [`RuleSchedule`], appending any caller-provided post-settlement hygiene records,
-///    automatic daily cold-account archival records on [`DAILY_ARCHIVAL_INTERVAL`] epochs, and
-///    any post-seal shielded-pool anchor record.
-/// 5. Commits the ENTIRE batch atomically into `engine` via
-///    `engine.validate_and_append_batch(sink, wal_records, true)` (full rollback on any error,
-///    leaving `engine`, `rules`, and the caller's clock completely untouched).
-/// 6. Advances the consensus MTP clock via [`advance_consensus_clock`].
-/// 7. Returns [`SealApplyOutput`] with the committed `outcome`, `new_clock`,
-///    `prev_cert_mtp_unix`, `new_state_root`, and `applied_record_count`.
+/// Existing callers using [`VerifiedSealApplyInput`] + [`apply_verified_seal_step`] remain
+/// source-compatible and delegate directly through [`EpochSealCommitPlan`].
+pub struct EpochSealCommitPlan<'a> {
+    /// Core verified seal inputs (epoch, seed, shares, reserves, committee, relay, proof, clock).
+    pub input: &'a VerifiedSealApplyInput<'a>,
+    /// Consensus-deterministic fast-path payment count for `sealing_epoch` (fed into
+    /// `WalRecord::SetLaneFeeMarket` instead of hardcoding `0`).
+    pub fast_pay_count: usize,
+    /// Number of contract operations included in the sealing epoch's `ops` slice (combined with
+    /// `reserves.dag_batches.op_count` via `max` so non-DAG sealed ops are never undercounted).
+    pub sealed_ops_count: usize,
+}
+
+impl<'a> EpochSealCommitPlan<'a> {
+    /// Builds a commit plan from a [`VerifiedSealApplyInput`].
+    #[must_use]
+    pub const fn from_apply_input(input: &'a VerifiedSealApplyInput<'a>) -> Self {
+        Self {
+            input,
+            fast_pay_count: 0,
+            sealed_ops_count: 0,
+        }
+    }
+
+    /// Sets the consensus-deterministic `fast_pay_count` observed for the sealing epoch.
+    #[must_use]
+    pub const fn with_fast_pay_count(mut self, fast_pay_count: usize) -> Self {
+        self.fast_pay_count = fast_pay_count;
+        self
+    }
+
+    /// Sets the sealed contract operation count from `ops.len()`.
+    #[must_use]
+    pub const fn with_sealed_ops_count(mut self, sealed_ops_count: usize) -> Self {
+        self.sealed_ops_count = sealed_ops_count;
+        self
+    }
+
+    /// Sets the sealed contract operation count directly from `ops`.
+    #[must_use]
+    pub const fn with_sealed_ops(mut self, ops: &[Hash32]) -> Self {
+        self.sealed_ops_count = ops.len();
+        self
+    }
+
+    /// Sets both `fast_pay_count` and `sealed_ops_count` (`ops.len()`).
+    #[must_use]
+    pub const fn with_lane_counts(
+        mut self,
+        fast_pay_count: usize,
+        sealed_ops_count: usize,
+    ) -> Self {
+        self.fast_pay_count = fast_pay_count;
+        self.sealed_ops_count = sealed_ops_count;
+        self
+    }
+
+    /// Computes the canonical consensus-deterministic three-room lane counts
+    /// `(fast_pay_count, contract_op_count, pool_spend_count)` for `WalRecord::SetLaneFeeMarket`.
+    #[must_use]
+    pub fn sealed_lane_counts(&self) -> (usize, usize, usize) {
+        let dag_op_count = self
+            .input
+            .reserves
+            .dag_batches
+            .map_or(0, |dag_ref| dag_ref.op_count as usize);
+        let pool_spend_count = self
+            .input
+            .reserves
+            .pool
+            .map_or(0, |pool_ref| pool_ref.spends as usize);
+        (
+            self.fast_pay_count,
+            self.sealed_ops_count.max(dag_op_count),
+            pool_spend_count,
+        )
+    }
+
+    /// Computes the canonical consensus-only account exclusion set for daily cold-account archival:
+    /// every account reserved in `reserves.account_nonce_pins`, every account credited in
+    /// `settlement_records`, and every account mutated in `input.extra_wal_records`.
+    #[must_use]
+    pub fn hygiene_excluded_accounts(&self, settlement_records: &[WalRecord]) -> BTreeSet<Address> {
+        let mut excluded = reserved_accounts_from_reserves(self.input.reserves);
+        for rec in settlement_records {
+            if let WalRecord::UpsertAccount { address, .. } = rec {
+                excluded.insert(*address);
+            }
+        }
+        for rec in self.input.extra_wal_records {
+            for (addr, _) in rec.account_updates() {
+                excluded.insert(*addr);
+            }
+            if let WalRecord::UpsertAccount { address, .. } = rec {
+                excluded.insert(*address);
+            }
+        }
+        excluded
+    }
+
+    /// Executes the entire indivisible atomic epoch-seal WAL application pipeline strictly
+    /// following [`crate::seal_apply_order::POST_SEAL_HYGIENE_ORDER`].
+    pub fn commit_into<S: WalByteSink>(
+        &self,
+        engine: &mut WalEngine,
+        sink: &mut S,
+        rules: &mut RuleSchedule,
+    ) -> Result<SealApplyOutput, SealApplyStepError<S::Error>> {
+        let input = self.input;
+
+        // 1. Extract pre-seal supply (strictly anchored to `engine.dust_swept_dripped_bits` with
+        //    zero caller override so swept dust drips into the Security Endurance Pool at most
+        //    once, `P-C10`, `RA2-MED-03`) and proven multi-epoch miners.
+        let supply = supply_before_seal(engine);
+        let proven_miners = proven_miners_of(engine);
+
+        // 2. Compute deterministic seal outcome (settlement, next committee, next seed, EMA, phi).
+        let outcome = seal_outcome_with_relay_context(
+            rules,
+            input.sealing_epoch,
+            input.epoch_seed,
+            input.settled_fees,
+            supply,
+            input.verified,
+            input.endurance_before,
+            input.current_committee,
+            Some(&proven_miners),
+            input.relay_context,
+        );
+
+        // 3. Enforce money-rule supply-conservation invariant before staging or writing WAL records.
+        check_settlement_mint(
+            rules.network(),
+            issued_before_seal(engine),
+            input.sealing_epoch,
+            outcome.settlement.minted_emission,
+        )
+        .map_err(|err| SealApplyStepError::Plan(SealApplyPlanError::MoneyRule(err)))?;
+
+        // 4. Build the canonical settlement WAL batch against a cloned candidate RuleSchedule so
+        //    any validation or sink error leaves `rules` bit-for-bit untouched.
+        let mut candidate_rules = rules.clone();
+        let sealed_lane_counts = self.sealed_lane_counts();
+        let settlement_records = build_seal_wal_records_with_lane_counts(
+            &mut candidate_rules,
+            engine,
+            input.sealing_epoch,
+            input.settled_fees,
+            input.sealed_shares,
+            input.verified,
+            &outcome,
+            sealed_lane_counts,
+        )
+        .map_err(SealApplyStepError::Plan)?;
+
+        let archival_excluded = self.hygiene_excluded_accounts(&settlement_records);
+
+        // Open an indivisible `O(k)` undo-log stage so post-settlement hygiene steps observe the
+        // exact post-apply `LedgerState` (`POST_SEAL_HYGIENE_ORDER`) while rolling back atomically
+        // on any error (`06 HIGH-06`).
+        engine
+            .begin_stage()
+            .map_err(|err| SealApplyStepError::Wal(err.widen()))?;
+
+        // Step 1 (POST_SEAL_HYGIENE_ORDER): Append settlement batch (including SetEpochDifficulty
+        // + SetLaneFeeMarket) into the open stage.
+        if let Err(err) = engine.validate_and_append_batch(sink, settlement_records, false) {
+            let _ = engine.abort_stage();
+            return Err(SealApplyStepError::Wal(err));
+        }
+
+        // Steps 2-3 (POST_SEAL_HYGIENE_ORDER): Stage caller-provided post-settlement hygiene
+        // records (legacy advancement and abandoned handle release) before daily archival inspects
+        // state.
+        if !input.extra_wal_records.is_empty()
+            && let Err(err) =
+                engine.validate_and_append_batch(sink, input.extra_wal_records.to_vec(), false)
+        {
+            let _ = engine.abort_stage();
+            return Err(SealApplyStepError::Wal(err));
+        }
+
+        // Step 4 (POST_SEAL_HYGIENE_ORDER): Compute daily cold-account archival directly on the
+        // POST-settlement / POST-extra `engine.state()`.
+        let sealing_rules = *rules.rules_at(input.sealing_epoch);
+        let next_epoch = EpochId(input.sealing_epoch.0.saturating_add(1));
+        let next_rules = *candidate_rules.rules_at(next_epoch);
+        let mut prune_fast_tx_ids_keep: Option<usize> = None;
+        if next_epoch.0.is_multiple_of(DAILY_ARCHIVAL_INTERVAL) {
+            let daily_plan = build_daily_archival_plan(
+                &sealing_rules,
+                engine.state(),
+                next_epoch,
+                input.seal_time_unix,
+                &archival_excluded,
+            );
+            prune_fast_tx_ids_keep = daily_plan.prune_fast_tx_ids_keep;
+            if !daily_plan.wal_records.is_empty()
+                && let Err(err) =
+                    engine.validate_and_append_batch(sink, daily_plan.wal_records, false)
+            {
+                let _ = engine.abort_stage();
+                return Err(SealApplyStepError::Wal(err));
+            }
+        }
+
+        // Step 6 (POST_SEAL_HYGIENE_ORDER): Record post-seal shielded-pool anchor against
+        // `next_rules.fast_pool_spends` (`candidate_rules.rules_at(next_epoch)`) and POST-extra
+        // `engine.pq_pool_fast`.
+        if next_rules.fast_pool_spends
+            && let Some(anchor) = input.seal_pool_anchor
+            && anchor != Hash32::ZERO
+            && engine.pq_pool_fast.anchors.last() != Some(&anchor)
+        {
+            let mut next_fast = engine.pq_pool_fast.clone();
+            next_fast.anchors.push(anchor);
+            if next_fast.anchors.len() > MAX_PQ_POOL_ANCHORS {
+                let excess = next_fast.anchors.len() - MAX_PQ_POOL_ANCHORS;
+                next_fast.anchors.drain(..excess);
+            }
+            if let Err(err) =
+                engine.validate_and_append_batch(sink, alloc::vec![next_fast.to_record()], false)
+            {
+                let _ = engine.abort_stage();
+                return Err(SealApplyStepError::Wal(err));
+            }
+        }
+
+        // 5. Commit the ENTIRE staged batch atomically via WalEngine (`sync_now = true`; full
+        //    `O(k)` undo-log rollback on any sink/encode error).
+        let applied_record_count = engine.staged_record_count();
+        engine
+            .commit_stage_into(sink, true)
+            .map_err(SealApplyStepError::Wal)?;
+
+        // Commit updated signal/holder tallies into `rules` ONLY after WAL durability succeeded.
+        *rules = candidate_rules;
+
+        // Step 5 (POST_SEAL_HYGIENE_ORDER): Prune superseded non-nullifier fast-path tx IDs on the
+        // daily archival cadence after durable WAL commit succeeded.
+        if let Some(keep) = prune_fast_tx_ids_keep {
+            engine.state_mut().prune_superseded_fast_tx_ids(keep);
+        }
+
+        // 6. Advance the consensus MTP clock.
+        let mut new_clock = input.clock_before;
+        let prev_cert_mtp_unix = advance_consensus_clock(
+            &mut new_clock,
+            input.sealing_epoch,
+            input.seal_time_unix,
+            input.proof,
+            input.current_committee,
+            input.epoch_interval_ms,
+        );
+
+        // 7. Return deterministic post-seal output.
+        let new_state_root = engine.state().state_merkle_root();
+        Ok(SealApplyOutput {
+            outcome,
+            new_clock,
+            prev_cert_mtp_unix,
+            new_state_root,
+            applied_record_count,
+        })
+    }
+}
+
+/// Executes the ENTIRE canonical epoch-seal application pipeline in one indivisible atomic step
+/// via [`EpochSealCommitPlan::from_apply_input`].
+///
+/// Callers with non-zero fast-path payments or sealed contract ops should prefer
+/// [`apply_verified_seal_step_with_lanes`] or [`EpochSealCommitPlan`].
 pub fn apply_verified_seal_step<S: WalByteSink>(
     engine: &mut WalEngine,
     sink: &mut S,
     rules: &mut RuleSchedule,
     input: &VerifiedSealApplyInput<'_>,
 ) -> Result<SealApplyOutput, SealApplyStepError<S::Error>> {
-    // 1. Extract pre-seal supply and proven multi-epoch miners from materialized state.
-    let supply = supply_before_seal(engine);
-    let proven_miners = proven_miners_of(engine);
+    EpochSealCommitPlan::from_apply_input(input).commit_into(engine, sink, rules)
+}
 
-    // 2. Compute deterministic seal outcome (settlement, next committee, next seed, EMA, phi).
-    let outcome = seal_outcome_with_relay_context(
-        rules,
-        input.sealing_epoch,
-        input.epoch_seed,
-        input.settled_fees,
-        supply,
-        input.verified,
-        input.endurance_before,
-        input.current_committee,
-        Some(&proven_miners),
-        input.relay_context,
-    );
-
-    // 3. Enforce money-rule supply-conservation invariant before building or writing WAL records.
-    check_settlement_mint(
-        rules.network(),
-        issued_before_seal(engine),
-        input.sealing_epoch,
-        outcome.settlement.minted_emission,
-    )
-    .map_err(|err| SealApplyStepError::Plan(SealApplyPlanError::MoneyRule(err)))?;
-
-    // 4. Build the canonical WAL record batch against a cloned candidate RuleSchedule so a WAL or
-    //    sink failure never leaves `rules` half-mutated.
-    let mut candidate_rules = rules.clone();
-    let mut wal_records = build_seal_wal_records(
-        &mut candidate_rules,
-        engine,
-        input.sealing_epoch,
-        input.settled_fees,
-        input.sealed_shares,
-        input.verified,
-        &outcome,
-    )
-    .map_err(SealApplyStepError::Plan)?;
-
-    // Collect accounts credited in this seal so daily archival never evicts an account being
-    // rewarded in the same atomic batch.
-    let mut archival_excluded = reserved_accounts_from_reserves(input.reserves);
-    for rec in &wal_records {
-        if let WalRecord::UpsertAccount { address, .. } = rec {
-            archival_excluded.insert(*address);
-        }
-    }
-
-    // Append optional post-settlement hygiene records (legacy/handle updates) in canonical order.
-    if !input.extra_wal_records.is_empty() {
-        for rec in input.extra_wal_records {
-            for (addr, _) in rec.account_updates() {
-                archival_excluded.insert(*addr);
-            }
-            if let WalRecord::UpsertAccount { address, .. } = rec {
-                archival_excluded.insert(*address);
-            }
-        }
-        wal_records.extend(input.extra_wal_records.iter().cloned());
-    }
-
-    // Append daily cold-account archival records on DAILY_ARCHIVAL_INTERVAL epochs, keeping
-    // post-settlement `trailing_fee_ems_after_bits` and `unreplenished_archived_after_bits`
-    // consistent inside the single atomic batch.
-    let sealing_rules = *rules.rules_at(input.sealing_epoch);
-    let next_epoch = EpochId(input.sealing_epoch.0.saturating_add(1));
-    if next_epoch.0.is_multiple_of(DAILY_ARCHIVAL_INTERVAL) {
-        let daily_plan = build_daily_archival_plan(
-            &sealing_rules,
-            engine,
-            next_epoch,
-            input.seal_time_unix,
-            &archival_excluded,
-        );
-        for rec in daily_plan.wal_records {
-            match rec {
-                WalRecord::SetTrailingFeeEms { .. } => {
-                    wal_records.push(WalRecord::SetTrailingFeeEms {
-                        trailing_fee_ems_bits: outcome.trailing_fee_ems_after_bits,
-                        unreplenished_archived_bits: outcome
-                            .unreplenished_archived_after_bits
-                            .saturating_add(daily_plan.newly_archived_bits),
-                    });
-                }
-                other => wal_records.push(other),
-            }
-        }
-    }
-
-    // Record post-seal shielded-pool anchor when fast_pool_spends is active and a new anchor is supplied.
-    if sealing_rules.fast_pool_spends
-        && let Some(anchor) = input.seal_pool_anchor
-        && anchor != Hash32::ZERO
-        && engine.pq_pool_fast.anchors.last() != Some(&anchor)
-    {
-        let mut next_fast = engine.pq_pool_fast.clone();
-        next_fast.anchors.push(anchor);
-        if next_fast.anchors.len() > MAX_PQ_POOL_ANCHORS {
-            let excess = next_fast.anchors.len() - MAX_PQ_POOL_ANCHORS;
-            next_fast.anchors.drain(..excess);
-        }
-        wal_records.push(next_fast.to_record());
-    }
-
-    // 5. Commit the ENTIRE batch atomically via WalEngine (durable sync_now = true; full rollback on error).
-    let applied_record_count = wal_records.len();
-    engine
-        .validate_and_append_batch(sink, wal_records, true)
-        .map_err(SealApplyStepError::Wal)?;
-
-    // Commit updated signal/holder tallies into `rules` ONLY after WAL durability succeeded.
-    *rules = candidate_rules;
-
-    // 6. Advance the consensus MTP clock.
-    let mut new_clock = input.clock_before;
-    let prev_cert_mtp_unix = advance_consensus_clock(
-        &mut new_clock,
-        input.sealing_epoch,
-        input.seal_time_unix,
-        input.proof,
-        input.current_committee,
-        input.epoch_interval_ms,
-    );
-
-    // 7. Return deterministic post-seal output.
-    let new_state_root = engine.state().state_merkle_root();
-    Ok(SealApplyOutput {
-        outcome,
-        new_clock,
-        prev_cert_mtp_unix,
-        new_state_root,
-        applied_record_count,
-    })
+/// Like [`apply_verified_seal_step`], supplying real consensus-deterministic `fast_pay_count` and
+/// `sealed_ops_count` (`ops.len()`) into [`EpochSealCommitPlan`] so all three rooms of
+/// `LaneFeeMarket` step accurately on every epoch seal.
+pub fn apply_verified_seal_step_with_lanes<S: WalByteSink>(
+    engine: &mut WalEngine,
+    sink: &mut S,
+    rules: &mut RuleSchedule,
+    input: &VerifiedSealApplyInput<'_>,
+    fast_pay_count: usize,
+    sealed_ops_count: usize,
+) -> Result<SealApplyOutput, SealApplyStepError<S::Error>> {
+    EpochSealCommitPlan::from_apply_input(input)
+        .with_lane_counts(fast_pay_count, sealed_ops_count)
+        .commit_into(engine, sink, rules)
 }
 
 // ============================================================================================== //
@@ -572,12 +716,25 @@ pub fn verify_protocol_constitution_and_pins(
     if !r0.hybrid_accounts_only
         || r0.polls_enabled
         || r0.demo_fiat_mediator_enabled
-        || !r0.supply_line
-        || !r0.seal_time_cap
+        || !r0.reward_bound_shares
+        || !r0.recursive_zk_fold_enabled
         || !r0.dynamic_ponc_difficulty
+        || !r0.stateless_guardian_keys
+        || !r0.pool_note_eras
+        || !r0.seal_time_cap
+        || !r0.key_rotation.enabled
+        || !r0.shielded_pool_deposits
+        || !r0.records_release_handover
+        || !r0.fast_pool_spends
+        || !r0.supply_line
+        || !r0.elastic_fee_rooms
+        || !r0.cohort_committee_rotation
+        || !r0.edge_relay_rewards
         || !r0.certified_bft_dag_ordering
+        || !r0.records_work_rate
         || !r0.median_seal_clock
-        || r0.max_zk_work_share_bps > MAINNET_MAX_ZK_WORK_SHARE_BPS
+        || r0.ponc_vm != xcr_ponc::PoncVmConfig::laptop_l3_profile()
+        || r0.max_zk_work_share_bps != MAINNET_MAX_ZK_WORK_SHARE_BPS
     {
         return Err("mainnet genesis rule flags violate constitutional safety invariants");
     }
@@ -744,9 +901,17 @@ mod tests {
         let receipts = vec![receipt];
         let receipt_root = compute_receipt_root(epoch, relay_addr, &receipts);
         let cpu_share = mine_single_cpu_share(&rules, epoch, &seed, &miner);
-        let relay_share =
-            ComputeShare::new_edge_relay_share(epoch, relay_addr, vec![], 1, receipt_root)
-                .expect("valid relay share");
+        let relay_pow_bits = new_share_dag(&rules, epoch, seed).effective_edge_relay_pow_bits();
+        let relay_share = ComputeShare::mine_edge_relay_share(
+            epoch,
+            &seed,
+            relay_addr,
+            vec![],
+            1,
+            receipt_root,
+            relay_pow_bits,
+        )
+        .expect("valid authenticated relay share");
 
         let sealed_shares = vec![
             (cpu_share.clone(), miner.public_key(), miner.public_key()),
@@ -1203,6 +1368,113 @@ mod tests {
         assert_eq!(out1.new_clock.current_mtp_unix, 1_800_000_060);
         assert_eq!(out1.new_clock.last_epoch, EpochId(1));
         assert_eq!(sink.sync_calls, 2);
+        // [C-02] / [C-24]: Verify SetEpochDifficulty and SetLaneFeeMarket were durably persisted.
+        assert_eq!(
+            engine.state().last_epoch_difficulty_q8_opt(),
+            Some(verified1.dag.min_difficulty_q8)
+        );
+        assert!(engine.state().lane_fee_market.is_some());
+    }
+
+    #[test]
+    fn high06_apply_verified_seal_step_runs_post_apply_hygiene_prunes_fast_txs_and_checks_next_rules()
+     {
+        use xcr_primitives::{AccountState, DEFAULT_ACCOUNT_DAILY_LIMIT};
+        use xcr_state::archival::MAX_RECENT_FAST_TX_IDS;
+
+        // Enable `fast_pool_spends` strictly at `next_epoch` (not `sealing_epoch`) to prove
+        // `apply_verified_seal_step` checks `candidate_rules.rules_at(next_epoch).fast_pool_spends`.
+        let sealing_epoch = EpochId(DAILY_ARCHIVAL_INTERVAL - 1);
+        let next_epoch = EpochId(DAILY_ARCHIVAL_INTERVAL);
+        let mut rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet)
+            .with_local_test_activation(EpochId(0), |r| {
+                r.fast_pool_spends = false;
+                r.state_hygiene.empty_account_archival_epochs = 1;
+            })
+            .unwrap()
+            .with_local_test_activation(next_epoch, |r| {
+                r.fast_pool_spends = true;
+            })
+            .unwrap();
+        let seed = derive_epoch_seed(
+            NetworkProfile::LocalDevnet,
+            sealing_epoch,
+            &Hash32([0x44; 32]),
+        );
+        let miner = Keypair::from_seed(SignatureScheme::Ed25519, [0x81; 32]);
+        let share = mine_single_cpu_share(&rules, sealing_epoch, &seed, &miner);
+        let sealed_shares = vec![(share, miner.public_key(), miner.public_key())];
+        let verified =
+            verify_seal_shares(&rules, sealing_epoch, &seed, &[], &sealed_shares).unwrap();
+
+        let mut engine = WalEngine::new_empty();
+        let mut sink = MemWalSink::new();
+        // Seed > MAX_RECENT_FAST_TX_IDS finalized non-nullifier tx IDs so daily pruning fires.
+        for i in 0..(MAX_RECENT_FAST_TX_IDS + 5) {
+            let mut h = [0u8; 32];
+            h[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            engine
+                .state_mut()
+                .record_finalized_tx_at(Hash32(h), EpochId(i as u64));
+        }
+        // Seed a dormant empty account created at epoch 0 that becomes archivable on daily cadence.
+        let dormant = Keypair::from_seed(SignatureScheme::Ed25519, [0x82; 32]);
+        engine
+            .validate_and_append(
+                &mut sink,
+                WalRecord::UpsertAccount {
+                    address: dormant.address(),
+                    public_key: dormant.public_key(),
+                    state: AccountState::new(Amount::ZERO, DEFAULT_ACCOUNT_DAILY_LIMIT),
+                },
+                false,
+            )
+            .unwrap();
+        let reserves = SealReserves::default();
+        let anchor = Hash32([0xcd; 32]);
+        let out = apply_verified_seal_step(
+            &mut engine,
+            &mut sink,
+            &mut rules,
+            &VerifiedSealApplyInput {
+                sealing_epoch,
+                epoch_seed: &seed,
+                seal_time_unix: 1_900_000_000,
+                settled_fees: Amount::from_bits(100),
+                sealed_shares: &sealed_shares,
+                verified: &verified,
+                reserves: &reserves,
+                endurance_before: SecurityEndurancePool::default(),
+                current_committee: None,
+                relay_context: None,
+                proof: &SealProof::Genesis(Vec::new()),
+                clock_before: ConsensusClock::new(0),
+                epoch_interval_ms: 60_000,
+                seal_pool_anchor: Some(anchor),
+                extra_wal_records: &[],
+            },
+        )
+        .expect("daily archival seal step must commit atomically");
+
+        assert_eq!(out.new_state_root, engine.state().state_merkle_root());
+        assert!(
+            engine.pq_pool_fast.is_anchor(&anchor),
+            "fast_pool_spends activating at next_epoch must record seal_pool_anchor"
+        );
+        assert!(
+            !engine.state().accounts.contains_key(&dormant.address()),
+            "daily archival sweep must archive dormant empty account on post-apply state"
+        );
+        assert_eq!(
+            engine.state().finalized_txs.len(),
+            MAX_RECENT_FAST_TX_IDS,
+            "daily archival step must execute prune_superseded_fast_tx_ids"
+        );
+        assert_eq!(
+            engine.state().last_epoch_difficulty_q8_opt(),
+            Some(verified.dag.min_difficulty_q8)
+        );
+        assert!(engine.state().lane_fee_market.is_some());
     }
 
     #[test]
@@ -1224,5 +1496,335 @@ mod tests {
         assert_ne!(report_a1.constitution_digest, Hash32::ZERO);
         assert_eq!(report_a1, report_a2);
         assert_ne!(report_a1.constitution_digest, report_b.constitution_digest);
+    }
+
+    #[test]
+    fn epoch_seal_commit_plan_wires_real_fast_pay_and_ops_counts_into_lane_fee_market() {
+        let mut rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet)
+            .with_local_test_activation(EpochId(0), |r| {
+                r.elastic_fee_rooms = true;
+                r.fast_path_lane_capacity = 10;
+                r.seal_lane_capacity = 10;
+            })
+            .unwrap();
+        let epoch0 = EpochId(0);
+        let seed0 = derive_epoch_seed(NetworkProfile::LocalDevnet, epoch0, &Hash32::ZERO);
+        let miner = Keypair::from_seed(SignatureScheme::Ed25519, [0x91; 32]);
+        let share0 = mine_single_cpu_share(&rules, epoch0, &seed0, &miner);
+        let sealed_shares0 = vec![(share0, miner.public_key(), miner.public_key())];
+        let verified0 = verify_seal_shares(&rules, epoch0, &seed0, &[], &sealed_shares0).unwrap();
+
+        let mut engine = WalEngine::new_empty();
+        let mut sink = MemWalSink::new();
+        let reserves = SealReserves::default();
+        let input = VerifiedSealApplyInput {
+            sealing_epoch: epoch0,
+            epoch_seed: &seed0,
+            seal_time_unix: 1_800_000_000,
+            settled_fees: Amount::from_bits(100),
+            sealed_shares: &sealed_shares0,
+            verified: &verified0,
+            reserves: &reserves,
+            endurance_before: SecurityEndurancePool::default(),
+            current_committee: None,
+            relay_context: None,
+            proof: &SealProof::Genesis(Vec::new()),
+            clock_before: ConsensusClock::new(0),
+            epoch_interval_ms: 60_000,
+            seal_pool_anchor: None,
+            extra_wal_records: &[],
+        };
+
+        // Pass 100% congested fast-pay count (10/10) and contract ops (10/10) via EpochSealCommitPlan!
+        let plan = EpochSealCommitPlan::from_apply_input(&input).with_lane_counts(10, 10);
+        assert_eq!(plan.sealed_lane_counts(), (10, 10, 0));
+        plan.commit_into(&mut engine, &mut sink, &mut rules)
+            .expect("commit plan succeeds");
+        let market_congested = engine.state().lane_fee_market.expect("market persisted");
+
+        // Compare against an uncongested (0, 0) seal: congested base fees MUST strictly exceed quiet fees!
+        let mut quiet_rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet)
+            .with_local_test_activation(EpochId(0), |r| {
+                r.elastic_fee_rooms = true;
+                r.fast_path_lane_capacity = 10;
+                r.seal_lane_capacity = 10;
+            })
+            .unwrap();
+        let mut quiet_engine = WalEngine::new_empty();
+        let mut quiet_sink = MemWalSink::new();
+        apply_verified_seal_step(&mut quiet_engine, &mut quiet_sink, &mut quiet_rules, &input)
+            .expect("quiet seal succeeds");
+        let market_quiet = quiet_engine
+            .state()
+            .lane_fee_market
+            .expect("quiet market persisted");
+
+        assert!(
+            market_congested.fast_pay_base_fee_bits > market_quiet.fast_pay_base_fee_bits,
+            "real fast_pay_count=10 must raise fast_pay_base_fee_bits ({} vs {})",
+            market_congested.fast_pay_base_fee_bits,
+            market_quiet.fast_pay_base_fee_bits
+        );
+        assert!(
+            market_congested.contract_seal_base_fee_bits > market_quiet.contract_seal_base_fee_bits,
+            "real ops_count=10 must raise contract_seal_base_fee_bits ({} vs {})",
+            market_congested.contract_seal_base_fee_bits,
+            market_quiet.contract_seal_base_fee_bits
+        );
+    }
+
+    #[test]
+    fn pc10_dust_swept_drips_exactly_once_across_multi_epoch_seals_and_wal_replay() {
+        use xcr_primitives::{AccountState, DEFAULT_ACCOUNT_DAILY_LIMIT};
+
+        let mut rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+        let miner = Keypair::from_seed(SignatureScheme::Ed25519, [0x95; 32]);
+        let dust_acct_1 = Keypair::from_seed(SignatureScheme::Ed25519, [0x96; 32]);
+        let dust_acct_2 = Keypair::from_seed(SignatureScheme::Ed25519, [0x97; 32]);
+        let reserves = SealReserves::default();
+
+        let mut engine = WalEngine::new_empty();
+        let mut sink = MemWalSink::new();
+
+        // Seed and sweep D = 250_000 dust bits via real `ArchiveRootOnly` WAL record before Epoch 0.
+        let d1: u128 = 250_000;
+        engine
+            .validate_and_append(
+                &mut sink,
+                WalRecord::UpsertAccount {
+                    address: dust_acct_1.address(),
+                    public_key: dust_acct_1.public_key(),
+                    state: AccountState::new(Amount::from_bits(d1), DEFAULT_ACCOUNT_DAILY_LIMIT),
+                },
+                false,
+            )
+            .expect("seed dust account 1");
+        let (arch_rec1, _, dust_delta1) = engine
+            .state()
+            .archive_root_only_plan(
+                &[dust_acct_1.address()],
+                EpochId(0),
+                Amount::from_bits(1_000_000),
+                false,
+            )
+            .expect("archive plan 1")
+            .expect("present");
+        assert_eq!(dust_delta1, d1);
+        engine
+            .validate_and_append(&mut sink, arch_rec1, true)
+            .expect("commit archive 1");
+        assert_eq!(engine.state().dust_swept_bits, d1);
+        assert_eq!(engine.state().dust_swept_dripped_bits, 0);
+        assert_eq!(engine.state().pending_dust_swept_bits(), d1);
+
+        // Compute expected Endurance Pool transition on Epoch 0 WITHOUT dust for exact conservation comparison.
+        let epoch0 = EpochId(0);
+        let seed0 = derive_epoch_seed(NetworkProfile::LocalDevnet, epoch0, &Hash32::ZERO);
+        let share0 = mine_single_cpu_share(&rules, epoch0, &seed0, &miner);
+        let sealed0 = vec![(share0, miner.public_key(), miner.public_key())];
+        let verified0 = verify_seal_shares(&rules, epoch0, &seed0, &[], &sealed0).unwrap();
+
+        // First verify atomic rollback preserves `dust_swept_dripped_bits == 0` on WAL sink error!
+        sink.fail_next_append = true;
+        let rollback_err = apply_verified_seal_step(
+            &mut engine,
+            &mut sink,
+            &mut rules,
+            &VerifiedSealApplyInput {
+                sealing_epoch: epoch0,
+                epoch_seed: &seed0,
+                seal_time_unix: 1_800_000_000,
+                settled_fees: Amount::ZERO,
+                sealed_shares: &sealed0,
+                verified: &verified0,
+                reserves: &reserves,
+                endurance_before: SecurityEndurancePool::default(),
+                current_committee: None,
+                relay_context: None,
+                proof: &SealProof::Genesis(Vec::new()),
+                clock_before: ConsensusClock::new(0),
+                epoch_interval_ms: 60_000,
+                seal_pool_anchor: None,
+                extra_wal_records: &[],
+            },
+        );
+        assert!(rollback_err.is_err());
+        assert_eq!(engine.state().dust_swept_dripped_bits, 0);
+        assert_eq!(engine.state().pending_dust_swept_bits(), d1);
+
+        // Apply Epoch 0 cleanly: +D1 MUST drip into `endurance_after` and persist `SetDustSweptDripped(D1)`.
+        let out0 = apply_verified_seal_step(
+            &mut engine,
+            &mut sink,
+            &mut rules,
+            &VerifiedSealApplyInput {
+                sealing_epoch: epoch0,
+                epoch_seed: &seed0,
+                seal_time_unix: 1_800_000_000,
+                settled_fees: Amount::ZERO,
+                sealed_shares: &sealed0,
+                verified: &verified0,
+                reserves: &reserves,
+                endurance_before: SecurityEndurancePool::default(),
+                current_committee: None,
+                relay_context: None,
+                proof: &SealProof::Genesis(Vec::new()),
+                clock_before: ConsensusClock::new(0),
+                epoch_interval_ms: 60_000,
+                seal_pool_anchor: None,
+                extra_wal_records: &[],
+            },
+        )
+        .expect("epoch 0 seal commits");
+        assert_eq!(out0.outcome.dust_swept_dripped_after_bits, d1);
+        assert_eq!(
+            out0.outcome.endurance_after.balance.bits(),
+            out0.outcome.settlement.endurance_deposited.bits() + d1,
+            "Epoch 0 must credit +D1 swept dust into endurance_after"
+        );
+        assert_eq!(engine.state().dust_swept_dripped_bits, d1);
+        assert_eq!(engine.state().pending_dust_swept_bits(), 0);
+
+        // Epochs 1, 2, 3: ZERO extra dust inflation! Every epoch must satisfy exact pool conservation:
+        // `endurance_after == endurance_before - settlement.endurance_drip + settlement.endurance_deposited`.
+        let mut prev_shares = sealed0;
+        let mut prev_seed = out0.outcome.next_epoch_seed;
+        let mut endurance = out0.outcome.endurance_after;
+        let mut clock = out0.new_clock;
+        for ep in 1u64..=3u64 {
+            let epoch = EpochId(ep);
+            let share = mine_single_cpu_share(&rules, epoch, &prev_seed, &miner);
+            let sealed = vec![(share, miner.public_key(), miner.public_key())];
+            let verified =
+                verify_seal_shares(&rules, epoch, &prev_seed, &prev_shares, &sealed).unwrap();
+            let endurance_before_bits = endurance.balance.bits();
+            let out = apply_verified_seal_step(
+                &mut engine,
+                &mut sink,
+                &mut rules,
+                &VerifiedSealApplyInput {
+                    sealing_epoch: epoch,
+                    epoch_seed: &prev_seed,
+                    seal_time_unix: 1_800_000_000 + ep * 60,
+                    settled_fees: Amount::ZERO,
+                    sealed_shares: &sealed,
+                    verified: &verified,
+                    reserves: &reserves,
+                    endurance_before: endurance,
+                    current_committee: None,
+                    relay_context: None,
+                    proof: &SealProof::Genesis(Vec::new()),
+                    clock_before: clock,
+                    epoch_interval_ms: 60_000,
+                    seal_pool_anchor: None,
+                    extra_wal_records: &[],
+                },
+            )
+            .expect("subsequent epoch seal commits");
+
+            let expected_endurance = endurance_before_bits
+                - out.outcome.settlement.endurance_drip.bits()
+                + out.outcome.settlement.endurance_deposited.bits();
+            assert_eq!(
+                out.outcome.endurance_after.balance.bits(),
+                expected_endurance,
+                "Epoch {ep} must NOT re-drip swept dust (zero recurring inflation)"
+            );
+            assert_eq!(out.outcome.dust_swept_dripped_after_bits, d1);
+            assert_eq!(engine.state().dust_swept_dripped_bits, d1);
+            assert_eq!(engine.state().pending_dust_swept_bits(), 0);
+
+            prev_shares = sealed;
+            prev_seed = out.outcome.next_epoch_seed;
+            endurance = out.outcome.endurance_after;
+            clock = out.new_clock;
+        }
+
+        // Sweep a second batch D2 = 75_000 before Epoch 4: Epoch 4 must drip ONLY +D2 (not D1+D2),
+        // and Epoch 5 must drip 0.
+        let d2: u128 = 75_000;
+        engine
+            .validate_and_append(
+                &mut sink,
+                WalRecord::UpsertAccount {
+                    address: dust_acct_2.address(),
+                    public_key: dust_acct_2.public_key(),
+                    state: AccountState::new(Amount::from_bits(d2), DEFAULT_ACCOUNT_DAILY_LIMIT),
+                },
+                false,
+            )
+            .expect("seed dust account 2");
+        let (arch_rec2, _, dust_delta2) = engine
+            .state()
+            .archive_root_only_plan(
+                &[dust_acct_2.address()],
+                EpochId(4),
+                Amount::from_bits(1_000_000),
+                false,
+            )
+            .expect("archive plan 2")
+            .expect("present");
+        assert_eq!(dust_delta2, d2);
+        engine
+            .validate_and_append(&mut sink, arch_rec2, true)
+            .expect("commit archive 2");
+        assert_eq!(engine.state().dust_swept_bits, d1 + d2);
+        assert_eq!(engine.state().pending_dust_swept_bits(), d2);
+
+        let epoch4 = EpochId(4);
+        let share4 = mine_single_cpu_share(&rules, epoch4, &prev_seed, &miner);
+        let sealed4 = vec![(share4, miner.public_key(), miner.public_key())];
+        let verified4 =
+            verify_seal_shares(&rules, epoch4, &prev_seed, &prev_shares, &sealed4).unwrap();
+        let endurance_before_4 = endurance.balance.bits();
+        let out4 = apply_verified_seal_step(
+            &mut engine,
+            &mut sink,
+            &mut rules,
+            &VerifiedSealApplyInput {
+                sealing_epoch: epoch4,
+                epoch_seed: &prev_seed,
+                seal_time_unix: 1_800_000_240,
+                settled_fees: Amount::ZERO,
+                sealed_shares: &sealed4,
+                verified: &verified4,
+                reserves: &reserves,
+                endurance_before: endurance,
+                current_committee: None,
+                relay_context: None,
+                proof: &SealProof::Genesis(Vec::new()),
+                clock_before: clock,
+                epoch_interval_ms: 60_000,
+                seal_pool_anchor: None,
+                extra_wal_records: &[],
+            },
+        )
+        .expect("epoch 4 seal commits");
+        assert_eq!(
+            out4.outcome.endurance_after.balance.bits(),
+            endurance_before_4 - out4.outcome.settlement.endurance_drip.bits()
+                + out4.outcome.settlement.endurance_deposited.bits()
+                + d2,
+            "Epoch 4 must drip ONLY incremental +D2"
+        );
+        assert_eq!(out4.outcome.dust_swept_dripped_after_bits, d1 + d2);
+        assert_eq!(engine.state().dust_swept_dripped_bits, d1 + d2);
+        assert_eq!(engine.state().pending_dust_swept_bits(), 0);
+
+        // Full WAL replay from `sink.bytes` MUST reproduce exact `dust_swept_bits`,
+        // `dust_swept_dripped_bits`, `state_merkle_root()`, and `state_merkle_root_384()`.
+        let replay =
+            WalEngine::from_replayed_wal_bytes(&sink.bytes, None).expect("WAL replay succeeds");
+        assert_eq!(replay.engine.state().dust_swept_bits, d1 + d2);
+        assert_eq!(replay.engine.state().dust_swept_dripped_bits, d1 + d2);
+        assert_eq!(replay.engine.state().pending_dust_swept_bits(), 0);
+        assert_eq!(
+            replay.engine.state().state_merkle_root(),
+            engine.state().state_merkle_root()
+        );
+        assert_eq!(
+            replay.engine.state().build_state_tree_384().root(),
+            engine.state().build_state_tree_384().root()
+        );
     }
 }

@@ -35,6 +35,7 @@
 //! How an archive record is stored: a kind byte, then the fields of that kind, one line each.
 
 use alloc::vec::Vec;
+use xcr_codec::wire::WireError;
 use xcr_codec::{struct_codec, wire_table};
 use xcr_contracts::wire::{Addr, Codec, Epoch, Flag01, Hash, List32, Sampler, U32, U64, U128};
 
@@ -44,7 +45,7 @@ use super::{
 };
 
 /// An archived account, in the bytes of [`ArchivedAccountLeaf::to_bytes`].
-struct Leaf;
+pub(crate) struct Leaf;
 impl Codec<ArchivedAccountLeaf> for Leaf {
     fn put(&self, value: &ArchivedAccountLeaf, out: &mut Vec<u8>) {
         out.extend_from_slice(&value.to_bytes());
@@ -119,6 +120,14 @@ pub struct ArchivePayload;
 impl Codec<ArchiveRecord> for ArchivePayload {
     fn put(&self, value: &ArchiveRecord, out: &mut Vec<u8>) {
         encode_into(value, out);
+    }
+    fn try_put(&self, value: &ArchiveRecord, out: &mut Vec<u8>) -> Result<(), WireError> {
+        let start = out.len();
+        if let Err(err) = try_encode_into(value, out) {
+            out.truncate(start);
+            return Err(err);
+        }
+        Ok(())
     }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<ArchiveRecord> {
         let record = decode(bytes.get(*pos..)?)?;

@@ -40,7 +40,7 @@ use xcr_crypto::{PublicKey, chain_domain_hash};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
 use crate::amm_pools::{
-    CANONICAL_POOL_FEE_TIERS_BPS, POOL_FEE_TIER_STANDARD_BPS, mul_div_floor_u128, mul_u128_wide,
+    CANONICAL_POOL_FEE_TIERS_BPS, POOL_FEE_TIER_STANDARD_BPS, U256, mul_div_floor_u128,
     pool_swap_out_with_fee_bps_u128,
 };
 
@@ -203,8 +203,8 @@ fn leg_out(tier: &ActiveTier, dx: u128) -> Option<u128> {
     if new_out == 0 {
         return None;
     }
-    let k_before = mul_u128_wide(tier.reserve_in, tier.reserve_out);
-    let k_after = mul_u128_wide(new_in, new_out);
+    let k_before = U256::mul_u128(tier.reserve_in, tier.reserve_out);
+    let k_after = U256::mul_u128(new_in, new_out);
     (k_after >= k_before).then_some(dy)
 }
 

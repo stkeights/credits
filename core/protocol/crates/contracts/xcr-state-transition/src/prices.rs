@@ -47,13 +47,13 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use xcr_contracts::amm_pools::resolve_base_asset_and_tier;
-use xcr_contracts::fiat_indexed_pay::local_currency_pay_digest;
+use xcr_contracts::fiat_indexed_pay::{LocalCurrencyPayment, local_currency_pay_digest};
 use xcr_contracts::oracle_feeds::{
     MAX_ORACLE_DEVIATION_BPS, ORACLE_REPORTER_BOND_BITS, compute_trimmed_median_micros,
-    fiat_cents_to_xcr, is_valid_feed_id, oracle_deviation_within_bounds, price_report_digest,
+    fiat_cents_to_xcr, is_valid_feed_id, oracle_report_passes_circuit_breaker, price_report_digest,
     verify_price_sig_in,
 };
-use xcr_primitives::{Address, Amount, ChainDomain};
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 use xcr_state::ledger_apply::{
     MAX_ACTIVE_PRICE_FEEDS, MAX_ORACLE_AGE_SECS, MAX_REPORTERS_PER_FEED,
 };
@@ -66,9 +66,26 @@ use crate::{
     require_weight_fee, unchanged, weight_min_fee,
 };
 
+/// Encodes a canonical 16-byte `LocalCurrencyPayment` wire salt embedding `deadline_unix` in the
+/// first 8 little-endian bytes (`C-20`).
+#[inline]
+pub fn encode_local_currency_salt_with_deadline(deadline_unix: u64, nonce: [u8; 8]) -> [u8; 16] {
+    let mut salt = [0u8; 16];
+    salt[..8].copy_from_slice(&deadline_unix.to_le_bytes());
+    salt[8..].copy_from_slice(&nonce);
+    salt
+}
+
 /// Answers a [`NodeRpcRequest::GetPoolsAndPrices`]: up to 24 pools with liquidity and up to
-/// 24 feeds with their reference price.
+/// 24 feeds with their reference price, filtering stale reports against the latest seal clock
+/// (if known). Prefer [`pools_and_prices_at`] when an explicit `ctx.now_unix` is available.
 pub fn pools_and_prices(req: &NodeRpcRequest, state: &LedgerState) -> Outcome {
+    pools_and_prices_at(req, state, 0)
+}
+
+/// Answers a [`NodeRpcRequest::GetPoolsAndPrices`] filtering expired oracle reports against
+/// `now_unix` (`C-20`).
+pub fn pools_and_prices_at(req: &NodeRpcRequest, state: &LedgerState, now_unix: u64) -> Outcome {
     let NodeRpcRequest::GetPoolsAndPrices = req else {
         unreachable!("dispatched by request type")
     };
@@ -107,16 +124,21 @@ pub fn pools_and_prices(req: &NodeRpcRequest, state: &LedgerState) -> Outcome {
                         .filter(|&(rep, &(_, ts))| {
                             state.accounts.get(rep).is_some_and(|a| {
                                 a.state.balance.bits() >= ORACLE_REPORTER_BOND_BITS
-                            }) && state.is_oracle_reporter_active(rep, ts, 0)
+                            }) && state.is_oracle_reporter_active(rep, ts, now_unix)
                         })
                         .map(|(_, &(_, ts))| ts)
                         .max()?;
+                let ref_ts = if now_unix > 0 {
+                    now_unix
+                } else {
+                    funded_max_ts
+                };
                 let active_prices: Vec<u64> =
                     reps.iter()
                         .filter(|&(rep, &(_, ts))| {
                             state.accounts.get(rep).is_some_and(|a| {
                                 a.state.balance.bits() >= ORACLE_REPORTER_BOND_BITS
-                            }) && state.is_oracle_reporter_active(rep, ts, funded_max_ts)
+                            }) && state.is_oracle_reporter_active(rep, ts, ref_ts)
                         })
                         .map(|(_, &(p, _))| p)
                         .collect();
@@ -250,7 +272,9 @@ pub fn submit_report(
                 "stale or rate-limited price report (min 60s between updates)",
             );
         }
-        // Enforce 15% deviation circuit breaker when an active prior median exists.
+        // Enforce 15% deviation circuit breaker ONLY once >= 3 active bonded reporters have
+        // established a quorum median (`C-20`), preventing a single `price_micros = 1` report
+        // from permanently bricking the feed.
         if let Some(existing_reps) = state.price_feeds.get(feed_id) {
             let prev_prices: Vec<u64> = existing_reps
                 .iter()
@@ -263,13 +287,11 @@ pub fn submit_report(
                 })
                 .map(|(_, &(p, _))| p)
                 .collect();
-            if let Some(prev_med) = compute_trimmed_median_micros(&prev_prices)
-                && !oracle_deviation_within_bounds(
-                    prev_med,
-                    *price_micros,
-                    MAX_ORACLE_DEVIATION_BPS,
-                )
-            {
+            if !oracle_report_passes_circuit_breaker(
+                &prev_prices,
+                *price_micros,
+                MAX_ORACLE_DEVIATION_BPS,
+            ) {
                 return reject(
                     state,
                     *tx_id,
@@ -327,14 +349,67 @@ pub fn submit_report(
     }
 }
 
-/// Runs a [`NodeRpcRequest::LocalCurrencyPayment`] at the feed's reference price.
+/// Runs a deadline-bound V3 [`LocalCurrencyPayment`] at the feed's reference price (`C-20`),
+/// mandatorily enforcing [`LocalCurrencyPayment::validate_deadline`] against `ctx.now_unix`.
+pub fn local_currency_payment_v3(
+    chain: &ChainDomain,
+    payment: &LocalCurrencyPayment,
+    state: &LedgerState,
+    ctx: &Ctx,
+) -> Outcome {
+    let tx_id = payment.tx_id;
+    if state.spent_nullifiers.contains(&tx_id) {
+        return unchanged(state, tx_id, payment.max_xcr_spend, "fiat payment settled");
+    }
+    if ctx.now_unix == 0 {
+        return reject(state, tx_id, "seal timestamp must be non-zero");
+    }
+    if let Err(err) = payment.validate_deadline(ctx.now_unix) {
+        return reject(state, tx_id, err);
+    }
+    if let Err(err) = payment.verify_in(state, chain, ctx.now_unix) {
+        return reject(state, tx_id, err);
+    }
+    let req = NodeRpcRequest::LocalCurrencyPayment {
+        tx_id: payment.tx_id,
+        payer: payment.payer,
+        payer_pubkey: payment.payer_pubkey,
+        recipient: payment.recipient,
+        feed_id: payment.feed_id.clone(),
+        fiat_cents: payment.fiat_cents,
+        max_xcr_spend: payment.max_xcr_spend,
+        fee: payment.max_fee,
+        salt: payment.salt,
+        signature_bytes: payment.signature_bytes.clone(),
+    };
+    if require_weight_fee(&req, payment.max_fee, ctx).is_err() {
+        return reject(state, tx_id, "invalid LocalCurrencyPayment fee");
+    }
+    settle_local_currency_payment(
+        tx_id,
+        &payment.payer,
+        &payment.recipient,
+        &payment.feed_id,
+        payment.fiat_cents,
+        payment.max_xcr_spend,
+        payment.max_fee,
+        state,
+        ctx,
+    )
+}
+
+/// Runs a [`NodeRpcRequest::LocalCurrencyPayment`] at the feed's reference price (`C-20`).
+///
+/// Accepts V3 deadline-bound payments (`XCR.PRICE.LOCAL_CURRENCY_PAY.V3`, embedding
+/// `deadline_unix` in `salt[..8]`) and enforces [`LocalCurrencyPayment::validate_deadline`]
+/// against `ctx.now_unix`. On Mainnet (`ctx.hybrid_accounts_only`), legacy deadline-less V2
+/// payments are refused.
 pub fn local_currency_payment(
     chain: &ChainDomain,
     req: &NodeRpcRequest,
     state: &LedgerState,
     ctx: &Ctx,
 ) -> Outcome {
-    let mut records: Vec<WalRecord> = Vec::new();
     let NodeRpcRequest::LocalCurrencyPayment {
         tx_id,
         payer,
@@ -350,11 +425,46 @@ pub fn local_currency_payment(
     else {
         unreachable!("dispatched by request type")
     };
-    {
-        if state.spent_nullifiers.contains(tx_id) {
-            return unchanged(state, *tx_id, *max_xcr_spend, "fiat payment settled");
+    if state.spent_nullifiers.contains(tx_id) {
+        return unchanged(state, *tx_id, *max_xcr_spend, "fiat payment settled");
+    }
+    if ctx.now_unix == 0 {
+        return reject(state, *tx_id, "seal timestamp must be non-zero");
+    }
+    if require_weight_fee(req, *fee, ctx).is_err() {
+        return reject(state, *tx_id, "invalid LocalCurrencyPayment signature");
+    }
+    let mut deadline_bytes = [0u8; 8];
+    deadline_bytes.copy_from_slice(&salt[..8]);
+    let candidate_v3 = LocalCurrencyPayment {
+        tx_id: *tx_id,
+        payer: *payer,
+        payer_pubkey: *payer_pubkey,
+        recipient: *recipient,
+        feed_id: feed_id.clone(),
+        fiat_cents: *fiat_cents,
+        max_xcr_spend: *max_xcr_spend,
+        max_fee: *fee,
+        deadline_unix: u64::from_le_bytes(deadline_bytes),
+        salt: *salt,
+        signature_bytes: signature_bytes.clone(),
+    };
+    if candidate_v3.expected_digest(chain) == *tx_id {
+        if let Err(err) = candidate_v3.validate_deadline(ctx.now_unix) {
+            return reject(state, *tx_id, err);
         }
-        let expected = local_currency_pay_digest(
+        if let Err(err) = candidate_v3.verify_in(state, chain, ctx.now_unix) {
+            return reject(state, *tx_id, err);
+        }
+    } else {
+        if ctx.hybrid_accounts_only {
+            return reject(
+                state,
+                *tx_id,
+                "LocalCurrencyPayment requires V3 deadline_unix on this network",
+            );
+        }
+        let expected_v2 = local_currency_pay_digest(
             chain,
             payer,
             recipient,
@@ -364,17 +474,41 @@ pub fn local_currency_payment(
             *fee,
             salt,
         );
-        if expected != *tx_id
-            || require_weight_fee(req, *fee, ctx).is_err()
+        if expected_v2 != *tx_id
             || !verify_price_sig_in(state, payer_pubkey, payer, tx_id, signature_bytes)
         {
             return reject(state, *tx_id, "invalid LocalCurrencyPayment signature");
         }
-        if ctx.now_unix == 0 {
-            return reject(state, *tx_id, "seal timestamp must be non-zero");
-        }
+    }
+    settle_local_currency_payment(
+        *tx_id,
+        payer,
+        recipient,
+        feed_id,
+        *fiat_cents,
+        *max_xcr_spend,
+        *fee,
+        state,
+        ctx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settle_local_currency_payment(
+    tx_id: Hash32,
+    payer: &Address,
+    recipient: &Address,
+    feed_id: &str,
+    fiat_cents: u64,
+    max_xcr_spend: Amount,
+    fee: Amount,
+    state: &LedgerState,
+    ctx: &Ctx,
+) -> Outcome {
+    let mut records: Vec<WalRecord> = Vec::new();
+    {
         let Some(reps) = state.price_feeds.get(feed_id) else {
-            return reject(state, *tx_id, "price feed not found");
+            return reject(state, tx_id, "price feed not found");
         };
         let ref_ts = ctx.now_unix;
         let prices: Vec<u64> = reps
@@ -389,35 +523,35 @@ pub fn local_currency_payment(
             .map(|(_, &(p, _))| p)
             .collect();
         if prices.len() < ctx.min_oracle_quorum {
-            return reject(state, *tx_id, "insufficient oracle reporter quorum");
+            return reject(state, tx_id, "insufficient oracle reporter quorum");
         }
         let Some(med_micros) = compute_trimmed_median_micros(&prices) else {
-            return reject(state, *tx_id, "no current price reports");
+            return reject(state, tx_id, "no current price reports");
         };
-        let Some(xcr_due) = fiat_cents_to_xcr(*fiat_cents, med_micros) else {
-            return reject(state, *tx_id, "fiat-to-XCR conversion failed");
+        let Some(xcr_due) = fiat_cents_to_xcr(fiat_cents, med_micros) else {
+            return reject(state, tx_id, "fiat-to-XCR conversion failed");
         };
-        if xcr_due > *max_xcr_spend {
+        if xcr_due > max_xcr_spend {
             return reject(
                 state,
-                *tx_id,
+                tx_id,
                 "XCR at the reference price exceeds max_xcr_spend",
             );
         }
         if let Err(reason) = state.check_deposit_filter_allowed(payer, recipient, xcr_due) {
-            return reject(state, *tx_id, reason);
+            return reject(state, tx_id, reason);
         }
         let net_payer_debit = if payer == recipient {
-            *fee
+            fee
         } else {
-            let Some(tot) = xcr_due.checked_add(*fee) else {
-                return reject(state, *tx_id, "overflow");
+            let Some(tot) = xcr_due.checked_add(fee) else {
+                return reject(state, tx_id, "overflow");
             };
             tot
         };
         let p_new = match debit_balance_checked(state, payer, net_payer_debit) {
             Ok(b) => b,
-            Err(err) => return reject(state, *tx_id, err),
+            Err(err) => return reject(state, tx_id, err),
         };
         let mut accounts: BTreeMap<Address, Amount> = BTreeMap::new();
         let mut archived_stubs: BTreeMap<Address, ArchivedAccountStub> = BTreeMap::new();
@@ -431,12 +565,12 @@ pub fn local_currency_payment(
                 xcr_due,
             )
         {
-            return reject(state, *tx_id, err);
+            return reject(state, tx_id, err);
         }
         let account_updates: Vec<(Address, Amount)> = accounts.into_iter().collect();
-        let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
+        let fs = charge_split(ctx.legacy_supply_floor_bps, fee);
         records.push(WalRecord::UpsertPriceOrFreeTransfer {
-            tx_id: *tx_id,
+            tx_id,
             oracle_report: None,
             free_slot: None,
             account_updates,
@@ -446,7 +580,7 @@ pub fn local_currency_payment(
         Change::receipt(
             records,
             Some(fs),
-            *tx_id,
+            tx_id,
             xcr_due,
             format!(
                 "settled {}.{:02} via `{feed_id}` ({}.{:06}) -> {}",

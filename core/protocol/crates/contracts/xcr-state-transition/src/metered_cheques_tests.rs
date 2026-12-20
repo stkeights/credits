@@ -119,7 +119,12 @@ fn a_cash_pays_the_payee_in_one_record() {
         let Some(Outcome::Write(change)) = crate::execute(&chain, &req, &state, &ctx) else {
             panic!("a valid cash writes");
         };
-        let split = crate::charge_split(floor, ctx.min_fee);
+        let expected_fee = crate::weight_min_fee(&req, &ctx);
+        assert!(
+            expected_fee > ctx.min_fee,
+            "3-signature metered cheque must charge > 1x base min_fee"
+        );
+        let split = crate::charge_split(floor, expected_fee);
         assert_eq!(change.fees, vec![split]);
         let [
             WalRecord::SettleCheck {
@@ -138,7 +143,7 @@ fn a_cash_pays_the_payee_in_one_record() {
             &vec![
                 (
                     account_keypair(&DRAWER).address(),
-                    xcr(47).checked_sub(ctx.min_fee).unwrap()
+                    xcr(47).checked_sub(expected_fee).unwrap()
                 ),
                 (account_keypair(&PAYEE).address(), xcr(53)),
             ]

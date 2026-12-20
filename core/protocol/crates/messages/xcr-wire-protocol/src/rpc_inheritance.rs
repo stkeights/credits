@@ -39,6 +39,7 @@
 
 use alloc::vec::Vec;
 use xcr_codec::struct_codec;
+use xcr_codec::wire::WireError;
 use xcr_contracts::wire::{
     Addr, Amt, Bytes, Codec, Epoch, Flag01, Hash, List8, MultisigSig, NonEmptyBytes, Opt, Pubkey,
     Raw, SampleMode, Sampler, U8, U16, U64,
@@ -159,6 +160,19 @@ impl Codec<u16> for ShareBps {
     fn put(&self, value: &u16, out: &mut Vec<u8>) {
         U16.put(value, out);
     }
+    fn try_put(&self, value: &u16, out: &mut Vec<u8>) -> Result<(), WireError> {
+        if *value == 0 {
+            return Err(WireError::LengthUnderflow { len: 0, min: 1 });
+        }
+        if *value > LEGACY_BPS_TOTAL {
+            return Err(WireError::LengthOverflow {
+                len: usize::from(*value),
+                max: usize::from(LEGACY_BPS_TOTAL),
+            });
+        }
+        U16.put(value, out);
+        Ok(())
+    }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<u16> {
         U16.take(bytes, pos)
             .filter(|bps| (1..=10_000).contains(bps))
@@ -180,11 +194,48 @@ impl Codec<LegacyAllocation> for Allocation {
         U8.put(&value.kem_alg, out);
         Raw.put(&value.ephemeral_pub, out);
         U8.put(&value.view_tag, out);
-        let len = u32::try_from(value.kem_ciphertext.len())
-            .expect("LegacyAllocation kem_ciphertext exceeds u32::MAX");
-        out.extend_from_slice(&len.to_le_bytes());
-        out.extend_from_slice(&value.kem_ciphertext);
+        let len = value.kem_ciphertext.len().min(u32::MAX as usize);
+        out.extend_from_slice(&(len as u32).to_le_bytes());
+        out.extend_from_slice(&value.kem_ciphertext[..len]);
         Raw.put(&value.sealed_note, out);
+    }
+    fn try_put(&self, value: &LegacyAllocation, out: &mut Vec<u8>) -> Result<(), WireError> {
+        if value.kem_ciphertext.is_empty() {
+            if !matches!(value.kem_alg, 0 | KEM_ALG_ML_KEM_768 | KEM_ALG_ML_KEM_1024) {
+                return Err(WireError::InvalidDiscriminant(value.kem_alg));
+            }
+        } else {
+            let expected = match value.kem_alg {
+                KEM_ALG_ML_KEM_768 => LEGACY_KEM_CT_BYTES,
+                KEM_ALG_ML_KEM_1024 => LEGACY_KEM_CT_ML_KEM_1024_BYTES,
+                other => return Err(WireError::InvalidDiscriminant(other)),
+            };
+            if value.kem_ciphertext.len() < expected {
+                return Err(WireError::LengthUnderflow {
+                    len: value.kem_ciphertext.len(),
+                    min: expected,
+                });
+            }
+            if value.kem_ciphertext.len() > expected {
+                return Err(WireError::LengthOverflow {
+                    len: value.kem_ciphertext.len(),
+                    max: expected,
+                });
+            }
+        }
+        let start = out.len();
+        Addr.put(&value.destination, out);
+        if let Err(err) = ShareBps.try_put(&value.share_bps, out).and_then(|()| {
+            U8.put(&value.kem_alg, out);
+            Raw.put(&value.ephemeral_pub, out);
+            U8.put(&value.view_tag, out);
+            Bytes(LEGACY_KEM_CT_ML_KEM_1024_BYTES).try_put(&value.kem_ciphertext, out)
+        }) {
+            out.truncate(start);
+            return Err(err);
+        }
+        Raw.put(&value.sealed_note, out);
+        Ok(())
     }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<LegacyAllocation> {
         let destination = Addr.take(bytes, pos)?;
@@ -265,12 +316,28 @@ impl Codec<LegacySplitPolicy> for Policy {
         U64.put(&value.grace_epochs, out);
         U8.put(&value.deeds_recipient_index, out);
         Hash.put(&value.pool_owner_commitment, out);
-        let count = u8::try_from(value.allocations.len())
-            .expect("LegacySplitPolicy allocations exceed u8::MAX");
+        let count = value.allocations.len().min(usize::from(u8::MAX)) as u8;
         U8.put(&count, out);
-        for alloc in &value.allocations {
+        for alloc in value.allocations.iter().take(usize::from(count)) {
             Allocation.put(alloc, out);
         }
+    }
+    fn try_put(&self, value: &LegacySplitPolicy, out: &mut Vec<u8>) -> Result<(), WireError> {
+        if value.version != LEGACY_POLICY_VERSION_V1 {
+            return Err(WireError::InvalidDiscriminant(value.version));
+        }
+        let start = out.len();
+        U8.put(&value.version, out);
+        Addr.put(&value.owner, out);
+        U64.put(&value.inactivity_epochs, out);
+        U64.put(&value.grace_epochs, out);
+        U8.put(&value.deeds_recipient_index, out);
+        Hash.put(&value.pool_owner_commitment, out);
+        if let Err(err) = ALLOCATIONS.try_put(&value.allocations, out) {
+            out.truncate(start);
+            return Err(err);
+        }
+        Ok(())
     }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<LegacySplitPolicy> {
         let version = U8.take(bytes, pos)?;

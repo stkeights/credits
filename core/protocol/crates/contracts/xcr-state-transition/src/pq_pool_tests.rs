@@ -83,7 +83,7 @@ fn a_deposit_writes_one_pool_record_once_and_only_on_its_own_network() {
         legacy_supply_floor_bps: 5_000,
         ..Ctx::new(schedule.rules_at(EpochId(0)), 1_900_000_000)
     };
-    let fee = ctx.min_fee.bits() as u64;
+    let fee = crate::pq_pool::pq_pool_weight_min_fee_bits(160 * 1024, ctx.min_fee.bits()) as u64;
     let mut account = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x91; 32]);
     let mut state = LedgerState::new();
     state.apply_in_memory(
@@ -97,7 +97,23 @@ fn a_deposit_writes_one_pool_record_once_and_only_on_its_own_network() {
         },
         true,
     );
-    let amount = 1_000 * fee;
+    let amount = 10 * fee;
+
+    // Underpriced flat 1x `ctx.min_fee` deposit MUST be rejected (`08 HIGH-09`).
+    let cheap = deposit_tx(
+        &chain,
+        &mut account,
+        1_000 * ctx.min_fee.bits() as u64,
+        ctx.min_fee.bits() as u64,
+    );
+    let cheap_out = transact(&chain, &cheap.to_bytes(), &state, &ctx).unwrap();
+    assert!(matches!(
+        cheap_out.outcome,
+        Outcome::Answer(NodeRpcResponse::ContractReceipt {
+            accepted: false,
+            ..
+        })
+    ));
 
     // Made for another run of the network: refused, nothing written.
     let other_run = ChainDomain::new(chain.chain_id, Hash32([0xee; 32]));
@@ -123,7 +139,10 @@ fn a_deposit_writes_one_pool_record_once_and_only_on_its_own_network() {
     );
     assert!(matches!(
         &change.records[..],
-        [WalRecord::UpsertPqPool { .. }]
+        [
+            WalRecord::UpsertPqPool { .. },
+            WalRecord::SetPqPoolBackupFrontier384 { .. }
+        ]
     ));
     for record in change.records {
         state.apply_in_memory(record, true);
@@ -132,6 +151,8 @@ fn a_deposit_writes_one_pool_record_once_and_only_on_its_own_network() {
         state.pq_pool_balance,
         Amount::from_bits(u128::from(amount - fee))
     );
+    assert_ne!(state.pq_pool_backup_root_384, [0u8; 48]);
+    assert_eq!(state.pq_pool_backup_tree_384_leaves_count, 1);
 
     // Again: already recorded, accepted, nothing written.
     let again = transact(&chain, &tx.to_bytes(), &state, &ctx).unwrap();
@@ -483,4 +504,119 @@ fn pq_pool_overlay_tracks_rolling_and_frozen_roots_identically_to_ledger() {
     assert!(overlay.has_pq_pool_root(&hash(0)));
     assert!(!overlay.has_pq_pool_root(&hash(1)));
     assert!(overlay.has_nullifier(&hash(200_003)));
+}
+
+#[test]
+fn ra3_high01_ra2_rollover_records_raw_rpo_root_and_eagerly_resets_frontier() {
+    use crate::pq_pool::{RootCheck, transact_decoded};
+    use xcr_stark_circuits::pool::{NoteFrontier, TREE_DEPTH};
+    use xcr_state::{PQ_POOL_ERA_CAPACITY, pq_pool_era_anchor_key, pq_pool_frontier_len};
+
+    let chain = NetworkProfile::LocalDevnet.chain_domain();
+    let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+    let mut ctx = Ctx::new(schedule.rules_at(EpochId(0)), 1_900_000_000);
+    ctx.pool_note_eras = true;
+    let fee = crate::pq_pool::pq_pool_weight_min_fee_bits(160 * 1024, ctx.min_fee.bits()) as u64;
+
+    let mut account = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x95; 32]);
+    let mut state = LedgerState::new();
+    state.latest_epoch = EpochId(400);
+    state.apply_in_memory(
+        WalRecord::UpsertAccount {
+            address: account.address(),
+            public_key: account.public_key(),
+            state: AccountState::new(
+                Amount::from_credits(1_000).unwrap(),
+                Amount::from_credits(1_000).unwrap(),
+            ),
+        },
+        true,
+    );
+
+    // Helper: construct a canonical `NoteFrontier` one note shy of `PQ_POOL_ERA_CAPACITY` (`2^32 - 1`).
+    let mut near_full_bytes = vec![0u8; 8 + 32 * TREE_DEPTH];
+    near_full_bytes[..8].copy_from_slice(&(PQ_POOL_ERA_CAPACITY - 1).to_le_bytes());
+    let near_full_frontier = NoteFrontier::from_bytes(&near_full_bytes).expect("valid frontier");
+    assert_eq!(near_full_frontier.len(), PQ_POOL_ERA_CAPACITY - 1);
+
+    // --- Test 1: Era 0 -> Era 1 exact 2^32 boundary rollover in `transact_decoded` ---
+    state.pq_pool_active_era = 0;
+    state.pq_pool_total_notes = PQ_POOL_ERA_CAPACITY - 1;
+    state.pq_pool_frontier = near_full_frontier.to_bytes();
+    state.recompute_state_tree();
+
+    let tx0 = deposit_tx(&chain, &mut account, 10 * fee, fee);
+    let mut expected_e0_frontier = near_full_frontier.clone();
+    expected_e0_frontier.append(tx0.outputs[0].cm).unwrap();
+    let expected_e0_raw_rpo = digest_bytes(&expected_e0_frontier.root());
+
+    let done0 = transact_decoded(&chain, &tx0, &state, &ctx, RootCheck::AnyKnown, true).unwrap();
+    let Outcome::Write(ch0) = done0.outcome else {
+        panic!("Era 0 -> 1 boundary deposit must succeed");
+    };
+    for r in ch0.records {
+        state.apply_in_memory(r, true);
+    }
+    assert_eq!(state.pq_pool_total_notes, PQ_POOL_ERA_CAPACITY);
+    assert_eq!(state.pq_pool_active_era, 1);
+    assert_eq!(
+        pq_pool_frontier_len(&state.pq_pool_frontier),
+        Some(0),
+        "RA2-CRIT-01: frontier must eagerly reset to empty at exact 2^32 boundary"
+    );
+    assert_eq!(
+        state.retired_era_note_roots.get(&0),
+        Some(&expected_e0_raw_rpo),
+        "Era 0 rollover must record exact raw RPO Digest in retired_era_note_roots"
+    );
+    let inc_root0 = state.state_merkle_root();
+    state.recompute_state_tree();
+    assert_eq!(state.state_merkle_root(), inc_root0);
+
+    // --- Test 2: Era 1 -> Era 2 exact boundary rollover in `transact_decoded` ---
+    // Must record the RAW RPO `Digest` in `retired_era_note_roots[1]`, NEVER the BLAKE3
+    // `pq_pool_era_anchor_key(1, raw)`!
+    state.pq_pool_active_era = 1;
+    state.pq_pool_total_notes = 2 * PQ_POOL_ERA_CAPACITY - 1;
+    state.pq_pool_frontier = near_full_frontier.to_bytes();
+    state.recompute_state_tree();
+
+    let tx1 = deposit_tx(&chain, &mut account, 12 * fee, fee);
+    let mut expected_e1_frontier = near_full_frontier;
+    expected_e1_frontier.append(tx1.outputs[0].cm).unwrap();
+    let expected_e1_raw_rpo = digest_bytes(&expected_e1_frontier.root());
+    let expected_e1_blake3_anchor = pq_pool_era_anchor_key(1, &Hash32(expected_e1_raw_rpo));
+    assert_ne!(
+        expected_e1_raw_rpo, expected_e1_blake3_anchor.0,
+        "sanity: Era 1 raw RPO digest differs from BLAKE3 ERA_ANCHOR key"
+    );
+
+    let done1 = transact_decoded(&chain, &tx1, &state, &ctx, RootCheck::AnyKnown, true).unwrap();
+    let Outcome::Write(ch1) = done1.outcome else {
+        panic!("Era 1 -> 2 boundary deposit must succeed");
+    };
+    for r in ch1.records {
+        state.apply_in_memory(r, true);
+    }
+    assert_eq!(state.pq_pool_total_notes, 2 * PQ_POOL_ERA_CAPACITY);
+    assert_eq!(state.pq_pool_active_era, 2);
+    assert_eq!(
+        pq_pool_frontier_len(&state.pq_pool_frontier),
+        Some(0),
+        "RA2-CRIT-01: frontier must eagerly reset to empty at Era 1 -> 2 boundary"
+    );
+    assert_eq!(
+        state.retired_era_note_roots.get(&1),
+        Some(&expected_e1_raw_rpo),
+        "RA2-HIGH-01 / RA3-HIGH-01: Era 1 rollover MUST record raw RPO Digest (NOT BLAKE3 anchor_key) in retired_era_note_roots[1]"
+    );
+    assert!(
+        state
+            .pq_pool_frozen_era_roots
+            .contains(&expected_e1_blake3_anchor),
+        "Era 1 BLAKE3 spend anchor key must remain permanently frozen in pq_pool_frozen_era_roots"
+    );
+    let inc_root1 = state.state_merkle_root();
+    state.recompute_state_tree();
+    assert_eq!(state.state_merkle_root(), inc_root1);
 }

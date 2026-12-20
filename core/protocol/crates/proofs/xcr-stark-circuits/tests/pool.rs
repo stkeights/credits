@@ -318,3 +318,258 @@ fn u64_note_position_above_u32_max_proves_and_verifies_cleanly() {
     wrong_era.era = 0;
     assert!(verify_spend(&wrong_era, &proof).is_err());
 }
+
+/// Regression test for C-14 (STARK-C01 + STARK-H02):
+/// Diversified shielded addresses derive independent `(owner_d, kem_ek_d, scan_pub_d)` (unlinkable)
+/// and are 100% scannable, decryptable, spendable via `SpendAir` (suites 0x01 & 0x02), sweepable
+/// via `LegacySweepAir` (binding to base `owner`), provable via `CleanOriginAir` (suites 0x01 &
+/// 0x02), and signallable via `HolderSignal` (suites 0x01 & 0x02).
+#[test]
+fn diversified_shielded_addresses_are_unlinkable_spendable_sweepable_clean_and_signallable() {
+    use xcr_primitives::{Address, ChainDomain, Hash32};
+    use xcr_stark_circuits::association_set_air::{
+        CleanOriginWitness, clean_leaf, prove_clean_origin, prove_clean_origin_pq128,
+        verify_clean_origin, verify_clean_origin_pq128,
+    };
+    use xcr_stark_circuits::holder_signal::{
+        HolderChoice, SpentKeyGaps, prove_holder_signal, prove_holder_signal_pq128,
+        verify_holder_signal, verify_holder_signal_pq128,
+    };
+    use xcr_stark_circuits::pool::{CompactNoteHeader, nullifier};
+    use xcr_stark_circuits::pool_air::{
+        LegacySweepInput, prove_legacy_sweep, prove_spend_pq128, verify_legacy_sweep,
+        verify_spend_pq128,
+    };
+    use xcr_stark_circuits::pool_tx::{
+        PoolTx, address_from_uri, address_to_uri, build_legacy_sweep_pool_tx, build_pool_tx,
+    };
+
+    const CHAIN: ChainDomain = ChainDomain::new("xcr-diversified-e2e", Hash32([0x4d; 32]));
+
+    let bob = SpendingKey::from_seed(&[0xB1; 32]);
+    let carol = SpendingKey::from_seed(&[0xC2; 32]);
+    let d1 = [0x11u8; 16];
+    let d2 = [0x22u8; 16];
+
+    // 1. Unlinkability (STARK-H02): distinct diversifiers produce completely distinct
+    //    `(owner, kem_ek, scan_pub)` from each other and from the base address.
+    let base_addr = bob.tagged_address();
+    let addr1 = bob.diversified_address(d1);
+    let addr2 = bob.diversified_address(d2);
+    assert_eq!(bob.diversified_address([0u8; 16]), base_addr);
+    assert_ne!(addr1.owner, base_addr.owner);
+    assert_ne!(addr1.owner, addr2.owner);
+    assert_ne!(addr1.kem_ek, base_addr.kem_ek);
+    assert_ne!(addr1.kem_ek, addr2.kem_ek);
+    assert_ne!(addr1.scan_pub, base_addr.scan_pub);
+    assert_ne!(addr1.scan_pub, addr2.scan_pub);
+
+    // URI round-trip preserves diversified address verbatim.
+    let uri1 = address_to_uri(&addr1);
+    let parsed1 = address_from_uri(&uri1).expect("diversified URI parses");
+    assert_eq!(parsed1, addr1);
+
+    // 2. Create note to diversified address `addr1`, scan + decrypt + FVK verify:
+    let (note_d1, enc_d1) = create_note(&parsed1, 10_000, b"div-pay", &[0x71; 32]).unwrap();
+    assert_eq!(note_d1.diversifier, d1);
+
+    let bob_ivk = bob.incoming_viewing_key();
+    let bob_fvk = bob.full_viewing_key();
+    // Compact header scan with diversified viewing key matches d1, NOT base or d2:
+    let header = CompactNoteHeader {
+        view_tag: enc_d1.view_tag,
+        eph_pk: enc_d1
+            .ephemeral_x25519
+            .expect("diversified note has eph_pk"),
+        shard_hint: 0,
+    };
+    assert!(bob_ivk.matches_compact_header_diversified(&header, &d1));
+    assert!(!bob_ivk.matches_compact_header(&header));
+    assert!(!bob_ivk.matches_compact_header_diversified(&header, &d2));
+
+    // Decrypt succeeds ONLY with d1, populating `note.diversifier = d1`:
+    assert_eq!(bob_ivk.decrypt(&enc_d1), None);
+    assert_eq!(bob_ivk.decrypt_diversified(&enc_d1, &d2), None);
+    let dec_d1 = bob_ivk
+        .decrypt_diversified(&enc_d1, &d1)
+        .expect("Bob decrypts diversified note");
+    assert_eq!(dec_d1, note_d1);
+    assert_eq!(dec_d1.diversifier, d1);
+
+    let mut tree = NoteTree::new();
+    let pos = tree.append(enc_d1.cm).unwrap() as u32;
+    let nf = nullifier(&dec_d1.commitment(), &bob.nk, pos);
+    assert!(bob_fvk.is_own_spend(&dec_d1, pos, &nf));
+    assert!(bob_fvk.is_own_spend_diversified_in_era(&dec_d1, &d1, 0, pos, &nf));
+    assert!(!bob_fvk.is_own_spend_diversified_in_era(&dec_d1, &d2, 0, pos, &nf));
+    assert!(!carol.full_viewing_key().is_own_spend(&dec_d1, pos, &nf));
+
+    // 3. SpendAir (both suite 0x01 and PQ-128 suite 0x02) + PoolTx:
+    let spend_in = SpendInput {
+        note: dec_d1.clone(),
+        position: pos,
+        path: tree.path(u64::from(pos)).unwrap(),
+        ask: bob.ask,
+        nk: bob.nk,
+    };
+    let (to_carol, to_carol_enc) =
+        create_note(&carol.diversified_address(d2), 9_900, b"fwd", &[0x72; 32]).unwrap();
+    let (st_01, pf_01) = prove_spend(
+        tree.root(),
+        std::slice::from_ref(&spend_in),
+        std::slice::from_ref(&to_carol),
+        [0x73; 32],
+        [0x74; 32],
+    )
+    .expect("diversified note spends under SpendAir suite 0x01");
+    assert_eq!(st_01.value_balance, 100);
+    assert_eq!(st_01.nullifiers, vec![nf]);
+    assert_eq!(verify_spend(&st_01, &pf_01), Ok(()));
+
+    let (st_02, pf_02) = prove_spend_pq128(
+        tree.root(),
+        std::slice::from_ref(&spend_in),
+        std::slice::from_ref(&to_carol),
+        [0x73; 32],
+        [0x75; 32],
+    )
+    .expect("diversified note spends under SpendAir suite 0x02 (PQ-128)");
+    assert_eq!(verify_spend_pq128(&st_02, &pf_02), Ok(()));
+
+    let tx = build_pool_tx(
+        &CHAIN,
+        tree.root(),
+        std::slice::from_ref(&spend_in),
+        &[(to_carol.clone(), to_carol_enc)],
+        100,
+        None,
+        None,
+        [0x76; 32],
+    )
+    .expect("PoolTx spends diversified note");
+    assert_eq!(
+        PoolTx::from_bytes(&tx.to_bytes())
+            .unwrap()
+            .verify_proof(&CHAIN),
+        Ok(())
+    );
+
+    // Wrong diversifier fails SpendAir:
+    let mut wrong_div_in = spend_in.clone();
+    wrong_div_in.note.diversifier = d2;
+    assert!(
+        prove_spend(
+            tree.root(),
+            &[wrong_div_in],
+            std::slice::from_ref(&to_carol),
+            [0x73; 32],
+            [0x77; 32],
+        )
+        .is_err()
+    );
+
+    // 4. LegacySweepAir + LegacySweep PoolTx: sweeps diversified note under canonical base owner!
+    let sweep_key = bob.legacy_sweep_key();
+    let sweep_in = LegacySweepInput {
+        note: dec_d1.clone(),
+        position: pos,
+        path: tree.path(u64::from(pos)).unwrap(),
+        ak: sweep_key.ak,
+        nk: sweep_key.fvk.nk,
+        lsk: sweep_key.lsk,
+    };
+    let dummy = create_note(&sweep_key.dummy_address(), 0, b"", &[0x78; 32]).unwrap();
+    let (ls_st, ls_pf) = prove_legacy_sweep(
+        tree.root(),
+        std::slice::from_ref(&sweep_in),
+        &dummy.0,
+        [0x79; 32],
+        [0x7a; 32],
+    )
+    .expect("diversified note sweeps via LegacySweepAir");
+    assert_eq!(ls_st.owner, bob.owner());
+    assert_eq!(ls_st.value_balance, 10_000);
+    assert_eq!(verify_legacy_sweep(&ls_st, &ls_pf), Ok(()));
+
+    let sweep_tx = build_legacy_sweep_pool_tx(
+        &CHAIN,
+        tree.root(),
+        Address::from_bytes([0xEE; 32]),
+        std::slice::from_ref(&sweep_in),
+        dummy,
+        10,
+        [0x7b; 32],
+    )
+    .expect("LegacySweep PoolTx sweeps diversified note");
+    assert_eq!(sweep_tx.legacy_sweep.as_ref().unwrap().owner, bob.owner());
+    assert_eq!(
+        PoolTx::from_bytes(&sweep_tx.to_bytes())
+            .unwrap()
+            .verify_proof(&CHAIN),
+        Ok(())
+    );
+
+    // 5. CleanOriginAir (suites 0x01 & 0x02) for diversified note:
+    let mut clean_tree = NoteTree::new();
+    let clean_pos = clean_tree.append(clean_leaf(&enc_d1.cm, pos)).unwrap();
+    let witness = CleanOriginWitness::from_note(
+        &dec_d1,
+        bob.ask,
+        bob.nk,
+        pos,
+        clean_pos,
+        clean_tree.path(clean_pos).unwrap(),
+    );
+    let (co_st, co_pf) = prove_clean_origin(clean_tree.root(), &witness, [0x7c; 32], [0x7d; 32])
+        .expect("diversified note proves CleanOrigin suite 0x01");
+    assert_eq!(co_st.spend_nullifier, nf);
+    assert_eq!(verify_clean_origin(&co_st, &co_pf), Ok(()));
+
+    let (co_st_pq, co_pf_pq) =
+        prove_clean_origin_pq128(clean_tree.root(), &witness, [0x7c; 32], [0x7e; 32])
+            .expect("diversified note proves CleanOrigin suite 0x02");
+    assert_eq!(verify_clean_origin(&co_st_pq, &co_pf_pq), Ok(()));
+    assert_eq!(verify_clean_origin_pq128(&co_st_pq, &co_pf_pq), Ok(()));
+    assert!(verify_clean_origin_pq128(&co_st, &co_pf).is_err());
+
+    // 6. HolderSignal (suites 0x01 & 0x02) for diversified note:
+    let spent = SpentKeyGaps::from_pool_nullifiers(core::iter::empty());
+    let (hs_st, hs_pf) = prove_holder_signal(
+        clean_tree.root(),
+        &spent,
+        &witness,
+        [0x7f; 32],
+        HolderChoice::Yes,
+        [0x80; 32],
+    )
+    .expect("diversified note proves HolderSignal suite 0x01");
+    assert_eq!(hs_st.value, 10_000u128);
+    assert_eq!(verify_holder_signal(&hs_st, &hs_pf), Ok(()));
+
+    let (hs_st_pq, hs_pf_pq) = prove_holder_signal_pq128(
+        clean_tree.root(),
+        &spent,
+        &witness,
+        [0x7f; 32],
+        HolderChoice::Yes,
+        [0x81; 32],
+    )
+    .expect("diversified note proves HolderSignal suite 0x02");
+    assert_eq!(verify_holder_signal_pq128(&hs_st_pq, &hs_pf_pq), Ok(()));
+    assert!(verify_holder_signal_pq128(&hs_st, &hs_pf).is_err());
+
+    // Wrong diversifier fails CleanOrigin & HolderSignal:
+    let bad_witness = witness.with_diversifier(d2);
+    assert!(prove_clean_origin(clean_tree.root(), &bad_witness, [0x7c; 32], [0x82; 32]).is_err());
+    assert!(
+        prove_holder_signal(
+            clean_tree.root(),
+            &spent,
+            &bad_witness,
+            [0x7f; 32],
+            HolderChoice::Yes,
+            [0x83; 32],
+        )
+        .is_err()
+    );
+}

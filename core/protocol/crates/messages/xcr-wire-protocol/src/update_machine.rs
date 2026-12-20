@@ -55,9 +55,9 @@ use crate::release_wire::{
     verify_binary_chunk, verify_release_installable,
 };
 use crate::update_abi::{
-    SHADOW_ALIVE_LINE, SHADOW_FAILED_PREFIX, SHADOW_MONEY_RULE_BROKEN_PREFIX, ShadowCheckpointLine,
-    has_constitution_report_end, parse_self_check_ok, parse_shadow_checkpoint,
-    required_shadow_seals,
+    ConstitutionReportError, SHADOW_FAILED_PREFIX, SHADOW_MONEY_RULE_BROKEN_PREFIX,
+    ShadowCheckpointLine, parse_self_check_ok, parse_shadow_alive, parse_shadow_checkpoint,
+    required_shadow_seals, verify_constitution_report_evidence,
 };
 
 // ── Swarm Chunk Assembler ───────────────────────────────────────────────────────────────────────
@@ -414,7 +414,10 @@ impl SwarmChunkAssembler {
 
 // ── Notice Period & Staggered Rollout Gate ──────────────────────────────────────────────────────
 
-/// Default release notice period in seconds (`24` hours = `86,400` seconds).
+/// Canonical Credits epoch duration in seconds (`60` seconds per epoch, `1,440` epochs = `24` h).
+pub const EPOCH_SECS: u64 = 60;
+
+/// Default release notice period in seconds (`24` hours = `1,440` epochs = `86,400` seconds).
 pub const DEFAULT_RELEASE_NOTICE_SECS: u64 = 24 * 3_600;
 
 /// Computed rollout cohort and unlock schedule for one `(node_address, build_hash)` pair.
@@ -430,6 +433,15 @@ pub struct RolloutSchedule {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RolloutGateRefused {
     TimestampOverflow,
+    NoticePeriodBelowMinimum {
+        required: u64,
+        provided: u64,
+    },
+    RolloutWindowBelowManifest {
+        manifest_window: u64,
+        provided: u64,
+    },
+    DeadlineWithoutMandatoryEpoch,
     NoticePeriodNotElapsed {
         now_unix: u64,
         notice_ready_unix: u64,
@@ -446,6 +458,20 @@ impl fmt::Display for RolloutGateRefused {
         match self {
             Self::TimestampOverflow => {
                 f.write_str("release notice or rollout schedule timestamp overflowed u64")
+            }
+            Self::NoticePeriodBelowMinimum { required, provided } => write!(
+                f,
+                "release notice period {provided} is below protocol minimum {required}"
+            ),
+            Self::RolloutWindowBelowManifest {
+                manifest_window,
+                provided,
+            } => write!(
+                f,
+                "rollout window {provided}s is shorter than manifest rollout window {manifest_window}s"
+            ),
+            Self::DeadlineWithoutMandatoryEpoch => {
+                f.write_str("rollout deadline cannot be set when manifest has no required_by_epoch")
             }
             Self::NoticePeriodNotElapsed {
                 now_unix,
@@ -469,12 +495,16 @@ impl fmt::Display for RolloutGateRefused {
 impl core::error::Error for RolloutGateRefused {}
 
 /// Pure Sans-I/O release notice-period and deterministic per-node staggered rollout gate.
+///
+/// All fields are strictly private so callers cannot mutate notice or rollout window invariants
+/// after construction; [`authorize_binary_swap`] additionally verifies the gate against the
+/// signed [`NodeReleaseManifest`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NoticePeriodAndRolloutGate {
-    pub announced_unix: u64,
-    pub required_notice_secs: u64,
-    pub rollout_window_secs: u64,
-    pub deadline_unix: Option<u64>,
+    announced_unix: u64,
+    required_notice_secs: u64,
+    rollout_window_secs: u64,
+    deadline_unix: Option<u64>,
 }
 
 impl NoticePeriodAndRolloutGate {
@@ -493,6 +523,104 @@ impl NoticePeriodAndRolloutGate {
             rollout_window_secs,
             deadline_unix,
         }
+    }
+
+    /// Creates a gate bound directly to `manifest`'s `rollout_window_epochs` converted to seconds
+    /// (`rollout_window_epochs * EPOCH_SECS`, `A3-HIGH-04`).
+    ///
+    /// Callers with an active epoch that also want mandatory `required_by_epoch` deadline clamping
+    /// in Unix seconds should use [`Self::for_manifest_at_epoch`].
+    #[must_use]
+    pub const fn for_manifest(
+        announced_unix: u64,
+        required_notice_secs: u64,
+        manifest: &NodeReleaseManifest,
+    ) -> Self {
+        Self {
+            announced_unix,
+            required_notice_secs,
+            rollout_window_secs: manifest.rollout_window_epochs.saturating_mul(EPOCH_SECS),
+            deadline_unix: None,
+        }
+    }
+
+    /// Creates a gate bound directly to `manifest`'s `rollout_window_epochs` and optional
+    /// `required_by_epoch` deadline converted consistently into Unix seconds using
+    /// [`EPOCH_SECS`] (`60` s/epoch) relative to `(announced_unix, active_epoch)` (`A3-HIGH-04`).
+    #[must_use]
+    pub const fn for_manifest_at_epoch(
+        announced_unix: u64,
+        active_epoch: u64,
+        required_notice_secs: u64,
+        manifest: &NodeReleaseManifest,
+    ) -> Self {
+        let deadline_unix = match manifest.required_by_epoch {
+            Some(req) => {
+                let remaining_epochs = req.saturating_sub(1).saturating_sub(active_epoch);
+                Some(announced_unix.saturating_add(remaining_epochs.saturating_mul(EPOCH_SECS)))
+            }
+            None => None,
+        };
+        Self {
+            announced_unix,
+            required_notice_secs,
+            rollout_window_secs: manifest.rollout_window_epochs.saturating_mul(EPOCH_SECS),
+            deadline_unix,
+        }
+    }
+
+    /// Unix timestamp (seconds) when this node first observed the release.
+    #[must_use]
+    pub const fn announced_unix(&self) -> u64 {
+        self.announced_unix
+    }
+
+    /// Required notice delay in seconds before the rollout window opens.
+    #[must_use]
+    pub const fn required_notice_secs(&self) -> u64 {
+        self.required_notice_secs
+    }
+
+    /// Staggered rollout window duration in seconds across canary/early/main cohorts.
+    #[must_use]
+    pub const fn rollout_window_secs(&self) -> u64 {
+        self.rollout_window_secs
+    }
+
+    /// Optional mandatory upgrade deadline (Unix seconds) clamping rollout delay.
+    #[must_use]
+    pub const fn deadline_unix(&self) -> Option<u64> {
+        self.deadline_unix
+    }
+
+    /// Verifies that this gate satisfies the signed `manifest`'s rollout window, mandatory
+    /// deadline binding, and protocol minimum notice period at `active_epoch` — converting both
+    /// `required_shadow_seals` (epochs) and `manifest.rollout_window_epochs` (epochs) to seconds
+    /// via [`EPOCH_SECS`] (`60` s/epoch, `A3-HIGH-04`).
+    pub fn check_manifest_invariants(
+        &self,
+        manifest: &NodeReleaseManifest,
+        active_epoch: u64,
+    ) -> Result<(), RolloutGateRefused> {
+        let min_notice_secs = required_shadow_seals(manifest.required_by_epoch, active_epoch)
+            .saturating_mul(EPOCH_SECS);
+        if self.required_notice_secs < min_notice_secs {
+            return Err(RolloutGateRefused::NoticePeriodBelowMinimum {
+                required: min_notice_secs,
+                provided: self.required_notice_secs,
+            });
+        }
+        let manifest_window_secs = manifest.rollout_window_epochs.saturating_mul(EPOCH_SECS);
+        if self.rollout_window_secs < manifest_window_secs {
+            return Err(RolloutGateRefused::RolloutWindowBelowManifest {
+                manifest_window: manifest_window_secs,
+                provided: self.rollout_window_secs,
+            });
+        }
+        if self.deadline_unix.is_some() && manifest.required_by_epoch.is_none() {
+            return Err(RolloutGateRefused::DeadlineWithoutMandatoryEpoch);
+        }
+        Ok(())
     }
 
     /// Deterministic rollout bucket in `[0, 10_000)` seeded by `node_address` and `build_hash`.
@@ -797,9 +925,13 @@ impl TrialConductGate {
 /// Pure evidence from the staged binary's `--constitution-report` and `--shadow-replay` runs.
 #[derive(Clone, Copy, Debug)]
 pub struct ShadowReplayEvidence<'a> {
-    /// Complete stdout lines captured from `<staged_bin> --constitution-report`.
+    /// Random 32-byte challenge passed to `<staged_bin> --constitution-report <challenge>`.
+    pub constitution_challenge: Hash32,
+    /// Complete stdout lines computed by the running node for `constitution_challenge`.
+    pub own_constitution_report_lines: &'a [String],
+    /// Complete stdout lines captured from `<staged_bin> --constitution-report <challenge>`.
     pub constitution_report_lines: &'a [String],
-    /// Expected checkpoints recorded by the running node in ascending epoch order.
+    /// Expected checkpoints recorded by the running node in strictly ascending epoch order.
     pub expected_checkpoints: &'a [ShadowCheckpointLine],
     /// Raw stdout lines emitted by `<staged_bin> --shadow-replay`.
     pub observed_shadow_lines: &'a [String],
@@ -815,12 +947,16 @@ pub enum SwapAuthorizationError {
     ChunkAssemblyFailed(ChunkAssemblyError),
     ManifestBuildHashMismatch,
     SelfCheckParseFailed,
+    SelfCheckVersionMismatch,
     SelfCheckBuildMismatch { expected: u64, reported: u64 },
     ConstitutionReportIncomplete,
+    ConstitutionReportRejected(ConstitutionReportError),
     TrialConductNotHealthy(TrialVerdict),
     ShadowMoneyRuleBroken,
     ShadowReplayFailed,
     UnexpectedShadowOutput,
+    DuplicateShadowCheckpoint { epoch: u64 },
+    UnexpectedShadowCheckpoint { epoch: u64 },
     ShadowCheckpointSkipped { expected_epoch: u64, got_epoch: u64 },
     ShadowCheckpointMismatch { epoch: u64 },
     InsufficientShadowSeals { agreed: u64, required: u64 },
@@ -838,12 +974,18 @@ impl fmt::Display for SwapAuthorizationError {
             Self::SelfCheckParseFailed => {
                 f.write_str("gate 4 failed: --self-check stdout missing valid SELF_CHECK_OK line")
             }
+            Self::SelfCheckVersionMismatch => {
+                f.write_str("gate 4 failed: --self-check version does not match manifest.version")
+            }
             Self::SelfCheckBuildMismatch { expected, reported } => write!(
                 f,
                 "gate 4 failed: --self-check reported build {reported}, manifest requires {expected}"
             ),
             Self::ConstitutionReportIncomplete => {
                 f.write_str("gate 5 failed: --constitution-report missing terminating 'end' line")
+            }
+            Self::ConstitutionReportRejected(err) => {
+                write!(f, "gate 5 failed: {err}")
             }
             Self::TrialConductNotHealthy(v) => {
                 write!(
@@ -859,6 +1001,18 @@ impl fmt::Display for SwapAuthorizationError {
             }
             Self::UnexpectedShadowOutput => {
                 f.write_str("gate 5 failed: shadow replay emitted unexpected stdout")
+            }
+            Self::DuplicateShadowCheckpoint { epoch } => {
+                write!(
+                    f,
+                    "gate 5 failed: duplicate shadow replay checkpoint for epoch {epoch}"
+                )
+            }
+            Self::UnexpectedShadowCheckpoint { epoch } => {
+                write!(
+                    f,
+                    "gate 5 failed: unexpected shadow replay checkpoint for epoch {epoch}"
+                )
             }
             Self::ShadowCheckpointSkipped {
                 expected_epoch,
@@ -966,7 +1120,10 @@ pub fn authorize_binary_swap(
     let install_verdict = verify_release_installable(manifest, install_ctx)
         .map_err(SwapAuthorizationError::ReleaseNotInstallable)?;
 
-    // Gate 2: Notice period elapsed and per-node staggered rollout wave open.
+    // Gate 2: Notice period elapsed, manifest rollout invariants satisfied, and per-node wave open.
+    rollout_gate
+        .check_manifest_invariants(manifest, install_ctx.current_epoch.0)
+        .map_err(SwapAuthorizationError::RolloutGateNotSatisfied)?;
     let expected_build_hash = manifest.reproducible_build_hash();
     let rollout_schedule = rollout_gate
         .evaluate(node_address, &expected_build_hash, now_unix)
@@ -997,9 +1154,12 @@ pub fn authorize_binary_swap(
         return Err(SwapAuthorizationError::ManifestBuildHashMismatch);
     }
 
-    // Gate 4: Staged binary `--self-check` banner matches `manifest.build_number`.
-    let (_reported_ver, reported_build) = parse_self_check_ok(self_check_stdout)
+    // Gate 4: Staged binary `--self-check` banner matches both `manifest.version` and `build_number`.
+    let (reported_ver, reported_build) = parse_self_check_ok(self_check_stdout)
         .ok_or(SwapAuthorizationError::SelfCheckParseFailed)?;
+    if reported_ver != manifest.version {
+        return Err(SwapAuthorizationError::SelfCheckVersionMismatch);
+    }
     if reported_build != manifest.build_number {
         return Err(SwapAuthorizationError::SelfCheckBuildMismatch {
             expected: manifest.build_number,
@@ -1007,9 +1167,20 @@ pub fn authorize_binary_swap(
         });
     }
 
-    // Gate 5: Complete constitution report, healthy trial conduct, and shadow-replay agreement.
-    if !has_constitution_report_end(shadow_evidence.constitution_report_lines) {
-        return Err(SwapAuthorizationError::ConstitutionReportIncomplete);
+    // Gate 5: Full constitution report (magic, challenge, pool guards, money rules, and Frozen
+    // Mainnet invariants), healthy trial conduct, and strict shadow-replay agreement.
+    if let Err(err) = verify_constitution_report_evidence(
+        shadow_evidence.own_constitution_report_lines,
+        shadow_evidence.constitution_report_lines,
+        &shadow_evidence.constitution_challenge,
+        install_ctx.network,
+    ) {
+        return Err(match err {
+            ConstitutionReportError::MissingEnd => {
+                SwapAuthorizationError::ConstitutionReportIncomplete
+            }
+            other => SwapAuthorizationError::ConstitutionReportRejected(other),
+        });
     }
     if !shadow_evidence.trial_conduct.is_healthy() {
         return Err(SwapAuthorizationError::TrialConductNotHealthy(
@@ -1039,8 +1210,11 @@ fn verify_shadow_replay_transcript(
 ) -> Result<(), SwapAuthorizationError> {
     let mut expected_map: BTreeMap<u64, ShadowCheckpointLine> = BTreeMap::new();
     for &cp in expected_checkpoints {
-        expected_map.insert(cp.epoch, cp);
+        if expected_map.insert(cp.epoch, cp).is_some() {
+            return Err(SwapAuthorizationError::DuplicateShadowCheckpoint { epoch: cp.epoch });
+        }
     }
+    let mut seen_observed: BTreeSet<u64> = BTreeSet::new();
     let mut agreed = 0u64;
     for raw_line in observed_shadow_lines {
         let line = raw_line.trim();
@@ -1050,11 +1224,16 @@ fn verify_shadow_replay_transcript(
         if line.starts_with(SHADOW_FAILED_PREFIX) {
             return Err(SwapAuthorizationError::ShadowReplayFailed);
         }
-        if line.starts_with(SHADOW_ALIVE_LINE) {
+        if parse_shadow_alive(line).is_some() {
             continue;
         }
         let parsed =
             parse_shadow_checkpoint(line).ok_or(SwapAuthorizationError::UnexpectedShadowOutput)?;
+        if !seen_observed.insert(parsed.epoch) {
+            return Err(SwapAuthorizationError::DuplicateShadowCheckpoint {
+                epoch: parsed.epoch,
+            });
+        }
         if let Some(&earliest_expected) = expected_map.keys().next()
             && earliest_expected < parsed.epoch
         {
@@ -1064,7 +1243,9 @@ fn verify_shadow_replay_transcript(
             });
         }
         let Some(expected) = expected_map.remove(&parsed.epoch) else {
-            continue;
+            return Err(SwapAuthorizationError::UnexpectedShadowCheckpoint {
+                epoch: parsed.epoch,
+            });
         };
         if parsed != expected {
             return Err(SwapAuthorizationError::ShadowCheckpointMismatch {
@@ -1095,8 +1276,9 @@ mod tests {
         ReleaseSignalTally, SealedComputeWindow,
     };
     use crate::update_abi::{
-        CONSTITUTION_POOL_GUARD_CREATES_ONE_BIT, CONSTITUTION_POOL_GUARD_KEEPS_WITHIN_POOL,
-        CONSTITUTION_REPORT_END, MIN_SHADOW_SEALS, format_self_check_ok, format_shadow_alive,
+        CONSTITUTION_CHALLENGE_PREFIX, CONSTITUTION_POOL_GUARD_CREATES_ONE_BIT,
+        CONSTITUTION_POOL_GUARD_KEEPS_WITHIN_POOL, CONSTITUTION_REPORT_END,
+        CONSTITUTION_REPORT_MAGIC, MIN_SHADOW_SEALS, format_self_check_ok, format_shadow_alive,
         format_shadow_checkpoint,
     };
 
@@ -1112,6 +1294,8 @@ mod tests {
         node_address: Address,
         now_unix: u64,
         self_check_stdout: String,
+        constitution_challenge: Hash32,
+        own_constitution_lines: Vec<String>,
         constitution_lines: Vec<String>,
         expected_checkpoints: Vec<ShadowCheckpointLine>,
         observed_shadow_lines: Vec<String>,
@@ -1129,7 +1313,8 @@ mod tests {
             .unwrap();
             let rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
             let proto_ver = rules.max_known_version();
-            // `required_by_epoch = Some(120)` at `current_epoch = 10` -> `required_shadow_seals = 60` (`MIN_SHADOW_SEALS`).
+            // `required_by_epoch = Some(120)` at `current_epoch = 10` -> `required_shadow_seals = 60` (`MIN_SHADOW_SEALS` = 3,600 s).
+            // `rollout_window_epochs = 60` -> `60 * EPOCH_SECS = 3,600` seconds (1 hour).
             let (manifest, authority) = NodeReleaseManifest::sign(
                 &[0x31; 32],
                 "0.6.1",
@@ -1137,7 +1322,7 @@ mod tests {
                 proto_ver,
                 1,
                 Some(120),
-                3_600,
+                60,
                 "fixture release",
                 vec![art],
             )
@@ -1172,11 +1357,21 @@ mod tests {
             let now_unix = schedule.unlock_unix;
 
             let self_check_stdout = format_self_check_ok(&manifest.version, manifest.build_number);
+            let constitution_challenge = Hash32([0x5a; 32]);
             let constitution_lines = vec![
+                CONSTITUTION_REPORT_MAGIC.to_owned(),
+                alloc::format!(
+                    "{CONSTITUTION_CHALLENGE_PREFIX}{}",
+                    xcr_primitives::hex_encode(constitution_challenge.as_bytes())
+                ),
+                "emission 0 1000".to_owned(),
+                "rules mainnet entries=1".to_owned(),
+                "rule mainnet 0 version=1".to_owned(),
                 CONSTITUTION_POOL_GUARD_CREATES_ONE_BIT.to_owned(),
                 CONSTITUTION_POOL_GUARD_KEEPS_WITHIN_POOL.to_owned(),
                 CONSTITUTION_REPORT_END.to_owned(),
             ];
+            let own_constitution_lines = constitution_lines.clone();
 
             let mut expected_checkpoints = Vec::new();
             let mut observed_shadow_lines = vec![format_shadow_alive(1)];
@@ -1207,6 +1402,8 @@ mod tests {
                 node_address,
                 now_unix,
                 self_check_stdout,
+                constitution_challenge,
+                own_constitution_lines,
                 constitution_lines,
                 expected_checkpoints,
                 observed_shadow_lines,
@@ -1234,6 +1431,8 @@ mod tests {
 
         fn evidence(&self) -> ShadowReplayEvidence<'_> {
             ShadowReplayEvidence {
+                constitution_challenge: self.constitution_challenge,
+                own_constitution_report_lines: &self.own_constitution_lines,
                 constitution_report_lines: &self.constitution_lines,
                 expected_checkpoints: &self.expected_checkpoints,
                 observed_shadow_lines: &self.observed_shadow_lines,
@@ -1450,7 +1649,7 @@ mod tests {
                 &fixture.install_ctx(),
                 &fixture.rollout_gate,
                 &fixture.node_address,
-                fixture.rollout_gate.announced_unix + DEFAULT_RELEASE_NOTICE_SECS - 1,
+                fixture.rollout_gate.announced_unix() + DEFAULT_RELEASE_NOTICE_SECS - 1,
                 PlatformTarget::LinuxX86_64,
                 &fixture.assembler,
                 &fixture.self_check_stdout,
@@ -1459,6 +1658,45 @@ mod tests {
             .unwrap_err(),
             SwapAuthorizationError::RolloutGateNotSatisfied(
                 RolloutGateRefused::NoticePeriodNotElapsed { .. }
+            )
+        ));
+
+        // Gate 2 hardened: forged zero-notice or truncated rollout window rejected.
+        let short_notice_gate = NoticePeriodAndRolloutGate::new(1_700_000_000, 0, 3_600, None);
+        assert!(matches!(
+            authorize_binary_swap(
+                &fixture.manifest,
+                &fixture.install_ctx(),
+                &short_notice_gate,
+                &fixture.node_address,
+                fixture.now_unix,
+                PlatformTarget::LinuxX86_64,
+                &fixture.assembler,
+                &fixture.self_check_stdout,
+                &fixture.evidence(),
+            )
+            .unwrap_err(),
+            SwapAuthorizationError::RolloutGateNotSatisfied(
+                RolloutGateRefused::NoticePeriodBelowMinimum { .. }
+            )
+        ));
+        let short_window_gate =
+            NoticePeriodAndRolloutGate::new(1_700_000_000, DEFAULT_RELEASE_NOTICE_SECS, 10, None);
+        assert!(matches!(
+            authorize_binary_swap(
+                &fixture.manifest,
+                &fixture.install_ctx(),
+                &short_window_gate,
+                &fixture.node_address,
+                fixture.now_unix,
+                PlatformTarget::LinuxX86_64,
+                &fixture.assembler,
+                &fixture.self_check_stdout,
+                &fixture.evidence(),
+            )
+            .unwrap_err(),
+            SwapAuthorizationError::RolloutGateNotSatisfied(
+                RolloutGateRefused::RolloutWindowBelowManifest { .. }
             )
         ));
 
@@ -1485,7 +1723,24 @@ mod tests {
             SwapAuthorizationError::ChunkAssemblyFailed(ChunkAssemblyError::Incomplete { .. })
         ));
 
-        // Gate 4 missing/failed: wrong build_number in `--self-check`.
+        // Gate 4 missing/failed: wrong version or wrong build_number in `--self-check`.
+        let wrong_ver_self_check =
+            format_self_check_ok("0.9.9-spoof", fixture.manifest.build_number);
+        assert_eq!(
+            authorize_binary_swap(
+                &fixture.manifest,
+                &fixture.install_ctx(),
+                &fixture.rollout_gate,
+                &fixture.node_address,
+                fixture.now_unix,
+                PlatformTarget::LinuxX86_64,
+                &fixture.assembler,
+                &wrong_ver_self_check,
+                &fixture.evidence(),
+            )
+            .unwrap_err(),
+            SwapAuthorizationError::SelfCheckVersionMismatch
+        );
         let wrong_self_check = format_self_check_ok(&fixture.manifest.version, 999);
         assert_eq!(
             authorize_binary_swap(
@@ -1640,6 +1895,95 @@ mod tests {
             SwapAuthorizationError::ShadowCheckpointMismatch { epoch: 11 }
         );
 
+        // Gate 5f hardened: bare ["end"], missing pool guards, duplicate shadow epoch,
+        // unexpected shadow epoch, and spoofed SHADOW_ALIVE trailing text all rejected.
+        let bare_end = vec![CONSTITUTION_REPORT_END.to_owned()];
+        let mut bare_end_ev = fixture.evidence();
+        bare_end_ev.constitution_report_lines = &bare_end;
+        assert_eq!(
+            authorize_binary_swap(
+                &fixture.manifest,
+                &fixture.install_ctx(),
+                &fixture.rollout_gate,
+                &fixture.node_address,
+                fixture.now_unix,
+                PlatformTarget::LinuxX86_64,
+                &fixture.assembler,
+                &fixture.self_check_stdout,
+                &bare_end_ev,
+            )
+            .unwrap_err(),
+            SwapAuthorizationError::ConstitutionReportRejected(
+                ConstitutionReportError::MissingMagic
+            )
+        );
+
+        let mut dup_shadow_lines = fixture.observed_shadow_lines.clone();
+        let mut diverged_dup = fixture.expected_checkpoints[0];
+        diverged_dup.circulating_bits += 999;
+        dup_shadow_lines.insert(2, format_shadow_checkpoint(&diverged_dup));
+        let mut dup_ev = fixture.evidence();
+        dup_ev.observed_shadow_lines = &dup_shadow_lines;
+        assert_eq!(
+            authorize_binary_swap(
+                &fixture.manifest,
+                &fixture.install_ctx(),
+                &fixture.rollout_gate,
+                &fixture.node_address,
+                fixture.now_unix,
+                PlatformTarget::LinuxX86_64,
+                &fixture.assembler,
+                &fixture.self_check_stdout,
+                &dup_ev,
+            )
+            .unwrap_err(),
+            SwapAuthorizationError::DuplicateShadowCheckpoint { epoch: 11 }
+        );
+
+        let mut extra_shadow_lines = fixture.observed_shadow_lines.clone();
+        let mut extra_cp = *fixture.expected_checkpoints.last().unwrap();
+        extra_cp.epoch += 1;
+        extra_shadow_lines.push(format_shadow_checkpoint(&extra_cp));
+        let mut extra_ev = fixture.evidence();
+        extra_ev.observed_shadow_lines = &extra_shadow_lines;
+        assert_eq!(
+            authorize_binary_swap(
+                &fixture.manifest,
+                &fixture.install_ctx(),
+                &fixture.rollout_gate,
+                &fixture.node_address,
+                fixture.now_unix,
+                PlatformTarget::LinuxX86_64,
+                &fixture.assembler,
+                &fixture.self_check_stdout,
+                &extra_ev,
+            )
+            .unwrap_err(),
+            SwapAuthorizationError::UnexpectedShadowCheckpoint {
+                epoch: extra_cp.epoch
+            }
+        );
+
+        let mut bad_alive_lines = fixture.observed_shadow_lines.clone();
+        bad_alive_lines[0] = "SHADOW_ALIVE 1 injected_garbage".to_owned();
+        let mut bad_alive_ev = fixture.evidence();
+        bad_alive_ev.observed_shadow_lines = &bad_alive_lines;
+        assert_eq!(
+            authorize_binary_swap(
+                &fixture.manifest,
+                &fixture.install_ctx(),
+                &fixture.rollout_gate,
+                &fixture.node_address,
+                fixture.now_unix,
+                PlatformTarget::LinuxX86_64,
+                &fixture.assembler,
+                &fixture.self_check_stdout,
+                &bad_alive_ev,
+            )
+            .unwrap_err(),
+            SwapAuthorizationError::UnexpectedShadowOutput
+        );
+
         // NoticePeriodAndRolloutGate overflow and wave clamping checks.
         let overflow_gate = NoticePeriodAndRolloutGate::new(u64::MAX - 5, 10, 60, None);
         assert_eq!(
@@ -1649,6 +1993,139 @@ mod tests {
                 u64::MAX
             ),
             Err(RolloutGateRefused::TimestampOverflow)
+        );
+    }
+
+    #[test]
+    fn notice_period_and_rollout_gate_enforces_seconds_not_60x_shrunk_epochs() {
+        let binary = vec![0x5c; NODE_RELEASE_CHUNK_BYTES + 128];
+        let art =
+            NodeBinaryArtifact::from_binary(PlatformTarget::LinuxX86_64, &binary, None).unwrap();
+        // Routine non-mandatory release with 120-epoch (2-hour = 7,200 s) rollout window.
+        let (routine_manifest, _) = NodeReleaseManifest::sign(
+            &[0x61; 32],
+            "1.2.0",
+            100,
+            1,
+            1,
+            None,
+            120,
+            "routine staggered release",
+            vec![art.clone()],
+        )
+        .unwrap();
+        let build_hash = routine_manifest.reproducible_build_hash();
+
+        // A3-HIGH-04 regression: passing raw epoch counts (1,440 s = 24 min instead of 86,400 s = 24 h)
+        // MUST be rejected with NoticePeriodBelowMinimum { required: 86_400, provided: 1_440 }!
+        let shrunk_notice = NoticePeriodAndRolloutGate::new(1_800_000_000, 1_440, 7_200, None);
+        assert_eq!(
+            shrunk_notice.check_manifest_invariants(&routine_manifest, 500),
+            Err(RolloutGateRefused::NoticePeriodBelowMinimum {
+                required: DEFAULT_RELEASE_NOTICE_SECS,
+                provided: 1_440,
+            })
+        );
+
+        // Passing raw rollout_window_epochs (120 s = 2 min instead of 7,200 s = 2 h) MUST be rejected!
+        let shrunk_window =
+            NoticePeriodAndRolloutGate::new(1_800_000_000, DEFAULT_RELEASE_NOTICE_SECS, 120, None);
+        assert_eq!(
+            shrunk_window.check_manifest_invariants(&routine_manifest, 500),
+            Err(RolloutGateRefused::RolloutWindowBelowManifest {
+                manifest_window: 120 * EPOCH_SECS,
+                provided: 120,
+            })
+        );
+
+        // `for_manifest` scales rollout_window_epochs by EPOCH_SECS (7,200 s), and staggered cohorts
+        // spread across the full 2-hour window rather than collapsing into 120 seconds!
+        let gate = NoticePeriodAndRolloutGate::for_manifest(
+            1_800_000_000,
+            DEFAULT_RELEASE_NOTICE_SECS,
+            &routine_manifest,
+        );
+        assert_eq!(gate.rollout_window_secs(), 7_200);
+        assert_eq!(
+            gate.check_manifest_invariants(&routine_manifest, 500),
+            Ok(())
+        );
+
+        let mut saw_canary = false;
+        let mut saw_early_min_delay = None::<u64>;
+        let mut saw_main_max_delay = 0u64;
+        for i in 0u32..1_000 {
+            let mut addr = [0u8; 32];
+            addr[..4].copy_from_slice(&i.to_le_bytes());
+            let sched = gate.schedule_for_node(&Address(addr), &build_hash).unwrap();
+            assert_eq!(sched.notice_ready_unix, 1_800_000_000 + 86_400);
+            let delay = sched.unlock_unix - sched.notice_ready_unix;
+            match sched.wave {
+                CanaryWave::CanaryOnePercent => {
+                    assert_eq!(delay, 0);
+                    saw_canary = true;
+                }
+                CanaryWave::EarlyNinePercent => {
+                    // Window / 4 = 7,200 / 4 = 1,800 s (30 min), NOT 120 / 4 = 30 s!
+                    assert_eq!(delay, 1_800);
+                    saw_early_min_delay = Some(delay);
+                }
+                CanaryWave::MainRollingWave => {
+                    assert!((1_800..=7_200).contains(&delay));
+                    saw_main_max_delay = saw_main_max_delay.max(delay);
+                }
+            }
+        }
+        assert!(saw_canary);
+        assert_eq!(saw_early_min_delay, Some(1_800));
+        assert!(
+            saw_main_max_delay > 6_500,
+            "main wave must spread across the 7,200s window, got max {saw_main_max_delay}s"
+        );
+
+        // Mandatory release (`required_by_epoch = Some(700)` at `active_epoch = 500`):
+        // `for_manifest_at_epoch` computes deadline in Unix seconds (`announced + 199 * 60 = +11,940s`),
+        // NEVER stuffing raw epoch `699` into `deadline_unix`!
+        let (mandatory_manifest, _) = NodeReleaseManifest::sign(
+            &[0x61; 32],
+            "1.2.1",
+            101,
+            1,
+            1,
+            Some(700),
+            120,
+            "mandatory emergency patch",
+            vec![art],
+        )
+        .unwrap();
+        let min_notice_secs = 100 * EPOCH_SECS; // (700 - 500) / 2 = 100 epochs = 6,000 s
+        let m_gate = NoticePeriodAndRolloutGate::for_manifest_at_epoch(
+            1_800_000_000,
+            500,
+            min_notice_secs,
+            &mandatory_manifest,
+        );
+        assert_eq!(
+            m_gate.deadline_unix(),
+            Some(1_800_000_000 + 199 * EPOCH_SECS)
+        );
+        assert_eq!(
+            m_gate.check_manifest_invariants(&mandatory_manifest, 500),
+            Ok(())
+        );
+        // 60x-shrunk notice (100s instead of 6,000s) is rejected!
+        let bad_m_gate = NoticePeriodAndRolloutGate::for_manifest_at_epoch(
+            1_800_000_000,
+            500,
+            100,
+            &mandatory_manifest,
+        );
+        assert_eq!(
+            bad_m_gate.check_manifest_invariants(&mandatory_manifest, 500),
+            Err(RolloutGateRefused::NoticePeriodBelowMinimum {
+                required: 6_000,
+                provided: 100,
+            })
         );
     }
 }

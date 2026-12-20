@@ -47,29 +47,37 @@
 //!    heap bigints).
 //! 2. **RNS-BFV Homomorphic Encryption**: Scale-invariant BFV with ternary secrets, centered
 //!    binomial noise, exact HPS/BEHZ base-extended multiplication (`round(t/Q * (c * d))` via
-//!    auxiliary 50-bit NTT primes with `P > N * Q / 2`), and RNS-CRT gadget relinearization.
+//!    auxiliary 50-bit NTT primes with `P > N * Q / 2`), and single-prime hybrid `Q * p_0`
+//!    RNS-CRT key-switching (relinearization and negacyclic Galois automorphisms).
 //!    Uses **constant-term scalar encoding** (`m` placed in coefficient 0, all other plaintext
 //!    coefficients 0), so any prime plaintext modulus `t >= 17` works without requiring
 //!    `t ≡ 1 (mod 2N)` and scalar homomorphic products are preserved under `mul_ct`.
 //! 3. **Key-Private PVW Clue & Paterson–Stockmeyer Range Indicator**: Senders attach a compact
-//!    PVW ciphertext `(a, b) mod t`. An untrusted server evaluates the exact even Lagrange
-//!    range-indicator polynomial `P(x) ∈ F_t[x]` (`P(x) = 1` iff `|x| <= r_max`, `0` otherwise)
-//!    via depth-optimal recursive Paterson–Stockmeyer in `y = x^2`, then combines all `ell` lanes
-//!    in a balanced product tree.
+//!    PVW ciphertext `(a, b) mod t` sampled with a sparse ternary weight-`w` vector `r`. The
+//!    recipient's [`DetectionKey`] packs each PVW secret lane into a single BFV polynomial
+//!    ciphertext plus `log2(N)` Galois trace keys; an untrusted server evaluates the PVW inner
+//!    product in 1 `mul_plain` + `log2(N)` depth-0 Galois trace steps, applies the exact even
+//!    Lagrange range-indicator polynomial `P(x) ∈ F_t[x]` (`P(x) = 1` iff `|x| <= r_max`, `0`
+//!    otherwise) via depth-optimal recursive Paterson–Stockmeyer in `y = x^2`, then combines all
+//!    `ell` lanes in a balanced product tree.
 //! 4. **Oblivious Digest Compression & Recipient Recovery**: The server accumulates encrypted
 //!    indicators, two-digit base-`t` indices `(i % t, i / t)`, quadratic check `((i + 1) mod t)^2`,
-//!    and integrity-tagged payloads into `C = max(4, 3 * k_max)` sparse buckets seeded by SHAKE128.
+//!    and hybrid post-quantum (`X25519 + ML-KEM-768`) index-bound integrity-tagged payloads packed
+//!    as polynomial coefficients into `C = max(4, 3 * k_max)` sparse buckets seeded by SHAKE128.
 //!    The recipient decrypts only the `C` buckets, peels singletons, resolves small 2-core cycles
 //!    with bounded backtracking plus **Gaussian elimination over `F_t`**, verifies 64-bit domain-
-//!    separated payload tags in constant time, and returns sorted `(index, payload)` pairs.
+//!    separated hybrid PQ payload+index tags in constant time, and returns sorted `(index, payload)`
+//!    pairs.
 //!
 //! # Security Parameters
 //!
-//! - [`OmrParams::PRODUCTION`]: `t = 257`, `N = 16384`, 5-limb 50-bit RNS (`log2 Q ≈ 250`),
-//!   ternary BFV secret, `eta = 2` (~128-bit post-quantum security against lattice attacks for
-//!   `N = 16384, log2 Q ≈ 250`). PVW `n = 512, m = 512, ell = 4, r_max = 36` (multiplicative
-//!   depth `8 + 2 = 10`, false-positive rate `((73/257)^4) ≈ 6.5e-3`).
-//! - [`OmrParams::PRODUCTION_LOW_FP`]: Same with `ell = 8` (depth `11`, FP rate `≈ 4.2e-5`).
+//! - [`OmrParams::PRODUCTION`]: `t = 257`, `N = 16384`, 6-limb 50-bit RNS (`log2 Q ≈ 300`,
+//!   `log2(Q * p_0) ≈ 350 < 411`), ternary BFV secret, `eta = 2` (>140-bit post-quantum RLWE
+//!   security). PVW `n = 512, m = 512, ell = 8, r_max = 28, pvw_r_weight = 48` (276.5-bit sparse
+//!   ternary entropy, false-negative rate `≈ 1.5e-8 << 10^-6`, false-positive rate
+//!   `(57/257)^8 ≈ 5.87e-6`, multiplicative depth `8 + 3 = 11`).
+//! - [`OmrParams::PRODUCTION_LOW_FP`]: Same with `ell = 12` (depth `12`, FN rate `≈ 2.3e-8`,
+//!   FP rate `≈ 1.42e-8`).
 //! - [`OmrParams::TEST_FAST`]: **Toy parameters for unit testing only — NOT secure.**
 
 #![forbid(unsafe_code)]
@@ -82,16 +90,18 @@ use core::fmt;
 use crate::constant_time::ct_eq_slice;
 use crate::domain_hash::domain_hash;
 use crate::keccak::{Shake128, Shake256, ShakeReader};
+use crate::ml_kem::{ML_KEM_768, PreparedMlKemDecapsKey};
 use crate::os_random::os_random_32;
-use crate::x25519::{is_low_order_point, x25519, x25519_basepoint};
+use crate::x25519::{is_canonical_high_order_x25519_point, x25519, x25519_basepoint};
 use crate::zeroize::{zeroize_bytes, zeroize_slice};
 
 /// Domain separator for expanding the PVW public matrix `A` from a 32-byte seed.
 pub const DOMAIN_OMR_PK: &str = "XCR.OMR.PK.V1";
 /// Domain separator for fingerprinting a serialized [`PvwClueKey`].
 pub const DOMAIN_OMR_PK_ID: &str = "XCR.OMR.PK_ID.V1";
-/// Domain separator for secret-keyed payload integrity tags (ephemeral-static X25519 MAC).
-pub const DOMAIN_OMR_TAG: &str = "XCR.OMR.TAG.V2";
+/// Domain separator for hybrid post-quantum (`X25519 + ML-KEM-768`) index-bound payload integrity
+/// tags.
+pub const DOMAIN_OMR_TAG: &str = "XCR.OMR.TAG.V3";
 /// Domain separator for expanding the sparse recovery matrix `H`.
 pub const DOMAIN_OMR_MATRIX: &str = "XCR.OMR.MATRIX.V1";
 /// Domain separator for deterministic SHAKE256 PRG expansion during keygen/encryption.
@@ -99,16 +109,20 @@ pub const DOMAIN_OMR_PRG: &str = "XCR.OMR.PRG.V1";
 
 /// Length in bytes of the ephemeral X25519 public key accompanying each secret-keyed OMR tag.
 pub const OMR_TAG_EPHEMERAL_PK_BYTES: usize = 32;
+/// Length in bytes of the recipient's static ML-KEM-768 encapsulation key in [`PvwClueKey`].
+pub const OMR_TAG_KEM_EK_BYTES: usize = ML_KEM_768.encapsulation_key_bytes;
+/// Length in bytes of the sender's per-item ML-KEM-768 ciphertext in [`OmrPayloadTag`].
+pub const OMR_TAG_KEM_CT_BYTES: usize = ML_KEM_768.ciphertext_bytes;
 /// Length in bytes of the truncated domain-separated payload integrity MAC (64 bits).
 pub const OMR_TAG_BYTES: usize = 8;
 /// Total per-item authentication trailer length carried inside compressed digest payloads
-/// (`ephemeral_pk (32) || mac (8)`).
-pub const OMR_AUTH_BYTES: usize = OMR_TAG_EPHEMERAL_PK_BYTES + OMR_TAG_BYTES;
+/// (`ephemeral_pk (32) || kem_ct (1088) || mac (8)`).
+pub const OMR_AUTH_BYTES: usize = OMR_TAG_EPHEMERAL_PK_BYTES + OMR_TAG_KEM_CT_BYTES + OMR_TAG_BYTES;
 
 /// Maximum supported BFV ring degree (`2^14 = 16384`).
 pub const MAX_BFV_N: usize = 16_384;
 /// Maximum number of primary 50-bit RNS limbs in `Q`.
-pub const MAX_RNS_LIMBS: usize = 5;
+pub const MAX_RNS_LIMBS: usize = 6;
 /// Maximum payload byte length accepted during serialization/deserialization.
 pub const MAX_PAYLOAD_BYTES: usize = 4096;
 /// Maximum `k_max` accepted during serialization/deserialization.
@@ -117,16 +131,17 @@ pub const MAX_K_MAX: usize = 1024;
 pub const MAX_BATCH_LEN: usize = 65_536;
 
 /// Verified 50-bit NTT-friendly primes `q_k ≡ 1 (mod 2^15)` supporting all `N <= 16384`.
-pub const CANONICAL_MODULI_50: [u64; 5] = [
+pub const CANONICAL_MODULI_50: [u64; 6] = [
     1_125_899_908_022_273,
     1_125_899_908_612_097,
     1_125_899_909_038_081,
     1_125_899_909_398_529,
     1_125_899_910_316_033,
+    1_125_899_911_168_001,
 ];
 
 const WIRE_MAGIC: [u8; 4] = *b"XOMR";
-const WIRE_VERSION: u8 = 2;
+const WIRE_VERSION: u8 = 3;
 const TAG_CLUE_KEY: u8 = 1;
 const TAG_DETECTION_KEY: u8 = 2;
 const TAG_CLUE: u8 = 3;
@@ -275,10 +290,10 @@ fn find_primitive_2n_root(n: usize, q: u64) -> Result<u64, OmrError> {
     Err(OmrError::Arithmetic("failed to find primitive 2N-th root"))
 }
 
-/// Fixed-width 384-bit unsigned integer (6 little-endian `u64` limbs).
+/// Fixed-width 448-bit unsigned integer (7 little-endian `u64` limbs).
 ///
 /// Sufficient for up to 7 50-bit primes (350 bits) plus `2 * t` rounding headroom without overflow.
-const BIG_LIMBS: usize = 6;
+const BIG_LIMBS: usize = 7;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct BigU([u64; BIG_LIMBS]);
@@ -303,7 +318,7 @@ impl PartialOrd for BigU {
 
 impl BigU {
     const fn from_u64(v: u64) -> Self {
-        Self([v, 0, 0, 0, 0, 0])
+        Self([v, 0, 0, 0, 0, 0, 0])
     }
 
     fn add(&self, rhs: &Self) -> Self {
@@ -655,6 +670,11 @@ impl RnsPoly {
     }
 
     #[inline]
+    fn matches_dims(&self, n: usize, num_limbs: usize) -> bool {
+        self.n == n && self.num_limbs == num_limbs && self.data.len() == n.saturating_mul(num_limbs)
+    }
+
+    #[inline]
     fn limb(&self, k: usize) -> &[u64] {
         &self.data[k * self.n..(k + 1) * self.n]
     }
@@ -855,6 +875,32 @@ fn sample_ternary_vec(reader: &mut ShakeReader, len: usize) -> Vec<i8> {
     (0..len).map(|_| sample_ternary(reader)).collect()
 }
 
+/// Samples a uniformly random sparse ternary vector `r ∈ {-1, 0, 1}^len` of exact Hamming weight
+/// `weight` (`1 <= weight <= len`) via partial Fisher–Yates selection and independent random signs.
+fn sample_sparse_ternary_vec(reader: &mut ShakeReader, len: usize, weight: usize) -> Vec<i8> {
+    debug_assert!(weight > 0 && weight <= len);
+    let mut indices: Vec<usize> = (0..len).collect();
+    for i in 0..weight {
+        let j = i + sample_uniform_u64(reader, (len - i) as u64) as usize;
+        indices.swap(i, j);
+    }
+    let mut out = vec![0i8; len];
+    let mut sign_byte = [0u8; 1];
+    for (k, &idx) in indices[..weight].iter().enumerate() {
+        let bit = k & 7;
+        if bit == 0 {
+            reader.squeeze(&mut sign_byte);
+        }
+        out[idx] = if (sign_byte[0] >> bit) & 1 == 0 {
+            1
+        } else {
+            -1
+        };
+    }
+    zeroize_bytes(&mut sign_byte);
+    out
+}
+
 fn sample_cbd_vec(reader: &mut ShakeReader, len: usize, eta: u8) -> Vec<i8> {
     (0..len).map(|_| sample_cbd(reader, eta)).collect()
 }
@@ -890,7 +936,7 @@ impl BfvParams {
             ));
         }
         if self.moduli.is_empty() || self.moduli.len() > MAX_RNS_LIMBS {
-            return Err(OmrError::InvalidParams("BFV moduli count must be in 1..=5"));
+            return Err(OmrError::InvalidParams("BFV moduli count must be in 1..=6"));
         }
         if self.eta == 0 || self.eta > 8 {
             return Err(OmrError::InvalidParams("BFV eta must be in 1..=8"));
@@ -913,12 +959,40 @@ impl BfvParams {
     }
 }
 
+/// Applies the negacyclic Galois automorphism `X -> X^g` (`g` odd) in `R_Q = Z_Q[X] / (X^N + 1)`.
+fn apply_automorphism_rns(poly: &RnsPoly, g: usize, moduli: &[u64]) -> RnsPoly {
+    let n = poly.n;
+    let mask = (n << 1) - 1;
+    let mut out = RnsPoly::zero(n, moduli.len());
+    for (k, &q) in moduli.iter().enumerate() {
+        let src = poly.limb(k);
+        let dst = out.limb_mut(k);
+        for (i, &val) in src.iter().enumerate() {
+            let idx = (i.wrapping_mul(g)) & mask;
+            if idx < n {
+                dst[idx] = val;
+            } else {
+                dst[idx - n] = neg_mod(val, q);
+            }
+        }
+    }
+    out
+}
+
 /// Precomputed NTT tables, Garner CRT bases, and scaling constants for a [`BfvParams`].
 #[derive(Clone, Debug)]
 pub struct BfvContext {
     params: BfvParams,
     q_tables: Vec<NttTable>,
     p_tables: Vec<NttTable>,
+    /// Extended key-switching basis `Q ∪ {p_0}` (`L + 1` moduli, `p_0 = p_tables[0].q`).
+    q_ext_moduli: Vec<u64>,
+    q_ext_tables: Vec<NttTable>,
+    p0: u64,
+    /// `p_0 mod q_k`.
+    p0_mod_q: Vec<u64>,
+    /// `p_0^{-1} mod q_k`.
+    p0_inv_mod_q: Vec<u64>,
     q_crt: CrtBasis,
     p_crt: CrtBasis,
     /// `floor(Q / t) mod q_k`.
@@ -942,13 +1016,28 @@ impl BfvContext {
         let q_crt = CrtBasis::new(params.moduli);
 
         // Auxiliary basis `P` with `L + 1` 50-bit primes so `P > N * Q / 2` (for `N <= 2^14`,
-        // each extra prime is `> 2^50 >> 2^13`).
+        // each extra prime is `> 2^50 >> 2^13`). `p_0 = p_moduli[0]` also serves as the single
+        // hybrid key-switching special prime (`Q * p_0`).
         let p_moduli = find_auxiliary_primes(params.moduli, params.moduli.len() + 1, 1u64 << 15)?;
         let p_tables = p_moduli
             .iter()
             .map(|&p| NttTable::new(n, p))
             .collect::<Result<Vec<_>, _>>()?;
         let p_crt = CrtBasis::new(&p_moduli);
+
+        let p0 = p_moduli[0];
+        let mut q_ext_moduli = Vec::with_capacity(params.moduli.len() + 1);
+        q_ext_moduli.extend_from_slice(params.moduli);
+        q_ext_moduli.push(p0);
+        let mut q_ext_tables = Vec::with_capacity(q_tables.len() + 1);
+        q_ext_tables.extend(q_tables.iter().cloned());
+        q_ext_tables.push(p_tables[0].clone());
+        let p0_mod_q = params.moduli.iter().map(|&q| p0 % q).collect();
+        let p0_inv_mod_q = params
+            .moduli
+            .iter()
+            .map(|&q| mod_inv_prime(p0 % q, q))
+            .collect();
 
         let (delta, _) = q_crt.product.div_rem_u64(params.t);
         let delta_mod_q = params.moduli.iter().map(|&q| delta.rem_u64(q)).collect();
@@ -962,6 +1051,11 @@ impl BfvContext {
             params,
             q_tables,
             p_tables,
+            q_ext_moduli,
+            q_ext_tables,
+            p0,
+            p0_mod_q,
+            p0_inv_mod_q,
             q_crt,
             p_crt,
             delta_mod_q,
@@ -974,6 +1068,223 @@ impl BfvContext {
     #[must_use]
     pub const fn params(&self) -> BfvParams {
         self.params
+    }
+
+    /// Returns the extended moduli `Q ∪ {p_0}` used by hybrid key-switching keys.
+    #[inline]
+    fn ext_moduli(&self) -> &[u64] {
+        &self.q_ext_moduli
+    }
+
+    /// Validates that a ciphertext's RNS polynomials match `(N, L)`.
+    fn validate_ciphertext(&self, ct: &BfvCiphertext) -> Result<(), OmrError> {
+        let n = self.params.n;
+        let l = self.params.moduli.len();
+        if !ct.c0.matches_dims(n, l) || !ct.c1.matches_dims(n, l) {
+            return Err(OmrError::DimensionMismatch("ciphertext RNS dimensions"));
+        }
+        Ok(())
+    }
+
+    /// Validates that a key-switching key matches `(L, N, L + 1)`.
+    fn validate_ksk(
+        &self,
+        keys: &[(RnsPoly, RnsPoly)],
+        label: &'static str,
+    ) -> Result<(), OmrError> {
+        let n = self.params.n;
+        let l = self.params.moduli.len();
+        if keys.len() != l {
+            return Err(OmrError::DimensionMismatch(label));
+        }
+        for (bk, ak) in keys {
+            if !bk.matches_dims(n, l + 1) || !ak.matches_dims(n, l + 1) {
+                return Err(OmrError::DimensionMismatch(label));
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates that `galois_keys` contains the exact `log2(N)` Galois trace keys
+    /// `g_j = N / 2^j + 1` with valid `Q * p_0` RNS dimensions.
+    fn validate_galois_keys(&self, galois_keys: &[GaloisKey]) -> Result<(), OmrError> {
+        let log_n = self.params.n.trailing_zeros() as usize;
+        if galois_keys.len() != log_n {
+            return Err(OmrError::DimensionMismatch("galois_keys count mismatch"));
+        }
+        for (j, gk) in galois_keys.iter().enumerate() {
+            let expected_step = ((self.params.n >> j) + 1) as u32;
+            if gk.step != expected_step {
+                return Err(OmrError::DimensionMismatch("galois key step mismatch"));
+            }
+            self.validate_ksk(&gk.keys, "galois key RNS dimensions")?;
+        }
+        Ok(())
+    }
+
+    /// Generates a single-prime hybrid `Q * p_0` RNS-CRT key-switching key mapping `s_in` to `s`.
+    ///
+    /// For each primary limb `k`, `ksk[k]` encrypts `p_0 * G_k * s_in (mod Q * p_0)`, where
+    /// `G_k ≡ 1 (mod q_k)` and `G_k ≡ 0 (mod q_j)` for `j != k` (and `p_0 * G_k ≡ 0 (mod p_0)`).
+    fn gen_key_switch_key(
+        &self,
+        s_ext: &RnsPoly,
+        s_in_q: &RnsPoly,
+        rng: &mut ShakeReader,
+    ) -> Vec<(RnsPoly, RnsPoly)> {
+        let n = self.params.n;
+        let ext_moduli = &self.q_ext_moduli;
+        let mut keys = Vec::with_capacity(self.params.moduli.len());
+        for (k, &qk) in self.params.moduli.iter().enumerate() {
+            let ak = sample_uniform_rns(rng, n, ext_moduli);
+            let mut ek = sample_cbd_vec(rng, n, self.params.eta);
+            let ek_rns = RnsPoly::from_small_signed(&ek, ext_moduli);
+            zeroize_slice(&mut ek);
+
+            let ak_s = ak.mul_coeff(s_ext, &self.q_ext_tables);
+            let mut bk = ak_s.add(&ek_rns, ext_moduli).neg(ext_moduli);
+            let p0_k = self.p0_mod_q[k];
+            for (dst, &sv) in bk.limb_mut(k).iter_mut().zip(s_in_q.limb(k)) {
+                *dst = add_mod(*dst, mul_mod(p0_k, sv, qk), qk);
+            }
+            keys.push((bk, ak));
+        }
+        keys
+    }
+
+    /// Exact `ModDown` by special prime `p_0`: maps `c ∈ R_{Q * p_0}` to `round(c / p_0) ∈ R_Q`.
+    fn mod_down_p0(&self, poly_ext: &RnsPoly) -> RnsPoly {
+        let n = self.params.n;
+        let l = self.params.moduli.len();
+        let p0 = self.p0;
+        let half_p0 = p0 >> 1;
+        let p_limb = poly_ext.limb(l);
+        let mut out = RnsPoly::zero(n, l);
+        for (j, &qj) in self.params.moduli.iter().enumerate() {
+            let inv = self.p0_inv_mod_q[j];
+            let src = poly_ext.limb(j);
+            let dst = out.limb_mut(j);
+            for i in 0..n {
+                let vp = p_limb[i];
+                let num = if vp <= half_p0 {
+                    sub_mod(src[i], vp % qj, qj)
+                } else {
+                    add_mod(src[i], (p0 - vp) % qj, qj)
+                };
+                dst[i] = mul_mod(num, inv, qj);
+            }
+        }
+        out
+    }
+
+    /// Hybrid `Q * p_0` RNS-CRT key-switching of `d ∈ R_Q` using `ksk`.
+    fn key_switch(
+        &self,
+        d: &RnsPoly,
+        ksk: &[(RnsPoly, RnsPoly)],
+    ) -> Result<(RnsPoly, RnsPoly), OmrError> {
+        let n = self.params.n;
+        let moduli = self.params.moduli;
+        let l = moduli.len();
+        if !d.matches_dims(n, l) {
+            return Err(OmrError::DimensionMismatch("key_switch input polynomial"));
+        }
+        self.validate_ksk(ksk, "key_switch key")?;
+
+        let ext_l = l + 1;
+        let mut acc0 = RnsPoly::zero(n, ext_l);
+        let mut acc1 = RnsPoly::zero(n, ext_l);
+        let mut digit = RnsPoly::zero(n, ext_l);
+        for (k, (&qk, (rk0, rk1))) in moduli.iter().zip(ksk.iter()).enumerate() {
+            let half_qk = qk >> 1;
+            let src = d.limb(k);
+            for (j, &mj) in self.q_ext_moduli.iter().enumerate() {
+                let dst = digit.limb_mut(j);
+                for (dst_v, &v) in dst.iter_mut().zip(src.iter()) {
+                    *dst_v = if v <= half_qk {
+                        v % mj
+                    } else {
+                        let mag = (qk - v) % mj;
+                        if mag == 0 { 0 } else { mj - mag }
+                    };
+                }
+            }
+            digit.forward_ntt(&self.q_ext_tables);
+
+            let mut rk0_ntt = rk0.clone();
+            let mut rk1_ntt = rk1.clone();
+            rk0_ntt.forward_ntt(&self.q_ext_tables);
+            rk1_ntt.forward_ntt(&self.q_ext_tables);
+            for (j, tbl) in self.q_ext_tables.iter().enumerate() {
+                let mj = tbl.q;
+                let dj = digit.limb(j);
+                let l0 = rk0_ntt.limb(j);
+                let l1 = rk1_ntt.limb(j);
+                let a0 = acc0.limb_mut(j);
+                let a1 = acc1.limb_mut(j);
+                for i in 0..n {
+                    a0[i] = add_mod(a0[i], mul_mod(l0[i], dj[i], mj), mj);
+                    a1[i] = add_mod(a1[i], mul_mod(l1[i], dj[i], mj), mj);
+                }
+            }
+        }
+        acc0.inverse_ntt(&self.q_ext_tables);
+        acc1.inverse_ntt(&self.q_ext_tables);
+        Ok((self.mod_down_p0(&acc0), self.mod_down_p0(&acc1)))
+    }
+
+    /// Generates the `log2(N)` Galois trace keys `g_j = N / 2^j + 1` for `sk`.
+    fn keygen_galois_trace_keys(&self, sk: &BfvSecretKey, rng: &mut ShakeReader) -> Vec<GaloisKey> {
+        let log_n = self.params.n.trailing_zeros() as usize;
+        let s_ext = RnsPoly::from_small_signed(&sk.coeffs, &self.q_ext_moduli);
+        let mut out = Vec::with_capacity(log_n);
+        for j in 0..log_n {
+            let g = (self.params.n >> j) + 1;
+            let tau_s = apply_automorphism_rns(&sk.s_rns, g, self.params.moduli);
+            let keys = self.gen_key_switch_key(&s_ext, &tau_s, rng);
+            out.push(GaloisKey {
+                step: g as u32,
+                keys,
+            });
+        }
+        out
+    }
+
+    /// Applies the negacyclic Galois automorphism `X -> X^{gk.step}` homomorphically.
+    pub fn apply_galois(
+        &self,
+        ct: &BfvCiphertext,
+        gk: &GaloisKey,
+    ) -> Result<BfvCiphertext, OmrError> {
+        self.validate_ciphertext(ct)?;
+        let g = gk.step as usize;
+        if g == 0 || g.is_multiple_of(2) || g >= 2 * self.params.n {
+            return Err(OmrError::InvalidParams("galois step must be odd in 1..2N"));
+        }
+        let c0_rot = apply_automorphism_rns(&ct.c0, g, self.params.moduli);
+        let c1_rot = apply_automorphism_rns(&ct.c1, g, self.params.moduli);
+        let (ks0, ks1) = self.key_switch(&c1_rot, &gk.keys)?;
+        Ok(BfvCiphertext {
+            c0: c0_rot.add(&ks0, self.params.moduli),
+            c1: ks1,
+        })
+    }
+
+    /// Evaluates the negacyclic Galois trace `Tr(m) = N * m_0` (annihilating all non-constant
+    /// coefficients `1..N` in `log2(N)` depth-0 automorphism + addition steps).
+    pub fn galois_trace(
+        &self,
+        ct: &BfvCiphertext,
+        galois_keys: &[GaloisKey],
+    ) -> Result<BfvCiphertext, OmrError> {
+        self.validate_ciphertext(ct)?;
+        self.validate_galois_keys(galois_keys)?;
+        let mut acc = ct.clone();
+        for gk in galois_keys {
+            let rot = self.apply_galois(&acc, gk)?;
+            self.add_assign(&mut acc, &rot);
+        }
+        Ok(acc)
     }
 
     /// Generates a fresh `(secret_key, public_key, relinearization_key)` triple from OS entropy.
@@ -997,6 +1308,7 @@ impl BfvContext {
 
         let s_vec = sample_ternary_vec(&mut rng, n);
         let s_rns = RnsPoly::from_small_signed(&s_vec, moduli);
+        let s_ext = RnsPoly::from_small_signed(&s_vec, &self.q_ext_moduli);
 
         let a = sample_uniform_rns(&mut rng, n, moduli);
         let mut e_pk = sample_cbd_vec(&mut rng, n, self.params.eta);
@@ -1006,23 +1318,9 @@ impl BfvContext {
         let a_s = a.mul_coeff(&s_rns, &self.q_tables);
         let b = a_s.add(&e_pk_rns, moduli).neg(moduli);
 
-        // Relinearization keys for RNS-CRT gadget decomposition:
-        // `rlk[k]` encrypts `G_k * s^2`, where `G_k ≡ 1 (mod q_k)` and `G_k ≡ 0 (mod q_j), j != k`.
+        // Single-prime hybrid `Q * p_0` RNS-CRT gadget relinearization key for `s^2`.
         let s2 = s_rns.mul_coeff(&s_rns, &self.q_tables);
-        let mut rlk_keys = Vec::with_capacity(moduli.len());
-        for (k, &q) in moduli.iter().enumerate() {
-            let ak = sample_uniform_rns(&mut rng, n, moduli);
-            let mut ek = sample_cbd_vec(&mut rng, n, self.params.eta);
-            let ek_rns = RnsPoly::from_small_signed(&ek, moduli);
-            zeroize_slice(&mut ek);
-
-            let ak_s = ak.mul_coeff(&s_rns, &self.q_tables);
-            let mut bk = ak_s.add(&ek_rns, moduli).neg(moduli);
-            for (dst, &sv) in bk.limb_mut(k).iter_mut().zip(s2.limb(k)) {
-                *dst = add_mod(*dst, sv, q);
-            }
-            rlk_keys.push((bk, ak));
-        }
+        let rlk_keys = self.gen_key_switch_key(&s_ext, &s2, &mut rng);
 
         (
             BfvSecretKey {
@@ -1314,15 +1612,18 @@ impl BfvContext {
         out
     }
 
-    /// Homomorphic ciphertext multiplication `a * b` with exact `round(t/Q * ...)` scaling and
-    /// RNS-CRT gadget relinearization back to `(c0, c1)`.
-    #[must_use]
-    pub fn mul_ct(
+    /// Fallible homomorphic ciphertext multiplication `a * b` with exact `round(t/Q * ...)`
+    /// scaling and hybrid `Q * p_0` RNS-CRT gadget relinearization back to `(c0, c1)`.
+    pub fn try_mul_ct(
         &self,
         a: &BfvCiphertext,
         b: &BfvCiphertext,
         rlk: &RelinearizationKey,
-    ) -> BfvCiphertext {
+    ) -> Result<BfvCiphertext, OmrError> {
+        self.validate_ciphertext(a)?;
+        self.validate_ciphertext(b)?;
+        self.validate_ksk(&rlk.keys, "relinearization key")?;
+
         // 1. Lift centered coefficients of `a` and `b` into auxiliary basis `P`.
         let mut a0_q = a.c0.clone();
         let mut a1_q = a.c1.clone();
@@ -1344,48 +1645,25 @@ impl BfvContext {
         let mut r1 = self.exact_scale_round_t_over_q(&z1_q, &z1_p);
         let r2 = self.exact_scale_round_t_over_q(&z2_q, &z2_p);
 
-        // 4. Relinearize `r2` via RNS-CRT gadget decomposition (centered residues `r2 mod q_k`).
-        let n = self.params.n;
-        let moduli = self.params.moduli;
-        let l = moduli.len();
-        let mut digit = RnsPoly::zero(n, l);
-        for (k, (&qk, (rk0, rk1))) in moduli.iter().zip(rlk.keys.iter()).enumerate() {
-            let half_qk = qk >> 1;
-            let src = r2.limb(k);
-            for (j, &qj) in moduli.iter().enumerate() {
-                let dst = digit.limb_mut(j);
-                for (d, &v) in dst.iter_mut().zip(src.iter()) {
-                    *d = if v <= half_qk {
-                        v % qj
-                    } else {
-                        let mag = (qk - v) % qj;
-                        if mag == 0 { 0 } else { qj - mag }
-                    };
-                }
-            }
-            digit.forward_ntt(&self.q_tables);
+        // 4. Relinearize `r2` via single-prime hybrid `Q * p_0` RNS-CRT key-switching.
+        let (ks0, ks1) = self.key_switch(&r2, &rlk.keys)?;
+        r0.add_assign(&ks0, self.params.moduli);
+        r1.add_assign(&ks1, self.params.moduli);
 
-            let mut rk0_ntt = rk0.clone();
-            let mut rk1_ntt = rk1.clone();
-            rk0_ntt.forward_ntt(&self.q_tables);
-            rk1_ntt.forward_ntt(&self.q_tables);
-            for (j, tbl) in self.q_tables.iter().enumerate() {
-                let qj = tbl.q;
-                let dj = digit.limb(j);
-                for (x, &d) in rk0_ntt.limb_mut(j).iter_mut().zip(dj) {
-                    *x = mul_mod(*x, d, qj);
-                }
-                for (x, &d) in rk1_ntt.limb_mut(j).iter_mut().zip(dj) {
-                    *x = mul_mod(*x, d, qj);
-                }
-            }
-            rk0_ntt.inverse_ntt(&self.q_tables);
-            rk1_ntt.inverse_ntt(&self.q_tables);
-            r0.add_assign(&rk0_ntt, moduli);
-            r1.add_assign(&rk1_ntt, moduli);
-        }
+        Ok(BfvCiphertext { c0: r0, c1: r1 })
+    }
 
-        BfvCiphertext { c0: r0, c1: r1 }
+    /// Homomorphic ciphertext multiplication `a * b` with exact `round(t/Q * ...)` scaling and
+    /// hybrid `Q * p_0` RNS-CRT gadget relinearization back to `(c0, c1)`.
+    #[must_use]
+    pub fn mul_ct(
+        &self,
+        a: &BfvCiphertext,
+        b: &BfvCiphertext,
+        rlk: &RelinearizationKey,
+    ) -> BfvCiphertext {
+        self.try_mul_ct(a, b, rlk)
+            .expect("mul_ct requires matching ciphertext and relinearization key dimensions")
     }
 }
 
@@ -1464,9 +1742,18 @@ pub struct BfvPublicKey {
     a: RnsPoly,
 }
 
-/// BFV relinearization key using RNS-CRT gadget decomposition (one key pair per modulus `q_k`).
+/// BFV relinearization key using hybrid `Q * p_0` RNS-CRT gadget decomposition (one key pair
+/// per primary modulus `q_k`, each polynomial represented over `Q ∪ {p_0}`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RelinearizationKey {
+    keys: Vec<(RnsPoly, RnsPoly)>,
+}
+
+/// BFV negacyclic Galois key switching `tau_step(s)` back to `s` over `Q ∪ {p_0}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GaloisKey {
+    /// Odd Galois automorphism exponent `g ∈ (Z / 2NZ)^*`.
+    pub step: u32,
     keys: Vec<(RnsPoly, RnsPoly)>,
 }
 
@@ -1514,16 +1801,28 @@ pub struct OmrParams {
     pub pvw_eta: u8,
     /// Centered binomial parameter for PVW clue noise `e2` (`0` omits `e2`).
     pub pvw_e2_eta: u8,
+    /// Exact Hamming weight `||r||_1` of the sparse ternary PVW clue randomness vector `r`.
+    ///
+    /// A value of `0` selects a dense uniform ternary vector `r ∈ {-1, 0, 1}^m` (used for tiny
+    /// test profiles). Production profiles use `pvw_r_weight = 48` (276.5 bits of entropy with
+    /// `pvw_m = 512`), bounding honest residuals to `Binomial(98, 1/2) - 49` (`sigma = 4.950`,
+    /// `r_max = 28` => `5.76 sigma`, false-negative rate `~1.5e-8 << 10^-6`).
+    pub pvw_r_weight: usize,
 }
 
 impl OmrParams {
-    /// Production parameters (~128-bit post-quantum security).
+    /// Production parameters (>140-bit post-quantum RLWE security, `< 10^-6` FN rate, `< 10^-5` FP
+    /// rate).
     ///
-    /// - BFV: `N = 16384`, `t = 257`, 5-limb 50-bit RNS (`log2 Q ≈ 250`), ternary `s`, `eta = 2`.
-    /// - PVW: `n = 512`, `m = 512`, `ell = 4`, `r_max = 36`, `eta = 1`, `e2_eta = 1`.
-    /// - Multiplicative depth: `ceil(log2 128) + 1 + ceil(log2 4) = 10`.
-    /// - False-positive rate per non-matching clue: `(73 / 257)^4 ≈ 6.5e-3` (filtered by 64-bit
-    ///   integrity tags during recovery).
+    /// - BFV: `N = 16384`, `t = 257`, 6-limb 50-bit RNS (`log2 Q ≈ 300`, `log2(Q * p_0) ≈ 350 <<
+    ///   411`), ternary `s`, `eta = 2`.
+    /// - PVW: `n = 512`, `m = 512`, `ell = 8`, `r_max = 28`, `eta = 1`, `e2_eta = 1`,
+    ///   `pvw_r_weight = 48` (276.5-bit clue randomness entropy).
+    /// - Honest residual `r^T E + e_2 ~ Binomial(98, 1/2) - 49` (`sigma = 4.950`): per-lane FN
+    ///   rate `1.9e-9`, 8-lane FN rate `1.5e-8 << 10^-6`.
+    /// - False-positive rate per non-matching clue: `(57 / 257)^8 ≈ 5.87e-6` (~0.38 FPs per 65,536
+    ///   items, filtered by hybrid `X25519 + ML-KEM-768` 64-bit integrity tags during recovery).
+    /// - Multiplicative depth: `ceil(log2 128) + 1 + ceil(log2 8) = 11`.
     pub const PRODUCTION: Self = Self {
         bfv: BfvParams {
             n: 16_384,
@@ -1533,15 +1832,17 @@ impl OmrParams {
         },
         pvw_n: 512,
         pvw_m: 512,
-        pvw_ell: 4,
-        r_max: 36,
+        pvw_ell: 8,
+        r_max: 28,
         pvw_eta: 1,
         pvw_e2_eta: 1,
+        pvw_r_weight: 48,
     };
 
-    /// Production parameters with `ell = 8` for lower false-positive rate (`≈ 4.2e-5`, depth 11).
+    /// Production parameters with `ell = 12` for ultra-low false-positive rate (`≈ 1.42e-8`,
+    /// FN rate `≈ 2.3e-8`, depth `12`).
     pub const PRODUCTION_LOW_FP: Self = Self {
-        pvw_ell: 8,
+        pvw_ell: 12,
         ..Self::PRODUCTION
     };
 
@@ -1568,9 +1869,10 @@ impl OmrParams {
         r_max: 9,
         pvw_eta: 1,
         pvw_e2_eta: 1,
+        pvw_r_weight: 0,
     };
 
-    /// Validates all OMR and BFV parameters.
+    /// Validates all structural OMR and BFV parameters.
     pub fn validate(&self) -> Result<(), OmrError> {
         self.bfv.validate()?;
         if self.pvw_n == 0 || self.pvw_n > 2048 {
@@ -1588,7 +1890,64 @@ impl OmrParams {
         if self.pvw_eta > 8 || self.pvw_e2_eta > 8 {
             return Err(OmrError::InvalidParams("PVW eta must be in 0..=8"));
         }
+        if self.pvw_r_weight > self.pvw_m {
+            return Err(OmrError::InvalidParams("pvw_r_weight must be <= pvw_m"));
+        }
         Ok(())
+    }
+
+    /// Validates that `self` meets the production cryptographic security floor (rejects toy/weak
+    /// downgrade profiles such as [`Self::TEST_FAST`] during untrusted wire deserialization).
+    pub fn validate_production_security(&self) -> Result<(), OmrError> {
+        self.validate()?;
+        if self.bfv.n < 8_192 {
+            return Err(OmrError::InvalidParams(
+                "production BFV ring degree N must be >= 8192",
+            ));
+        }
+        if self.bfv.t < 257 {
+            return Err(OmrError::InvalidParams(
+                "production BFV plaintext modulus t must be >= 257",
+            ));
+        }
+        if self.bfv.moduli.len() < 5 {
+            return Err(OmrError::InvalidParams(
+                "production BFV must have >= 5 RNS limbs",
+            ));
+        }
+        if self.bfv.eta < 2 {
+            return Err(OmrError::InvalidParams(
+                "production BFV noise eta must be >= 2",
+            ));
+        }
+        if self.pvw_n < 512 || self.pvw_m < 512 {
+            return Err(OmrError::InvalidParams(
+                "production PVW dimensions (n, m) must be >= 512",
+            ));
+        }
+        if self.pvw_ell < 8 {
+            return Err(OmrError::InvalidParams(
+                "production PVW lane count ell must be >= 8",
+            ));
+        }
+        if self.pvw_eta == 0 || self.pvw_e2_eta == 0 {
+            return Err(OmrError::InvalidParams(
+                "production PVW noise parameters must be >= 1",
+            ));
+        }
+        if self.pvw_r_weight < 48 {
+            return Err(OmrError::InvalidParams(
+                "production PVW clue weight pvw_r_weight must be >= 48",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Number of BFV polynomial chunks required to pack `pvw_n` PVW secret rows (`1` when
+    /// `pvw_n <= bfv.n`).
+    #[inline]
+    const fn dk_chunks(&self) -> usize {
+        self.pvw_n.div_ceil(self.bfv.n)
     }
 
     /// Number of `F_t` symbols required to encode one payload byte.
@@ -1622,7 +1981,7 @@ impl Drop for PvwSecretKey {
     }
 }
 
-/// Public PVW clue key `(seed, B = A * S + E mod t, tag_pk)`.
+/// Public PVW clue key `(seed, B = A * S + E mod t, tag_pk, tag_kem_ek)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PvwClueKey {
     /// OMR parameter profile.
@@ -1634,6 +1993,9 @@ pub struct PvwClueKey {
     /// Recipient static X25519 public key used with sender ephemeral keys to key [`OmrPayloadTag`]
     /// without revealing the recipient to passive observers or the untrusted OMR server.
     pub tag_pk: [u8; OMR_TAG_EPHEMERAL_PK_BYTES],
+    /// Recipient static ML-KEM-768 encapsulation key (`1184` bytes) combined with `tag_pk` so a
+    /// quantum adversary cannot retroactively link or forge historical [`OmrPayloadTag`]s.
+    pub tag_kem_ek: Vec<u8>,
 }
 
 impl PvwClueKey {
@@ -1647,10 +2009,13 @@ impl PvwClueKey {
     /// Canonical binary encoding.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(96 + self.b.len() * 2);
+        let mut out =
+            Vec::with_capacity(100 + self.tag_kem_ek.len() + self.b.len().saturating_mul(2));
         write_header(&mut out, TAG_CLUE_KEY, &self.params);
         out.extend_from_slice(&self.seed);
         out.extend_from_slice(&self.tag_pk);
+        out.extend_from_slice(&(self.tag_kem_ek.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.tag_kem_ek);
         out.extend_from_slice(&(self.b.len() as u32).to_le_bytes());
         for &v in &self.b {
             out.extend_from_slice(&v.to_le_bytes());
@@ -1658,21 +2023,65 @@ impl PvwClueKey {
         out
     }
 
-    /// Strict canonical decoding (rejects malformed, truncated, oversized, or non-canonical bytes).
+    /// Strict canonical decoding enforcing [`OmrParams::validate_production_security`] (rejects
+    /// weak/toy parameter downgrades, non-canonical X25519 keys, and invalid ML-KEM-768 keys).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, OmrError> {
+        Self::from_bytes_inner(bytes, None)
+    }
+
+    /// Strict canonical decoding pinned to an explicit `expected_params` profile (e.g.
+    /// [`OmrParams::PRODUCTION`], [`OmrParams::PRODUCTION_LOW_FP`], or [`OmrParams::TEST_FAST`]).
+    pub fn from_bytes_for_params(
+        bytes: &[u8],
+        expected_params: &OmrParams,
+    ) -> Result<Self, OmrError> {
+        expected_params.validate()?;
+        Self::from_bytes_inner(bytes, Some(expected_params))
+    }
+
+    fn from_bytes_inner(
+        bytes: &[u8],
+        expected_params: Option<&OmrParams>,
+    ) -> Result<Self, OmrError> {
         let mut r = Reader::new(bytes);
-        let params = r.read_header(TAG_CLUE_KEY)?;
-        let seed = r.read_array::<32>()?;
-        let tag_pk = r.read_array::<OMR_TAG_EPHEMERAL_PK_BYTES>()?;
-        if is_low_order_point(&tag_pk) {
-            return Err(OmrError::InvalidEncoding("low-order clue key tag_pk"));
-        }
-        let count = r.read_u32()? as usize;
-        let expected = params
+        let params = r.read_header(TAG_CLUE_KEY, expected_params)?;
+        let expected_b = params
             .pvw_m
             .checked_mul(params.pvw_ell)
             .ok_or(OmrError::InvalidEncoding("clue key size overflow"))?;
-        if count != expected {
+        let expected_body_bytes = 32usize
+            .checked_add(OMR_TAG_EPHEMERAL_PK_BYTES)
+            .and_then(|v| v.checked_add(4))
+            .and_then(|v| v.checked_add(OMR_TAG_KEM_EK_BYTES))
+            .and_then(|v| v.checked_add(4))
+            .and_then(|v| {
+                expected_b
+                    .checked_mul(2)
+                    .and_then(|b_bytes| v.checked_add(b_bytes))
+            })
+            .ok_or(OmrError::InvalidEncoding("clue key size overflow"))?;
+        if r.remaining() != expected_body_bytes {
+            return Err(OmrError::InvalidEncoding("clue key length mismatch"));
+        }
+        let seed = r.read_array::<32>()?;
+        let tag_pk = r.read_array::<OMR_TAG_EPHEMERAL_PK_BYTES>()?;
+        if !is_canonical_high_order_x25519_point(&tag_pk) {
+            return Err(OmrError::InvalidEncoding(
+                "non-canonical or low-order clue key tag_pk",
+            ));
+        }
+        let kem_ek_len = r.read_u32()? as usize;
+        if kem_ek_len != OMR_TAG_KEM_EK_BYTES {
+            return Err(OmrError::InvalidEncoding("clue key tag_kem_ek length"));
+        }
+        let tag_kem_ek = r.take(kem_ek_len)?.to_vec();
+        if !ML_KEM_768.check_encapsulation_key(&tag_kem_ek) {
+            return Err(OmrError::InvalidEncoding(
+                "invalid ML-KEM-768 encapsulation key in clue key",
+            ));
+        }
+        let count = r.read_u32()? as usize;
+        if count != expected_b {
             return Err(OmrError::InvalidEncoding("clue key B length mismatch"));
         }
         let b = r.read_u16_vec_bounded(count, params.bfv.t as u16)?;
@@ -1682,19 +2091,27 @@ impl PvwClueKey {
             seed,
             b,
             tag_pk,
+            tag_kem_ek,
         })
     }
 }
 
 /// Public detection key supplied to an untrusted server for oblivious scanning.
+///
+/// Packs each PVW secret lane `S_{*, j}` into polynomial coefficients (`ceil(pvw_n / N) * ell`
+/// BFV ciphertexts; for `PRODUCTION` this is just `8` ciphertexts) together with `log2(N)`
+/// negacyclic Galois trace keys over `Q * p_0`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DetectionKey {
     /// OMR parameter profile.
     pub params: OmrParams,
-    /// BFV encryptions of `S_{r, j} mod t` (row-major `dk[r * ell + j]`).
+    /// Polynomial-packed BFV encryptions of `S_{c*N + r, j} mod t`
+    /// (`dk[c * ell + j]`, length `params.dk_chunks() * params.pvw_ell`).
     pub dk: Vec<BfvCiphertext>,
-    /// BFV relinearization key.
+    /// BFV hybrid `Q * p_0` relinearization key.
     pub rlk: RelinearizationKey,
+    /// `log2(N)` negacyclic Galois trace keys (`g_j = N / 2^j + 1`) over `Q * p_0`.
+    pub galois_keys: Vec<GaloisKey>,
     /// BFV public key.
     pub pk_bfv: BfvPublicKey,
 }
@@ -1712,6 +2129,15 @@ impl DetectionKey {
             write_rns(&mut out, rk0);
             write_rns(&mut out, rk1);
         }
+        out.extend_from_slice(&(self.galois_keys.len() as u32).to_le_bytes());
+        for gk in &self.galois_keys {
+            out.extend_from_slice(&gk.step.to_le_bytes());
+            out.extend_from_slice(&(gk.keys.len() as u32).to_le_bytes());
+            for (k0, k1) in &gk.keys {
+                write_rns(&mut out, k0);
+                write_rns(&mut out, k1);
+            }
+        }
         out.extend_from_slice(&(self.dk.len() as u32).to_le_bytes());
         for ct in &self.dk {
             write_ct(&mut out, ct);
@@ -1719,12 +2145,82 @@ impl DetectionKey {
         out
     }
 
-    /// Strict canonical decoding.
+    /// Strict canonical decoding enforcing [`OmrParams::validate_production_security`].
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, OmrError> {
+        Self::from_bytes_inner(bytes, None)
+    }
+
+    /// Strict canonical decoding pinned to an explicit `expected_params` profile.
+    pub fn from_bytes_for_params(
+        bytes: &[u8],
+        expected_params: &OmrParams,
+    ) -> Result<Self, OmrError> {
+        expected_params.validate()?;
+        Self::from_bytes_inner(bytes, Some(expected_params))
+    }
+
+    fn from_bytes_inner(
+        bytes: &[u8],
+        expected_params: Option<&OmrParams>,
+    ) -> Result<Self, OmrError> {
         let mut r = Reader::new(bytes);
-        let params = r.read_header(TAG_DETECTION_KEY)?;
+        let params = r.read_header(TAG_DETECTION_KEY, expected_params)?;
         let n = params.bfv.n;
         let moduli = params.bfv.moduli;
+        let l = moduli.len();
+        let ext_l = l
+            .checked_add(1)
+            .ok_or(OmrError::InvalidEncoding("detection key size overflow"))?;
+        let log_n = n.trailing_zeros() as usize;
+        let expected_dk = params
+            .dk_chunks()
+            .checked_mul(params.pvw_ell)
+            .ok_or(OmrError::InvalidEncoding("dk size overflow"))?;
+
+        // Validate exact serialized body length BEFORE constructing `BfvContext::new` (which
+        // allocates NTT tables and searches auxiliary primes) to kill pre-length-check DoS.
+        let rns_base_bytes = n
+            .checked_mul(l)
+            .and_then(|v| v.checked_mul(8))
+            .ok_or(OmrError::InvalidEncoding("detection key size overflow"))?;
+        let rns_ext_bytes = n
+            .checked_mul(ext_l)
+            .and_then(|v| v.checked_mul(8))
+            .ok_or(OmrError::InvalidEncoding("detection key size overflow"))?;
+        let ct_bytes = rns_base_bytes
+            .checked_mul(2)
+            .ok_or(OmrError::InvalidEncoding("detection key size overflow"))?;
+        let ksk_pair_bytes = rns_ext_bytes
+            .checked_mul(2)
+            .ok_or(OmrError::InvalidEncoding("detection key size overflow"))?;
+        let ksk_vec_bytes = l
+            .checked_mul(ksk_pair_bytes)
+            .ok_or(OmrError::InvalidEncoding("detection key size overflow"))?;
+        let gk_entry_bytes = 8usize
+            .checked_add(ksk_vec_bytes)
+            .ok_or(OmrError::InvalidEncoding("detection key size overflow"))?;
+        let expected_body_bytes = ct_bytes // pk_b + pk_a
+            .checked_add(4) // rlk_len
+            .and_then(|v| v.checked_add(ksk_vec_bytes)) // rlk entries
+            .and_then(|v| v.checked_add(4)) // gk_count
+            .and_then(|v| {
+                log_n
+                    .checked_mul(gk_entry_bytes)
+                    .and_then(|gk_all| v.checked_add(gk_all))
+            })
+            .and_then(|v| v.checked_add(4)) // dk_len
+            .and_then(|v| {
+                expected_dk
+                    .checked_mul(ct_bytes)
+                    .and_then(|dk_all| v.checked_add(dk_all))
+            })
+            .ok_or(OmrError::InvalidEncoding("detection key size overflow"))?;
+        if r.remaining() != expected_body_bytes {
+            return Err(OmrError::InvalidEncoding("detection key length mismatch"));
+        }
+
+        let ctx = BfvContext::new(params.bfv)?;
+        let ext_moduli = ctx.ext_moduli();
         let pk_b = r.read_rns(n, moduli)?;
         let pk_a = r.read_rns(n, moduli)?;
         let rlk_len = r.read_u32()? as usize;
@@ -1733,21 +2229,38 @@ impl DetectionKey {
         }
         let mut keys = Vec::with_capacity(rlk_len);
         for _ in 0..rlk_len {
-            let rk0 = r.read_rns(n, moduli)?;
-            let rk1 = r.read_rns(n, moduli)?;
+            let rk0 = r.read_rns(n, ext_moduli)?;
+            let rk1 = r.read_rns(n, ext_moduli)?;
             keys.push((rk0, rk1));
         }
+
+        let gk_count = r.read_u32()? as usize;
+        if gk_count != log_n {
+            return Err(OmrError::InvalidEncoding("galois key count mismatch"));
+        }
+        let mut galois_keys = Vec::with_capacity(gk_count);
+        for j in 0..gk_count {
+            let step = r.read_u32()?;
+            let expected_step = ((n >> j) + 1) as u32;
+            if step != expected_step {
+                return Err(OmrError::InvalidEncoding("galois key step mismatch"));
+            }
+            let klen = r.read_u32()? as usize;
+            if klen != moduli.len() {
+                return Err(OmrError::InvalidEncoding("galois ksk length mismatch"));
+            }
+            let mut gkeys = Vec::with_capacity(klen);
+            for _ in 0..klen {
+                let k0 = r.read_rns(n, ext_moduli)?;
+                let k1 = r.read_rns(n, ext_moduli)?;
+                gkeys.push((k0, k1));
+            }
+            galois_keys.push(GaloisKey { step, keys: gkeys });
+        }
+
         let dk_len = r.read_u32()? as usize;
-        let expected_dk = params
-            .pvw_n
-            .checked_mul(params.pvw_ell)
-            .ok_or(OmrError::InvalidEncoding("dk size overflow"))?;
         if dk_len != expected_dk {
             return Err(OmrError::InvalidEncoding("dk length mismatch"));
-        }
-        let ct_bytes = 2 * n * moduli.len() * 8;
-        if r.remaining() < dk_len.saturating_mul(ct_bytes) {
-            return Err(OmrError::InvalidEncoding("truncated detection key"));
         }
         let mut dk = Vec::with_capacity(dk_len);
         for _ in 0..dk_len {
@@ -1758,6 +2271,7 @@ impl DetectionKey {
             params,
             dk,
             rlk: RelinearizationKey { keys },
+            galois_keys,
             pk_bfv: BfvPublicKey { b: pk_b, a: pk_a },
         })
     }
@@ -1777,6 +2291,10 @@ pub struct OmrSecretKey {
     tag_sk: [u8; 32],
     /// Matching static X25519 public key (bound into the MAC transcript).
     tag_pk: [u8; OMR_TAG_EPHEMERAL_PK_BYTES],
+    /// Prepared static ML-KEM-768 decapsulation key (hybrid PQ defense for [`OmrPayloadTag`]).
+    tag_kem_dk: PreparedMlKemDecapsKey,
+    /// Matching static ML-KEM-768 encapsulation key (bound into the MAC transcript).
+    tag_kem_ek: Vec<u8>,
     clue_key_hash: [u8; 32],
 }
 
@@ -1817,6 +2335,7 @@ impl fmt::Debug for OmrSecretKey {
             .field("bfv_sk", &self.bfv_sk)
             .field("pvw_sk", &self.pvw_sk)
             .field("tag_sk", &"[REDACTED]")
+            .field("tag_kem_dk", &"[REDACTED]")
             .finish()
     }
 }
@@ -1854,10 +2373,44 @@ impl OmrClue {
         out
     }
 
-    /// Strict canonical decoding.
+    /// Strict canonical decoding enforcing [`OmrParams::validate_production_security`].
     pub fn from_bytes(bytes: &[u8]) -> Result<(OmrParams, Self), OmrError> {
+        Self::from_bytes_inner(bytes, None)
+    }
+
+    /// Strict canonical decoding pinned to an explicit `expected_params` profile.
+    pub fn from_bytes_for_params(
+        bytes: &[u8],
+        expected_params: &OmrParams,
+    ) -> Result<(OmrParams, Self), OmrError> {
+        expected_params.validate()?;
+        Self::from_bytes_inner(bytes, Some(expected_params))
+    }
+
+    fn from_bytes_inner(
+        bytes: &[u8],
+        expected_params: Option<&OmrParams>,
+    ) -> Result<(OmrParams, Self), OmrError> {
         let mut r = Reader::new(bytes);
-        let params = r.read_header(TAG_CLUE)?;
+        let params = r.read_header(TAG_CLUE, expected_params)?;
+        let expected_body_bytes = 4usize
+            .checked_add(
+                params
+                    .pvw_n
+                    .checked_mul(2)
+                    .ok_or(OmrError::InvalidEncoding("clue size overflow"))?,
+            )
+            .and_then(|v| v.checked_add(4))
+            .and_then(|v| {
+                params
+                    .pvw_ell
+                    .checked_mul(2)
+                    .and_then(|b_bytes| v.checked_add(b_bytes))
+            })
+            .ok_or(OmrError::InvalidEncoding("clue size overflow"))?;
+        if r.remaining() != expected_body_bytes {
+            return Err(OmrError::InvalidEncoding("clue length mismatch"));
+        }
         let alen = r.read_u32()? as usize;
         if alen != params.pvw_n {
             return Err(OmrError::InvalidEncoding("clue a length mismatch"));
@@ -1873,17 +2426,21 @@ impl OmrClue {
     }
 }
 
-/// Secret-keyed payload integrity tag bound to an ephemeral-static X25519 shared secret.
+/// Hybrid post-quantum (`X25519 + ML-KEM-768`), index-bound payload integrity tag.
 ///
-/// Because the MAC is keyed by `x25519(ephemeral_sk, recipient_tag_pk)`, an untrusted OMR server
-/// or passive observer holding only public [`PvwClueKey`]s and [`OmrItem`]s cannot compute or
-/// verify the tag and gains zero recipient-identifying information. Only the holder of
-/// [`OmrSecretKey`] can verify it during [`recover`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Keyed by BOTH `x25519(ephemeral_sk, recipient_tag_pk)` AND `ML-KEM-768.Encaps(recipient_tag_kem_ek)`
+/// and domain-bound to the item's batch `index` and `payload`:
+/// - Neither passive observers nor a future quantum adversary (CRQC solving X25519 ECDLP) can
+///   retroactively link historical items to recipients or forge tags (`ID-05`).
+/// - An untrusted OMR server cannot shift or spoof [`RecoveredMessage::index`] without invalidating
+///   the MAC (`ID-13`).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OmrPayloadTag {
     /// Fresh sender ephemeral X25519 public key (`32` bytes).
     pub ephemeral_pk: [u8; OMR_TAG_EPHEMERAL_PK_BYTES],
-    /// 64-bit domain-separated MAC keyed by the shared secret.
+    /// Fresh sender ML-KEM-768 ciphertext (`1088` bytes).
+    pub kem_ct: Vec<u8>,
+    /// 64-bit domain-separated MAC keyed by `(x25519_shared, kem_shared)` and bound to `index`.
     pub mac: [u8; OMR_TAG_BYTES],
 }
 
@@ -1973,26 +2530,52 @@ pub fn keygen_from_seed(
         let mut cand_sk = [0u8; 32];
         rng.squeeze(&mut cand_sk);
         let cand_pk = x25519_basepoint(&cand_sk);
-        if !is_low_order_point(&cand_pk) {
+        if is_canonical_high_order_x25519_point(&cand_pk) {
             break (cand_sk, cand_pk);
         }
         zeroize_bytes(&mut cand_sk);
     };
+
+    let mut kem_d = [0u8; 32];
+    let mut kem_z = [0u8; 32];
+    rng.squeeze(&mut kem_d);
+    rng.squeeze(&mut kem_z);
+    let (tag_kem_ek, raw_kem_dk) = ML_KEM_768.keygen_internal(&kem_d, &kem_z);
+    zeroize_bytes(&mut kem_d);
+    zeroize_bytes(&mut kem_z);
+    let tag_kem_dk = ML_KEM_768
+        .prepare_decapsulation_key(&raw_kem_dk)
+        .map_err(|_| OmrError::Arithmetic("failed to prepare ML-KEM-768 decapsulation key"))?;
+    drop(raw_kem_dk);
+
+    let galois_keys = ctx.keygen_galois_trace_keys(&bfv_sk, &mut rng);
 
     let clue_key = PvwClueKey {
         params,
         seed: a_seed,
         b,
         tag_pk,
+        tag_kem_ek: tag_kem_ek.clone(),
     };
     let clue_key_hash = clue_key.fingerprint();
 
-    let mut dk = Vec::with_capacity(n * ell);
+    // Pack each PVW secret lane `S_{c*N + r, j}` into polynomial coefficients of `ceil(n/N)`
+    // BFV ciphertexts (just `ell` ciphertexts whenever `pvw_n <= bfv.n`).
+    let chunks = params.dk_chunks();
+    let bfv_n = params.bfv.n;
+    let mut dk = Vec::with_capacity(chunks * ell);
     let mut enc_seed = [0u8; 32];
-    for &sv in &s {
-        rng.squeeze(&mut enc_seed);
-        let mv = (sv as i64).rem_euclid(t as i64) as u64;
-        dk.push(ctx.encrypt_scalar_from_seed(&pk_bfv, mv, enc_seed));
+    for c in 0..chunks {
+        let start = c * bfv_n;
+        let end = (start + bfv_n).min(n);
+        for j in 0..ell {
+            let mut coeffs = vec![0u64; bfv_n];
+            for r in start..end {
+                coeffs[r - start] = (s[r * ell + j] as i64).rem_euclid(t as i64) as u64;
+            }
+            rng.squeeze(&mut enc_seed);
+            dk.push(ctx.encrypt_pt_from_seed(&pk_bfv, &BfvPlaintext { coeffs }, enc_seed));
+        }
     }
     zeroize_bytes(&mut enc_seed);
 
@@ -2002,12 +2585,15 @@ pub fn keygen_from_seed(
         pvw_sk: PvwSecretKey { n, ell, s },
         tag_sk,
         tag_pk,
+        tag_kem_dk,
+        tag_kem_ek,
         clue_key_hash,
     };
     let detection_key = DetectionKey {
         params,
         dk,
         rlk,
+        galois_keys,
         pk_bfv,
     };
     Ok((sk, clue_key, detection_key))
@@ -2035,10 +2621,14 @@ pub fn generate_clue_from_seed(clue_key: &PvwClueKey, seed: [u8; 32]) -> Result<
 
     let mat_a = expand_pvw_a(&params, &clue_key.seed);
     let mut rng = prg_reader(b"OMR.CLUE", &seed);
-    let mut r_vec = loop {
-        let v = sample_ternary_vec(&mut rng, m);
-        if v.iter().any(|&x| x != 0) {
-            break v;
+    let mut r_vec = if params.pvw_r_weight > 0 {
+        sample_sparse_ternary_vec(&mut rng, m, params.pvw_r_weight)
+    } else {
+        loop {
+            let v = sample_ternary_vec(&mut rng, m);
+            if v.iter().any(|&x| x != 0) {
+                break v;
+            }
         }
     };
 
@@ -2070,94 +2660,177 @@ pub fn generate_clue_from_seed(clue_key: &PvwClueKey, seed: [u8; 32]) -> Result<
     Ok(OmrClue { a, b })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_mac_from_shared(
-    shared: &[u8; 32],
+    x25519_shared: &[u8; 32],
+    kem_shared: &[u8; 32],
     ephemeral_pk: &[u8; OMR_TAG_EPHEMERAL_PK_BYTES],
+    kem_ct: &[u8],
     recipient_tag_pk: &[u8; OMR_TAG_EPHEMERAL_PK_BYTES],
+    recipient_tag_kem_ek: &[u8],
+    index: usize,
     payload: &[u8],
 ) -> [u8; OMR_TAG_BYTES] {
+    let index_le = (index as u64).to_le_bytes();
     let h = domain_hash(
         DOMAIN_OMR_TAG,
-        &[shared, ephemeral_pk, recipient_tag_pk, payload],
+        &[
+            x25519_shared,
+            kem_shared,
+            ephemeral_pk,
+            kem_ct,
+            recipient_tag_pk,
+            recipient_tag_kem_ek,
+            &index_le,
+            payload,
+        ],
     );
     let mut mac = [0u8; OMR_TAG_BYTES];
     mac.copy_from_slice(&h.0[..OMR_TAG_BYTES]);
     mac
 }
 
-/// Computes a key-private, secret-keyed 64-bit payload integrity tag for `clue_key` using fresh OS
-/// entropy so passive observers holding only public clue keys cannot link items to recipients.
+/// Computes a key-private, hybrid post-quantum (`X25519 + ML-KEM-768`), index-bound 64-bit payload
+/// integrity tag for `clue_key` using fresh OS entropy.
 pub fn compute_payload_tag(
     clue_key: &PvwClueKey,
+    index: usize,
     payload: &[u8],
 ) -> Result<OmrPayloadTag, OmrError> {
     let mut seed = os_random_32();
-    let tag = compute_payload_tag_from_seed(clue_key, payload, seed);
+    let tag = compute_payload_tag_from_seed(clue_key, index, payload, seed);
     zeroize_bytes(&mut seed);
     tag
 }
 
-/// Deterministic variant of [`compute_payload_tag`] deriving the ephemeral X25519 secret from
-/// `seed`.
+/// Deterministic variant of [`compute_payload_tag`] deriving the ephemeral X25519 secret and
+/// ML-KEM-768 encapsulation seed from `seed`.
 pub fn compute_payload_tag_from_seed(
     clue_key: &PvwClueKey,
+    index: usize,
     payload: &[u8],
     seed: [u8; 32],
 ) -> Result<OmrPayloadTag, OmrError> {
-    if is_low_order_point(&clue_key.tag_pk) {
-        return Err(OmrError::InvalidParams("low-order clue_key.tag_pk"));
+    if !is_canonical_high_order_x25519_point(&clue_key.tag_pk) {
+        return Err(OmrError::InvalidParams(
+            "non-canonical or low-order clue_key.tag_pk",
+        ));
+    }
+    if !ML_KEM_768.check_encapsulation_key(&clue_key.tag_kem_ek) {
+        return Err(OmrError::InvalidParams(
+            "invalid ML-KEM-768 encapsulation key in clue_key.tag_kem_ek",
+        ));
     }
     let mut rng = prg_reader(b"OMR.TAG_EPH", &seed);
     let mut eph_sk = [0u8; 32];
+    let mut kem_m = [0u8; 32];
     rng.squeeze(&mut eph_sk);
+    rng.squeeze(&mut kem_m);
+
     let ephemeral_pk = x25519_basepoint(&eph_sk);
-    let mut shared = x25519(&eph_sk, &clue_key.tag_pk);
+    let mut x25519_shared = x25519(&eph_sk, &clue_key.tag_pk);
     zeroize_bytes(&mut eph_sk);
-    if is_low_order_point(&ephemeral_pk) || ct_eq_slice(&shared, &[0u8; 32]) {
-        zeroize_bytes(&mut shared);
+    if !is_canonical_high_order_x25519_point(&ephemeral_pk)
+        || ct_eq_slice(&x25519_shared, &[0u8; 32])
+    {
+        zeroize_bytes(&mut x25519_shared);
+        zeroize_bytes(&mut kem_m);
         return Err(OmrError::Arithmetic(
             "degenerate X25519 shared secret for OMR tag",
         ));
     }
-    let mac = compute_mac_from_shared(&shared, &ephemeral_pk, &clue_key.tag_pk, payload);
-    zeroize_bytes(&mut shared);
-    Ok(OmrPayloadTag { ephemeral_pk, mac })
+
+    let (mut kem_shared, kem_ct) = ML_KEM_768
+        .encapsulate_internal_unchecked(&clue_key.tag_kem_ek, &kem_m)
+        .map_err(|_| {
+            zeroize_bytes(&mut x25519_shared);
+            zeroize_bytes(&mut kem_m);
+            OmrError::InvalidParams("ML-KEM-768 encapsulation failed")
+        })?;
+    zeroize_bytes(&mut kem_m);
+
+    let mac = compute_mac_from_shared(
+        &x25519_shared,
+        &kem_shared,
+        &ephemeral_pk,
+        &kem_ct,
+        &clue_key.tag_pk,
+        &clue_key.tag_kem_ek,
+        index,
+        payload,
+    );
+    zeroize_bytes(&mut x25519_shared);
+    zeroize_bytes(&mut kem_shared);
+    Ok(OmrPayloadTag {
+        ephemeral_pk,
+        kem_ct,
+        mac,
+    })
 }
 
-/// Constant-time verification of a payload integrity tag using the recipient's [`OmrSecretKey`].
+/// Constant-time verification of a hybrid PQ, index-bound payload integrity tag using [`OmrSecretKey`].
 ///
-/// Requires the recipient's secret key (`sk.tag_sk`); public [`PvwClueKey`] holders cannot verify
-/// tags.
+/// Requires both the recipient's X25519 secret key (`sk.tag_sk`) and ML-KEM-768 decapsulation key
+/// (`sk.tag_kem_dk`), and verifies that `index` matches the exact batch position committed by the
+/// sender.
 #[must_use]
-pub fn verify_payload_tag(sk: &OmrSecretKey, payload: &[u8], tag: &OmrPayloadTag) -> bool {
-    if is_low_order_point(&tag.ephemeral_pk) {
+pub fn verify_payload_tag(
+    sk: &OmrSecretKey,
+    index: usize,
+    payload: &[u8],
+    tag: &OmrPayloadTag,
+) -> bool {
+    if !is_canonical_high_order_x25519_point(&tag.ephemeral_pk) {
         return false;
     }
-    let mut shared = x25519(&sk.tag_sk, &tag.ephemeral_pk);
-    if ct_eq_slice(&shared, &[0u8; 32]) {
-        zeroize_bytes(&mut shared);
+    if tag.kem_ct.len() != OMR_TAG_KEM_CT_BYTES {
         return false;
     }
-    let expected = compute_mac_from_shared(&shared, &tag.ephemeral_pk, &sk.tag_pk, payload);
-    zeroize_bytes(&mut shared);
+    let mut x25519_shared = x25519(&sk.tag_sk, &tag.ephemeral_pk);
+    if ct_eq_slice(&x25519_shared, &[0u8; 32]) {
+        zeroize_bytes(&mut x25519_shared);
+        return false;
+    }
+    let Ok(mut kem_shared) = ML_KEM_768.decapsulate_prepared(&sk.tag_kem_dk, &tag.kem_ct) else {
+        zeroize_bytes(&mut x25519_shared);
+        return false;
+    };
+    let expected = compute_mac_from_shared(
+        &x25519_shared,
+        &kem_shared,
+        &tag.ephemeral_pk,
+        &tag.kem_ct,
+        &sk.tag_pk,
+        &sk.tag_kem_ek,
+        index,
+        payload,
+    );
+    zeroize_bytes(&mut x25519_shared);
+    zeroize_bytes(&mut kem_shared);
     ct_eq_slice(&expected, &tag.mac)
 }
 
-/// Convenience helper constructing an [`OmrItem`] with a fresh clue and secret-keyed integrity tag.
-pub fn build_item(clue_key: &PvwClueKey, payload: Vec<u8>) -> Result<OmrItem, OmrError> {
+/// Convenience helper constructing an [`OmrItem`] at batch position `index` with a fresh clue and
+/// hybrid PQ index-bound integrity tag.
+pub fn build_item(
+    clue_key: &PvwClueKey,
+    index: usize,
+    payload: Vec<u8>,
+) -> Result<OmrItem, OmrError> {
     let clue = generate_clue(clue_key)?;
-    let tag = compute_payload_tag(clue_key, &payload)?;
+    let tag = compute_payload_tag(clue_key, index, &payload)?;
     Ok(OmrItem { clue, payload, tag })
 }
 
 /// Deterministic variant of [`build_item`].
 pub fn build_item_from_seed(
     clue_key: &PvwClueKey,
+    index: usize,
     payload: Vec<u8>,
     seed: [u8; 32],
 ) -> Result<OmrItem, OmrError> {
     let clue = generate_clue_from_seed(clue_key, seed)?;
-    let tag = compute_payload_tag_from_seed(clue_key, &payload, seed)?;
+    let tag = compute_payload_tag_from_seed(clue_key, index, &payload, seed)?;
     Ok(OmrItem { clue, payload, tag })
 }
 
@@ -2305,7 +2978,28 @@ fn ps_recurse(
     ctx.add(&lo_val, &hi_term)
 }
 
-/// Evaluates the encrypted indicator bit `w ∈ {0, 1}` for a single PVW clue.
+/// Validates every structural and RNS dimension invariant of a [`DetectionKey`] before FHE ops.
+fn validate_detection_key(ctx: &BfvContext, dk: &DetectionKey) -> Result<(), OmrError> {
+    let params = dk.params;
+    let n = params.bfv.n;
+    let l = params.bfv.moduli.len();
+    if !dk.pk_bfv.b.matches_dims(n, l) || !dk.pk_bfv.a.matches_dims(n, l) {
+        return Err(OmrError::DimensionMismatch("detection_key.pk_bfv"));
+    }
+    ctx.validate_ksk(&dk.rlk.keys, "detection_key.rlk")?;
+    ctx.validate_galois_keys(&dk.galois_keys)?;
+    let expected_dk = params.dk_chunks() * params.pvw_ell;
+    if dk.dk.len() != expected_dk {
+        return Err(OmrError::DimensionMismatch("detection_key.dk"));
+    }
+    for ct in &dk.dk {
+        ctx.validate_ciphertext(ct)?;
+    }
+    Ok(())
+}
+
+/// Evaluates the encrypted indicator bit `w ∈ {0, 1}` for a single PVW clue using polynomial-packed
+/// negacyclic convolution + depth-0 Galois trace.
 fn eval_clue_indicator(
     ctx: &BfvContext,
     dk: &DetectionKey,
@@ -2315,23 +3009,40 @@ fn eval_clue_indicator(
     let n = dk.params.pvw_n;
     let ell = dk.params.pvw_ell;
     let t = dk.params.bfv.t;
+    let bfv_n = dk.params.bfv.n;
     if clue.a.len() != n || clue.b.len() != ell {
         return Err(OmrError::DimensionMismatch("clue dimensions"));
     }
 
+    // Precompute reversed negacyclic plaintext polynomials `A_rev_c(X)` scaled by `N^{-1} mod t`
+    // so `(S_{c, j}(X) * A_rev_c(X))_0 = N^{-1} * sum_r a_{c*N+r} * S_{c*N+r, j} (mod t)`.
+    let chunks = dk.params.dk_chunks();
+    let inv_n = mod_inv_prime((bfv_n as u64) % t, t);
+    let mut a_rev_chunks = Vec::with_capacity(chunks);
+    for c in 0..chunks {
+        let start = c * bfv_n;
+        let end = (start + bfv_n).min(n);
+        let mut coeffs = vec![0u64; bfv_n];
+        coeffs[0] = mul_mod((clue.a[start] as u64) % t, inv_n, t);
+        for r in 1..(end - start) {
+            let scaled = mul_mod((clue.a[start + r] as u64) % t, inv_n, t);
+            coeffs[bfv_n - r] = neg_mod(scaled, t);
+        }
+        a_rev_chunks.push(BfvPlaintext { coeffs });
+    }
+
     let mut lane_bits = Vec::with_capacity(ell);
     for j in 0..ell {
-        let mut dot = BfvCiphertext::zero(ctx.params.n, ctx.params.moduli.len());
-        for (r, &ar) in clue.a.iter().enumerate() {
-            let av = (ar as u64) % t;
-            if av == 0 {
-                continue;
-            }
-            let term = ctx.mul_plain_scalar(&dk.dk[r * ell + j], av);
-            ctx.add_assign(&mut dot, &term);
+        let mut dot_packed = ctx.mul_plain(&dk.dk[j], &a_rev_chunks[0]);
+        for (c, a_rev) in a_rev_chunks.iter().enumerate().skip(1) {
+            let term = ctx.mul_plain(&dk.dk[c * ell + j], a_rev);
+            ctx.add_assign(&mut dot_packed, &term);
         }
+        // Galois trace collapses `Tr(dot_packed) = N * (N^{-1} * dot_j) = dot_j` into coeff 0 and
+        // annihilates all non-constant coefficients `1..N`.
+        let dot = ctx.galois_trace(&dot_packed, &dk.galois_keys)?;
         let diff = ctx.sub_from_plain_scalar(clue.b[j] as u64, &dot);
-        let y = ctx.mul_ct(&diff, &diff, &dk.rlk);
+        let y = ctx.try_mul_ct(&diff, &diff, &dk.rlk)?;
         let p_val = eval_poly_paterson_stockmeyer(ctx, &dk.rlk, &y, even_poly);
         lane_bits.push(p_val);
     }
@@ -2342,7 +3053,7 @@ fn eval_clue_indicator(
         let mut it = lane_bits.into_iter();
         while let Some(a) = it.next() {
             if let Some(b) = it.next() {
-                next.push(ctx.mul_ct(&a, &b, &dk.rlk));
+                next.push(ctx.try_mul_ct(&a, &b, &dk.rlk)?);
             } else {
                 next.push(a);
             }
@@ -2357,28 +3068,37 @@ fn eval_clue_indicator(
 // ============================================================================================== //
 
 /// Compressed encrypted digest produced by an untrusted OMR server.
+///
+/// Each of the `C = max(4, 3 * k_max)` sparse buckets packs `[cnt, idx_lo, idx_hi, idx_sq,
+/// payload_and_auth_symbols...]` into the polynomial coefficients of `ceil((4 + sym_count) / N)`
+/// BFV ciphertexts (exactly `1` ciphertext per bucket for [`OmrParams::PRODUCTION`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OmrDigest {
     /// OMR parameter profile.
     pub params: OmrParams,
     /// Number of scanned items `M`.
     pub batch_len: u32,
-    /// Payload byte length (excluding the 8-byte integrity tag).
+    /// Payload byte length (excluding the [`OMR_AUTH_BYTES`] hybrid PQ integrity trailer).
     pub payload_len: u32,
     /// Configured capacity bound `k_max`.
     pub k_max: u32,
     /// Public 32-byte seed defining the sparse matrix `H`.
     pub digest_seed: [u8; 32],
-    /// Bucket counts `D_cnt[u] = sum_i H[u, i] * w_i`.
-    pub d_cnt: Vec<BfvCiphertext>,
-    /// Bucket low index digit `D_idx_lo[u] = sum_i H[u, i] * (i % t) * w_i`.
-    pub d_idx_lo: Vec<BfvCiphertext>,
-    /// Bucket high index digit `D_idx_hi[u] = sum_i H[u, i] * (i / t) * w_i`.
-    pub d_idx_hi: Vec<BfvCiphertext>,
-    /// Bucket quadratic index check `D_idx_sq[u] = sum_i H[u, i] * ((i + 1) mod t)^2 * w_i`.
-    pub d_idx_sq: Vec<BfvCiphertext>,
-    /// Bucket payload symbols `D_pay[u][s]` (`C` buckets, `S` symbols each).
-    pub d_pay: Vec<Vec<BfvCiphertext>>,
+    /// Polynomial-packed buckets (`C` buckets, each `chunks_per_bucket` BFV ciphertexts).
+    ///
+    /// Flattening the decrypted coefficients of `buckets[u]` yields:
+    /// - slot `0`: `D_cnt[u] = sum_i H[u, i] * w_i`
+    /// - slot `1`: `D_idx_lo[u] = sum_i H[u, i] * (i % t) * w_i`
+    /// - slot `2`: `D_idx_hi[u] = sum_i H[u, i] * (i / t) * w_i`
+    /// - slot `3`: `D_idx_sq[u] = sum_i H[u, i] * ((i + 1) mod t)^2 * w_i`
+    /// - slots `4..4 + sym_count`: `D_pay[u][s]`
+    pub buckets: Vec<Vec<BfvCiphertext>>,
+}
+
+#[inline]
+fn digest_chunks_per_bucket(params: &OmrParams, payload_len: usize) -> usize {
+    let sym_count = (payload_len + OMR_AUTH_BYTES) * params.symbols_per_byte();
+    (4 + sym_count).div_ceil(params.bfv.n)
 }
 
 impl OmrDigest {
@@ -2391,30 +3111,34 @@ impl OmrDigest {
         out.extend_from_slice(&self.payload_len.to_le_bytes());
         out.extend_from_slice(&self.k_max.to_le_bytes());
         out.extend_from_slice(&self.digest_seed);
-        for ct in &self.d_cnt {
-            write_ct(&mut out, ct);
-        }
-        for ct in &self.d_idx_lo {
-            write_ct(&mut out, ct);
-        }
-        for ct in &self.d_idx_hi {
-            write_ct(&mut out, ct);
-        }
-        for ct in &self.d_idx_sq {
-            write_ct(&mut out, ct);
-        }
-        for row in &self.d_pay {
-            for ct in row {
+        for bucket in &self.buckets {
+            for ct in bucket {
                 write_ct(&mut out, ct);
             }
         }
         out
     }
 
-    /// Strict canonical decoding.
+    /// Strict canonical decoding enforcing [`OmrParams::validate_production_security`].
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, OmrError> {
+        Self::from_bytes_inner(bytes, None)
+    }
+
+    /// Strict canonical decoding pinned to an explicit `expected_params` profile.
+    pub fn from_bytes_for_params(
+        bytes: &[u8],
+        expected_params: &OmrParams,
+    ) -> Result<Self, OmrError> {
+        expected_params.validate()?;
+        Self::from_bytes_inner(bytes, Some(expected_params))
+    }
+
+    fn from_bytes_inner(
+        bytes: &[u8],
+        expected_params: Option<&OmrParams>,
+    ) -> Result<Self, OmrError> {
         let mut r = Reader::new(bytes);
-        let params = r.read_header(TAG_DIGEST)?;
+        let params = r.read_header(TAG_DIGEST, expected_params)?;
         let batch_len = r.read_u32()?;
         let payload_len = r.read_u32()?;
         let k_max = r.read_u32()?;
@@ -2426,28 +3150,35 @@ impl OmrDigest {
         if payload_len as usize > MAX_PAYLOAD_BYTES {
             return Err(OmrError::InvalidEncoding("payload_len exceeds limit"));
         }
-        if batch_len as usize > MAX_BATCH_LEN || (batch_len as u64) >= params.bfv.t * params.bfv.t {
+        if batch_len == 0
+            || batch_len as usize > MAX_BATCH_LEN
+            || (batch_len as u64) >= params.bfv.t * params.bfv.t
+        {
             return Err(OmrError::InvalidEncoding("invalid batch_len"));
         }
-        let buckets = bucket_count(k_max as usize);
-        let sym_count = (payload_len as usize + OMR_AUTH_BYTES) * params.symbols_per_byte();
-        let total_cts = buckets
-            .checked_mul(4 + sym_count)
+        let num_buckets = bucket_count(k_max as usize);
+        let chunks = digest_chunks_per_bucket(&params, payload_len as usize);
+        let total_cts = num_buckets
+            .checked_mul(chunks)
             .ok_or(OmrError::InvalidEncoding("digest size overflow"))?;
-        let ct_bytes = 2 * params.bfv.n * params.bfv.moduli.len() * 8;
-        if r.remaining() < total_cts.saturating_mul(ct_bytes) {
-            return Err(OmrError::InvalidEncoding("truncated digest"));
+        let ct_bytes = params
+            .bfv
+            .n
+            .checked_mul(params.bfv.moduli.len())
+            .and_then(|v| v.checked_mul(16))
+            .ok_or(OmrError::InvalidEncoding("digest size overflow"))?;
+        let expected_ct_bytes = total_cts
+            .checked_mul(ct_bytes)
+            .ok_or(OmrError::InvalidEncoding("digest size overflow"))?;
+        if r.remaining() != expected_ct_bytes {
+            return Err(OmrError::InvalidEncoding("digest length mismatch"));
         }
 
         let n = params.bfv.n;
         let moduli = params.bfv.moduli;
-        let d_cnt = r.read_ct_vec(buckets, n, moduli)?;
-        let d_idx_lo = r.read_ct_vec(buckets, n, moduli)?;
-        let d_idx_hi = r.read_ct_vec(buckets, n, moduli)?;
-        let d_idx_sq = r.read_ct_vec(buckets, n, moduli)?;
-        let mut d_pay = Vec::with_capacity(buckets);
-        for _ in 0..buckets {
-            d_pay.push(r.read_ct_vec(sym_count, n, moduli)?);
+        let mut buckets = Vec::with_capacity(num_buckets);
+        for _ in 0..num_buckets {
+            buckets.push(r.read_ct_vec(chunks, n, moduli)?);
         }
         r.finish()?;
 
@@ -2457,11 +3188,7 @@ impl OmrDigest {
             payload_len,
             k_max,
             digest_seed,
-            d_cnt,
-            d_idx_lo,
-            d_idx_hi,
-            d_idx_sq,
-            d_pay,
+            buckets,
         })
     }
 }
@@ -2535,6 +3262,7 @@ fn encode_bytes_to_symbols(payload: &[u8], tag: &OmrPayloadTag, t: u64) -> Vec<u
     for &b in payload
         .iter()
         .chain(tag.ephemeral_pk.iter())
+        .chain(tag.kem_ct.iter())
         .chain(tag.mac.iter())
     {
         if spb == 1 {
@@ -2582,7 +3310,7 @@ fn index_coords(i: usize, t: u64) -> (u64, u64, u64) {
     (lo, hi, sq)
 }
 
-/// Runs oblivious detection and sparse digest compression over `items`.
+/// Runs oblivious detection and polynomial-packed sparse digest compression over `items`.
 pub fn detect_and_compress(
     detection_key: &DetectionKey,
     items: &[OmrItem],
@@ -2597,11 +3325,9 @@ pub fn detect_and_compress(
     {
         return Err(OmrError::InvalidBatchLen);
     }
-    if detection_key.dk.len() != params.pvw_n * params.pvw_ell {
-        return Err(OmrError::DimensionMismatch("detection_key.dk"));
-    }
 
     let ctx = BfvContext::new(params.bfv)?;
+    validate_detection_key(&ctx, detection_key)?;
     let even_poly = range_indicator_even_poly(params.bfv.t, params.r_max);
 
     let mut indicators = Vec::with_capacity(items.len());
@@ -2615,7 +3341,7 @@ pub fn detect_and_compress(
     }
 
     let payloads: Vec<&[u8]> = items.iter().map(|it| it.payload.as_slice()).collect();
-    let tags: Vec<OmrPayloadTag> = items.iter().map(|it| it.tag).collect();
+    let tags: Vec<OmrPayloadTag> = items.iter().map(|it| it.tag.clone()).collect();
     compress_encrypted_indicators(
         detection_key,
         &indicators,
@@ -2626,7 +3352,8 @@ pub fn detect_and_compress(
     )
 }
 
-/// Depth-0 sparse compression given precomputed encrypted indicator ciphertexts `w_i ∈ {0, 1}`.
+/// Depth-0 polynomial-packed sparse compression given precomputed encrypted indicator ciphertexts
+/// `w_i ∈ {0, 1}`.
 pub fn compress_encrypted_indicators(
     detection_key: &DetectionKey,
     indicators: &[BfvCiphertext],
@@ -2658,43 +3385,57 @@ pub fn compress_encrypted_indicators(
             "all items in batch must have equal payload length",
         ));
     }
+    if tags
+        .iter()
+        .any(|tag| tag.kem_ct.len() != OMR_TAG_KEM_CT_BYTES)
+    {
+        return Err(OmrError::DimensionMismatch(
+            "payload tag kem_ct length mismatch",
+        ));
+    }
 
     let ctx = BfvContext::new(params.bfv)?;
+    validate_detection_key(&ctx, detection_key)?;
+    for wi in indicators {
+        ctx.validate_ciphertext(wi)?;
+    }
+
+    let n = params.bfv.n;
     let t = params.bfv.t;
     let c = bucket_count(k_max);
-    let sym_count = (payload_len + OMR_AUTH_BYTES) * params.symbols_per_byte();
+    let chunks = digest_chunks_per_bucket(&params, payload_len);
     let h = SparseMatrix::expand(c, m, t, &digest_seed);
 
-    let zero = || BfvCiphertext::zero(params.bfv.n, params.bfv.moduli.len());
-    let mut d_cnt = vec![zero(); c];
-    let mut d_idx_lo = vec![zero(); c];
-    let mut d_idx_hi = vec![zero(); c];
-    let mut d_idx_sq = vec![zero(); c];
-    let mut d_pay = vec![vec![zero(); sym_count]; c];
+    let zero = || BfvCiphertext::zero(n, params.bfv.moduli.len());
+    let mut buckets = vec![vec![zero(); chunks]; c];
 
     for i in 0..m {
         let wi = &indicators[i];
         let (lo, hi, sq) = index_coords(i, t);
         let syms = encode_bytes_to_symbols(payloads[i], &tags[i], t);
+        let mut flat = Vec::with_capacity(4 + syms.len());
+        flat.push(1u64);
+        flat.push(lo);
+        flat.push(hi);
+        flat.push(sq);
+        flat.extend_from_slice(&syms);
+
         for &(u, hw) in &h.col_entries[i] {
-            let scaled_w = ctx.mul_plain_scalar(wi, hw);
-            ctx.add_assign(&mut d_cnt[u], &scaled_w);
-            if lo != 0 {
-                let term = ctx.mul_plain_scalar(&scaled_w, lo);
-                ctx.add_assign(&mut d_idx_lo[u], &term);
-            }
-            if hi != 0 {
-                let term = ctx.mul_plain_scalar(&scaled_w, hi);
-                ctx.add_assign(&mut d_idx_hi[u], &term);
-            }
-            if sq != 0 {
-                let term = ctx.mul_plain_scalar(&scaled_w, sq);
-                ctx.add_assign(&mut d_idx_sq[u], &term);
-            }
-            for (s, &sym) in syms.iter().enumerate() {
-                if sym != 0 {
-                    let term = ctx.mul_plain_scalar(&scaled_w, sym);
-                    ctx.add_assign(&mut d_pay[u][s], &term);
+            for (ch, bucket_ct) in buckets[u].iter_mut().enumerate().take(chunks) {
+                let start = ch * n;
+                let end = (start + n).min(flat.len());
+                let mut coeffs = vec![0u64; n];
+                let mut any_nonzero = false;
+                for (dst, &val) in coeffs.iter_mut().zip(flat[start..end].iter()) {
+                    let v = mul_mod(hw, val, t);
+                    *dst = v;
+                    if v != 0 {
+                        any_nonzero = true;
+                    }
+                }
+                if any_nonzero {
+                    let term = ctx.mul_plain(wi, &BfvPlaintext { coeffs });
+                    ctx.add_assign(bucket_ct, &term);
                 }
             }
         }
@@ -2706,11 +3447,7 @@ pub fn compress_encrypted_indicators(
         payload_len: payload_len as u32,
         k_max: k_max as u32,
         digest_seed,
-        d_cnt,
-        d_idx_lo,
-        d_idx_hi,
-        d_idx_sq,
-        d_pay,
+        buckets,
     })
 }
 
@@ -2943,8 +3680,8 @@ pub fn solve_linear_system_mod_t(
 }
 
 /// Decrypts an [`OmrDigest`], recovers matching indices and payloads via peeling + Gaussian
-/// elimination over `F_t`, verifies secret-keyed 64-bit integrity tags in constant time, and
-/// returns sorted `(index, payload)` pairs.
+/// elimination over `F_t`, verifies hybrid PQ (`X25519 + ML-KEM-768`) index-bound 64-bit
+/// integrity tags in constant time, and returns sorted `(index, payload)` pairs.
 pub fn recover(sk: &OmrSecretKey, digest: &OmrDigest) -> Result<Vec<RecoveredMessage>, OmrError> {
     if sk.params != digest.params {
         return Err(OmrError::DimensionMismatch("secret key / digest params"));
@@ -2954,6 +3691,9 @@ pub fn recover(sk: &OmrSecretKey, digest: &OmrDigest) -> Result<Vec<RecoveredMes
     let m = digest.batch_len as usize;
     let payload_len = digest.payload_len as usize;
     let k_max = digest.k_max as usize;
+    if payload_len > MAX_PAYLOAD_BYTES {
+        return Err(OmrError::DimensionMismatch("payload_len exceeds limit"));
+    }
     if k_max == 0 || k_max > MAX_K_MAX {
         return Err(OmrError::InvalidKMax);
     }
@@ -2962,30 +3702,48 @@ pub fn recover(sk: &OmrSecretKey, digest: &OmrDigest) -> Result<Vec<RecoveredMes
     }
     let c = bucket_count(k_max);
     let sym_count = (payload_len + OMR_AUTH_BYTES) * params.symbols_per_byte();
-    if digest.d_cnt.len() != c
-        || digest.d_idx_lo.len() != c
-        || digest.d_idx_hi.len() != c
-        || digest.d_idx_sq.len() != c
-        || digest.d_pay.len() != c
-        || digest.d_pay.iter().any(|row| row.len() != sym_count)
-    {
+    let chunks = digest_chunks_per_bucket(&params, payload_len);
+    if digest.buckets.len() != c || digest.buckets.iter().any(|row| row.len() != chunks) {
         return Err(OmrError::DimensionMismatch("digest bucket dimensions"));
     }
 
     let ctx = BfvContext::new(params.bfv)?;
-    let t = params.bfv.t;
-    let dec = |v: &[BfvCiphertext]| -> Vec<u64> {
-        v.iter()
-            .map(|ct| ctx.decrypt_scalar(&sk.bfv_sk, ct))
-            .collect()
-    };
+    for bucket in &digest.buckets {
+        for ct in bucket {
+            ctx.validate_ciphertext(ct)?;
+        }
+    }
+    if !sk
+        .bfv_sk
+        .s_rns
+        .matches_dims(params.bfv.n, params.bfv.moduli.len())
+    {
+        return Err(OmrError::DimensionMismatch("secret key RNS dimensions"));
+    }
 
-    let buckets = IndexBuckets {
-        cnt: dec(&digest.d_cnt),
-        lo: dec(&digest.d_idx_lo),
-        hi: dec(&digest.d_idx_hi),
-        sq: dec(&digest.d_idx_sq),
-    };
+    let t = params.bfv.t;
+    let total_slots = 4 + sym_count;
+    let mut cnt = Vec::with_capacity(c);
+    let mut lo = Vec::with_capacity(c);
+    let mut hi = Vec::with_capacity(c);
+    let mut sq = Vec::with_capacity(c);
+    let mut pay_rhs = Vec::with_capacity(c);
+
+    for bucket in &digest.buckets {
+        let mut flat = Vec::with_capacity(chunks * params.bfv.n);
+        for ct in bucket {
+            let pt = ctx.decrypt_pt(&sk.bfv_sk, ct);
+            flat.extend_from_slice(&pt.coeffs);
+        }
+        flat.truncate(total_slots);
+        cnt.push(flat[0]);
+        lo.push(flat[1]);
+        hi.push(flat[2]);
+        sq.push(flat[3]);
+        pay_rhs.push(flat[4..total_slots].to_vec());
+    }
+
+    let buckets = IndexBuckets { cnt, lo, hi, sq };
     let h = SparseMatrix::expand(c, m, t, &digest.digest_seed);
 
     let mut support = recover_support(&buckets, &h, t, k_max + 2)
@@ -2995,7 +3753,6 @@ pub fn recover(sk: &OmrSecretKey, digest: &OmrDigest) -> Result<Vec<RecoveredMes
     }
     support.sort_unstable();
 
-    let pay_rhs: Vec<Vec<u64>> = digest.d_pay.iter().map(|row| dec(row)).collect();
     let mut sub_h = vec![vec![0u64; support.len()]; c];
     for (col_pos, &orig_col) in support.iter().enumerate() {
         for &(row, w) in &h.col_entries[orig_col] {
@@ -3017,11 +3774,17 @@ pub fn recover(sk: &OmrSecretKey, digest: &OmrDigest) -> Result<Vec<RecoveredMes
         let Ok(ephemeral_pk) = auth_slice[..OMR_TAG_EPHEMERAL_PK_BYTES].try_into() else {
             continue;
         };
-        let Ok(mac) = auth_slice[OMR_TAG_EPHEMERAL_PK_BYTES..].try_into() else {
+        let kem_end = OMR_TAG_EPHEMERAL_PK_BYTES + OMR_TAG_KEM_CT_BYTES;
+        let kem_ct = auth_slice[OMR_TAG_EPHEMERAL_PK_BYTES..kem_end].to_vec();
+        let Ok(mac) = auth_slice[kem_end..].try_into() else {
             continue;
         };
-        let tag = OmrPayloadTag { ephemeral_pk, mac };
-        if verify_payload_tag(sk, payload, &tag) {
+        let tag = OmrPayloadTag {
+            ephemeral_pk,
+            kem_ct,
+            mac,
+        };
+        if verify_payload_tag(sk, index, payload, &tag) {
             recovered.push(RecoveredMessage {
                 index,
                 payload: payload.to_vec(),
@@ -3052,6 +3815,7 @@ fn write_header(out: &mut Vec<u8>, tag: u8, p: &OmrParams) {
     out.extend_from_slice(&p.r_max.to_le_bytes());
     out.push(p.pvw_eta);
     out.push(p.pvw_e2_eta);
+    out.extend_from_slice(&(p.pvw_r_weight as u16).to_le_bytes());
 }
 
 fn write_rns(out: &mut Vec<u8>, p: &RnsPoly) {
@@ -3126,7 +3890,11 @@ impl<'a> Reader<'a> {
             .map_err(|_| OmrError::InvalidEncoding("fixed array"))
     }
 
-    fn read_header(&mut self, expected_tag: u8) -> Result<OmrParams, OmrError> {
+    fn read_header(
+        &mut self,
+        expected_tag: u8,
+        expected_params: Option<&OmrParams>,
+    ) -> Result<OmrParams, OmrError> {
         if self.read_array::<4>()? != WIRE_MAGIC {
             return Err(OmrError::InvalidEncoding("bad magic"));
         }
@@ -3154,6 +3922,7 @@ impl<'a> Reader<'a> {
         let r_max = self.read_u16()?;
         let pvw_eta = self.read_u8()?;
         let pvw_e2_eta = self.read_u8()?;
+        let pvw_r_weight = self.read_u16()? as usize;
 
         let params = OmrParams {
             bfv: BfvParams {
@@ -3168,8 +3937,16 @@ impl<'a> Reader<'a> {
             r_max,
             pvw_eta,
             pvw_e2_eta,
+            pvw_r_weight,
         };
-        params.validate()?;
+        if let Some(expected) = expected_params {
+            if &params != expected {
+                return Err(OmrError::InvalidEncoding("OMR parameters mismatch"));
+            }
+            params.validate()?;
+        } else {
+            params.validate_production_security()?;
+        }
         Ok(params)
     }
 
@@ -3265,9 +4042,20 @@ mod tests {
 
     #[test]
     fn canonical_primes_are_prime_and_ntt_friendly() {
-        OmrParams::PRODUCTION.validate().unwrap();
-        OmrParams::PRODUCTION_LOW_FP.validate().unwrap();
+        OmrParams::PRODUCTION
+            .validate_production_security()
+            .unwrap();
+        OmrParams::PRODUCTION_LOW_FP
+            .validate_production_security()
+            .unwrap();
         OmrParams::TEST_FAST.validate().unwrap();
+        assert!(OmrParams::TEST_FAST.validate_production_security().is_err());
+        assert_eq!(OmrParams::PRODUCTION.dk_chunks(), 1);
+        assert_eq!(digest_chunks_per_bucket(&OmrParams::PRODUCTION, 64), 1);
+        assert_eq!(
+            digest_chunks_per_bucket(&OmrParams::PRODUCTION, MAX_PAYLOAD_BYTES),
+            1
+        );
         for &q in &CANONICAL_MODULI_50 {
             assert!(is_prime_u64(q), "{q} is not prime");
             assert_eq!((q - 1) % (1u64 << 15), 0, "{q} not 1 mod 2^15");
@@ -3436,12 +4224,13 @@ mod tests {
         for i in 0usize..16 {
             let seed = [0x80u8.wrapping_add(i as u8); 32];
             let item = match i {
-                2 => build_item_from_seed(&ck_alice, alice_p0.clone(), seed).unwrap(),
-                11 => build_item_from_seed(&ck_alice, alice_p1.clone(), seed).unwrap(),
-                5 => build_item_from_seed(&ck_bob, bob_p0.clone(), seed).unwrap(),
-                14 => build_item_from_seed(&ck_bob, bob_p1.clone(), seed).unwrap(),
+                2 => build_item_from_seed(&ck_alice, i, alice_p0.clone(), seed).unwrap(),
+                11 => build_item_from_seed(&ck_alice, i, alice_p1.clone(), seed).unwrap(),
+                5 => build_item_from_seed(&ck_bob, i, bob_p0.clone(), seed).unwrap(),
+                14 => build_item_from_seed(&ck_bob, i, bob_p1.clone(), seed).unwrap(),
                 _ => build_item_from_seed(
                     &ck_charlie,
+                    i,
                     format!("noise-item-{i:05}").into_bytes(),
                     seed,
                 )
@@ -3488,7 +4277,12 @@ mod tests {
         // or failed integrity tag), never returning a corrupted payload for index 2 or 11.
         let mut tampered_digest = digest_alice.clone();
         let ctx = BfvContext::new(params.bfv).unwrap();
-        tampered_digest.d_pay[0][0] = ctx.add_plain_scalar(&tampered_digest.d_pay[0][0], 1);
+        let mut bump = vec![0u64; params.bfv.n];
+        bump[4] = 1; // Slot 4 is the first payload symbol in chunk 0.
+        tampered_digest.buckets[0][0] = ctx.add_plain(
+            &tampered_digest.buckets[0][0],
+            &BfvPlaintext { coeffs: bump },
+        );
         match recover(&sk_alice, &tampered_digest) {
             Err(_) => {}
             Ok(msgs) => {
@@ -3534,6 +4328,7 @@ mod tests {
             r_max: 1,
             pvw_eta: 0,
             pvw_e2_eta: 0,
+            pvw_r_weight: 0,
         };
         let (sk, ck, dk) = keygen_from_seed(TINY, [0x61; 32]).unwrap();
         let ctx = BfvContext::new(TINY.bfv).unwrap();
@@ -3548,8 +4343,8 @@ mod tests {
             let bit = u64::from(active.contains(&i));
             indicators.push(ctx.encrypt_scalar_from_seed(&dk.pk_bfv, bit, [i as u8; 32]));
             let p = format!("p{i:03}").into_bytes();
-            let tag =
-                compute_payload_tag_from_seed(&ck, &p, [0xA0u8.wrapping_add(i as u8); 32]).unwrap();
+            let tag = compute_payload_tag_from_seed(&ck, i, &p, [0xA0u8.wrapping_add(i as u8); 32])
+                .unwrap();
             payload_vecs.push(p);
             tags.push(tag);
         }
@@ -3597,7 +4392,7 @@ mod tests {
         let params = OmrParams::TEST_FAST;
         let (_sk, ck, dk) = keygen_from_seed(params, [0x71; 32]).unwrap();
         let clue = generate_clue_from_seed(&ck, [0x72; 32]).unwrap();
-        let item = build_item_from_seed(&ck, b"hello!".to_vec(), [0x73; 32]).unwrap();
+        let item = build_item_from_seed(&ck, 0, b"hello!".to_vec(), [0x73; 32]).unwrap();
         let ctx = BfvContext::new(params.bfv).unwrap();
         let ind = ctx.encrypt_scalar_from_seed(&dk.pk_bfv, 1, [0x74; 32]);
         let digest = compress_encrypted_indicators(
@@ -3611,30 +4406,48 @@ mod tests {
         .unwrap();
 
         let ck_bytes = ck.to_bytes();
-        assert_eq!(PvwClueKey::from_bytes(&ck_bytes).unwrap(), ck);
-        assert!(PvwClueKey::from_bytes(&ck_bytes[..ck_bytes.len() - 1]).is_err());
+        // Default `from_bytes` rejects toy TEST_FAST downgrade; pinned profile succeeds.
+        assert!(PvwClueKey::from_bytes(&ck_bytes).is_err());
+        assert_eq!(
+            PvwClueKey::from_bytes_for_params(&ck_bytes, &params).unwrap(),
+            ck
+        );
+        assert!(
+            PvwClueKey::from_bytes_for_params(&ck_bytes[..ck_bytes.len() - 1], &params).is_err()
+        );
         let mut ck_extra = ck_bytes.clone();
         ck_extra.push(0);
-        assert!(PvwClueKey::from_bytes(&ck_extra).is_err());
+        assert!(PvwClueKey::from_bytes_for_params(&ck_extra, &params).is_err());
 
         let dk_bytes = dk.to_bytes();
-        assert_eq!(DetectionKey::from_bytes(&dk_bytes).unwrap(), dk);
-        assert!(DetectionKey::from_bytes(&dk_bytes[..dk_bytes.len() - 1]).is_err());
+        assert!(DetectionKey::from_bytes(&dk_bytes).is_err());
+        assert_eq!(
+            DetectionKey::from_bytes_for_params(&dk_bytes, &params).unwrap(),
+            dk
+        );
+        assert!(
+            DetectionKey::from_bytes_for_params(&dk_bytes[..dk_bytes.len() - 1], &params).is_err()
+        );
 
         let clue_bytes = clue.to_bytes(&params);
-        let (dec_p, dec_clue) = OmrClue::from_bytes(&clue_bytes).unwrap();
+        assert!(OmrClue::from_bytes(&clue_bytes).is_err());
+        let (dec_p, dec_clue) = OmrClue::from_bytes_for_params(&clue_bytes, &params).unwrap();
         assert_eq!(dec_p, params);
         assert_eq!(dec_clue, clue);
         // Non-canonical coefficient >= t.
         let mut bad_clue = clue_bytes.clone();
         let last = bad_clue.len() - 2;
         bad_clue[last..].copy_from_slice(&(params.bfv.t as u16).to_le_bytes());
-        assert!(OmrClue::from_bytes(&bad_clue).is_err());
+        assert!(OmrClue::from_bytes_for_params(&bad_clue, &params).is_err());
 
         let dig_bytes = digest.to_bytes();
-        assert_eq!(OmrDigest::from_bytes(&dig_bytes).unwrap(), digest);
-        assert!(OmrDigest::from_bytes(&dig_bytes[..10]).is_err());
-        assert!(OmrDigest::from_bytes(&[]).is_err());
+        assert!(OmrDigest::from_bytes(&dig_bytes).is_err());
+        assert_eq!(
+            OmrDigest::from_bytes_for_params(&dig_bytes, &params).unwrap(),
+            digest
+        );
+        assert!(OmrDigest::from_bytes_for_params(&dig_bytes[..10], &params).is_err());
+        assert!(OmrDigest::from_bytes_for_params(&[], &params).is_err());
     }
 
     #[test]
@@ -3651,30 +4464,42 @@ mod tests {
         let (sk_b, ck_b, _) = keygen_from_seed(params, [0xB2; 32]).unwrap();
 
         let payload = b"identical-payload".to_vec();
-        let item_a1 = build_item_from_seed(&ck_a, payload.clone(), [0x01; 32]).unwrap();
-        let item_a2 = build_item_from_seed(&ck_a, payload.clone(), [0x02; 32]).unwrap();
-        let item_b = build_item_from_seed(&ck_b, payload.clone(), [0x01; 32]).unwrap();
+        let item_a1 = build_item_from_seed(&ck_a, 0, payload.clone(), [0x01; 32]).unwrap();
+        let item_a2 = build_item_from_seed(&ck_a, 0, payload.clone(), [0x02; 32]).unwrap();
+        let item_b = build_item_from_seed(&ck_b, 0, payload.clone(), [0x01; 32]).unwrap();
 
-        // 1. Secret-keyed verification accepts only the intended recipient's OmrSecretKey.
-        assert!(verify_payload_tag(&sk_a, &item_a1.payload, &item_a1.tag));
-        assert!(!verify_payload_tag(&sk_b, &item_a1.payload, &item_a1.tag));
-        assert!(verify_payload_tag(&sk_b, &item_b.payload, &item_b.tag));
-        assert!(!verify_payload_tag(&sk_a, &item_b.payload, &item_b.tag));
+        // 1. Secret-keyed verification accepts only the intended recipient's OmrSecretKey + index.
+        assert!(verify_payload_tag(&sk_a, 0, &item_a1.payload, &item_a1.tag));
+        assert!(!verify_payload_tag(
+            &sk_a,
+            1,
+            &item_a1.payload,
+            &item_a1.tag
+        ));
+        assert!(!verify_payload_tag(
+            &sk_b,
+            0,
+            &item_a1.payload,
+            &item_a1.tag
+        ));
+        assert!(verify_payload_tag(&sk_b, 0, &item_b.payload, &item_b.tag));
+        assert!(!verify_payload_tag(&sk_a, 0, &item_b.payload, &item_b.tag));
 
-        // 2. Same recipient + identical payload with fresh randomness yields distinct ephemeral_pk
-        //    and distinct MAC (unlinkable across items).
+        // 2. Same recipient + identical payload with fresh randomness yields distinct ephemeral_pk,
+        //    distinct ML-KEM ciphertext, and distinct MAC (unlinkable across items).
         assert_ne!(item_a1.tag.ephemeral_pk, item_a2.tag.ephemeral_pk);
+        assert_ne!(item_a1.tag.kem_ct, item_a2.tag.kem_ct);
         assert_ne!(item_a1.tag.mac, item_a2.tag.mac);
-        assert!(verify_payload_tag(&sk_a, &item_a2.payload, &item_a2.tag));
+        assert!(verify_payload_tag(&sk_a, 0, &item_a2.payload, &item_a2.tag));
 
         // 3. Even with the same seed, ephemeral_pk depends only on the sender's ephemeral key
-        //    (identical distribution independent of ck_a vs ck_b), while MACs differ because they
-        //    depend on the uncomputable X25519 shared secret.
+        //    (identical distribution independent of ck_a vs ck_b), while kem_ct & MAC differ.
         assert_eq!(item_a1.tag.ephemeral_pk, item_b.tag.ephemeral_pk);
+        assert_ne!(item_a1.tag.kem_ct, item_b.tag.kem_ct);
         assert_ne!(item_a1.tag.mac, item_b.tag.mac);
 
         // 4. An observer holding ONLY (ck_a, ck_b, item_a1, item_b) cannot recompute or match the
-        //    tag from any public key material (fingerprint, tag_pk, ephemeral_pk, payload).
+        //    tag from any public key material (fingerprint, tag_pk, tag_kem_ek, ephemeral_pk, payload).
         for (ck, item) in [(&ck_a, &item_a1), (&ck_b, &item_b)] {
             let fp = ck.fingerprint();
             let pub_hashes = [
@@ -3682,12 +4507,13 @@ mod tests {
                 domain_hash(DOMAIN_OMR_TAG, &[&fp, &item.payload]).0,
                 domain_hash(
                     DOMAIN_OMR_TAG,
-                    &[&ck.tag_pk, &item.tag.ephemeral_pk, &item.payload],
-                )
-                .0,
-                domain_hash(
-                    DOMAIN_OMR_TAG,
-                    &[&item.tag.ephemeral_pk, &ck.tag_pk, &item.payload],
+                    &[
+                        &ck.tag_pk,
+                        &ck.tag_kem_ek,
+                        &item.tag.ephemeral_pk,
+                        &item.tag.kem_ct,
+                        &item.payload,
+                    ],
                 )
                 .0,
             ];
@@ -3714,6 +4540,220 @@ mod tests {
         )
         .unwrap();
         assert!(recover(&sk_a, &fp_digest).unwrap().is_empty());
+    }
+
+    #[test]
+    fn id04_production_pvw_zero_false_negatives_and_depth11_t257_fhe() {
+        // Part A: Verify PRODUCTION PVW parameters (n=512, m=512, ell=8, r_max=28, weight=48)
+        // achieve zero false negatives across 256 honest clues (2,048 lanes) and zero false
+        // positives against a different recipient key.
+        let prod = OmrParams::PRODUCTION;
+        let mut rng = prg_reader(b"TEST.PROD.PVW", &[0xC1; 32]);
+        let mut a_seed = [0u8; 32];
+        rng.squeeze(&mut a_seed);
+        let mat_a = expand_pvw_a(&prod, &a_seed);
+        let s_a = sample_ternary_vec(&mut rng, prod.pvw_n * prod.pvw_ell);
+        let s_b = sample_ternary_vec(&mut rng, prod.pvw_n * prod.pvw_ell);
+        let t = prod.bfv.t as i64;
+        let mut b_a = vec![0u16; prod.pvw_m * prod.pvw_ell];
+        for row in 0..prod.pvw_m {
+            for j in 0..prod.pvw_ell {
+                let mut acc = 0i64;
+                for r in 0..prod.pvw_n {
+                    acc +=
+                        (mat_a[row * prod.pvw_n + r] as i64) * (s_a[r * prod.pvw_ell + j] as i64);
+                }
+                let e = sample_cbd(&mut rng, prod.pvw_eta) as i64;
+                b_a[row * prod.pvw_ell + j] = (acc + e).rem_euclid(t) as u16;
+            }
+        }
+        let (kem_ek, _) = ML_KEM_768.keygen_internal(&[0xD1; 32], &[0xD2; 32]);
+        let ck_prod = PvwClueKey {
+            params: prod,
+            seed: a_seed,
+            b: b_a,
+            tag_pk: x25519_basepoint(&[0xD3; 32]),
+            tag_kem_ek: kem_ek,
+        };
+        let half = (prod.bfv.t / 2) as i64;
+        let eval_res = |clue: &OmrClue, s: &[i8]| -> Vec<i32> {
+            (0..prod.pvw_ell)
+                .map(|j| {
+                    let mut dot = 0i64;
+                    for r in 0..prod.pvw_n {
+                        dot += (clue.a[r] as i64) * (s[r * prod.pvw_ell + j] as i64);
+                    }
+                    let diff = (clue.b[j] as i64 - dot).rem_euclid(t);
+                    (if diff <= half { diff } else { diff - t }) as i32
+                })
+                .collect()
+        };
+        let mut max_abs_residual = 0u32;
+        for i in 0u32..256 {
+            let mut seed = [0u8; 32];
+            seed[..4].copy_from_slice(&i.to_le_bytes());
+            let clue = generate_clue_from_seed(&ck_prod, seed).unwrap();
+            let res_a = eval_res(&clue, &s_a);
+            for &v in &res_a {
+                max_abs_residual = max_abs_residual.max(v.unsigned_abs());
+                assert!(
+                    v.unsigned_abs() <= prod.r_max as u32,
+                    "PRODUCTION honest clue residual {v} exceeded r_max={}",
+                    prod.r_max
+                );
+            }
+            let res_b = eval_res(&clue, &s_b);
+            assert!(
+                !res_b.iter().all(|&v| v.unsigned_abs() <= prod.r_max as u32),
+                "unexpected PRODUCTION false positive on non-matching key"
+            );
+        }
+        assert!(max_abs_residual > 0 && max_abs_residual <= prod.r_max as u32);
+
+        // Part B: Verify full depth-11 FHE evaluation at `t = 257, ell = 8, r_max = 28` with
+        // 6-limb `CANONICAL_MODULI_50` and hybrid `Q * p_0` Galois trace + packed digest!
+        const DEPTH11_T257: OmrParams = OmrParams {
+            bfv: BfvParams {
+                n: 64,
+                t: 257,
+                moduli: &CANONICAL_MODULI_50,
+                eta: 2,
+            },
+            pvw_n: 32,
+            pvw_m: 64,
+            pvw_ell: 8,
+            r_max: 28,
+            pvw_eta: 1,
+            pvw_e2_eta: 1,
+            pvw_r_weight: 24,
+        };
+        let (sk, ck, dk) = keygen_from_seed(DEPTH11_T257, [0xE1; 32]).unwrap();
+        let (_, ck_other, _) = keygen_from_seed(DEPTH11_T257, [0xE2; 32]).unwrap();
+        assert_eq!(dk.dk.len(), DEPTH11_T257.pvw_ell);
+        let items = vec![
+            build_item_from_seed(&ck_other, 0, b"other-00".to_vec(), [0x01; 32]).unwrap(),
+            build_item_from_seed(&ck, 1, b"match-01".to_vec(), [0x02; 32]).unwrap(),
+        ];
+        let digest = detect_and_compress(&dk, &items, 2, [0xE3; 32]).unwrap();
+        let recovered = recover(&sk, &digest).unwrap();
+        assert_eq!(
+            recovered,
+            vec![RecoveredMessage {
+                index: 1,
+                payload: b"match-01".to_vec(),
+            }]
+        );
+    }
+
+    #[test]
+    fn id05_hybrid_pq_payload_tag_rejects_kem_tampering() {
+        let params = OmrParams::TEST_FAST;
+        let (sk, ck, _) = keygen_from_seed(params, [0xF1; 32]).unwrap();
+        let payload = b"quantum-safe-omr-tag";
+        let tag = compute_payload_tag_from_seed(&ck, 7, payload, [0xF2; 32]).unwrap();
+        assert!(verify_payload_tag(&sk, 7, payload, &tag));
+
+        // Flipping a bit in `kem_ct` triggers ML-KEM implicit rejection -> MAC mismatch.
+        let mut tampered_ct = tag.clone();
+        tampered_ct.kem_ct[0] ^= 0x01;
+        assert!(!verify_payload_tag(&sk, 7, payload, &tampered_ct));
+
+        // Truncated `kem_ct` rejected cleanly.
+        let mut short_ct = tag.clone();
+        short_ct.kem_ct.pop();
+        assert!(!verify_payload_tag(&sk, 7, payload, &short_ct));
+
+        // Even a CRQC that extracts `sk.tag_sk` (X25519 secret) cannot recompute the MAC without
+        // decapsulating `kem_ct` with `sk.tag_kem_dk`.
+        let x25519_shared = x25519(&sk.tag_sk, &tag.ephemeral_pk);
+        let forged_zero_kem = compute_mac_from_shared(
+            &x25519_shared,
+            &[0u8; 32],
+            &tag.ephemeral_pk,
+            &tag.kem_ct,
+            &ck.tag_pk,
+            &ck.tag_kem_ek,
+            7,
+            payload,
+        );
+        assert_ne!(forged_zero_kem, tag.mac);
+    }
+
+    #[test]
+    fn id13_index_spoofing_non_canonical_x25519_and_malformed_rns_rejected() {
+        let params = OmrParams::TEST_FAST;
+        let (sk, ck, dk) = keygen_from_seed(params, [0x31; 32]).unwrap();
+        let ctx = BfvContext::new(params.bfv).unwrap();
+
+        // 1. Server index-spoofing attack: honest item built for index 0 is placed at index 1 in
+        //    the compressed digest. `recover()` MUST reject it because index is authenticated.
+        let item_idx0 = build_item_from_seed(&ck, 0, b"pay-zero".to_vec(), [0x32; 32]).unwrap();
+        let item_noise = build_item_from_seed(&ck, 1, b"pay-one!".to_vec(), [0x33; 32]).unwrap();
+        let ind0 = ctx.encrypt_scalar_from_seed(&dk.pk_bfv, 0, [0x34; 32]);
+        let ind1 = ctx.encrypt_scalar_from_seed(&dk.pk_bfv, 1, [0x35; 32]);
+        let spoofed_digest = compress_encrypted_indicators(
+            &dk,
+            &[ind0, ind1],
+            &[item_noise.payload.as_slice(), item_idx0.payload.as_slice()],
+            &[item_noise.tag, item_idx0.tag.clone()],
+            2,
+            [0x36; 32],
+        )
+        .unwrap();
+        assert!(
+            recover(&sk, &spoofed_digest).unwrap().is_empty(),
+            "spoofed batch index must fail MAC verification"
+        );
+
+        // 2. Non-canonical X25519 points (`>= p` or bit 255 set) rejected in tag & clue key paths.
+        let mut non_canon_tag = item_idx0.tag.clone();
+        non_canon_tag.ephemeral_pk[31] |= 0x80;
+        assert!(!verify_payload_tag(
+            &sk,
+            0,
+            &item_idx0.payload,
+            &non_canon_tag
+        ));
+        let mut bad_ck = ck.clone();
+        bad_ck.tag_pk[31] |= 0x80;
+        assert!(compute_payload_tag_from_seed(&bad_ck, 0, b"hi", [0x37; 32]).is_err());
+        let bad_ck_bytes = bad_ck.to_bytes();
+        assert!(PvwClueKey::from_bytes_for_params(&bad_ck_bytes, &params).is_err());
+
+        // 3. Malformed DetectionKey (`rlk`, `galois_keys`, `dk`) and Digest RNS dimensions return
+        //    `Err(DimensionMismatch)` without panicking.
+        let mut bad_dk_rlk = dk.clone();
+        bad_dk_rlk.rlk.keys.pop();
+        assert!(matches!(
+            detect_and_compress(
+                &bad_dk_rlk,
+                core::slice::from_ref(&item_idx0),
+                2,
+                [0x38; 32]
+            ),
+            Err(OmrError::DimensionMismatch(_))
+        ));
+
+        let mut bad_dk_gk = dk.clone();
+        bad_dk_gk.galois_keys.pop();
+        assert!(matches!(
+            detect_and_compress(&bad_dk_gk, core::slice::from_ref(&item_idx0), 2, [0x38; 32]),
+            Err(OmrError::DimensionMismatch(_))
+        ));
+
+        let mut bad_dk_rns = dk.clone();
+        bad_dk_rns.dk[0].c0.data.pop();
+        assert!(matches!(
+            detect_and_compress(&bad_dk_rns, &[item_idx0], 2, [0x38; 32]),
+            Err(OmrError::DimensionMismatch(_))
+        ));
+
+        let mut bad_digest = spoofed_digest;
+        bad_digest.buckets[0][0].c1.data.pop();
+        assert!(matches!(
+            recover(&sk, &bad_digest),
+            Err(OmrError::DimensionMismatch(_))
+        ));
     }
 
     #[test]
@@ -3754,6 +4794,43 @@ mod tests {
         assert!(matches!(
             solve_linear_system_mod_t(&ok_a, &ok_b, 15),
             Err(OmrError::InvalidParams(_))
+        ));
+    }
+
+    #[test]
+    fn from_bytes_validates_exact_body_length_before_bfv_context_or_allocations() {
+        // Forged minimal PRODUCTION headers (only ~40 bytes): must fail immediately on exact
+        // length check WITHOUT spending CPU/RAM building `BfvContext::new` for N=8192!
+        let mut dk_hdr = Vec::new();
+        write_header(&mut dk_hdr, TAG_DETECTION_KEY, &OmrParams::PRODUCTION);
+        assert!(matches!(
+            DetectionKey::from_bytes(&dk_hdr),
+            Err(OmrError::InvalidEncoding("detection key length mismatch"))
+        ));
+
+        let mut ck_hdr = Vec::new();
+        write_header(&mut ck_hdr, TAG_CLUE_KEY, &OmrParams::PRODUCTION);
+        assert!(matches!(
+            PvwClueKey::from_bytes(&ck_hdr),
+            Err(OmrError::InvalidEncoding("clue key length mismatch"))
+        ));
+
+        let mut clue_hdr = Vec::new();
+        write_header(&mut clue_hdr, TAG_CLUE, &OmrParams::PRODUCTION);
+        assert!(matches!(
+            OmrClue::from_bytes(&clue_hdr),
+            Err(OmrError::InvalidEncoding("clue length mismatch"))
+        ));
+
+        let mut dig_hdr = Vec::new();
+        write_header(&mut dig_hdr, TAG_DIGEST, &OmrParams::PRODUCTION);
+        dig_hdr.extend_from_slice(&4u32.to_le_bytes());
+        dig_hdr.extend_from_slice(&32u32.to_le_bytes());
+        dig_hdr.extend_from_slice(&2u32.to_le_bytes());
+        dig_hdr.extend_from_slice(&[0x11; 32]);
+        assert!(matches!(
+            OmrDigest::from_bytes(&dig_hdr),
+            Err(OmrError::InvalidEncoding("digest length mismatch"))
         ));
     }
 }

@@ -115,8 +115,9 @@ pub use committee_air::{
     CommitteeQuorumChunkStatement, CommitteeQuorumLayer0Air, CommitteeVoterWitness,
     compute_committee_member_leaf, compute_layer0_vote_attestation_digest,
     prove_committee_quorum_chunk, verify_committee_quorum_chunk,
+    verify_committee_quorum_chunk_with_suite,
 };
-pub use field::{FieldElement, Fp, Fp3};
+pub use field::{FieldElement, Fp, Fp3, try_batch_inverse};
 #[cfg(any(test, feature = "release-suite"))]
 pub use m31_suite::verify_m31_unchecked_params;
 pub use m31_suite::{
@@ -133,20 +134,28 @@ pub use recursive::{
     EPOCH_COMMITTEE_DEFAULT_AGG_FAN_IN, EPOCH_COMMITTEE_MAX_FAN_IN, EPOCH_COMMITTEE_MAX_VALIDATORS,
     EPOCH_COMMITTEE_PROOF_VERSION, EPOCH_COMMITTEE_STATEMENT_BYTES, EpochCommitteeLayerShape,
     EpochCommitteeTransitionProof, EpochCommitteeTransitionStatement, EpochCommitteeVote,
-    RecursiveVerifierAir, RpoStatement, RpoStatementAir, VERIFIED_EPOCH_CHECKPOINT_STATEMENT_BYTES,
-    VerifiedEpochCheckpoint, VerifiedEpochCheckpointStatement, aggregate_rpo_proofs,
-    aggregate_rpo_proofs_with_suite, compute_committee_root, compute_epoch_vote_digest,
-    epoch_transition_vote_message, plan_epoch_committee_tree, prove_epoch_committee_transition,
+    MAX_EPOCH_COMMITTEE_PROOF_BYTES, RecursiveVerifierAir, RpoStatement, RpoStatementAir,
+    VERIFIED_EPOCH_CHECKPOINT_STATEMENT_BYTES, VerifiedEpochCheckpoint,
+    VerifiedEpochCheckpointStatement, aggregate_rpo_proofs, aggregate_rpo_proofs_with_suite,
+    compute_committee_root, compute_epoch_vote_digest, epoch_transition_vote_message,
+    plan_epoch_committee_tree, prove_epoch_committee_transition,
     prove_epoch_committee_transition_with_options, prove_verified_epoch_checkpoint,
-    rpo_statement_trace, verify_aggregated_envelope, verify_aggregated_proof,
-    verify_epoch_checkpoint_chain, verify_epoch_committee_transition,
-    verify_epoch_committee_transition_envelope, verify_verified_epoch_checkpoint,
+    rpo_statement_trace, verify_aggregated_envelope, verify_aggregated_envelope_with_suite,
+    verify_aggregated_proof, verify_aggregated_proof_with_suite, verify_epoch_checkpoint_chain,
+    verify_epoch_checkpoint_chain_with_suite, verify_epoch_committee_transition,
+    verify_epoch_committee_transition_envelope,
+    verify_epoch_committee_transition_envelope_with_suite,
+    verify_epoch_committee_transition_with_suite, verify_verified_epoch_checkpoint,
+    verify_verified_epoch_checkpoint_with_suite,
 };
 #[cfg(any(test, feature = "release-suite"))]
 pub use recursive::{
-    verify_aggregated_proof_unchecked_params, verify_epoch_checkpoint_chain_unchecked_params,
+    verify_aggregated_proof_unchecked_params, verify_aggregated_proof_with_suite_unchecked_params,
+    verify_epoch_checkpoint_chain_unchecked_params,
     verify_epoch_committee_transition_unchecked_params,
+    verify_epoch_committee_transition_with_suite_unchecked_params,
     verify_verified_epoch_checkpoint_unchecked_params,
+    verify_verified_epoch_checkpoint_with_suite_unchecked_params,
 };
 pub use rpo_merkle::{DOMAIN_RPO_STARK_LEAF, DOMAIN_RPO_STARK_NODE, DigestRpo, RpoMerkleTree};
 pub use rpo_transcript::{DOMAIN_RPO_STARK_POW, DOMAIN_RPO_STARK_TRANSCRIPT, RpoTranscript};
@@ -160,11 +169,12 @@ pub use rpo_xmss::{
 };
 pub use verifier::{
     MIN_VERIFIER_BLOWUP, MIN_VERIFIER_QUERIES, VerifyError, verify, verify_384, verify_envelope,
-    verify_rpo,
+    verify_envelope_with_expected_suite, verify_rpo,
 };
 #[cfg(any(test, feature = "release-suite"))]
 pub use verifier::{
-    verify_384_unchecked_params, verify_envelope_unchecked_params, verify_rpo_unchecked_params,
+    verify_384_unchecked_params, verify_envelope_unchecked_params,
+    verify_envelope_with_expected_suite_unchecked_params, verify_rpo_unchecked_params,
     verify_unchecked_params,
 };
 
@@ -453,15 +463,39 @@ pub struct Layout {
     pub num_constraints: usize,
 }
 
-impl Layout {
-    pub fn new<A: Air>(air: &A, params: &StarkParams) -> Result<Self, StarkError> {
-        let p = params;
+/// Allocation-free STARK layout dimensions used to validate outer proof structure and grinding
+/// proof-of-work BEFORE materializing large periodic schedules (`compile_schedule`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LayoutDims {
+    pub rows: usize,
+    pub width: usize,
+    pub n: usize,
+    pub lde: usize,
+    pub zk: usize,
+    pub chunk_size: usize,
+    pub chunks: usize,
+    pub fri_arity: usize,
+    pub fri_layers: usize,
+    pub remainder_len: usize,
+    pub offset: Fp,
+    pub num_constraints: usize,
+}
+
+impl LayoutDims {
+    pub(crate) fn compute(
+        rows: usize,
+        width: usize,
+        num_constraints: usize,
+        constraint_degree: usize,
+        longest_period: usize,
+        p: &StarkParams,
+    ) -> Result<Self, StarkError> {
         if !p.blowup.is_power_of_two() || p.blowup < 2 {
             return Err(StarkError::InvalidParams(
                 "blowup must be a power of two >= 2",
             ));
         }
-        if air.constraint_degree() == 0 || air.constraint_degree() >= p.blowup {
+        if constraint_degree == 0 || constraint_degree >= p.blowup {
             return Err(StarkError::InvalidParams(
                 "constraint degree must be between 1 and blowup - 1",
             ));
@@ -479,31 +513,12 @@ impl Layout {
                 "remainder degree must be a power of two >= fri_arity",
             ));
         }
-        let rows = air.trace_rows();
-        let width = air.width();
         if rows < 2 || width == 0 {
             return Err(StarkError::InvalidTrace(
                 "need at least 2 rows and 1 column",
             ));
         }
-        let periodic = air.periodic_columns();
-        if periodic
-            .iter()
-            .any(|c| c.len() < 2 || !c.len().is_power_of_two())
-        {
-            return Err(StarkError::InvalidParams(
-                "periodic columns need a power-of-two length >= 2",
-            ));
-        }
-        let boundaries = air.boundaries();
-        if boundaries
-            .iter()
-            .any(|b| b.row >= rows || b.column >= width)
-        {
-            return Err(StarkError::InvalidParams("boundary outside the trace"));
-        }
         let zk = p.zk();
-        let longest_period = periodic.iter().map(Vec::len).max().unwrap_or(0);
         let min_rows = rows
             .checked_add(zk)
             .ok_or(StarkError::InvalidParams("trace too long"))?;
@@ -523,10 +538,7 @@ impl Layout {
         if lde.trailing_zeros() > field::TWO_ADICITY {
             return Err(StarkError::InvalidParams("trace too long"));
         }
-        let d = air.constraint_degree();
-        // Exclusive degree bound of the composition polynomial: transition quotients have
-        // degree <= d(n-1) - (rows-1), boundary quotients <= n-2.
-        let comp_bound = (d * (n - 1) + 2 - rows).max(n - 1);
+        let comp_bound = (constraint_degree * (n - 1) + 2 - rows).max(n - 1);
         let chunk_size = n - zk;
         let chunks = comp_bound.div_ceil(chunk_size).max(2);
         let mut bound = n / 2;
@@ -552,11 +564,62 @@ impl Layout {
             fri_layers,
             remainder_len: bound,
             offset: GENERATOR,
-            g: poly::domain_root(n),
-            w: poly::domain_root(lde),
+            num_constraints,
+        })
+    }
+}
+
+impl Layout {
+    pub fn new<A: Air>(air: &A, params: &StarkParams) -> Result<Self, StarkError> {
+        let rows = air.trace_rows();
+        let width = air.width();
+        if rows < 2 || width == 0 {
+            return Err(StarkError::InvalidTrace(
+                "need at least 2 rows and 1 column",
+            ));
+        }
+        let periodic = air.periodic_columns();
+        if periodic
+            .iter()
+            .any(|c| c.len() < 2 || !c.len().is_power_of_two())
+        {
+            return Err(StarkError::InvalidParams(
+                "periodic columns need a power-of-two length >= 2",
+            ));
+        }
+        let boundaries = air.boundaries();
+        if boundaries
+            .iter()
+            .any(|b| b.row >= rows || b.column >= width)
+        {
+            return Err(StarkError::InvalidParams("boundary outside the trace"));
+        }
+        let longest_period = periodic.iter().map(Vec::len).max().unwrap_or(0);
+        let dims = LayoutDims::compute(
+            rows,
+            width,
+            air.num_constraints(),
+            air.constraint_degree(),
+            longest_period,
+            params,
+        )?;
+        Ok(Self {
+            rows: dims.rows,
+            width: dims.width,
+            n: dims.n,
+            lde: dims.lde,
+            zk: dims.zk,
+            chunk_size: dims.chunk_size,
+            chunks: dims.chunks,
+            fri_arity: dims.fri_arity,
+            fri_layers: dims.fri_layers,
+            remainder_len: dims.remainder_len,
+            offset: dims.offset,
+            g: poly::domain_root(dims.n),
+            w: poly::domain_root(dims.lde),
             periodic,
             boundaries,
-            num_constraints: air.num_constraints(),
+            num_constraints: dims.num_constraints,
         })
     }
 

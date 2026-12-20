@@ -29,7 +29,7 @@ use xcr_contracts::htlc::{generate_htlc_secret, sign_htlc_lock};
 use xcr_contracts::inheritance::{
     build_direct_legacy_allocation, heartbeat_ping_digest, legacy_set_policy_digest,
 };
-use xcr_contracts::key_rotation::{escape_keypair, sign_escape_root_register, sign_key_rotation};
+use xcr_contracts::key_rotation::{escape_keypair, sign_key_rotation};
 use xcr_contracts::keys::account_keypair;
 use xcr_contracts::lanes::sign_parallel_lane_pay;
 use xcr_contracts::metered_cheques::{MeteredCheque, sign_metered_cancel};
@@ -2220,19 +2220,15 @@ fn rotate_ops(w: &World) -> Result<String, String> {
         &key_rotation::register_escape_key(&w.chain, &escape_zero, &state, &ctx, epoch),
         false,
     )?;
-    let escape = escape_keypair(&[0xE5; 32]);
-    let root = escape.public_key().root;
-    let (account, pubkey, tx_id, sig) =
-        sign_escape_root_register(&w.chain, &ALICE, &escape.public_key(), w.fee, false);
-    let reg = EscapeKeyRegistrationWire {
-        tx_id,
-        account,
-        pubkey,
-        escape_root: root,
-        fee: w.fee,
-        escape_signed_only: false,
-        sig,
-    };
+    let mut escape = escape_keypair(&[0xE5; 32]);
+    let reg = key_rotation::sign_escape_root_register_with_pop(
+        &w.chain,
+        &ALICE,
+        &mut escape,
+        w.fee,
+        false,
+    )
+    .map_err(|e| miss(m, "escape_sign_pop", e))?;
     let fresh = w.funded();
     let out = key_rotation::register_escape_key(&w.chain, &reg, &fresh, &ctx, epoch);
     check(m, "escape_accept", &out, true)?;

@@ -40,9 +40,9 @@ use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
 use xcr_contracts::amm_pools::{
-    POOL_FEE_TIER_STANDARD_BPS, PoolCurve, isqrt_u128, mul_div_floor_u128, pool_liquidity_digest,
-    pool_liquidity_digest_v2, resolve_base_asset_and_tier, stableswap_invariant_d,
-    verify_pool_sig_in,
+    POOL_FEE_TIER_STANDARD_BPS, PoolCurve, U256, isqrt_u128, mul_div_floor_u128,
+    pool_liquidity_digest, pool_liquidity_digest_v2, resolve_base_asset_and_tier,
+    stableswap_invariant_d, verify_pool_sig_in,
 };
 use xcr_crypto::{PublicKey, chain_domain_hash};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
@@ -489,46 +489,9 @@ fn pool_liquidity_inner(
     }
 }
 
-/// Computes `ceil(a * b / denom)` without intermediate `u128` overflow.
+/// Computes `ceil(a * b / denom)` without intermediate `u128` overflow (`C-19`).
 fn mul_div_ceil_u128(a: u128, b: u128, denom: u128) -> Option<u128> {
-    if denom == 0 {
-        return None;
-    }
-    let floor = mul_div_floor_u128(a, b, denom)?;
-    if let Some(prod) = a.checked_mul(b) {
-        if prod % denom != 0 {
-            floor.checked_add(1)
-        } else {
-            Some(floor)
-        }
-    } else {
-        // Wide check via modular remainder.
-        let (lo, hi) = xcr_contracts::amm_pools::mul_u128_wide(a, b);
-        let rem_hi = hi % denom;
-        // Compute ((rem_hi << 128) + lo) % denom using 64-bit chunks.
-        let mut r = rem_hi;
-        for shift in [64u32, 0u32] {
-            let chunk = (lo >> shift) & u128::from(u64::MAX);
-            for _ in 0..64 {
-                if r >= denom - r {
-                    r -= denom - r;
-                } else {
-                    r <<= 1;
-                }
-            }
-            let c = chunk % denom;
-            r = if r >= denom - c {
-                r - (denom - c)
-            } else {
-                r + c
-            };
-        }
-        if r != 0 {
-            floor.checked_add(1)
-        } else {
-            Some(floor)
-        }
-    }
+    U256::mul_div_ceil(a, b, denom)
 }
 
 /// Canonical signing digest for a direct [`PoolCurve::StableSwap`] pool swap (`[E-07]`).
@@ -757,4 +720,34 @@ pub fn swap_stableswap(
         Amount::from_bits(if is_buy_asset { amount_in } else { dy }),
         format!("StableSwap (A={amp}) settled: out={dy}"),
     )
+}
+
+#[cfg(test)]
+mod c19_lp_math_tests {
+    use super::*;
+
+    #[test]
+    fn mul_div_ceil_u128_is_exact_across_two_to_128_products() {
+        // Exact division when `a * b > 2^128`: `(2^70) * (2^70) / (2^64) == 2^76` (no +1).
+        let a = 1u128 << 70;
+        let b = 1u128 << 70;
+        let denom = 1u128 << 64;
+        assert_eq!(mul_div_ceil_u128(a, b, denom), Some(1u128 << 76));
+
+        // Non-zero remainder when `a * b > 2^128`: `(2^70 + 1) * (2^70) / (2^64) = 2^76 + 2^6`,
+        // exact; `(2^70 + 1) * (2^70 + 1) / (2^64)` has remainder `1` -> ceil adds 1!
+        let exact = (1u128 << 76) + (1u128 << 6);
+        assert_eq!(mul_div_ceil_u128(a + 1, b, denom), Some(exact));
+        let with_rem = (1u128 << 76) + (1u128 << 7) + 1;
+        assert_eq!(mul_div_ceil_u128(a + 1, b + 1, denom), Some(with_rem));
+
+        // Odd denominator crossing 2^128 (`2^128 % 3 == 1`):
+        let two_65 = 1u128 << 65;
+        let two_64 = 1u128 << 64; // product = 2^129; 2^129 = 3 * floor + 2
+        let floor = mul_div_floor_u128(two_65, two_64, 3).unwrap();
+        assert_eq!(mul_div_ceil_u128(two_65, two_64, 3), Some(floor + 1));
+
+        // Zero denominator returns None safely.
+        assert_eq!(mul_div_ceil_u128(a, b, 0), None);
+    }
 }

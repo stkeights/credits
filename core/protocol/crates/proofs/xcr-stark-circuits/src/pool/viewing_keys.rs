@@ -40,7 +40,9 @@ use xcr_crypto::{ML_KEM_768, MlKemDecapsulationKey, PreparedMlKemDecapsKey};
 use xcr_stark::field::Fp;
 use xcr_stark::rpo::Digest;
 
-use super::keys::{DIVERSIFIER_BYTES, derive_scan_keypair, diversify_owner};
+use super::keys::{
+    DIVERSIFIER_BYTES, derive_diversified_kem_keypair, derive_scan_keypair, diversify_owner,
+};
 use super::note_tree::MAX_NOTE_ERA;
 use super::notes::{
     CompactNoteHeader, DEFAULT_SCRIPT_ROOT, EncryptedNote, MAX_ASSET_MEMO_BYTES, MAX_NOTE_VALUE,
@@ -163,10 +165,50 @@ impl IncomingViewingKey {
         Self::from_parts(owner, MlKemDecapsulationKey::from_bytes(dk))
     }
 
+    /// Derives the unlinkable [`IncomingViewingKey`] scoped to `diversifier` (matching
+    /// [`crate::pool::SpendingKey::diversified_address`]). An all-zero diversifier returns a
+    /// clone of `self`.
+    pub fn diversified_viewing_key(&self, diversifier: &[u8; DIVERSIFIER_BYTES]) -> Self {
+        if diversifier == &[0u8; DIVERSIFIER_BYTES] {
+            return self.clone();
+        }
+        let owner_d = diversify_owner(&self.owner, diversifier);
+        let (_, kem_dk_d) = derive_diversified_kem_keypair(&self.kem_dk, diversifier);
+        Self::from_parts(owner_d, kem_dk_d)
+            .expect("derived diversified ML-KEM-768 decapsulation key is always valid")
+    }
+
+    /// Evaluates a 35-byte [`CompactNoteHeader`] against the diversified address `diversifier`.
+    pub fn matches_compact_header_diversified(
+        &self,
+        header: &CompactNoteHeader,
+        diversifier: &[u8; DIVERSIFIER_BYTES],
+    ) -> bool {
+        if diversifier == &[0u8; DIVERSIFIER_BYTES] {
+            return self.matches_compact_header(header);
+        }
+        self.diversified_viewing_key(diversifier)
+            .matches_compact_header(header)
+    }
+
     /// Decrypts `out` if it was sent to this key's canonical base address (and its commitment
     /// matches the contents), returning `(note, ran_ml_kem)`.
     pub fn decrypt_with_stats(&self, out: &EncryptedNote) -> (Option<Note>, bool) {
-        self.decrypt_for_owner_with_stats(out, &self.owner)
+        self.decrypt_for_owner_with_stats(out, &self.owner, [0u8; DIVERSIFIER_BYTES])
+    }
+
+    /// Decrypts `out` addressed to a diversified address derived from `diversifier`, returning
+    /// `(note, ran_ml_kem)`.
+    pub fn decrypt_diversified_with_stats(
+        &self,
+        out: &EncryptedNote,
+        diversifier: &[u8; DIVERSIFIER_BYTES],
+    ) -> (Option<Note>, bool) {
+        if diversifier == &[0u8; DIVERSIFIER_BYTES] {
+            return self.decrypt_with_stats(out);
+        }
+        let div_ivk = self.diversified_viewing_key(diversifier);
+        div_ivk.decrypt_for_owner_with_stats(out, &div_ivk.owner, *diversifier)
     }
 
     /// Decrypts `out` addressed to a diversified address derived from `diversifier`.
@@ -175,14 +217,14 @@ impl IncomingViewingKey {
         out: &EncryptedNote,
         diversifier: &[u8; DIVERSIFIER_BYTES],
     ) -> Option<Note> {
-        let owner_d = diversify_owner(&self.owner, diversifier);
-        self.decrypt_for_owner_with_stats(out, &owner_d).0
+        self.decrypt_diversified_with_stats(out, diversifier).0
     }
 
     fn decrypt_for_owner_with_stats(
         &self,
         out: &EncryptedNote,
         expected_owner: &Digest,
+        diversifier: [u8; DIVERSIFIER_BYTES],
     ) -> (Option<Note>, bool) {
         if !out.pq_view_tag
             && let Some(eph_pub) = &out.ephemeral_x25519
@@ -284,6 +326,7 @@ impl IncomingViewingKey {
                 memo,
                 asset_id,
                 script_root: DEFAULT_SCRIPT_ROOT,
+                diversifier,
             };
             let cm_ok = ct_eq_slice(&digest_bytes(&note.commitment()), &digest_bytes(&out.cm));
             (value <= MAX_NOTE_VALUE && cm_ok).then_some(note)
@@ -305,14 +348,26 @@ impl FullViewingKey {
     }
 
     /// `true` if `nf` spends this wallet's note `note` at `index` of note-tree era `era`.
+    /// Supports both canonical base notes (`note.diversifier == [0; 16]`) and diversified notes
+    /// (`note.owner == diversify_owner(&self.incoming.owner, &note.diversifier)`).
     pub fn is_own_spend_in_era(&self, note: &Note, era: u32, index: u32, nf: &Digest) -> bool {
+        self.is_own_spend_diversified_in_era(note, &note.diversifier, era, index, nf)
+    }
+
+    /// Explicit-diversifier companion to [`Self::is_own_spend_in_era`].
+    pub fn is_own_spend_diversified_in_era(
+        &self,
+        note: &Note,
+        diversifier: &[u8; DIVERSIFIER_BYTES],
+        era: u32,
+        index: u32,
+        nf: &Digest,
+    ) -> bool {
         if era > MAX_NOTE_ERA {
             return false;
         }
-        let owner_ok = ct_eq_slice(
-            &digest_bytes(&note.owner),
-            &digest_bytes(&self.incoming.owner),
-        );
+        let expected_owner = diversify_owner(&self.incoming.owner, diversifier);
+        let owner_ok = ct_eq_slice(&digest_bytes(&note.owner), &digest_bytes(&expected_owner));
         let expected_nf = nullifier_in_era(&note.commitment(), &self.nk, era, index);
         let nf_ok = ct_eq_slice(&digest_bytes(&expected_nf), &digest_bytes(nf));
         owner_ok && nf_ok

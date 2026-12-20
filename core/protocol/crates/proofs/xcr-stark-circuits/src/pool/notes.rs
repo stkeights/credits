@@ -42,7 +42,7 @@ use xcr_primitives::Hash32;
 use xcr_stark::field::Fp;
 use xcr_stark::rpo::{self, Digest};
 
-use super::keys::ShieldedAddress;
+use super::keys::{DIVERSIFIER_BYTES, ShieldedAddress};
 use super::note_tree::MAX_NOTE_ERA;
 use super::{ct_eq_slice, fp4_from, zeroize_bytes};
 
@@ -190,7 +190,9 @@ pub fn nullifier_global(cm: &Digest, nk: &[Fp; 4], global_position: u64) -> Opti
 ///
 /// `asset_id` identifies the native L1 asset (`[0; 32]` = native `XCR`; non-zero values identify
 /// native L1 tokens in the PQ-MASP multi-asset shielded pool). `script_root` is reserved for
-/// Phase-2 scripted spends (`[0; 32]` = standard owner-spend).
+/// Phase-2 scripted spends (`[0; 32]` = standard owner-spend). `diversifier` records the 16-byte
+/// receiving address diversifier (`[0; 16]` for canonical base addresses) so spend, sweep,
+/// clean-origin, holder-signal, and viewing-key paths handle diversified notes seamlessly.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Note {
     pub owner: Digest,
@@ -199,11 +201,12 @@ pub struct Note {
     pub memo: Vec<u8>,
     pub asset_id: [u8; 32],
     pub script_root: [u8; 32],
+    pub diversifier: [u8; DIVERSIFIER_BYTES],
 }
 
 impl Note {
     /// Constructs a shielded note carrying an arbitrary L1 `asset_id` (`Hash32::ZERO` = native
-    /// `XCR`) under the standard owner-spend script root.
+    /// `XCR`) under the standard owner-spend script root and canonical base diversifier (`[0; 16]`).
     pub fn new_asset(
         value: u64,
         owner_pk_d: Digest,
@@ -218,7 +221,15 @@ impl Note {
             memo,
             asset_id: asset_id.0,
             script_root: DEFAULT_SCRIPT_ROOT,
+            diversifier: [0u8; DIVERSIFIER_BYTES],
         }
+    }
+
+    /// Attaches the 16-byte receiving address `diversifier` used to derive `self.owner`.
+    #[must_use]
+    pub fn with_diversifier(mut self, diversifier: [u8; DIVERSIFIER_BYTES]) -> Self {
+        self.diversifier = diversifier;
+        self
     }
 
     /// Returns this note's asset identifier as a [`Hash32`].
@@ -444,7 +455,8 @@ pub fn create_note_with_asset(
         [rs[0], rs[1], rs[2]],
         asset_id,
         memo.to_vec(),
-    );
+    )
+    .with_diversifier(to.diversifier);
     let cm = note.commitment();
     let (view_tag, ephemeral_x25519) = match to.scan_pub {
         Some(scan_pub) => {
@@ -521,7 +533,8 @@ pub fn create_note_v3_with_asset(
         [rs[0], rs[1], rs[2]],
         asset_id,
         memo.to_vec(),
-    );
+    )
+    .with_diversifier(to.diversifier);
     let cm = note.commitment();
     let mut m = domain_hash("XCR.POOL.NOTE.KEM.V1", &[entropy]).0;
     let res = ML_KEM_768.encapsulate_internal(&to.kem_ek, &m);
@@ -629,6 +642,7 @@ fn create_note_with_view_tag(
         memo: memo.to_vec(),
         asset_id: NATIVE_ASSET_ID,
         script_root: DEFAULT_SCRIPT_ROOT,
+        diversifier: to.diversifier,
     };
     let cm = note.commitment();
     encrypt_note_inner(
@@ -1038,7 +1052,8 @@ mod tests {
         let (div_note, div_enc) =
             create_note(&bob.diversified_address(div), 999, b"div", &[0x04; 32]).unwrap();
         let div_hdr = div_enc.compact_header(42).expect("diversified compact hdr");
-        assert!(bob_ivk.matches_compact_header(&div_hdr));
+        assert!(bob_ivk.matches_compact_header_diversified(&div_hdr, &div));
+        assert!(!bob_ivk.matches_compact_header(&div_hdr));
         assert_eq!(bob_ivk.decrypt_diversified(&div_enc, &div), Some(div_note));
 
         // Statistical check: 100% true positive for Bob and ~255/256 rejection for Alice over 1,024 notes.

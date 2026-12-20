@@ -708,6 +708,14 @@ impl PoolTx {
             }
             _ => return None,
         };
+        if proof_suite_id != PROOF_SUITE_GOLDILOCKS_SHA256_V1
+            && proof_suite_id != PROOF_SUITE_GOLDILOCKS_SHA3_384_V1
+        {
+            return None;
+        }
+        if legacy_sweep.is_some() && asset_id.0 != NATIVE_ASSET_ID {
+            return None;
+        }
         if proof_suite_id != PROOF_SUITE_GOLDILOCKS_SHA3_384_V1 && bytes.len() > MAX_POOL_TX_BYTES {
             return None;
         }
@@ -1119,7 +1127,10 @@ pub fn build_legacy_sweep_pool_tx_in_era(
         .ok_or(StarkError::InvalidTrace(
             "legacy sweep input total must exceed fee",
         ))?;
-    let owner = inputs[0].note.owner;
+    let owner = crate::pool::owner_of(
+        &inputs[0].ak,
+        &crate::pool::nullifier_key_commitment(&inputs[0].nk),
+    );
     let lk = crate::pool::legacy_auth_key(&inputs[0].lsk);
     let ls = LegacyPoolSweep {
         account,
@@ -1212,7 +1223,10 @@ pub fn build_legacy_sweep_pool_tx_pq128_in_era(
         .ok_or(StarkError::InvalidTrace(
             "legacy sweep input total must exceed fee",
         ))?;
-    let owner = inputs[0].note.owner;
+    let owner = crate::pool::owner_of(
+        &inputs[0].ak,
+        &crate::pool::nullifier_key_commitment(&inputs[0].nk),
+    );
     let lk = crate::pool::legacy_auth_key(&inputs[0].lsk);
     let ls = LegacyPoolSweep {
         account,
@@ -1450,7 +1464,12 @@ mod tests {
         bad_suite_bytes.push(POOL_TX_TRAILER_V3);
         bad_suite_bytes.extend_from_slice(&0u16.to_le_bytes());
         bad_suite_bytes.push(0x03);
-        let bad_suite = PoolTx::from_bytes(&bad_suite_bytes).expect("valid V3 framing");
+        // STARK-L03: unknown proof suites are rejected immediately at wire decode time.
+        assert!(PoolTx::from_bytes(&bad_suite_bytes).is_none());
+
+        // Even for an in-memory mutated struct, unknown suite changes `tx_id` and fails `verify_proof`.
+        let mut bad_suite = tx.clone();
+        bad_suite.proof_suite_id = 0x03;
         assert_ne!(bad_suite.tx_id(&chain), orig_id);
         assert_eq!(
             bad_suite.verify_proof(&chain),

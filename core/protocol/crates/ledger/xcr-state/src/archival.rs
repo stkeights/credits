@@ -563,6 +563,16 @@ pub struct ArchivedBatch {
     pub evicted_key_commitments: BTreeMap<Address, Hash32>,
 }
 
+/// Planned atomic `RootOnly` cold-archival payload: `(wal_record, optional_batch, dust_swept_bits)`.
+pub type RootOnlyArchivePlan = (WalRecord, Option<ArchivedBatch>, u128);
+
+/// Applied `RootOnly` cold-archival result: `(wal_records, optional_batch_with_root, dust_swept_bits)`.
+pub type RootOnlyArchiveResult = (
+    Vec<WalRecord>,
+    Option<(ArchivedBatchRoot, ArchivedBatch)>,
+    u128,
+);
+
 impl LedgerState {
     /// The stub kept for `address` while it has archived accounts not yet revived.
     #[inline]
@@ -814,8 +824,10 @@ impl LedgerState {
             Some(stub) => self.archived_stubs.insert(address, stub),
             None => self.archived_stubs.remove(&address),
         };
-        self.archived_total_bits = self.archived_total_bits - old.map_or(0, |s| s.archived_bits)
-            + new.map_or(0, |s| s.archived_bits);
+        self.archived_total_bits = self
+            .archived_total_bits
+            .saturating_sub(old.map_or(0, |s| s.archived_bits))
+            .saturating_add(new.map_or(0, |s| s.archived_bits));
         if update_tree {
             let old_leaf = old.as_ref().map(|s| stub_leaf_hash(&address, s));
             let new_leaf = new.as_ref().map(|s| stub_leaf_hash(&address, s));
@@ -842,12 +854,30 @@ impl LedgerState {
             Some(b) => self.archived_batch_roots.insert(b.root, b),
             None => self.archived_batch_roots.remove(&batch.root),
         };
-        self.archived_total_bits = self.archived_total_bits
-            - old.map_or(0, |b| b.total_archived_bits)
-            + new_opt.map_or(0, |b| b.total_archived_bits);
+        self.archived_total_bits = self
+            .archived_total_bits
+            .saturating_sub(old.map_or(0, |b| b.total_archived_bits))
+            .saturating_add(new_opt.map_or(0, |b| b.total_archived_bits));
         if update_tree {
             let old_leaf = old.as_ref().map(ArchivedBatchRoot::leaf_hash);
             let new_leaf = new_opt.as_ref().map(ArchivedBatchRoot::leaf_hash);
+            self.state_tree.replace(old_leaf.as_ref(), new_leaf);
+        }
+    }
+
+    /// Atomically increments [`Self::unreplenished_archived_bits`] by `archived_bits` when
+    /// dormant funds move out of active circulation into cold archival (`SR-07`), keeping
+    /// `fee_year_leaf` in `state_tree` consistent.
+    fn increment_unreplenished_archived_bits(&mut self, archived_bits: u128, update_tree: bool) {
+        if archived_bits == 0 {
+            return;
+        }
+        let old_leaf = update_tree.then(|| self.fee_year_leaf()).flatten();
+        self.unreplenished_archived_bits = self
+            .unreplenished_archived_bits
+            .saturating_add(archived_bits);
+        if update_tree {
+            let new_leaf = self.fee_year_leaf();
             self.state_tree.replace(old_leaf.as_ref(), new_leaf);
         }
     }
@@ -869,9 +899,67 @@ impl LedgerState {
         }
     }
 
+    /// Sets or removes a per-account `(revival_epoch, nonce_floor)` entry in
+    /// [`Self::revived_account_nonces`], keeping `state_tree` strictly synchronized.
+    pub fn set_revived_account_nonce_mem(
+        &mut self,
+        address: Address,
+        entry: Option<(EpochId, u64)>,
+        update_tree: bool,
+    ) {
+        let old = match entry {
+            Some(v) => self.revived_account_nonces.insert(address, v),
+            None => self.revived_account_nonces.remove(&address),
+        };
+        if update_tree && old != entry {
+            let old_leaf = old.map(|(ep, floor)| {
+                crate::state_leaves::revived_account_nonce_leaf_hash(&address, ep, floor)
+            });
+            let new_leaf = entry.map(|(ep, floor)| {
+                crate::state_leaves::revived_account_nonce_leaf_hash(&address, ep, floor)
+            });
+            self.state_tree.replace(old_leaf.as_ref(), new_leaf);
+        }
+    }
+
+    /// Applies [`WalRecord::SetRevivedAccountNonces`], restoring per-account `RootOnly` revival
+    /// nonce floors into [`Self::revived_account_nonces`] and `state_tree`.
+    pub(crate) fn apply_set_revived_account_nonces_mem(
+        &mut self,
+        entries: Vec<(Address, EpochId, u64)>,
+        update_tree: bool,
+    ) {
+        for (addr, epoch, nonce_floor) in entries {
+            self.set_revived_account_nonce_mem(addr, Some((epoch, nonce_floor)), update_tree);
+        }
+    }
+
+    #[inline]
+    fn update_root_only_waterline_mem(
+        &mut self,
+        next_nonce: u64,
+        next_epoch: EpochId,
+        update_tree: bool,
+    ) {
+        let prev = (
+            self.root_only_min_post_archive_nonce,
+            self.root_only_archive_epoch_waterline,
+        );
+        self.root_only_min_post_archive_nonce = next_nonce;
+        self.root_only_archive_epoch_waterline = next_epoch;
+        if update_tree && (next_nonce, next_epoch) != prev {
+            let old_leaf =
+                (prev.0 > 0 || prev.1.0 > 0).then(|| root_only_waterline_leaf_hash(prev.0, prev.1));
+            let new_leaf = (next_nonce > 0 || next_epoch.0 > 0)
+                .then(|| root_only_waterline_leaf_hash(next_nonce, next_epoch));
+            self.state_tree.replace(old_leaf.as_ref(), new_leaf);
+        }
+    }
+
     /// Drains up to `amount_bits` from [`Self::dust_swept_bits`] (for transferring swept dust into
-    /// the Security Endurance Pool, `[M-01]`), updating `state_tree` and returning the exact bits
-    /// drained.
+    /// the Security Endurance Pool, `[M-01]`), clamping [`Self::dust_swept_dripped_bits`] to
+    /// `<= self.dust_swept_bits` (`RA2-MED-03`), updating `state_tree`, and returning the exact
+    /// bits drained.
     pub fn drain_dust_swept_bits(&mut self, amount_bits: u128, update_tree: bool) -> u128 {
         let drained = self.dust_swept_bits.min(amount_bits);
         if drained == 0 {
@@ -884,6 +972,9 @@ impl LedgerState {
             let new_leaf =
                 (self.dust_swept_bits > 0).then(|| dust_swept_leaf_hash(self.dust_swept_bits));
             self.state_tree.replace(old_leaf.as_ref(), new_leaf);
+        }
+        if self.dust_swept_dripped_bits > self.dust_swept_bits {
+            self.set_dust_swept_dripped_mem(self.dust_swept_bits, update_tree);
         }
         drained
     }
@@ -915,13 +1006,15 @@ impl LedgerState {
         let mut evicted_key_commitments = BTreeMap::new();
         let mut total_archived_bits = 0u128;
         let prev_dust = self.dust_swept_bits;
+        let prev_archive_seq = self.next_archive_seq;
+        let mut next_epoch_waterline = self.root_only_archive_epoch_waterline;
 
         for addr in distinct {
             let per_account_floor = self.archived_nonce_floor(&addr);
             let Some(old) = self.remove_account_mem(&addr, update_tree) else {
                 continue;
             };
-            self.revived_account_nonces.remove(&addr);
+            self.set_revived_account_nonce_mem(addr, None, update_tree);
             self.prune_account_lane_nonces(&addr, update_tree);
             if evict_key_bundles && let Some(bundle) = self.remove_cached_key_bundle(&addr) {
                 evicted_key_commitments.insert(addr, bundle.commitment());
@@ -930,11 +1023,7 @@ impl LedgerState {
             // Commit this account's exact monotonic nonce floor inside its own cold archival leaf
             // (`[C-02]`) without mutating any global nonce waterline.
             let effective_nonce_floor = old.state.nonce.max(per_account_floor);
-            self.root_only_archive_epoch_waterline = EpochId(
-                self.root_only_archive_epoch_waterline
-                    .0
-                    .max(current_epoch.0),
-            );
+            next_epoch_waterline = EpochId(next_epoch_waterline.0.max(current_epoch.0));
             if old.state.balance < min_resurrection_fee {
                 self.dust_swept_bits = self
                     .dust_swept_bits
@@ -955,10 +1044,22 @@ impl LedgerState {
                 aux_commitment: old.state.aux_commitment,
             });
         }
+        self.update_root_only_waterline_mem(
+            self.root_only_min_post_archive_nonce,
+            next_epoch_waterline,
+            update_tree,
+        );
         if update_tree && self.dust_swept_bits != prev_dust {
             let old_leaf = (prev_dust > 0).then(|| dust_swept_leaf_hash(prev_dust));
             let new_leaf =
                 (self.dust_swept_bits > 0).then(|| dust_swept_leaf_hash(self.dust_swept_bits));
+            self.state_tree.replace(old_leaf.as_ref(), new_leaf);
+        }
+        if update_tree && self.next_archive_seq != prev_archive_seq {
+            let old_leaf = (prev_archive_seq > 0)
+                .then(|| crate::state_leaves::archive_seq_leaf_hash(prev_archive_seq));
+            let new_leaf = (self.next_archive_seq > 0)
+                .then(|| crate::state_leaves::archive_seq_leaf_hash(self.next_archive_seq));
             self.state_tree.replace(old_leaf.as_ref(), new_leaf);
         }
         if leaves.is_empty() {
@@ -973,6 +1074,7 @@ impl LedgerState {
             total_archived_bits,
         };
         self.apply_archived_batch_root_mem(batch_root, update_tree);
+        self.increment_unreplenished_archived_bits(total_archived_bits, update_tree);
         Ok(Some((
             batch_root,
             ArchivedBatch {
@@ -981,6 +1083,149 @@ impl LedgerState {
                 evicted_key_commitments,
             },
         )))
+    }
+
+    /// Plans an atomic [`WalRecord::ArchiveRootOnly`] without mutating `&self`, returning
+    /// `(wal_record, optional_archived_batch, dust_swept_delta_bits)` (or `Ok(None)` when none of
+    /// `addresses` exist in hot `accounts`).
+    pub fn archive_root_only_plan(
+        &self,
+        addresses: &[Address],
+        current_epoch: EpochId,
+        min_resurrection_fee: Amount,
+        evict_key_bundles: bool,
+    ) -> Result<Option<RootOnlyArchivePlan>, &'static str> {
+        let distinct: BTreeSet<Address> = addresses.iter().copied().collect();
+        if distinct.len() > MAX_ARCHIVE_BATCH {
+            return Err("too many pockets for one archive batch");
+        }
+        let mut present = Vec::new();
+        let mut leaves = Vec::new();
+        let mut evicted_key_bundles = BTreeMap::new();
+        let mut evicted_key_commitments = BTreeMap::new();
+        let mut dust_swept_delta = 0u128;
+        let mut next_seq = self.next_archive_seq;
+
+        for addr in distinct {
+            let Some(StoredAccount { public_key, state }) = self.accounts.get(&addr) else {
+                continue;
+            };
+            present.push(addr);
+            if evict_key_bundles && let Some(bundle) = self.key_bundles.get(&addr) {
+                evicted_key_commitments.insert(addr, bundle.commitment());
+                evicted_key_bundles.insert(addr, bundle.clone());
+            }
+            if state.balance < min_resurrection_fee {
+                dust_swept_delta = dust_swept_delta.saturating_add(state.balance.bits());
+                continue;
+            }
+            let effective_nonce_floor = state.nonce.max(self.archived_nonce_floor(&addr));
+            let seq = next_seq;
+            next_seq = next_seq.saturating_add(1);
+            leaves.push(ArchivedAccountLeaf {
+                address: addr,
+                public_key: *public_key,
+                balance: state.balance,
+                nonce: effective_nonce_floor,
+                daily_limit: state.daily_limit,
+                archived_at_epoch: current_epoch,
+                archive_seq: seq,
+                aux_commitment: state.aux_commitment,
+            });
+        }
+        if present.is_empty() {
+            return Ok(None);
+        }
+        let (archive_root, batch_opt) = if leaves.is_empty() {
+            (Hash32::ZERO, None)
+        } else {
+            let tree = DormantArchiveTree::build(leaves);
+            let root = tree.root();
+            (
+                root,
+                Some(ArchivedBatch {
+                    tree,
+                    evicted_key_bundles,
+                    evicted_key_commitments,
+                }),
+            )
+        };
+        let record = WalRecord::ArchiveRootOnly {
+            archive_root,
+            epoch: current_epoch,
+            min_resurrection_fee,
+            evict_key_bundles,
+            addresses: present,
+        };
+        Ok(Some((record, batch_opt, dust_swept_delta)))
+    }
+
+    /// Executes `RootOnly` cold archival against `&mut self` and returns the atomic
+    /// [`WalRecord::ArchiveRootOnly`] needed to persist the mutation durably to WAL.
+    pub fn archive_accounts_root_only_records(
+        &mut self,
+        addresses: &[Address],
+        current_epoch: EpochId,
+        min_resurrection_fee: Amount,
+        evict_key_bundles: bool,
+        update_tree: bool,
+    ) -> Result<RootOnlyArchiveResult, &'static str> {
+        let Some((record, _, _)) = self.archive_root_only_plan(
+            addresses,
+            current_epoch,
+            min_resurrection_fee,
+            evict_key_bundles,
+        )?
+        else {
+            return Ok((Vec::new(), None, 0));
+        };
+        let dust_before = self.dust_swept_bits;
+        let batch = self.archive_accounts_root_only(
+            addresses,
+            current_epoch,
+            min_resurrection_fee,
+            evict_key_bundles,
+            update_tree,
+        )?;
+        let dust_delta = self.dust_swept_bits.saturating_sub(dust_before);
+        Ok((vec![record], batch, dust_delta))
+    }
+
+    /// Applies [`WalRecord::ArchiveRootOnly`] to memory deterministically, failing closed
+    /// (`false`, zero state mutation) unless the recomputed [`DormantArchiveTree`] root matches
+    /// `archive_root` (`RA2-LOW-06`).
+    pub(crate) fn apply_archive_root_only_mem(
+        &mut self,
+        archive_root: Hash32,
+        epoch: EpochId,
+        min_resurrection_fee: Amount,
+        evict_key_bundles: bool,
+        addresses: Vec<Address>,
+        update_tree: bool,
+    ) -> bool {
+        let Ok(Some((
+            WalRecord::ArchiveRootOnly {
+                archive_root: planned_root,
+                ..
+            },
+            _,
+            _,
+        ))) =
+            self.archive_root_only_plan(&addresses, epoch, min_resurrection_fee, evict_key_bundles)
+        else {
+            return false;
+        };
+        if planned_root != archive_root {
+            return false;
+        }
+        self.archive_accounts_root_only(
+            &addresses,
+            epoch,
+            min_resurrection_fee,
+            evict_key_bundles,
+            update_tree,
+        )
+        .is_ok()
     }
 
     /// Like [`Self::archive_accounts_root_only`], returning `(batch_root, dust_swept)` so callers
@@ -1025,18 +1270,15 @@ impl LedgerState {
         self.revive_from_batch_root(archive_root, leaf, proof, key_bundle, update_tree)
     }
 
-    /// Revives an account directly from a root-only [`ArchivedBatchRoot`] (no hot stub required),
-    /// enforcing the per-account `leaf.nonce` floor (`[C-02]`), decrementing
-    /// `unreplenished_archived_bits` (`[H-04]`), and recording `revival_nullifier` in
-    /// `spent_nullifiers` so the leaf can only be revived once.
-    pub fn revive_from_batch_root(
-        &mut self,
+    /// Validates a `RootOnly` cold-archive revival without mutating `&self`, returning the atomic
+    /// [`WalRecord::ReviveRootOnly`] record on success (for Wave A2 `xcr-state-transition`).
+    pub fn revive_archived_account_root_only_record(
+        &self,
         archive_root: Hash32,
         leaf: &ArchivedAccountLeaf,
         proof: &ArchiveInclusionProof,
         key_bundle: Option<&HybridKeyBundle>,
-        update_tree: bool,
-    ) -> Result<(), RevivalError> {
+    ) -> Result<WalRecord, RevivalError> {
         let record = self.key_records.get(&leaf.address);
         let revived_key = record.map_or(leaf.public_key, |r| r.active_pubkey);
         if let Some(b) = key_bundle
@@ -1052,7 +1294,7 @@ impl LedgerState {
         if self.spent_nullifiers.contains(&nullifier) {
             return Err(RevivalError::AlreadyRevived(nullifier));
         }
-        let Some(mut batch) = self.archived_batch_roots.get(&archive_root).copied() else {
+        let Some(batch) = self.archived_batch_roots.get(&archive_root).copied() else {
             return Err(RevivalError::UnknownArchiveRoot(archive_root));
         };
         if leaf.archived_at_epoch != batch.epoch {
@@ -1069,17 +1311,113 @@ impl LedgerState {
         if batch.leaf_count == 0 || batch.total_archived_bits < leaf.balance.bits() {
             return Err(RevivalError::NotArchived(leaf.address));
         }
+        if let Some(hot) = self.accounts.get(&leaf.address)
+            && hot.state.balance.checked_add(leaf.balance).is_none()
+        {
+            return Err(RevivalError::BalanceOverflow(leaf.address));
+        }
+        Ok(WalRecord::ReviveRootOnly {
+            archive_root,
+            leaf: *leaf,
+        })
+    }
+
+    /// Validates a `RootOnly` cold-archive revival and returns the complete atomic WAL record
+    /// batch (`WalRecord::ReviveRootOnly` plus optional `WalRecord::PublishKeyBundle`).
+    pub fn revive_archived_account_root_only_records(
+        &self,
+        archive_root: Hash32,
+        leaf: &ArchivedAccountLeaf,
+        proof: &ArchiveInclusionProof,
+        key_bundle: Option<HybridKeyBundle>,
+    ) -> Result<Vec<WalRecord>, RevivalError> {
+        let revive = self.revive_archived_account_root_only_record(
+            archive_root,
+            leaf,
+            proof,
+            key_bundle.as_ref(),
+        )?;
+        let mut out = Vec::with_capacity(2);
+        out.push(revive);
+        if let Some(bundle) = key_bundle {
+            let revived_key = self
+                .accounts
+                .get(&leaf.address)
+                .map(|sp| sp.public_key)
+                .unwrap_or_else(|| {
+                    self.key_records
+                        .get(&leaf.address)
+                        .map_or(leaf.public_key, |r| r.active_pubkey)
+                });
+            if !self.key_bundles.contains_key(&leaf.address)
+                && crate::ledger_queries::key_bundle_matches(&revived_key, &bundle)
+            {
+                out.push(WalRecord::PublishKeyBundle {
+                    address: leaf.address,
+                    bundle,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Validates (including optional suite-agile owner authorization when `chain` and
+    /// `signature_bytes` are supplied), applies a `RootOnly` cold-archive revival atomically, and
+    /// returns the canonical [`WalRecord::ReviveRootOnly`] record.
+    #[allow(clippy::too_many_arguments)]
+    pub fn revive_archived_account_root_only(
+        &mut self,
+        chain: Option<&ChainDomain>,
+        archive_root: Hash32,
+        leaf: &ArchivedAccountLeaf,
+        proof: &ArchiveInclusionProof,
+        signature_bytes: Option<&[u8]>,
+        key_bundle: Option<&HybridKeyBundle>,
+        update_tree: bool,
+    ) -> Result<WalRecord, RevivalError> {
+        if let Some(domain) = chain {
+            let sig = signature_bytes.ok_or(RevivalError::InvalidRevivalSignature)?;
+            let record = self.key_records.get(&leaf.address);
+            let active_pubkey = record.map_or(leaf.public_key, |r| r.active_pubkey);
+            verify_revival_authorization(domain, &archive_root, leaf, &active_pubkey, sig)?;
+        }
+        let wal_rec =
+            self.revive_archived_account_root_only_record(archive_root, leaf, proof, key_bundle)?;
+        self.apply_revive_root_only_mem(archive_root, *leaf, update_tree);
+        if let Some(b) = key_bundle {
+            self.cache_key_bundle(leaf.address, b.clone());
+        }
+        Ok(wal_rec)
+    }
+
+    /// Applies a validated [`WalRecord::ReviveRootOnly`] mutation to memory deterministically.
+    pub(crate) fn apply_revive_root_only_mem(
+        &mut self,
+        archive_root: Hash32,
+        leaf: ArchivedAccountLeaf,
+        update_tree: bool,
+    ) {
+        let nullifier = leaf.revival_nullifier(&archive_root);
+        if self.spent_nullifiers.contains(&nullifier) {
+            return;
+        }
+        let Some(mut batch) = self.archived_batch_roots.get(&archive_root).copied() else {
+            return;
+        };
+        if batch.leaf_count == 0 || batch.total_archived_bits < leaf.balance.bits() {
+            return;
+        }
+        let record = self.key_records.get(&leaf.address);
+        let revived_key = record.map_or(leaf.public_key, |r| r.active_pubkey);
         let active_epoch = self.seal_clock.map_or(self.latest_epoch, |c| c.epoch);
         // `[C-02]`: strictly per-account nonce floor from the authenticated leaf and this
         // address's own prior archival/revival records (never a poisoned global waterline).
         let min_nonce = leaf.nonce.max(self.archived_nonce_floor(&leaf.address));
         let (public_key, state) = match self.accounts.get(&leaf.address) {
             Some(sp) => {
-                let balance = sp
-                    .state
-                    .balance
-                    .checked_add(leaf.balance)
-                    .ok_or(RevivalError::BalanceOverflow(leaf.address))?;
+                let Some(balance) = sp.state.balance.checked_add(leaf.balance) else {
+                    return;
+                };
                 (
                     sp.public_key,
                     AccountState {
@@ -1116,16 +1454,39 @@ impl LedgerState {
             StoredAccount { public_key, state },
             update_tree,
         );
-        self.revived_account_nonces
-            .insert(leaf.address, (active_epoch, restored_nonce));
-        if let Some(b) = key_bundle {
-            self.cache_key_bundle(leaf.address, b.clone());
-        }
+        self.set_revived_account_nonce_mem(
+            leaf.address,
+            Some((active_epoch, restored_nonce)),
+            update_tree,
+        );
         batch.leaf_count -= 1;
         batch.total_archived_bits -= leaf.balance.bits();
         self.apply_archived_batch_root_mem(batch, update_tree);
         self.decrement_unreplenished_archived_bits(leaf.balance.bits(), update_tree);
         self.insert_nullifier_mem(nullifier, update_tree);
+    }
+
+    /// Revives an account directly from a root-only [`ArchivedBatchRoot`] (no hot stub required),
+    /// enforcing the per-account `leaf.nonce` floor (`[C-02]`), decrementing
+    /// `unreplenished_archived_bits` (`[H-04]`), and recording `revival_nullifier` in
+    /// `spent_nullifiers` so the leaf can only be revived once.
+    pub fn revive_from_batch_root(
+        &mut self,
+        archive_root: Hash32,
+        leaf: &ArchivedAccountLeaf,
+        proof: &ArchiveInclusionProof,
+        key_bundle: Option<&HybridKeyBundle>,
+        update_tree: bool,
+    ) -> Result<(), RevivalError> {
+        let _ = self.revive_archived_account_root_only(
+            None,
+            archive_root,
+            leaf,
+            proof,
+            None,
+            key_bundle,
+            update_tree,
+        )?;
         Ok(())
     }
 
@@ -1143,7 +1504,7 @@ impl LedgerState {
                     let Some(old) = self.remove_account_mem(&addr, update_tree) else {
                         continue;
                     };
-                    self.revived_account_nonces.remove(&addr);
+                    self.set_revived_account_nonce_mem(addr, None, update_tree);
                     self.prune_account_lane_nonces(&addr, update_tree);
                     if evict_key_bundles {
                         self.remove_cached_key_bundle(&addr);
@@ -1158,8 +1519,17 @@ impl LedgerState {
                     archived += 1;
                 }
                 if archived > 0 {
+                    let prev_seq = self.next_archive_seq;
                     self.next_archive_seq =
                         self.next_archive_seq.saturating_add(u64::from(archived));
+                    if update_tree && self.next_archive_seq != prev_seq {
+                        let old_leaf = (prev_seq > 0)
+                            .then(|| crate::state_leaves::archive_seq_leaf_hash(prev_seq));
+                        let new_leaf = (self.next_archive_seq > 0).then(|| {
+                            crate::state_leaves::archive_seq_leaf_hash(self.next_archive_seq)
+                        });
+                        self.state_tree.replace(old_leaf.as_ref(), new_leaf);
+                    }
                     let had = self.archive_roots.get(&archive_root).copied().unwrap_or(0);
                     self.set_archive_root_mem(
                         archive_root,
@@ -1264,10 +1634,6 @@ impl LedgerState {
                 pq_pool_frozen_era_roots,
                 pq_pool_era_retired_at,
             } => {
-                let prev_waterline = (
-                    self.root_only_min_post_archive_nonce,
-                    self.root_only_archive_epoch_waterline,
-                );
                 let next_nonce = self
                     .root_only_min_post_archive_nonce
                     .max(root_only_min_post_archive_nonce);
@@ -1276,15 +1642,7 @@ impl LedgerState {
                         .0
                         .max(root_only_archive_epoch_waterline.0),
                 );
-                self.root_only_min_post_archive_nonce = next_nonce;
-                self.root_only_archive_epoch_waterline = next_epoch;
-                if update_tree && (next_nonce, next_epoch) != prev_waterline {
-                    let old_leaf = (prev_waterline.0 > 0)
-                        .then(|| root_only_waterline_leaf_hash(prev_waterline.0, prev_waterline.1));
-                    let new_leaf = (next_nonce > 0)
-                        .then(|| root_only_waterline_leaf_hash(next_nonce, next_epoch));
-                    self.state_tree.replace(old_leaf.as_ref(), new_leaf);
-                }
+                self.update_root_only_waterline_mem(next_nonce, next_epoch, update_tree);
 
                 let prev_dust = self.dust_swept_bits;
                 let next_dust = self.dust_swept_bits.max(dust_swept_bits);
@@ -1295,7 +1653,16 @@ impl LedgerState {
                     self.state_tree.replace(old_leaf.as_ref(), new_leaf);
                 }
 
-                self.next_archive_seq = self.next_archive_seq.max(next_archive_seq);
+                let prev_seq = self.next_archive_seq;
+                let next_seq = self.next_archive_seq.max(next_archive_seq);
+                self.next_archive_seq = next_seq;
+                if update_tree && next_seq != prev_seq {
+                    let old_leaf = (prev_seq > 0)
+                        .then(|| crate::state_leaves::archive_seq_leaf_hash(prev_seq));
+                    let new_leaf = (next_seq > 0)
+                        .then(|| crate::state_leaves::archive_seq_leaf_hash(next_seq));
+                    self.state_tree.replace(old_leaf.as_ref(), new_leaf);
+                }
 
                 for rec in retired_era_archives {
                     let new_leaf = update_tree.then(|| rec.leaf_hash());
@@ -1332,7 +1699,16 @@ impl LedgerState {
                         self.state_tree
                             .replace(old_nf_leaf.as_ref(), Some(new_nf_leaf));
                     }
-                    self.pq_pool_era_retired_at.remove(&rec.era);
+                    if let Some(prev_retired_at) = self.pq_pool_era_retired_at.remove(&rec.era)
+                        && update_tree
+                    {
+                        self.state_tree.remove(
+                            &crate::state_leaves::pq_pool_era_retired_at_leaf_hash(
+                                rec.era,
+                                prev_retired_at,
+                            ),
+                        );
+                    }
                 }
 
                 for root in pq_pool_frozen_era_roots {
@@ -1341,7 +1717,16 @@ impl LedgerState {
 
                 for (era, retired_at) in pq_pool_era_retired_at {
                     if !self.retired_era_archives.contains_key(&era) {
-                        self.pq_pool_era_retired_at.insert(era, retired_at);
+                        let old = self.pq_pool_era_retired_at.insert(era, retired_at);
+                        if update_tree && old != Some(retired_at) {
+                            let old_leaf = old.map(|ep| {
+                                crate::state_leaves::pq_pool_era_retired_at_leaf_hash(era, ep)
+                            });
+                            let new_leaf = crate::state_leaves::pq_pool_era_retired_at_leaf_hash(
+                                era, retired_at,
+                            );
+                            self.state_tree.replace(old_leaf.as_ref(), Some(new_leaf));
+                        }
                     }
                 }
             }
@@ -1368,10 +1753,33 @@ impl LedgerState {
         if self.dust_swept_bits > 0 {
             tree.insert(dust_swept_leaf_hash(self.dust_swept_bits));
         }
-        if self.root_only_min_post_archive_nonce > 0 {
+        if self.dust_swept_dripped_bits > 0 {
+            tree.insert(crate::state_leaves::dust_swept_dripped_leaf_hash(
+                self.dust_swept_dripped_bits,
+            ));
+        }
+        if self.next_archive_seq > 0 {
+            tree.insert(crate::state_leaves::archive_seq_leaf_hash(
+                self.next_archive_seq,
+            ));
+        }
+        if self.root_only_min_post_archive_nonce > 0 || self.root_only_archive_epoch_waterline.0 > 0
+        {
             tree.insert(root_only_waterline_leaf_hash(
                 self.root_only_min_post_archive_nonce,
                 self.root_only_archive_epoch_waterline,
+            ));
+        }
+        for (addr, &(revival_epoch, nonce_floor)) in &self.revived_account_nonces {
+            tree.insert(crate::state_leaves::revived_account_nonce_leaf_hash(
+                addr,
+                revival_epoch,
+                nonce_floor,
+            ));
+        }
+        for (&era, &retired_at) in &self.pq_pool_era_retired_at {
+            tree.insert(crate::state_leaves::pq_pool_era_retired_at_leaf_hash(
+                era, retired_at,
             ));
         }
         for rec in self.retired_era_archives.values() {
@@ -1382,7 +1790,8 @@ impl LedgerState {
 
     /// Counts candidate dormant accounts across all three activity buckets (`empty`, `dust`,
     /// `funded`) in `O(k)` time using [`Self::dormancy_index`] without scanning active accounts
-    /// (`[S2-CRIT-1]`).
+    /// (`[S2-CRIT-1]`), accurately handling custom `dust_threshold_bits` values above or below
+    /// [`DUST_ACCOUNT_THRESHOLD_BITS`].
     pub fn dormant_archivable_count(
         &self,
         epoch: u64,
@@ -1403,36 +1812,107 @@ impl LedgerState {
         } else {
             0
         };
+        let funded_ready = dormancy_epochs > 0 && epoch >= dormancy_epochs;
+        let dust_ready = effective_dust_epochs > 0 && epoch >= effective_dust_epochs;
+        let empty_ready = empty_account_epochs > 0 && epoch >= empty_account_epochs;
+        if !funded_ready && !dust_ready && !empty_ready {
+            return 0;
+        }
         let min_addr = Address::from_bytes([0x00; 32]);
         let max_addr = Address::from_bytes([0xFF; 32]);
         let mut count = 0usize;
 
-        if empty_account_epochs > 0 && epoch >= empty_account_epochs {
-            let cutoff = epoch - empty_account_epochs;
+        let empty_cutoff = if empty_account_epochs > 0 {
+            empty_ready.then(|| epoch - empty_account_epochs)
+        } else {
+            funded_ready.then(|| epoch - dormancy_epochs)
+        };
+        if let Some(cutoff) = empty_cutoff {
             count += self
                 .dormancy_index
                 .range((0u8, 0u64, min_addr)..=(0u8, cutoff, max_addr))
                 .count();
         }
-        if effective_dust_epochs > 0 && epoch >= effective_dust_epochs {
-            let cutoff = epoch - effective_dust_epochs;
-            count += self
-                .dormancy_index
-                .range((1u8, 0u64, min_addr)..=(1u8, cutoff, max_addr))
-                .count();
-        }
-        if dormancy_epochs > 0 && epoch >= dormancy_epochs {
-            let cutoff = epoch - dormancy_epochs;
-            for tier in 0u8..=2u8 {
-                if (tier == 0 && empty_account_epochs > 0)
-                    || (tier == 1 && effective_dust_epochs > 0)
-                {
-                    continue;
-                }
+
+        let dust_cutoff = dust_ready.then(|| epoch - effective_dust_epochs);
+        let funded_cutoff = funded_ready.then(|| epoch - dormancy_epochs);
+        let max_opt = |a: Option<u64>, b: Option<u64>| match (a, b) {
+            (Some(x), Some(y)) => Some(x.max(y)),
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (None, None) => None,
+        };
+
+        if dust_threshold_bits == DUST_ACCOUNT_THRESHOLD_BITS {
+            let t1_cutoff = if effective_dust_epochs > 0 {
+                dust_cutoff
+            } else {
+                funded_cutoff
+            };
+            if let Some(cutoff) = t1_cutoff {
                 count += self
                     .dormancy_index
-                    .range((tier, 0u64, min_addr)..=(tier, cutoff, max_addr))
+                    .range((1u8, 0u64, min_addr)..=(1u8, cutoff, max_addr))
                     .count();
+            }
+            if let Some(cutoff) = funded_cutoff {
+                count += self
+                    .dormancy_index
+                    .range((2u8, 0u64, min_addr)..=(2u8, cutoff, max_addr))
+                    .count();
+            }
+        } else {
+            // Custom `dust_threshold_bits` can reclassify Tier 1 accounts as funded (when smaller
+            // than `DUST_ACCOUNT_THRESHOLD_BITS`) or Tier 2 accounts as dust (when larger), so
+            // widen the scanned tier cutoff and verify each candidate's exact balance & age.
+            let t1_cutoff = max_opt(dust_cutoff, funded_cutoff);
+            if let Some(cutoff) = t1_cutoff {
+                for &(_, _, addr) in self
+                    .dormancy_index
+                    .range((1u8, 0u64, min_addr)..=(1u8, cutoff, max_addr))
+                {
+                    if let Some(sp) = self.accounts.get(&addr) {
+                        let age = epoch.saturating_sub(sp.state.last_touched_epoch.0);
+                        let bal_bits = sp.state.balance.bits();
+                        let eligible = if bal_bits > 0
+                            && bal_bits < dust_threshold_bits
+                            && effective_dust_epochs > 0
+                        {
+                            dust_ready && age >= effective_dust_epochs
+                        } else {
+                            funded_ready && age >= dormancy_epochs
+                        };
+                        if eligible {
+                            count += 1;
+                        }
+                    }
+                }
+            }
+            let t2_cutoff = if dust_threshold_bits > DUST_ACCOUNT_THRESHOLD_BITS {
+                max_opt(dust_cutoff, funded_cutoff)
+            } else {
+                funded_cutoff
+            };
+            if let Some(cutoff) = t2_cutoff {
+                for &(_, _, addr) in self
+                    .dormancy_index
+                    .range((2u8, 0u64, min_addr)..=(2u8, cutoff, max_addr))
+                {
+                    if let Some(sp) = self.accounts.get(&addr) {
+                        let age = epoch.saturating_sub(sp.state.last_touched_epoch.0);
+                        let bal_bits = sp.state.balance.bits();
+                        let eligible = if bal_bits > 0
+                            && bal_bits < dust_threshold_bits
+                            && effective_dust_epochs > 0
+                        {
+                            dust_ready && age >= effective_dust_epochs
+                        } else {
+                            funded_ready && age >= dormancy_epochs
+                        };
+                        if eligible {
+                            count += 1;
+                        }
+                    }
+                }
             }
         }
         count
@@ -1442,7 +1922,8 @@ impl LedgerState {
     /// buckets in [`Self::dormancy_index`] — NEVER scanning active accounts (`[S2-CRIT-1]`).
     ///
     /// Processes oldest-dormant empty (`tier 0`), then dust (`tier 1`), then funded (`tier 2`)
-    /// accounts, filtering out excluded/protected accounts.
+    /// accounts, filtering out excluded/protected accounts and accurately handling custom
+    /// `dust_threshold_bits` values above or below [`DUST_ACCOUNT_THRESHOLD_BITS`].
     #[allow(clippy::too_many_arguments)]
     pub fn select_dormant_archivable_bucketed(
         &self,
@@ -1473,25 +1954,42 @@ impl LedgerState {
             return Vec::new();
         }
 
-        // Determine per-tier expiry cutoffs matching `dormant_archivable_accounts_with_dust_tier`.
+        let dust_cutoff = dust_ready.then(|| epoch - effective_dust_epochs);
+        let funded_cutoff = funded_ready.then(|| epoch - dormancy_epochs);
+        let max_opt = |a: Option<u64>, b: Option<u64>| match (a, b) {
+            (Some(x), Some(y)) => Some(x.max(y)),
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (None, None) => None,
+        };
+
+        // Determine per-tier expiry cutoffs matching `dormant_archivable_accounts_with_dust_tier`,
+        // widening Tier 1 / Tier 2 when a custom `dust_threshold_bits` differs from the index tier
+        // boundary (`DUST_ACCOUNT_THRESHOLD_BITS`).
         let tier_cutoffs: [(u8, Option<u64>); 3] = [
             (
                 0,
                 if empty_account_epochs > 0 {
                     empty_ready.then(|| epoch - empty_account_epochs)
                 } else {
-                    funded_ready.then(|| epoch - dormancy_epochs)
+                    funded_cutoff
                 },
             ),
             (
                 1,
                 if effective_dust_epochs > 0 {
-                    dust_ready.then(|| epoch - effective_dust_epochs)
+                    max_opt(dust_cutoff, funded_cutoff)
                 } else {
-                    funded_ready.then(|| epoch - dormancy_epochs)
+                    funded_cutoff
                 },
             ),
-            (2, funded_ready.then(|| epoch - dormancy_epochs)),
+            (
+                2,
+                if dust_threshold_bits > DUST_ACCOUNT_THRESHOLD_BITS {
+                    max_opt(dust_cutoff, funded_cutoff)
+                } else {
+                    funded_cutoff
+                },
+            ),
         ];
 
         let min_addr = Address::from_bytes([0x00; 32]);
@@ -1861,6 +2359,47 @@ impl LedgerState {
                 protected.insert(provider);
             }
         }
+        for sv in self.script_vaults.values() {
+            if !sv.spent {
+                protected.insert(sv.depositor);
+            }
+        }
+        for d in self.deeds.values() {
+            protected.insert(d.owner);
+        }
+        for o in self.swap_offers.values() {
+            protected.insert(o.maker_address);
+        }
+        for e in self.extensions.values() {
+            protected.insert(e.owner);
+        }
+        for t in self.tokens.values() {
+            protected.insert(t.issuer);
+        }
+        for (&owner, gk) in &self.guardian_keys {
+            protected.insert(owner);
+            protected.insert(gk.owner);
+        }
+        for (&owner, cop) in &self.cancel_copilots {
+            if !cop.is_empty() {
+                protected.insert(owner);
+                protected.insert(cop.owner);
+            }
+        }
+        for (&owner, df) in &self.deposit_filters {
+            protected.insert(owner);
+            protected.insert(df.owner);
+        }
+        for (&obj_id, &owner) in &self.state_bond_lock_owners {
+            if self.state_bond_locks.get(&obj_id).copied().unwrap_or(0) > 0 {
+                protected.insert(owner);
+            }
+        }
+        for (&(owner, _), policy) in &self.agent_quota_policies {
+            if !policy.revoked_by_owner {
+                protected.insert(owner);
+            }
+        }
         protected
     }
 
@@ -1945,6 +2484,19 @@ impl LedgerState {
         for batch in self.archived_batch_roots.values() {
             if batch.leaf_count > 0 {
                 out.push(WalRecord::RecordArchivedBatchRoot { batch: *batch });
+            }
+        }
+
+        if !self.revived_account_nonces.is_empty() {
+            let entries: Vec<(Address, EpochId, u64)> = self
+                .revived_account_nonces
+                .iter()
+                .map(|(&addr, &(ep, floor))| (addr, ep, floor))
+                .collect();
+            for chunk in entries.chunks(crate::wal_record::MAX_REVIVED_NONCES_PER_RECORD) {
+                out.push(WalRecord::SetRevivedAccountNonces {
+                    entries: chunk.to_vec(),
+                });
             }
         }
 
@@ -3106,7 +3658,8 @@ mod tests {
 
         let mut recs = Vec::new();
         src.push_archive_snapshot(&mut recs);
-        assert!(recs.len() >= 3);
+        src.push_fee_year_snapshot(&mut recs);
+        assert!(recs.len() >= 4);
 
         let mut dst = LedgerState::new();
         for rec in recs {
@@ -3119,6 +3672,11 @@ mod tests {
         assert_eq!(dst.archive_roots, src.archive_roots);
         assert_eq!(dst.archived_stubs, src.archived_stubs);
         assert_eq!(dst.archived_batch_roots, src.archived_batch_roots);
+        assert_eq!(
+            dst.unreplenished_archived_bits,
+            src.unreplenished_archived_bits
+        );
+        assert_eq!(dst.unreplenished_archived_bits, 50_000);
         assert_eq!(
             dst.root_only_min_post_archive_nonce,
             src.root_only_min_post_archive_nonce

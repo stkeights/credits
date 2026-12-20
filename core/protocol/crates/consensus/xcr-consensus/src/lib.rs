@@ -76,13 +76,14 @@ pub use btc_genesis::{
     expand_bitcoin_compact_target, min_genesis_seal_time_unix, mine_bitcoin_header_for_test,
     mine_bitcoin_header_with_merkle_for_test, verify_bitcoin_header_pow,
     verify_btc_merkle_inclusion, verify_btc_tx_inclusion, verify_mainnet_genesis_chain,
+    verify_mainnet_genesis_chain_with_crossing,
 };
 pub use seal_bft::{
     HandoverCertificate, HandoverSignature, HandoverVote, MAX_PROPOSAL_ROUNDS_AHEAD,
-    MAX_SEAL_SIGNATURE_BYTES, SealAction, SealCertificate, SealEngine, SealEquivocation,
-    SealPrecommit, SealProposal, SealSafetyState, SealStep, SealTimeouts, SealVote, SealVoteKind,
-    VOTE_TAG_V3, seal_handover_message, seal_proposal_message, seal_vote_message,
-    seal_vote_signing_bytes,
+    MAX_SEAL_SIGNATURE_BYTES, PolkaCertificate, SealAction, SealCertificate, SealEngine,
+    SealEquivocation, SealPolkaVote, SealPrecommit, SealProposal, SealSafetyState, SealStep,
+    SealTimeouts, SealVote, SealVoteKind, VOTE_TAG_V3, seal_handover_message,
+    seal_proposal_message, seal_vote_message, seal_vote_signing_bytes,
 };
 
 pub use bft_median_clock::{
@@ -103,11 +104,11 @@ pub use genesis_beacon::{
 pub use governance::{
     DEFAULT_ACTIVATION_GRACE_EPOCHS, DEFAULT_SIGNALING_WINDOW_EPOCHS, DEFAULT_ZOMBIE_VERSION_LAG,
     FREE_TRANSFER_CAP_BPS_MAX, FREE_TRANSFER_CAP_BPS_MIN, ORACLE_DEVIATION_BPS_MAX,
-    ORACLE_DEVIATION_BPS_MIN, ProposalState, RISK_STEWARD_MAX_DELTA_BPS,
-    STORAGE_DEPOSIT_PER_BYTE_MAX, STORAGE_DEPOSIT_PER_BYTE_MIN, SUPERMAJORITY_COMPUTE_BPS,
-    TARGET_WEIGHT_PER_EPOCH_MAX, TARGET_WEIGHT_PER_EPOCH_MIN, TunableParams,
-    UpgradeGovernanceEngine, UpgradeProposal, VDF_ITERATIONS_MAX, VDF_ITERATIONS_MIN,
-    compute_bps_u128, effective_governance_weight,
+    ORACLE_DEVIATION_BPS_MIN, ProposalState, RISK_STEWARD_COOLDOWN_EPOCHS,
+    RISK_STEWARD_MAX_DELTA_BPS, STORAGE_DEPOSIT_PER_BYTE_MAX, STORAGE_DEPOSIT_PER_BYTE_MIN,
+    SUPERMAJORITY_COMPUTE_BPS, TARGET_WEIGHT_PER_EPOCH_MAX, TARGET_WEIGHT_PER_EPOCH_MIN,
+    TunableParams, UpgradeGovernanceEngine, UpgradeProposal, VDF_ITERATIONS_MAX,
+    VDF_ITERATIONS_MIN, compute_bps_u128, effective_governance_weight,
 };
 pub use holder_consent::{
     AggregatedHolderTally, CensorshipEvidenceBundle, HOLDER_REFUSAL_BPS, HOLDER_SIGNAL_OP_DOMAIN,
@@ -121,9 +122,9 @@ pub use rules::{
     DEFAULT_FAST_PATH_LANE_CAPACITY, DEFAULT_SEAL_LANE_CAPACITY, DEFAULT_SHIELDED_LANE_CAPACITY,
     HEIR_CLAIM_WINDOW_EPOCHS, HandleExpiryRules, KeyRotationRules, LAUNCH_EQUAL_SEAT_EPOCHS,
     LegacyWindowRules, MAINNET_GENESIS_CPU_ZERO_BITS, MAX_BOOTSTRAP_SUNSET_EPOCHS,
-    PRACTICE_RULES_V2_EPOCH, ProtocolRules, RuleEntry, RuleSchedule, SHIELDED_DEPOSITS_CLOSED,
-    SIGNAL_VERSION_MAX, SIGNAL_VERSION_SHIFT, SignalTallyRow, SignalledDeploymentStatus,
-    StateHygieneRules, is_core_module, signalled_protocol_version,
+    PRACTICE_RULES_V2_EPOCH, PausableModule, ProtocolRules, RuleEntry, RuleSchedule,
+    SHIELDED_DEPOSITS_CLOSED, SIGNAL_VERSION_MAX, SIGNAL_VERSION_SHIFT, SignalTallyRow,
+    SignalledDeploymentStatus, StateHygieneRules, is_core_module, signalled_protocol_version,
 };
 pub use seed_delay_freeze::{
     PIN_DELAYED_OUTPUT, PIN_PRE_DELAY, SEED_PRE_VDF_DOMAIN, SEED_VDF_STEP_DOMAIN,
@@ -131,16 +132,21 @@ pub use seed_delay_freeze::{
 };
 pub use sequential_seed_delay::{
     DEFAULT_SEED_VDF_ITERATIONS, MAINNET_SEED_VDF_CHECKPOINTS, MAINNET_SEED_VDF_ITERATIONS,
-    SEED_VDF_CHECKPOINT_STRIDE, VdfSeedProof, combine_vrf_reveals, prove_ungrindable_epoch_seed,
-    verify_ungrindable_epoch_seed, verify_ungrindable_epoch_seed_exact,
+    MAX_SEED_VDF_ITERATIONS, SEED_VDF_CHECKPOINT_STRIDE, VdfSeedProof, combine_vrf_reveals,
+    committed_seed_after_delay, committed_seed_after_delay_for_network,
+    committed_seed_after_mainnet_delay, prove_ungrindable_epoch_seed,
+    seed_vdf_iterations_for_network, verify_ungrindable_epoch_seed,
+    verify_ungrindable_epoch_seed_exact,
 };
 pub use sharding::{
     AblaController, CrossShardReceipt, DEFAULT_SHARD_SPLIT_SUSTAINED_EPOCHS, DisputeFraudWitness,
-    MAX_SHARD_COUNT, MIN_SAFE_VALIDATORS_PER_SHARD, SHARD_AUTO_SPLIT_UTILIZATION_BPS,
-    ScaledLaneCapacities, ShardBalanceVector, ShardConfig, ShardSettlementRoot,
-    ShardSplitController, ShardedFastPathCluster, WaveExecutionSummary,
-    assign_validators_to_shards, auto_split_shard_count, compute_shard_merkle_root, partition_safe,
-    scaled_lane_capacities, scaled_lane_capacities_for_rules, utilization_exceeds_split_threshold,
+    MAX_SHARD_COUNT, MIN_SAFE_VALIDATORS_PER_SHARD, SHARD_AUTO_MERGE_UTILIZATION_BPS,
+    SHARD_AUTO_SPLIT_UTILIZATION_BPS, ScaledLaneCapacities, ShardBalanceVector, ShardConfig,
+    ShardSettlementRoot, ShardSplitController, ShardedFastPathCluster, WaveExecutionSummary,
+    assign_validators_to_shards, auto_merge_shard_count, auto_split_shard_count,
+    auto_split_shard_count_with_min_validators, compute_shard_merkle_root, partition_safe,
+    scaled_lane_capacities, scaled_lane_capacities_for_rules, utilization_below_merge_threshold,
+    utilization_exceeds_split_threshold,
 };
 pub use upgrade_weight_freeze::{
     AUTHORS_TO_HALF, MAINNET_MAX_ZK_WORK_SHARE_BPS, MAX_AUTHOR_SHARE_BPS,

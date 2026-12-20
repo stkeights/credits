@@ -200,12 +200,22 @@ impl Http402Challenge {
     }
 
     /// Formats the machine-readable `402 Payment Required` JSON body alongside an `xcr:` URI.
+    ///
+    /// Preserves exact `Amount` precision (`08 MED-10`): uses `chips={}` only when `amount` is an
+    /// exact non-zero multiple of `BITS_PER_CHIP`, and emits exact `bits={}` for sub-chip or
+    /// fractional-chip amounts so micropayments never truncate to `chips=0`.
     pub fn to_json_body(&self) -> String {
+        let amount_param = if self.amount.bits() >= BITS_PER_CHIP
+            && self.amount.bits().is_multiple_of(BITS_PER_CHIP)
+        {
+            format!("chips={}", self.amount.bits() / BITS_PER_CHIP)
+        } else {
+            format!("bits={}", self.amount.bits())
+        };
         let uri = format!(
-            "xcr:{}?chips={}&invoice={}",
+            "xcr:{}?{amount_param}&invoice={}",
             self.recipient,
-            self.amount.bits() / BITS_PER_CHIP,
-            self.challenge_id
+            url_encode(&self.challenge_id)
         );
         format!(
             r#"{{"status":402,"scheme":"{HTTP402_SCHEME}","challenge_id":"{}","resource":"{}","recipient":"{}","amount":"{}","amount_bits":{},"network":"{}","expires_unix":{},"mac":"{}","payment_uri":"{}"}}"#,
@@ -546,15 +556,17 @@ pub fn sign_checkout_intent(
     ))
 }
 
-fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
-    for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=')
-            && k == key
-        {
-            return Some(v);
+/// Parses a query string into unique `key -> value` pairs, rejecting duplicate keys (HTTP
+/// Parameter Pollution / HPP smuggling, `08 MED-13`) and pairs missing `'='`.
+fn parse_unique_query_params(query: &str) -> Option<BTreeMap<&str, &str>> {
+    let mut map = BTreeMap::new();
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        let (k, v) = pair.split_once('=')?;
+        if k.is_empty() || map.insert(k, v).is_some() {
+            return None;
         }
     }
-    None
+    Some(map)
 }
 
 /// A merchant-signed checkout intent (`invoice`, `amount_bits`, `expires`, `sig`).
@@ -577,14 +589,40 @@ impl CheckoutIntent {
         }
     }
 
-    /// Parses a checkout intent from an HTTP query string (`sig` required).
+    /// Parses a checkout intent from an HTTP query string (`sig` required), rejecting duplicate
+    /// query parameter keys (`08 MED-13`) and non-numeric `amount_bits` / `expires` values.
     pub fn from_query(query: &str) -> Option<Self> {
-        let get = |k: &str| query_param(query, k).map(url_decode);
-        let sig = get("sig")?;
+        let params = parse_unique_query_params(query)?;
+        let sig = url_decode(params.get("sig")?);
+        let invoice = params
+            .get("invoice")
+            .copied()
+            .map(url_decode)
+            .unwrap_or_default();
+        let amount_bits = match params.get("amount_bits") {
+            None => 0,
+            Some(raw) => {
+                let dec = url_decode(raw);
+                if dec.is_empty() || !dec.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                dec.parse::<u128>().ok()?
+            }
+        };
+        let expires_unix = match params.get("expires") {
+            None => 0,
+            Some(raw) => {
+                let dec = url_decode(raw);
+                if dec.is_empty() || !dec.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                dec.parse::<u64>().ok()?
+            }
+        };
         Some(Self {
-            invoice: get("invoice").unwrap_or_default(),
-            amount_bits: get("amount_bits").and_then(|v| v.parse().ok()).unwrap_or(0),
-            expires_unix: get("expires").and_then(|v| v.parse().ok()).unwrap_or(0),
+            invoice,
+            amount_bits,
+            expires_unix,
             sig,
         })
     }
@@ -605,6 +643,11 @@ impl CheckoutIntent {
         if secret.is_empty() {
             return Err(
                 "this shop has no checkout secret (--webhook-secret-file or XCR_WEBHOOK_SECRET), so it cannot take checkout intents",
+            );
+        }
+        if secret == RETIRED_DEFAULT_WEBHOOK_SECRET {
+            return Err(
+                "the retired default webhook secret is public and cannot verify checkout intents",
             );
         }
         if self.invoice.len() < 4
@@ -935,6 +978,73 @@ mod tests {
         assert_eq!(
             decode_relay_envelope("xcrrelay1_Q3Jl ZGl0cw"),
             Err(RelayEnvelopeError::InvalidBase64)
+        );
+    }
+
+    #[test]
+    fn http402_sub_chip_amount_preserves_exact_bits_and_checkout_rejects_hpp_and_default_secret() {
+        // 08 MED-10 regression: sub-chip micropayment (`500_000 bits < 1 chip`) and non-chip
+        // multiple (`1 chip + 7 bits`) MUST preserve exact `bits=` rather than truncating to `chips=0`.
+        let sub_chip_amount = Amount::from_bits(500_000);
+        let ch = Http402Challenge {
+            challenge_id: "X402-0123456789abcdef0123456789abcdef".to_owned(),
+            resource: "/api/micro".to_owned(),
+            recipient: "@api.xcr".to_owned(),
+            amount: sub_chip_amount,
+            network: "xcr-mainnet-2027".to_owned(),
+            expires_unix: 1_800_000_300,
+            mac_hex: "aa".repeat(32),
+        };
+        let json = ch.to_json_body();
+        assert!(json.contains("\"payment_uri\":\"xcr:@api.xcr?bits=500000&invoice="));
+        assert!(!json.contains("chips=0"));
+        let uri_start = json.find("xcr:@api.xcr?").unwrap();
+        let uri_end = json[uri_start..].find('"').unwrap() + uri_start;
+        let parsed_uri =
+            crate::payment_uri::PaymentRequestUri::parse(&json[uri_start..uri_end]).unwrap();
+        assert_eq!(parsed_uri.amount, Some(sub_chip_amount));
+
+        let frac_chip = Amount::from_bits(BITS_PER_CHIP + 7);
+        let mut ch_frac = ch.clone();
+        ch_frac.amount = frac_chip;
+        let json_frac = ch_frac.to_json_body();
+        assert!(json_frac.contains(&format!("bits={}", BITS_PER_CHIP + 7)));
+
+        // Whole chip multiple still uses canonical `chips=25`.
+        let mut ch_whole = ch;
+        ch_whole.amount = Amount::from_chips(25).unwrap();
+        assert!(
+            ch_whole
+                .to_json_body()
+                .contains("xcr:@api.xcr?chips=25&invoice=")
+        );
+
+        // 08 MED-13 regression: duplicate query keys (HPP smuggling) are rejected.
+        let secret = "whsec_sovereign_test_key";
+        let now = 1_765_000_000;
+        let intent = CheckoutIntent::sign(secret, "ORDER-7777", 500_000, now + 900);
+        assert!(
+            CheckoutIntent::from_query(&format!("amount_bits=1&{}", intent.to_query())).is_none()
+        );
+        assert!(
+            CheckoutIntent::from_query(&format!("invoice=EVIL&{}", intent.to_query())).is_none()
+        );
+        assert!(
+            CheckoutIntent::from_query(&format!("sig=deadbeef&{}", intent.to_query())).is_none()
+        );
+        assert!(CheckoutIntent::from_query("invoice=ORDER-1&amount_bits=abc&sig=1234").is_none());
+
+        // 08 LOW-04 regression: retired default webhook secret is rejected.
+        let default_intent = CheckoutIntent::sign(
+            RETIRED_DEFAULT_WEBHOOK_SECRET,
+            "ORDER-8888",
+            500_000,
+            now + 900,
+        );
+        assert!(
+            default_intent
+                .verify(RETIRED_DEFAULT_WEBHOOK_SECRET, now)
+                .is_err()
         );
     }
 }

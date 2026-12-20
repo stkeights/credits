@@ -484,15 +484,26 @@ impl RpoXmssKeypair {
         })
     }
 
+    /// Marks `index` as spent and immediately zeroizes its secret seed without producing a
+    /// signature (used to preserve forward secrecy when advancing past skipped leaves).
+    fn burn_leaf(&mut self, index: usize) {
+        if index < RPO_XMSS_MAX_LEAVES {
+            self.spent[index] = true;
+            zeroize_bytes(&mut self.leaf_secrets[index]);
+        }
+    }
+
     /// Deterministically derives an epoch-scoped ephemeral [`RpoXmssKeypair`] for validator
     /// epoch rollover (`[M-05]`), using `SHAKE256`.
     #[must_use]
     pub fn for_epoch(validator_master_seed: &[u8; 32], epoch: u64) -> Self {
-        let seed = shake256_32(
+        let mut seed = shake256_32(
             "XCR.RPO_XMSS.EPOCH_KEY.SHAKE256.V2",
             &[validator_master_seed, &epoch.to_le_bytes()],
         );
-        Self::from_seed(seed)
+        let kp = Self::from_seed(seed);
+        zeroize_bytes(&mut seed);
+        kp
     }
 }
 
@@ -581,12 +592,13 @@ impl RpoXmssHypertreeSignature {
 /// 2-layer lazy stateful RPO-XMSS hypertree keypair (`1,048,576` one-time leaves = `262,144`
 /// 4-step BFT rounds).
 ///
-/// Expands ONLY the top height-10 tree and the currently active bottom height-10 subtree in RAM,
-/// rolling seamlessly across up to `1,024` subtrees while preserving forward-secure leaf
-/// zeroization and enforcing strict monotonic / non-reusable leaf indices.
+/// Expands ONLY the top height-10 tree, the `1,024` per-subtree seeds (`32 KiB`), and the
+/// currently active bottom height-10 subtree in RAM, immediately zeroizing the master seed and
+/// each consumed or skipped subtree seed on rollover so compromise of current keypair state never
+/// exposes any past subtree or spent leaf (true forward secrecy).
 pub struct RpoXmssHypertreeKeypair {
     top: RpoXmssKeypair,
-    subtree_master_seed: [u8; 32],
+    subtree_seeds: Vec<[u8; 32]>,
     active_subtree_idx: u16,
     active_subtree: RpoXmssKeypair,
     active_top_sig: RpoXmssSignature,
@@ -599,14 +611,16 @@ impl fmt::Debug for RpoXmssHypertreeKeypair {
             .field("public_key", &self.public_key())
             .field("active_subtree_idx", &self.active_subtree_idx)
             .field("next_leaf", &self.next_leaf)
-            .field("subtree_master_seed", &"[REDACTED]")
+            .field("subtree_seeds", &"[REDACTED]")
             .finish()
     }
 }
 
 impl Drop for RpoXmssHypertreeKeypair {
     fn drop(&mut self) {
-        zeroize_bytes(&mut self.subtree_master_seed);
+        for seed in &mut self.subtree_seeds {
+            zeroize_bytes(seed);
+        }
     }
 }
 
@@ -618,27 +632,38 @@ impl RpoXmssHypertreeKeypair {
     }
 
     /// Deterministically initializes a 2-layer RPO-XMSS hypertree keypair from `master_seed`,
-    /// immediately zeroizing `master_seed`.
+    /// pre-expanding all `1,024` per-subtree seeds and immediately zeroizing both `master_seed`
+    /// and the intermediate `subtree_master_seed` for forward secrecy.
     #[must_use]
     pub fn from_seed(mut master_seed: [u8; 32]) -> Self {
-        let top_seed = shake256_32("XCR.RPO_XMSS.HT_TOP.SHAKE256.V2", &[&master_seed]);
-        let subtree_master_seed =
+        let mut top_seed = shake256_32("XCR.RPO_XMSS.HT_TOP.SHAKE256.V2", &[&master_seed]);
+        let mut subtree_master_seed =
             shake256_32("XCR.RPO_XMSS.HT_SUB_MASTER.SHAKE256.V2", &[&master_seed]);
         zeroize_bytes(&mut master_seed);
 
+        let mut subtree_seeds: Vec<[u8; 32]> = (0..RPO_XMSS_MAX_LEAVES)
+            .map(|i| {
+                shake256_32(
+                    "XCR.RPO_XMSS.HT_SUBTREE.SHAKE256.V2",
+                    &[&subtree_master_seed, &(i as u16).to_le_bytes()],
+                )
+            })
+            .collect();
+        zeroize_bytes(&mut subtree_master_seed);
+
         let mut top = RpoXmssKeypair::from_seed(top_seed);
-        let sub0_seed = shake256_32(
-            "XCR.RPO_XMSS.HT_SUBTREE.SHAKE256.V2",
-            &[&subtree_master_seed, &0u16.to_le_bytes()],
-        );
+        zeroize_bytes(&mut top_seed);
+        let mut sub0_seed = subtree_seeds[0];
+        zeroize_bytes(&mut subtree_seeds[0]);
         let active_subtree = RpoXmssKeypair::from_seed(sub0_seed);
+        zeroize_bytes(&mut sub0_seed);
         let cert0 = hypertree_subtree_cert_msg(0, &active_subtree.public_key());
         let active_top_sig = top
             .sign_leaf(0, &cert0)
             .expect("top leaf 0 is fresh on keygen");
         Self {
             top,
-            subtree_master_seed,
+            subtree_seeds,
             active_subtree_idx: 0,
             active_subtree,
             active_top_sig,
@@ -670,7 +695,8 @@ impl RpoXmssHypertreeKeypair {
     }
 
     /// Signs `message` at strictly non-decreasing global leaf `index` in `0..1_048_576`, lazily
-    /// rolling over to a fresh bottom height-10 subtree whenever crossing a 1,024-leaf boundary.
+    /// rolling over to a fresh bottom height-10 subtree whenever crossing a 1,024-leaf boundary
+    /// and zeroizing every consumed or skipped subtree seed and leaf secret.
     pub fn sign_leaf(
         &mut self,
         index: u32,
@@ -685,16 +711,28 @@ impl RpoXmssHypertreeKeypair {
         let target_sub = (index >> RPO_XMSS_HEIGHT) as u16;
         let bot_idx = (index & ((RPO_XMSS_MAX_LEAVES as u32) - 1)) as usize;
         if target_sub != self.active_subtree_idx {
-            let sub_seed = shake256_32(
-                "XCR.RPO_XMSS.HT_SUBTREE.SHAKE256.V2",
-                &[&self.subtree_master_seed, &target_sub.to_le_bytes()],
-            );
+            // Burn every skipped intermediate subtree seed and its corresponding top-tree leaf.
+            for skipped in (usize::from(self.active_subtree_idx) + 1)..usize::from(target_sub) {
+                zeroize_bytes(&mut self.subtree_seeds[skipped]);
+                self.top.burn_leaf(skipped);
+            }
+            let mut sub_seed = self.subtree_seeds[usize::from(target_sub)];
+            zeroize_bytes(&mut self.subtree_seeds[usize::from(target_sub)]);
             let next_sub = RpoXmssKeypair::from_seed(sub_seed);
+            zeroize_bytes(&mut sub_seed);
             let cert = hypertree_subtree_cert_msg(target_sub, &next_sub.public_key());
             let top_sig = self.top.sign_leaf(usize::from(target_sub), &cert)?;
             self.active_subtree_idx = target_sub;
             self.active_subtree = next_sub;
             self.active_top_sig = top_sig;
+            for skipped_bot in 0..bot_idx {
+                self.active_subtree.burn_leaf(skipped_bot);
+            }
+        } else {
+            let prev_bot = (self.next_leaf & ((RPO_XMSS_MAX_LEAVES as u32) - 1)) as usize;
+            for skipped_bot in prev_bot..bot_idx {
+                self.active_subtree.burn_leaf(skipped_bot);
+            }
         }
         let bottom_sig = self.active_subtree.sign_leaf(bot_idx, message)?;
         self.next_leaf = index + 1;
@@ -811,8 +849,9 @@ fn wots_chain_secret(
     chain_idx: u32,
 ) -> Digest {
     let mut state = [Fp::ZERO; rpo::STATE_WIDTH];
-    let ls = bytes32_to_fp8(leaf_secret);
+    let mut ls = bytes32_to_fp8(leaf_secret);
     state[..8].copy_from_slice(&ls);
+    zeroize_slice(&mut ls);
     state[rpo::CAPACITY_START] = pub_seed[0];
     state[rpo::CAPACITY_START + 1] =
         Fp::new(DOMAIN_CHAIN_SK + ((leaf_idx as u64) << 8) + chain_idx as u64);
@@ -1097,5 +1136,46 @@ mod tests {
         let ep1 = RpoXmssKeypair::for_epoch(&[0xab; 32], 1);
         let ep2 = RpoXmssKeypair::for_epoch(&[0xab; 32], 2);
         assert_ne!(ep1.public_key(), ep2.public_key());
+    }
+
+    #[test]
+    fn rpo_xmss_hypertree_forward_secrecy_zeroizes_consumed_and_skipped_subtrees_and_leaves() {
+        let mut ht = RpoXmssHypertreeKeypair::from_seed([0x9c; 32]);
+        // Subtree 0 seed is already consumed & zeroized at construction; future subtrees remain live:
+        assert_eq!(ht.subtree_seeds[0], [0u8; 32]);
+        assert_ne!(ht.subtree_seeds[1], [0u8; 32]);
+        assert_ne!(ht.subtree_seeds[500], [0u8; 32]);
+
+        // Skip leaves 0..5 inside subtree 0 and sign leaf 5:
+        let sig5 = ht.sign_leaf(5, b"leaf-5").unwrap();
+        assert!(ht.public_key().verify(b"leaf-5", &sig5));
+        for skipped in 0..=5 {
+            assert!(ht.active_subtree.is_spent(skipped));
+            assert_eq!(ht.active_subtree.leaf_secrets[skipped], [0u8; 32]);
+        }
+        assert!(!ht.active_subtree.is_spent(6));
+        assert_ne!(ht.active_subtree.leaf_secrets[6], [0u8; 32]);
+
+        // Jump straight to subtree 500, bottom leaf 3 (global leaf 512_003):
+        let sig_jump = ht.sign_leaf(500 * 1024 + 3, b"sub500-leaf3").unwrap();
+        assert!(ht.public_key().verify(b"sub500-leaf3", &sig_jump));
+
+        // ALL subtree seeds 0..=500 AND top-tree leaves 0..=500 MUST be spent & zeroized!
+        for sub in 0..=500 {
+            assert_eq!(
+                ht.subtree_seeds[sub], [0u8; 32],
+                "subtree {sub} seed must be zeroized for forward secrecy"
+            );
+            assert!(ht.top.is_spent(sub));
+            assert_eq!(ht.top.leaf_secrets[sub], [0u8; 32]);
+        }
+        // Bottom leaves 0..=3 inside active subtree 500 MUST also be spent & zeroized:
+        for bot in 0..=3 {
+            assert!(ht.active_subtree.is_spent(bot));
+            assert_eq!(ht.active_subtree.leaf_secrets[bot], [0u8; 32]);
+        }
+        // Future subtree 501 remains intact and usable:
+        assert_ne!(ht.subtree_seeds[501], [0u8; 32]);
+        assert!(!ht.top.is_spent(501));
     }
 }

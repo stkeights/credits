@@ -44,8 +44,8 @@ use xcr_stark::recursive::{AGGREGATED_PROOF_VERSION, compute_public_inputs_diges
 use xcr_stark::rpo::{self, Digest};
 #[cfg(feature = "release-suite")]
 use xcr_stark::{
-    AggregatedProof, Air, RecursiveVerifierAir, StarkError, aggregate_rpo_proofs, prove,
-    verify_aggregated_envelope, verify_aggregated_proof,
+    AggregatedProof, Air, PROOF_SUITE_GOLDILOCKS_SHA3_384_V1, RecursiveVerifierAir, StarkError,
+    aggregate_rpo_proofs, prove, verify_aggregated_envelope, verify_aggregated_proof,
 };
 use xcr_stark::{
     DOMAIN_RPO_STARK_STMT, DigestMode, FieldElement, Fp, Fp3,
@@ -378,6 +378,7 @@ fn suite_04_recursive_aggregation_end_to_end_and_negative_soundness() {
         bad.public_inputs_digest = compute_public_inputs_digest(
             AGGREGATED_PROOF_VERSION,
             bad.inner_steps,
+            bad.outer_suite,
             &bad.statements,
             &test_inner_params,
         );
@@ -468,7 +469,7 @@ fn suite_04_recursive_aggregation_end_to_end_and_negative_soundness() {
         );
     }
 
-    // 6. Security floor enforcement on `verify_aggregated_proof`.
+    // 6. Security floor enforcement and suite-pinning on `verify_aggregated_proof*`.
     assert_eq!(
         verify_aggregated_proof(&agg, &test_inner_params, &StarkParams::DEFAULT),
         Err(VerifyError::BadStatement)
@@ -476,6 +477,42 @@ fn suite_04_recursive_aggregation_end_to_end_and_negative_soundness() {
     assert_eq!(
         verify_aggregated_proof(&agg, &StarkParams::RECURSION_INNER, &test_outer_params),
         Err(VerifyError::BadStatement)
+    );
+    // Regression test (03 H-03): suite-pinned verifier rejects 0x01 when 0x02 is expected, and
+    // `compute_public_inputs_digest` binds `outer_suite` directly.
+    assert_eq!(
+        xcr_stark::verify_aggregated_proof_with_suite_unchecked_params(
+            &agg,
+            &test_inner_params,
+            &test_outer_params,
+            PROOF_SUITE_GOLDILOCKS_SHA256_V1,
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        xcr_stark::verify_aggregated_proof_with_suite_unchecked_params(
+            &agg,
+            &test_inner_params,
+            &test_outer_params,
+            PROOF_SUITE_GOLDILOCKS_SHA3_384_V1,
+        ),
+        Err(VerifyError::BadStatement)
+    );
+    assert_ne!(
+        compute_public_inputs_digest(
+            AGGREGATED_PROOF_VERSION,
+            agg.inner_steps,
+            PROOF_SUITE_GOLDILOCKS_SHA256_V1,
+            &agg.statements,
+            &test_inner_params,
+        ),
+        compute_public_inputs_digest(
+            AGGREGATED_PROOF_VERSION,
+            agg.inner_steps,
+            PROOF_SUITE_GOLDILOCKS_SHA3_384_V1,
+            &agg.statements,
+            &test_inner_params,
+        ),
     );
 
     // 7. Serialization bounds.

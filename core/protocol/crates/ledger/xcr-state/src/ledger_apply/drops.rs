@@ -43,7 +43,9 @@ impl LedgerState {
         if let Some(rp) = drop_entry {
             let did = rp.drop_id;
             let new_locked = if rp.remaining_claims > 0 {
-                rp.each_amount.bits() * (rp.remaining_claims as u128)
+                rp.each_amount
+                    .bits()
+                    .saturating_mul(rp.remaining_claims as u128)
             } else {
                 0
             };
@@ -57,9 +59,15 @@ impl LedgerState {
             let old_locked = old
                 .as_ref()
                 .filter(|o| o.remaining_claims > 0)
-                .map_or(0, |o| o.each_amount.bits() * (o.remaining_claims as u128));
-            self.locked_contracts_total_bits =
-                self.locked_contracts_total_bits - old_locked + new_locked;
+                .map_or(0, |o| {
+                    o.each_amount
+                        .bits()
+                        .saturating_mul(o.remaining_claims as u128)
+                });
+            self.locked_contracts_total_bits = self
+                .locked_contracts_total_bits
+                .saturating_sub(old_locked)
+                .saturating_add(new_locked);
             if update_acc {
                 let old_h = old
                     .as_ref()

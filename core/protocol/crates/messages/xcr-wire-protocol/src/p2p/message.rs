@@ -37,6 +37,7 @@
 use super::*;
 use alloc::string::String;
 use alloc::vec::Vec;
+use xcr_codec::wire::WireError;
 
 /// Authenticated & encrypted peer-to-peer mesh messages carried inside `SessionCipher::seal`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -473,6 +474,79 @@ pub enum P2pMessage {
         target: String,
         chunk_index: u32,
     },
+    /// Gossips a full V3 unlinkable stealth output with agile ML-KEM-768 (`1,088 B`) or
+    /// ML-KEM-1024 (`1,568 B`) ciphertext, PQ Carrot Janus tag, optional OVK receipt ciphertext,
+    /// sealed memo, and originating epoch (`tag 90`).
+    GossipStealthOutputV3 {
+        one_time_address: Address,
+        kem_ciphertext: Vec<u8>,
+        ephemeral_x25519: [u8; 32],
+        view_tag: u8,
+        memo_encrypted: Vec<u8>,
+        janus_tag: [u8; 16],
+        out_ciphertext: Vec<u8>,
+        epoch: EpochId,
+    },
+    /// Gossips a canonical encoded constitutional holder-consent signal
+    /// (`xcr_consensus::holder_consent::encode_holder_signal_op`) across the mesh (`tag 91`).
+    GossipHolderSignal {
+        signal_bytes: Vec<u8>,
+    },
+    /// Gossips a full Suite-`0x02` STARK [`ZkFoldBatchProof`] accompanying `RecursiveZkState`
+    /// shares / epoch seals (`tag 92`).
+    GossipZkFoldBatchProof {
+        proof: ZkFoldBatchProof,
+    },
+    /// Requests a missing [`ZkFoldBatchProof`] by `(epoch, proof_digest)` (`tag 93`).
+    RequestZkFoldBatchProof {
+        epoch: EpochId,
+        proof_digest: Hash32,
+    },
+    /// Gossips an authenticated 2D Cauchy Reed-Solomon [`crate::shred::Da2DCellSample`] for
+    /// extension-rollup data-availability sampling (`tag 94`).
+    GossipDa2DCellSample {
+        commitment: Hash32,
+        matrix_k: u16,
+        sample_bytes: Vec<u8>,
+    },
+}
+
+/// First byte reserved for encrypted non-`P2pMessage` stealth-address lookup replies over an
+/// established Noise P2P session (`0xfe`, never allocated as a [`P2pMessage`] tag).
+pub const RESERVED_STEALTH_LOOKUP_TAG: u8 = 0xfe;
+
+/// 6-byte non-`P2pMessage` envelope prefix (`b"\xfeXCRSL"`) used to carry encrypted
+/// `NodeRpcResponse::StealthAddressLookup` replies over an established Noise P2P session.
+pub const ENCRYPTED_STEALTH_LOOKUP_PREFIX: [u8; 6] = *b"\xfeXCRSL";
+
+/// Encodes an encrypted-session stealth address lookup reply (`ENCRYPTED_STEALTH_LOOKUP_PREFIX ||
+/// NodeRpcResponse::StealthAddressLookup`), checking bounds without panicking.
+pub fn encode_encrypted_stealth_lookup_reply(
+    id: Hash32,
+    meta_bytes: &[u8],
+) -> Result<Vec<u8>, WireError> {
+    let reply = crate::rpc::NodeRpcResponse::StealthAddressLookup {
+        id,
+        meta_bytes: meta_bytes.to_vec(),
+    };
+    let encoded_reply = reply.try_encode()?;
+    let mut framed =
+        Vec::with_capacity(ENCRYPTED_STEALTH_LOOKUP_PREFIX.len() + encoded_reply.len());
+    framed.extend_from_slice(&ENCRYPTED_STEALTH_LOOKUP_PREFIX);
+    framed.extend_from_slice(&encoded_reply);
+    Ok(framed)
+}
+
+/// Decodes a plaintext frame prefixed with [`ENCRYPTED_STEALTH_LOOKUP_PREFIX`] into
+/// `(stealth_address_id, meta_bytes)`.
+pub fn decode_encrypted_stealth_lookup_reply(plaintext: &[u8]) -> Option<(Hash32, Vec<u8>)> {
+    let rest = plaintext.strip_prefix(&ENCRYPTED_STEALTH_LOOKUP_PREFIX)?;
+    match crate::rpc::NodeRpcResponse::decode(rest)? {
+        crate::rpc::NodeRpcResponse::StealthAddressLookup { id, meta_bytes } => {
+            Some((id, meta_bytes))
+        }
+        _ => None,
+    }
 }
 
 /// Retired P2P message tags that are never reused and always rejected on decode:
@@ -481,9 +555,10 @@ pub enum P2pMessage {
 /// `28` (`CertifiedEpochSeal`), `29` (`ContractVoteRequest`), `30` (`CertifiedContractCommit`).
 pub const RETIRED_P2P_TAGS: [u8; 9] = [6, 12, 16, 18, 20, 22, 28, 29, 30];
 
-/// Maximum canonical `ConsensusTx` bytes carried in [`P2pMessage::ConsensusTxOp`] (`384 KiB`,
-/// accommodating agile `SLH-DSA-256s` multisigs & STARK exit proofs, `[E-04]`).
-pub const MAX_CONSENSUS_TX_BYTES: usize = 384 * 1024;
+/// Maximum canonical `ConsensusTx` bytes carried in [`P2pMessage::ConsensusTxOp`] (`768 KiB`,
+/// accommodating agile `SLH-DSA-256s` multisigs, key rotations, extension DA batches, and STARK
+/// exit proofs, `[E-04]`, `RA2-HIGH-02`).
+pub const MAX_CONSENSUS_TX_BYTES: usize = 768 * 1024;
 
 /// Maximum 6-byte short IDs carried in [`P2pMessage::CompactBlockAnnounce`] (`S-03`).
 pub const MAX_COMPACT_BLOCK_SHORT_IDS: usize = 4_096;
@@ -495,8 +570,15 @@ pub const MAX_COMPACT_FINALITY_PROOF_DEPTH: usize = 32;
 /// [`P2pMessage::SyncRangeResponse`].
 pub const MAX_SYNC_RANGE_ITEMS: usize = MAX_SYNC_PAGE_ITEMS;
 
-/// Maximum total encoded item bytes requested/returned in one Merkle-range snap-sync response.
+/// Maximum total encoded item bytes requested/returned in one multi-item Merkle-range snap-sync
+/// response (`512 KiB`). A single oversized item (such as a 64-validator `SLH-DSA-256s` `SealLink`
+/// certificate `~1.23–1.93 MiB`) is permitted on a response of its own up to
+/// [`crate::MAX_FRAGMENTED_PACKET_BYTES`] (`4 MiB`, `A2-HIGH-04`).
 pub const MAX_SYNC_RANGE_BYTES: usize = 512 * 1024;
+
+/// Maximum encoded wire bytes of one authenticated 2D DA cell sample carried in
+/// [`P2pMessage::GossipDa2DCellSample`] (`16 KiB`).
+pub const MAX_DA_2D_CELL_SAMPLE_WIRE_BYTES: usize = 16 * 1024;
 
 /// Maximum Merkle boundary proof bytes in [`P2pMessage::SyncRangeResponse`].
 pub const MAX_SYNC_BOUNDARY_PROOF_BYTES: usize = 64 * 1024;
@@ -518,12 +600,34 @@ impl WireProofEnvelope {
         1 + 4 + self.payload.len()
     }
 
-    pub fn encode_into(&self, out: &mut Vec<u8>) {
+    /// Fallible encoder returning [`WireError`] when `payload` is empty or exceeds
+    /// [`MAX_PROOF_ENVELOPE_BYTES`]. Leaves `out` unchanged on error.
+    pub fn try_encode_into(&self, out: &mut Vec<u8>) -> Result<(), WireError> {
+        if self.payload.is_empty() {
+            return Err(WireError::LengthUnderflow { len: 0, min: 1 });
+        }
+        let max = MAX_PROOF_ENVELOPE_BYTES.min(u32::MAX as usize);
+        if self.payload.len() > max {
+            return Err(WireError::LengthOverflow {
+                len: self.payload.len(),
+                max,
+            });
+        }
+        let len = u32::try_from(self.payload.len()).map_err(|_| WireError::LengthOverflow {
+            len: self.payload.len(),
+            max: u32::MAX as usize,
+        })?;
         out.push(self.suite_id);
-        let len = u32::try_from(self.payload.len())
-            .expect("WireProofEnvelope payload length exceeds u32::MAX");
         out.extend_from_slice(&len.to_le_bytes());
         out.extend_from_slice(&self.payload);
+        Ok(())
+    }
+
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        out.push(self.suite_id);
+        let len = self.payload.len().min(u32::MAX as usize);
+        out.extend_from_slice(&(len as u32).to_le_bytes());
+        out.extend_from_slice(&self.payload[..len]);
     }
 
     pub fn decode_from(bytes: &[u8], pos: &mut usize) -> Option<Self> {

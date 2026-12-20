@@ -92,8 +92,8 @@ use crate::slh_dsa::{
 use crate::{
     HybridKeyBundle, HybridKeyBundle87, Keypair, MAX_AGILE_SIG_BYTES, ML_KEM_768, ML_KEM_1024,
     PublicKey, SLH_DSA_256S_SIG_WITH_PK_BYTES, Signature, SignatureScheme, ct_eq_slice,
-    domain_hash, is_agile_pq_scheme, os_random_32, os_random_fill, x25519, x25519_basepoint,
-    zeroize_bytes, zeroize_vec,
+    domain_hash, is_agile_pq_scheme, is_canonical_high_order_x25519_point, os_random_32,
+    os_random_fill, x25519, x25519_basepoint, zeroize_bytes, zeroize_vec,
 };
 
 /// Persistent cryptographic node identity: the hybrid (Schnorr + ML-DSA-65) validator signing
@@ -289,16 +289,20 @@ impl HandshakeInit {
         out
     }
 
-    /// Parses flight 1: version 3, exact length, and a valid ML-KEM-768 encapsulation key
-    /// (FIPS 203 §7.2).
+    /// Parses flight 1: version 3, exact length, canonical high-order X25519 ephemeral key, and a
+    /// valid ML-KEM-768 encapsulation key (FIPS 203 §7.2).
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         if bytes.len() != Self::WIRE_LEN || bytes[0] != HANDSHAKE_VERSION {
+            return None;
+        }
+        let ephemeral_pub: [u8; 32] = bytes[35..67].try_into().ok()?;
+        if !is_canonical_high_order_x25519_point(&ephemeral_pub) {
             return None;
         }
         let init = Self {
             network_id: Hash32(bytes[1..33].try_into().ok()?),
             supported_suites: u16::from_le_bytes(bytes[33..35].try_into().ok()?),
-            ephemeral_pub: bytes[35..67].try_into().ok()?,
+            ephemeral_pub,
             kem_encapsulation_key: bytes[67..].to_vec(),
         };
         HANDSHAKE_KEM
@@ -332,9 +336,13 @@ impl HandshakeResp {
         if bytes.len() != Self::WIRE_LEN || bytes[0] != HANDSHAKE_VERSION {
             return None;
         }
+        let ephemeral_pub: [u8; 32] = bytes[2..34].try_into().ok()?;
+        if !is_canonical_high_order_x25519_point(&ephemeral_pub) {
+            return None;
+        }
         Some(Self {
             chosen_suite: bytes[1],
-            ephemeral_pub: bytes[2..34].try_into().ok()?,
+            ephemeral_pub,
             kem_ciphertext: bytes[34..].to_vec(),
         })
     }
@@ -857,6 +865,9 @@ fn prove_identity(local: &PeerIdentity, role: Role, previous: &Hash32) -> (AuthP
 
 /// Checks the identity proof in `auth` over `signed` under [`HANDSHAKE_ML_DSA_CONTEXT`].
 fn verify_identity(signed: &Hash32, auth: &AuthPlaintext) -> Option<AuthenticatedPeer> {
+    if !is_canonical_high_order_x25519_point(&auth.static_pub) {
+        return None;
+    }
     let key_bundle = HybridKeyBundle::from_bytes(&auth.key_bundle)?;
     let commitment = key_bundle.commitment();
     if !verify_hybrid_with_context(
@@ -1031,6 +1042,7 @@ impl InitiatorHandshake {
         }
         if resp.chosen_suite != SUITE_X25519_MLKEM768_HYBRID65
             || (self.init_msg.supported_suites & SUITE_MASK_768_65) == 0
+            || !is_canonical_high_order_x25519_point(&resp.ephemeral_pub)
         {
             return None;
         }
@@ -1160,7 +1172,10 @@ impl ResponderHandshake {
         init: &HandshakeInit,
         ephemeral_entropy: &[u8; 32],
     ) -> Option<(Self, HandshakeResp)> {
-        if init.network_id != *network_id || (init.supported_suites & SUITE_MASK_768_65) == 0 {
+        if init.network_id != *network_id
+            || (init.supported_suites & SUITE_MASK_768_65) == 0
+            || !is_canonical_high_order_x25519_point(&init.ephemeral_pub)
+        {
             return None;
         }
         let mut eph_secret = domain_hash(
@@ -1264,6 +1279,9 @@ impl ResponderHandshake {
             &plain.confirm,
         ) {
             return Err(HandshakeAuthError::NotForThisHandshake);
+        }
+        if !is_canonical_high_order_x25519_point(&plain.static_pub) {
+            return Err(HandshakeAuthError::BadProof);
         }
         let mut static_dh = [
             x25519(&local.static_secret, &self.initiator_ephemeral),
@@ -1522,19 +1540,48 @@ fn v4_suite_mask_bit(suite: u8) -> Option<u16> {
     }
 }
 
+const ALL_V4_ACTIVE_SUITES: &[u8] = &[
+    SUITE_V4_MLKEM768_HYBRID65,
+    SUITE_V4_MLKEM1024_HYBRID87,
+    SUITE_V4_MLKEM1024_SLHDSA256S,
+    SUITE_V4_MLKEM768_SLHDSA256S,
+];
+
 fn v4_suite_allows_auth_scheme(suite: u8, scheme: SignatureScheme) -> bool {
     match suite {
-        SUITE_V4_MLKEM768_HYBRID65 | SUITE_V4_MLKEM1024_HYBRID87 => is_agile_pq_scheme(scheme),
+        SUITE_V4_MLKEM768_HYBRID65 => is_agile_pq_scheme(scheme),
+        // NIST Level-5 KEM suites (`ML-KEM-1024`) strictly require Level-5 auth (`HybridMlDsa87`
+        // or `SlhDsa256s`), blocking downgrade to Level-1 (`Ed25519` / `SLH-DSA-128s`) or Level-3
+        // (`Hybrid65`).
+        SUITE_V4_MLKEM1024_HYBRID87 => matches!(
+            scheme,
+            SignatureScheme::HybridMlDsa87 | SignatureScheme::SlhDsa256s
+        ),
         SUITE_V4_MLKEM1024_SLHDSA256S
         | SUITE_V4_MLKEM768_SLHDSA256S
-        | SUITE_V4_CODEKEM_SLHDSA256S_RESERVED => {
-            matches!(
-                scheme,
-                SignatureScheme::SlhDsa | SignatureScheme::SlhDsa256s
-            )
-        }
+        | SUITE_V4_CODEKEM_SLHDSA256S_RESERVED => matches!(scheme, SignatureScheme::SlhDsa256s),
         _ => false,
     }
+}
+
+/// Filters `requested_suites` to active V4 suites compatible with both `kem_suite` and
+/// `local_scheme`, so an initiator never advertises a suite its own identity key cannot satisfy.
+fn filter_v4_supported_suites(
+    requested_suites: u16,
+    kem_suite: KemSuiteId,
+    local_scheme: SignatureScheme,
+) -> u16 {
+    let mut filtered = 0u16;
+    for &suite in ALL_V4_ACTIVE_SUITES {
+        if let Some(bit) = v4_suite_mask_bit(suite)
+            && (requested_suites & bit) != 0
+            && v4_suite_kem(suite) == Some(kem_suite)
+            && v4_suite_allows_auth_scheme(suite, local_scheme)
+        {
+            filtered |= bit;
+        }
+    }
+    filtered
 }
 
 /// Suite-agile persistent node identity supporting `HybridMlDsa65`, `HybridMlDsa87`, `SlhDsa`, and
@@ -1733,6 +1780,9 @@ impl HandshakeInitV4 {
         let network_id = Hash32(bytes[1..33].try_into().ok()?);
         let supported_suites = u16::from_le_bytes(bytes[33..35].try_into().ok()?);
         let ephemeral_pub: [u8; 32] = bytes[35..67].try_into().ok()?;
+        if !is_canonical_high_order_x25519_point(&ephemeral_pub) {
+            return None;
+        }
         let (kem_encapsulation_key, used) =
             VersionedKemEnvelope::decode_encapsulation_key_prefix(&bytes[67..])?;
         (67 + used == bytes.len()).then_some(Self {
@@ -1770,6 +1820,9 @@ impl HandshakeRespV4 {
         }
         let chosen_suite = bytes[1];
         let ephemeral_pub: [u8; 32] = bytes[2..34].try_into().ok()?;
+        if !is_canonical_high_order_x25519_point(&ephemeral_pub) {
+            return None;
+        }
         let (kem_ciphertext, used) = VersionedKemEnvelope::decode_ciphertext_prefix(&bytes[34..])?;
         (34 + used == bytes.len()).then_some(Self {
             chosen_suite,
@@ -2002,7 +2055,9 @@ fn verify_identity_v4(
     signed: &[u8; 48],
     auth: &AuthPlaintextV4,
 ) -> Option<AuthenticatedAgilePeer> {
-    if !v4_suite_allows_auth_scheme(negotiated_suite, auth.validator_pubkey.scheme) {
+    if !is_canonical_high_order_x25519_point(&auth.static_pub)
+        || !v4_suite_allows_auth_scheme(negotiated_suite, auth.validator_pubkey.scheme)
+    {
         return None;
     }
     let sig = Signature::from_bytes(&auth.auth_signature)?;
@@ -2204,7 +2259,9 @@ impl InitiatorHandshakeV4 {
         ephemeral_entropy: &[u8; 32],
     ) -> Option<(Self, HandshakeInitV4)> {
         let kem_params = kem_suite.ml_kem_params()?;
-        if supported_suites == 0 {
+        let effective_suites =
+            filter_v4_supported_suites(supported_suites, kem_suite, local.scheme());
+        if effective_suites == 0 {
             return None;
         }
         let eph_secret = domain_hash_shake256_256(
@@ -2229,7 +2286,7 @@ impl InitiatorHandshakeV4 {
         let kem_encapsulation_key = VersionedKemEnvelope::new_encapsulation_key(kem_suite, kem_ek)?;
         let init_msg = HandshakeInitV4 {
             network_id: *network_id,
-            supported_suites,
+            supported_suites: effective_suites,
             ephemeral_pub,
             kem_encapsulation_key,
         };
@@ -2259,6 +2316,7 @@ impl InitiatorHandshakeV4 {
             || expected_kem != self.kem_suite
             || resp.kem_ciphertext.suite != self.kem_suite
             || !v4_suite_allows_auth_scheme(resp.chosen_suite, local.scheme())
+            || !is_canonical_high_order_x25519_point(&resp.ephemeral_pub)
         {
             return None;
         }
@@ -2401,7 +2459,9 @@ impl ResponderHandshakeV4 {
         init: &HandshakeInitV4,
         ephemeral_entropy: &[u8; 32],
     ) -> Option<(Self, HandshakeRespV4)> {
-        if init.network_id != *network_id {
+        if init.network_id != *network_id
+            || !is_canonical_high_order_x25519_point(&init.ephemeral_pub)
+        {
             return None;
         }
         let kem_suite = init.kem_encapsulation_key.suite;
@@ -2488,6 +2548,9 @@ impl ResponderHandshakeV4 {
             &plain.confirm,
         ) {
             return Err(HandshakeAuthError::NotForThisHandshake);
+        }
+        if !is_canonical_high_order_x25519_point(&plain.static_pub) {
+            return Err(HandshakeAuthError::BadProof);
         }
         let mut static_dh = [
             x25519(&local.static_secret, &self.initiator_ephemeral),
@@ -2993,15 +3056,27 @@ mod tests {
 
         let mut low_order_one = [0u8; 32];
         low_order_one[0] = 1;
-        for bad_pt in [[0u8; 32], low_order_one] {
+        let mut non_canonical_high_bit = init.ephemeral_pub;
+        non_canonical_high_bit[31] |= 0x80;
+        let mut non_canonical_p = [0xffu8; 32];
+        non_canonical_p[0] = 0xed;
+        non_canonical_p[31] = 0x7f;
+        for bad_pt in [
+            [0u8; 32],
+            low_order_one,
+            non_canonical_high_bit,
+            non_canonical_p,
+        ] {
             let (_, mut bad_init) = InitiatorHandshake::start(&alice, &net(), &[0x10; 32]);
             bad_init.ephemeral_pub = bad_pt;
-            let parsed = HandshakeInit::from_bytes(&bad_init.to_bytes()).unwrap();
-            assert!(ResponderHandshake::accept(&bob, &net(), &parsed, &[0x20; 32]).is_none());
+            // Fail closed in `from_bytes` AND on direct runtime acceptance.
+            assert!(HandshakeInit::from_bytes(&bad_init.to_bytes()).is_none());
+            assert!(ResponderHandshake::accept(&bob, &net(), &bad_init, &[0x20; 32]).is_none());
 
             let (mut st, pend, rp) = exchange(&alice, &bob, 0x11);
             let mut bad_resp = rp.clone();
             bad_resp.ephemeral_pub = bad_pt;
+            assert!(HandshakeResp::from_bytes(&bad_resp.to_bytes()).is_none());
             assert!(st.answer(&alice, &bad_resp).is_none());
             assert!(!st.answered());
             assert!(st.kem_dk.is_some());
@@ -3135,5 +3210,205 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn v4_level5_downgrade_is_rejected_and_hybrid87_slhdsa256s_negotiates_without_deadlock() {
+        // 1. Level-5 suites strictly reject Level-1 (`Ed25519`, `SlhDsa` 128s) and Level-3 (`Hybrid65`).
+        for level5_suite in [
+            SUITE_V4_MLKEM1024_HYBRID87,
+            SUITE_V4_MLKEM1024_SLHDSA256S,
+            SUITE_V4_CODEKEM_SLHDSA256S_RESERVED,
+        ] {
+            assert!(!v4_suite_allows_auth_scheme(
+                level5_suite,
+                SignatureScheme::Ed25519
+            ));
+            assert!(!v4_suite_allows_auth_scheme(
+                level5_suite,
+                SignatureScheme::SlhDsa
+            ));
+            assert!(!v4_suite_allows_auth_scheme(
+                level5_suite,
+                SignatureScheme::HybridSchnorr25519MlDsa65
+            ));
+            assert!(v4_suite_allows_auth_scheme(
+                level5_suite,
+                SignatureScheme::SlhDsa256s
+            ));
+        }
+        assert!(v4_suite_allows_auth_scheme(
+            SUITE_V4_MLKEM1024_HYBRID87,
+            SignatureScheme::HybridMlDsa87
+        ));
+        assert!(!v4_suite_allows_auth_scheme(
+            SUITE_V4_MLKEM1024_SLHDSA256S,
+            SignatureScheme::HybridMlDsa87
+        ));
+        assert!(!v4_suite_allows_auth_scheme(
+            SUITE_V4_MLKEM768_SLHDSA256S,
+            SignatureScheme::SlhDsa
+        ));
+
+        // Initiator with Level-3 `Hybrid65` or Level-1 `SlhDsa` CANNOT start an ML-KEM-1024 handshake.
+        let hybrid65 = AgilePeerIdentity::from_seed_with_scheme(
+            [0x11; 32],
+            SignatureScheme::HybridSchnorr25519MlDsa65,
+        )
+        .unwrap();
+        let slh128 =
+            AgilePeerIdentity::from_seed_with_scheme([0x12; 32], SignatureScheme::SlhDsa).unwrap();
+        for weak in [&hybrid65, &slh128] {
+            assert!(
+                InitiatorHandshakeV4::start_with_entropy(
+                    weak,
+                    &net(),
+                    KemSuiteId::X25519MlKem1024Shake256,
+                    DEFAULT_V4_SUPPORTED_SUITES,
+                    &[0x01; 32],
+                )
+                .is_none(),
+                "Level-1/Level-3 identity must not initiate Level-5 ML-KEM-1024 handshake"
+            );
+        }
+
+        // Responder with Level-3 `Hybrid65` or Level-1 `SlhDsa` refuses Level-5 ML-KEM-1024 Init.
+        let slh256 = AgilePeerIdentity::from_slh_dsa_256s_seed([0x21; 32]);
+        let hybrid87 =
+            AgilePeerIdentity::from_seed_with_scheme([0x22; 32], SignatureScheme::HybridMlDsa87)
+                .unwrap();
+        let (_, slh_init) = InitiatorHandshakeV4::start_with_entropy(
+            &slh256,
+            &net(),
+            KemSuiteId::X25519MlKem1024Shake256,
+            DEFAULT_V4_SUPPORTED_SUITES,
+            &[0x02; 32],
+        )
+        .unwrap();
+        for weak_resp in [&hybrid65, &slh128] {
+            assert!(
+                ResponderHandshakeV4::accept_with_entropy(
+                    weak_resp,
+                    &net(),
+                    &slh_init,
+                    &[0x03; 32]
+                )
+                .is_none()
+            );
+        }
+
+        // 2. Bidirectional `HybridMlDsa87` <-> `SlhDsa256s` with `DEFAULT_V4_SUPPORTED_SUITES`:
+        // Direction A: HybridMlDsa87 initiates to SlhDsa256s (previously deadlocked because
+        // initiator advertised `SUITE_MASK_V4_MLKEM1024_SLHDSA256S`).
+        let (mut i_hs, i_init) = InitiatorHandshakeV4::start_with_entropy(
+            &hybrid87,
+            &net(),
+            KemSuiteId::X25519MlKem1024Shake256,
+            DEFAULT_V4_SUPPORTED_SUITES,
+            &[0x41; 32],
+        )
+        .unwrap();
+        assert_eq!(i_init.supported_suites, SUITE_MASK_V4_MLKEM1024_HYBRID87);
+        let (r_hs, r_resp) =
+            ResponderHandshakeV4::accept_with_entropy(&slh256, &net(), &i_init, &[0x42; 32])
+                .unwrap();
+        assert_eq!(r_resp.chosen_suite, SUITE_V4_MLKEM1024_HYBRID87);
+        let f3 = i_hs.answer(&hybrid87, &r_resp).unwrap();
+        let (mut r_c, f4, seen_i) = r_hs.finish(&slh256, &f3).unwrap();
+        assert_eq!(seen_i.address(), hybrid87.address());
+        let (mut i_c, seen_r) = i_hs.finish(&hybrid87, &f4).unwrap();
+        assert_eq!(seen_r.address(), slh256.address());
+        assert_eq!(
+            r_c.open(&i_c.seal(b"h87->slh256")).as_deref(),
+            Some(&b"h87->slh256"[..])
+        );
+
+        // Direction B: SlhDsa256s initiates to HybridMlDsa87.
+        let (mut i2_hs, i2_init) = InitiatorHandshakeV4::start_with_entropy(
+            &slh256,
+            &net(),
+            KemSuiteId::X25519MlKem1024Shake256,
+            DEFAULT_V4_SUPPORTED_SUITES,
+            &[0x51; 32],
+        )
+        .unwrap();
+        let (r2_hs, r2_resp) =
+            ResponderHandshakeV4::accept_with_entropy(&hybrid87, &net(), &i2_init, &[0x52; 32])
+                .unwrap();
+        assert_eq!(r2_resp.chosen_suite, SUITE_V4_MLKEM1024_HYBRID87);
+        let f3_b = i2_hs.answer(&slh256, &r2_resp).unwrap();
+        let (mut r2_c, f4_b, seen_i2) = r2_hs.finish(&hybrid87, &f3_b).unwrap();
+        assert_eq!(seen_i2.address(), slh256.address());
+        let (mut i2_c, seen_r2) = i2_hs.finish(&slh256, &f4_b).unwrap();
+        assert_eq!(seen_r2.address(), hybrid87.address());
+        assert_eq!(
+            i2_c.open(&r2_c.seal(b"slh256->h87")).as_deref(),
+            Some(&b"slh256->h87"[..])
+        );
+
+        // 3. Low-order and non-canonical X25519 points fail closed in V4 `from_bytes` AND runtime.
+        let (mut good_i, good_init) = InitiatorHandshakeV4::start_with_entropy(
+            &hybrid87,
+            &net(),
+            KemSuiteId::X25519MlKem1024Shake256,
+            DEFAULT_V4_SUPPORTED_SUITES,
+            &[0x61; 32],
+        )
+        .unwrap();
+        let (_, good_resp) =
+            ResponderHandshakeV4::accept_with_entropy(&hybrid87, &net(), &good_init, &[0x62; 32])
+                .unwrap();
+        let mut low_order_one = [0u8; 32];
+        low_order_one[0] = 1;
+        let mut non_canonical_high_bit = good_init.ephemeral_pub;
+        non_canonical_high_bit[31] |= 0x80;
+        let mut non_canonical_p = [0xffu8; 32];
+        non_canonical_p[0] = 0xed;
+        non_canonical_p[31] = 0x7f;
+
+        for bad_pt in [
+            [0u8; 32],
+            low_order_one,
+            non_canonical_high_bit,
+            non_canonical_p,
+        ] {
+            let mut bad_init = good_init.clone();
+            bad_init.ephemeral_pub = bad_pt;
+            assert!(HandshakeInitV4::from_bytes(&bad_init.to_bytes()).is_none());
+            assert!(
+                ResponderHandshakeV4::accept_with_entropy(
+                    &hybrid87,
+                    &net(),
+                    &bad_init,
+                    &[0x63; 32]
+                )
+                .is_none()
+            );
+
+            let mut bad_resp = good_resp.clone();
+            bad_resp.ephemeral_pub = bad_pt;
+            assert!(HandshakeRespV4::from_bytes(&bad_resp.to_bytes()).is_none());
+            assert!(good_i.answer(&hybrid87, &bad_resp).is_none());
+
+            // Non-canonical/low-order static_pub inside Flight 3 fails with BadProof.
+            let mut weak_sender = hybrid87.clone();
+            weak_sender.static_pub = bad_pt;
+            let (mut wi, winit) = InitiatorHandshakeV4::start_with_entropy(
+                &weak_sender,
+                &net(),
+                KemSuiteId::X25519MlKem1024Shake256,
+                DEFAULT_V4_SUPPORTED_SUITES,
+                &[0x64; 32],
+            )
+            .unwrap();
+            let (wr, wresp) =
+                ResponderHandshakeV4::accept_with_entropy(&hybrid87, &net(), &winit, &[0x65; 32])
+                    .unwrap();
+            let wf3 = wi.answer(&weak_sender, &wresp).unwrap();
+            assert_eq!(
+                wr.finish(&hybrid87, &wf3).unwrap_err(),
+                HandshakeAuthError::BadProof
+            );
+        }
     }
 }

@@ -461,3 +461,122 @@ fn heartbeat_is_rate_limited_to_once_per_epoch_and_cancel_requires_active_grace_
     );
     assert!(!state.legacy_states[&owner].is_claim_in_grace());
 }
+
+#[test]
+fn med04_proof_of_life_succeeds_when_100_percent_of_funds_are_vaulted_or_in_grace() {
+    use xcr_primitives::VaultState;
+
+    let chain = NetworkProfile::Mainnet.chain_domain();
+    let schedule = RuleSchedule::for_network(NetworkProfile::Mainnet);
+    let ctx = Ctx::new(schedule.rules_at(EpochId(0)), 1_900_000_000);
+    let mut kp = account_keypair(&ALICE);
+    let owner = kp.address();
+    let mut state = LedgerState::new();
+    // 1. Register account with enough XCR to set the policy, then move 100% into Safety Vault.
+    state.apply_in_memory(
+        WalRecord::UpsertAccount {
+            address: owner,
+            public_key: kp.public_key(),
+            state: AccountState::new(ctx.min_fee, Amount::from_credits(100).unwrap()),
+        },
+        true,
+    );
+    let policy = LegacySplitPolicy {
+        version: 1,
+        owner,
+        allocations: vec![
+            build_direct_legacy_allocation(account_keypair(&BOB).address(), 10_000).unwrap(),
+        ],
+        inactivity_epochs: ctx.legacy_window.min_inactivity_epochs,
+        grace_epochs: ctx.legacy_window.min_grace_epochs,
+        deeds_recipient_index: 0,
+        pool_owner_commitment: Hash32::ZERO,
+    };
+    let set_salt = [0x51; 16];
+    let set_tx =
+        legacy_set_policy_digest(&chain, &owner, false, Some(&policy), ctx.min_fee, &set_salt);
+    let set_req = NodeRpcRequest::SetLegacySplitPolicy(LegacySetPolicyWire {
+        tx_id: set_tx,
+        owner,
+        owner_pubkey: kp.public_key(),
+        clear: false,
+        policy: Some(policy),
+        fee: ctx.min_fee,
+        salt: set_salt,
+        sig: sign_legacy_owner(&mut kp, &set_tx),
+    });
+    let start = EpochId(10);
+    apply(
+        execute_at_epoch(&chain, &set_req, &state, &ctx, start).unwrap(),
+        &mut state,
+    );
+    // Hot Account balance is now 0, and 100% of funds (10 XCR) sit in Safety Vault!
+    assert_eq!(state.accounts[&owner].state.balance, Amount::ZERO);
+    let vaulted = Amount::from_credits(10).unwrap();
+    state.apply_in_memory(
+        WalRecord::UpsertVaultState {
+            tx_id: None,
+            owner,
+            vault: VaultState::new(vaulted, 86_400_000, 0, Hash32::ZERO),
+            account_updates: Vec::new(),
+            fee_burned: Amount::ZERO,
+        },
+        true,
+    );
+
+    // ProofOfLife with 0 hot balance MUST succeed by debiting `ctx.min_fee` from the Safety Vault!
+    let ping_epoch = EpochId(start.0 + 5);
+    let change = apply(
+        execute_at_epoch(
+            &chain,
+            &heartbeat(&chain, ping_epoch),
+            &state,
+            &ctx,
+            ping_epoch,
+        )
+        .unwrap(),
+        &mut state,
+    );
+    assert_eq!(state.legacy_states[&owner].last_active_epoch, ping_epoch.0);
+    assert_eq!(
+        state.vaults[&owner].balance,
+        vaulted.checked_sub(ctx.min_fee).unwrap()
+    );
+    assert_eq!(change.fees.len(), 1);
+
+    // 2. Even if BOTH hot balance AND vault balance are 0 (e.g. 100% pending withdrawal or
+    //    shielded PQ pool), an emergency `ProofOfLife` during grace MUST still succeed!
+    state.apply_in_memory(
+        WalRecord::UpsertVaultState {
+            tx_id: None,
+            owner,
+            vault: VaultState::new(Amount::ZERO, 86_400_000, 0, Hash32::ZERO),
+            account_updates: Vec::new(),
+            fee_burned: Amount::ZERO,
+        },
+        true,
+    );
+    // Outside grace, 0-hot + 0-vault ProofOfLife is refused (anti-spam).
+    assert_rejected_with(
+        execute_at_epoch(
+            &chain,
+            &heartbeat(&chain, EpochId(ping_epoch.0 + 1)),
+            &state,
+            &ctx,
+            EpochId(ping_epoch.0 + 1),
+        )
+        .unwrap(),
+        "insufficient",
+    );
+    // Once grace countdown starts, emergency grace ProofOfLife cancels the claim!
+    let due = EpochId(ping_epoch.0 + ctx.legacy_window.min_inactivity_epochs);
+    apply(begin_claim(&owner, &state, due), &mut state);
+    assert!(state.legacy_states[&owner].is_claim_in_grace());
+    let grace_change = apply(
+        execute_at_epoch(&chain, &heartbeat(&chain, due), &state, &ctx, due).unwrap(),
+        &mut state,
+    );
+    assert!(grace_change.fees.is_empty());
+    assert!(!state.legacy_states[&owner].is_claim_in_grace());
+    assert_eq!(state.legacy_states[&owner].last_active_epoch, due.0);
+}

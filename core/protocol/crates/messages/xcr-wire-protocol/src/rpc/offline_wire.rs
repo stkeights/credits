@@ -40,9 +40,10 @@
 
 use alloc::vec::Vec;
 use xcr_codec::struct_codec;
+use xcr_codec::wire::WireError;
 use xcr_contracts::wire::{Addr, Amt, Codec, Hash, Sampler, U8, U32, U64};
 #[cfg(test)]
-use xcr_crypto::HYBRID_SIGNATURE_WITH_KEY_BYTES;
+use xcr_crypto::MAX_AGILE_SIG_BYTES;
 use xcr_primitives::{Address, Amount, Hash32};
 
 use super::fields::AtMost;
@@ -53,7 +54,7 @@ pub const MAX_OFFLINE_ALLOWANCE_QUERY: usize = 4;
 
 /// Largest offline payment carried by `ClaimOfflinePayment`: 199 bytes of fields (matching
 /// [`xcr_contracts::offline_allowance::MAX_OFFLINE_PAYMENT_BYTES`], including 32 extra bytes for
-/// `Amount(u128)` fields) plus a hybrid signature with its key bundle (5,558 bytes total).
+/// `Amount(u128)` fields) plus an agile signature up to [`xcr_crypto::MAX_AGILE_SIG_BYTES`].
 pub const MAX_OFFLINE_PAYMENT_WIRE_BYTES: usize =
     xcr_contracts::offline_allowance::MAX_OFFLINE_PAYMENT_BYTES;
 
@@ -140,6 +141,27 @@ impl Codec<OfflineAllowanceWire> for Allowance {
             Claim.put(claim, out);
         }
     }
+    fn try_put(&self, value: &OfflineAllowanceWire, out: &mut Vec<u8>) -> Result<(), WireError> {
+        let start = out.len();
+        Hash.put(&value.allowance_id, out);
+        let flags =
+            u8::from(value.found) | u8::from(value.double_spent) << 1 | u8::from(value.closed) << 2;
+        out.push(flags);
+        Addr.put(&value.owner, out);
+        Amt.put(&value.amount, out);
+        Amt.put(&value.paid_out, out);
+        U64.put(&value.pay_until_unix, out);
+        U64.put(&value.claims_until_unix, out);
+        let sent = value.claims.len().min(MAX_CLAIMS_ON_WIRE);
+        out.push(sent as u8);
+        for claim in &value.claims[..sent] {
+            if let Err(err) = Claim.try_put(claim, out) {
+                out.truncate(start);
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<OfflineAllowanceWire> {
         let allowance_id = Hash.take(bytes, pos)?;
         let flags = AtMost(7).take(bytes, pos)?;
@@ -213,7 +235,7 @@ mod tests {
                 pay_until_unix: 1_900_000_000,
                 fee: Amount::from_bits(10),
                 salt: [4; 16],
-                signature_bytes: vec![5; HYBRID_SIGNATURE_WITH_KEY_BYTES],
+                signature_bytes: vec![5; MAX_AGILE_SIG_BYTES],
             },
             NodeRpcRequest::ClaimOfflinePayment {
                 payment_bytes: vec![6; MAX_OFFLINE_PAYMENT_WIRE_BYTES],
@@ -313,8 +335,21 @@ mod tests {
         assert_eq!(sent(vec![state(300, 2)]), full);
         assert_eq!(decoded(&full), Some(vec![state(MAX_CLAIMS_ON_WIRE, 2)]));
 
-        // A status above 2, a flags byte above 7 and a fifth allowance are refused.
-        assert_eq!(decoded(&sent(vec![state(1, 3)])), None);
+        // A status above 2 is rejected at both fallible encode and decode; a flags byte above 7
+        // and a fifth allowance are refused on decode.
+        assert!(
+            NodeRpcResponse::OfflineAllowanceStates {
+                states: vec![state(1, 3)],
+            }
+            .try_encode()
+            .is_err()
+        );
+        let mut bad_status = sent(vec![state(1, 2)]);
+        // Inside the single claim (last 101 bytes): status sits 16 bytes before the end (before `paid: Amt`).
+        let status_off = bad_status.len() - 17;
+        assert_eq!(bad_status[status_off], 2);
+        bad_status[status_off] = 3;
+        assert_eq!(decoded(&bad_status), None);
         let mut bad_flags = sent(vec![state(1, 1)]);
         assert_eq!(bad_flags[2 + 32], 1);
         bad_flags[2 + 32] = 8;

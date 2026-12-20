@@ -60,7 +60,7 @@ use xcr_crypto::{
 };
 use xcr_ponc::{
     ComputeShare, MAX_RELAY_RECEIPTS_PER_BUNDLE, MAX_SHARE_PARENTS, RelayTrafficKind,
-    SignedRelayReceipt, WorkProof,
+    SignedRelayReceipt, WorkProof, ZkFoldBatchProof,
 };
 use xcr_primitives::{
     AccountState, Address, Amount, ChainDomain, EpochId, Hash32, ShardId, StateCommitment,
@@ -80,6 +80,7 @@ mod sync_item_table;
 mod wire;
 #[cfg(any(test, feature = "release-suite"))]
 mod wire_tests;
+mod zk_fold_wire;
 
 #[cfg(any(test, feature = "release-suite"))]
 #[allow(dead_code)]
@@ -93,6 +94,7 @@ pub use message::*;
 pub use seal_limits::*;
 pub use sync_item::*;
 pub use wire::*;
+pub use zk_fold_wire::*;
 
 #[cfg(test)]
 mod tests;

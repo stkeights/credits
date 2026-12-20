@@ -72,9 +72,11 @@ pub const MAX_RECURRING_MANDATES_REPLY: usize = 64;
 /// Most peers one [`NodeRpcResponse::Peers`] carries: enough for a wallet's introductions, small
 /// enough for one datagram.
 pub const MAX_PEERS_IN_REPLY: usize = 32;
-/// Largest encoded limited-key grant: 230 bytes of fields plus the owner's agile signature up to
-/// [`xcr_contracts::wire::MAX_ACCOUNT_SIG_BYTES`] (`36,864` bytes for `SLH-DSA-256s`, `[E-04]`).
-pub const MAX_LIMITED_KEY_GRANT_BYTES: usize = 230 + xcr_contracts::wire::MAX_ACCOUNT_SIG_BYTES;
+/// Largest encoded limited-key grant: matches [`xcr_contracts::session_keys::LimitedKeyGrant::MAX_RAW_LEN`],
+/// accommodating V3 policy extensions (`2,704 B`) plus an agile signature up to
+/// [`xcr_contracts::wire::MAX_ACCOUNT_SIG_BYTES`] (`36,864 B` for `SLH-DSA-256s`, `[E-04]`).
+pub const MAX_LIMITED_KEY_GRANT_BYTES: usize =
+    xcr_contracts::session_keys::LimitedKeyGrant::MAX_RAW_LEN;
 /// Largest tagged [`xcr_primitives::StateCommitment`] envelope carried in
 /// `NodeRpcResponse::StateCommitmentInfo` (`CLAIM-SAFE-14`).
 pub const MAX_STATE_COMMITMENT_WIRE_BYTES: usize = 128;
@@ -90,9 +92,17 @@ pub const MAX_TRANSPORT_LOCATOR_RECORD_BYTES: usize =
 pub const MAX_LOCALITY_TARGET_LOCATOR_BYTES: usize = 256;
 /// Largest status message carried in `NodeRpcResponse::LocalityBridgeStatus` (`CLAIM-SAFE-07b`).
 pub const MAX_LOCALITY_STATUS_MESSAGE_BYTES: usize = 256;
-/// Largest canonical V3 [`xcr_crypto::StealthOutput`] encoding (header + 1,024-byte OVK receipt).
-pub const MAX_STEALTH_OUTPUT_V3_BYTES: usize =
-    xcr_crypto::STEALTH_OUTPUT_MIN_BYTES + xcr_crypto::MAX_STEALTH_OUT_CIPHERTEXT_BYTES;
+/// Largest canonical V3/V4 [`xcr_crypto::StealthOutput`] / [`xcr_crypto::StealthOutputV4`]
+/// encoding (header + `VersionedKemEnvelope` up to `ML-KEM-1024` `1,568 B` + `1,024 B` OVK receipt,
+/// `A3-HIGH-02`).
+pub const MAX_STEALTH_OUTPUT_V3_BYTES: usize = 1
+    + 32
+    + (1 + 2 + xcr_crypto::ML_KEM_1024.ciphertext_bytes)
+    + 1
+    + 16
+    + 2
+    + xcr_crypto::MAX_STEALTH_OUT_CIPHERTEXT_BYTES
+    + 32;
 /// Largest optional sealed memo carried in [`crate::rpc::NodeRpcRequest::AnnounceStealthOutputV3`].
 pub const MAX_STEALTH_MEMO_V3_BYTES: usize = xcr_crypto::MAX_SEALED_STEALTH_MEMO_BYTES;
 /// Largest canonical V3 [`xcr_crypto::StealthClaim`] encoding (unlinkable or agile PQ mode, `[E-04]`).
@@ -101,17 +111,18 @@ pub const MAX_STEALTH_CLAIM_V3_BYTES: usize = 1 + 96 + MAX_AGILE_SIG_BYTES;
 /// [`crate::rpc::NodeRpcResponse::PqPoolCompactHeaders`] reply (`4,096 * 35 B = 143,360 B`).
 pub const MAX_COMPACT_HEADERS_PER_REPLY: usize = 4_096;
 /// Most stealth outputs returned in one [`crate::rpc::NodeRpcResponse::StealthOutputsSince`]
-/// reply (`256 * 2,313 B = 592,128 B`, comfortably inside [`crate::MAX_FRAGMENTED_PACKET_BYTES`]).
+/// reply (`256 * 2,793 B = 715,008 B`, comfortably inside [`crate::MAX_FRAGMENTED_PACKET_BYTES`]).
 pub const MAX_STEALTH_OUTPUTS_SINCE_PER_PAGE: usize = 256;
 
-/// Largest single V3 stealth output wire item encoded inside
-/// [`crate::rpc::NodeRpcResponse::StealthOutputsSince`].
+/// Largest single V3/V4 stealth output wire item encoded inside
+/// [`crate::rpc::NodeRpcResponse::StealthOutputsSince`] (accommodating `ML-KEM-1024` `1,568 B`,
+/// `A3-HIGH-02`).
 const MAX_STEALTH_OUTPUT_WIRE_ITEM_BYTES: usize = 32
     + 16
     + 32
     + 1
     + (4 + 92)
-    + (4 + xcr_crypto::STEALTH_KEM_CT_BYTES)
+    + (4 + xcr_crypto::ML_KEM_1024.ciphertext_bytes)
     + 16
     + (4 + xcr_crypto::MAX_STEALTH_OUT_CIPHERTEXT_BYTES);
 /// Largest total [`crate::rpc::NodeRpcResponse::StealthOutputsSince`] reply on the wire.
@@ -148,12 +159,87 @@ pub const MAX_STEALTH_HEADERS_PER_PAGE: usize = 4_096;
 /// [`crate::rpc::NodeRpcRequest::GetStealthAnnouncementsBySeq`] /
 /// [`crate::rpc::NodeRpcResponse::StealthAnnouncementsBySeq`] round-trip (`[S5-E3]`).
 pub const MAX_STEALTH_ANNOUNCEMENTS_BY_SEQ: usize = 64;
+/// Canonical 4-byte wire magic (`"XOMR"`) of `xcr_crypto::OmrDigest` payloads carried in
+/// [`crate::rpc::NodeRpcResponse::OmrDigestResponse`] (rejects plaintext `XCROMR01` envelopes).
+pub const OMR_WIRE_MAGIC: [u8; 4] = *b"XOMR";
 /// Maximum OMR clue/detection key bytes submitted in [`crate::rpc::NodeRpcRequest::SubmitOmrHint`]
 /// (`64 KiB`, `[S5-E2]`, `[E-07]`).
 pub const MAX_OMR_CLUE_KEY_BYTES: usize = 64 * 1024;
-/// Maximum OMR compressed digest bytes returned in [`crate::rpc::NodeRpcResponse::OmrDigestResponse`]
-/// (`256 KiB`, `[S5-E2]`, `[E-07]`).
-pub const MAX_OMR_DIGEST_BYTES: usize = 256 * 1024;
+/// Maximum raw `b"XOMR"` [`xcr_crypto::OmrDigest`] bytes returned in
+/// [`crate::rpc::NodeRpcResponse::OmrDigestResponse`] (`2 MiB`, `[S5-E2]`, `[E-07]`).
+pub const MAX_OMR_DIGEST_BYTES: usize = 2 * 1024 * 1024;
+
+/// Returns `true` iff `bytes` is either empty (no digest present) or a bounded canonical
+/// `b"XOMR"` [`xcr_crypto::OmrDigest`] wire payload.
+#[inline]
+#[must_use]
+pub fn is_valid_omr_digest_wire_bytes(bytes: &[u8]) -> bool {
+    bytes.is_empty() || (bytes.len() <= MAX_OMR_DIGEST_BYTES && bytes.starts_with(&OMR_WIRE_MAGIC))
+}
+
+/// Largest `SpendScriptVault.witness_bytes` (`320 KiB`, accommodating multi-signer `SLH-DSA-256s`
+/// `29,857 B` threshold witnesses and P2SH redeem scripts inside one `ContractOp`, `A3-MED-02`).
+pub const MAX_SCRIPT_VAULT_WITNESS_BYTES: usize = 320 * 1024;
+/// Largest `ExecuteBundle.ops_bytes` (`256 KiB`, matching `MAX_CONSENSUS_PAYLOAD_BYTES` for
+/// wide-price `BundleOpV2` and atomic multi-op bundles inside one `ContractOp`, `A3-MED-02`).
+pub const MAX_EXECUTE_BUNDLE_OPS_BYTES: usize = 256 * 1024;
+/// Canonical fixed byte length of one encoded `BatchAuctionOrder` (`113` bytes).
+pub const BATCH_AUCTION_ORDER_WIRE_BYTES: usize = 113;
+/// Maximum batch-auction orders submitted in one [`crate::rpc::NodeRpcRequest::ClearBatchAuction`].
+pub const MAX_BATCH_AUCTION_ORDERS_PER_RPC: usize = 256;
+/// Maximum encoded [`xcr_contracts::bundles::AtomicOpBundle`] payload in
+/// [`crate::rpc::NodeRpcRequest::SubmitAtomicOpBundle`] (`256 KiB`).
+pub const MAX_ATOMIC_BUNDLE_WIRE_BYTES: usize = 256 * 1024;
+/// Maximum encoded [`xcr_contracts::restricted_keys::AgentQuotaPolicy`] bytes in
+/// [`crate::rpc::NodeRpcRequest::UpsertAgentQuotaPolicy`] (`4 KiB`).
+pub const MAX_AGENT_QUOTA_POLICY_WIRE_BYTES: usize = 4 * 1024;
+/// Maximum encoded [`xcr_contracts::cheques::DtnOfflineVoucher`] bytes in
+/// [`crate::rpc::NodeRpcRequest::ClaimDtnOfflineVoucher`] (`40 KiB`, accommodating `SLH-DSA-256s`).
+pub const MAX_DTN_OFFLINE_VOUCHER_WIRE_BYTES: usize = 40 * 1024;
+/// Maximum encoded [`xcr_contracts::htlc::BtcSpvClaimWitness`] bytes in
+/// [`crate::rpc::NodeRpcRequest::ClaimHtlcBtcSpv`] (`64 KiB`).
+pub const MAX_BTC_SPV_WITNESS_WIRE_BYTES: usize = 64 * 1024;
+/// Maximum optional raw Bitcoin transaction bytes in [`crate::rpc::NodeRpcRequest::ClaimHtlcBtcSpv`].
+pub const MAX_BTC_SPV_RAW_TX_BYTES: usize = 64 * 1024;
+/// Maximum encoded [`xcr_contracts::key_rotation::MultisigEscapePolicy`] bytes (`8 KiB`).
+pub const MAX_MULTISIG_ESCAPE_POLICY_WIRE_BYTES: usize = 8 * 1024;
+/// Maximum encoded `MultisigEscapeShare` vector bytes in
+/// [`crate::rpc::NodeRpcRequest::RotateMultisigWithEscape`] (`256 KiB`).
+pub const MAX_MULTISIG_ESCAPE_SHARES_WIRE_BYTES: usize = 256 * 1024;
+/// Maximum encoded [`xcr_contracts::cross_shard::CrossShardReceipt`] bytes (`4 KiB`).
+pub const MAX_CROSS_SHARD_RECEIPT_WIRE_BYTES: usize = 4 * 1024;
+/// Maximum encoded [`xcr_contracts::cross_shard::CrossShardReceiptProof`] bytes (`4 KiB`).
+pub const MAX_CROSS_SHARD_PROOF_WIRE_BYTES: usize = 4 * 1024;
+/// Largest request a retry/admin cookie wraps (`1 MiB`, accommodating `SLH-DSA-256s` agile
+/// multisig key-rotation RPCs `tags 114 & 213`, extension DA batches `tag 117`, and `768 KiB`
+/// `SubmitConsensusTx` payloads, `[E-04]`, `RA2-HIGH-02`).
+pub const MAX_COOKIE_INNER_BYTES: usize = 1_024 * 1024;
+
+/// Maximum encoded [`xcr_contracts::extension_rollup::ExtensionRegistryEntry`] bytes (`2 KiB`).
+pub const MAX_EXTENSION_REGISTRY_ENTRY_WIRE_BYTES: usize = 2 * 1024;
+/// Maximum encoded `ExtensionBatchSubmission` bytes in
+/// [`crate::rpc::NodeRpcRequest::SubmitExtensionBatchWithDa`] (`384 KiB`, leaving room alongside
+/// `256 KiB` 2D DA cell samples inside [`crate::p2p::MAX_GOSSIPED_CONTRACT_RPC_BYTES`], `RA2-HIGH-02`).
+pub const MAX_EXTENSION_BATCH_SUBMISSION_WIRE_BYTES: usize = 384 * 1024;
+/// Maximum encoded 2D Cauchy RS [`crate::shred::Da2DCellSample`] list bytes in
+/// [`crate::rpc::NodeRpcRequest::SubmitExtensionBatchWithDa`] (`256 KiB`).
+pub const MAX_EXTENSION_DA_SAMPLES_WIRE_BYTES: usize = 256 * 1024;
+/// Maximum encoded archived account leaf bytes in
+/// [`crate::rpc::NodeRpcRequest::ReviveArchivedAccount`] (`2 KiB`).
+pub const MAX_ARCHIVED_LEAF_WIRE_BYTES: usize = 2 * 1024;
+/// Maximum encoded archival Merkle inclusion proof bytes in
+/// [`crate::rpc::NodeRpcRequest::ReviveArchivedAccount`] (`4 KiB`).
+pub const MAX_ARCHIVE_INCLUSION_PROOF_WIRE_BYTES: usize = 4 * 1024;
+
+const _: () = assert!(
+    MAX_SCRIPT_VAULT_WITNESS_BYTES + 1_024 + 16 * 48 + 128
+        <= crate::p2p::MAX_GOSSIPED_CONTRACT_RPC_BYTES
+);
+const _: () = assert!(
+    MAX_EXECUTE_BUNDLE_OPS_BYTES + xcr_contracts::wire::MAX_ACCOUNT_SIG_BYTES + 256
+        <= crate::p2p::MAX_GOSSIPED_CONTRACT_RPC_BYTES
+);
+const _: () = assert!(MAX_OMR_DIGEST_BYTES + 128 <= crate::MAX_FRAGMENTED_PACKET_BYTES);
 /// Maximum verified Suite `0x04` recursive checkpoint chain bytes returned in
 /// [`crate::rpc::NodeRpcResponse::RecursiveCheckpoint`] (`512 KiB`, `[S5-E6]`).
 pub const MAX_RECURSIVE_CHECKPOINT_BYTES: usize = 512 * 1024;
@@ -161,8 +247,71 @@ pub const MAX_RECURSIVE_CHECKPOINT_BYTES: usize = 512 * 1024;
 /// [`crate::rpc::NodeRpcRequest::SubmitEraMigrationRevival`] (`160 KiB`, `[E-05]`).
 pub const MAX_ERA_REVIVAL_PROOF_BYTES: usize = 160 * 1024;
 /// Maximum Year-200 emergency Suite `0x03` pool-exit proof bytes carried in
-/// [`crate::rpc::NodeRpcRequest::SubmitEmergencyPoolExit`] (`256 KiB`, `[E-06]`).
-pub const MAX_EMERGENCY_EXIT_PROOF_BYTES: usize = 256 * 1024;
+/// [`crate::rpc::NodeRpcRequest::SubmitEmergencyPoolExit`] (`384 KiB`, `[E-06]`, accommodating
+/// Mode-B dual STARK proofs: `RpoSunsetAskAuthAir` + `EmergencyExitM31Air` + gap witness).
+pub const MAX_EMERGENCY_EXIT_PROOF_BYTES: usize = 384 * 1024;
+const _: () =
+    assert!(MAX_EMERGENCY_EXIT_PROOF_BYTES + 256 <= crate::p2p::MAX_GOSSIPED_CONTRACT_RPC_BYTES);
+
+// `RA2-HIGH-02`: Compile-time guarantees that full worst-case `SLH-DSA-256s` agile multisig
+// rotation RPCs (`tag 114` `RotateMultisigWithEscape`, `tag 213` `RotateAccountKey`) and 2D DA
+// extension batch RPCs (`tag 117` `SubmitExtensionBatchWithDa`) fit strictly inside BOTH
+// `MAX_COOKIE_INNER_BYTES` (`1 MiB`) and `MAX_GOSSIPED_CONTRACT_RPC_BYTES` (`768 KiB`), and that
+// `SubmitConsensusTx` (`tag 102`) fits strictly inside `MAX_COOKIE_INNER_BYTES`.
+const MAX_TAG_114_ROTATE_MULTISIG_WITH_ESCAPE_BYTES: usize = 1
+    + 32
+    + 33
+    + 33
+    + 4
+    + 8
+    + (4 + MAX_MULTISIG_ESCAPE_POLICY_WIRE_BYTES)
+    + (4 + MAX_MULTISIG_ESCAPE_SHARES_WIRE_BYTES)
+    + (4 + xcr_contracts::wire::MAX_MULTISIG_AGILE_SIG_BYTES);
+const MAX_TAG_117_SUBMIT_EXTENSION_BATCH_WITH_DA_BYTES: usize = 1
+    + (4 + MAX_EXTENSION_BATCH_SUBMISSION_WIRE_BYTES)
+    + (4 + 64)
+    + (1 + 2)
+    + (4 + MAX_EXTENSION_DA_SAMPLES_WIRE_BYTES);
+const MAX_TAG_213_ROTATE_ACCOUNT_KEY_BYTES: usize = 1
+    + 32
+    + 4
+    + 33
+    + 33
+    + 8
+    + (1 + 4 + xcr_contracts::wire::MAX_MULTISIG_AGILE_SIG_BYTES)
+    + 1
+    + (4 + xcr_contracts::wire::MAX_MULTISIG_AGILE_SIG_BYTES);
+
+const _: () = assert!(MAX_TAG_114_ROTATE_MULTISIG_WITH_ESCAPE_BYTES <= MAX_COOKIE_INNER_BYTES);
+const _: () = assert!(
+    MAX_TAG_114_ROTATE_MULTISIG_WITH_ESCAPE_BYTES <= crate::p2p::MAX_GOSSIPED_CONTRACT_RPC_BYTES
+);
+const _: () = assert!(MAX_TAG_117_SUBMIT_EXTENSION_BATCH_WITH_DA_BYTES <= MAX_COOKIE_INNER_BYTES);
+const _: () = assert!(
+    MAX_TAG_117_SUBMIT_EXTENSION_BATCH_WITH_DA_BYTES <= crate::p2p::MAX_GOSSIPED_CONTRACT_RPC_BYTES
+);
+const _: () = assert!(MAX_TAG_213_ROTATE_ACCOUNT_KEY_BYTES <= MAX_COOKIE_INNER_BYTES);
+const _: () =
+    assert!(MAX_TAG_213_ROTATE_ACCOUNT_KEY_BYTES <= crate::p2p::MAX_GOSSIPED_CONTRACT_RPC_BYTES);
+const _: () = assert!(1 + 4 + crate::p2p::MAX_CONSENSUS_TX_BYTES <= MAX_COOKIE_INNER_BYTES);
+const _: () = assert!(MAX_COOKIE_INNER_BYTES + 128 <= crate::MAX_FRAGMENTED_PACKET_BYTES);
+/// Maximum canonical `encode_holder_signal_op` payload carried by
+/// [`crate::rpc::NodeRpcRequest::SubmitHolderSignal`] and
+/// [`crate::p2p::P2pMessage::GossipHolderSignal`] (`167 B` statement/header + `256 KiB` STARK proof).
+pub const MAX_HOLDER_SIGNAL_WIRE_BYTES: usize =
+    xcr_consensus::holder_consent::SealedHolderSignal::STATEMENT_BYTES
+        + 2
+        + 16
+        + 4
+        + xcr_consensus::holder_consent::MAX_HOLDER_SIGNAL_PROOF_BYTES;
+/// Maximum canonical encoded [`crate::cold_sign_wire::SponsoredFeeVoucherWire`] bytes
+/// carried by [`crate::rpc::NodeRpcRequest::SponsoredRegisterAccount`] (`tag 221`) and
+/// [`crate::rpc::NodeRpcRequest::SponsoredRegisterOrTransferHandle`] (`tag 222`, `IFR-06`).
+pub const MAX_SPONSOR_VOUCHER_BYTES: usize = crate::cold_sign_wire::MAX_SPONSOR_VOUCHER_BYTES;
+/// Maximum UTF-8 byte length of a [`crate::rpc::NodeRpcResponse::Error`] message on the wire.
+pub const MAX_RPC_ERROR_MESSAGE_BYTES: usize = 256;
+
+const _: () = assert!(MAX_HOLDER_SIGNAL_WIRE_BYTES <= crate::MAX_FRAGMENTED_PACKET_BYTES);
 
 const _: () = assert!(
     1 + 4 + MAX_STEALTH_HEADERS_PER_PAGE * COMPACT_STEALTH_HEADER_BYTES + 17

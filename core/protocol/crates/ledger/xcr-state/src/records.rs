@@ -479,6 +479,375 @@ impl HolderTallyState {
     }
 }
 
+/// Frozen shielded-pool snapshot bound to an upgrade proposal version for holder-consent
+/// signalling (`RA3-CRIT-03`, `docs/UPGRADES.md` §12).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HolderProposalSnapshot {
+    pub snapshot_root: [u8; 32],
+    pub unspent_root: [u8; 32],
+    pub pool_value_at_snapshot: u128,
+    pub snapshot_epoch: EpochId,
+}
+
+/// Canonical, deterministic, WAL-persisted & state-root-committed snapshot of the three-room
+/// [`xcr_primitives::LaneFeeMarket`] congestion fee controller (`[C-24]`).
+///
+/// Persisting all three lane base fees, minimum fee floors, and capacities inside
+/// [`crate::LedgerState`] (WAL, snapshots, `LedgerUndoLog`, and `state_merkle_root()`) guarantees
+/// that genesis-replayed, snapshot-synced, and restarted nodes derive bit-exact identical base
+/// fees on every epoch seal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoredLaneFeeMarket {
+    pub fast_pay_base_fee_bits: u128,
+    pub fast_pay_min_fee_bits: u128,
+    pub contract_seal_base_fee_bits: u128,
+    pub contract_seal_min_fee_bits: u128,
+    pub shielded_pool_base_fee_bits: u128,
+    pub shielded_pool_min_fee_bits: u128,
+    pub fast_path_lane_capacity: u32,
+    pub seal_lane_capacity: u32,
+    pub shielded_lane_capacity: u32,
+}
+
+impl StoredLaneFeeMarket {
+    /// Builds the canonical three-room state matching
+    /// [`xcr_primitives::LaneFeeMarket::new_with_capacities`].
+    #[inline]
+    pub const fn new_with_capacities(
+        min_base_fee_bits: u128,
+        elastic_1bit_floor: bool,
+        fast_path_lane_capacity: u32,
+        seal_lane_capacity: u32,
+        shielded_lane_capacity: u32,
+    ) -> Self {
+        let floor = if elastic_1bit_floor {
+            xcr_primitives::ELASTIC_FEE_FLOOR_BITS
+        } else if min_base_fee_bits == 0 {
+            1
+        } else {
+            min_base_fee_bits
+        };
+        let initial = if min_base_fee_bits < floor {
+            floor
+        } else {
+            min_base_fee_bits
+        };
+        Self {
+            fast_pay_base_fee_bits: initial,
+            fast_pay_min_fee_bits: floor,
+            contract_seal_base_fee_bits: initial,
+            contract_seal_min_fee_bits: floor,
+            shielded_pool_base_fee_bits: initial,
+            shielded_pool_min_fee_bits: floor,
+            fast_path_lane_capacity: if fast_path_lane_capacity == 0 {
+                1
+            } else {
+                fast_path_lane_capacity
+            },
+            seal_lane_capacity: if seal_lane_capacity == 0 {
+                1
+            } else {
+                seal_lane_capacity
+            },
+            shielded_lane_capacity: if shielded_lane_capacity == 0 {
+                1
+            } else {
+                shielded_lane_capacity
+            },
+        }
+    }
+
+    /// Builds the canonical three-room state for default genesis lane capacities.
+    #[inline]
+    pub const fn new_for_rules(min_base_fee_bits: u128, elastic_1bit_floor: bool) -> Self {
+        Self::new_with_capacities(
+            min_base_fee_bits,
+            elastic_1bit_floor,
+            xcr_primitives::LaneFeeMarket::FAST_PATH_LANE_CAPACITY as u32,
+            xcr_primitives::LaneFeeMarket::SEAL_LANE_CAPACITY as u32,
+            xcr_primitives::LaneFeeMarket::SHIELDED_LANE_CAPACITY as u32,
+        )
+    }
+
+    /// Captures a [`StoredLaneFeeMarket`] from a live [`xcr_primitives::LaneFeeMarket`] and the
+    /// active rules' minimum fee floor.
+    #[inline]
+    pub fn from_lane_fee_market_for_rules(
+        market: &xcr_primitives::LaneFeeMarket,
+        min_base_fee_bits: u128,
+        elastic_1bit_floor: bool,
+    ) -> Self {
+        let floor = if elastic_1bit_floor {
+            xcr_primitives::ELASTIC_FEE_FLOOR_BITS
+        } else {
+            min_base_fee_bits.max(1)
+        };
+        Self::from_lane_fee_market_with_floors(market, floor, floor, floor)
+    }
+
+    /// Captures a [`StoredLaneFeeMarket`] from a live [`xcr_primitives::LaneFeeMarket`] with
+    /// explicit per-lane minimum fee floors.
+    #[inline]
+    pub fn from_lane_fee_market_with_floors(
+        market: &xcr_primitives::LaneFeeMarket,
+        fast_pay_min_fee_bits: u128,
+        contract_seal_min_fee_bits: u128,
+        shielded_pool_min_fee_bits: u128,
+    ) -> Self {
+        let clamp_cap = |cap: usize| -> u32 { u32::try_from(cap).unwrap_or(u32::MAX).max(1) };
+        let fast_min = fast_pay_min_fee_bits.max(1);
+        let seal_min = contract_seal_min_fee_bits.max(1);
+        let pool_min = shielded_pool_min_fee_bits.max(1);
+        Self {
+            fast_pay_base_fee_bits: market.fast_pay.base_fee().bits().max(fast_min),
+            fast_pay_min_fee_bits: fast_min,
+            contract_seal_base_fee_bits: market.contract_seal.base_fee().bits().max(seal_min),
+            contract_seal_min_fee_bits: seal_min,
+            shielded_pool_base_fee_bits: market.shielded_pool.base_fee().bits().max(pool_min),
+            shielded_pool_min_fee_bits: pool_min,
+            fast_path_lane_capacity: clamp_cap(market.fast_path_lane_capacity),
+            seal_lane_capacity: clamp_cap(market.seal_lane_capacity),
+            shielded_lane_capacity: clamp_cap(market.shielded_lane_capacity),
+        }
+    }
+
+    /// Materializes a [`xcr_primitives::LaneFeeMarket`] with identical base fees, floors, and
+    /// capacities (clamping any zero floors/capacities to `1`).
+    #[inline]
+    pub fn to_lane_fee_market(&self) -> xcr_primitives::LaneFeeMarket {
+        xcr_primitives::LaneFeeMarket {
+            fast_pay: xcr_primitives::DynamicFeeController::new_with_bounds(
+                self.fast_pay_base_fee_bits,
+                self.fast_pay_min_fee_bits,
+            ),
+            contract_seal: xcr_primitives::DynamicFeeController::new_with_bounds(
+                self.contract_seal_base_fee_bits,
+                self.contract_seal_min_fee_bits,
+            ),
+            shielded_pool: xcr_primitives::DynamicFeeController::new_with_bounds(
+                self.shielded_pool_base_fee_bits,
+                self.shielded_pool_min_fee_bits,
+            ),
+            fast_path_lane_capacity: (self.fast_path_lane_capacity.max(1)) as usize,
+            seal_lane_capacity: (self.seal_lane_capacity.max(1)) as usize,
+            shielded_lane_capacity: (self.shielded_lane_capacity.max(1)) as usize,
+        }
+    }
+
+    /// Reconfigures floors and capacities for active `ProtocolRules` via
+    /// [`xcr_primitives::LaneFeeMarket::reconfigure_for_rules`], preserving accumulated congestion
+    /// base fees above the new floor.
+    pub fn reconfigure_for_rules(
+        &mut self,
+        min_base_fee_bits: u128,
+        elastic_1bit_floor: bool,
+        fast_cap: usize,
+        seal_cap: usize,
+        shielded_cap: usize,
+    ) {
+        let mut market = self.to_lane_fee_market();
+        market.reconfigure_for_rules(
+            min_base_fee_bits,
+            elastic_1bit_floor,
+            fast_cap,
+            seal_cap,
+            shielded_cap,
+        );
+        *self =
+            Self::from_lane_fee_market_for_rules(&market, min_base_fee_bits, elastic_1bit_floor);
+    }
+
+    /// Advances all three fee rooms deterministically at an epoch seal using
+    /// [`xcr_primitives::LaneFeeMarket::on_epoch_sealed`].
+    pub fn on_epoch_sealed(
+        &mut self,
+        fast_pay_count: usize,
+        contract_op_count: usize,
+        pool_spend_count: usize,
+    ) {
+        let mut market = self.to_lane_fee_market();
+        market.on_epoch_sealed(fast_pay_count, contract_op_count, pool_spend_count);
+        *self = Self::from_lane_fee_market_with_floors(
+            &market,
+            self.fast_pay_min_fee_bits,
+            self.contract_seal_min_fee_bits,
+            self.shielded_pool_min_fee_bits,
+        );
+    }
+
+    /// Canonical 256-bit state-tree leaf committing all three rooms' base fees, floors, and
+    /// capacities (`[C-24]`).
+    #[inline]
+    pub fn leaf_hash(&self) -> Hash32 {
+        xcr_crypto::domain_hash(
+            "XCR.STATE.LANE_FEE_MARKET.V1",
+            &[
+                &self.fast_pay_base_fee_bits.to_le_bytes(),
+                &self.fast_pay_min_fee_bits.to_le_bytes(),
+                &self.contract_seal_base_fee_bits.to_le_bytes(),
+                &self.contract_seal_min_fee_bits.to_le_bytes(),
+                &self.shielded_pool_base_fee_bits.to_le_bytes(),
+                &self.shielded_pool_min_fee_bits.to_le_bytes(),
+                &self.fast_path_lane_capacity.to_le_bytes(),
+                &self.seal_lane_capacity.to_le_bytes(),
+                &self.shielded_lane_capacity.to_le_bytes(),
+            ],
+        )
+    }
+}
+
+/// Consensus-gated shielded-pool sunset state (`P-C03`).
+///
+/// Once activated in [`crate::LedgerState::pq_pool_sunset`], normal Goldilocks/RPO pool
+/// deposits and spends freeze at `frozen_rpo_era` and Year-200 Suite `0x03` (`M31` +
+/// `SHAKE256-384`) emergency exits unlock up to `frozen_pool_balance_bits`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolSunsetState {
+    pub frozen_rpo_era: u32,
+    pub activated_epoch: EpochId,
+    pub frozen_pool_balance_bits: u128,
+    pub reason_code: u8,
+}
+
+impl PoolSunsetState {
+    /// Canonical 256-bit state-tree leaf committing this consensus-gated pool sunset state.
+    #[inline]
+    pub fn leaf_hash(&self) -> Hash32 {
+        crate::state_leaves::pq_pool_sunset_leaf_hash(self)
+    }
+}
+
+/// Depth of the parallel `SHAKE256-384` emergency backup note commitment tree (`2^48` notes),
+/// matching `xcr_stark_circuits::pool::emergency_exit::BackupNoteTree384`.
+pub const BACKUP_NOTE_TREE_384_DEPTH: usize = 48;
+
+const BACKUP_NOTE_384_LEAF_TAG: &str = "XCR.POOL.EMERGENCY.TREE.LEAF.SHAKE256.V1";
+const BACKUP_NOTE_384_NODE_TAG: &str = "XCR.POOL.EMERGENCY.TREE.NODE.SHAKE256.V1";
+
+/// Incremental `O(depth)` `SHAKE256-384` Merkle frontier maintaining
+/// [`crate::LedgerState::pq_pool_backup_root_384`] bit-identically to
+/// `xcr_stark_circuits::pool::emergency_exit::BackupNoteTree384::with_depth(48)` in `<= 2.4 KiB`
+/// RAM across `2^48` shielded outputs (`P-C03`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BackupNoteFrontier384 {
+    /// Total number of backup note commitments appended (`0..2^48`).
+    pub leaves_count: u64,
+    /// Filled left-sibling subtrees sorted in ascending level order `d in 0..48`, containing one
+    /// entry for each set bit of `leaves_count`.
+    pub filled_subtrees: Vec<(u8, [u8; 48])>,
+}
+
+impl BackupNoteFrontier384 {
+    /// Returns `true` when zero backup commitments have been appended.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.leaves_count == 0 && self.filled_subtrees.is_empty()
+    }
+
+    /// Validates structural invariants: `leaves_count < 2^48`, levels strictly ascending and
+    /// `< 48`, and levels match the exact set bits of `leaves_count`.
+    pub fn is_valid(&self) -> bool {
+        if self.leaves_count >= (1u64 << BACKUP_NOTE_TREE_384_DEPTH) {
+            return false;
+        }
+        let mut mask = 0u64;
+        let mut prev: Option<u8> = None;
+        for &(level, _) in &self.filled_subtrees {
+            if usize::from(level) >= BACKUP_NOTE_TREE_384_DEPTH {
+                return false;
+            }
+            if let Some(p) = prev
+                && level <= p
+            {
+                return false;
+            }
+            prev = Some(level);
+            mask |= 1u64 << level;
+        }
+        mask == self.leaves_count
+    }
+
+    /// Appends one 48-byte `SHAKE256-384` backup note commitment and returns its 64-bit global
+    /// position. Fails closed if the tree has reached capacity (`2^48`) or its frontier is invalid.
+    pub fn append(&mut self, backup_cm: [u8; 48]) -> Result<u64, &'static str> {
+        if !self.is_valid() {
+            return Err("corrupt BackupNoteFrontier384 state");
+        }
+        let pos = self.leaves_count;
+        if pos >= (1u64 << BACKUP_NOTE_TREE_384_DEPTH) {
+            return Err("BackupNoteFrontier384 capacity exhausted");
+        }
+        let mut cur = xcr_stark::m31_suite::shake256_384(BACKUP_NOTE_384_LEAF_TAG, &[&backup_cm]);
+        let mut level = 0u8;
+        let mut cursor = pos;
+        let mut remaining = Vec::with_capacity(self.filled_subtrees.len() + 1);
+        let mut iter = self.filled_subtrees.iter().copied().peekable();
+
+        while (cursor & 1) == 1 {
+            let Some((lvl, left)) = iter.next() else {
+                return Err("corrupt BackupNoteFrontier384 missing left sibling");
+            };
+            if lvl != level {
+                return Err("corrupt BackupNoteFrontier384 level mismatch");
+            }
+            cur = xcr_stark::m31_suite::shake256_384(BACKUP_NOTE_384_NODE_TAG, &[&left, &cur]);
+            cursor >>= 1;
+            level = level.saturating_add(1);
+        }
+
+        remaining.push((level, cur));
+        remaining.extend(iter);
+        self.filled_subtrees = remaining;
+        self.leaves_count = pos + 1;
+        Ok(pos)
+    }
+
+    /// Computes the exact 48-byte `SHAKE256-384` Merkle root matching
+    /// `BackupNoteTree384::with_depth(48).root()`.
+    pub fn root(&self) -> [u8; 48] {
+        let mut empty = [0u8; 48];
+        if self.leaves_count == 0 {
+            for _ in 0..BACKUP_NOTE_TREE_384_DEPTH {
+                empty =
+                    xcr_stark::m31_suite::shake256_384(BACKUP_NOTE_384_NODE_TAG, &[&empty, &empty]);
+            }
+            return empty;
+        }
+        let mut cur = empty;
+        let mut idx = 0usize;
+        for d in 0..BACKUP_NOTE_TREE_384_DEPTH {
+            if ((self.leaves_count >> d) & 1) == 1 {
+                let left = self
+                    .filled_subtrees
+                    .get(idx)
+                    .filter(|(lvl, _)| usize::from(*lvl) == d)
+                    .map_or(empty, |(_, h)| *h);
+                if self
+                    .filled_subtrees
+                    .get(idx)
+                    .is_some_and(|(lvl, _)| usize::from(*lvl) == d)
+                {
+                    idx += 1;
+                }
+                cur = xcr_stark::m31_suite::shake256_384(BACKUP_NOTE_384_NODE_TAG, &[&left, &cur]);
+            } else {
+                cur = xcr_stark::m31_suite::shake256_384(BACKUP_NOTE_384_NODE_TAG, &[&cur, &empty]);
+            }
+            if d + 1 < BACKUP_NOTE_TREE_384_DEPTH {
+                empty =
+                    xcr_stark::m31_suite::shake256_384(BACKUP_NOTE_384_NODE_TAG, &[&empty, &empty]);
+            }
+        }
+        cur
+    }
+
+    /// Canonical 256-bit state-tree leaf committing this backup note frontier.
+    #[inline]
+    pub fn leaf_hash(&self) -> Hash32 {
+        crate::state_leaves::pq_pool_backup_frontier_384_leaf_hash(self)
+    }
+}
+
 // xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
 #[allow(dead_code, clippy::too_many_arguments)]
 #[deprecated(

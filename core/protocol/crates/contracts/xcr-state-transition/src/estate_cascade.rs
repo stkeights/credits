@@ -47,13 +47,17 @@ use alloc::vec::Vec;
 use xcr_consensus::ProtocolRules;
 use xcr_contracts::held_payments::held_payment_claim_digest;
 pub use xcr_contracts::inheritance::heir_escrow_claim_id;
-use xcr_crypto::{STEALTH_KEM_CT_BYTES, domain_hash};
+use xcr_crypto::domain_hash;
 use xcr_primitives::{
-    Address, Amount, ChainDomain, EpochId, Hash32, LegacyAllocation, LegacySplitPolicy, VaultState,
+    Address, Amount, ChainDomain, EpochId, Hash32, KEM_ALG_ML_KEM_768, KEM_ALG_ML_KEM_1024,
+    LEGACY_KEM_CT_BYTES, LEGACY_KEM_CT_ML_KEM_1024_BYTES, LegacyAllocation, LegacySplitPolicy,
+    VaultState,
 };
 use xcr_state::{
     CascadingEstateEscrow, LedgerState, StoredDeed, StoredHeldPayment, StoredLegacyState, WalRecord,
 };
+
+use crate::MAX_SWEEP_ITEMS_PER_SEAL;
 
 use crate::fast_pay::stealth_claim_nullifier_v1;
 use crate::legacy_distribution::{
@@ -119,11 +123,22 @@ pub fn cascade_take_back_nullifier(owner: &Address, idx: usize) -> Hash32 {
     )
 }
 
-/// Returns `true` when `alloc` carries a full ML-KEM stealth ciphertext and therefore pays into a
-/// one-time stealth output.
+/// Returns `true` when `len` is a valid ML-KEM stealth ciphertext length
+/// (`ML-KEM-768` = `1,088 B` or `ML-KEM-1024` = `1,568 B`, `08 HIGH-03`).
+#[inline]
+pub const fn is_valid_kem_ct_len(len: usize) -> bool {
+    len == LEGACY_KEM_CT_BYTES || len == LEGACY_KEM_CT_ML_KEM_1024_BYTES
+}
+
+/// Returns `true` when `alloc` carries a full ML-KEM-768 (`1,088 B`) or ML-KEM-1024 (`1,568 B`)
+/// stealth ciphertext and therefore pays into a one-time stealth output (`08 HIGH-03`).
 #[inline]
 pub fn is_stealth_allocation(alloc: &LegacyAllocation) -> bool {
-    alloc.kem_ciphertext.len() == STEALTH_KEM_CT_BYTES
+    match alloc.kem_alg {
+        KEM_ALG_ML_KEM_768 => alloc.kem_ciphertext.len() == LEGACY_KEM_CT_BYTES,
+        KEM_ALG_ML_KEM_1024 => alloc.kem_ciphertext.len() == LEGACY_KEM_CT_ML_KEM_1024_BYTES,
+        _ => is_valid_kem_ct_len(alloc.kem_ciphertext.len()),
+    }
 }
 
 /// Zero-clone lightweight overlay over [`LedgerState`] tracking only the entries touched during
@@ -701,7 +716,7 @@ pub(crate) fn close_due_estate_windows_records_in(
     let mut out = EstateCascadeOutput::default();
     let due = overlay.due_estate_windows(epoch.0);
 
-    for owner in due {
+    for owner in due.into_iter().take(MAX_SWEEP_ITEMS_PER_SEAL) {
         let Some(mut escrow) = overlay.estate_escrow(&owner).cloned() else {
             continue;
         };
@@ -839,7 +854,7 @@ mod tests {
             kem_alg: 1,
             ephemeral_pub: [seed ^ 0x11; 32],
             view_tag: seed,
-            kem_ciphertext: vec![seed; STEALTH_KEM_CT_BYTES],
+            kem_ciphertext: vec![seed; LEGACY_KEM_CT_BYTES],
             sealed_note: [0u8; xcr_primitives::LEGACY_NOTE_SEALED_BYTES],
         }
     }

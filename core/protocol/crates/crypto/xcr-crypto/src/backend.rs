@@ -53,7 +53,7 @@
 
 use core::fmt;
 #[cfg(feature = "std")]
-use std::sync::RwLock;
+use std::sync::OnceLock;
 
 use crate::chacha20poly1305;
 use crate::keccak;
@@ -84,27 +84,27 @@ pub struct ScalarBackend;
 impl CryptoBackend for ScalarBackend {
     #[inline]
     fn sha256(&self, data: &[u8]) -> [u8; 32] {
-        sha256::sha256(data)
+        sha256::sha256_scalar(data)
     }
 
     #[inline]
     fn sha3_256(&self, data: &[u8]) -> [u8; 32] {
-        keccak::sha3_256(data)
+        keccak::sha3_256_scalar(data)
     }
 
     #[inline]
     fn sha3_384(&self, data: &[u8]) -> [u8; 48] {
-        keccak::sha3_384(data)
+        keccak::sha3_384_scalar(data)
     }
 
     #[inline]
     fn keccak_f1600(&self, state: &mut [u64; 25]) {
-        keccak::keccak_f1600(state);
+        keccak::keccak_f1600_scalar(state);
     }
 
     #[inline]
     fn chacha20_xor(&self, key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: &mut [u8]) {
-        chacha20poly1305::chacha20_xor(key, counter, nonce, data);
+        chacha20poly1305::chacha20_xor_scalar(key, counter, nonce, data);
     }
 }
 
@@ -159,7 +159,7 @@ impl core::error::Error for BackendParityError {}
 static SCALAR_BACKEND: ScalarBackend = ScalarBackend;
 
 #[cfg(feature = "std")]
-static ACTIVE_BACKEND: RwLock<Option<&'static dyn CryptoBackend>> = RwLock::new(None);
+static ACTIVE_BACKEND: OnceLock<&'static dyn CryptoBackend> = OnceLock::new();
 
 fn fill_deterministic(buf: &mut [u8], seed: u8) {
     for (i, byte) in buf.iter_mut().enumerate() {
@@ -168,52 +168,107 @@ fn fill_deterministic(buf: &mut [u8], seed: u8) {
 }
 
 /// Verifies that `candidate` is bit-for-bit identical to [`ScalarBackend`] across every method on
-/// [`CryptoBackend`] using deterministic boundary and multi-block vectors.
+/// [`CryptoBackend`] using deterministic boundary, unaligned-offset, extremal bit-pattern, and
+/// multi-block high-counter vectors (`H-03`).
 ///
 /// Any single-bit discrepancy in `sha256`, `sha3_256`, `sha3_384`, `keccak_f1600`, or
 /// `chacha20_xor` returns the corresponding [`BackendParityError`] variant.
 pub fn verify_backend_bit_exact(candidate: &dyn CryptoBackend) -> Result<(), BackendParityError> {
     let reference = &SCALAR_BACKEND;
 
-    let mut input = [0u8; 1024];
+    // 1024 + 16 bytes lets us slice at unaligned offsets (0, 1, 3, 7, 15) up to 1,024 bytes.
+    let mut input = [0u8; 1040];
     fill_deterministic(&mut input, 0x5a);
+    let zeros = [0x00u8; 1024];
+    let ones = [0xffu8; 1024];
 
-    // 1. SHA-256: empty, single-byte, padding boundaries (55/56), block edges (64/65),
-    //    double-block (128), and multi-block (1,024).
-    for len in [0usize, 1, 55, 56, 64, 65, 128, 1024] {
+    // 1. SHA-256: empty, single-byte, padding boundaries (55/56), block edges (63/64/65),
+    //    multi-block double-padding tails (119/120/127/128/191/192), multi-block (1,024),
+    //    unaligned slice start offsets, and extremal all-0x00 / all-0xff inputs.
+    for len in [
+        0usize, 1, 55, 56, 63, 64, 65, 119, 120, 127, 128, 191, 192, 1024,
+    ] {
         let slice = &input[..len];
         if candidate.sha256(slice) != reference.sha256(slice) {
             return Err(BackendParityError::Sha256Mismatch);
         }
     }
+    for offset in [1usize, 3, 7, 15] {
+        for len in [1usize, 55, 56, 64, 119, 120, 127, 128, 1024] {
+            let slice = &input[offset..offset + len];
+            if candidate.sha256(slice) != reference.sha256(slice) {
+                return Err(BackendParityError::Sha256Mismatch);
+            }
+        }
+    }
+    for buf in [&zeros[..], &ones[..]] {
+        for len in [55usize, 56, 119, 120, 128, 1024] {
+            let slice = &buf[..len];
+            if candidate.sha256(slice) != reference.sha256(slice) {
+                return Err(BackendParityError::Sha256Mismatch);
+            }
+        }
+    }
 
-    // 2. SHA3-256 (rate = 136 bytes): empty, 1B, pad10*1 single-byte edge (135), exact rate (136),
-    //    rate+1 (137), two full rates (272), and multi-block (1,024).
-    for len in [0usize, 1, 135, 136, 137, 272, 1024] {
+    // 2. SHA3-256 (rate = 136 bytes): empty, 1B, pad10*1 edges (135/136/137), two-rate edges
+    //    (271/272/273), multi-block (1,024), unaligned offsets, and extremal patterns.
+    for len in [0usize, 1, 135, 136, 137, 271, 272, 273, 1024] {
         let slice = &input[..len];
         if candidate.sha3_256(slice) != reference.sha3_256(slice) {
             return Err(BackendParityError::Sha3_256Mismatch);
         }
     }
+    for offset in [1usize, 3, 7] {
+        for len in [135usize, 136, 137, 272, 1024] {
+            let slice = &input[offset..offset + len];
+            if candidate.sha3_256(slice) != reference.sha3_256(slice) {
+                return Err(BackendParityError::Sha3_256Mismatch);
+            }
+        }
+    }
+    for buf in [&zeros[..], &ones[..]] {
+        for len in [135usize, 136, 272] {
+            if candidate.sha3_256(&buf[..len]) != reference.sha3_256(&buf[..len]) {
+                return Err(BackendParityError::Sha3_256Mismatch);
+            }
+        }
+    }
 
-    // 3. SHA3-384 (rate = 104 bytes): empty, 1B, pad10*1 single-byte edge (103), exact rate (104),
-    //    rate+1 (105), two full rates (208), and multi-block (1,024).
-    for len in [0usize, 1, 103, 104, 105, 208, 1024] {
+    // 3. SHA3-384 (rate = 104 bytes): empty, 1B, pad10*1 edges (103/104/105), two-rate edges
+    //    (207/208/209), multi-block (1,024), unaligned offsets, and extremal patterns.
+    for len in [0usize, 1, 103, 104, 105, 207, 208, 209, 1024] {
         let slice = &input[..len];
         if candidate.sha3_384(slice) != reference.sha3_384(slice) {
             return Err(BackendParityError::Sha3_384Mismatch);
         }
     }
+    for offset in [1usize, 3, 7] {
+        for len in [103usize, 104, 105, 208, 1024] {
+            let slice = &input[offset..offset + len];
+            if candidate.sha3_384(slice) != reference.sha3_384(slice) {
+                return Err(BackendParityError::Sha3_384Mismatch);
+            }
+        }
+    }
+    for buf in [&zeros[..], &ones[..]] {
+        for len in [103usize, 104, 208] {
+            if candidate.sha3_384(&buf[..len]) != reference.sha3_384(&buf[..len]) {
+                return Err(BackendParityError::Sha3_384Mismatch);
+            }
+        }
+    }
 
-    // 4. Keccak-f[1600]: all-zero state, alternating bit-pattern state, and chained
-    //    double-permutation state.
+    // 4. Keccak-f[1600]: all-zero state, all-ones state, alternating bit-pattern state, and
+    //    chained double-permutation state.
     {
-        let mut cand_zero = [0u64; 25];
-        let mut ref_zero = [0u64; 25];
-        candidate.keccak_f1600(&mut cand_zero);
-        reference.keccak_f1600(&mut ref_zero);
-        if cand_zero != ref_zero {
-            return Err(BackendParityError::KeccakMismatch);
+        for init in [[0u64; 25], [u64::MAX; 25]] {
+            let mut cand_state = init;
+            let mut ref_state = init;
+            candidate.keccak_f1600(&mut cand_state);
+            reference.keccak_f1600(&mut ref_state);
+            if cand_state != ref_state {
+                return Err(BackendParityError::KeccakMismatch);
+            }
         }
 
         let mut cand_alt = [0u64; 25];
@@ -249,23 +304,57 @@ pub fn verify_backend_bit_exact(candidate: &dyn CryptoBackend) -> Result<(), Bac
         }
     }
 
-    // 5. ChaCha20: counters 0, 1, and u32::MAX edge; partial, exact-block, cross-block, and
-    //    multi-block XORs over non-zero plaintext with non-zero key & nonce.
+    // 5. ChaCha20: counters 0, 1, signed-32-bit boundary (0x7fff_fffc), high multi-block SIMD
+    //    boundaries (u32::MAX - 7 for 8-block AVX2, u32::MAX - 3 for 4-block SSE2/NEON),
+    //    and u32::MAX single-block edge, including unaligned buffer offsets and >= 1,024 B at counter 0.
     let mut key = [0u8; 32];
     fill_deterministic(&mut key, 0x13);
     let mut nonce = [0u8; 12];
     fill_deterministic(&mut nonce, 0xa7);
 
-    let mut cand_buf = [0u8; 577];
-    let mut ref_buf = [0u8; 577];
+    let mut cand_buf = [0u8; 1040];
+    let mut ref_buf = [0u8; 1040];
 
     for counter in [0u32, 1u32] {
-        for len in [0usize, 1, 63, 64, 65, 320, 577] {
+        for len in [0usize, 1, 63, 64, 65, 256, 320, 512, 577, 1024] {
             cand_buf[..len].copy_from_slice(&input[..len]);
             ref_buf[..len].copy_from_slice(&input[..len]);
             candidate.chacha20_xor(&key, counter, &nonce, &mut cand_buf[..len]);
             reference.chacha20_xor(&key, counter, &nonce, &mut ref_buf[..len]);
             if cand_buf[..len] != ref_buf[..len] {
+                return Err(BackendParityError::ChaCha20Mismatch);
+            }
+        }
+    }
+
+    // Unaligned slice offsets (catches accidental aligned SIMD load/store instructions).
+    for offset in [1usize, 3, 7, 15] {
+        for len in [1usize, 64, 256, 512, 577, 1024] {
+            cand_buf[offset..offset + len].copy_from_slice(&input[offset..offset + len]);
+            ref_buf[offset..offset + len].copy_from_slice(&input[offset..offset + len]);
+            candidate.chacha20_xor(&key, 0, &nonce, &mut cand_buf[offset..offset + len]);
+            reference.chacha20_xor(&key, 0, &nonce, &mut ref_buf[offset..offset + len]);
+            if cand_buf[offset..offset + len] != ref_buf[offset..offset + len] {
+                return Err(BackendParityError::ChaCha20Mismatch);
+            }
+        }
+    }
+
+    // Multi-block high counters: exact 8-block AVX2 tail at u32::MAX - 7, 4-block SSE2/NEON tail
+    // at u32::MAX - 3, and signed 32-bit crossing at 0x7fff_fffc -> 0x8000_0003.
+    for (counter, len) in [
+        (u32::MAX - 7, 512usize),
+        (u32::MAX - 7, 511usize),
+        (u32::MAX - 3, 256usize),
+        (0x7fff_fffc, 512usize),
+        (0x7fff_fffc, 577usize),
+    ] {
+        for offset in [0usize, 1] {
+            cand_buf[offset..offset + len].copy_from_slice(&input[offset..offset + len]);
+            ref_buf[offset..offset + len].copy_from_slice(&input[offset..offset + len]);
+            candidate.chacha20_xor(&key, counter, &nonce, &mut cand_buf[offset..offset + len]);
+            reference.chacha20_xor(&key, counter, &nonce, &mut ref_buf[offset..offset + len]);
+            if cand_buf[offset..offset + len] != ref_buf[offset..offset + len] {
                 return Err(BackendParityError::ChaCha20Mismatch);
             }
         }
@@ -286,15 +375,15 @@ pub fn verify_backend_bit_exact(candidate: &dyn CryptoBackend) -> Result<(), Bac
 }
 
 /// Returns the active process-wide [`CryptoBackend`], defaulting to [`ScalarBackend`].
+///
+/// Uses a lock-free [`OnceLock`] read fast-path in `std` builds (zero `RwLock` contention on
+/// consensus verification hot paths).
 #[must_use]
 #[inline]
 pub fn active_crypto_backend() -> &'static dyn CryptoBackend {
     #[cfg(feature = "std")]
     {
-        let guard = ACTIVE_BACKEND
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.unwrap_or(&SCALAR_BACKEND)
+        ACTIVE_BACKEND.get().copied().unwrap_or(&SCALAR_BACKEND)
     }
     #[cfg(not(feature = "std"))]
     {
@@ -315,14 +404,9 @@ pub fn register_verified_crypto_backend(
 
     #[cfg(feature = "std")]
     {
-        let mut slot = ACTIVE_BACKEND
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if slot.is_some() {
-            return Err(BackendParityError::AlreadyRegistered);
-        }
-        *slot = Some(backend);
-        Ok(())
+        ACTIVE_BACKEND
+            .set(backend)
+            .map_err(|_| BackendParityError::AlreadyRegistered)
     }
 
     #[cfg(not(feature = "std"))]
@@ -573,5 +657,106 @@ mod tests {
             );
             assert!(!register_crypto_backend(&SCALAR_BACKEND));
         }
+    }
+
+    #[test]
+    fn parity_gate_catches_unaligned_double_padding_and_high_chacha_counter_bugs() {
+        struct UnalignedSha256Fault;
+        impl CryptoBackend for UnalignedSha256Fault {
+            fn sha256(&self, data: &[u8]) -> [u8; 32] {
+                let mut out = ScalarBackend.sha256(data);
+                if data.len() == 119 && (data.as_ptr() as usize) % 2 == 1 {
+                    out[0] ^= 0x01;
+                }
+                out
+            }
+            fn sha3_256(&self, data: &[u8]) -> [u8; 32] {
+                ScalarBackend.sha3_256(data)
+            }
+            fn sha3_384(&self, data: &[u8]) -> [u8; 48] {
+                ScalarBackend.sha3_384(data)
+            }
+            fn keccak_f1600(&self, state: &mut [u64; 25]) {
+                ScalarBackend.keccak_f1600(state);
+            }
+            fn chacha20_xor(
+                &self,
+                key: &[u8; 32],
+                counter: u32,
+                nonce: &[u8; 12],
+                data: &mut [u8],
+            ) {
+                ScalarBackend.chacha20_xor(key, counter, nonce, data);
+            }
+        }
+
+        struct SignedBoundaryChaChaFault;
+        impl CryptoBackend for SignedBoundaryChaChaFault {
+            fn sha256(&self, data: &[u8]) -> [u8; 32] {
+                ScalarBackend.sha256(data)
+            }
+            fn sha3_256(&self, data: &[u8]) -> [u8; 32] {
+                ScalarBackend.sha3_256(data)
+            }
+            fn sha3_384(&self, data: &[u8]) -> [u8; 48] {
+                ScalarBackend.sha3_384(data)
+            }
+            fn keccak_f1600(&self, state: &mut [u64; 25]) {
+                ScalarBackend.keccak_f1600(state);
+            }
+            fn chacha20_xor(
+                &self,
+                key: &[u8; 32],
+                counter: u32,
+                nonce: &[u8; 12],
+                data: &mut [u8],
+            ) {
+                ScalarBackend.chacha20_xor(key, counter, nonce, data);
+                if counter == 0x7fff_fffc && data.len() == 512 {
+                    data[256] ^= 0x40;
+                }
+            }
+        }
+
+        struct HighCounterChaChaFault;
+        impl CryptoBackend for HighCounterChaChaFault {
+            fn sha256(&self, data: &[u8]) -> [u8; 32] {
+                ScalarBackend.sha256(data)
+            }
+            fn sha3_256(&self, data: &[u8]) -> [u8; 32] {
+                ScalarBackend.sha3_256(data)
+            }
+            fn sha3_384(&self, data: &[u8]) -> [u8; 48] {
+                ScalarBackend.sha3_384(data)
+            }
+            fn keccak_f1600(&self, state: &mut [u64; 25]) {
+                ScalarBackend.keccak_f1600(state);
+            }
+            fn chacha20_xor(
+                &self,
+                key: &[u8; 32],
+                counter: u32,
+                nonce: &[u8; 12],
+                data: &mut [u8],
+            ) {
+                ScalarBackend.chacha20_xor(key, counter, nonce, data);
+                if counter == u32::MAX - 7 && data.len() == 512 {
+                    data[511] ^= 0x80;
+                }
+            }
+        }
+
+        assert_eq!(
+            verify_backend_bit_exact(&UnalignedSha256Fault),
+            Err(BackendParityError::Sha256Mismatch)
+        );
+        assert_eq!(
+            verify_backend_bit_exact(&SignedBoundaryChaChaFault),
+            Err(BackendParityError::ChaCha20Mismatch)
+        );
+        assert_eq!(
+            verify_backend_bit_exact(&HighCounterChaChaFault),
+            Err(BackendParityError::ChaCha20Mismatch)
+        );
     }
 }

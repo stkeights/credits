@@ -1010,3 +1010,629 @@ mod compact_shielded_headers_wire_tests {
         assert_eq!(NodeRpcResponse::decode(&bomb), None);
     }
 }
+
+mod wave_b2_rpc_hardening_tests {
+    use super::*;
+    use xcr_codec::wire::WireError;
+    use xcr_consensus::holder_consent::{
+        HolderChoiceWire, SealedHolderSignal, decode_holder_signal_op, encode_holder_signal_op,
+    };
+    use xcr_crypto::{PublicKey, SignatureScheme};
+
+    fn sample_pk(byte: u8) -> PublicKey {
+        PublicKey {
+            scheme: SignatureScheme::HybridSchnorr25519MlDsa65,
+            merkle_root: Hash32::from_bytes([byte; 32]),
+        }
+    }
+
+    #[test]
+    fn inspect_result_9216_cap_error_clamped_and_fallible_try_encode_never_panic() {
+        // C-17: InspectResult fits max RadixAccountProof (8,496 B) and full 9,216 B cap without
+        // panicking, and returns Err(WireError::LengthOverflow) at 9,217 B via try_encode().
+        let mk_inspect = |proof_len: usize| NodeRpcResponse::InspectResult {
+            kind: 1,
+            target_hex: "aa".repeat(32),
+            address: Address::from_bytes([0x11; 32]),
+            balance: Amount::from_bits(50_000),
+            nonce: 7,
+            daily_limit: Amount::from_bits(10_000),
+            daily_spent: Amount::from_bits(500),
+            current_day: 20_819,
+            key_record_commitment: Hash32::ZERO,
+            public_key: sample_pk(2),
+            last_touched_epoch: EpochId(99),
+            epoch: EpochId(100),
+            authenticated_root: Hash32::from_bytes([0x33; 32]),
+            inclusion_proof_bytes: vec![0x5a; proof_len],
+        };
+        for len in [8_496usize, 9_216] {
+            let resp = mk_inspect(len);
+            let raw = resp.try_encode().expect("proof fits inside 9,216 B cap");
+            assert_eq!(raw[0], 13);
+            assert_eq!(raw.len(), resp.encoded_size_hint());
+            assert_eq!(NodeRpcResponse::decode(&raw), Some(resp));
+        }
+        let oversized = mk_inspect(9_217);
+        assert_eq!(
+            oversized.try_encode(),
+            Err(WireError::LengthOverflow {
+                len: 9_217,
+                max: 9_216
+            })
+        );
+
+        // NodeRpcResponse::error_clamped truncates ASCII & multi-byte UTF-8 safely to <= 256 B.
+        let long_ascii = "x".repeat(1_000);
+        let err_ascii = NodeRpcResponse::error_clamped(&long_ascii);
+        let raw_ascii = err_ascii.try_encode().expect("clamped ASCII error encodes");
+        assert_eq!(NodeRpcResponse::decode(&raw_ascii), Some(err_ascii));
+
+        let long_utf8 = "🔥".repeat(100); // 400 bytes, 4 bytes per char
+        let err_utf8 = NodeRpcResponse::error_clamped(&long_utf8);
+        if let NodeRpcResponse::Error(ref s) = err_utf8 {
+            assert_eq!(s.len(), 256);
+        } else {
+            panic!("expected Error");
+        }
+        let raw_utf8 = err_utf8.try_encode().expect("clamped UTF-8 error encodes");
+        assert_eq!(NodeRpcResponse::decode(&raw_utf8), Some(err_utf8));
+
+        let odd_utf8 = format!("a{}", "€".repeat(100)); // 1 + 300 bytes -> clamps to 1 + 85*3 = 256
+        let err_odd = NodeRpcResponse::error_clamped(&odd_utf8);
+        if let NodeRpcResponse::Error(ref s) = err_odd {
+            assert!(s.len() <= 256);
+            assert!(odd_utf8.starts_with(s.as_str()));
+        } else {
+            panic!("expected Error");
+        }
+        assert!(err_odd.try_encode().is_ok());
+
+        // Oversized unclamped Error returns Err(WireError::LengthOverflow) instead of panicking.
+        assert_eq!(
+            NodeRpcResponse::Error("z".repeat(300)).try_encode(),
+            Err(WireError::LengthOverflow { len: 300, max: 256 })
+        );
+
+        // MAX_LIMITED_KEY_GRANT_BYTES matches LimitedKeyGrant::MAX_RAW_LEN (V3 grant fits!).
+        assert_eq!(
+            MAX_LIMITED_KEY_GRANT_BYTES,
+            xcr_contracts::session_keys::LimitedKeyGrant::MAX_RAW_LEN
+        );
+    }
+
+    #[test]
+    fn swap_accept_cancel_and_holder_consent_rpcs_roundtrip_and_bound() {
+        let accept = NodeRpcRequest::AcceptSwapOffer {
+            offer_id: Hash32::from_bytes([0x11; 32]),
+            taker: Address::from_bytes([0x22; 32]),
+            taker_pubkey: sample_pk(3),
+            fee: Amount::from_bits(1_000),
+            signature_bytes: vec![0x44; 65],
+        };
+        let cancel = NodeRpcRequest::CancelSwapOffer {
+            offer_id: Hash32::from_bytes([0x11; 32]),
+            maker: Address::from_bytes([0x55; 32]),
+            maker_pubkey: sample_pk(6),
+            fee: Amount::from_bits(1_000),
+            signature_bytes: vec![0x77; 65],
+        };
+        let sealed = SealedHolderSignal {
+            snapshot_root: [0x10; 32],
+            unspent_root: [0x20; 32],
+            proposal: [0x30; 32],
+            choice: HolderChoiceWire::Yes,
+            value: 5_000_000,
+            signal_nullifier: [0x40; 32],
+            version: 2,
+            pool_value_at_snapshot: 100_000_000,
+            proof: vec![0xab; 256],
+        };
+        let sig_bytes = encode_holder_signal_op(&sealed);
+        let submit_signal = NodeRpcRequest::SubmitHolderSignal {
+            signal_bytes: sig_bytes.clone(),
+        };
+        let get_tally = NodeRpcRequest::GetHolderTally {
+            proposal_id: Hash32::from_bytes([0x30; 32]),
+        };
+
+        for (req, expected_tag) in [
+            (accept, 217u8),
+            (cancel, 218),
+            (submit_signal, 219),
+            (get_tally, 220),
+        ] {
+            assert!(!RETIRED_REQUEST_TAGS.contains(&expected_tag));
+            let raw = req.try_encode().expect("request encodes");
+            assert_eq!(raw[0], expected_tag);
+            assert_eq!(raw.len(), req.encoded_size_hint());
+            assert_eq!(NodeRpcRequest::decode(&raw), Some(req));
+            assert!(NodeRpcRequest::decode(&raw[..raw.len() - 1]).is_none());
+        }
+        assert_eq!(decode_holder_signal_op(&sig_bytes), Some(sealed));
+
+        let tally_resp = NodeRpcResponse::HolderTally {
+            found: true,
+            proposal_id: Hash32::from_bytes([0x30; 32]),
+            version: 2,
+            yes_weight: 500_000,
+            no_weight: 2_000_000,
+            pool_value_at_snapshot: 10_000_000,
+            transparent_yes_weight: 100_000,
+            transparent_no_weight: 300_000,
+            snapshot_transparent_supply: Some(50_000_000),
+            signal_count: 42,
+            refuses: true,
+        };
+        let raw_resp = tally_resp.try_encode().expect("HolderTally encodes");
+        assert_eq!(raw_resp[0], 157);
+        assert_eq!(raw_resp.len(), tally_resp.encoded_size_hint());
+        assert_eq!(NodeRpcResponse::decode(&raw_resp), Some(tally_resp));
+    }
+
+    #[test]
+    fn omr_digest_reply_xcromr01_roundtrips_and_rejects_corruption() {
+        let hint_id = Hash32::from_bytes([0x42; 32]);
+        let seqs = [1u64, 7, 42, 9_999];
+        let raw = encode_omr_digest_reply(&hint_id, 10, 25, &seqs);
+        assert!(raw.starts_with(&OMR_DIGEST_REPLY_MAGIC));
+        assert_eq!(raw.len(), OMR_DIGEST_REPLY_HEADER_LEN + seqs.len() * 8);
+        assert_eq!(
+            decode_omr_digest_reply(&raw),
+            Some(OmrDigestReply {
+                hint_id,
+                covered_from_epoch: 10,
+                covered_to_epoch: 25,
+                matched_seqs: seqs.to_vec(),
+            })
+        );
+        // Truncated, bad magic, or trailing byte fails closed.
+        assert!(decode_omr_digest_reply(&raw[..raw.len() - 1]).is_none());
+        let mut bad_magic = raw.clone();
+        bad_magic[0] ^= 0xFF;
+        assert!(decode_omr_digest_reply(&bad_magic).is_none());
+        let mut trailing = raw;
+        trailing.push(0);
+        assert!(decode_omr_digest_reply(&trailing).is_none());
+    }
+
+    #[test]
+    fn a3_high_02_stealth_rpc_responses_accept_ml_kem_1024_and_v4_outputs() {
+        let kem1024 = vec![0x77; xcr_crypto::ML_KEM_1024.ciphertext_bytes];
+        let kem768 = vec![0x66; xcr_crypto::ML_KEM_768.ciphertext_bytes];
+        let addr = Address::from_bytes([0x11; 32]);
+        let amt = Amount::from_bits(1_000_000);
+        let eph = [0x22; 32];
+        let janus = [0x33; 16];
+        let memo = vec![0x44; 92];
+        let out_ct = vec![0x55; xcr_crypto::MAX_STEALTH_OUT_CIPHERTEXT_BYTES];
+
+        for kem in [kem768, kem1024.clone()] {
+            let responses = [
+                NodeRpcResponse::StealthOutputs {
+                    outputs: vec![(addr, amt, eph, 0xaa, kem.clone())],
+                },
+                NodeRpcResponse::StealthOutputsV2 {
+                    outputs: vec![(addr, amt, eph, 0xaa, memo.clone(), kem.clone())],
+                },
+                NodeRpcResponse::StealthOutputsV3 {
+                    outputs: vec![(
+                        addr,
+                        amt,
+                        eph,
+                        0xaa,
+                        memo.clone(),
+                        kem.clone(),
+                        janus,
+                        out_ct.clone(),
+                    )],
+                },
+                NodeRpcResponse::StealthOutputsSince {
+                    outputs: vec![(
+                        addr,
+                        amt,
+                        eph,
+                        0xaa,
+                        memo.clone(),
+                        kem.clone(),
+                        janus,
+                        out_ct.clone(),
+                    )],
+                    next_seq: 42,
+                    total_seq: 100,
+                    has_more: true,
+                },
+                NodeRpcResponse::StealthAnnouncementsBySeq {
+                    records: vec![(
+                        41,
+                        (
+                            addr,
+                            amt,
+                            eph,
+                            0xaa,
+                            memo.clone(),
+                            kem.clone(),
+                            janus,
+                            out_ct.clone(),
+                        ),
+                    )],
+                },
+            ];
+            for resp in responses {
+                let raw = resp.try_encode().expect("ML-KEM-768/1024 stealth response");
+                assert_eq!(raw.len(), resp.encoded_size_hint());
+                assert_eq!(NodeRpcResponse::decode(&raw), Some(resp));
+            }
+        }
+
+        // AnnounceStealthOutputV3 accepts a full V4 ML-KEM-1024 stealth payload up to
+        // MAX_STEALTH_OUTPUT_V3_BYTES (2,679 B).
+        let v4_ann = NodeRpcRequest::AnnounceStealthOutputV3 {
+            output_bytes: vec![0x88; MAX_STEALTH_OUTPUT_V3_BYTES],
+            encrypted_memo: Vec::new(),
+        };
+        let v4_raw = v4_ann.try_encode().expect("V4 stealth output fits cap");
+        assert_eq!(NodeRpcRequest::decode(&v4_raw), Some(v4_ann));
+
+        // Invalid KEM lengths fail closed in try_encode without panicking.
+        let bad = NodeRpcResponse::StealthOutputsV3 {
+            outputs: vec![(
+                addr,
+                amt,
+                eph,
+                0xaa,
+                Vec::new(),
+                vec![0x99; 1087],
+                janus,
+                Vec::new(),
+            )],
+        };
+        assert!(bad.try_encode().is_err());
+    }
+
+    #[test]
+    fn a3_med_02_script_vault_witness_and_execute_bundle_accept_pq_sizes() {
+        let vault_req = NodeRpcRequest::SpendScriptVault {
+            vault_id: Hash32::from_bytes([0x20; 32]),
+            script_bytes: vec![0x01; 32],
+            witness_bytes: vec![0xaa; MAX_SCRIPT_VAULT_WITNESS_BYTES],
+            payouts: vec![(Address::from_bytes([0x30; 32]), Amount::from_bits(50_000))],
+        };
+        let raw_v = vault_req.try_encode().expect("PQ vault witness fits");
+        assert_eq!(NodeRpcRequest::decode(&raw_v), Some(vault_req));
+
+        let too_big_v = NodeRpcRequest::SpendScriptVault {
+            vault_id: Hash32::from_bytes([0x20; 32]),
+            script_bytes: vec![0x01; 32],
+            witness_bytes: vec![0xaa; MAX_SCRIPT_VAULT_WITNESS_BYTES + 1],
+            payouts: vec![(Address::from_bytes([0x30; 32]), Amount::from_bits(50_000))],
+        };
+        assert!(too_big_v.try_encode().is_err());
+
+        let bundle_req = NodeRpcRequest::ExecuteBundle {
+            batch_id: Hash32::from_bytes([0x40; 32]),
+            sender: Address::from_bytes([0x30; 32]),
+            sender_pubkey: sample_pk(7),
+            ops_bytes: vec![0xbb; MAX_EXECUTE_BUNDLE_OPS_BYTES],
+            max_xcr_debit: Amount::from_bits(100_000),
+            fee: Amount::from_bits(2_000),
+            salt: [0x11; 16],
+            signature_bytes: vec![0x42; 65],
+        };
+        let raw_b = bundle_req.try_encode().expect("PQ bundle ops fit");
+        assert_eq!(NodeRpcRequest::decode(&raw_b), Some(bundle_req));
+
+        let too_big_b = NodeRpcRequest::ExecuteBundle {
+            batch_id: Hash32::from_bytes([0x40; 32]),
+            sender: Address::from_bytes([0x30; 32]),
+            sender_pubkey: sample_pk(7),
+            ops_bytes: vec![0xbb; MAX_EXECUTE_BUNDLE_OPS_BYTES + 1],
+            max_xcr_debit: Amount::from_bits(100_000),
+            fee: Amount::from_bits(2_000),
+            salt: [0x11; 16],
+            signature_bytes: vec![0x42; 65],
+        };
+        assert!(too_big_b.try_encode().is_err());
+    }
+
+    #[test]
+    fn omr_digest_response_requires_xomr_magic_and_rejects_xcromr01() {
+        let mut valid_xomr = Vec::from(OMR_WIRE_MAGIC);
+        valid_xomr.extend_from_slice(&[0x12; 64]);
+        let ok_resp = NodeRpcResponse::OmrDigestResponse {
+            found: true,
+            hint_id: Hash32::from_bytes([0x55; 32]),
+            covered_from_epoch: 10,
+            covered_to_epoch: 20,
+            digest_bytes: valid_xomr,
+        };
+        let raw = ok_resp.try_encode().expect("valid XOMR digest encodes");
+        assert_eq!(NodeRpcResponse::decode(&raw), Some(ok_resp.clone()));
+
+        // Empty digest_bytes (when found == false) is also valid.
+        let empty_resp = NodeRpcResponse::OmrDigestResponse {
+            found: false,
+            hint_id: Hash32::from_bytes([0x55; 32]),
+            covered_from_epoch: 0,
+            covered_to_epoch: 0,
+            digest_bytes: Vec::new(),
+        };
+        let raw_empty = empty_resp.try_encode().expect("empty OMR digest encodes");
+        assert_eq!(NodeRpcResponse::decode(&raw_empty), Some(empty_resp));
+
+        // `RA2-LOW-03`: Mismatched `found` vs `digest_bytes.is_empty()` MUST be rejected on BOTH
+        // `try_encode` and `decode`!
+        let found_true_empty = NodeRpcResponse::OmrDigestResponse {
+            found: true,
+            hint_id: Hash32::from_bytes([0x55; 32]),
+            covered_from_epoch: 10,
+            covered_to_epoch: 20,
+            digest_bytes: Vec::new(),
+        };
+        assert!(found_true_empty.try_encode().is_err());
+        let mut raw_true_empty = raw_empty.clone();
+        raw_true_empty[1] = 1;
+        assert_eq!(NodeRpcResponse::decode(&raw_true_empty), None);
+
+        let found_false_nonempty = NodeRpcResponse::OmrDigestResponse {
+            found: false,
+            hint_id: Hash32::from_bytes([0x55; 32]),
+            covered_from_epoch: 10,
+            covered_to_epoch: 20,
+            digest_bytes: match ok_resp {
+                NodeRpcResponse::OmrDigestResponse { digest_bytes, .. } => digest_bytes,
+                _ => unreachable!(),
+            },
+        };
+        assert!(found_false_nonempty.try_encode().is_err());
+        let mut raw_false_nonempty = raw.clone();
+        raw_false_nonempty[1] = 0;
+        assert_eq!(NodeRpcResponse::decode(&raw_false_nonempty), None);
+
+        // Plaintext `XCROMR01` payload MUST be rejected on both encode and decode!
+        let plaintext_xcromr01 = encode_omr_digest_reply(&Hash32([0x55; 32]), 10, 20, &[1, 2, 3]);
+        assert!(plaintext_xcromr01.starts_with(b"XCROMR01"));
+        let bad_resp = NodeRpcResponse::OmrDigestResponse {
+            found: true,
+            hint_id: Hash32::from_bytes([0x55; 32]),
+            covered_from_epoch: 10,
+            covered_to_epoch: 20,
+            digest_bytes: plaintext_xcromr01.clone(),
+        };
+        assert!(bad_resp.try_encode().is_err());
+
+        // Hand-craft a raw tag-155 wire frame containing `XCROMR01` and verify decode rejects it!
+        let mut raw_bad = vec![155u8, 1u8];
+        raw_bad.extend_from_slice(&[0x55; 32]);
+        raw_bad.extend_from_slice(&10u64.to_le_bytes());
+        raw_bad.extend_from_slice(&20u64.to_le_bytes());
+        raw_bad.extend_from_slice(&(plaintext_xcromr01.len() as u32).to_le_bytes());
+        raw_bad.extend_from_slice(&plaintext_xcromr01);
+        assert_eq!(NodeRpcResponse::decode(&raw_bad), None);
+    }
+
+    #[test]
+    fn stage2_orphan_rpc_tags_102_to_119_and_fee_market_4d_roundtrip() {
+        let pk = sample_pk(9);
+        let addr = Address::from_bytes([0x21; 32]);
+        let h = Hash32::from_bytes([0x31; 32]);
+        let amt = Amount::from_bits(5_000);
+        let sig = vec![0x42; 65];
+        let msig = vec![0x43; 128];
+
+        let reqs: Vec<(u8, NodeRpcRequest)> = vec![
+            (
+                102,
+                NodeRpcRequest::SubmitConsensusTx {
+                    tx_bytes: vec![0x01; 128],
+                },
+            ),
+            (
+                103,
+                NodeRpcRequest::PoolLiquidityWithCurve {
+                    is_remove: false,
+                    tx_id: h,
+                    provider: addr,
+                    provider_pubkey: pk,
+                    asset_id: h,
+                    xcr_amount: amt,
+                    asset_units_or_lp_shares: 10_000,
+                    curve_kind: 1,
+                    stableswap_amp: 100,
+                    fee: amt,
+                    salt: [0x11; 16],
+                    signature_bytes: sig.clone(),
+                },
+            ),
+            (
+                104,
+                NodeRpcRequest::SwapStableSwap {
+                    tx_id: h,
+                    trader: addr,
+                    trader_pubkey: pk,
+                    pool_key: h,
+                    is_buy_asset: true,
+                    amount_in: 50_000,
+                    min_out: 49_500,
+                    fee: amt,
+                    salt: [0x12; 16],
+                    signature_bytes: sig.clone(),
+                },
+            ),
+            (
+                105,
+                NodeRpcRequest::SubmitBatchAuctionCommit {
+                    commit_id: h,
+                    owner: addr,
+                    owner_pubkey: pk,
+                    asset_id: h,
+                    commit_wave: 7,
+                    ciphertext_hash: h,
+                    bond_fee: amt,
+                    signature_bytes: sig.clone(),
+                },
+            ),
+            (
+                106,
+                NodeRpcRequest::RevealBatchAuctionOrder {
+                    commit_id: h,
+                    asset_id: h,
+                    auction_id: h,
+                    reveal_wave: 8,
+                    order_bytes: vec![0xaa; BATCH_AUCTION_ORDER_WIRE_BYTES],
+                    salt: [0x13; 32],
+                },
+            ),
+            (
+                107,
+                NodeRpcRequest::ClearBatchAuction {
+                    asset_id: h,
+                    auction_id: h,
+                    orders: vec![vec![0xbb; BATCH_AUCTION_ORDER_WIRE_BYTES]; 3],
+                },
+            ),
+            (
+                108,
+                NodeRpcRequest::SubmitAtomicOpBundle {
+                    bundle_bytes: vec![0xcc; 256],
+                    sender_pubkey: pk,
+                    signature_bytes: sig.clone(),
+                },
+            ),
+            (
+                109,
+                NodeRpcRequest::UpsertAgentQuotaPolicy {
+                    tx_id: h,
+                    owner: addr,
+                    owner_pubkey: pk,
+                    policy_bytes: vec![0xdd; 160],
+                    fee: amt,
+                    signature_bytes: sig.clone(),
+                },
+            ),
+            (
+                110,
+                NodeRpcRequest::ExecuteAgentQuotaSpend {
+                    tx_id: h,
+                    owner: addr,
+                    agent_pubkey: pk,
+                    recipient: Address::from_bytes([0x22; 32]),
+                    amount: amt,
+                    fee: amt,
+                    epoch: 55,
+                    salt: [0x14; 16],
+                    agent_signature_bytes: sig.clone(),
+                },
+            ),
+            (
+                111,
+                NodeRpcRequest::ClaimDtnOfflineVoucher {
+                    voucher_bytes: vec![0xee; 300],
+                    hop_count: 4,
+                },
+            ),
+            (
+                112,
+                NodeRpcRequest::ClaimHtlcBtcSpv {
+                    escrow_id: h,
+                    preimage: [0x15; 32],
+                    witness_bytes: vec![0xef; 512],
+                    expected_prev_block_hash_le: Some([0x16; 32]),
+                    raw_btc_tx: vec![0x02; 220],
+                },
+            ),
+            (
+                113,
+                NodeRpcRequest::RegisterMultisigEscapePolicy {
+                    account: addr,
+                    presented_pubkey: pk,
+                    policy_bytes: vec![0x71; 192],
+                    fee: amt,
+                    multisig_sig_bytes: msig.clone(),
+                },
+            ),
+            (
+                114,
+                NodeRpcRequest::RotateMultisigWithEscape {
+                    account: addr,
+                    previous_pubkey: pk,
+                    new_pubkey: sample_pk(10),
+                    generation: 2,
+                    effective_epoch: EpochId(900),
+                    policy_bytes: vec![0x72; 192],
+                    escape_shares_bytes: vec![0x73; 256],
+                    new_key_pop_sig: msig,
+                },
+            ),
+            (
+                115,
+                NodeRpcRequest::ClaimCrossShardReceipt {
+                    dest_shard: 2,
+                    receipt_bytes: vec![0x81; 200],
+                    proof_bytes: vec![0x82; 320],
+                    expected_source_outbound_root: h,
+                },
+            ),
+            (
+                116,
+                NodeRpcRequest::RegisterExtensionRollup {
+                    entry_bytes: vec![0x91; 256],
+                    owner_pubkey: pk,
+                    fee: amt,
+                    signature_bytes: sig.clone(),
+                },
+            ),
+            (
+                117,
+                NodeRpcRequest::SubmitExtensionBatchWithDa {
+                    submission_bytes: vec![0x92; 512],
+                    da_commitment_bytes: vec![0x93; 64],
+                    matrix_k: Some(16),
+                    da_samples_bytes: vec![0x94; 1_024],
+                },
+            ),
+            (
+                118,
+                NodeRpcRequest::GetFeeMarket4D {
+                    account: Some(addr),
+                    object_id: Some(h),
+                },
+            ),
+            (
+                119,
+                NodeRpcRequest::ReviveArchivedAccount {
+                    tx_id: h,
+                    archive_root: h,
+                    leaf_bytes: vec![0xa1; 256],
+                    inclusion_proof_bytes: vec![0xa2; 512],
+                    key_bundle_bytes: vec![0xa3; 64],
+                    auth_signature_bytes: sig,
+                    fee: amt,
+                },
+            ),
+        ];
+
+        for (tag, req) in reqs {
+            assert!(!RETIRED_REQUEST_TAGS.contains(&tag));
+            let raw = req.try_encode().expect("Stage-2 RPC encodes");
+            assert_eq!(raw[0], tag);
+            assert_eq!(raw.len(), req.encoded_size_hint());
+            assert_eq!(NodeRpcRequest::decode(&raw), Some(req));
+            assert!(NodeRpcRequest::decode(&raw[..raw.len() - 1]).is_none());
+        }
+
+        let fee_resp = NodeRpcResponse::FeeMarket4DInfo {
+            epoch: EpochId(123),
+            compute_price_bits: 100,
+            bandwidth_price_bits: 200,
+            state_growth_price_bits: 300,
+            verify_price_bits: 400,
+            state_bond_per_byte_bits: 500,
+            locked_bond_bits: 600_000,
+        };
+        let raw_fee = fee_resp.try_encode().expect("FeeMarket4DInfo encodes");
+        assert_eq!(raw_fee[0], 158);
+        assert_eq!(raw_fee.len(), fee_resp.encoded_size_hint());
+        assert_eq!(NodeRpcResponse::decode(&raw_fee), Some(fee_resp));
+    }
+}

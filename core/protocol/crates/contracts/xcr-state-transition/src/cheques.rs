@@ -278,7 +278,12 @@ pub fn execute_dtn_offline_voucher(
             "invalid, expired, hop-exceeded, or tampered DTN offline voucher",
         );
     }
-    let fee = ctx.min_fee;
+    // `08 HIGH-09`: Weight-scale DTN offline voucher fee by encoded voucher + PQ signature length.
+    let voucher_wire_len = DtnOfflineVoucher::BODY_LEN
+        .saturating_add(4)
+        .saturating_add(voucher.signature.len());
+    let weight_units = (voucher_wire_len.max(1) as u64).div_ceil(512).max(1);
+    let fee = Amount::from_bits(ctx.min_fee.bits().saturating_mul(u128::from(weight_units)));
     let mut updates = Vec::new();
     let mut extra_records = Vec::new();
     if voucher.issuer == voucher.recipient {

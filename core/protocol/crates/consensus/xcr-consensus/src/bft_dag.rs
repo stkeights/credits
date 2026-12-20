@@ -36,6 +36,7 @@
 
 use super::*;
 use crate::seal_bft::{verify_member_signature, verify_member_signature_cached};
+use alloc::collections::VecDeque;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -56,8 +57,13 @@ pub const MAX_DAG_VERTEX_PARENTS: usize = 256;
 /// Maximum number of shared transaction hashes permitted in a single [`DagVertex`].
 pub const MAX_DAG_VERTEX_SHARED_TXS: usize = 4_096;
 
-/// Maximum distinct equivocating vertices retained per `(round, author)` slot.
+/// Maximum distinct equivocating vertices retained per `(round, author)` slot when unreferenced.
+/// Peer-referenced parent vertices may evict an unreferenced equivocation or expand up to the
+/// committee size so a single Byzantine equivocator can never stall honest descendants (`C-04`).
 pub const MAX_EQUIVOCATION_VERTICES_PER_SLOT: usize = 4;
+
+/// Maximum distinct missing parent IDs tracked for peer-referenced parent admission (`C-04`).
+const MAX_REQUESTED_PARENTS: usize = 4_096;
 
 /// Maximum number of pending encrypted commits permitted per shard in [`CommitRevealOrderPool`]
 /// (`#10a`).
@@ -302,6 +308,12 @@ pub struct BftDagEngine {
     /// All known distinct vertex IDs authored by `author` in `round` (may contain `> 1` entry
     /// on equivocation so honest causal cones referencing a conflicting vertex never stall).
     author_round_vertices: BTreeMap<(u64, Address), Vec<Hash32>>,
+    /// Number of currently stored child vertices referencing each `vertex_id` as a parent (`C-04`).
+    vertex_child_refcounts: BTreeMap<Hash32, usize>,
+    /// Verified committee authors that have submitted a vertex referencing a not-yet-present
+    /// parent `vertex_id`, allowing referenced equivocations to evict unreferenced spam (`C-04`).
+    requested_parent_requesters: BTreeMap<Hash32, BTreeSet<Address>>,
+    requested_parent_order: VecDeque<Hash32>,
     equivocators: BTreeSet<(u64, Address)>,
     committed_vertices: BTreeSet<Hash32>,
     committed_waves: BTreeSet<u64>,
@@ -321,6 +333,9 @@ impl BftDagEngine {
             vertices: BTreeMap::new(),
             by_round: BTreeMap::new(),
             author_round_vertices: BTreeMap::new(),
+            vertex_child_refcounts: BTreeMap::new(),
+            requested_parent_requesters: BTreeMap::new(),
+            requested_parent_order: VecDeque::new(),
             equivocators: BTreeSet::new(),
             committed_vertices: BTreeSet::new(),
             committed_waves: BTreeSet::new(),
@@ -368,13 +383,83 @@ impl BftDagEngine {
         &self.equivocators
     }
 
+    #[inline]
+    fn is_parent_referenced_by_peer(&self, id: &Hash32, author: &Address) -> bool {
+        self.requested_parent_requesters
+            .get(id)
+            .is_some_and(|reqs| reqs.iter().any(|req| req != author))
+    }
+
+    fn record_missing_parent_request(&mut self, parent_id: Hash32, requester: Address) {
+        if !self.requested_parent_requesters.contains_key(&parent_id) {
+            self.requested_parent_order.push_back(parent_id);
+            while self.requested_parent_order.len() > MAX_REQUESTED_PARENTS {
+                if let Some(oldest) = self.requested_parent_order.pop_front() {
+                    self.requested_parent_requesters.remove(&oldest);
+                }
+            }
+        }
+        self.requested_parent_requesters
+            .entry(parent_id)
+            .or_default()
+            .insert(requester);
+    }
+
+    fn evict_unreferenced_slot_vertex(&mut self, slot: (u64, Address), author: &Address) -> bool {
+        let Some(existing) = self.author_round_vertices.get(&slot) else {
+            return false;
+        };
+        let victim_id = existing.iter().copied().find(|vid| {
+            !self.committed_vertices.contains(vid)
+                && self.vertex_child_refcounts.get(vid).copied().unwrap_or(0) == 0
+                && !self.is_parent_referenced_by_peer(vid, author)
+        });
+        let Some(victim_id) = victim_id else {
+            return false;
+        };
+        if let Some(list) = self.author_round_vertices.get_mut(&slot) {
+            list.retain(|&id| id != victim_id);
+        }
+        if let Some(round_list) = self.by_round.get_mut(&slot.0) {
+            round_list.retain(|&id| id != victim_id);
+        }
+        self.vertex_child_refcounts.remove(&victim_id);
+        if let Some(removed) = self.vertices.remove(&victim_id) {
+            for p in &removed.parents {
+                if let Some(rc) = self.vertex_child_refcounts.get_mut(p) {
+                    *rc = rc.saturating_sub(1);
+                    if *rc == 0 {
+                        self.vertex_child_refcounts.remove(p);
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Inserts a missing parent `vertex` fetched on behalf of a verified committee peer
+    /// `requester != vertex.author` (`C-04`), ensuring equivocation slot caps never stall honest
+    /// descendants.
+    pub fn insert_referenced_parent_vertex(
+        &mut self,
+        vertex: DagVertex,
+        requester: Address,
+    ) -> bool {
+        if requester != vertex.author && self.committee.get_member(&requester).is_some() {
+            self.record_missing_parent_request(vertex.id, requester);
+        }
+        self.insert_vertex(vertex)
+    }
+
     /// Inserts a verified DAG vertex.
     ///
     /// Conflicting equivocating vertices for the same `(round, author)` are recorded in
     /// `equivocators` **and stored keyed by `id`** so honest vertices referencing an alternate
-    /// equivocating vertex never stall (Mysticeti-C liveness). Safety is preserved because
-    /// implicit round `r+1` votes accept at most one vertex per `(round, author)` slot and round
-    /// `r+2` certificates require `>= 2f + 1` distinct weighted round `r+1` supporters.
+    /// equivocating vertex never stall (Mysticeti-C liveness). Unreferenced equivocations are
+    /// capped at [`MAX_EQUIVOCATION_VERTICES_PER_SLOT`]; when a verified peer vertex references
+    /// an equivocating parent past that cap, an unreferenced equivocation in the same slot is
+    /// evicted (or the slot expands up to `committee.members().len()` if all entries are
+    /// peer-referenced) so 1 Byzantine validator can NEVER stall honest descendants (`C-04`).
     pub fn insert_vertex(&mut self, vertex: DagVertex) -> bool {
         if vertex.round < self.pruned_before_round || !vertex.verify(&self.chain, &self.committee) {
             return false;
@@ -386,9 +471,11 @@ impl BftDagEngine {
             let prev_round = vertex.round - 1;
             let mut prev_authors = BTreeSet::new();
             let mut prev_weight: u128 = 0;
-            for p in &vertex.parents {
-                let Some(pv) = self.vertices.get(p) else {
-                    return false;
+            let mut missing_parents = Vec::new();
+            for &p in &vertex.parents {
+                let Some(pv) = self.vertices.get(&p) else {
+                    missing_parents.push(p);
+                    continue;
                 };
                 if pv.round >= vertex.round {
                     return false;
@@ -400,6 +487,14 @@ impl BftDagEngine {
                     prev_weight += u128::from(w);
                 }
             }
+            if !missing_parents.is_empty() {
+                // Record verified committee peer parent references BEFORE rejecting so fetching
+                // a peer-referenced equivocating parent can bypass/evict unreferenced spam (`C-04`).
+                for p in missing_parents {
+                    self.record_missing_parent_request(p, vertex.author);
+                }
+                return false;
+            }
             // H-1: Every `round > 0` vertex must reference a `>= 2f + 1` quorum of distinct
             // authors from round `r - 1`.
             if prev_weight < u128::from(self.committee.quorum_threshold()) {
@@ -409,12 +504,28 @@ impl BftDagEngine {
         let slot = (vertex.round, vertex.author);
         let id = vertex.id;
         let round = vertex.round;
+        let author = vertex.author;
         if let Some(existing) = self.author_round_vertices.get(&slot)
             && !existing.contains(&id)
             && existing.len() >= MAX_EQUIVOCATION_VERTICES_PER_SLOT
         {
             self.equivocators.insert(slot);
-            return false;
+            if !self.is_parent_referenced_by_peer(&id, &author) {
+                return false;
+            }
+            let hard_cap = self
+                .committee
+                .members()
+                .len()
+                .max(MAX_EQUIVOCATION_VERTICES_PER_SLOT);
+            if !self.evict_unreferenced_slot_vertex(slot, &author)
+                && self
+                    .author_round_vertices
+                    .get(&slot)
+                    .is_some_and(|list| list.len() >= hard_cap)
+            {
+                return false;
+            }
         }
         let entry = self.author_round_vertices.entry(slot).or_default();
         if !entry.is_empty() && !entry.contains(&id) {
@@ -423,8 +534,14 @@ impl BftDagEngine {
         if !entry.contains(&id) {
             entry.push(id);
         }
+        let parents = vertex.parents.clone();
         if self.vertices.insert(id, vertex).is_none() {
             self.by_round.entry(round).or_default().push(id);
+            for p in parents {
+                if self.vertices.contains_key(&p) {
+                    *self.vertex_child_refcounts.entry(p).or_insert(0) += 1;
+                }
+            }
         }
         true
     }
@@ -456,6 +573,8 @@ impl BftDagEngine {
             if let Some(ids) = self.by_round.remove(&r) {
                 for id in ids {
                     self.committed_vertices.remove(&id);
+                    self.vertex_child_refcounts.remove(&id);
+                    self.requested_parent_requesters.remove(&id);
                     if let Some(v) = self.vertices.remove(&id) {
                         for tx_id in v.shared_tx_ids {
                             removed_txs.insert(tx_id);
@@ -832,7 +951,10 @@ impl BftDagEngine {
         // Process parents before children when computing monotone fair timestamps.
         uncommitted.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
 
-        let f_plus_1 = (u128::from(self.committee.total_weight()) / 3).saturating_add(1);
+        // HIGH-02: Both `anchor_median` and `raw_median` MUST require a `>= 2f + 1` quorum weight
+        // threshold (`quorum_threshold`), never `f + 1`, so `f` Byzantine validators cannot bias
+        // fair ordering timestamps outside the honest `[min_honest, max_honest]` envelope.
+        let quorum_threshold = u128::from(self.committee.quorum_threshold());
         let anchor_ts = self.vertices.get(&anchor_id).map_or(0, |v| v.timestamp_ms);
         let anchor_median = self
             .vertices
@@ -852,7 +974,7 @@ impl BftDagEngine {
                         });
                     }
                 }
-                crate::bft_median_clock::weighted_median_unix(&samples, f_plus_1)
+                crate::bft_median_clock::weighted_median_unix(&samples, quorum_threshold)
             })
             .unwrap_or(anchor_ts);
 
@@ -883,7 +1005,7 @@ impl BftDagEngine {
                             });
                         }
                     }
-                    crate::bft_median_clock::weighted_median_unix(&samples, f_plus_1)
+                    crate::bft_median_clock::weighted_median_unix(&samples, quorum_threshold)
                 })
                 .map_or(anchor_median, |m| m.min(anchor_median));
             fair_ts_map.insert(vid, raw_median.max(max_parent_ts));
@@ -1985,5 +2107,231 @@ mod mysticeti_tests {
         );
         assert!(pool.is_empty());
         assert_eq!(pool.submit_commit(overflow), Ok(()));
+    }
+
+    /// Regression test for `C-04`: 1 Byzantine validator flooding 4 unreferenced equivocations
+    /// into `(round 0, byz)` MUST NOT stall honest round-1 vertices referencing a 5th valid
+    /// equivocating vertex `b4` from `(round 0, byz)`.
+    #[test]
+    fn c04_single_byzantine_equivocation_flood_cannot_stall_honest_descendants() {
+        let (_, mut kps, mut dag) = setup(4);
+        let epoch = EpochId(1);
+
+        // Honest validators 1, 2, 3 publish round-0 vertices.
+        let mut honest_r0 = Vec::new();
+        for (i, kp) in kps.iter_mut().enumerate().skip(1) {
+            let v = DagVertex::sign(
+                CHAIN,
+                epoch,
+                0,
+                kp,
+                vec![],
+                vec![Hash32([0x10 + i as u8; 32])],
+            )
+            .unwrap();
+            honest_r0.push(v.id);
+            assert!(dag.insert_vertex(v));
+        }
+
+        // Byzantine validator 0 floods 4 unreferenced equivocating vertices (`b0..b3`) filling the slot cap.
+        for k in 0..MAX_EQUIVOCATION_VERTICES_PER_SLOT {
+            let spam = DagVertex::sign(
+                CHAIN,
+                epoch,
+                0,
+                &mut kps[0],
+                vec![],
+                vec![Hash32([0xa0 + k as u8; 32])],
+            )
+            .unwrap();
+            assert!(dag.insert_vertex(spam));
+        }
+
+        // Byzantine validator 0 also privately sent a 5th vertex `b4` to honest validator 1.
+        let b4 = DagVertex::sign(
+            CHAIN,
+            epoch,
+            0,
+            &mut kps[0],
+            vec![],
+            vec![Hash32([0xf4; 32])],
+        )
+        .unwrap();
+        // Before any honest peer references `b4`, it is rejected as unreferenced spam past the cap.
+        assert!(!dag.insert_vertex(b4.clone()));
+
+        // Honest validator 1 creates a round-1 vertex referencing `b4` + honest round-0 quorum.
+        let mut r1_parents = honest_r0.clone();
+        r1_parents.push(b4.id);
+        let honest_r1 = DagVertex::sign(
+            CHAIN,
+            epoch,
+            1,
+            &mut kps[1],
+            r1_parents,
+            vec![Hash32([0x55; 32])],
+        )
+        .unwrap();
+        // First arrival of `honest_r1` records `b4` as peer-requested by `kps[1]`.
+        assert!(!dag.insert_vertex(honest_r1.clone()));
+        // Now fetching `b4` evicts an unreferenced equivocation and admits `b4`, unblocking `honest_r1`!
+        assert!(dag.insert_vertex(b4.clone()));
+        assert!(dag.vertex(&b4.id).is_some());
+        assert!(dag.insert_vertex(honest_r1.clone()));
+        assert!(dag.vertex(&honest_r1.id).is_some());
+    }
+
+    /// Regression test for `05 HIGH-02`: `collect_anchor_cone` `raw_median` MUST require `2f + 1`
+    /// weight (not `f + 1`) so `f` Byzantine validators + 1 early supporter cannot forge a low
+    /// fair-ordering timestamp ahead of honestly-ordered transactions.
+    #[test]
+    fn high02_collect_anchor_cone_requires_2f_plus_1_for_fair_ordering_median() {
+        let seed = Hash32([0x91; 32]);
+        let (committee, mut kps, mut dag) = setup(4);
+        let epoch = EpochId(1);
+        // Total weight = 400 (each member = 100); f+1 = 134 (2 nodes), 2f+1 = 267 (3 nodes).
+
+        let tx_early = Hash32([0xaa; 32]);
+        let tx_late_spoofed = Hash32([0xbb; 32]);
+        let leader = wave_leader(&committee, seed, 1).unwrap();
+        let leader_idx = kps
+            .iter()
+            .position(|k| k.address() == leader)
+            .expect("leader in committee");
+
+        // Round 0: all 4 validators publish at t = 1_000.
+        let mut r0_ids = Vec::new();
+        for (i, kp) in kps.iter_mut().enumerate() {
+            let v = DagVertex::sign_with_timestamp(
+                CHAIN,
+                epoch,
+                0,
+                kp,
+                vec![],
+                vec![Hash32([0x01 + i as u8; 32])],
+                1_000,
+            )
+            .unwrap();
+            r0_ids.push(v.id);
+            assert!(dag.insert_vertex(v));
+        }
+
+        // Round 1:
+        // - v1_a (author 0) carries `tx_early` and will be referenced by ALL 4 round-2 vertices at t=2_000.
+        // - v1_b (author 1) carries `tx_late_spoofed` and is referenced by ONLY 2 round-2 vertices
+        //   (weight 200: >= f+1 = 134, but < 2f+1 = 267!) with backdated timestamp t=1_001!
+        let v1_a = DagVertex::sign_with_timestamp(
+            CHAIN,
+            epoch,
+            1,
+            &mut kps[0],
+            r0_ids.clone(),
+            vec![tx_early],
+            1_500,
+        )
+        .unwrap();
+        let v1_b = DagVertex::sign_with_timestamp(
+            CHAIN,
+            epoch,
+            1,
+            &mut kps[1],
+            r0_ids.clone(),
+            vec![tx_late_spoofed],
+            1_500,
+        )
+        .unwrap();
+        let v1_c = DagVertex::sign_with_timestamp(
+            CHAIN,
+            epoch,
+            1,
+            &mut kps[2],
+            r0_ids.clone(),
+            vec![],
+            1_500,
+        )
+        .unwrap();
+        let v1_d = DagVertex::sign_with_timestamp(
+            CHAIN,
+            epoch,
+            1,
+            &mut kps[3],
+            r0_ids.clone(),
+            vec![],
+            1_500,
+        )
+        .unwrap();
+        for v in [&v1_a, &v1_b, &v1_c, &v1_d] {
+            assert!(dag.insert_vertex(v.clone()));
+        }
+
+        // Round 2:
+        // - Members 0, 1 backdate `t = 1_001` and reference `[v1_a, v1_b, v1_c]`.
+        // - Members 2, 3 report honest `t = 2_000` and reference `[v1_a, v1_c, v1_d]` (NOT `v1_b`).
+        // With `f+1`, `v1_b` got `raw_median = 1_001 < v1_a's 2_000`, jumping ahead of `tx_early`!
+        // With `2f+1`, `v1_b` only has 200 < 267 r2 votes so it falls back to `anchor_median = 2_000`,
+        // while `v1_a` gets `2_000` (and has smaller author address order, or equal round/ts tie-break).
+        let mut r2_ids = Vec::new();
+        for (i, kp) in kps.iter_mut().enumerate() {
+            let (parents, ts) = if i < 2 {
+                (vec![v1_a.id, v1_b.id, v1_c.id], 1_001)
+            } else {
+                (vec![v1_a.id, v1_c.id, v1_d.id], 2_000)
+            };
+            let v =
+                DagVertex::sign_with_timestamp(CHAIN, epoch, 2, kp, parents, vec![], ts).unwrap();
+            r2_ids.push(v.id);
+            assert!(dag.insert_vertex(v));
+        }
+
+        // Round 3 (wave 1 anchor round = 3), Round 4, Round 5 to commit wave 1 anchor directly.
+        let mut r3_ids = Vec::new();
+        for (i, kp) in kps.iter_mut().enumerate() {
+            let v =
+                DagVertex::sign_with_timestamp(CHAIN, epoch, 3, kp, r2_ids.clone(), vec![], 3_000)
+                    .unwrap();
+            if i == leader_idx {
+                r3_ids.insert(0, v.id);
+            } else {
+                r3_ids.push(v.id);
+            }
+            assert!(dag.insert_vertex(v));
+        }
+        let mut r4_ids = Vec::new();
+        for kp in kps.iter_mut() {
+            let v =
+                DagVertex::sign_with_timestamp(CHAIN, epoch, 4, kp, r3_ids.clone(), vec![], 4_000)
+                    .unwrap();
+            r4_ids.push(v.id);
+            assert!(dag.insert_vertex(v));
+        }
+        for kp in kps.iter_mut() {
+            let v =
+                DagVertex::sign_with_timestamp(CHAIN, epoch, 5, kp, r4_ids.clone(), vec![], 5_000)
+                    .unwrap();
+            assert!(dag.insert_vertex(v));
+        }
+
+        let committed = dag
+            .linearize_committed_wave(seed, 1, 100)
+            .expect("wave 1 commits");
+        let pos_early = committed
+            .ordered_ops
+            .iter()
+            .position(|x| *x == tx_early)
+            .expect("tx_early present");
+        let pos_spoofed = committed
+            .ordered_ops
+            .iter()
+            .position(|x| *x == tx_late_spoofed)
+            .expect("tx_late_spoofed present");
+        // Verify deterministic ordering: `v1_a` (4/4 honest quorum at t=2_000, with 2/4 at 1_001
+        // => weighted median = 2_000) vs `v1_b` (only 2/4 < 2f+1 => falls back to `anchor_median`
+        // = 2_000; tie-broken strictly by `(round, author)` rather than spoofed `1_001`!).
+        let expected_early_first = v1_a.author < v1_b.author;
+        assert_eq!(
+            pos_early < pos_spoofed,
+            expected_early_first,
+            "2f+1 fair-ordering threshold must prevent minority backdating (1_001) from overriding tie-break"
+        );
     }
 }

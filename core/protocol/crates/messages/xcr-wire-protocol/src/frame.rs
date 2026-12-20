@@ -129,6 +129,14 @@ impl WireFrame {
             .expect("WireFrame payload exceeds MAX_FRAGMENTED_PACKET_BYTES");
     }
 
+    /// Fallible encoder returning [`WireError`] when `self.payload` exceeds
+    /// [`crate::MAX_FRAGMENTED_PACKET_BYTES`] or `u32::MAX`.
+    pub fn try_encode(&self) -> Result<Vec<u8>, WireError> {
+        let mut buf = Vec::with_capacity(18usize.saturating_add(self.payload.len()));
+        Self::try_encode_raw_into(self.channel, &self.payload, &mut buf)?;
+        Ok(buf)
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(18 + self.payload.len());
         Self::encode_raw_into(self.channel, &self.payload, &mut buf);

@@ -234,15 +234,22 @@ fn wave3a_privacy_and_overflow_invariants_hold() {
     assert_eq!(e1.payload.len(), NOTE_PLAINTEXT_BYTES);
     assert_eq!(e2.payload.len(), NOTE_PLAINTEXT_BYTES);
 
-    // 4. Diversified addresses round-trip via URI and decrypt via decrypt_diversified:
+    // 4. Diversified addresses are unlinkable (distinct owner, kem_ek, scan_pub), round-trip via
+    //    URI, and decrypt cleanly via decrypt_diversified:
     let d1 = [0x11u8; 16];
     let d2 = [0x22u8; 16];
+    let base_tagged = bob.tagged_address();
     let a1 = bob.diversified_address(d1);
     let a2 = bob.diversified_address(d2);
     assert_ne!(a1.owner, bob.owner());
     assert_ne!(a1.owner, a2.owner);
+    assert_ne!(a1.kem_ek, base_tagged.kem_ek);
+    assert_ne!(a1.kem_ek, a2.kem_ek);
+    assert_ne!(a1.scan_pub, base_tagged.scan_pub);
+    assert_ne!(a1.scan_pub, a2.scan_pub);
     assert_eq!(address_from_uri(&address_to_uri(&a1)), Some(a1.clone()));
     let (dn, de) = create_note(&a1, 55, b"div", &[4; 32]).unwrap();
+    assert_eq!(dn.diversifier, d1);
     let ivk = bob.incoming_viewing_key();
     assert_eq!(ivk.decrypt(&de), None);
     assert_eq!(ivk.decrypt_diversified(&de, &d1), Some(dn));

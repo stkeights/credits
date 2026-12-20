@@ -92,9 +92,10 @@ pub struct EpochSeedDelay<'a> {
 /// With no proof this returns [`derive_epoch_seed`]: the genesis constant at Epoch 0, and
 /// otherwise the domain hash of the undelayed previous-seal digest `prev_state_root`. With a
 /// proof, the seed is [`derive_epoch_seed`] of the output of
-/// [`xcr_consensus::sequential_seed_delay::committed_seed_after_delay`]. A proof that fails that
-/// check, a proof for another epoch, or any proof offered for Epoch 0 returns `None`. Epoch 0
-/// stays the genesis constant from [`derive_epoch_seed`].
+/// [`xcr_consensus::sequential_seed_delay::committed_seed_after_delay_for_network`] (requiring
+/// `65_536` sequential SHA-256 steps on Mainnet and `4_096` on practice/devnet). A proof that
+/// fails that check, a proof for another epoch, or any proof offered for Epoch 0 returns `None`.
+/// Epoch 0 stays the genesis constant from [`derive_epoch_seed`].
 pub fn derive_epoch_seed_with_delay_proof(
     network: NetworkProfile,
     epoch: EpochId,
@@ -107,7 +108,8 @@ pub fn derive_epoch_seed_with_delay_proof(
     if epoch == EpochId(0) || delay.proof.epoch != epoch {
         return None;
     }
-    let committed = xcr_consensus::sequential_seed_delay::committed_seed_after_delay(
+    let committed = xcr_consensus::sequential_seed_delay::committed_seed_after_delay_for_network(
+        network,
         delay.prev_seed,
         delay.quorum_cert_digest,
         delay.sorted_share_root,
@@ -308,10 +310,46 @@ pub fn derive_epoch_difficulty_q8(
     weakest_sealed.saturating_sub(drop_q8).max(floor_q8)
 }
 
-/// Derives the epoch's `Q8.8` PoNC admission difficulty with an upward difficulty step cap
-/// ([`MAX_UPWARD_EPOCH_STEP_Q8`]) relative to `prev_difficulty_q8` (`SR-16`, `[H-03]`), and
-/// ensures a sparse epoch (`< DEFAULT_TARGET_EPOCH_SHARES` CPU shares) can never *raise*
-/// difficulty above `prev_difficulty_q8`.
+/// Symmetric maximum single-epoch downward difficulty step (`-1.00 bit/epoch`, `[C-02]`) so a
+/// zero-CPU (e.g. ZK-only) or sparse seal can never collapse difficulty to `floor_q8` in one epoch
+/// without genuine prolonged wall-clock silence.
+pub const MAX_DOWNWARD_EPOCH_STEP_Q8: u32 = MAX_SPARSE_EPOCH_DROP_Q8;
+
+/// Resolves the canonical previous-epoch `Q8.8` difficulty anchor for `epoch` (`[C-02]`):
+/// - When `dynamic_ponc_difficulty` is disabled, returns `None`.
+/// - When `persisted_prev_q8` (`LedgerState::last_epoch_difficulty_q8_opt()`) is `Some(q8)`,
+///   returns `Some(q8)` so both `+1 bit/epoch` and `-1 bit/epoch` step strictly from the
+///   persisted previous epoch difficulty.
+/// - Falls back to `Some(floor_q8)` **only** at `epoch == EpochId(0)`; for `epoch > EpochId(0)`
+///   returns `None` when omitted so high-difficulty chains are never silently clamped down to
+///   `floor_q8 + 1 bit`.
+pub const fn effective_prev_difficulty_q8(
+    rules: &ProtocolRules,
+    epoch: EpochId,
+    persisted_prev_q8: Option<u32>,
+) -> Option<u32> {
+    if !rules.dynamic_ponc_difficulty {
+        return None;
+    }
+    match persisted_prev_q8 {
+        Some(prev_q8) => Some(prev_q8),
+        None if epoch.0 == 0 => Some(
+            rules
+                .min_cpu_zero_bits
+                .saturating_mul(DIFFICULTY_Q8_ONE_BIT),
+        ),
+        None => None,
+    }
+}
+
+/// Derives the epoch's `Q8.8` PoNC admission difficulty with symmetric `[-1.00, +1.00] bit/epoch`
+/// step caps ([`MAX_DOWNWARD_EPOCH_STEP_Q8`], [`MAX_UPWARD_EPOCH_STEP_Q8`]) relative to
+/// `prev_difficulty_q8` (`SR-16`, `[H-03]`, `[C-02]`), ensuring:
+/// - a burst cannot jump upward by more than `+1.00 bit/epoch`,
+/// - a sparse epoch (`< DEFAULT_TARGET_EPOCH_SHARES` CPU shares) can never raise difficulty above
+///   `prev_difficulty_q8`, and
+/// - a zero-CPU or sparse seal can never drop difficulty by more than `-1.00 bit/epoch` without
+///   genuine prolonged wall-clock silence.
 pub fn derive_epoch_difficulty_bounded_q8(
     rules: &ProtocolRules,
     prev_difficulty_q8: Option<u32>,
@@ -324,18 +362,22 @@ pub fn derive_epoch_difficulty_bounded_q8(
     let Some(prev_q8) = prev_difficulty_q8 else {
         return raw;
     };
+    let down_floor_q8 = prev_q8
+        .saturating_sub(MAX_DOWNWARD_EPOCH_STEP_Q8)
+        .max(EMERGENCY_DIFFICULTY_FLOOR_Q8.min(prev_q8));
     let cpu_count = prev_sealed
         .iter()
         .filter(|(sh, _, _)| matches!(sh.work, WorkProof::CpuVm { .. }))
         .count();
     if cpu_count < DEFAULT_TARGET_EPOCH_SHARES {
-        // A sparse epoch must never raise difficulty above the prior epoch's target.
-        return raw.min(prev_q8);
+        // A sparse or zero-CPU epoch must neither raise above `prev_q8` nor drop below
+        // `prev_q8 - 1.0 bit` without genuine wall-clock silence decay.
+        return raw.clamp(down_floor_q8, prev_q8);
     }
-    // [H-03] Always bound upward recovery to `+MAX_UPWARD_EPOCH_STEP_Q8` (`+1.00 bit/epoch`)
-    // directly from `prev_q8` without snapping up via `.max(floor_q8)`.
+    // [H-03] / [C-02]: Symmetric `[-1.00, +1.00] bit/epoch` step cap directly from `prev_q8`
+    // without snapping upward via `.max(floor_q8)` or collapsing downward in 1 epoch.
     let ceiling_q8 = prev_q8.saturating_add(MAX_UPWARD_EPOCH_STEP_Q8);
-    raw.min(ceiling_q8)
+    raw.clamp(down_floor_q8, ceiling_q8)
 }
 
 /// Applies consensus-verifiable Dead-Man silence decay (`-1.0 bit` per silent interval, down to
@@ -375,29 +417,25 @@ pub fn derive_decayed_difficulty_bounded_q8(
 }
 
 /// Computes how many extra silent intervals elapsed between `last_seal_time_unix` and
-/// `seal_time_unix` (plus any BFT timeout rounds `proposal_round / 4`), used identically by miners
-/// and seal verifiers so blackout-decayed shares pass `verify_seal_shares_with_decay`.
+/// `seal_time_unix`, used identically by miners and seal verifiers so blackout-decayed shares
+/// pass `verify_seal_shares_with_bounded_decay`.
+///
+/// `[C-02]` / `06 HIGH-02`: Ignores `_proposal_round` strictly so BFT round escalation or a
+/// Byzantine coalition driving timeouts cannot artificially collapse PoNC difficulty; silence
+/// intervals advance solely from elapsed monotonic consensus wall-clock time via
+/// [`prolonged_silence_elapsed_intervals`].
 pub const fn consensus_silence_intervals(
     last_seal_time_unix: u64,
     seal_time_unix: u64,
     epoch_interval_secs: u64,
-    proposal_round: u32,
+    _proposal_round: u32,
 ) -> u64 {
-    let by_time = if last_seal_time_unix > 0
-        && epoch_interval_secs > 0
-        && seal_time_unix > last_seal_time_unix
+    if last_seal_time_unix == 0 || epoch_interval_secs == 0 || seal_time_unix <= last_seal_time_unix
     {
-        let elapsed = seal_time_unix - last_seal_time_unix;
-        elapsed.saturating_sub(epoch_interval_secs) / epoch_interval_secs
-    } else {
-        0
-    };
-    let by_rounds = (proposal_round / 4) as u64;
-    if by_time > by_rounds {
-        by_time
-    } else {
-        by_rounds
+        return 0;
     }
+    prolonged_silence_elapsed_intervals(last_seal_time_unix, seal_time_unix, epoch_interval_secs)
+        .saturating_sub(1)
 }
 
 /// Computes monotonic wall-clock silence intervals elapsed between `last_seal_time_unix` and
@@ -422,10 +460,11 @@ pub const fn prolonged_silence_elapsed_intervals(
 
 /// An empty Share-DAG for `epoch`, checking shares with the bounded PoNC difficulty, work-class
 /// cap, and VM profile in force at that epoch given the prior epoch's explicit
-/// `prev_difficulty_q8` and `prev_sealed` shares (`SR-16`).
+/// `prev_difficulty_q8` (`LedgerState::last_epoch_difficulty_q8_opt()`) and `prev_sealed` shares
+/// (`SR-16`, `[C-02]`).
 ///
-/// When `prev_difficulty_q8` is `None`, anchors safely to `floor_q8` rather than synthesizing an
-/// unbounded epoch ramp so the `+1 bit/epoch` upward step cap always holds.
+/// When `prev_difficulty_q8` is `None`, anchors to `floor_q8` **only** at `epoch == EpochId(0)`;
+/// for `epoch > EpochId(0)` callers should pass `LedgerState::last_epoch_difficulty_q8_opt()`.
 pub fn new_share_dag_with_bounded_history(
     rules: &RuleSchedule,
     epoch: EpochId,
@@ -434,12 +473,7 @@ pub fn new_share_dag_with_bounded_history(
     prev_sealed: &[(ComputeShare, PublicKey, PublicKey)],
 ) -> EpochShareDag {
     let r = rules.rules_at(epoch);
-    let floor_q8 = r.min_cpu_zero_bits.saturating_mul(DIFFICULTY_Q8_ONE_BIT);
-    let prev_q8 = if r.dynamic_ponc_difficulty {
-        Some(prev_difficulty_q8.unwrap_or(floor_q8))
-    } else {
-        None
-    };
+    let prev_q8 = effective_prev_difficulty_q8(r, epoch, prev_difficulty_q8);
     let min_q8 = derive_epoch_difficulty_bounded_q8(r, prev_q8, prev_sealed);
     EpochShareDag::new(epoch, seed, r.min_cpu_zero_bits, r.ponc_vm)
         .with_recursive_zk(r.recursive_zk_fold_enabled)
@@ -547,11 +581,17 @@ mod tests {
     #[test]
     fn epoch_seed_delay_proof_cannot_skip_the_delay() {
         use xcr_consensus::sequential_seed_delay::{
-            DEFAULT_SEED_VDF_ITERATIONS, prove_ungrindable_epoch_seed,
-            verify_ungrindable_epoch_seed,
+            DEFAULT_SEED_VDF_ITERATIONS, MAINNET_SEED_VDF_ITERATIONS, prove_ungrindable_epoch_seed,
+            seed_vdf_iterations_for_network, verify_ungrindable_epoch_seed,
         };
 
         let network = NetworkProfile::Mainnet;
+        let mainnet_iters = seed_vdf_iterations_for_network(network);
+        assert_eq!(mainnet_iters, MAINNET_SEED_VDF_ITERATIONS);
+        assert_eq!(
+            seed_vdf_iterations_for_network(NetworkProfile::TestnetBeta),
+            DEFAULT_SEED_VDF_ITERATIONS
+        );
         let epoch = EpochId(4);
         let prev_seed = Hash32::from_bytes([0x11; 32]);
         let prev_state_root = Hash32::from_bytes([0x55; 32]);
@@ -593,25 +633,17 @@ mod tests {
             Some(epoch0)
         );
 
-        let proof_a = prove_ungrindable_epoch_seed(
+        let proof_a =
+            prove_ungrindable_epoch_seed(&prev_seed, epoch, &certificate, &shares_a, mainnet_iters);
+        let proof_a_again =
+            prove_ungrindable_epoch_seed(&prev_seed, epoch, &certificate, &shares_a, mainnet_iters);
+        let proof_b =
+            prove_ungrindable_epoch_seed(&prev_seed, epoch, &certificate, &shares_b, mainnet_iters);
+        let proof_testnet = prove_ungrindable_epoch_seed(
             &prev_seed,
             epoch,
             &certificate,
             &shares_a,
-            DEFAULT_SEED_VDF_ITERATIONS,
-        );
-        let proof_a_again = prove_ungrindable_epoch_seed(
-            &prev_seed,
-            epoch,
-            &certificate,
-            &shares_a,
-            DEFAULT_SEED_VDF_ITERATIONS,
-        );
-        let proof_b = prove_ungrindable_epoch_seed(
-            &prev_seed,
-            epoch,
-            &certificate,
-            &shares_b,
             DEFAULT_SEED_VDF_ITERATIONS,
         );
         let delay_a = EpochSeedDelay {
@@ -620,9 +652,23 @@ mod tests {
             sorted_share_root: &shares_a,
             proof: &proof_a,
         };
+        // Mainnet MUST reject a 4,096-iteration proof (requires 65,536 iterations).
+        assert!(
+            derive_epoch_seed_with_delay_proof(
+                network,
+                epoch,
+                &prev_state_root,
+                Some(EpochSeedDelay {
+                    proof: &proof_testnet,
+                    ..delay_a
+                }),
+            )
+            .is_none(),
+            "Mainnet must reject 4,096-step VDF proof"
+        );
         let seed_a =
             derive_epoch_seed_with_delay_proof(network, epoch, &prev_state_root, Some(delay_a))
-                .expect("a full delay proof binds the next epoch seed");
+                .expect("a full Mainnet 65,536-step delay proof binds the next epoch seed");
         assert_eq!(
             seed_a,
             derive_epoch_seed_with_delay_proof(network, epoch, &prev_state_root, Some(delay_a))
@@ -730,9 +776,12 @@ mod tests {
             NetworkProfile::TestnetBeta,
             epoch,
             &prev_state_root,
-            Some(delay_a),
+            Some(EpochSeedDelay {
+                proof: &proof_testnet,
+                ..delay_a
+            }),
         )
-        .expect("the same proof binds a seed on the practice network");
+        .expect("a 4,096-step delay proof binds a seed on the practice network");
         assert_ne!(practice, seed_a);
     }
 
@@ -791,36 +840,65 @@ mod tests {
             bounded_sparse <= prev_q8,
             "sparse epoch must not raise difficulty above prev_q8: got {bounded_sparse} > {prev_q8}"
         );
-        // SR-16: `new_share_dag_with_history` anchors to `floor_q8` even at late epochs (e.g.
-        // Epoch 20 / 1_000), never synthesizing an unbounded epoch ramp that disables `+1 bit/epoch`!
+        // [C-02]: Symmetric downward step cap (`-1.0 bit/epoch`) prevents a 0-CPU (e.g. ZK-only)
+        // or empty seal from collapsing high difficulty down to `floor_q8` in 1 epoch.
+        let high_prev_q8 = 22 * DIFFICULTY_Q8_ONE_BIT;
+        let after_zero_cpu = derive_epoch_difficulty_bounded_q8(&rules, Some(high_prev_q8), &[]);
+        assert_eq!(
+            after_zero_cpu,
+            high_prev_q8 - MAX_DOWNWARD_EPOCH_STEP_Q8,
+            "0-CPU seal must drop difficulty by at most -1.0 bit/epoch"
+        );
+        // [C-02] / 06 HIGH-02: `consensus_silence_intervals` ignores spoofed `proposal_round`.
+        assert_eq!(consensus_silence_intervals(1_000, 1_060, 60, 400), 0);
+        assert_eq!(consensus_silence_intervals(1_000, 1_180, 60, 0), 2);
+        assert_eq!(consensus_silence_intervals(1_000, 1_180, 60, 999), 2);
+
+        // [C-02]: `effective_prev_difficulty_q8` falls back to `floor_q8` ONLY at `EpochId(0)`;
+        // at `epoch > 0` with `None` it does NOT silently clamp a high-difficulty chain down to
+        // `floor_q8 + 1 bit`, while explicit persisted `Some(prev_q8)` enforces symmetric `[-1, +1]`.
         let burst_192 = make(192);
+        let dag_ep0 = new_share_dag_with_bounded_history(
+            &schedule,
+            EpochId(0),
+            Hash32([0x01; 32]),
+            None,
+            &burst_192,
+        );
+        assert_eq!(
+            dag_ep0.min_difficulty_q8,
+            (rules.min_cpu_zero_bits + 1) * DIFFICULTY_Q8_ONE_BIT
+        );
+        let dag_ep20_unpinned =
+            new_share_dag_with_history(&schedule, EpochId(20), Hash32([0x01; 32]), &burst_192);
+        assert_eq!(
+            dag_ep20_unpinned.min_difficulty_q8, at_192,
+            "epoch > 0 with prev_difficulty_q8=None must not silently clamp a 24-bit chain to floor+1"
+        );
+        // Explicit persisted prior difficulty steps upward by +1 bit/epoch from `prev_q8`.
         for ep in [EpochId(1), EpochId(20), EpochId(1_000)] {
-            let dag = new_share_dag_with_history(&schedule, ep, Hash32([0x01; 32]), &burst_192);
+            let dag_explicit = new_share_dag_with_bounded_history(
+                &schedule,
+                ep,
+                Hash32([0x01; 32]),
+                Some(prev_q8),
+                &burst_192,
+            );
             assert_eq!(
-                dag.min_difficulty_q8,
-                (rules.min_cpu_zero_bits + 1) * DIFFICULTY_Q8_ONE_BIT,
+                dag_explicit.min_difficulty_q8,
+                prev_q8 + MAX_UPWARD_EPOCH_STEP_Q8,
                 "SR-16 +1 bit/epoch cap must hold at epoch {}",
                 ep.0
             );
         }
-        // Explicit prior difficulty steps upward by +1 bit/epoch from `prev_q8`.
-        let dag_explicit = new_share_dag_with_bounded_history(
-            &schedule,
-            EpochId(20),
-            Hash32([0x01; 32]),
-            Some(prev_q8),
-            &burst_192,
-        );
-        assert_eq!(
-            dag_explicit.min_difficulty_q8,
-            prev_q8 + MAX_UPWARD_EPOCH_STEP_Q8
-        );
 
-        // On Mainnet (`edge_relay_rewards: true` + `EDGE_RELAY_ACTIVATED: true`), EdgeRelay shares
-        // are accepted at genesis; on LocalDevnet (`edge_relay_rewards: false`), they are refused.
+        // On Mainnet (`edge_relay_rewards: true` + `EDGE_RELAY_ACTIVATED: true`), zero-PoW
+        // unauthenticated EdgeRelay spam is rejected, while verified receipt-bundle or PoW-backed
+        // EdgeRelay shares are admitted; on LocalDevnet (`edge_relay_rewards: false`), all
+        // EdgeRelay shares are refused.
         let mut dag_main =
             new_share_dag_with_history(&schedule, EpochId(1), Hash32([0x01; 32]), &burst_192);
-        let relay_share = ComputeShare::new_edge_relay_share(
+        let unauth_relay_share = ComputeShare::new_edge_relay_share(
             EpochId(1),
             kp.address(),
             vec![],
@@ -828,11 +906,27 @@ mod tests {
             Hash32([0xaa; 32]),
         )
         .unwrap();
-        assert!(dag_main.submit_share(relay_share.clone()).is_ok());
+        assert!(
+            dag_main.submit_share(unauth_relay_share.clone()).is_err(),
+            "unauthenticated zero-PoW EdgeRelay spam must be rejected"
+        );
+        let auth_relay_share = ComputeShare::mine_edge_relay_share(
+            EpochId(1),
+            &Hash32([0x01; 32]),
+            kp.address(),
+            vec![],
+            1,
+            Hash32([0xaa; 32]),
+            dag_main.effective_edge_relay_pow_bits(),
+        )
+        .expect("mine authenticated EdgeRelay share");
+        dag_main.add_eligible_edge_relay(kp.address());
+        assert!(dag_main.submit_share(auth_relay_share.clone()).is_ok());
 
         let devnet = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
         let mut dag_dev = new_share_dag_with_history(&devnet, EpochId(1), Hash32([0x01; 32]), &[]);
-        assert!(dag_dev.submit_share(relay_share).is_err());
+        assert!(dag_dev.submit_share(unauth_relay_share).is_err());
+        assert!(dag_dev.submit_share(auth_relay_share).is_err());
     }
 
     #[test]

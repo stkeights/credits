@@ -97,15 +97,19 @@ pub use archival::{
     EpochNullifierArchive, MAX_ARCHIVAL_REVIVAL_SIG_BYTES, MAX_ARCHIVE_BATCH,
     MAX_ARCHIVE_PROOF_DEPTH, MAX_DAILY_ARCHIVAL_SWEEP, MAX_RECENT_FAST_TX_IDS,
     MIN_DAILY_ARCHIVAL_SWEEP, PROPORTIONAL_ARCHIVAL_SWEEP_BPS, RetiredEraRecord, RevivalError,
-    TAG_ARCHIVE, archival_revival_signing_digest, proportional_archival_sweep_limit,
-    verify_revival_authorization,
+    RootOnlyArchivePlan, RootOnlyArchiveResult, TAG_ARCHIVE, archival_revival_signing_digest,
+    proportional_archival_sweep_limit, verify_revival_authorization,
 };
 pub use cancellable_sends::{
     CANCELLABLE_CANCELLED, CANCELLABLE_PENDING, CANCELLABLE_SETTLED, StoredCancellableSend,
 };
 pub use cosigner_cancel::StoredCopilot;
 pub use disk_formats::{
-    EPOCH_STATE_MAGIC_V1, EPOCH_STATE_MAGIC_V2, SEAL_SNAPSHOT_MAGIC_V3, SNAPSHOT_MAGIC_V3,
+    BRIDGE_NULLIFIER_STORE_MAGIC_V1, BRIDGE_NULLIFIER_STORE_MAGIC_V2, DISK_SNAPSHOT_MAGIC,
+    EPOCH_STATE_MAGIC_V1, EPOCH_STATE_MAGIC_V2, KV_SST_V2_MAGIC, LAST_SEAL_SHARES_MAGIC_V2,
+    LAST_SEAL_SHARES_MAGIC_V3, PAYMENT_GUARDS_MAGIC_V1, PAYMENT_GUARDS_MAGIC_V2,
+    PROPOSED_SEAL_MAGIC, RECURSIVE_ANCHORS_MAGIC, SEAL_CHAIN_ROOT_MAGIC_V2, SEAL_INDEX_MAGIC,
+    SEAL_SNAPSHOT_MAGIC_V3, SNAPSHOT_MAGIC_V3, VALIDATOR_BUNDLES_MAGIC, WAL_PENDING_V2_MAGIC,
 };
 pub use family::{MAX_SPENDS_KEPT_PER_KEY, StoredLimitedKeyLimits, StoredLimitedKeySpend};
 pub use guardian::StoredGuardianKey;
@@ -117,7 +121,8 @@ pub use inheritance::{
 pub use key_records::TAG_SET_KEY_RECORD;
 pub use ledger_apply::{
     MAX_HOT_POOL_NOTE_CIPHERTEXTS, MAX_PQ_POOL_ERA, MAX_RECENT_PQ_POOL_ROOTS, PQ_POOL_ERA_CAPACITY,
-    REVIVAL_GAP_LEAF_DOMAIN, REVIVAL_GAP_TREE_DEPTH, compute_retired_era_nullifier_gap_root,
+    PQ_POOL_FRONTIER_ENCODED_LEN, REVIVAL_GAP_LEAF_DOMAIN, REVIVAL_GAP_TREE_DEPTH,
+    compute_retired_era_nullifier_gap_root, pq_pool_era_anchor_key, pq_pool_frontier_len,
 };
 pub use ledger_state::LedgerState;
 pub use light_client::*;
@@ -152,8 +157,9 @@ pub use store::resolve_consensus_account_ref;
 pub use trade_keys::StoredTradeKey;
 pub use undo::{LedgerStage, LedgerUndoLog};
 pub use wal_engine::{
-    MAX_WAL_DAMAGE_SCAN_BYTES, WalByteSink, WalEngine, WalEngineError, WalMidLogDamage,
-    WalReplayError, WalReplayReport, WalSpendGuard, refuse_unknown_accounts_in,
+    MAX_WAL_DAMAGE_SCAN_BYTES, WalByteSink, WalEngine, WalEngineError, WalFrameStreamVerifier,
+    WalMidLogDamage, WalReplayError, WalReplayReport, WalSpendGuard, WalStreamError,
+    WalStreamSummary, refuse_unknown_accounts_in,
 };
 pub use wal_record::*;
 

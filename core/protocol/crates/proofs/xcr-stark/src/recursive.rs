@@ -81,10 +81,13 @@ use crate::rpo_transcript::{
 };
 use crate::rpo_xmss::{RpoXmssPublicKey, RpoXmssSignature};
 use crate::transcript::{Transcript, Transcript384};
-use crate::verifier::{VerifyError, check_rpo_roots, check_security_floor, verify_inner};
+use crate::verifier::{
+    VerifyError, check_rpo_roots, check_security_floor, precheck_outer_proof_pow, verify_inner,
+};
 use crate::{
-    Layout, PROOF_SUITE_GOLDILOCKS_RECURSIVE_AGG_V1, PROOF_SUITE_GOLDILOCKS_SHA3_384_V1,
-    PROOF_SUITE_GOLDILOCKS_SHA256_V1, ProofEnvelope, StarkError, StarkParams,
+    Layout, LayoutDims, PROOF_SUITE_GOLDILOCKS_RECURSIVE_AGG_V1,
+    PROOF_SUITE_GOLDILOCKS_SHA3_384_V1, PROOF_SUITE_GOLDILOCKS_SHA256_V1, ProofEnvelope,
+    StarkError, StarkParams,
 };
 use alloc::collections::BTreeSet;
 use alloc::vec;
@@ -677,6 +680,8 @@ fn eval_step<E: FieldElement>(s: &Shape, cur: &[E], next: &[E], per: &[E], out: 
                 + rpo_merkle * dom_node
                 + (rpo_absorb + rpo_squeeze) * sv
                 + rpo_stay * cur[COL_RPO + 9]
+        } else if j == 10 {
+            rpo_hash_start + (rpo_absorb + rpo_squeeze) * sv + rpo_stay * cur[COL_RPO + 10]
         } else {
             (rpo_absorb + rpo_squeeze) * sv + rpo_stay * cur[COL_RPO + j]
         };
@@ -1089,6 +1094,15 @@ fn extract_witness(
         .ok_or(StarkError::InvalidTrace("non-canonical pow_nonce"))?;
     let half = lay.lde / 2;
     let depth0 = half.trailing_zeros() as usize;
+    if proof.ood_trace.len() != lay.width
+        || proof.ood_trace_next.len() != lay.width
+        || proof.ood_composition.len() != lay.chunks
+        || proof.fri_roots.len() != lay.fri_layers
+        || proof.fri_remainder.len() != lay.remainder_len
+        || proof.fri.len() != lay.fri_layers
+    {
+        return Err(StarkError::InvalidTrace("malformed inner proof dimensions"));
+    }
 
     // Replay RpoTranscript to get exact `z`, squeezed query `Fp`s, and `positions`.
     let mut tr = lay.init_transcript::<_, RpoTranscript>(&air, params);
@@ -1154,6 +1168,28 @@ fn extract_witness(
             .collect()
     };
 
+    let comp_w = lay.chunks + 1;
+    let expected_trace_vals = leaves[0]
+        .len()
+        .checked_mul(2)
+        .and_then(|v| v.checked_mul(INNER_W));
+    let expected_comp_vals = leaves[0]
+        .len()
+        .checked_mul(2)
+        .and_then(|v| v.checked_mul(comp_w));
+    if expected_trace_vals != Some(proof.trace.values.len())
+        || expected_comp_vals != Some(proof.composition.values.len())
+        || proof
+            .fri
+            .iter()
+            .enumerate()
+            .any(|(k, opening)| leaves[k + 1].len().checked_mul(2) != Some(opening.values.len()))
+    {
+        return Err(StarkError::InvalidTrace(
+            "malformed inner proof opening vector lengths",
+        ));
+    }
+
     let trace_entries: Vec<(usize, Vec<Fp>)> = leaves[0]
         .iter()
         .enumerate()
@@ -1172,7 +1208,6 @@ fn extract_witness(
     )
     .ok_or(StarkError::InvalidTrace("trace Merkle expansion failed"))?;
 
-    let comp_w = lay.chunks + 1;
     let comp_entries: Vec<(usize, Vec<Fp>)> = leaves[0]
         .iter()
         .enumerate()
@@ -1223,7 +1258,9 @@ fn extract_witness(
     let mut fri_leaves = Vec::with_capacity(params.queries);
     let mut fri_paths = Vec::with_capacity(params.queries);
     for &p in &query_pos {
-        let i0 = leaves[0].binary_search(&p).unwrap();
+        let i0 = leaves[0]
+            .binary_search(&p)
+            .map_err(|_| StarkError::InvalidTrace("missing trace query leaf"))?;
         trace_leaves.push(trace_entries[i0].1.clone());
         trace_paths.push(trace_exp[i0].clone());
         comp_leaves.push(proof.composition.values[i0 * 2 * comp_w..(i0 + 1) * 2 * comp_w].to_vec());
@@ -1233,7 +1270,9 @@ fn extract_witness(
         let mut pos = p;
         for (k, opening) in proof.fri.iter().enumerate() {
             let leaf = pos % layer_leaves[k];
-            let ik = leaves[k + 1].binary_search(&leaf).unwrap();
+            let ik = leaves[k + 1]
+                .binary_search(&leaf)
+                .map_err(|_| StarkError::InvalidTrace("missing FRI query leaf"))?;
             fl.push([opening.values[ik * 2], opening.values[ik * 2 + 1]]);
             fp.push(fri_exp_all[k][ik].clone());
             pos = leaf;
@@ -1443,6 +1482,7 @@ impl<'a> Builder<'a> {
             next[COL_RPO..COL_RPO + 8].copy_from_slice(&buf_eff);
             next[COL_RPO + 8] = cap_delta;
             next[COL_RPO + 9] = Fp::new(DOMAIN_RPO_STARK_LEAF);
+            next[COL_RPO + 10] = Fp::ONE;
         } else if c[C_RPO_MERKLE] == Fp::ONE {
             let b = cur[COL_BIT];
             for j in 0..4 {
@@ -2887,6 +2927,17 @@ impl<'a> Builder<'a> {
     }
 }
 
+/// Lightweight zero-allocation schedule measurement returning `(raw_len, period_len, pins_len)`
+/// without allocating the `NUM_CTRL` periodic columns. Used to pre-verify outer proof structure
+/// and grinding PoW before allocating multi-megabyte schedules (`03 H-02`).
+fn measure_schedule(s: &Shape) -> (usize, usize, usize) {
+    let mut b = Builder::new(s, false, false);
+    b.emit_inner(None, 0);
+    let raw_len = b.row + 1;
+    let p_len = raw_len.max(CYCLE).next_power_of_two();
+    (raw_len, p_len, b.pins.len())
+}
+
 /// Computes the active row count `raw_len` (+1 trailing row so the final assertion is checked),
 /// the padded power-of-two period `p_len` (one inner proof), its `NUM_CTRL` periodic control
 /// columns, and the public-statement boundary pin offsets.
@@ -2912,6 +2963,7 @@ fn compile_schedule(s: &Shape) -> (usize, usize, Vec<Vec<Fp>>, Vec<StmtPin>) {
 pub struct RecursiveVerifierAir {
     statements: Vec<RpoStatement>,
     inner_params: StarkParams,
+    outer_suite: u8,
     shape: Shape,
     raw_len: usize,
     period_len: usize,
@@ -2920,11 +2972,29 @@ pub struct RecursiveVerifierAir {
 }
 
 impl RecursiveVerifierAir {
-    /// Builds the recursive verifier AIR for `statements` under `inner_params`.
+    /// Builds the recursive verifier AIR for `statements` under `inner_params`, binding default
+    /// outer suite `0x01` (SHA-256). Use [`Self::new_with_suite`] to bind suite `0x02` (SHA3-384).
     pub fn new(
         statements: Vec<RpoStatement>,
         inner_params: StarkParams,
     ) -> Result<Self, StarkError> {
+        Self::new_with_suite(statements, inner_params, PROOF_SUITE_GOLDILOCKS_SHA256_V1)
+    }
+
+    /// Builds the recursive verifier AIR for `statements` under `inner_params` bound explicitly
+    /// to `outer_suite` (`0x01` SHA-256 or `0x02` SHA3-384).
+    pub fn new_with_suite(
+        statements: Vec<RpoStatement>,
+        inner_params: StarkParams,
+        outer_suite: u8,
+    ) -> Result<Self, StarkError> {
+        if outer_suite != PROOF_SUITE_GOLDILOCKS_SHA256_V1
+            && outer_suite != PROOF_SUITE_GOLDILOCKS_SHA3_384_V1
+        {
+            return Err(StarkError::InvalidParams(
+                "outer_suite must be 0x01 (SHA-256) or 0x02 (SHA3-384)",
+            ));
+        }
         if statements.is_empty() || statements.len() > MAX_AGGREGATED_PROOFS {
             return Err(StarkError::InvalidParams(
                 "statements count must be in 1..=MAX_AGGREGATED_PROOFS",
@@ -2944,6 +3014,7 @@ impl RecursiveVerifierAir {
         Ok(Self {
             statements,
             inner_params,
+            outer_suite,
             shape,
             raw_len,
             period_len,
@@ -3046,6 +3117,7 @@ impl Air for RecursiveVerifierAir {
         let digest = compute_public_inputs_digest(
             AGGREGATED_PROOF_VERSION,
             self.statements[0].steps,
+            self.outer_suite,
             &self.statements,
             &self.inner_params,
         );
@@ -3057,15 +3129,18 @@ impl Air for RecursiveVerifierAir {
 // 5. AggregatedProof & public prove/verify API (suite 0x04)                                      //
 // ============================================================================================== //
 
-/// Computes the canonical RPO-256 commitment to the aggregated statements and inner parameters.
+/// Computes the canonical RPO-256 commitment to the aggregated statements, outer proof suite, and
+/// inner parameters. Binding `outer_suite` prevents silent post-quantum downgrade (`03 H-03`).
 pub fn compute_public_inputs_digest(
     version: u8,
     inner_steps: u16,
+    outer_suite: u8,
     statements: &[RpoStatement],
     inner_params: &StarkParams,
 ) -> [u8; 32] {
-    let mut elems = Vec::with_capacity(3 + 5 + statements.len() * 9);
+    let mut elems = Vec::with_capacity(4 + 5 + statements.len() * 9);
     elems.push(Fp::new(u64::from(version)));
+    elems.push(Fp::new(u64::from(outer_suite)));
     elems.push(Fp::new(statements.len() as u64));
     elems.push(Fp::new(u64::from(inner_steps)));
     elems.push(Fp::new(inner_params.blowup as u64));
@@ -3216,7 +3291,8 @@ pub fn aggregate_rpo_proofs_with_suite(
         verify_inner::<_, RpoMerkleTree, RpoTranscript>(&air, &proof.as_ref(), inner_params)
             .map_err(|_| StarkError::ConstraintsNotSatisfied)?;
     }
-    let rec_air = RecursiveVerifierAir::new(statements.to_vec(), *inner_params)?;
+    let rec_air =
+        RecursiveVerifierAir::new_with_suite(statements.to_vec(), *inner_params, outer_suite)?;
     let trace = rec_air.build_trace(inner_proofs)?;
     let outer_proof_bytes = match outer_suite {
         PROOF_SUITE_GOLDILOCKS_SHA256_V1 => prove(&rec_air, &trace, outer_params, seed)?.to_bytes(),
@@ -3229,6 +3305,7 @@ pub fn aggregate_rpo_proofs_with_suite(
     let public_inputs_digest = compute_public_inputs_digest(
         AGGREGATED_PROOF_VERSION,
         inner_steps,
+        outer_suite,
         statements,
         inner_params,
     );
@@ -3245,6 +3322,9 @@ pub fn aggregate_rpo_proofs_with_suite(
 
 /// Verifies an [`AggregatedProof`] under `inner_params` and `outer_params`, enforcing
 /// [`crate::MIN_VERIFIER_QUERIES`] and [`crate::MIN_VERIFIER_BLOWUP`] on **both** parameter sets.
+///
+/// Prefer [`verify_aggregated_proof_with_suite`] when enforcing a pinned outer proof suite
+/// (e.g., `0x02` SHA3-384 for 128-bit PQ security).
 pub fn verify_aggregated_proof(
     proof: &AggregatedProof,
     inner_params: &StarkParams,
@@ -3252,7 +3332,25 @@ pub fn verify_aggregated_proof(
 ) -> Result<(), VerifyError> {
     check_security_floor(inner_params)?;
     check_security_floor(outer_params)?;
-    verify_aggregated_inner(proof, inner_params, outer_params)
+    verify_aggregated_inner(proof, inner_params, outer_params, None)
+}
+
+/// Suite-pinned companion to [`verify_aggregated_proof`]: rejects any proof whose `outer_suite`
+/// does not equal `expected_outer_suite` (`0x01` SHA-256 or `0x02` SHA3-384).
+pub fn verify_aggregated_proof_with_suite(
+    proof: &AggregatedProof,
+    inner_params: &StarkParams,
+    outer_params: &StarkParams,
+    expected_outer_suite: u8,
+) -> Result<(), VerifyError> {
+    check_security_floor(inner_params)?;
+    check_security_floor(outer_params)?;
+    verify_aggregated_inner(
+        proof,
+        inner_params,
+        outer_params,
+        Some(expected_outer_suite),
+    )
 }
 
 /// Verifies an [`AggregatedProof`] without enforcing the minimum query/blowup security floors.
@@ -3263,7 +3361,23 @@ pub fn verify_aggregated_proof_unchecked_params(
     inner_params: &StarkParams,
     outer_params: &StarkParams,
 ) -> Result<(), VerifyError> {
-    verify_aggregated_inner(proof, inner_params, outer_params)
+    verify_aggregated_inner(proof, inner_params, outer_params, None)
+}
+
+/// Suite-pinned companion to [`verify_aggregated_proof_unchecked_params`] for tests and probes.
+#[cfg(any(test, feature = "release-suite"))]
+pub fn verify_aggregated_proof_with_suite_unchecked_params(
+    proof: &AggregatedProof,
+    inner_params: &StarkParams,
+    outer_params: &StarkParams,
+    expected_outer_suite: u8,
+) -> Result<(), VerifyError> {
+    verify_aggregated_inner(
+        proof,
+        inner_params,
+        outer_params,
+        Some(expected_outer_suite),
+    )
 }
 
 /// Verifies a suite-`0x04` [`ProofEnvelope`] carrying an [`AggregatedProof`].
@@ -3279,10 +3393,25 @@ pub fn verify_aggregated_envelope(
     verify_aggregated_proof(&proof, inner_params, outer_params)
 }
 
+/// Suite-pinned companion to [`verify_aggregated_envelope`].
+pub fn verify_aggregated_envelope_with_suite(
+    envelope: &ProofEnvelope,
+    inner_params: &StarkParams,
+    outer_params: &StarkParams,
+    expected_outer_suite: u8,
+) -> Result<(), VerifyError> {
+    if envelope.suite_id != PROOF_SUITE_GOLDILOCKS_RECURSIVE_AGG_V1 {
+        return Err(VerifyError::BadStatement);
+    }
+    let proof = AggregatedProof::from_bytes(&envelope.payload).ok_or(VerifyError::Malformed)?;
+    verify_aggregated_proof_with_suite(&proof, inner_params, outer_params, expected_outer_suite)
+}
+
 fn verify_aggregated_inner(
     proof: &AggregatedProof,
     inner_params: &StarkParams,
     outer_params: &StarkParams,
+    expected_outer_suite: Option<u8>,
 ) -> Result<(), VerifyError> {
     if proof.version != AGGREGATED_PROOF_VERSION
         || proof.inner_count == 0
@@ -3297,26 +3426,83 @@ fn verify_aggregated_inner(
     {
         return Err(VerifyError::Malformed);
     }
+    if proof.outer_suite != PROOF_SUITE_GOLDILOCKS_SHA256_V1
+        && proof.outer_suite != PROOF_SUITE_GOLDILOCKS_SHA3_384_V1
+    {
+        return Err(VerifyError::BadStatement);
+    }
+    if let Some(expected) = expected_outer_suite
+        && proof.outer_suite != expected
+    {
+        return Err(VerifyError::BadStatement);
+    }
     let expected_digest = compute_public_inputs_digest(
         proof.version,
         proof.inner_steps,
+        proof.outer_suite,
         &proof.statements,
         inner_params,
     );
     if proof.public_inputs_digest != expected_digest {
         return Err(VerifyError::BadStatement);
     }
-    let rec_air = RecursiveVerifierAir::new(proof.statements.clone(), *inner_params)
+
+    // Pre-validate `outer_suite`, parse `outer_proof_bytes`, check structural bounds, and verify
+    // outer grinding PoW BEFORE calling `compile_schedule` (~57 MiB periodic column allocation)
+    // or running periodic INTTs (`03 H-02`).
+    let shape = Shape::from_inner(proof.inner_steps as usize, inner_params)
         .map_err(|_| VerifyError::BadStatement)?;
+    let (raw_len, period_len, pins_len) = measure_schedule(&shape);
+    let outer_rows = (proof.statements.len() - 1) * period_len + raw_len;
+    let longest_period = period_len.max(CYCLE);
+    let dims = LayoutDims::compute(
+        outer_rows,
+        shape.width,
+        shape.num_constraints,
+        ALPHA as usize + 1,
+        longest_period,
+        outer_params,
+    )
+    .map_err(|_| VerifyError::BadStatement)?;
+    let boundaries_len = proof.statements.len() * pins_len;
+
     match proof.outer_suite {
         PROOF_SUITE_GOLDILOCKS_SHA256_V1 => {
             let outer =
                 StarkProof::from_bytes(&proof.outer_proof_bytes).ok_or(VerifyError::Malformed)?;
+            precheck_outer_proof_pow::<MerkleTree, Transcript>(
+                REC_AIR_ID,
+                &expected_digest,
+                &dims,
+                boundaries_len,
+                &outer.as_ref(),
+                outer_params,
+            )?;
+            let rec_air = RecursiveVerifierAir::new_with_suite(
+                proof.statements.clone(),
+                *inner_params,
+                proof.outer_suite,
+            )
+            .map_err(|_| VerifyError::BadStatement)?;
             verify_inner::<_, MerkleTree, Transcript>(&rec_air, &outer.as_ref(), outer_params)
         }
         PROOF_SUITE_GOLDILOCKS_SHA3_384_V1 => {
             let outer = StarkProof384::from_bytes(&proof.outer_proof_bytes)
                 .ok_or(VerifyError::Malformed)?;
+            precheck_outer_proof_pow::<MerkleTree384, Transcript384>(
+                REC_AIR_ID,
+                &expected_digest,
+                &dims,
+                boundaries_len,
+                &outer.as_ref(),
+                outer_params,
+            )?;
+            let rec_air = RecursiveVerifierAir::new_with_suite(
+                proof.statements.clone(),
+                *inner_params,
+                proof.outer_suite,
+            )
+            .map_err(|_| VerifyError::BadStatement)?;
             verify_inner::<_, MerkleTree384, Transcript384>(&rec_air, &outer.as_ref(), outer_params)
         }
         _ => Err(VerifyError::BadStatement),
@@ -3342,6 +3528,10 @@ pub const EPOCH_COMMITTEE_DEFAULT_AGG_FAN_IN: usize = 4;
 
 /// Maximum committee size supported by [`EpochCommitteeTransitionProof`].
 pub const EPOCH_COMMITTEE_MAX_VALIDATORS: usize = 4_096;
+
+/// Strict top-level serialized byte cap for [`EpochCommitteeTransitionProof::from_bytes`]
+/// (`16 MiB`), preventing multi-hundred-megabyte allocation attacks (`03 H-02`).
+pub const MAX_EPOCH_COMMITTEE_PROOF_BYTES: usize = 16 * 1024 * 1024;
 
 /// Canonical wire length in bytes of [`EpochCommitteeTransitionStatement`]:
 /// `8 + 8 + 32 + 32 + 32 + 16 + 16 + 2 = 146` bytes.
@@ -3548,13 +3738,13 @@ impl EpochCommitteeTransitionProof {
         out
     }
 
-    /// Parses a canonical [`EpochCommitteeTransitionProof`], enforcing version `2`, real Layer-0
-    /// quorum chunk proofs, fan-in bounds, per-proof [`MAX_PROOF_BYTES`], bounded layer/proof
-    /// counts, and no trailing bytes.
+    /// Parses a canonical [`EpochCommitteeTransitionProof`], enforcing version `2`,
+    /// [`MAX_EPOCH_COMMITTEE_PROOF_BYTES`], real Layer-0 quorum chunk proofs, fan-in bounds,
+    /// per-proof [`MAX_PROOF_BYTES`], bounded layer/proof counts, and no trailing bytes.
     #[must_use]
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         const HEADER_LEN: usize = 1 + EPOCH_COMMITTEE_STATEMENT_BYTES + 2 + 2 + 2 + 32 + 2;
-        if bytes.len() < HEADER_LEN {
+        if bytes.len() < HEADER_LEN || bytes.len() > MAX_EPOCH_COMMITTEE_PROOF_BYTES {
             return None;
         }
         let mut pos = 0usize;
@@ -4135,6 +4325,9 @@ pub fn prove_epoch_committee_transition_with_options(
 /// Verifies an [`EpochCommitteeTransitionProof`] against `statement` under `inner_params` and
 /// `outer_params`, enforcing [`crate::MIN_VERIFIER_QUERIES`] and [`crate::MIN_VERIFIER_BLOWUP`]
 /// on **both** parameter sets.
+///
+/// Prefer [`verify_epoch_committee_transition_with_suite`] when enforcing a pinned outer proof
+/// suite (e.g., `0x02` SHA3-384).
 pub fn verify_epoch_committee_transition(
     statement: &EpochCommitteeTransitionStatement,
     proof: &EpochCommitteeTransitionProof,
@@ -4143,7 +4336,27 @@ pub fn verify_epoch_committee_transition(
 ) -> Result<(), VerifyError> {
     check_security_floor(inner_params)?;
     check_security_floor(outer_params)?;
-    verify_epoch_committee_transition_inner(statement, proof, inner_params, outer_params)
+    verify_epoch_committee_transition_inner(statement, proof, inner_params, outer_params, None)
+}
+
+/// Suite-pinned companion to [`verify_epoch_committee_transition`]: enforces that every Layer-0
+/// quorum chunk proof and every recursive layer proof uses `expected_outer_suite`.
+pub fn verify_epoch_committee_transition_with_suite(
+    statement: &EpochCommitteeTransitionStatement,
+    proof: &EpochCommitteeTransitionProof,
+    inner_params: &StarkParams,
+    outer_params: &StarkParams,
+    expected_outer_suite: u8,
+) -> Result<(), VerifyError> {
+    check_security_floor(inner_params)?;
+    check_security_floor(outer_params)?;
+    verify_epoch_committee_transition_inner(
+        statement,
+        proof,
+        inner_params,
+        outer_params,
+        Some(expected_outer_suite),
+    )
 }
 
 /// Verifies an [`EpochCommitteeTransitionProof`] without enforcing the minimum query/blowup
@@ -4155,7 +4368,25 @@ pub fn verify_epoch_committee_transition_unchecked_params(
     inner_params: &StarkParams,
     outer_params: &StarkParams,
 ) -> Result<(), VerifyError> {
-    verify_epoch_committee_transition_inner(statement, proof, inner_params, outer_params)
+    verify_epoch_committee_transition_inner(statement, proof, inner_params, outer_params, None)
+}
+
+/// Suite-pinned companion to [`verify_epoch_committee_transition_unchecked_params`].
+#[cfg(any(test, feature = "release-suite"))]
+pub fn verify_epoch_committee_transition_with_suite_unchecked_params(
+    statement: &EpochCommitteeTransitionStatement,
+    proof: &EpochCommitteeTransitionProof,
+    inner_params: &StarkParams,
+    outer_params: &StarkParams,
+    expected_outer_suite: u8,
+) -> Result<(), VerifyError> {
+    verify_epoch_committee_transition_inner(
+        statement,
+        proof,
+        inner_params,
+        outer_params,
+        Some(expected_outer_suite),
+    )
 }
 
 /// Verifies a suite-`0x04` [`ProofEnvelope`] carrying an [`EpochCommitteeTransitionProof`].
@@ -4173,11 +4404,34 @@ pub fn verify_epoch_committee_transition_envelope(
     verify_epoch_committee_transition(statement, &proof, inner_params, outer_params)
 }
 
+/// Suite-pinned companion to [`verify_epoch_committee_transition_envelope`].
+pub fn verify_epoch_committee_transition_envelope_with_suite(
+    statement: &EpochCommitteeTransitionStatement,
+    envelope: &ProofEnvelope,
+    inner_params: &StarkParams,
+    outer_params: &StarkParams,
+    expected_outer_suite: u8,
+) -> Result<(), VerifyError> {
+    if envelope.suite_id != PROOF_SUITE_GOLDILOCKS_RECURSIVE_AGG_V1 {
+        return Err(VerifyError::BadStatement);
+    }
+    let proof = EpochCommitteeTransitionProof::from_bytes(&envelope.payload)
+        .ok_or(VerifyError::Malformed)?;
+    verify_epoch_committee_transition_with_suite(
+        statement,
+        &proof,
+        inner_params,
+        outer_params,
+        expected_outer_suite,
+    )
+}
+
 fn verify_epoch_committee_transition_inner(
     statement: &EpochCommitteeTransitionStatement,
     proof: &EpochCommitteeTransitionProof,
     inner_params: &StarkParams,
     outer_params: &StarkParams,
+    expected_outer_suite: Option<u8>,
 ) -> Result<(), VerifyError> {
     if !statement.check_invariants() {
         return Err(VerifyError::BadStatement);
@@ -4260,7 +4514,7 @@ fn verify_epoch_committee_transition_inner(
             .checked_add(qs.chunk_weight)
             .ok_or(VerifyError::BadStatement)?;
 
-        verify_committee_quorum_chunk_inner(l0_proof, outer_params)?;
+        verify_committee_quorum_chunk_inner(l0_proof, outer_params, expected_outer_suite)?;
         expected_layer0_ends.push(qs.chunk_end_digest);
     }
 
@@ -4325,7 +4579,7 @@ fn verify_epoch_committee_transition_inner(
                 }
                 chunk_idx += 1;
             }
-            verify_aggregated_inner(agg, inner_params, outer_params)?;
+            verify_aggregated_inner(agg, inner_params, outer_params, expected_outer_suite)?;
             let pub_digest =
                 digest_from_bytes(&agg.public_inputs_digest).ok_or(VerifyError::Malformed)?;
             next_layer_digests.push(pub_digest);
@@ -4540,7 +4794,24 @@ pub fn verify_verified_epoch_checkpoint(
 ) -> Result<(), VerifyError> {
     check_security_floor(inner_params)?;
     check_security_floor(outer_params)?;
-    verify_verified_epoch_checkpoint_inner(checkpoint, inner_params, outer_params)
+    verify_verified_epoch_checkpoint_inner(checkpoint, inner_params, outer_params, None)
+}
+
+/// Suite-pinned companion to [`verify_verified_epoch_checkpoint`].
+pub fn verify_verified_epoch_checkpoint_with_suite(
+    checkpoint: &VerifiedEpochCheckpoint,
+    inner_params: &StarkParams,
+    outer_params: &StarkParams,
+    expected_outer_suite: u8,
+) -> Result<(), VerifyError> {
+    check_security_floor(inner_params)?;
+    check_security_floor(outer_params)?;
+    verify_verified_epoch_checkpoint_inner(
+        checkpoint,
+        inner_params,
+        outer_params,
+        Some(expected_outer_suite),
+    )
 }
 
 #[cfg(any(test, feature = "release-suite"))]
@@ -4549,13 +4820,29 @@ pub fn verify_verified_epoch_checkpoint_unchecked_params(
     inner_params: &StarkParams,
     outer_params: &StarkParams,
 ) -> Result<(), VerifyError> {
-    verify_verified_epoch_checkpoint_inner(checkpoint, inner_params, outer_params)
+    verify_verified_epoch_checkpoint_inner(checkpoint, inner_params, outer_params, None)
+}
+
+#[cfg(any(test, feature = "release-suite"))]
+pub fn verify_verified_epoch_checkpoint_with_suite_unchecked_params(
+    checkpoint: &VerifiedEpochCheckpoint,
+    inner_params: &StarkParams,
+    outer_params: &StarkParams,
+    expected_outer_suite: u8,
+) -> Result<(), VerifyError> {
+    verify_verified_epoch_checkpoint_inner(
+        checkpoint,
+        inner_params,
+        outer_params,
+        Some(expected_outer_suite),
+    )
 }
 
 fn verify_verified_epoch_checkpoint_inner(
     checkpoint: &VerifiedEpochCheckpoint,
     inner_params: &StarkParams,
     outer_params: &StarkParams,
+    expected_outer_suite: Option<u8>,
 ) -> Result<(), VerifyError> {
     let s = &checkpoint.statement;
     if s.next_state_root == [0u8; 32]
@@ -4571,6 +4858,7 @@ fn verify_verified_epoch_checkpoint_inner(
         &checkpoint.transition_proof,
         inner_params,
         outer_params,
+        expected_outer_suite,
     )
 }
 
@@ -4594,6 +4882,30 @@ pub fn verify_epoch_checkpoint_chain(
         checkpoints,
         inner_params,
         outer_params,
+        None,
+    )
+}
+
+/// Suite-pinned companion to [`verify_epoch_checkpoint_chain`].
+pub fn verify_epoch_checkpoint_chain_with_suite(
+    trusted_epoch: u64,
+    trusted_state_root: [u8; 32],
+    trusted_committee_root: [u8; 32],
+    checkpoints: &[VerifiedEpochCheckpoint],
+    inner_params: &StarkParams,
+    outer_params: &StarkParams,
+    expected_outer_suite: u8,
+) -> Result<(u64, [u8; 32], [u8; 32]), VerifyError> {
+    check_security_floor(inner_params)?;
+    check_security_floor(outer_params)?;
+    verify_epoch_checkpoint_chain_inner(
+        trusted_epoch,
+        trusted_state_root,
+        trusted_committee_root,
+        checkpoints,
+        inner_params,
+        outer_params,
+        Some(expected_outer_suite),
     )
 }
 
@@ -4613,6 +4925,7 @@ pub fn verify_epoch_checkpoint_chain_unchecked_params(
         checkpoints,
         inner_params,
         outer_params,
+        None,
     )
 }
 
@@ -4623,6 +4936,7 @@ fn verify_epoch_checkpoint_chain_inner(
     checkpoints: &[VerifiedEpochCheckpoint],
     inner_params: &StarkParams,
     outer_params: &StarkParams,
+    expected_outer_suite: Option<u8>,
 ) -> Result<(u64, [u8; 32], [u8; 32]), VerifyError> {
     if checkpoints.is_empty() {
         return Err(VerifyError::BadStatement);
@@ -4637,7 +4951,12 @@ fn verify_epoch_checkpoint_chain_inner(
         {
             return Err(VerifyError::BadStatement);
         }
-        verify_verified_epoch_checkpoint_inner(ckpt, inner_params, outer_params)?;
+        verify_verified_epoch_checkpoint_inner(
+            ckpt,
+            inner_params,
+            outer_params,
+            expected_outer_suite,
+        )?;
         cur_epoch = ckpt.statement.next_epoch;
         cur_state = ckpt.statement.next_state_root;
         cur_comm = ckpt.statement.next_committee_root;
@@ -5454,5 +5773,208 @@ mod epoch_committee_tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn epoch_committee_transition_enforces_byte_cap_and_suite_pinning() {
+        // Regression test (03 H-02): top-level byte cap rejects >16 MiB payloads immediately.
+        let oversized = vec![EPOCH_COMMITTEE_PROOF_VERSION; MAX_EPOCH_COMMITTEE_PROOF_BYTES + 1];
+        assert!(EpochCommitteeTransitionProof::from_bytes(&oversized).is_none());
+
+        // Regression test (03 H-03): suite-0x01 proof cannot downgrade a suite-0x02 pinned verifier.
+        let (inner_params, outer_params) = test_params();
+        let kp = RpoXmssKeypair::from_seed([0x61; 32]);
+        let committee = vec![CommitteeMember {
+            public_key: kp.public_key(),
+            weight: 100,
+        }];
+        let root = compute_committee_root(&committee);
+        let stmt = EpochCommitteeTransitionStatement {
+            prev_epoch: 1,
+            next_epoch: 2,
+            prev_state_root: [0xaa; 32],
+            next_state_root: [0xbb; 32],
+            committee_root: root,
+            signed_weight: 100,
+            quorum_threshold: 67,
+            voter_count: 1,
+        };
+        let mut kp_mut = kp;
+        let sig = kp_mut.sign_for_slot(0, 0, &stmt.vote_message()).unwrap();
+        let votes = vec![EpochCommitteeVote {
+            member_index: 0,
+            signature: sig,
+        }];
+        let proof_01 = prove_epoch_committee_transition_with_options(
+            &stmt,
+            &committee,
+            &votes,
+            &inner_params,
+            &outer_params,
+            PROOF_SUITE_GOLDILOCKS_SHA256_V1,
+            EPOCH_COMMITTEE_MAX_FAN_IN,
+            EPOCH_COMMITTEE_DEFAULT_AGG_FAN_IN,
+            [0x62; 32],
+        )
+        .unwrap();
+        assert_eq!(
+            verify_epoch_committee_transition_with_suite_unchecked_params(
+                &stmt,
+                &proof_01,
+                &inner_params,
+                &outer_params,
+                PROOF_SUITE_GOLDILOCKS_SHA256_V1,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            verify_epoch_committee_transition_with_suite_unchecked_params(
+                &stmt,
+                &proof_01,
+                &inner_params,
+                &outer_params,
+                PROOF_SUITE_GOLDILOCKS_SHA3_384_V1,
+            ),
+            Err(VerifyError::BadStatement)
+        );
+    }
+
+    #[test]
+    fn aggregated_verifier_prechecks_outer_bytes_and_pow_before_schedule() {
+        // Regression test (03 H-02): malformed empty outer proof or zero-PoW outer proof for
+        // max-cost `inner_steps = 64` + `RECURSION_INNER` rejects cheaply BEFORE `compile_schedule`.
+        let inner = StarkParams::RECURSION_INNER;
+        let outer = StarkParams::DEFAULT; // grinding_bits = 20
+        let stmt = RpoStatement {
+            steps: MAX_STATEMENT_STEPS as u16,
+            start_digest: [Fp::ONE; 4],
+            end_digest: [Fp::new(2); 4],
+        };
+        let digest = compute_public_inputs_digest(
+            AGGREGATED_PROOF_VERSION,
+            stmt.steps,
+            PROOF_SUITE_GOLDILOCKS_SHA3_384_V1,
+            &[stmt],
+            &inner,
+        );
+
+        // 1. Empty outer_proof_bytes -> immediate `Malformed` without compiling schedule.
+        let empty_outer = AggregatedProof {
+            version: AGGREGATED_PROOF_VERSION,
+            inner_count: 1,
+            inner_steps: stmt.steps,
+            statements: vec![stmt],
+            outer_suite: PROOF_SUITE_GOLDILOCKS_SHA3_384_V1,
+            outer_proof_bytes: Vec::new(),
+            public_inputs_digest: digest,
+        };
+        assert_eq!(
+            verify_aggregated_proof_with_suite(
+                &empty_outer,
+                &inner,
+                &outer,
+                PROOF_SUITE_GOLDILOCKS_SHA3_384_V1
+            ),
+            Err(VerifyError::Malformed)
+        );
+
+        // 2. Syntactically shaped outer proof with `pow_nonce = 0` -> fails `ProofOfWork`
+        //    BEFORE compiling the 57 MiB periodic schedule or running 114x65536 INTTs!
+        let shape = Shape::from_inner(stmt.steps as usize, &inner).unwrap();
+        let (raw_len, period_len, _) = measure_schedule(&shape);
+        let dims = LayoutDims::compute(
+            raw_len,
+            shape.width,
+            shape.num_constraints,
+            ALPHA as usize + 1,
+            period_len.max(CYCLE),
+            &outer,
+        )
+        .unwrap();
+        let fake_outer = StarkProof384 {
+            trace_root: [0x11; 48],
+            composition_root: [0x22; 48],
+            ood_trace: vec![Fp3::ZERO; dims.width],
+            ood_trace_next: vec![Fp3::ZERO; dims.width],
+            ood_composition: vec![Fp3::ZERO; dims.chunks],
+            fri_roots: vec![[0x33; 48]; dims.fri_layers],
+            fri_remainder: vec![Fp3::ZERO; dims.remainder_len],
+            pow_nonce: 0,
+            trace: crate::proof::Opening384 {
+                values: Vec::new(),
+                proof: Vec::new(),
+            },
+            composition: crate::proof::Opening384 {
+                values: Vec::new(),
+                proof: Vec::new(),
+            },
+            fri: Vec::new(),
+        };
+        let zero_pow = AggregatedProof {
+            version: AGGREGATED_PROOF_VERSION,
+            inner_count: 1,
+            inner_steps: stmt.steps,
+            statements: vec![stmt],
+            outer_suite: PROOF_SUITE_GOLDILOCKS_SHA3_384_V1,
+            outer_proof_bytes: fake_outer.to_bytes(),
+            public_inputs_digest: digest,
+        };
+        assert_eq!(
+            verify_aggregated_proof_with_suite(
+                &zero_pow,
+                &inner,
+                &outer,
+                PROOF_SUITE_GOLDILOCKS_SHA3_384_V1
+            ),
+            Err(VerifyError::ProofOfWork)
+        );
+    }
+
+    #[test]
+    fn recursive_build_trace_rejects_malformed_inner_proof_without_panicking() {
+        // Regression test (M-04): calling `RecursiveVerifierAir::build_trace` directly on a
+        // truncated/malformed `StarkProofRpo` must return `Err(StarkError::InvalidTrace(_))`,
+        // never panic with index-out-of-bounds.
+        let (inner_params, _) = test_params();
+        let (trace, stmt) = rpo_statement_trace([Fp::ONE; 4], &[[Fp::new(2); 4]; 4]);
+        let valid_inner = prove_rpo(
+            &RpoStatementAir { statement: stmt },
+            &trace,
+            &inner_params,
+            [0x77; 32],
+        )
+        .unwrap();
+        assert!(!valid_inner.fri.is_empty());
+        let rec_air = RecursiveVerifierAir::new(vec![stmt], inner_params).unwrap();
+
+        let mut bad_trace_vals = valid_inner.clone();
+        bad_trace_vals.trace.values.pop();
+        assert!(matches!(
+            rec_air.build_trace(&[bad_trace_vals]),
+            Err(StarkError::InvalidTrace(_))
+        ));
+
+        let mut bad_comp_vals = valid_inner.clone();
+        bad_comp_vals.composition.values.clear();
+        assert!(matches!(
+            rec_air.build_trace(&[bad_comp_vals]),
+            Err(StarkError::InvalidTrace(_))
+        ));
+
+        let mut bad_ood = valid_inner.clone();
+        bad_ood.ood_trace.pop();
+        assert!(matches!(
+            rec_air.build_trace(&[bad_ood]),
+            Err(StarkError::InvalidTrace(_))
+        ));
+
+        let mut bad_fri = valid_inner;
+        if let Some(first) = bad_fri.fri.first_mut() {
+            first.values.pop();
+        }
+        assert!(matches!(
+            rec_air.build_trace(&[bad_fri]),
+            Err(StarkError::InvalidTrace(_))
+        ));
     }
 }

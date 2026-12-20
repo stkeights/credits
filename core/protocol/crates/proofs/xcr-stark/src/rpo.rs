@@ -374,39 +374,55 @@ pub fn permute(state: &mut [Fp; STATE_WIDTH]) {
 /// Hashes a sequence of field elements (`Rpo256::hash_elements` in miden-crypto). The first
 /// capacity element is `len mod 8`; a partial last block is zero-padded. Empty input returns
 /// `[Fp::ZERO; 4]` to match upstream `miden-crypto` vectors; use [`hash_elements_in_domain`]
-/// when domain separation on empty inputs is required.
+/// when domain separation on empty inputs or against 2-to-1 [`merge_in_domain`] is required.
 pub fn hash_elements(elements: &[Fp]) -> Digest {
     if elements.is_empty() {
         return [Fp::ZERO; 4];
     }
-    hash_elements_in_domain(elements, Fp::ZERO)
-}
-
-/// [`hash_elements`] with a domain separator in the second capacity element. Always runs at
-/// least one RPO permutation (even when `elements` is empty) so distinct domains yield
-/// distinct non-zero digests.
-pub fn hash_elements_in_domain(elements: &[Fp], domain: Fp) -> Digest {
     let mut state = [Fp::ZERO; STATE_WIDTH];
     state[CAPACITY_START] = Fp::new((elements.len() % RATE_WIDTH) as u64);
+    absorb_and_squeeze(&mut state, elements)
+}
+
+/// [`hash_elements`] with a domain separator in the second capacity element (`state[9]`) and a
+/// variable-length sponge mode tag (`state[10] = 1`).
+///
+/// Always runs at least one RPO permutation (even when `elements` is empty) with
+/// `state[8] = RATE_WIDTH` (`8`) for empty slices versus `elements.len() % RATE_WIDTH` (`0..=7`)
+/// for non-empty slices. This eliminates collisions between `&[]`, `[Fp::ZERO; 8]`, and
+/// fixed-width 2-to-1 [`merge_in_domain`] (which sets `state[10] = 0`) for every domain.
+pub fn hash_elements_in_domain(elements: &[Fp], domain: Fp) -> Digest {
+    let mut state = [Fp::ZERO; STATE_WIDTH];
+    state[CAPACITY_START] = if elements.is_empty() {
+        Fp::new(RATE_WIDTH as u64)
+    } else {
+        Fp::new((elements.len() % RATE_WIDTH) as u64)
+    };
     state[CAPACITY_START + 1] = domain;
+    state[CAPACITY_START + 2] = Fp::ONE;
     if elements.is_empty() {
         permute(&mut state);
         return digest_of(&state);
     }
+    absorb_and_squeeze(&mut state, elements)
+}
+
+#[inline]
+fn absorb_and_squeeze(state: &mut [Fp; STATE_WIDTH], elements: &[Fp]) -> Digest {
     let mut i = 0;
     for &e in elements {
         state[i] = e;
         i += 1;
         if i == RATE_WIDTH {
-            permute(&mut state);
+            permute(state);
             i = 0;
         }
     }
     if i > 0 {
         state[i..RATE_WIDTH].fill(Fp::ZERO);
-        permute(&mut state);
+        permute(state);
     }
-    digest_of(&state)
+    digest_of(state)
 }
 
 /// Two-to-one compression for Merkle trees (`Rpo256::merge`).
@@ -500,5 +516,45 @@ mod tests {
         assert_ne!(d0, d1);
         assert_ne!(d1, d2);
         assert_ne!(d0, d2);
+
+        // Regression test (03 H-01): `&[]`, `[Fp::ZERO; 8]`, and `merge_in_domain([0;4], [0;4])`
+        // must all be pairwise distinct for every domain, and arbitrary 8-element slices must
+        // never collide with fixed-width 2-to-1 `merge_in_domain`.
+        let zeros8 = [Fp::ZERO; 8];
+        let sample8: [Fp; 8] = core::array::from_fn(|i| Fp::new((i as u64) + 1));
+        for domain in [Fp::ZERO, Fp::ONE, Fp::new(2), Fp::new(0x5250_4F31)] {
+            let h_empty = hash_elements_in_domain(&[], domain);
+            let h_zeros8 = hash_elements_in_domain(&zeros8, domain);
+            let m_zeros = merge_in_domain(&[Fp::ZERO; 4], &[Fp::ZERO; 4], domain);
+            assert_ne!(
+                h_empty, h_zeros8,
+                "empty collided with 8 zeros in {domain:?}"
+            );
+            assert_ne!(h_empty, m_zeros, "empty collided with merge in {domain:?}");
+            assert_ne!(
+                h_zeros8, m_zeros,
+                "8 zeros collided with merge in {domain:?}"
+            );
+
+            let h_sample8 = hash_elements_in_domain(&sample8, domain);
+            let m_sample = merge_in_domain(
+                &[sample8[0], sample8[1], sample8[2], sample8[3]],
+                &[sample8[4], sample8[5], sample8[6], sample8[7]],
+                domain,
+            );
+            assert_ne!(
+                h_sample8, m_sample,
+                "8-element hash collided with merge in {domain:?}"
+            );
+
+            // Empty must also differ from 1..=7 zero elements:
+            for len in 1..8 {
+                assert_ne!(
+                    h_empty,
+                    hash_elements_in_domain(&zeros8[..len], domain),
+                    "empty collided with {len} zeros"
+                );
+            }
+        }
     }
 }

@@ -39,16 +39,24 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 
-use xcr_primitives::{Address, Amount, EpochId, FeeSplit, Hash32};
+use xcr_crypto::HybridKeyBundle;
+use xcr_primitives::{Address, Amount, ChainDomain, EpochId, FeeSplit, Hash32};
 
 use crate::difficulty::digest_difficulty_q8;
+use crate::forwarding_pay::{
+    MAX_RELAY_RECEIPTS_PER_BUNDLE, SignedRelayReceipt, compute_receipt_root, score_relay_receipts,
+};
 use crate::payout_root::{PayoutMerkleRoot, reward_vesting_epoch};
 use crate::share::{
-    ComputeShare, DIFFICULTY_Q8_ONE_BIT, MAX_CPU_SHARES_PER_WORKER, MAX_SHARE_PARENTS, ShareError,
-    WorkProof, compute_share_id_v3, effective_zk_min_zero_bits, share_worker,
+    ComputeShare, DIFFICULTY_Q8_ONE_BIT, MAX_CPU_SHARES_PER_WORKER,
+    MAX_EDGE_RELAY_PACKETS_PER_SHARE, MAX_SHARE_PARENTS, ShareError, WorkProof,
+    compute_share_id_v3, edge_relay_pow_digest, effective_edge_relay_pow_bits,
+    effective_zk_min_zero_bits, effective_zk_min_zero_bits_for_tx_count, share_worker,
 };
 use crate::vm::{PoncVmConfig, execute_ponc_vm};
-use crate::zk_fold_vm::{CanonicalZkFoldVerifier, ZkStateVerifier};
+use crate::zk_fold_vm::{
+    CanonicalZkFoldVerifier, MAX_ZK_VERIFIED_TX_COUNT, ZkFoldBatchProof, ZkStateVerifier,
+};
 use crate::{INITIAL_EPOCH_EMISSION_BITS, TAIL_EPOCH_EMISSION_BITS};
 use crate::{
     canonical_cpu_share_weight_at_q8_with_baseline, canonical_zk_share_weight, execute_zk_fold_vm,
@@ -211,6 +219,16 @@ pub struct EpochShareDag {
     /// Optional cryptographic verifier required to accept `RecursiveZkState` shares.
     /// Without one installed, `RecursiveZkState` shares are unconditionally rejected.
     zk_verifier: Option<Arc<dyn ZkStateVerifier>>,
+    /// Tracks whether a caller explicitly installed or cleared `zk_verifier` via
+    /// [`Self::with_zk_verifier`] / [`Self::set_zk_verifier`]. When `true`,
+    /// [`Self::submit_verified_zk_share`] MUST honor the installed verifier and NEVER swap it out.
+    custom_zk_verifier_installed: bool,
+    /// Optional authoritative previous ledger state root that `batch_proof.prev_state_root` MUST
+    /// match in [`Self::submit_verified_zk_share`].
+    pub expected_prev_state_root: Option<Hash32>,
+    /// Optional authoritative transaction batch root that `batch_proof.tx_batch_root` MUST match
+    /// in [`Self::submit_verified_zk_share`].
+    pub expected_tx_batch_root: Option<Hash32>,
     shares: Vec<ComputeShare>,
     /// Maps `share.id -> share_vec_index` for `O(log K)` lookup.
     id_index: BTreeMap<Hash32, usize>,
@@ -239,9 +257,16 @@ pub struct EpochShareDag {
     /// Min-ordered active `RecursiveZkState` share index `(verified_weight, share_id)` capped
     /// strictly at [`Self::max_zk_dag_slots`] so ZK shares can NEVER evict `CpuVm` shares (`[E-01]`).
     zk_weight_order: BTreeSet<(u128, Hash32)>,
-    /// Min-ordered active `EdgeRelay` share index `(relayed_packets, share_id)` bounded to the
-    /// dedicated `EdgeRelay` slot quota (`reserved_edge_relay_slots`).
-    relay_order: BTreeSet<(u32, Hash32)>,
+    /// Min-ordered active `EdgeRelay` share index `(is_bundle_verified, relayed_packets, share_id)`
+    /// bounded to the dedicated `EdgeRelay` slot quota (`reserved_edge_relay_slots`). Verified
+    /// receipt-bundle commitments (`true`) strictly outrank PoW-only commitments (`false`) (`C-07`).
+    relay_order: BTreeSet<(bool, u32, Hash32)>,
+    /// PoNC-eligible relay addresses (e.g. previous-epoch committee / CPU workers) authorized to
+    /// submit PoW-authenticated `EdgeRelay` shares even before mining a current-epoch `CpuVm` share.
+    eligible_edge_relays: BTreeSet<Address>,
+    /// Cryptographically verified receipt-bundle commitments `(receipt_root, verified_packet_count)`
+    /// registered per relay address (`C-07`).
+    verified_relay_commitments: BTreeMap<Address, (Hash32, u32)>,
     /// Running sum of `verified_weight` across all active shares.
     total_verified_weight: u128,
     /// Running sum of un-normalized physical PoNC expected work across all active `CpuVm` shares
@@ -263,6 +288,12 @@ impl fmt::Debug for EpochShareDag {
             .field("allow_recursive_zk", &self.allow_recursive_zk)
             .field("allow_edge_relay", &self.allow_edge_relay)
             .field("has_zk_verifier", &self.zk_verifier.is_some())
+            .field(
+                "custom_zk_verifier_installed",
+                &self.custom_zk_verifier_installed,
+            )
+            .field("expected_prev_state_root", &self.expected_prev_state_root)
+            .field("expected_tx_batch_root", &self.expected_tx_batch_root)
             .field("shares_len", &self.shares.len())
             .field("cpu_shares_len", &self.cpu_weight_order.len())
             .field("zk_shares_len", &self.zk_weight_order.len())
@@ -307,6 +338,9 @@ impl EpochShareDag {
             allow_recursive_zk: false,
             allow_edge_relay: false,
             zk_verifier: Some(Arc::new(CanonicalZkFoldVerifier::new())),
+            custom_zk_verifier_installed: false,
+            expected_prev_state_root: None,
+            expected_tx_batch_root: None,
             shares: Vec::new(),
             id_index: BTreeMap::new(),
             parent_refcounts: BTreeMap::new(),
@@ -320,6 +354,8 @@ impl EpochShareDag {
             cpu_weight_order: BTreeSet::new(),
             zk_weight_order: BTreeSet::new(),
             relay_order: BTreeSet::new(),
+            eligible_edge_relays: BTreeSet::new(),
+            verified_relay_commitments: BTreeMap::new(),
             total_verified_weight: 0,
             total_physical_work: 0,
         }
@@ -354,15 +390,303 @@ impl EpochShareDag {
         effective_zk_min_zero_bits(self.min_difficulty_q8)
     }
 
+    /// Effective minimum leading-zero bits required for `RecursiveZkState` proofs claiming
+    /// `verified_tx_count` transactions in this epoch, combining `min_difficulty_q8` scaling with
+    /// tx-count work scaling.
+    #[inline]
+    pub const fn effective_zk_min_zero_bits_for_tx_count(&self, verified_tx_count: u32) -> u32 {
+        effective_zk_min_zero_bits_for_tx_count(self.min_difficulty_q8, verified_tx_count)
+    }
+
+    /// Pins the authoritative `expected_prev_state_root` that [`Self::submit_verified_zk_share`]
+    /// requires every submitted [`ZkFoldBatchProof`] to match.
+    pub const fn with_expected_prev_state_root(mut self, root: Hash32) -> Self {
+        self.expected_prev_state_root = Some(root);
+        self
+    }
+
+    /// Pins the authoritative `expected_tx_batch_root` that [`Self::submit_verified_zk_share`]
+    /// requires every submitted [`ZkFoldBatchProof`] to match.
+    pub const fn with_expected_tx_batch_root(mut self, root: Hash32) -> Self {
+        self.expected_tx_batch_root = Some(root);
+        self
+    }
+
+    /// Updates or clears the pinned `expected_prev_state_root` for
+    /// [`Self::submit_verified_zk_share`].
+    pub fn set_expected_prev_state_root(&mut self, root: Option<Hash32>) {
+        self.expected_prev_state_root = root;
+    }
+
+    /// Updates or clears the pinned `expected_tx_batch_root` for
+    /// [`Self::submit_verified_zk_share`].
+    pub fn set_expected_tx_batch_root(&mut self, root: Option<Hash32>) {
+        self.expected_tx_batch_root = root;
+    }
+
+    /// Effective minimum anti-spam PoW leading-zero bits required for non-bundle-verified
+    /// `EdgeRelay` shares in this epoch (`C-07`).
+    #[inline]
+    pub const fn effective_edge_relay_pow_bits(&self) -> u32 {
+        effective_edge_relay_pow_bits(self.min_difficulty_q8)
+    }
+
+    /// Pre-registers PoNC-eligible relay addresses (for example previous-epoch committee members or
+    /// PoNC workers) permitted to submit PoW-authenticated `EdgeRelay` shares (`C-07`).
+    pub fn with_eligible_edge_relays(mut self, relays: impl IntoIterator<Item = Address>) -> Self {
+        self.eligible_edge_relays.extend(relays);
+        self
+    }
+
+    /// Adds a PoNC-eligible relay address authorized to submit PoW-authenticated `EdgeRelay` shares.
+    pub fn add_eligible_edge_relay(&mut self, relay: Address) {
+        self.eligible_edge_relays.insert(relay);
+    }
+
+    /// Registers a cryptographically verified receipt-bundle commitment for `relay`, allowing a
+    /// matching `WorkProof::EdgeRelay { relayed_packets, receipt_root }` share to enter the
+    /// verified tier of `relay_order` (`C-07`).
+    pub fn register_verified_relay_bundle(
+        &mut self,
+        relay: Address,
+        receipt_root: Hash32,
+        verified_packets: u32,
+    ) -> bool {
+        if receipt_root == Hash32::ZERO
+            || verified_packets == 0
+            || verified_packets > MAX_EDGE_RELAY_PACKETS_PER_SHARE
+        {
+            return false;
+        }
+        self.verified_relay_commitments
+            .insert(relay, (receipt_root, verified_packets));
+        true
+    }
+
+    /// Verifies a signed receipt bundle cryptographically against `eligible_cpu_receivers`,
+    /// binds its canonical [`compute_receipt_root`] to `share`, and submits `share` into the
+    /// verified tier of `EpochShareDag` (`C-07`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_verified_edge_relay_share(
+        &mut self,
+        share: ComputeShare,
+        chain: &ChainDomain,
+        receipts: &[SignedRelayReceipt],
+        eligible_cpu_receivers: &BTreeMap<Address, HybridKeyBundle>,
+        pair_cap: u64,
+        min_distinct_peers: usize,
+    ) -> Result<(), ShareError> {
+        let WorkProof::EdgeRelay {
+            relayed_packets,
+            receipt_root,
+        } = share.work
+        else {
+            return Err(ShareError::EdgeRelayDisabled);
+        };
+        if !self.allow_edge_relay {
+            return crate::refuse_edge_relay();
+        }
+        if receipts.is_empty()
+            || receipts.len() > MAX_RELAY_RECEIPTS_PER_BUNDLE
+            || relayed_packets == 0
+            || relayed_packets > MAX_EDGE_RELAY_PACKETS_PER_SHARE
+            || receipt_root == Hash32::ZERO
+        {
+            return Err(ShareError::InvalidDigest);
+        }
+        let expected_root = compute_receipt_root(self.epoch, share.author, receipts);
+        if expected_root != receipt_root {
+            return Err(ShareError::UnauthenticatedEdgeRelay);
+        }
+        let scores = score_relay_receipts(
+            chain,
+            self.epoch,
+            receipts,
+            eligible_cpu_receivers,
+            pair_cap,
+            min_distinct_peers,
+        );
+        let credit = scores.get(&share.author).copied().unwrap_or(0);
+        if credit == 0 || u128::from(relayed_packets) > credit {
+            return Err(ShareError::UnauthenticatedEdgeRelay);
+        }
+        let author = share.author;
+        let prev_commitment = self.verified_relay_commitments.get(&author).copied();
+        self.register_verified_relay_bundle(author, receipt_root, relayed_packets);
+        let res = self.submit_share(share);
+        if res.is_err() {
+            match prev_commitment {
+                Some(prev) => {
+                    self.verified_relay_commitments.insert(author, prev);
+                }
+                None => {
+                    self.verified_relay_commitments.remove(&author);
+                }
+            }
+        }
+        res
+    }
+
+    /// Verifies a full cryptographic [`ZkFoldBatchProof`] and submits the matching
+    /// `WorkProof::RecursiveZkState` share into this DAG (`C-01`).
+    ///
+    /// Enforces exact `epoch`, `epoch_seed`, optional `expected_prev_state_root` /
+    /// `expected_tx_batch_root`, tx-count-scaled difficulty, and NEVER bypasses an explicitly
+    /// installed custom [`ZkStateVerifier`]. On the default fail-closed verifier path, verifies
+    /// the Suite-`0x02` DEEP-ALI/FRI STARK exactly ONCE without double verification inside
+    /// [`Self::submit_share`].
+    pub fn submit_verified_zk_share(
+        &mut self,
+        share: ComputeShare,
+        batch_proof: &ZkFoldBatchProof,
+    ) -> Result<(), ShareError> {
+        if !self.allow_recursive_zk || self.zk_verifier.is_none() {
+            return Err(ShareError::RecursiveZkDisabled);
+        }
+        let WorkProof::RecursiveZkState {
+            verified_tx_count,
+            zk_nonce,
+            state_root,
+            proof_digest,
+        } = share.work
+        else {
+            return Err(ShareError::InvalidZkProof);
+        };
+        let required_zk_bits = self.effective_zk_min_zero_bits_for_tx_count(verified_tx_count);
+        if batch_proof.epoch != self.epoch
+            || batch_proof.epoch_seed != self.epoch_seed
+            || batch_proof.epoch_seed == Hash32::ZERO
+            || batch_proof.prev_state_root == Hash32::ZERO
+            || batch_proof.tx_batch_root == Hash32::ZERO
+            || batch_proof.new_state_root != state_root
+            || batch_proof.verified_tx_count != verified_tx_count
+            || verified_tx_count == 0
+            || verified_tx_count > MAX_ZK_VERIFIED_TX_COUNT
+            || proof_digest.leading_zeros() < required_zk_bits
+        {
+            return Err(ShareError::InvalidZkProof);
+        }
+        if let Some(expected_prev) = self.expected_prev_state_root
+            && (expected_prev == Hash32::ZERO || batch_proof.prev_state_root != expected_prev)
+        {
+            return Err(ShareError::InvalidZkProof);
+        }
+        if let Some(expected_tx_root) = self.expected_tx_batch_root
+            && (expected_tx_root == Hash32::ZERO || batch_proof.tx_batch_root != expected_tx_root)
+        {
+            return Err(ShareError::InvalidZkProof);
+        }
+        // Fail fast on invalid header, duplicate, bad weight, or forged zk_nonce BEFORE running
+        // Suite-0x02 FRI verification.
+        self.precheck_share_header(&share)?;
+        let expected_digest = execute_zk_fold_vm(
+            self.epoch,
+            &self.epoch_seed,
+            &share_worker(&share.author, share.reward.as_ref()),
+            &state_root,
+            verified_tx_count,
+            zk_nonce,
+            share.signal_bits,
+        );
+        if expected_digest != proof_digest {
+            return Err(ShareError::InvalidDigest);
+        }
+        // Cryptographically verify the full Suite-0x02 DEEP-ALI/FRI STARK ONCE.
+        if !batch_proof.verify() {
+            return Err(ShareError::InvalidZkProof);
+        }
+        // Respect any caller-installed custom verifier (e.g. RejectAllZkStateVerifier or an
+        // explicitly pinned CanonicalZkFoldVerifier) without ever swapping it out.
+        if self.custom_zk_verifier_installed {
+            return self.submit_share(share);
+        }
+        // Default fail-closed CanonicalZkFoldVerifier path: bind the already-verified transition
+        // commitment cleanly without re-running Suite-0x02 FRI verification inside `submit_share`.
+        let transcript = batch_proof.transcript_digest();
+        let bound = CanonicalZkFoldVerifier::with_verified_transition(
+            batch_proof.epoch,
+            batch_proof.prev_state_root,
+            batch_proof.new_state_root,
+            batch_proof.verified_tx_count,
+            batch_proof.epoch_seed,
+            transcript,
+        );
+        if bound.verified_proof_commitment.is_none() {
+            return Err(ShareError::InvalidZkProof);
+        }
+        let prev = self.zk_verifier.replace(Arc::new(bound));
+        let res = self.submit_share(share);
+        self.zk_verifier = prev;
+        res
+    }
+
+    #[inline]
+    fn is_verified_relay_commitment(
+        &self,
+        author: &Address,
+        receipt_root: &Hash32,
+        relayed_packets: u32,
+    ) -> bool {
+        self.verified_relay_commitments
+            .get(author)
+            .is_some_and(|&(root, pkts)| root == *receipt_root && pkts == relayed_packets)
+    }
+
+    fn check_edge_relay_auth(
+        &self,
+        share: &ComputeShare,
+        relayed_packets: u32,
+        receipt_root: &Hash32,
+    ) -> Result<bool, ShareError> {
+        if relayed_packets == 0
+            || relayed_packets > MAX_EDGE_RELAY_PACKETS_PER_SHARE
+            || *receipt_root == Hash32::ZERO
+        {
+            return Err(ShareError::InvalidDigest);
+        }
+        if self.is_verified_relay_commitment(&share.author, receipt_root, relayed_packets) {
+            return Ok(true);
+        }
+        let author_has_cpu = self
+            .worker_index
+            .get(&share.author)
+            .is_some_and(|w| !w.cpu_indices.is_empty());
+        if !author_has_cpu && !self.eligible_edge_relays.contains(&share.author) {
+            return Err(ShareError::UnauthenticatedEdgeRelay);
+        }
+        if share.vrf_anchor == [0u8; 32] {
+            return Err(ShareError::UnauthenticatedEdgeRelay);
+        }
+        let pow_digest = edge_relay_pow_digest(
+            self.epoch,
+            &self.epoch_seed,
+            &share.author,
+            receipt_root,
+            relayed_packets,
+            &share.vrf_anchor,
+        );
+        let required_pow = self.effective_edge_relay_pow_bits();
+        let actual_pow = pow_digest.leading_zeros();
+        if actual_pow < required_pow {
+            return Err(ShareError::InsufficientDifficulty {
+                required_zeros: required_pow,
+                actual_zeros: actual_pow,
+            });
+        }
+        Ok(false)
+    }
+
     /// Installs a cryptographic [`ZkStateVerifier`] used to validate `RecursiveZkState` shares.
     pub fn with_zk_verifier(mut self, verifier: Arc<dyn ZkStateVerifier>) -> Self {
         self.zk_verifier = Some(verifier);
+        self.custom_zk_verifier_installed = true;
         self
     }
 
     /// Replaces or clears the installed [`ZkStateVerifier`].
     pub fn set_zk_verifier(&mut self, verifier: Option<Arc<dyn ZkStateVerifier>>) {
         self.zk_verifier = verifier;
+        self.custom_zk_verifier_installed = true;
     }
 
     /// Returns `true` iff a [`ZkStateVerifier`] is currently installed.
@@ -392,12 +716,10 @@ impl EpochShareDag {
     /// `RecursiveZkState` shares admitted into this Share-DAG (`[E-01]`).
     #[inline]
     pub const fn max_zk_dag_slots(&self) -> usize {
-        if !self.allow_recursive_zk {
+        if !self.allow_recursive_zk || self.max_zk_share_bps == 0 {
             return 0;
         }
-        let eff_bps = if self.max_zk_share_bps > 0
-            && (self.max_zk_share_bps as usize) < MAX_ZK_DAG_QUOTA_BPS
-        {
+        let eff_bps = if (self.max_zk_share_bps as usize) < MAX_ZK_DAG_QUOTA_BPS {
             self.max_zk_share_bps as usize
         } else {
             MAX_ZK_DAG_QUOTA_BPS
@@ -586,11 +908,13 @@ impl EpochShareDag {
                 if !self.allow_recursive_zk || self.zk_verifier.is_none() {
                     return Err(ShareError::RecursiveZkDisabled);
                 }
-                if *verified_tx_count == 0 {
+                if *verified_tx_count == 0 || *verified_tx_count > MAX_ZK_VERIFIED_TX_COUNT {
                     return Err(ShareError::InvalidDigest);
                 }
                 Self::check_share_id(share, proof_digest)?;
-                let required_zk_bits = self.effective_zk_min_zero_bits();
+                let epoch_zk_bits = self.effective_zk_min_zero_bits();
+                let required_zk_bits =
+                    self.effective_zk_min_zero_bits_for_tx_count(*verified_tx_count);
                 let zeros = proof_digest.leading_zeros();
                 if zeros < required_zk_bits {
                     return Err(ShareError::InsufficientDifficulty {
@@ -599,14 +923,17 @@ impl EpochShareDag {
                     });
                 }
                 let max_allowed =
-                    canonical_zk_share_weight(proof_digest, *verified_tx_count, required_zk_bits);
+                    canonical_zk_share_weight(proof_digest, *verified_tx_count, epoch_zk_bits);
                 require_exact_weight(share.verified_weight, max_allowed)?;
             }
             WorkProof::EdgeRelay {
                 relayed_packets,
                 receipt_root,
             } => {
-                if *relayed_packets == 0 || *receipt_root == Hash32::ZERO {
+                if *relayed_packets == 0
+                    || *relayed_packets > MAX_EDGE_RELAY_PACKETS_PER_SHARE
+                    || *receipt_root == Hash32::ZERO
+                {
                     return Err(ShareError::InvalidDigest);
                 }
                 if share.signal_bits != 0 {
@@ -625,6 +952,7 @@ impl EpochShareDag {
                         max_allowed: 0,
                     });
                 }
+                let _ = self.check_edge_relay_auth(share, *relayed_packets, receipt_root)?;
             }
         }
         Ok(())
@@ -671,11 +999,13 @@ impl EpochShareDag {
                 if !self.allow_recursive_zk || self.zk_verifier.is_none() {
                     return Err(ShareError::RecursiveZkDisabled);
                 }
-                if *verified_tx_count == 0 {
+                if *verified_tx_count == 0 || *verified_tx_count > MAX_ZK_VERIFIED_TX_COUNT {
                     return Err(ShareError::InvalidDigest);
                 }
                 Self::check_share_id(share, proof_digest)?;
-                let required_zk_bits = self.effective_zk_min_zero_bits();
+                let epoch_zk_bits = self.effective_zk_min_zero_bits();
+                let required_zk_bits =
+                    self.effective_zk_min_zero_bits_for_tx_count(*verified_tx_count);
                 let zeros = proof_digest.leading_zeros();
                 if zeros < required_zk_bits {
                     return Err(ShareError::InsufficientDifficulty {
@@ -684,7 +1014,7 @@ impl EpochShareDag {
                     });
                 }
                 let max_allowed =
-                    canonical_zk_share_weight(proof_digest, *verified_tx_count, required_zk_bits);
+                    canonical_zk_share_weight(proof_digest, *verified_tx_count, epoch_zk_bits);
                 require_exact_weight(share.verified_weight, max_allowed)?;
                 let expected = execute_zk_fold_vm(
                     self.epoch,
@@ -714,7 +1044,10 @@ impl EpochShareDag {
                 relayed_packets,
                 receipt_root,
             } => {
-                if *relayed_packets == 0 || *receipt_root == Hash32::ZERO {
+                if *relayed_packets == 0
+                    || *relayed_packets > MAX_EDGE_RELAY_PACKETS_PER_SHARE
+                    || *receipt_root == Hash32::ZERO
+                {
                     return Err(ShareError::InvalidDigest);
                 }
                 // Relay work doesn't bind signal bits, so a relay share can't carry any.
@@ -735,6 +1068,7 @@ impl EpochShareDag {
                         max_allowed: 0,
                     });
                 }
+                let _ = self.check_edge_relay_auth(share, *relayed_packets, receipt_root)?;
             }
         }
         Ok(())
@@ -873,7 +1207,10 @@ impl EpochShareDag {
             WorkProof::EdgeRelay {
                 relayed_packets, ..
             } => {
-                self.relay_order.remove(&(relayed_packets, old_share.id));
+                self.relay_order
+                    .remove(&(false, relayed_packets, old_share.id));
+                self.relay_order
+                    .remove(&(true, relayed_packets, old_share.id));
             }
             WorkProof::RecursiveZkState { .. } => {
                 self.zk_weight_order
@@ -929,9 +1266,12 @@ impl EpochShareDag {
         }
         match self.shares[replace_idx].work {
             WorkProof::EdgeRelay {
-                relayed_packets, ..
+                relayed_packets,
+                receipt_root,
             } => {
-                self.relay_order.insert((relayed_packets, new_id));
+                let verified =
+                    self.is_verified_relay_commitment(&new_author, &receipt_root, relayed_packets);
+                self.relay_order.insert((verified, relayed_packets, new_id));
             }
             WorkProof::RecursiveZkState { .. } => {
                 self.zk_weight_order.insert((new_weight_u128, new_id));
@@ -971,7 +1311,8 @@ impl EpochShareDag {
         self.precheck_share_header(&share)?;
         let evict_target_id: Option<Hash32> = match share.work {
             WorkProof::EdgeRelay {
-                relayed_packets, ..
+                relayed_packets,
+                receipt_root,
             } => {
                 let relay_cap = self.reserved_edge_relay_slots();
                 if relay_cap == 0 {
@@ -980,14 +1321,51 @@ impl EpochShareDag {
                         claimed: share.verified_weight,
                     });
                 }
-                if self.relay_order.len() >= relay_cap {
-                    let Some(&(weak_pkts, weak_id)) = self.relay_order.first() else {
+                let new_verified = self.is_verified_relay_commitment(
+                    &share.author,
+                    &receipt_root,
+                    relayed_packets,
+                );
+                let new_rank = (new_verified, relayed_packets, share.id);
+                // Enforce at most 1 active `EdgeRelay` commitment per author even through
+                // `submit_share` so a single author cannot flood the relay quota (`C-07`, `MED-08`).
+                if let Some(existing_idx) = self
+                    .worker_index
+                    .get(&share.author)
+                    .and_then(|w| w.relay_indices.first().copied())
+                {
+                    let existing = &self.shares[existing_idx];
+                    let old_rank = match existing.work {
+                        WorkProof::EdgeRelay {
+                            relayed_packets: old_pkts,
+                            receipt_root: old_root,
+                        } => (
+                            self.is_verified_relay_commitment(
+                                &existing.author,
+                                &old_root,
+                                old_pkts,
+                            ),
+                            old_pkts,
+                            existing.id,
+                        ),
+                        _ => (false, 0, existing.id),
+                    };
+                    if new_rank <= old_rank {
+                        return Err(ShareError::DagFull {
+                            min_weight: 0,
+                            claimed: share.verified_weight,
+                        });
+                    }
+                    Some(existing.id)
+                } else if self.relay_order.len() >= relay_cap {
+                    let Some(&(weak_verified, weak_pkts, weak_id)) = self.relay_order.first()
+                    else {
                         return Err(ShareError::DagFull {
                             min_weight: 0,
                             claimed: share.verified_weight,
                         });
                     };
-                    if (relayed_packets, share.id) <= (weak_pkts, weak_id) {
+                    if new_rank <= (weak_verified, weak_pkts, weak_id) {
                         return Err(ShareError::DagFull {
                             min_weight: 0,
                             claimed: share.verified_weight,
@@ -995,14 +1373,11 @@ impl EpochShareDag {
                     }
                     Some(weak_id)
                 } else if self.shares.len() >= self.max_shares {
-                    // Reclaim a reserved relay slot without reducing `CpuVm` below its reserved
-                    // 70% floor: prefer reclaiming from `zk_weight_order` when CPU is at/below its
-                    // reserve, otherwise from whichever non-empty compute pool borrowed the slot.
+                    // Reclaim a reserved relay slot without EVER reducing `CpuVm` below its
+                    // reserved 70% floor (`[E-01]`, `C-07`).
                     let candidate = if self.cpu_weight_order.len() <= self.reserved_cpu_dag_slots()
                     {
-                        self.zk_weight_order
-                            .first()
-                            .or_else(|| self.cpu_weight_order.first())
+                        self.zk_weight_order.first()
                     } else {
                         self.cpu_weight_order
                             .first()
@@ -1020,8 +1395,11 @@ impl EpochShareDag {
                 }
             }
             WorkProof::RecursiveZkState { .. } => {
-                // [E-01] Hard-partition ZK admission & eviction: strictly <= max_zk_dag_slots()
-                // (<= 30% of max_shares) and NEVER permitted to evict a CpuVm or EdgeRelay share.
+                // [E-01] / [P-C09] Hard-partition ZK admission & eviction: strictly <=
+                // max_zk_dag_slots() (<= 30% of max_shares). When below its quota and the DAG is
+                // full, a ZK share may reclaim an UNRESERVED `CpuVm` slot strictly above
+                // `reserved_cpu_dag_slots()` (>= 70% floor), so CPU floods never starve ZK while
+                // ZK can NEVER reduce `CpuVm` below its reserved 70% floor or evict `EdgeRelay`.
                 let zk_cap = self.max_zk_dag_slots();
                 if zk_cap == 0 {
                     return Err(ShareError::DagFull {
@@ -1029,7 +1407,7 @@ impl EpochShareDag {
                         claimed: share.verified_weight,
                     });
                 }
-                if self.zk_weight_order.len() >= zk_cap || self.shares.len() >= self.max_shares {
+                if self.zk_weight_order.len() >= zk_cap {
                     let claimed_u128 = u128::from(share.verified_weight);
                     let Some(&(weak_w, weak_id)) = self.zk_weight_order.first() else {
                         return Err(ShareError::DagFull {
@@ -1044,6 +1422,26 @@ impl EpochShareDag {
                         });
                     }
                     Some(weak_id)
+                } else if self.shares.len() >= self.max_shares {
+                    if self.cpu_weight_order.len() > self.reserved_cpu_dag_slots()
+                        && let Some(&(_, weak_cpu_id)) = self.cpu_weight_order.first()
+                    {
+                        Some(weak_cpu_id)
+                    } else if let Some(&(weak_w, weak_id)) = self.zk_weight_order.first() {
+                        let claimed_u128 = u128::from(share.verified_weight);
+                        if (claimed_u128, share.id) <= (weak_w, weak_id) {
+                            return Err(ShareError::DagFull {
+                                min_weight: weak_w as u64,
+                                claimed: share.verified_weight,
+                            });
+                        }
+                        Some(weak_id)
+                    } else {
+                        return Err(ShareError::DagFull {
+                            min_weight: 0,
+                            claimed: share.verified_weight,
+                        });
+                    }
                 } else {
                     None
                 }
@@ -1095,9 +1493,16 @@ impl EpochShareDag {
         self.id_index.insert(share.id, idx);
         match share.work {
             WorkProof::EdgeRelay {
-                relayed_packets, ..
+                relayed_packets,
+                receipt_root,
             } => {
-                self.relay_order.insert((relayed_packets, share.id));
+                let verified = self.is_verified_relay_commitment(
+                    &share.author,
+                    &receipt_root,
+                    relayed_packets,
+                );
+                self.relay_order
+                    .insert((verified, relayed_packets, share.id));
             }
             WorkProof::RecursiveZkState { .. } => {
                 self.zk_weight_order.insert((weight_u128, share.id));
@@ -1310,19 +1715,23 @@ impl EpochShareDag {
                 actual: share.epoch,
             });
         }
-        let relayed_packets = match &share.work {
+        let (relayed_packets, receipt_root) = match &share.work {
             WorkProof::EdgeRelay {
-                relayed_packets, ..
+                relayed_packets,
+                receipt_root,
             } => {
                 if !self.allow_edge_relay {
                     crate::refuse_edge_relay()?;
                     unreachable!("refuse_edge_relay always errs while EdgeRelay is gated off");
                 }
-                *relayed_packets
+                (*relayed_packets, *receipt_root)
             }
             _ => return Err(ShareError::EdgeRelayDisabled),
         };
-        if relayed_packets == 0 {
+        if relayed_packets == 0
+            || relayed_packets > MAX_EDGE_RELAY_PACKETS_PER_SHARE
+            || receipt_root == Hash32::ZERO
+        {
             return Err(ShareError::InvalidDigest);
         }
         if self.id_index.contains_key(&share.id) || self.retired_ids.contains(&share.id) {
@@ -1339,13 +1748,19 @@ impl EpochShareDag {
                 Err(e) => Err(e),
             };
         };
-        let prev_packets = match self.shares[idx].work {
+        let (prev_verified, prev_packets) = match self.shares[idx].work {
             WorkProof::EdgeRelay {
-                relayed_packets, ..
-            } => relayed_packets,
-            _ => 0,
+                relayed_packets: prev_pkts,
+                receipt_root: prev_root,
+            } => (
+                self.is_verified_relay_commitment(&self.shares[idx].author, &prev_root, prev_pkts),
+                prev_pkts,
+            ),
+            _ => (false, 0),
         };
-        if relayed_packets <= prev_packets {
+        let new_verified =
+            self.is_verified_relay_commitment(&share.author, &receipt_root, relayed_packets);
+        if (new_verified, relayed_packets) <= (prev_verified, prev_packets) {
             return Ok(false);
         }
         self.validate_parents(&share.parents)?;

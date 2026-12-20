@@ -59,7 +59,8 @@ mod polls;
 mod pq_pool;
 pub use pq_pool::{
     MAX_HOT_POOL_NOTE_CIPHERTEXTS, MAX_PQ_POOL_ERA, MAX_RECENT_PQ_POOL_ROOTS, PQ_POOL_ERA_CAPACITY,
-    REVIVAL_GAP_LEAF_DOMAIN, REVIVAL_GAP_TREE_DEPTH, compute_retired_era_nullifier_gap_root,
+    PQ_POOL_FRONTIER_ENCODED_LEN, REVIVAL_GAP_LEAF_DOMAIN, REVIVAL_GAP_TREE_DEPTH,
+    compute_retired_era_nullifier_gap_root, pq_pool_era_anchor_key, pq_pool_frontier_len,
 };
 mod prices;
 use alloc::vec;
@@ -238,6 +239,12 @@ impl LedgerState {
     }
 
     fn apply_record_in_memory_inner(&mut self, record: WalRecord, update_acc: bool) -> bool {
+        // `06 HIGH-05`: enforce burn preconditions atomically BEFORE mutating any contract,
+        // account, stealth UTXO, or nullifier state so `circulating_supply` can never
+        // desynchronize from holder balances.
+        if !self.can_apply_record_burn(&record) {
+            return false;
+        }
         match record {
             WalRecord::OpenSeal { epoch, time_unix } => {
                 self.apply_open_seal(epoch, time_unix);
@@ -401,6 +408,149 @@ impl LedgerState {
                 self.apply_set_compacted_legacies_mem(compacted_root, compacted_count, update_acc);
                 true
             }
+            WalRecord::SetEpochDifficulty { difficulty_q8 } => {
+                self.apply_set_epoch_difficulty(difficulty_q8, update_acc);
+                true
+            }
+            WalRecord::SetLaneFeeMarket { market } => {
+                self.apply_set_lane_fee_market(market, update_acc);
+                true
+            }
+            WalRecord::RestoreFinalizedTxOrder { entries } => {
+                self.apply_restore_finalized_tx_order(entries);
+                true
+            }
+            WalRecord::RecordPqPoolEraNullifiers {
+                era,
+                keyed_nullifiers,
+                raw_nullifiers,
+            } => {
+                self.apply_record_pq_pool_era_nullifiers(
+                    era,
+                    keyed_nullifiers,
+                    raw_nullifiers,
+                    update_acc,
+                );
+                true
+            }
+            WalRecord::SetDustSweptDripped {
+                dust_swept_dripped_bits,
+            } => {
+                self.set_dust_swept_dripped_mem(dust_swept_dripped_bits, update_acc);
+                true
+            }
+            WalRecord::SetPqPoolSunset { sunset } => {
+                self.activate_pq_pool_sunset_mem(sunset, update_acc);
+                true
+            }
+            WalRecord::SetPqPoolBackupFrontier384 { frontier } => {
+                self.set_pq_pool_backup_frontier_384_mem(frontier, update_acc);
+                true
+            }
+            WalRecord::SetRevivedAccountNonces { entries } => {
+                self.apply_set_revived_account_nonces_mem(entries, update_acc);
+                true
+            }
+            WalRecord::ArchiveRootOnly {
+                archive_root,
+                epoch,
+                min_resurrection_fee,
+                evict_key_bundles,
+                addresses,
+            } => self.apply_archive_root_only_mem(
+                archive_root,
+                epoch,
+                min_resurrection_fee,
+                evict_key_bundles,
+                addresses,
+                update_acc,
+            ),
+            WalRecord::ReviveRootOnly { archive_root, leaf } => {
+                self.apply_revive_root_only_mem(archive_root, leaf, update_acc);
+                true
+            }
+            WalRecord::SetStateBondLockWithOwner {
+                object_id,
+                owner,
+                locked_bond_bits,
+            } => {
+                let _ = self.set_state_bond_lock_with_owner_mem(
+                    object_id,
+                    owner,
+                    locked_bond_bits,
+                    update_acc,
+                );
+                true
+            }
+            WalRecord::SetHolderProposalSnapshot { version, snapshot } => {
+                self.set_holder_proposal_snapshot_mem(version, snapshot, update_acc);
+                true
+            }
+            WalRecord::SetCrossShardLocked {
+                source_shard,
+                dest_shard,
+                asset_id,
+                locked_bits,
+            } => {
+                self.set_cross_shard_locked_mem(
+                    source_shard,
+                    dest_shard,
+                    asset_id,
+                    locked_bits,
+                    update_acc,
+                );
+                true
+            }
+            WalRecord::UpsertAgentQuotaPolicy {
+                tx_id,
+                owner,
+                policy,
+                account_updates,
+                fee_burned,
+            } => {
+                if let Some(id) = tx_id
+                    && self.spent_nullifiers.contains(&id)
+                {
+                    return false;
+                }
+                if !self.upsert_agent_quota_policy_mem(owner, policy, update_acc) {
+                    return false;
+                }
+                self.apply_account_and_burn_updates(account_updates, fee_burned, update_acc);
+                if let Some(id) = tx_id {
+                    self.insert_nullifier_mem(id, update_acc);
+                    self.record_finalized_tx(id);
+                }
+                true
+            }
+            WalRecord::RecordAgentQuotaSpend {
+                tx_id,
+                owner,
+                agent,
+                epoch,
+                epoch_spent_bits,
+                account_updates,
+                fee_burned,
+            } => {
+                if let Some(id) = tx_id
+                    && self.spent_nullifiers.contains(&id)
+                {
+                    return false;
+                }
+                self.record_agent_quota_spend_mem(
+                    owner,
+                    agent,
+                    epoch,
+                    epoch_spent_bits,
+                    update_acc,
+                );
+                self.apply_account_and_burn_updates(account_updates, fee_burned, update_acc);
+                if let Some(id) = tx_id {
+                    self.insert_nullifier_mem(id, update_acc);
+                    self.record_finalized_tx(id);
+                }
+                true
+            }
             WalRecord::UpsertVault {
                 owner,
                 timelock_ms,
@@ -449,18 +599,15 @@ impl LedgerState {
                 new_account_balance,
                 fee_burned,
                 claim_nullifier,
-            } => {
-                self.apply_claim_stealth_utxo(
-                    tx_id,
-                    one_time_address,
-                    claimant_account,
-                    new_account_balance,
-                    fee_burned,
-                    claim_nullifier,
-                    update_acc,
-                );
-                true
-            }
+            } => self.apply_claim_stealth_utxo(
+                tx_id,
+                one_time_address,
+                claimant_account,
+                new_account_balance,
+                fee_burned,
+                claim_nullifier,
+                update_acc,
+            ),
             WalRecord::UpsertHtlc {
                 htlc,
                 account_updates,
@@ -929,8 +1076,10 @@ impl LedgerState {
                 .as_ref()
                 .filter(|o| !o.closed && o.remaining_units > 0)
                 .map_or(0, |o| o.escrowed_xcr.bits());
-            self.locked_contracts_total_bits =
-                self.locked_contracts_total_bits - old_locked + new_locked;
+            self.locked_contracts_total_bits = self
+                .locked_contracts_total_bits
+                .saturating_sub(old_locked)
+                .saturating_add(new_locked);
             if ord_seq > self.max_order_seq {
                 self.max_order_seq = ord_seq;
             }
@@ -1004,7 +1153,24 @@ impl LedgerState {
         fee_burned: Amount,
         update_acc: bool,
     ) {
+        let _ =
+            self.apply_account_and_burn_updates_checked(account_updates, fee_burned, update_acc);
+    }
+
+    /// Applies `account_updates` and `fee_burned` atomically: checks [`Self::can_burn`] BEFORE
+    /// mutating any account balance whenever supply tracking or a supply floor is active
+    /// (`06 HIGH-05`), returning `false` with zero mutations if the burn would fail.
+    pub fn apply_account_and_burn_updates_checked(
+        &mut self,
+        account_updates: Vec<(Address, Amount)>,
+        fee_burned: Amount,
+        update_acc: bool,
+    ) -> bool {
         let active_epoch = self.seal_clock.map_or(self.latest_epoch, |c| c.epoch);
+        let enforce_burn = !fee_burned.is_zero() && self.burn_supply_enforced(active_epoch);
+        if enforce_burn && !self.can_burn(active_epoch, fee_burned) {
+            return false;
+        }
         for (addr, new_bal) in account_updates {
             if let Some(sp) = self.accounts.get_mut(&addr) {
                 let old_bal = sp.state.balance;
@@ -1013,8 +1179,10 @@ impl LedgerState {
                 sp.state.balance = new_bal;
                 sp.state.touch(active_epoch);
                 let new_touched = sp.state.last_touched_epoch;
-                self.accounts_total_bits =
-                    self.accounts_total_bits - old_bal.bits() + new_bal.bits();
+                self.accounts_total_bits = self
+                    .accounts_total_bits
+                    .saturating_sub(old_bal.bits())
+                    .saturating_add(new_bal.bits());
                 if update_acc {
                     let new_p = account_leaf_hash(&addr, &sp.public_key, &sp.state);
                     self.state_tree.replace(Some(&old_p), Some(new_p));
@@ -1026,9 +1194,10 @@ impl LedgerState {
                 );
             }
         }
-        if !fee_burned.is_zero() {
-            let _ = self.apply_burn(active_epoch, fee_burned);
+        if enforce_burn && !self.apply_burn(active_epoch, fee_burned) {
+            unreachable!("burn preconditions were verified before mutation");
         }
+        true
     }
 }
 

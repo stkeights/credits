@@ -57,7 +57,7 @@
 //! only those. Trust still passes only from a committee to the committee it elected or vouched
 //! for, starting from a seal the joiner already trusts.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 use xcr_consensus::{
@@ -70,13 +70,13 @@ use xcr_primitives::{
     Address, Amount, ChainDomain, DigestWidth, EpochId, Hash32, SecurityEndurancePool,
     StateCommitment,
 };
-use xcr_wire_protocol::p2p::{SealHeader, SealReserves};
+use xcr_wire_protocol::p2p::{MAX_EPOCH_SEAL_SHARES, SealHeader, SealReserves};
 
 use crate::epoch::prolonged_silence_elapsed_intervals;
 use crate::seal::{
-    SEAL_TIME_MAX_AHEAD_SECS, SealShares, SupplyBeforeSeal, committee_root, seal_body_digest_v3,
-    seal_chain_domain_hash, seal_header_id, seal_outcome, seal_outcome_with_context,
-    verify_seal_shares_with_bounded_decay,
+    RelaySealContext, SEAL_TIME_MAX_AHEAD_SECS, SealShares, SupplyBeforeSeal, committee_root,
+    seal_body_digest_v3, seal_chain_domain_hash, seal_header_id, seal_outcome,
+    seal_outcome_with_relay_context, verify_seal_shares_with_bounded_decay,
 };
 
 /// Canonical Mainnet `Epoch 0` seal pin (`None` prior to launch; set in the first post-launch
@@ -90,7 +90,10 @@ pub const GENESIS_CONVERGENCE_EPOCHS: u64 = MAINNET_GENESIS_CONVERGENCE_EPOCHS;
 
 /// Validates that an `Epoch 0` genesis seal respects the network's minimum open mining window
 /// (`min_genesis_open_secs`: `1,800` s on Mainnet, `120` s on TestnetBeta, `0` s on LocalDevnet)
-/// after the Bitcoin genesis unlock timestamp (`[LB-2]`).
+/// after the Bitcoin genesis unlock timestamp (`[LB-2]`, `P-C02`).
+///
+/// On [`NetworkProfile::Mainnet`], `btc_genesis_unlock_unix` is **strictly required** (`Some`);
+/// missing unlock timestamps fail closed instead of falling back to `MAINNET_GENESIS_UNIX`.
 pub fn validate_genesis_open_window(
     network: NetworkProfile,
     seal_time_unix: u64,
@@ -102,7 +105,11 @@ pub fn validate_genesis_open_window(
     }
     let unlock_base = match (network, btc_genesis_unlock_unix) {
         (NetworkProfile::Mainnet, Some(t)) => t.max(MAINNET_GENESIS_UNIX),
-        (NetworkProfile::Mainnet, None) => MAINNET_GENESIS_UNIX,
+        (NetworkProfile::Mainnet, None) => {
+            return Err(ChainRejected(
+                "Mainnet Epoch 0 requires a verified Bitcoin genesis unlock timestamp",
+            ));
+        }
         (_, Some(t)) => t,
         (_, None) => return Ok(()),
     };
@@ -113,6 +120,59 @@ pub fn validate_genesis_open_window(
         ));
     }
     Ok(())
+}
+
+/// Wall-clock-bound [`validate_genesis_open_window`] (`P-C02`): rejects future-dated genesis seals
+/// (`seal_time_unix > now_unix + SEAL_TIME_MAX_AHEAD_SECS`) AND requires BOTH `seal_time_unix` and
+/// the local wall clock `now_unix` to clear the minimum genesis open window so 3 Sybils cannot
+/// bypass `MIN_GENESIS_OPEN_SECS` (`1,800` s) by forging `header.time_unix = T_conf + 1_800` at
+/// `now_unix = T_conf + 1`.
+pub fn validate_genesis_open_window_at(
+    network: NetworkProfile,
+    seal_time_unix: u64,
+    now_unix: u64,
+    btc_genesis_unlock_unix: Option<u64>,
+) -> Result<(), ChainRejected> {
+    if seal_time_unix > now_unix.saturating_add(SEAL_TIME_MAX_AHEAD_SECS) {
+        return Err(ChainRejected(
+            "a seal is dated ahead of the local wall clock",
+        ));
+    }
+    validate_genesis_open_window(network, seal_time_unix, btc_genesis_unlock_unix)?;
+    validate_genesis_open_window(network, now_unix, btc_genesis_unlock_unix)?;
+    Ok(())
+}
+
+/// Hard physical upper bound on the un-normalized PoNC work (`u128`) a single epoch seal may ever
+/// legitimately produce (`MAX_EPOCH_SEAL_SHARES * 2^96 * mem_mib_factor`, `P-C01`).
+///
+/// Rejects forged `u128::MAX` and physically impossible `cumulative_ponc_work` jumps on every
+/// `Certified` / `Handover` link even before witness verification.
+#[inline]
+pub const fn max_epoch_physical_work_u128(vm_config: &PoncVmConfig) -> u128 {
+    let scratchpad_bytes = (vm_config.scratchpad_words as u128).saturating_mul(8);
+    let raw_mib = scratchpad_bytes / (1024 * 1024);
+    let mem_mib_factor = if raw_mib < 1 { 1 } else { raw_mib };
+    (MAX_EPOCH_SEAL_SHARES as u128)
+        .saturating_mul(1u128 << 96)
+        .saturating_mul(mem_mib_factor)
+}
+
+/// Cryptographic share/body witness binding a certified epoch seal's shares directly to
+/// `header.body_digest` and `header.cumulative_ponc_work` (`P-C01`).
+///
+/// Without a verified [`EpochWorkWitness`], a `SealProof::Certified` or `SealProof::Handover`
+/// link NEVER inflates a chain's verified `cumulative_work`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EpochWorkWitness {
+    pub ops: Vec<Hash32>,
+    pub reserves: SealReserves,
+    pub settled_fees: Amount,
+    pub shares: SealShares,
+    pub trailing_fee_ems_after_bits: Option<u128>,
+    pub prev_difficulty_q8: Option<u32>,
+    pub prev_seal_shares: SealShares,
+    pub silent_intervals: u64,
 }
 
 /// Deterministic fork-choice comparator for zero-seed multi-island genesis convergence (`[LB-1]`,
@@ -158,23 +218,26 @@ pub const fn is_checkpoint(network: NetworkProfile, epoch: EpochId) -> bool {
     epoch.0.is_multiple_of(checkpoint_interval(network))
 }
 
-/// Modified Exponential Subjective Scoring (MESS, `C-04`): returns the minimum cumulative PoNC
-/// work a surprise rival chain delayed by `delay_secs` must carry to overtake `local_work`:
-/// `local_work * (1 + min(31, (delay_secs / base_secs)^2))`.
+/// Modified Exponential Subjective Scoring (MESS, `C-04`, `A2-MED-01`): returns the minimum
+/// cumulative PoNC work threshold a surprise rival chain delayed by `delay_secs` must strictly
+/// exceed to overtake `local_work`:
+/// `local_work * (1 + min(31, ceil(delay_secs / base_secs)^2))`.
 ///
-/// Uses overflow-free `u128` saturating arithmetic. When `delay_secs == 0`, returns `local_work`;
-/// when `base_secs == 0` and `delay_secs > 0`, applies the maximum `32x` multiplier.
+/// Uses ceiling division (`div_ceil`) and overflow-free `u128` saturating arithmetic so any
+/// non-zero delay (`delay_secs >= 1`) incurs at least a `2x` penalty (eliminating the `59s`
+/// zero-penalty bypass). When `delay_secs == 0`, returns `local_work`; when `base_secs == 0`
+/// and `delay_secs > 0`, applies the maximum `32x` multiplier.
 pub const fn mess_required_work(local_work: u128, delay_secs: u64, base_secs: u64) -> u128 {
     if delay_secs == 0 {
         return local_work;
     }
-    let penalty: u128 = match delay_secs.checked_div(base_secs) {
-        None => 31,
-        Some(ratio) => {
-            let r = ratio as u128;
-            let sq = r.saturating_mul(r);
-            if sq > 31 { 31 } else { sq }
-        }
+    let penalty: u128 = if base_secs == 0 {
+        31
+    } else {
+        let ratio = delay_secs.div_ceil(base_secs);
+        let r = ratio as u128;
+        let sq = r.saturating_mul(r);
+        if sq > 31 { 31 } else { sq }
     };
     local_work.saturating_mul(1 + penalty)
 }
@@ -265,8 +328,13 @@ pub struct ChainTip {
     pub time_unix: u64,
     /// The Security Endurance Pool after the last seal.
     pub endurance: Amount,
-    /// Cumulative verified compute / certified committee work along this chain (`CONS-02`).
+    /// Cryptographically verified cumulative physical PoNC work along this chain (`CONS-02`,
+    /// `P-C01`). Only `SealProof::Genesis` shares and certified links verified with an
+    /// [`EpochWorkWitness`] contribute to this value; self-asserted header claims NEVER inflate it.
     pub cumulative_work: u128,
+    /// Latest monotonically checked `header.cumulative_ponc_work` observed along this chain
+    /// (bounded by [`max_epoch_physical_work_u128`]; never trusted for rival fork-choice).
+    pub claimed_header_work: u128,
 }
 
 impl ChainTip {
@@ -280,25 +348,44 @@ impl ChainTip {
             time_unix: 0,
             endurance: Amount::ZERO,
             cumulative_work: 0,
+            claimed_header_work: 0,
         }
     }
 
     /// The tip after `link`, which must already have been checked against this tip.
+    ///
+    /// Prefer [`Self::after_with_rules`] or [`Self::after_with_vm`] whenever the network's
+    /// [`PoncVmConfig`] is known so Mainnet's 2 MiB scratchpad factor is preserved.
     pub fn after(chain: &ChainDomain, link: &SealLink) -> Self {
+        Self::after_with_vm(chain, link, &PoncVmConfig::devnet_profile())
+    }
+
+    /// [`Self::after`] using `rules.rules_at(link.header.epoch).ponc_vm` and overflow-safe
+    /// saturating accumulation.
+    pub fn after_with_rules(chain: &ChainDomain, rules: &RuleSchedule, link: &SealLink) -> Self {
+        let vm_config = rules.rules_at(link.header.epoch).ponc_vm;
+        Self::after_with_vm(chain, link, &vm_config)
+    }
+
+    /// [`Self::after`] parameterized by an explicit [`PoncVmConfig`] with saturating sum
+    /// (never panicking on overflow).
+    ///
+    /// `RA2-LOW-01`: Only `SealProof::Genesis(shares)` contributes verified physical share work;
+    /// `SealProof::Certified` and `SealProof::Handover` links add `0` unverified work (self-asserted
+    /// `link.header.cumulative_ponc_work` is recorded in `claimed_header_work` only and NEVER copied
+    /// into `cumulative_work` without an [`EpochWorkWitness`]).
+    pub fn after_with_vm(chain: &ChainDomain, link: &SealLink, vm_config: &PoncVmConfig) -> Self {
         let cumulative_work: u128 = match &link.proof {
-            SealProof::Genesis(shares) => {
-                if link.header.cumulative_ponc_work > 0 {
-                    link.header.cumulative_ponc_work
-                } else {
-                    shares
-                        .iter()
-                        .map(|(sh, _, _)| {
-                            physical_share_work_u128(sh, &PoncVmConfig::devnet_profile())
-                        })
-                        .sum()
-                }
-            }
-            SealProof::Certified(_) | SealProof::Handover(_) => link.header.cumulative_ponc_work,
+            SealProof::Genesis(shares) => shares
+                .iter()
+                .map(|(sh, _, _)| physical_share_work_u128(sh, vm_config))
+                .fold(0u128, u128::saturating_add),
+            SealProof::Certified(_) | SealProof::Handover(_) => 0,
+        };
+        let claimed_header_work = if link.header.cumulative_ponc_work > 0 {
+            link.header.cumulative_ponc_work
+        } else {
+            cumulative_work
         };
         Self {
             next_epoch: EpochId(link.header.epoch.0.saturating_add(1)),
@@ -308,6 +395,7 @@ impl ChainTip {
             time_unix: link.header.time_unix,
             endurance: link.header.endurance_after,
             cumulative_work,
+            claimed_header_work,
         }
     }
 }
@@ -411,6 +499,8 @@ pub fn check_seal_link_with_genesis_pin(
         min_genesis_authors,
         expected_genesis_seal_id,
         None,
+        None,
+        None,
         tip,
         link,
         bundles,
@@ -437,6 +527,68 @@ pub fn check_seal_link_with_genesis_unlock_time(
         min_genesis_authors,
         expected_genesis_seal_id,
         btc_genesis_unlock_unix,
+        None,
+        None,
+        tip,
+        link,
+        bundles,
+    )
+}
+
+/// Primary wall-clock-enforcing seal link verifier (`P-C01`, `P-C02`): enforces
+/// `header.time_unix <= now_unix + SEAL_TIME_MAX_AHEAD_SECS` on every link and
+/// [`validate_genesis_open_window_at`] on `Epoch 0` genesis links.
+#[allow(clippy::too_many_arguments)]
+pub fn check_seal_link_with_clock(
+    chain: &ChainDomain,
+    rules: &RuleSchedule,
+    min_genesis_authors: usize,
+    expected_genesis_seal_id: Option<Hash32>,
+    btc_genesis_unlock_unix: Option<u64>,
+    now_unix: u64,
+    tip: &ChainTip,
+    link: &SealLink,
+    bundles: &BTreeMap<Address, HybridKeyBundle>,
+) -> Result<ChainTip, ChainRejected> {
+    check_seal_link_inner(
+        chain,
+        rules,
+        min_genesis_authors,
+        expected_genesis_seal_id,
+        btc_genesis_unlock_unix,
+        Some(now_unix),
+        None,
+        tip,
+        link,
+        bundles,
+    )
+}
+
+/// Primary wall-clock- and share-witness-enforcing seal link verifier (`P-C01`, `P-C02`):
+/// verifies `work_witness` (when supplied on a `Certified` link) directly against
+/// `header.body_digest` and `header.cumulative_ponc_work` so verified physical PoNC work
+/// accumulates cryptographically without trusting self-asserted headers.
+#[allow(clippy::too_many_arguments)]
+pub fn check_seal_link_with_witness_at(
+    chain: &ChainDomain,
+    rules: &RuleSchedule,
+    min_genesis_authors: usize,
+    expected_genesis_seal_id: Option<Hash32>,
+    btc_genesis_unlock_unix: Option<u64>,
+    now_unix: u64,
+    work_witness: Option<&EpochWorkWitness>,
+    tip: &ChainTip,
+    link: &SealLink,
+    bundles: &BTreeMap<Address, HybridKeyBundle>,
+) -> Result<ChainTip, ChainRejected> {
+    check_seal_link_inner(
+        chain,
+        rules,
+        min_genesis_authors,
+        expected_genesis_seal_id,
+        btc_genesis_unlock_unix,
+        Some(now_unix),
+        work_witness,
         tip,
         link,
         bundles,
@@ -452,6 +604,10 @@ pub fn check_seal_link_with_genesis_unlock_time(
 /// - **Wall-clock bound** `link.header.time_unix <= now_unix + SEAL_TIME_MAX_AHEAD_SECS` is
 ///   enforced so a committee cannot fast-forward `time_unix` by 96h to forge a decayed seal.
 /// - **Real pre-halt `supply_before`** is used instead of `SupplyBeforeSeal::default()`.
+/// - **Exact `cumulative_ponc_work` & `endurance_after` binding (`06 HIGH-07`)**: recomputes
+///   `tip.cumulative_work.saturating_add(outcome.epoch_physical_work_u128)` and
+///   `outcome.endurance_after.balance` from `recovery_shares` — never trusting header fields
+///   verbatim!
 #[allow(clippy::too_many_arguments)]
 pub fn check_seal_link_after_prolonged_silence(
     chain: &ChainDomain,
@@ -467,11 +623,55 @@ pub fn check_seal_link_after_prolonged_silence(
     last_seal_shares: &[(ComputeShare, PublicKey, PublicKey)],
     recovery_shares: &[(ComputeShare, PublicKey, PublicKey)],
 ) -> Result<ChainTip, ChainRejected> {
+    check_seal_link_after_prolonged_silence_with_context(
+        chain,
+        rules,
+        min_genesis_authors,
+        tip,
+        link,
+        bundles,
+        now_unix,
+        epoch_interval_secs,
+        prev_difficulty_q8,
+        supply_before,
+        last_seal_shares,
+        recovery_shares,
+        None,
+        &[],
+        &SealReserves::default(),
+        Amount::ZERO,
+        None,
+    )
+}
+
+/// [`check_seal_link_after_prolonged_silence`] with full recovery seal context (`proven_miners`,
+/// `ops`, `reserves`, `settled_fees`, and optional `relay_context`) (`06 HIGH-07`).
+#[allow(clippy::too_many_arguments)]
+pub fn check_seal_link_after_prolonged_silence_with_context(
+    chain: &ChainDomain,
+    rules: &RuleSchedule,
+    min_genesis_authors: usize,
+    tip: &ChainTip,
+    link: &SealLink,
+    bundles: &BTreeMap<Address, HybridKeyBundle>,
+    now_unix: u64,
+    epoch_interval_secs: u64,
+    prev_difficulty_q8: Option<u32>,
+    supply_before: SupplyBeforeSeal,
+    last_seal_shares: &[(ComputeShare, PublicKey, PublicKey)],
+    recovery_shares: &[(ComputeShare, PublicKey, PublicKey)],
+    proven_miners: Option<&BTreeSet<Address>>,
+    ops: &[Hash32],
+    reserves: &SealReserves,
+    settled_fees: Amount,
+    relay_context: Option<&RelaySealContext>,
+) -> Result<ChainTip, ChainRejected> {
     let default_pin = if rules.network() == NetworkProfile::Mainnet {
         MAINNET_GENESIS_SEAL_ID
     } else {
         None
     };
+    let mut verified_recovery_work: Option<u128> = None;
     if let SealProof::Certified(_) = &link.proof {
         if link.header.time_unix > now_unix.saturating_add(SEAL_TIME_MAX_AHEAD_SECS) {
             return Err(ChainRejected(
@@ -495,27 +695,44 @@ pub fn check_seal_link_after_prolonged_silence(
             silent_intervals,
         )
         .map_err(|r| ChainRejected(r.0))?;
-        let outcome = seal_outcome_with_context(
+        let outcome = seal_outcome_with_relay_context(
             rules,
             link.header.epoch,
             &link.header.epoch_seed,
-            Amount::ZERO,
+            settled_fees,
             supply_before,
             &verified,
             SecurityEndurancePool {
                 balance: tip.endurance,
             },
             tip.committee.as_ref(),
-            None,
+            proven_miners,
+            relay_context,
         );
-        let expected_cumulative = link.header.cumulative_ponc_work;
-        if expected_cumulative < tip.cumulative_work {
-            return Err(ChainRejected("a seal's cumulative PoNC work decreased"));
+        // [06 HIGH-07]: Compute exact `expected_cumulative` from verified recovery work matching
+        // `seal_header_v2` — NEVER trust `link.header.cumulative_ponc_work` verbatim!
+        let expected_cumulative = tip
+            .claimed_header_work
+            .max(tip.cumulative_work)
+            .saturating_add(outcome.epoch_physical_work_u128);
+        if link.header.cumulative_ponc_work != expected_cumulative {
+            return Err(ChainRejected(
+                "a recovery seal's cumulative PoNC work does not match its verified shares",
+            ));
+        }
+        verified_recovery_work = Some(
+            tip.cumulative_work
+                .saturating_add(outcome.epoch_physical_work_u128),
+        );
+        if link.header.endurance_after != outcome.endurance_after.balance {
+            return Err(ChainRejected(
+                "a recovery seal's endurance_after does not match its verified settlement",
+            ));
         }
         let expected_body = seal_body_digest_v3(
-            &[],
-            &SealReserves::default(),
-            Amount::ZERO,
+            ops,
+            reserves,
+            settled_fees,
             recovery_shares,
             outcome
                 .uses_supply_line_body_v2
@@ -570,16 +787,22 @@ pub fn check_seal_link_after_prolonged_silence(
             }
         }
     }
-    check_seal_link_inner(
+    let mut next_tip = check_seal_link_inner(
         chain,
         rules,
         min_genesis_authors,
         default_pin,
         None,
+        Some(now_unix),
+        None,
         tip,
         link,
         bundles,
-    )
+    )?;
+    if let Some(verified_work) = verified_recovery_work {
+        next_tip.cumulative_work = verified_work;
+    }
+    Ok(next_tip)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -589,6 +812,8 @@ fn check_seal_link_inner(
     min_genesis_authors: usize,
     expected_genesis_seal_id: Option<Hash32>,
     btc_genesis_unlock_unix: Option<u64>,
+    now_unix: Option<u64>,
+    work_witness: Option<&EpochWorkWitness>,
     tip: &ChainTip,
     link: &SealLink,
     bundles: &BTreeMap<Address, HybridKeyBundle>,
@@ -601,6 +826,14 @@ fn check_seal_link_inner(
         .checked_add(1)
         .map(EpochId)
         .ok_or(ChainRejected("seal epoch overflow"))?;
+    // P-C02: Enforce wall-clock upper bound whenever `now_unix` is supplied.
+    if let Some(now) = now_unix
+        && header.time_unix > now.saturating_add(SEAL_TIME_MAX_AHEAD_SECS)
+    {
+        return Err(ChainRejected(
+            "a seal is dated ahead of the local wall clock",
+        ));
+    }
 
     if let SealProof::Handover(_) = &link.proof {
         // A skip link: from the checkpoint seal the tip is at to the next checkpoint seal. Its
@@ -658,19 +891,29 @@ fn check_seal_link_inner(
         ));
     }
     let id = link.seal_id(chain);
-    let next_cumulative_work: u128 = match (&link.proof, &tip.committee) {
+    let prev_claimed_work = tip.claimed_header_work.max(tip.cumulative_work);
+    let (next_verified_work, next_claimed_work): (u128, u128) = match (&link.proof, &tip.committee)
+    {
         (SealProof::Genesis(shares), None) => {
             if header.epoch != EpochId(0) || tip.seal_id != Hash32::ZERO {
                 return Err(ChainRejected("only Epoch 0's seal is proven by work"));
             }
-            // [LB-2] Enforce the minimum genesis open mining window (`1,800` s on Mainnet,
-            // `120` s on TestnetBeta, `0` s on LocalDevnet) so 3 Sybils with a local Bitcoin node
-            // cannot snap-seal Epoch 0+1 before honest nodes discover peers and mine.
-            validate_genesis_open_window(
-                rules.network(),
-                header.time_unix,
-                btc_genesis_unlock_unix,
-            )?;
+            // [LB-2] / [P-C02] Enforce the minimum genesis open mining window (`1,800` s on
+            // Mainnet, `120` s on TestnetBeta, `0` s on LocalDevnet) AND wall-clock bound when
+            // `now_unix` is supplied, requiring an explicit Bitcoin unlock timestamp on Mainnet.
+            match now_unix {
+                Some(now) => validate_genesis_open_window_at(
+                    rules.network(),
+                    header.time_unix,
+                    now,
+                    btc_genesis_unlock_unix,
+                )?,
+                None => validate_genesis_open_window(
+                    rules.network(),
+                    header.time_unix,
+                    btc_genesis_unlock_unix,
+                )?,
+            }
             if let Some(pinned) = expected_genesis_seal_id
                 && id != pinned
             {
@@ -697,7 +940,7 @@ fn check_seal_link_inner(
                 0,
             )
             .map_err(|rejected| ChainRejected(rejected.0))?;
-            if verified.voting_author_count() < min_genesis_authors.max(1) {
+            if verified.cpu_voting_author_count() < min_genesis_authors.max(1) {
                 return Err(ChainRejected(
                     "Epoch 0's seal carries work from too few authors",
                 ));
@@ -747,7 +990,7 @@ fn check_seal_link_inner(
                     "Epoch 0's seal does not lead where its header says",
                 ));
             }
-            genesis_work
+            (genesis_work, genesis_work)
         }
         (SealProof::Certified(certificate), Some(committee)) => {
             if committee.epoch != header.epoch
@@ -756,10 +999,21 @@ fn check_seal_link_inner(
             {
                 return Err(ChainRejected("a certificate is for another seal"));
             }
-            if header.cumulative_ponc_work < tip.cumulative_work {
+            if header.cumulative_ponc_work < prev_claimed_work {
                 return Err(ChainRejected("a seal's cumulative PoNC work decreased"));
             }
             let rules_at_epoch = rules.rules_at(header.epoch);
+            let max_delta = max_epoch_physical_work_u128(&rules_at_epoch.ponc_vm);
+            if header.cumulative_ponc_work == u128::MAX
+                || header
+                    .cumulative_ponc_work
+                    .saturating_sub(prev_claimed_work)
+                    > max_delta
+            {
+                return Err(ChainRejected(
+                    "a seal's cumulative PoNC work exceeds the physical epoch upper bound",
+                ));
+            }
             let mut committee = committee.clone();
             attach_bundles(&mut committee, bundles);
             let verified_ok = certificate.verify_with_policy(
@@ -773,7 +1027,52 @@ fn check_seal_link_inner(
                     "a seal's certificate is not signed by a quorum of its committee",
                 ));
             }
-            header.cumulative_ponc_work
+            // P-C01: NEVER trust self-asserted `header.cumulative_ponc_work` on `Certified` links!
+            // Only cryptographically verified shares bound to `header.body_digest` via an
+            // `EpochWorkWitness` may advance `next_verified_work`.
+            if let Some(witness) = work_witness {
+                let verified = verify_seal_shares_with_bounded_decay(
+                    rules,
+                    header.epoch,
+                    &header.epoch_seed,
+                    witness.prev_difficulty_q8,
+                    &witness.prev_seal_shares,
+                    &witness.shares,
+                    witness.silent_intervals,
+                )
+                .map_err(|r| ChainRejected(r.0))?;
+                let verified_epoch_work = verified.dag.cumulative_physical_work_u128();
+                let expected_cumulative = prev_claimed_work.saturating_add(verified_epoch_work);
+                if header.cumulative_ponc_work != expected_cumulative {
+                    return Err(ChainRejected(
+                        "a certified seal's cumulative PoNC work does not match its verified shares",
+                    ));
+                }
+                let expected_body = seal_body_digest_v3(
+                    &witness.ops,
+                    &witness.reserves,
+                    witness.settled_fees,
+                    &witness.shares,
+                    witness.trailing_fee_ems_after_bits,
+                    header.relay_context_digest,
+                    header.payout_root,
+                    expected_cumulative,
+                    header.shard_id,
+                    header.chain_domain_hash,
+                    header.state_root,
+                );
+                if header.body_digest != expected_body {
+                    return Err(ChainRejected(
+                        "a certified seal's body digest does not match its verified shares",
+                    ));
+                }
+                (
+                    tip.cumulative_work.saturating_add(verified_epoch_work),
+                    expected_cumulative,
+                )
+            } else {
+                (tip.cumulative_work, header.cumulative_ponc_work)
+            }
         }
         (SealProof::Handover(handover), Some(committee)) => {
             if handover.from_epoch.0.checked_add(1) != Some(tip.next_epoch.0)
@@ -783,10 +1082,23 @@ fn check_seal_link_inner(
             {
                 return Err(ChainRejected("a handover is for another seal"));
             }
-            if header.cumulative_ponc_work < tip.cumulative_work {
+            if header.cumulative_ponc_work < prev_claimed_work {
                 return Err(ChainRejected("a seal's cumulative PoNC work decreased"));
             }
             let interval = checkpoint_interval(rules.network());
+            let rules_at_epoch = rules.rules_at(header.epoch);
+            let max_delta = max_epoch_physical_work_u128(&rules_at_epoch.ponc_vm)
+                .saturating_mul(u128::from(interval));
+            if header.cumulative_ponc_work == u128::MAX
+                || header
+                    .cumulative_ponc_work
+                    .saturating_sub(prev_claimed_work)
+                    > max_delta
+            {
+                return Err(ChainRejected(
+                    "a seal's cumulative PoNC work exceeds the physical epoch upper bound",
+                ));
+            }
             let mut committee = committee.clone();
             attach_bundles(&mut committee, bundles);
             if !handover.verify_with_interval(chain, &committee, interval) {
@@ -794,7 +1106,9 @@ fn check_seal_link_inner(
                     "a handover is not signed by a quorum of the checkpoint committee",
                 ));
             }
-            header.cumulative_ponc_work
+            // P-C01: Handover links carry no per-epoch shares, so they NEVER inflate verified
+            // `cumulative_work`.
+            (tip.cumulative_work, header.cumulative_ponc_work)
         }
         (SealProof::Genesis(_), Some(_)) => {
             return Err(ChainRejected("only Epoch 0's seal is proven by work"));
@@ -803,10 +1117,11 @@ fn check_seal_link_inner(
             return Err(ChainRejected("Epoch 0's seal must be proven by its work"));
         }
     };
-    let mut next_tip = ChainTip::after(chain, link);
+    let mut next_tip = ChainTip::after_with_rules(chain, rules, link);
     next_tip.next_epoch = next_epoch;
     next_tip.committee = Some(elected);
-    next_tip.cumulative_work = next_cumulative_work;
+    next_tip.cumulative_work = next_verified_work;
+    next_tip.claimed_header_work = next_claimed_work;
     Ok(next_tip)
 }
 
@@ -887,6 +1202,8 @@ pub fn check_seal_chain_with_genesis_pin(
         min_genesis_authors,
         expected_genesis_seal_id,
         None,
+        None,
+        None,
         trusted,
         links,
         bundles,
@@ -913,6 +1230,65 @@ pub fn check_seal_chain_with_genesis_unlock_time(
         min_genesis_authors,
         expected_genesis_seal_id,
         btc_genesis_unlock_unix,
+        None,
+        None,
+        trusted,
+        links,
+        bundles,
+    )
+    .map(|(_, _, tips)| tips)
+}
+
+/// Primary wall-clock-enforcing seal-chain verifier (`P-C01`, `P-C02`).
+#[allow(clippy::too_many_arguments)]
+pub fn check_seal_chain_with_clock(
+    chain: &ChainDomain,
+    rules: &RuleSchedule,
+    min_genesis_authors: usize,
+    expected_genesis_seal_id: Option<Hash32>,
+    btc_genesis_unlock_unix: Option<u64>,
+    now_unix: u64,
+    trusted: &[ChainTip],
+    links: &[SealLink],
+    bundles: &BTreeMap<Address, HybridKeyBundle>,
+) -> Result<Vec<ChainTip>, ChainRejected> {
+    check_seal_chain_inner(
+        chain,
+        rules,
+        min_genesis_authors,
+        expected_genesis_seal_id,
+        btc_genesis_unlock_unix,
+        Some(now_unix),
+        None,
+        trusted,
+        links,
+        bundles,
+    )
+    .map(|(_, _, tips)| tips)
+}
+
+/// Primary wall-clock- and share-witness-enforcing seal-chain verifier (`P-C01`, `P-C02`).
+#[allow(clippy::too_many_arguments)]
+pub fn check_seal_chain_with_witnesses_at(
+    chain: &ChainDomain,
+    rules: &RuleSchedule,
+    min_genesis_authors: usize,
+    expected_genesis_seal_id: Option<Hash32>,
+    btc_genesis_unlock_unix: Option<u64>,
+    now_unix: u64,
+    witnesses: &BTreeMap<EpochId, EpochWorkWitness>,
+    trusted: &[ChainTip],
+    links: &[SealLink],
+    bundles: &BTreeMap<Address, HybridKeyBundle>,
+) -> Result<Vec<ChainTip>, ChainRejected> {
+    check_seal_chain_inner(
+        chain,
+        rules,
+        min_genesis_authors,
+        expected_genesis_seal_id,
+        btc_genesis_unlock_unix,
+        Some(now_unix),
+        Some(witnesses),
         trusted,
         links,
         bundles,
@@ -927,6 +1303,8 @@ fn check_seal_chain_inner(
     min_genesis_authors: usize,
     expected_genesis_seal_id: Option<Hash32>,
     btc_genesis_unlock_unix: Option<u64>,
+    now_unix: Option<u64>,
+    witnesses: Option<&BTreeMap<EpochId, EpochWorkWitness>>,
     trusted: &[ChainTip],
     links: &[SealLink],
     bundles: &BTreeMap<Address, HybridKeyBundle>,
@@ -966,12 +1344,15 @@ fn check_seal_chain_inner(
     let mut tip = from.clone();
     let mut tips = Vec::with_capacity(links.len() - start);
     for link in &links[start..] {
-        tip = check_seal_link_with_genesis_unlock_time(
+        let witness = witnesses.and_then(|w| w.get(&link.header.epoch));
+        tip = check_seal_link_inner(
             chain,
             rules,
             min_genesis_authors,
             expected_genesis_seal_id,
             btc_genesis_unlock_unix,
+            now_unix,
+            witness,
             &tip,
             link,
             bundles,
@@ -1176,14 +1557,14 @@ impl SealChain {
         self.is_unfinalized_epoch0_only() || self.is_in_genesis_convergence_window()
     }
 
-    /// Returns `true` iff a post-convergence delayed rival fork carrying `candidate_work` clears
-    /// the Modified Exponential Subjective Scoring (MESS) threshold [`mess_required_work`] for
-    /// `delay_secs` relative to `self.cumulative_work` (`[LB-1]`, `C-04`).
+    /// Returns `true` iff a post-convergence delayed rival fork carrying `candidate_work` strictly
+    /// exceeds the Modified Exponential Subjective Scoring (MESS) threshold [`mess_required_work`]
+    /// for `delay_secs` relative to `self.cumulative_work` (`[LB-1]`, `C-04`, `A2-MED-01`).
     #[inline]
     pub fn post_convergence_fork_meets_mess(&self, candidate_work: u128, delay_secs: u64) -> bool {
         let base_secs = self.rules.network().epoch_interval_secs().max(1);
         let required = mess_required_work(self.cumulative_work, delay_secs, base_secs);
-        candidate_work >= required
+        candidate_work > required
     }
 
     fn trusted_anchors(&self) -> (Vec<(usize, ChainTip)>, Vec<ChainTip>) {
@@ -1204,35 +1585,72 @@ impl SealChain {
     }
 
     /// Verifies `incoming` and replaces the local chain if `incoming` is strictly better (`[LB-1]`,
-    /// `[C-03]`):
-    /// - Returns `Ok(true)` if the local chain was extended or replaced, `Ok(false)` if `incoming`
-    ///   is valid but does not beat the local chain, or `Err(ChainRejected)` if `incoming` is
-    ///   invalid or attempts an illegal post-convergence rival-genesis reorg.
-    /// - During `epoch <= genesis_convergence_epochs` (unpinned), disjoint islands converge
-    ///   deterministically onto the strictly heavier cumulative physical-PoNC-work chain (tie-broken
-    ///   by lowest `epoch_0_seal_id`) WITHOUT requiring `> 1/3` overlap with our local island's
-    ///   Epoch-0 committee.
-    /// - Post-convergence (`epoch > genesis_convergence_epochs` or `genesis_convergence_epochs == 0`),
-    ///   preserves strict `backs_rival_genesis` (`> 1/3` overlap) and enforces
-    ///   [`mess_required_work`] for delayed forks (`delay_secs > 0`), rejecting all finalized
-    ///   long-range reorgs.
+    /// `[C-03]`, `P-C01`, `P-C02`).
+    ///
+    /// Prefer [`Self::replace_chain_if_better_at`] or
+    /// [`Self::replace_chain_if_better_with_witnesses_at`] on live nodes so `now_unix` wall-clock
+    /// bounds and certified-epoch share witnesses are enforced on every link.
     pub fn replace_chain_if_better(
         &mut self,
         incoming: &[SealLink],
         bundles: &BTreeMap<Address, HybridKeyBundle>,
         delay_secs: u64,
     ) -> Result<bool, ChainRejected> {
+        self.replace_chain_if_better_inner(incoming, None, bundles, delay_secs, None)
+    }
+
+    /// Primary wall-clock-enforcing [`Self::replace_chain_if_better`] (`P-C01`, `P-C02`).
+    pub fn replace_chain_if_better_at(
+        &mut self,
+        incoming: &[SealLink],
+        bundles: &BTreeMap<Address, HybridKeyBundle>,
+        delay_secs: u64,
+        now_unix: u64,
+    ) -> Result<bool, ChainRejected> {
+        self.replace_chain_if_better_inner(incoming, None, bundles, delay_secs, Some(now_unix))
+    }
+
+    /// Primary wall-clock- and share-witness-enforcing [`Self::replace_chain_if_better`]
+    /// (`P-C01`, `P-C02`): verifies `witnesses` on certified epochs so genuine convergence-window
+    /// PoNC work accumulates cryptographically while forged self-asserted work is rejected.
+    pub fn replace_chain_if_better_with_witnesses_at(
+        &mut self,
+        incoming: &[SealLink],
+        witnesses: &BTreeMap<EpochId, EpochWorkWitness>,
+        bundles: &BTreeMap<Address, HybridKeyBundle>,
+        delay_secs: u64,
+        now_unix: u64,
+    ) -> Result<bool, ChainRejected> {
+        self.replace_chain_if_better_inner(
+            incoming,
+            Some(witnesses),
+            bundles,
+            delay_secs,
+            Some(now_unix),
+        )
+    }
+
+    fn replace_chain_if_better_inner(
+        &mut self,
+        incoming: &[SealLink],
+        witnesses: Option<&BTreeMap<EpochId, EpochWorkWitness>>,
+        bundles: &BTreeMap<Address, HybridKeyBundle>,
+        delay_secs: u64,
+        now_unix: Option<u64>,
+    ) -> Result<bool, ChainRejected> {
         if incoming.is_empty() {
             return Ok(false);
         }
         let genesis_tip = ChainTip::genesis(self.epoch0_seed);
         if self.links.is_empty() {
-            let new_tips = check_seal_chain_with_genesis_unlock_time(
+            let (_, _, new_tips) = check_seal_chain_inner(
                 &self.chain,
                 &self.rules,
                 self.min_genesis_authors,
                 self.expected_genesis_seal_id,
                 self.btc_genesis_unlock_unix,
+                now_unix,
+                witnesses,
                 core::slice::from_ref(&genesis_tip),
                 incoming,
                 bundles,
@@ -1253,6 +1671,8 @@ impl SealChain {
             self.min_genesis_authors,
             self.expected_genesis_seal_id,
             self.btc_genesis_unlock_unix,
+            now_unix,
+            witnesses,
             &trusted,
             incoming,
             bundles,
@@ -1272,15 +1692,17 @@ impl SealChain {
                 Ok(false)
             }
             Err(err) if self.is_in_genesis_convergence_window() => {
-                // [LB-1] Inside the Genesis Convergence Window: disjoint zero-seed islands
-                // anchored to the same ChainDomain + Bitcoin checkpoint converge deterministically
-                // onto the strictly heavier physical-PoNC-work chain (lowest epoch_0_seal_id on tie).
-                let candidate_tips = check_seal_chain_with_genesis_unlock_time(
+                // [LB-1] / [P-C01] Inside the Genesis Convergence Window: disjoint zero-seed
+                // islands converge strictly by CRYPTOGRAPHICALLY VERIFIED cumulative physical PoNC
+                // work (`candidate_last.cumulative_work`, NEVER unverified self-asserted headers!).
+                let (_, _, candidate_tips) = check_seal_chain_inner(
                     &self.chain,
                     &self.rules,
                     self.min_genesis_authors,
                     self.expected_genesis_seal_id,
                     self.btc_genesis_unlock_unix,
+                    now_unix,
+                    witnesses,
                     core::slice::from_ref(&genesis_tip),
                     incoming,
                     bundles,
@@ -1311,12 +1733,14 @@ impl SealChain {
                 }
             }
             Err(err) if self.is_unfinalized_epoch0_only() => {
-                let candidate_tips = check_seal_chain_with_genesis_unlock_time(
+                let (_, _, candidate_tips) = check_seal_chain_inner(
                     &self.chain,
                     &self.rules,
                     self.min_genesis_authors,
                     self.expected_genesis_seal_id,
                     self.btc_genesis_unlock_unix,
+                    now_unix,
+                    witnesses,
                     core::slice::from_ref(&genesis_tip),
                     incoming,
                     bundles,
@@ -1353,14 +1777,50 @@ impl SealChain {
         }
     }
 
-    /// Verifies and adopts an incoming batch of seals / handovers (`CONS-02`, `[LB-1]`, `[LB-2]`):
-    /// - Enforces `expected_genesis_seal_id` whenever pinned and `min_genesis_open_secs` on Epoch 0.
-    /// - Extends the existing chain from trusted tips when `incoming` continues it.
-    /// - Inside the Genesis Convergence Window (`epoch <= genesis_convergence_epochs`), adopts a
-    ///   valid disjoint rival chain with strictly higher physical PoNC work (lowest `epoch_0_seal_id`
-    ///   on tie) and rejects weaker rivals.
-    /// - Outside the convergence window on an unfinalized `Epoch 0`-only chain, yields only when
-    ///   `> 1/3` of our own Epoch-0 committee backs the rival chain (`backs_rival_genesis`).
+    /// Computes the conservative MESS fork-surprise delay in seconds (`RA2-MED-01`).
+    ///
+    /// Anchors `delay_secs` to BOTH the incoming tip timestamp AND the common-ancestor /
+    /// fork-point timestamp (taking the maximum) so an attacker who withholds a rival fork cannot
+    /// zero out MESS `delay_secs` by stamping `incoming.last().header.time_unix = now_unix`.
+    fn compute_mess_delay_secs(&self, incoming: &[SealLink], reference_unix: u64) -> u64 {
+        if self.links.is_empty() || incoming.is_empty() {
+            return 0;
+        }
+        let incoming_tip_time = incoming.last().map_or(0, |l| l.header.time_unix);
+        let tip_delay = reference_unix.saturating_sub(incoming_tip_time);
+
+        let mut common_ancestor_time: Option<u64> = None;
+        let mut first_divergent_incoming_time: Option<u64> = None;
+        for link in incoming {
+            let ep_idx = link.header.epoch.0 as usize;
+            let matches_local = self
+                .links
+                .get(ep_idx)
+                .is_some_and(|local| local.seal_id(&self.chain) == link.seal_id(&self.chain));
+            if matches_local {
+                common_ancestor_time = Some(link.header.time_unix);
+            } else {
+                first_divergent_incoming_time = Some(link.header.time_unix);
+                break;
+            }
+        }
+
+        let Some(first_div_time) = first_divergent_incoming_time else {
+            return tip_delay;
+        };
+        let fork_point_time = match common_ancestor_time {
+            Some(anc_time) => anc_time.min(first_div_time),
+            None => self
+                .links
+                .first()
+                .map_or(first_div_time, |l| l.header.time_unix.min(first_div_time)),
+        };
+        let fork_delay = reference_unix.saturating_sub(fork_point_time);
+        tip_delay.max(fork_delay)
+    }
+
+    /// Verifies and adopts an incoming batch of seals / handovers (`CONS-02`, `[LB-1]`, `[LB-2]`,
+    /// `A2-MED-02`, `RA2-MED-01`), passing the fork-point-anchored MESS delay into fork scoring.
     pub fn accept_handover_batch(
         &mut self,
         incoming: &[SealLink],
@@ -1371,7 +1831,66 @@ impl SealChain {
         }
         let had_links = !self.links.is_empty();
         let prev_e0 = self.epoch0_seal_id();
-        let changed = self.replace_chain_if_better(incoming, bundles, 0)?;
+        let delay_secs = if had_links {
+            let local_time = self.latest_tip().time_unix;
+            self.compute_mess_delay_secs(incoming, local_time)
+        } else {
+            0
+        };
+        let changed = self.replace_chain_if_better(incoming, bundles, delay_secs)?;
+        if !changed
+            && had_links
+            && incoming.first().is_some_and(|l| {
+                matches!(l.proof, SealProof::Genesis(_)) && Some(l.seal_id(&self.chain)) != prev_e0
+            })
+        {
+            return Err(ChainRejected(
+                "a rival chain during genesis convergence has insufficient physical PoNC work",
+            ));
+        }
+        Ok(self.latest_tip())
+    }
+
+    /// Primary wall-clock-enforcing [`Self::accept_handover_batch`] (`P-C02`, `A2-MED-02`,
+    /// `RA2-MED-01`): enforces `now_unix` on every link and computes the fork-point-anchored MESS
+    /// surprise delay `max(reference_unix - incoming_tip_time, reference_unix - fork_point_time)`.
+    pub fn accept_handover_batch_at(
+        &mut self,
+        incoming: &[SealLink],
+        bundles: &BTreeMap<Address, HybridKeyBundle>,
+        now_unix: u64,
+    ) -> Result<ChainTip, ChainRejected> {
+        self.accept_handover_batch_with_witnesses_at(incoming, &BTreeMap::new(), bundles, now_unix)
+    }
+
+    /// Primary wall-clock- and share-witness-enforcing [`Self::accept_handover_batch`] (`P-C01`,
+    /// `P-C02`, `A2-MED-02`, `RA2-MED-01`).
+    pub fn accept_handover_batch_with_witnesses_at(
+        &mut self,
+        incoming: &[SealLink],
+        witnesses: &BTreeMap<EpochId, EpochWorkWitness>,
+        bundles: &BTreeMap<Address, HybridKeyBundle>,
+        now_unix: u64,
+    ) -> Result<ChainTip, ChainRejected> {
+        if incoming.is_empty() {
+            return Ok(self.latest_tip());
+        }
+        let had_links = !self.links.is_empty();
+        let prev_e0 = self.epoch0_seal_id();
+        let delay_secs = if had_links {
+            let reference_unix = self.latest_tip().time_unix.max(now_unix);
+            self.compute_mess_delay_secs(incoming, reference_unix)
+        } else {
+            0
+        };
+        let witness_opt = (!witnesses.is_empty()).then_some(witnesses);
+        let changed = self.replace_chain_if_better_inner(
+            incoming,
+            witness_opt,
+            bundles,
+            delay_secs,
+            Some(now_unix),
+        )?;
         if !changed
             && had_links
             && incoming.first().is_some_and(|l| {
@@ -1430,6 +1949,7 @@ mod prolonged_silence_chain_tests {
             time_unix: 10_000,
             endurance: Amount::ZERO,
             cumulative_work: 600,
+            claimed_header_work: 600,
         };
 
         let recovery_shares: Vec<(ComputeShare, PublicKey, PublicKey)> = (0..64)
@@ -1471,7 +1991,7 @@ mod prolonged_silence_chain_tests {
             trailing_fee_ems_bits: 123_456,
             ..Default::default()
         };
-        let outcome = seal_outcome_with_context(
+        let outcome = crate::seal::seal_outcome_with_context(
             &fast_rules,
             EpochId(1),
             &tip.next_epoch_seed,
@@ -1628,7 +2148,7 @@ mod prolonged_silence_chain_tests {
         );
 
         // 4. Detached/tampered `body_digest` not bound to `recovery_shares` is REJECTED.
-        let mut tampered_header = header;
+        let mut tampered_header = header.clone();
         tampered_header.body_digest = domain_hash("XCR.TEST", &[b"detached-body"]);
         let cert_tampered = sign_header_with(&tampered_header, 0, 5, &mut keys);
         let link_tampered = SealLink {
@@ -1653,15 +2173,97 @@ mod prolonged_silence_chain_tests {
             )
             .is_err()
         );
+
+        // 5. [06 HIGH-07]: Forged `cumulative_ponc_work = u128::MAX` (even with recomputed
+        //    `body_digest` and valid quorum signatures!) MUST be REJECTED!
+        let mut forged_work_header = header.clone();
+        forged_work_header.cumulative_ponc_work = u128::MAX;
+        forged_work_header.body_digest = seal_body_digest_v3(
+            &[],
+            &SealReserves::default(),
+            Amount::ZERO,
+            &recovery_shares,
+            outcome
+                .uses_supply_line_body_v2
+                .then_some(outcome.trailing_fee_ems_after_bits),
+            outcome.relay_context_digest,
+            outcome.payout_root,
+            u128::MAX,
+            forged_work_header.shard_id,
+            forged_work_header.chain_domain_hash,
+            forged_work_header.state_root,
+        );
+        let cert_forged_work = sign_header_with(&forged_work_header, 0, 5, &mut keys);
+        let link_forged_work = SealLink {
+            header: forged_work_header,
+            proof: SealProof::Certified(cert_forged_work),
+            next_committee: SealLink::seats_of(&next_comm),
+        };
+        let err_forged_work = check_seal_link_after_prolonged_silence(
+            &chain,
+            &fast_rules,
+            3,
+            &tip,
+            &link_forged_work,
+            &BTreeMap::new(),
+            now_unix,
+            60,
+            Some(prev_q8),
+            supply_before,
+            &[],
+            &recovery_shares,
+        )
+        .expect_err("forged cumulative_ponc_work = u128::MAX must be rejected");
+        assert_eq!(
+            err_forged_work,
+            ChainRejected(
+                "a recovery seal's cumulative PoNC work does not match its verified shares"
+            )
+        );
+
+        // 6. [06 HIGH-07]: Tampered `endurance_after` MUST be REJECTED!
+        let mut forged_endurance_header = header;
+        forged_endurance_header.endurance_after = Amount::from_bits(999_999_999);
+        let cert_forged_endurance = sign_header_with(&forged_endurance_header, 0, 5, &mut keys);
+        let link_forged_endurance = SealLink {
+            header: forged_endurance_header,
+            proof: SealProof::Certified(cert_forged_endurance),
+            next_committee: SealLink::seats_of(&next_comm),
+        };
+        let err_forged_endurance = check_seal_link_after_prolonged_silence(
+            &chain,
+            &fast_rules,
+            3,
+            &tip,
+            &link_forged_endurance,
+            &BTreeMap::new(),
+            now_unix,
+            60,
+            Some(prev_q8),
+            supply_before,
+            &[],
+            &recovery_shares,
+        )
+        .expect_err("tampered endurance_after must be rejected");
+        assert_eq!(
+            err_forged_endurance,
+            ChainRejected(
+                "a recovery seal's endurance_after does not match its verified settlement"
+            )
+        );
     }
 
     #[test]
     fn mess_required_work_scales_quadratically_and_caps_at_32x_without_overflow() {
         assert_eq!(mess_required_work(1_000, 0, 60), 1_000);
-        assert_eq!(mess_required_work(1_000, 59, 60), 1_000);
+        // A2-MED-01: Any non-zero delay (`1..=60` s) uses `div_ceil` -> ratio 1 -> 2x penalty!
+        assert_eq!(mess_required_work(1_000, 1, 60), 2_000);
+        assert_eq!(mess_required_work(1_000, 59, 60), 2_000);
         assert_eq!(mess_required_work(1_000, 60, 60), 2_000);
+        assert_eq!(mess_required_work(1_000, 61, 60), 5_000);
         assert_eq!(mess_required_work(1_000, 120, 60), 5_000);
         assert_eq!(mess_required_work(1_000, 300, 60), 26_000);
+        assert_eq!(mess_required_work(1_000, 301, 60), 32_000);
         assert_eq!(mess_required_work(1_000, 360, 60), 32_000);
         assert_eq!(mess_required_work(1_000, u64::MAX, 60), 32_000);
         assert_eq!(mess_required_work(u128::MAX, 360, 60), u128::MAX);

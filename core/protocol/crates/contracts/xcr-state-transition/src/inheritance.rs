@@ -345,30 +345,73 @@ pub fn heartbeat(
             "heartbeat already recorded for this epoch".to_owned(),
         ));
     }
+    // `08 MED-04`: Allow `ProofOfLife` even when 100% of an owner's funds are in their Safety
+    // Vault (debiting `ctx.min_fee` from the vault balance when the hot Account lacks funds) or
+    // during an active grace countdown when all funds are pending/shielded.
     let fee = ctx.min_fee;
-    let new_owner_bal = match debit_balance_checked(state, &p.owner, fee) {
-        Ok(b) => b,
+    let (fee_record, fee_split_opt) = match debit_balance_checked(state, &p.owner, fee) {
+        Ok(new_owner_bal) => {
+            let fs = charge_split(ctx.legacy_supply_floor_bps, fee);
+            (
+                WalRecord::UpsertPriceOrFreeTransfer {
+                    tx_id: p.tx_id,
+                    oracle_report: None,
+                    free_slot: None,
+                    account_updates: vec![(p.owner, new_owner_bal)],
+                    fee_burned: fs.burned,
+                },
+                Some(fs),
+            )
+        }
         Err(err) => {
-            return Outcome::Answer(receipt(state, false, p.tx_id, Amount::ZERO, err.to_owned()));
+            if let Some(vault) = state.vaults.get(&p.owner)
+                && let Some(new_vault_bal) = vault.balance.checked_sub(fee)
+            {
+                let mut updated_vault = vault.clone();
+                updated_vault.balance = new_vault_bal;
+                let fs = charge_split(ctx.legacy_supply_floor_bps, fee);
+                (
+                    WalRecord::UpsertVaultState {
+                        tx_id: Some(p.tx_id),
+                        owner: p.owner,
+                        vault: updated_vault,
+                        account_updates: Vec::new(),
+                        fee_burned: fs.burned,
+                    },
+                    Some(fs),
+                )
+            } else if st.is_claim_in_grace() {
+                (
+                    WalRecord::UpsertPriceOrFreeTransfer {
+                        tx_id: p.tx_id,
+                        oracle_report: None,
+                        free_slot: None,
+                        account_updates: Vec::new(),
+                        fee_burned: Amount::ZERO,
+                    },
+                    None,
+                )
+            } else {
+                return Outcome::Answer(receipt(
+                    state,
+                    false,
+                    p.tx_id,
+                    Amount::ZERO,
+                    err.to_owned(),
+                ));
+            }
         }
     };
-    let fs = charge_split(ctx.legacy_supply_floor_bps, fee);
     st.last_active_epoch = epoch.0.max(st.last_active_epoch);
     st.claim_started_epoch = None;
-    records.push(WalRecord::UpsertPriceOrFreeTransfer {
-        tx_id: p.tx_id,
-        oracle_report: None,
-        free_slot: None,
-        account_updates: vec![(p.owner, new_owner_bal)],
-        fee_burned: fs.burned,
-    });
+    records.push(fee_record);
     records.push(WalRecord::UpsertLegacyState {
         owner: p.owner,
         state: st,
     });
     Change::receipt(
         records,
-        Some(fs),
+        fee_split_opt,
         p.tx_id,
         Amount::ZERO,
         format!("heartbeat recorded at epoch {}", epoch.0),

@@ -39,7 +39,7 @@ use alloc::vec;
 
 use xcr_contracts::htlc::{
     BTC_FORBIDDEN_AMBIGUOUS_TX_BYTES, BTC_MIN_TX_BYTES, BtcSpvClaimWitness,
-    htlc_lock_signing_digest, verify_htlc_preimage,
+    expand_btc_compact_target, htlc_lock_signing_digest, verify_htlc_preimage,
 };
 use xcr_contracts::key_rotation::may_act;
 use xcr_crypto::Signature;
@@ -54,6 +54,50 @@ use crate::{
     Change, Ctx, Outcome, charge_split, check_expiry_bounds, debit_balance_checked, reject,
     require_weight_fee, unchanged,
 };
+
+/// Minimum non-mainnet PoW leading-zero-bit floor enforced by [`claim_with_btc_spv_rules`] so
+/// trivial zero-work Bitcoin headers can never satisfy an HTLC claim (`A3-HIGH-12`).
+pub const BTC_SPV_MIN_POW_ZERO_BITS: u32 = 8;
+
+/// Minimum Mainnet PoW leading-zero-bit floor enforced by [`claim_with_btc_spv_mainnet`]
+/// (`A3-HIGH-12`).
+pub const BTC_SPV_MAINNET_MIN_POW_ZERO_BITS: u32 = 68;
+
+/// Minimum Mainnet confirmation depth enforced by [`claim_with_btc_spv_mainnet`] (`A3-HIGH-12`).
+pub const BTC_SPV_MAINNET_MIN_CONFIRMATIONS: usize = 6;
+
+/// Derives the tightest 256-bit big-endian Bitcoin PoW target ceiling having at least
+/// `min_pow_zero_bits` leading zero bits (`A3-HIGH-12`).
+fn btc_target_ceiling_for_zero_bits(min_pow_zero_bits: u32) -> [u8; 32] {
+    let mut ceiling = [0xFFu8; 32];
+    let full_bytes = (min_pow_zero_bits / 8).min(32) as usize;
+    for b in ceiling.iter_mut().take(full_bytes) {
+        *b = 0;
+    }
+    let rem_bits = min_pow_zero_bits % 8;
+    if full_bytes < 32 && rem_bits > 0 {
+        ceiling[full_bytes] = 0xFFu8 >> rem_bits;
+    }
+    ceiling
+}
+
+/// Checks that every header in `witness.header_chain` encodes a canonical `nBits` difficulty
+/// target strictly at or below `max_target_be` (`A3-HIGH-12`).
+fn btc_headers_meet_target_ceiling(witness: &BtcSpvClaimWitness, max_target_be: &[u8; 32]) -> bool {
+    if witness.header_chain.is_empty() {
+        return false;
+    }
+    for hdr in &witness.header_chain {
+        let nbits = u32::from_le_bytes([hdr[72], hdr[73], hdr[74], hdr[75]]);
+        let Some(target_be) = expand_btc_compact_target(nbits) else {
+            return false;
+        };
+        if target_be > *max_target_be {
+            return false;
+        }
+    }
+    true
+}
 
 /// `LockHtlc`: locks `amount` from the sender's Account until the preimage of `hashlock` is
 /// revealed or `expiry_unix` passes.
@@ -192,6 +236,23 @@ pub fn claim(req: &NodeRpcRequest, state: &LedgerState, ctx: &Ctx) -> Outcome {
     ) {
         return reject(state, *escrow_id, err);
     }
+    let mut bond_release = None;
+    if let Some((bond_owner, bond_bits)) = state.locked_state_bond_with_owner(escrow_id) {
+        if let Err(err) = credit_account_or_archived(
+            state,
+            &mut accounts,
+            &mut stubs,
+            &bond_owner,
+            Amount::from_bits(bond_bits),
+        ) {
+            return reject(state, *escrow_id, err);
+        }
+        bond_release = Some(WalRecord::SetStateBondLockWithOwner {
+            object_id: *escrow_id,
+            owner: bond_owner,
+            locked_bond_bits: 0,
+        });
+    }
     let mut updated = existing.clone();
     updated.status = 1;
     updated.revealed_preimage = Some(*preimage);
@@ -200,6 +261,9 @@ pub fn claim(req: &NodeRpcRequest, state: &LedgerState, ctx: &Ctx) -> Outcome {
         account_updates: accounts.into_iter().collect(),
         fee_burned: Amount::ZERO,
     }];
+    if let Some(rel) = bond_release {
+        records.push(rel);
+    }
     records.extend(archive_stub_record(stubs));
     Change::receipt(
         records,
@@ -211,10 +275,11 @@ pub fn claim(req: &NodeRpcRequest, state: &LedgerState, ctx: &Ctx) -> Outcome {
 }
 
 /// Claims an open HTLC using both its SHA-256 `preimage` AND a trustless Bitcoin Mainnet SPV
-/// header-chain proof ([`BtcSpvClaimWitness::verify_mainnet`]) enforcing real PoW (`>= 68`
-/// leading zero bits, valid `nBits`, unbroken confirmation headers, Year-2106-safe `u64` block
-/// timestamp `<= existing.expiry_unix`, and optional 64-byte raw-tx Merkle ambiguity rejection)
-/// (`[H-05]`).
+/// header-chain proof ([`BtcSpvClaimWitness::verify_mainnet`]) enforcing a pinned non-zero
+/// checkpoint anchor, `>= 6` confirmations, real PoW (`>= 68` leading zero bits), `nBits`
+/// difficulty target ceiling, unbroken confirmation headers, Year-2106-safe `u64` block
+/// timestamp `<= existing.expiry_unix`, and optional 64-byte raw-tx Merkle ambiguity rejection
+/// (`[H-05]`, `A3-HIGH-12`).
 #[allow(clippy::too_many_arguments)]
 pub fn claim_with_btc_spv_mainnet(
     escrow_id: &xcr_primitives::Hash32,
@@ -245,6 +310,37 @@ pub fn claim_with_btc_spv_mainnet(
             "HTLC not open or SHA-256 preimage mismatch",
         );
     }
+    let Some(anchor) = expected_prev_block_hash_le else {
+        return reject(
+            state,
+            *escrow_id,
+            "Bitcoin Mainnet SPV claim requires a pinned checkpoint anchor",
+        );
+    };
+    if *anchor == [0u8; 32] {
+        return reject(
+            state,
+            *escrow_id,
+            "Bitcoin Mainnet SPV checkpoint anchor must be non-zero",
+        );
+    }
+    if usize::from(witness.expected_min_confirmations) < BTC_SPV_MAINNET_MIN_CONFIRMATIONS
+        || witness.header_chain.len() < BTC_SPV_MAINNET_MIN_CONFIRMATIONS
+    {
+        return reject(
+            state,
+            *escrow_id,
+            "Bitcoin Mainnet SPV claim requires at least 6 confirmations",
+        );
+    }
+    let mainnet_ceiling = btc_target_ceiling_for_zero_bits(BTC_SPV_MAINNET_MIN_POW_ZERO_BITS);
+    if !btc_headers_meet_target_ceiling(witness, &mainnet_ceiling) {
+        return reject(
+            state,
+            *escrow_id,
+            "Bitcoin Mainnet SPV header nBits exceeds difficulty target ceiling",
+        );
+    }
     if let Some(raw_tx) = raw_btc_tx {
         if raw_tx.len() < BTC_MIN_TX_BYTES || raw_tx.len() == BTC_FORBIDDEN_AMBIGUOUS_TX_BYTES {
             return reject(state, *escrow_id, "invalid or ambiguous 64-byte raw BTC tx");
@@ -258,7 +354,7 @@ pub fn claim_with_btc_spv_mainnet(
             );
         }
     }
-    let verified = match witness.verify_mainnet(expected_prev_block_hash_le, ctx.now_unix) {
+    let verified = match witness.verify_mainnet(Some(anchor), ctx.now_unix) {
         Ok(v) => v,
         Err(_) => {
             return reject(
@@ -280,8 +376,9 @@ pub fn claim_with_btc_spv_mainnet(
 
 /// Claims an open HTLC using explicit Bitcoin SPV PoW rules via
 /// [`BtcSpvClaimWitness::verify_before_expiry`] (and optional [`BtcSpvClaimWitness::verify_with_raw_tx`]
-/// 64-byte ambiguity guard), enforcing real PoW header chains and Year-2106-safe `u64` timestamps
-/// (`[H-05]`).
+/// 64-byte ambiguity guard), enforcing a pinned non-zero checkpoint anchor, minimum work floor
+/// (`>= 8` zero bits), derived `nBits` target difficulty ceiling, and Year-2106-safe `u64`
+/// timestamps (`[H-05]`, `A3-HIGH-12`).
 #[allow(clippy::too_many_arguments)]
 pub fn claim_with_btc_spv_rules(
     escrow_id: &xcr_primitives::Hash32,
@@ -314,13 +411,55 @@ pub fn claim_with_btc_spv_rules(
             "HTLC not open or SHA-256 preimage mismatch",
         );
     }
+    let Some(anchor) = expected_prev_block_hash_le else {
+        return reject(
+            state,
+            *escrow_id,
+            "Bitcoin SPV claim requires a pinned checkpoint anchor",
+        );
+    };
+    if *anchor == [0u8; 32] {
+        return reject(
+            state,
+            *escrow_id,
+            "Bitcoin SPV checkpoint anchor must be non-zero",
+        );
+    }
+    if min_pow_zero_bits < BTC_SPV_MIN_POW_ZERO_BITS {
+        return reject(
+            state,
+            *escrow_id,
+            "Bitcoin SPV min_pow_zero_bits below minimum work floor",
+        );
+    }
+    if witness.expected_min_confirmations == 0
+        || witness.header_chain.len() < usize::from(witness.expected_min_confirmations)
+    {
+        return reject(
+            state,
+            *escrow_id,
+            "Bitcoin SPV claim requires at least 1 confirmation",
+        );
+    }
+    let derived_ceiling = btc_target_ceiling_for_zero_bits(min_pow_zero_bits);
+    let effective_max_target = match max_target_be {
+        Some(t) if *t < derived_ceiling => *t,
+        _ => derived_ceiling,
+    };
+    if !btc_headers_meet_target_ceiling(witness, &effective_max_target) {
+        return reject(
+            state,
+            *escrow_id,
+            "Bitcoin SPV header nBits exceeds difficulty target ceiling",
+        );
+    }
     if let Some(raw_tx) = raw_btc_tx
         && witness
             .verify_with_raw_tx(
                 raw_tx,
                 min_pow_zero_bits,
-                max_target_be,
-                expected_prev_block_hash_le,
+                Some(&effective_max_target),
+                Some(anchor),
                 ctx.now_unix,
             )
             .is_err()
@@ -334,8 +473,8 @@ pub fn claim_with_btc_spv_rules(
     if witness
         .verify_before_expiry(
             min_pow_zero_bits,
-            max_target_be,
-            expected_prev_block_hash_le,
+            Some(&effective_max_target),
+            Some(anchor),
             ctx.now_unix,
             existing.expiry_unix,
         )
@@ -367,6 +506,23 @@ fn settle_verified_htlc_claim(
     ) {
         return reject(state, *escrow_id, err);
     }
+    let mut bond_release = None;
+    if let Some((bond_owner, bond_bits)) = state.locked_state_bond_with_owner(escrow_id) {
+        if let Err(err) = credit_account_or_archived(
+            state,
+            &mut accounts,
+            &mut stubs,
+            &bond_owner,
+            Amount::from_bits(bond_bits),
+        ) {
+            return reject(state, *escrow_id, err);
+        }
+        bond_release = Some(WalRecord::SetStateBondLockWithOwner {
+            object_id: *escrow_id,
+            owner: bond_owner,
+            locked_bond_bits: 0,
+        });
+    }
     let mut updated = existing.clone();
     updated.status = 1;
     updated.revealed_preimage = Some(*preimage);
@@ -375,6 +531,9 @@ fn settle_verified_htlc_claim(
         account_updates: accounts.into_iter().collect(),
         fee_burned: Amount::ZERO,
     }];
+    if let Some(rel) = bond_release {
+        records.push(rel);
+    }
     records.extend(archive_stub_record(stubs));
     Change::receipt(
         records,
@@ -414,6 +573,23 @@ pub fn refund(req: &NodeRpcRequest, state: &LedgerState, ctx: &Ctx) -> Outcome {
     ) {
         return reject(state, *escrow_id, err);
     }
+    let mut bond_release = None;
+    if let Some((bond_owner, bond_bits)) = state.locked_state_bond_with_owner(escrow_id) {
+        if let Err(err) = credit_account_or_archived(
+            state,
+            &mut accounts,
+            &mut stubs,
+            &bond_owner,
+            Amount::from_bits(bond_bits),
+        ) {
+            return reject(state, *escrow_id, err);
+        }
+        bond_release = Some(WalRecord::SetStateBondLockWithOwner {
+            object_id: *escrow_id,
+            owner: bond_owner,
+            locked_bond_bits: 0,
+        });
+    }
     let mut updated = existing.clone();
     updated.status = 2;
     let mut records = vec![WalRecord::UpsertHtlc {
@@ -421,6 +597,9 @@ pub fn refund(req: &NodeRpcRequest, state: &LedgerState, ctx: &Ctx) -> Outcome {
         account_updates: accounts.into_iter().collect(),
         fee_burned: Amount::ZERO,
     }];
+    if let Some(rel) = bond_release {
+        records.push(rel);
+    }
     records.extend(archive_stub_record(stubs));
     Change::receipt(
         records,
@@ -813,5 +992,261 @@ mod state_02_tests {
         assert_eq!(open.state.htlcs[&open.escrow_id].status, 0);
         assert_eq!(open.state.total_burned, burned);
         assert_eq!(open.state.locked_contracts_total_bits, locked_bits);
+    }
+
+    #[test]
+    fn a3_high_12_btc_spv_rejects_unanchored_zero_checkpoint_and_trivial_pow_headers() {
+        let open = open_htlc(
+            Amount::from_credits(10).unwrap(),
+            Amount::from_credits(1).unwrap(),
+        );
+        let witness = BtcSpvClaimWitness {
+            expected_btc_txid_le: [0x11; 32],
+            expected_min_confirmations: 1,
+            tx_index: 0,
+            merkle_branch: alloc::vec::Vec::new(),
+            header_chain: vec![[0u8; 80]], // trivial nBits = 0 & zero work
+        };
+        let anchor = [0xAA; 32];
+
+        // 1. Missing checkpoint anchor (`None`) rejected!
+        assert!(matches!(
+            claim_with_btc_spv_rules(
+                &open.escrow_id,
+                &open.preimage,
+                &witness,
+                8,
+                None,
+                None,
+                None,
+                &open.state,
+                &open.ctx,
+            ),
+            Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                accepted: false,
+                ..
+            })
+        ));
+        // 2. All-zero checkpoint anchor rejected!
+        assert!(matches!(
+            claim_with_btc_spv_rules(
+                &open.escrow_id,
+                &open.preimage,
+                &witness,
+                8,
+                None,
+                Some(&[0u8; 32]),
+                None,
+                &open.state,
+                &open.ctx,
+            ),
+            Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                accepted: false,
+                ..
+            })
+        ));
+        // 3. Trivial `min_pow_zero_bits < 8` rejected!
+        assert!(matches!(
+            claim_with_btc_spv_rules(
+                &open.escrow_id,
+                &open.preimage,
+                &witness,
+                0,
+                None,
+                Some(&anchor),
+                None,
+                &open.state,
+                &open.ctx,
+            ),
+            Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                accepted: false,
+                ..
+            })
+        ));
+        // 4. Mainnet rejects < 6 confirmations and missing/zero checkpoint anchor!
+        assert!(matches!(
+            claim_with_btc_spv_mainnet(
+                &open.escrow_id,
+                &open.preimage,
+                &witness,
+                Some(&anchor),
+                None,
+                &open.state,
+                &open.ctx,
+            ),
+            Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                accepted: false,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn ra3_crit06_bonded_htlc_refund_and_claim_pass_wal_apply_and_conserve_supply() {
+        let amount = Amount::from_credits(10).unwrap();
+        let bond_bits = 750_000u128;
+        let bond = Amount::from_bits(bond_bits);
+
+        let attach_bond = |open: &mut OpenHtlc, bond_owner: Address| -> u128 {
+            // Ensure `bond_owner` has enough balance to fund the 750_000-bit state bond
+            // (`open_htlc` seeds `sender` with only `amount + fee + 50` bits).
+            let existing = open.state.accounts[&bond_owner].clone();
+            let mut topped_state = existing.state;
+            topped_state.balance = topped_state.balance.checked_add(bond).unwrap();
+            open.state.apply_in_memory(
+                WalRecord::UpsertAccount {
+                    address: bond_owner,
+                    public_key: existing.public_key,
+                    state: topped_state,
+                },
+                true,
+            );
+            let cur = balance(&open.state, &bond_owner);
+            let after_bond = cur.checked_sub(bond).expect("owner covers bond");
+            open.state.apply_in_memory(
+                WalRecord::SetStateBondLockWithOwner {
+                    object_id: open.escrow_id,
+                    owner: bond_owner,
+                    locked_bond_bits: bond_bits,
+                },
+                true,
+            );
+            open.state.apply_in_memory(
+                WalRecord::UpsertLaneOrBundle {
+                    tx_id: Hash32([0xBD; 32]),
+                    lane_update: None,
+                    order_updates: alloc::vec::Vec::new(),
+                    asset_updates: alloc::vec::Vec::new(),
+                    account_updates: vec![(bond_owner, after_bond)],
+                    fee_burned: Amount::ZERO,
+                },
+                true,
+            );
+            open.state.accounts_total_bits + open.state.locked_contracts_total_bits
+        };
+
+        // Case 1: Bonded `RefundHtlc` (`bond_owner == sender == payee`) passes `apply_upsert_htlc`
+        // on a fresh replayed `LedgerState`, refunds `amount + bond` to sender, and conserves supply.
+        {
+            let mut open = open_htlc(Amount::from_credits(20).unwrap(), amount);
+            let sender = open.sender;
+            let total_before = attach_bond(&mut open, sender);
+            let sender_before = balance(&open.state, &open.sender);
+            let mut expired_ctx = open.ctx;
+            expired_ctx.now_unix = open.state.htlcs[&open.escrow_id].expiry_unix;
+
+            let mut replay = open.state.clone();
+            let Outcome::Write(ch) = refund(
+                &NodeRpcRequest::RefundHtlc {
+                    escrow_id: open.escrow_id,
+                },
+                &open.state,
+                &expired_ctx,
+            ) else {
+                panic!("bonded RefundHtlc must succeed");
+            };
+            for rec in ch.records {
+                replay.apply_in_memory(rec, true);
+            }
+            assert!(
+                !replay.htlcs.contains_key(&open.escrow_id),
+                "apply_upsert_htlc must accept bonded refund (status=2) and close HTLC"
+            );
+            assert_eq!(replay.locked_state_bond(&open.escrow_id), 0);
+            assert_eq!(replay.state_bond_lock_owner(&open.escrow_id), None);
+            assert_eq!(replay.locked_contracts_total_bits, 0);
+            assert_eq!(
+                balance(&replay, &open.sender),
+                sender_before
+                    .checked_add(amount)
+                    .unwrap()
+                    .checked_add(bond)
+                    .unwrap()
+            );
+            assert_eq!(
+                replay.accounts_total_bits + replay.locked_contracts_total_bits,
+                total_before,
+                "bonded RefundHtlc must conserve total XCR supply bit-for-bit"
+            );
+        }
+
+        // Case 2: Bonded `ClaimHtlc` (`bond_owner == sender != recipient`) passes `apply_upsert_htlc`,
+        // credits `amount` to recipient and `bond` strictly to `bond_owner` (sender).
+        {
+            let mut open = open_htlc(Amount::from_credits(20).unwrap(), amount);
+            let sender = open.sender;
+            let total_before = attach_bond(&mut open, sender);
+            let sender_before = balance(&open.state, &open.sender);
+            let recipient_before = balance(&open.state, &open.recipient);
+
+            let mut replay = open.state.clone();
+            let Outcome::Write(ch) = claim(
+                &NodeRpcRequest::ClaimHtlc {
+                    escrow_id: open.escrow_id,
+                    preimage: open.preimage,
+                },
+                &open.state,
+                &open.ctx,
+            ) else {
+                panic!("bonded ClaimHtlc (bond_owner == sender) must succeed");
+            };
+            for rec in ch.records {
+                replay.apply_in_memory(rec, true);
+            }
+            assert!(!replay.htlcs.contains_key(&open.escrow_id));
+            assert_eq!(replay.locked_state_bond(&open.escrow_id), 0);
+            assert_eq!(replay.locked_contracts_total_bits, 0);
+            assert_eq!(
+                balance(&replay, &open.recipient),
+                recipient_before.checked_add(amount).unwrap()
+            );
+            assert_eq!(
+                balance(&replay, &open.sender),
+                sender_before.checked_add(bond).unwrap()
+            );
+            assert_eq!(
+                replay.accounts_total_bits + replay.locked_contracts_total_bits,
+                total_before
+            );
+        }
+
+        // Case 3: Bonded `ClaimHtlc` (`bond_owner == recipient == payee`) passes `apply_upsert_htlc`
+        // via `htlc_settlement_effect` (`current + stored.amount + locked_bond_for_payee`).
+        {
+            let mut open = open_htlc(Amount::from_credits(20).unwrap(), amount);
+            let recipient = open.recipient;
+            let total_before = attach_bond(&mut open, recipient);
+            let recipient_before = balance(&open.state, &open.recipient);
+
+            let mut replay = open.state.clone();
+            let Outcome::Write(ch) = claim(
+                &NodeRpcRequest::ClaimHtlc {
+                    escrow_id: open.escrow_id,
+                    preimage: open.preimage,
+                },
+                &open.state,
+                &open.ctx,
+            ) else {
+                panic!("bonded ClaimHtlc (bond_owner == recipient) must succeed");
+            };
+            for rec in ch.records {
+                replay.apply_in_memory(rec, true);
+            }
+            assert!(!replay.htlcs.contains_key(&open.escrow_id));
+            assert_eq!(replay.locked_state_bond(&open.escrow_id), 0);
+            assert_eq!(replay.locked_contracts_total_bits, 0);
+            assert_eq!(
+                balance(&replay, &open.recipient),
+                recipient_before
+                    .checked_add(amount)
+                    .unwrap()
+                    .checked_add(bond)
+                    .unwrap()
+            );
+            assert_eq!(
+                replay.accounts_total_bits + replay.locked_contracts_total_bits,
+                total_before
+            );
+        }
     }
 }

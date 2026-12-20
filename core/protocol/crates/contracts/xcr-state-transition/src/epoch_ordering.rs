@@ -88,6 +88,11 @@ pub fn is_safety_contract_op(req: &NodeRpcRequest) -> bool {
             | NodeRpcRequest::CancelLegacyClaim(_)
             | NodeRpcRequest::RotateAccountKey(_)
             | NodeRpcRequest::RegisterEscapeKey(_)
+            | NodeRpcRequest::ReplaceEscapeKey(_)
+            | NodeRpcRequest::CancelSwapOffer { .. }
+            | NodeRpcRequest::SubmitHolderSignal { .. }
+            | NodeRpcRequest::SubmitEraMigrationRevival { .. }
+            | NodeRpcRequest::SubmitEmergencyPoolExit { .. }
             | NodeRpcRequest::VetoGroupPledge { .. }
             | NodeRpcRequest::CancelOrder { .. }
             | NodeRpcRequest::ReleaseHandle { .. }
@@ -132,6 +137,7 @@ pub fn contract_op_fee_bits(req: &NodeRpcRequest) -> u128 {
         | NodeRpcRequest::PlaceOrder { fee, .. }
         | NodeRpcRequest::ConvertingPayment { fee, .. }
         | NodeRpcRequest::RegisterOrTransferHandle { fee, .. }
+        | NodeRpcRequest::SponsoredRegisterOrTransferHandle { fee, .. }
         | NodeRpcRequest::ReleaseHandle { fee, .. }
         | NodeRpcRequest::ParallelLanePay { fee, .. }
         | NodeRpcRequest::ParallelLanePayV2 { fee, .. }
@@ -157,7 +163,20 @@ pub fn contract_op_fee_bits(req: &NodeRpcRequest) -> u128 {
         NodeRpcRequest::VaultQueueWithdrawal(w) => w.fee.bits(),
         NodeRpcRequest::SetLegacySplitPolicy(w) => w.fee.bits(),
         NodeRpcRequest::RegisterEscapeKey(w) => w.fee.bits(),
+        NodeRpcRequest::ReplaceEscapeKey(w) => w.fee.bits(),
+        NodeRpcRequest::AcceptSwapOffer { fee, .. }
+        | NodeRpcRequest::CancelSwapOffer { fee, .. }
+        | NodeRpcRequest::SubmitEraMigrationRevival { fee, .. }
+        | NodeRpcRequest::SubmitEmergencyPoolExit { fee, .. } => fee.bits(),
+        NodeRpcRequest::SponsoredRegisterAccount {
+            sponsor_voucher_bytes,
+            ..
+        } => xcr_wire_protocol::cold_sign_wire::SponsoredFeeVoucherWire::decode(
+            sponsor_voucher_bytes,
+        )
+        .map_or(MIN_BASE_FEE_BITS, |v| v.max_fee_bits.max(MIN_BASE_FEE_BITS)),
         NodeRpcRequest::PostSwapOffer { .. }
+        | NodeRpcRequest::SubmitHolderSignal { .. }
         | NodeRpcRequest::PollAction { kind: 0, .. }
         | NodeRpcRequest::RegisterGuardianKey(_)
         | NodeRpcRequest::AdjustLimitedKey(_)
@@ -197,6 +216,7 @@ pub fn is_contract_request(req: &NodeRpcRequest) -> bool {
     matches!(
         req,
         NodeRpcRequest::RegisterAccount { .. }
+            | NodeRpcRequest::SponsoredRegisterAccount { .. }
             | NodeRpcRequest::ClaimStealthUtxo { .. }
             | NodeRpcRequest::ClaimStealthUtxoV3 { .. }
             | NodeRpcRequest::LockHtlc { .. }
@@ -212,7 +232,13 @@ pub fn is_contract_request(req: &NodeRpcRequest) -> bool {
             | NodeRpcRequest::CashOrCancelCheck { .. }
             | NodeRpcRequest::CashOrCancelMeteredCheck { .. }
             | NodeRpcRequest::PostSwapOffer { .. }
+            | NodeRpcRequest::AcceptSwapOffer { .. }
+            | NodeRpcRequest::CancelSwapOffer { .. }
             | NodeRpcRequest::GetSwapOffers
+            | NodeRpcRequest::SubmitHolderSignal { .. }
+            | NodeRpcRequest::GetHolderTally { .. }
+            | NodeRpcRequest::SubmitEraMigrationRevival { .. }
+            | NodeRpcRequest::SubmitEmergencyPoolExit { .. }
             | NodeRpcRequest::LockScriptVault { .. }
             | NodeRpcRequest::SpendScriptVault { .. }
             | NodeRpcRequest::ExecuteLimitedKey { .. }
@@ -234,6 +260,7 @@ pub fn is_contract_request(req: &NodeRpcRequest) -> bool {
             | NodeRpcRequest::TokenFeeTransfer { .. }
             | NodeRpcRequest::GetOrderBook { .. }
             | NodeRpcRequest::RegisterOrTransferHandle { .. }
+            | NodeRpcRequest::SponsoredRegisterOrTransferHandle { .. }
             | NodeRpcRequest::ResolveHandle { .. }
             | NodeRpcRequest::ReleaseHandle { .. }
             | NodeRpcRequest::ParallelLanePay { .. }
@@ -288,6 +315,7 @@ pub fn is_contract_request(req: &NodeRpcRequest) -> bool {
             | NodeRpcRequest::GetOwnLegacyStatus(_)
             | NodeRpcRequest::RotateAccountKey(_)
             | NodeRpcRequest::RegisterEscapeKey(_)
+            | NodeRpcRequest::ReplaceEscapeKey(_)
             | NodeRpcRequest::GetKeyRecord { .. }
             | NodeRpcRequest::CreateRecurringMandate { .. }
             | NodeRpcRequest::PullRecurringMandate { .. }
@@ -304,6 +332,7 @@ pub fn is_contract_query(req: &NodeRpcRequest) -> bool {
             | NodeRpcRequest::GetHtlcById { .. }
             | NodeRpcRequest::GetPayChannels
             | NodeRpcRequest::GetSwapOffers
+            | NodeRpcRequest::GetHolderTally { .. }
             | NodeRpcRequest::GetTokenBalances { .. }
             | NodeRpcRequest::GetSupplyAndContractsSummary
             | NodeRpcRequest::GetMilestonePledge { .. }
@@ -554,6 +583,20 @@ pub fn explicit_operation_spenders(
         NodeRpcRequest::PlaceOrder { maker, .. } | NodeRpcRequest::CancelOrder { maker, .. } => {
             mark(maker);
         }
+        NodeRpcRequest::SponsoredRegisterAccount {
+            sponsor_voucher_bytes,
+            ..
+        }
+        | NodeRpcRequest::SponsoredRegisterOrTransferHandle {
+            sponsor_voucher_bytes,
+            ..
+        } => {
+            if let Some(v) = xcr_wire_protocol::cold_sign_wire::SponsoredFeeVoucherWire::decode(
+                sponsor_voucher_bytes,
+            ) {
+                mark(&v.sponsor);
+            }
+        }
         NodeRpcRequest::RegisterOrTransferHandle { actor, .. }
         | NodeRpcRequest::IssueOrTransferDeed { actor, .. }
         | NodeRpcRequest::PollAction { kind: 0, actor, .. } => mark(actor),
@@ -577,10 +620,13 @@ pub fn explicit_operation_spenders(
                 mark(&offer.maker_address);
             }
         }
+        NodeRpcRequest::AcceptSwapOffer { taker, .. } => mark(taker),
+        NodeRpcRequest::CancelSwapOffer { maker, .. } => mark(maker),
         NodeRpcRequest::VaultDeposit(w) => mark(&w.owner),
         NodeRpcRequest::VaultQueueWithdrawal(w) => mark(&w.owner),
         NodeRpcRequest::SetLegacySplitPolicy(w) => mark(&w.owner),
         NodeRpcRequest::RegisterEscapeKey(w) => mark(&w.account),
+        NodeRpcRequest::ReplaceEscapeKey(w) => mark(&w.account),
         NodeRpcRequest::RotateAccountKey(w) => mark(&w.account),
         NodeRpcRequest::RegisterGuardianKey(w) => mark(&w.owner),
         NodeRpcRequest::AdjustLimitedKey(w) => {
@@ -606,6 +652,250 @@ pub enum SealOpSpenderCheck {
     Answer,
     /// Dry-run encountered an unrecoverable error.
     Error,
+}
+
+/// Reserve-budget caps enforced uniformly during canonical seal op selection & BFT DAG
+/// runnability filtering (`C-05`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SealOpReserveCaps {
+    pub max_ops: usize,
+    pub max_reserved_accounts: usize,
+    pub max_reserved_stealth: usize,
+}
+
+impl SealOpReserveCaps {
+    /// Canonical wire limits enforced by `SealReserves::decode_from` and
+    /// [`verify_canonical_seal_reserves_with_ctx`]: `256` ops, `192` reserved accounts, `64`
+    /// reserved stealth UTXOs.
+    pub const CANONICAL: Self = Self {
+        max_ops: MAX_SEAL_OPS,
+        max_reserved_accounts: MAX_SEAL_RESERVED_ACCOUNTS,
+        max_reserved_stealth: MAX_SEAL_RESERVED_STEALTH,
+    };
+
+    /// Expanded budget permitting up to `MAX_SEAL_OPS` (`256`) distinct accounts and `MAX_SEAL_OPS`
+    /// (`256`) distinct stealth outputs when callers track unbounded/expanded reserve capacity
+    /// (`>= MAX_SEAL_OPS`).
+    pub const FULL_SEAL: Self = Self {
+        max_ops: MAX_SEAL_OPS,
+        max_reserved_accounts: MAX_SEAL_OPS,
+        max_reserved_stealth: MAX_SEAL_OPS,
+    };
+}
+
+impl Default for SealOpReserveCaps {
+    fn default() -> Self {
+        Self::CANONICAL
+    }
+}
+
+/// Canonical output of [`select_runnable_seal_ops_with_ctx`] /
+/// [`filter_runnable_seal_ops_with_reserves`] (`C-05`), guaranteeing that seal proposal
+/// construction (`choose_seal_ops_at`) and certified BFT DAG op runnability
+/// (`runnable_certified_ops_for_seal`) select the exact same `(ops, reserves)` set without ever
+/// admitting duplicate stealth claims or overflowing reserve budgets.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SelectedSealOps {
+    pub ops: Vec<Hash32>,
+    pub account_nonce_pins: BTreeMap<Address, u64>,
+    pub stealth: BTreeMap<Address, Amount>,
+}
+
+impl SelectedSealOps {
+    /// Converts the selected operations' cumulative account and stealth reserves into a canonical
+    /// [`SealReserves`], optionally pinning due estate owners at `active_epoch + 1` (up to
+    /// `caps.max_reserved_accounts`) while omitting any account reported by `is_account_blocked`.
+    pub fn into_seal_reserves(
+        mut self,
+        state: &LedgerState,
+        active_epoch: EpochId,
+        caps: SealOpReserveCaps,
+        mut is_account_blocked: impl FnMut(&Address) -> bool,
+    ) -> (Vec<Hash32>, SealReserves) {
+        let next_epoch = EpochId(active_epoch.0.saturating_add(1));
+        for owner in estates_due_at(state, next_epoch) {
+            if self.account_nonce_pins.len() >= caps.max_reserved_accounts {
+                break;
+            }
+            if self.account_nonce_pins.contains_key(&owner) || is_account_blocked(&owner) {
+                continue;
+            }
+            if let Some(acct) = state.accounts.get(&owner) {
+                self.account_nonce_pins.insert(owner, acct.state.nonce);
+            }
+        }
+        let reserves = SealReserves {
+            account_nonce_pins: self.account_nonce_pins.into_iter().collect(),
+            stealth: self.stealth.into_iter().collect(),
+            pool: None,
+            relay: None,
+            dag_batches: None,
+        };
+        (self.ops, reserves)
+    }
+}
+
+/// Single canonical deterministic seal-op selection & certified-DAG runnability filter (`C-05`),
+/// tracking cumulative `account_nonce_pins`, cumulative `stealth` claims (deduplicating duplicate
+/// claims on the same `one_time_address`), `MAX_SEAL_OPS`, and live fast-pay blocks.
+///
+/// Both proposer op selection (`choose_seal_ops_at`) and BFT DAG runnability verification
+/// (`runnable_certified_ops_for_seal`) MUST use this function with identical inputs so submitting
+/// 2 claims for 1 stealth UTXO, 65 distinct stealth claims, or 193 distinct-account ops NEVER
+/// splits proposal selection from verifier runnability.
+#[allow(clippy::too_many_arguments)]
+pub fn select_runnable_seal_ops_with_ctx<C>(
+    ctx: &mut C,
+    chain: &ChainDomain,
+    candidates: &[Hash32],
+    caps: SealOpReserveCaps,
+    state_of: impl Fn(&C) -> &LedgerState,
+    decode_op: impl Fn(&C, &Hash32) -> Option<(usize, NodeRpcRequest)>,
+    mut check_op_spenders: impl FnMut(&mut C, &NodeRpcRequest, usize) -> SealOpSpenderCheck,
+    mut is_account_blocked: impl FnMut(&C, &Address) -> bool,
+    mut is_stealth_blocked: impl FnMut(&C, &Address) -> bool,
+) -> SelectedSealOps {
+    let mut selected = SelectedSealOps::default();
+    let mut seen_ops: BTreeSet<Hash32> = BTreeSet::new();
+
+    for &id in candidates {
+        if selected.ops.len() >= caps.max_ops {
+            break;
+        }
+        if !seen_ops.insert(id) {
+            continue;
+        }
+        let Some((encoded_len, req)) = decode_op(ctx, &id) else {
+            continue;
+        };
+
+        // Stealth claim uniqueness + live UTXO + cumulative stealth reserve cap check.
+        let stealth_claim = match &req {
+            NodeRpcRequest::ClaimStealthUtxo {
+                one_time_address, ..
+            }
+            | NodeRpcRequest::ClaimStealthUtxoV3 {
+                one_time_address, ..
+            } => {
+                let amt = state_of(ctx)
+                    .stealth_utxos
+                    .get(one_time_address)
+                    .copied()
+                    .unwrap_or(Amount::ZERO);
+                if amt.is_zero()
+                    || selected.stealth.contains_key(one_time_address)
+                    || is_stealth_blocked(ctx, one_time_address)
+                    || selected.stealth.len() >= caps.max_reserved_stealth
+                {
+                    continue;
+                }
+                Some((*one_time_address, amt))
+            }
+            _ => None,
+        };
+
+        let explicit = explicit_operation_spenders(chain, &req, state_of(ctx));
+        let spenders = match check_op_spenders(ctx, &req, encoded_len) {
+            SealOpSpenderCheck::WouldRun(s) => s,
+            SealOpSpenderCheck::Answer | SealOpSpenderCheck::Error => continue,
+        };
+
+        let mut op_accounts = explicit;
+        op_accounts.extend(spenders);
+
+        let mut new_pins: Vec<(Address, u64)> = Vec::new();
+        let mut accounts_ok = true;
+        for addr in &op_accounts {
+            if is_account_blocked(ctx, addr) {
+                accounts_ok = false;
+                break;
+            }
+            if selected.account_nonce_pins.contains_key(addr) {
+                continue;
+            }
+            let Some(acct) = state_of(ctx).accounts.get(addr) else {
+                accounts_ok = false;
+                break;
+            };
+            new_pins.push((*addr, acct.state.nonce));
+        }
+        if !accounts_ok {
+            continue;
+        }
+        if selected
+            .account_nonce_pins
+            .len()
+            .saturating_add(new_pins.len())
+            > caps.max_reserved_accounts
+        {
+            continue;
+        }
+
+        selected.ops.push(id);
+        for (addr, nonce) in new_pins {
+            selected.account_nonce_pins.insert(addr, nonce);
+        }
+        if let Some((addr, amt)) = stealth_claim {
+            selected.stealth.insert(addr, amt);
+        }
+    }
+
+    selected
+}
+
+/// Convenience wrapper around [`select_runnable_seal_ops_with_ctx`] using canonical wire caps
+/// ([`SealOpReserveCaps::CANONICAL`]) over an immutable [`LedgerState`] reference (`C-05`).
+#[allow(clippy::too_many_arguments)]
+pub fn filter_runnable_seal_ops_with_reserves(
+    chain: &ChainDomain,
+    state: &LedgerState,
+    candidates: &[Hash32],
+    decode_op: impl Fn(&Hash32) -> Option<(usize, NodeRpcRequest)>,
+    mut check_op_spenders: impl FnMut(&NodeRpcRequest, usize) -> SealOpSpenderCheck,
+    mut is_account_blocked: impl FnMut(&Address) -> bool,
+    mut is_stealth_blocked: impl FnMut(&Address) -> bool,
+) -> SelectedSealOps {
+    let mut state_ref = state;
+    select_runnable_seal_ops_with_ctx(
+        &mut state_ref,
+        chain,
+        candidates,
+        SealOpReserveCaps::CANONICAL,
+        |s| *s,
+        |_, id| decode_op(id),
+        |_, req, len| check_op_spenders(req, len),
+        |_, addr| is_account_blocked(addr),
+        |_, addr| is_stealth_blocked(addr),
+    )
+}
+
+/// Alias for [`filter_runnable_seal_ops_with_reserves`] returning the selected `(ops, reserves)`
+/// pair directly using explicit `caps` (`C-05`).
+#[allow(clippy::too_many_arguments)]
+pub fn select_runnable_seal_ops(
+    chain: &ChainDomain,
+    state: &LedgerState,
+    active_epoch: EpochId,
+    candidates: &[Hash32],
+    caps: SealOpReserveCaps,
+    decode_op: impl Fn(&Hash32) -> Option<(usize, NodeRpcRequest)>,
+    mut check_op_spenders: impl FnMut(&NodeRpcRequest, usize) -> SealOpSpenderCheck,
+    mut is_account_blocked: impl FnMut(&Address) -> bool,
+    mut is_stealth_blocked: impl FnMut(&Address) -> bool,
+) -> (Vec<Hash32>, SealReserves) {
+    let mut state_ref = state;
+    let selected = select_runnable_seal_ops_with_ctx(
+        &mut state_ref,
+        chain,
+        candidates,
+        caps,
+        |s| *s,
+        |_, id| decode_op(id),
+        |_, req, len| check_op_spenders(req, len),
+        |_, addr| is_account_blocked(addr),
+        |_, addr| is_stealth_blocked(addr),
+    );
+    selected.into_seal_reserves(state, active_epoch, caps, is_account_blocked)
 }
 
 /// Verifies that a proposed seal's `reserves` contains **only** Accounts and stealth UTXOs
@@ -1011,5 +1301,295 @@ mod tests {
             },
         ));
         assert_eq!(node.dry_runs, 2);
+    }
+
+    #[test]
+    fn c05_unified_seal_op_selector_handles_duplicate_stealth_65_stealth_and_193_accounts() {
+        let chain = NetworkProfile::LocalDevnet.chain_domain();
+        let mut state = LedgerState::new();
+        let mut ops_map: BTreeMap<Hash32, (usize, NodeRpcRequest)> = BTreeMap::new();
+
+        // 1. Two competing claims for the exact same stealth UTXO: ONLY the first is admitted,
+        //    and the resulting `(ops, reserves)` ALWAYS passes `verify_canonical_seal_reserves`!
+        let s_dup = Address::from_bytes([0xAA; 32]);
+        let claimer = Address::from_bytes([0x01; 32]);
+        state.apply_in_memory(
+            WalRecord::UpsertAccount {
+                address: claimer,
+                public_key: dummy_pk(1),
+                state: AccountState::new(
+                    Amount::from_credits(10).unwrap(),
+                    Amount::from_credits(10).unwrap(),
+                ),
+            },
+            true,
+        );
+        state.apply_in_memory(
+            WalRecord::KeepStealthRemainder {
+                one_time_address: s_dup,
+                amount: Amount::from_credits(2).unwrap(),
+            },
+            true,
+        );
+        let dup_1 = Hash32([0xD1; 32]);
+        let dup_2 = Hash32([0xD2; 32]);
+        for (op_id, byte) in [(dup_1, 1u8), (dup_2, 2u8)] {
+            ops_map.insert(
+                op_id,
+                (
+                    128,
+                    NodeRpcRequest::ClaimStealthUtxoV3 {
+                        one_time_address: s_dup,
+                        claimant_account: claimer,
+                        claimant_pubkey: dummy_pk(byte),
+                        claim_bytes: vec![byte; 32],
+                    },
+                ),
+            );
+        }
+        let (sel_ops, sel_res) = select_runnable_seal_ops(
+            &chain,
+            &state,
+            EpochId(1),
+            &[dup_1, dup_2],
+            SealOpReserveCaps::CANONICAL,
+            |id| ops_map.get(id).cloned(),
+            |_, _| SealOpSpenderCheck::WouldRun(BTreeSet::new()),
+            |_| false,
+            |_| false,
+        );
+        assert_eq!(sel_ops, vec![dup_1]);
+        assert!(verify_canonical_seal_reserves(
+            &chain,
+            &state,
+            EpochId(1),
+            &sel_ops,
+            &sel_res,
+            |id| ops_map.get(id).cloned(),
+            |_, _| SealOpSpenderCheck::WouldRun(BTreeSet::new()),
+        ));
+
+        // 2. 65 distinct stealth claims: canonical cap admits exactly 64 (`MAX_SEAL_RESERVED_STEALTH`),
+        //    never overflowing `SealReserves::decode_from` or deadlocking verifier!
+        let mut stealth_candidates = Vec::new();
+        for i in 0..65u8 {
+            let mut sa = [0u8; 32];
+            sa[0] = 0x50;
+            sa[1] = i;
+            let addr = Address::from_bytes(sa);
+            state.apply_in_memory(
+                WalRecord::KeepStealthRemainder {
+                    one_time_address: addr,
+                    amount: Amount::from_bits(1_000),
+                },
+                true,
+            );
+            let mut oid = [0u8; 32];
+            oid[0] = 0x60;
+            oid[1] = i;
+            let op_id = Hash32(oid);
+            ops_map.insert(
+                op_id,
+                (
+                    128,
+                    NodeRpcRequest::ClaimStealthUtxoV3 {
+                        one_time_address: addr,
+                        claimant_account: claimer,
+                        claimant_pubkey: dummy_pk(1),
+                        claim_bytes: vec![i; 32],
+                    },
+                ),
+            );
+            stealth_candidates.push(op_id);
+        }
+        let (s_ops, s_res) = select_runnable_seal_ops(
+            &chain,
+            &state,
+            EpochId(1),
+            &stealth_candidates,
+            SealOpReserveCaps::CANONICAL,
+            |id| ops_map.get(id).cloned(),
+            |_, _| SealOpSpenderCheck::WouldRun(BTreeSet::new()),
+            |_| false,
+            |_| false,
+        );
+        assert_eq!(s_ops.len(), MAX_SEAL_RESERVED_STEALTH);
+        assert_eq!(s_res.stealth.len(), MAX_SEAL_RESERVED_STEALTH);
+        assert!(verify_canonical_seal_reserves(
+            &chain,
+            &state,
+            EpochId(1),
+            &s_ops,
+            &s_res,
+            |id| ops_map.get(id).cloned(),
+            |_, _| SealOpSpenderCheck::WouldRun(BTreeSet::new()),
+        ));
+
+        // 3. 193 distinct-account ops: canonical cap admits exactly 192 (`MAX_SEAL_RESERVED_ACCOUNTS`),
+        //    while FULL_SEAL admits all 193 (`<= MAX_SEAL_OPS = 256`).
+        let mut acct_candidates = Vec::new();
+        for i in 0..193u16 {
+            let mut a = [0u8; 32];
+            a[0..2].copy_from_slice(&i.to_le_bytes());
+            a[31] = 0x77;
+            let addr = Address::from_bytes(a);
+            state.apply_in_memory(
+                WalRecord::UpsertAccount {
+                    address: addr,
+                    public_key: dummy_pk((i % 250 + 1) as u8),
+                    state: AccountState::new(
+                        Amount::from_credits(10).unwrap(),
+                        Amount::from_credits(10).unwrap(),
+                    ),
+                },
+                true,
+            );
+            let mut oid = [0u8; 32];
+            oid[0..2].copy_from_slice(&i.to_le_bytes());
+            oid[31] = 0x88;
+            let op_id = Hash32(oid);
+            ops_map.insert(
+                op_id,
+                (
+                    128,
+                    NodeRpcRequest::BurnWithReceipt {
+                        burn_id: op_id,
+                        burner: addr,
+                        burner_pubkey: dummy_pk((i % 250 + 1) as u8),
+                        asset_id: None,
+                        amount_bits_or_units: 10,
+                        memo: String::new(),
+                        fee: Amount::from_bits(100),
+                        salt: [0; 16],
+                        signature_bytes: vec![0; 65],
+                    },
+                ),
+            );
+            acct_candidates.push(op_id);
+        }
+        let (a_ops, a_res) = select_runnable_seal_ops(
+            &chain,
+            &state,
+            EpochId(1),
+            &acct_candidates,
+            SealOpReserveCaps::CANONICAL,
+            |id| ops_map.get(id).cloned(),
+            |req, _| {
+                if let NodeRpcRequest::BurnWithReceipt { burner, .. } = req {
+                    SealOpSpenderCheck::WouldRun(BTreeSet::from([*burner]))
+                } else {
+                    SealOpSpenderCheck::Answer
+                }
+            },
+            |_| false,
+            |_| false,
+        );
+        assert_eq!(a_ops.len(), MAX_SEAL_RESERVED_ACCOUNTS);
+        assert_eq!(a_res.account_nonce_pins.len(), MAX_SEAL_RESERVED_ACCOUNTS);
+        assert!(verify_canonical_seal_reserves(
+            &chain,
+            &state,
+            EpochId(1),
+            &a_ops,
+            &a_res,
+            |id| ops_map.get(id).cloned(),
+            |req, _| {
+                if let NodeRpcRequest::BurnWithReceipt { burner, .. } = req {
+                    SealOpSpenderCheck::WouldRun(BTreeSet::from([*burner]))
+                } else {
+                    SealOpSpenderCheck::Answer
+                }
+            },
+        ));
+        let (full_ops, _) = select_runnable_seal_ops(
+            &chain,
+            &state,
+            EpochId(1),
+            &acct_candidates,
+            SealOpReserveCaps::FULL_SEAL,
+            |id| ops_map.get(id).cloned(),
+            |req, _| {
+                if let NodeRpcRequest::BurnWithReceipt { burner, .. } = req {
+                    SealOpSpenderCheck::WouldRun(BTreeSet::from([*burner]))
+                } else {
+                    SealOpSpenderCheck::Answer
+                }
+            },
+            |_| false,
+            |_| false,
+        );
+        assert_eq!(full_ops.len(), 193);
+    }
+
+    #[test]
+    fn high06_and_c18_and_holder_consent_variants_are_wired_in_epoch_ordering() {
+        use xcr_wire_protocol::rpc_key_rotation::EscapeKeyReplacementWire;
+
+        let chain = NetworkProfile::LocalDevnet.chain_domain();
+        let alice = Address::from_bytes([0x11; 32]);
+        let mut state = LedgerState::new();
+        state.apply_in_memory(
+            WalRecord::UpsertAccount {
+                address: alice,
+                public_key: dummy_pk(0x11),
+                state: AccountState::new(
+                    Amount::from_credits(10).unwrap(),
+                    Amount::from_credits(10).unwrap(),
+                ),
+            },
+            true,
+        );
+
+        let replace_esc = NodeRpcRequest::ReplaceEscapeKey(EscapeKeyReplacementWire {
+            tx_id: id(0x21),
+            account: alice,
+            old_escape_root: id(0x22),
+            new_escape_root: id(0x23),
+            fee: Amount::from_bits(5_000),
+            escape_sig_slot: 0,
+            escape_sig: vec![0; 16_896],
+        });
+        assert!(is_contract_operation(&replace_esc));
+        assert!(is_safety_contract_op(&replace_esc));
+        assert_eq!(contract_op_fee_bits(&replace_esc), 5_000);
+        assert!(explicit_operation_spenders(&chain, &replace_esc, &state).contains(&alice));
+
+        let accept_swap = NodeRpcRequest::AcceptSwapOffer {
+            offer_id: id(0x31),
+            taker: alice,
+            taker_pubkey: dummy_pk(0x11),
+            fee: Amount::from_bits(2_000),
+            signature_bytes: vec![0; 65],
+        };
+        assert!(is_contract_operation(&accept_swap));
+        assert!(!is_safety_contract_op(&accept_swap));
+        assert_eq!(contract_op_fee_bits(&accept_swap), 2_000);
+        assert!(explicit_operation_spenders(&chain, &accept_swap, &state).contains(&alice));
+
+        let cancel_swap = NodeRpcRequest::CancelSwapOffer {
+            offer_id: id(0x31),
+            maker: alice,
+            maker_pubkey: dummy_pk(0x11),
+            fee: Amount::from_bits(1_500),
+            signature_bytes: vec![0; 65],
+        };
+        assert!(is_contract_operation(&cancel_swap));
+        assert!(is_safety_contract_op(&cancel_swap));
+        assert_eq!(contract_op_fee_bits(&cancel_swap), 1_500);
+        assert!(explicit_operation_spenders(&chain, &cancel_swap, &state).contains(&alice));
+
+        let holder_sig = NodeRpcRequest::SubmitHolderSignal {
+            signal_bytes: vec![1, 2, 3],
+        };
+        assert!(is_contract_operation(&holder_sig));
+        assert!(is_safety_contract_op(&holder_sig));
+        assert_eq!(contract_op_fee_bits(&holder_sig), MIN_BASE_FEE_BITS);
+
+        let holder_query = NodeRpcRequest::GetHolderTally {
+            proposal_id: id(0x44),
+        };
+        assert!(is_contract_request(&holder_query));
+        assert!(is_contract_query(&holder_query));
+        assert!(!is_contract_operation(&holder_query));
     }
 }

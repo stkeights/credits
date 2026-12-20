@@ -51,20 +51,30 @@ use super::NodeRpcRequest;
 use super::fields::CookieInner;
 use super::offline_wire::{MAX_OFFLINE_ALLOWANCE_QUERY, MAX_OFFLINE_PAYMENT_WIRE_BYTES};
 use super::wire::{
-    MAX_EMERGENCY_EXIT_PROOF_BYTES, MAX_ERA_REVIVAL_PROOF_BYTES, MAX_LIMITED_KEY_GRANT_BYTES,
-    MAX_LIMITED_KEY_QUERY, MAX_LOCALITY_TARGET_LOCATOR_BYTES, MAX_OMR_CLUE_KEY_BYTES,
-    MAX_POOL_WITNESS_POSITIONS, MAX_PQ_NOTE_WIRE_BYTES, MAX_PQ_NULLIFIER_QUERY,
-    MAX_PQ_POOL_TX_BYTES, MAX_STEALTH_ANNOUNCEMENTS_BY_SEQ, MAX_STEALTH_CLAIM_V3_BYTES,
+    BATCH_AUCTION_ORDER_WIRE_BYTES, MAX_AGENT_QUOTA_POLICY_WIRE_BYTES,
+    MAX_ARCHIVE_INCLUSION_PROOF_WIRE_BYTES, MAX_ARCHIVED_LEAF_WIRE_BYTES,
+    MAX_ATOMIC_BUNDLE_WIRE_BYTES, MAX_BATCH_AUCTION_ORDERS_PER_RPC, MAX_BTC_SPV_RAW_TX_BYTES,
+    MAX_BTC_SPV_WITNESS_WIRE_BYTES, MAX_CROSS_SHARD_PROOF_WIRE_BYTES,
+    MAX_CROSS_SHARD_RECEIPT_WIRE_BYTES, MAX_DTN_OFFLINE_VOUCHER_WIRE_BYTES,
+    MAX_EMERGENCY_EXIT_PROOF_BYTES, MAX_ERA_REVIVAL_PROOF_BYTES, MAX_EXECUTE_BUNDLE_OPS_BYTES,
+    MAX_EXTENSION_BATCH_SUBMISSION_WIRE_BYTES, MAX_EXTENSION_DA_SAMPLES_WIRE_BYTES,
+    MAX_EXTENSION_REGISTRY_ENTRY_WIRE_BYTES, MAX_HOLDER_SIGNAL_WIRE_BYTES,
+    MAX_LIMITED_KEY_GRANT_BYTES, MAX_LIMITED_KEY_QUERY, MAX_LOCALITY_TARGET_LOCATOR_BYTES,
+    MAX_MULTISIG_ESCAPE_POLICY_WIRE_BYTES, MAX_MULTISIG_ESCAPE_SHARES_WIRE_BYTES,
+    MAX_OMR_CLUE_KEY_BYTES, MAX_POOL_WITNESS_POSITIONS, MAX_PQ_NOTE_WIRE_BYTES,
+    MAX_PQ_NULLIFIER_QUERY, MAX_PQ_POOL_TX_BYTES, MAX_SCRIPT_VAULT_WITNESS_BYTES,
+    MAX_SPONSOR_VOUCHER_BYTES, MAX_STEALTH_ANNOUNCEMENTS_BY_SEQ, MAX_STEALTH_CLAIM_V3_BYTES,
     MAX_STEALTH_MEMO_V3_BYTES, MAX_STEALTH_OUTPUT_V3_BYTES,
 };
+use xcr_codec::wire::WireError;
 use xcr_codec::wire_table;
 use xcr_contracts::atomic_swap_offers::AtomicSwapOffer;
 use xcr_contracts::cheques::DigitalCheque;
 use xcr_contracts::metered_cheques::MeteredCheque;
 use xcr_contracts::restricted_keys::TradeKeyBand;
 use xcr_contracts::wire::{
-    Addr, Amt, Bytes, Epoch, ExactBytes, Flag, Hash, Kem, List8, NonEmptyBytes, Opt, Pubkey, Raw,
-    Sig, Str, U8, U16, U32, U64, U128,
+    Addr, Amt, Bytes, Epoch, ExactBytes, Flag, Hash, Kem, List8, List16, MultisigSig,
+    NonEmptyBytes, Opt, Pubkey, Raw, Sig, Str, U8, U16, U32, U64, U128,
 };
 
 use crate::p2p::BtcHeaders;
@@ -86,7 +96,7 @@ const SWAP_OFFER_BYTES: usize = AtomicSwapOffer::MAX_RAW_LEN;
 const TRADE_KEY_BAND_BYTES: usize = TradeKeyBand::ENCODED_LEN;
 
 wire_table! {
-    NodeRpcRequest, delegates(encode_request, decode_request, request_size_hint);
+    NodeRpcRequest, delegates(encode_request, decode_request, request_size_hint, try_encode: try_encode_request);
     1 => GetStatus,
     2 => RegisterAccount {
         address: Addr, public_key: Pubkey, grant_from_miner: Amt, daily_limit: Amt,
@@ -134,7 +144,7 @@ wire_table! {
         fee: Amt, salt: Raw, signature_bytes: Sig,
     },
     26 => SpendScriptVault {
-        vault_id: Hash, script_bytes: Bytes(1024), witness_bytes: Bytes(65_535),
+        vault_id: Hash, script_bytes: Bytes(1024), witness_bytes: Bytes(MAX_SCRIPT_VAULT_WITNESS_BYTES),
         payouts: List8(1..=16, (Addr, Amt)),
     },
     27 => ExecuteLimitedKey {
@@ -189,7 +199,7 @@ wire_table! {
     },
     43 => GetDeedsAndEndorsements { owner_or_subject: Opt(Addr), lane_id: U32 },
     44 => ExecuteBundle {
-        batch_id: Hash, sender: Addr, sender_pubkey: Pubkey, ops_bytes: NonEmptyBytes(2_048),
+        batch_id: Hash, sender: Addr, sender_pubkey: Pubkey, ops_bytes: NonEmptyBytes(MAX_EXECUTE_BUNDLE_OPS_BYTES),
         max_xcr_debit: Amt, fee: Amt, salt: Raw, signature_bytes: Sig,
     },
     45 => IssueOrTransferDeed {
@@ -304,7 +314,7 @@ wire_table! {
     132 => CloseOfflineAllowance { allowance_id: Hash },
     133 => GetOfflineAllowances { allowance_ids: List8(0..=MAX_OFFLINE_ALLOWANCE_QUERY, Hash) },
     134 => ListOfflineAllowances { owner: Addr },
-    // Guardian keys and Family Accounts (records in `rpc_family_guardian.rs`).
+    // Guardian keys and Family Accounts (records in `rpc_guardian.rs` and `rpc_family.rs`).
     120 => RegisterGuardianKey(registration: GuardianRegistration),
     121 => GetGuardianKey { owner: Addr },
     122 => AdjustLimitedKey(adjust: LimitedKeyAdjust),
@@ -467,12 +477,204 @@ wire_table! {
         fee: Amt,
         exit_proof_bytes: NonEmptyBytes(MAX_EMERGENCY_EXIT_PROOF_BYTES),
     },
+    217 => AcceptSwapOffer {
+        offer_id: Hash,
+        taker: Addr,
+        taker_pubkey: Pubkey,
+        fee: Amt,
+        signature_bytes: Sig,
+    },
+    218 => CancelSwapOffer {
+        offer_id: Hash,
+        maker: Addr,
+        maker_pubkey: Pubkey,
+        fee: Amt,
+        signature_bytes: Sig,
+    },
+    219 => SubmitHolderSignal {
+        signal_bytes: NonEmptyBytes(MAX_HOLDER_SIGNAL_WIRE_BYTES),
+    },
+    220 => GetHolderTally {
+        proposal_id: Hash,
+    },
+    // Stage-2 additive protocol RPCs (tags 102..=119).
+    102 => SubmitConsensusTx {
+        tx_bytes: NonEmptyBytes(crate::p2p::MAX_CONSENSUS_TX_BYTES),
+    },
+    103 => PoolLiquidityWithCurve {
+        is_remove: Flag,
+        tx_id: Hash,
+        provider: Addr,
+        provider_pubkey: Pubkey,
+        asset_id: Hash,
+        xcr_amount: Amt,
+        asset_units_or_lp_shares: U64,
+        curve_kind: U8,
+        stableswap_amp: U64,
+        fee: Amt,
+        salt: Raw,
+        signature_bytes: Sig,
+    },
+    104 => SwapStableSwap {
+        tx_id: Hash,
+        trader: Addr,
+        trader_pubkey: Pubkey,
+        pool_key: Hash,
+        is_buy_asset: Flag,
+        amount_in: U128,
+        min_out: U128,
+        fee: Amt,
+        salt: Raw,
+        signature_bytes: Sig,
+    },
+    105 => SubmitBatchAuctionCommit {
+        commit_id: Hash,
+        owner: Addr,
+        owner_pubkey: Pubkey,
+        asset_id: Hash,
+        commit_wave: U64,
+        ciphertext_hash: Hash,
+        bond_fee: Amt,
+        signature_bytes: Sig,
+    },
+    106 => RevealBatchAuctionOrder {
+        commit_id: Hash,
+        asset_id: Hash,
+        auction_id: Hash,
+        reveal_wave: U64,
+        order_bytes: ExactBytes(BATCH_AUCTION_ORDER_WIRE_BYTES),
+        salt: Raw,
+    },
+    107 => ClearBatchAuction {
+        asset_id: Hash,
+        auction_id: Hash,
+        orders: List16(
+            1..=MAX_BATCH_AUCTION_ORDERS_PER_RPC,
+            ExactBytes(BATCH_AUCTION_ORDER_WIRE_BYTES),
+        ),
+    },
+    108 => SubmitAtomicOpBundle {
+        bundle_bytes: NonEmptyBytes(MAX_ATOMIC_BUNDLE_WIRE_BYTES),
+        sender_pubkey: Pubkey,
+        signature_bytes: Sig,
+    },
+    109 => UpsertAgentQuotaPolicy {
+        tx_id: Hash,
+        owner: Addr,
+        owner_pubkey: Pubkey,
+        policy_bytes: NonEmptyBytes(MAX_AGENT_QUOTA_POLICY_WIRE_BYTES),
+        fee: Amt,
+        signature_bytes: Sig,
+    },
+    110 => ExecuteAgentQuotaSpend {
+        tx_id: Hash,
+        owner: Addr,
+        agent_pubkey: Pubkey,
+        recipient: Addr,
+        amount: Amt,
+        fee: Amt,
+        epoch: U64,
+        salt: Raw,
+        agent_signature_bytes: Sig,
+    },
+    111 => ClaimDtnOfflineVoucher {
+        voucher_bytes: NonEmptyBytes(MAX_DTN_OFFLINE_VOUCHER_WIRE_BYTES),
+        hop_count: U8,
+    },
+    112 => ClaimHtlcBtcSpv {
+        escrow_id: Hash,
+        preimage: Raw,
+        witness_bytes: NonEmptyBytes(MAX_BTC_SPV_WITNESS_WIRE_BYTES),
+        expected_prev_block_hash_le: Opt(Raw),
+        raw_btc_tx: Bytes(MAX_BTC_SPV_RAW_TX_BYTES),
+    },
+    113 => RegisterMultisigEscapePolicy {
+        account: Addr,
+        presented_pubkey: Pubkey,
+        policy_bytes: NonEmptyBytes(MAX_MULTISIG_ESCAPE_POLICY_WIRE_BYTES),
+        fee: Amt,
+        multisig_sig_bytes: MultisigSig,
+    },
+    114 => RotateMultisigWithEscape {
+        account: Addr,
+        previous_pubkey: Pubkey,
+        new_pubkey: Pubkey,
+        generation: U32,
+        effective_epoch: Epoch,
+        policy_bytes: NonEmptyBytes(MAX_MULTISIG_ESCAPE_POLICY_WIRE_BYTES),
+        escape_shares_bytes: NonEmptyBytes(MAX_MULTISIG_ESCAPE_SHARES_WIRE_BYTES),
+        new_key_pop_sig: MultisigSig,
+    },
+    115 => ClaimCrossShardReceipt {
+        dest_shard: U16,
+        receipt_bytes: NonEmptyBytes(MAX_CROSS_SHARD_RECEIPT_WIRE_BYTES),
+        proof_bytes: NonEmptyBytes(MAX_CROSS_SHARD_PROOF_WIRE_BYTES),
+        expected_source_outbound_root: Hash,
+    },
+    116 => RegisterExtensionRollup {
+        entry_bytes: NonEmptyBytes(MAX_EXTENSION_REGISTRY_ENTRY_WIRE_BYTES),
+        owner_pubkey: Pubkey,
+        fee: Amt,
+        signature_bytes: Sig,
+    },
+    117 => SubmitExtensionBatchWithDa {
+        submission_bytes: NonEmptyBytes(MAX_EXTENSION_BATCH_SUBMISSION_WIRE_BYTES),
+        da_commitment_bytes: Bytes(64),
+        matrix_k: Opt(U16),
+        da_samples_bytes: Bytes(MAX_EXTENSION_DA_SAMPLES_WIRE_BYTES),
+    },
+    118 => GetFeeMarket4D {
+        account: Opt(Addr),
+        object_id: Opt(Hash),
+    },
+    119 => ReviveArchivedAccount {
+        tx_id: Hash,
+        archive_root: Hash,
+        leaf_bytes: NonEmptyBytes(MAX_ARCHIVED_LEAF_WIRE_BYTES),
+        inclusion_proof_bytes: NonEmptyBytes(MAX_ARCHIVE_INCLUSION_PROOF_WIRE_BYTES),
+        key_bundle_bytes: Bytes(xcr_crypto::HYBRID_KEY_BUNDLE_BYTES),
+        auth_signature_bytes: Sig,
+        fee: Amt,
+    },
+    221 => SponsoredRegisterAccount {
+        address: Addr,
+        public_key: Pubkey,
+        grant_from_miner: Amt,
+        daily_limit: Amt,
+        signature: Sig,
+        sponsor_voucher_bytes: NonEmptyBytes(MAX_SPONSOR_VOUCHER_BYTES),
+    },
+    222 => SponsoredRegisterOrTransferHandle {
+        is_transfer: Flag,
+        tx_id: Hash,
+        normalized_name: Str(24),
+        actor: Addr,
+        actor_pubkey: Pubkey,
+        target_owner: Addr,
+        stealth_uri: Str(xcr_crypto::STEALTH_URI_MAX_LEN),
+        fee: Amt,
+        salt: Raw,
+        signature_bytes: Sig,
+        sponsor_voucher_bytes: NonEmptyBytes(MAX_SPONSOR_VOUCHER_BYTES),
+    },
 }
 
 impl NodeRpcRequest {
     /// Encoded length: exact for table messages, an estimate for the hand-written ones.
     pub fn encoded_size_hint(&self) -> usize {
         size_hint(self)
+    }
+
+    /// Fallible wire encoder appending to `out`, returning [`WireError`] instead of panicking
+    /// when any field violates its wire bounds. Leaves `out` unchanged on error.
+    pub fn try_encode_into(&self, out: &mut Vec<u8>) -> Result<(), WireError> {
+        try_encode_into(self, out)
+    }
+
+    /// Fallible wire encoder returning [`WireError`] instead of panicking when any field
+    /// violates its wire bounds.
+    pub fn try_encode(&self) -> Result<Vec<u8>, WireError> {
+        try_encode(self)
     }
 
     pub fn encode(&self) -> Vec<u8> {

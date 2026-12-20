@@ -332,6 +332,45 @@ const KINDS: &[(&str, Build, &[&str])] = &[
     ("UpsertLiquidityPoolV2", liquidity_pool_v2, &["pool"]),
     ("SetStateBondLock", set_state_bond_lock, &[]),
     ("SetCompactedLegacies", set_compacted_legacies, &[]),
+    ("SetEpochDifficulty", set_epoch_difficulty, &[]),
+    ("SetLaneFeeMarket", set_lane_fee_market, &[]),
+    ("RestoreFinalizedTxOrder", restore_finalized_tx_order, &[]),
+    (
+        "RecordPqPoolEraNullifiers",
+        record_pq_pool_era_nullifiers,
+        &[],
+    ),
+    ("SetDustSweptDripped", set_dust_swept_dripped, &[]),
+    ("SetPqPoolSunset", set_pq_pool_sunset, &[]),
+    (
+        "SetPqPoolBackupFrontier384",
+        set_pq_pool_backup_frontier_384,
+        &[],
+    ),
+    ("SetRevivedAccountNonces", set_revived_account_nonces, &[]),
+    ("ArchiveRootOnly", archive_root_only, &[]),
+    ("ReviveRootOnly", revive_root_only, &[]),
+    (
+        "SetStateBondLockWithOwner",
+        set_state_bond_lock_with_owner,
+        &[],
+    ),
+    (
+        "UpsertAgentQuotaPolicy",
+        upsert_agent_quota_policy,
+        &["tx_id", "expiry_epoch"],
+    ),
+    (
+        "RecordAgentQuotaSpend",
+        record_agent_quota_spend,
+        &["tx_id"],
+    ),
+    (
+        "SetHolderProposalSnapshot",
+        set_holder_proposal_snapshot,
+        &[],
+    ),
+    ("SetCrossShardLocked", set_cross_shard_locked, &[]),
 ];
 
 /// Every sample: each kind at each size, each optional part alone, and the extra cases.

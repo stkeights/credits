@@ -99,19 +99,105 @@ impl Drop for ZeroizingByteVec {
     }
 }
 
+/// A 64-byte stretched operator root wiped on drop even on early error returns.
+struct ZeroizingRoot([u8; 64]);
+
+impl Drop for ZeroizingRoot {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.0);
+    }
+}
+
 fn is_combining_or_hidden(c: char) -> bool {
     matches!(
         c as u32,
         0x00AD
             | 0x0300..=0x036F
+            | 0x0483..=0x0489
+            | 0x0591..=0x05BD
+            | 0x05BF
+            | 0x05C1..=0x05C2
+            | 0x05C4..=0x05C5
+            | 0x05C7
+            | 0x0610..=0x061A
+            | 0x061C
+            | 0x064B..=0x065F
+            | 0x0670
+            | 0x06D6..=0x06DC
+            | 0x06DF..=0x06E4
+            | 0x06E7..=0x06E8
+            | 0x06EA..=0x06ED
+            | 0x0711
+            | 0x0730..=0x074A
+            | 0x07A6..=0x07B0
+            | 0x07EB..=0x07F3
+            | 0x07FD
+            | 0x0900..=0x0903
+            | 0x093A..=0x094F
+            | 0x0951..=0x0957
+            | 0x0962..=0x0963
+            | 0x0981..=0x0983
+            | 0x09BC
+            | 0x09BE..=0x09CD
+            | 0x09D7
+            | 0x09E2..=0x09E3
+            | 0x0A01..=0x0A03
+            | 0x0A3C
+            | 0x0A3E..=0x0A4D
+            | 0x0A51
+            | 0x0A70..=0x0A71
+            | 0x0A75
+            | 0x0A81..=0x0A83
+            | 0x0ABC
+            | 0x0ABE..=0x0ACD
+            | 0x0AE2..=0x0AE3
+            | 0x0B01..=0x0B03
+            | 0x0B3C
+            | 0x0B3E..=0x0B4D
+            | 0x0B55..=0x0B57
+            | 0x0B62..=0x0B63
+            | 0x0B82
+            | 0x0BBE..=0x0BCD
+            | 0x0BD7
+            | 0x0C00..=0x0C04
+            | 0x0C3C
+            | 0x0C3E..=0x0C56
+            | 0x0C62..=0x0C63
+            | 0x0C81..=0x0C83
+            | 0x0CBC
+            | 0x0CBE..=0x0CD6
+            | 0x0CE2..=0x0CE3
+            | 0x0D00..=0x0D03
+            | 0x0D3B..=0x0D4D
+            | 0x0D57
+            | 0x0D62..=0x0D63
+            | 0x0E31
+            | 0x0E34..=0x0E3A
+            | 0x0E47..=0x0E4E
+            | 0x0EB1
+            | 0x0EB4..=0x0EBC
+            | 0x0EC8..=0x0ECE
+            | 0x0F18..=0x0F19
+            | 0x0F35
+            | 0x0F37
+            | 0x0F39
+            | 0x0F3E..=0x0F3F
+            | 0x0F71..=0x0F84
+            | 0x0F86..=0x0F87
+            | 0x0F8D..=0x0FBC
+            | 0x1100..=0x11FF
             | 0x1AB0..=0x1AFF
             | 0x1DC0..=0x1DFF
             | 0x200B..=0x200F
             | 0x202A..=0x202E
             | 0x2060..=0x206F
             | 0x20D0..=0x20FF
+            | 0x302A..=0x302F
+            | 0x3099..=0x309A
+            | 0xFE00..=0xFE0F
             | 0xFE20..=0xFE2F
             | 0xFEFF
+            | 0xE0000..=0xE01EF
     )
 }
 
@@ -251,21 +337,20 @@ pub fn derive_operator_keys_with(
     raw: &str,
     cost: Argon2Params,
 ) -> Result<OperatorKeys, &'static str> {
-    let mut root = stretch_phrase(raw, cost)?;
-    let mut ssh_seed = domain_hash(OPERATOR_SSH_SEED_DOMAIN, &[&root]).0;
+    let root = stretch_phrase(raw, cost)?;
+    let mut ssh_seed = domain_hash(OPERATOR_SSH_SEED_DOMAIN, &[&root.0]).0;
     let ssh_public = ed25519_public_key_from_seed(&ssh_seed);
     zeroize_bytes(&mut ssh_seed);
     let keys = OperatorKeys {
         ssh_line: ssh_ed25519_public_line(&ssh_public),
         ssh_fingerprint: ssh_ed25519_fingerprint(&ssh_public),
         ssh_public,
-        release: derive_marked(&root, OPERATOR_RELEASE_DOMAIN),
-        classical: derive_marked(&root, OPERATOR_CLASSICAL_DOMAIN),
-        node: derive_marked(&root, OPERATOR_NODE_DOMAIN),
-        node_wallet: derive_marked(&root, OPERATOR_MINER_DOMAIN),
-        account: derive_marked(&root, OPERATOR_WALLET_DOMAIN),
+        release: derive_marked(&root.0, OPERATOR_RELEASE_DOMAIN)?,
+        classical: derive_marked(&root.0, OPERATOR_CLASSICAL_DOMAIN)?,
+        node: derive_marked(&root.0, OPERATOR_NODE_DOMAIN)?,
+        node_wallet: derive_marked(&root.0, OPERATOR_MINER_DOMAIN)?,
+        account: derive_marked(&root.0, OPERATOR_WALLET_DOMAIN)?,
     };
-    zeroize_bytes(&mut root);
     Ok(keys)
 }
 
@@ -276,10 +361,8 @@ pub fn derive_classical(phrase: &str) -> Result<ZeroizingSeed, &'static str> {
 
 /// Derives the pinned classical launch/authentication key for `raw` at `cost`.
 pub fn derive_classical_with(raw: &str, cost: Argon2Params) -> Result<ZeroizingSeed, &'static str> {
-    let mut root = stretch_phrase(raw, cost)?;
-    let seed = derive_marked(&root, OPERATOR_CLASSICAL_DOMAIN);
-    zeroize_bytes(&mut root);
-    Ok(seed)
+    let root = stretch_phrase(raw, cost)?;
+    derive_marked(&root.0, OPERATOR_CLASSICAL_DOMAIN)
 }
 
 /// Derives the enrollment key seed for `phrase` at [`PHRASE_KDF`].
@@ -289,10 +372,8 @@ pub fn derive_enroll(phrase: &str) -> Result<ZeroizingSeed, &'static str> {
 
 /// Derives the enrollment key seed for `raw` at `cost`.
 pub fn derive_enroll_with(raw: &str, cost: Argon2Params) -> Result<ZeroizingSeed, &'static str> {
-    let mut root = stretch_phrase(raw, cost)?;
-    let seed = derive_marked(&root, OPERATOR_ENROLL_DOMAIN);
-    zeroize_bytes(&mut root);
-    Ok(seed)
+    let root = stretch_phrase(raw, cost)?;
+    derive_marked(&root.0, OPERATOR_ENROLL_DOMAIN)
 }
 
 /// Derives a keyholder's authentication seed bound to `public_key` at [`PHRASE_KDF`].
@@ -309,36 +390,45 @@ pub fn derive_authentication_with(
     public_key: &[u8],
     cost: Argon2Params,
 ) -> Result<ZeroizingSeed, &'static str> {
-    let mut root = stretch_phrase(raw, cost)?;
-    let seed = derive_marked_with(&root, OPERATOR_AUTHENTICATION_DOMAIN, public_key);
-    zeroize_bytes(&mut root);
-    Ok(seed)
+    let root = stretch_phrase(raw, cost)?;
+    derive_marked_with(&root.0, OPERATOR_AUTHENTICATION_DOMAIN, public_key)
 }
 
-fn stretch_phrase(raw: &str, cost: Argon2Params) -> Result<[u8; 64], &'static str> {
+fn stretch_phrase(raw: &str, cost: Argon2Params) -> Result<ZeroizingRoot, &'static str> {
     let phrase = accepted_phrase(raw)?;
     let mut password = phrase_digest(phrase.as_str());
-    let root = argon2id::<64>(cost, &password, OPERATOR_ROOT_SALT).map_err(|_| {
+    let mut raw_root = argon2id::<64>(cost, &password, OPERATOR_ROOT_SALT).map_err(|_| {
         zeroize_bytes(&mut password);
         "invalid Argon2id parameters for phrase KDF"
     })?;
     zeroize_bytes(&mut password);
+    let root = ZeroizingRoot(raw_root);
+    zeroize_bytes(&mut raw_root);
     Ok(root)
 }
 
-fn derive_marked(root: &[u8], domain: &str) -> ZeroizingSeed {
-    let base = domain_hash(domain, &[root]).0;
-    search_mark(base)
+fn derive_marked(root: &[u8], domain: &str) -> Result<ZeroizingSeed, &'static str> {
+    let mut base = domain_hash(domain, &[root]).0;
+    let out = try_search_mark(base).ok_or("no version mark in 2^20 candidates");
+    zeroize_bytes(&mut base);
+    out
 }
 
-fn derive_marked_with(root: &[u8], domain: &str, extra: &[u8]) -> ZeroizingSeed {
-    let base = domain_hash(domain, &[root, extra]).0;
-    search_mark(base)
+fn derive_marked_with(
+    root: &[u8],
+    domain: &str,
+    extra: &[u8],
+) -> Result<ZeroizingSeed, &'static str> {
+    let mut base = domain_hash(domain, &[root, extra]).0;
+    let out = try_search_mark(base).ok_or("no version mark in 2^20 candidates");
+    zeroize_bytes(&mut base);
+    out
 }
 
-/// Searches `counter = 0..2^20` under [`OPERATOR_CANDIDATE_DOMAIN`] until the candidate seed
-/// carries the current Credits seed version mark ([`is_current_seed`]).
-pub fn search_mark(mut base: [u8; 32]) -> ZeroizingSeed {
+/// Fallible version of [`search_mark`]: searches `counter = 0..2^20` under
+/// [`OPERATOR_CANDIDATE_DOMAIN`] until a candidate carries the current seed version mark
+/// ([`is_current_seed`]), returning `None` without panicking if none is found.
+pub fn try_search_mark(mut base: [u8; 32]) -> Option<ZeroizingSeed> {
     for counter in 0u64..(1 << 20) {
         let mut candidate =
             domain_hash(OPERATOR_CANDIDATE_DOMAIN, &[&base, &counter.to_le_bytes()]).0;
@@ -346,12 +436,18 @@ pub fn search_mark(mut base: [u8; 32]) -> ZeroizingSeed {
             let seed = ZeroizingSeed::new(candidate);
             zeroize_bytes(&mut candidate);
             zeroize_bytes(&mut base);
-            return seed;
+            return Some(seed);
         }
         zeroize_bytes(&mut candidate);
     }
     zeroize_bytes(&mut base);
-    panic!("no version mark in 2^20 candidates");
+    None
+}
+
+/// Searches `counter = 0..2^20` under [`OPERATOR_CANDIDATE_DOMAIN`] until the candidate seed
+/// carries the current Credits seed version mark ([`is_current_seed`]).
+pub fn search_mark(base: [u8; 32]) -> ZeroizingSeed {
+    try_search_mark(base).expect("no version mark in 2^20 candidates")
 }
 
 /// Encodes a 32-byte seed with an 8-byte magic header into a 40-byte record.
@@ -411,9 +507,11 @@ pub fn ed25519_public_key_from_seed(seed: &[u8; 32]) -> [u8; 32] {
     let mut wide = [0u8; 64];
     wide[..32].copy_from_slice(&scalar_bytes);
     zeroize_bytes(&mut scalar_bytes);
-    let scalar = Scalar::from_bytes_mod_order_wide(&wide);
+    let mut scalar = Scalar::from_bytes_mod_order_wide(&wide);
     zeroize_bytes(&mut wide);
-    EdwardsPoint::mul_basepoint_ct(&scalar).to_bytes()
+    let pk = EdwardsPoint::mul_basepoint_ct(&scalar).to_bytes();
+    zeroize_bytes(&mut scalar.0);
+    pk
 }
 
 /// OpenSSH RFC 8709 / RFC 4253 wire blob for an Ed25519 public key.
@@ -519,6 +617,17 @@ mod tests {
         assert!(accepted_phrase("same same same same").is_err());
         assert!(accepted_phrase("correct horse battery\u{202e} staple").is_err());
         assert!(accepted_phrase("cafe\u{0301} horse battery staple").is_err());
+        // Non-Latin combining / decomposed marks and variation selectors rejected (`ID-11`):
+        assert!(accepted_phrase("correct horse \u{304b}\u{3099} battery staple").is_err());
+        assert!(accepted_phrase("correct horse \u{1100}\u{1161} battery staple").is_err());
+        assert!(accepted_phrase("correct horse \u{05d0}\u{05b8} battery staple").is_err());
+        assert!(accepted_phrase("correct horse \u{0627}\u{064e} battery staple").is_err());
+        assert!(accepted_phrase("correct horse \u{0915}\u{093e} battery staple").is_err());
+        assert!(accepted_phrase("correct horse battery\u{fe0f} staple").is_err());
+        // Non-panicking `try_search_mark` finds valid marked seeds cleanly:
+        assert!(is_current_seed(
+            try_search_mark([0x77; 32]).unwrap().as_bytes()
+        ));
     }
 
     #[test]

@@ -122,24 +122,34 @@ pub fn flatten_certified_ops(
 }
 
 /// Validates that `proposed_ops` respects `certified_ops`:
+/// 0. `proposed_ops.len() <= MAX_SEAL_OPS` and all proposed op IDs are unique.
 /// 1. No uncertified op appears before any certified op (prefix property).
 /// 2. All certified ops present in `proposed_ops` appear in their exact certified relative order
 ///    (anti-reordering property).
-/// 3. No op in `runnable_certified_ops` is omitted unless `proposed_ops.len() >= MAX_SEAL_OPS`
-///    (anti-omission property).
+/// 3. Every op in the first `min(runnable_certified_ops.len(), MAX_SEAL_OPS)` runnable certified
+///    ops (in canonical `certified_ops` order) MUST appear in `proposed_ops`, regardless of whether
+///    uncertified ops pad `proposed_ops` up to `MAX_SEAL_OPS` (`[C-06]` anti-censorship property).
 pub fn verify_certified_op_order(
     proposed_ops: &[Hash32],
     certified_ops: &[Hash32],
     runnable_certified_ops: &BTreeSet<Hash32>,
 ) -> bool {
+    if proposed_ops.len() > MAX_SEAL_OPS {
+        return false;
+    }
+    let mut seen_proposed = BTreeSet::new();
+    for &op_id in proposed_ops {
+        if !seen_proposed.insert(op_id) {
+            return false;
+        }
+    }
     if certified_ops.is_empty() {
         return true;
     }
-    let cert_pos: BTreeMap<Hash32, usize> = certified_ops
-        .iter()
-        .enumerate()
-        .map(|(idx, &id)| (id, idx))
-        .collect();
+    let mut cert_pos: BTreeMap<Hash32, usize> = BTreeMap::new();
+    for (idx, &id) in certified_ops.iter().enumerate() {
+        cert_pos.entry(id).or_insert(idx);
+    }
 
     let mut seen_uncertified = false;
     let mut last_cert_idx: Option<usize> = None;
@@ -163,7 +173,24 @@ pub fn verify_certified_op_order(
         }
     }
 
-    if proposed_ops.len() < MAX_SEAL_OPS {
+    // [C-06]: Enforce anti-omission unconditionally over the earliest `MAX_SEAL_OPS` runnable
+    // certified ops in canonical `certified_ops` order. Padding `proposed_ops` with uncertified
+    // ops up to `MAX_SEAL_OPS` — or skipping earlier runnable certified ops to cherry-pick later
+    // ones — can NEVER censor a runnable certified operation.
+    let mut required_seen = BTreeSet::new();
+    let mut required_count = 0usize;
+    for &op_id in certified_ops {
+        if required_count >= MAX_SEAL_OPS {
+            break;
+        }
+        if runnable_certified_ops.contains(&op_id) && required_seen.insert(op_id) {
+            if !present_certified.contains(&op_id) {
+                return false;
+            }
+            required_count += 1;
+        }
+    }
+    if present_certified.len() < MAX_SEAL_OPS {
         for op_id in runnable_certified_ops {
             if !present_certified.contains(op_id) {
                 return false;
@@ -434,6 +461,65 @@ mod tests {
             &cert_ops,
             &runnable
         ));
+        // [C-06]: Cherry-picking certified ops `[1..=MAX_SEAL_OPS]` while starving `cert_ops[0]`
+        // MUST be rejected.
+        assert!(!verify_certified_op_order(
+            &cert_ops[1..=MAX_SEAL_OPS],
+            &cert_ops,
+            &runnable
+        ));
+    }
+
+    #[test]
+    fn c06_padding_with_256_uncertified_ops_cannot_censor_a_certified_op() {
+        let victim_cert_op = Hash32([0xfe; 32]);
+        let cert_ops = vec![victim_cert_op];
+        let runnable: BTreeSet<Hash32> = [victim_cert_op].into_iter().collect();
+
+        let make_uncert = |i: usize| -> Hash32 {
+            let mut b = [0x10u8; 32];
+            b[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            Hash32(b)
+        };
+
+        // 1. Padding `proposed_ops` with 256 uncertified ops while omitting 1 certified op -> REJECTED.
+        let padded_256: Vec<Hash32> = (0..MAX_SEAL_OPS).map(make_uncert).collect();
+        assert_eq!(padded_256.len(), MAX_SEAL_OPS);
+        assert!(!verify_certified_op_order(
+            &padded_256,
+            &cert_ops,
+            &runnable
+        ));
+
+        // 2. Partial inclusion + padding to 256 while omitting a second certified op -> REJECTED.
+        let cert_op_2 = Hash32([0xfd; 32]);
+        let two_cert = vec![victim_cert_op, cert_op_2];
+        let two_runnable: BTreeSet<Hash32> = [victim_cert_op, cert_op_2].into_iter().collect();
+        let mut partial_padded = vec![victim_cert_op];
+        partial_padded.extend((0..MAX_SEAL_OPS - 1).map(make_uncert));
+        assert_eq!(partial_padded.len(), MAX_SEAL_OPS);
+        assert!(!verify_certified_op_order(
+            &partial_padded,
+            &two_cert,
+            &two_runnable
+        ));
+
+        // 3. Duplicate uncertified op or exceeding `MAX_SEAL_OPS` -> REJECTED.
+        let dup_uncert = vec![victim_cert_op, make_uncert(0), make_uncert(0)];
+        assert!(!verify_certified_op_order(
+            &dup_uncert,
+            &cert_ops,
+            &runnable
+        ));
+        let mut over_cap = vec![victim_cert_op];
+        over_cap.extend((0..MAX_SEAL_OPS).map(make_uncert));
+        assert!(!verify_certified_op_order(&over_cap, &cert_ops, &runnable));
+
+        // 4. Legitimate path: include all runnable certified ops first, then pad tail up to 256 -> ACCEPTED.
+        let mut legitimate = vec![victim_cert_op];
+        legitimate.extend((0..MAX_SEAL_OPS - 1).map(make_uncert));
+        assert_eq!(legitimate.len(), MAX_SEAL_OPS);
+        assert!(verify_certified_op_order(&legitimate, &cert_ops, &runnable));
     }
 
     #[test]

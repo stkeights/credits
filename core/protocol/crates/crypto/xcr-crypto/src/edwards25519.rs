@@ -437,13 +437,23 @@ impl Scalar {
             for i in 1..n {
                 prefix[i] = prefix[i - 1] * scalars[i];
             }
-            let mut inv_acc = prefix[n - 1].invert()?;
+            let Some(mut inv_acc) = prefix[n - 1].invert() else {
+                for slot in &mut prefix[..n] {
+                    crate::zeroize_bytes(&mut slot.0);
+                }
+                return None;
+            };
             for i in (1..n).rev() {
-                let orig = scalars[i];
+                let mut orig = scalars[i];
                 scalars[i] = inv_acc * prefix[i - 1];
                 inv_acc = inv_acc * orig;
+                crate::zeroize_bytes(&mut orig.0);
             }
             scalars[0] = inv_acc;
+            crate::zeroize_bytes(&mut inv_acc.0);
+            for slot in &mut prefix[..n] {
+                crate::zeroize_bytes(&mut slot.0);
+            }
             return Some(());
         }
 
@@ -452,13 +462,23 @@ impl Scalar {
         for i in 1..n {
             prefix[i] = prefix[i - 1] * scalars[i];
         }
-        let mut inv_acc = prefix[n - 1].invert()?;
+        let Some(mut inv_acc) = prefix[n - 1].invert() else {
+            for slot in &mut prefix {
+                crate::zeroize_bytes(&mut slot.0);
+            }
+            return None;
+        };
         for i in (1..n).rev() {
-            let orig = scalars[i];
+            let mut orig = scalars[i];
             scalars[i] = inv_acc * prefix[i - 1];
             inv_acc = inv_acc * orig;
+            crate::zeroize_bytes(&mut orig.0);
         }
         scalars[0] = inv_acc;
+        crate::zeroize_bytes(&mut inv_acc.0);
+        for slot in &mut prefix {
+            crate::zeroize_bytes(&mut slot.0);
+        }
         Some(())
     }
 }
@@ -746,12 +766,13 @@ impl PositionalNielsTable {
     }
 
     fn mul_ct(&self, scalar: &Scalar) -> EdwardsPoint {
-        let (digits, carry) = recode_radix16_signed(&scalar.0);
+        let (mut digits, carry) = recode_radix16_signed(&scalar.0);
         let mut acc = EdwardsPoint::identity();
         for (k, &d) in digits.iter().enumerate() {
             let chosen = select_niels_ct(&self.windows[k], d);
             acc = acc.add_niels(&chosen);
         }
+        crate::zeroize_slice(&mut digits);
         let mut carry_pt = AffineNielsPoint::identity();
         let mut cand = self.carry_256;
         sel25519(&mut carry_pt.y_plus_x, &mut cand.y_plus_x, carry);
@@ -778,6 +799,7 @@ impl PositionalNielsTable {
             let chosen = select_niels_ct(&self.windows[k], d);
             acc = acc.add_niels(&chosen);
         }
+        crate::zeroize_slice(&mut digits);
         let c_u64 = carry as u64;
         let mut carry_pt = AffineNielsPoint::identity();
         let mut cand = self.windows[16][0];

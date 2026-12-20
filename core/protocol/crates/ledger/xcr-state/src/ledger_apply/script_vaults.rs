@@ -55,13 +55,14 @@ impl LedgerState {
         let new_h = (update_acc && now_unspent).then(|| script_vault_leaf_hash(&vault));
         let old = self.script_vaults.insert(vid, vault);
         let was_unspent = old.as_ref().is_some_and(|o| !o.spent);
-        let old_locked = if was_unspent {
-            old.as_ref().unwrap().amount.bits()
-        } else {
-            0
-        };
-        self.locked_contracts_total_bits =
-            self.locked_contracts_total_bits - old_locked + new_locked;
+        let old_locked = old
+            .as_ref()
+            .filter(|o| !o.spent)
+            .map_or(0, |o| o.amount.bits());
+        self.locked_contracts_total_bits = self
+            .locked_contracts_total_bits
+            .saturating_sub(old_locked)
+            .saturating_add(new_locked);
         if was_unspent && !now_unspent {
             self.open_script_vaults_count = self.open_script_vaults_count.saturating_sub(1);
         } else if !was_unspent && now_unspent {

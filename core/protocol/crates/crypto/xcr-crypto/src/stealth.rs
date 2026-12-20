@@ -51,11 +51,10 @@ use crate::wots::{
     wots_shake256_one_time_sign, wots_shake256_one_time_verify,
 };
 use crate::wots_merkle::WOTS_CHAINS;
-use crate::x25519::{
-    is_canonical_high_order_x25519_point, is_low_order_point, x25519, x25519_basepoint,
-};
+use crate::x25519::{is_canonical_high_order_x25519_point, x25519, x25519_basepoint};
 use crate::zeroize::zeroize_bytes;
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -132,7 +131,7 @@ impl StealthMetaAddress {
         let scan_kem_ek = bytes[32..ek_end].to_vec();
         let spend_schnorr_pk: [u8; 32] = bytes[ek_end..schnorr_end].try_into().ok()?;
         let spend_pub: [u8; 32] = bytes[schnorr_end..].try_into().ok()?;
-        if is_low_order_point(&scan_pub)
+        if !is_canonical_high_order_x25519_point(&scan_pub)
             || !ML_KEM_768.check_encapsulation_key(&scan_kem_ek)
             || !EdwardsPoint::from_bytes(&spend_schnorr_pk).is_some_and(|p| p.is_prime_order())
         {
@@ -223,19 +222,18 @@ pub struct StealthOutput {
 }
 
 impl StealthOutput {
-    /// Canonical V3 encoding:
+    /// Fallible, non-panicking canonical V3 encoding (`ID-07`):
     /// `version (1) || ephemeral_pub (32) || kem_ciphertext (1,088) || view_tag (1) ||
     ///  janus_tag (16) || out_ct_len (2 LE) || out_ciphertext || one_time_address (32)`.
-    pub fn to_bytes(&self) -> Vec<u8> {
-        assert_eq!(
-            self.kem_ciphertext.len(),
-            STEALTH_KEM_CT_BYTES,
-            "StealthOutput kem_ciphertext must be {STEALTH_KEM_CT_BYTES} bytes"
-        );
-        assert!(
-            self.out_ciphertext.len() <= MAX_STEALTH_OUT_CIPHERTEXT_BYTES,
-            "StealthOutput out_ciphertext exceeds {MAX_STEALTH_OUT_CIPHERTEXT_BYTES} bytes"
-        );
+    ///
+    /// Returns `None` if `kem_ciphertext` is not `STEALTH_KEM_CT_BYTES` bytes or `out_ciphertext`
+    /// exceeds `MAX_STEALTH_OUT_CIPHERTEXT_BYTES`.
+    pub fn try_to_bytes(&self) -> Option<Vec<u8>> {
+        if self.kem_ciphertext.len() != STEALTH_KEM_CT_BYTES
+            || self.out_ciphertext.len() > MAX_STEALTH_OUT_CIPHERTEXT_BYTES
+        {
+            return None;
+        }
         let mut out = Vec::with_capacity(STEALTH_OUTPUT_MIN_BYTES + self.out_ciphertext.len());
         out.push(STEALTH_OUTPUT_VERSION);
         out.extend_from_slice(&self.ephemeral_pub);
@@ -245,18 +243,24 @@ impl StealthOutput {
         out.extend_from_slice(&(self.out_ciphertext.len() as u16).to_le_bytes());
         out.extend_from_slice(&self.out_ciphertext);
         out.extend_from_slice(self.one_time_address.as_bytes());
-        out
+        Some(out)
+    }
+
+    /// Canonical V3 encoding (returns empty `Vec` instead of panicking on malformed field lengths;
+    /// prefer [`Self::try_to_bytes`] on untrusted/mutable structs).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        self.try_to_bytes().unwrap_or_default()
     }
 
     /// Parses a canonical V3 [`StealthOutput`] produced by [`Self::to_bytes`], rejecting wrong
-    /// versions, truncated/trailing bytes, oversized `out_ciphertext`, and low-order
-    /// `ephemeral_pub`.
+    /// versions, truncated/trailing bytes, oversized `out_ciphertext`, and non-canonical or
+    /// low-order `ephemeral_pub` (`ID-07` / `M-01`).
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         if bytes.len() < STEALTH_OUTPUT_MIN_BYTES || bytes[0] != STEALTH_OUTPUT_VERSION {
             return None;
         }
         let ephemeral_pub: [u8; 32] = bytes[1..33].try_into().ok()?;
-        if is_low_order_point(&ephemeral_pub) {
+        if !is_canonical_high_order_x25519_point(&ephemeral_pub) {
             return None;
         }
         let ct_end = 33 + STEALTH_KEM_CT_BYTES;
@@ -339,21 +343,39 @@ pub enum StealthClaim {
         pq_wots_root: [u8; 32],
         pq_wots_chains: Box<[[u8; 32]; WOTS_CHAINS]>,
     },
-    /// Explicit hybrid (`HybridMlDsa65` or `HybridMlDsa87`) spend-key proof.
+    /// Explicit hybrid (`HybridMlDsa65` or `HybridMlDsa87`) spend-key proof **plus** mandatory
+    /// one-time PQ WOTS+ authorization bound to `one_time_address` (`C-11` / `ID-01`).
+    ///
+    /// Requiring both the hybrid spend signature AND a valid WOTS+ signature under `pq_wots_root`
+    /// prevents a Curve25519 CRQC attacker (who solves `dlog(ot_schnorr_pk)`) from substituting
+    /// their own `HybridKeyBundle` and stealing V3 outputs.
     ///
     /// **Privacy warning:** publishing `spend_pub` links every claim made under this mode to the
-    /// same recipient.
+    /// same recipient. For Year-80 post-lattice safety against a CRQC sender/viewer, use
+    /// [`StealthOutputV4`] + [`Self::PostLatticeSpendBound`].
     PqHybridWithSpendKey {
         spend_pub: [u8; 32],
         tweak_scalar: [u8; 32],
+        pq_wots_pub_seed: [u8; 32],
         pq_wots_root: [u8; 32],
+        pq_wots_chains: Box<[[u8; 32]; WOTS_CHAINS]>,
         hybrid_signature: Vec<u8>,
     },
     /// **Year-80 / Year-150 hardened post-lattice spend claim (`[E-04]`, `[E-06]`):**
     /// proves knowledge of the recipient's long-term private `SLH-DSA-256s` spend key AND
     /// spend-secret-mixed SHAKE256 WOTS+ key (`H(domain || kem_ss || receiver_spend_secret ||
-    /// announcement_digest)`). Knowing the KEM shared secret (even combined with breaking
-    /// Curve25519 ECDLP) CANNOT spend the output.
+    /// announcement_digest)`), with all `pq_wots_*` parameters (`pq_wots_pub_seed`,
+    /// `pq_wots_root`) cryptographically bound into the `SLH-DSA-256s` spend authorization.
+    /// Knowing the KEM shared secret (even combined with breaking Curve25519 ECDLP) CANNOT spend
+    /// the output.
+    ///
+    /// **Privacy note (A1-M5):** Before claim, two outputs sent to the same [`StealthMetaAddressV4`]
+    /// carry distinct, unlinkable on-chain `one_time_address` and blinded `spend_auth_commit`
+    /// values. On claim, verifying a non-homomorphic `SLH-DSA-256s` signature without a STARK
+    /// reveals that output's `pq_spend_root`; for full claim-time post-lattice unlinkability
+    /// across unrelated payments, derive a per-invoice meta-address with
+    /// [`StealthKeypairV4::diversified_meta_address`] (each diversifier produces an independent,
+    /// unlinkable `SLH-DSA-256s` `pq_spend_root`) or receive via the shielded STARK pool.
     PostLatticeSpendBound {
         announcement_digest: [u8; 32],
         spend_root_blind: [u8; 32],
@@ -400,14 +422,22 @@ impl StealthClaim {
             Self::PqHybridWithSpendKey {
                 spend_pub,
                 tweak_scalar,
+                pq_wots_pub_seed,
                 pq_wots_root,
+                pq_wots_chains,
                 hybrid_signature,
             } => {
-                let mut out = Vec::with_capacity(1 + 32 + 32 + 32 + hybrid_signature.len());
+                let mut out = Vec::with_capacity(
+                    1 + 32 + 32 + 32 + 32 + WOTS_CHAINS * 32 + hybrid_signature.len(),
+                );
                 out.push(StealthClaimMode::PqHybridWithSpendKey as u8);
                 out.extend_from_slice(spend_pub);
                 out.extend_from_slice(tweak_scalar);
+                out.extend_from_slice(pq_wots_pub_seed);
                 out.extend_from_slice(pq_wots_root);
+                for c in pq_wots_chains.iter() {
+                    out.extend_from_slice(c);
+                }
                 out.extend_from_slice(hybrid_signature);
                 out
             }
@@ -477,14 +507,27 @@ impl StealthClaim {
             });
         }
         if tag == StealthClaimMode::PqHybridWithSpendKey as u8 {
-            if bytes.len() < 1 + 96 || bytes.len() > 1 + 96 + MAX_AGILE_SIG_BYTES {
+            let fixed = 1 + 32 + 32 + 32 + 32 + WOTS_CHAINS * 32;
+            if bytes.len() <= fixed || bytes.len() > MAX_STEALTH_CLAIM_BYTES {
                 return None;
             }
+            let spend_pub: [u8; 32] = bytes[1..33].try_into().ok()?;
+            let tweak_scalar: [u8; 32] = bytes[33..65].try_into().ok()?;
+            let pq_wots_pub_seed: [u8; 32] = bytes[65..97].try_into().ok()?;
+            let pq_wots_root: [u8; 32] = bytes[97..129].try_into().ok()?;
+            let mut chains = Box::new([[0u8; 32]; WOTS_CHAINS]);
+            let mut pos = 129;
+            for slot in chains.iter_mut() {
+                slot.copy_from_slice(&bytes[pos..pos + 32]);
+                pos += 32;
+            }
             return Some(Self::PqHybridWithSpendKey {
-                spend_pub: bytes[1..33].try_into().ok()?,
-                tweak_scalar: bytes[33..65].try_into().ok()?,
-                pq_wots_root: bytes[65..97].try_into().ok()?,
-                hybrid_signature: bytes[97..].to_vec(),
+                spend_pub,
+                tweak_scalar,
+                pq_wots_pub_seed,
+                pq_wots_root,
+                pq_wots_chains: chains,
+                hybrid_signature: bytes[pos..].to_vec(),
             });
         }
         if tag == StealthClaimMode::PostLatticeSpendBound as u8 {
@@ -603,6 +646,23 @@ fn stealth_memo_key_v3(ss: &[u8; 32]) -> [u8; 32] {
     domain_hash("XCR.STEALTH.MEMO_KEY.V3", &[ss]).0
 }
 
+/// Derives a decoupled, domain-separated V3 memo encryption key directly from the post-quantum
+/// KEM shared secret and output announcement (`XCR.STEALTH.MEMO_KEY_KEM.V3`), ensuring on-chain
+/// claims can never expose encrypted payment memos (`C-12` / `ID-12`).
+#[inline]
+#[must_use]
+pub fn derive_stealth_memo_key_v3_from_kem(
+    kem_shared: &[u8; 32],
+    ephemeral_pub: &[u8; 32],
+    kem_ciphertext: &[u8],
+) -> [u8; 32] {
+    domain_hash(
+        "XCR.STEALTH.MEMO_KEY_KEM.V3",
+        &[kem_shared, ephemeral_pub, kem_ciphertext],
+    )
+    .0
+}
+
 #[inline]
 fn stealth_janus_tag(
     ss: &[u8; 32],
@@ -651,6 +711,24 @@ fn pq_claim_message(claim_msg: &Hash32, ot_schnorr_sig: &[u8; 64]) -> Hash32 {
     )
 }
 
+#[inline]
+fn pq_hybrid_claim_message(
+    claim_msg: &Hash32,
+    spend_pub: &[u8; 32],
+    tweak_scalar: &[u8; 32],
+    hybrid_signature: &[u8],
+) -> Hash32 {
+    domain_hash(
+        "XCR.STEALTH.PQ_HYBRID_CLAIM_MSG.V3",
+        &[
+            claim_msg.as_bytes(),
+            spend_pub,
+            tweak_scalar,
+            hybrid_signature,
+        ],
+    )
+}
+
 /// The scanning secrets a stealth seed derives: the X25519 scan secret and the ML-KEM-768 key
 /// generation seeds `(d, z)`.
 fn scan_key_material(seed: &[u8; 32]) -> ([u8; 32], [u8; 32], [u8; 32]) {
@@ -683,6 +761,9 @@ fn open_output(
     meta: &StealthMetaAddress,
     output: &StealthOutput,
 ) -> Option<([u8; 32], [u8; 32])> {
+    if !is_canonical_high_order_x25519_point(&output.ephemeral_pub) {
+        return None;
+    }
     let mut shared = x25519(scan_secret, &output.ephemeral_pub);
     if ct_eq_slice(&shared, &[0u8; 32]) {
         return None;
@@ -745,12 +826,17 @@ fn open_output(
 /// `scan_secret ‖ kem_d ‖ kem_z ‖ spend_schnorr_pk ‖ spend_pub` (160 bytes).
 pub const STEALTH_VIEW_KEY_BYTES: usize = 160;
 
-/// **Watch-only stealth keys**: the scanning half of a [`StealthKeypair`], without the spend key.
+/// **Watch-only V3 stealth keys**: the scanning half of a [`StealthKeypair`], without the spend key.
 ///
-/// A device holding it finds the payments sent to the stealth address, reads their memos and
-/// learns each output's claim witness (`stealth_tweak`), but can't claim anything: a claim needs a hybrid
-/// signature by the spend key ([`StealthKeypair::sign_claim`]), which stays on the device that
-/// holds the seed. It does reveal which payments are yours, so it is private, not public.
+/// A device holding it finds payments sent to the V3 stealth address and decrypts their memos,
+/// while the classical Edwards25519 `spend_schnorr_sk` remains on the offline spend device.
+///
+/// **Post-quantum watch-only security warning (`ID-12`):** for V3 outputs, the scanning secret
+/// derives `ss` which also generates the one-time PQ WOTS+ seed (`stealth_pq_wots_params(&ss)`),
+/// so compromising a V3 watch-only scanner leaves only classical Curve25519 spend protection on
+/// [`StealthClaim::Unlinkable`]. For full post-quantum watch-only isolation (where compromising
+/// the scanner exposes zero PQ spend material), use [`StealthViewKeyV4`] (V4 post-lattice
+/// spend-bound stealth) or the shielded STARK pool's viewing keys.
 #[derive(Clone)]
 pub struct StealthViewKey {
     scan_secret: [u8; 32],
@@ -1091,10 +1177,11 @@ impl StealthKeypair {
         }
     }
 
-    /// Signs a claim using the static hybrid spend key ([`StealthClaim::PqHybridWithSpendKey`]).
+    /// Signs a claim using the static hybrid spend key **and** one-time PQ WOTS+ proof
+    /// ([`StealthClaim::PqHybridWithSpendKey`], `C-11` / `ID-01`).
     ///
     /// **Privacy warning:** this reveals `spend_pub` on-chain and links claims. Prefer
-    /// [`Self::sign_claim`] or the shielded STARK pool.
+    /// [`Self::sign_claim`], [`StealthKeypairV4::sign_claim_v4`], or the shielded STARK pool.
     pub fn sign_claim_with_spend_key(
         &self,
         chain: &ChainDomain,
@@ -1105,24 +1192,34 @@ impl StealthKeypair {
         let mut tweak = stealth_tweak_scalar(shared_secret);
         let tweak_scalar = tweak.0;
         zeroize_bytes(&mut tweak.0);
-        let (mut pq_seed, _, pq_wots_root) = stealth_pq_wots_params(shared_secret);
-        zeroize_bytes(&mut pq_seed);
+        let (mut pq_seed, pq_wots_pub_seed, pq_wots_root) = stealth_pq_wots_params(shared_secret);
         let msg = claim_message(chain, one_time_address, claimant_account);
         let hybrid_signature = self
             .spend_kp
             .sign_hybrid_publishing(msg.as_bytes())
             .expect("stealth spend keys are hybrid")
             .to_bytes();
+        let pq_msg =
+            pq_hybrid_claim_message(&msg, &self.meta.spend_pub, &tweak_scalar, &hybrid_signature);
+        let pq_wots_chains = wots_one_time_sign(
+            &pq_seed,
+            &pq_wots_pub_seed,
+            &pq_wots_root,
+            pq_msg.as_bytes(),
+        );
+        zeroize_bytes(&mut pq_seed);
         StealthClaim::PqHybridWithSpendKey {
             spend_pub: self.meta.spend_pub,
             tweak_scalar,
+            pq_wots_pub_seed,
             pq_wots_root,
+            pq_wots_chains,
             hybrid_signature,
         }
     }
 }
 
-/// Verifies a V3 [`StealthClaim`] sweeping `one_time_address` into `claimant_account`.
+/// Verifies a V3/V4 [`StealthClaim`] sweeping `one_time_address` into `claimant_account`.
 pub fn verify_stealth_claim(
     chain: &ChainDomain,
     ot_address: &Address,
@@ -1155,7 +1252,9 @@ pub fn verify_stealth_claim(
         StealthClaim::PqHybridWithSpendKey {
             spend_pub,
             tweak_scalar,
+            pq_wots_pub_seed,
             pq_wots_root,
+            pq_wots_chains,
             hybrid_signature,
         } => {
             if hybrid_signature.len() > MAX_AGILE_SIG_BYTES {
@@ -1192,6 +1291,9 @@ pub fn verify_stealth_claim(
             let Some(spend_pt) = EdwardsPoint::from_bytes(&schnorr_pk_bytes) else {
                 return false;
             };
+            if !spend_pt.is_prime_order() {
+                return false;
+            }
             let ot_pt = spend_pt + EdwardsPoint::mul_basepoint_ct(&tweak);
             if ot_pt == EdwardsPoint::identity()
                 || one_time_address_for(&ot_pt.to_bytes(), pq_wots_root) != *ot_address
@@ -1202,7 +1304,19 @@ pub fn verify_stealth_claim(
                 scheme,
                 merkle_root: Hash32(*spend_pub),
             };
-            spend_key.verify(msg.as_bytes(), &sig)
+            if !spend_key.verify(msg.as_bytes(), &sig) {
+                return false;
+            }
+            // C-11 / ID-01: Mandatory post-quantum WOTS+ binding over (msg, spend_pub,
+            // tweak_scalar, hybrid_signature) so solving dlog(ot_schnorr_pk) cannot substitute an
+            // attacker's own HybridKeyBundle.
+            let pq_msg = pq_hybrid_claim_message(&msg, spend_pub, tweak_scalar, hybrid_signature);
+            wots_one_time_verify(
+                pq_wots_root,
+                pq_wots_pub_seed,
+                pq_msg.as_bytes(),
+                pq_wots_chains,
+            )
         }
         StealthClaim::PostLatticeSpendBound {
             announcement_digest,
@@ -1215,7 +1329,13 @@ pub fn verify_stealth_claim(
             pq_wots_chains,
             slh_dsa_256s_sig,
         } => {
-            if slh_dsa_256s_sig.len() != SLH_DSA_256S_WIRE_SIG_BYTES {
+            if slh_dsa_256s_sig.len() != SLH_DSA_256S_WIRE_SIG_BYTES
+                || ct_eq_slice(announcement_digest, &[0u8; 32])
+                || ct_eq_slice(spend_root_blind, &[0u8; 32])
+                || ct_eq_slice(pq_spend_root, &[0u8; 32])
+                || ct_eq_slice(pq_wots_pub_seed, &[0u8; 32])
+                || ct_eq_slice(pq_wots_root, &[0u8; 32])
+            {
                 return false;
             }
             let spend_auth_commit =
@@ -1227,7 +1347,12 @@ pub fn verify_stealth_claim(
             if !schnorr_verify(ot_schnorr_pk, v4_msg.as_bytes(), ot_schnorr_sig) {
                 return false;
             }
-            let pq_msg = pq_claim_message_v4(&v4_msg, ot_schnorr_sig, &spend_auth_commit);
+            let pq_msg = pq_claim_message_v4(
+                &v4_msg,
+                ot_schnorr_sig,
+                &spend_auth_commit,
+                pq_wots_pub_seed,
+            );
             if !wots_shake256_one_time_verify(
                 pq_wots_root,
                 pq_wots_pub_seed,
@@ -1243,6 +1368,7 @@ pub fn verify_stealth_claim(
                 &v4_msg,
                 announcement_digest,
                 &spend_auth_commit,
+                pq_wots_pub_seed,
                 pq_wots_root,
                 ot_schnorr_sig,
             );
@@ -1338,6 +1464,7 @@ fn pq_claim_message_v4(
     claim_msg: &Hash32,
     ot_schnorr_sig: &[u8; 64],
     spend_auth_commit: &Hash32,
+    pq_wots_pub_seed: &[u8; 32],
 ) -> Hash32 {
     domain_hash_shake256_256(
         "XCR.STEALTH.V4.PQ_CLAIM_MSG",
@@ -1345,6 +1472,7 @@ fn pq_claim_message_v4(
             claim_msg.as_bytes(),
             ot_schnorr_sig,
             spend_auth_commit.as_bytes(),
+            pq_wots_pub_seed,
         ],
     )
 }
@@ -1354,6 +1482,7 @@ fn spend_auth_signature_message_v4(
     claim_msg: &Hash32,
     announcement_digest: &[u8; 32],
     spend_auth_commit: &Hash32,
+    pq_wots_pub_seed: &[u8; 32],
     pq_wots_root: &[u8; 32],
     ot_schnorr_sig: &[u8; 64],
 ) -> Hash32 {
@@ -1363,6 +1492,7 @@ fn spend_auth_signature_message_v4(
             claim_msg.as_bytes(),
             announcement_digest,
             spend_auth_commit.as_bytes(),
+            pq_wots_pub_seed,
             pq_wots_root,
             ot_schnorr_sig,
         ],
@@ -1449,6 +1579,259 @@ fn stealth_v4_pq_spend_keypair(spend_seed: &[u8; 32]) -> Keypair {
     kp
 }
 
+/// Domain tag separating per-diversifier V4 stealth address derivation, ensuring every public
+/// field (`scan_pub`, `scan_kem_ek`, `spend_schnorr_pk`, `spend_pub`, `pq_spend_root`) is
+/// cryptographically unlinkable across distinct `diversifier` values.
+pub const STEALTH_V4_DIVERSIFY_DOMAIN: &str = "XCR.STEALTH.V4.DIVERSIFY.V1";
+
+#[inline]
+fn stealth_v4_diversified_spend_auth_secret(spend_seed: &[u8; 32], diversifier: u64) -> [u8; 32] {
+    domain_hash_shake256_256(
+        "XCR.STEALTH.V4.DIVERSIFIED_SPEND_AUTH_SK",
+        &[spend_seed, &diversifier.to_le_bytes()],
+    )
+    .0
+}
+
+#[inline]
+fn stealth_v4_diversified_pq_spend_keypair(spend_seed: &[u8; 32], diversifier: u64) -> Keypair {
+    let mut pq_seed = domain_hash_shake256_256(
+        "XCR.STEALTH.V4.DIVERSIFIED_PQ_SPEND",
+        &[spend_seed, &diversifier.to_le_bytes()],
+    )
+    .0;
+    let kp = Keypair::from_seed(SignatureScheme::SlhDsa256s, pq_seed);
+    zeroize_bytes(&mut pq_seed);
+    kp
+}
+
+struct DiversifiedScanMaterial {
+    scan_secret: [u8; 32],
+    kem768_d: [u8; 32],
+    kem768_z: [u8; 32],
+    kem1024_d: [u8; 32],
+    kem1024_z: [u8; 32],
+}
+
+impl Drop for DiversifiedScanMaterial {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.scan_secret);
+        zeroize_bytes(&mut self.kem768_d);
+        zeroize_bytes(&mut self.kem768_z);
+        zeroize_bytes(&mut self.kem1024_d);
+        zeroize_bytes(&mut self.kem1024_z);
+    }
+}
+
+fn stealth_v4_diversified_scan_material(
+    base_scan_secret: &[u8; 32],
+    diversifier: u64,
+) -> DiversifiedScanMaterial {
+    let div_le = diversifier.to_le_bytes();
+    let scan_secret = domain_hash_shake256_256(
+        STEALTH_V4_DIVERSIFY_DOMAIN,
+        &[b"scan_sk", base_scan_secret, &div_le],
+    )
+    .0;
+    let kem768_d = domain_hash_shake256_256(
+        STEALTH_V4_DIVERSIFY_DOMAIN,
+        &[b"kem768_d", base_scan_secret, &div_le],
+    )
+    .0;
+    let kem768_z = domain_hash_shake256_256(
+        STEALTH_V4_DIVERSIFY_DOMAIN,
+        &[b"kem768_z", base_scan_secret, &div_le],
+    )
+    .0;
+    let kem1024_d = domain_hash_shake256_256(
+        STEALTH_V4_DIVERSIFY_DOMAIN,
+        &[b"kem1024_d", base_scan_secret, &div_le],
+    )
+    .0;
+    let kem1024_z = domain_hash_shake256_256(
+        STEALTH_V4_DIVERSIFY_DOMAIN,
+        &[b"kem1024_z", base_scan_secret, &div_le],
+    )
+    .0;
+    DiversifiedScanMaterial {
+        scan_secret,
+        kem768_d,
+        kem768_z,
+        kem1024_d,
+        kem1024_z,
+    }
+}
+
+fn stealth_v4_diversified_spend_tweak(
+    base_scan_secret: &[u8; 32],
+    base_spend_schnorr_pk: &[u8; 32],
+    diversifier: u64,
+) -> (Scalar, [u8; 32]) {
+    let div_le = diversifier.to_le_bytes();
+    let mut h0 = domain_hash_shake256_256(
+        STEALTH_V4_DIVERSIFY_DOMAIN,
+        &[b"spend_tweak_lo", base_scan_secret, &div_le],
+    )
+    .0;
+    let mut h1 = domain_hash_shake256_256(
+        STEALTH_V4_DIVERSIFY_DOMAIN,
+        &[b"spend_tweak_hi", base_scan_secret, &div_le],
+    )
+    .0;
+    let mut wide64 = [0u8; 64];
+    wide64[..32].copy_from_slice(&h0);
+    wide64[32..].copy_from_slice(&h1);
+    zeroize_bytes(&mut h0);
+    zeroize_bytes(&mut h1);
+    let mut tweak = Scalar::from_bytes_mod_order_wide(&wide64);
+    zeroize_bytes(&mut wide64);
+
+    let spend_pt = EdwardsPoint::from_bytes(base_spend_schnorr_pk)
+        .expect("stealth V4 spend_schnorr_pk is a valid prime-order point");
+    let mut pt_d = spend_pt + EdwardsPoint::mul_basepoint_ct(&tweak);
+    if pt_d == EdwardsPoint::identity() {
+        let mut one = [0u8; 32];
+        one[0] = 1;
+        tweak = tweak + Scalar(one);
+        pt_d = spend_pt + EdwardsPoint::mul_basepoint_ct(&tweak);
+    }
+    (tweak, pt_d.to_bytes())
+}
+
+#[inline]
+fn stealth_v4_diversified_spend_pub(
+    base_scan_secret: &[u8; 32],
+    base_spend_pub: &[u8; 32],
+    diversifier: u64,
+) -> [u8; 32] {
+    domain_hash_shake256_256(
+        STEALTH_V4_DIVERSIFY_DOMAIN,
+        &[
+            b"spend_pub",
+            base_scan_secret,
+            base_spend_pub,
+            &diversifier.to_le_bytes(),
+        ],
+    )
+    .0
+}
+
+fn derive_diversified_v4_meta(
+    base_scan_secret: &[u8; 32],
+    base_meta: &StealthMetaAddressV4,
+    diversifier: u64,
+    pq_spend_root: [u8; 32],
+) -> StealthMetaAddressV4 {
+    let mat = stealth_v4_diversified_scan_material(base_scan_secret, diversifier);
+    let scan_pub_d = x25519_basepoint(&mat.scan_secret);
+
+    let scan_kem_ek_d = match base_meta.scan_kem_ek.suite {
+        KemSuiteId::X25519MlKem768 => {
+            let (ek768_d, dk768_d) = ML_KEM_768.keygen_internal(&mat.kem768_d, &mat.kem768_z);
+            drop(dk768_d);
+            VersionedKemEnvelope::new_encapsulation_key(KemSuiteId::X25519MlKem768, ek768_d)
+                .expect("valid diversified ML-KEM-768 encapsulation key")
+        }
+        KemSuiteId::X25519MlKem1024Shake256 => {
+            let (ek1024_d, dk1024_d) = ML_KEM_1024.keygen_internal(&mat.kem1024_d, &mat.kem1024_z);
+            drop(dk1024_d);
+            VersionedKemEnvelope::new_encapsulation_key(
+                KemSuiteId::X25519MlKem1024Shake256,
+                ek1024_d,
+            )
+            .expect("valid diversified ML-KEM-1024 encapsulation key")
+        }
+        KemSuiteId::ReservedCodeBasedHqc256McEliece => {
+            unreachable!("StealthMetaAddressV4 only permits active KEM suites")
+        }
+    };
+    drop(mat);
+
+    let (mut div_tweak, spend_schnorr_pk_d) = stealth_v4_diversified_spend_tweak(
+        base_scan_secret,
+        &base_meta.spend_schnorr_pk,
+        diversifier,
+    );
+    zeroize_bytes(&mut div_tweak.0);
+    let spend_pub_d =
+        stealth_v4_diversified_spend_pub(base_scan_secret, &base_meta.spend_pub, diversifier);
+
+    StealthMetaAddressV4 {
+        scan_pub: scan_pub_d,
+        scan_kem_ek: scan_kem_ek_d,
+        spend_schnorr_pk: spend_schnorr_pk_d,
+        spend_pub: spend_pub_d,
+        pq_spend_root,
+    }
+}
+
+fn derive_diversified_v4_view_parts(
+    base_scan_secret: &[u8; 32],
+    base_meta: &StealthMetaAddressV4,
+    diversifier: u64,
+    pq_spend_root: [u8; 32],
+) -> (
+    [u8; 32],
+    PreparedMlKemDecapsKey,
+    PreparedMlKemDecapsKey,
+    StealthMetaAddressV4,
+) {
+    let mat = stealth_v4_diversified_scan_material(base_scan_secret, diversifier);
+    let scan_secret_d = mat.scan_secret;
+    let scan_pub_d = x25519_basepoint(&scan_secret_d);
+
+    let (ek768_d, dk768_d) = ML_KEM_768.keygen_internal(&mat.kem768_d, &mat.kem768_z);
+    let prepared_kem_768_dk_d = ML_KEM_768
+        .prepare_decapsulation_key(&dk768_d)
+        .expect("valid diversified ML-KEM-768 decapsulation key");
+    drop(dk768_d);
+
+    let (ek1024_d, dk1024_d) = ML_KEM_1024.keygen_internal(&mat.kem1024_d, &mat.kem1024_z);
+    let prepared_kem_1024_dk_d = ML_KEM_1024
+        .prepare_decapsulation_key(&dk1024_d)
+        .expect("valid diversified ML-KEM-1024 decapsulation key");
+    drop(dk1024_d);
+    drop(mat);
+
+    let scan_kem_ek_d = match base_meta.scan_kem_ek.suite {
+        KemSuiteId::X25519MlKem768 => {
+            VersionedKemEnvelope::new_encapsulation_key(KemSuiteId::X25519MlKem768, ek768_d)
+                .expect("valid diversified ML-KEM-768 encapsulation key")
+        }
+        KemSuiteId::X25519MlKem1024Shake256 => VersionedKemEnvelope::new_encapsulation_key(
+            KemSuiteId::X25519MlKem1024Shake256,
+            ek1024_d,
+        )
+        .expect("valid diversified ML-KEM-1024 encapsulation key"),
+        KemSuiteId::ReservedCodeBasedHqc256McEliece => {
+            unreachable!("StealthMetaAddressV4 only permits active KEM suites")
+        }
+    };
+
+    let (mut div_tweak, spend_schnorr_pk_d) = stealth_v4_diversified_spend_tweak(
+        base_scan_secret,
+        &base_meta.spend_schnorr_pk,
+        diversifier,
+    );
+    zeroize_bytes(&mut div_tweak.0);
+    let spend_pub_d =
+        stealth_v4_diversified_spend_pub(base_scan_secret, &base_meta.spend_pub, diversifier);
+
+    let meta_d = StealthMetaAddressV4 {
+        scan_pub: scan_pub_d,
+        scan_kem_ek: scan_kem_ek_d,
+        spend_schnorr_pk: spend_schnorr_pk_d,
+        spend_pub: spend_pub_d,
+        pq_spend_root,
+    };
+    (
+        scan_secret_d,
+        prepared_kem_768_dk_d,
+        prepared_kem_1024_dk_d,
+        meta_d,
+    )
+}
+
 fn scan_kem_1024_material(seed: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
     (
         domain_hash_shake256_256("XCR.STEALTH.V4.SCAN_KEM1024_D", &[seed]).0,
@@ -1517,7 +1900,7 @@ impl StealthMetaAddressV4 {
             return None;
         }
         let scan_pub: [u8; 32] = bytes[1..33].try_into().ok()?;
-        if is_low_order_point(&scan_pub) {
+        if !is_canonical_high_order_x25519_point(&scan_pub) {
             return None;
         }
         let (scan_kem_ek, used) =
@@ -1539,6 +1922,18 @@ impl StealthMetaAddressV4 {
             spend_pub,
             pq_spend_root,
         })
+    }
+
+    /// Formats this V4 meta-address as a shareable `address/private:…` checksummed text URI.
+    pub fn to_uri(&self) -> String {
+        crate::address_text::format_private_address(&self.to_bytes())
+    }
+
+    /// Parses a shareable `address/private:…` checksummed V4 meta-address URI.
+    pub fn from_uri(uri: &str) -> Option<Self> {
+        let bytes =
+            crate::address_text::parse_address_text(crate::address_text::WORD_PRIVATE, uri)?;
+        Self::from_bytes(&bytes)
     }
 }
 
@@ -1564,14 +1959,13 @@ impl StealthOutputV4 {
         )
     }
 
-    /// Canonical V4 encoding:
+    /// Fallible, non-panicking canonical V4 encoding:
     /// `version(4) || ephemeral_pub(32) || versioned_kem_ct || view_tag(1) || janus_tag(16) ||
     ///  out_ct_len(2 LE) || out_ciphertext || one_time_address(32)`.
-    pub fn to_bytes(&self) -> Vec<u8> {
-        assert!(
-            self.out_ciphertext.len() <= MAX_STEALTH_OUT_CIPHERTEXT_BYTES,
-            "StealthOutputV4 out_ciphertext exceeds {MAX_STEALTH_OUT_CIPHERTEXT_BYTES} bytes"
-        );
+    pub fn try_to_bytes(&self) -> Option<Vec<u8>> {
+        if self.out_ciphertext.len() > MAX_STEALTH_OUT_CIPHERTEXT_BYTES {
+            return None;
+        }
         let kem = self.kem_ciphertext.encode();
         let mut out =
             Vec::with_capacity(1 + 32 + kem.len() + 1 + 16 + 2 + self.out_ciphertext.len() + 32);
@@ -1583,7 +1977,12 @@ impl StealthOutputV4 {
         out.extend_from_slice(&(self.out_ciphertext.len() as u16).to_le_bytes());
         out.extend_from_slice(&self.out_ciphertext);
         out.extend_from_slice(self.one_time_address.as_bytes());
-        out
+        Some(out)
+    }
+
+    /// Canonical V4 encoding (non-panicking; prefer [`Self::try_to_bytes`] on untrusted structs).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        self.try_to_bytes().unwrap_or_default()
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
@@ -1649,6 +2048,9 @@ pub struct StealthViewKeyV4 {
     prepared_kem_768_dk: PreparedMlKemDecapsKey,
     prepared_kem_1024_dk: PreparedMlKemDecapsKey,
     meta: StealthMetaAddressV4,
+    /// Public per-diversifier `pq_spend_root` commitments registered for watch-only scanning of
+    /// diversified V4 addresses (purely public commitments; contains ZERO spend material).
+    diversified_pq_spend_roots: BTreeMap<u64, [u8; 32]>,
 }
 
 impl Drop for StealthViewKeyV4 {
@@ -1669,6 +2071,51 @@ impl StealthViewKeyV4 {
         self.meta.clone()
     }
 
+    /// Registers a public per-diversifier `pq_spend_root` exported from the offline spend keypair
+    /// so [`Self::diversified_view_key`] and [`Self::scan_and_open_v4_diversified`] can scan
+    /// diversified outputs watch-only without ever holding any spend secret.
+    pub fn register_diversified_pq_spend_root(
+        &mut self,
+        diversifier: u64,
+        pq_spend_root: [u8; 32],
+    ) {
+        self.diversified_pq_spend_roots
+            .insert(diversifier, pq_spend_root);
+    }
+
+    /// Derives a standalone watch-only [`StealthViewKeyV4`] for `diversifier` using an explicit
+    /// public `pq_spend_root` commitment (ZERO spend secrets).
+    #[must_use]
+    pub fn diversified_view_key_with_pq_root(
+        &self,
+        diversifier: u64,
+        pq_spend_root: [u8; 32],
+    ) -> Self {
+        let (scan_secret, prepared_kem_768_dk, prepared_kem_1024_dk, meta) =
+            derive_diversified_v4_view_parts(
+                &self.scan_secret,
+                &self.meta,
+                diversifier,
+                pq_spend_root,
+            );
+        Self {
+            scan_secret,
+            prepared_kem_768_dk,
+            prepared_kem_1024_dk,
+            meta,
+            diversified_pq_spend_roots: BTreeMap::new(),
+        }
+    }
+
+    /// Derives a standalone watch-only [`StealthViewKeyV4`] for `diversifier` when its public
+    /// `pq_spend_root` was registered via [`Self::register_diversified_pq_spend_root`] or
+    /// [`StealthKeypairV4::view_key_with_diversifiers`].
+    #[must_use]
+    pub fn diversified_view_key(&self, diversifier: u64) -> Option<Self> {
+        let pq_spend_root = self.diversified_pq_spend_roots.get(&diversifier).copied()?;
+        Some(self.diversified_view_key_with_pq_root(diversifier, pq_spend_root))
+    }
+
     pub fn scan_and_open_v4(&self, output: &StealthOutputV4) -> Option<([u8; 32], [u8; 32])> {
         open_output_v4(
             &self.scan_secret,
@@ -1677,6 +2124,29 @@ impl StealthViewKeyV4 {
             &self.meta,
             output,
         )
+    }
+
+    /// Watch-only scans a V4 stealth output sent to `diversified_meta_address(diversifier)` when
+    /// `diversifier`'s public `pq_spend_root` has been registered on this view key.
+    pub fn scan_and_open_v4_diversified(
+        &self,
+        diversifier: u64,
+        output: &StealthOutputV4,
+    ) -> Option<([u8; 32], [u8; 32])> {
+        let view_d = self.diversified_view_key(diversifier)?;
+        view_d.scan_and_open_v4(output)
+    }
+
+    /// Watch-only scans a V4 stealth output sent to `diversified_meta_address(diversifier)` using
+    /// an explicit public `pq_spend_root` commitment.
+    pub fn scan_and_open_v4_diversified_with_pq_root(
+        &self,
+        diversifier: u64,
+        pq_spend_root: &[u8; 32],
+        output: &StealthOutputV4,
+    ) -> Option<([u8; 32], [u8; 32])> {
+        let view_d = self.diversified_view_key_with_pq_root(diversifier, *pq_spend_root);
+        view_d.scan_and_open_v4(output)
     }
 }
 
@@ -1807,6 +2277,44 @@ impl StealthKeypairV4 {
             prepared_kem_768_dk: self.prepared_kem_768_dk.clone(),
             prepared_kem_1024_dk: self.prepared_kem_1024_dk.clone(),
             meta: self.meta.clone(),
+            diversified_pq_spend_roots: BTreeMap::new(),
+        }
+    }
+
+    /// Exports a watch-only [`StealthViewKeyV4`] pre-loaded with the public `pq_spend_root`
+    /// commitments for `diversifiers` (ZERO spend secrets).
+    #[must_use]
+    pub fn view_key_with_diversifiers(
+        &self,
+        diversifiers: impl IntoIterator<Item = u64>,
+    ) -> StealthViewKeyV4 {
+        let mut view = self.view_key();
+        for d in diversifiers {
+            let pq_kp = stealth_v4_diversified_pq_spend_keypair(&self.spend_seed, d);
+            view.register_diversified_pq_spend_root(d, pq_kp.public_key().merkle_root.0);
+        }
+        view
+    }
+
+    /// Exports a standalone watch-only [`StealthViewKeyV4`] scoped specifically to `diversifier`
+    /// (containing ZERO spend secrets; `meta_address() == diversified_meta_address(diversifier)`).
+    #[must_use]
+    pub fn diversified_view_key(&self, diversifier: u64) -> StealthViewKeyV4 {
+        let pq_kp = stealth_v4_diversified_pq_spend_keypair(&self.spend_seed, diversifier);
+        let pq_spend_root = pq_kp.public_key().merkle_root.0;
+        let (scan_secret, prepared_kem_768_dk, prepared_kem_1024_dk, meta) =
+            derive_diversified_v4_view_parts(
+                &self.scan_secret,
+                &self.meta,
+                diversifier,
+                pq_spend_root,
+            );
+        StealthViewKeyV4 {
+            scan_secret,
+            prepared_kem_768_dk,
+            prepared_kem_1024_dk,
+            meta,
+            diversified_pq_spend_roots: BTreeMap::new(),
         }
     }
 
@@ -1867,7 +2375,12 @@ impl StealthKeypairV4 {
             &self.spend_auth_secret,
             &announcement_digest,
         );
-        let pq_msg = pq_claim_message_v4(&v4_msg, &ot_schnorr_sig, &spend_auth_commit);
+        let pq_msg = pq_claim_message_v4(
+            &v4_msg,
+            &ot_schnorr_sig,
+            &spend_auth_commit,
+            &pq_wots_pub_seed,
+        );
         let pq_wots_chains = wots_shake256_one_time_sign(
             &pq_wots_seed,
             &pq_wots_pub_seed,
@@ -1880,6 +2393,7 @@ impl StealthKeypairV4 {
             &v4_msg,
             &announcement_digest,
             &spend_auth_commit,
+            &pq_wots_pub_seed,
             &pq_wots_root,
             &ot_schnorr_sig,
         );
@@ -1897,6 +2411,119 @@ impl StealthKeypairV4 {
             slh_dsa_256s_sig,
         }
     }
+
+    /// Derives a per-invoice diversified [`StealthMetaAddressV4`] whose EVERY public field
+    /// (`scan_pub`, `scan_kem_ek`, `spend_schnorr_pk`, `spend_pub`, and `pq_spend_root`) is
+    /// cryptographically derived for `diversifier`, ensuring two colluding payers given
+    /// `diversified_meta_address(0)` and `diversified_meta_address(1)` cannot link them to the
+    /// same recipient while preserving full Year-80 post-lattice spend-secret binding and
+    /// watch-only scanning isolation.
+    #[must_use]
+    pub fn diversified_meta_address(&self, diversifier: u64) -> StealthMetaAddressV4 {
+        let pq_kp = stealth_v4_diversified_pq_spend_keypair(&self.spend_seed, diversifier);
+        let pq_spend_root = pq_kp.public_key().merkle_root.0;
+        derive_diversified_v4_meta(&self.scan_secret, &self.meta, diversifier, pq_spend_root)
+    }
+
+    /// Scans a V4 stealth output sent to [`Self::diversified_meta_address`]`(diversifier)`.
+    pub fn scan_and_open_v4_diversified(
+        &self,
+        diversifier: u64,
+        output: &StealthOutputV4,
+    ) -> Option<([u8; 32], [u8; 32])> {
+        let view_d = self.diversified_view_key(diversifier);
+        view_d.scan_and_open_v4(output)
+    }
+
+    /// Signs a [`StealthClaim::PostLatticeSpendBound`] for an output sent to
+    /// [`Self::diversified_meta_address`]`(diversifier)`, publishing only the per-diversifier
+    /// `pq_spend_root` and `SLH-DSA-256s` public key (unlinkable across distinct diversifiers).
+    pub fn sign_claim_v4_diversified(
+        &self,
+        chain: &ChainDomain,
+        output: &StealthOutputV4,
+        claimant_account: &Address,
+        kem_shared_secret: &[u8; 32],
+        diversifier: u64,
+    ) -> StealthClaim {
+        let mut pq_kp = stealth_v4_diversified_pq_spend_keypair(&self.spend_seed, diversifier);
+        let pq_spend_root = pq_kp.public_key().merkle_root.0;
+        let mut spend_auth_secret =
+            stealth_v4_diversified_spend_auth_secret(&self.spend_seed, diversifier);
+
+        let announcement_digest = output.announcement_digest().0;
+        let spend_root_blind = stealth_v4_spend_root_blind(kem_shared_secret, &announcement_digest);
+        let spend_auth_commit =
+            stealth_v4_spend_auth_commit(&spend_root_blind, &pq_spend_root, &announcement_digest);
+
+        let (mut div_tweak, _) = stealth_v4_diversified_spend_tweak(
+            &self.scan_secret,
+            &self.meta.spend_schnorr_pk,
+            diversifier,
+        );
+        let mut tweak = stealth_v4_tweak_scalar(kem_shared_secret);
+        let mut spend_sk = *self
+            .spend_kp
+            .hybrid_schnorr_secret()
+            .expect("stealth spend keys are hybrid");
+        let mut ot_sk = spend_sk + div_tweak + tweak;
+        zeroize_bytes(&mut spend_sk.0);
+        zeroize_bytes(&mut div_tweak.0);
+        zeroize_bytes(&mut tweak.0);
+        let ot_schnorr_pk = EdwardsPoint::mul_basepoint_ct(&ot_sk).to_bytes();
+        let v4_msg = claim_message_v4(
+            chain,
+            &output.one_time_address,
+            claimant_account,
+            &announcement_digest,
+        );
+        let mut aux = crate::os_random_32();
+        let ot_schnorr_sig = schnorr_sign_hedged(&ot_sk, &ot_schnorr_pk, v4_msg.as_bytes(), &aux);
+        zeroize_bytes(&mut aux);
+        zeroize_bytes(&mut ot_sk.0);
+
+        let (mut pq_wots_seed, pq_wots_pub_seed, pq_wots_root) = stealth_v4_spend_bound_wots_params(
+            kem_shared_secret,
+            &spend_auth_secret,
+            &announcement_digest,
+        );
+        zeroize_bytes(&mut spend_auth_secret);
+        let pq_msg = pq_claim_message_v4(
+            &v4_msg,
+            &ot_schnorr_sig,
+            &spend_auth_commit,
+            &pq_wots_pub_seed,
+        );
+        let pq_wots_chains = wots_shake256_one_time_sign(
+            &pq_wots_seed,
+            &pq_wots_pub_seed,
+            &pq_wots_root,
+            pq_msg.as_bytes(),
+        );
+        zeroize_bytes(&mut pq_wots_seed);
+
+        let spend_auth_msg = spend_auth_signature_message_v4(
+            &v4_msg,
+            &announcement_digest,
+            &spend_auth_commit,
+            &pq_wots_pub_seed,
+            &pq_wots_root,
+            &ot_schnorr_sig,
+        );
+        let slh_dsa_256s_sig = pq_kp.sign(spend_auth_msg.as_bytes()).to_bytes();
+
+        StealthClaim::PostLatticeSpendBound {
+            announcement_digest,
+            spend_root_blind,
+            pq_spend_root,
+            ot_schnorr_pk,
+            ot_schnorr_sig,
+            pq_wots_pub_seed,
+            pq_wots_root,
+            pq_wots_chains,
+            slh_dsa_256s_sig,
+        }
+    }
 }
 
 fn open_output_v4(
@@ -1906,7 +2533,9 @@ fn open_output_v4(
     meta: &StealthMetaAddressV4,
     output: &StealthOutputV4,
 ) -> Option<([u8; 32], [u8; 32])> {
-    if output.kem_ciphertext.suite != meta.scan_kem_ek.suite {
+    if output.kem_ciphertext.suite != meta.scan_kem_ek.suite
+        || !is_canonical_high_order_x25519_point(&output.ephemeral_pub)
+    {
         return None;
     }
     let mut shared = x25519(scan_secret, &output.ephemeral_pub);
@@ -1993,6 +2622,9 @@ pub fn derive_stealth_output_v4(
 ) -> Option<(StealthOutputV4, [u8; 32], [u8; 32])> {
     let kem_suite = recipient.scan_kem_ek.suite;
     let kem_params = kem_suite.ml_kem_params()?;
+    if !is_canonical_high_order_x25519_point(&recipient.scan_pub) {
+        return None;
+    }
     let spend_pt = EdwardsPoint::from_bytes(&recipient.spend_schnorr_pk)?;
     if !spend_pt.is_prime_order() {
         return None;
@@ -2197,6 +2829,9 @@ pub fn derive_stealth_output_with_ovk(
     ephemeral_seed: &[u8; 32],
     ovk_receipt: Option<(&[u8; 32], &[u8])>,
 ) -> Option<(StealthOutput, [u8; 32], [u8; 32])> {
+    if !is_canonical_high_order_x25519_point(&recipient.scan_pub) {
+        return None;
+    }
     let spend_pt = EdwardsPoint::from_bytes(&recipient.spend_schnorr_pk)?;
     if !spend_pt.is_prime_order() {
         return None;
@@ -2322,32 +2957,27 @@ pub fn seal_stealth_memo(memo_key: &[u8; 32], memo: &str) -> Vec<u8> {
     sealed
 }
 
-/// Opens a memo sealed by [`seal_stealth_memo`] with the output's `memo_key`. The nonce stored
-/// with the ciphertext is tried first. A memo written before nonces were stored (ciphertext and
-/// tag only, sealed under an all-zero nonce) is tried only when that fails. `None` if it is not
-/// one, was changed, or is not UTF-8.
+/// Opens a memo sealed by [`seal_stealth_memo`] with the output's `memo_key`.
+///
+/// Requires an explicit non-zero 12-byte nonce prefix followed by ChaCha20-Poly1305 ciphertext
+/// and 16-byte tag (`ID-12`: legacy un-nonced / all-zero-nonce memos are rejected on V3/V4 outputs).
+/// Returns `None` if malformed, tampered, zero-nonced, or not valid UTF-8.
 pub fn open_stealth_memo(memo_key: &[u8; 32], sealed: &[u8]) -> Option<String> {
     let new_min = STEALTH_MEMO_NONCE_LEN + 1 + STEALTH_MEMO_TAG_LEN;
     let new_max = STEALTH_MEMO_NONCE_LEN + MAX_STEALTH_MEMO_BYTES + STEALTH_MEMO_TAG_LEN;
-    if (new_min..=new_max).contains(&sealed.len()) {
-        let (nonce_bytes, body) = sealed.split_at(STEALTH_MEMO_NONCE_LEN);
-        let mut nonce = [0u8; STEALTH_MEMO_NONCE_LEN];
-        nonce.copy_from_slice(nonce_bytes);
-        match open_stealth_memo_aead(memo_key, &nonce, body) {
-            MemoOpen::Plain(text) => return Some(text),
-            // The stored nonce authenticated. Do not treat the same bytes as an old zero-nonce memo.
-            MemoOpen::Authenticated => return None,
-            MemoOpen::Rejected => {}
-        }
+    if !(new_min..=new_max).contains(&sealed.len()) {
+        return None;
     }
-    let old_max = MAX_STEALTH_MEMO_BYTES + STEALTH_MEMO_TAG_LEN;
-    if (1 + STEALTH_MEMO_TAG_LEN..=old_max).contains(&sealed.len()) {
-        return match open_stealth_memo_aead(memo_key, &[0u8; STEALTH_MEMO_NONCE_LEN], sealed) {
-            MemoOpen::Plain(text) => Some(text),
-            MemoOpen::Authenticated | MemoOpen::Rejected => None,
-        };
+    let (nonce_bytes, body) = sealed.split_at(STEALTH_MEMO_NONCE_LEN);
+    let mut nonce = [0u8; STEALTH_MEMO_NONCE_LEN];
+    nonce.copy_from_slice(nonce_bytes);
+    if ct_eq_slice(&nonce, &[0u8; STEALTH_MEMO_NONCE_LEN]) {
+        return None;
     }
-    None
+    match open_stealth_memo_aead(memo_key, &nonce, body) {
+        MemoOpen::Plain(text) => Some(text),
+        MemoOpen::Authenticated | MemoOpen::Rejected => None,
+    }
 }
 
 fn trimmed_stealth_memo(memo: &str) -> &[u8] {
@@ -2554,7 +3184,7 @@ mod memo_tests {
     }
 
     #[test]
-    fn new_memos_carry_a_fresh_nonce_and_old_zero_nonce_memos_still_open() {
+    fn new_memos_carry_a_fresh_nonce_and_legacy_zero_nonce_memos_are_rejected() {
         let key = [9u8; 32];
         let first = seal_stealth_memo(&key, "thanks");
         let second = seal_stealth_memo(&key, "thanks");
@@ -2568,7 +3198,7 @@ mod memo_tests {
         );
         assert_eq!(open_stealth_memo(&key, &first).as_deref(), Some("thanks"));
         assert_eq!(open_stealth_memo(&key, &second).as_deref(), Some("thanks"));
-        // Ciphertext without its nonce is not a zero-nonce memo.
+        // Ciphertext without its nonce is rejected.
         assert_eq!(
             open_stealth_memo(&key, &first[STEALTH_MEMO_NONCE_LEN..]),
             None
@@ -2577,12 +3207,21 @@ mod memo_tests {
         bad_nonce[0] ^= 0xff;
         assert_eq!(open_stealth_memo(&key, &bad_nonce), None);
 
+        // ID-12: Legacy zero-nonce memos (both unprefixed and explicit 0-nonce prefixed) are rejected.
         let old = super::seal_stealth_memo_legacy_zero_nonce(&key, "thanks");
         assert_eq!(old.len(), "thanks".len() + 16);
-        assert_eq!(open_stealth_memo(&key, &old).as_deref(), Some("thanks"));
-        let mut flipped = old.clone();
-        flipped[0] ^= 1;
-        assert_eq!(open_stealth_memo(&key, &flipped), None);
+        assert_eq!(open_stealth_memo(&key, &old), None);
+        let mut zero_prefixed = vec![0u8; STEALTH_MEMO_NONCE_LEN];
+        zero_prefixed.extend_from_slice(&old);
+        assert_eq!(open_stealth_memo(&key, &zero_prefixed), None);
+
+        // Decoupled KEM memo key helper is domain-separated from `stealth_memo_key_v3`.
+        let (kp, out, ss, memo_key) = output(0x19);
+        let _ = kp;
+        let decoupled =
+            derive_stealth_memo_key_v3_from_kem(&ss, &out.ephemeral_pub, &out.kem_ciphertext);
+        assert_ne!(decoupled, memo_key);
+        assert_ne!(decoupled, ss);
     }
 
     #[test]
@@ -2823,7 +3462,12 @@ mod memo_tests {
         // attacker's own SLH-DSA-256s key while claiming Bob's `pq_spend_root`:
         let (fake_wots_seed, fake_wots_pub, fake_wots_root) =
             stealth_v4_spend_bound_wots_params(&kem_ss, &[0u8; 32], &announcement_digest);
-        let pq_msg = pq_claim_message_v4(&v4_msg, &forged_schnorr_sig, &spend_auth_commit);
+        let pq_msg = pq_claim_message_v4(
+            &v4_msg,
+            &forged_schnorr_sig,
+            &spend_auth_commit,
+            &fake_wots_pub,
+        );
         let fake_wots_chains = wots_shake256_one_time_sign(
             &fake_wots_seed,
             &fake_wots_pub,
@@ -2835,6 +3479,7 @@ mod memo_tests {
             &v4_msg,
             &announcement_digest,
             &spend_auth_commit,
+            &fake_wots_pub,
             &fake_wots_root,
             &forged_schnorr_sig,
         );
@@ -2943,5 +3588,342 @@ mod memo_tests {
             StealthOutputV4::from_bytes(&reserved_out.to_bytes()),
             Some(reserved_out)
         );
+    }
+
+    #[test]
+    fn id01_crqc_ecdlp_attacker_cannot_forge_pq_hybrid_with_spend_key_claim() {
+        let bob = StealthKeypair::from_seed(&[0x61; 32]);
+        let (out, ss, _) = derive_stealth_output_with_memo_key(&bob.meta_address(), &[0x62; 32])
+            .expect("valid v3 output");
+        let chain = crate::TEST_CHAIN;
+        let bob_account = Address([0x11; 32]);
+        let attacker_account = Address([0xee; 32]);
+
+        // Legitimate recipient claim succeeds.
+        let valid = bob.sign_claim_with_spend_key(&chain, &out.one_time_address, &bob_account, &ss);
+        assert!(verify_stealth_claim(
+            &chain,
+            &out.one_time_address,
+            &bob_account,
+            &valid
+        ));
+
+        // Simulate CRQC solving x = dlog(ot_schnorr_pk) from Bob's mempool claim without knowing `ss`.
+        let (_, pq_wots_pub_seed, pq_wots_root) = stealth_pq_wots_params(&ss);
+        let solved_ot_sk =
+            *bob.spend_kp.hybrid_schnorr_secret().unwrap() + stealth_tweak_scalar(&ss);
+
+        // Attacker generates their own HybridKeyBundle with secret m and sets tweak = x - m.
+        let attacker_kp =
+            Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x99; 32]);
+        let attacker_m = *attacker_kp.hybrid_schnorr_secret().unwrap();
+        let forged_tweak = solved_ot_sk - attacker_m;
+        let msg = claim_message(&chain, &out.one_time_address, &attacker_account);
+        let attacker_sig = attacker_kp
+            .sign_hybrid_publishing(msg.as_bytes())
+            .unwrap()
+            .to_bytes();
+
+        // Attempt 1: Attacker copies Bob's valid pq_wots_chains from the mempool claim.
+        let copied_chains = match &valid {
+            StealthClaim::PqHybridWithSpendKey { pq_wots_chains, .. } => pq_wots_chains.clone(),
+            _ => unreachable!(),
+        };
+        let forged_copied = StealthClaim::PqHybridWithSpendKey {
+            spend_pub: attacker_kp.public_key().merkle_root.0,
+            tweak_scalar: forged_tweak.0,
+            pq_wots_pub_seed,
+            pq_wots_root,
+            pq_wots_chains: copied_chains,
+            hybrid_signature: attacker_sig.clone(),
+        };
+        assert!(
+            !verify_stealth_claim(
+                &chain,
+                &out.one_time_address,
+                &attacker_account,
+                &forged_copied
+            ),
+            "C-11/ID-01: CRQC attacker replaying WOTS chains with substituted HybridKeyBundle MUST fail"
+        );
+
+        // Attempt 2: Attacker signs with a fake WOTS seed (does not match committed pq_wots_root).
+        let fake_pq_msg = pq_hybrid_claim_message(
+            &msg,
+            &attacker_kp.public_key().merkle_root.0,
+            &forged_tweak.0,
+            &attacker_sig,
+        );
+        let fake_chains = wots_one_time_sign(
+            &[0xaa; 32],
+            &pq_wots_pub_seed,
+            &pq_wots_root,
+            fake_pq_msg.as_bytes(),
+        );
+        let forged_fake_wots = StealthClaim::PqHybridWithSpendKey {
+            spend_pub: attacker_kp.public_key().merkle_root.0,
+            tweak_scalar: forged_tweak.0,
+            pq_wots_pub_seed,
+            pq_wots_root,
+            pq_wots_chains: fake_chains,
+            hybrid_signature: attacker_sig,
+        };
+        assert!(
+            !verify_stealth_claim(
+                &chain,
+                &out.one_time_address,
+                &attacker_account,
+                &forged_fake_wots
+            ),
+            "C-11/ID-01: CRQC attacker with forged WOTS chains MUST fail"
+        );
+    }
+
+    #[test]
+    fn id07_non_canonical_x25519_and_malformed_output_try_to_bytes_fail_safely() {
+        let kp = StealthKeypair::from_seed(&[0x71; 32]);
+        let mut meta_bytes = kp.meta_address().to_bytes();
+        // Set bit 255 on scan_pub (non-canonical X25519 u-coordinate).
+        meta_bytes[31] |= 0x80;
+        assert!(
+            StealthMetaAddress::from_bytes(&meta_bytes).is_none(),
+            "M-01/ID-07: non-canonical scan_pub must be rejected"
+        );
+
+        let (mut out, _, _) =
+            derive_stealth_output_with_memo_key(&kp.meta_address(), &[0x72; 32]).unwrap();
+        let mut out_bytes = out.try_to_bytes().unwrap();
+        out_bytes[32] |= 0x80; // bit 255 of ephemeral_pub
+        assert!(
+            StealthOutput::from_bytes(&out_bytes).is_none(),
+            "M-01/ID-07: non-canonical ephemeral_pub must be rejected"
+        );
+
+        // Non-panicking try_to_bytes rejects malformed field lengths cleanly.
+        out.kem_ciphertext.truncate(10);
+        assert!(out.try_to_bytes().is_none());
+        assert!(out.to_bytes().is_empty());
+    }
+
+    #[test]
+    fn a1_m5_stealth_v4_outputs_have_distinct_spend_commitments_bound_wots_and_diversified_unlinkability()
+     {
+        let mut bob = StealthKeypairV4::from_seed(&[0x85; 32]);
+        let meta = bob.meta_address();
+        assert_eq!(
+            StealthMetaAddressV4::from_uri(&meta.to_uri()),
+            Some(meta.clone())
+        );
+
+        // 1. Two Stealth V4 outputs to the SAME meta-address must have distinct, unlinkable
+        //    on-chain spend commitments (`spend_auth_commit`, `one_time_address`, `ot_schnorr_pk`,
+        //    `spend_root_blind`, `pq_wots_root`, `pq_wots_pub_seed`).
+        let (out1, ss1, _) = derive_stealth_output_v4(&meta, &[0x11; 32], None).unwrap();
+        let (out2, ss2, _) = derive_stealth_output_v4(&meta, &[0x22; 32], None).unwrap();
+        assert_ne!(out1.one_time_address, out2.one_time_address);
+        assert_ne!(out1.ephemeral_pub, out2.ephemeral_pub);
+        assert_ne!(out1.announcement_digest(), out2.announcement_digest());
+
+        let blind1 = stealth_v4_spend_root_blind(&ss1, &out1.announcement_digest().0);
+        let blind2 = stealth_v4_spend_root_blind(&ss2, &out2.announcement_digest().0);
+        let commit1 = stealth_v4_spend_auth_commit(
+            &blind1,
+            &meta.pq_spend_root,
+            &out1.announcement_digest().0,
+        );
+        let commit2 = stealth_v4_spend_auth_commit(
+            &blind2,
+            &meta.pq_spend_root,
+            &out2.announcement_digest().0,
+        );
+        assert_ne!(blind1, blind2);
+        assert_ne!(commit1, commit2);
+
+        let chain = crate::TEST_CHAIN;
+        let claimant = Address([0x44; 32]);
+        let claim1 = bob.sign_claim_v4(&chain, &out1, &claimant, &ss1);
+        let claim2 = bob.sign_claim_v4(&chain, &out2, &claimant, &ss2);
+        assert!(verify_stealth_claim(
+            &chain,
+            &out1.one_time_address,
+            &claimant,
+            &claim1
+        ));
+        assert!(verify_stealth_claim(
+            &chain,
+            &out2.one_time_address,
+            &claimant,
+            &claim2
+        ));
+
+        // Tampering with `pq_wots_pub_seed` on a valid PostLatticeSpendBound claim must fail closed.
+        let mut tampered_wots = claim1.clone();
+        if let StealthClaim::PostLatticeSpendBound {
+            pq_wots_pub_seed, ..
+        } = &mut tampered_wots
+        {
+            pq_wots_pub_seed[0] ^= 0x01;
+        }
+        assert!(!verify_stealth_claim(
+            &chain,
+            &out1.one_time_address,
+            &claimant,
+            &tampered_wots
+        ));
+
+        // 2. Per-invoice diversified V4 meta-addresses share ZERO identical public fields across
+        //    distinct diversifiers (or against the base meta-address) AND produce distinct,
+        //    unlinkable on-chain `pq_spend_root` / `SLH-DSA-256s` public keys, while watch-only
+        //    diversified scanning and diversified claiming round-trip cleanly across active KEMs.
+        let meta_d0 = bob.diversified_meta_address(0);
+        let meta_d1 = bob.diversified_meta_address(1);
+        for (a, b, label) in [
+            (&meta_d0, &meta_d1, "d0 vs d1"),
+            (&meta_d0, &meta, "d0 vs base"),
+            (&meta_d1, &meta, "d1 vs base"),
+        ] {
+            assert_ne!(a.scan_pub, b.scan_pub, "{label}: scan_pub must differ");
+            assert_ne!(
+                a.scan_kem_ek, b.scan_kem_ek,
+                "{label}: scan_kem_ek must differ"
+            );
+            assert_ne!(
+                a.spend_schnorr_pk, b.spend_schnorr_pk,
+                "{label}: spend_schnorr_pk must differ"
+            );
+            assert_ne!(a.spend_pub, b.spend_pub, "{label}: spend_pub must differ");
+            assert_ne!(
+                a.pq_spend_root, b.pq_spend_root,
+                "{label}: pq_spend_root must differ"
+            );
+        }
+        assert_eq!(
+            StealthMetaAddressV4::from_bytes(&meta_d0.to_bytes()),
+            Some(meta_d0.clone())
+        );
+        assert_eq!(
+            StealthMetaAddressV4::from_uri(&meta_d1.to_uri()),
+            Some(meta_d1.clone())
+        );
+
+        let (dout0, dss0, dmemo0) = derive_stealth_output_v4(&meta_d0, &[0x31; 32], None).unwrap();
+        let (dout1, dss1, dmemo1) = derive_stealth_output_v4(&meta_d1, &[0x32; 32], None).unwrap();
+        assert_eq!(
+            bob.scan_and_open_v4_diversified(0, &dout0),
+            Some((dss0, dmemo0))
+        );
+        assert_eq!(
+            bob.scan_and_open_v4_diversified(1, &dout1),
+            Some((dss1, dmemo1))
+        );
+        assert!(bob.scan_and_open_v4(&dout0).is_none());
+        assert!(bob.scan_and_open_v4_diversified(0, &dout1).is_none());
+        assert!(bob.scan_and_open_v4_diversified(1, &dout0).is_none());
+
+        // Watch-only diversified scanning (`StealthViewKeyV4` — zero spend secrets):
+        let view_multi = bob.view_key_with_diversifiers([0, 1]);
+        assert_eq!(
+            view_multi.diversified_view_key(0).unwrap().meta_address(),
+            meta_d0
+        );
+        assert_eq!(
+            view_multi.diversified_view_key(1).unwrap().meta_address(),
+            meta_d1
+        );
+        assert!(view_multi.diversified_view_key(99).is_none());
+        assert_eq!(
+            view_multi.scan_and_open_v4_diversified(0, &dout0),
+            Some((dss0, dmemo0))
+        );
+        assert_eq!(
+            view_multi.scan_and_open_v4_diversified(1, &dout1),
+            Some((dss1, dmemo1))
+        );
+        assert!(view_multi.scan_and_open_v4_diversified(0, &dout1).is_none());
+        assert_eq!(
+            bob.diversified_view_key(0).scan_and_open_v4(&dout0),
+            Some((dss0, dmemo0))
+        );
+        assert_eq!(
+            bob.view_key().scan_and_open_v4_diversified_with_pq_root(
+                1,
+                &meta_d1.pq_spend_root,
+                &dout1
+            ),
+            Some((dss1, dmemo1))
+        );
+
+        let dclaim0 = bob.sign_claim_v4_diversified(&chain, &dout0, &claimant, &dss0, 0);
+        let dclaim1 = bob.sign_claim_v4_diversified(&chain, &dout1, &claimant, &dss1, 1);
+        let wrong_div_claim = bob.sign_claim_v4_diversified(&chain, &dout0, &claimant, &dss0, 1);
+        assert!(verify_stealth_claim(
+            &chain,
+            &dout0.one_time_address,
+            &claimant,
+            &dclaim0
+        ));
+        assert!(verify_stealth_claim(
+            &chain,
+            &dout1.one_time_address,
+            &claimant,
+            &dclaim1
+        ));
+        assert!(!verify_stealth_claim(
+            &chain,
+            &dout0.one_time_address,
+            &claimant,
+            &wrong_div_claim
+        ));
+
+        // ML-KEM-768 V4 keypair also diversifies all 5 fields cleanly and round-trips end-to-end.
+        let bob768 =
+            StealthKeypairV4::from_seed_with_kem_suite(&[0x86; 32], KemSuiteId::X25519MlKem768)
+                .unwrap();
+        let m768_0 = bob768.diversified_meta_address(0);
+        let m768_1 = bob768.diversified_meta_address(1);
+        assert_eq!(m768_0.scan_kem_ek.suite, KemSuiteId::X25519MlKem768);
+        assert_ne!(m768_0.scan_pub, m768_1.scan_pub);
+        assert_ne!(m768_0.scan_kem_ek, m768_1.scan_kem_ek);
+        assert_ne!(m768_0.spend_schnorr_pk, m768_1.spend_schnorr_pk);
+        assert_ne!(m768_0.spend_pub, m768_1.spend_pub);
+        assert_ne!(m768_0.pq_spend_root, m768_1.pq_spend_root);
+        let (o768, ss768, memo768) = derive_stealth_output_v4(&m768_0, &[0x33; 32], None).unwrap();
+        assert_eq!(
+            bob768.diversified_view_key(0).scan_and_open_v4(&o768),
+            Some((ss768, memo768))
+        );
+        let c768 = bob768.sign_claim_v4_diversified(&chain, &o768, &claimant, &ss768, 0);
+        assert!(verify_stealth_claim(
+            &chain,
+            &o768.one_time_address,
+            &claimant,
+            &c768
+        ));
+
+        match (&dclaim0, &dclaim1) {
+            (
+                StealthClaim::PostLatticeSpendBound {
+                    pq_spend_root: r0,
+                    slh_dsa_256s_sig: s0,
+                    ..
+                },
+                StealthClaim::PostLatticeSpendBound {
+                    pq_spend_root: r1,
+                    slh_dsa_256s_sig: s1,
+                    ..
+                },
+            ) => {
+                assert_ne!(
+                    r0, r1,
+                    "diversified claims must not leak a static pq_spend_root"
+                );
+                assert_ne!(
+                    &s0[..crate::slh_dsa::SLH_DSA_256S_PK_BYTES],
+                    &s1[..crate::slh_dsa::SLH_DSA_256S_PK_BYTES],
+                    "diversified claims must use distinct SLH-DSA-256s public keys"
+                );
+            }
+            _ => panic!("expected PostLatticeSpendBound claims"),
+        }
     }
 }

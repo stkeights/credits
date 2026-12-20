@@ -308,13 +308,16 @@ fn suite_384_tamper_rejection_on_every_field_and_node() {
         );
     }
 
-    // 3. OOD values.
+    // 3. OOD values: because `PARAMS.grinding_bits == 20`, mutating OOD values invalidates the
+    //    transcript prior to grinding PoW and is rejected immediately at the pre-INTT PoW gate
+    //    (`03 H-02`). Under `grinding_bits == 0` (see `suite_0x02_pq128_air_constraints`), OOD
+    //    mismatch is reported directly.
     {
         let mut bad = proof.clone();
         bad.ood_trace[0] += Fp3::ONE;
         assert_eq!(
             verify_384(&air, &bad, &PARAMS),
-            Err(VerifyError::OodMismatch)
+            Err(VerifyError::ProofOfWork)
         );
     }
     {
@@ -322,7 +325,7 @@ fn suite_384_tamper_rejection_on_every_field_and_node() {
         bad.ood_trace_next[0] += Fp3::ONE;
         assert_eq!(
             verify_384(&air, &bad, &PARAMS),
-            Err(VerifyError::OodMismatch)
+            Err(VerifyError::ProofOfWork)
         );
     }
     {
@@ -330,7 +333,7 @@ fn suite_384_tamper_rejection_on_every_field_and_node() {
         bad.ood_composition[0] += Fp3::ONE;
         assert_eq!(
             verify_384(&air, &bad, &PARAMS),
-            Err(VerifyError::OodMismatch)
+            Err(VerifyError::ProofOfWork)
         );
     }
 
@@ -627,5 +630,65 @@ fn suite_384_periodic_air_cheater_and_statement_binding() {
     assert_eq!(
         verify_384(&real, &cheat, &FAST_FLOOR_PARAMS),
         Err(VerifyError::OodMismatch)
+    );
+
+    // Regression test (03 H-03): `verify_envelope_with_expected_suite` blocks silent PQ
+    // downgrade from suite `0x02` (SHA3-384) to `0x01` (SHA-256) or `0x05` (RPO-256).
+    let fib_valid = fib_trace(32);
+    let fib_air = Fib {
+        rows: 32,
+        output: fib_valid[1][31],
+        lax: false,
+    };
+    let env_01 = prove_envelope(
+        &fib_air,
+        &fib_valid,
+        &FAST_FLOOR_PARAMS,
+        [0x91; 32],
+        xcr_stark::DigestMode::Sha256,
+    )
+    .unwrap();
+    let env_02 = prove_envelope(
+        &fib_air,
+        &fib_valid,
+        &FAST_FLOOR_PARAMS,
+        [0x92; 32],
+        xcr_stark::DigestMode::Sha3_384,
+    )
+    .unwrap();
+    let env_05 = prove_envelope(
+        &fib_air,
+        &fib_valid,
+        &FAST_FLOOR_PARAMS,
+        [0x93; 32],
+        xcr_stark::DigestMode::Rpo256,
+    )
+    .unwrap();
+    assert_eq!(
+        xcr_stark::verify_envelope_with_expected_suite(
+            &fib_air,
+            &env_02,
+            &FAST_FLOOR_PARAMS,
+            PROOF_SUITE_GOLDILOCKS_SHA3_384_V1,
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        xcr_stark::verify_envelope_with_expected_suite(
+            &fib_air,
+            &env_01,
+            &FAST_FLOOR_PARAMS,
+            PROOF_SUITE_GOLDILOCKS_SHA3_384_V1,
+        ),
+        Err(VerifyError::BadStatement)
+    );
+    assert_eq!(
+        xcr_stark::verify_envelope_with_expected_suite(
+            &fib_air,
+            &env_05,
+            &FAST_FLOOR_PARAMS,
+            PROOF_SUITE_GOLDILOCKS_SHA3_384_V1,
+        ),
+        Err(VerifyError::BadStatement)
     );
 }

@@ -39,11 +39,27 @@ use xcr_crypto::domain_hash;
 use xcr_primitives::{EpochId, Hash32};
 
 pub const DEFAULT_SEED_VDF_ITERATIONS: u32 = 4_096;
-/// Mainnet target sequential VDF iteration count (`Q-03` PQ beacon).
+/// Mainnet target sequential VDF iteration count (`Q-03` PQ beacon, `HIGH-05`).
 pub const MAINNET_SEED_VDF_ITERATIONS: u32 = 65_536;
+/// Hard upper cap on accepted VDF iteration counts in [`verify_ungrindable_epoch_seed`] so an
+/// attacker-supplied `iterations = u32::MAX` proof cannot cause multi-minute CPU DoS (`HIGH-05`).
+pub const MAX_SEED_VDF_ITERATIONS: u32 = 262_144;
 /// Nominal checkpoint count for [`MAINNET_SEED_VDF_ITERATIONS`] (16 segments of 4,096 steps).
 pub const MAINNET_SEED_VDF_CHECKPOINTS: u32 = 16;
 pub const SEED_VDF_CHECKPOINT_STRIDE: u32 = 512;
+
+/// Returns the canonical required sequential seed VDF iteration count for `network`:
+/// [`MAINNET_SEED_VDF_ITERATIONS`] (`65,536`) on Mainnet, [`DEFAULT_SEED_VDF_ITERATIONS`] (`4,096`)
+/// on TestnetBeta and LocalDevnet (`HIGH-05`).
+#[inline]
+pub const fn seed_vdf_iterations_for_network(network: crate::NetworkProfile) -> u32 {
+    match network {
+        crate::NetworkProfile::Mainnet => MAINNET_SEED_VDF_ITERATIONS,
+        crate::NetworkProfile::TestnetBeta | crate::NetworkProfile::LocalDevnet => {
+            DEFAULT_SEED_VDF_ITERATIONS
+        }
+    }
+}
 
 /// Timestamp observation signed by an active validator during epoch sealing.
 
@@ -116,14 +132,15 @@ pub fn combine_vrf_reveals(reveals: &[[u8; 32]]) -> [u8; 32] {
 }
 
 /// Verifies a [`VdfSeedProof`] against its public inputs and intermediate segment checkpoints.
-/// Rejects `proof.iterations == 0` (a zero-step proof skips the sequential delay entirely).
+/// Rejects `proof.iterations == 0` (skipped delay) and `proof.iterations > MAX_SEED_VDF_ITERATIONS`
+/// (unbounded CPU DoS, `HIGH-05`).
 pub fn verify_ungrindable_epoch_seed(
     prev_seed: &Hash32,
     quorum_cert_digest: &Hash32,
     sorted_share_root: &Hash32,
     proof: &VdfSeedProof,
 ) -> bool {
-    if proof.iterations == 0 {
+    if proof.iterations == 0 || proof.iterations > MAX_SEED_VDF_ITERATIONS {
         return false;
     }
     let expected_pre = domain_hash(
@@ -157,7 +174,7 @@ pub fn verify_ungrindable_epoch_seed(
 }
 
 /// Verifies a [`VdfSeedProof`] and enforces `proof.iterations == expected_iterations` (rejecting
-/// `expected_iterations == 0`).
+/// `expected_iterations == 0` or `expected_iterations > MAX_SEED_VDF_ITERATIONS`, `HIGH-05`).
 pub fn verify_ungrindable_epoch_seed_exact(
     prev_seed: &Hash32,
     quorum_cert_digest: &Hash32,
@@ -165,10 +182,56 @@ pub fn verify_ungrindable_epoch_seed_exact(
     proof: &VdfSeedProof,
     expected_iterations: u32,
 ) -> bool {
-    if expected_iterations == 0 || proof.iterations != expected_iterations {
+    if expected_iterations == 0
+        || expected_iterations > MAX_SEED_VDF_ITERATIONS
+        || proof.iterations != expected_iterations
+    {
         return false;
     }
     verify_ungrindable_epoch_seed(prev_seed, quorum_cert_digest, sorted_share_root, proof)
+}
+
+/// Output of a full sequential delay bound to the outgoing certificate and the sorted Share-DAG
+/// root, enforcing the canonical Mainnet delay ([`MAINNET_SEED_VDF_ITERATIONS`] = `65,536`,
+/// `HIGH-05`).
+pub fn committed_seed_after_mainnet_delay(
+    prev_seed: &Hash32,
+    quorum_cert_digest: &Hash32,
+    sorted_share_root: &Hash32,
+    proof: &VdfSeedProof,
+) -> Option<Hash32> {
+    if !verify_ungrindable_epoch_seed_exact(
+        prev_seed,
+        quorum_cert_digest,
+        sorted_share_root,
+        proof,
+        MAINNET_SEED_VDF_ITERATIONS,
+    ) {
+        return None;
+    }
+    Some(proof.output_seed)
+}
+
+/// Output of a full sequential delay enforcing [`seed_vdf_iterations_for_network`] (`65,536` on
+/// Mainnet, `4,096` on TestnetBeta/LocalDevnet, `HIGH-05`).
+pub fn committed_seed_after_delay_for_network(
+    network: crate::NetworkProfile,
+    prev_seed: &Hash32,
+    quorum_cert_digest: &Hash32,
+    sorted_share_root: &Hash32,
+    proof: &VdfSeedProof,
+) -> Option<Hash32> {
+    let expected = seed_vdf_iterations_for_network(network);
+    if !verify_ungrindable_epoch_seed_exact(
+        prev_seed,
+        quorum_cert_digest,
+        sorted_share_root,
+        proof,
+        expected,
+    ) {
+        return None;
+    }
+    Some(proof.output_seed)
 }
 
 /// Output of a full sequential delay bound to the outgoing certificate and the sorted Share-DAG root.
@@ -292,5 +355,101 @@ mod tests {
         tampered.checkpoints = proof_a_again.checkpoints.clone();
         tampered.output_seed.0[0] ^= 1;
         assert!(committed_seed_after_delay(&prev, &qc, &shares_a, &tampered).is_none());
+    }
+
+    #[test]
+    fn high05_mainnet_uses_65536_vdf_iterations_and_caps_cpu_dos() {
+        assert_eq!(
+            seed_vdf_iterations_for_network(crate::NetworkProfile::Mainnet),
+            MAINNET_SEED_VDF_ITERATIONS
+        );
+        assert_eq!(MAINNET_SEED_VDF_ITERATIONS, 65_536);
+        assert_eq!(
+            seed_vdf_iterations_for_network(crate::NetworkProfile::LocalDevnet),
+            DEFAULT_SEED_VDF_ITERATIONS
+        );
+        assert_eq!(MAX_SEED_VDF_ITERATIONS, 262_144);
+
+        let prev = Hash32::from_bytes([0x51; 32]);
+        let qc = Hash32::from_bytes([0x52; 32]);
+        let shares = Hash32::from_bytes([0x53; 32]);
+
+        // Unbounded iteration count (`MAX_SEED_VDF_ITERATIONS + 1` or `u32::MAX`) fails in O(1)!
+        let dos_proof = VdfSeedProof {
+            epoch: EpochId(9),
+            pre_delay_seed: Hash32::ZERO,
+            iterations: u32::MAX,
+            checkpoints: Vec::new(),
+            output_seed: Hash32::ZERO,
+        };
+        assert!(!verify_ungrindable_epoch_seed(
+            &prev, &qc, &shares, &dos_proof
+        ));
+        assert!(!verify_ungrindable_epoch_seed_exact(
+            &prev,
+            &qc,
+            &shares,
+            &dos_proof,
+            u32::MAX
+        ));
+        let just_over = VdfSeedProof {
+            iterations: MAX_SEED_VDF_ITERATIONS + 1,
+            ..dos_proof
+        };
+        assert!(!verify_ungrindable_epoch_seed(
+            &prev, &qc, &shares, &just_over
+        ));
+
+        // 4,096-step devnet proof is rejected by Mainnet delay verifier, while 65,536-step passes!
+        let dev_proof = prove_ungrindable_epoch_seed(
+            &prev,
+            EpochId(9),
+            &qc,
+            &shares,
+            DEFAULT_SEED_VDF_ITERATIONS,
+        );
+        assert!(committed_seed_after_mainnet_delay(&prev, &qc, &shares, &dev_proof).is_none());
+        assert!(
+            committed_seed_after_delay_for_network(
+                crate::NetworkProfile::Mainnet,
+                &prev,
+                &qc,
+                &shares,
+                &dev_proof,
+            )
+            .is_none()
+        );
+        assert!(
+            committed_seed_after_delay_for_network(
+                crate::NetworkProfile::LocalDevnet,
+                &prev,
+                &qc,
+                &shares,
+                &dev_proof,
+            )
+            .is_some()
+        );
+
+        let mainnet_proof = prove_ungrindable_epoch_seed(
+            &prev,
+            EpochId(9),
+            &qc,
+            &shares,
+            MAINNET_SEED_VDF_ITERATIONS,
+        );
+        assert_eq!(
+            committed_seed_after_mainnet_delay(&prev, &qc, &shares, &mainnet_proof),
+            Some(mainnet_proof.output_seed)
+        );
+        assert_eq!(
+            committed_seed_after_delay_for_network(
+                crate::NetworkProfile::Mainnet,
+                &prev,
+                &qc,
+                &shares,
+                &mainnet_proof,
+            ),
+            Some(mainnet_proof.output_seed)
+        );
     }
 }

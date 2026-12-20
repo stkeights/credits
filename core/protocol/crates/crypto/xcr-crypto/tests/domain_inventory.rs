@@ -175,6 +175,19 @@ fn long_lived_digests_wrap_as_v1_state_commitment_envelopes() {
         "XCR.SHAREDAG.ID.V2",
         "XCR.TX.FAST_TRANSFER.V3",
         "XCR.LIGHT.CHAIN_SEAL.V2",
+        "XCR.FORS.ESCAPE_ROTATION_NULLIFIER.V1",
+        "XCR.XMSS.SHAKE256.MSG.CHAIN.V1",
+        "XCR.XMSS.SHAKE256.ROLLOVER.CHAIN.V1",
+        "XCR.WALLET.SLH_DSA_256S_KEY.V1",
+        "XCR.WALLET.HYBRID87_KEY.V1",
+        "XCR.WALLET.SLH_DSA_128S_KEY.V1",
+        "XCR.WALLET.STEALTH_V4_KEY.V1",
+        "XCR.GUARDIAN.STATELESS_SLH_DSA_256S.V1",
+        "XCR.GUARDIAN.STATELESS_HYBRID87.V1",
+        "XCR.GUARDIAN.STATELESS_SLH_DSA.V1",
+        "XCR.RPO_XMSS.EPOCH_KEY.SHAKE256.V2",
+        "XCR.STARK.M31.TRANSCRIPT.SHAKE256.V1",
+        "XCR.POOL.EMERGENCY.BACKUP_CM.SHAKE256.V1",
     ] {
         assert!(ACTIVE.contains(&domain), "{domain}");
         let dig = domain_hash(domain, &[b"freeze-pin"]);

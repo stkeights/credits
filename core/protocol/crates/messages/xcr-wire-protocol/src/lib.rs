@@ -98,16 +98,3 @@ pub const MAX_SINGLE_UDP_DATAGRAM_BYTES: usize = 1_200;
 /// unified transport limit (`[E-04]`). Message limits here are checked against it, so it is part
 /// of the wire format; both `WireFrame::decode` and the transport in `xcr-net-link` enforce it.
 pub const MAX_FRAGMENTED_PACKET_BYTES: usize = 4 * 1024 * 1024;
-
-#[allow(dead_code, deprecated, unused_imports)]
-#[deprecated(since = "0.5.7", note = "split into `rpc_family` and `rpc_guardian`")]
-pub mod rpc_family_guardian {
-    pub use super::rpc_family::*;
-    pub use super::rpc_guardian::*;
-}
-
-#[allow(dead_code, deprecated, unused_imports)]
-#[deprecated(since = "0.5.7", note = "renamed to `rpc_inheritance`")]
-pub mod rpc_legacy {
-    pub use super::rpc_inheritance::*;
-}

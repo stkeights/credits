@@ -115,15 +115,30 @@ impl From<CsprngError> for io::Error {
     }
 }
 
+fn fill_bytes_with<F>(buf: &mut [u8], filler: F) -> Result<(), CsprngError>
+where
+    F: FnOnce(&mut [u8]) -> Result<(), CsprngError>,
+{
+    if buf.is_empty() {
+        return Ok(());
+    }
+    if let Err(err) = filler(buf) {
+        // Defense-in-depth (M-06): scrub any partially written OS RNG bytes before returning Err.
+        crate::zeroize::zeroize_bytes(buf);
+        return Err(err);
+    }
+    Ok(())
+}
+
 /// Fills `buf` with bytes from the operating system's CSPRNG.
+///
+/// If the underlying OS call fails partway through a multi-chunk fill, `buf` is zeroized before
+/// returning `Err` so no partial/low-entropy key material remains in caller memory.
 ///
 /// On `wasm32`, non-empty calls return [`Err(CsprngError::UnsupportedTarget)`] without falling
 /// back to weak entropy; WASM hosts must supply `crypto.getRandomValues` (or `wasi:random`).
 pub fn fill_bytes(buf: &mut [u8]) -> Result<(), CsprngError> {
-    if buf.is_empty() {
-        return Ok(());
-    }
-    imp::fill(buf)
+    fill_bytes_with(buf, imp::fill)
 }
 
 /// Returns 32 bytes from the operating system's CSPRNG.
@@ -330,52 +345,91 @@ compile_error!("xcr-csprng: no operating-system CSPRNG is wired up for this targ
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    #[cfg(feature = "std")]
+    mod std_tests {
+        use super::super::*;
 
-    #[test]
-    fn produces_distinct_non_zero_outputs() {
-        let a = random_32().expect("os rng");
-        let b = random_32().expect("os rng");
-        assert_ne!(a, [0u8; 32]);
-        assert_ne!(a, b);
+        #[test]
+        fn produces_distinct_non_zero_outputs() {
+            let a = random_32().expect("os rng");
+            let b = random_32().expect("os rng");
+            assert_ne!(a, [0u8; 32]);
+            assert_ne!(a, b);
+        }
+
+        #[test]
+        fn fills_large_and_empty_buffers() {
+            let mut empty: [u8; 0] = [];
+            fill_bytes(&mut empty).expect("empty fill");
+            let mut big = vec![0u8; 1 << 16];
+            fill_bytes(&mut big).expect("large fill");
+            // A 64 KiB all-zero output from a working CSPRNG has probability ~2^-524288.
+            assert!(big.iter().any(|&b| b != 0));
+        }
+
+        #[test]
+        fn concurrent_high_frequency_fills_succeed_without_fd_exhaustion() {
+            std::thread::scope(|s| {
+                for _ in 0..8 {
+                    s.spawn(|| {
+                        for _ in 0..256 {
+                            let r = random_32().expect("concurrent os rng");
+                            assert_ne!(r, [0u8; 32]);
+                        }
+                    });
+                }
+            });
+        }
+
+        #[test]
+        fn csprng_error_reports_kind_and_display() {
+            let unsupported = CsprngError::UnsupportedTarget;
+            assert_eq!(unsupported.kind(), io::ErrorKind::Unsupported);
+            assert!(unsupported.to_string().contains("crypto.getRandomValues"));
+            assert!(core::error::Error::source(&unsupported).is_none());
+
+            let io_err: io::Error = unsupported.into();
+            assert_eq!(io_err.kind(), io::ErrorKind::Unsupported);
+
+            let wrapped =
+                CsprngError::from(io::Error::new(io::ErrorKind::PermissionDenied, "denied"));
+            assert_eq!(wrapped.kind(), io::ErrorKind::PermissionDenied);
+            assert!(core::error::Error::source(&wrapped).is_some());
+        }
+
+        #[test]
+        fn partial_fill_error_zeroizes_entire_buffer() {
+            let mut buf = [0xAAu8; 512];
+            let res = fill_bytes_with(&mut buf, |out| {
+                // Simulate a multi-chunk OS RNG fill that wrote chunk 0 and failed on chunk 1.
+                for (i, b) in out[..256].iter_mut().enumerate() {
+                    *b = (i as u8).wrapping_add(1);
+                }
+                Err(CsprngError::Os(io::Error::other("simulated chunk 1 error")))
+            });
+            assert!(res.is_err());
+            assert!(
+                buf.iter().all(|&b| b == 0),
+                "M-06: partial OS RNG bytes must be wiped on error"
+            );
+        }
     }
 
-    #[test]
-    fn fills_large_and_empty_buffers() {
-        let mut empty: [u8; 0] = [];
-        fill_bytes(&mut empty).expect("empty fill");
-        let mut big = vec![0u8; 1 << 16];
-        fill_bytes(&mut big).expect("large fill");
-        // A 64 KiB all-zero output from a working CSPRNG has probability ~2^-524288.
-        assert!(big.iter().any(|&b| b != 0));
-    }
+    #[cfg(not(feature = "std"))]
+    mod no_std_tests {
+        use super::super::*;
 
-    #[test]
-    fn concurrent_high_frequency_fills_succeed_without_fd_exhaustion() {
-        std::thread::scope(|s| {
-            for _ in 0..8 {
-                s.spawn(|| {
-                    for _ in 0..256 {
-                        let r = random_32().expect("concurrent os rng");
-                        assert_ne!(r, [0u8; 32]);
-                    }
-                });
-            }
-        });
-    }
+        #[test]
+        fn no_std_fill_bytes_fails_closed_and_wipes_partial_output() {
+            let mut empty: [u8; 0] = [];
+            assert!(fill_bytes(&mut empty).is_ok());
 
-    #[test]
-    fn csprng_error_reports_kind_and_display() {
-        let unsupported = CsprngError::UnsupportedTarget;
-        assert_eq!(unsupported.kind(), io::ErrorKind::Unsupported);
-        assert!(unsupported.to_string().contains("crypto.getRandomValues"));
-        assert!(core::error::Error::source(&unsupported).is_none());
-
-        let io_err: io::Error = unsupported.into();
-        assert_eq!(io_err.kind(), io::ErrorKind::Unsupported);
-
-        let wrapped = CsprngError::from(io::Error::new(io::ErrorKind::PermissionDenied, "denied"));
-        assert_eq!(wrapped.kind(), io::ErrorKind::PermissionDenied);
-        assert!(core::error::Error::source(&wrapped).is_some());
+            let mut buf = [0xAAu8; 64];
+            assert!(matches!(
+                fill_bytes(&mut buf),
+                Err(CsprngError::UnsupportedTarget)
+            ));
+            assert!(buf.iter().all(|&b| b == 0));
+        }
     }
 }

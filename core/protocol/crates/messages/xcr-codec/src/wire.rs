@@ -343,9 +343,15 @@ impl<const N: usize> Codec<[u8; N]> for Raw {
     }
 }
 
-fn put_len32(len: usize, out: &mut Vec<u8>) {
-    let n = u32::try_from(len).expect("wire length exceeds u32::MAX");
+fn try_put_len32(len: usize, out: &mut Vec<u8>) -> Result<(), WireError> {
+    let Ok(n) = u32::try_from(len) else {
+        return Err(WireError::LengthOverflow {
+            len,
+            max: u32::MAX as usize,
+        });
+    };
     out.extend_from_slice(&n.to_le_bytes());
+    Ok(())
 }
 
 fn take_len32(bytes: &[u8], pos: &mut usize, max: usize) -> Option<usize> {
@@ -376,7 +382,7 @@ impl Codec<Vec<u8>> for Bytes {
                 max,
             });
         }
-        put_len32(value.len(), out);
+        try_put_len32(value.len(), out)?;
         out.extend_from_slice(value);
         Ok(())
     }
@@ -472,7 +478,12 @@ impl Codec<Vec<u8>> for Bytes16 {
                 max,
             });
         }
-        let n = u16::try_from(value.len()).expect("checked against u16::MAX");
+        let Ok(n) = u16::try_from(value.len()) else {
+            return Err(WireError::LengthOverflow {
+                len: value.len(),
+                max,
+            });
+        };
         out.extend_from_slice(&n.to_le_bytes());
         out.extend_from_slice(value);
         Ok(())
@@ -512,7 +523,7 @@ impl Codec<String> for Str {
                 max,
             });
         }
-        put_len32(value.len(), out);
+        try_put_len32(value.len(), out)?;
         out.extend_from_slice(value.as_bytes());
         Ok(())
     }
@@ -1048,6 +1059,128 @@ mod hardening_tests {
         assert_eq!(pos, 3);
         assert_eq!(table_wide::decode(&buf2), None);
         assert_eq!(table_wide::decode(&buf2[..2]), Some(Msg::Custom(0x7a)));
+    }
+
+    mod try_encode_fixture {
+        use alloc::string::String;
+        use alloc::vec::Vec;
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        pub enum Demo {
+            Blob(Vec<u8>),
+            Text(String),
+            Delegated(Vec<u8>),
+        }
+
+        pub mod demo_delegate {
+            use super::Demo;
+            use crate::wire::{Bytes, Codec, WireError};
+            use alloc::vec::Vec;
+
+            pub fn hint(m: &Demo) -> usize {
+                match m {
+                    Demo::Delegated(b) => 1 + Bytes(2).len(b),
+                    _ => 0,
+                }
+            }
+            pub fn enc(m: &Demo, out: &mut Vec<u8>) {
+                if let Demo::Delegated(b) = m {
+                    out.push(9);
+                    Bytes(2).put(b, out);
+                }
+            }
+            pub fn try_enc(m: &Demo, out: &mut Vec<u8>) -> Result<(), WireError> {
+                if let Demo::Delegated(b) = m {
+                    out.push(9);
+                    Bytes(2).try_put(b, out)?;
+                }
+                Ok(())
+            }
+            pub fn dec(tag: u8, bytes: &[u8]) -> Option<Demo> {
+                if tag != 9 || bytes.first() != Some(&9) {
+                    return None;
+                }
+                let mut pos = 1;
+                let b = Bytes(2).take(bytes, &mut pos)?;
+                (pos == bytes.len()).then_some(Demo::Delegated(b))
+            }
+        }
+
+        pub mod tbl {
+            use super::{Demo, demo_delegate};
+            use crate::wire::{Bytes, Str};
+            crate::wire_table! {
+                Demo, delegates(enc, dec, hint, try_encode: try_enc);
+                1 => Blob(data: Bytes(2)),
+                2 => Text(msg: Str(3)),
+                9 => [Delegated] via demo_delegate,
+            }
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        pub enum Rec {
+            Data(Vec<u8>),
+        }
+
+        pub mod ptab {
+            use super::Rec;
+            use crate::wire::Bytes;
+            const TAG_DATA: u8 = 7;
+            crate::payload_table! {
+                Rec;
+                TAG_DATA => Data(body: Bytes(2)),
+            }
+        }
+    }
+
+    #[test]
+    fn wire_table_and_payload_table_try_encode_reject_overflow_without_panicking() {
+        use try_encode_fixture::{Demo, Rec, ptab, tbl};
+
+        let mut out = vec![0xaa];
+        assert_eq!(
+            tbl::try_encode_into(&Demo::Blob(vec![1, 2, 3]), &mut out),
+            Err(WireError::LengthOverflow { len: 3, max: 2 })
+        );
+        assert_eq!(out, vec![0xaa], "failed try_encode_into must roll back out");
+        assert_eq!(
+            tbl::try_encode(&Demo::Text("abcd".to_owned())),
+            Err(WireError::LengthOverflow { len: 4, max: 3 })
+        );
+        assert_eq!(
+            tbl::try_encode_into(&Demo::Delegated(vec![1, 2, 3]), &mut out),
+            Err(WireError::LengthOverflow { len: 3, max: 2 })
+        );
+        assert_eq!(
+            out,
+            vec![0xaa],
+            "failed delegated try_encode must roll back out"
+        );
+
+        let ok_wire = tbl::try_encode(&Demo::Blob(vec![7, 8])).expect("valid blob");
+        assert_eq!(tbl::decode(&ok_wire), Some(Demo::Blob(vec![7, 8])));
+        let mut ok_wire_legacy = Vec::new();
+        tbl::encode_into(&Demo::Blob(vec![7, 8]), &mut ok_wire_legacy);
+        assert_eq!(ok_wire_legacy, ok_wire);
+        assert_eq!(tbl::size_hint(&Demo::Blob(vec![7, 8])), ok_wire.len());
+        let ok_del = tbl::try_encode(&Demo::Delegated(vec![9])).expect("valid delegate");
+        assert_eq!(tbl::decode(&ok_del), Some(Demo::Delegated(vec![9])));
+        let mut ok_del_legacy = Vec::new();
+        tbl::encode_into(&Demo::Delegated(vec![9]), &mut ok_del_legacy);
+        assert_eq!(ok_del_legacy, ok_del);
+        assert_eq!(tbl::size_hint(&Demo::Delegated(vec![9])), ok_del.len());
+
+        let mut pbuf = vec![0x55];
+        assert_eq!(
+            ptab::try_encode_into(&Rec::Data(vec![1, 2, 3]), &mut pbuf),
+            Err(WireError::LengthOverflow { len: 3, max: 2 })
+        );
+        assert_eq!(pbuf, vec![0x55]);
+        assert_eq!(
+            ptab::try_encode_into(&Rec::Data(vec![1, 2]), &mut pbuf),
+            Ok(7)
+        );
+        assert_eq!(ptab::decode(7, &pbuf[1..]), Some(Rec::Data(vec![1, 2])));
     }
 
     #[test]

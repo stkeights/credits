@@ -34,9 +34,11 @@
 
 //! RecursiveZk fold-proof digest freeze (SHOULD S-C4).
 //!
-//! Mainnet keeps `recursive_zk_fold_enabled = false`. Enabling later must verify against these
-//! frozen context / fold digests — it must not redefine the 8-round SHA-256 fold or the V3
-//! domain string.
+//! Mainnet ships with `recursive_zk_fold_enabled = true` verified by `CanonicalZkFoldVerifier`
+//! against real Suite-`0x02` Goldilocks + RPO-256 DEEP-ALI/FRI STARK `ZkFoldBatchProof` /
+//! `ZkFoldShareProof` cryptographic execution proofs (`xcr_stark_circuits::ZkFoldBatchAir`,
+//! `C-01` / `P-C09`). Work-binding digests stay pinned to these frozen 8-round SHA-256 fold and
+//! V3 domain digests.
 
 use crate::share::MIN_ZK_ZERO_BITS;
 use crate::zk_fold_vm::{execute_zk_fold_from_context, execute_zk_fold_vm, zk_fold_context_hash};
@@ -153,5 +155,43 @@ mod tests {
         assert!(RESERVED_SUCCESSORS.contains(&ZK_FOLD_CTX_DOMAIN_NEXT));
         assert_eq!(pin_vector()[0], ("zk_fold_rounds", 8));
         assert_eq!(MIN_ZK_ZERO_BITS, 6);
+    }
+
+    #[test]
+    fn recursive_zk_batch_proof_uses_real_suite_02_stark_air() {
+        use crate::zk_fold_vm::{
+            MAX_ZK_FOLD_PROOF_BYTES, MAX_ZK_STEP_COMMITMENTS, MAX_ZK_VERIFIED_TX_COUNT,
+            ZkFoldBatchProof,
+        };
+        use xcr_stark::{PROOF_SUITE_GOLDILOCKS_SHA3_384_V1, ProofEnvelope};
+        use xcr_stark_circuits::{
+            MAX_ZK_FOLD_STARK_PROOF_BYTES, MAX_ZK_FOLD_STARK_STEPS, ZK_FOLD_BATCH_AIR_ID,
+        };
+
+        assert_eq!(ZK_FOLD_BATCH_AIR_ID, "xcr-stark-zk-fold-batch-v1");
+        assert_eq!(MAX_ZK_VERIFIED_TX_COUNT, MAX_ZK_FOLD_STARK_STEPS);
+        assert_eq!(MAX_ZK_FOLD_PROOF_BYTES, MAX_ZK_FOLD_STARK_PROOF_BYTES);
+        assert_eq!(MAX_ZK_STEP_COMMITMENTS, 2);
+
+        let seed = Hash32::from_bytes(PIN_SEED);
+        let prev_root = Hash32::from_bytes(PIN_ROOT);
+        let txs = [
+            Hash32::from_bytes([0x41; 32]),
+            Hash32::from_bytes([0x42; 32]),
+        ];
+        let proof = ZkFoldBatchProof::prove(PIN_EPOCH, seed, prev_root, &txs)
+            .expect("Suite-0x02 STARK ZkFoldBatchProof must prove");
+        assert!(proof.verify());
+        let env = ProofEnvelope::decode(&proof.proof_bytes).expect("valid STARK envelope");
+        assert_eq!(env.suite_id, PROOF_SUITE_GOLDILOCKS_SHA3_384_V1);
+
+        // Mutating proof bytes or endpoint roots must fail STARK verification.
+        let mut bad_bytes = proof.clone();
+        bad_bytes.proof_bytes[0] ^= 0x01;
+        assert!(!bad_bytes.verify());
+
+        let mut bad_root = proof;
+        bad_root.new_state_root.0[0] ^= 0x01;
+        assert!(!bad_root.verify());
     }
 }

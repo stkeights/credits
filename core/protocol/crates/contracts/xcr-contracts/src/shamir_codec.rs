@@ -60,6 +60,10 @@ use crate::mnemonic::format_backup_card_24;
 
 /// Canonical URI prefix for Credits Shamir Guardian Shares.
 pub const SHAMIR_URI_PREFIX: &str = "xcrshare1_";
+/// Re-exported canonical URI prefix for multisig signature shares (`"xcrmsigshare1_"`),
+/// disambiguated from [`SHAMIR_URI_PREFIX`].
+pub use crate::keys::MULTISIG_SHARE_PREFIX;
+const _: () = assert!(SHAMIR_URI_PREFIX.len() != MULTISIG_SHARE_PREFIX.len());
 /// Domain-separation tag for the 4-byte outer URI integrity checksum.
 pub const SHAMIR_SHARE_CHK_DOMAIN: &str = "XCR.SHAMIR.SHARE_CHK.V1";
 /// Domain-separation tag for the 4-byte split secret MAC carried across shares.
@@ -107,11 +111,16 @@ impl Drop for ShamirShare {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ShamirError {
     InvalidParameters,
-    InsufficientShares { required: usize, supplied: usize },
+    InsufficientShares {
+        required: usize,
+        supplied: usize,
+    },
     MismatchedShareSet,
     DuplicateShareIndex(u8),
     MalformedShareUri,
     ChecksumFailed,
+    /// One or more shares omitted the 4-byte secret integrity MAC (`08 MED-11` downgrade refusal).
+    UnauthenticatedShare,
 }
 
 impl fmt::Display for ShamirError {
@@ -132,6 +141,9 @@ impl fmt::Display for ShamirError {
             Self::DuplicateShareIndex(idx) => write!(f, "duplicate Guardian Share #{idx}"),
             Self::MalformedShareUri => f.write_str("malformed `xcrshare1_` Guardian Share URI"),
             Self::ChecksumFailed => f.write_str("Guardian Share failed integrity checksum"),
+            Self::UnauthenticatedShare => f.write_str(
+                "Guardian Share is missing its 4-byte integrity MAC (unauthenticated 32-byte downgrade refused)",
+            ),
         }
     }
 }
@@ -167,8 +179,22 @@ impl ShamirShare {
         )
     }
 
-    /// Parses and checksum-verifies an `xcrshare1_...` URI.
+    /// Parses and checksum-verifies an authenticated 36-byte `xcrshare1_...` URI (`08 MED-11`).
+    ///
+    /// Refuses 32-byte legacy URIs that omit the 4-byte secret integrity MAC with
+    /// [`ShamirError::UnauthenticatedShare`] so an attacker cannot downgrade shares to bypass MAC
+    /// verification. Call [`Self::from_uri_legacy`] only for explicit legacy backup recovery.
     pub fn from_uri(uri: &str) -> Result<Self, ShamirError> {
+        let share = Self::from_uri_legacy(uri)?;
+        if share.mac_share.is_none() {
+            return Err(ShamirError::UnauthenticatedShare);
+        }
+        Ok(share)
+    }
+
+    /// Parses and checksum-verifies an `xcrshare1_...` URI, explicitly allowing legacy 32-byte
+    /// shares that pre-date the 4-byte split secret MAC (`mac_share: None`).
+    pub fn from_uri_legacy(uri: &str) -> Result<Self, ShamirError> {
         let body = uri
             .trim()
             .strip_prefix(Self::PREFIX)
@@ -367,8 +393,31 @@ where
     sum
 }
 
-/// Reconstructs the 32-byte master seed from at least `threshold` distinct [`ShamirShare`]s.
+/// Reconstructs the 32-byte master seed from at least `threshold` distinct authenticated
+/// [`ShamirShare`]s (`08 MED-11`).
+///
+/// Refuses unauthenticated 32-byte shares (`mac_share: None`) with
+/// [`ShamirError::UnauthenticatedShare`] so an attacker cannot strip the 4-byte secret MAC to
+/// bypass tamper detection. Call [`combine_secret_shamir_legacy_unauthenticated`] only for
+/// explicit legacy recovery or when an outer AEAD tag authenticates the reconstructed key.
 pub fn combine_secret_shamir(shares: &[ShamirShare]) -> Result<ZeroizingSeed, ShamirError> {
+    combine_secret_shamir_inner(shares, true)
+}
+
+/// Explicit opt-in reconstruction permitting legacy 32-byte unauthenticated shares (`mac_share: None`),
+/// intended ONLY for legacy pre-MAC backups or callers authenticating the recovered key via an
+/// outer AEAD tag (such as `EstateSeal`). Still rejects mixed authenticated/unauthenticated sets
+/// and verifies the secret MAC whenever `mac_share` is present.
+pub fn combine_secret_shamir_legacy_unauthenticated(
+    shares: &[ShamirShare],
+) -> Result<ZeroizingSeed, ShamirError> {
+    combine_secret_shamir_inner(shares, false)
+}
+
+fn combine_secret_shamir_inner(
+    shares: &[ShamirShare],
+    require_mac: bool,
+) -> Result<ZeroizingSeed, ShamirError> {
     let Some(first) = shares.first() else {
         return Err(ShamirError::InsufficientShares {
             required: 2,
@@ -402,6 +451,9 @@ pub fn combine_secret_shamir(shares: &[ShamirShare]) -> Result<ZeroizingSeed, Sh
             }
         }
     }
+    if require_mac && first.mac_share.is_none() {
+        return Err(ShamirError::UnauthenticatedShare);
+    }
 
     let subset = &shares[..k];
     let mut secret = [0u8; 32];
@@ -422,7 +474,7 @@ pub fn combine_secret_shamir(shares: &[ShamirShare]) -> Result<ZeroizingSeed, Sh
                 let mut expected_mac = [0u8; 4];
                 for (m_idx, out_byte) in expected_mac.iter_mut().enumerate() {
                     *out_byte = lagrange_eval_at(subset, extra.index, |sm| {
-                        sm.mac_share.expect("checked uniform")[m_idx]
+                        sm.mac_share.map_or(0, |m| m[m_idx])
                     });
                 }
                 let ok = ct_eq_slice(&expected_mac, &extra_mac);
@@ -441,9 +493,7 @@ pub fn combine_secret_shamir(shares: &[ShamirShare]) -> Result<ZeroizingSeed, Sh
     if first.mac_share.is_some() {
         let mut reconstructed_mac = [0u8; 4];
         for (m_idx, out_byte) in reconstructed_mac.iter_mut().enumerate() {
-            *out_byte = lagrange_eval_at(subset, 0, |sm| {
-                sm.mac_share.expect("checked uniform")[m_idx]
-            });
+            *out_byte = lagrange_eval_at(subset, 0, |sm| sm.mac_share.map_or(0, |m| m[m_idx]));
         }
         let mut expected_mac = secret_mac4(&first.set_id, &secret);
         let mac_ok = ct_eq_slice(&reconstructed_mac, &expected_mac);
@@ -596,14 +646,40 @@ mod tests {
             Some(ShamirError::DuplicateShareIndex(1))
         );
 
-        // Legacy 32-byte URI (without mac_share) still round-trips cleanly:
+        // 08 MED-11 regression: 32-byte MAC-stripping downgrade (even with recomputed outer
+        // checksum) MUST be refused by both `ShamirShare::from_uri` and `combine_secret_shamir`!
+        let mut downgraded0 = shares[0].clone();
+        let mut downgraded1 = shares[1].clone();
+        downgraded0.y[0] ^= 0x55;
+        downgraded0.mac_share = None;
+        downgraded1.mac_share = None;
+        assert_eq!(
+            ShamirShare::from_uri(&downgraded0.to_uri()),
+            Err(ShamirError::UnauthenticatedShare)
+        );
+        assert_eq!(
+            combine_secret_shamir(&[downgraded0.clone(), downgraded1.clone()]).err(),
+            Some(ShamirError::UnauthenticatedShare)
+        );
+        // Mixed authenticated + unauthenticated share set is rejected as mismatched.
+        assert_eq!(
+            combine_secret_shamir(&[shares[0].clone(), downgraded1]).err(),
+            Some(ShamirError::MismatchedShareSet)
+        );
+
+        // Explicit opt-in legacy API recovers untampered legacy 32-byte shares cleanly.
         let mut legacy0 = shares[0].clone();
         let mut legacy1 = shares[1].clone();
         legacy0.mac_share = None;
         legacy1.mac_share = None;
-        let l0 = ShamirShare::from_uri(&legacy0.to_uri()).unwrap();
-        let l1 = ShamirShare::from_uri(&legacy1.to_uri()).unwrap();
-        assert_eq!(combine_secret_shamir(&[l0, l1]).unwrap().as_bytes(), &seed);
+        let l0 = ShamirShare::from_uri_legacy(&legacy0.to_uri()).unwrap();
+        let l1 = ShamirShare::from_uri_legacy(&legacy1.to_uri()).unwrap();
+        assert_eq!(
+            combine_secret_shamir_legacy_unauthenticated(&[l0, l1])
+                .unwrap()
+                .as_bytes(),
+            &seed
+        );
     }
 
     #[test]

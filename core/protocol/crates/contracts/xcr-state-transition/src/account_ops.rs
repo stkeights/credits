@@ -59,14 +59,73 @@ use alloc::vec::Vec;
 use xcr_consensus::NetworkProfile;
 use xcr_contracts::key_rotation::may_act;
 use xcr_crypto::{
-    MAX_SEALED_STEALTH_MEMO_BYTES, StealthClaim, StealthOutput, domain_hash, verify_stealth_claim,
+    MAX_SEALED_STEALTH_MEMO_BYTES, StealthClaim, StealthOutput, chain_domain_hash, domain_hash,
+    verify_stealth_claim,
 };
-use xcr_primitives::{AccountState, Amount, ChainDomain, DEFAULT_ACCOUNT_DAILY_LIMIT};
+use xcr_primitives::{
+    AccountState, Address, Amount, ChainDomain, DEFAULT_ACCOUNT_DAILY_LIMIT, Hash32,
+};
 use xcr_state::{LedgerState, WalRecord};
+use xcr_wire_protocol::cold_sign_wire::SponsoredFeeVoucherWire;
 use xcr_wire_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 
 use crate::staged_ledger::auto_onboard_account;
-use crate::{Change, Ctx, Outcome, Reply, charge_split};
+use crate::{Change, Ctx, Outcome, Reply, charge_split, debit_balance_checked, weight_min_fee};
+
+/// Anti-replay nullifier domain tag for [`SponsoredFeeVoucherWire`] redemptions (`IFR-06`).
+pub const SPONSOR_VOUCHER_NULLIFIER_DOMAIN: &str = "XCR.STATE.SPONSOR_VOUCHER_NF.V1";
+
+/// Computes the deterministic anti-replay nullifier for a [`SponsoredFeeVoucherWire`] (`IFR-06`).
+#[must_use]
+pub fn sponsor_voucher_nullifier(chain: &ChainDomain, voucher: &SponsoredFeeVoucherWire) -> Hash32 {
+    chain_domain_hash(
+        SPONSOR_VOUCHER_NULLIFIER_DOMAIN,
+        chain,
+        &[
+            voucher.sponsor.as_bytes(),
+            voucher.beneficiary.as_bytes(),
+            &voucher.nonce,
+        ],
+    )
+}
+
+/// Decodes and cryptographically verifies a [`SponsoredFeeVoucherWire`] for `expected_beneficiary`
+/// and `required_fee` against `state` and `ctx`, returning `(voucher, anti_replay_nullifier)`.
+pub fn verify_sponsor_voucher_for_beneficiary(
+    chain: &ChainDomain,
+    voucher_bytes: &[u8],
+    expected_beneficiary: &Address,
+    required_fee: Amount,
+    state: &LedgerState,
+    ctx: &Ctx,
+) -> Result<(SponsoredFeeVoucherWire, Hash32), &'static str> {
+    let Some(voucher) = SponsoredFeeVoucherWire::decode(voucher_bytes) else {
+        return Err("malformed sponsor fee voucher");
+    };
+    if voucher.beneficiary != *expected_beneficiary {
+        return Err("sponsor voucher beneficiary mismatch");
+    }
+    if ctx.now_unix > voucher.expires_unix {
+        return Err("sponsor fee voucher has expired");
+    }
+    if voucher.max_fee_bits < required_fee.bits() {
+        return Err("sponsor fee voucher max_fee_bits below required fee");
+    }
+    if !state.accounts.contains_key(&voucher.sponsor) {
+        return Err("sponsor Pocket not found");
+    }
+    if !may_act(state, &voucher.sponsor, &voucher.sponsor_pubkey) {
+        return Err("sponsor public key is not authorized for sponsor account");
+    }
+    if !voucher.verify_for_state_lookup(chain, ctx.now_unix) {
+        return Err("invalid sponsor fee voucher signature");
+    }
+    let nf = sponsor_voucher_nullifier(chain, &voucher);
+    if state.spent_nullifiers.contains(&nf) {
+        return Err("sponsor fee voucher already redeemed");
+    }
+    Ok((voucher, nf))
+}
 
 /// The most a new test-network account may start with, in whole XCR.
 pub const MAX_TESTNET_STARTING_GRANT_XCR: u128 = 25;
@@ -181,6 +240,113 @@ pub fn register(
     })
 }
 
+/// Runs a [`NodeRpcRequest::SponsoredRegisterAccount`] (`tag 221`, `IFR-06`): verifies the
+/// beneficiary's own registration signature AND the sponsor's [`SponsoredFeeVoucherWire`],
+/// enforces anti-replay via [`sponsor_voucher_nullifier`], debits the weight-scaled registration
+/// fee from `voucher.sponsor`, and creates the beneficiary Account (including 0-XCR Mainnet
+/// onboarding because the sponsor paid the full on-chain fee).
+pub fn execute_sponsored_register_account(
+    chain: &ChainDomain,
+    req: &NodeRpcRequest,
+    state: &LedgerState,
+    ctx: &Ctx,
+    network: NetworkProfile,
+) -> Outcome {
+    let NodeRpcRequest::SponsoredRegisterAccount {
+        address,
+        public_key,
+        grant_from_miner,
+        daily_limit,
+        signature,
+        sponsor_voucher_bytes,
+    } = req
+    else {
+        return error("not a sponsored Pocket registration");
+    };
+    let (address, public_key) = (*address, *public_key);
+    if !xcr_contracts::account_registration::verify_account_registration(
+        chain,
+        &address,
+        &public_key,
+        *daily_limit,
+        *grant_from_miner,
+        signature,
+    ) {
+        return error(
+            "a Pocket is opened only by its own key: the registration signature does not verify",
+        );
+    }
+    if !may_act(state, &address, &public_key) {
+        return error("address/pubkey mismatch");
+    }
+    if ctx.hybrid_accounts_only && !public_key.scheme.is_quantum_safe_account() {
+        return error(
+            "mainnet accounts must use hybrid Schnorr + ML-DSA-65 or hybrid multisig keys",
+        );
+    }
+    if let Some(held) = state.accounts.get(&address) {
+        return Outcome::Answer(NodeRpcResponse::AccountInfo {
+            found: true,
+            balance: held.state.balance,
+            nonce: held.state.nonce,
+            daily_limit: held.state.daily_limit,
+        });
+    }
+    let required_fee = weight_min_fee(req, ctx);
+    let (voucher, voucher_nf) = match verify_sponsor_voucher_for_beneficiary(
+        chain,
+        sponsor_voucher_bytes,
+        &address,
+        required_fee,
+        state,
+        ctx,
+    ) {
+        Ok(v) => v,
+        Err(msg) => return error(msg),
+    };
+    let new_sponsor_bal = match debit_balance_checked(state, &voucher.sponsor, required_fee) {
+        Ok(b) => b,
+        Err(msg) => return error(msg),
+    };
+    let grant = if state.is_archived(&address) {
+        Amount::ZERO
+    } else {
+        capped_starting_grant(network, *grant_from_miner)
+    };
+    let mut account = AccountState::new(grant, *daily_limit);
+    account.current_day = ctx.now_unix / 86_400;
+    account.touch(state.seal_clock().map_or(state.latest_epoch, |c| c.epoch));
+    let nonce = match state.archived_stubs.get(&address) {
+        Some(stub) if account.nonce < stub.nonce_floor => stub.nonce_floor,
+        _ => account.nonce,
+    };
+    let fs = charge_split(ctx.legacy_supply_floor_bps, required_fee);
+    let reply = Reply::AccountInfo {
+        balance: account.balance,
+        nonce,
+        daily_limit: account.daily_limit,
+    };
+    Outcome::Write(Change {
+        records: vec![
+            WalRecord::UpsertAccount {
+                address,
+                public_key,
+                state: account,
+            },
+            WalRecord::UpsertLaneOrBundle {
+                tx_id: voucher_nf,
+                lane_update: None,
+                order_updates: Vec::new(),
+                asset_updates: Vec::new(),
+                account_updates: vec![(voucher.sponsor, new_sponsor_bal)],
+                fee_burned: fs.burned,
+            },
+        ],
+        fees: vec![fs],
+        reply,
+    })
+}
+
 fn claim_refused(state: &LedgerState, msg: &str) -> Outcome {
     Outcome::Answer(NodeRpcResponse::StealthClaimReceipt {
         accepted: false,
@@ -230,33 +396,36 @@ pub fn claim_stealth(
     ctx: &Ctx,
     take: Option<Amount>,
 ) -> Outcome {
-    let (one_time_address, claimant_account, claimant_pubkey, claim_signature) = match req {
-        NodeRpcRequest::ClaimStealthUtxo {
-            one_time_address,
-            claimant_account,
-            claimant_pubkey,
-            spend_pub: _,
-            stealth_tweak: _,
-            claim_signature,
-        } => (
-            *one_time_address,
-            *claimant_account,
-            claimant_pubkey,
-            claim_signature.as_slice(),
-        ),
-        NodeRpcRequest::ClaimStealthUtxoV3 {
-            one_time_address,
-            claimant_account,
-            claimant_pubkey,
-            claim_bytes,
-        } => (
-            *one_time_address,
-            *claimant_account,
-            claimant_pubkey,
-            claim_bytes.as_slice(),
-        ),
-        _ => return error("not a stealth claim"),
-    };
+    let (one_time_address, claimant_account, claimant_pubkey, declared_spend_pub, claim_signature) =
+        match req {
+            NodeRpcRequest::ClaimStealthUtxo {
+                one_time_address,
+                claimant_account,
+                claimant_pubkey,
+                spend_pub,
+                stealth_tweak: _,
+                claim_signature,
+            } => (
+                *one_time_address,
+                *claimant_account,
+                claimant_pubkey,
+                Some(*spend_pub),
+                claim_signature.as_slice(),
+            ),
+            NodeRpcRequest::ClaimStealthUtxoV3 {
+                one_time_address,
+                claimant_account,
+                claimant_pubkey,
+                claim_bytes,
+            } => (
+                *one_time_address,
+                *claimant_account,
+                claimant_pubkey,
+                None,
+                claim_bytes.as_slice(),
+            ),
+            _ => return error("not a stealth claim"),
+        };
     if !may_act(state, &claimant_account, claimant_pubkey) {
         return claim_refused(state, "claimant pubkey does not match pocket address");
     }
@@ -278,6 +447,11 @@ pub fn claim_stealth(
     let Some(claim) = StealthClaim::from_bytes(claim_signature) else {
         return claim_refused(state, "invalid hybrid stealth ownership proof");
     };
+    if let Some(sp) = declared_spend_pub
+        && !crate::fast_pay::stealth_claim_matches_spend_pub(&claim, &sp)
+    {
+        return claim_refused(state, "stealth claim spend_pub mismatch");
+    }
     if !verify_stealth_claim(chain, &one_time_address, &claimant_account, &claim) {
         return claim_refused(state, "invalid hybrid stealth ownership proof");
     }
@@ -484,6 +658,252 @@ mod tests {
                 }) if balance == grant && daily_limit == limit
             ),
             "unexpected LocalDevnet outcome: {dev_out:?}"
+        );
+    }
+
+    #[test]
+    fn c11_c12_claim_stealth_binds_spend_pub_and_accepts_v4_post_lattice_claims() {
+        use xcr_consensus::{NetworkProfile, RuleSchedule};
+        use xcr_contracts::keys::account_keypair;
+        use xcr_crypto::{StealthKeypairV4, derive_stealth_output_v4};
+        use xcr_primitives::EpochId;
+
+        let chain = NetworkProfile::LocalDevnet.chain_domain();
+        let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+        let ctx = Ctx::new(schedule.rules_at(EpochId(0)), 1_900_000_000);
+        let claimant = account_keypair(&[0xC1; 32]);
+        let mut bob_v4 = StealthKeypairV4::from_seed(&[0xC2; 32]);
+        let meta_v4 = bob_v4.meta_address();
+        let (out_v4, kem_ss, _) = derive_stealth_output_v4(&meta_v4, &[0xC3; 32], None).unwrap();
+        let mut state = LedgerState::new();
+        state.apply_in_memory(
+            WalRecord::KeepStealthRemainder {
+                one_time_address: out_v4.one_time_address,
+                amount: Amount::from_credits(3).unwrap(),
+            },
+            true,
+        );
+
+        let claim_v4 = bob_v4.sign_claim_v4(&chain, &out_v4, &claimant.address(), &kem_ss);
+        let claim_bytes = claim_v4.to_bytes();
+
+        // 1. Legacy ClaimStealthUtxo with mismatched `spend_pub` MUST be rejected!
+        let bad_req = NodeRpcRequest::ClaimStealthUtxo {
+            one_time_address: out_v4.one_time_address,
+            claimant_account: claimant.address(),
+            claimant_pubkey: claimant.public_key(),
+            spend_pub: [0xFE; 32],
+            stealth_tweak: [0u8; 32],
+            claim_signature: claim_bytes.clone(),
+        };
+        assert!(matches!(
+            claim_stealth(&chain, &bad_req, &state, &ctx, None),
+            Outcome::Answer(NodeRpcResponse::StealthClaimReceipt {
+                accepted: false,
+                ..
+            })
+        ));
+
+        // 2. ClaimStealthUtxoV3 with V4 `PostLatticeSpendBound` claim succeeds cleanly!
+        let good_req = NodeRpcRequest::ClaimStealthUtxoV3 {
+            one_time_address: out_v4.one_time_address,
+            claimant_account: claimant.address(),
+            claimant_pubkey: claimant.public_key(),
+            claim_bytes,
+        };
+        assert!(matches!(
+            claim_stealth(&chain, &good_req, &state, &ctx, None),
+            Outcome::Write(_)
+        ));
+    }
+
+    #[test]
+    fn ifr06_sponsored_register_account_onboards_zero_xcr_mainnet_account_and_blocks_replay() {
+        use xcr_consensus::{NetworkProfile, RuleSchedule};
+        use xcr_contracts::account_registration::sign_account_registration;
+        use xcr_contracts::keys::account_keypair;
+        use xcr_primitives::EpochId;
+
+        let chain = NetworkProfile::Mainnet.chain_domain();
+        let schedule = RuleSchedule::for_network(NetworkProfile::Mainnet);
+        let now_unix = 1_900_000_000u64;
+        let ctx = Ctx::new(schedule.rules_at(EpochId(0)), now_unix);
+
+        let mut sponsor_kp = account_keypair(&[0xD1; 32]);
+        let beneficiary_kp = account_keypair(&[0xD2; 32]);
+        let other_kp = account_keypair(&[0xD3; 32]);
+
+        let mut state = LedgerState::new();
+        let init_sponsor_bal = Amount::from_credits(10).unwrap();
+        state.apply_in_memory(
+            WalRecord::UpsertAccount {
+                address: sponsor_kp.address(),
+                public_key: sponsor_kp.public_key(),
+                state: AccountState::new(init_sponsor_bal, init_sponsor_bal),
+            },
+            true,
+        );
+
+        let daily_limit = Amount::from_credits(50).unwrap();
+        let (_ben_addr, _ben_pk, reg_sig) =
+            sign_account_registration(&chain, &[0xD2; 32], daily_limit, Amount::ZERO);
+
+        // 1. Ordinary empty Mainnet RegisterAccount is rejected (no fee paid).
+        let plain_req = NodeRpcRequest::RegisterAccount {
+            address: beneficiary_kp.address(),
+            public_key: beneficiary_kp.public_key(),
+            grant_from_miner: Amount::ZERO,
+            daily_limit,
+            signature: reg_sig.clone(),
+        };
+        assert!(matches!(
+            register(&chain, &plain_req, &state, &ctx, NetworkProfile::Mainnet),
+            Outcome::Answer(NodeRpcResponse::Error(_))
+        ));
+
+        // 2. Expired voucher is rejected!
+        let expired_voucher = SponsoredFeeVoucherWire::sign(
+            &chain,
+            &mut sponsor_kp,
+            beneficiary_kp.address(),
+            Amount::from_credits(1).unwrap().bits(),
+            now_unix - 1,
+            [0x11; 16],
+        )
+        .unwrap();
+        let expired_req = NodeRpcRequest::SponsoredRegisterAccount {
+            address: beneficiary_kp.address(),
+            public_key: beneficiary_kp.public_key(),
+            grant_from_miner: Amount::ZERO,
+            daily_limit,
+            signature: reg_sig.clone(),
+            sponsor_voucher_bytes: expired_voucher.encode(),
+        };
+        assert!(matches!(
+            execute_sponsored_register_account(
+                &chain,
+                &expired_req,
+                &state,
+                &ctx,
+                NetworkProfile::Mainnet
+            ),
+            Outcome::Answer(NodeRpcResponse::Error(msg)) if msg.contains("expired")
+        ));
+
+        // 3. Voucher for wrong beneficiary is rejected!
+        let wrong_ben_voucher = SponsoredFeeVoucherWire::sign(
+            &chain,
+            &mut sponsor_kp,
+            other_kp.address(),
+            Amount::from_credits(1).unwrap().bits(),
+            now_unix + 3_600,
+            [0x12; 16],
+        )
+        .unwrap();
+        let wrong_ben_req = NodeRpcRequest::SponsoredRegisterAccount {
+            address: beneficiary_kp.address(),
+            public_key: beneficiary_kp.public_key(),
+            grant_from_miner: Amount::ZERO,
+            daily_limit,
+            signature: reg_sig.clone(),
+            sponsor_voucher_bytes: wrong_ben_voucher.encode(),
+        };
+        assert!(matches!(
+            execute_sponsored_register_account(
+                &chain,
+                &wrong_ben_req,
+                &state,
+                &ctx,
+                NetworkProfile::Mainnet
+            ),
+            Outcome::Answer(NodeRpcResponse::Error(msg)) if msg.contains("beneficiary")
+        ));
+
+        // 4. Voucher with max_fee_bits < weight_min_fee is rejected!
+        let low_cap_voucher = SponsoredFeeVoucherWire::sign(
+            &chain,
+            &mut sponsor_kp,
+            beneficiary_kp.address(),
+            1,
+            now_unix + 3_600,
+            [0x13; 16],
+        )
+        .unwrap();
+        let low_cap_req = NodeRpcRequest::SponsoredRegisterAccount {
+            address: beneficiary_kp.address(),
+            public_key: beneficiary_kp.public_key(),
+            grant_from_miner: Amount::ZERO,
+            daily_limit,
+            signature: reg_sig.clone(),
+            sponsor_voucher_bytes: low_cap_voucher.encode(),
+        };
+        assert!(matches!(
+            execute_sponsored_register_account(
+                &chain,
+                &low_cap_req,
+                &state,
+                &ctx,
+                NetworkProfile::Mainnet
+            ),
+            Outcome::Answer(NodeRpcResponse::Error(msg)) if msg.contains("max_fee_bits")
+        ));
+
+        // 5. Valid sponsored registration creates the 0-XCR Mainnet account, debits sponsor, and
+        //    records anti-replay voucher nullifier!
+        let valid_voucher = SponsoredFeeVoucherWire::sign(
+            &chain,
+            &mut sponsor_kp,
+            beneficiary_kp.address(),
+            Amount::from_credits(1).unwrap().bits(),
+            now_unix + 3_600,
+            [0x14; 16],
+        )
+        .unwrap();
+        let valid_req = NodeRpcRequest::SponsoredRegisterAccount {
+            address: beneficiary_kp.address(),
+            public_key: beneficiary_kp.public_key(),
+            grant_from_miner: Amount::ZERO,
+            daily_limit,
+            signature: reg_sig,
+            sponsor_voucher_bytes: valid_voucher.encode(),
+        };
+        let expected_fee = weight_min_fee(&valid_req, &ctx);
+        let expected_nf = sponsor_voucher_nullifier(&chain, &valid_voucher);
+        let Outcome::Write(ch) = execute_sponsored_register_account(
+            &chain,
+            &valid_req,
+            &state,
+            &ctx,
+            NetworkProfile::Mainnet,
+        ) else {
+            panic!("valid sponsored registration must succeed");
+        };
+        for r in ch.records {
+            state.apply_in_memory(r, true);
+        }
+        assert!(state.accounts.contains_key(&beneficiary_kp.address()));
+        assert_eq!(
+            state.accounts[&beneficiary_kp.address()].state.balance,
+            Amount::ZERO
+        );
+        assert_eq!(
+            state.accounts[&sponsor_kp.address()].state.balance,
+            init_sponsor_bal.checked_sub(expected_fee).unwrap()
+        );
+        assert!(state.spent_nullifiers.contains(&expected_nf));
+
+        // 6. Replaying the same voucher (if beneficiary were absent) is rejected by anti-replay!
+        assert_eq!(
+            verify_sponsor_voucher_for_beneficiary(
+                &chain,
+                &valid_voucher.encode(),
+                &beneficiary_kp.address(),
+                expected_fee,
+                &state,
+                &ctx,
+            )
+            .err(),
+            Some("sponsor fee voucher already redeemed")
         );
     }
 }

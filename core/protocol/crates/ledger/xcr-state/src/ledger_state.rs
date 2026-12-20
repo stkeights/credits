@@ -40,6 +40,7 @@ use alloc::vec::Vec;
 
 use xcr_contracts::atomic_swap_offers::AtomicSwapOffer;
 use xcr_contracts::extension_rollup::ExtensionRegistryEntry;
+use xcr_contracts::restricted_keys::{AgentQuotaPolicy, MAX_AGENT_POLICIES_PER_ACCOUNT};
 use xcr_crypto::{HybridKeyBundle, PublicKey};
 use xcr_primitives::{Address, Amount, EpochId, Hash32, VaultState};
 
@@ -52,9 +53,10 @@ use crate::inheritance::StoredLegacyState;
 use crate::offline_allowances::StoredOfflineAllowance;
 use crate::radix_merkle::RadixMerkleSet;
 use crate::records::{
-    StoredAccount, StoredDeed, StoredDepositFilter, StoredDrop, StoredEndorsement,
-    StoredGroupPledge, StoredHeldPayment, StoredHtlc, StoredLiquidityPool, StoredOnchainHandle,
-    StoredOrder, StoredPayChannel, StoredPoll, StoredScriptVault, StoredSessionState, StoredToken,
+    BackupNoteFrontier384, HolderProposalSnapshot, PoolSunsetState, StoredAccount, StoredDeed,
+    StoredDepositFilter, StoredDrop, StoredEndorsement, StoredGroupPledge, StoredHeldPayment,
+    StoredHtlc, StoredLiquidityPool, StoredOnchainHandle, StoredOrder, StoredPayChannel,
+    StoredPoll, StoredScriptVault, StoredSessionState, StoredToken,
 };
 use crate::store::{AccountIndexRegistry, KeyBundleLru, MAX_CACHED_KEY_BUNDLES};
 
@@ -77,6 +79,9 @@ pub struct LedgerState {
     /// Exact locked state-rent bonds per canonical object ID (`[C-01]`), ensuring deletion refunds
     /// can never exceed the originally locked bond even when dynamic bond prices rise.
     pub state_bond_locks: BTreeMap<Hash32, u128>,
+    /// Refund owner address bound to each locked state-rent bond `object_id` (`P-H02`), preventing
+    /// unauthorized third parties from claiming another account's state-rent bond refund.
+    pub state_bond_lock_owners: BTreeMap<Hash32, Address>,
     /// Cached sum of [`Self::state_bond_locks`] (also folded into [`Self::locked_contracts_total_bits`]).
     pub state_bonds_total_bits: u128,
     pub open_script_vaults_count: u64,
@@ -152,6 +157,15 @@ pub struct LedgerState {
     /// Parallel `SHAKE256-384` `BackupNoteTree384` root enabling Year-200 Suite `0x03` emergency
     /// exit if Goldilocks / RPO-256 weakens (`[E-05]`, `[E-06]`).
     pub pq_pool_backup_root_384: [u8; 48],
+    /// Authoritative count of shielded outputs appended to [`Self::pq_pool_backup_frontier_384`]
+    /// (`P-C03`).
+    pub pq_pool_backup_tree_384_leaves_count: u64,
+    /// Incremental `O(depth)` `SHAKE256-384` Merkle frontier maintaining
+    /// [`Self::pq_pool_backup_root_384`] automatically on every shielded deposit/output (`P-C03`).
+    pub pq_pool_backup_frontier_384: BackupNoteFrontier384,
+    /// Consensus-gated shielded-pool sunset state (`P-C03`): `None` during normal Goldilocks/RPO
+    /// operation; `Some(...)` once consensus sunsets the RPO pool and unlocks Suite `0x03` exits.
+    pub pq_pool_sunset: Option<PoolSunsetState>,
     /// Active spend-anchor roots of the quantum-safe pool: at most
     /// [`crate::ledger_apply::MAX_RECENT_PQ_POOL_ROOTS`] rolling per-tx anchors plus permanent
     /// frozen Era roots.
@@ -169,6 +183,9 @@ pub struct LedgerState {
     /// The upgrade-signalling tally (`docs/UPGRADES.md` §3). Empty until a window begins.
     pub signal_tally: crate::SignalTallyState,
     pub holder_tally: crate::HolderTallyState,
+    /// Frozen shielded-pool snapshots bound to upgrade proposal versions for holder-consent
+    /// signalling (`RA3-CRIT-03`, `docs/UPGRADES.md` §12).
+    pub holder_proposal_snapshots: BTreeMap<u16, HolderProposalSnapshot>,
     /// Exponential moving 1-year sum of settled fees (`docs/SUPPLY_MANAGEMENT.md` §2).
     pub trailing_fee_ems_bits: u128,
     /// Unreplenished balance (in bits) of cold-archived Accounts available to offset `O = min(B, M)`
@@ -182,6 +199,12 @@ pub struct LedgerState {
     pub last_epoch_distributed_bits: u128,
     /// Canonical 44-byte `ForwardingPhi::to_bytes()` payload (`CLAIM-MINE-02`), `None` while unset.
     pub forwarding_phi_bytes: Option<[u8; 44]>,
+    /// Canonical bounded PoNC admission difficulty (`q8` fixed-point bits) persisted at each seal
+    /// (`[C-02]` / `[C-24]`). `0` at genesis until the first seal sets it.
+    pub last_epoch_difficulty_q8: u32,
+    /// Canonical deterministic three-room congestion fee market state persisted at each seal
+    /// (`[C-24]`). `None` at genesis until first set.
+    pub lane_fee_market: Option<crate::StoredLaneFeeMarket>,
     pub liquidity_pools: BTreeMap<Hash32, StoredLiquidityPool>,
     pub amm_lp_shares: BTreeMap<(Address, Hash32), u64>,
     pub price_feeds: BTreeMap<String, BTreeMap<Address, (u64, u64)>>,
@@ -235,6 +258,9 @@ pub struct LedgerState {
     pub root_only_archive_epoch_waterline: EpochId,
     /// Cumulative dust bits swept to the Security Endurance Pool during root-only archival (`T-02`).
     pub dust_swept_bits: u128,
+    /// Cumulative portion of [`Self::dust_swept_bits`] already dripped into the Security Endurance
+    /// Pool (`P-C10`), preventing double-minting across epoch seals and restarts.
+    pub dust_swept_dripped_bits: u128,
     /// Monotonic counter included in [`crate::ArchivedAccountLeaf::archive_seq`] so same-epoch
     /// archive/revive/re-archive cycles produce distinct revival nullifiers.
     pub next_archive_seq: u64,
@@ -243,6 +269,10 @@ pub struct LedgerState {
     pub extensions: BTreeMap<Hash32, ExtensionRegistryEntry>,
     /// Locked turnstile balances for extension rollups (`(extension_id, asset_id) -> Amount`, `S-05`).
     pub extension_locked: BTreeMap<(Hash32, Hash32), Amount>,
+    /// Dedicated cross-shard locked turnstile balances (`(source_shard, dest_shard, asset_id) -> bits`,
+    /// `RA3-CRIT-05`), completely isolated from [`Self::extension_locked`]. Native XCR locks
+    /// (`asset_id == Hash32::ZERO`) are folded into [`Self::locked_contracts_total_bits`].
+    pub cross_shard_locked: BTreeMap<(u32, u32, Hash32), u128>,
     /// Restricted keys in force, by `(owner, delegate)`: the key, its role and the id of the
     /// bind that put it in force (its bind generation, which every use signs).
     pub role_proxies: BTreeMap<(Address, Address), (PublicKey, u8, Hash32)>,
@@ -251,6 +281,11 @@ pub struct LedgerState {
     pub trade_keys: BTreeMap<(Address, Address), crate::trade_keys::StoredTradeKey>,
     /// Registered vault guardian keys, by account (`guardian_and_family`).
     pub guardian_keys: BTreeMap<Address, StoredGuardianKey>,
+    /// Persisted autonomous AI-agent spend policies keyed by `(owner, agent_address)`.
+    pub agent_quota_policies: BTreeMap<(Address, Address), AgentQuotaPolicy>,
+    /// Per-epoch cumulative spend `(epoch, spent_bits)` consumed by each `(owner, agent_address)`
+    /// under [`Self::agent_quota_policies`].
+    pub agent_quota_epoch_spends: BTreeMap<(Address, Address), (EpochId, u128)>,
     /// Owners' changes to limited keys' caps and end dates, by key.
     pub limited_key_limits: BTreeMap<Hash32, StoredLimitedKeyLimits>,
     /// Each limited key's latest payments, newest first (a query index, not state).
@@ -277,6 +312,10 @@ pub struct LedgerState {
     /// eras so compaction can build the exact 128-bit sorted `RetiredEraNullifierSet` gap root
     /// and immediately free the raw set from hot RAM (`[E-05]`).
     pub pq_pool_era_raw_nullifiers: BTreeMap<u32, BTreeSet<[u8; 32]>>,
+    /// Canonical flat set of active-era raw 32-byte RPO shielded-pool spend nullifiers (`[C-15]` /
+    /// `STARK-C03`), giving `xcr_stark_circuits::holder_signal::SpentKeyGaps` authentic,
+    /// pool-only RPO nullifiers without mixing in contract nullifiers or SHA-256 hashes.
+    pub pq_pool_raw_nullifiers: BTreeSet<[u8; 32]>,
     /// Explicit retirement epoch recorded for each retired shielded-pool era awaiting grace-window
     /// compaction (`Upgrade #15b`).
     pub pq_pool_era_retired_at: BTreeMap<u32, u64>,
@@ -303,6 +342,7 @@ impl LedgerState {
             miner_balances_total_bits: 0,
             locked_contracts_total_bits: 0,
             state_bond_locks: BTreeMap::new(),
+            state_bond_lock_owners: BTreeMap::new(),
             state_bonds_total_bits: 0,
             open_script_vaults_count: 0,
             max_order_seq: 0,
@@ -343,6 +383,9 @@ impl LedgerState {
             pq_pool_active_era: 0,
             pq_pool_note_acc: Hash32::ZERO,
             pq_pool_backup_root_384: [0u8; 48],
+            pq_pool_backup_tree_384_leaves_count: 0,
+            pq_pool_backup_frontier_384: BackupNoteFrontier384::default(),
+            pq_pool_sunset: None,
             pq_pool_roots: BTreeSet::new(),
             pq_pool_recent_roots: VecDeque::new(),
             pq_pool_frozen_era_roots: BTreeSet::new(),
@@ -351,12 +394,15 @@ impl LedgerState {
             pq_pool_fast: crate::PqPoolFastState::default(),
             signal_tally: crate::SignalTallyState::default(),
             holder_tally: crate::HolderTallyState::default(),
+            holder_proposal_snapshots: BTreeMap::new(),
             trailing_fee_ems_bits: 0,
             unreplenished_archived_bits: 0,
             work_per_credit_micros_ema: 0,
             last_epoch_verified_work: 0,
             last_epoch_distributed_bits: 0,
             forwarding_phi_bytes: None,
+            last_epoch_difficulty_q8: 0,
+            lane_fee_market: None,
             liquidity_pools: BTreeMap::new(),
             amm_lp_shares: BTreeMap::new(),
             price_feeds: BTreeMap::new(),
@@ -383,13 +429,17 @@ impl LedgerState {
             root_only_min_post_archive_nonce: 0,
             root_only_archive_epoch_waterline: EpochId(0),
             dust_swept_bits: 0,
+            dust_swept_dripped_bits: 0,
             next_archive_seq: 0,
             archived_total_bits: 0,
             extensions: BTreeMap::new(),
             extension_locked: BTreeMap::new(),
+            cross_shard_locked: BTreeMap::new(),
             role_proxies: BTreeMap::new(),
             trade_keys: BTreeMap::new(),
             guardian_keys: BTreeMap::new(),
+            agent_quota_policies: BTreeMap::new(),
+            agent_quota_epoch_spends: BTreeMap::new(),
             limited_key_limits: BTreeMap::new(),
             limited_key_spends: BTreeMap::new(),
             spent_nullifiers: crate::shared_set::SharedSet::new(),
@@ -399,6 +449,7 @@ impl LedgerState {
             last_epoch_state_diff_root: Hash32::ZERO,
             pq_pool_era_nullifiers: BTreeMap::new(),
             pq_pool_era_raw_nullifiers: BTreeMap::new(),
+            pq_pool_raw_nullifiers: BTreeSet::new(),
             pq_pool_era_retired_at: BTreeMap::new(),
             retired_era_archives: BTreeMap::new(),
             retired_era_nullifier_roots: BTreeMap::new(),
@@ -510,6 +561,92 @@ impl LedgerState {
         if let Some(phi_bytes) = self.forwarding_phi_bytes {
             out.push(crate::WalRecord::SetForwardingPhi { phi_bytes });
         }
+    }
+
+    /// Returns the persisted bounded PoNC admission difficulty (`q8`), or `None` while at `0`.
+    #[inline]
+    pub const fn last_epoch_difficulty_q8_opt(&self) -> Option<u32> {
+        if self.last_epoch_difficulty_q8 == 0 {
+            None
+        } else {
+            Some(self.last_epoch_difficulty_q8)
+        }
+    }
+
+    /// State-root leaf for [`Self::last_epoch_difficulty_q8`], omitted when `0`.
+    #[inline]
+    pub fn epoch_difficulty_leaf(&self) -> Option<Hash32> {
+        Self::epoch_difficulty_leaf_of(self.last_epoch_difficulty_q8)
+    }
+
+    #[inline]
+    pub fn epoch_difficulty_leaf_of(difficulty_q8: u32) -> Option<Hash32> {
+        (difficulty_q8 > 0).then(|| crate::state_leaves::epoch_difficulty_leaf_hash(difficulty_q8))
+    }
+
+    /// Appends a [`crate::WalRecord::SetEpochDifficulty`] snapshot record when non-zero.
+    pub fn push_epoch_difficulty_snapshot(&self, out: &mut Vec<crate::WalRecord>) {
+        if self.last_epoch_difficulty_q8 > 0 {
+            out.push(crate::WalRecord::SetEpochDifficulty {
+                difficulty_q8: self.last_epoch_difficulty_q8,
+            });
+        }
+    }
+
+    /// State-root leaf for [`Self::lane_fee_market`], omitted when `None`.
+    #[inline]
+    pub fn lane_fee_market_leaf(&self) -> Option<Hash32> {
+        self.lane_fee_market
+            .as_ref()
+            .map(crate::StoredLaneFeeMarket::leaf_hash)
+    }
+
+    /// Appends a [`crate::WalRecord::SetLaneFeeMarket`] snapshot record when set.
+    pub fn push_lane_fee_market_snapshot(&self, out: &mut Vec<crate::WalRecord>) {
+        if let Some(market) = self.lane_fee_market {
+            out.push(crate::WalRecord::SetLaneFeeMarket { market });
+        }
+    }
+
+    /// Appends [`crate::WalRecord::RestoreFinalizedTxOrder`] snapshot records carrying all
+    /// non-nullifier `(settled_epoch, tx_id)` entries so synced and compacted nodes evict
+    /// identically at `DAILY_ARCHIVAL_INTERVAL` (`[C-09]`).
+    pub fn push_finalized_tx_order_snapshot(&self, out: &mut Vec<crate::WalRecord>) {
+        let ordered: Vec<(EpochId, Hash32)> = self
+            .finalized_tx_order
+            .iter()
+            .filter(|(_, tx_id)| {
+                self.finalized_txs.contains(tx_id) && !self.spent_nullifiers.contains(tx_id)
+            })
+            .copied()
+            .collect();
+        for chunk in ordered.chunks(crate::wal_record::MAX_FINALIZED_TX_ORDER_PER_RECORD) {
+            out.push(crate::WalRecord::RestoreFinalizedTxOrder {
+                entries: chunk.to_vec(),
+            });
+        }
+    }
+
+    /// Returns all active non-frozen rolling shielded-pool anchor roots in exact FIFO insertion
+    /// order (oldest first -> newest last, `[C-08]`), appending any directly-inserted fallback
+    /// root present in [`Self::pq_pool_roots`] so no active anchor is ever lost.
+    pub fn rolling_pq_pool_roots_fifo(&self) -> Vec<Hash32> {
+        let mut rolling = Vec::with_capacity(self.pq_pool_recent_roots.len());
+        let mut seen = BTreeSet::new();
+        for &r in &self.pq_pool_recent_roots {
+            if !self.pq_pool_frozen_era_roots.contains(&r)
+                && self.pq_pool_roots.contains(&r)
+                && seen.insert(r)
+            {
+                rolling.push(r);
+            }
+        }
+        for &r in &self.pq_pool_roots {
+            if !self.pq_pool_frozen_era_roots.contains(&r) && seen.insert(r) {
+                rolling.push(r);
+            }
+        }
+        rolling
     }
 
     /// Inserts a witness-only hybrid key bundle into the bounded LRU cache (`<= MAX_CACHED_KEY_BUNDLES`).
@@ -625,7 +762,7 @@ impl LedgerState {
     /// Records or updates the exact state-rent bond locked for `object_id` (`[C-01]`), updating
     /// [`Self::state_bond_locks`], [`Self::state_bonds_total_bits`],
     /// [`Self::locked_contracts_total_bits`], and `state_tree`. Passing `locked_bond_bits == 0`
-    /// releases the lock.
+    /// releases the lock (and clears any owner entry in [`Self::state_bond_lock_owners`]).
     pub fn set_state_bond_lock_mem(
         &mut self,
         object_id: Hash32,
@@ -633,6 +770,14 @@ impl LedgerState {
         update_acc: bool,
     ) -> u128 {
         let old = if locked_bond_bits == 0 {
+            if let Some(old_owner) = self.state_bond_lock_owners.remove(&object_id)
+                && update_acc
+            {
+                self.state_tree
+                    .remove(&crate::state_leaves::state_bond_lock_owner_leaf_hash(
+                        &object_id, &old_owner,
+                    ));
+            }
             self.state_bond_locks.remove(&object_id)
         } else {
             self.state_bond_locks.insert(object_id, locked_bond_bits)
@@ -655,6 +800,60 @@ impl LedgerState {
             self.state_tree.replace(old_h.as_ref(), new_h);
         }
         old_bits
+    }
+
+    /// Records or releases an owner-bound state-rent bond lock for `object_id`, committing both
+    /// [`Self::state_bond_locks`] and [`Self::state_bond_lock_owners`] into `state_tree`. Passing
+    /// `locked_bond_bits == 0` releases both the bond and its owner binding.
+    pub fn set_state_bond_lock_with_owner_mem(
+        &mut self,
+        object_id: Hash32,
+        owner: Address,
+        locked_bond_bits: u128,
+        update_acc: bool,
+    ) -> u128 {
+        let old_bits = self.set_state_bond_lock_mem(object_id, locked_bond_bits, update_acc);
+        if locked_bond_bits > 0 {
+            let prev_owner = self.state_bond_lock_owners.insert(object_id, owner);
+            if update_acc && prev_owner != Some(owner) {
+                let old_h = prev_owner
+                    .map(|o| crate::state_leaves::state_bond_lock_owner_leaf_hash(&object_id, &o));
+                let new_h =
+                    crate::state_leaves::state_bond_lock_owner_leaf_hash(&object_id, &owner);
+                self.state_tree.replace(old_h.as_ref(), Some(new_h));
+            }
+        }
+        old_bits
+    }
+
+    /// Convenience alias locking `locked_bond_bits` for `object_id` owned by `owner`.
+    #[inline]
+    pub fn lock_state_bond_with_owner_mem(
+        &mut self,
+        object_id: Hash32,
+        owner: Address,
+        locked_bond_bits: u128,
+        update_acc: bool,
+    ) -> u128 {
+        self.set_state_bond_lock_with_owner_mem(object_id, owner, locked_bond_bits, update_acc)
+    }
+
+    /// Returns the refund owner recorded for state-rent bond `object_id`, if any.
+    #[inline]
+    pub fn state_bond_lock_owner(&self, object_id: &Hash32) -> Option<Address> {
+        self.state_bond_lock_owners.get(object_id).copied()
+    }
+
+    /// Returns `(owner, locked_bond_bits)` for `object_id` when both a non-zero bond and an owner
+    /// binding exist.
+    #[inline]
+    pub fn locked_state_bond_with_owner(&self, object_id: &Hash32) -> Option<(Address, u128)> {
+        let bits = self.state_bond_locks.get(object_id).copied()?;
+        if bits == 0 {
+            return None;
+        }
+        let owner = self.state_bond_lock_owners.get(object_id).copied()?;
+        Some((owner, bits))
     }
 
     /// Convenience alias locking `locked_bond_bits` for `object_id` (`[C-01]`).
@@ -682,13 +881,237 @@ impl LedgerState {
         self.state_bond_locks.get(object_id).copied().unwrap_or(0)
     }
 
-    /// Appends [`crate::WalRecord::SetStateBondLock`] records for all non-zero state bond locks.
+    /// Appends state bond lock snapshot records (`SetStateBondLockWithOwner` when an owner is
+    /// recorded, or legacy `SetStateBondLock` otherwise).
     pub fn push_state_bond_locks_snapshot(&self, out: &mut Vec<crate::WalRecord>) {
         for (&object_id, &locked_bond_bits) in &self.state_bond_locks {
             if locked_bond_bits > 0 {
-                out.push(crate::WalRecord::SetStateBondLock {
-                    object_id,
-                    locked_bond_bits,
+                if let Some(&owner) = self.state_bond_lock_owners.get(&object_id) {
+                    out.push(crate::WalRecord::SetStateBondLockWithOwner {
+                        object_id,
+                        owner,
+                        locked_bond_bits,
+                    });
+                } else {
+                    out.push(crate::WalRecord::SetStateBondLock {
+                        object_id,
+                        locked_bond_bits,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Returns pending swept dust bits not yet dripped into the Security Endurance Pool (`P-C10`).
+    #[inline]
+    pub const fn pending_dust_swept_bits(&self) -> u128 {
+        self.dust_swept_bits
+            .saturating_sub(self.dust_swept_dripped_bits)
+    }
+
+    /// Sets [`Self::dust_swept_dripped_bits`] to `dripped_bits`, clamping to
+    /// `<= self.dust_swept_bits` (`RA2-MED-03`) and updating `state_tree` when `update_acc` is
+    /// true (`P-C10`).
+    pub fn set_dust_swept_dripped_mem(&mut self, dripped_bits: u128, update_acc: bool) {
+        let clamped = dripped_bits.min(self.dust_swept_bits);
+        let prev = self.dust_swept_dripped_bits;
+        self.dust_swept_dripped_bits = clamped;
+        if update_acc && prev != clamped {
+            let old_h = (prev > 0).then(|| crate::state_leaves::dust_swept_dripped_leaf_hash(prev));
+            let new_h =
+                (clamped > 0).then(|| crate::state_leaves::dust_swept_dripped_leaf_hash(clamped));
+            self.state_tree.replace(old_h.as_ref(), new_h);
+        }
+    }
+
+    /// Advances [`Self::dust_swept_dripped_bits`] atomically by `delta_bits` (`P-C10`), clamping
+    /// to `<= self.dust_swept_bits` (`RA2-MED-03`) and updating `state_tree` and
+    /// `epoch_mutated_keys`.
+    pub fn record_dust_swept_dripped(&mut self, delta_bits: u128) {
+        if delta_bits == 0 {
+            return;
+        }
+        let prev = self.dust_swept_dripped_bits;
+        let next = self
+            .dust_swept_dripped_bits
+            .saturating_add(delta_bits)
+            .min(self.dust_swept_bits);
+        self.set_dust_swept_dripped_mem(next, true);
+        if prev != next && next > 0 {
+            self.epoch_mutated_keys
+                .insert(crate::state_leaves::dust_swept_dripped_leaf_hash(next));
+        }
+    }
+
+    /// Builds the atomic [`crate::WalRecord::SetDustSweptDripped`] advancing
+    /// [`Self::dust_swept_dripped_bits`] by `delta_bits` without mutating `&self` (`P-C10`).
+    #[inline]
+    pub const fn dust_swept_dripped_record(&self, delta_bits: u128) -> crate::WalRecord {
+        crate::WalRecord::SetDustSweptDripped {
+            dust_swept_dripped_bits: self.dust_swept_dripped_bits.saturating_add(delta_bits),
+        }
+    }
+
+    /// Appends [`crate::WalRecord::SetDustSweptDripped`] when `dust_swept_dripped_bits > 0`.
+    pub fn push_dust_swept_dripped_snapshot(&self, out: &mut Vec<crate::WalRecord>) {
+        if self.dust_swept_dripped_bits > 0 {
+            out.push(crate::WalRecord::SetDustSweptDripped {
+                dust_swept_dripped_bits: self.dust_swept_dripped_bits,
+            });
+        }
+    }
+
+    /// Returns `true` iff consensus-gated shielded-pool sunset is active (`P-C03`).
+    #[inline]
+    pub const fn is_pq_pool_sunset(&self) -> bool {
+        self.pq_pool_sunset.is_some()
+    }
+
+    /// State-root leaf for [`Self::pq_pool_sunset`], omitted while `None`.
+    #[inline]
+    pub fn pq_pool_sunset_leaf(&self) -> Option<Hash32> {
+        self.pq_pool_sunset.as_ref().map(PoolSunsetState::leaf_hash)
+    }
+
+    /// Activates or updates [`Self::pq_pool_sunset`] (`P-C03`), updating `state_tree` when
+    /// `update_acc` is true.
+    pub fn activate_pq_pool_sunset_mem(&mut self, sunset: PoolSunsetState, update_acc: bool) {
+        let next = Some(sunset);
+        if update_acc && self.pq_pool_sunset != next {
+            let old_h = self.pq_pool_sunset_leaf();
+            let new_h = Some(sunset.leaf_hash());
+            self.state_tree.replace(old_h.as_ref(), new_h);
+        }
+        self.pq_pool_sunset = next;
+    }
+
+    /// Appends [`crate::WalRecord::SetPqPoolSunset`] when sunset is active.
+    pub fn push_pq_pool_sunset_snapshot(&self, out: &mut Vec<crate::WalRecord>) {
+        if let Some(sunset) = self.pq_pool_sunset {
+            out.push(crate::WalRecord::SetPqPoolSunset { sunset });
+        }
+    }
+
+    /// Returns the persisted [`AgentQuotaPolicy`] for `(owner, agent)`, if any.
+    #[inline]
+    pub fn agent_quota_policy(
+        &self,
+        owner: &Address,
+        agent: &Address,
+    ) -> Option<&AgentQuotaPolicy> {
+        self.agent_quota_policies.get(&(*owner, *agent))
+    }
+
+    /// Returns the number of [`AgentQuotaPolicy`] entries currently bound to `owner`.
+    pub fn agent_quota_policy_count(&self, owner: &Address) -> usize {
+        self.agent_quota_policies
+            .range(
+                (*owner, Address::from_bytes([0x00; 32]))
+                    ..=(*owner, Address::from_bytes([0xFF; 32])),
+            )
+            .count()
+    }
+
+    /// Returns the cumulative spend in bits already consumed by `(owner, agent)` during `epoch`
+    /// (`0` when no spend has been recorded in `epoch`).
+    #[inline]
+    pub fn agent_quota_epoch_spent(
+        &self,
+        owner: &Address,
+        agent: &Address,
+        epoch: EpochId,
+    ) -> u128 {
+        match self.agent_quota_epoch_spends.get(&(*owner, *agent)) {
+            Some(&(ep, spent)) if ep == epoch => spent,
+            _ => 0,
+        }
+    }
+
+    /// Inserts, updates, or revokes a persisted [`AgentQuotaPolicy`] for `owner`, enforcing
+    /// `policy.validate()` and [`MAX_AGENT_POLICIES_PER_ACCOUNT`] for new bindings.
+    pub fn upsert_agent_quota_policy_mem(
+        &mut self,
+        owner: Address,
+        policy: AgentQuotaPolicy,
+        update_acc: bool,
+    ) -> bool {
+        if policy.validate().is_err() {
+            return false;
+        }
+        let agent = policy.agent_key.to_address();
+        let key = (owner, agent);
+        if !self.agent_quota_policies.contains_key(&key)
+            && self.agent_quota_policy_count(&owner) >= MAX_AGENT_POLICIES_PER_ACCOUNT
+        {
+            return false;
+        }
+        let new_h =
+            update_acc.then(|| crate::state_leaves::agent_quota_policy_leaf_hash(&owner, &policy));
+        let old = self.agent_quota_policies.insert(key, policy);
+        if update_acc {
+            let old_h = old
+                .as_ref()
+                .map(|p| crate::state_leaves::agent_quota_policy_leaf_hash(&owner, p));
+            self.state_tree.replace(old_h.as_ref(), new_h);
+        }
+        true
+    }
+
+    /// Sets the cumulative per-epoch spend for `(owner, agent)` at `epoch` (`epoch_spent_bits == 0`
+    /// clears the entry), updating `state_tree` when `update_acc` is true.
+    pub fn record_agent_quota_spend_mem(
+        &mut self,
+        owner: Address,
+        agent: Address,
+        epoch: EpochId,
+        epoch_spent_bits: u128,
+        update_acc: bool,
+    ) {
+        let key = (owner, agent);
+        let old = if epoch_spent_bits == 0 {
+            self.agent_quota_epoch_spends.remove(&key)
+        } else {
+            self.agent_quota_epoch_spends
+                .insert(key, (epoch, epoch_spent_bits))
+        };
+        if update_acc {
+            let old_h = old.filter(|&(_, s)| s > 0).map(|(ep, s)| {
+                crate::state_leaves::agent_quota_spend_leaf_hash(&owner, &agent, ep, s)
+            });
+            let new_h = (epoch_spent_bits > 0).then(|| {
+                crate::state_leaves::agent_quota_spend_leaf_hash(
+                    &owner,
+                    &agent,
+                    epoch,
+                    epoch_spent_bits,
+                )
+            });
+            self.state_tree.replace(old_h.as_ref(), new_h);
+        }
+    }
+
+    /// Appends snapshot WAL records for all persisted [`Self::agent_quota_policies`] and non-zero
+    /// [`Self::agent_quota_epoch_spends`].
+    pub fn push_agent_quotas_snapshot(&self, out: &mut Vec<crate::WalRecord>) {
+        for (&(owner, _), policy) in &self.agent_quota_policies {
+            out.push(crate::WalRecord::UpsertAgentQuotaPolicy {
+                tx_id: None,
+                owner,
+                policy: policy.clone(),
+                account_updates: Vec::new(),
+                fee_burned: Amount::ZERO,
+            });
+        }
+        for (&(owner, agent), &(epoch, epoch_spent_bits)) in &self.agent_quota_epoch_spends {
+            if epoch_spent_bits > 0 {
+                out.push(crate::WalRecord::RecordAgentQuotaSpend {
+                    tx_id: None,
+                    owner,
+                    agent,
+                    epoch,
+                    epoch_spent_bits,
+                    account_updates: Vec::new(),
+                    fee_burned: Amount::ZERO,
                 });
             }
         }
@@ -826,11 +1249,18 @@ impl LedgerState {
         }
     }
 
-    /// Inserts or updates an extension rollup registry entry (`S-05`), updating `state_tree`.
+    /// Inserts or updates an extension rollup registry entry (`S-05`), updating
+    /// `locked_contracts_total_bits` (for `entry.bond`) and `state_tree`.
     pub fn apply_extension_entry_mem(&mut self, entry: ExtensionRegistryEntry, update_acc: bool) {
         let id = entry.extension_id;
+        let new_bond_bits = entry.bond.bits();
         let new_h = update_acc.then(|| crate::state_leaves::extension_leaf_hash(&entry));
         let old = self.extensions.insert(id, entry);
+        let old_bond_bits = old.as_ref().map_or(0, |prev| prev.bond.bits());
+        self.locked_contracts_total_bits = self
+            .locked_contracts_total_bits
+            .saturating_sub(old_bond_bits)
+            .saturating_add(new_bond_bits);
         if update_acc {
             let old_h = old.as_ref().map(crate::state_leaves::extension_leaf_hash);
             self.state_tree.replace(old_h.as_ref(), new_h);
@@ -854,8 +1284,10 @@ impl LedgerState {
         };
         if asset_id == Hash32::ZERO {
             let old_bits = old.map_or(0, Amount::bits);
-            self.locked_contracts_total_bits =
-                self.locked_contracts_total_bits - old_bits + amount.bits();
+            self.locked_contracts_total_bits = self
+                .locked_contracts_total_bits
+                .saturating_sub(old_bits)
+                .saturating_add(amount.bits());
         }
         if update_acc {
             let old_h = old.filter(|a| !a.is_zero()).map(|a| {
@@ -865,6 +1297,117 @@ impl LedgerState {
                 crate::state_leaves::extension_locked_leaf_hash(&extension_id, &asset_id, amount)
             });
             self.state_tree.replace(old_h.as_ref(), new_h);
+        }
+    }
+
+    /// Returns the frozen [`HolderProposalSnapshot`] recorded for upgrade proposal `version`, if
+    /// any (`RA3-CRIT-03`).
+    #[inline]
+    pub fn holder_proposal_snapshot(&self, version: u16) -> Option<&HolderProposalSnapshot> {
+        self.holder_proposal_snapshots.get(&version)
+    }
+
+    /// Records or updates the frozen [`HolderProposalSnapshot`] for upgrade proposal `version`
+    /// (`RA3-CRIT-03`), updating `state_tree` when `update_acc` is true.
+    pub fn set_holder_proposal_snapshot_mem(
+        &mut self,
+        version: u16,
+        snapshot: HolderProposalSnapshot,
+        update_acc: bool,
+    ) {
+        let new_h = update_acc
+            .then(|| crate::state_leaves::holder_proposal_snapshot_leaf_hash(version, &snapshot));
+        let old = self.holder_proposal_snapshots.insert(version, snapshot);
+        if update_acc && old != Some(snapshot) {
+            let old_h = old
+                .as_ref()
+                .map(|s| crate::state_leaves::holder_proposal_snapshot_leaf_hash(version, s));
+            self.state_tree.replace(old_h.as_ref(), new_h);
+        }
+    }
+
+    /// Appends canonical [`crate::WalRecord::SetHolderProposalSnapshot`] snapshot records in
+    /// ascending `version` order (`RA3-CRIT-03`).
+    pub fn push_holder_proposal_snapshots_snapshot(&self, out: &mut Vec<crate::WalRecord>) {
+        for (&version, &snapshot) in &self.holder_proposal_snapshots {
+            out.push(crate::WalRecord::SetHolderProposalSnapshot { version, snapshot });
+        }
+    }
+
+    /// Returns the dedicated cross-shard locked turnstile balance (in bits/units) for
+    /// `(source_shard, dest_shard, asset_id)` (`RA3-CRIT-05`).
+    #[inline]
+    pub fn cross_shard_locked_bits(
+        &self,
+        source_shard: u32,
+        dest_shard: u32,
+        asset_id: &Hash32,
+    ) -> u128 {
+        self.cross_shard_locked
+            .get(&(source_shard, dest_shard, *asset_id))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Sets the dedicated cross-shard locked turnstile balance for
+    /// `(source_shard, dest_shard, asset_id)` (`RA3-CRIT-05`), updating `state_tree` and folding
+    /// native XCR (`asset_id == Hash32::ZERO`) into [`Self::locked_contracts_total_bits`]. Passing
+    /// `locked_bits == 0` removes the entry cleanly.
+    pub fn set_cross_shard_locked_mem(
+        &mut self,
+        source_shard: u32,
+        dest_shard: u32,
+        asset_id: Hash32,
+        locked_bits: u128,
+        update_acc: bool,
+    ) {
+        let key = (source_shard, dest_shard, asset_id);
+        let old = if locked_bits == 0 {
+            self.cross_shard_locked.remove(&key)
+        } else {
+            self.cross_shard_locked.insert(key, locked_bits)
+        };
+        let old_bits = old.unwrap_or(0);
+        if asset_id == Hash32::ZERO {
+            self.locked_contracts_total_bits = self
+                .locked_contracts_total_bits
+                .saturating_sub(old_bits)
+                .saturating_add(locked_bits);
+        }
+        if update_acc && old_bits != locked_bits {
+            let old_h = (old_bits > 0).then(|| {
+                crate::state_leaves::cross_shard_locked_leaf_hash(
+                    source_shard,
+                    dest_shard,
+                    &asset_id,
+                    old_bits,
+                )
+            });
+            let new_h = (locked_bits > 0).then(|| {
+                crate::state_leaves::cross_shard_locked_leaf_hash(
+                    source_shard,
+                    dest_shard,
+                    &asset_id,
+                    locked_bits,
+                )
+            });
+            self.state_tree.replace(old_h.as_ref(), new_h);
+        }
+    }
+
+    /// Appends canonical [`crate::WalRecord::SetCrossShardLocked`] snapshot records for every
+    /// non-zero cross-shard turnstile balance in ascending `(source_shard, dest_shard, asset_id)`
+    /// order (`RA3-CRIT-05`).
+    pub fn push_cross_shard_locked_snapshot(&self, out: &mut Vec<crate::WalRecord>) {
+        for (&(source_shard, dest_shard, asset_id), &locked_bits) in &self.cross_shard_locked {
+            if locked_bits > 0 {
+                out.push(crate::WalRecord::SetCrossShardLocked {
+                    source_shard,
+                    dest_shard,
+                    asset_id,
+                    locked_bits,
+                });
+            }
         }
     }
 

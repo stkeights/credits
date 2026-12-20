@@ -1319,8 +1319,9 @@ mod tests {
         let chain = test_chain();
         let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
         let rules = schedule.rules_at(EpochId(1));
-        let fee = rules.min_base_fee_bits as u64;
-        let value = fee.saturating_mul(100);
+        let fee =
+            crate::pq_pool::pq_pool_weight_min_fee_bits(160 * 1024, rules.min_base_fee_bits) as u64;
+        let value = fee.saturating_mul(10);
         let alice = SpendingKey::from_seed(&[0x31; 32]);
 
         let mut engine = WalEngine::new_empty();
@@ -1503,8 +1504,9 @@ mod tests {
         assert_eq!(locks.get(&(alice.address(), 0)), Some(&tx.id));
 
         // Now test sealed pool spend atomic WAL commit and rollback on sink error.
-        let fee = rules.min_base_fee_bits as u64;
-        let value = fee.saturating_mul(100);
+        let fee =
+            crate::pq_pool::pq_pool_weight_min_fee_bits(160 * 1024, rules.min_base_fee_bits) as u64;
+        let value = fee.saturating_mul(10);
         let pool_owner = SpendingKey::from_seed(&[0x33; 32]);
         let (tree, note, pos) =
             seed_pool_note_in_engine(&mut engine, &mut wal_sink, &pool_owner, value, [0x34; 32]);
@@ -1569,6 +1571,11 @@ mod tests {
         assert_eq!(committed.fees.len(), 1);
         assert_eq!(committed.new_state_root, engine.state().state_merkle_root());
         assert!(engine.state().spent_nullifiers.contains(&spend.id));
+        let raw_nf = xcr_stark_circuits::pool::digest_bytes(&spend.tx.nullifiers[0]);
+        assert!(
+            engine.state().pq_pool_raw_nullifiers.contains(&raw_nf),
+            "08 HIGH-09 / C-15: every PQ pool spend must record its raw 32-byte RPO nullifier"
+        );
 
         // Full WAL replay must reproduce the exact state Merkle root.
         let replayed =
@@ -1576,6 +1583,14 @@ mod tests {
         assert_eq!(
             replayed.engine.state().state_merkle_root(),
             engine.state().state_merkle_root()
+        );
+        assert!(
+            replayed
+                .engine
+                .state()
+                .pq_pool_raw_nullifiers
+                .contains(&raw_nf),
+            "raw 32-byte RPO nullifier must survive WAL replay"
         );
     }
 

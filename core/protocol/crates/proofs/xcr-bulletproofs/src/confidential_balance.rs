@@ -144,6 +144,37 @@ impl ConfidentialTransferProof {
             input_commits.push(PedersenCommitment::commit(amt, blind));
         }
 
+        // Hedge output blinding and range-proof seed derivation against `entropy_seed` reuse
+        // by binding all input commitments, all output `(amount, bit_width)` specs, and
+        // `public_fee` alongside `in_blind_sum`.
+        struct ZeroizeBuf(Vec<u8>);
+        impl Drop for ZeroizeBuf {
+            fn drop(&mut self) {
+                xcr_crypto::zeroize_bytes(&mut self.0);
+            }
+        }
+        let in_pts: Vec<EdwardsPoint> = input_commits.iter().map(|c| c.0).collect();
+        let in_compressed = EdwardsPoint::batch_to_bytes(&in_pts);
+        let mut ctx_buf = ZeroizeBuf(Vec::with_capacity(
+            4 + in_compressed.len() * 32 + 4 + outputs.len() * 17 + 16,
+        ));
+        ctx_buf
+            .0
+            .extend_from_slice(&(input_commits.len() as u32).to_le_bytes());
+        for b in &in_compressed {
+            ctx_buf.0.extend_from_slice(b);
+        }
+        ctx_buf
+            .0
+            .extend_from_slice(&(outputs.len() as u32).to_le_bytes());
+        for &(out_amt, out_bw) in outputs {
+            ctx_buf.0.extend_from_slice(&out_amt.bits().to_le_bytes());
+            ctx_buf.0.push(out_bw);
+        }
+        ctx_buf
+            .0
+            .extend_from_slice(&public_fee.bits().to_le_bytes());
+
         let mut out_sum: u128 = public_fee.bits();
         let mut out_blind_sum = Scalar::ZERO;
         let mut output_bundles = Vec::with_capacity(outputs.len());
@@ -157,11 +188,32 @@ impl ConfidentialTransferProof {
             };
             out_sum = next;
             let idx_bytes = (idx as u32).to_le_bytes();
-            let out_blind =
-                Scalar::hash_from_parts("XCR.ZK.CT_OUT_BLIND.V1", &[entropy_seed, &idx_bytes]);
+            let amt_bytes = amt.bits().to_le_bytes();
+            let bw_byte = [bit_width];
+            let out_blind = Scalar::hash_from_parts(
+                "XCR.ZK.CT_OUT_BLIND.V1",
+                &[
+                    entropy_seed,
+                    &idx_bytes,
+                    in_blind_sum.as_bytes(),
+                    &ctx_buf.0,
+                    &amt_bytes,
+                    &bw_byte,
+                ],
+            );
             out_blind_sum = out_blind_sum + out_blind;
-            let mut sub_seed =
-                Scalar::hash_from_parts("XCR.ZK.CT_RANGE_SEED.V1", &[entropy_seed, &idx_bytes]).0;
+            let mut sub_seed = Scalar::hash_from_parts(
+                "XCR.ZK.CT_RANGE_SEED.V1",
+                &[
+                    entropy_seed,
+                    &idx_bytes,
+                    in_blind_sum.as_bytes(),
+                    &ctx_buf.0,
+                    &amt_bytes,
+                    &bw_byte,
+                ],
+            )
+            .0;
             let proved = RangeProof64::prove(amt, out_blind, bit_width, &sub_seed);
             xcr_crypto::zeroize_bytes(&mut sub_seed);
             let Some((commit, range_proof)) = proved else {
@@ -392,6 +444,69 @@ mod tests {
             proof.outputs[1].0,
             PedersenCommitment::commit(Amount::from_bits(70), blinds[1])
         );
+    }
+
+    #[test]
+    fn create_with_blinds_hedges_output_blinds_against_entropy_seed_reuse() {
+        let b1 = Scalar::hash_from_parts("TEST.CT.HEDGE", &[b"in1"]);
+        let b2 = Scalar::hash_from_parts("TEST.CT.HEDGE", &[b"in2"]);
+        let reused_seed = [0x5a; 32];
+
+        // 1. Different fee & one output changed; second output amount (80) stays identical.
+        let (ct_a, blinds_a) = ConfidentialTransferProof::create_with_blinds(
+            &[(Amount::from_bits(120), b1), (Amount::from_bits(80), b2)],
+            &[(Amount::from_bits(110), 8), (Amount::from_bits(80), 8)],
+            Amount::from_bits(10),
+            &reused_seed,
+        )
+        .unwrap();
+        let (ct_b, blinds_b) = ConfidentialTransferProof::create_with_blinds(
+            &[(Amount::from_bits(120), b1), (Amount::from_bits(80), b2)],
+            &[(Amount::from_bits(105), 8), (Amount::from_bits(80), 8)],
+            Amount::from_bits(15),
+            &reused_seed,
+        )
+        .unwrap();
+        assert!(ct_a.verify() && ct_b.verify());
+        assert_ne!(blinds_a[0], blinds_b[0]);
+        assert_ne!(blinds_a[1], blinds_b[1]);
+        // Equal output amounts (80) must NOT produce identical commitments under seed reuse.
+        assert_ne!(ct_a.outputs[1].0, ct_b.outputs[1].0);
+
+        // 2. Same inputs and fee, different output split: output 0 (amount 100) must still differ.
+        let (ct_c, blinds_c) = ConfidentialTransferProof::create_with_blinds(
+            &[(Amount::from_bits(200), b1)],
+            &[(Amount::from_bits(100), 8), (Amount::from_bits(90), 8)],
+            Amount::from_bits(10),
+            &reused_seed,
+        )
+        .unwrap();
+        let (ct_d, blinds_d) = ConfidentialTransferProof::create_with_blinds(
+            &[(Amount::from_bits(200), b1)],
+            &[
+                (Amount::from_bits(100), 8),
+                (Amount::from_bits(50), 8),
+                (Amount::from_bits(40), 8),
+            ],
+            Amount::from_bits(10),
+            &reused_seed,
+        )
+        .unwrap();
+        assert!(ct_c.verify() && ct_d.verify());
+        assert_ne!(blinds_c[0], blinds_d[0]);
+        assert_ne!(ct_c.outputs[0].0, ct_d.outputs[0].0);
+
+        // 3. Different input blinding with identical amounts and fee must also yield distinct blinds.
+        let (ct_e, blinds_e) = ConfidentialTransferProof::create_with_blinds(
+            &[(Amount::from_bits(200), b2)],
+            &[(Amount::from_bits(100), 8), (Amount::from_bits(90), 8)],
+            Amount::from_bits(10),
+            &reused_seed,
+        )
+        .unwrap();
+        assert!(ct_e.verify());
+        assert_ne!(blinds_c[0], blinds_e[0]);
+        assert_ne!(ct_c.outputs[0].0, ct_e.outputs[0].0);
     }
 
     #[test]

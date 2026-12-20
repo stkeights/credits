@@ -53,26 +53,36 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use xcr_crypto::zeroize_slice;
-use xcr_primitives::{Address, Hash32};
-use xcr_stark::field::Fp;
+use xcr_crypto::{chain_domain_hash, zeroize_slice};
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
+use xcr_stark::air::{Air, BoundaryConstraint};
+use xcr_stark::field::{FieldElement, Fp};
 use xcr_stark::m31_suite::{
     DigestShake384, M31, M31_BACKUP_PARAMS, M31Air, M31BoundaryConstraint, M31FieldElement, P_M31,
     StarkProofM31, prove_m31, shake256_384, verify_m31,
 };
-use xcr_stark::rpo::Digest;
+use xcr_stark::rpo::{self, ALPHA, CAPACITY_START, Digest, NUM_ROUNDS, STATE_WIDTH};
+use xcr_stark::rpo_air::{self, CYCLE};
 use xcr_stark::{
-    PROOF_SUITE_BACKUP_M31_SHAKE256_V1, ProofEnvelope, StarkError, StarkParams, VerifyError,
+    PROOF_SUITE_BACKUP_M31_SHAKE256_V1, PROOF_SUITE_GOLDILOCKS_SHA3_384_V1, ProofEnvelope,
+    StarkError, StarkParams, VerifyError, prove_384, verify_envelope_with_expected_suite,
 };
 
-use super::keys::owner_of;
+use super::keys::{
+    AK_DOMAIN, DIVERSIFIER_BYTES, diversify_owner, nullifier_key_commitment, owner_of,
+    spend_auth_key,
+};
 use super::note_tree::{MAX_NOTE_TREE_DEPTH, TREE_DEPTH, root_from_path_u64};
 use super::notes::{
-    MAX_NOTE_VALUE, digest_bytes, note_commitment_with_asset, split_global_position,
+    MAX_NOTE_VALUE, digest_bytes, note_commitment_with_asset, nullifier_global,
+    split_global_position,
 };
 
 /// AIR identifier for [`EmergencyExitM31Air`].
 pub const EMERGENCY_EXIT_M31_AIR_ID: &str = "xcr-pool-emergency-exit-m31-v1";
+
+/// AIR identifier for the Mode-B (`TransparentRpoSunsetOpening`) spend-key ownership proof.
+pub const RPO_SUNSET_ASK_AUTH_AIR_ID: &str = "xcr-pool-rpo-sunset-ask-auth-v1";
 
 /// Width of the Mersenne-31 algebraic hash state (`8` rate + `8` capacity = `248`-bit digest).
 pub const M31_HASH_WIDTH: usize = 16;
@@ -86,13 +96,48 @@ const M31_CYCLE: usize = M31_PERM_ROUNDS + 1;
 /// Domain tags for `M31` emergency-exit algebraic hashes (placed in `state[8]`).
 pub const M31_DOMAIN_OWNER: u32 = 0x1001;
 pub const M31_DOMAIN_EXIT_NF: u32 = 0x1002;
-pub const M31_DOMAIN_BIND: u32 = 0x1003;
 
 const BACKUP_CM_TAG: &str = "XCR.POOL.EMERGENCY.BACKUP_CM.SHAKE256.V1";
 const BACKUP_LEAF_TAG: &str = "XCR.POOL.EMERGENCY.TREE.LEAF.SHAKE256.V1";
 const BACKUP_NODE_TAG: &str = "XCR.POOL.EMERGENCY.TREE.NODE.SHAKE256.V1";
 const BACKUP_KEY_TAG: &str = "XCR.POOL.EMERGENCY.M31_KEY.SHAKE256.V1";
 const M31_RC_TAG: &str = "XCR.POOL.EMERGENCY.M31_RC.SHAKE256.V1";
+const EXIT_CTX_TAG: &str = "XCR.POOL.EMERGENCY.EXIT_CTX.SHAKE256.V2";
+const RPO_SUNSET_NK_M31_TAG: &str = "XCR.POOL.EMERGENCY.RPO_NK_M31.SHAKE256.V1";
+const RPO_SUNSET_ASK_BIND_TAG: &str = "XCR.POOL.EMERGENCY.RPO_ASK_BIND.SHAKE256.V1";
+
+/// Domain tag binding a Suite-`0x03` emergency pool exit RPC request into
+/// [`EmergencyExitStatement::binding`].
+pub const EMERGENCY_EXIT_BINDING_DOMAIN: &str = "XCR.POOL.EMERGENCY_EXIT.BINDING.V1";
+
+/// Canonical transcript binding for a Suite-`0x03` emergency shielded-pool exit (`[E-06]`).
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn emergency_exit_binding(
+    chain: &ChainDomain,
+    tx_id: &Hash32,
+    era: u32,
+    note_position: u64,
+    nullifier: &Hash32,
+    recipient: &Address,
+    amount: Amount,
+    fee: Amount,
+) -> [u8; 32] {
+    chain_domain_hash(
+        EMERGENCY_EXIT_BINDING_DOMAIN,
+        chain,
+        &[
+            tx_id.as_bytes(),
+            &era.to_le_bytes(),
+            &note_position.to_le_bytes(),
+            nullifier.as_bytes(),
+            recipient.as_bytes(),
+            &amount.bits().to_le_bytes(),
+            &fee.bits().to_le_bytes(),
+        ],
+    )
+    .0
+}
 
 /// 8-element (`248`-bit) Mersenne-31 digest.
 pub type M31Digest = [M31; M31_DIGEST_ELEMS];
@@ -225,22 +270,75 @@ pub fn m31_owner_commitment(ask_m31: &M31Digest, nk_m31: &M31Digest) -> M31Diges
     m31_compress(ask_m31, nk_m31, M31_DOMAIN_OWNER)
 }
 
-/// Encodes `(global_position, value, asset_id)` canonically into an 8-element `M31` block.
+/// Encodes `(global_position, value, asset_id)` collision-resistantly into a full 248-bit
+/// (`8`-element `M31`) block via `SHAKE256-384` over all 32 bytes of `asset_id` (zero 60-bit
+/// truncation).
 #[must_use]
 pub fn encode_exit_context_m31(global_position: u64, value: u64, asset_id: &Hash32) -> M31Digest {
-    let asset_h = shake256_384(M31_RC_TAG, &[b"ASSET", asset_id.as_bytes()]);
-    let a0 = u32::from_le_bytes(asset_h[0..4].try_into().expect("4 bytes")) & 0x3fff_ffff;
-    let a1 = u32::from_le_bytes(asset_h[4..8].try_into().expect("4 bytes")) & 0x3fff_ffff;
-    [
-        M31::new((global_position & 0x3fff_ffff) as u32),
-        M31::new(((global_position >> 30) & 0x3fff_ffff) as u32),
-        M31::new((global_position >> 60) as u32),
-        M31::new((value & 0x3fff_ffff) as u32),
-        M31::new(((value >> 30) & 0x3fff_ffff) as u32),
-        M31::new((value >> 60) as u32),
-        M31::new(a0),
-        M31::new(a1),
-    ]
+    let mut out = [M31::ZERO; M31_DIGEST_ELEMS];
+    let mut idx = 0usize;
+    let mut ctr = 0u32;
+    while idx < M31_DIGEST_ELEMS {
+        let block = shake256_384(
+            EXIT_CTX_TAG,
+            &[
+                &global_position.to_le_bytes(),
+                &value.to_le_bytes(),
+                asset_id.as_bytes(),
+                &ctr.to_le_bytes(),
+            ],
+        );
+        ctr += 1;
+        for chunk in block.as_chunks::<4>().0 {
+            let v = u32::from_le_bytes(*chunk) & P_M31;
+            if v < P_M31 && idx < M31_DIGEST_ELEMS {
+                out[idx] = M31::new(v);
+                idx += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Deterministically derives the Mode-B (`TransparentRpoSunsetOpening`) `nk_m31` key from the
+/// opened RPO note's `(spend_nullifier_rpo, cm_rpo, global_position, frozen_rpo_era)`.
+///
+/// Binding Mode B's `nk_m31` strictly to the RPO note's verified nullifier and commitment ensures
+/// that the same RPO note ALWAYS maps to a single deterministic `exit_nullifier_m31`, preventing
+/// double-exit under distinct `(ask_m31, nk_m31)` keypairs.
+#[must_use]
+pub fn derive_rpo_sunset_nk_m31(
+    spend_nullifier_rpo: &Digest,
+    cm_rpo: &Digest,
+    global_position: u64,
+    frozen_rpo_era: u32,
+) -> M31Digest {
+    let nf_bytes = digest_bytes(spend_nullifier_rpo);
+    let cm_bytes = digest_bytes(cm_rpo);
+    let mut out = [M31::ZERO; M31_DIGEST_ELEMS];
+    let mut idx = 0usize;
+    let mut ctr = 0u32;
+    while idx < M31_DIGEST_ELEMS {
+        let block = shake256_384(
+            RPO_SUNSET_NK_M31_TAG,
+            &[
+                &nf_bytes,
+                &cm_bytes,
+                &global_position.to_le_bytes(),
+                &frozen_rpo_era.to_le_bytes(),
+                &ctr.to_le_bytes(),
+            ],
+        );
+        ctr += 1;
+        for chunk in block.as_chunks::<4>().0 {
+            let v = u32::from_le_bytes(*chunk) & P_M31;
+            if v < P_M31 && idx < M31_DIGEST_ELEMS {
+                out[idx] = M31::new(v);
+                idx += 1;
+            }
+        }
+    }
+    out
 }
 
 /// Computes the unique `M31` emergency-exit nullifier binding `(nk_m31, global_position, value,
@@ -457,6 +555,9 @@ pub struct TurnstileSunsetCondition {
     pub sunset_epoch: u64,
     pub frozen_pool_balance: u128,
     pub frozen_total_notes: u64,
+    /// Note-tree era to which `frozen_rpo_root` belongs (strictly enforced in Mode B so a frozen
+    /// era root can never be replayed across different eras).
+    pub frozen_rpo_era: u32,
     pub frozen_rpo_root: Digest,
     pub frozen_backup_root: DigestShake384,
 }
@@ -469,14 +570,21 @@ pub enum EmergencyExitOpening {
         backup_salt: [u8; 32],
         backup_merkle_path: Vec<DigestShake384>,
     },
-    /// Transparent RPO-256 commitment opening against `frozen_rpo_root` (no Goldilocks FRI needed),
-    /// paired with the Suite-`0x03` M31 STARK ownership proof.
+    /// Transparent RPO-256 commitment opening against `frozen_rpo_root` at `frozen_rpo_era`,
+    /// binding `nk_rpo`, `spend_nullifier_rpo`, diversified `owner_rpo`, deterministic
+    /// `exit_nullifier_m31`, and a zero-knowledge Suite-`0x02` `ask_auth_proof` proving knowledge
+    /// of `ask_rpo` without leaking it in the mempool, paired with the Suite-`0x03` M31 STARK.
     TransparentRpoSunsetOpening {
         ak_rpo: Digest,
         nkc_rpo: Digest,
+        nk_rpo: [Fp; 4],
         r_rpo: [Fp; 3],
+        diversifier: [u8; DIVERSIFIER_BYTES],
         note_merkle_path: Vec<Digest>,
         spend_nullifier_rpo: Digest,
+        /// Encoded Suite-`0x02` (SHA3-384) [`ProofEnvelope`] proving knowledge of `ask_rpo` with
+        /// `spend_auth_key(&ask_rpo) == ak_rpo`, bound to `mode_b_auth_binding()`.
+        ask_auth_proof: Vec<u8>,
     },
 }
 
@@ -536,32 +644,63 @@ impl EmergencyExitStatement {
             EmergencyExitOpening::TransparentRpoSunsetOpening {
                 ak_rpo,
                 nkc_rpo,
+                nk_rpo,
                 r_rpo,
+                diversifier,
                 note_merkle_path,
-                spend_nullifier_rpo: _,
+                spend_nullifier_rpo,
+                ask_auth_proof,
             } => {
-                if note_merkle_path.len() != TREE_DEPTH {
+                if note_merkle_path.len() != TREE_DEPTH || ask_auth_proof.is_empty() {
                     return false;
                 }
-                let Some((_era, local_pos)) = split_global_position(self.global_position) else {
+                let Some((era, local_pos)) = split_global_position(self.global_position) else {
                     return false;
                 };
-                let owner_rpo = owner_of(ak_rpo, nkc_rpo);
+                if era != self.sunset.frozen_rpo_era {
+                    return false;
+                }
+                if nullifier_key_commitment(nk_rpo) != *nkc_rpo {
+                    return false;
+                }
+                let base_owner = owner_of(ak_rpo, nkc_rpo);
+                let owner_rpo = diversify_owner(&base_owner, diversifier);
                 let cm = note_commitment_with_asset(&owner_rpo, self.value, r_rpo, &self.asset_id);
                 let root = root_from_path_u64(&cm, u64::from(local_pos), note_merkle_path);
-                root == self.sunset.frozen_rpo_root
+                if root != self.sunset.frozen_rpo_root {
+                    return false;
+                }
+                if nullifier_global(&cm, nk_rpo, self.global_position) != Some(*spend_nullifier_rpo)
+                {
+                    return false;
+                }
+                let expected_nk_m31 = derive_rpo_sunset_nk_m31(
+                    spend_nullifier_rpo,
+                    &cm,
+                    self.global_position,
+                    self.sunset.frozen_rpo_era,
+                );
+                let expected_exit_nf = m31_exit_nullifier(
+                    &expected_nk_m31,
+                    self.global_position,
+                    self.value,
+                    &self.asset_id,
+                );
+                self.exit_nullifier_m31 == expected_exit_nf
             }
         }
     }
 
-    /// Canonical statement digest bound into the Suite-`0x03` `SHAKE256-384` Fiat-Shamir transcript.
+    /// Canonical serialization binding all statement fields EXCEPT `ask_auth_proof`, used as the
+    /// public input transcript of the Mode-B `ask_rpo` ownership STARK.
     #[must_use]
-    pub fn transcript_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(256);
+    pub fn mode_b_auth_binding(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(384);
         out.push(self.sunset.trigger as u8);
         out.extend_from_slice(&self.sunset.sunset_epoch.to_le_bytes());
         out.extend_from_slice(&self.sunset.frozen_pool_balance.to_le_bytes());
         out.extend_from_slice(&self.sunset.frozen_total_notes.to_le_bytes());
+        out.extend_from_slice(&self.sunset.frozen_rpo_era.to_le_bytes());
         out.extend_from_slice(&digest_bytes(&self.sunset.frozen_rpo_root));
         out.extend_from_slice(&self.sunset.frozen_backup_root);
         out.extend_from_slice(&self.global_position.to_le_bytes());
@@ -578,16 +717,37 @@ impl EmergencyExitStatement {
             EmergencyExitOpening::TransparentRpoSunsetOpening {
                 ak_rpo,
                 nkc_rpo,
+                nk_rpo,
+                r_rpo,
+                diversifier,
                 spend_nullifier_rpo,
                 ..
             } => {
                 out.push(2);
                 out.extend_from_slice(&digest_bytes(ak_rpo));
                 out.extend_from_slice(&digest_bytes(nkc_rpo));
+                out.extend_from_slice(&digest_bytes(nk_rpo));
+                for fp in r_rpo {
+                    out.extend_from_slice(&fp.value().to_le_bytes());
+                }
+                out.extend_from_slice(diversifier);
                 out.extend_from_slice(&digest_bytes(spend_nullifier_rpo));
             }
         }
         out.extend_from_slice(&self.binding);
+        out
+    }
+
+    /// Canonical statement digest bound into the Suite-`0x03` `SHAKE256-384` Fiat-Shamir transcript.
+    #[must_use]
+    pub fn transcript_bytes(&self) -> Vec<u8> {
+        let mut out = self.mode_b_auth_binding();
+        if let EmergencyExitOpening::TransparentRpoSunsetOpening { ask_auth_proof, .. } =
+            &self.opening
+        {
+            let h = shake256_384(RPO_SUNSET_ASK_BIND_TAG, &[ask_auth_proof]);
+            out.extend_from_slice(&h);
+        }
         out
     }
 }
@@ -872,6 +1032,156 @@ impl M31Air for EmergencyExitM31Air {
 }
 
 // ============================================================================================== //
+// 4b. Mode-B Zero-Knowledge RPO Spend-Key Ownership AIR (`RpoSunsetAskAuthAir`)                  //
+// ============================================================================================== //
+
+/// 1-permutation RPO-256 AIR (`width = 12`, `rows = 8`) proving in zero knowledge (Suite `0x02`
+/// SHA3-384) knowledge of `ask_rpo` such that `spend_auth_key(&ask_rpo) == ak_rpo`, bound via
+/// Fiat-Shamir to [`EmergencyExitStatement::mode_b_auth_binding`].
+struct RpoSunsetAskAuthAir {
+    ak_rpo: Digest,
+    auth_binding: Vec<u8>,
+}
+
+impl RpoSunsetAskAuthAir {
+    fn build_trace(ask_rpo: &[Fp; 4]) -> Vec<Vec<Fp>> {
+        let mut state = [Fp::ZERO; STATE_WIDTH];
+        state[0..4].copy_from_slice(ask_rpo);
+        state[CAPACITY_START] = Fp::new(4);
+        state[CAPACITY_START + 1] = Fp::new(AK_DOMAIN);
+        state[CAPACITY_START + 2] = Fp::ONE;
+        let mut cols: Vec<Vec<Fp>> = (0..STATE_WIDTH)
+            .map(|_| Vec::with_capacity(CYCLE))
+            .collect();
+        for r in 0..CYCLE {
+            for (col, &val) in cols.iter_mut().zip(&state) {
+                col.push(val);
+            }
+            if r < NUM_ROUNDS {
+                rpo::apply_round(&mut state, r);
+            }
+        }
+        cols
+    }
+}
+
+impl Air for RpoSunsetAskAuthAir {
+    fn id(&self) -> &'static str {
+        RPO_SUNSET_ASK_AUTH_AIR_ID
+    }
+    fn width(&self) -> usize {
+        STATE_WIDTH
+    }
+    fn trace_rows(&self) -> usize {
+        CYCLE
+    }
+    fn constraint_degree(&self) -> usize {
+        ALPHA as usize + 1
+    }
+    fn num_constraints(&self) -> usize {
+        STATE_WIDTH
+    }
+    fn periodic_columns(&self) -> Vec<Vec<Fp>> {
+        rpo_air::round_periodic_columns()
+    }
+    fn evaluate<E: FieldElement>(&self, cur: &[E], next: &[E], per: &[E], out: &mut [E]) {
+        let flag = per[0];
+        let round = rpo_air::round_constraints(cur, next, &per[1..13], &per[13..25]);
+        for j in 0..STATE_WIDTH {
+            out[j] = flag * round[j];
+        }
+    }
+    fn boundaries(&self) -> Vec<BoundaryConstraint> {
+        let mut b = Vec::with_capacity(12);
+        for col in 4..8 {
+            b.push(BoundaryConstraint {
+                column: col,
+                row: 0,
+                value: Fp::ZERO,
+            });
+        }
+        let init_cap = [Fp::new(4), Fp::new(AK_DOMAIN), Fp::ONE, Fp::ZERO];
+        for (i, &val) in init_cap.iter().enumerate() {
+            b.push(BoundaryConstraint {
+                column: CAPACITY_START + i,
+                row: 0,
+                value: val,
+            });
+        }
+        for (col, &val) in self.ak_rpo.iter().enumerate() {
+            b.push(BoundaryConstraint {
+                column: col,
+                row: CYCLE - 1,
+                value: val,
+            });
+        }
+        b
+    }
+    fn public_inputs(&self) -> Vec<u8> {
+        self.auth_binding.clone()
+    }
+}
+
+/// Proves knowledge of `ask_rpo` (`spend_auth_key(&ask_rpo) == ak_rpo`) bound to a Mode-B
+/// [`EmergencyExitStatement`] under Suite `0x02` (`PROOF_SUITE_GOLDILOCKS_SHA3_384_V1`) pinned
+/// to [`M31_BACKUP_PARAMS`] (matching [`prove_emergency_exit`] and [`verify_emergency_exit`]).
+pub fn prove_rpo_sunset_ask_auth_default(
+    ask_rpo: &[Fp; 4],
+    statement: &EmergencyExitStatement,
+    seed: [u8; 32],
+) -> Result<Vec<u8>, StarkError> {
+    prove_rpo_sunset_ask_auth(ask_rpo, statement, &M31_BACKUP_PARAMS, seed)
+}
+
+/// Proves knowledge of `ask_rpo` (`spend_auth_key(&ask_rpo) == ak_rpo`) bound to a Mode-B
+/// [`EmergencyExitStatement`] under Suite `0x02` (`PROOF_SUITE_GOLDILOCKS_SHA3_384_V1`).
+pub fn prove_rpo_sunset_ask_auth(
+    ask_rpo: &[Fp; 4],
+    statement: &EmergencyExitStatement,
+    params: &StarkParams,
+    seed: [u8; 32],
+) -> Result<Vec<u8>, StarkError> {
+    let EmergencyExitOpening::TransparentRpoSunsetOpening { ak_rpo, .. } = &statement.opening
+    else {
+        return Err(StarkError::InvalidParams(
+            "ask_auth_proof applies only to TransparentRpoSunsetOpening",
+        ));
+    };
+    if spend_auth_key(ask_rpo) != *ak_rpo {
+        return Err(StarkError::ConstraintsNotSatisfied);
+    }
+    let air = RpoSunsetAskAuthAir {
+        ak_rpo: *ak_rpo,
+        auth_binding: statement.mode_b_auth_binding(),
+    };
+    let trace = RpoSunsetAskAuthAir::build_trace(ask_rpo);
+    let stark = prove_384(&air, &trace, params, seed)?;
+    Ok(ProofEnvelope::from_stark_proof_384(&stark).encode())
+}
+
+/// Verifies the Mode-B `ask_auth_proof` inside [`EmergencyExitOpening::TransparentRpoSunsetOpening`].
+/// Returns `Ok(())` immediately for Mode A (`Suite03BackupRoot`, zero Goldilocks involvement).
+pub fn verify_rpo_sunset_ask_auth(
+    statement: &EmergencyExitStatement,
+    params: &StarkParams,
+) -> Result<(), VerifyError> {
+    let EmergencyExitOpening::TransparentRpoSunsetOpening {
+        ak_rpo,
+        ask_auth_proof,
+        ..
+    } = &statement.opening
+    else {
+        return Ok(());
+    };
+    let env = ProofEnvelope::decode(ask_auth_proof).ok_or(VerifyError::Malformed)?;
+    let air = RpoSunsetAskAuthAir {
+        ak_rpo: *ak_rpo,
+        auth_binding: statement.mode_b_auth_binding(),
+    };
+    verify_envelope_with_expected_suite(&air, &env, params, PROOF_SUITE_GOLDILOCKS_SHA3_384_V1)
+}
+
+// ============================================================================================== //
 // 5. Prover & Verifier Entrypoints                                                               //
 // ============================================================================================== //
 
@@ -894,6 +1204,9 @@ pub fn prove_emergency_exit_with_params(
     let air = EmergencyExitM31Air::new(statement.clone()).ok_or(StarkError::InvalidTrace(
         "emergency exit opening or cap check failed",
     ))?;
+    if verify_rpo_sunset_ask_auth(statement, params).is_err() {
+        return Err(StarkError::ConstraintsNotSatisfied);
+    }
     let trace = air.build_trace(witness)?;
     let stark = prove_m31(&air, &trace, params, seed)?;
     Ok(EmergencyExitProof {
@@ -902,8 +1215,8 @@ pub fn prove_emergency_exit_with_params(
 }
 
 /// Verifies a Shielded-Pool Emergency Exit proof under [`M31_BACKUP_PARAMS`], enforcing
-/// turnstile balance caps, Merkle membership, and Suite `0x03` (`M31/QM31` + `SHAKE256-384`)
-/// STARK verification (ZERO Goldilocks/RPO-256 STARK reliance).
+/// turnstile balance caps, Merkle membership, Mode-B `ask_rpo` ownership + nullifier binding,
+/// and Suite `0x03` (`M31/QM31` + `SHAKE256-384`) STARK verification.
 pub fn verify_emergency_exit(
     statement: &EmergencyExitStatement,
     proof: &EmergencyExitProof,
@@ -922,6 +1235,7 @@ pub fn verify_emergency_exit_with_params(
         return Err(VerifyError::BadStatement);
     }
     let air = EmergencyExitM31Air::new(statement.clone()).ok_or(VerifyError::BadStatement)?;
+    verify_rpo_sunset_ask_auth(statement, params)?;
     let stark = StarkProofM31::from_bytes(&proof.envelope.payload).ok_or(VerifyError::Malformed)?;
     verify_m31(&air, &stark, params)
 }
@@ -967,6 +1281,7 @@ mod tests {
             sunset_epoch: 105_120_000, // Year 200
             frozen_pool_balance: 1_000_000,
             frozen_total_notes: 10,
+            frozen_rpo_era: 0,
             frozen_rpo_root: [Fp::ZERO; 4],
             frozen_backup_root: btree.root(),
         };
@@ -1023,42 +1338,64 @@ mod tests {
         );
 
         // 2. Mode B: Transparent RPO-256 Sunset Opening at global_position > u32::MAX (Era 1: 5_000_000_000)!
+        //    Also tests a diversified V2 receiving address!
         let sk = SpendingKey::from_seed(&wallet_seed);
-        let (note, _) = create_note(&sk.address(), 88_888, b"legacy-rpo", &[0x55; 32]).unwrap();
+        let diversifier = [0x7du8; DIVERSIFIER_BYTES];
+        let div_addr = sk.diversified_address(diversifier);
+        let (note, _) = create_note(&div_addr, 88_888, b"legacy-rpo-div", &[0x55; 32]).unwrap();
         let mut rpo_tree = NoteTree::new();
         let local_idx = rpo_tree.append(note.commitment()).unwrap() as u32;
         let era1_global = global_position(1, local_idx);
         assert!(era1_global > u64::from(u32::MAX));
         let rpo_nf = nullifier_global(&note.commitment(), &sk.nk, era1_global).unwrap();
-        let nf_m31_b = m31_exit_nullifier(&nk_m31, era1_global, note.value, &Hash32::ZERO);
+        let nk_m31_b = derive_rpo_sunset_nk_m31(&rpo_nf, &note.commitment(), era1_global, 1);
+        let owner_m31_b = m31_owner_commitment(&ask_m31, &nk_m31_b);
+        let nf_m31_b = m31_exit_nullifier(&nk_m31_b, era1_global, note.value, &Hash32::ZERO);
+        let witness_b = EmergencyExitWitness {
+            ask_m31,
+            nk_m31: nk_m31_b,
+        };
 
         let sunset_b = TurnstileSunsetCondition {
             trigger: SunsetTrigger::EmergencyTurnstileFreeze,
             sunset_epoch: 105_120_001,
             frozen_pool_balance: 1_000_000,
             frozen_total_notes: era1_global + 1,
+            frozen_rpo_era: 1,
             frozen_rpo_root: rpo_tree.root(),
             frozen_backup_root: [0u8; 48],
         };
-        let stmt_b = EmergencyExitStatement {
+        let mut stmt_b = EmergencyExitStatement {
             sunset: sunset_b,
             global_position: era1_global,
             value: note.value,
             asset_id: Hash32::ZERO,
             recipient,
-            owner_m31,
+            owner_m31: owner_m31_b,
             exit_nullifier_m31: nf_m31_b,
             opening: EmergencyExitOpening::TransparentRpoSunsetOpening {
                 ak_rpo: spend_auth_key(&sk.ask),
                 nkc_rpo: nullifier_key_commitment(&sk.nk),
+                nk_rpo: sk.nk,
                 r_rpo: note.r,
+                diversifier,
                 note_merkle_path: rpo_tree.path(u64::from(local_idx)).unwrap(),
                 spend_nullifier_rpo: rpo_nf,
+                ask_auth_proof: Vec::new(),
             },
             binding: [0xbb; 32],
         };
+        let ask_auth_proof =
+            prove_rpo_sunset_ask_auth(&sk.ask, &stmt_b, &params, [0x46; 32]).unwrap();
+        if let EmergencyExitOpening::TransparentRpoSunsetOpening {
+            ask_auth_proof: ref mut slot,
+            ..
+        } = stmt_b.opening
+        {
+            *slot = ask_auth_proof;
+        }
         let proof_b =
-            prove_emergency_exit_with_params(&stmt_b, &witness, &params, [0x43; 32]).unwrap();
+            prove_emergency_exit_with_params(&stmt_b, &witness_b, &params, [0x43; 32]).unwrap();
         assert_eq!(
             verify_emergency_exit_with_params(&stmt_b, &proof_b, &params),
             Ok(())
@@ -1072,5 +1409,148 @@ mod tests {
             r_rpo[0] += Fp::ONE;
         }
         assert!(verify_emergency_exit_with_params(&bad_rpo, &proof_b, &params).is_err());
+
+        // (i) Adversarial mempool observer replay with fresh `(ask_m31, nk_m31)` + attacker `recipient`
+        //     MUST be rejected (both with attacker's fresh `nk_m31` AND with observed deterministic `nk_m31_b`)!
+        let (atk_ask, atk_nk) = derive_emergency_m31_keys(&[0xde; 32]);
+        let attacker_recipient = Address([0x99; 32]);
+        // Attempt 1: Attacker substitutes fresh `(atk_ask, atk_nk)` and `attacker_recipient`
+        let mut replay_fresh = stmt_b.clone();
+        replay_fresh.recipient = attacker_recipient;
+        replay_fresh.owner_m31 = m31_owner_commitment(&atk_ask, &atk_nk);
+        replay_fresh.exit_nullifier_m31 =
+            m31_exit_nullifier(&atk_nk, era1_global, note.value, &Hash32::ZERO);
+        assert!(
+            !replay_fresh.verify_opening(),
+            "Mode B must reject attacker-chosen nk_m31 / exit_nullifier_m31"
+        );
+        // Attempt 2: Attacker reuses deterministic `nk_m31_b` + fresh `atk_ask` + `attacker_recipient`
+        //            and reuses Alice's mempool `ask_auth_proof` to build a fresh Suite-0x03 M31 STARK!
+        let mut replay_det_nf = stmt_b.clone();
+        replay_det_nf.recipient = attacker_recipient;
+        replay_det_nf.owner_m31 = m31_owner_commitment(&atk_ask, &nk_m31_b);
+        assert!(replay_det_nf.verify_opening());
+        let atk_witness = EmergencyExitWitness {
+            ask_m31: atk_ask,
+            nk_m31: nk_m31_b,
+        };
+        // Prover and verifier BOTH reject because `ask_auth_proof` is bound to Alice's `recipient` & `owner_m31`!
+        assert!(
+            prove_emergency_exit_with_params(&replay_det_nf, &atk_witness, &params, [0x47; 32])
+                .is_err()
+        );
+        // Even if attacker crafts an M31 STARK directly without calling `prove_emergency_exit_with_params`:
+        let atk_air = EmergencyExitM31Air::new(replay_det_nf.clone()).unwrap();
+        let atk_trace = atk_air.build_trace(&atk_witness).unwrap();
+        let atk_stark = prove_m31(&atk_air, &atk_trace, &params, [0x48; 32]).unwrap();
+        let atk_proof = EmergencyExitProof {
+            envelope: ProofEnvelope::from_stark_proof_m31(&atk_stark),
+        };
+        assert!(
+            verify_emergency_exit_with_params(&replay_det_nf, &atk_proof, &params).is_err(),
+            "mempool observer front-run MUST fail ask_auth_proof verification"
+        );
+        // Attempt 3: FullViewingKey holder (knows `nk_rpo`, NOT `ask_rpo`) cannot forge `ask_auth_proof`:
+        let wrong_sk = SpendingKey::from_seed(&[0xfe; 32]);
+        assert!(
+            prove_rpo_sunset_ask_auth(&wrong_sk.ask, &replay_det_nf, &params, [0x49; 32]).is_err()
+        );
+
+        // (ii) Mismatched `era != frozen_rpo_era` MUST be rejected!
+        let mut bad_era = stmt_b.clone();
+        bad_era.sunset.frozen_rpo_era = 0; // note is at era 1, frozen root claims era 0
+        assert!(!bad_era.verify_opening());
+        assert!(verify_emergency_exit_with_params(&bad_era, &proof_b, &params).is_err());
+
+        let mut bad_pos_era = stmt_b.clone();
+        bad_pos_era.global_position = global_position(2, local_idx);
+        bad_pos_era.sunset.frozen_total_notes = bad_pos_era.global_position + 1;
+        assert!(!bad_pos_era.verify_opening());
+        assert!(verify_emergency_exit_with_params(&bad_pos_era, &proof_b, &params).is_err());
+
+        // (iii) Forged `spend_nullifier_rpo` MUST be rejected!
+        let mut bad_nf = stmt_b.clone();
+        if let EmergencyExitOpening::TransparentRpoSunsetOpening {
+            spend_nullifier_rpo: ref mut nf,
+            ..
+        } = bad_nf.opening
+        {
+            nf[0] += Fp::ONE;
+        }
+        assert!(!bad_nf.verify_opening());
+        assert!(verify_emergency_exit_with_params(&bad_nf, &proof_b, &params).is_err());
+
+        // (iv) Full 256-bit `asset_id` binding (NO 60-bit truncation!): two distinct 256-bit
+        //      `asset_id`s sharing the low 60 bits (in fact sharing the low 248 bits!) produce
+        //      completely distinct M31 exit contexts, distinct exit nullifiers, and cannot cross-verify!
+        let mut asset_a = Hash32([0x5a; 32]);
+        let mut asset_b = asset_a;
+        asset_b.0[31] ^= 0x80; // identical in low 255 bits (including low 60 bits)!
+        let ctx_a = encode_exit_context_m31(pos, value, &asset_a);
+        let ctx_b = encode_exit_context_m31(pos, value, &asset_b);
+        assert_ne!(
+            ctx_a, ctx_b,
+            "distinct 256-bit asset_ids sharing low 255 bits must produce distinct M31 exit contexts"
+        );
+        let nf_a = m31_exit_nullifier(&nk_m31, pos, value, &asset_a);
+        let nf_b = m31_exit_nullifier(&nk_m31, pos, value, &asset_b);
+        assert_ne!(nf_a, nf_b);
+
+        // Prove Mode A exit for `asset_a` and verify `asset_b` cannot cross-verify:
+        let mut btree_asset = BackupNoteTree384::with_depth(16);
+        let cm_a = backup_note_commitment(&owner_m31, value, &salt, &asset_a);
+        let pos_a = btree_asset.append(cm_a).unwrap();
+        let stmt_a = EmergencyExitStatement {
+            sunset: TurnstileSunsetCondition {
+                frozen_backup_root: btree_asset.root(),
+                ..sunset
+            },
+            global_position: pos_a,
+            value,
+            asset_id: asset_a,
+            recipient,
+            owner_m31,
+            exit_nullifier_m31: m31_exit_nullifier(&nk_m31, pos_a, value, &asset_a),
+            opening: EmergencyExitOpening::Suite03BackupRoot {
+                backup_salt: salt,
+                backup_merkle_path: btree_asset.path(pos_a).unwrap(),
+            },
+            binding: [0xcc; 32],
+        };
+        let proof_a =
+            prove_emergency_exit_with_params(&stmt_a, &witness, &params, [0x4a; 32]).unwrap();
+        assert_eq!(
+            verify_emergency_exit_with_params(&stmt_a, &proof_a, &params),
+            Ok(())
+        );
+        let mut cross_asset = stmt_a;
+        cross_asset.asset_id = asset_b;
+        assert!(verify_emergency_exit_with_params(&cross_asset, &proof_a, &params).is_err());
+        // Check first byte flip too (shares low 60 bits if we flip bit 60 = byte 7 bit 4):
+        let mut asset_bit60 = asset_a;
+        asset_bit60.0[7] ^= 0x10;
+        assert_ne!(
+            encode_exit_context_m31(pos, value, &asset_a),
+            encode_exit_context_m31(pos, value, &asset_bit60)
+        );
+        asset_a.0[0] ^= 0x01;
+        assert_ne!(encode_exit_context_m31(pos, value, &asset_a), ctx_a);
+
+        // (v) `prove_rpo_sunset_ask_auth_default` pins `M31_BACKUP_PARAMS` so it matches
+        //     `verify_rpo_sunset_ask_auth(_, &M31_BACKUP_PARAMS)` cleanly!
+        let mut stmt_b_default = stmt_b.clone();
+        let default_ask_proof =
+            prove_rpo_sunset_ask_auth_default(&sk.ask, &stmt_b_default, [0x4b; 32]).unwrap();
+        if let EmergencyExitOpening::TransparentRpoSunsetOpening {
+            ask_auth_proof: ref mut slot,
+            ..
+        } = stmt_b_default.opening
+        {
+            *slot = default_ask_proof;
+        }
+        assert_eq!(
+            verify_rpo_sunset_ask_auth(&stmt_b_default, &M31_BACKUP_PARAMS),
+            Ok(())
+        );
     }
 }

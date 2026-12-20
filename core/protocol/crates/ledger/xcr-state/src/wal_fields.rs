@@ -91,8 +91,17 @@ const INITIAL_DECODE_CAP: usize = 1_024;
 
 impl<T, C: Codec<T> + Fixed> Codec<Vec<T>> for Many<C> {
     fn put(&self, value: &Vec<T>, out: &mut Vec<u8>) {
-        self.try_put(value, out)
-            .expect("Many list length exceeds MAX_WAL_COLLECTION_ITEMS");
+        let max = MAX_WAL_COLLECTION_ITEMS.min(u32::MAX as usize);
+        assert!(
+            value.len() <= max && u32::try_from(value.len()).is_ok(),
+            "Many list length {} exceeds MAX_WAL_COLLECTION_ITEMS ({})",
+            value.len(),
+            max
+        );
+        encode_var_count(out, value.len());
+        for item in value {
+            self.0.put(item, out);
+        }
     }
     fn try_put(&self, value: &Vec<T>, out: &mut Vec<u8>) -> Result<(), WireError> {
         let max = MAX_WAL_COLLECTION_ITEMS.min(u32::MAX as usize);
@@ -284,6 +293,20 @@ impl Codec<String> for Text8 {
         out.push(n as u8);
         out.extend_from_slice(&value.as_bytes()[..n]);
     }
+    fn try_put(&self, value: &String, out: &mut Vec<u8>) -> Result<(), WireError> {
+        let len = value.len();
+        let min = *self.0.start();
+        let max = (*self.0.end()).min(usize::from(u8::MAX));
+        if len < min {
+            return Err(WireError::LengthUnderflow { len, min });
+        }
+        if len > max {
+            return Err(WireError::LengthOverflow { len, max });
+        }
+        out.push(len as u8);
+        out.extend_from_slice(value.as_bytes());
+        Ok(())
+    }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<String> {
         let len = U8.take(bytes, pos)? as usize;
         if !self.0.contains(&len) {
@@ -307,6 +330,16 @@ impl Codec<String> for Text16 {
         let n = clamp_utf8_prefix(value, usize::from(u16::MAX));
         U16.put(&(n as u16), out);
         out.extend_from_slice(&value.as_bytes()[..n]);
+    }
+    fn try_put(&self, value: &String, out: &mut Vec<u8>) -> Result<(), WireError> {
+        let max = self.0.min(usize::from(u16::MAX));
+        let len = value.len();
+        if len > max {
+            return Err(WireError::LengthOverflow { len, max });
+        }
+        U16.put(&(len as u16), out);
+        out.extend_from_slice(value.as_bytes());
+        Ok(())
     }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<String> {
         let len = U16.take(bytes, pos)? as usize;
@@ -344,6 +377,16 @@ impl Codec<Vec<u8>> for Blob16 {
         U16.put(&(n as u16), out);
         out.extend_from_slice(&value[..n]);
     }
+    fn try_put(&self, value: &Vec<u8>, out: &mut Vec<u8>) -> Result<(), WireError> {
+        let max = self.0.min(usize::from(u16::MAX));
+        let len = value.len();
+        if len > max {
+            return Err(WireError::LengthOverflow { len, max });
+        }
+        U16.put(&(len as u16), out);
+        out.extend_from_slice(value);
+        Ok(())
+    }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
         let len = U16.take(bytes, pos)? as usize;
         if len > self.0 {
@@ -365,6 +408,13 @@ pub struct AtMost(pub u8);
 impl Codec<u8> for AtMost {
     fn put(&self, value: &u8, out: &mut Vec<u8>) {
         out.push(*value);
+    }
+    fn try_put(&self, value: &u8, out: &mut Vec<u8>) -> Result<(), WireError> {
+        if *value > self.0 {
+            return Err(WireError::InvalidDiscriminant(*value));
+        }
+        out.push(*value);
+        Ok(())
     }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<u8> {
         U8.take(bytes, pos).filter(|v| *v <= self.0)

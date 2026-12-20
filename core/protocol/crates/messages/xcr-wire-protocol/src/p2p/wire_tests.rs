@@ -223,7 +223,7 @@ fn every_message_round_trips_and_survives_corruption() {
         }
     }
     println!("{} messages, {probed} corrupted inputs probed", all.len());
-    assert_eq!(message_table::TAGS.len(), 63);
+    assert_eq!(message_table::TAGS.len(), 68);
 }
 
 #[test]
@@ -256,7 +256,7 @@ fn every_sync_item_round_trips_and_survives_corruption() {
         }
     }
     println!("{} items, {probed} corrupted inputs probed", all.len());
-    assert_eq!(sync_item_table::TAGS.len(), 15);
+    assert_eq!(sync_item_table::TAGS.len(), 16);
 }
 
 /// One line per sample: what it is, how long it is and the SHA-256 of its bytes.

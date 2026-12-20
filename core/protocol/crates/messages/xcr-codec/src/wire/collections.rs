@@ -53,8 +53,12 @@ fn is_strictly_sorted<T: Ord>(items: &[T]) -> bool {
 pub struct Opt<C>(pub C);
 impl<T, C: Codec<T>> Codec<Option<T>> for Opt<C> {
     fn put(&self, value: &Option<T>, out: &mut Vec<u8>) {
-        if let Err(err) = self.try_put(value, out) {
-            panic!("Opt::put: {err}");
+        match value {
+            Some(v) => {
+                out.push(1);
+                self.0.put(v, out);
+            }
+            None => out.push(0),
         }
     }
     fn try_put(&self, value: &Option<T>, out: &mut Vec<u8>) -> Result<(), WireError> {
@@ -113,7 +117,9 @@ macro_rules! list_codec {
                     return Err(WireError::LengthUnderflow { len, min });
                 }
                 let start = out.len();
-                let count = <$int>::try_from(len).expect("checked against prefix max");
+                let Ok(count) = <$int>::try_from(len) else {
+                    return Err(WireError::LengthOverflow { len, max });
+                };
                 $count.put(&count, out);
                 for item in value {
                     if let Err(err) = self.1.try_put(item, out) {
@@ -189,7 +195,9 @@ impl<T: Ord + Clone, C: Codec<T>> Codec<Vec<T>> for Unique32<C> {
             return Err(WireError::LengthUnderflow { len, min });
         }
         let start = out.len();
-        let count = u32::try_from(len).expect("checked against u32::MAX");
+        let Ok(count) = u32::try_from(len) else {
+            return Err(WireError::LengthOverflow { len, max });
+        };
         U32.put(&count, out);
         for item in value {
             if let Err(err) = self.1.try_put(item, out) {
@@ -263,7 +271,9 @@ impl<T: Ord, C: Codec<T>> Codec<Vec<T>> for UniqueSorted32<C> {
             return Err(WireError::NotStrictlySorted);
         }
         let start = out.len();
-        let count = u32::try_from(len).expect("checked against u32::MAX");
+        let Ok(count) = u32::try_from(len) else {
+            return Err(WireError::LengthOverflow { len, max });
+        };
         U32.put(&count, out);
         for item in value {
             if let Err(err) = self.1.try_put(item, out) {

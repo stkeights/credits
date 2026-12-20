@@ -60,6 +60,8 @@ pub(crate) struct StagedLedger<'a> {
     pub(crate) next_seq: u64,
     /// Net signed `XCR` deltas for accounts mutated via flash accounting (`E-03`).
     pub(crate) flash_xcr_deltas: BTreeMap<Address, i128>,
+    /// Owner-bound state bonds released when resting orders fill completely (`A3-HIGH-07`).
+    pub(crate) released_state_bonds: Vec<(Hash32, Address)>,
 }
 
 /// The order, token-balance and Account updates a staged operation writes.
@@ -170,6 +172,7 @@ impl<'a> StagedLedger<'a> {
             orders: BTreeMap::new(),
             next_seq: base.max_order_seq + 1,
             flash_xcr_deltas: BTreeMap::new(),
+            released_state_bonds: Vec::new(),
         }
     }
 
@@ -530,6 +533,13 @@ impl<'a> StagedLedger<'a> {
                 let bond_refund = ord.escrowed_xcr;
                 ord.escrowed_xcr = Amount::ZERO;
                 self.credit_xcr(&bid_maker, bond_refund)?;
+                if let Some((bond_owner, state_bond_bits)) =
+                    self.base.locked_state_bond_with_owner(&oid)
+                    && !self.released_state_bonds.iter().any(|(id, _)| *id == oid)
+                {
+                    self.credit_xcr(&bond_owner, Amount::from_bits(state_bond_bits))?;
+                    self.released_state_bonds.push((oid, bond_owner));
+                }
             }
             self.credit_asset(&bid_maker, asset_id, fill)?;
             rem_units -= fill;
@@ -581,6 +591,7 @@ impl<'a> StagedLedger<'a> {
             let ask_maker = ord.maker;
             ord.remaining_units -= fill;
             let mut ask_payout = Amount::from_bits(cost_bits);
+            let mut state_bond_release = None;
             if ord.remaining_units == 0 {
                 ord.closed = true;
                 let bond_refund = ord.escrowed_xcr;
@@ -588,8 +599,18 @@ impl<'a> StagedLedger<'a> {
                 ask_payout = ask_payout
                     .checked_add(bond_refund)
                     .ok_or("XCR proceeds overflow")?;
+                if let Some((bond_owner, state_bond_bits)) =
+                    self.base.locked_state_bond_with_owner(&oid)
+                    && !self.released_state_bonds.iter().any(|(id, _)| *id == oid)
+                {
+                    state_bond_release = Some((bond_owner, state_bond_bits));
+                }
             }
             self.credit_xcr(&ask_maker, ask_payout)?;
+            if let Some((bond_owner, state_bond_bits)) = state_bond_release {
+                self.credit_xcr(&bond_owner, Amount::from_bits(state_bond_bits))?;
+                self.released_state_bonds.push((oid, bond_owner));
+            }
             rem_units -= fill;
             rem_budget_bits -= cost_bits;
             total_bought = total_bought
@@ -603,7 +624,7 @@ impl<'a> StagedLedger<'a> {
         Ok((total_bought, total_spent_bits))
     }
 
-    pub(crate) fn into_deltas_with_archive(self) -> (StagedDeltas, Option<WalRecord>) {
+    pub(crate) fn into_deltas_with_archive(self) -> (StagedDeltas, Vec<WalRecord>) {
         let base = self.base;
         let order_updates = self.orders.into_values().collect();
         let asset_updates = self
@@ -617,8 +638,22 @@ impl<'a> StagedLedger<'a> {
             .into_iter()
             .filter(|(addr, bal)| base.accounts.get(addr).map(|p| p.state.balance) != Some(*bal))
             .collect();
-        let archive_rec = archive_stub_record(self.archived_stubs);
-        ((order_updates, asset_updates, account_updates), archive_rec)
+        let mut extra_records: Vec<WalRecord> = self
+            .released_state_bonds
+            .into_iter()
+            .map(|(object_id, owner)| WalRecord::SetStateBondLockWithOwner {
+                object_id,
+                owner,
+                locked_bond_bits: 0,
+            })
+            .collect();
+        if let Some(archive_rec) = archive_stub_record(self.archived_stubs) {
+            extra_records.push(archive_rec);
+        }
+        (
+            (order_updates, asset_updates, account_updates),
+            extra_records,
+        )
     }
 }
 

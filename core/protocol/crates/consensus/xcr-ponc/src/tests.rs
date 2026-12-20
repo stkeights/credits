@@ -1220,8 +1220,11 @@ fn edge_relay_dag_gate_defaults_closed_and_opt_in_binds_receipt_root_without_com
         Err(ShareError::EdgeRelayDisabled)
     );
 
-    // Opt-in DAG accepts canonical zero-weight EdgeRelay shares and rejects forged non-zero weight.
-    let mut dag = EpochShareDag::new(epoch, seed, 2, cfg).with_edge_relay(true);
+    // Opt-in DAG rejects unauthenticated EdgeRelay shares until backed by PoNC eligibility + PoW
+    // or a registered verified receipt bundle (`C-07`), and rejects forged non-zero weight.
+    let mut dag = EpochShareDag::new(epoch, seed, 2, cfg)
+        .with_edge_relay(true)
+        .with_eligible_edge_relays([relay_only]);
     assert!(dag.allow_edge_relay);
 
     let mut inflated = edge1.clone();
@@ -1240,7 +1243,16 @@ fn edge_relay_dag_gate_defaults_closed_and_opt_in_binds_receipt_root_without_com
             max_allowed: 0,
         })
     );
+    // Unauthenticated zero-PoW EdgeRelay share (vrf_anchor == 0, unregistered) is refused (`C-07`).
+    assert_eq!(
+        dag.precheck_share_header(&edge1),
+        Err(ShareError::UnauthenticatedEdgeRelay)
+    );
 
+    let pow_bits = dag.effective_edge_relay_pow_bits();
+    let edge1 =
+        ComputeShare::mine_edge_relay_share(epoch, &seed, relay_only, vec![], 10, root1, pow_bits)
+            .expect("PoW-authenticated edge relay share");
     assert_eq!(dag.precheck_share_header(&edge1), Ok(()));
     assert_eq!(dag.upsert_best_cpu_share(edge1.clone()), Ok(true));
     assert_eq!(dag.worker_weight(&relay_only), 0);
@@ -1248,23 +1260,21 @@ fn edge_relay_dag_gate_defaults_closed_and_opt_in_binds_receipt_root_without_com
 
     // Upgrading with equal or fewer packets is ignored; strictly more packets upgrades in-place.
     let edge_same =
-        ComputeShare::new_edge_relay_share(epoch, relay_only, vec![], 10, root2).unwrap();
+        ComputeShare::mine_edge_relay_share(epoch, &seed, relay_only, vec![], 10, root2, pow_bits)
+            .unwrap();
     assert_eq!(dag.upsert_best_edge_relay_share(edge_same), Ok(false));
 
-    let edge2 = ComputeShare::new_edge_relay_share(epoch, relay_only, vec![], 25, root2).unwrap();
+    let edge2 =
+        ComputeShare::mine_edge_relay_share(epoch, &seed, relay_only, vec![], 25, root2, pow_bits)
+            .unwrap();
     assert_eq!(dag.upsert_best_edge_relay_share(edge2.clone()), Ok(true));
     assert_eq!(dag.edge_relay_commitments(), vec![(relay_only, 25, root2)]);
     assert_eq!(dag.worker_weight(&relay_only), 0);
     // Evicted `edge1` remains retired so it cannot be re-submitted.
+    let edge1_id = edge1.id;
     assert_eq!(
         dag.submit_share(edge1),
-        Err(ShareError::DuplicateShare(compute_share_id(
-            epoch,
-            &relay_only,
-            &[],
-            &root1,
-            0
-        )))
+        Err(ShareError::DuplicateShare(edge1_id))
     );
 
     // A CPU share referencing `edge2` as parent does NOT pin `edge2` against a strictly higher
@@ -1275,12 +1285,22 @@ fn edge_relay_dag_gate_defaults_closed_and_opt_in_binds_receipt_root_without_com
     dag.submit_share(cpu).unwrap();
     assert_eq!(dag.worker_weight(&miner), cpu_w);
 
-    let miner_edge =
-        ComputeShare::new_edge_relay_share(epoch, miner, vec![], 16, Hash32([0xb1; 32])).unwrap();
+    let miner_edge = ComputeShare::mine_edge_relay_share(
+        epoch,
+        &seed,
+        miner,
+        vec![],
+        16,
+        Hash32([0xb1; 32]),
+        pow_bits,
+    )
+    .unwrap();
     dag.submit_share(miner_edge).unwrap();
     assert_eq!(dag.worker_weight(&miner), cpu_w);
 
-    let edge3 = ComputeShare::new_edge_relay_share(epoch, relay_only, vec![], 50, root3).unwrap();
+    let edge3 =
+        ComputeShare::mine_edge_relay_share(epoch, &seed, relay_only, vec![], 50, root3, pow_bits)
+            .unwrap();
     assert_eq!(dag.upsert_best_edge_relay_share(edge3), Ok(true));
     assert!(dag.is_retired(&edge2.id));
 
@@ -1381,10 +1401,20 @@ fn two_pool_forwarding_settlement_conserves_to_exact_bit_caps_at_half_and_never_
     assert_eq!(relay_credits.get(&relay_4x), Some(&36));
     assert_eq!(relay_credits.get(&miner_relay), Some(&9));
 
-    // Commit relay receipt roots into the Share-DAG and verify zero PoNC weight inflation.
-    let r1_root = compute_receipt_root(epoch, relay_1x, &receipts);
-    dag.submit_share(
+    // Commit verified relay receipt bundle into the Share-DAG and verify zero PoNC weight inflation.
+    let r1_receipts: Vec<SignedRelayReceipt> = receipts
+        .iter()
+        .filter(|r| r.relay_node == relay_1x)
+        .cloned()
+        .collect();
+    let r1_root = compute_receipt_root(epoch, relay_1x, &r1_receipts);
+    dag.submit_verified_edge_relay_share(
         ComputeShare::new_edge_relay_share(epoch, relay_1x, vec![], 9, r1_root).unwrap(),
+        &chain,
+        &r1_receipts,
+        &eligible,
+        MAX_RELAY_CREDIT_PER_PAIR_PER_EPOCH,
+        MIN_DISTINCT_RELAY_PEERS_MAINNET,
     )
     .unwrap();
     assert_eq!(dag.worker_weight(&relay_1x), 0);
@@ -1812,7 +1842,9 @@ fn zk_state_requires_real_verifier_and_pousw_hook_defaults_disabled() {
         Err(ShareError::InvalidZkProof)
     );
 
-    // Binding a real verified state-transition proof commitment accepts ONLY the exact transition:
+    // Binding a real verified state-transition proof commitment rejects low-work 6-bit 9,999-tx
+    // claims (`C-01`: tx-count-scaled work requires 12 leading zero bits for 9,999 txs), and
+    // accepts ONLY a share that satisfies the scaled difficulty and exact transition binding:
     let mut bound_zk = EpochShareDag::new(EpochId(0), seed, 1, cfg)
         .with_recursive_zk(true)
         .with_zk_verifier(Arc::new(CanonicalZkFoldVerifier::with_verified_transition(
@@ -1823,7 +1855,34 @@ fn zk_state_requires_real_verifier_and_pousw_hook_defaults_disabled() {
             seed,
             Hash32([0xaa; 32]),
         )));
-    assert_eq!(bound_zk.submit_share(zk.clone()), Ok(()));
+    if match &zk.work {
+        WorkProof::RecursiveZkState { proof_digest, .. } => {
+            proof_digest.leading_zeros() < min_zk_zero_bits_for_tx_count(9_999)
+        }
+        _ => false,
+    } {
+        assert_eq!(
+            bound_zk.submit_share(zk.clone()),
+            Err(ShareError::InvalidZkProof)
+        );
+    }
+    let scaled_zk = ComputeShare::new_zk_prover_share_with_difficulty(
+        EpochId(0),
+        &seed,
+        prover,
+        None,
+        vec![],
+        9_999,
+        Hash32([0xde; 32]),
+        min_zk_zero_bits_for_tx_count(9_999),
+    );
+    // Keep share weight canonical against the DAG's epoch floor (`effective_zk_min_zero_bits`):
+    let mut scaled_zk_canonical = scaled_zk;
+    if let WorkProof::RecursiveZkState { proof_digest, .. } = scaled_zk_canonical.work {
+        scaled_zk_canonical.verified_weight =
+            canonical_zk_share_weight(&proof_digest, 9_999, bound_zk.effective_zk_min_zero_bits());
+    }
+    assert_eq!(bound_zk.submit_share(scaled_zk_canonical), Ok(()));
 
     let zero_root_zk = ComputeShare::new_zk_prover_share(
         EpochId(0),
@@ -1969,17 +2028,27 @@ fn edge_relay_dedicated_dag_quota_prevents_cpu_eviction_and_caps_relay_flood() {
     assert_eq!(dag.shares().len(), 20);
     assert!(dag.edge_relay_commitments().is_empty());
 
-    // Now submit 5 weight-0 EdgeRelay shares with packets 10, 20, 30, 40, 50.
-    // The first 3 MUST reclaim reserved slots from the weakest CPU shares; #4 and #5 evict
-    // the weakest EdgeRelay shares (10, 20) so exactly top-3 relays (30, 40, 50) stay active!
+    // Now submit 5 PoNC-eligible, PoW-authenticated weight-0 EdgeRelay shares with packets
+    // 10, 20, 30, 40, 50. The first 3 MUST reclaim reserved slots from the weakest CPU shares
+    // (staying >= reserved_cpu_dag_slots = 14); #4 and #5 evict the weakest EdgeRelay shares
+    // (10, 20) so exactly top-3 relays (30, 40, 50) stay active!
+    let pow_bits = dag.effective_edge_relay_pow_bits();
     let mut relay_addrs = Vec::new();
     for i in 0u8..5 {
         let addr = Address::from_bytes([0x80 + i; 32]);
+        dag.add_eligible_edge_relay(addr);
         relay_addrs.push(addr);
         let pkts = u32::from(i + 1) * 10;
-        let relay =
-            ComputeShare::new_edge_relay_share(epoch, addr, vec![], pkts, Hash32([0xa0 + i; 32]))
-                .unwrap();
+        let relay = ComputeShare::mine_edge_relay_share(
+            epoch,
+            &seed,
+            addr,
+            vec![],
+            pkts,
+            Hash32([0xa0 + i; 32]),
+            pow_bits,
+        )
+        .unwrap();
         dag.submit_share(relay)
             .expect("stronger relay enters reserved quota");
     }
@@ -1996,13 +2065,17 @@ fn edge_relay_dedicated_dag_quota_prevents_cpu_eviction_and_caps_relay_flood() {
         alloc::collections::BTreeSet::from([relay_addrs[2], relay_addrs[3], relay_addrs[4]])
     );
 
-    // A weaker relay (packets = 5) is rejected with DagFull without touching CPU shares.
-    let weak_relay = ComputeShare::new_edge_relay_share(
+    // A weaker authenticated relay (packets = 5) is rejected with DagFull without touching CPU shares.
+    let weak_addr = Address::from_bytes([0x99; 32]);
+    dag.add_eligible_edge_relay(weak_addr);
+    let weak_relay = ComputeShare::mine_edge_relay_share(
         epoch,
-        Address::from_bytes([0x99; 32]),
+        &seed,
+        weak_addr,
         vec![],
         5,
         Hash32([0xee; 32]),
+        pow_bits,
     )
     .unwrap();
     assert!(matches!(
@@ -2201,8 +2274,10 @@ fn e01_zk_shares_cannot_evict_honest_cpu_shares_and_zero_cpu_grants_zero_zk_cred
         );
     }
 
-    // 2. When 10 honest CPU shares fill 100% of max_shares=10, incoming ZK shares are rejected
-    //    and evict ZERO honest CPU shares.
+    // 2. [P-C09] + [E-01]: When 10 honest CPU shares fill 100% of max_shares=10 (7 reserved +
+    //    3 unreserved overflow slots), incoming ZK shares may reclaim strictly up to their 3
+    //    quota slots (`max_zk_dag_slots() == 3`), bringing CPU to its 7-slot reserved floor;
+    //    further ZK shares can NEVER drop CPU below its reserved 7-slot floor!
     let mut full_cpu_dag = EpochShareDag::new(EpochId(0), seed, 1, cfg)
         .with_max_shares(10)
         .with_recursive_zk(true)
@@ -2221,21 +2296,40 @@ fn e01_zk_shares_cannot_evict_honest_cpu_shares_and_zero_cpu_grants_zero_zk_cred
         );
         full_cpu_dag.submit_share(cpu).unwrap();
     }
-    let attacker_zk = ComputeShare::new_zk_prover_share(
+    for i in 0..3u8 {
+        let zk = ComputeShare::new_zk_prover_share(
+            EpochId(0),
+            &seed,
+            Address::from_bytes([0xe0 + i; 32]),
+            None,
+            vec![],
+            10_000,
+            Hash32([0x77 + i; 32]),
+        );
+        full_cpu_dag
+            .submit_share(zk)
+            .expect("below-quota ZK share reclaims unreserved CPU overflow slot");
+    }
+    assert_eq!(full_cpu_dag.cpu_share_count(), 7);
+    assert_eq!(full_cpu_dag.zk_share_count(), 3);
+
+    // A 4th weaker ZK share is rejected (`DagFull`) and even stronger ZK shares cannot drop CPU
+    // below its 7-slot (70%) reserved floor.
+    let weaker_zk = ComputeShare::new_zk_prover_share(
         EpochId(0),
         &seed,
         Address::from_bytes([0xee; 32]),
         None,
         vec![],
-        10_000,
-        Hash32([0x77; 32]),
+        1,
+        Hash32([0x88; 32]),
     );
     assert!(matches!(
-        full_cpu_dag.submit_share(attacker_zk),
+        full_cpu_dag.submit_share(weaker_zk),
         Err(ShareError::DagFull { .. })
     ));
-    assert_eq!(full_cpu_dag.cpu_share_count(), 10);
-    assert_eq!(full_cpu_dag.zk_share_count(), 0);
+    assert_eq!(full_cpu_dag.cpu_share_count(), 7);
+    assert_eq!(full_cpu_dag.zk_share_count(), 3);
 }
 
 #[test]
@@ -2292,4 +2386,1114 @@ fn c03_physical_share_work_scales_exponentially_without_base_z_renormalization()
     dag.submit_share(cpu).unwrap();
     dag.submit_share(zk).unwrap();
     assert_eq!(dag.cumulative_physical_work_u128(), cpu_phys);
+}
+
+#[test]
+fn c01_canonical_zk_fold_verifier_verifies_real_batch_proofs_and_rejects_forgeries() {
+    use xcr_stark::field::Fp;
+    use xcr_stark::rpo_merkle::{digest_from_bytes, digest_to_bytes};
+    use xcr_stark::{PROOF_SUITE_GOLDILOCKS_SHA3_384_V1, ProofEnvelope};
+
+    let epoch = EpochId(11);
+    let seed = domain_hash("TEST.C01.REAL_ZK", &[b"ep11"]);
+    let prev_root = domain_hash("TEST.C01.PREV", &[b"genesis"]);
+    let prover = Address::from_bytes([0x51; 32]);
+    let cfg = PoncVmConfig::devnet_profile();
+
+    // Build 5 real transaction digests (non-power-of-two batch) and prove the full-trace
+    // Suite-0x02 Goldilocks + RPO-256 DEEP-ALI/FRI STARK transition (zero spot-checking).
+    let tx_digests: Vec<Hash32> = (0u32..5)
+        .map(|i| domain_hash("TEST.C01.TX", &[&i.to_le_bytes()]))
+        .collect();
+    let batch_proof = ZkFoldBatchProof::prove(epoch, seed, prev_root, &tx_digests)
+        .expect("real Suite-0x02 STARK batch proof generation must succeed");
+    assert!(batch_proof.verify());
+    assert_eq!(batch_proof.verified_tx_count, 5);
+    assert_eq!(
+        batch_proof.tx_batch_root,
+        compute_zk_tx_batch_root_for_epoch(epoch, &seed, &tx_digests)
+    );
+    assert_eq!(
+        batch_proof.new_state_root,
+        compute_zk_fold_final_state_for_epoch(epoch, &seed, &prev_root, &tx_digests)
+    );
+    assert_eq!(
+        batch_proof.step_commitments,
+        vec![batch_proof.tx_batch_root, batch_proof.new_state_root]
+    );
+    assert_ne!(batch_proof.new_state_root, Hash32::ZERO);
+    assert_ne!(batch_proof.new_state_root, prev_root);
+    let envelope =
+        ProofEnvelope::decode(&batch_proof.proof_bytes).expect("canonical STARK ProofEnvelope");
+    assert_eq!(envelope.suite_id, PROOF_SUITE_GOLDILOCKS_SHA3_384_V1);
+
+    // 1. Flipping ANY single tx digest (middle step k = 2 of 5) changes BOTH roots and the
+    //    original STARK proof MUST fail against mutated tx_batch_root, new_state_root, or both.
+    let mut flipped_txs = tx_digests.clone();
+    flipped_txs[2].0[11] ^= 0x01;
+    let flipped_tx_root = compute_zk_tx_batch_root_for_epoch(epoch, &seed, &flipped_txs);
+    let flipped_state_root =
+        compute_zk_fold_final_state_for_epoch(epoch, &seed, &prev_root, &flipped_txs);
+    assert_ne!(flipped_tx_root, batch_proof.tx_batch_root);
+    assert_ne!(flipped_state_root, batch_proof.new_state_root);
+
+    let mut bad_tx_root = batch_proof.clone();
+    bad_tx_root.tx_batch_root = flipped_tx_root;
+    bad_tx_root.step_commitments[0] = flipped_tx_root;
+    assert!(!bad_tx_root.verify());
+
+    let mut bad_root = batch_proof.clone();
+    bad_root.new_state_root = flipped_state_root;
+    bad_root.step_commitments[1] = flipped_state_root;
+    assert!(!bad_root.verify());
+
+    let mut bad_both = batch_proof.clone();
+    bad_both.tx_batch_root = flipped_tx_root;
+    bad_both.new_state_root = flipped_state_root;
+    bad_both.step_commitments = vec![flipped_tx_root, flipped_state_root];
+    assert!(!bad_both.verify());
+
+    // Canonical limb +1 tampering (still valid Goldilocks field element, not just limb overflow!)
+    let mut bumped_state = digest_from_bytes(batch_proof.new_state_root.as_bytes()).unwrap();
+    bumped_state[0] += Fp::ONE;
+    let bumped_state_hash = Hash32::from_bytes(digest_to_bytes(&bumped_state));
+    let mut bad_canonical_state = batch_proof.clone();
+    bad_canonical_state.new_state_root = bumped_state_hash;
+    bad_canonical_state.step_commitments[1] = bumped_state_hash;
+    assert!(!bad_canonical_state.verify());
+
+    // Non-canonical Goldilocks limbs (`0xff..ff >= P`) MUST fail closed immediately.
+    let mut bad_noncanonical = batch_proof.clone();
+    bad_noncanonical.new_state_root = Hash32([0xff; 32]);
+    bad_noncanonical.step_commitments[1] = Hash32([0xff; 32]);
+    assert!(!bad_noncanonical.verify());
+
+    // Tampering proof bytes / step_commitments / verified_tx_count / epoch / seed / prev_root MUST fail.
+    let mut bad_bytes = batch_proof.clone();
+    let mid = bad_bytes.proof_bytes.len() / 2;
+    bad_bytes.proof_bytes[mid] ^= 0x40;
+    assert!(!bad_bytes.verify());
+
+    let mut bad_step = batch_proof.clone();
+    bad_step.step_commitments[0].0[3] ^= 0x20;
+    assert!(!bad_step.verify());
+
+    let mut bad_step_len = batch_proof.clone();
+    bad_step_len.step_commitments.push(Hash32([0x99; 32]));
+    assert!(!bad_step_len.verify());
+
+    let mut bad_count = batch_proof.clone();
+    bad_count.verified_tx_count = 10_000;
+    assert!(!bad_count.verify());
+
+    let mut bad_count_plus1 = batch_proof.clone();
+    bad_count_plus1.verified_tx_count = 6;
+    assert!(!bad_count_plus1.verify());
+
+    let mut bad_epoch = batch_proof.clone();
+    bad_epoch.epoch = EpochId(12);
+    assert!(!bad_epoch.verify());
+
+    let mut bad_seed = batch_proof.clone();
+    bad_seed.epoch_seed.0[0] ^= 0x01;
+    assert!(!bad_seed.verify());
+
+    let mut bad_prev = batch_proof.clone();
+    bad_prev.prev_state_root.0[31] ^= 0x01;
+    assert!(!bad_prev.verify());
+
+    // 2. `with_proof_commitment` strictly checks BOTH `expected_state_root` AND
+    //    `proof_digest == commitment` (no arbitrary 20us forgery!).
+    let commit_verifier =
+        CanonicalZkFoldVerifier::with_expected_state_root(batch_proof.new_state_root)
+            .with_proof_commitment(Hash32([0xab; 32]));
+    let fake_digest = Hash32([
+        0x00, 0x00, 0x11, 0x22, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 1,
+    ]);
+    assert!(!commit_verifier.verify_state_proof(
+        epoch,
+        &batch_proof.new_state_root,
+        5,
+        &fake_digest,
+    ));
+    let zero_leading_commit = Hash32([
+        0x00, 0x00, 0x11, 0x22, 0x33, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 1,
+    ]);
+    // Without `expected_state_root`, even a matching commitment fails closed:
+    assert!(
+        !CanonicalZkFoldVerifier::new()
+            .with_proof_commitment(zero_leading_commit)
+            .verify_state_proof(epoch, &batch_proof.new_state_root, 5, &zero_leading_commit)
+    );
+    let exact_commit_verifier =
+        CanonicalZkFoldVerifier::with_expected_state_root(batch_proof.new_state_root)
+            .with_proof_commitment(zero_leading_commit);
+    assert!(exact_commit_verifier.verify_state_proof(
+        epoch,
+        &batch_proof.new_state_root,
+        5,
+        &zero_leading_commit,
+    ));
+    // Unbacked `verified_tx_count = 10_000` with insufficient zero bits fails even with exact commitment.
+    let low_bits_commit = Hash32([
+        0x01, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 1,
+    ]);
+    let low_commit_verifier =
+        CanonicalZkFoldVerifier::with_expected_state_root(batch_proof.new_state_root)
+            .with_proof_commitment(low_bits_commit);
+    assert!(!low_commit_verifier.verify_state_proof(
+        epoch,
+        &batch_proof.new_state_root,
+        10_000,
+        &low_bits_commit,
+    ));
+
+    // 3. Real `ZkFoldShareProof` + `EpochShareDag::submit_verified_zk_share` succeeds end-to-end!
+    let share_proof = ZkFoldShareProof::prove_and_mine(
+        batch_proof.clone(),
+        prover,
+        0,
+        min_zk_zero_bits_for_tx_count(5),
+    )
+    .expect("share proof mining succeeds");
+    assert!(share_proof.verify(MIN_ZK_ZERO_BITS));
+
+    let verifier = CanonicalZkFoldVerifier::from_share_proof(share_proof.clone()).expect("valid");
+    assert!(verifier.verify_state_proof(
+        epoch,
+        &share_proof.batch_proof.new_state_root,
+        5,
+        &share_proof.proof_digest,
+    ));
+
+    let mut dag = EpochShareDag::new(epoch, seed, 1, cfg).with_recursive_zk(true);
+    let real_share = ComputeShare {
+        id: compute_share_id(epoch, &prover, &[], &share_proof.proof_digest, 0),
+        epoch,
+        author: prover,
+        parents: vec![],
+        work: WorkProof::RecursiveZkState {
+            verified_tx_count: 5,
+            zk_nonce: share_proof.zk_nonce,
+            state_root: share_proof.batch_proof.new_state_root,
+            proof_digest: share_proof.proof_digest,
+        },
+        verified_weight: canonical_zk_share_weight(
+            &share_proof.proof_digest,
+            5,
+            dag.effective_zk_min_zero_bits(),
+        ),
+        signal_bits: 0,
+        reward: None,
+        vrf_anchor: [0u8; 32],
+        shard_id: 0,
+    };
+
+    // Default verifier rejects bare share without real STARK batch proof, while
+    // `submit_verified_zk_share` verifies the full Suite-0x02 STARK proof and accepts it!
+    assert_eq!(
+        dag.submit_share(real_share.clone()),
+        Err(ShareError::InvalidZkProof)
+    );
+    assert_eq!(
+        dag.submit_verified_zk_share(real_share.clone(), &bad_root),
+        Err(ShareError::InvalidZkProof)
+    );
+    assert_eq!(
+        dag.submit_verified_zk_share(real_share.clone(), &bad_bytes),
+        Err(ShareError::InvalidZkProof)
+    );
+    assert_eq!(
+        dag.submit_verified_zk_share(real_share, &batch_proof),
+        Ok(())
+    );
+    assert_eq!(dag.zk_share_count(), 1);
+}
+
+#[test]
+fn c07_unauthenticated_edge_relay_flood_and_u32_max_spam_are_rejected() {
+    let epoch = EpochId(9);
+    let seed = domain_hash("TEST.C07.RELAY", &[b"ep9"]);
+    let cfg = PoncVmConfig::devnet_profile();
+
+    // Constructor rejects `relayed_packets > MAX_EDGE_RELAY_PACKETS_PER_SHARE` (including `u32::MAX`).
+    let spammer = Address::from_bytes([0xde; 32]);
+    assert!(
+        ComputeShare::new_edge_relay_share(epoch, spammer, vec![], u32::MAX, Hash32([0xaa; 32]))
+            .is_none()
+    );
+    assert!(
+        ComputeShare::new_edge_relay_share(
+            epoch,
+            spammer,
+            vec![],
+            MAX_EDGE_RELAY_PACKETS_PER_SHARE + 1,
+            Hash32([0xaa; 32]),
+        )
+        .is_none()
+    );
+
+    // Manually crafted raw `ComputeShare` with `relayed_packets = u32::MAX` is rejected with `InvalidDigest`.
+    let forged_max_root = Hash32([0xab; 32]);
+    let forged_max = ComputeShare {
+        id: compute_share_id(epoch, &spammer, &[], &forged_max_root, 0),
+        epoch,
+        author: spammer,
+        parents: vec![],
+        work: WorkProof::EdgeRelay {
+            relayed_packets: u32::MAX,
+            receipt_root: forged_max_root,
+        },
+        verified_weight: 0,
+        signal_bits: 0,
+        reward: None,
+        vrf_anchor: [0u8; 32],
+        shard_id: 0,
+    };
+    assert!(!forged_max.has_canonical_edge_relay_id());
+
+    let mut dag = EpochShareDag::new(epoch, seed, 1, cfg)
+        .with_max_shares(10)
+        .with_edge_relay(true);
+    assert_eq!(dag.submit_share(forged_max), Err(ShareError::InvalidDigest));
+
+    // Unauthenticated random-key flood (both zero-PoW and PoW-mined without PoNC eligibility) fails closed.
+    let zero_pow = ComputeShare::new_edge_relay_share(
+        epoch,
+        spammer,
+        vec![],
+        MAX_EDGE_RELAY_PACKETS_PER_SHARE,
+        Hash32([0xbc; 32]),
+    )
+    .unwrap();
+    assert_eq!(
+        dag.submit_share(zero_pow),
+        Err(ShareError::UnauthenticatedEdgeRelay)
+    );
+
+    let sybil_with_pow = ComputeShare::mine_edge_relay_share(
+        epoch,
+        &seed,
+        spammer,
+        vec![],
+        MAX_EDGE_RELAY_PACKETS_PER_SHARE,
+        Hash32([0xbd; 32]),
+        dag.effective_edge_relay_pow_bits(),
+    )
+    .unwrap();
+    assert_eq!(
+        dag.submit_share(sybil_with_pow),
+        Err(ShareError::UnauthenticatedEdgeRelay)
+    );
+
+    // Verified receipt bundle ALWAYS outranks unverified PoW-only relay commitments!
+    let honest_verified = Address::from_bytes([0x11; 32]);
+    let honest_pow_only = Address::from_bytes([0x22; 32]);
+    dag.add_eligible_edge_relay(honest_pow_only);
+    let verified_root = Hash32([0x51; 32]);
+    assert!(dag.register_verified_relay_bundle(honest_verified, verified_root, 5));
+    let verified_share =
+        ComputeShare::new_edge_relay_share(epoch, honest_verified, vec![], 5, verified_root)
+            .unwrap();
+    assert_eq!(dag.submit_share(verified_share), Ok(()));
+
+    // With max_shares=10 -> reserved_edge_relay_slots = 1; an unverified PoW-only relay claiming
+    // 256 packets CANNOT evict the verified 5-packet receipt-bundle relay!
+    assert_eq!(dag.reserved_edge_relay_slots(), 1);
+    let pow_only_256 = ComputeShare::mine_edge_relay_share(
+        epoch,
+        &seed,
+        honest_pow_only,
+        vec![],
+        MAX_EDGE_RELAY_PACKETS_PER_SHARE,
+        Hash32([0x52; 32]),
+        dag.effective_edge_relay_pow_bits(),
+    )
+    .unwrap();
+    assert!(matches!(
+        dag.submit_share(pow_only_256),
+        Err(ShareError::DagFull { .. })
+    ));
+    assert_eq!(
+        dag.edge_relay_commitments(),
+        vec![(honest_verified, 5, verified_root)]
+    );
+}
+
+#[test]
+fn high07_forwarding_pay_cartel_amplification_mutual_pairs_and_aliases_are_bounded() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use xcr_crypto::{HybridKeyBundle, Keypair, SignatureScheme};
+    use xcr_primitives::ChainDomain;
+
+    let chain = ChainDomain::new("xcr-test-high07", Hash32([0x71; 32]));
+    let epoch = EpochId(14);
+    let mut keys: Vec<Keypair> = (0u8..16)
+        .map(|i| Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x40 + i; 32]))
+        .collect();
+    let mut eligible: BTreeMap<Address, HybridKeyBundle> = BTreeMap::new();
+    for kp in &keys {
+        eligible.insert(kp.address(), kp.hybrid_key_bundle().unwrap().clone());
+    }
+
+    // 1. 16-node fully-connected cross-signing cartel trying to earn `15 * 16 = 240` credit each
+    //    (`O(M^1.5)` amplification). Per-receiver issuance cap (`4 * pair_cap = 64`) + undirected
+    //    mutual pair cap (`pair_cap = 16`) strictly bound total cartel credits <= M * 64 and
+    //    total `sqrt` weight <= 8 * M = O(M) (linear, zero superlinear amplification!).
+    let mut cartel_receipts = Vec::new();
+    let mut pkt_ctr = 1u64;
+    for i in 0..16usize {
+        for j in 0..16usize {
+            if i == j {
+                continue;
+            }
+            let relay_addr = keys[i].address();
+            for _ in 0..MAX_RELAY_CREDIT_PER_PAIR_PER_EPOCH {
+                let d = domain_hash("TEST.HIGH07.PKT", &[&pkt_ctr.to_le_bytes()]);
+                pkt_ctr += 1;
+                cartel_receipts.push(
+                    SignedRelayReceipt::sign_with_hybrid(
+                        chain,
+                        epoch,
+                        relay_addr,
+                        RelayTrafficKind::FastPayment,
+                        d,
+                        &mut keys[j],
+                    )
+                    .unwrap(),
+                );
+            }
+        }
+    }
+    let opts = RelayScoringOptions {
+        preverified: true,
+        ..Default::default()
+    };
+    let scores = score_relay_receipts_with_options(
+        &chain,
+        epoch,
+        &cartel_receipts,
+        &eligible,
+        MAX_RELAY_CREDIT_PER_PAIR_PER_EPOCH,
+        MIN_DISTINCT_RELAY_PEERS_MAINNET,
+        &opts,
+    );
+    let total_credits: u128 = scores.values().copied().sum();
+    let max_linear_credits = 16u128
+        * u128::from(
+            MAX_RELAY_CREDIT_PER_PAIR_PER_EPOCH * MAX_RELAY_ISSUED_PER_RECEIVER_MULTIPLIER,
+        );
+    assert!(
+        total_credits <= max_linear_credits,
+        "total cartel credits {total_credits} exceeded O(M) cap {max_linear_credits}"
+    );
+    let total_sqrt_weight: u128 = scores
+        .values()
+        .map(|&c| u128::from(forwarding_weight(c)))
+        .sum();
+    assert!(
+        total_sqrt_weight <= 16 * 8,
+        "total cartel sqrt weight {total_sqrt_weight} must be O(M) <= 128"
+    );
+
+    // 2. Reciprocal 2-node pair `{A, B}` cannot double-sign beyond `pair_cap` combined.
+    let mut reciprocal = Vec::new();
+    let a = keys[0].address();
+    let b = keys[1].address();
+    for k in 0..16u64 {
+        let d1 = domain_hash("TEST.HIGH07.RECIP1", &[&k.to_le_bytes()]);
+        let d2 = domain_hash("TEST.HIGH07.RECIP2", &[&k.to_le_bytes()]);
+        reciprocal.push(
+            SignedRelayReceipt::sign_with_hybrid(
+                chain,
+                epoch,
+                a,
+                RelayTrafficKind::FastPayment,
+                d1,
+                &mut keys[1],
+            )
+            .unwrap(),
+        );
+        reciprocal.push(
+            SignedRelayReceipt::sign_with_hybrid(
+                chain,
+                epoch,
+                b,
+                RelayTrafficKind::FastPayment,
+                d2,
+                &mut keys[0],
+            )
+            .unwrap(),
+        );
+    }
+    let recip_scores = score_relay_receipts_with_options(
+        &chain,
+        epoch,
+        &reciprocal,
+        &eligible,
+        MAX_RELAY_CREDIT_PER_PAIR_PER_EPOCH,
+        1,
+        &opts,
+    );
+    let combined_ab: u128 = recip_scores.values().copied().sum();
+    assert!(
+        combined_ab <= u128::from(MAX_RELAY_CREDIT_PER_PAIR_PER_EPOCH),
+        "reciprocal pair combined credit {combined_ab} exceeded pair_cap"
+    );
+
+    // 3. Shared-beneficiary (`author -> reward`) self-receipts & synthetic unbound packets fail closed.
+    let mut ben_map = BTreeMap::new();
+    let shared_ben = Address::from_bytes([0xee; 32]);
+    ben_map.insert(a, shared_ben);
+    ben_map.insert(b, shared_ben);
+    let policy_alias = RelayAntiCartelPolicy {
+        beneficiary_of: Some(&ben_map),
+        ..Default::default()
+    };
+    let alias_scores = score_relay_receipts_hardened(
+        &chain,
+        epoch,
+        &reciprocal,
+        &eligible,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        MAX_RELAY_CREDIT_PER_PAIR_PER_EPOCH,
+        1,
+        &opts,
+        &policy_alias,
+    );
+    assert!(
+        alias_scores.is_empty(),
+        "shared-beneficiary author/reward alias receipts must be rejected"
+    );
+
+    let mut allowed_packets = BTreeSet::new();
+    allowed_packets.insert(reciprocal[0].packet_digest);
+    let policy_pkts = RelayAntiCartelPolicy {
+        valid_packet_digests: Some(&allowed_packets),
+        ..Default::default()
+    };
+    let pkt_bound_scores = score_relay_receipts_hardened(
+        &chain,
+        epoch,
+        &reciprocal,
+        &eligible,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        MAX_RELAY_CREDIT_PER_PAIR_PER_EPOCH,
+        1,
+        &opts,
+        &policy_pkts,
+    );
+    assert_eq!(pkt_bound_scores.values().copied().sum::<u128>(), 1);
+}
+
+#[test]
+fn med05_and_med06_cpuv2_fail_closed_and_share_weight_precision_and_silence_decay() {
+    // MED-05: `hash_v2_light` and `hash_v2_full` MUST fail closed to 0 leading zeros (`0xff..ff`),
+    // NEVER `Hash32::ZERO` (256 leading zeros), on empty or wrong-length cache/dataset.
+    let dev = CpuVmProfile::devnet_profile();
+    let worker = Address::from_bytes([0x33; 32]);
+    let bad_light = hash_v2_light(&[], &dev, &worker, 0, 0);
+    let bad_full = hash_v2_full(&[], &dev, &worker, 0, 0);
+    assert_eq!(bad_light, CPU_VM_V2_FAIL_CLOSED_DIGEST);
+    assert_eq!(bad_full, CPU_VM_V2_FAIL_CLOSED_DIGEST);
+    assert_eq!(bad_light.leading_zeros(), 0);
+    assert_eq!(bad_full.leading_zeros(), 0);
+    assert!(try_hash_v2_light(&[], &dev, &worker, 0, 0).is_none());
+    assert!(try_hash_v2_full(&[], &dev, &worker, 0, 0).is_none());
+    assert!(!verify_light(&[], &dev, &worker, 0, 0, &Hash32::ZERO));
+    assert!(!verify_light(
+        &[],
+        &dev,
+        &worker,
+        0,
+        0,
+        &CPU_VM_V2_FAIL_CLOSED_DIGEST
+    ));
+
+    // MED-06 (a): `z in 56..=63` must read exact post-one bits from `digest.0[8]`, keeping
+    // sub-bit mantissa strictly monotonic (no zero-padding truncation!).
+    let mut hi_mantissa = [0u8; 32];
+    hi_mantissa[7] = 0x01; // z = 63 (leading 63 zeros, bit 63 = 1)
+    hi_mantissa[8] = 0xff; // post-one 8 bits = 0xff => denom = 511 (easiest z=63 digest)
+    let mut lo_mantissa = [0u8; 32];
+    lo_mantissa[7] = 0x01; // z = 63
+    lo_mantissa[8] = 0x00; // post-one 8 bits = 0x00 => denom = 256 (hardest z=63 digest)
+    let cfg = PoncVmConfig::laptop_l3_profile();
+    let w_hi = physical_cpu_digest_work_u128(&Hash32(hi_mantissa), &cfg);
+    let w_lo = physical_cpu_digest_work_u128(&Hash32(lo_mantissa), &cfg);
+    assert!(
+        w_lo > w_hi,
+        "harder z=63 digest ({w_lo}) must strictly outweigh easier z=63 digest ({w_hi})"
+    );
+    let zk_hi = canonical_zk_share_weight(&Hash32(hi_mantissa), 10, 6);
+    let zk_lo = canonical_zk_share_weight(&Hash32(lo_mantissa), 10, 6);
+    assert!(zk_lo > zk_hi);
+
+    // MED-06 (b): Silence-decay admitted shares with `z < base_z` must scale strictly with `2^z`
+    // instead of collapsing to the same `rel_z = 0` weight!
+    let weight_base_q8 = 20 * DIFFICULTY_Q8_ONE_BIT; // base_z = 10
+    let decayed_floor_q8 = 4 * DIFFICULTY_Q8_ONE_BIT;
+    let make_exact_z = |z: u32| {
+        let mut b = [0u8; 32];
+        b[(z / 8) as usize] = 0x80 >> (z % 8);
+        Hash32(b)
+    };
+    let w6 = canonical_cpu_share_weight_at_q8_with_baseline(
+        &make_exact_z(6),
+        decayed_floor_q8,
+        weight_base_q8,
+    );
+    let w8 = canonical_cpu_share_weight_at_q8_with_baseline(
+        &make_exact_z(8),
+        decayed_floor_q8,
+        weight_base_q8,
+    );
+    let w9 = canonical_cpu_share_weight_at_q8_with_baseline(
+        &make_exact_z(9),
+        decayed_floor_q8,
+        weight_base_q8,
+    );
+    let w10 = canonical_cpu_share_weight_at_q8_with_baseline(
+        &make_exact_z(10),
+        decayed_floor_q8,
+        weight_base_q8,
+    );
+    assert!(
+        w6 < w8 && w8 < w9 && w9 < w10,
+        "w6={w6} w8={w8} w9={w9} w10={w10}"
+    );
+    assert_eq!(w10, 100);
+    assert_eq!(w9, 50);
+    assert_eq!(w8, 25);
+}
+
+#[test]
+fn pc09_and_a2_low03_zk_reclaims_unreserved_cpu_slots_and_zero_bps_grants_zero_slots() {
+    let seed = domain_hash("TEST.PC09.ZK_RECLAIM", &[b"ep1"]);
+    let cfg = PoncVmConfig::devnet_profile();
+
+    // 1. A2-LOW-03: max_zk_share_bps == 0 MUST yield 0 ZK slots (NOT 30% fallback!).
+    let mut zero_bps_dag = EpochShareDag::new(EpochId(1), seed, 1, cfg)
+        .with_max_shares(10)
+        .with_recursive_zk(true)
+        .with_zk_verifier(accept_all_zk())
+        .with_max_zk_share_bps(0);
+    assert_eq!(zero_bps_dag.max_zk_dag_slots(), 0);
+    let zk0 = ComputeShare::new_zk_prover_share(
+        EpochId(1),
+        &seed,
+        Address::from_bytes([0xb0; 32]),
+        None,
+        vec![],
+        10,
+        Hash32([0x55; 32]),
+    );
+    assert!(matches!(
+        zero_bps_dag.submit_share(zk0),
+        Err(ShareError::DagFull { .. })
+    ));
+
+    // 2. P-C09: When CPU fills 100% (10/10) of the DAG first, ZK shares with zk_count < 3
+    //    MUST reclaim the 3 unreserved CPU slots (reducing CPU 10 -> 7 == reserved floor)
+    //    without EVER evicting a reserved CPU share!
+    let mut dag = EpochShareDag::new(EpochId(1), seed, 1, cfg)
+        .with_max_shares(10)
+        .with_recursive_zk(true)
+        .with_zk_verifier(accept_all_zk())
+        .with_max_zk_share_bps(3_000);
+    assert_eq!(dag.reserved_cpu_dag_slots(), 7);
+    assert_eq!(dag.max_zk_dag_slots(), 3);
+
+    for i in 0..10u8 {
+        let cpu = ComputeShare::mine_cpu_share(
+            EpochId(1),
+            &seed,
+            Address::from_bytes([0x20 + i; 32]),
+            None,
+            vec![],
+            0,
+            1,
+            &cfg,
+        );
+        dag.submit_share(cpu).expect("cpu fills DAG to 10/10");
+    }
+    assert_eq!(dag.cpu_share_count(), 10);
+    assert_eq!(dag.zk_share_count(), 0);
+
+    for i in 0..3u8 {
+        let zk = ComputeShare::new_zk_prover_share(
+            EpochId(1),
+            &seed,
+            Address::from_bytes([0xc0 + i; 32]),
+            None,
+            vec![],
+            100 + u32::from(i),
+            Hash32([0x55; 32]),
+        );
+        dag.submit_share(zk)
+            .expect("ZK share below quota must reclaim unreserved CPU slot");
+    }
+    assert_eq!(dag.zk_share_count(), 3);
+    assert_eq!(
+        dag.cpu_share_count(),
+        7,
+        "CPU share count must stay at >= 70% reserved floor"
+    );
+
+    // A 4th weaker ZK share cannot evict any of the 7 reserved CPU shares or stronger ZK shares.
+    let weak_zk = ComputeShare::new_zk_prover_share(
+        EpochId(1),
+        &seed,
+        Address::from_bytes([0xc9; 32]),
+        None,
+        vec![],
+        1,
+        Hash32([0x55; 32]),
+    );
+    let _ = dag.submit_share(weak_zk);
+    assert_eq!(dag.cpu_share_count(), 7);
+    assert_eq!(dag.zk_share_count(), 3);
+
+    // 3. PoncScratchpad parity with execute_ponc_vm (zero thread_local!).
+    let worker = Address::from_bytes([0x42; 32]);
+    let mut pad = PoncScratchpad::for_config(&cfg);
+    assert_eq!(
+        execute_ponc_vm(&seed, &worker, 123, 7, &cfg),
+        execute_ponc_vm_with_scratchpad(&seed, &worker, 123, 7, &cfg, &mut pad)
+    );
+}
+
+#[test]
+fn canonical_zk_fold_verifier_registers_multiple_distinct_batch_proofs() {
+    let epoch = EpochId(2);
+    let seed = domain_hash("TEST.MULTI_ZK", &[b"seed"]);
+    let bp_a = ZkFoldBatchProof::prove(
+        epoch,
+        seed,
+        Hash32([0x11; 32]),
+        &[Hash32([0xa1; 32]), Hash32([0xa2; 32])],
+    )
+    .expect("batch proof A");
+    let bp_b = ZkFoldBatchProof::prove(
+        epoch,
+        seed,
+        Hash32([0x22; 32]),
+        &[Hash32([0xb1; 32]), Hash32([0xb2; 32]), Hash32([0xb3; 32])],
+    )
+    .expect("batch proof B");
+
+    let mut verifier = CanonicalZkFoldVerifier::new();
+    verifier.expected_epoch = Some(epoch);
+    assert!(verifier.register_verified_batch_proof(bp_a.clone()));
+    assert!(verifier.register_verified_batch_proof(bp_b.clone()));
+
+    let mut dag = EpochShareDag::new(epoch, seed, 1, PoncVmConfig::devnet_profile())
+        .with_recursive_zk(true)
+        .with_zk_verifier(alloc::sync::Arc::new(verifier));
+
+    let sh_a = ComputeShare::new_zk_prover_share_with_difficulty(
+        epoch,
+        &seed,
+        Address::from_bytes([0x31; 32]),
+        None,
+        vec![],
+        bp_a.verified_tx_count,
+        bp_a.new_state_root,
+        min_zk_zero_bits_for_tx_count(bp_a.verified_tx_count),
+    );
+    let sh_b = ComputeShare::new_zk_prover_share_with_difficulty(
+        epoch,
+        &seed,
+        Address::from_bytes([0x32; 32]),
+        None,
+        vec![],
+        bp_b.verified_tx_count,
+        bp_b.new_state_root,
+        min_zk_zero_bits_for_tx_count(bp_b.verified_tx_count),
+    );
+    dag.submit_share(sh_a).expect("share A verifies");
+    dag.submit_share(sh_b).expect("share B verifies");
+    assert_eq!(dag.zk_share_count(), 2);
+}
+
+#[test]
+fn ra1_h1_submit_verified_zk_share_enforces_epoch_seed_custom_verifier_and_pinning() {
+    let epoch = EpochId(11);
+    let real_seed = domain_hash("TEST.RA1_H1.SEED", &[b"real-ep11"]);
+    let wrong_seed = domain_hash("TEST.RA1_H1.SEED", &[b"precomputed-future"]);
+    let prev_a = Hash32([0x1a; 32]);
+    let prev_b = Hash32([0x2b; 32]);
+    let txs_a = vec![Hash32([0xa1; 32]), Hash32([0xa2; 32]), Hash32([0xa3; 32])];
+    let txs_b = vec![Hash32([0xb1; 32]), Hash32([0xb2; 32]), Hash32([0xb3; 32])];
+    let prover = Address::from_bytes([0x61; 32]);
+    let cfg = PoncVmConfig::devnet_profile();
+
+    let batch_real = ZkFoldBatchProof::prove(epoch, real_seed, prev_a, &txs_a).expect("real batch");
+    let batch_wrong_seed =
+        ZkFoldBatchProof::prove(epoch, wrong_seed, prev_a, &txs_a).expect("wrong-seed batch");
+    let batch_other_prev =
+        ZkFoldBatchProof::prove(epoch, real_seed, prev_b, &txs_a).expect("other-prev batch");
+    let batch_other_txs =
+        ZkFoldBatchProof::prove(epoch, real_seed, prev_a, &txs_b).expect("other-txs batch");
+
+    let build_share = |seed: &Hash32, bp: &ZkFoldBatchProof, author_tag: u8| {
+        ComputeShare::new_zk_prover_share_with_difficulty(
+            epoch,
+            seed,
+            Address::from_bytes([author_tag; 32]),
+            None,
+            vec![],
+            bp.verified_tx_count,
+            bp.new_state_root,
+            MIN_ZK_ZERO_BITS,
+        )
+    };
+
+    // (i) Precomputed ZkFoldBatchProof built under a different epoch_seed MUST be rejected!
+    let mut dag = EpochShareDag::new(epoch, real_seed, 1, cfg).with_recursive_zk(true);
+    let share_for_wrong_seed_batch = build_share(&real_seed, &batch_wrong_seed, 0x62);
+    assert_eq!(
+        dag.submit_verified_zk_share(share_for_wrong_seed_batch, &batch_wrong_seed),
+        Err(ShareError::InvalidZkProof),
+        "precomputed ZkFoldBatchProof with mismatched epoch_seed must be rejected"
+    );
+    assert_eq!(dag.zk_share_count(), 0);
+
+    // (ii) Explicitly installed RejectAllZkStateVerifier (via with_zk_verifier OR set_zk_verifier)
+    //      MUST NOT be silently bypassed by submit_verified_zk_share!
+    let real_share = build_share(&real_seed, &batch_real, 0x61);
+    let mut reject_dag = EpochShareDag::new(epoch, real_seed, 1, cfg)
+        .with_recursive_zk(true)
+        .with_zk_verifier(Arc::new(RejectAllZkStateVerifier));
+    assert_eq!(
+        reject_dag.submit_verified_zk_share(real_share.clone(), &batch_real),
+        Err(ShareError::InvalidZkProof),
+        "with_zk_verifier(RejectAllZkStateVerifier) must never be bypassed"
+    );
+    assert_eq!(reject_dag.zk_share_count(), 0);
+
+    let mut reject_set_dag = EpochShareDag::new(epoch, real_seed, 1, cfg).with_recursive_zk(true);
+    reject_set_dag.set_zk_verifier(Some(Arc::new(RejectAllZkStateVerifier)));
+    assert_eq!(
+        reject_set_dag.submit_verified_zk_share(real_share.clone(), &batch_real),
+        Err(ShareError::InvalidZkProof),
+        "set_zk_verifier(RejectAllZkStateVerifier) must never be bypassed"
+    );
+
+    // An explicitly installed custom CanonicalZkFoldVerifier pinned to a DIFFERENT root is ALSO
+    // respected (not bypassed) by submit_verified_zk_share!
+    let other_custom = CanonicalZkFoldVerifier::from_batch_proof(batch_other_prev.clone()).unwrap();
+    let mut custom_pinned_dag = EpochShareDag::new(epoch, real_seed, 1, cfg)
+        .with_recursive_zk(true)
+        .with_zk_verifier(Arc::new(other_custom));
+    assert_eq!(
+        custom_pinned_dag.submit_verified_zk_share(real_share.clone(), &batch_real),
+        Err(ShareError::InvalidZkProof),
+        "explicitly installed pinned CanonicalZkFoldVerifier must not be bypassed"
+    );
+
+    // (iii) EpochShareDag optional pinning of expected_prev_state_root / expected_tx_batch_root!
+    let mut dag_pinned = EpochShareDag::new(epoch, real_seed, 1, cfg)
+        .with_recursive_zk(true)
+        .with_expected_prev_state_root(prev_a)
+        .with_expected_tx_batch_root(batch_real.tx_batch_root);
+    let share_other_prev = build_share(&real_seed, &batch_other_prev, 0x63);
+    let share_other_txs = build_share(&real_seed, &batch_other_txs, 0x64);
+    assert_eq!(
+        dag_pinned.submit_verified_zk_share(share_other_prev, &batch_other_prev),
+        Err(ShareError::InvalidZkProof),
+        "mismatched prev_state_root must be rejected when expected_prev_state_root is pinned"
+    );
+    assert_eq!(
+        dag_pinned.submit_verified_zk_share(share_other_txs, &batch_other_txs),
+        Err(ShareError::InvalidZkProof),
+        "mismatched tx_batch_root must be rejected when expected_tx_batch_root is pinned"
+    );
+    assert_eq!(
+        dag_pinned.submit_verified_zk_share(real_share.clone(), &batch_real),
+        Ok(()),
+        "matching epoch_seed + prev_state_root + tx_batch_root must succeed"
+    );
+    assert_eq!(dag_pinned.zk_share_count(), 1);
+
+    // Default fail-closed verifier is restored after submit_verified_zk_share: bare unverified
+    // share for another author still fails closed!
+    let unverified_share = build_share(&real_seed, &batch_real, 0x65);
+    assert_eq!(
+        dag_pinned.submit_share(unverified_share),
+        Err(ShareError::InvalidZkProof)
+    );
+
+    // (iv) CanonicalZkFoldVerifier pinning of expected_epoch_seed, expected_prev_state_root,
+    //      and expected_tx_batch_root enforced across register_batch_proof,
+    //      register_verified_batch_proof, register_share_proof, AND verify_state_proof!
+    let mut v_seed = CanonicalZkFoldVerifier::new()
+        .with_expected_epoch(epoch)
+        .with_expected_epoch_seed(real_seed)
+        .with_expected_prev_state_root(prev_a)
+        .with_expected_tx_batch_root(batch_real.tx_batch_root);
+    assert!(!v_seed.register_batch_proof(batch_wrong_seed.clone()));
+    assert!(!v_seed.register_batch_proof(batch_other_prev.clone()));
+    assert!(!v_seed.register_batch_proof(batch_other_txs.clone()));
+    assert!(!v_seed.register_verified_batch_proof(batch_wrong_seed.clone()));
+    assert!(!v_seed.register_verified_batch_proof(batch_other_prev.clone()));
+    assert!(!v_seed.register_verified_batch_proof(batch_other_txs.clone()));
+
+    let share_proof_wrong_seed =
+        ZkFoldShareProof::prove_and_mine(batch_wrong_seed, prover, 0, MIN_ZK_ZERO_BITS).unwrap();
+    assert!(!v_seed.register_share_proof(share_proof_wrong_seed));
+
+    assert!(v_seed.register_verified_batch_proof(batch_real.clone()));
+    let share_digest = match real_share.work {
+        WorkProof::RecursiveZkState { proof_digest, .. } => proof_digest,
+        _ => unreachable!(),
+    };
+    assert!(v_seed.verify_state_proof(
+        epoch,
+        &batch_real.new_state_root,
+        batch_real.verified_tx_count,
+        &share_digest,
+    ));
+
+    // Tightening pins AFTER registration MUST also cause verify_state_proof to reject!
+    let mut v_tightened = v_seed.clone();
+    v_tightened.expected_epoch_seed = Some(wrong_seed);
+    assert!(!v_tightened.verify_state_proof(
+        epoch,
+        &batch_real.new_state_root,
+        batch_real.verified_tx_count,
+        &share_digest,
+    ));
+    let mut v_tightened_prev = v_seed.clone();
+    v_tightened_prev.expected_prev_state_root = Some(prev_b);
+    assert!(!v_tightened_prev.verify_state_proof(
+        epoch,
+        &batch_real.new_state_root,
+        batch_real.verified_tx_count,
+        &share_digest,
+    ));
+    let mut v_tightened_tx = v_seed;
+    v_tightened_tx.expected_tx_batch_root = Some(batch_other_txs.tx_batch_root);
+    assert!(!v_tightened_tx.verify_state_proof(
+        epoch,
+        &batch_real.new_state_root,
+        batch_real.verified_tx_count,
+        &share_digest,
+    ));
+}
+
+#[test]
+fn ra1_l1_precheck_share_header_enforces_max_tx_count_and_tx_scaled_difficulty() {
+    let epoch = EpochId(12);
+    let seed = domain_hash("TEST.RA1_L1", &[b"ep12"]);
+    let cfg = PoncVmConfig::devnet_profile();
+    let prover = Address::from_bytes([0x71; 32]);
+    let state_root = Hash32([0x72; 32]);
+    let mut dag = EpochShareDag::new(epoch, seed, 1, cfg)
+        .with_recursive_zk(true)
+        .with_zk_verifier(accept_all_zk());
+
+    // 1. verified_tx_count > MAX_ZK_VERIFIED_TX_COUNT MUST be rejected in precheck_share_header!
+    let over_max_txs = MAX_ZK_VERIFIED_TX_COUNT + 1;
+    assert!(
+        ComputeShare::try_zk_prover_share_at_nonce(
+            epoch,
+            &seed,
+            prover,
+            None,
+            vec![],
+            over_max_txs,
+            state_root,
+            0,
+        )
+        .is_none()
+    );
+    let digest_over = execute_zk_fold_vm(epoch, &seed, &prover, &state_root, over_max_txs, 0, 0);
+    let share_over = ComputeShare {
+        id: compute_share_id(epoch, &prover, &[], &digest_over, 0),
+        epoch,
+        author: prover,
+        parents: vec![],
+        work: WorkProof::RecursiveZkState {
+            verified_tx_count: over_max_txs,
+            zk_nonce: 0,
+            state_root,
+            proof_digest: digest_over,
+        },
+        verified_weight: 1,
+        signal_bits: 0,
+        reward: None,
+        vrf_anchor: [0u8; 32],
+        shard_id: 0,
+    };
+    assert_eq!(
+        dag.precheck_share_header(&share_over),
+        Err(ShareError::InvalidDigest)
+    );
+    assert_eq!(dag.submit_share(share_over), Err(ShareError::InvalidDigest));
+
+    // 2. Low-difficulty (6..11-bit) share claiming 9,999 txs (requires 12 leading zero bits!)
+    //    MUST be rejected early inside precheck_share_header with InsufficientDifficulty!
+    let mut nonce = 0u64;
+    let low_diff_high_tx = loop {
+        if let Some(sh) = ComputeShare::try_zk_prover_share_at_nonce(
+            epoch,
+            &seed,
+            prover,
+            None,
+            vec![],
+            9_999,
+            state_root,
+            nonce,
+        ) {
+            let z = match &sh.work {
+                WorkProof::RecursiveZkState { proof_digest, .. } => proof_digest.leading_zeros(),
+                _ => 0,
+            };
+            if z < min_zk_zero_bits_for_tx_count(9_999) {
+                break sh;
+            }
+        }
+        nonce += 1;
+    };
+    assert!(matches!(
+        dag.precheck_share_header(&low_diff_high_tx),
+        Err(ShareError::InsufficientDifficulty {
+            required_zeros: 12,
+            ..
+        })
+    ));
+    assert!(matches!(
+        dag.submit_share(low_diff_high_tx),
+        Err(ShareError::InsufficientDifficulty {
+            required_zeros: 12,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn ra1_l2_submit_verified_edge_relay_share_rolls_back_commitment_on_submit_error() {
+    use std::collections::BTreeMap;
+    use xcr_crypto::{HybridKeyBundle, Keypair, SignatureScheme};
+    use xcr_primitives::ChainDomain;
+
+    let chain = ChainDomain::new("xcr-test-ra1-l2", Hash32([0x81; 32]));
+    let epoch = EpochId(15);
+    let seed = domain_hash("TEST.RA1_L2", &[b"ep15"]);
+    let cfg = PoncVmConfig::devnet_profile();
+
+    let relay_kp = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x90; 32]);
+    let relay_addr = relay_kp.address();
+    let mut rx1 = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x91; 32]);
+    let mut rx2 = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x92; 32]);
+    let mut eligible: BTreeMap<Address, HybridKeyBundle> = BTreeMap::new();
+    eligible.insert(relay_addr, relay_kp.hybrid_key_bundle().unwrap().clone());
+    eligible.insert(rx1.address(), rx1.hybrid_key_bundle().unwrap().clone());
+    eligible.insert(rx2.address(), rx2.hybrid_key_bundle().unwrap().clone());
+
+    let receipts_1 = vec![
+        SignedRelayReceipt::sign_with_hybrid(
+            chain,
+            epoch,
+            relay_addr,
+            RelayTrafficKind::FastPayment,
+            Hash32([0x01; 32]),
+            &mut rx1,
+        )
+        .unwrap(),
+        SignedRelayReceipt::sign_with_hybrid(
+            chain,
+            epoch,
+            relay_addr,
+            RelayTrafficKind::FastPayment,
+            Hash32([0x02; 32]),
+            &mut rx2,
+        )
+        .unwrap(),
+    ];
+    let root_1 = compute_receipt_root(epoch, relay_addr, &receipts_1);
+
+    let mut dag = EpochShareDag::new(epoch, seed, 1, cfg)
+        .with_max_shares(10)
+        .with_edge_relay(true);
+
+    // Case A: submit_share fails (UnknownParent) with no prior verified commitment ->
+    // verified_relay_commitments MUST be rolled back cleanly!
+    let bad_parent = Hash32([0xfe; 32]);
+    let failing_share =
+        ComputeShare::new_edge_relay_share(epoch, relay_addr, vec![bad_parent], 2, root_1).unwrap();
+    assert_eq!(
+        dag.submit_verified_edge_relay_share(
+            failing_share,
+            &chain,
+            &receipts_1,
+            &eligible,
+            MAX_RELAY_CREDIT_PER_PAIR_PER_EPOCH,
+            2,
+        ),
+        Err(ShareError::UnknownParent(bad_parent))
+    );
+
+    // If rollback had NOT happened, a raw zero-PoW share with `root_1` would bypass auth!
+    let raw_zero_pow =
+        ComputeShare::new_edge_relay_share(epoch, relay_addr, vec![], 2, root_1).unwrap();
+    assert_eq!(
+        dag.submit_share(raw_zero_pow.clone()),
+        Err(ShareError::UnauthenticatedEdgeRelay),
+        "failed submit_verified_edge_relay_share must roll back verified_relay_commitments"
+    );
+
+    // Case B: accept valid root_1 first, then fail a newer root_2 -> root_2 must NOT linger and
+    // prior root_1 commitment must be preserved!
+    assert_eq!(
+        dag.submit_verified_edge_relay_share(
+            raw_zero_pow,
+            &chain,
+            &receipts_1,
+            &eligible,
+            MAX_RELAY_CREDIT_PER_PAIR_PER_EPOCH,
+            2,
+        ),
+        Ok(())
+    );
+    let mut receipts_2 = receipts_1.clone();
+    receipts_2.push(
+        SignedRelayReceipt::sign_with_hybrid(
+            chain,
+            epoch,
+            relay_addr,
+            RelayTrafficKind::FastPayment,
+            Hash32([0x03; 32]),
+            &mut rx1,
+        )
+        .unwrap(),
+    );
+    let root_2 = compute_receipt_root(epoch, relay_addr, &receipts_2);
+    let failing_upgrade =
+        ComputeShare::new_edge_relay_share(epoch, relay_addr, vec![bad_parent], 3, root_2).unwrap();
+    assert_eq!(
+        dag.submit_verified_edge_relay_share(
+            failing_upgrade,
+            &chain,
+            &receipts_2,
+            &eligible,
+            MAX_RELAY_CREDIT_PER_PAIR_PER_EPOCH,
+            2,
+        ),
+        Err(ShareError::UnknownParent(bad_parent))
+    );
+    // Raw zero-PoW share for `root_2` must STILL fail authentication (rolled back to `root_1`)!
+    let raw_root_2 =
+        ComputeShare::new_edge_relay_share(epoch, relay_addr, vec![], 3, root_2).unwrap();
+    assert_eq!(
+        dag.submit_share(raw_root_2),
+        Err(ShareError::UnauthenticatedEdgeRelay)
+    );
+    assert_eq!(dag.edge_relay_commitments(), vec![(relay_addr, 2, root_1)]);
 }

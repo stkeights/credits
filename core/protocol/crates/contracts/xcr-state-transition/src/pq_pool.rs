@@ -55,27 +55,35 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use xcr_contracts::keys::verify_address_sig_in;
-use xcr_crypto::{PublicKey, chain_domain_hash};
+use xcr_crypto::{PublicKey, domain_hash};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32, LegacySplitPolicy, ShardId};
+use xcr_stark::field::P;
+use xcr_stark::m31_suite::M31;
+use xcr_stark::rpo::Digest;
 use xcr_stark::{Fp, PROOF_SUITE_BACKUP_M31_SHAKE256_V1, StarkParams};
 use xcr_stark_circuits::pool::{
-    EmergencyExitOpening, EmergencyExitProof, EmergencyExitStatement, MAX_NOTE_TREE_DEPTH,
-    MultiEraNoteForest, NoteFrontier, SunsetTrigger, TREE_DEPTH, TurnstileSunsetCondition,
-    anchor_key, digest_bytes, digest_from_bytes, m31_digest_from_bytes, m31_digest_to_bytes,
-    split_global_position, verify_emergency_exit, verify_emergency_exit_with_params,
+    DIVERSIFIER_BYTES, EmergencyExitOpening, EmergencyExitProof, EmergencyExitStatement,
+    EncryptedNote, MAX_NOTE_ERA, MAX_NOTE_TREE_DEPTH, MultiEraNoteForest, NoteFrontier,
+    SunsetTrigger, TREE_DEPTH, TurnstileSunsetCondition, anchor_key, backup_note_commitment,
+    compute_legacy_pool_commitment, digest_bytes, digest_from_bytes, m31_digest_from_bytes,
+    m31_digest_to_bytes, root_from_path_u64, split_global_position, verify_emergency_exit,
+    verify_emergency_exit_with_params,
 };
 use xcr_stark_circuits::pool_air::{
-    EraMigrationRevivalProof, EraMigrationRevivalStatement, verify_era_migration_revival,
+    EraMigrationRevivalProof, EraMigrationRevivalStatement, MAX_REVIVAL_GAP_DEPTH,
+    NullifierGapWitness, compute_revival_nullifier, revival_gap_leaf, revival_nullifier_key,
+    verify_era_migration_revival_legacy_sweep_pq128, verify_era_migration_revival_pq128,
 };
 use xcr_stark_circuits::pool_tx::{PoolTx, note_bytes};
 use xcr_state::state_leaves::pq_pool_note_acc_step;
 use xcr_state::{
-    ArchiveRecord, ArchivedAccountStub, LedgerState, MAX_RECENT_PQ_POOL_ROOTS, PqPoolFastState,
-    StoredLegacyState, WalRecord, pq_nullifier_key,
+    ArchiveRecord, ArchivedAccountStub, BackupNoteFrontier384, LedgerState,
+    MAX_RECENT_PQ_POOL_ROOTS, PQ_POOL_ERA_CAPACITY, PqPoolFastState, StoredLegacyState, WalRecord,
+    pq_nullifier_key, pq_pool_era_anchor_key, pq_pool_frontier_len,
 };
 use xcr_wire_protocol::rpc::{
-    MAX_PQ_NULLIFIER_QUERY, NodeRpcRequest, NodeRpcResponse, PQ_POOL_NOTES_PER_PAGE,
-    PQ_POOL_PAGE_BYTES,
+    MAX_EMERGENCY_EXIT_PROOF_BYTES, MAX_PQ_NULLIFIER_QUERY, NodeRpcRequest, NodeRpcResponse,
+    PQ_POOL_NOTES_PER_PAGE, PQ_POOL_PAGE_BYTES,
 };
 
 use crate::staged_ledger::archive_stub_record;
@@ -184,15 +192,82 @@ pub fn expand_legacy_sweep_with_estate_cascade(
     paid
 }
 
+/// Canonical weight-scaled minimum fee (in bits) for a shielded pool transaction of wire length
+/// `tx_wire_len` given `base_min_fee_bits`, matching [`crate::operation_weight_units`] for
+/// `NodeRpcRequest::PqPoolTransact` (`ceil((5 + tx_wire_len) / 512) + 8`, `08 HIGH-09`).
+#[inline]
+pub fn pq_pool_weight_min_fee_bits(tx_wire_len: usize, base_min_fee_bits: u128) -> u128 {
+    let req_len = 5usize.saturating_add(tx_wire_len);
+    let units = (req_len.max(1) as u64)
+        .div_ceil(512)
+        .max(1)
+        .saturating_add(8);
+    base_min_fee_bits.saturating_mul(u128::from(units))
+}
+
+/// Canonical 8-byte prefix inside [`EncryptedNote::out_ciphertext`] (or right after the 32-byte
+/// commitment in a compact revival note payload) identifying an explicit 48-byte `SHAKE256-384`
+/// [`backup_note_commitment`] for Year-200 Suite-`0x03` Mode A emergency exits (`P-C03`).
+pub const BACKUP_CM_384_PREFIX: [u8; 8] = *b"XCRBK384";
+
+/// Encodes a 48-byte [`backup_note_commitment`] trailer (`XCRBK384 || backup_cm`) suitable for
+/// embedding inside [`EncryptedNote::out_ciphertext`] so validators maintain
+/// [`LedgerState::pq_pool_backup_root_384`] incrementally on every shielded output (`P-C03`).
+#[must_use]
+pub fn encode_backup_cm_trailer(backup_cm: &[u8; 48]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(BACKUP_CM_384_PREFIX.len() + 48);
+    out.extend_from_slice(&BACKUP_CM_384_PREFIX);
+    out.extend_from_slice(backup_cm);
+    out
+}
+
+/// Derives a deterministic consensus-committed 48-byte `SHAKE256-384` backup leaf strictly from
+/// the STARK-verified RPO note commitment `(cm, global_position, asset_id)` (`RA3-CRIT-01`).
+///
+/// Never consumes unproved ciphertext trailer bytes (`out_ciphertext` / `XCRBK384`), preventing
+/// attackers from injecting fabricated high-value Mode A commitments into
+/// `LedgerState::pq_pool_backup_frontier_384`.
+#[must_use]
+pub fn deterministic_backup_cm(cm: &Digest, global_position: u64, asset_id: &Hash32) -> [u8; 48] {
+    let salt = domain_hash(
+        "XCR.POOL.NULLIFIER.KEY.V1",
+        &[
+            b"BACKUP_CM_384",
+            &digest_bytes(cm),
+            &global_position.to_le_bytes(),
+        ],
+    );
+    backup_note_commitment(&[M31::ZERO; 8], 0, &salt.0, asset_id)
+}
+
+/// Deterministically derives a zero-value 48-byte Suite-`0x03` backup leaf strictly from
+/// `note.cm` (`RA3-CRIT-01`), ignoring any unproved `XCRBK384` trailer inside
+/// `note.out_ciphertext`.
+#[must_use]
+pub fn backup_cm_for_encrypted_note(note: &EncryptedNote, asset_id: &Hash32) -> [u8; 48] {
+    backup_note_commitment(&[M31::ZERO; 8], 0, &digest_bytes(&note.cm), asset_id)
+}
+
+/// Deterministically derives a zero-value 48-byte Suite-`0x03` backup leaf strictly from
+/// the verified RPO note commitment `cm` (`RA3-CRIT-01`), ignoring any unproved `XCRBK384`
+/// trailer inside `raw`.
+#[must_use]
+pub fn backup_cm_for_raw_note(_raw: &[u8], cm: &Digest, asset_id: &Hash32) -> [u8; 48] {
+    backup_note_commitment(&[M31::ZERO; 8], 0, &digest_bytes(cm), asset_id)
+}
+
 /// Zero-clone lightweight overlay over [`LedgerState`] tracking only the shielded-pool fields,
 /// spent nullifiers, fast-spend state, and touched account/stub balances mutated while applying a
 /// batch of sealed pool spends (`O(touched)` instead of `O(|State|)`).
+#[derive(Clone)]
 pub(crate) struct PqPoolOverlay<'a> {
     pub(crate) base: &'a LedgerState,
     pq_pool_balance: Amount,
     pq_pool_frontier: Option<Vec<u8>>,
+    pq_pool_backup_frontier_384: Option<BackupNoteFrontier384>,
     pq_pool_total_notes: u64,
     pq_pool_active_era: u32,
+    pq_pool_note_acc: Hash32,
     spent_nullifiers: BTreeSet<Hash32>,
     revival_nullifiers: BTreeSet<[u8; 32]>,
     pq_pool_fast: Option<PqPoolFastState>,
@@ -218,8 +293,10 @@ impl<'a> PqPoolOverlay<'a> {
             base,
             pq_pool_balance: base.pq_pool_balance,
             pq_pool_frontier: None,
+            pq_pool_backup_frontier_384: None,
             pq_pool_total_notes: base_total,
             pq_pool_active_era: base.pq_pool_active_era,
+            pq_pool_note_acc: base.pq_pool_note_acc,
             spent_nullifiers: BTreeSet::new(),
             revival_nullifiers: BTreeSet::new(),
             pq_pool_fast: None,
@@ -236,6 +313,13 @@ impl<'a> PqPoolOverlay<'a> {
     }
 
     #[inline]
+    pub(crate) fn backup_frontier_384(&self) -> BackupNoteFrontier384 {
+        self.pq_pool_backup_frontier_384
+            .clone()
+            .unwrap_or_else(|| self.base.pq_pool_backup_frontier_384.clone())
+    }
+
+    #[inline]
     pub(crate) fn pq_pool_balance(&self) -> Amount {
         self.pq_pool_balance
     }
@@ -248,6 +332,11 @@ impl<'a> PqPoolOverlay<'a> {
     #[inline]
     pub(crate) fn pq_pool_active_era(&self) -> u32 {
         self.pq_pool_active_era
+    }
+
+    #[inline]
+    pub(crate) fn pq_pool_note_acc(&self) -> Hash32 {
+        self.pq_pool_note_acc
     }
 
     #[cfg(test)]
@@ -443,18 +532,30 @@ impl<'a> PqPoolOverlay<'a> {
                 if after_bits > before_bits {
                     return;
                 }
-                if !frontier.is_empty() {
-                    self.pq_pool_frontier = Some(frontier.clone());
-                }
+                let pre_notes_active_era = self.pq_pool_active_era;
                 for &nf in nullifiers {
                     self.spent_nullifiers.insert(nf);
                 }
-                self.pq_pool_total_notes =
-                    self.pq_pool_total_notes.saturating_add(notes.len() as u64);
+                for n in notes {
+                    let idx = self.pq_pool_total_notes;
+                    self.pq_pool_note_acc = pq_pool_note_acc_step(&self.pq_pool_note_acc, idx, n);
+                    self.pq_pool_total_notes = self.pq_pool_total_notes.saturating_add(1);
+                }
                 let next_era =
                     LedgerState::active_pq_pool_era_for_total_notes(self.pq_pool_total_notes);
                 if next_era > self.pq_pool_active_era {
                     self.pq_pool_active_era = next_era;
+                }
+                let completed_exact_era_boundary = pq_pool_frontier_len(frontier)
+                    == Some(PQ_POOL_ERA_CAPACITY)
+                    || (self.pq_pool_active_era > pre_notes_active_era
+                        && self
+                            .pq_pool_total_notes
+                            .is_multiple_of(PQ_POOL_ERA_CAPACITY));
+                if completed_exact_era_boundary {
+                    self.pq_pool_frontier = Some(Vec::new());
+                } else if !frontier.is_empty() {
+                    self.pq_pool_frontier = Some(frontier.clone());
                 }
                 if roots.len() > 1 {
                     let last_idx = roots.len() - 1;
@@ -485,13 +586,20 @@ impl<'a> PqPoolOverlay<'a> {
             WalRecord::SetPqPoolMeta {
                 total_notes,
                 active_era,
+                note_acc,
                 revival_nullifiers,
                 ..
             } => {
                 self.pq_pool_total_notes = *total_notes;
                 self.pq_pool_active_era = *active_era;
+                self.pq_pool_note_acc = *note_acc;
                 for nf in revival_nullifiers {
                     self.revival_nullifiers.insert(nf.0);
+                }
+            }
+            WalRecord::SetPqPoolBackupFrontier384 { frontier } => {
+                if frontier.is_valid() {
+                    self.pq_pool_backup_frontier_384 = Some(frontier.clone());
                 }
             }
             WalRecord::RecordSpentNullifiers { nullifiers } => {
@@ -636,7 +744,17 @@ pub fn transact(
             estate: None,
         });
     };
-    transact_decoded(chain, &tx, state, ctx, RootCheck::AnyKnown, false)
+    let view = PqPoolOverlay::new(state);
+    transact_decoded_in(
+        chain,
+        0,
+        &tx,
+        tx_bytes.len(),
+        &view,
+        ctx,
+        RootCheck::AnyKnown,
+        false,
+    )
 }
 
 /// Which note-tree roots a pool transaction may prove against.
@@ -675,10 +793,12 @@ pub fn transact_decoded_on_shard(
     proof_verified: bool,
 ) -> Result<Transact, CorruptFrontier> {
     let view = PqPoolOverlay::new(state);
+    let tx_wire_len = tx.to_bytes().len();
     transact_decoded_in(
         chain,
         expected_shard_id,
         tx,
+        tx_wire_len,
         &view,
         ctx,
         roots,
@@ -726,10 +846,12 @@ pub fn apply_pool_tx_in_memory_on_shard(
 }
 
 /// Zero-clone internal core of [`transact_decoded`] reading through `view`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn transact_decoded_in(
     chain: &ChainDomain,
     expected_shard_id: ShardId,
     tx: &PoolTx,
+    tx_wire_len: usize,
     view: &PqPoolOverlay<'_>,
     ctx: &Ctx,
     roots: RootCheck<'_>,
@@ -756,6 +878,13 @@ pub(crate) fn transact_decoded_in(
             "pool transaction already recorded".into(),
         ));
     }
+    // `P-C03`: Once consensus sunsets the Goldilocks/RPO pool, freeze ALL normal RPO deposits,
+    // transfers, withdrawals, and sweeps; holders exit via Suite-`0x03` `SubmitEmergencyPoolExit`.
+    if state.is_pq_pool_sunset() {
+        return no(
+            "shielded pool is sunset; normal RPO transactions are frozen; use SubmitEmergencyPoolExit",
+        );
+    }
     // `[H-02]`: Native XCR shielded turnstile (`pq_pool_balance`) accepts ONLY `Hash32::ZERO`
     // native XCR notes; non-zero `asset_id` MUST NEVER mix into native XCR turnstile accounting
     // or enter the note tree (where `LegacySweepStatement` rejects non-zero `asset_id`).
@@ -773,8 +902,9 @@ pub(crate) fn transact_decoded_in(
     let Some(value_balance) = tx.value_balance() else {
         return no("amounts out of range");
     };
-    if u128::from(tx.fee) < ctx.min_fee.bits() {
-        return no("fee below the minimum");
+    let required_fee_bits = pq_pool_weight_min_fee_bits(tx_wire_len, ctx.min_fee.bits());
+    if u128::from(tx.fee) < required_fee_bits {
+        return no("fee below the weight-scaled minimum");
     }
 
     let frontier = view.frontier()?;
@@ -965,6 +1095,10 @@ pub(crate) fn transact_decoded_in(
 
     // A full note tree starts a new era where the rules allow it (#17). The full era's root
     // is recorded as an anchor like any other, so the notes in it stay spendable.
+    // `RA2-CRIT-01`: Enforce ONE canonical invariant across exact `2^32` note boundaries:
+    // whenever `active_frontier.len() == PQ_POOL_ERA_CAPACITY`, eagerly emit empty
+    // `NoteFrontier::default()` for the new active era so `pq_pool_active_era == total_notes / 2^32`
+    // ALWAYS matches `frontier.len() == total_notes % 2^32`.
     let mut forest = MultiEraNoteForest {
         active_era,
         active_frontier: frontier,
@@ -975,33 +1109,125 @@ pub(crate) fn transact_decoded_in(
         if (!fits && !ctx.pool_note_eras) || forest.append(o.cm).is_none() {
             return no("note tree full");
         }
+        if forest.active_frontier.len() == PQ_POOL_ERA_CAPACITY
+            && ctx.pool_note_eras
+            && forest.active_era < MAX_NOTE_ERA
+        {
+            let completed_root = forest.active_frontier.root();
+            forest.frozen_era_roots.push(completed_root);
+            forest.active_era += 1;
+            forest.active_frontier = NoteFrontier::default();
+        }
     }
     let frontier = forest.active_frontier;
     let new_root = frontier.root();
     // Each frozen tree's last root stays an anchor of its own era; the new root is the current
     // era's. Era 0 roots keep their old keys.
-    let mut roots: Vec<Hash32> = (active_era..)
+    let newly_frozen_eras: Vec<(u32, Hash32, Hash32)> = (active_era..)
         .zip(&forest.frozen_era_roots)
-        .map(|(era, r)| anchor_key(era, r))
+        .map(|(era, r)| (era, anchor_key(era, r), Hash32(digest_bytes(r))))
+        .collect();
+    let mut roots: Vec<Hash32> = newly_frozen_eras
+        .iter()
+        .map(|&(_, anchor, _)| anchor)
         .collect();
     roots.push(anchor_key(forest.active_era, &new_root));
     let fs = charge_split(
         ctx.legacy_supply_floor_bps,
         Amount::from_bits(u128::from(tx.fee)),
     );
+    let raw_nullifiers: Vec<Hash32> = tx
+        .nullifiers
+        .iter()
+        .map(|nf| Hash32::from_bytes(digest_bytes(nf)))
+        .collect();
+    let encoded_notes: Vec<Vec<u8>> = tx.outputs.iter().map(note_bytes).collect();
     let record = WalRecord::UpsertPqPool {
         tx_id: id,
         nullifiers: nf_keys,
-        notes: tx.outputs.iter().map(note_bytes).collect(),
+        notes: encoded_notes.clone(),
         roots,
         frontier: frontier.to_bytes(),
         new_pool_balance: Amount::from_bits(new_pool),
         account_updates,
         fee_burned: fs.burned,
     };
-    let mut records =
-        Vec::with_capacity(1 + extra_records.len() + usize::from(!stub_map.is_empty()));
+    // `P-C03` + `RA3-CRIT-01`: Advance the parallel 384-bit SHAKE256 `BackupNoteFrontier384`
+    // deterministically from verified `(cm, global_position, asset_id)` — NEVER untrusted
+    // `XCRBK384` ciphertext bytes.
+    let next_backup_frontier = if tx.outputs.is_empty() {
+        None
+    } else {
+        let mut bf = view.backup_frontier_384();
+        for (i, o) in tx.outputs.iter().enumerate() {
+            let global_pos = total_notes.saturating_add(i as u64);
+            let backup_cm = deterministic_backup_cm(&o.cm, global_pos, &tx.asset_id);
+            if bf.append(backup_cm).is_err() {
+                return no("backup note tree 384 capacity exhausted or corrupt");
+            }
+        }
+        Some(bf)
+    };
+    // `RA2-HIGH-01` + `RA3-HIGH-01`: Whenever an era rolls over (especially Era `>= 1` where
+    // `UpsertPqPool.roots` holds the BLAKE3 `ERA_ANCHOR` key rather than raw RPO), emit
+    // `WalRecord::SetPqPoolMeta` carrying the exact raw RPO `Digest` in `retired_era_note_roots`.
+    let rollover_meta_record = if newly_frozen_eras.is_empty() {
+        None
+    } else {
+        let mut next_note_acc = view.pq_pool_note_acc();
+        for (i, note_raw) in encoded_notes.iter().enumerate() {
+            next_note_acc = pq_pool_note_acc_step(
+                &next_note_acc,
+                total_notes.saturating_add(i as u64),
+                note_raw,
+            );
+        }
+        let next_total_notes = total_notes.saturating_add(encoded_notes.len() as u64);
+        let next_active_era = LedgerState::active_pq_pool_era_for_total_notes(next_total_notes)
+            .max(forest.active_era);
+        let next_backup_root_384 = next_backup_frontier
+            .as_ref()
+            .map_or(state.pq_pool_backup_root_384, BackupNoteFrontier384::root);
+        let retired_era_note_roots: Vec<(u32, Hash32)> = newly_frozen_eras
+            .iter()
+            .map(|&(era, _, raw_root)| (era, raw_root))
+            .collect();
+        Some(WalRecord::SetPqPoolMeta {
+            total_notes: next_total_notes,
+            active_era: next_active_era,
+            note_acc: next_note_acc,
+            backup_root_384: next_backup_root_384,
+            retired_era_note_roots,
+            retired_era_nullifier_roots: Vec::new(),
+            revival_nullifiers: Vec::new(),
+        })
+    };
+    let mut records = Vec::with_capacity(
+        1 + usize::from(!raw_nullifiers.is_empty())
+            + usize::from(next_backup_frontier.is_some())
+            + usize::from(rollover_meta_record.is_some())
+            + extra_records.len()
+            + usize::from(!stub_map.is_empty()),
+    );
     records.push(record);
+    if let Some(frontier_384) = next_backup_frontier {
+        records.push(WalRecord::SetPqPoolBackupFrontier384 {
+            frontier: frontier_384,
+        });
+    }
+    if let Some(meta_rec) = rollover_meta_record {
+        records.push(meta_rec);
+    }
+    // `08 HIGH-09` + `C-15`: Persist canonical raw 32-byte RPO pool spend nullifiers on every
+    // pool spend so `SpentKeyGaps::try_from_pool_nullifier_bytes(&state.pq_pool_raw_nullifiers)`
+    // stays 100% complete across WAL replay and snapshot sync.
+    if !raw_nullifiers.is_empty() {
+        records.push(WalRecord::RecordPqPoolEraNullifiers {
+            era: tx.era,
+            keyed_nullifiers: Vec::new(),
+            raw_nullifiers,
+        });
+    }
     records.extend(extra_records);
     records.extend(archive_stub_record(stub_map));
     let kind = if tx.legacy_sweep.is_some() {
@@ -1045,20 +1271,59 @@ pub fn era_migration_revival_binding(
     new_encrypted_note: &[u8],
     fee: Amount,
 ) -> [u8; 32] {
-    chain_domain_hash(
-        "XCR.POOL.ERA_MIGRATION_REVIVAL.BINDING.V1",
+    xcr_stark_circuits::era_migration_revival_binding(
         chain,
-        &[
-            tx_id.as_bytes(),
-            &source_era.to_le_bytes(),
-            &note_position.to_le_bytes(),
-            nullifier.as_bytes(),
-            archive_root.as_bytes(),
-            new_encrypted_note,
-            &fee.bits().to_le_bytes(),
-        ],
+        tx_id,
+        source_era,
+        note_position,
+        nullifier,
+        archive_root,
+        new_encrypted_note,
+        fee,
     )
-    .0
+}
+
+/// 4-byte wire magic prefix inside `SubmitEraMigrationRevival::revival_proof_bytes` selecting
+/// the finalized-estate [`EraMigrationAuth::LegacySweep`] heir revival path (`P-C03`).
+///
+/// Standard owner [`EraMigrationRevivalProof`] payloads begin with `gap_tree_depth: u8` in
+/// `1..=48`, whereas `b'X' == 88`, so this prefix is unconditionally unambiguous.
+pub const ERA_MIGRATION_LEGACY_SWEEP_MAGIC: [u8; 4] = *b"XLSW";
+
+/// Encodes a [`SubmitEraMigrationRevival::revival_proof_bytes`] payload for a finalized-estate
+/// `LegacySweep` heir revival (`XLSW || deceased(32) || owner_digest(32) || lk_digest(32) ||
+/// proof_bytes`, `P-C03`).
+#[must_use]
+pub fn encode_legacy_sweep_era_revival_payload(
+    deceased: Address,
+    owner: &Digest,
+    lk: &Digest,
+    proof: &EraMigrationRevivalProof,
+) -> Vec<u8> {
+    let proof_bytes = proof.to_bytes();
+    let mut out = Vec::with_capacity(4 + 32 + 32 + 32 + proof_bytes.len());
+    out.extend_from_slice(&ERA_MIGRATION_LEGACY_SWEEP_MAGIC);
+    out.extend_from_slice(deceased.as_bytes());
+    out.extend_from_slice(&digest_bytes(owner));
+    out.extend_from_slice(&digest_bytes(lk));
+    out.extend_from_slice(&proof_bytes);
+    out
+}
+
+/// Decodes a finalized-estate `LegacySweep` heir revival payload produced by
+/// [`encode_legacy_sweep_era_revival_payload`].
+#[must_use]
+pub fn decode_legacy_sweep_era_revival_payload(
+    bytes: &[u8],
+) -> Option<(Address, Digest, Digest, EraMigrationRevivalProof)> {
+    if bytes.len() < 100 || bytes[..4] != ERA_MIGRATION_LEGACY_SWEEP_MAGIC {
+        return None;
+    }
+    let deceased = Address::from_bytes(bytes[4..36].try_into().ok()?);
+    let owner = digest_from_bytes(&bytes[36..68])?;
+    let lk = digest_from_bytes(&bytes[68..100])?;
+    let proof = EraMigrationRevivalProof::from_bytes(&bytes[100..])?;
+    Some((deceased, owner, lk, proof))
 }
 
 struct VerifiedEraRevival {
@@ -1068,11 +1333,15 @@ struct VerifiedEraRevival {
     revival_nullifier: [u8; 32],
     new_encrypted_note: Vec<u8>,
     roots: Vec<Hash32>,
+    /// Newly frozen completed eras rolled over during this revival: `(era, anchor_key, raw_root)`.
+    newly_frozen_eras: Vec<(u32, Hash32, Hash32)>,
     new_pool_root: Hash32,
     new_frontier_bytes: Vec<u8>,
     next_total_notes: u64,
     next_active_era: u32,
     next_note_acc: Hash32,
+    next_backup_frontier: BackupNoteFrontier384,
+    next_backup_root_384: [u8; 48],
 }
 
 fn validate_era_migration_revival(
@@ -1094,6 +1363,9 @@ fn validate_era_migration_revival(
     else {
         unreachable!("dispatched by request type")
     };
+    if state.is_pq_pool_sunset() {
+        return Ok(Err("shielded pool is sunset; use SubmitEmergencyPoolExit"));
+    }
     if !fee.is_zero() {
         return Ok(Err(
             "era migration revival preserves exact 1:1 shielded value and requires fee = 0",
@@ -1140,9 +1412,6 @@ fn validate_era_migration_revival(
     let Some(new_commitment) = digest_from_bytes(new_cm_slice) else {
         return Ok(Err("malformed new_encrypted_note commitment digest"));
     };
-    let Some(proof) = EraMigrationRevivalProof::from_bytes(revival_proof_bytes) else {
-        return Ok(Err("malformed EraMigrationRevivalProof"));
-    };
     let binding = era_migration_revival_binding(
         chain,
         tx_id,
@@ -1163,8 +1432,40 @@ fn validate_era_migration_revival(
         new_commitment,
         binding,
     };
-    if verify_era_migration_revival(&statement, &proof).is_err() {
-        return Ok(Err("invalid EraMigrationRevivalProof"));
+    if revival_proof_bytes.starts_with(&ERA_MIGRATION_LEGACY_SWEEP_MAGIC) {
+        let Some((deceased, owner, lk, proof)) =
+            decode_legacy_sweep_era_revival_payload(revival_proof_bytes)
+        else {
+            return Ok(Err("malformed legacy-sweep EraMigrationRevivalProof"));
+        };
+        let Some(st) = state.legacy_states.get(&deceased) else {
+            return Ok(Err("legacy revival account has no LegacySplitPolicy"));
+        };
+        if !StoredLegacyState::is_finalized(st) {
+            return Ok(Err(
+                "legacy revival refused: owner's LegacySplitPolicy has not finalized",
+            ));
+        }
+        let Some(pol) = st.policy.as_ref() else {
+            return Ok(Err("legacy revival account has no active policy"));
+        };
+        if pol.pool_owner_commitment == Hash32::ZERO
+            || pol.pool_owner_commitment != compute_legacy_pool_commitment(&owner, &lk)
+        {
+            return Ok(Err(
+                "legacy revival pool_owner_commitment does not match finalized policy",
+            ));
+        }
+        if verify_era_migration_revival_legacy_sweep_pq128(&statement, owner, lk, &proof).is_err() {
+            return Ok(Err("invalid PQ-128 legacy-sweep EraMigrationRevivalProof"));
+        }
+    } else {
+        let Some(proof) = EraMigrationRevivalProof::from_bytes(revival_proof_bytes) else {
+            return Ok(Err("malformed EraMigrationRevivalProof"));
+        };
+        if verify_era_migration_revival_pq128(&statement, &proof).is_err() {
+            return Ok(Err("invalid PQ-128 EraMigrationRevivalProof"));
+        }
     }
     let cur_frontier = frontier(state)?;
     let mut forest = MultiEraNoteForest {
@@ -1180,16 +1481,36 @@ fn validate_era_migration_revival(
     if (!fits && !ctx.pool_note_eras) || forest.append(new_commitment).is_none() {
         return Ok(Err("note tree full"));
     }
+    if forest.active_frontier.len() == PQ_POOL_ERA_CAPACITY
+        && ctx.pool_note_eras
+        && forest.active_era < MAX_NOTE_ERA
+    {
+        let completed_root = forest.active_frontier.root();
+        forest.frozen_era_roots.push(completed_root);
+        forest.active_era += 1;
+        forest.active_frontier = NoteFrontier::default();
+    }
     let new_frontier = forest.active_frontier;
     let new_root = new_frontier.root();
-    let mut roots: Vec<Hash32> = (state.pq_pool_active_era..)
+    let newly_frozen_eras: Vec<(u32, Hash32, Hash32)> = (state.pq_pool_active_era..)
         .zip(&forest.frozen_era_roots)
-        .map(|(era, r)| anchor_key(era, r))
+        .map(|(era, r)| (era, anchor_key(era, r), Hash32(digest_bytes(r))))
+        .collect();
+    let mut roots: Vec<Hash32> = newly_frozen_eras
+        .iter()
+        .map(|&(_, anchor, _)| anchor)
         .collect();
     let new_pool_root = anchor_key(forest.active_era, &new_root);
     roots.push(new_pool_root);
 
     let note_idx = state.pq_pool_total_notes;
+    let mut next_backup_frontier = state.pq_pool_backup_frontier_384.clone();
+    let backup_cm = deterministic_backup_cm(&new_commitment, note_idx, &Hash32::ZERO);
+    if next_backup_frontier.append(backup_cm).is_err() {
+        return Ok(Err("backup note tree 384 capacity exhausted or corrupt"));
+    }
+    let next_backup_root_384 = next_backup_frontier.root();
+
     let next_total_notes = note_idx.saturating_add(1);
     let next_active_era =
         LedgerState::active_pq_pool_era_for_total_notes(next_total_notes).max(forest.active_era);
@@ -1203,17 +1524,22 @@ fn validate_era_migration_revival(
         revival_nullifier: nullifier.0,
         new_encrypted_note: new_encrypted_note.clone(),
         roots,
+        newly_frozen_eras,
         new_pool_root,
         new_frontier_bytes: new_frontier.to_bytes(),
         next_total_notes,
         next_active_era,
         next_note_acc,
+        next_backup_frontier,
+        next_backup_root_384,
     }))
 }
 
 /// Pure state-transition handler for [`NodeRpcRequest::SubmitEraMigrationRevival`] (`[E-05]`):
-/// verifies [`verify_era_migration_revival`] against `state.retired_era_note_roots` and
-/// `state.retired_era_nullifier_roots`, then emits atomic WAL records re-inserting the unspent
+/// verifies PQ-128 [`verify_era_migration_revival_pq128`] (or finalized-estate
+/// [`verify_era_migration_revival_legacy_sweep_pq128`]) against `state.retired_era_note_roots`
+/// and `state.retired_era_nullifier_roots`, preserves newly frozen era roots on rollover,
+/// advances `pq_pool_backup_frontier_384`, and emits atomic WAL records re-inserting the unspent
 /// cold-storage note into `state.pq_pool_active_era` and recording its revival nullifier.
 pub fn submit_era_migration_revival(
     chain: &ChainDomain,
@@ -1246,6 +1572,11 @@ pub fn submit_era_migration_revival(
         }
     };
     let keyed_nf = pq_nullifier_key(&verified.revival_nullifier);
+    let retired_note_roots: Vec<(u32, Hash32)> = verified
+        .newly_frozen_eras
+        .iter()
+        .map(|&(era, _, raw_root)| (era, raw_root))
+        .collect();
     let records = vec![
         WalRecord::UpsertPqPool {
             tx_id: *tx_id,
@@ -1261,10 +1592,13 @@ pub fn submit_era_migration_revival(
             total_notes: verified.next_total_notes,
             active_era: verified.next_active_era,
             note_acc: verified.next_note_acc,
-            backup_root_384: state.pq_pool_backup_root_384,
-            retired_era_note_roots: Vec::new(),
+            backup_root_384: verified.next_backup_root_384,
+            retired_era_note_roots: retired_note_roots,
             retired_era_nullifier_roots: Vec::new(),
             revival_nullifiers: vec![Hash32(verified.revival_nullifier)],
+        },
+        WalRecord::SetPqPoolBackupFrontier384 {
+            frontier: verified.next_backup_frontier,
         },
     ];
     Ok(Change::receipt(
@@ -1279,9 +1613,11 @@ pub fn submit_era_migration_revival(
     ))
 }
 
-/// Verifies a [`NodeRpcRequest::SubmitEraMigrationRevival`] against `state` via
-/// [`verify_era_migration_revival`] and applies it directly through
-/// [`LedgerState::apply_era_migration_revival`] (`[E-05]`).
+/// Verifies a [`NodeRpcRequest::SubmitEraMigrationRevival`] against `state` via PQ-128
+/// [`verify_era_migration_revival_pq128`] (or finalized-estate
+/// [`verify_era_migration_revival_legacy_sweep_pq128`]) and applies it directly through
+/// [`LedgerState::apply_era_migration_revival`] (`[E-05]`), preserving any newly frozen era
+/// roots and advancing `pq_pool_backup_frontier_384`.
 pub fn apply_era_migration_revival_request(
     chain: &ChainDomain,
     req: &NodeRpcRequest,
@@ -1304,9 +1640,38 @@ pub fn apply_era_migration_revival_request(
         verified.new_encrypted_note,
         verified.new_pool_root,
         verified.new_frontier_bytes,
-        None,
+        Some(verified.next_backup_root_384),
         true,
     )?;
+    for &(_, frozen_anchor, _) in &verified.newly_frozen_eras {
+        state.record_pq_pool_frozen_era_root(frozen_anchor, true);
+    }
+    if !verified.newly_frozen_eras.is_empty() || state.pq_pool_active_era < verified.next_active_era
+    {
+        let retired_note_roots: Vec<(u32, Hash32)> = verified
+            .newly_frozen_eras
+            .iter()
+            .map(|&(era, _, raw_root)| (era, raw_root))
+            .collect();
+        state.apply_in_memory(
+            WalRecord::SetPqPoolMeta {
+                total_notes: state.pq_pool_total_notes,
+                active_era: verified.next_active_era,
+                note_acc: state.pq_pool_note_acc,
+                backup_root_384: verified.next_backup_root_384,
+                retired_era_note_roots: retired_note_roots,
+                retired_era_nullifier_roots: Vec::new(),
+                revival_nullifiers: Vec::new(),
+            },
+            true,
+        );
+    }
+    state.apply_in_memory(
+        WalRecord::SetPqPoolBackupFrontier384 {
+            frontier: verified.next_backup_frontier,
+        },
+        true,
+    );
     state.apply_in_memory(
         WalRecord::RecordSpentNullifiers {
             nullifiers: vec![*tx_id, pq_nullifier_key(&verified.revival_nullifier)],
@@ -1332,27 +1697,59 @@ pub fn emergency_exit_binding(
     amount: Amount,
     fee: Amount,
 ) -> [u8; 32] {
-    chain_domain_hash(
-        "XCR.POOL.EMERGENCY_EXIT.BINDING.V1",
+    xcr_stark_circuits::emergency_exit_binding(
         chain,
-        &[
-            tx_id.as_bytes(),
-            &era.to_le_bytes(),
-            &note_position.to_le_bytes(),
-            nullifier.as_bytes(),
-            recipient.as_bytes(),
-            &amount.bits().to_le_bytes(),
-            &fee.bits().to_le_bytes(),
-        ],
+        tx_id,
+        era,
+        note_position,
+        nullifier,
+        recipient,
+        amount,
+        fee,
     )
-    .0
+}
+
+/// Verifies a [`NullifierGapWitness`] proving `spend_nullifier_rpo` was NOT spent in a compacted
+/// retired era whose sorted non-membership Merkle root is `retired_nullifier_root` (`P-C03`).
+fn verify_retired_era_nullifier_gap(
+    spend_nullifier_rpo: &Digest,
+    gap: &NullifierGapWitness,
+    retired_nullifier_root: &[u8; 32],
+) -> bool {
+    if gap.low.0 >= P || gap.low.1 >= P || gap.next.0 >= P || gap.next.1 >= P {
+        return false;
+    }
+    let nf_key = revival_nullifier_key(spend_nullifier_rpo);
+    if !(gap.low < nf_key && nf_key < gap.next) {
+        return false;
+    }
+    let depth = gap.siblings.len();
+    if depth == 0 || depth > MAX_REVIVAL_GAP_DEPTH {
+        return false;
+    }
+    if depth < 64 && (gap.position >> depth) != 0 {
+        return false;
+    }
+    let leaf = revival_gap_leaf(gap.low, gap.next);
+    let computed_root = digest_bytes(&root_from_path_u64(&leaf, gap.position, &gap.siblings));
+    computed_root == *retired_nullifier_root
 }
 
 /// Canonical wire encoding for `NodeRpcRequest::SubmitEmergencyPoolExit::exit_proof_bytes`
-/// carrying both [`EmergencyExitStatement`] and its Suite-`0x03` [`EmergencyExitProof`].
+/// carrying [`EmergencyExitStatement`] and its Suite-`0x03` [`EmergencyExitProof`].
 pub fn encode_emergency_exit_payload(
     statement: &EmergencyExitStatement,
     proof: &EmergencyExitProof,
+) -> Result<Vec<u8>, &'static str> {
+    encode_emergency_exit_payload_with_gap(statement, proof, None)
+}
+
+/// Like [`encode_emergency_exit_payload`], optionally appending a [`NullifierGapWitness`] for
+/// Mode B exits against a compacted retired era (`P-C03`).
+pub fn encode_emergency_exit_payload_with_gap(
+    statement: &EmergencyExitStatement,
+    proof: &EmergencyExitProof,
+    gap_witness: Option<&NullifierGapWitness>,
 ) -> Result<Vec<u8>, &'static str> {
     let proof_bytes = proof.to_bytes();
     let mut out = Vec::with_capacity(512 + proof_bytes.len());
@@ -1360,6 +1757,7 @@ pub fn encode_emergency_exit_payload(
     out.extend_from_slice(&statement.sunset.sunset_epoch.to_le_bytes());
     out.extend_from_slice(&statement.sunset.frozen_pool_balance.to_le_bytes());
     out.extend_from_slice(&statement.sunset.frozen_total_notes.to_le_bytes());
+    out.extend_from_slice(&statement.sunset.frozen_rpo_era.to_le_bytes());
     out.extend_from_slice(&digest_bytes(&statement.sunset.frozen_rpo_root));
     out.extend_from_slice(&statement.sunset.frozen_backup_root);
     out.extend_from_slice(&statement.global_position.to_le_bytes());
@@ -1387,30 +1785,62 @@ pub fn encode_emergency_exit_payload(
         EmergencyExitOpening::TransparentRpoSunsetOpening {
             ak_rpo,
             nkc_rpo,
+            nk_rpo,
             r_rpo,
+            diversifier,
             note_merkle_path,
             spend_nullifier_rpo,
+            ask_auth_proof,
         } => {
             if note_merkle_path.len() != TREE_DEPTH {
                 return Err("invalid note_merkle_path length");
             }
+            if ask_auth_proof.is_empty() {
+                return Err("ask_auth_proof must be non-empty");
+            }
             out.push(2);
             out.extend_from_slice(&digest_bytes(ak_rpo));
             out.extend_from_slice(&digest_bytes(nkc_rpo));
+            for fp in nk_rpo {
+                out.extend_from_slice(&fp.value().to_le_bytes());
+            }
             for fp in r_rpo {
                 out.extend_from_slice(&fp.value().to_le_bytes());
             }
+            out.extend_from_slice(diversifier);
             out.extend_from_slice(&digest_bytes(spend_nullifier_rpo));
             out.push(note_merkle_path.len() as u8);
             for node in note_merkle_path {
                 out.extend_from_slice(&digest_bytes(node));
             }
+            let auth_len =
+                u32::try_from(ask_auth_proof.len()).map_err(|_| "ask_auth_proof exceeds u32")?;
+            out.extend_from_slice(&auth_len.to_le_bytes());
+            out.extend_from_slice(ask_auth_proof);
         }
     }
     let proof_len =
         u32::try_from(proof_bytes.len()).map_err(|_| "emergency exit proof exceeds u32")?;
     out.extend_from_slice(&proof_len.to_le_bytes());
     out.extend_from_slice(&proof_bytes);
+    if let Some(gap) = gap_witness {
+        if gap.siblings.is_empty() || gap.siblings.len() > MAX_REVIVAL_GAP_DEPTH {
+            return Err("invalid retired-era nullifier gap depth");
+        }
+        out.push(1);
+        out.extend_from_slice(&gap.low.0.to_le_bytes());
+        out.extend_from_slice(&gap.low.1.to_le_bytes());
+        out.extend_from_slice(&gap.next.0.to_le_bytes());
+        out.extend_from_slice(&gap.next.1.to_le_bytes());
+        out.extend_from_slice(&gap.position.to_le_bytes());
+        out.push(gap.siblings.len() as u8);
+        for sib in &gap.siblings {
+            out.extend_from_slice(&digest_bytes(sib));
+        }
+    }
+    if out.len() > MAX_EMERGENCY_EXIT_PROOF_BYTES {
+        return Err("emergency exit payload exceeds MAX_EMERGENCY_EXIT_PROOF_BYTES");
+    }
     Ok(out)
 }
 
@@ -1418,6 +1848,26 @@ pub fn encode_emergency_exit_payload(
 pub fn decode_emergency_exit_payload(
     bytes: &[u8],
 ) -> Option<(EmergencyExitStatement, EmergencyExitProof)> {
+    let (stmt, proof, gap) = decode_emergency_exit_payload_with_gap(bytes)?;
+    if gap.is_some() {
+        return None;
+    }
+    Some((stmt, proof))
+}
+
+/// Decodes a canonical `exit_proof_bytes` payload produced by
+/// [`encode_emergency_exit_payload_with_gap`], returning any optional retired-era
+/// [`NullifierGapWitness`].
+pub fn decode_emergency_exit_payload_with_gap(
+    bytes: &[u8],
+) -> Option<(
+    EmergencyExitStatement,
+    EmergencyExitProof,
+    Option<NullifierGapWitness>,
+)> {
+    if bytes.len() > MAX_EMERGENCY_EXIT_PROOF_BYTES {
+        return None;
+    }
     let mut pos = 0usize;
     let take = |pos: &mut usize, n: usize| -> Option<&[u8]> {
         let end = pos.checked_add(n)?;
@@ -1429,6 +1879,7 @@ pub fn decode_emergency_exit_payload(
     let sunset_epoch = u64::from_le_bytes(take(&mut pos, 8)?.try_into().ok()?);
     let frozen_pool_balance = u128::from_le_bytes(take(&mut pos, 16)?.try_into().ok()?);
     let frozen_total_notes = u64::from_le_bytes(take(&mut pos, 8)?.try_into().ok()?);
+    let frozen_rpo_era = u32::from_le_bytes(take(&mut pos, 4)?.try_into().ok()?);
     let frozen_rpo_root = digest_from_bytes(take(&mut pos, 32)?)?;
     let frozen_backup_root: [u8; 48] = take(&mut pos, 48)?.try_into().ok()?;
     let global_position = u64::from_le_bytes(take(&mut pos, 8)?.try_into().ok()?);
@@ -1459,14 +1910,24 @@ pub fn decode_emergency_exit_payload(
         2 => {
             let ak_rpo = digest_from_bytes(take(&mut pos, 32)?)?;
             let nkc_rpo = digest_from_bytes(take(&mut pos, 32)?)?;
-            let mut r_rpo = [Fp::ZERO; 3];
-            for slot in &mut r_rpo {
+            let mut nk_rpo = [Fp::ZERO; 4];
+            for slot in &mut nk_rpo {
                 let raw = u64::from_le_bytes(take(&mut pos, 8)?.try_into().ok()?);
-                if raw >= xcr_stark::field::P {
+                if raw >= P {
                     return None;
                 }
                 *slot = Fp::new(raw);
             }
+            let mut r_rpo = [Fp::ZERO; 3];
+            for slot in &mut r_rpo {
+                let raw = u64::from_le_bytes(take(&mut pos, 8)?.try_into().ok()?);
+                if raw >= P {
+                    return None;
+                }
+                *slot = Fp::new(raw);
+            }
+            let diversifier: [u8; DIVERSIFIER_BYTES] =
+                take(&mut pos, DIVERSIFIER_BYTES)?.try_into().ok()?;
             let spend_nullifier_rpo = digest_from_bytes(take(&mut pos, 32)?)?;
             let path_len = usize::from(take(&mut pos, 1)?[0]);
             if path_len != TREE_DEPTH {
@@ -1476,21 +1937,59 @@ pub fn decode_emergency_exit_payload(
             for _ in 0..path_len {
                 note_merkle_path.push(digest_from_bytes(take(&mut pos, 32)?)?);
             }
+            let auth_len = u32::from_le_bytes(take(&mut pos, 4)?.try_into().ok()?) as usize;
+            if auth_len == 0 {
+                return None;
+            }
+            let ask_auth_proof = take(&mut pos, auth_len)?.to_vec();
             EmergencyExitOpening::TransparentRpoSunsetOpening {
                 ak_rpo,
                 nkc_rpo,
+                nk_rpo,
                 r_rpo,
+                diversifier,
                 note_merkle_path,
                 spend_nullifier_rpo,
+                ask_auth_proof,
             }
         }
         _ => return None,
     };
     let proof_len = u32::from_le_bytes(take(&mut pos, 4)?.try_into().ok()?) as usize;
     let proof_slice = take(&mut pos, proof_len)?;
-    if pos != bytes.len() {
-        return None;
-    }
+    let gap_witness = if pos == bytes.len() {
+        None
+    } else {
+        let has_gap = take(&mut pos, 1)?[0];
+        if has_gap != 1 {
+            return None;
+        }
+        let low0 = u64::from_le_bytes(take(&mut pos, 8)?.try_into().ok()?);
+        let low1 = u64::from_le_bytes(take(&mut pos, 8)?.try_into().ok()?);
+        let next0 = u64::from_le_bytes(take(&mut pos, 8)?.try_into().ok()?);
+        let next1 = u64::from_le_bytes(take(&mut pos, 8)?.try_into().ok()?);
+        if low0 >= P || low1 >= P || next0 >= P || next1 >= P {
+            return None;
+        }
+        let position = u64::from_le_bytes(take(&mut pos, 8)?.try_into().ok()?);
+        let depth = usize::from(take(&mut pos, 1)?[0]);
+        if depth == 0 || depth > MAX_REVIVAL_GAP_DEPTH {
+            return None;
+        }
+        let mut siblings = Vec::with_capacity(depth);
+        for _ in 0..depth {
+            siblings.push(digest_from_bytes(take(&mut pos, 32)?)?);
+        }
+        if pos != bytes.len() {
+            return None;
+        }
+        Some(NullifierGapWitness {
+            low: (low0, low1),
+            next: (next0, next1),
+            position,
+            siblings,
+        })
+    };
     let proof = EmergencyExitProof::from_bytes(proof_slice)?;
     let statement = EmergencyExitStatement {
         sunset: TurnstileSunsetCondition {
@@ -1498,6 +1997,7 @@ pub fn decode_emergency_exit_payload(
             sunset_epoch,
             frozen_pool_balance,
             frozen_total_notes,
+            frozen_rpo_era,
             frozen_rpo_root,
             frozen_backup_root,
         },
@@ -1510,12 +2010,20 @@ pub fn decode_emergency_exit_payload(
         opening,
         binding,
     };
-    Some((statement, proof))
+    Some((statement, proof, gap_witness))
+}
+
+struct ModeBNullifiers {
+    rpo_raw: [u8; 32],
+    rpo_key: Hash32,
+    revival_raw: [u8; 32],
+    revival_key: Hash32,
 }
 
 struct VerifiedEmergencyExit {
+    era: u32,
     exit_nullifier: [u8; 32],
-    extra_rpo_nullifier_key: Option<Hash32>,
+    mode_b_nullifiers: Option<ModeBNullifiers>,
     recipient: Address,
     amount: Amount,
     fee: Amount,
@@ -1543,6 +2051,12 @@ fn validate_emergency_pool_exit(
     else {
         unreachable!("dispatched by request type")
     };
+    // `P-C03`: Emergency exits are strictly gated on on-chain consensus-activated sunset state.
+    let Some(sunset_state) = state.pq_pool_sunset else {
+        return Ok(Err(
+            "emergency pool exit requires active consensus-gated pq_pool_sunset",
+        ));
+    };
     if *proof_suite_id != PROOF_SUITE_BACKUP_M31_SHAKE256_V1 {
         return Ok(Err(
             "emergency pool exit requires Backup Proof Suite 0x03 (M31 + SHAKE256-384)",
@@ -1567,9 +2081,45 @@ fn validate_emergency_pool_exit(
             "emergency exit exceeds shielded pool turnstile balance",
         ));
     }
-    let Some((statement, proof)) = decode_emergency_exit_payload(exit_proof_bytes) else {
+    let Some((statement, proof, gap_witness)) =
+        decode_emergency_exit_payload_with_gap(exit_proof_bytes)
+    else {
         return Ok(Err("malformed EmergencyExitProof payload"));
     };
+    // `RA3-HIGH-01`: Allow Mode B sunset exits across ALL eras `0..=sunset_state.frozen_rpo_era`,
+    // requiring `statement.sunset.frozen_rpo_era == *era` to match the opened note's era.
+    if *era > sunset_state.frozen_rpo_era {
+        return Ok(Err(
+            "emergency exit era exceeds active pq_pool_sunset.frozen_rpo_era",
+        ));
+    }
+    if statement.sunset.frozen_rpo_era != *era {
+        return Ok(Err(
+            "emergency exit statement frozen_rpo_era does not match requested era",
+        ));
+    }
+    if statement.sunset.sunset_epoch != sunset_state.activated_epoch.0 {
+        return Ok(Err(
+            "emergency exit sunset_epoch does not match active pq_pool_sunset",
+        ));
+    }
+    if statement.sunset.frozen_pool_balance != sunset_state.frozen_pool_balance_bits {
+        return Ok(Err(
+            "emergency exit frozen_pool_balance does not match active pq_pool_sunset",
+        ));
+    }
+    if sunset_state.reason_code != 0
+        && SunsetTrigger::from_u8(sunset_state.reason_code) != Some(statement.sunset.trigger)
+    {
+        return Ok(Err(
+            "emergency exit trigger does not match active pq_pool_sunset reason_code",
+        ));
+    }
+    if statement.sunset.frozen_total_notes > state.pq_pool_total_notes {
+        return Ok(Err(
+            "emergency exit frozen_total_notes exceeds ledger pq_pool_total_notes",
+        ));
+    }
     if statement.asset_id != Hash32::ZERO {
         return Ok(Err(
             "non-native shielded asset_id is rejected by the native XCR turnstile",
@@ -1605,35 +2155,84 @@ fn validate_emergency_pool_exit(
         return Ok(Err("emergency exit transcript binding mismatch"));
     }
 
-    // Bind opening anchor strictly to on-chain `pq_pool_backup_root_384` or a known frozen RPO root.
-    let (expected_backup_root_384, extra_rpo_nullifier_key) = match &statement.opening {
+    // `RA3-CRIT-01` & `RA3-CRIT-02`: Fail closed on unlinked Mode A (`Suite03BackupRoot`) exits;
+    // Mode B (`TransparentRpoSunsetOpening`) is the sole active Genesis sunset exit path, proving
+    // real RPO note membership and pre-sunset RPO spend exclusion across all eras `0..=frozen_rpo_era`.
+    let (expected_backup_root_384, mode_b_nullifiers) = match &statement.opening {
         EmergencyExitOpening::Suite03BackupRoot { .. } => {
-            if state.pq_pool_backup_root_384 == [0u8; 48]
-                || statement.sunset.frozen_backup_root != state.pq_pool_backup_root_384
-            {
-                return Ok(Err("pq_pool_backup_root_384 mismatch"));
-            }
-            (Some(state.pq_pool_backup_root_384), None)
+            return Ok(Err(
+                "suite-0x03 Mode A emergency exit requires circuit-bound dual commitment and spend exclusion; use Mode B TransparentRpoSunsetOpening",
+            ));
         }
         EmergencyExitOpening::TransparentRpoSunsetOpening {
             spend_nullifier_rpo,
             ..
         } => {
-            let rpo_nf_key = pq_nullifier_key(&digest_bytes(spend_nullifier_rpo));
-            if state.spent_nullifiers.contains(&rpo_nf_key) {
+            let rpo_raw = digest_bytes(spend_nullifier_rpo);
+            let rpo_key = pq_nullifier_key(&rpo_raw);
+            let revival_raw = digest_bytes(&compute_revival_nullifier(
+                spend_nullifier_rpo,
+                u64::from(*era),
+            ));
+            let revival_key = pq_nullifier_key(&revival_raw);
+            if state.spent_nullifiers.contains(&rpo_key)
+                || state.pq_pool_raw_nullifiers.contains(&rpo_raw)
+                || state.revival_nullifiers.contains(&rpo_raw)
+            {
                 return Ok(Err("underlying RPO note nullifier already spent"));
             }
-            let rpo_anchor = anchor_key(*era, &statement.sunset.frozen_rpo_root);
+            if state.revival_nullifiers.contains(&revival_raw)
+                || state.spent_nullifiers.contains(&revival_key)
+            {
+                return Ok(Err("underlying RPO note was already revived or exited"));
+            }
+            if state.is_era_compacted(*era) {
+                let Some(&retired_nf_root) = state.retired_era_nullifier_roots.get(era) else {
+                    return Ok(Err(
+                        "compacted era missing retired_era_nullifier_roots entry",
+                    ));
+                };
+                if retired_nf_root == [0u8; 32] {
+                    return Ok(Err("compacted era has zero retired_era_nullifier_root"));
+                }
+                let Some(gap) = gap_witness.as_ref() else {
+                    return Ok(Err(
+                        "compacted era Mode B exit requires RetiredEraNullifierSet gap witness",
+                    ));
+                };
+                if !verify_retired_era_nullifier_gap(spend_nullifier_rpo, gap, &retired_nf_root) {
+                    return Ok(Err(
+                        "invalid RetiredEraNullifierSet non-membership gap witness",
+                    ));
+                }
+            } else if gap_witness.is_some() {
+                return Ok(Err(
+                    "unexpected RetiredEraNullifierSet gap witness for uncompacted era",
+                ));
+            }
             let rpo_root_bytes = digest_bytes(&statement.sunset.frozen_rpo_root);
+            let rpo_anchor = pq_pool_era_anchor_key(*era, &Hash32(rpo_root_bytes));
             let cur_frontier = frontier(state)?;
-            let anchor_known = state.pq_pool_roots.contains(&rpo_anchor)
-                || state.retired_era_note_roots.get(era) == Some(&rpo_root_bytes)
-                || (*era == state.pq_pool_active_era
-                    && cur_frontier.root() == statement.sunset.frozen_rpo_root);
+            let anchor_known = if state.is_era_compacted(*era) {
+                state.retired_era_note_roots.get(era) == Some(&rpo_root_bytes)
+            } else {
+                state.retired_era_note_roots.get(era) == Some(&rpo_root_bytes)
+                    || state.pq_pool_roots.contains(&rpo_anchor)
+                    || (*era == state.pq_pool_active_era
+                        && cur_frontier.root() == statement.sunset.frozen_rpo_root)
+            };
             if !anchor_known {
                 return Ok(Err("frozen RPO root is not a known shielded-pool anchor"));
             }
-            (None, Some(rpo_nf_key))
+            (
+                None,
+                Some(ModeBNullifiers {
+                    rpo_raw,
+                    rpo_key,
+                    revival_raw,
+                    revival_key,
+                }),
+            )
         }
     };
 
@@ -1645,8 +2244,9 @@ fn validate_emergency_pool_exit(
         return Ok(Err("invalid Suite-0x03 EmergencyExitProof"));
     }
     Ok(Ok(VerifiedEmergencyExit {
+        era: *era,
         exit_nullifier: nullifier.0,
-        extra_rpo_nullifier_key,
+        mode_b_nullifiers,
         recipient: *recipient,
         amount: *amount,
         fee: *fee,
@@ -1656,9 +2256,10 @@ fn validate_emergency_pool_exit(
 }
 
 /// Pure state-transition handler for [`NodeRpcRequest::SubmitEmergencyPoolExit`] (`[E-06]`):
-/// verifies [`verify_emergency_exit`] against `state.pq_pool_backup_root_384` (or a known frozen
-/// RPO root), enforces the strict turnstile balance cap, and emits atomic WAL records debiting
-/// `pq_pool_balance`, crediting `recipient`, and recording the exit nullifier.
+/// verifies consensus-gated `state.pq_pool_sunset` and [`verify_emergency_exit`] against
+/// `state.pq_pool_backup_root_384` (or a known frozen RPO root), enforces the strict turnstile
+/// balance cap, and emits atomic WAL records debiting `pq_pool_balance`, crediting `recipient`,
+/// and recording the exit, RPO, and revival nullifiers.
 pub fn submit_emergency_pool_exit(
     chain: &ChainDomain,
     req: &NodeRpcRequest,
@@ -1730,20 +2331,36 @@ pub fn submit_emergency_pool_exit_with_params(
     };
     let fs =
         (!verified.fee.is_zero()).then(|| charge_split(ctx.legacy_supply_floor_bps, verified.fee));
-    let mut nullifiers = vec![pq_nullifier_key(&verified.exit_nullifier)];
-    if let Some(rpo_nf) = verified.extra_rpo_nullifier_key {
-        nullifiers.push(rpo_nf);
+    // `RA2-CRIT-02`: Emit non-RPO `exit_nullifier_m31` and `revival_key` strictly via
+    // `WalRecord::RecordSpentNullifiers` (NEVER `UpsertPqPool.nullifiers`), while attributing the
+    // raw RPO `spend_nullifier_rpo` cleanly to `verified.era` via `RecordPqPoolEraNullifiers`.
+    let mut spent_nfs = vec![pq_nullifier_key(&verified.exit_nullifier)];
+    let mut revival_nfs = vec![Hash32(verified.exit_nullifier)];
+    let mut extra_era_nf_record = None;
+    if let Some(mb) = &verified.mode_b_nullifiers {
+        spent_nfs.push(mb.rpo_key);
+        spent_nfs.push(mb.revival_key);
+        revival_nfs.push(Hash32(mb.rpo_raw));
+        revival_nfs.push(Hash32(mb.revival_raw));
+        extra_era_nf_record = Some(WalRecord::RecordPqPoolEraNullifiers {
+            era: verified.era,
+            keyed_nullifiers: vec![mb.rpo_key],
+            raw_nullifiers: vec![Hash32(mb.rpo_raw)],
+        });
     }
     let mut records = vec![
         WalRecord::UpsertPqPool {
             tx_id: *tx_id,
-            nullifiers,
+            nullifiers: Vec::new(),
             notes: Vec::new(),
             roots: Vec::new(),
             frontier: Vec::new(),
             new_pool_balance: next_pool_bal,
             account_updates: account_map.into_iter().collect(),
             fee_burned: fs.map_or(Amount::ZERO, |f| f.burned),
+        },
+        WalRecord::RecordSpentNullifiers {
+            nullifiers: spent_nfs,
         },
         WalRecord::SetPqPoolMeta {
             total_notes: state.pq_pool_total_notes,
@@ -1752,9 +2369,12 @@ pub fn submit_emergency_pool_exit_with_params(
             backup_root_384: state.pq_pool_backup_root_384,
             retired_era_note_roots: Vec::new(),
             retired_era_nullifier_roots: Vec::new(),
-            revival_nullifiers: vec![Hash32(verified.exit_nullifier)],
+            revival_nullifiers: revival_nfs,
         },
     ];
+    if let Some(rec) = extra_era_nf_record {
+        records.push(rec);
+    }
     records.extend(archive_stub_record(stub_map));
     Ok(Change::receipt(
         records,
@@ -1770,8 +2390,8 @@ pub fn submit_emergency_pool_exit_with_params(
 }
 
 /// Verifies a [`NodeRpcRequest::SubmitEmergencyPoolExit`] via [`verify_emergency_exit`] (against
-/// `state.pq_pool_backup_root_384` or a known frozen RPO root) and applies it directly through
-/// [`LedgerState::apply_emergency_pool_exit`] (`[E-06]`).
+/// `state.pq_pool_backup_root_384` or a known frozen RPO root under active `pq_pool_sunset`) and
+/// applies it directly through [`LedgerState::apply_emergency_pool_exit`] (`[E-06]`).
 pub fn apply_emergency_pool_exit_request(
     chain: &ChainDomain,
     req: &NodeRpcRequest,
@@ -1809,8 +2429,29 @@ pub fn apply_emergency_pool_exit_request_with_params(
         true,
     )?;
     let mut nfs = vec![*tx_id, pq_nullifier_key(&verified.exit_nullifier)];
-    if let Some(rpo_nf) = verified.extra_rpo_nullifier_key {
-        nfs.push(rpo_nf);
+    if let Some(mb) = &verified.mode_b_nullifiers {
+        nfs.push(mb.rpo_key);
+        nfs.push(mb.revival_key);
+        state.apply_in_memory(
+            WalRecord::SetPqPoolMeta {
+                total_notes: state.pq_pool_total_notes,
+                active_era: state.pq_pool_active_era,
+                note_acc: state.pq_pool_note_acc,
+                backup_root_384: state.pq_pool_backup_root_384,
+                retired_era_note_roots: Vec::new(),
+                retired_era_nullifier_roots: Vec::new(),
+                revival_nullifiers: vec![Hash32(mb.rpo_raw), Hash32(mb.revival_raw)],
+            },
+            true,
+        );
+        state.apply_in_memory(
+            WalRecord::RecordPqPoolEraNullifiers {
+                era: verified.era,
+                keyed_nullifiers: vec![mb.rpo_key],
+                raw_nullifiers: vec![Hash32(mb.rpo_raw)],
+            },
+            true,
+        );
     }
     state.apply_in_memory(WalRecord::RecordSpentNullifiers { nullifiers: nfs }, true);
     Ok(next_pool_bal)

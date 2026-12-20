@@ -85,6 +85,7 @@ pub mod guardian;
 pub mod handle_sweep;
 pub mod handles;
 pub mod held_payments;
+pub mod holder_consent;
 pub mod htlc;
 pub mod inheritance;
 pub mod key_rotation;
@@ -131,7 +132,10 @@ use xcr_primitives::{AccountError, AccountState, Address, Amount, ChainDomain, F
 use xcr_state::{LedgerState, WalRecord};
 use xcr_wire_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 
+pub use account_ops::{execute_sponsored_register_account, sponsor_voucher_nullifier};
+pub use consensus_dispatch::{required_min_fee_bits, weight_scaled_fee};
 pub use fast_pay::{SECS_PER_DAY, day_index};
+pub use handles::execute_sponsored_register_handle;
 
 /// Maximum number of resting order-book fills executed in a single transaction.
 pub const MAX_ORDER_FILLS_PER_TX: usize = 32;
@@ -306,7 +310,7 @@ pub fn minimum_fee_for_weight(
 
 /// Computes the weight-scaled minimum fee for `req` using its canonical encoded size hint (`SR-19`).
 pub fn weight_min_fee(req: &NodeRpcRequest, ctx: &Ctx) -> Amount {
-    minimum_fee_for_weight(ctx.min_fee, req, req.encoded_size_hint())
+    consensus_dispatch::weight_scaled_fee(req, ctx.min_fee.bits())
 }
 
 /// Verifies `fee >= weight_min_fee(req, ctx)`.
@@ -539,7 +543,17 @@ pub fn execute(
         NodeRpcRequest::RefundHtlc { .. } => htlc::refund(req, state, ctx),
         NodeRpcRequest::GetHtlcs | NodeRpcRequest::GetHtlcById { .. } => htlc::list(req, state),
         NodeRpcRequest::PostSwapOffer { .. } => atomic_swap_offers::post(chain, req, state, ctx),
+        NodeRpcRequest::AcceptSwapOffer { .. } => {
+            atomic_swap_offers::accept_rpc(chain, req, state, ctx)
+        }
+        NodeRpcRequest::CancelSwapOffer { .. } => {
+            atomic_swap_offers::cancel_rpc(chain, req, state, ctx)
+        }
         NodeRpcRequest::GetSwapOffers => atomic_swap_offers::list_at(state, ctx.now_unix),
+        NodeRpcRequest::SubmitHolderSignal { .. } => {
+            holder_consent::submit_holder_signal_in_ctx(req, state, ctx)
+        }
+        NodeRpcRequest::GetHolderTally { .. } => holder_consent::get_holder_tally(req, state),
         NodeRpcRequest::LockScriptVault { .. } => script_vaults::lock(chain, req, state, ctx),
         NodeRpcRequest::SpendScriptVault { .. } => script_vaults::spend(chain, req, state, ctx),
         NodeRpcRequest::RegisterGuardianKey(_) | NodeRpcRequest::GetGuardianKey { .. } => {
@@ -559,7 +573,7 @@ pub fn execute(
         NodeRpcRequest::CreateDrop { .. } => drops::create(chain, req, state, ctx),
         NodeRpcRequest::ClaimDrop { .. } => drops::claim(chain, req, state, ctx),
         NodeRpcRequest::ReclaimDrop { .. } => drops::reclaim(chain, req, state, ctx),
-        NodeRpcRequest::GetPoolsAndPrices => prices::pools_and_prices(req, state),
+        NodeRpcRequest::GetPoolsAndPrices => prices::pools_and_prices_at(req, state, ctx.now_unix),
         NodeRpcRequest::SubmitPriceReport { .. } => prices::submit_report(chain, req, state, ctx),
         NodeRpcRequest::LocalCurrencyPayment { .. } => {
             prices::local_currency_payment(chain, req, state, ctx)
@@ -647,6 +661,9 @@ pub fn execute(
         NodeRpcRequest::ExecuteBundle { .. } => bundles::bundle(chain, req, state, ctx),
         NodeRpcRequest::RegisterOrTransferHandle { .. } => {
             handles::register_or_transfer(chain, req, state, ctx)
+        }
+        NodeRpcRequest::SponsoredRegisterOrTransferHandle { .. } => {
+            handles::execute_sponsored_register_handle(chain, req, state, ctx)
         }
         NodeRpcRequest::ReleaseHandle { .. } => handles::release(chain, req, state, ctx),
         NodeRpcRequest::ResolveHandle { .. } => handles::resolve(req, state),

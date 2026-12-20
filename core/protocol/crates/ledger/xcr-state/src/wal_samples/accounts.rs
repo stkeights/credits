@@ -635,3 +635,174 @@ pub(super) fn set_compacted_legacies(m: &mut Maker) -> WalRecord {
         compacted_count: m.u64(),
     }
 }
+
+pub(super) fn set_epoch_difficulty(m: &mut Maker) -> WalRecord {
+    WalRecord::SetEpochDifficulty {
+        difficulty_q8: m.u64() as u32,
+    }
+}
+
+pub(super) fn set_lane_fee_market(m: &mut Maker) -> WalRecord {
+    WalRecord::SetLaneFeeMarket {
+        market: crate::StoredLaneFeeMarket {
+            fast_pay_base_fee_bits: m.u128(),
+            fast_pay_min_fee_bits: m.u128(),
+            contract_seal_base_fee_bits: m.u128(),
+            contract_seal_min_fee_bits: m.u128(),
+            shielded_pool_base_fee_bits: m.u128(),
+            shielded_pool_min_fee_bits: m.u128(),
+            fast_path_lane_capacity: m.u64() as u32,
+            seal_lane_capacity: m.u64() as u32,
+            shielded_lane_capacity: m.u64() as u32,
+        },
+    }
+}
+
+pub(super) fn restore_finalized_tx_order(m: &mut Maker) -> WalRecord {
+    let n = m.pick(0, 3, 64);
+    WalRecord::RestoreFinalizedTxOrder {
+        entries: (0..n).map(|_| (EpochId(m.u64()), m.hash())).collect(),
+    }
+}
+
+pub(super) fn record_pq_pool_era_nullifiers(m: &mut Maker) -> WalRecord {
+    let n_keyed = m.pick(0, 2, 32);
+    let n_raw = m.pick(0, 2, 32);
+    WalRecord::RecordPqPoolEraNullifiers {
+        era: m.u64() as u32,
+        keyed_nullifiers: m.hashes(n_keyed),
+        raw_nullifiers: m.hashes(n_raw),
+    }
+}
+
+pub(super) fn set_dust_swept_dripped(m: &mut Maker) -> WalRecord {
+    WalRecord::SetDustSweptDripped {
+        dust_swept_dripped_bits: m.u128(),
+    }
+}
+
+pub(super) fn set_pq_pool_sunset(m: &mut Maker) -> WalRecord {
+    WalRecord::SetPqPoolSunset {
+        sunset: crate::PoolSunsetState {
+            frozen_rpo_era: m.u64() as u32,
+            activated_epoch: EpochId(m.u64()),
+            frozen_pool_balance_bits: m.u128(),
+            reason_code: m.u8(),
+        },
+    }
+}
+
+pub(super) fn set_pq_pool_backup_frontier_384(m: &mut Maker) -> WalRecord {
+    let leaves_count = m.pick(0, 5, 255) as u64;
+    let mut filled_subtrees = Vec::new();
+    for d in 0..crate::BACKUP_NOTE_TREE_384_DEPTH {
+        if ((leaves_count >> d) & 1) == 1 {
+            filled_subtrees.push((d as u8, m.arr::<48>()));
+        }
+    }
+    WalRecord::SetPqPoolBackupFrontier384 {
+        frontier: crate::BackupNoteFrontier384 {
+            leaves_count,
+            filled_subtrees,
+        },
+    }
+}
+
+pub(super) fn set_revived_account_nonces(m: &mut Maker) -> WalRecord {
+    let n = m.pick(0, 3, 32);
+    WalRecord::SetRevivedAccountNonces {
+        entries: (0..n)
+            .map(|_| (m.addr(), EpochId(m.u64()), m.u64()))
+            .collect(),
+    }
+}
+
+pub(super) fn archive_root_only(m: &mut Maker) -> WalRecord {
+    let n = m.pick(1, 3, 32);
+    WalRecord::ArchiveRootOnly {
+        archive_root: m.hash(),
+        epoch: EpochId(m.u64()),
+        min_resurrection_fee: m.amt(),
+        evict_key_bundles: m.flag(),
+        addresses: m.addrs(n),
+    }
+}
+
+pub(super) fn revive_root_only(m: &mut Maker) -> WalRecord {
+    WalRecord::ReviveRootOnly {
+        archive_root: m.hash(),
+        leaf: crate::ArchivedAccountLeaf {
+            address: m.addr(),
+            public_key: m.pubkey(),
+            balance: m.amt(),
+            nonce: m.u64(),
+            daily_limit: m.amt(),
+            archived_at_epoch: EpochId(m.u64()),
+            archive_seq: m.u64(),
+            aux_commitment: xcr_primitives::Hash32::ZERO,
+        },
+    }
+}
+
+pub(super) fn set_state_bond_lock_with_owner(m: &mut Maker) -> WalRecord {
+    WalRecord::SetStateBondLockWithOwner {
+        object_id: m.hash(),
+        owner: m.addr(),
+        locked_bond_bits: m.u128(),
+    }
+}
+
+pub(super) fn upsert_agent_quota_policy(m: &mut Maker) -> WalRecord {
+    let max_tx = 1u128 + u128::from(m.u64());
+    let max_epoch = max_tx.saturating_add(u128::from(m.u64()));
+    let n_allow = m.pick(0, 2, xcr_contracts::restricted_keys::MAX_AGENT_ALLOWLIST);
+    let n_accts = m.pick(0, 2, 16);
+    WalRecord::UpsertAgentQuotaPolicy {
+        tx_id: m.opt(Maker::hash),
+        owner: m.addr(),
+        policy: xcr_contracts::restricted_keys::AgentQuotaPolicy {
+            agent_key: m.pubkey(),
+            max_bits_per_epoch: max_epoch,
+            max_bits_per_tx: max_tx,
+            allowed_recipients: m.addrs(n_allow),
+            revoked_by_owner: m.flag(),
+            expiry_epoch: m.opt(Maker::u64),
+        },
+        account_updates: m.accounts(n_accts),
+        fee_burned: m.amt(),
+    }
+}
+
+pub(super) fn record_agent_quota_spend(m: &mut Maker) -> WalRecord {
+    let n_accts = m.pick(0, 2, 16);
+    WalRecord::RecordAgentQuotaSpend {
+        tx_id: m.opt(Maker::hash),
+        owner: m.addr(),
+        agent: m.addr(),
+        epoch: EpochId(m.u64()),
+        epoch_spent_bits: m.u128(),
+        account_updates: m.accounts(n_accts),
+        fee_burned: m.amt(),
+    }
+}
+
+pub(super) fn set_holder_proposal_snapshot(m: &mut Maker) -> WalRecord {
+    WalRecord::SetHolderProposalSnapshot {
+        version: m.u64() as u16,
+        snapshot: crate::HolderProposalSnapshot {
+            snapshot_root: m.arr(),
+            unspent_root: m.arr(),
+            pool_value_at_snapshot: m.u128(),
+            snapshot_epoch: EpochId(m.u64()),
+        },
+    }
+}
+
+pub(super) fn set_cross_shard_locked(m: &mut Maker) -> WalRecord {
+    WalRecord::SetCrossShardLocked {
+        source_shard: m.u64() as u32,
+        dest_shard: m.u64() as u32,
+        asset_id: m.hash(),
+        locked_bits: m.u128(),
+    }
+}

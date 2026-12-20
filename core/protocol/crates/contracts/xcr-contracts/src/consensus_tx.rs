@@ -17,11 +17,11 @@
 use alloc::vec::Vec;
 use xcr_codec::account_ref::{AccountRef, AccountRefCodec};
 use xcr_codec::wire::{Bytes, Codec, Flag, U8, U16, UniqueSorted32, VarU64, VarU128, WireError};
-use xcr_crypto::chain_domain_hash;
-use xcr_primitives::{Amount, ChainDomain, EpochId, Hash32, ShardId};
+use xcr_crypto::{Keypair, PublicKey, chain_domain_hash, sha256};
+use xcr_primitives::{Address, Amount, ChainDomain, EpochId, Hash32, ShardId};
 
 use crate::fee_sponsorship::PaymasterVoucher;
-use crate::wire::Hash;
+use crate::wire::{Hash, Pubkey, Sig};
 
 /// Current canonical [`ConsensusTx`] envelope version.
 pub const CONSENSUS_TX_VERSION_V1: u16 = 1;
@@ -32,14 +32,28 @@ pub const MAX_ACCESS_LIST_KEYS: usize = 64;
 /// Maximum payload length in bytes inside a [`ConsensusTx`].
 pub const MAX_CONSENSUS_PAYLOAD_BYTES: usize = 262_144;
 
-/// Maximum trailing extension bytes inside a [`ConsensusTx`].
-pub const MAX_CONSENSUS_EXTENSIONS_BYTES: usize = 16_384;
+/// Maximum trailing extension bytes inside a [`ConsensusTx`], sized to carry a full post-lattice
+/// agile outer sender signature (including `SLH-DSA-256s` up to [`crate::wire::MAX_ACCOUNT_SIG_BYTES`])
+/// alongside auxiliary extensions (`C-21`).
+pub const MAX_CONSENSUS_EXTENSIONS_BYTES: usize = 65_536;
 
 /// Maximum ciphertext length in bytes inside an [`EncryptedEnvelope`].
 pub const MAX_ENCRYPTED_CIPHERTEXT_BYTES: usize = 262_144;
 
 /// Domain tag for [`ConsensusTx::tx_id`], completely decoupled from `NodeRpcRequest`.
 pub const CONSENSUS_TX_ID_DOMAIN: &str = "XCR.CONSENSUS_TX.V1";
+
+/// Domain tag for [`ConsensusTx::consensus_tx_outer_digest`], binding the inner transaction
+/// payload hash and all outer envelope fields (`builder_tip`, `access_list`, `paymaster_voucher`,
+/// `fee_cap`, `expiry_epoch`, and user `extensions`) to the payer's outer signature (`C-21`).
+pub const CONSENSUS_TX_OUTER_AUTH_DOMAIN: &str = "XCR.CONSENSUS_TX.ENVELOPE.V1";
+
+/// 4-byte framing prefix identifying a canonical [`ConsensusTxOuterAuth`] record carried inside
+/// [`ConsensusTx::extensions`].
+pub const CONSENSUS_TX_OUTER_AUTH_MAGIC: [u8; 4] = *b"XCOA";
+
+/// Current canonical wire version for [`ConsensusTxOuterAuth`].
+pub const CONSENSUS_TX_OUTER_AUTH_VERSION_V1: u8 = 1;
 
 /// Canonical `chain_id_hash` for [`ConsensusTx::chain_id_hash`], bound to `chain`.
 pub fn consensus_chain_id_hash(chain: &ChainDomain) -> Hash32 {
@@ -175,6 +189,136 @@ impl BuilderTip {
         let amount = Amount::from_bits(VarU128.take(bytes, &mut cur)?);
         *pos = cur;
         Some(Self { recipient, amount })
+    }
+}
+
+/// Outer sender authentication over a [`ConsensusTx`] envelope (`C-21`).
+///
+/// Proves that `inner_payer` explicitly authorized `builder_tip`, `access_list`,
+/// `paymaster_voucher`, `fee_cap`, `expiry_epoch`, and user `extensions` over
+/// [`ConsensusTx::try_consensus_tx_outer_digest`], preventing mempool relayers from wrapping an
+/// inner signed RPC request with an attacker-chosen `builder_tip` to drain funds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConsensusTxOuterAuth {
+    pub signer_pubkey: PublicKey,
+    pub signature_bytes: Vec<u8>,
+}
+
+impl ConsensusTxOuterAuth {
+    /// Encodes `self` together with trailing `user_extensions` into the canonical `XCOA` framing
+    /// stored in [`ConsensusTx::extensions`].
+    pub fn encode_framed_extensions(&self, user_extensions: &[u8]) -> Result<Vec<u8>, WireError> {
+        if self.signature_bytes.is_empty() {
+            return Err(WireError::LengthUnderflow { len: 0, min: 1 });
+        }
+        if self.signature_bytes.len() > crate::wire::MAX_ACCOUNT_SIG_BYTES {
+            return Err(WireError::LengthOverflow {
+                len: self.signature_bytes.len(),
+                max: crate::wire::MAX_ACCOUNT_SIG_BYTES,
+            });
+        }
+        if user_extensions.len() > MAX_CONSENSUS_EXTENSIONS_BYTES {
+            return Err(WireError::LengthOverflow {
+                len: user_extensions.len(),
+                max: MAX_CONSENSUS_EXTENSIONS_BYTES,
+            });
+        }
+        let mut out = Vec::with_capacity(
+            4 + 1 + 33 + 4 + self.signature_bytes.len() + 4 + user_extensions.len(),
+        );
+        out.extend_from_slice(&CONSENSUS_TX_OUTER_AUTH_MAGIC);
+        U8.try_put(&CONSENSUS_TX_OUTER_AUTH_VERSION_V1, &mut out)?;
+        Pubkey.try_put(&self.signer_pubkey, &mut out)?;
+        Sig.try_put(&self.signature_bytes, &mut out)?;
+        let ext_len =
+            u32::try_from(user_extensions.len()).map_err(|_| WireError::LengthOverflow {
+                len: user_extensions.len(),
+                max: MAX_CONSENSUS_EXTENSIONS_BYTES,
+            })?;
+        xcr_codec::wire::U32.try_put(&ext_len, &mut out)?;
+        out.extend_from_slice(user_extensions);
+        if out.len() > MAX_CONSENSUS_EXTENSIONS_BYTES {
+            return Err(WireError::LengthOverflow {
+                len: out.len(),
+                max: MAX_CONSENSUS_EXTENSIONS_BYTES,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Splits a [`ConsensusTx::extensions`] byte slice into `(Option<Self>, user_extensions)`.
+    ///
+    /// - Returns `Ok((None, extensions))` when `extensions` does not start with
+    ///   [`CONSENSUS_TX_OUTER_AUTH_MAGIC`].
+    /// - Returns `Err(WireError)` (fail-closed) when `extensions` starts with the magic prefix
+    ///   but has an unsupported version, empty/oversize signature, invalid key, truncation, or
+    ///   trailing garbage.
+    pub fn decode_framed_extensions(extensions: &[u8]) -> Result<(Option<Self>, &[u8]), WireError> {
+        if extensions.len() > MAX_CONSENSUS_EXTENSIONS_BYTES {
+            return Err(WireError::LengthOverflow {
+                len: extensions.len(),
+                max: MAX_CONSENSUS_EXTENSIONS_BYTES,
+            });
+        }
+        if !extensions.starts_with(&CONSENSUS_TX_OUTER_AUTH_MAGIC) {
+            return Ok((None, extensions));
+        }
+        let mut cur = CONSENSUS_TX_OUTER_AUTH_MAGIC.len();
+        let version = U8
+            .take(extensions, &mut cur)
+            .ok_or(WireError::LengthUnderflow {
+                len: extensions.len(),
+                min: cur.saturating_add(1),
+            })?;
+        if version != CONSENSUS_TX_OUTER_AUTH_VERSION_V1 {
+            return Err(WireError::InvalidDiscriminant(version));
+        }
+        let signer_pubkey =
+            Pubkey
+                .take(extensions, &mut cur)
+                .ok_or(WireError::LengthUnderflow {
+                    len: extensions.len(),
+                    min: cur.saturating_add(1),
+                })?;
+        let signature_bytes = Sig
+            .take(extensions, &mut cur)
+            .ok_or(WireError::LengthUnderflow {
+                len: extensions.len(),
+                min: cur.saturating_add(1),
+            })?;
+        if signature_bytes.is_empty() {
+            return Err(WireError::LengthUnderflow { len: 0, min: 1 });
+        }
+        let ext_len =
+            xcr_codec::wire::U32
+                .take(extensions, &mut cur)
+                .ok_or(WireError::LengthUnderflow {
+                    len: extensions.len(),
+                    min: cur.saturating_add(4),
+                })? as usize;
+        let end = cur.checked_add(ext_len).ok_or(WireError::LengthOverflow {
+            len: ext_len,
+            max: MAX_CONSENSUS_EXTENSIONS_BYTES,
+        })?;
+        if end > extensions.len() {
+            return Err(WireError::LengthUnderflow {
+                len: extensions.len(),
+                min: end,
+            });
+        }
+        if end < extensions.len() {
+            return Err(WireError::LengthOverflow {
+                len: extensions.len(),
+                max: end,
+            });
+        }
+        Ok((
+            Some(Self {
+                signer_pubkey,
+                signature_bytes,
+            }),
+            &extensions[cur..end],
+        ))
     }
 }
 
@@ -328,14 +472,161 @@ impl ConsensusTx {
         ))
     }
 
-    /// Canonical transaction identifier of `self` with `paymaster_voucher: None`, used to bind
-    /// [`PaymasterVoucher::tx_id`] to every field of the envelope (`version`, `opcode`,
-    /// `shard_id`, `chain_id_hash`, `expiry_epoch`, `fee_cap`, `payload`, `access_list`,
-    /// `builder_tip`, `extensions`) without a circular hash dependency on the voucher itself.
+    /// Canonical transaction identifier of `self` with `paymaster_voucher: None` and any outer
+    /// sender auth stripped from `extensions`, used to bind [`PaymasterVoucher::tx_id`] to every
+    /// field of the envelope (`version`, `opcode`, `shard_id`, `chain_id_hash`, `expiry_epoch`,
+    /// `fee_cap`, `payload`, `access_list`, `builder_tip`, user `extensions`) without a circular
+    /// hash dependency on either the paymaster voucher or the payer's outer envelope signature.
     pub fn try_paymaster_tx_id(&self, chain: &ChainDomain) -> Result<Hash32, WireError> {
+        let (_, user_ext) = ConsensusTxOuterAuth::decode_framed_extensions(&self.extensions)?;
         let mut unsigned = self.clone();
         unsigned.paymaster_voucher = None;
+        unsigned.extensions = user_ext.to_vec();
         unsigned.try_tx_id(chain)
+    }
+
+    /// Returns `true` when this envelope carries any outer field (`builder_tip`, `access_list`,
+    /// or `paymaster_voucher`) that requires explicit outer sender authorization (`C-21`).
+    #[inline]
+    pub const fn requires_outer_auth(&self) -> bool {
+        self.builder_tip.is_some() || self.access_list.is_some() || self.paymaster_voucher.is_some()
+    }
+
+    /// Extracts the optional [`ConsensusTxOuterAuth`] carried inside `self.extensions`.
+    pub fn outer_auth(&self) -> Result<Option<ConsensusTxOuterAuth>, WireError> {
+        ConsensusTxOuterAuth::decode_framed_extensions(&self.extensions).map(|(auth, _)| auth)
+    }
+
+    /// Returns the raw user extension bytes, excluding any [`ConsensusTxOuterAuth`] wrapper.
+    pub fn user_extensions(&self) -> Result<&[u8], WireError> {
+        ConsensusTxOuterAuth::decode_framed_extensions(&self.extensions).map(|(_, ext)| ext)
+    }
+
+    /// Fallible outer sender-authentication digest under [`CONSENSUS_TX_OUTER_AUTH_DOMAIN`]
+    /// (`"XCR.CONSENSUS_TX.ENVELOPE.V1"`), committing to `(version, opcode, shard_id,
+    /// chain_id_hash, expiry_epoch, fee_cap, inner_rpc_hash, access_list, builder_tip,
+    /// paymaster_voucher, user_extensions)` while excluding the outer signature itself (`C-21`).
+    pub fn try_consensus_tx_outer_digest(&self, chain: &ChainDomain) -> Result<Hash32, WireError> {
+        if let Some(al) = &self.access_list {
+            al.validate()?;
+        }
+        if self.payload.len() > MAX_CONSENSUS_PAYLOAD_BYTES {
+            return Err(WireError::LengthOverflow {
+                len: self.payload.len(),
+                max: MAX_CONSENSUS_PAYLOAD_BYTES,
+            });
+        }
+        if self.extensions.len() > MAX_CONSENSUS_EXTENSIONS_BYTES {
+            return Err(WireError::LengthOverflow {
+                len: self.extensions.len(),
+                max: MAX_CONSENSUS_EXTENSIONS_BYTES,
+            });
+        }
+        let (_, user_ext) = ConsensusTxOuterAuth::decode_framed_extensions(&self.extensions)?;
+        let inner_rpc_hash = sha256(&self.payload);
+
+        let mut al_bytes = Vec::new();
+        match &self.access_list {
+            None => Flag.try_put(&false, &mut al_bytes)?,
+            Some(al) => {
+                Flag.try_put(&true, &mut al_bytes)?;
+                al.encode_into(&mut al_bytes)?;
+            }
+        }
+        let mut tip_bytes = Vec::new();
+        match &self.builder_tip {
+            None => Flag.try_put(&false, &mut tip_bytes)?,
+            Some(tip) => {
+                Flag.try_put(&true, &mut tip_bytes)?;
+                tip.encode_into(&mut tip_bytes)?;
+            }
+        }
+        let mut pm_bytes = Vec::new();
+        match &self.paymaster_voucher {
+            None => Flag.try_put(&false, &mut pm_bytes)?,
+            Some(v) => {
+                Flag.try_put(&true, &mut pm_bytes)?;
+                v.encode_into(&mut pm_bytes)?;
+            }
+        }
+
+        Ok(chain_domain_hash(
+            CONSENSUS_TX_OUTER_AUTH_DOMAIN,
+            chain,
+            &[
+                &self.version.to_le_bytes(),
+                &self.opcode.to_le_bytes(),
+                &self.shard_id.to_le_bytes(),
+                self.chain_id_hash.as_bytes(),
+                &self.expiry_epoch.0.to_le_bytes(),
+                &self.fee_cap.bits().to_le_bytes(),
+                &inner_rpc_hash,
+                &al_bytes,
+                &tip_bytes,
+                &pm_bytes,
+                user_ext,
+            ],
+        ))
+    }
+
+    /// Outer sender-authentication digest under `"XCR.CONSENSUS_TX.ENVELOPE.V1"` (`C-21`).
+    ///
+    /// Panics if `self` fails canonical bounds validation (use
+    /// [`Self::try_consensus_tx_outer_digest`] on untrusted network inputs).
+    pub fn consensus_tx_outer_digest(&self, chain: &ChainDomain) -> Hash32 {
+        self.try_consensus_tx_outer_digest(chain)
+            .expect("ConsensusTx must satisfy canonical bounds to compute outer digest")
+    }
+
+    /// Attaches (or replaces) `auth` inside `self.extensions` while preserving `user_extensions`.
+    pub fn attach_outer_auth(&mut self, auth: &ConsensusTxOuterAuth) -> Result<(), WireError> {
+        let (_, user_ext) = ConsensusTxOuterAuth::decode_framed_extensions(&self.extensions)?;
+        let framed = auth.encode_framed_extensions(user_ext)?;
+        self.extensions = framed;
+        Ok(())
+    }
+
+    /// Signs [`Self::try_consensus_tx_outer_digest`] with `signer` (supporting default hybrid and
+    /// post-lattice agile keypairs including `SLH-DSA-256s`) and attaches the resulting
+    /// [`ConsensusTxOuterAuth`] to `self.extensions`.
+    pub fn sign_outer_auth(
+        &mut self,
+        chain: &ChainDomain,
+        signer: &mut Keypair,
+    ) -> Result<ConsensusTxOuterAuth, WireError> {
+        let digest = self.try_consensus_tx_outer_digest(chain)?;
+        let signature_bytes = crate::keys::sign_self_contained(signer, digest.as_bytes());
+        let auth = ConsensusTxOuterAuth {
+            signer_pubkey: signer.public_key(),
+            signature_bytes,
+        };
+        self.attach_outer_auth(&auth)?;
+        Ok(auth)
+    }
+
+    /// Verifies that `self` carries a valid outer sender signature from an authorized key of
+    /// `expected_payer` (against `keys`) over [`Self::try_consensus_tx_outer_digest`] (`C-21`).
+    ///
+    /// Never panics on malformed or untrusted inputs.
+    pub fn verify_outer_auth_in(
+        &self,
+        keys: &dyn crate::key_rotation::AccountKeys,
+        chain: &ChainDomain,
+        expected_payer: &Address,
+    ) -> bool {
+        let Ok(Some(auth)) = self.outer_auth() else {
+            return false;
+        };
+        let Ok(digest) = self.try_consensus_tx_outer_digest(chain) else {
+            return false;
+        };
+        crate::key_rotation::verify_agile_account_sig_in(
+            keys,
+            expected_payer,
+            &auth.signer_pubkey,
+            &digest,
+            &auth.signature_bytes,
+        )
     }
 }
 
@@ -480,5 +771,125 @@ mod tests {
         assert_eq!(EncryptedEnvelope::decode(&raw), Some(env));
         raw[0] = 0x99;
         assert!(EncryptedEnvelope::decode(&raw).is_none());
+    }
+
+    #[test]
+    fn outer_envelope_auth_binds_builder_tip_access_list_paymaster_and_blocks_relayer_theft() {
+        let mut alice_kp = crate::keys::account_keypair(&[0x41; 32]);
+        let alice = alice_kp.address();
+        let mut attacker_kp = crate::keys::account_keypair(&[0x99; 32]);
+        let builder = Address::from_bytes([0xbb; 32]);
+
+        let mut tx = sample_tx();
+        tx.builder_tip = Some(BuilderTip {
+            recipient: AccountRef::Hash32(*builder.as_bytes()),
+            amount: Amount::from_bits(50_000_000),
+        });
+        assert!(tx.requires_outer_auth());
+
+        // Unsigned wrapper (C-21 relayer builder_tip theft exploit) MUST fail verification.
+        assert!(!tx.verify_outer_auth_in(
+            &crate::key_rotation::NotRotated,
+            &crate::TEST_CHAIN,
+            &alice
+        ));
+        assert_eq!(tx.outer_auth(), Ok(None));
+        assert_eq!(tx.user_extensions(), Ok(&[0xde, 0xad][..]));
+
+        // Paymaster tx_id computed before outer auth remains identical after Alice attaches outer auth!
+        let pm_id_before = tx.try_paymaster_tx_id(&crate::TEST_CHAIN).unwrap();
+        let auth = tx
+            .sign_outer_auth(&crate::TEST_CHAIN, &mut alice_kp)
+            .unwrap();
+        let pm_id_after = tx.try_paymaster_tx_id(&crate::TEST_CHAIN).unwrap();
+        assert_eq!(pm_id_before, pm_id_after);
+        assert_eq!(tx.outer_auth(), Ok(Some(auth)));
+        assert_eq!(tx.user_extensions(), Ok(&[0xde, 0xad][..]));
+
+        // Wire roundtrip preserves outer auth and verifies cleanly.
+        let encoded = tx.encode().unwrap();
+        let decoded = ConsensusTx::decode(&encoded).unwrap();
+        assert_eq!(decoded, tx);
+        assert!(decoded.verify_outer_auth_in(
+            &crate::key_rotation::NotRotated,
+            &crate::TEST_CHAIN,
+            &alice
+        ));
+
+        // Relayer tampering builder_tip, access_list, paymaster_voucher, or payload invalidates auth!
+        let mut stolen_tip = decoded.clone();
+        stolen_tip.builder_tip = Some(BuilderTip {
+            recipient: AccountRef::Hash32(*attacker_kp.address().as_bytes()),
+            amount: Amount::from_credits(100).unwrap(),
+        });
+        assert!(!stolen_tip.verify_outer_auth_in(
+            &crate::key_rotation::NotRotated,
+            &crate::TEST_CHAIN,
+            &alice
+        ));
+
+        let mut tampered_al = decoded.clone();
+        tampered_al.access_list = None;
+        assert!(!tampered_al.verify_outer_auth_in(
+            &crate::key_rotation::NotRotated,
+            &crate::TEST_CHAIN,
+            &alice
+        ));
+
+        let mut tampered_pm = decoded.clone();
+        tampered_pm.paymaster_voucher = None;
+        assert!(!tampered_pm.verify_outer_auth_in(
+            &crate::key_rotation::NotRotated,
+            &crate::TEST_CHAIN,
+            &alice
+        ));
+
+        let mut tampered_payload = decoded.clone();
+        tampered_payload.payload.push(0xff);
+        assert!(!tampered_payload.verify_outer_auth_in(
+            &crate::key_rotation::NotRotated,
+            &crate::TEST_CHAIN,
+            &alice
+        ));
+
+        // Attacker signing outer auth with their own key fails against Alice's address.
+        let mut forged = sample_tx();
+        forged
+            .sign_outer_auth(&crate::TEST_CHAIN, &mut attacker_kp)
+            .unwrap();
+        assert!(!forged.verify_outer_auth_in(
+            &crate::key_rotation::NotRotated,
+            &crate::TEST_CHAIN,
+            &alice
+        ));
+
+        // Malformed XCOA extension framing fails closed without panicking.
+        let mut corrupt = sample_tx();
+        corrupt.extensions = b"XCOA\x01bad".to_vec();
+        assert!(corrupt.outer_auth().is_err());
+        assert!(!corrupt.verify_outer_auth_in(
+            &crate::key_rotation::NotRotated,
+            &crate::TEST_CHAIN,
+            &alice
+        ));
+
+        // Post-lattice SLH-DSA-256s outer signature (~29.9 KB) fits cleanly and verifies via rotated KeyRecord!
+        let mut slh_kp = Keypair::from_seed(xcr_crypto::SignatureScheme::SlhDsa256s, [0x7c; 32]);
+        let rotated_record = crate::key_rotation::KeyRecord {
+            generation: 1,
+            active_pubkey: slh_kp.public_key(),
+            escape_root: None,
+            escape_signed_only: false,
+        };
+        let mut slh_tx = sample_tx();
+        slh_tx
+            .sign_outer_auth(&crate::TEST_CHAIN, &mut slh_kp)
+            .unwrap();
+        let slh_decoded = ConsensusTx::decode(&slh_tx.encode().unwrap()).unwrap();
+        assert!(slh_decoded.verify_outer_auth_in(
+            &(alice, Some(rotated_record)),
+            &crate::TEST_CHAIN,
+            &alice
+        ));
     }
 }

@@ -69,43 +69,32 @@ pub const MAX_SCRIPT_VAULT_PAYOUTS: usize = 16;
 pub const DEFAULT_COVENANT_ORACLE_FEED: &str = "XCR/USD";
 
 /// Resolves the deterministic on-chain median oracle price (in price micros) for
-/// [`CovenantEvalCtx::oracle_price_bits`] from `state.price_feeds` (`[S2-CRIT-3]`).
+/// [`CovenantEvalCtx::oracle_price_bits`] strictly from [`DEFAULT_COVENANT_ORACLE_FEED`]
+/// (`"XCR/USD"`) in `state.price_feeds` (`[S2-CRIT-3]`, `A3-HIGH-01`).
 ///
-/// Prefers [`DEFAULT_COVENANT_ORACLE_FEED`] (`"XCR/USD"`) and falls back to the lexicographically
-/// first active feed that satisfies `ctx.min_oracle_quorum` funded reporters within
-/// [`MAX_ORACLE_AGE_SECS`]. Returns `None` when `ctx.now_unix == 0` or no feed meets quorum.
+/// Fails closed (`None`) whenever `ctx.now_unix == 0` or `"XCR/USD"` lacks at least
+/// `ctx.min_oracle_quorum` active funded reporters within [`MAX_ORACLE_AGE_SECS`] — NEVER
+/// substitutes any unrelated price feed (such as `"!A"` or another pair).
 pub fn covenant_oracle_price_bits(state: &LedgerState, ctx: &Ctx) -> Option<u128> {
     if ctx.now_unix == 0 {
         return None;
     }
-    let eval_feed = |reps: &BTreeMap<Address, (u64, u64)>| -> Option<u128> {
-        let active: Vec<u64> = reps
-            .iter()
-            .filter(|&(rep, &(_, ts))| {
-                state
-                    .accounts
-                    .get(rep)
-                    .is_some_and(|a| a.state.balance.bits() >= ORACLE_REPORTER_BOND_BITS)
-                    && ctx.now_unix.saturating_sub(ts) <= MAX_ORACLE_AGE_SECS
-            })
-            .map(|(_, &(p, _))| p)
-            .collect();
-        if active.len() < ctx.min_oracle_quorum {
-            return None;
-        }
-        compute_trimmed_median_micros(&active).map(u128::from)
-    };
-    if let Some(reps) = state.price_feeds.get(DEFAULT_COVENANT_ORACLE_FEED)
-        && let Some(med) = eval_feed(reps)
-    {
-        return Some(med);
+    let reps = state.price_feeds.get(DEFAULT_COVENANT_ORACLE_FEED)?;
+    let active: Vec<u64> = reps
+        .iter()
+        .filter(|&(rep, &(_, ts))| {
+            state
+                .accounts
+                .get(rep)
+                .is_some_and(|a| a.state.balance.bits() >= ORACLE_REPORTER_BOND_BITS)
+                && ctx.now_unix.saturating_sub(ts) <= MAX_ORACLE_AGE_SECS
+        })
+        .map(|(_, &(p, _))| p)
+        .collect();
+    if active.len() < ctx.min_oracle_quorum {
+        return None;
     }
-    for reps in state.price_feeds.values() {
-        if let Some(med) = eval_feed(reps) {
-            return Some(med);
-        }
-    }
-    None
+    compute_trimmed_median_micros(&active).map(u128::from)
 }
 
 /// `LockScriptVault`: moves `amount` from the depositor's Account into a vault that only a
@@ -275,16 +264,17 @@ pub fn spend_with_oracle_price(
         };
         sum_payout = next;
     }
-    // `SpendScriptVault` carries no separate fee field; the caller leaves `fee >= ctx.min_fee`
+    // `SpendScriptVault` carries no separate fee field; the caller leaves `fee >= required_fee`
+    // (weight-scaled to `script_bytes.len() + witness_bytes.len() + payouts.len() * 48`, Audit 2A #18)
     // unspent in the vault (`existing.amount - sum_payout`) to pay execution fees.
     let Some(fee) = existing.amount.checked_sub(sum_payout) else {
         return reject(state, *vault_id, "payout sum exceeds vault balance");
     };
-    if fee < ctx.min_fee {
+    if require_weight_fee(req, fee, ctx).is_err() {
         return reject(
             state,
             *vault_id,
-            "CredScript spend must leave at least min_fee in the vault",
+            "CredScript spend must leave at least weight-scaled min_fee in the vault",
         );
     }
     let current_epoch = state
@@ -431,6 +421,214 @@ mod state_07_tests {
         };
         assert!(matches!(
             spend(&chain, &valid_req, &state, &ctx),
+            Outcome::Write(_)
+        ));
+    }
+
+    #[test]
+    fn spend_script_vault_enforces_weight_scaled_fee_for_large_witness_audit_2a_18() {
+        let chain = NetworkProfile::LocalDevnet.chain_domain();
+        let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+        let rules = schedule.rules_at(EpochId(0));
+        let ctx = Ctx::new(rules, 1_900_000_000);
+        let mut alice = account_keypair(&[0x51; 32]);
+        let bob = account_keypair(&[0x52; 32]);
+        let mut state = LedgerState::new();
+        let amt = Amount::from_credits(10).unwrap();
+        let init_bal = Amount::from_credits(20).unwrap();
+        for kp in [&alice, &bob] {
+            state.apply_in_memory(
+                WalRecord::UpsertAccount {
+                    address: kp.address(),
+                    public_key: kp.public_key(),
+                    state: AccountState::new(init_bal, init_bal),
+                },
+                true,
+            );
+        }
+
+        // A hybrid self-contained `CheckSig` witness is ~5,359 bytes (~11 weight units >> 1).
+        let script = CredScript::new(vec![CredOp::CheckSig(alice.public_key())]).unwrap();
+        let script_hash = script.script_hash();
+        let (depositor, depositor_pubkey, vault_id, signature_bytes) = sign_script_vault_lock(
+            &chain,
+            &[0x51; 32],
+            &script_hash,
+            amt,
+            crate::test_fee(&ctx),
+            [0x66; 16],
+        );
+        let lock_req = NodeRpcRequest::LockScriptVault {
+            vault_id,
+            depositor,
+            depositor_pubkey,
+            script_hash,
+            amount: amt,
+            fee: crate::test_fee(&ctx),
+            salt: [0x66; 16],
+            signature_bytes,
+        };
+        let Outcome::Write(c1) = lock(&chain, &lock_req, &state, &ctx) else {
+            panic!("lock must succeed");
+        };
+        for r in c1.records {
+            state.apply_in_memory(r, true);
+        }
+
+        // Paying only flat `ctx.min_fee` with a large (~5.4 KiB) hybrid witness MUST be rejected!
+        let flat_payouts = vec![(bob.address(), amt.checked_sub(ctx.min_fee).unwrap())];
+        let flat_digest = script_vault_spend_digest(&chain, &vault_id, &flat_payouts);
+        let flat_sig = xcr_contracts::keys::sign_self_contained(&mut alice, flat_digest.as_bytes());
+        let flat_req = NodeRpcRequest::SpendScriptVault {
+            vault_id,
+            script_bytes: script.to_bytes(),
+            witness_bytes: encode_witness_stack(&[
+                xcr_contracts::credscript::CredWitnessItem::SignatureBytes(flat_sig),
+            ]),
+            payouts: flat_payouts,
+        };
+        let req_weight_fee = crate::weight_min_fee(&flat_req, &ctx);
+        assert!(
+            req_weight_fee > ctx.min_fee,
+            "hybrid witness spend must require strictly more than flat min_fee"
+        );
+        match spend(&chain, &flat_req, &state, &ctx) {
+            Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                accepted: false,
+                message,
+                ..
+            }) => {
+                assert!(
+                    message.contains("weight-scaled"),
+                    "expected weight-scaled fee rejection, got: {message}"
+                );
+            }
+            other => panic!("large witness paying flat min_fee must be rejected, got: {other:?}"),
+        }
+
+        // Leaving `weight_min_fee` in the vault SUCCEEDS!
+        let weighted_payouts = vec![(bob.address(), amt.checked_sub(req_weight_fee).unwrap())];
+        let weighted_digest = script_vault_spend_digest(&chain, &vault_id, &weighted_payouts);
+        let weighted_sig =
+            xcr_contracts::keys::sign_self_contained(&mut alice, weighted_digest.as_bytes());
+        let weighted_req = NodeRpcRequest::SpendScriptVault {
+            vault_id,
+            script_bytes: script.to_bytes(),
+            witness_bytes: encode_witness_stack(&[
+                xcr_contracts::credscript::CredWitnessItem::SignatureBytes(weighted_sig),
+            ]),
+            payouts: weighted_payouts,
+        };
+        assert!(matches!(
+            spend(&chain, &weighted_req, &state, &ctx),
+            Outcome::Write(_)
+        ));
+    }
+
+    #[test]
+    fn a3_high_01_oracle_covenant_fails_closed_without_xcr_usd_quorum_and_blocks_cross_feed_sub() {
+        let now_unix = 1_900_000_000u64;
+        let chain = NetworkProfile::LocalDevnet.chain_domain();
+        let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+        let rules = schedule.rules_at(EpochId(0));
+        let ctx = Ctx::new(rules, now_unix);
+        let alice = account_keypair(&[0x61; 32]);
+        let bob = account_keypair(&[0x62; 32]);
+        let mut state = LedgerState::new();
+        let bond_bal = Amount::from_bits(ORACLE_REPORTER_BOND_BITS.saturating_mul(2));
+        for kp in [&alice, &bob] {
+            state.apply_in_memory(
+                WalRecord::UpsertAccount {
+                    address: kp.address(),
+                    public_key: kp.public_key(),
+                    state: AccountState::new(bond_bal, bond_bal),
+                },
+                true,
+            );
+        }
+        // Populate an attacker feed `"!A"` (lexicographically before `"XCR/USD"`) with full 7-reporter quorum!
+        let mut rogue_feed = BTreeMap::new();
+        for i in 0..7u8 {
+            let rep = account_keypair(&[0xA0 + i; 32]);
+            state.apply_in_memory(
+                WalRecord::UpsertAccount {
+                    address: rep.address(),
+                    public_key: rep.public_key(),
+                    state: AccountState::new(bond_bal, bond_bal),
+                },
+                true,
+            );
+            rogue_feed.insert(rep.address(), (50_000_000u64, now_unix));
+        }
+        state
+            .price_feeds
+            .insert("!A".to_owned(), rogue_feed.clone());
+        // Populate `"XCR/USD"` with ONLY 6 reporters (1 short of 7-reporter quorum).
+        let under_quorum: BTreeMap<Address, (u64, u64)> =
+            rogue_feed.iter().take(6).map(|(&k, &v)| (k, v)).collect();
+        state
+            .price_feeds
+            .insert(DEFAULT_COVENANT_ORACLE_FEED.to_owned(), under_quorum);
+
+        // Must fail closed (`None`) — NEVER substitute `"!A"`!
+        assert_eq!(covenant_oracle_price_bits(&state, &ctx), None);
+
+        // Lock a `CheckOraclePrice` vault and verify spend fails closed without `"XCR/USD"` quorum!
+        let amt = Amount::from_credits(10).unwrap();
+        let script = CredScript::new(vec![CredOp::CheckOraclePrice {
+            min_price_bits: 1_000_000,
+            max_price_bits: u128::MAX,
+        }])
+        .unwrap();
+        let script_hash = script.script_hash();
+        let (depositor, depositor_pubkey, vault_id, signature_bytes) = sign_script_vault_lock(
+            &chain,
+            &[0x61; 32],
+            &script_hash,
+            amt,
+            crate::test_fee(&ctx),
+            [0x77; 16],
+        );
+        let lock_req = NodeRpcRequest::LockScriptVault {
+            vault_id,
+            depositor,
+            depositor_pubkey,
+            script_hash,
+            amount: amt,
+            fee: crate::test_fee(&ctx),
+            salt: [0x77; 16],
+            signature_bytes,
+        };
+        let Outcome::Write(c_lock) = lock(&chain, &lock_req, &state, &ctx) else {
+            panic!("lock must succeed");
+        };
+        for r in c_lock.records {
+            state.apply_in_memory(r, true);
+        }
+        let spend_req = NodeRpcRequest::SpendScriptVault {
+            vault_id,
+            script_bytes: script.to_bytes(),
+            witness_bytes: encode_witness_stack(&[]),
+            payouts: vec![(
+                bob.address(),
+                amt.checked_sub(crate::test_fee(&ctx)).unwrap(),
+            )],
+        };
+        assert!(matches!(
+            spend(&chain, &spend_req, &state, &ctx),
+            Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                accepted: false,
+                ..
+            })
+        ));
+
+        // Once `"XCR/USD"` reaches full 7-reporter quorum, spend succeeds!
+        state
+            .price_feeds
+            .insert(DEFAULT_COVENANT_ORACLE_FEED.to_owned(), rogue_feed);
+        assert_eq!(covenant_oracle_price_bits(&state, &ctx), Some(50_000_000));
+        assert!(matches!(
+            spend(&chain, &spend_req, &state, &ctx),
             Outcome::Write(_)
         ));
     }

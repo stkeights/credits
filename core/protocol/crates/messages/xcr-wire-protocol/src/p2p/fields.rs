@@ -37,25 +37,29 @@
 //! consensus messages, whose bytes `xcr_consensus` defines.
 
 use alloc::boxed::Box;
-#[cfg(feature = "std")]
-use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-#[cfg(feature = "std")]
-use std::sync::{Mutex, OnceLock};
 
-use xcr_consensus::vote_batch::MAX_PROOF_DEPTH;
-use xcr_consensus::{BatchVote, MAX_SEAL_SIGNATURE_BYTES, SealPrecommit};
+use xcr_codec::wire::WireError;
+use xcr_consensus::vote_batch::{MAX_CERTIFICATE_VOTES, MAX_PROOF_DEPTH};
+use xcr_consensus::{
+    BatchVote, COMMITTEE_DECODE_BOUND, MAX_SEAL_SIGNATURE_BYTES, MAX_VOTE_SIGNATURE_BYTES,
+    SealPrecommit,
+};
 use xcr_contracts::consensus_tx::{
     EncryptedEnvelope, MAX_ENCRYPTED_CIPHERTEXT_BYTES, MODE_COMMIT_REVEAL,
     MODE_THRESHOLD_LWE_RESERVED,
 };
+pub(super) use xcr_contracts::wire::AgileKem;
 use xcr_contracts::wire::{
     Addr, Amt, Bundle, Bytes, Codec, Epoch, Hash, List8, NonEmptyBytes, Opt, Pubkey, Raw,
     SampleMode, Sampler, Sig, Str, U8, U16, U32, U64, U128, Unique32, UniqueSorted32, VarU128,
     ZeroIsUnset,
+};
+use xcr_ponc::{
+    MAX_ZK_FOLD_PROOF_BYTES, MAX_ZK_STEP_COMMITMENTS, MAX_ZK_VERIFIED_TX_COUNT, ZkFoldBatchProof,
 };
 
 use super::*;
@@ -111,6 +115,9 @@ impl Codec<PeerDescriptor> for Peer {
     fn put(&self, value: &PeerDescriptor, out: &mut Vec<u8>) {
         value.encode_into(out);
     }
+    fn try_put(&self, value: &PeerDescriptor, out: &mut Vec<u8>) -> Result<(), WireError> {
+        value.try_encode_into(out)
+    }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<PeerDescriptor> {
         PeerDescriptor::decode_from(bytes, pos)
     }
@@ -148,6 +155,24 @@ impl<T, C: Codec<T>> Codec<Vec<T>> for PacketBounded<C> {
             self.0.put(item, out);
         }
     }
+    fn try_put(&self, value: &Vec<T>, out: &mut Vec<u8>) -> Result<(), WireError> {
+        let max = self.1.min(u32::MAX as usize);
+        if value.len() > max {
+            return Err(WireError::LengthOverflow {
+                len: value.len(),
+                max,
+            });
+        }
+        let start = out.len();
+        U32.put(&(value.len() as u32), out);
+        for item in value {
+            if let Err(err) = self.0.try_put(item, out) {
+                out.truncate(start);
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<Vec<T>> {
         let count = U32.take(bytes, pos)? as usize;
         let min_item = self.0.min_encoded_bytes().max(1);
@@ -175,6 +200,9 @@ impl Codec<Vec<u8>> for PacketBoundedBytes {
     fn put(&self, value: &Vec<u8>, out: &mut Vec<u8>) {
         push_bytes(out, value);
     }
+    fn try_put(&self, value: &Vec<u8>, out: &mut Vec<u8>) -> Result<(), WireError> {
+        try_push_bytes(out, value, self.0)
+    }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
         Bytes(self.0).take(bytes, pos)
     }
@@ -191,6 +219,12 @@ pub(super) struct NonEmptyStr(pub usize);
 impl Codec<String> for NonEmptyStr {
     fn put(&self, value: &String, out: &mut Vec<u8>) {
         Str(self.0).put(value, out);
+    }
+    fn try_put(&self, value: &String, out: &mut Vec<u8>) -> Result<(), WireError> {
+        if value.is_empty() {
+            return Err(WireError::LengthUnderflow { len: 0, min: 1 });
+        }
+        Str(self.0).try_put(value, out)
     }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<String> {
         Str(self.0).take(bytes, pos).filter(|text| !text.is_empty())
@@ -210,6 +244,14 @@ pub(super) struct GossipPayload;
 impl Codec<Vec<u8>> for GossipPayload {
     fn put(&self, value: &Vec<u8>, out: &mut Vec<u8>) {
         push_bytes(out, value);
+    }
+    fn try_put(&self, value: &Vec<u8>, out: &mut Vec<u8>) -> Result<(), WireError> {
+        match value.first().copied() {
+            None => return Err(WireError::LengthUnderflow { len: 0, min: 1 }),
+            Some(tag @ (24 | 25)) => return Err(WireError::InvalidDiscriminant(tag)),
+            Some(_) => {}
+        }
+        try_push_bytes(out, value, crate::MAX_FRAGMENTED_PACKET_BYTES)
     }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
         Bytes(crate::MAX_FRAGMENTED_PACKET_BYTES)
@@ -235,6 +277,9 @@ pub(super) struct Share;
 impl Codec<ComputeShare> for Share {
     fn put(&self, value: &ComputeShare, out: &mut Vec<u8>) {
         encode_share(value, out);
+    }
+    fn try_put(&self, value: &ComputeShare, out: &mut Vec<u8>) -> Result<(), WireError> {
+        try_encode_share(value, out)
     }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<ComputeShare> {
         decode_share(bytes, pos)
@@ -309,6 +354,36 @@ impl Codec<Vec<(ComputeShare, PublicKey, PublicKey)>> for SealShares {
             SHARE_AND_KEYS.put(share, out);
         }
     }
+    fn try_put(
+        &self,
+        value: &Vec<(ComputeShare, PublicKey, PublicKey)>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), WireError> {
+        if value.len() > MAX_EPOCH_SEAL_SHARES {
+            return Err(WireError::LengthOverflow {
+                len: value.len(),
+                max: MAX_EPOCH_SEAL_SHARES,
+            });
+        }
+        let start = out.len();
+        U32.put(&(value.len() as u32), out);
+        let body_start = out.len();
+        for share in value {
+            if let Err(err) = SHARE_AND_KEYS.try_put(share, out) {
+                out.truncate(start);
+                return Err(err);
+            }
+            let used = out.len() - body_start;
+            if used > MAX_SEAL_SHARES_WIRE_BYTES {
+                out.truncate(start);
+                return Err(WireError::LengthOverflow {
+                    len: used,
+                    max: MAX_SEAL_SHARES_WIRE_BYTES,
+                });
+            }
+        }
+        Ok(())
+    }
     fn take(
         &self,
         bytes: &[u8],
@@ -352,6 +427,9 @@ impl Codec<Transaction> for FastTx {
     fn put(&self, value: &Transaction, out: &mut Vec<u8>) {
         encode_fast_tx(value, out);
     }
+    fn try_put(&self, value: &Transaction, out: &mut Vec<u8>) -> Result<(), WireError> {
+        try_encode_fast_tx(value, out)
+    }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<Transaction> {
         decode_fast_tx(bytes, pos)
     }
@@ -391,6 +469,9 @@ impl Codec<Vec<[u8; 80]>> for BtcHeaders {
     fn put(&self, value: &Vec<[u8; 80]>, out: &mut Vec<u8>) {
         encode_btc_header_chain(value, out);
     }
+    fn try_put(&self, value: &Vec<[u8; 80]>, out: &mut Vec<u8>) -> Result<(), WireError> {
+        try_encode_btc_header_chain(value, out)
+    }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<Vec<[u8; 80]>> {
         decode_btc_header_chain(bytes, pos)
     }
@@ -414,6 +495,9 @@ pub(super) struct Header;
 impl Codec<SealHeader> for Header {
     fn put(&self, value: &SealHeader, out: &mut Vec<u8>) {
         value.encode_into(out);
+    }
+    fn try_put(&self, value: &SealHeader, out: &mut Vec<u8>) -> Result<(), WireError> {
+        value.try_encode_into(out)
     }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<SealHeader> {
         SealHeader::decode_from(bytes, pos)
@@ -459,6 +543,9 @@ pub(super) struct Reserves;
 impl Codec<SealReserves> for Reserves {
     fn put(&self, value: &SealReserves, out: &mut Vec<u8>) {
         value.encode_into(out);
+    }
+    fn try_put(&self, value: &SealReserves, out: &mut Vec<u8>) -> Result<(), WireError> {
+        value.try_encode_into(out)
     }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<SealReserves> {
         SealReserves::decode_from(bytes, pos)
@@ -573,6 +660,9 @@ impl Codec<SyncItem> for FramedItem {
     fn put(&self, value: &SyncItem, out: &mut Vec<u8>) {
         value.encode_framed(out);
     }
+    fn try_put(&self, value: &SyncItem, out: &mut Vec<u8>) -> Result<(), WireError> {
+        value.try_encode_framed(out)
+    }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<SyncItem> {
         SyncItem::decode_framed(bytes, pos)
     }
@@ -582,31 +672,15 @@ impl Codec<SyncItem> for FramedItem {
     /// An item of any kind. A page of the largest items would be far bigger than a packet, so
     /// items are never sampled at their largest here.
     fn sample(&self, s: &mut Sampler) -> SyncItem {
-        let build = |mode| {
-            let mut items = sync_item_table::samples(mode);
-            items.push(SyncItem::Unrecognized {
-                critical: mode == SampleMode::Typical,
-                body: vec![200, 1, 2, 3],
-            });
-            items
-        };
-        #[cfg(feature = "std")]
-        let items: &[SyncItem] = {
-            static ITEMS: OnceLock<[Vec<SyncItem>; 2]> = OnceLock::new();
-            let [smallest, typical] =
-                ITEMS.get_or_init(|| [SampleMode::Smallest, SampleMode::Typical].map(build));
-            match s.mode {
-                SampleMode::Smallest => smallest,
-                _ => typical,
-            }
-        };
-        #[cfg(not(feature = "std"))]
-        let owned_items = build(match s.mode {
+        let mode = match s.mode {
             SampleMode::Smallest => SampleMode::Smallest,
             _ => SampleMode::Typical,
+        };
+        let mut items = sync_item_table::samples(mode);
+        items.push(SyncItem::Unrecognized {
+            critical: mode == SampleMode::Typical,
+            body: vec![200, 1, 2, 3],
         });
-        #[cfg(not(feature = "std"))]
-        let items: &[SyncItem] = &owned_items;
         items[s.next() as usize % items.len()].clone()
     }
 }
@@ -677,6 +751,40 @@ impl Codec<Vec<SyncItem>> for SyncPageItems {
             FramedItem.put(item, out);
         }
     }
+    fn try_put(&self, value: &Vec<SyncItem>, out: &mut Vec<u8>) -> Result<(), WireError> {
+        if value.len() > MAX_SYNC_PAGE_ITEMS {
+            return Err(WireError::LengthOverflow {
+                len: value.len(),
+                max: MAX_SYNC_PAGE_ITEMS,
+            });
+        }
+        let start = out.len();
+        U32.put(&(value.len() as u32), out);
+        let body_start = out.len();
+        for item in value {
+            if let Err(err) = FramedItem.try_put(item, out) {
+                out.truncate(start);
+                return Err(err);
+            }
+            let used = out.len() - body_start;
+            if used > crate::MAX_FRAGMENTED_PACKET_BYTES {
+                out.truncate(start);
+                return Err(WireError::LengthOverflow {
+                    len: used,
+                    max: crate::MAX_FRAGMENTED_PACKET_BYTES,
+                });
+            }
+            let budget_exceeded = SYNC_PAGE_HEADER_BYTES.saturating_add(used) > MAX_SYNC_PAGE_BYTES;
+            if budget_exceeded && value.len() != 1 {
+                out.truncate(start);
+                return Err(WireError::LengthOverflow {
+                    len: SYNC_PAGE_HEADER_BYTES.saturating_add(used),
+                    max: MAX_SYNC_PAGE_BYTES,
+                });
+            }
+        }
+        Ok(())
+    }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<Vec<SyncItem>> {
         take_bounded_framed_items(
             bytes,
@@ -701,7 +809,9 @@ impl Codec<Vec<SyncItem>> for SyncPageItems {
 }
 
 /// Items inside a [`P2pMessage::SyncRangeResponse`], enforcing [`MAX_SYNC_RANGE_ITEMS`] and
-/// [`MAX_SYNC_RANGE_BYTES`].
+/// [`MAX_SYNC_RANGE_BYTES`] while permitting a single oversized item (such as a 64-validator
+/// `SLH-DSA-256s` `SealLink` certificate `~1.23–1.93 MiB`) up to [`crate::MAX_FRAGMENTED_PACKET_BYTES`]
+/// (`4 MiB`) on a response of its own (`A2-HIGH-04`).
 pub(super) struct SyncRangeItems;
 impl Codec<Vec<SyncItem>> for SyncRangeItems {
     fn put(&self, value: &Vec<SyncItem>, out: &mut Vec<u8>) {
@@ -710,6 +820,39 @@ impl Codec<Vec<SyncItem>> for SyncRangeItems {
             FramedItem.put(item, out);
         }
     }
+    fn try_put(&self, value: &Vec<SyncItem>, out: &mut Vec<u8>) -> Result<(), WireError> {
+        if value.len() > MAX_SYNC_RANGE_ITEMS {
+            return Err(WireError::LengthOverflow {
+                len: value.len(),
+                max: MAX_SYNC_RANGE_ITEMS,
+            });
+        }
+        let start = out.len();
+        U32.put(&(value.len() as u32), out);
+        let body_start = out.len();
+        for item in value {
+            if let Err(err) = FramedItem.try_put(item, out) {
+                out.truncate(start);
+                return Err(err);
+            }
+            let used = out.len() - body_start;
+            if used > crate::MAX_FRAGMENTED_PACKET_BYTES {
+                out.truncate(start);
+                return Err(WireError::LengthOverflow {
+                    len: used,
+                    max: crate::MAX_FRAGMENTED_PACKET_BYTES,
+                });
+            }
+            if used > MAX_SYNC_RANGE_BYTES && value.len() != 1 {
+                out.truncate(start);
+                return Err(WireError::LengthOverflow {
+                    len: used,
+                    max: MAX_SYNC_RANGE_BYTES,
+                });
+            }
+        }
+        Ok(())
+    }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<Vec<SyncItem>> {
         take_bounded_framed_items(
             bytes,
@@ -717,7 +860,7 @@ impl Codec<Vec<SyncItem>> for SyncRangeItems {
             MAX_SYNC_RANGE_ITEMS,
             MAX_SYNC_RANGE_BYTES,
             0,
-            false,
+            true,
         )
     }
     fn len(&self, value: &Vec<SyncItem>) -> usize {
@@ -734,6 +877,15 @@ pub(super) struct SealLinkItem;
 impl Codec<SyncItem> for SealLinkItem {
     fn put(&self, value: &SyncItem, out: &mut Vec<u8>) {
         FramedItem.put(value, out);
+    }
+    fn try_put(&self, value: &SyncItem, out: &mut Vec<u8>) -> Result<(), WireError> {
+        if !matches!(
+            value,
+            SyncItem::SealLink { .. } | SyncItem::HandoverSealLink { .. }
+        ) {
+            return Err(WireError::InvalidDiscriminant(0));
+        }
+        FramedItem.try_put(value, out)
     }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<SyncItem> {
         FramedItem.take(bytes, pos).filter(|item| {
@@ -774,6 +926,24 @@ impl Codec<u32> for RangeU32 {
     fn put(&self, value: &u32, out: &mut Vec<u8>) {
         U32.put(value, out);
     }
+    fn try_put(&self, value: &u32, out: &mut Vec<u8>) -> Result<(), WireError> {
+        let lo = *self.0.start();
+        let hi = *self.0.end();
+        if *value < lo {
+            return Err(WireError::LengthUnderflow {
+                len: *value as usize,
+                min: lo as usize,
+            });
+        }
+        if *value > hi {
+            return Err(WireError::LengthOverflow {
+                len: *value as usize,
+                max: hi as usize,
+            });
+        }
+        U32.put(value, out);
+        Ok(())
+    }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<u32> {
         U32.take(bytes, pos).filter(|v| self.0.contains(v))
     }
@@ -801,10 +971,24 @@ impl Codec<u32> for RangeU32 {
 pub(super) struct EncryptedEnvelopeCodec;
 impl Codec<EncryptedEnvelope> for EncryptedEnvelopeCodec {
     fn put(&self, value: &EncryptedEnvelope, out: &mut Vec<u8>) {
-        let encoded = value
-            .encode()
-            .expect("EncryptedEnvelope exceeds canonical bounds");
-        out.extend_from_slice(&encoded);
+        U8.put(&value.mode, out);
+        Hash.put(&value.commit_hash, out);
+        push_bytes(out, &value.ciphertext);
+        VarU128.put(&value.bond_fee.bits(), out);
+    }
+    fn try_put(&self, value: &EncryptedEnvelope, out: &mut Vec<u8>) -> Result<(), WireError> {
+        if !EncryptedEnvelope::is_valid_mode(value.mode) {
+            return Err(WireError::InvalidDiscriminant(value.mode));
+        }
+        let start = out.len();
+        U8.put(&value.mode, out);
+        Hash.put(&value.commit_hash, out);
+        if let Err(err) = Bytes(MAX_ENCRYPTED_CIPHERTEXT_BYTES).try_put(&value.ciphertext, out) {
+            out.truncate(start);
+            return Err(err);
+        }
+        VarU128.put(&value.bond_fee.bits(), out);
+        Ok(())
     }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<EncryptedEnvelope> {
         let mut cur = *pos;
@@ -866,15 +1050,42 @@ fn sample_inclusion_proof(s: &mut Sampler) -> InclusionProof {
     }
 }
 
+fn check_seal_sig_wire(sig: &[u8]) -> Result<(), WireError> {
+    if sig.is_empty() {
+        return Err(WireError::LengthUnderflow { len: 0, min: 1 });
+    }
+    let max = MAX_SEAL_SIGNATURE_BYTES.min(usize::from(u16::MAX));
+    if sig.len() > max {
+        return Err(WireError::LengthOverflow {
+            len: sig.len(),
+            max,
+        });
+    }
+    Ok(())
+}
+
+fn check_wide_commitment_wire(wide: Option<StateCommitment>) -> Result<(), WireError> {
+    if matches!(wide, Some(StateCommitment::V1_256(_))) {
+        return Err(WireError::InvalidDiscriminant(StateCommitment::TAG_V1_256));
+    }
+    Ok(())
+}
+
 /// A codec for a type whose bytes `xcr_consensus` defines with `encode_into`, `decode_from`
-/// and `encoded_len`.
+/// and `encoded_len`, plus non-panicking `try_put()` validation (`A3-MED-01`).
 macro_rules! consensus_codec {
-    ($(#[$doc:meta])* $name:ident, $ty:ty, |$s:ident| $sample:expr) => {
+    ($(#[$doc:meta])* $name:ident, $ty:ty, validate |$v:ident| $validate:expr, |$s:ident| $sample:expr) => {
         $(#[$doc])*
         pub(super) struct $name;
         impl Codec<$ty> for $name {
             fn put(&self, value: &$ty, out: &mut Vec<u8>) {
                 value.encode_into(out);
+            }
+            fn try_put(&self, $v: &$ty, out: &mut Vec<u8>) -> Result<(), WireError> {
+                let res: Result<(), WireError> = $validate;
+                res?;
+                $v.encode_into(out);
+                Ok(())
             }
             fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<$ty> {
                 <$ty>::decode_from(bytes, pos)
@@ -893,12 +1104,46 @@ consensus_codec!(
     /// The proof that a payment is in the batch a validator signed.
     Proof,
     InclusionProof,
+    validate | v | {
+        if v.siblings.len() > MAX_PROOF_DEPTH {
+            return Err(WireError::LengthOverflow {
+                len: v.siblings.len(),
+                max: MAX_PROOF_DEPTH,
+            });
+        }
+        Ok(())
+    },
     |s| sample_inclusion_proof(s)
 );
 consensus_codec!(
     /// The votes that make an instant payment final.
     QuorumCert,
     QuorumCertificate,
+    validate | v | {
+        let max_votes = MAX_CERTIFICATE_VOTES.min(usize::from(u16::MAX));
+        if v.votes.len() > max_votes {
+            return Err(WireError::LengthOverflow {
+                len: v.votes.len(),
+                max: max_votes,
+            });
+        }
+        let max_sig = MAX_VOTE_SIGNATURE_BYTES.min(usize::from(u16::MAX));
+        for vote in &v.votes {
+            if vote.proof.siblings.len() > MAX_PROOF_DEPTH {
+                return Err(WireError::LengthOverflow {
+                    len: vote.proof.siblings.len(),
+                    max: MAX_PROOF_DEPTH,
+                });
+            }
+            if vote.signature.len() > max_sig {
+                return Err(WireError::LengthOverflow {
+                    len: vote.signature.len(),
+                    max: max_sig,
+                });
+            }
+        }
+        Ok(())
+    },
     |s| QuorumCertificate {
         epoch: EpochId(s.next()),
         votes: (0..s.count(0, 4))
@@ -914,6 +1159,7 @@ consensus_codec!(
     /// A committee member's nomination of a seal.
     Proposal,
     SealProposal,
+    validate | v | check_seal_sig_wire(&v.signature),
     |s| SealProposal {
         epoch: EpochId(s.next()),
         round: s.next() as u32,
@@ -927,6 +1173,7 @@ consensus_codec!(
     /// A committee member's prevote or precommit.
     Vote,
     SealVote,
+    validate | v | check_seal_sig_wire(&v.signature),
     |s| SealVote {
         epoch: EpochId(s.next()),
         round: s.next() as u32,
@@ -944,9 +1191,26 @@ consensus_codec!(
     }
 );
 consensus_codec!(
-    /// The committee's decision on a seal: one to 21 precommits.
+    /// The committee's decision on a seal: one to `COMMITTEE_DECODE_BOUND` precommits.
     SealCert,
     SealCertificate,
+    validate | v | {
+        if v.precommits.is_empty() {
+            return Err(WireError::LengthUnderflow { len: 0, min: 1 });
+        }
+        let max_members = COMMITTEE_DECODE_BOUND.min(usize::from(u16::MAX));
+        if v.precommits.len() > max_members {
+            return Err(WireError::LengthOverflow {
+                len: v.precommits.len(),
+                max: max_members,
+            });
+        }
+        for p in &v.precommits {
+            check_seal_sig_wire(&p.signature)?;
+            check_wide_commitment_wire(p.wide_state_commitment)?;
+        }
+        Ok(())
+    },
     |s| SealCertificate {
         epoch: EpochId(s.next()),
         round: s.next() as u32,
@@ -966,6 +1230,12 @@ consensus_codec!(
     /// A checkpoint committee member's handover to the next checkpoint seal.
     HandoverVoteCodec,
     HandoverVote,
+    validate | v | {
+        if v.to_epoch <= v.from_epoch {
+            return Err(WireError::NotStrictlySorted);
+        }
+        check_seal_sig_wire(&v.signature)
+    },
     |s| HandoverVote {
         from_epoch: EpochId(s.next() >> 1),
         from_seal_id: Hash.sample(s),
@@ -976,9 +1246,28 @@ consensus_codec!(
     }
 );
 consensus_codec!(
-    /// A checkpoint committee's handover to the next checkpoint seal: one to 21 signatures.
+    /// A checkpoint committee's handover to the next checkpoint seal: one to `COMMITTEE_DECODE_BOUND` signatures.
     HandoverCert,
     HandoverCertificate,
+    validate | v | {
+        if v.to_epoch <= v.from_epoch {
+            return Err(WireError::NotStrictlySorted);
+        }
+        if v.signatures.is_empty() {
+            return Err(WireError::LengthUnderflow { len: 0, min: 1 });
+        }
+        let max_members = COMMITTEE_DECODE_BOUND.min(usize::from(u16::MAX));
+        if v.signatures.len() > max_members {
+            return Err(WireError::LengthOverflow {
+                len: v.signatures.len(),
+                max: max_members,
+            });
+        }
+        for sig in &v.signatures {
+            check_seal_sig_wire(&sig.signature)?;
+        }
+        Ok(())
+    },
     |s| HandoverCertificate {
         from_epoch: EpochId(s.next() >> 1),
         from_seal_id: Hash.sample(s),
@@ -999,6 +1288,15 @@ pub(super) struct VoteV2;
 impl Codec<SealVote> for VoteV2 {
     fn put(&self, value: &SealVote, out: &mut Vec<u8>) {
         value.encode_extended_into(out);
+    }
+    fn try_put(&self, value: &SealVote, out: &mut Vec<u8>) -> Result<(), WireError> {
+        check_seal_sig_wire(&value.signature)?;
+        check_wide_commitment_wire(value.wide_state_commitment)?;
+        if value.reported_unix.is_none() && value.wide_state_commitment.is_none() {
+            return Err(WireError::InvalidDiscriminant(0));
+        }
+        value.encode_extended_into(out);
+        Ok(())
     }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<SealVote> {
         SealVote::decode_extended_from(bytes, pos)
@@ -1030,21 +1328,17 @@ impl Codec<SealVote> for VoteV2 {
     }
 }
 
-/// Canonical network-profile tag + 32-byte genesis hash for a [`ChainDomain`], plus tag `0`
-/// for arbitrary custom/test chain IDs (`u8` length `1..=64` + UTF-8 bytes + `genesis_hash`).
+/// Canonical network-profile tag (`1..=3`) + 32-byte genesis hash for a [`ChainDomain`].
 ///
-/// Canonical chain IDs (`Mainnet`, `TestnetBeta`, `LocalDevnet`) must use tags `1..=3` and are
-/// rejected under tag `0`. Custom chain IDs decoded under tag `0` are stored in a bounded intern
-/// table (`MAX_INTERNED_CHAIN_IDS = 128`) so hostile peers cannot cause unbounded memory leaks.
+/// Only the three canonical [`NetworkProfile`] chain IDs (`Mainnet`, `TestnetBeta`, `LocalDevnet`)
+/// are valid on the wire. Unknown or custom tag-`0` chain IDs are rejected deterministically with
+/// zero global state, zero locks, and zero memory leaks, matching `std` and `no_std` identically.
 pub(super) struct ChainDomainCodec;
 impl ChainDomainCodec {
     const CUSTOM_TAG: u8 = 0;
     const MAINNET_TAG: u8 = 1;
     const TESTNET_BETA_TAG: u8 = 2;
     const LOCAL_DEVNET_TAG: u8 = 3;
-    const MAX_CUSTOM_CHAIN_ID_BYTES: usize = 64;
-    #[cfg(feature = "std")]
-    const MAX_INTERNED_CHAIN_IDS: usize = 128;
 
     fn tag_for(chain_id: &str) -> u8 {
         if chain_id == NetworkProfile::Mainnet.chain_id() {
@@ -1066,76 +1360,36 @@ impl ChainDomainCodec {
             _ => None,
         }
     }
-
-    #[cfg(feature = "std")]
-    fn intern_custom(id: &str) -> Option<&'static str> {
-        if id.is_empty() || id.len() > Self::MAX_CUSTOM_CHAIN_ID_BYTES {
-            return None;
-        }
-        // Canonical chain IDs must use their dedicated tags 1..=3.
-        if Self::tag_for(id) != Self::CUSTOM_TAG {
-            return None;
-        }
-        static POOL: OnceLock<Mutex<BTreeSet<&'static str>>> = OnceLock::new();
-        let mut guard = POOL
-            .get_or_init(|| Mutex::new(BTreeSet::new()))
-            .lock()
-            .ok()?;
-        if let Some(&existing) = guard.get(id) {
-            return Some(existing);
-        }
-        if guard.len() >= Self::MAX_INTERNED_CHAIN_IDS {
-            return None;
-        }
-        let leaked: &'static str = Box::leak(id.to_owned().into_boxed_str());
-        guard.insert(leaked);
-        Some(leaked)
-    }
-
-    #[cfg(not(feature = "std"))]
-    fn intern_custom(_id: &str) -> Option<&'static str> {
-        // Without `std::sync::Mutex`, there is no safe global interning pool under
-        // `#![forbid(unsafe_code)]`; canonical chain IDs (tags 1..=3) remain supported.
-        None
-    }
 }
 impl Codec<ChainDomain> for ChainDomainCodec {
     fn put(&self, value: &ChainDomain, out: &mut Vec<u8>) {
         let tag = Self::tag_for(value.chain_id);
         out.push(tag);
         if tag == Self::CUSTOM_TAG {
-            let len = u8::try_from(value.chain_id.len())
-                .expect("custom ChainDomain chain_id exceeds u8::MAX");
-            out.push(len);
-            out.extend_from_slice(value.chain_id.as_bytes());
+            let len = value.chain_id.len().min(usize::from(u8::MAX));
+            out.push(len as u8);
+            out.extend_from_slice(&value.chain_id.as_bytes()[..len]);
         }
         Hash.put(&value.genesis_hash, out);
     }
+    fn try_put(&self, value: &ChainDomain, out: &mut Vec<u8>) -> Result<(), WireError> {
+        let tag = Self::tag_for(value.chain_id);
+        if tag == Self::CUSTOM_TAG {
+            return Err(WireError::InvalidDiscriminant(Self::CUSTOM_TAG));
+        }
+        out.push(tag);
+        Hash.put(&value.genesis_hash, out);
+        Ok(())
+    }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<ChainDomain> {
         let tag = U8.take(bytes, pos)?;
-        let chain_id = if tag == Self::CUSTOM_TAG {
-            let len = usize::from(U8.take(bytes, pos)?);
-            if len == 0 || len > Self::MAX_CUSTOM_CHAIN_ID_BYTES {
-                return None;
-            }
-            let end = pos.checked_add(len)?;
-            let raw = bytes.get(*pos..end)?;
-            let text = core::str::from_utf8(raw).ok()?;
-            if !text.is_ascii() {
-                return None;
-            }
-            let interned = Self::intern_custom(text)?;
-            *pos = end;
-            interned
-        } else {
-            Self::chain_id_for(tag)?
-        };
+        let chain_id = Self::chain_id_for(tag)?;
         let genesis_hash = Hash.take(bytes, pos)?;
         Some(ChainDomain::new(chain_id, genesis_hash))
     }
     fn len(&self, value: &ChainDomain) -> usize {
         if Self::tag_for(value.chain_id) == Self::CUSTOM_TAG {
-            1 + 1 + value.chain_id.len() + 32
+            1 + 1 + value.chain_id.len().min(usize::from(u8::MAX)) + 32
         } else {
             33
         }
@@ -1145,7 +1399,11 @@ impl Codec<ChainDomain> for ChainDomainCodec {
     }
     fn sample(&self, s: &mut Sampler) -> ChainDomain {
         let tag = 1 + (s.next() % 3) as u8;
-        let chain_id = Self::chain_id_for(tag).expect("1..=3");
+        let chain_id = match tag {
+            Self::MAINNET_TAG => NetworkProfile::Mainnet.chain_id(),
+            Self::TESTNET_BETA_TAG => NetworkProfile::TestnetBeta.chain_id(),
+            _ => NetworkProfile::LocalDevnet.chain_id(),
+        };
         ChainDomain::new(chain_id, Hash.sample(s))
     }
 }
@@ -1163,6 +1421,21 @@ impl Codec<SignedRelayReceipt> for RelayReceiptCodec {
         U8.put(&value.traffic_kind.as_u8(), out);
         Hash.put(&value.packet_digest, out);
         NonEmptyBytes(xcr_crypto::MAX_AGILE_SIG_BYTES).put(&value.signature, out);
+    }
+    fn try_put(&self, value: &SignedRelayReceipt, out: &mut Vec<u8>) -> Result<(), WireError> {
+        let start = out.len();
+        if let Err(err) = ChainDomainCodec.try_put(&value.chain, out).and_then(|()| {
+            Epoch.put(&value.epoch, out);
+            Addr.put(&value.relay_node, out);
+            Addr.put(&value.receiver_node, out);
+            U8.put(&value.traffic_kind.as_u8(), out);
+            Hash.put(&value.packet_digest, out);
+            NonEmptyBytes(xcr_crypto::MAX_AGILE_SIG_BYTES).try_put(&value.signature, out)
+        }) {
+            out.truncate(start);
+            return Err(err);
+        }
+        Ok(())
     }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<SignedRelayReceipt> {
         let chain = ChainDomainCodec.take(bytes, pos)?;
@@ -1240,6 +1513,25 @@ impl Codec<DagVertex> for DagVertexCodec {
         U64.put(&value.timestamp_ms, out);
         let sig_bytes = value.signature.to_bytes();
         NonEmptyBytes(xcr_crypto::MAX_AGILE_SIG_BYTES).put(&sig_bytes, out);
+    }
+    fn try_put(&self, value: &DagVertex, out: &mut Vec<u8>) -> Result<(), WireError> {
+        let start = out.len();
+        Hash.put(&value.id, out);
+        let sig_bytes = value.signature.to_bytes();
+        if let Err(err) = ChainDomainCodec.try_put(&value.chain, out).and_then(|()| {
+            Epoch.put(&value.epoch, out);
+            U64.put(&value.round, out);
+            Addr.put(&value.author, out);
+            Pubkey.put(&value.public_key, out);
+            Unique32(0..=MAX_DAG_VERTEX_PARENTS, Hash).try_put(&value.parents, out)?;
+            Unique32(0..=MAX_DAG_VERTEX_SHARED_TXS, Hash).try_put(&value.shared_tx_ids, out)?;
+            U64.put(&value.timestamp_ms, out);
+            NonEmptyBytes(xcr_crypto::MAX_AGILE_SIG_BYTES).try_put(&sig_bytes, out)
+        }) {
+            out.truncate(start);
+            return Err(err);
+        }
+        Ok(())
     }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<DagVertex> {
         let id = Hash.take(bytes, pos)?;
@@ -1333,6 +1625,7 @@ consensus_codec!(
     /// One committee member's signed vote attesting a linearized BFT DAG wave (`CLAIM-CONS-01`).
     DagOrderVoteCodec,
     DagOrderVote,
+    validate | v | check_seal_sig_wire(&v.signature),
     |s| DagOrderVote {
         epoch: EpochId(s.next()),
         wave: s.next(),
@@ -1347,6 +1640,22 @@ consensus_codec!(
     /// Quorum certificate over a linearized BFT DAG wave (`CLAIM-CONS-01`).
     DagOrderCertCodec,
     DagOrderCertificate,
+    validate | v | {
+        if v.votes.is_empty() {
+            return Err(WireError::LengthUnderflow { len: 0, min: 1 });
+        }
+        let max_members = COMMITTEE_DECODE_BOUND.min(usize::from(u16::MAX));
+        if v.votes.len() > max_members {
+            return Err(WireError::LengthOverflow {
+                len: v.votes.len(),
+                max: max_members,
+            });
+        }
+        for (_, sig) in &v.votes {
+            check_seal_sig_wire(sig)?;
+        }
+        Ok(())
+    },
     |s| DagOrderCertificate {
         epoch: EpochId(s.next()),
         wave: s.next(),
@@ -1357,6 +1666,65 @@ consensus_codec!(
             .collect(),
     }
 );
+
+/// Canonical non-panicking wire codec for [`ZkFoldBatchProof`] (`P2pMessage::GossipZkFoldBatchProof`, tag `92`).
+pub(super) struct ZkFoldBatchProofCodec;
+impl Codec<ZkFoldBatchProof> for ZkFoldBatchProofCodec {
+    fn put(&self, value: &ZkFoldBatchProof, out: &mut Vec<u8>) {
+        out.extend_from_slice(&ZK_FOLD_BATCH_PROOF_WIRE_MAGIC);
+        out.push(ZK_FOLD_BATCH_PROOF_WIRE_VERSION_V1);
+        Epoch.put(&value.epoch, out);
+        Hash.put(&value.epoch_seed, out);
+        Hash.put(&value.prev_state_root, out);
+        Hash.put(&value.tx_batch_root, out);
+        Hash.put(&value.new_state_root, out);
+        U32.put(&value.verified_tx_count, out);
+        U32.put(&(value.step_commitments.len() as u32), out);
+        for cm in &value.step_commitments {
+            Hash.put(cm, out);
+        }
+        U32.put(&(value.proof_bytes.len() as u32), out);
+        out.extend_from_slice(&value.proof_bytes);
+    }
+    fn try_put(&self, value: &ZkFoldBatchProof, out: &mut Vec<u8>) -> Result<(), WireError> {
+        try_encode_zk_fold_batch_proof_into(value, out)
+    }
+    fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<ZkFoldBatchProof> {
+        decode_zk_fold_batch_proof_at(bytes, pos)
+    }
+    fn len(&self, value: &ZkFoldBatchProof) -> usize {
+        zk_fold_batch_proof_encoded_len(value)
+    }
+    fn min_encoded_bytes(&self) -> usize {
+        ZK_FOLD_BATCH_PROOF_WIRE_MIN_BYTES + 32 + 1
+    }
+    fn sample(&self, s: &mut Sampler) -> ZkFoldBatchProof {
+        let verified_tx_count = match s.mode {
+            SampleMode::Smallest => 1,
+            SampleMode::Typical => 1 + (s.next() % 64) as u32,
+            SampleMode::Largest => MAX_ZK_VERIFIED_TX_COUNT,
+        };
+        let cm_count = match s.mode {
+            SampleMode::Smallest => 1,
+            SampleMode::Typical | SampleMode::Largest => MAX_ZK_STEP_COMMITMENTS,
+        };
+        let proof_len = match s.mode {
+            SampleMode::Smallest => 1,
+            SampleMode::Typical => 256,
+            SampleMode::Largest => MAX_ZK_FOLD_PROOF_BYTES,
+        };
+        ZkFoldBatchProof {
+            epoch: Epoch.sample(s),
+            epoch_seed: Hash.sample(s),
+            prev_state_root: Hash.sample(s),
+            tx_batch_root: Hash.sample(s),
+            new_state_root: Hash.sample(s),
+            verified_tx_count,
+            step_commitments: (0..cm_count).map(|_| Hash.sample(s)).collect(),
+            proof_bytes: s.bytes(proof_len),
+        }
+    }
+}
 
 /// Wire codec for signed agile [`PeerEndpointRecord`] (`[S3-02]`, `[S3-09]`).
 pub(super) struct PeerEndpointRecordCodec;
@@ -1370,6 +1738,30 @@ impl Codec<PeerEndpointRecord> for PeerEndpointRecordCodec {
         List8(0..=MAX_PEER_ENDPOINT_RELAYS, Addr).put(&value.relay_peers, out);
         Pubkey.put(&value.public_key, out);
         NonEmptyBytes(xcr_crypto::MAX_AGILE_SIG_BYTES).put(&value.signature, out);
+    }
+    fn try_put(&self, value: &PeerEndpointRecord, out: &mut Vec<u8>) -> Result<(), WireError> {
+        if value.nat_kind > 3 {
+            return Err(WireError::InvalidDiscriminant(value.nat_kind));
+        }
+        let start = out.len();
+        Addr.put(&value.address, out);
+        Epoch.put(&value.epoch, out);
+        U64.put(&value.seq, out);
+        U8.put(&value.nat_kind, out);
+        if let Err(err) = List8(0..=MAX_PEER_ENDPOINT_DIRECT_ADDRS, SockAddr)
+            .try_put(&value.direct_addrs, out)
+            .and_then(|()| {
+                List8(0..=MAX_PEER_ENDPOINT_RELAYS, Addr).try_put(&value.relay_peers, out)
+            })
+            .and_then(|()| {
+                Pubkey.put(&value.public_key, out);
+                NonEmptyBytes(xcr_crypto::MAX_AGILE_SIG_BYTES).try_put(&value.signature, out)
+            })
+        {
+            out.truncate(start);
+            return Err(err);
+        }
+        Ok(())
     }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<PeerEndpointRecord> {
         let address = Addr.take(bytes, pos)?;
@@ -1427,6 +1819,24 @@ impl Codec<SwarmBitfieldWire> for SwarmBitfieldCodec {
         NonEmptyStr(32).put(&value.target, out);
         U32.put(&value.total_chunks, out);
         Bytes(MAX_SWARM_BITFIELD_BYTES).put(&value.bitfield, out);
+    }
+    fn try_put(&self, value: &SwarmBitfieldWire, out: &mut Vec<u8>) -> Result<(), WireError> {
+        if !value.is_canonical() {
+            return Err(WireError::LengthOverflow {
+                len: value.bitfield.len(),
+                max: MAX_SWARM_BITFIELD_BYTES,
+            });
+        }
+        let start = out.len();
+        U64.put(&value.build_number, out);
+        if let Err(err) = NonEmptyStr(32).try_put(&value.target, out).and_then(|()| {
+            U32.put(&value.total_chunks, out);
+            Bytes(MAX_SWARM_BITFIELD_BYTES).try_put(&value.bitfield, out)
+        }) {
+            out.truncate(start);
+            return Err(err);
+        }
+        Ok(())
     }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<SwarmBitfieldWire> {
         let build_number = U64.take(bytes, pos)?;

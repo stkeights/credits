@@ -112,11 +112,14 @@ impl LruInner {
         }
         if let Some((old_tick, existing)) = self.entries.get(&key) {
             if existing.params() == value.params() {
-                return self.get(&key).expect("entry just found");
+                if let Some(hit) = self.get(&key) {
+                    return hit;
+                }
+            } else {
+                let old_tick = *old_tick;
+                self.order.remove(&old_tick);
+                self.entries.remove(&key);
             }
-            let old_tick = *old_tick;
-            self.order.remove(&old_tick);
-            self.entries.remove(&key);
         }
         while self.entries.len() >= self.capacity {
             let Some((&oldest_tick, _)) = self.order.iter().next() else {

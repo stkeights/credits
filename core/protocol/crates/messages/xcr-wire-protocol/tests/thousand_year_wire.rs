@@ -115,13 +115,13 @@ fn widened_u64_wire_fields_survive_above_u32_max() {
         balance: Amount::from_bits(1_000),
         siblings: vec![ReservesSiblingWire {
             hash_bytes: sib_hash,
-            sum_bits: 1_000,
+            sum_bits: (1u128 << 80) + 1_000,
         }],
     };
     let code = entry.to_code();
     let decoded = ReservesEntryWire::from_code(&code).unwrap();
     assert_eq!(decoded, entry);
-    assert_eq!(RESERVES_ENTRY_VERSION, 3);
+    assert_eq!(RESERVES_ENTRY_VERSION, 4);
 
     // 6. ExecuteBundle carries up to 2,048 bytes of BundleOpV2 (`u128` prices).
     let bundle_req = NodeRpcRequest::ExecuteBundle {
@@ -483,7 +483,11 @@ fn new_1b_user_rpc_and_p2p_tags_roundtrip_with_zero_tag_collisions() {
                 hint_id: Hash32([0x22; 32]),
                 covered_from_epoch: 500_000,
                 covered_to_epoch: 501_000,
-                digest_bytes: vec![0xee; 512],
+                digest_bytes: {
+                    let mut raw = Vec::from(*b"XOMR");
+                    raw.extend_from_slice(&[0xee; 508]);
+                    raw
+                },
             },
         ),
         (

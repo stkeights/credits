@@ -822,13 +822,14 @@ impl MlKemParams {
         let mut m_prime = self.pke_decrypt_prepared(&prepared.s_hat.0, c);
         let (mut k_prime, mut r_prime) = g(&[&m_prime, &prepared.h_ek]);
         let mut k_bar = j(&prepared.z.0, c);
-        let c_prime =
+        let mut c_prime =
             self.pke_encrypt_prepared(&prepared.t_hat, &prepared.a_hat_t, &m_prime, &r_prime);
         let equal = core::hint::black_box(0u8.wrapping_sub(ct_eq_slice(c, &c_prime) as u8));
         let mut out = [0u8; 32];
         for i in 0..32 {
             out[i] = (k_prime[i] & equal) | (k_bar[i] & !equal);
         }
+        crate::zeroize_vec(&mut c_prime);
         crate::zeroize_bytes(&mut m_prime);
         crate::zeroize_bytes(&mut k_prime);
         crate::zeroize_bytes(&mut r_prime);
@@ -893,18 +894,22 @@ impl MlKemParams {
         let k = self.k;
         let dk_pke = &dk[..384 * k];
         let ek = &dk[384 * k..768 * k + 32];
+        if !self.check_encapsulation_key(ek) {
+            return Err(MlKemError::InvalidEncapsulationKey);
+        }
         let h_ek = &dk[768 * k + 32..768 * k + 64];
         let z = &dk[768 * k + 64..];
 
         let mut m_prime = self.pke_decrypt(dk_pke, c);
         let (mut k_prime, mut r_prime) = g(&[&m_prime, h_ek]);
         let mut k_bar = j(z, c);
-        let c_prime = self.pke_encrypt(ek, &m_prime, &r_prime);
+        let mut c_prime = self.pke_encrypt(ek, &m_prime, &r_prime);
         let equal = core::hint::black_box(0u8.wrapping_sub(ct_eq_slice(c, &c_prime) as u8)); // 0xff if equal
         let mut out = [0u8; 32];
         for i in 0..32 {
             out[i] = (k_prime[i] & equal) | (k_bar[i] & !equal);
         }
+        crate::zeroize_vec(&mut c_prime);
         crate::zeroize_bytes(&mut m_prime);
         crate::zeroize_bytes(&mut k_prime);
         crate::zeroize_bytes(&mut r_prime);
@@ -916,6 +921,32 @@ impl MlKemParams {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decapsulate_rejects_non_canonical_embedded_ek_even_with_matching_hash() {
+        let (ek, dk) = ML_KEM_768.keygen_internal(&[0x11; 32], &[0x22; 32]);
+        let (_ss, ct) = ML_KEM_768.encapsulate_internal(&ek, &[0x33; 32]).unwrap();
+        let mut raw_dk = dk.as_bytes().to_vec();
+        let k = ML_KEM_768.k;
+        let ek_start = 384 * k;
+        let ek_end = 768 * k + 32;
+        // Corrupt first 12-bit coefficient of embedded `ek` to `0xfff >= q = 3329` and recompute
+        // `H(ek)` so `check_decapsulation_key` alone would pass.
+        raw_dk[ek_start] = 0xff;
+        raw_dk[ek_start + 1] |= 0x0f;
+        let new_h = h(&raw_dk[ek_start..ek_end]);
+        raw_dk[ek_end..ek_end + 32].copy_from_slice(&new_h);
+        let forged_dk = MlKemDecapsulationKey::from_bytes(&raw_dk);
+        assert!(ML_KEM_768.check_decapsulation_key(forged_dk.as_bytes()));
+        assert_eq!(
+            ML_KEM_768.decapsulate(&forged_dk, &ct),
+            Err(MlKemError::InvalidEncapsulationKey)
+        );
+        assert!(matches!(
+            ML_KEM_768.prepare_decapsulation_key(&forged_dk),
+            Err(MlKemError::InvalidEncapsulationKey)
+        ));
+    }
 
     #[test]
     fn sizes_match_fips_203_table_3() {

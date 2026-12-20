@@ -34,9 +34,9 @@
 
 //! Upgrade legitimacy + compute-weight freeze pins (`docs/UPGRADES.md` §3 / §11; freeze C6).
 //!
-//! Enabling [`ProtocolRules::recursive_zk_fold_enabled`] later may only **fill** the already-capped
-//! RecursiveZk work class (`max_zk_work_share_bps`); it must not redefine CPU weight or the 85% /
-//! 30-day legitimacy thresholds.
+//! [`ProtocolRules::recursive_zk_fold_enabled`] ships enabled at Mainnet Genesis (`C-01`), bounded
+//! strictly by `max_zk_work_share_bps` (`30%`), without redefining CPU weight or the 85% / 30-day
+//! legitimacy thresholds.
 
 use crate::genesis_beacon::NetworkProfile;
 use crate::governance::{
@@ -75,12 +75,12 @@ pub fn pin_vector() -> Vec<(&'static str, u64)> {
     ]
 }
 
-/// Mainnet genesis rules: RecursiveZk disabled at genesis (`[E-01]`) and class capped at
-/// `MAINNET_MAX_ZK_WORK_SHARE_BPS`.
+/// Mainnet genesis rules: RecursiveZk ships enabled at genesis (`C-01`) with real cryptographic
+/// verification and class strictly capped at `MAINNET_MAX_ZK_WORK_SHARE_BPS` (30%).
 pub fn mainnet_recursive_zk_class_is_capped() -> bool {
     let schedule = RuleSchedule::for_network(NetworkProfile::Mainnet);
     let rules = schedule.rules_at(EpochId(0));
-    !rules.recursive_zk_fold_enabled && rules.max_zk_work_share_bps == MAINNET_MAX_ZK_WORK_SHARE_BPS
+    rules.recursive_zk_fold_enabled && rules.max_zk_work_share_bps == MAINNET_MAX_ZK_WORK_SHARE_BPS
 }
 
 #[cfg(test)]

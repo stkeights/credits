@@ -52,19 +52,25 @@ impl LedgerState {
     ) {
         let cid = group_pledge.group_pledge_id;
         let new_pledged_u128: u128 = if group_pledge.status == 0 {
-            group_pledge.pledges.iter().map(|(_, a)| a.bits()).sum()
+            group_pledge
+                .pledges
+                .iter()
+                .fold(0u128, |acc, (_, a)| acc.saturating_add(a.bits()))
         } else {
             0
         };
         let new_h =
             (update_acc && group_pledge.status == 0).then(|| group_pledge_leaf_hash(&group_pledge));
         let old = self.group_pledges.insert(cid, group_pledge);
-        let old_pledged_u128: u128 = old
-            .as_ref()
-            .filter(|o| o.status == 0)
-            .map_or(0, |o| o.pledges.iter().map(|(_, a)| a.bits()).sum());
-        self.locked_contracts_total_bits =
-            self.locked_contracts_total_bits - old_pledged_u128 + new_pledged_u128;
+        let old_pledged_u128: u128 = old.as_ref().filter(|o| o.status == 0).map_or(0, |o| {
+            o.pledges
+                .iter()
+                .fold(0u128, |acc, (_, a)| acc.saturating_add(a.bits()))
+        });
+        self.locked_contracts_total_bits = self
+            .locked_contracts_total_bits
+            .saturating_sub(old_pledged_u128)
+            .saturating_add(new_pledged_u128);
         if update_acc {
             let old_h = old
                 .as_ref()

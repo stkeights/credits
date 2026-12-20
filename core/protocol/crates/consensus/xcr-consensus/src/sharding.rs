@@ -116,7 +116,13 @@ pub const MAX_SHARD_COUNT: usize = 1usize << ShardConfig::MAX_PREFIX_BITS;
 /// deterministically doubles the shard count (`1 -> 2 -> 4 -> ... -> 65_536`).
 pub const SHARD_AUTO_SPLIT_UTILIZATION_BPS: u16 = 7_500;
 
-/// Default consecutive epochs of sustained `> 75%` load required before autonomously splitting.
+/// Sustained low-utilization hysteresis threshold (`2,500 bps` = 25%) below which
+/// [`ShardSplitController`] deterministically halves the shard count (`65_536 -> ... -> 2 -> 1`).
+/// The `[25%, 75%]` deadband prevents split/merge thrashing under oscillating load.
+pub const SHARD_AUTO_MERGE_UTILIZATION_BPS: u16 = 2_500;
+
+/// Default consecutive epochs of sustained `> 75%` load (or `< 25%` for merge) required before
+/// autonomously splitting or merging shards.
 pub const DEFAULT_SHARD_SPLIT_SUSTAINED_EPOCHS: u64 = 10;
 
 /// Returns `true` iff `used / capacity` strictly exceeds [`SHARD_AUTO_SPLIT_UTILIZATION_BPS`]
@@ -127,6 +133,16 @@ pub const fn utilization_exceeds_split_threshold(used: u64, capacity: u64) -> bo
         return false;
     }
     (used as u128) * 10_000 > (capacity as u128) * (SHARD_AUTO_SPLIT_UTILIZATION_BPS as u128)
+}
+
+/// Returns `true` iff `used / capacity` is strictly below [`SHARD_AUTO_MERGE_UTILIZATION_BPS`]
+/// (25%), using exact integer arithmetic without `u64` overflow.
+#[inline]
+pub const fn utilization_below_merge_threshold(used: u64, capacity: u64) -> bool {
+    if capacity == 0 {
+        return false;
+    }
+    (used as u128) * 10_000 < (capacity as u128) * (SHARD_AUTO_MERGE_UTILIZATION_BPS as u128)
 }
 
 #[inline]
@@ -154,6 +170,26 @@ pub const fn auto_split_shard_count(
     required_sustained_epochs: u64,
     active_validators: usize,
 ) -> usize {
+    auto_split_shard_count_with_min_validators(
+        current_shards,
+        sustained_load_bps,
+        sustained_epochs,
+        required_sustained_epochs,
+        active_validators,
+        MIN_SAFE_VALIDATORS_PER_SHARD,
+    )
+}
+
+/// [`auto_split_shard_count`] with an explicit `min_validators_per_shard` floor (clamped to at
+/// least `1`) ensuring shards can never split below safe BFT validator density.
+pub const fn auto_split_shard_count_with_min_validators(
+    current_shards: usize,
+    sustained_load_bps: u16,
+    sustained_epochs: u64,
+    required_sustained_epochs: u64,
+    active_validators: usize,
+    min_validators_per_shard: usize,
+) -> usize {
     let normalized = if current_shards <= 1 {
         1
     } else if current_shards >= MAX_SHARD_COUNT {
@@ -165,6 +201,11 @@ pub const fn auto_split_shard_count(
         1
     } else {
         required_sustained_epochs
+    };
+    let min_val = if min_validators_per_shard == 0 {
+        1
+    } else {
+        min_validators_per_shard
     };
     if sustained_load_bps <= SHARD_AUTO_SPLIT_UTILIZATION_BPS
         || sustained_epochs < req
@@ -178,7 +219,7 @@ pub const fn auto_split_shard_count(
     } else {
         doubled
     };
-    let max_safe_by_validators = floor_pow2(active_validators / MIN_SAFE_VALIDATORS_PER_SHARD);
+    let max_safe_by_validators = floor_pow2(active_validators / min_val);
     let max_safe = if max_safe_by_validators > MAX_SHARD_COUNT {
         MAX_SHARD_COUNT
     } else {
@@ -191,14 +232,62 @@ pub const fn auto_split_shard_count(
     }
 }
 
-/// Deterministic stateful controller tracking consecutive high-load epochs and triggering
-/// [`auto_split_shard_count`] (`1 -> 2 -> 4 -> ... -> 65_536`) once sustained utilization exceeds
-/// 75%.
+/// Deterministic hysteresis merge & validator-density shrink rule complementing
+/// [`auto_split_shard_count_with_min_validators`]:
+/// 1. **Immediate BFT safety shrink:** if `active_validators / current_shards < min_validators_per_shard`,
+///    shrinks immediately to the largest power-of-two `<= active_validators / min_validators_per_shard`
+///    (at least `1`).
+/// 2. **Hysteresis load merge:** if `sustained_load_bps < SHARD_AUTO_MERGE_UTILIZATION_BPS` (`25%`)
+///    for `low_load_epochs >= required_sustained_epochs.max(1)`, halves `current_shards` down to `1`.
+pub const fn auto_merge_shard_count(
+    current_shards: usize,
+    sustained_load_bps: u16,
+    low_load_epochs: u64,
+    required_sustained_epochs: u64,
+    active_validators: usize,
+    min_validators_per_shard: usize,
+) -> usize {
+    let normalized = if current_shards <= 1 {
+        1
+    } else if current_shards >= MAX_SHARD_COUNT {
+        MAX_SHARD_COUNT
+    } else {
+        floor_pow2(current_shards)
+    };
+    if normalized <= 1 {
+        return 1;
+    }
+    let min_val = if min_validators_per_shard == 0 {
+        1
+    } else {
+        min_validators_per_shard
+    };
+    let max_safe_by_validators = floor_pow2(active_validators / min_val);
+    if max_safe_by_validators < normalized {
+        return max_safe_by_validators;
+    }
+    let req = if required_sustained_epochs == 0 {
+        1
+    } else {
+        required_sustained_epochs
+    };
+    if sustained_load_bps < SHARD_AUTO_MERGE_UTILIZATION_BPS && low_load_epochs >= req {
+        normalized / 2
+    } else {
+        normalized
+    }
+}
+
+/// Deterministic stateful controller tracking consecutive high-load and low-load epochs with
+/// hysteresis (`> 75%` split / `< 25%` merge) and strict `min_validators_per_shard` BFT density
+/// enforcement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShardSplitController {
     pub config: ShardConfig,
     pub high_load_streak: u64,
+    pub low_load_streak: u64,
     pub required_sustained_epochs: u64,
+    pub min_validators_per_shard: usize,
 }
 
 impl ShardSplitController {
@@ -211,23 +300,56 @@ impl ShardSplitController {
         Self {
             config: ShardConfig { prefix_bits: bits },
             high_load_streak: 0,
+            low_load_streak: 0,
             required_sustained_epochs: if required_sustained_epochs == 0 {
                 1
             } else {
                 required_sustained_epochs
             },
+            min_validators_per_shard: MIN_SAFE_VALIDATORS_PER_SHARD,
         }
     }
 
+    /// Configures the minimum safe validator density per shard (clamped to at least
+    /// [`MIN_SAFE_VALIDATORS_PER_SHARD`] unless an explicit non-zero test floor is supplied).
+    pub const fn with_min_validators_per_shard(mut self, min_validators_per_shard: usize) -> Self {
+        self.min_validators_per_shard = if min_validators_per_shard == 0 {
+            MIN_SAFE_VALIDATORS_PER_SHARD
+        } else {
+            min_validators_per_shard
+        };
+        self
+    }
+
     /// Observes one epoch's `(used_txs, total_capacity_txs, active_validators)` and returns the
-    /// active [`ShardConfig`] for the next epoch.
+    /// active [`ShardConfig`] for the next epoch:
+    /// - Immediately shrinks shards if `active_validators` drops below safe per-shard BFT density.
+    /// - Splits (`1 -> 2 -> ... -> 65_536`) after `required_sustained_epochs` of `> 75%` load.
+    /// - Merges (`65_536 -> ... -> 2 -> 1`) after `required_sustained_epochs` of `< 25%` load.
+    /// - Holds steady inside the `[25%, 75%]` hysteresis deadband.
     pub fn observe_epoch(
         &mut self,
         used_txs: u64,
         total_capacity_txs: u64,
         active_validators: usize,
     ) -> ShardConfig {
+        let min_val = self.min_validators_per_shard.max(1);
+        let cur = self.config.shard_count();
+        if cur > 1 {
+            let max_safe = floor_pow2(active_validators / min_val);
+            if max_safe < cur {
+                self.config = ShardConfig {
+                    prefix_bits: (max_safe.trailing_zeros() as u8)
+                        .min(ShardConfig::MAX_PREFIX_BITS),
+                };
+                self.high_load_streak = 0;
+                self.low_load_streak = 0;
+                return self.config;
+            }
+        }
+
         if utilization_exceeds_split_threshold(used_txs, total_capacity_txs) {
+            self.low_load_streak = 0;
             self.high_load_streak = self.high_load_streak.saturating_add(1);
             let load_bps = if total_capacity_txs == 0 {
                 0
@@ -237,13 +359,13 @@ impl ShardSplitController {
             };
             // Preserve strictly-greater-than-75% signal when `used / cap` is 75.0001% (which floor-divides to 7500 bps).
             let effective_bps = load_bps.max(SHARD_AUTO_SPLIT_UTILIZATION_BPS + 1);
-            let cur = self.config.shard_count();
-            let next = auto_split_shard_count(
+            let next = auto_split_shard_count_with_min_validators(
                 cur,
                 effective_bps,
                 self.high_load_streak,
                 self.required_sustained_epochs,
                 active_validators,
+                min_val,
             );
             if next > cur {
                 self.config = ShardConfig {
@@ -251,8 +373,33 @@ impl ShardSplitController {
                 };
                 self.high_load_streak = 0;
             }
+        } else if cur > 1 && utilization_below_merge_threshold(used_txs, total_capacity_txs) {
+            self.high_load_streak = 0;
+            self.low_load_streak = self.low_load_streak.saturating_add(1);
+            let load_bps = if total_capacity_txs == 0 {
+                0
+            } else {
+                ((u128::from(used_txs) * 10_000) / u128::from(total_capacity_txs)).min(10_000)
+                    as u16
+            };
+            let effective_bps = load_bps.min(SHARD_AUTO_MERGE_UTILIZATION_BPS - 1);
+            let next = auto_merge_shard_count(
+                cur,
+                effective_bps,
+                self.low_load_streak,
+                self.required_sustained_epochs,
+                active_validators,
+                min_val,
+            );
+            if next < cur {
+                self.config = ShardConfig {
+                    prefix_bits: (next.trailing_zeros() as u8).min(ShardConfig::MAX_PREFIX_BITS),
+                };
+                self.low_load_streak = 0;
+            }
         } else {
             self.high_load_streak = 0;
+            self.low_load_streak = 0;
         }
         self.config
     }
@@ -326,21 +473,16 @@ pub const fn scaled_lane_capacities_for_rules(
 
 /// Shuffles and assigns `epoch` validators into `S` **disjoint** (sampled without replacement),
 /// weight-balanced shard sub-committees using deterministic `domain_hash("XCR.SHARD.ASSIGN.V2", ...)`
-/// tickets and per-shard single-entity `< 1/3` weight capping (`CONS-07`).
+/// tickets and per-shard single-entity `< 1/3` weight capping (`CONS-07`), clamping the effective
+/// power-of-two shard count downward whenever `min_validators_per_shard > 0` would otherwise be
+/// violated.
 pub fn assign_validators_to_shards(
     epoch: EpochId,
     epoch_seed: &Hash32,
     validators: &[QuorumMember],
     cfg: ShardConfig,
-    _min_validators_per_shard: usize,
+    min_validators_per_shard: usize,
 ) -> Vec<QuorumCommittee> {
-    let shard_count = cfg.shard_count();
-    if validators.is_empty() {
-        return (0..shard_count)
-            .map(|_| QuorumCommittee::new(epoch, Vec::new()))
-            .collect();
-    }
-
     let mut deduped: Vec<QuorumMember> = validators
         .iter()
         .filter(|m| m.weight > 0)
@@ -355,6 +497,16 @@ pub fn assign_validators_to_shards(
             false
         }
     });
+
+    let mut effective_bits = cfg.prefix_bits.min(ShardConfig::MAX_PREFIX_BITS);
+    if min_validators_per_shard > 0 {
+        while effective_bits > 0
+            && (deduped.len() / (1usize << effective_bits)) < min_validators_per_shard
+        {
+            effective_bits -= 1;
+        }
+    }
+    let shard_count = 1usize << effective_bits;
     if deduped.is_empty() {
         return (0..shard_count)
             .map(|_| QuorumCommittee::new(epoch, Vec::new()))
@@ -372,25 +524,44 @@ pub fn assign_validators_to_shards(
             (ticket, m)
         })
         .collect();
-    // Sort heaviest-first with deterministic randomized tie-breaking via `ticket` so greedy
-    // least-loaded assignment spreads both total weight and seat counts evenly without replacement.
-    ranked.sort_by(|(ta, ma), (tb, mb)| {
-        mb.weight
-            .cmp(&ma.weight)
-            .then_with(|| ta.cmp(tb))
-            .then_with(|| ma.address.cmp(&mb.address))
-    });
+    // Sort primarily by the `epoch_seed`-derived `ticket` (NOT by `weight`, `MED-04`) so
+    // distinct-weight PoNC validators genuinely shuffle unpredictably across shards each epoch,
+    // while the greedy `(len, weight, shard_ticket)` min-heap balances seat count and weight.
+    ranked.sort_by(|(ta, ma), (tb, mb)| ta.cmp(tb).then_with(|| ma.address.cmp(&mb.address)));
 
-    let mut buckets: Vec<Vec<QuorumMember>> = vec![Vec::new(); shard_count];
-    let mut heap: alloc::collections::BinaryHeap<(
+    type ShardHeapEntry = (
         core::cmp::Reverse<usize>,
         core::cmp::Reverse<u128>,
+        core::cmp::Reverse<Hash32>,
         usize,
-    )> = (0..shard_count)
-        .map(|s| (core::cmp::Reverse(0), core::cmp::Reverse(0), s))
+    );
+    let mut buckets: Vec<Vec<QuorumMember>> = vec![Vec::new(); shard_count];
+    let mut heap: alloc::collections::BinaryHeap<ShardHeapEntry> = (0..shard_count)
+        .map(|s| {
+            let shard_ticket = domain_hash(
+                "XCR.SHARD.ASSIGN.V2",
+                &[
+                    b"SHARD_ORDER",
+                    epoch_seed.as_bytes(),
+                    &epoch_le,
+                    &(s as u32).to_le_bytes(),
+                ],
+            );
+            (
+                core::cmp::Reverse(0),
+                core::cmp::Reverse(0),
+                core::cmp::Reverse(shard_ticket),
+                s,
+            )
+        })
         .collect();
     for (_ticket, member) in ranked {
-        let Some((core::cmp::Reverse(len), core::cmp::Reverse(weight), best_shard)) = heap.pop()
+        let Some((
+            core::cmp::Reverse(len),
+            core::cmp::Reverse(weight),
+            core::cmp::Reverse(shard_ticket),
+            best_shard,
+        )) = heap.pop()
         else {
             break;
         };
@@ -399,6 +570,7 @@ pub fn assign_validators_to_shards(
         heap.push((
             core::cmp::Reverse(len + 1),
             core::cmp::Reverse(new_weight),
+            core::cmp::Reverse(shard_ticket),
             best_shard,
         ));
     }
@@ -992,5 +1164,118 @@ mod tests {
         // At 65_536 shards, linear scaling yields 13,107,200 TPS (200 * 65_536).
         let cap_max = scaled_lane_capacities_for_rules(ShardConfig::new(16).unwrap(), &main_rules);
         assert_eq!(cap_max.effective_tps(60), 200 * 65_536);
+    }
+
+    #[test]
+    fn med04_assign_validators_to_shards_shuffles_distinct_weight_validators_by_epoch_seed() {
+        let cfg = ShardConfig::new(2).unwrap(); // 4 shards
+        // 32 validators with ALL DISTINCT weights (the realistic PoNC distribution).
+        let members: Vec<QuorumMember> = (0u8..32)
+            .map(|i| {
+                let kp = Keypair::from_seed(SignatureScheme::Ed25519, [0x60 + i; 32]);
+                QuorumMember {
+                    address: kp.address(),
+                    public_key: kp.public_key(),
+                    weight: 1_000 + u64::from(i) * 37,
+                    wan_rtt_ms: 80,
+                }
+            })
+            .collect();
+
+        let seed_a = domain_hash("TEST.MED04.SEED", &[b"epoch-a"]);
+        let seed_b = domain_hash("TEST.MED04.SEED", &[b"epoch-b"]);
+        let comms_a = assign_validators_to_shards(EpochId(1), &seed_a, &members, cfg, 8);
+        let comms_b = assign_validators_to_shards(EpochId(1), &seed_b, &members, cfg, 8);
+
+        let shard_sets = |comms: &[QuorumCommittee]| -> Vec<alloc::collections::BTreeSet<Address>> {
+            comms
+                .iter()
+                .map(|c| c.members().iter().map(|m| m.address).collect())
+                .collect()
+        };
+        let sets_a = shard_sets(&comms_a);
+        let sets_b = shard_sets(&comms_b);
+        for c in comms_a.iter().chain(comms_b.iter()) {
+            assert_eq!(c.members().len(), 8);
+        }
+        // Under the old weight-first sort, `sets_a` and `sets_b` were 100% identical despite
+        // completely different `epoch_seed`s! Now they MUST genuinely reshuffle!
+        assert_ne!(
+            sets_a, sets_b,
+            "distinct-weight validators must shuffle across shards when epoch_seed changes"
+        );
+    }
+
+    #[test]
+    fn shard_split_controller_hysteresis_merge_and_min_validators_per_shard_enforcement() {
+        let mut ctrl = ShardSplitController::new(2, 3); // 4 shards, 3 sustained epochs, min 64/shard
+        assert_eq!(ctrl.config.shard_count(), 4);
+        assert_eq!(ctrl.min_validators_per_shard, MIN_SAFE_VALIDATORS_PER_SHARD);
+
+        // 1. Load inside [25%, 75%] hysteresis deadband NEVER splits or merges.
+        for used in [2_500u64, 5_000, 7_500] {
+            ctrl.observe_epoch(used, 10_000, 512);
+            assert_eq!(ctrl.config.shard_count(), 4);
+            assert_eq!(ctrl.high_load_streak, 0);
+            assert_eq!(ctrl.low_load_streak, 0);
+        }
+
+        // 2. Sustained < 25% load merges 4 -> 2 after 3 consecutive epochs (resetting on 25% blip).
+        ctrl.observe_epoch(2_499, 10_000, 512);
+        ctrl.observe_epoch(2_499, 10_000, 512);
+        assert_eq!(ctrl.low_load_streak, 2);
+        ctrl.observe_epoch(2_500, 10_000, 512); // exactly 25% -> inside deadband, resets streak!
+        assert_eq!(ctrl.low_load_streak, 0);
+        assert_eq!(ctrl.config.shard_count(), 4);
+
+        for _ in 0..3 {
+            ctrl.observe_epoch(1_000, 10_000, 512);
+        }
+        assert_eq!(ctrl.config.shard_count(), 2);
+        assert_eq!(ctrl.low_load_streak, 0);
+
+        // 3. Dropping active_validators below 2 * 64 = 128 IMMEDIATELY shrinks 2 -> 1 for BFT safety!
+        ctrl.observe_epoch(9_999, 10_000, 100);
+        assert_eq!(
+            ctrl.config.shard_count(),
+            1,
+            "controller must immediately shrink shards if active_validators drops below safe BFT density"
+        );
+
+        // 4. `assign_validators_to_shards` enforces `min_validators_per_shard` directly!
+        let members: Vec<QuorumMember> = (0u8..20)
+            .map(|i| {
+                let kp = Keypair::from_seed(SignatureScheme::Ed25519, [0x70 + i; 32]);
+                QuorumMember {
+                    address: kp.address(),
+                    public_key: kp.public_key(),
+                    weight: 100,
+                    wan_rtt_ms: 50,
+                }
+            })
+            .collect();
+        let seed = domain_hash("TEST.MIN_VAL_SHARD", &[b"ep"]);
+        // Requesting 4 shards with 20 validators and min_validators_per_shard=10 clamps to 2 shards (10 each)!
+        let comms = assign_validators_to_shards(
+            EpochId(1),
+            &seed,
+            &members,
+            ShardConfig::new(2).unwrap(),
+            10,
+        );
+        assert_eq!(comms.len(), 2);
+        assert_eq!(comms[0].members().len(), 10);
+        assert_eq!(comms[1].members().len(), 10);
+
+        // Requesting 4 shards with min_validators_per_shard=64 clamps to 1 shard (all 20)!
+        let comms_safe = assign_validators_to_shards(
+            EpochId(1),
+            &seed,
+            &members,
+            ShardConfig::new(2).unwrap(),
+            MIN_SAFE_VALIDATORS_PER_SHARD,
+        );
+        assert_eq!(comms_safe.len(), 1);
+        assert_eq!(comms_safe[0].members().len(), 20);
     }
 }

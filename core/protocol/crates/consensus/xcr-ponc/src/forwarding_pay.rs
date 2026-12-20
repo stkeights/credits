@@ -84,6 +84,11 @@ pub const TARGET_MAX_MS: u64 = 86_400_000;
 
 /// Maximum verified forwarding receipts credited per `(relay_node, receiver_node)` pair in one epoch.
 pub const MAX_RELAY_CREDIT_PER_PAIR_PER_EPOCH: u64 = 16;
+/// Default multiplier on `pair_cap` bounding the total receipts a single `receiver_node` may
+/// issue across ALL relays in one epoch (`4 * 16 = 64`). Together with the undirected mutual pair
+/// cap, this bounds an `M`-node cartel's total `√`-weighted forwarding share strictly to `O(M)`
+/// instead of `O(M^{1.5})` (`HIGH-07`).
+pub const MAX_RELAY_ISSUED_PER_RECEIVER_MULTIPLIER: u64 = 4;
 /// Minimum distinct eligible PoNC receiver peers required for a relay to earn forwarding credit on Mainnet.
 pub const MIN_DISTINCT_RELAY_PEERS_MAINNET: usize = 3;
 /// Minimum distinct eligible PoNC receiver peers required for a relay to earn forwarding credit on Devnet.
@@ -649,9 +654,28 @@ pub fn score_relay_receipts_with_options(
     )
 }
 
+/// Anti-cartel policy controls for [`score_relay_receipts_hardened`] (`HIGH-07`).
+#[derive(Default)]
+pub struct RelayAntiCartelPolicy<'a> {
+    /// Optional set of authentic epoch packet digests observed/sealed by the node. When `Some`,
+    /// receipts referencing any synthetic or out-of-epoch `packet_digest` are rejected.
+    pub valid_packet_digests: Option<&'a BTreeSet<Hash32>>,
+    /// Optional mapping from worker/author `Address` to canonical payout beneficiary `Address`
+    /// (for example `share.reward.unwrap_or(share.author)`). Prevents `author -> reward`
+    /// self-receipts and shared-beneficiary Sybil splitting across `√`-credit pools.
+    pub beneficiary_of: Option<&'a BTreeMap<Address, Address>>,
+    /// Maximum total verified receipts credited from any single canonical receiver across all
+    /// relays in one epoch. Defaults to `pair_cap.saturating_mul(MAX_RELAY_ISSUED_PER_RECEIVER_MULTIPLIER)`.
+    pub max_issued_per_receiver: Option<u64>,
+    /// Maximum combined verified receipts credited across BOTH directions of an undirected pair
+    /// `{A, B}` (`A -> B` plus `B -> A`). Defaults to `pair_cap`, stopping reciprocal cross-signing
+    /// pairs from doubling credit.
+    pub max_mutual_pair_credit: Option<u64>,
+}
+
 /// Suite-agile version of [`score_relay_receipts_with_options`] supporting
 /// `HybridSchnorr25519MlDsa65`, `HybridMlDsa87`, `SLH-DSA-128s`, and post-lattice `SLH-DSA-256s`
-/// (`0x07`, `29,857 B`) receiver keys (`[E-04]`).
+/// (`0x07`, `29,857 B`) receiver keys (`[E-04]`), with default anti-cartel bounds (`HIGH-07`).
 #[allow(clippy::too_many_arguments)]
 pub fn score_relay_receipts_with_keys(
     chain: &ChainDomain,
@@ -664,10 +688,55 @@ pub fn score_relay_receipts_with_keys(
     min_distinct_peers: usize,
     options: &RelayScoringOptions<'_>,
 ) -> BTreeMap<Address, u128> {
+    score_relay_receipts_hardened(
+        chain,
+        epoch,
+        receipts,
+        eligible_cpu_receivers,
+        eligible_receiver_pks,
+        eligible_receiver_bundles87,
+        pair_cap,
+        min_distinct_peers,
+        options,
+        &RelayAntiCartelPolicy::default(),
+    )
+}
+
+/// Anti-cartel hardened relay receipt scoring (`HIGH-07`):
+/// - Rejects `packet_digest == Hash32::ZERO` and (when `policy.valid_packet_digests` is `Some`)
+///   any packet digest not observed in the authentic epoch packet set.
+/// - Canonicalizes relay & receiver identities via `policy.beneficiary_of`, rejecting self-receipts
+///   including `author -> reward` and shared-beneficiary aliases.
+/// - Enforces global `packet_digest` uniqueness per epoch.
+/// - Enforces directed `(relay, receiver) <= pair_cap` AND undirected mutual `{A, B} <= max_mutual`
+///   caps so reciprocal cross-signing pairs cannot double credit.
+/// - Enforces a per-receiver issuance budget (`max_issued_per_receiver`, defaulting to
+///   `4 * pair_cap`), strictly bounding any `M`-node cartel's summed `√`-credit to `O(M)`.
+#[allow(clippy::too_many_arguments)]
+pub fn score_relay_receipts_hardened(
+    chain: &ChainDomain,
+    epoch: EpochId,
+    receipts: &[SignedRelayReceipt],
+    eligible_cpu_receivers: &BTreeMap<Address, HybridKeyBundle>,
+    eligible_receiver_pks: &BTreeMap<Address, PublicKey>,
+    eligible_receiver_bundles87: &BTreeMap<Address, HybridKeyBundle87>,
+    pair_cap: u64,
+    min_distinct_peers: usize,
+    options: &RelayScoringOptions<'_>,
+    policy: &RelayAntiCartelPolicy<'_>,
+) -> BTreeMap<Address, u128> {
     if pair_cap == 0
         || receipts.is_empty()
         || (eligible_cpu_receivers.is_empty() && eligible_receiver_pks.is_empty())
     {
+        return BTreeMap::new();
+    }
+
+    let max_issued = policy
+        .max_issued_per_receiver
+        .unwrap_or_else(|| pair_cap.saturating_mul(MAX_RELAY_ISSUED_PER_RECEIVER_MULTIPLIER));
+    let max_mutual = policy.max_mutual_pair_credit.unwrap_or(pair_cap);
+    if max_issued == 0 || max_mutual == 0 {
         return BTreeMap::new();
     }
 
@@ -693,14 +762,34 @@ pub fn score_relay_receipts_with_keys(
 
     let mut seen_packets: BTreeSet<Hash32> = BTreeSet::new();
     let mut pair_counts: BTreeMap<(Address, Address), u64> = BTreeMap::new();
+    let mut mutual_pair_counts: BTreeMap<(Address, Address), u64> = BTreeMap::new();
+    let mut receiver_issued: BTreeMap<Address, u64> = BTreeMap::new();
 
     for idx in order {
         let receipt = &receipts[idx];
         if &receipt.chain != chain
             || receipt.epoch != epoch
             || receipt.relay_node == receipt.receiver_node
+            || receipt.packet_digest == Hash32::ZERO
             || receipt.signature.len() > MAX_RELAY_RECEIPT_SIGNATURE_BYTES
         {
+            continue;
+        }
+        if policy
+            .valid_packet_digests
+            .is_some_and(|valid| !valid.contains(&receipt.packet_digest))
+        {
+            continue;
+        }
+        let relay_owner = policy
+            .beneficiary_of
+            .and_then(|map| map.get(&receipt.relay_node).copied())
+            .unwrap_or(receipt.relay_node);
+        let receiver_owner = policy
+            .beneficiary_of
+            .and_then(|map| map.get(&receipt.receiver_node).copied())
+            .unwrap_or(receipt.receiver_node);
+        if relay_owner == receiver_owner {
             continue;
         }
         // Require BOTH relay_node and receiver_node to be PoNC-backed eligible workers
@@ -720,9 +809,25 @@ pub fn score_relay_receipts_with_keys(
         if receiver_bundle.is_none() && receiver_pk.is_none() {
             continue;
         }
-        let pair_key = (receipt.relay_node, receipt.receiver_node);
+        let pair_key = (relay_owner, receiver_owner);
         let current_pair_count = pair_counts.get(&pair_key).copied().unwrap_or(0);
         if current_pair_count >= pair_cap {
+            continue;
+        }
+        let unordered_pair = if relay_owner <= receiver_owner {
+            (relay_owner, receiver_owner)
+        } else {
+            (receiver_owner, relay_owner)
+        };
+        let current_mutual_count = mutual_pair_counts
+            .get(&unordered_pair)
+            .copied()
+            .unwrap_or(0);
+        if current_mutual_count >= max_mutual {
+            continue;
+        }
+        let current_issued = receiver_issued.get(&receiver_owner).copied().unwrap_or(0);
+        if current_issued >= max_issued {
             continue;
         }
         if options
@@ -750,23 +855,25 @@ pub fn score_relay_receipts_with_keys(
         }
         seen_packets.insert(receipt.packet_digest);
         pair_counts.insert(pair_key, current_pair_count + 1);
+        mutual_pair_counts.insert(unordered_pair, current_mutual_count + 1);
+        receiver_issued.insert(receiver_owner, current_issued + 1);
     }
 
     let mut relay_totals: BTreeMap<Address, (usize, u128)> = BTreeMap::new();
-    for ((relay_node, _receiver_node), count) in pair_counts {
+    for ((relay_owner, _receiver_owner), count) in pair_counts {
         if count == 0 {
             continue;
         }
-        let entry = relay_totals.entry(relay_node).or_insert((0, 0));
+        let entry = relay_totals.entry(relay_owner).or_insert((0, 0));
         entry.0 += 1;
         entry.1 = entry.1.saturating_add(u128::from(count));
     }
 
     relay_totals
         .into_iter()
-        .filter_map(|(relay_node, (distinct_peers, total_credit))| {
+        .filter_map(|(relay_owner, (distinct_peers, total_credit))| {
             (distinct_peers >= min_distinct_peers && total_credit > 0)
-                .then_some((relay_node, total_credit))
+                .then_some((relay_owner, total_credit))
         })
         .collect()
 }

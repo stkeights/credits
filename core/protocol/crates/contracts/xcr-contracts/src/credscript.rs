@@ -256,6 +256,16 @@ pub fn analyze_script(script: &CredScript) -> Result<ScriptCost, CredScriptError
     analyze_slice(&script.ops, 0)
 }
 
+#[inline]
+fn has_duplicate_keys(keys: &[PublicKey]) -> bool {
+    for i in 0..keys.len() {
+        if keys[i + 1..].contains(&keys[i]) {
+            return true;
+        }
+    }
+    false
+}
+
 fn analyze_slice(ops: &[CredOp], depth: u8) -> Result<ScriptCost, CredScriptError> {
     let mut total_cost = 0u32;
     let mut total_sigops = 0u32;
@@ -264,7 +274,11 @@ fn analyze_slice(ops: &[CredOp], depth: u8) -> Result<ScriptCost, CredScriptErro
         let (op_cost, op_sigops, advance) = match &ops[i] {
             CredOp::CheckSig(_) => (COST_CHECKSIG, 1u32, 1usize),
             CredOp::CheckThreshold { k, keys } => {
-                if *k == 0 || (*k as usize) > keys.len() || keys.len() > 16 {
+                if *k == 0
+                    || (*k as usize) > keys.len()
+                    || keys.len() > 16
+                    || has_duplicate_keys(keys)
+                {
                     return Err(CredScriptError::InvalidThreshold);
                 }
                 let n = keys.len() as u32;
@@ -749,6 +763,9 @@ impl CredScript {
                             merkle_root: Hash32::from_bytes(root),
                         });
                     }
+                    if has_duplicate_keys(&keys) {
+                        return None;
+                    }
                     CredOp::CheckThreshold { k, keys }
                 }
                 5 => {
@@ -922,7 +939,11 @@ fn eval_slice(
                 Some(ok)
             }
             CredOp::CheckThreshold { k, keys } => {
-                if *k == 0 || (*k as usize) > keys.len() || keys.len() > 16 {
+                if *k == 0
+                    || (*k as usize) > keys.len()
+                    || keys.len() > 16
+                    || has_duplicate_keys(keys)
+                {
                     return false;
                 }
                 let Some(CredWitnessItem::ThresholdSigs(pairs)) = witness.get(*wit_idx) else {
@@ -1770,6 +1791,69 @@ mod tests {
             &siphon_payouts,
             None,
             Some(&siphon_cov),
+        ));
+    }
+
+    #[test]
+    fn check_threshold_rejects_duplicate_public_keys_in_analyze_decode_and_eval() {
+        let mut kp_a = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0xA1; 32]);
+        let kp_b = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0xB2; 32]);
+        let pk_a = kp_a.public_key();
+        let pk_b = kp_b.public_key();
+
+        // Duplicate keys `[pk_a, pk_a]` with k = 2 MUST fail `analyze_script` and `CredScript::new`.
+        let dup_script = CredScript {
+            ops: vec![CredOp::CheckThreshold {
+                k: 2,
+                keys: vec![pk_a, pk_a],
+            }],
+        };
+        assert_eq!(
+            analyze_script(&dup_script),
+            Err(CredScriptError::InvalidThreshold)
+        );
+        assert!(CredScript::new(dup_script.ops.clone()).is_err());
+
+        // Wire decoding `CredScript::from_bytes` MUST reject `[pk_a, pk_a]` and `[pk_a, pk_b, pk_a]`.
+        let dup_raw = dup_script.to_bytes();
+        assert_eq!(CredScript::from_bytes(&dup_raw), None);
+        let dup3 = CredScript {
+            ops: vec![CredOp::CheckThreshold {
+                k: 2,
+                keys: vec![pk_a, pk_b, pk_a],
+            }],
+        };
+        assert_eq!(CredScript::from_bytes(&dup3.to_bytes()), None);
+
+        // Even if constructed directly in memory with valid signatures for BOTH indices (0, 1),
+        // `eval_slice` MUST reject duplicate keys so a single key `pk_a` can never satisfy `k = 2`!
+        let digest = Hash32([0x55; 32]);
+        let sig_a = crate::keys::sign_self_contained(&mut kp_a, digest.as_bytes());
+        let witness = vec![CredWitnessItem::ThresholdSigs(vec![
+            (0, sig_a.clone()),
+            (1, sig_a),
+        ])];
+        let eval_ctx = CredEvalContext {
+            spend_digest: digest,
+            now_unix: 1_900_000_000,
+            primary_recipient: kp_a.address(),
+        };
+        assert!(!dup_script.evaluate(&witness, &eval_ctx));
+
+        // Distinct keys `[pk_a, pk_b]` with k = 1 still pass analyze, decode, and evaluate cleanly.
+        let valid_script = CredScript::new(vec![CredOp::CheckThreshold {
+            k: 1,
+            keys: vec![pk_a, pk_b],
+        }])
+        .unwrap();
+        assert_eq!(
+            CredScript::from_bytes(&valid_script.to_bytes()),
+            Some(valid_script.clone())
+        );
+        let sig_valid = crate::keys::sign_self_contained(&mut kp_a, digest.as_bytes());
+        assert!(valid_script.evaluate(
+            &[CredWitnessItem::ThresholdSigs(vec![(0, sig_valid)])],
+            &eval_ctx,
         ));
     }
 }

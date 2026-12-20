@@ -10,12 +10,19 @@ description = "Fair-launch Proof of Network Compute (PoNC) CPU VM and pool-free 
 
 [features]
 default = ["std"]
-std = ["xcr-primitives/std", "xcr-crypto/std"]
+std = [
+    "xcr-primitives/std",
+    "xcr-crypto/std",
+    "xcr-stark/std",
+    "xcr-stark-circuits/std",
+]
 release-suite = []
 
 [dependencies]
 xcr-primitives = { path = "../../primitives/xcr-primitives", default-features = false }
 xcr-crypto = { path = "../../crypto/xcr-crypto", default-features = false }
+xcr-stark = { path = "../../proofs/xcr-stark", default-features = false }
+xcr-stark-circuits = { path = "../../proofs/xcr-stark-circuits", default-features = false }
 
 [lints]
 workspace = true

@@ -82,10 +82,10 @@ const PI: [usize; 24] = [
     10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4, 15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1,
 ];
 
-/// The Keccak-f[1600] permutation (24 rounds of θ, ρ, π, χ, ι) over 25 little-endian lanes
-/// indexed `x + 5y`.
+/// Pure-scalar Keccak-f[1600] permutation (24 rounds of θ, ρ, π, χ, ι) over 25 little-endian
+/// lanes indexed `x + 5y`. Called directly by [`crate::backend::ScalarBackend`].
 #[allow(clippy::needless_range_loop)]
-pub fn keccak_f1600(a: &mut [u64; 25]) {
+pub(crate) fn keccak_f1600_scalar(a: &mut [u64; 25]) {
     for rc in RC {
         // θ
         let mut c = [0u64; 5];
@@ -122,6 +122,13 @@ pub fn keccak_f1600(a: &mut [u64; 25]) {
         // ι
         a[0] ^= rc;
     }
+}
+
+/// The Keccak-f[1600] permutation (24 rounds of θ, ρ, π, χ, ι) over 25 little-endian lanes
+/// indexed `x + 5y`, dispatching through [`crate::backend::active_crypto_backend`].
+#[inline]
+pub fn keccak_f1600(a: &mut [u64; 25]) {
+    crate::backend::active_crypto_backend().keccak_f1600(a);
 }
 
 /// SHA-3 domain separation suffix `01` followed by the first padding bit.
@@ -205,8 +212,44 @@ impl Drop for Sponge {
     }
 }
 
+/// Pure-scalar one-shot FIPS 202 SHA-3 sponge helper that never re-enters `active_crypto_backend`.
+fn sha3_sponge_scalar<const RATE: usize, const OUT: usize>(data: &[u8]) -> [u8; OUT] {
+    let mut state = [0u64; 25];
+    let (blocks, rem) = data.as_chunks::<RATE>();
+    for block in blocks {
+        for (lane, chunk) in state.iter_mut().zip(block.as_chunks::<8>().0) {
+            *lane ^= u64::from_le_bytes(*chunk);
+        }
+        keccak_f1600_scalar(&mut state);
+    }
+    for (i, &b) in rem.iter().enumerate() {
+        state[i / 8] ^= u64::from(b) << (8 * (i % 8));
+    }
+    state[rem.len() / 8] ^= u64::from(SHA3_SUFFIX) << (8 * (rem.len() % 8));
+    state[(RATE - 1) / 8] ^= 0x80u64 << (8 * ((RATE - 1) % 8));
+    keccak_f1600_scalar(&mut state);
+    let mut out = [0u8; OUT];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = (state[i / 8] >> (8 * (i % 8))) as u8;
+    }
+    crate::zeroize_slice(&mut state);
+    out
+}
+
+/// Pure-scalar one-shot SHA3-256 digest used by [`crate::backend::ScalarBackend`].
+#[inline]
+pub(crate) fn sha3_256_scalar(data: &[u8]) -> [u8; 32] {
+    sha3_sponge_scalar::<136, 32>(data)
+}
+
+/// Pure-scalar one-shot SHA3-384 digest used by [`crate::backend::ScalarBackend`].
+#[inline]
+pub(crate) fn sha3_384_scalar(data: &[u8]) -> [u8; 48] {
+    sha3_sponge_scalar::<104, 48>(data)
+}
+
 macro_rules! sha3_fixed {
-    ($name:ident, $func:ident, $bytes:literal, $label:literal) => {
+    ($name:ident, $bytes:literal, $label:literal) => {
         #[doc = concat!("Streaming ", $label, " hasher (FIPS 202).")]
         #[derive(Clone)]
         pub struct $name(Sponge);
@@ -237,20 +280,41 @@ macro_rules! sha3_fixed {
                 Self::new()
             }
         }
-
-        #[doc = concat!("One-shot ", $label, " digest of `data`.")]
-        pub fn $func(data: &[u8]) -> [u8; $bytes] {
-            let mut h = $name::new();
-            h.update(data);
-            h.finalize()
-        }
     };
 }
 
-sha3_fixed!(Sha3_224, sha3_224, 28, "SHA3-224");
-sha3_fixed!(Sha3_256, sha3_256, 32, "SHA3-256");
-sha3_fixed!(Sha3_384, sha3_384, 48, "SHA3-384");
-sha3_fixed!(Sha3_512, sha3_512, 64, "SHA3-512");
+sha3_fixed!(Sha3_224, 28, "SHA3-224");
+sha3_fixed!(Sha3_256, 32, "SHA3-256");
+sha3_fixed!(Sha3_384, 48, "SHA3-384");
+sha3_fixed!(Sha3_512, 64, "SHA3-512");
+
+/// One-shot SHA3-224 digest of `data`.
+pub fn sha3_224(data: &[u8]) -> [u8; 28] {
+    let mut h = Sha3_224::new();
+    h.update(data);
+    h.finalize()
+}
+
+/// One-shot SHA3-256 digest of `data`, dispatching through
+/// [`crate::backend::active_crypto_backend`].
+#[inline]
+pub fn sha3_256(data: &[u8]) -> [u8; 32] {
+    crate::backend::active_crypto_backend().sha3_256(data)
+}
+
+/// One-shot SHA3-384 digest of `data`, dispatching through
+/// [`crate::backend::active_crypto_backend`].
+#[inline]
+pub fn sha3_384(data: &[u8]) -> [u8; 48] {
+    crate::backend::active_crypto_backend().sha3_384(data)
+}
+
+/// One-shot SHA3-512 digest of `data`.
+pub fn sha3_512(data: &[u8]) -> [u8; 64] {
+    let mut h = Sha3_512::new();
+    h.update(data);
+    h.finalize()
+}
 
 /// Output stream of a finalized SHAKE instance. Successive [`ShakeReader::squeeze`] calls
 /// continue the same output: squeezing 10 then 20 bytes equals squeezing 30 at once.

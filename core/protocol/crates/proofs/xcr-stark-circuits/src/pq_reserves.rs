@@ -80,15 +80,23 @@ use alloc::vec;
 use alloc::vec::Vec;
 use xcr_crypto::{ct_eq_slice, domain_hash, zeroize_bytes, zeroize_slice};
 
+use crate::association_set_air::empty_stark_proof;
 use crate::pool::{
     MAX_NOTE_VALUE, NF_DOMAIN, VALUE_BITS, digest_bytes, digest_from_bytes, zeroize_fp4,
 };
 use xcr_stark::air::{Air, BoundaryConstraint};
 use xcr_stark::field::{FieldElement, Fp, P};
-use xcr_stark::proof::StarkProof;
+use xcr_stark::proof::{StarkProof, StarkProof384};
 use xcr_stark::rpo::{self, CAPACITY_START, Digest, NUM_ROUNDS, STATE_WIDTH};
 use xcr_stark::rpo_air::{CYCLE, round_constraints, round_periodic_columns};
-use xcr_stark::{StarkError, StarkParams, VerifyError, prove, verify};
+use xcr_stark::{
+    PROOF_SUITE_GOLDILOCKS_SHA3_384_V1, PROOF_SUITE_GOLDILOCKS_SHA256_V1, ProofEnvelope,
+    StarkError, StarkParams, VerifyError, prove, prove_384, verify, verify_384,
+};
+
+/// Unambiguous 18-byte wire prefix identifying a suite `0x02` (PQ-128 SHA3-384) proof payload
+/// following the canonical 128-byte solvency statement.
+const PQ_SOLVENCY_SUITE_384_TAG: [u8; 18] = *b"XCR.STARK.S384.V1\0";
 
 pub const PQ_RES_LEAF_DOMAIN: u64 = 0x5051_5231;
 pub const PQ_RES_NODE_DOMAIN: u64 = 0x5051_5232;
@@ -464,21 +472,55 @@ impl PqSolvencyStatement {
 }
 
 /// Post-quantum STARK proof that the Merkle-sum root `customer_tree_root` has
-/// `0 <= total_liabilities <= public_assets_bits`.
+/// `0 <= total_liabilities <= public_assets_bits` (supporting both suite `0x01` SHA-256 and
+/// PQ-128 suite `0x02` SHA3-384).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PqSolvencyProof {
     pub statement: PqSolvencyStatement,
     pub stark_proof: StarkProof,
+    /// Optional PQ-128 suite `0x02` (SHA3-384, `StarkParams::PQ_128`) proof.
+    pub stark_proof_384: Option<StarkProof384>,
 }
 
 impl PqSolvencyProof {
-    /// Deterministic byte encoding (`128-byte statement || StarkProof::to_bytes()`).
+    /// Active proof suite identifier (`0x01` SHA-256 or `0x02` SHA3-384).
+    pub fn suite_id(&self) -> u8 {
+        if self.stark_proof_384.is_some() {
+            PROOF_SUITE_GOLDILOCKS_SHA3_384_V1
+        } else {
+            PROOF_SUITE_GOLDILOCKS_SHA256_V1
+        }
+    }
+
+    /// Wraps the inner STARK proof in a versioned [`ProofEnvelope`].
+    pub fn to_envelope(&self) -> ProofEnvelope {
+        if let Some(ref p384) = self.stark_proof_384 {
+            ProofEnvelope::from_stark_proof_384(p384)
+        } else {
+            ProofEnvelope::from_stark_proof(&self.stark_proof)
+        }
+    }
+
+    /// Deterministic byte encoding (`128-byte statement || StarkProof::to_bytes()` for suite `0x01`,
+    /// or `128-byte statement || PQ_SOLVENCY_SUITE_384_TAG || StarkProof384::to_bytes()` for
+    /// suite `0x02`).
     pub fn to_bytes(&self) -> Vec<u8> {
-        let proof_bytes = self.stark_proof.to_bytes();
-        let mut out = Vec::with_capacity(PQ_SOLVENCY_STATEMENT_BYTES + proof_bytes.len());
-        out.extend_from_slice(&self.statement.to_bytes());
-        out.extend_from_slice(&proof_bytes);
-        out
+        if let Some(ref p384) = self.stark_proof_384 {
+            let proof_bytes = p384.to_bytes();
+            let mut out = Vec::with_capacity(
+                PQ_SOLVENCY_STATEMENT_BYTES + PQ_SOLVENCY_SUITE_384_TAG.len() + proof_bytes.len(),
+            );
+            out.extend_from_slice(&self.statement.to_bytes());
+            out.extend_from_slice(&PQ_SOLVENCY_SUITE_384_TAG);
+            out.extend_from_slice(&proof_bytes);
+            out
+        } else {
+            let proof_bytes = self.stark_proof.to_bytes();
+            let mut out = Vec::with_capacity(PQ_SOLVENCY_STATEMENT_BYTES + proof_bytes.len());
+            out.extend_from_slice(&self.statement.to_bytes());
+            out.extend_from_slice(&proof_bytes);
+            out
+        }
     }
 
     /// Parses a [`PqSolvencyProof`] encoded by [`Self::to_bytes`].
@@ -487,10 +529,20 @@ impl PqSolvencyProof {
             return None;
         }
         let statement = PqSolvencyStatement::from_bytes(&bytes[..PQ_SOLVENCY_STATEMENT_BYTES])?;
-        let stark_proof = StarkProof::from_bytes(&bytes[PQ_SOLVENCY_STATEMENT_BYTES..])?;
+        let rest = &bytes[PQ_SOLVENCY_STATEMENT_BYTES..];
+        if let Some(tail) = rest.strip_prefix(&PQ_SOLVENCY_SUITE_384_TAG) {
+            let p384 = StarkProof384::from_bytes(tail)?;
+            return Some(Self {
+                statement,
+                stark_proof: empty_stark_proof(),
+                stark_proof_384: Some(p384),
+            });
+        }
+        let stark_proof = StarkProof::from_bytes(rest)?;
         Some(Self {
             statement,
             stark_proof,
+            stark_proof_384: None,
         })
     }
 }
@@ -797,13 +849,14 @@ fn build_solvency_trace(
 /// Generates a deterministic, post-quantum zero-knowledge STARK solvency proof that the
 /// Merkle-sum liability tree `customer_tree` satisfies `total_liabilities <= public_assets_bits`,
 /// bound to `(timestamp_unix, epoch, custodian_id)` to prevent cross-snapshot replay.
-pub fn prove_pq_solvency(
+fn prove_pq_solvency_inner(
     customer_tree: &PqCustomerTree,
     public_assets_bits: u128,
     timestamp_unix: u64,
     epoch: u64,
     custodian_id: [u8; 32],
     blind_seed: &[u8; 32],
+    pq128: bool,
 ) -> Result<PqSolvencyProof, StarkError> {
     let total_u64 = u64::try_from(customer_tree.total_liabilities)
         .ok()
@@ -881,19 +934,73 @@ pub fn prove_pq_solvency(
     let stmt_bytes = statement.to_bytes();
     let mut stark_seed = domain_hash("XCR.PQ_RESERVES.STARK_MASK.V2", &[blind_seed, &stmt_bytes]);
     let air = PqSolvencyAir { statement };
-    let res = prove(&air, &cols, &StarkParams::DEFAULT, stark_seed.0);
 
-    // Volatile-wipe every secret witness trace column and seed buffer before returning.
-    zeroize_bytes(&mut stark_seed.0);
-    for col in &mut cols {
-        zeroize_slice(col);
-    }
+    let out = if pq128 {
+        let res = prove_384(&air, &cols, &StarkParams::PQ_128, stark_seed.0);
+        zeroize_bytes(&mut stark_seed.0);
+        for col in &mut cols {
+            zeroize_slice(col);
+        }
+        let p384 = res?;
+        PqSolvencyProof {
+            statement,
+            stark_proof: empty_stark_proof(),
+            stark_proof_384: Some(p384),
+        }
+    } else {
+        let res = prove(&air, &cols, &StarkParams::DEFAULT, stark_seed.0);
+        // Volatile-wipe every secret witness trace column and seed buffer before returning.
+        zeroize_bytes(&mut stark_seed.0);
+        for col in &mut cols {
+            zeroize_slice(col);
+        }
+        let stark_proof = res?;
+        PqSolvencyProof {
+            statement,
+            stark_proof,
+            stark_proof_384: None,
+        }
+    };
+    Ok(out)
+}
 
-    let stark_proof = res?;
-    Ok(PqSolvencyProof {
-        statement,
-        stark_proof,
-    })
+pub fn prove_pq_solvency(
+    customer_tree: &PqCustomerTree,
+    public_assets_bits: u128,
+    timestamp_unix: u64,
+    epoch: u64,
+    custodian_id: [u8; 32],
+    blind_seed: &[u8; 32],
+) -> Result<PqSolvencyProof, StarkError> {
+    prove_pq_solvency_inner(
+        customer_tree,
+        public_assets_bits,
+        timestamp_unix,
+        epoch,
+        custodian_id,
+        blind_seed,
+        false,
+    )
+}
+
+/// PQ-128 (suite `0x02`, SHA3-384, `StarkParams::PQ_128`) variant of [`prove_pq_solvency`].
+pub fn prove_pq_solvency_pq128(
+    customer_tree: &PqCustomerTree,
+    public_assets_bits: u128,
+    timestamp_unix: u64,
+    epoch: u64,
+    custodian_id: [u8; 32],
+    blind_seed: &[u8; 32],
+) -> Result<PqSolvencyProof, StarkError> {
+    prove_pq_solvency_inner(
+        customer_tree,
+        public_assets_bits,
+        timestamp_unix,
+        epoch,
+        custodian_id,
+        blind_seed,
+        true,
+    )
 }
 
 fn prove_pq_solvency_seeded(
@@ -935,7 +1042,8 @@ pub fn prove_pq_solvency_with_os_rng(
     )
 }
 
-/// Verifies a post-quantum STARK solvency proof (`PqSolvencyProof`) in `< 1 ms`.
+/// Verifies a post-quantum STARK solvency proof (`PqSolvencyProof`) in `< 1 ms`, dispatching
+/// suite `0x01` (`StarkParams::DEFAULT`) and PQ-128 suite `0x02` (`StarkParams::PQ_128`).
 pub fn verify_pq_solvency(proof: &PqSolvencyProof) -> Result<(), VerifyError> {
     if proof.statement.public_assets_bits > u128::from(MAX_NOTE_VALUE) {
         return Err(VerifyError::BadStatement);
@@ -943,7 +1051,27 @@ pub fn verify_pq_solvency(proof: &PqSolvencyProof) -> Result<(), VerifyError> {
     let air = PqSolvencyAir {
         statement: proof.statement,
     };
-    verify(&air, &proof.stark_proof, &StarkParams::DEFAULT)
+    if let Some(ref p384) = proof.stark_proof_384 {
+        verify_384(&air, p384, &StarkParams::PQ_128)
+    } else {
+        verify(&air, &proof.stark_proof, &StarkParams::DEFAULT)
+    }
+}
+
+/// Suite-pinned verifier requiring a PQ-128 (suite `0x02`, SHA3-384, `StarkParams::PQ_128`)
+/// `PqSolvencyProof`; rejects suite `0x01` downgrades with [`VerifyError::BadStatement`].
+pub fn verify_pq_solvency_pq128(proof: &PqSolvencyProof) -> Result<(), VerifyError> {
+    let p384 = proof
+        .stark_proof_384
+        .as_ref()
+        .ok_or(VerifyError::BadStatement)?;
+    if proof.statement.public_assets_bits > u128::from(MAX_NOTE_VALUE) {
+        return Err(VerifyError::BadStatement);
+    }
+    let air = PqSolvencyAir {
+        statement: proof.statement,
+    };
+    verify_384(&air, p384, &StarkParams::PQ_128)
 }
 
 // ============================================================================================== //
@@ -1031,7 +1159,10 @@ const V3_CONST_COLS: [usize; 5] = [
 
 #[inline]
 fn split_120_u64(v: u128) -> (u64, u64) {
-    debug_assert!(v <= MAX_SOLVENCY_VALUE);
+    assert!(
+        v <= MAX_SOLVENCY_VALUE,
+        "solvency value exceeds 120-bit MAX_SOLVENCY_VALUE"
+    );
     ((v & LIMB_MASK) as u64, (v >> 60) as u64)
 }
 
@@ -1520,21 +1651,55 @@ impl PqSolvencyStatementV3 {
 }
 
 /// V3 post-quantum STARK proof that the Merkle-sum root `customer_tree_root` satisfies
-/// `0 <= total_liabilities <= public_assets_bits <= MAX_SOLVENCY_VALUE`.
+/// `0 <= total_liabilities <= public_assets_bits <= MAX_SOLVENCY_VALUE` (supporting both suite
+/// `0x01` SHA-256 and PQ-128 suite `0x02` SHA3-384).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PqSolvencyProofV3 {
     pub statement: PqSolvencyStatementV3,
     pub stark_proof: StarkProof,
+    /// Optional PQ-128 suite `0x02` (SHA3-384, `StarkParams::PQ_128`) proof.
+    pub stark_proof_384: Option<StarkProof384>,
 }
 
 impl PqSolvencyProofV3 {
-    /// Deterministic byte encoding (`128-byte statement || StarkProof::to_bytes()`).
+    /// Active proof suite identifier (`0x01` SHA-256 or `0x02` SHA3-384).
+    pub fn suite_id(&self) -> u8 {
+        if self.stark_proof_384.is_some() {
+            PROOF_SUITE_GOLDILOCKS_SHA3_384_V1
+        } else {
+            PROOF_SUITE_GOLDILOCKS_SHA256_V1
+        }
+    }
+
+    /// Wraps the inner STARK proof in a versioned [`ProofEnvelope`].
+    pub fn to_envelope(&self) -> ProofEnvelope {
+        if let Some(ref p384) = self.stark_proof_384 {
+            ProofEnvelope::from_stark_proof_384(p384)
+        } else {
+            ProofEnvelope::from_stark_proof(&self.stark_proof)
+        }
+    }
+
+    /// Deterministic byte encoding (`128-byte statement || StarkProof::to_bytes()` for suite `0x01`,
+    /// or `128-byte statement || PQ_SOLVENCY_SUITE_384_TAG || StarkProof384::to_bytes()` for
+    /// suite `0x02`).
     pub fn to_bytes(&self) -> Vec<u8> {
-        let proof_bytes = self.stark_proof.to_bytes();
-        let mut out = Vec::with_capacity(PQ_SOLVENCY_STATEMENT_BYTES + proof_bytes.len());
-        out.extend_from_slice(&self.statement.to_bytes());
-        out.extend_from_slice(&proof_bytes);
-        out
+        if let Some(ref p384) = self.stark_proof_384 {
+            let proof_bytes = p384.to_bytes();
+            let mut out = Vec::with_capacity(
+                PQ_SOLVENCY_STATEMENT_BYTES + PQ_SOLVENCY_SUITE_384_TAG.len() + proof_bytes.len(),
+            );
+            out.extend_from_slice(&self.statement.to_bytes());
+            out.extend_from_slice(&PQ_SOLVENCY_SUITE_384_TAG);
+            out.extend_from_slice(&proof_bytes);
+            out
+        } else {
+            let proof_bytes = self.stark_proof.to_bytes();
+            let mut out = Vec::with_capacity(PQ_SOLVENCY_STATEMENT_BYTES + proof_bytes.len());
+            out.extend_from_slice(&self.statement.to_bytes());
+            out.extend_from_slice(&proof_bytes);
+            out
+        }
     }
 
     /// Parses a [`PqSolvencyProofV3`] encoded by [`Self::to_bytes`].
@@ -1543,19 +1708,47 @@ impl PqSolvencyProofV3 {
             return None;
         }
         let statement = PqSolvencyStatementV3::from_bytes(&bytes[..PQ_SOLVENCY_STATEMENT_BYTES])?;
-        let stark_proof = StarkProof::from_bytes(&bytes[PQ_SOLVENCY_STATEMENT_BYTES..])?;
+        let rest = &bytes[PQ_SOLVENCY_STATEMENT_BYTES..];
+        if let Some(tail) = rest.strip_prefix(&PQ_SOLVENCY_SUITE_384_TAG) {
+            let p384 = StarkProof384::from_bytes(tail)?;
+            return Some(Self {
+                statement,
+                stark_proof: empty_stark_proof(),
+                stark_proof_384: Some(p384),
+            });
+        }
+        let stark_proof = StarkProof::from_bytes(rest)?;
         Some(Self {
             statement,
             stark_proof,
+            stark_proof_384: None,
         })
     }
 }
 
 /// Post-quantum STARK solvency AIR (V3) proving exact 120-bit solvency via `2×60-bit` limbs
 /// (`32` columns, `64` trace rows, `52` degree-`8` constraints).
+///
+/// Construct via [`PqSolvencyAirV3::new`] so `public_assets_bits <= MAX_SOLVENCY_VALUE` is
+/// enforced before entering [`Air::evaluate`] or [`Air::boundaries`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PqSolvencyAirV3 {
-    pub statement: PqSolvencyStatementV3,
+    statement: PqSolvencyStatementV3,
+}
+
+impl PqSolvencyAirV3 {
+    /// Validates `statement.public_assets_bits <= MAX_SOLVENCY_VALUE` and constructs the V3 AIR.
+    pub fn new(statement: PqSolvencyStatementV3) -> Option<Self> {
+        if statement.public_assets_bits > MAX_SOLVENCY_VALUE {
+            return None;
+        }
+        Some(Self { statement })
+    }
+
+    /// Returns the validated public statement bound into this AIR.
+    pub const fn statement(&self) -> &PqSolvencyStatementV3 {
+        &self.statement
+    }
 }
 
 impl Air for PqSolvencyAirV3 {
@@ -1707,7 +1900,7 @@ impl Air for PqSolvencyAirV3 {
     fn boundaries(&self) -> Vec<BoundaryConstraint> {
         let mut b = Vec::with_capacity(32);
 
-        // Cycle 0 (`row 0`): `hash_elements_in_domain` for 10 elements sets `cap = [2, DOMAIN, 0, 0]`.
+        // Cycle 0 (`row 0`): `hash_elements_in_domain` for 10 elements sets `cap = [2, DOMAIN, 1, 0]`.
         b.push(BoundaryConstraint {
             column: CAPACITY_START,
             row: 0,
@@ -1718,13 +1911,16 @@ impl Air for PqSolvencyAirV3 {
             row: 0,
             value: Fp::new(PQ_RES_SUM_DOMAIN_V3),
         });
-        for col in [CAPACITY_START + 2, CAPACITY_START + 3] {
-            b.push(BoundaryConstraint {
-                column: col,
-                row: 0,
-                value: Fp::ZERO,
-            });
-        }
+        b.push(BoundaryConstraint {
+            column: CAPACITY_START + 2,
+            row: 0,
+            value: Fp::ONE,
+        });
+        b.push(BoundaryConstraint {
+            column: CAPACITY_START + 3,
+            row: 0,
+            value: Fp::ZERO,
+        });
 
         // Cycle 1 (`row 8`): trailing zero padding on rate `[2..8]` after overwriting `[p_lo, p_hi]`.
         for col in 2..rpo::RATE_WIDTH {
@@ -1744,7 +1940,7 @@ impl Air for PqSolvencyAirV3 {
             });
         }
 
-        // Cycle 2 (`row 16`): `hash_elements_in_domain` for 7 elements sets `cap = [7, DOMAIN, 0, 0]`
+        // Cycle 2 (`row 16`): `hash_elements_in_domain` for 7 elements sets `cap = [7, DOMAIN, 1, 0]`
         // and rate `[p_lo, p_hi, blind0, blind1, blind2, assets_lo, assets_hi, 0]`.
         let (assets_lo, assets_hi) = split_120(self.statement.public_assets_bits);
         b.push(BoundaryConstraint {
@@ -1772,13 +1968,16 @@ impl Air for PqSolvencyAirV3 {
             row: 2 * CYCLE,
             value: Fp::new(PQ_SOLVENCY_DOMAIN_V3),
         });
-        for col in [CAPACITY_START + 2, CAPACITY_START + 3] {
-            b.push(BoundaryConstraint {
-                column: col,
-                row: 2 * CYCLE,
-                value: Fp::ZERO,
-            });
-        }
+        b.push(BoundaryConstraint {
+            column: CAPACITY_START + 2,
+            row: 2 * CYCLE,
+            value: Fp::ONE,
+        });
+        b.push(BoundaryConstraint {
+            column: CAPACITY_START + 3,
+            row: 2 * CYCLE,
+            value: Fp::ZERO,
+        });
 
         // Cycle 2 output (`row 23`): MUST equal `statement.liability_commitment`.
         for (j, &val) in self.statement.liability_commitment.iter().enumerate() {
@@ -1867,6 +2066,7 @@ fn build_solvency_trace_v3(w: &TraceWitnessV3<'_>) -> Vec<Vec<Fp>> {
     state0[7] = Fp::new(w.r_hi);
     state0[CAPACITY_START] = Fp::new(2);
     state0[CAPACITY_START + 1] = Fp::new(PQ_RES_SUM_DOMAIN_V3);
+    state0[CAPACITY_START + 2] = Fp::ONE;
     for (r, slot) in row_states[..CYCLE].iter_mut().enumerate() {
         *slot = state0;
         if r < NUM_ROUNDS {
@@ -1899,6 +2099,7 @@ fn build_solvency_trace_v3(w: &TraceWitnessV3<'_>) -> Vec<Vec<Fp>> {
     state2[6] = Fp::new(w.assets_hi);
     state2[CAPACITY_START] = Fp::new(7);
     state2[CAPACITY_START + 1] = Fp::new(PQ_SOLVENCY_DOMAIN_V3);
+    state2[CAPACITY_START + 2] = Fp::ONE;
     for (offset, slot) in row_states[2 * CYCLE..].iter_mut().enumerate() {
         *slot = state2;
         if offset < NUM_ROUNDS {
@@ -1939,9 +2140,8 @@ fn build_solvency_trace_v3(w: &TraceWitnessV3<'_>) -> Vec<Vec<Fp>> {
     cols
 }
 
-/// Generates a deterministic V3 post-quantum STARK solvency proof under explicit [`StarkParams`],
-/// proving `0 <= total_liabilities <= public_assets_bits <= MAX_SOLVENCY_VALUE`.
-pub fn prove_solvency_v3_with_params(
+#[allow(clippy::too_many_arguments)]
+fn prove_solvency_v3_inner(
     customer_tree: &PqCustomerTreeV3,
     public_assets_bits: u128,
     timestamp_unix: u64,
@@ -1949,6 +2149,7 @@ pub fn prove_solvency_v3_with_params(
     custodian_id: [u8; 32],
     blind_seed: &[u8; 32],
     params: &StarkParams,
+    pq128: bool,
 ) -> Result<PqSolvencyProofV3, StarkError> {
     let total = customer_tree.total_liabilities;
     if total > MAX_SOLVENCY_VALUE {
@@ -2046,22 +2247,86 @@ pub fn prove_solvency_v3_with_params(
         "XCR.PQ_RESERVES.STARK_MASK.V2",
         &[PQ_SOLVENCY_AIR_ID_NEXT.as_bytes(), blind_seed, &stmt_bytes],
     );
-    let air = PqSolvencyAirV3 { statement };
-    let res = prove(&air, &cols, params, stark_seed.0);
+    let air = PqSolvencyAirV3::new(statement).ok_or(StarkError::InvalidTrace(
+        "public assets exceed 120-bit STARK bound",
+    ))?;
 
-    zeroize_bytes(&mut stark_seed.0);
-    for col in &mut cols {
-        zeroize_slice(col);
-    }
-
-    let stark_proof = res?;
-    Ok(PqSolvencyProofV3 {
-        statement,
-        stark_proof,
-    })
+    let out = if pq128 {
+        let res = prove_384(&air, &cols, params, stark_seed.0);
+        zeroize_bytes(&mut stark_seed.0);
+        for col in &mut cols {
+            zeroize_slice(col);
+        }
+        let p384 = res?;
+        PqSolvencyProofV3 {
+            statement,
+            stark_proof: empty_stark_proof(),
+            stark_proof_384: Some(p384),
+        }
+    } else {
+        let res = prove(&air, &cols, params, stark_seed.0);
+        zeroize_bytes(&mut stark_seed.0);
+        for col in &mut cols {
+            zeroize_slice(col);
+        }
+        let stark_proof = res?;
+        PqSolvencyProofV3 {
+            statement,
+            stark_proof,
+            stark_proof_384: None,
+        }
+    };
+    Ok(out)
 }
 
-/// Generates a deterministic V3 post-quantum STARK solvency proof under [`StarkParams::DEFAULT`].
+/// Generates a deterministic V3 post-quantum STARK solvency proof (suite `0x01`) under explicit
+/// [`StarkParams`], proving `0 <= total_liabilities <= public_assets_bits <= MAX_SOLVENCY_VALUE`.
+pub fn prove_solvency_v3_with_params(
+    customer_tree: &PqCustomerTreeV3,
+    public_assets_bits: u128,
+    timestamp_unix: u64,
+    epoch: u64,
+    custodian_id: [u8; 32],
+    blind_seed: &[u8; 32],
+    params: &StarkParams,
+) -> Result<PqSolvencyProofV3, StarkError> {
+    prove_solvency_v3_inner(
+        customer_tree,
+        public_assets_bits,
+        timestamp_unix,
+        epoch,
+        custodian_id,
+        blind_seed,
+        params,
+        false,
+    )
+}
+
+/// Generates a deterministic V3 post-quantum STARK solvency proof (PQ-128 suite `0x02`, SHA3-384)
+/// under explicit [`StarkParams`].
+pub fn prove_solvency_v3_pq128_with_params(
+    customer_tree: &PqCustomerTreeV3,
+    public_assets_bits: u128,
+    timestamp_unix: u64,
+    epoch: u64,
+    custodian_id: [u8; 32],
+    blind_seed: &[u8; 32],
+    params: &StarkParams,
+) -> Result<PqSolvencyProofV3, StarkError> {
+    prove_solvency_v3_inner(
+        customer_tree,
+        public_assets_bits,
+        timestamp_unix,
+        epoch,
+        custodian_id,
+        blind_seed,
+        params,
+        true,
+    )
+}
+
+/// Generates a deterministic V3 post-quantum STARK solvency proof (suite `0x01`) under
+/// [`StarkParams::DEFAULT`].
 pub fn prove_solvency_v3(
     customer_tree: &PqCustomerTreeV3,
     public_assets_bits: u128,
@@ -2081,23 +2346,60 @@ pub fn prove_solvency_v3(
     )
 }
 
-/// Verifies a V3 post-quantum STARK solvency proof under explicit [`StarkParams`].
+/// Generates a deterministic V3 post-quantum STARK solvency proof (PQ-128 suite `0x02`, SHA3-384)
+/// under [`StarkParams::PQ_128`].
+pub fn prove_solvency_v3_pq128(
+    customer_tree: &PqCustomerTreeV3,
+    public_assets_bits: u128,
+    timestamp_unix: u64,
+    epoch: u64,
+    custodian_id: [u8; 32],
+    blind_seed: &[u8; 32],
+) -> Result<PqSolvencyProofV3, StarkError> {
+    prove_solvency_v3_pq128_with_params(
+        customer_tree,
+        public_assets_bits,
+        timestamp_unix,
+        epoch,
+        custodian_id,
+        blind_seed,
+        &StarkParams::PQ_128,
+    )
+}
+
+/// Verifies a V3 post-quantum STARK solvency proof under explicit [`StarkParams`], dispatching
+/// suite `0x01` (SHA-256) and suite `0x02` (SHA3-384).
 pub fn verify_solvency_v3_with_params(
     proof: &PqSolvencyProofV3,
     params: &StarkParams,
 ) -> Result<(), VerifyError> {
-    if proof.statement.public_assets_bits > MAX_SOLVENCY_VALUE {
-        return Err(VerifyError::BadStatement);
+    let air = PqSolvencyAirV3::new(proof.statement).ok_or(VerifyError::BadStatement)?;
+    if let Some(ref p384) = proof.stark_proof_384 {
+        verify_384(&air, p384, params)
+    } else {
+        verify(&air, &proof.stark_proof, params)
     }
-    let air = PqSolvencyAirV3 {
-        statement: proof.statement,
-    };
-    verify(&air, &proof.stark_proof, params)
 }
 
-/// Verifies a V3 post-quantum STARK solvency proof under [`StarkParams::DEFAULT`].
+/// Verifies a V3 post-quantum STARK solvency proof, dispatching suite `0x01`
+/// (`StarkParams::DEFAULT`) and PQ-128 suite `0x02` (`StarkParams::PQ_128`).
 pub fn verify_solvency_v3(proof: &PqSolvencyProofV3) -> Result<(), VerifyError> {
-    verify_solvency_v3_with_params(proof, &StarkParams::DEFAULT)
+    if proof.stark_proof_384.is_some() {
+        verify_solvency_v3_with_params(proof, &StarkParams::PQ_128)
+    } else {
+        verify_solvency_v3_with_params(proof, &StarkParams::DEFAULT)
+    }
+}
+
+/// Suite-pinned verifier requiring a PQ-128 (suite `0x02`, SHA3-384, `StarkParams::PQ_128`)
+/// `PqSolvencyProofV3`; rejects suite `0x01` downgrades with [`VerifyError::BadStatement`].
+pub fn verify_solvency_v3_pq128(proof: &PqSolvencyProofV3) -> Result<(), VerifyError> {
+    let p384 = proof
+        .stark_proof_384
+        .as_ref()
+        .ok_or(VerifyError::BadStatement)?;
+    let air = PqSolvencyAirV3::new(proof.statement).ok_or(VerifyError::BadStatement)?;
+    verify_384(&air, p384, &StarkParams::PQ_128)
 }
 
 #[cfg(test)]
@@ -2301,16 +2603,15 @@ mod tests {
 
     #[test]
     fn solvency_v3_proofs_have_100_proven_bits() {
-        let air = PqSolvencyAirV3 {
-            statement: PqSolvencyStatementV3 {
-                customer_tree_root: [Fp::ONE; 4],
-                liability_commitment: [Fp::ONE; 4],
-                public_assets_bits: MAX_SOLVENCY_VALUE,
-                timestamp_unix: 1_700_000_000,
-                epoch: 10,
-                custodian_id: [0xAB; 32],
-            },
-        };
+        let air = PqSolvencyAirV3::new(PqSolvencyStatementV3 {
+            customer_tree_root: [Fp::ONE; 4],
+            liability_commitment: [Fp::ONE; 4],
+            public_assets_bits: MAX_SOLVENCY_VALUE,
+            timestamp_unix: 1_700_000_000,
+            epoch: 10,
+            custodian_id: [0xAB; 32],
+        })
+        .unwrap();
         assert_eq!(air.id(), "XCR.STARK.PQ_SOLVENCY_RESERVES.V3");
         assert_eq!(air.width(), 32);
         assert_eq!(air.trace_rows(), 64);
@@ -2488,6 +2789,7 @@ mod tests {
                 stark_proof: prove_solvency_v3(&carry_tree, 1u128 << 60, 1, 1, [0; 32], &[0; 32])
                     .unwrap()
                     .stark_proof,
+                stark_proof_384: None,
             }),
             Err(VerifyError::BadStatement)
         );
@@ -2617,7 +2919,7 @@ mod tests {
         let assert_unsat = |s: PqSolvencyStatementV3, cols: Vec<Vec<Fp>>| {
             assert_eq!(
                 prove(
-                    &PqSolvencyAirV3 { statement: s },
+                    &PqSolvencyAirV3::new(s).unwrap(),
                     &cols,
                     &StarkParams::DEFAULT,
                     [0x33; 32]
@@ -2698,5 +3000,82 @@ mod tests {
             assets_hi: fp_hi,
         });
         assert_unsat(fake_stmt, fake_cols);
+    }
+
+    /// Regression test for STARK-M02 and STARK-M05:
+    /// - `PqSolvencyAirV3::new` rejects `public_assets_bits > MAX_SOLVENCY_VALUE`.
+    /// - Both V2 (`PqSolvencyProof`) and V3 (`PqSolvencyProofV3`) prove, round-trip, verify under
+    ///   PQ-128 (suite 0x02, SHA3-384), and block suite 0x01 downgrade under suite-pinned
+    ///   `verify_pq_solvency_pq128` / `verify_solvency_v3_pq128`.
+    #[test]
+    fn solvency_v3_checked_air_and_pq128_v2_v3_roundtrip_and_downgrade_rejection() {
+        let bad_stmt = PqSolvencyStatementV3 {
+            customer_tree_root: [Fp::ONE; 4],
+            liability_commitment: [Fp::ONE; 4],
+            public_assets_bits: MAX_SOLVENCY_VALUE + 1,
+            timestamp_unix: 1,
+            epoch: 1,
+            custodian_id: [0; 32],
+        };
+        assert!(PqSolvencyAirV3::new(bad_stmt).is_none());
+
+        let ok_stmt = PqSolvencyStatementV3 {
+            public_assets_bits: MAX_SOLVENCY_VALUE,
+            ..bad_stmt
+        };
+        assert_eq!(PqSolvencyAirV3::new(ok_stmt).unwrap().statement(), &ok_stmt);
+
+        // V2 PQ-128 prove + wire round-trip + verify + downgrade block:
+        let (tree_v2, _) = build_pq_customer_tree(&sample_customers()).unwrap();
+        let seed = [0x66; 32];
+        let v2_pq128 =
+            prove_pq_solvency_pq128(&tree_v2, 150_000_000, 1_700_000_001, 10, [0x22; 32], &seed)
+                .expect("V2 PQ-128 solvency proves");
+        assert_eq!(v2_pq128.suite_id(), PROOF_SUITE_GOLDILOCKS_SHA3_384_V1);
+        let v2_wire = v2_pq128.to_bytes();
+        let v2_decoded = PqSolvencyProof::from_bytes(&v2_wire).expect("V2 PQ-128 decodes");
+        assert_eq!(v2_decoded, v2_pq128);
+        assert_eq!(verify_pq_solvency(&v2_decoded), Ok(()));
+        assert_eq!(verify_pq_solvency_pq128(&v2_decoded), Ok(()));
+
+        let v2_01 =
+            prove_pq_solvency(&tree_v2, 150_000_000, 1_700_000_001, 10, [0x22; 32], &seed).unwrap();
+        assert_eq!(verify_pq_solvency(&v2_01), Ok(()));
+        assert_eq!(
+            verify_pq_solvency_pq128(&v2_01),
+            Err(VerifyError::BadStatement)
+        );
+
+        // V3 PQ-128 prove + wire round-trip + verify + downgrade block:
+        let large_bal = (2u128 << 60) | LIMB_MASK;
+        let (tree_v3, _) = build_pq_customer_tree_v3(&[
+            ([Fp::new(101); 4], large_bal, [Fp::new(3); 3]),
+            ([Fp::new(202); 4], 999, [Fp::new(4); 3]),
+        ])
+        .unwrap();
+        let assets_v3 = tree_v3.total_liabilities + (1u128 << 60);
+        let v3_pq128 =
+            prove_solvency_v3_pq128(&tree_v3, assets_v3, 1_700_000_002, 11, [0x33; 32], &seed)
+                .expect("V3 PQ-128 solvency proves");
+        assert_eq!(v3_pq128.suite_id(), PROOF_SUITE_GOLDILOCKS_SHA3_384_V1);
+        let v3_wire = v3_pq128.to_bytes();
+        let v3_decoded = PqSolvencyProofV3::from_bytes(&v3_wire).expect("V3 PQ-128 decodes");
+        assert_eq!(v3_decoded, v3_pq128);
+        assert_eq!(verify_solvency_v3(&v3_decoded), Ok(()));
+        assert_eq!(verify_solvency_v3_pq128(&v3_decoded), Ok(()));
+
+        let v3_01 =
+            prove_solvency_v3(&tree_v3, assets_v3, 1_700_000_002, 11, [0x33; 32], &seed).unwrap();
+        assert_eq!(verify_solvency_v3(&v3_01), Ok(()));
+        assert_eq!(
+            verify_solvency_v3_pq128(&v3_01),
+            Err(VerifyError::BadStatement)
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "solvency value exceeds 120-bit MAX_SOLVENCY_VALUE")]
+    fn split_120_u64_panics_at_runtime_above_max_solvency_value() {
+        let _ = split_120_u64(MAX_SOLVENCY_VALUE + 1);
     }
 }

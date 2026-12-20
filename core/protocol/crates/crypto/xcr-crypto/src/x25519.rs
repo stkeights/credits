@@ -515,6 +515,11 @@ pub fn is_canonical_high_order_x25519_point(bytes: &[u8; 32]) -> bool {
 
 /// Returns `true` if `point` is one of the RFC 7748 Curve25519 (or quadratic-twist) low-order
 /// u-coordinates that map every clamped scalar to the all-zero output.
+///
+/// Retained strictly for unit tests cross-checking [`is_canonical_high_order_x25519_point`];
+/// production callers MUST use [`is_canonical_high_order_x25519_point`] so non-canonical encodings
+/// (`>= 2^255 - 19` or bit 255 set) are also rejected.
+#[cfg(test)]
 pub(crate) fn is_low_order_point(point: &[u8; 32]) -> bool {
     // Fixed non-zero probe scalar; after RFC 7748 clamping (`8 * k'`), it is coprime to both the
     // prime subgroup order `l` and the quadratic-twist prime order, so `x25519` yields all zeros

@@ -37,6 +37,7 @@
 use super::*;
 use alloc::vec;
 use alloc::vec::Vec;
+use xcr_codec::wire::WireError;
 
 /// Most bytes of sync items in one catch-up page. The transport fragments large messages, so
 /// a page can be far bigger than one datagram: 48 KiB keeps it well under the transport's
@@ -135,6 +136,19 @@ pub enum SyncItem {
         settled_fees: Amount,
         shares: Vec<(ComputeShare, PublicKey, PublicKey)>,
     },
+    /// A full V3 unlinkable stealth announcement (`tag 20`), preserving agile ML-KEM-768/1024
+    /// ciphertext, `janus_tag`, sealed memo, optional OVK `out_ciphertext`, and `epoch` across
+    /// catch-up sync without stripping V3 fields.
+    StealthOutputV3 {
+        one_time_address: Address,
+        kem_ciphertext: Vec<u8>,
+        ephemeral_x25519: [u8; 32],
+        view_tag: u8,
+        memo_encrypted: Vec<u8>,
+        janus_tag: [u8; 16],
+        out_ciphertext: Vec<u8>,
+        epoch: EpochId,
+    },
     /// An item from a newer release that this one doesn't recognise, kept as its raw bytes
     /// (tag first). A `critical` item holds state the importing node needs, so the node stops
     /// syncing and asks its operator to upgrade; any other is skipped.
@@ -167,6 +181,34 @@ impl SyncItem {
     /// Size of the item inside a sync page, frame included.
     pub fn framed_len(&self) -> usize {
         SYNC_ITEM_FRAME_BYTES + self.encoded_len()
+    }
+
+    /// Checked version of [`Self::encode_framed`] returning [`WireError`] if any field violates
+    /// its wire bounds. Leaves `out` unchanged on error.
+    pub fn try_encode_framed(&self, out: &mut Vec<u8>) -> Result<(), WireError> {
+        let start = out.len();
+        out.push(if self.is_critical() {
+            SYNC_ITEM_CRITICAL
+        } else {
+            0
+        });
+        let len_pos = out.len();
+        out.extend_from_slice(&0u32.to_le_bytes());
+        let body_start = out.len();
+        if let Err(err) = self.try_encode_into(out) {
+            out.truncate(start);
+            return Err(err);
+        }
+        let body_len = out.len() - body_start;
+        let Ok(len_u32) = u32::try_from(body_len) else {
+            out.truncate(start);
+            return Err(WireError::LengthOverflow {
+                len: body_len,
+                max: u32::MAX as usize,
+            });
+        };
+        out[len_pos..len_pos + 4].copy_from_slice(&len_u32.to_le_bytes());
+        Ok(())
     }
 
     /// Writes the item as a sync-page frame: `flags | len u32 | item`. The frame lets a

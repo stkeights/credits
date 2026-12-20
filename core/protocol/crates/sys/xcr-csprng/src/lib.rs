@@ -49,7 +49,8 @@
 //!   the kernel CSPRNG is initialized; no cached file descriptor; requires glibc 2.25+ on Linux
 //!   and Android API 28+).
 //! - **Apple (macOS, iOS, tvOS, watchOS, visionOS), OpenBSD, NetBSD:** `getentropy(2)` in
-//!   256-byte chunks (requires macOS 10.12+ / iOS 10+ / tvOS 10+ / watchOS 3+ / visionOS 1+).
+//!   256-byte chunks (requires macOS 10.12+ / iOS 10+ / tvOS 10+ / watchOS 3+ / visionOS 1+ /
+//!   NetBSD 10.0+).
 //! - **Other Unix:** reads `/dev/urandom` via a cached `OnceLock<File>` descriptor (avoiding file
 //!   descriptor exhaustion under `RLIMIT_NOFILE`).
 //! - **WebAssembly (`wasm32`):** compiles cleanly and returns
@@ -71,12 +72,12 @@
 extern crate alloc;
 
 pub mod csprng;
-#[cfg(any(test, feature = "release-suite"))]
+#[cfg(any(all(test, feature = "std"), feature = "release-suite"))]
 mod release_probe;
 pub mod zeroize;
 
 pub use csprng::{CsprngError, OS_RNG_CONTRACT, fill_bytes, random_32};
-#[cfg(any(test, feature = "release-suite"))]
+#[cfg(any(all(test, feature = "std"), feature = "release-suite"))]
 pub use release_probe::release_probe;
 pub use zeroize::{
     Zeroize, Zeroizing, wipe_bytes, wipe_slice, wipe_vec, zeroize_bytes, zeroize_slice, zeroize_vec,

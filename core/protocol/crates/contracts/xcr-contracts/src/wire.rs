@@ -37,8 +37,8 @@
 
 use alloc::vec::Vec;
 use xcr_crypto::{
-    HYBRID_KEY_BUNDLE_BYTES, HybridKeyBundle, Keypair, PublicKey, STEALTH_KEM_CT_BYTES,
-    SignatureScheme,
+    HYBRID_KEY_BUNDLE_BYTES, HybridKeyBundle, Keypair, ML_KEM_768, ML_KEM_1024, PublicKey,
+    STEALTH_KEM_CT_BYTES, SignatureScheme,
 };
 use xcr_primitives::{Address, Amount, EpochId, Hash32};
 
@@ -266,6 +266,56 @@ impl Codec<Vec<u8>> for Kem {
     }
 }
 
+/// Agile ML-KEM ciphertext codec accepting either `ML-KEM-768` (`1,088` B) or `ML-KEM-1024`
+/// (`1,568` B) ciphertexts, length-prefixed with a `u32` (wire-compatible with [`Kem`]).
+pub struct AgileKem;
+impl Codec<Vec<u8>> for AgileKem {
+    fn put(&self, value: &Vec<u8>, out: &mut Vec<u8>) {
+        self.try_put(value, out).expect(
+            "AgileKem ciphertext length must be ML-KEM-768 (1,088 B) or ML-KEM-1024 (1,568 B)",
+        );
+    }
+    fn try_put(&self, value: &Vec<u8>, out: &mut Vec<u8>) -> Result<(), WireError> {
+        let len = value.len();
+        if len == ML_KEM_768.ciphertext_bytes || len == ML_KEM_1024.ciphertext_bytes {
+            Bytes(ML_KEM_1024.ciphertext_bytes).try_put(value, out)
+        } else if len < ML_KEM_768.ciphertext_bytes {
+            Err(WireError::LengthUnderflow {
+                len,
+                min: ML_KEM_768.ciphertext_bytes,
+            })
+        } else if len > ML_KEM_1024.ciphertext_bytes {
+            Err(WireError::LengthOverflow {
+                len,
+                max: ML_KEM_1024.ciphertext_bytes,
+            })
+        } else {
+            Err(WireError::LengthOverflow {
+                len,
+                max: ML_KEM_768.ciphertext_bytes,
+            })
+        }
+    }
+    fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
+        let ct = Bytes(ML_KEM_1024.ciphertext_bytes).take(bytes, pos)?;
+        (ct.len() == ML_KEM_768.ciphertext_bytes || ct.len() == ML_KEM_1024.ciphertext_bytes)
+            .then_some(ct)
+    }
+    fn len(&self, value: &Vec<u8>) -> usize {
+        4 + value.len()
+    }
+    fn min_encoded_bytes(&self) -> usize {
+        4 + ML_KEM_768.ciphertext_bytes
+    }
+    fn sample(&self, s: &mut Sampler) -> Vec<u8> {
+        let len = match s.mode {
+            SampleMode::Smallest | SampleMode::Typical => ML_KEM_768.ciphertext_bytes,
+            SampleMode::Largest => ML_KEM_1024.ciphertext_bytes,
+        };
+        s.bytes(len)
+    }
+}
+
 /// A hybrid account's key bundle: its two public keys, refused unless the first is a valid
 /// curve point.
 pub struct Bundle;
@@ -363,5 +413,40 @@ mod tests {
         MultisigSig.try_put(&msig_payload, &mut mbuf).unwrap();
         let mut mpos = 0;
         assert_eq!(MultisigSig.take(&mbuf, &mut mpos).unwrap(), msig_payload);
+    }
+
+    #[test]
+    fn agile_kem_accepts_ml_kem_768_and_ml_kem_1024_and_rejects_other_lengths() {
+        for valid_len in [ML_KEM_768.ciphertext_bytes, ML_KEM_1024.ciphertext_bytes] {
+            let ct = alloc::vec![0xab; valid_len];
+            let mut buf = Vec::new();
+            AgileKem.try_put(&ct, &mut buf).unwrap();
+            assert_eq!(buf.len(), 4 + valid_len);
+            let mut pos = 0usize;
+            assert_eq!(AgileKem.take(&buf, &mut pos), Some(ct));
+            assert_eq!(pos, buf.len());
+        }
+        for bad_len in [0usize, 1, 1087, 1089, 1567, 1569] {
+            let bad = alloc::vec![0xcd; bad_len];
+            let mut buf = alloc::vec![0xff];
+            assert!(AgileKem.try_put(&bad, &mut buf).is_err());
+            assert_eq!(
+                buf,
+                alloc::vec![0xff],
+                "try_put must not mutate out on error"
+            );
+
+            let mut raw = Vec::new();
+            raw.extend_from_slice(&(bad_len as u32).to_le_bytes());
+            raw.extend_from_slice(&bad);
+            assert_eq!(AgileKem.take(&raw, &mut 0), None);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "AgileKem ciphertext length")]
+    fn agile_kem_put_fails_closed_on_invalid_length() {
+        let mut buf = Vec::new();
+        AgileKem.put(&alloc::vec![0xcd; 100], &mut buf);
     }
 }

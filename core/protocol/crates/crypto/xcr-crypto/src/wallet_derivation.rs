@@ -45,13 +45,16 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
+use xcr_codec::hex::{hex_decode, hex_decode_array, hex_encode};
 use xcr_primitives::{Address, Hash32};
 
 use crate::chacha20poly1305::{open_in_place, seal_in_place};
-use crate::domain_hash::domain_hash;
+use crate::constant_time::ct_eq_slice;
+use crate::domain_hash::{domain_hash, domain_hash_shake256_256};
+use crate::hybrid_handshake::KemSuiteId;
 use crate::keystore_codec::{GUARDIAN_KEY, WOTS_LEAF_COUNTER};
 use crate::signing_keys::{Keypair, SignatureScheme};
-use crate::stealth::{StealthKeypair, StealthViewKey};
+use crate::stealth::{StealthKeypair, StealthKeypairV4, StealthViewKey, StealthViewKeyV4};
 use crate::wots_merkle::WOTS_MAX_SIGNATURES;
 use crate::zeroize::{ZeroizingSeed, zeroize_bytes, zeroize_vec};
 
@@ -69,17 +72,33 @@ pub const MOVE_TO_NEW_WALLET_MEMO: &str = "Moved to a new wallet";
 
 /// Domain tag for the wallet's public account signing key (matches `xcr_contracts::keys`).
 pub const ACCOUNT_KEY_TAG: &str = "XCR.WALLET.POCKET_KEY.V1";
-/// Domain tag for the private (stealth) receiving key.
+/// Domain tag for deriving a wallet's `SLH-DSA-256s` (`0x07`) account signing key seed.
+pub const SLH_DSA_256S_ACCOUNT_KEY_TAG: &str = "XCR.WALLET.SLH_DSA_256S_KEY.V1";
+/// Domain tag for deriving a wallet's `HybridMlDsa87` (`0x02`) account signing key seed.
+pub const HYBRID87_ACCOUNT_KEY_TAG: &str = "XCR.WALLET.HYBRID87_KEY.V1";
+/// Domain tag for deriving a wallet's `SLH-DSA-128s` (`0x03`) account signing key seed.
+pub const SLH_DSA_ACCOUNT_KEY_TAG: &str = "XCR.WALLET.SLH_DSA_128S_KEY.V1";
+/// Domain tag for the private (stealth V3) receiving key.
 pub const STEALTH_KEY_TAG: &str = "XCR.WALLET.STEALTH_KEY.V1";
+/// Domain tag for deriving a wallet's Year-80 / Year-150 hardened V4 stealth seed.
+pub const STEALTH_V4_KEY_TAG: &str = "XCR.WALLET.STEALTH_V4_KEY.V1";
 /// Domain tag for the Safety Vault's hash-based (WOTS+) guardian key.
 pub const PQ_GUARDIAN_TAG: &str = "XCR.WALLET.PQ_GUARDIAN.V1";
 /// Domain tag for a fresh per-device WOTS+ guardian key bound to owner, generation, and device entropy.
 pub const GUARDIAN_FRESH_KEY_TAG: &str = "XCR.GUARDIAN.FRESH_KEY.V1";
 /// Domain tag for a stateless hybrid (`HybridSchnorr25519MlDsa65`) vault guardian key.
 pub const GUARDIAN_STATELESS_HYBRID_TAG: &str = "XCR.GUARDIAN.STATELESS_HYBRID.V1";
+/// Domain tag for a stateless NIST Level-5 `SLH-DSA-256s` (`0x07`) vault guardian key.
+pub const GUARDIAN_STATELESS_SLH_DSA_256S_TAG: &str = "XCR.GUARDIAN.STATELESS_SLH_DSA_256S.V1";
+/// Domain tag for a stateless `HybridMlDsa87` vault guardian key.
+pub const GUARDIAN_STATELESS_HYBRID87_TAG: &str = "XCR.GUARDIAN.STATELESS_HYBRID87.V1";
+/// Domain tag for a stateless `SLH-DSA-128s` vault guardian key.
+pub const GUARDIAN_STATELESS_SLH_DSA_TAG: &str = "XCR.GUARDIAN.STATELESS_SLH_DSA.V1";
 
 /// Header token of `guardian-key.txt` (`XCR_GUARDIAN_KEY_V1 <generation> <entropy_hex> <root_hex>\n`).
 pub const GUARDIAN_KEY_MAGIC: &str = "XCR_GUARDIAN_KEY_V1";
+/// Header token of `stateless-guardian-key.txt` (`XCR_STATELESS_GUARDIAN_V1 ...`).
+pub const STATELESS_GUARDIAN_KEY_MAGIC: &str = "XCR_STATELESS_GUARDIAN_V1";
 /// Header token of `wots-<merkle_root_hex>.leaf` (`XCR_WOTS_NEXT_LEAF_V1 <next_unused_leaf>\n`).
 pub const WOTS_LEAF_FILE_MAGIC: &str = "XCR_WOTS_NEXT_LEAF_V1";
 
@@ -147,6 +166,81 @@ pub fn account_secret_zeroizing(wallet_seed: &[u8; 32]) -> ZeroizingSeed {
     seed
 }
 
+/// Derives the 32-byte post-lattice `SLH-DSA-256s` (`0x07`) account secret seed via SHAKE256
+/// (`XCR.WALLET.SLH_DSA_256S_KEY.V1`), wrapped in a [`ZeroizingSeed`] wiped on drop.
+#[must_use]
+pub fn slh_dsa_256s_account_secret(wallet_seed: &[u8; 32]) -> ZeroizingSeed {
+    let mut derived = domain_hash_shake256_256(SLH_DSA_256S_ACCOUNT_KEY_TAG, &[wallet_seed]).0;
+    let seed = ZeroizingSeed::new(derived);
+    zeroize_bytes(&mut derived);
+    seed
+}
+
+/// Derives the wallet's NIST Level-5 post-lattice **`SLH-DSA-256s` (`0x07`)** account keypair.
+#[must_use]
+pub fn slh_dsa_256s_account_keypair(wallet_seed: &[u8; 32]) -> Keypair {
+    let seed = slh_dsa_256s_account_secret(wallet_seed);
+    Keypair::from_seed(SignatureScheme::SlhDsa256s, *seed.as_bytes())
+}
+
+/// Derives the 32-byte `HybridMlDsa87` (`0x02`) account secret seed via SHAKE256
+/// (`XCR.WALLET.HYBRID87_KEY.V1`), wrapped in a [`ZeroizingSeed`] wiped on drop.
+#[must_use]
+pub fn hybrid87_account_secret(wallet_seed: &[u8; 32]) -> ZeroizingSeed {
+    let mut derived = domain_hash_shake256_256(HYBRID87_ACCOUNT_KEY_TAG, &[wallet_seed]).0;
+    let seed = ZeroizingSeed::new(derived);
+    zeroize_bytes(&mut derived);
+    seed
+}
+
+/// Derives the wallet's NIST Level-5 **`HybridMlDsa87` (`0x02`)** account keypair.
+#[must_use]
+pub fn hybrid87_account_keypair(wallet_seed: &[u8; 32]) -> Keypair {
+    let seed = hybrid87_account_secret(wallet_seed);
+    Keypair::from_seed(SignatureScheme::HybridMlDsa87, *seed.as_bytes())
+}
+
+/// Derives the 32-byte `SLH-DSA-128s` (`0x03`) account secret seed via SHAKE256
+/// (`XCR.WALLET.SLH_DSA_128S_KEY.V1`), wrapped in a [`ZeroizingSeed`] wiped on drop.
+#[must_use]
+pub fn slh_dsa_account_secret(wallet_seed: &[u8; 32]) -> ZeroizingSeed {
+    let mut derived = domain_hash_shake256_256(SLH_DSA_ACCOUNT_KEY_TAG, &[wallet_seed]).0;
+    let seed = ZeroizingSeed::new(derived);
+    zeroize_bytes(&mut derived);
+    seed
+}
+
+/// Derives the wallet's **`SLH-DSA-128s` (`0x03`)** account keypair.
+#[must_use]
+pub fn slh_dsa_account_keypair(wallet_seed: &[u8; 32]) -> Keypair {
+    let seed = slh_dsa_account_secret(wallet_seed);
+    Keypair::from_seed(SignatureScheme::SlhDsa, *seed.as_bytes())
+}
+
+/// Derives the wallet's stateless post-quantum account [`Keypair`] for `scheme`
+/// (`HybridSchnorr25519MlDsa65`, `HybridMlDsa87`, `SlhDsa`, or `SlhDsa256s` `0x07`).
+///
+/// Returns `None` for classical, stateful (`WotsPlusMerkle`), or multisig schemes.
+#[must_use]
+pub fn account_keypair_for_scheme(
+    wallet_seed: &[u8; 32],
+    scheme: SignatureScheme,
+) -> Option<Keypair> {
+    match scheme {
+        SignatureScheme::HybridSchnorr25519MlDsa65 => {
+            let seed = account_secret_zeroizing(wallet_seed);
+            Some(Keypair::from_seed(
+                SignatureScheme::HybridSchnorr25519MlDsa65,
+                *seed.as_bytes(),
+            ))
+        }
+        SignatureScheme::SlhDsa256s => Some(slh_dsa_256s_account_keypair(wallet_seed)),
+        SignatureScheme::HybridMlDsa87 => Some(hybrid87_account_keypair(wallet_seed)),
+        SignatureScheme::SlhDsa => Some(slh_dsa_account_keypair(wallet_seed)),
+        _ => None,
+    }
+}
+
 /// Derives the 32-byte stealth receiving seed (`XCR.WALLET.STEALTH_KEY.V1`).
 #[must_use]
 pub fn stealth_seed(wallet_seed: &[u8; 32]) -> ZeroizingSeed {
@@ -168,6 +262,42 @@ pub fn stealth_keypair(wallet_seed: &[u8; 32]) -> StealthKeypair {
 pub fn stealth_view_key(wallet_seed: &[u8; 32]) -> StealthViewKey {
     let seed = stealth_seed(wallet_seed);
     StealthViewKey::from_seed(seed.as_bytes())
+}
+
+/// Derives the 32-byte Year-80 / Year-150 hardened V4 stealth seed (`XCR.WALLET.STEALTH_V4_KEY.V1`)
+/// wiped on drop.
+#[must_use]
+pub fn stealth_v4_seed(wallet_seed: &[u8; 32]) -> ZeroizingSeed {
+    let mut derived = domain_hash_shake256_256(STEALTH_V4_KEY_TAG, &[wallet_seed]).0;
+    let seed = ZeroizingSeed::new(derived);
+    zeroize_bytes(&mut derived);
+    seed
+}
+
+/// Derives the wallet's Year-80 / Year-150 hardened [`StealthKeypairV4`] defaulting to
+/// `ML-KEM-1024 + SHAKE256` with a long-term `SLH-DSA-256s` spend root.
+#[must_use]
+pub fn stealth_keypair_v4(wallet_seed: &[u8; 32]) -> StealthKeypairV4 {
+    let seed = stealth_v4_seed(wallet_seed);
+    StealthKeypairV4::from_seed(seed.as_bytes())
+}
+
+/// Derives the wallet's [`StealthKeypairV4`] advertising an explicit active [`KemSuiteId`]
+/// (`0x01` ML-KEM-768 or `0x03` ML-KEM-1024).
+#[must_use]
+pub fn stealth_keypair_v4_with_kem(
+    wallet_seed: &[u8; 32],
+    kem_suite: KemSuiteId,
+) -> Option<StealthKeypairV4> {
+    let seed = stealth_v4_seed(wallet_seed);
+    StealthKeypairV4::from_seed_with_kem_suite(seed.as_bytes(), kem_suite)
+}
+
+/// Derives the watch-only [`StealthViewKeyV4`] (zero spend secrets) matching
+/// [`stealth_keypair_v4`].
+#[must_use]
+pub fn stealth_view_key_v4(wallet_seed: &[u8; 32]) -> StealthViewKeyV4 {
+    stealth_keypair_v4(wallet_seed).view_key()
 }
 
 /// Derives the legacy Safety Vault PQ guardian seed (`XCR.WALLET.PQ_GUARDIAN.V1`).
@@ -262,6 +392,140 @@ pub fn stateless_guardian_keypair(
 ) -> Keypair {
     let seed = stateless_guardian_seed_zeroizing(guardian_seed, owner, generation);
     Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, *seed.as_bytes())
+}
+
+/// Derives the secret seed of a stateless NIST Level-5 `SLH-DSA-256s` (`0x07`) vault guardian key
+/// (`XCR.GUARDIAN.STATELESS_SLH_DSA_256S.V1`).
+#[must_use]
+pub fn stateless_guardian_slh_dsa_256s_seed_zeroizing(
+    guardian_seed: &[u8; 32],
+    owner: &Address,
+    generation: u32,
+) -> ZeroizingSeed {
+    let mut derived = domain_hash_shake256_256(
+        GUARDIAN_STATELESS_SLH_DSA_256S_TAG,
+        &[guardian_seed, owner.as_bytes(), &generation.to_le_bytes()],
+    )
+    .0;
+    let seed = ZeroizingSeed::new(derived);
+    zeroize_bytes(&mut derived);
+    seed
+}
+
+/// Builds the stateless NIST Level-5 `SLH-DSA-256s` (`0x07`) vault guardian keypair.
+#[must_use]
+pub fn stateless_guardian_slh_dsa_256s_keypair(
+    guardian_seed: &[u8; 32],
+    owner: &Address,
+    generation: u32,
+) -> Keypair {
+    let seed = stateless_guardian_slh_dsa_256s_seed_zeroizing(guardian_seed, owner, generation);
+    Keypair::from_seed(SignatureScheme::SlhDsa256s, *seed.as_bytes())
+}
+
+/// Derives the secret seed of a stateless `HybridMlDsa87` (`0x02`) vault guardian key
+/// (`XCR.GUARDIAN.STATELESS_HYBRID87.V1`).
+#[must_use]
+pub fn stateless_guardian_hybrid87_seed_zeroizing(
+    guardian_seed: &[u8; 32],
+    owner: &Address,
+    generation: u32,
+) -> ZeroizingSeed {
+    let mut derived = domain_hash_shake256_256(
+        GUARDIAN_STATELESS_HYBRID87_TAG,
+        &[guardian_seed, owner.as_bytes(), &generation.to_le_bytes()],
+    )
+    .0;
+    let seed = ZeroizingSeed::new(derived);
+    zeroize_bytes(&mut derived);
+    seed
+}
+
+/// Builds the stateless `HybridMlDsa87` (`0x02`) vault guardian keypair.
+#[must_use]
+pub fn stateless_guardian_hybrid87_keypair(
+    guardian_seed: &[u8; 32],
+    owner: &Address,
+    generation: u32,
+) -> Keypair {
+    let seed = stateless_guardian_hybrid87_seed_zeroizing(guardian_seed, owner, generation);
+    Keypair::from_seed(SignatureScheme::HybridMlDsa87, *seed.as_bytes())
+}
+
+/// Derives the secret seed of a stateless `SLH-DSA-128s` (`0x03`) vault guardian key
+/// (`XCR.GUARDIAN.STATELESS_SLH_DSA.V1`).
+#[must_use]
+pub fn stateless_guardian_slh_dsa_seed_zeroizing(
+    guardian_seed: &[u8; 32],
+    owner: &Address,
+    generation: u32,
+) -> ZeroizingSeed {
+    let mut derived = domain_hash_shake256_256(
+        GUARDIAN_STATELESS_SLH_DSA_TAG,
+        &[guardian_seed, owner.as_bytes(), &generation.to_le_bytes()],
+    )
+    .0;
+    let seed = ZeroizingSeed::new(derived);
+    zeroize_bytes(&mut derived);
+    seed
+}
+
+/// Builds the stateless `SLH-DSA-128s` (`0x03`) vault guardian keypair.
+#[must_use]
+pub fn stateless_guardian_slh_dsa_keypair(
+    guardian_seed: &[u8; 32],
+    owner: &Address,
+    generation: u32,
+) -> Keypair {
+    let seed = stateless_guardian_slh_dsa_seed_zeroizing(guardian_seed, owner, generation);
+    Keypair::from_seed(SignatureScheme::SlhDsa, *seed.as_bytes())
+}
+
+/// Derives the secret seed of a stateless post-quantum vault guardian key for `scheme`
+/// (`HybridSchnorr25519MlDsa65`, `HybridMlDsa87`, `SlhDsa`, or `SlhDsa256s`).
+#[must_use]
+pub fn stateless_guardian_seed_for_scheme(
+    scheme: SignatureScheme,
+    guardian_seed: &[u8; 32],
+    owner: &Address,
+    generation: u32,
+) -> Option<ZeroizingSeed> {
+    match scheme {
+        SignatureScheme::HybridSchnorr25519MlDsa65 => Some(stateless_guardian_seed_zeroizing(
+            guardian_seed,
+            owner,
+            generation,
+        )),
+        SignatureScheme::SlhDsa256s => Some(stateless_guardian_slh_dsa_256s_seed_zeroizing(
+            guardian_seed,
+            owner,
+            generation,
+        )),
+        SignatureScheme::HybridMlDsa87 => Some(stateless_guardian_hybrid87_seed_zeroizing(
+            guardian_seed,
+            owner,
+            generation,
+        )),
+        SignatureScheme::SlhDsa => Some(stateless_guardian_slh_dsa_seed_zeroizing(
+            guardian_seed,
+            owner,
+            generation,
+        )),
+        _ => None,
+    }
+}
+
+/// Builds the stateless post-quantum vault guardian [`Keypair`] for `scheme`
+/// (`HybridSchnorr25519MlDsa65`, `HybridMlDsa87`, `SlhDsa`, or `SlhDsa256s`).
+#[must_use]
+pub fn stateless_guardian_keypair_for_scheme(
+    scheme: SignatureScheme,
+    guardian_seed: &[u8; 32],
+    owner: &Address,
+    generation: u32,
+) -> Option<Keypair> {
+    let seed = stateless_guardian_seed_for_scheme(scheme, guardian_seed, owner, generation)?;
+    Some(Keypair::from_seed(scheme, *seed.as_bytes()))
 }
 
 /// Pure parsed contents of a `guardian-key.txt` (`XCR_GUARDIAN_KEY_V1`) record.
@@ -376,12 +640,26 @@ pub trait DurableWotsLeafSink {
     /// Atomically persists and fsyncs the encoded `XCR_WOTS_NEXT_LEAF_V1` counter bytes BEFORE
     /// the leaf index is released for signing.
     fn persist_next_leaf_bytes(&mut self, encoded_counter: &[u8]) -> Result<(), Self::Error>;
+
+    /// Monotonic, key-bound persistence hook receiving `(key_root, expected_prev_leaf, next_leaf,
+    /// encoded_counter)` so durable sinks can enforce compare-and-swap against rollback and
+    /// cross-key confusion. Defaults to [`Self::persist_next_leaf_bytes`] for compatibility.
+    fn persist_monotonic_leaf_bytes(
+        &mut self,
+        _key_root: Hash32,
+        _expected_prev_leaf: u32,
+        _next_leaf: u32,
+        encoded_counter: &[u8],
+    ) -> Result<(), Self::Error> {
+        self.persist_next_leaf_bytes(encoded_counter)
+    }
 }
 
 /// Sealed, non-`Copy` capability token proving a WOTS+ one-time leaf index has already been
 /// durably advanced in persistent storage before signing.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ReservedWotsLeaf {
+    key_root: Hash32,
     index: u32,
 }
 
@@ -391,6 +669,21 @@ impl ReservedWotsLeaf {
     #[inline]
     pub const fn index(&self) -> u32 {
         self.index
+    }
+
+    /// Consumes this linear capability token and returns the reserved WOTS+ leaf index.
+    #[must_use]
+    #[inline]
+    pub const fn into_index(self) -> u32 {
+        self.index
+    }
+
+    /// Returns the WOTS+ Merkle key root bound to this reserved leaf (`Hash32::ZERO` when created
+    /// via legacy [`WotsLeafGuard::new`]).
+    #[must_use]
+    #[inline]
+    pub const fn key_root(&self) -> Hash32 {
+        self.key_root
     }
 }
 
@@ -419,26 +712,50 @@ impl<E: fmt::Debug + fmt::Display> core::error::Error for WotsLeafError<E> {}
 /// Pure, `#![no_std]` write-before-sign state machine that enforces monotonic WOTS+ one-time leaf
 /// reservation by persisting `next_leaf + 1` through a [`DurableWotsLeafSink`] before releasing
 /// `next_leaf` as a sealed [`ReservedWotsLeaf`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// Intentionally omits `Clone` and `Copy` (`H-01` / `ID-02`) so callers can never duplicate an
+/// in-memory leaf cursor and accidentally reuse a WOTS+ one-time leaf.
+#[derive(Debug, PartialEq, Eq)]
 pub struct WotsLeafGuard {
+    key_root: Hash32,
     next_leaf: u32,
     max_leaves: u32,
+    last_reserved: Option<u32>,
 }
 
 impl WotsLeafGuard {
     /// Constructs a guard starting at `next_leaf` with an upper bound of `max_leaves`
-    /// (clamped to [`WOTS_MAX_SIGNATURES`]).
+    /// (clamped to [`WOTS_MAX_SIGNATURES`]). Prefer [`Self::new_for_key`] to bind the guard to a
+    /// specific WOTS+ Merkle root.
     #[must_use]
     #[inline]
     pub const fn new(next_leaf: u32, max_leaves: u32) -> Self {
+        Self::new_for_key_with_max(Hash32::ZERO, next_leaf, max_leaves)
+    }
+
+    /// Constructs a key-bound guard for `key_root` starting at `next_leaf` with capacity
+    /// [`WOTS_MAX_SIGNATURES`].
+    #[must_use]
+    #[inline]
+    pub const fn new_for_key(key_root: Hash32, next_leaf: u32) -> Self {
+        Self::new_for_key_with_max(key_root, next_leaf, WOTS_MAX_SIGNATURES)
+    }
+
+    /// Constructs a key-bound guard for `key_root` starting at `next_leaf` with an upper bound of
+    /// `max_leaves` (clamped to [`WOTS_MAX_SIGNATURES`]).
+    #[must_use]
+    #[inline]
+    pub const fn new_for_key_with_max(key_root: Hash32, next_leaf: u32, max_leaves: u32) -> Self {
         let clamped_max = if max_leaves > WOTS_MAX_SIGNATURES {
             WOTS_MAX_SIGNATURES
         } else {
             max_leaves
         };
         Self {
+            key_root,
             next_leaf,
             max_leaves: clamped_max,
+            last_reserved: None,
         }
     }
 
@@ -448,15 +765,34 @@ impl WotsLeafGuard {
     /// configured tree capacity.
     #[must_use]
     pub fn from_persisted_bytes(bytes: &[u8], max_leaves: u32) -> Option<Self> {
+        Self::from_persisted_bytes_for_key(Hash32::ZERO, bytes, max_leaves)
+    }
+
+    /// Restores a key-bound [`WotsLeafGuard`] from persisted `XCR_WOTS_NEXT_LEAF_V1` counter bytes.
+    #[must_use]
+    pub fn from_persisted_bytes_for_key(
+        key_root: Hash32,
+        bytes: &[u8],
+        max_leaves: u32,
+    ) -> Option<Self> {
         let clamped_max = max_leaves.min(WOTS_MAX_SIGNATURES);
         let next_leaf = parse_wots_leaf_counter(bytes).ok()?;
         if next_leaf > clamped_max {
             return None;
         }
         Some(Self {
+            key_root,
             next_leaf,
             max_leaves: clamped_max,
+            last_reserved: next_leaf.checked_sub(1),
         })
+    }
+
+    /// Returns the WOTS+ Merkle key root bound to this guard.
+    #[must_use]
+    #[inline]
+    pub const fn key_root(&self) -> Hash32 {
+        self.key_root
     }
 
     /// Returns the next unused leaf index that will be reserved on the next call to
@@ -491,6 +827,8 @@ impl WotsLeafGuard {
     /// Durably persists `XCR_WOTS_NEXT_LEAF_V1 (next_leaf + 1)` via `sink` **before** advancing
     /// the in-memory counter and releasing the current leaf index as a [`ReservedWotsLeaf`].
     ///
+    /// Enforces strict monotonicity (`next_leaf == prev + 1` and strictly greater than any
+    /// previously reserved leaf) before invoking `sink`.
     /// If the tree is exhausted, returns [`WotsLeafError::Exhausted`] without invoking `sink`.
     /// If `sink` fails, leaves `next_leaf` unchanged and returns [`WotsLeafError::PersistFailed`].
     pub fn reserve_leaf<S: DurableWotsLeafSink>(
@@ -501,16 +839,28 @@ impl WotsLeafGuard {
             return Err(WotsLeafError::Exhausted);
         }
         let index = self.next_leaf;
+        if let Some(prev) = self.last_reserved
+            && index <= prev
+        {
+            return Err(WotsLeafError::Exhausted);
+        }
         let Some(next_after) = index.checked_add(1) else {
             return Err(WotsLeafError::Exhausted);
         };
+        if next_after > self.max_leaves {
+            return Err(WotsLeafError::Exhausted);
+        }
         let Ok(encoded) = format_wots_leaf_counter(next_after) else {
             return Err(WotsLeafError::Exhausted);
         };
-        sink.persist_next_leaf_bytes(encoded.as_bytes())
+        sink.persist_monotonic_leaf_bytes(self.key_root, index, next_after, encoded.as_bytes())
             .map_err(WotsLeafError::PersistFailed)?;
+        self.last_reserved = Some(index);
         self.next_leaf = next_after;
-        Ok(ReservedWotsLeaf { index })
+        Ok(ReservedWotsLeaf {
+            key_root: self.key_root,
+            index,
+        })
     }
 }
 
@@ -583,9 +933,17 @@ pub fn format_pool_fvk_uri(fvk_bytes: &[u8]) -> String {
     format!("{POOL_FVK_PREFIX}{}", hex_encode(fvk_bytes))
 }
 
-/// Parses a shielded-pool viewing key URI (`xcrivk1_<hex>` or `xcrfvk1_<hex>`).
+/// Maximum URI length accepted by [`parse_pool_viewing_key_uri`] before hex decoding (`ID-12`).
+/// Accommodates ML-KEM-768 (`4,936` chars) and ML-KEM-1024 full viewing-key URIs with headroom.
+pub const MAX_POOL_VIEWING_KEY_URI_LEN: usize = 8_192;
+
+/// Parses a shielded-pool viewing key URI (`xcrivk1_<hex>` or `xcrfvk1_<hex>`), rejecting
+/// oversized inputs before allocation (`ID-12`).
 pub fn parse_pool_viewing_key_uri(uri: &str) -> Option<PoolViewingKeyBytes> {
     let s = uri.trim();
+    if s.len() > MAX_POOL_VIEWING_KEY_URI_LEN {
+        return None;
+    }
     if let Some(h) = s.strip_prefix(POOL_FVK_PREFIX) {
         let bytes = hex_decode(h)?;
         return (!bytes.is_empty()).then_some(PoolViewingKeyBytes::Full(bytes));
@@ -593,6 +951,19 @@ pub fn parse_pool_viewing_key_uri(uri: &str) -> Option<PoolViewingKeyBytes> {
     let h = s.strip_prefix(POOL_IVK_PREFIX)?;
     let bytes = hex_decode(h)?;
     (!bytes.is_empty()).then_some(PoolViewingKeyBytes::Incoming(bytes))
+}
+
+/// Fallible, hardened variant of [`seal_pool_scan_cache`] that rejects empty `ivk_bytes` and
+/// all-zero nonces (`ID-12`).
+pub fn try_seal_pool_scan_cache(
+    ivk_bytes: &[u8],
+    nonce: &[u8; 12],
+    plaintext: &[u8],
+) -> Option<Vec<u8>> {
+    if ivk_bytes.is_empty() || *nonce == [0u8; 12] {
+        return None;
+    }
+    Some(seal_pool_scan_cache(ivk_bytes, nonce, plaintext))
 }
 
 /// Seals a shielded-pool scan cache payload under `ivk_bytes` with caller-supplied 12-byte `nonce`.
@@ -612,12 +983,16 @@ pub fn seal_pool_scan_cache(ivk_bytes: &[u8], nonce: &[u8; 12], plaintext: &[u8]
     out
 }
 
-/// Opens a sealed shielded-pool scan cache (`XCRPSC01`) under `ivk_bytes`.
+/// Opens a sealed shielded-pool scan cache (`XCRPSC01`) under `ivk_bytes`, rejecting empty keys
+/// and all-zero nonces.
 pub fn open_pool_scan_cache(ivk_bytes: &[u8], raw: &[u8]) -> Option<Vec<u8>> {
-    if raw.len() < 8 + 12 + 16 || raw[..8] != POOL_SCAN_CACHE_MAGIC {
+    if ivk_bytes.is_empty() || raw.len() < 8 + 12 + 16 || raw[..8] != POOL_SCAN_CACHE_MAGIC {
         return None;
     }
     let nonce: [u8; 12] = raw[8..20].try_into().ok()?;
+    if ct_eq_slice(&nonce, &[0u8; 12]) {
+        return None;
+    }
     let tag: [u8; 16] = raw[raw.len() - 16..].try_into().ok()?;
     let mut body = raw[20..raw.len() - 16].to_vec();
     let key = pool_scan_cache_key(ivk_bytes);
@@ -635,44 +1010,8 @@ pub fn open_pool_scan_cache(ivk_bytes: &[u8], raw: &[u8]) -> Option<Vec<u8>> {
     Some(body)
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn hex_decode(s: &str) -> Option<Vec<u8>> {
-    let bytes = s.as_bytes();
-    if !bytes.len().is_multiple_of(2) {
-        return None;
-    }
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    for chunk in bytes.as_chunks::<2>().0 {
-        let hi = hex_nibble(chunk[0])?;
-        let lo = hex_nibble(chunk[1])?;
-        out.push((hi << 4) | lo);
-    }
-    Some(out)
-}
-
 fn hex_decode_32(s: &str) -> Option<[u8; 32]> {
-    if s.len() != 64 {
-        return None;
-    }
-    hex_decode(s)?.try_into().ok()
+    hex_decode_array::<32>(s)
 }
 
 #[cfg(test)]
@@ -994,5 +1333,179 @@ mod tests {
         let mut tampered = sealed.clone();
         tampered[22] ^= 1;
         assert!(open_pool_scan_cache(&ivk, &tampered).is_none());
+
+        // ID-12: oversized URI rejected before decode; try_seal rejects empty ivk or zero nonce.
+        let oversized = format!("xcrivk1_{}", "aa".repeat(MAX_POOL_VIEWING_KEY_URI_LEN));
+        assert!(parse_pool_viewing_key_uri(&oversized).is_none());
+        assert!(try_seal_pool_scan_cache(&[], &nonce, payload).is_none());
+        assert!(try_seal_pool_scan_cache(&ivk, &[0u8; 12], payload).is_none());
+        assert!(try_seal_pool_scan_cache(&ivk, &nonce, payload).is_some());
+    }
+
+    #[test]
+    fn h01_wots_leaf_guard_binds_key_root_and_enforces_monotonic_cas_sink() {
+        struct CasSink {
+            expected_root: Hash32,
+            persisted_next: u32,
+        }
+        impl DurableWotsLeafSink for CasSink {
+            type Error = &'static str;
+            fn persist_next_leaf_bytes(&mut self, _encoded: &[u8]) -> Result<(), Self::Error> {
+                Err("must call persist_monotonic_leaf_bytes")
+            }
+            fn persist_monotonic_leaf_bytes(
+                &mut self,
+                key_root: Hash32,
+                expected_prev_leaf: u32,
+                next_leaf: u32,
+                encoded_counter: &[u8],
+            ) -> Result<(), Self::Error> {
+                if key_root != self.expected_root {
+                    return Err("wrong key root");
+                }
+                if expected_prev_leaf != self.persisted_next || next_leaf != expected_prev_leaf + 1
+                {
+                    return Err("rollback rejected");
+                }
+                assert_eq!(parse_wots_leaf_counter(encoded_counter), Ok(next_leaf));
+                self.persisted_next = next_leaf;
+                Ok(())
+            }
+        }
+
+        let root_a = Hash32([0xaa; 32]);
+        let root_b = Hash32([0xbb; 32]);
+        let mut sink = CasSink {
+            expected_root: root_a,
+            persisted_next: 0,
+        };
+        let mut guard_a = WotsLeafGuard::new_for_key(root_a, 0);
+        assert_eq!(guard_a.key_root(), root_a);
+        let leaf0 = guard_a.reserve_leaf(&mut sink).expect("leaf 0");
+        assert_eq!(leaf0.key_root(), root_a);
+        assert_eq!(leaf0.into_index(), 0);
+
+        let mut guard_b = WotsLeafGuard::new_for_key(root_b, 1);
+        assert_eq!(
+            guard_b.reserve_leaf(&mut sink),
+            Err(WotsLeafError::PersistFailed("wrong key root"))
+        );
+
+        let mut stale = WotsLeafGuard::new_for_key(root_a, 0);
+        assert_eq!(
+            stale.reserve_leaf(&mut sink),
+            Err(WotsLeafError::PersistFailed("rollback rejected"))
+        );
+    }
+
+    #[test]
+    fn seven_pq_custody_key_derivations_match_canonical_shake256_domains() {
+        let seed = [0x88u8; 32];
+        let owner = Address::from_bytes([0x61; 32]);
+        let generation = 3u32;
+
+        // 1-3: SLH-DSA-256s, Hybrid87, SLH-DSA-128s account derivations
+        assert_eq!(
+            slh_dsa_256s_account_secret(&seed).as_bytes(),
+            &domain_hash_shake256_256(SLH_DSA_256S_ACCOUNT_KEY_TAG, &[&seed]).0
+        );
+        assert_eq!(
+            hybrid87_account_secret(&seed).as_bytes(),
+            &domain_hash_shake256_256(HYBRID87_ACCOUNT_KEY_TAG, &[&seed]).0
+        );
+        assert_eq!(
+            slh_dsa_account_secret(&seed).as_bytes(),
+            &domain_hash_shake256_256(SLH_DSA_ACCOUNT_KEY_TAG, &[&seed]).0
+        );
+        assert_eq!(
+            account_keypair_for_scheme(&seed, SignatureScheme::SlhDsa256s)
+                .unwrap()
+                .public_key(),
+            slh_dsa_256s_account_keypair(&seed).public_key()
+        );
+        assert_eq!(
+            account_keypair_for_scheme(&seed, SignatureScheme::HybridMlDsa87)
+                .unwrap()
+                .public_key(),
+            hybrid87_account_keypair(&seed).public_key()
+        );
+        assert_eq!(
+            account_keypair_for_scheme(&seed, SignatureScheme::SlhDsa)
+                .unwrap()
+                .public_key(),
+            slh_dsa_account_keypair(&seed).public_key()
+        );
+        assert!(account_keypair_for_scheme(&seed, SignatureScheme::Ed25519).is_none());
+
+        // 4: Stealth V4 derivation
+        assert_eq!(
+            stealth_v4_seed(&seed).as_bytes(),
+            &domain_hash_shake256_256(STEALTH_V4_KEY_TAG, &[&seed]).0
+        );
+        assert_eq!(
+            stealth_keypair_v4(&seed).meta_address(),
+            stealth_view_key_v4(&seed).meta_address()
+        );
+        assert_eq!(
+            stealth_keypair_v4_with_kem(&seed, KemSuiteId::X25519MlKem768)
+                .unwrap()
+                .meta_address()
+                .scan_kem_ek
+                .suite,
+            KemSuiteId::X25519MlKem768
+        );
+        assert!(
+            stealth_keypair_v4_with_kem(&seed, KemSuiteId::ReservedCodeBasedHqc256McEliece)
+                .is_none()
+        );
+
+        // 5-7: StatelessGuardian derivations (SLH-DSA-256s, Hybrid87, SLH-DSA-128s)
+        assert_eq!(
+            stateless_guardian_slh_dsa_256s_seed_zeroizing(&seed, &owner, generation).as_bytes(),
+            &domain_hash_shake256_256(
+                GUARDIAN_STATELESS_SLH_DSA_256S_TAG,
+                &[&seed, owner.as_bytes(), &generation.to_le_bytes()]
+            )
+            .0
+        );
+        assert_eq!(
+            stateless_guardian_hybrid87_seed_zeroizing(&seed, &owner, generation).as_bytes(),
+            &domain_hash_shake256_256(
+                GUARDIAN_STATELESS_HYBRID87_TAG,
+                &[&seed, owner.as_bytes(), &generation.to_le_bytes()]
+            )
+            .0
+        );
+        assert_eq!(
+            stateless_guardian_slh_dsa_seed_zeroizing(&seed, &owner, generation).as_bytes(),
+            &domain_hash_shake256_256(
+                GUARDIAN_STATELESS_SLH_DSA_TAG,
+                &[&seed, owner.as_bytes(), &generation.to_le_bytes()]
+            )
+            .0
+        );
+        for scheme in [
+            SignatureScheme::HybridSchnorr25519MlDsa65,
+            SignatureScheme::HybridMlDsa87,
+            SignatureScheme::SlhDsa,
+            SignatureScheme::SlhDsa256s,
+        ] {
+            let kp =
+                stateless_guardian_keypair_for_scheme(scheme, &seed, &owner, generation).unwrap();
+            assert_eq!(kp.public_key().scheme, scheme);
+        }
+        assert!(
+            stateless_guardian_keypair_for_scheme(
+                SignatureScheme::Ed25519,
+                &seed,
+                &owner,
+                generation
+            )
+            .is_none()
+        );
+
+        // Also verify `open_pool_scan_cache` rejects all-zero nonces consistently.
+        let zero_sealed = seal_pool_scan_cache(&[0xaa; 64], &[0u8; 12], b"payload");
+        assert!(open_pool_scan_cache(&[0xaa; 64], &zero_sealed).is_none());
     }
 }

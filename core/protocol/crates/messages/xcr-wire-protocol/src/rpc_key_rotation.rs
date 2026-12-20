@@ -41,6 +41,7 @@
 
 use alloc::vec::Vec;
 use xcr_codec::struct_codec;
+use xcr_codec::wire::WireError;
 use xcr_contracts::key_rotation::KeyRecord;
 use xcr_contracts::wire::{
     Addr, Amt, Bytes, Codec, Epoch, Flag, Hash, MultisigSig, Opt, Pubkey, SampleMode, Sampler, U8,
@@ -48,9 +49,71 @@ use xcr_contracts::wire::{
 };
 use xcr_crypto::{
     FORS_SIGNATURE_BYTES, FORS_VERSIONED_SIGNATURE_BYTES, ForsFewTimePublicKey,
-    ForsFewTimeSignature, KeyRotationCert, PublicKey, RotationAuth, Signature,
+    ForsFewTimeSignature, ForsHashSuite, KeyRotationCert, PublicKey, RotationAuth, Signature,
 };
 use xcr_primitives::{Address, Amount, EpochId, Hash32};
+
+/// 8-byte wire prefix (`"XCRPOP01"`) for an escape-key replacement proof-of-possession envelope:
+/// `XCRPOP01 (8 B) || u32_le(old_sig_len) || old_fors_sig || u32_le(pop_sig_len) || new_fors_pop`.
+pub const ESCAPE_REPLACE_POP_MAGIC: [u8; 8] = *b"XCRPOP01";
+
+/// Maximum wire length of [`EscapeKeyReplacementWire::escape_sig`], accommodating either a raw
+/// V1/V2 FORS signature OR an `XCRPOP01`-framed `(old_escape_sig, new_escape_pop)` pair of
+/// versioned SHAKE256 FORS signatures (`8 + 4 + 16,897 + 4 + 16,897 = 33,810` B, `A3-HIGH-03`).
+pub const MAX_ESCAPE_REPLACEMENT_SIG_BYTES: usize =
+    8 + 4 + FORS_VERSIONED_SIGNATURE_BYTES + 4 + FORS_VERSIONED_SIGNATURE_BYTES;
+
+fn decode_fors_sig_any_suite(bytes: &[u8]) -> Option<(ForsHashSuite, ForsFewTimeSignature)> {
+    if bytes.len() == FORS_SIGNATURE_BYTES {
+        Some((
+            ForsHashSuite::Sha256V1,
+            ForsFewTimeSignature::from_bytes(bytes)?,
+        ))
+    } else if bytes.len() == FORS_VERSIONED_SIGNATURE_BYTES {
+        ForsFewTimeSignature::from_versioned_bytes(bytes)
+    } else {
+        None
+    }
+}
+
+fn is_valid_fors_sig_len(len: usize) -> bool {
+    len == FORS_SIGNATURE_BYTES || len == FORS_VERSIONED_SIGNATURE_BYTES
+}
+
+fn is_valid_escape_replacement_sig(bytes: &[u8]) -> bool {
+    if is_valid_fors_sig_len(bytes.len()) {
+        return true;
+    }
+    if bytes.len() < 16
+        || bytes.len() > MAX_ESCAPE_REPLACEMENT_SIG_BYTES
+        || bytes[..8] != ESCAPE_REPLACE_POP_MAGIC
+    {
+        return false;
+    }
+    let old_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    if !is_valid_fors_sig_len(old_len) {
+        return false;
+    }
+    let Some(old_end) = 12usize.checked_add(old_len) else {
+        return false;
+    };
+    let Some(pop_len_end) = old_end.checked_add(4) else {
+        return false;
+    };
+    let Some(pop_len_bytes) = bytes.get(old_end..pop_len_end) else {
+        return false;
+    };
+    let pop_len = u32::from_le_bytes([
+        pop_len_bytes[0],
+        pop_len_bytes[1],
+        pop_len_bytes[2],
+        pop_len_bytes[3],
+    ]) as usize;
+    if !is_valid_fors_sig_len(pop_len) {
+        return false;
+    }
+    pop_len_end.checked_add(pop_len) == Some(bytes.len())
+}
 
 /// A key rotation certificate (`xcr_crypto::KeyRotationCert`) as it travels: exactly one of
 /// `outgoing_sig` (signed by the key going out) and `escape` (the escape key's root and its
@@ -90,25 +153,44 @@ impl KeyRotationWire {
     }
 
     /// The certificate, or `None` if its signatures do not parse or it carries both or
-    /// neither kind of authorisation.
+    /// neither kind of authorisation. Accepts both legacy V1 (`FORS-SHA256`) and versioned V2
+    /// (`FORS-SHAKE256`, `16,897 B`) escape signatures (`A3-HIGH-03`).
     pub fn to_cert(&self) -> Option<KeyRotationCert> {
-        let auth = match (&self.outgoing_sig, &self.escape) {
-            (Some(sig), None) => RotationAuth::OutgoingSpendKey(Signature::from_bytes(sig)?),
-            (None, Some((root, sig))) => RotationAuth::PostLatticeEscape {
-                escape_pubkey: ForsFewTimePublicKey { root: *root },
-                escape_sig: ForsFewTimeSignature::from_bytes(sig)?,
-            },
+        self.to_cert_with_suite().map(|(cert, _)| cert)
+    }
+
+    /// Like [`Self::to_cert`], also returning the decoded [`ForsHashSuite`] when authorized by a
+    /// `PostLatticeEscape` FORS signature (`A3-HIGH-03`).
+    pub fn to_cert_with_suite(&self) -> Option<(KeyRotationCert, Option<ForsHashSuite>)> {
+        let (auth, suite) = match (&self.outgoing_sig, &self.escape) {
+            (Some(sig), None) => (
+                RotationAuth::OutgoingSpendKey(Signature::from_bytes(sig)?),
+                None,
+            ),
+            (None, Some((root, sig))) => {
+                let (suite, escape_sig) = decode_fors_sig_any_suite(sig)?;
+                (
+                    RotationAuth::PostLatticeEscape {
+                        escape_pubkey: ForsFewTimePublicKey { root: *root },
+                        escape_sig,
+                    },
+                    Some(suite),
+                )
+            }
             _ => return None,
         };
-        Some(KeyRotationCert {
-            account: self.account,
-            generation: self.generation,
-            previous_pubkey: self.previous_pubkey,
-            new_pubkey: self.new_pubkey,
-            effective_epoch: self.effective_epoch,
-            auth,
-            new_key_pop_sig: Signature::from_bytes(&self.new_key_pop_sig)?,
-        })
+        Some((
+            KeyRotationCert {
+                account: self.account,
+                generation: self.generation,
+                previous_pubkey: self.previous_pubkey,
+                new_pubkey: self.new_pubkey,
+                effective_epoch: self.effective_epoch,
+                auth,
+                new_key_pop_sig: Signature::from_bytes(&self.new_key_pop_sig)?,
+            },
+            suite,
+        ))
     }
 }
 
@@ -147,12 +229,27 @@ impl Codec<Vec<u8>> for ForsSig {
     fn put(&self, value: &Vec<u8>, out: &mut Vec<u8>) {
         Bytes(FORS_VERSIONED_SIGNATURE_BYTES).put(value, out);
     }
+    fn try_put(&self, value: &Vec<u8>, out: &mut Vec<u8>) -> Result<(), WireError> {
+        let len = value.len();
+        if !is_valid_fors_sig_len(len) {
+            return if len < FORS_SIGNATURE_BYTES {
+                Err(WireError::LengthUnderflow {
+                    len,
+                    min: FORS_SIGNATURE_BYTES,
+                })
+            } else {
+                Err(WireError::LengthOverflow {
+                    len,
+                    max: FORS_VERSIONED_SIGNATURE_BYTES,
+                })
+            };
+        }
+        Bytes(FORS_VERSIONED_SIGNATURE_BYTES).try_put(value, out)
+    }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
         Bytes(FORS_VERSIONED_SIGNATURE_BYTES)
             .take(bytes, pos)
-            .filter(|v| {
-                v.len() == FORS_SIGNATURE_BYTES || v.len() == FORS_VERSIONED_SIGNATURE_BYTES
-            })
+            .filter(|v| is_valid_fors_sig_len(v.len()))
     }
     fn len(&self, value: &Vec<u8>) -> usize {
         4 + value.len()
@@ -170,7 +267,64 @@ impl Codec<Vec<u8>> for ForsSig {
     }
 }
 
-/// A key rotation certificate; enforces `outgoing_sig.is_some() != escape.is_some()` on decode.
+/// An escape-replacement FORS signature: accepts a raw V1/V2 FORS signature OR an `XCRPOP01`
+/// proof-of-possession envelope carrying `(old_escape_sig, new_escape_pop)` (`A3-HIGH-03`).
+struct ForsReplacementSig;
+impl Codec<Vec<u8>> for ForsReplacementSig {
+    fn put(&self, value: &Vec<u8>, out: &mut Vec<u8>) {
+        Bytes(MAX_ESCAPE_REPLACEMENT_SIG_BYTES).put(value, out);
+    }
+    fn try_put(&self, value: &Vec<u8>, out: &mut Vec<u8>) -> Result<(), WireError> {
+        let len = value.len();
+        if !is_valid_escape_replacement_sig(value) {
+            return if len < FORS_SIGNATURE_BYTES {
+                Err(WireError::LengthUnderflow {
+                    len,
+                    min: FORS_SIGNATURE_BYTES,
+                })
+            } else if len > MAX_ESCAPE_REPLACEMENT_SIG_BYTES {
+                Err(WireError::LengthOverflow {
+                    len,
+                    max: MAX_ESCAPE_REPLACEMENT_SIG_BYTES,
+                })
+            } else {
+                Err(WireError::InvalidDiscriminant(
+                    value.first().copied().unwrap_or(0),
+                ))
+            };
+        }
+        Bytes(MAX_ESCAPE_REPLACEMENT_SIG_BYTES).try_put(value, out)
+    }
+    fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
+        Bytes(MAX_ESCAPE_REPLACEMENT_SIG_BYTES)
+            .take(bytes, pos)
+            .filter(|v| is_valid_escape_replacement_sig(v))
+    }
+    fn len(&self, value: &Vec<u8>) -> usize {
+        4 + value.len()
+    }
+    fn min_encoded_bytes(&self) -> usize {
+        4 + FORS_SIGNATURE_BYTES
+    }
+    fn sample(&self, s: &mut Sampler) -> Vec<u8> {
+        if matches!(s.mode, SampleMode::Largest) {
+            let old_sig = s.bytes(FORS_VERSIONED_SIGNATURE_BYTES);
+            let new_pop = s.bytes(FORS_VERSIONED_SIGNATURE_BYTES);
+            let mut out = Vec::with_capacity(MAX_ESCAPE_REPLACEMENT_SIG_BYTES);
+            out.extend_from_slice(&ESCAPE_REPLACE_POP_MAGIC);
+            out.extend_from_slice(&(old_sig.len() as u32).to_le_bytes());
+            out.extend_from_slice(&old_sig);
+            out.extend_from_slice(&(new_pop.len() as u32).to_le_bytes());
+            out.extend_from_slice(&new_pop);
+            out
+        } else {
+            s.bytes(FORS_SIGNATURE_BYTES)
+        }
+    }
+}
+
+/// A key rotation certificate; enforces `outgoing_sig.is_some() != escape.is_some()` on decode
+/// and fallible encode (`A3-HIGH-03`).
 pub(crate) struct KeyRotation;
 impl Codec<KeyRotationWire> for KeyRotation {
     fn put(&self, value: &KeyRotationWire, out: &mut Vec<u8>) {
@@ -182,6 +336,29 @@ impl Codec<KeyRotationWire> for KeyRotation {
         Opt(MultisigSig).put(&value.outgoing_sig, out);
         Opt((Hash, ForsSig)).put(&value.escape, out);
         MultisigSig.put(&value.new_key_pop_sig, out);
+    }
+    fn try_put(&self, value: &KeyRotationWire, out: &mut Vec<u8>) -> Result<(), WireError> {
+        if value.outgoing_sig.is_some() == value.escape.is_some() {
+            return Err(WireError::InvalidDiscriminant(
+                u8::from(value.outgoing_sig.is_some()) | (u8::from(value.escape.is_some()) << 1),
+            ));
+        }
+        let start = out.len();
+        let res = (|| {
+            Addr.try_put(&value.account, out)?;
+            U32.try_put(&value.generation, out)?;
+            Pubkey.try_put(&value.previous_pubkey, out)?;
+            Pubkey.try_put(&value.new_pubkey, out)?;
+            Epoch.try_put(&value.effective_epoch, out)?;
+            Opt(MultisigSig).try_put(&value.outgoing_sig, out)?;
+            Opt((Hash, ForsSig)).try_put(&value.escape, out)?;
+            MultisigSig.try_put(&value.new_key_pop_sig, out)?;
+            Ok(())
+        })();
+        if res.is_err() {
+            out.truncate(start);
+        }
+        res
     }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<KeyRotationWire> {
         let account = Addr.take(bytes, pos)?;
@@ -250,10 +427,10 @@ struct_codec! {
 }
 
 struct_codec! {
-    /// An escape key replacement (escape-signed).
+    /// An escape key replacement (escape-signed, raw FORS V1/V2 or `XCRPOP01` envelope).
     pub(crate) EscapeReplacement for EscapeKeyReplacementWire {
         tx_id: Hash, account: Addr, old_escape_root: Hash, new_escape_root: Hash, fee: Amt,
-        escape_sig_slot: U8, escape_sig: ForsSig,
+        escape_sig_slot: U8, escape_sig: ForsReplacementSig,
     }
 }
 
@@ -261,5 +438,94 @@ struct_codec! {
     /// An account's key record.
     pub(crate) KeyRec for KeyRecord {
         generation: U32, active_pubkey: Pubkey, escape_root: Opt(Hash), escape_signed_only: Flag,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+    use xcr_crypto::{ForsFewTimeKeypair, Keypair, SignatureScheme};
+
+    #[test]
+    fn key_rotation_wire_decodes_v2_shake256_fors_and_try_put_rejects_invalid() {
+        let mut old_kp = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x11; 32]);
+        let mut new_kp = Keypair::from_seed(SignatureScheme::SlhDsa256s, [0x22; 32]);
+        let mut fors_v2 = ForsFewTimeKeypair::from_seed_shake256([0x33; 32]);
+        let root = fors_v2.public_key().root;
+        let fors_sig = fors_v2.sign(b"rotate-v2-test").unwrap();
+        let v2_bytes = fors_sig.to_versioned_bytes(ForsHashSuite::Shake256V2);
+        assert_eq!(v2_bytes.len(), FORS_VERSIONED_SIGNATURE_BYTES);
+
+        let pop_sig = new_kp.sign(b"pop").to_bytes();
+        let wire = KeyRotationWire {
+            account: old_kp.address(),
+            generation: 1,
+            previous_pubkey: old_kp.public_key(),
+            new_pubkey: new_kp.public_key(),
+            effective_epoch: EpochId(100),
+            outgoing_sig: None,
+            escape: Some((root, v2_bytes.clone())),
+            new_key_pop_sig: pop_sig.clone(),
+        };
+
+        // V2 SHAKE256 FORS signature decodes cleanly via `to_cert()` & `to_cert_with_suite()`!
+        let (cert, suite) = wire.to_cert_with_suite().expect("V2 FORS must decode");
+        assert_eq!(suite, Some(ForsHashSuite::Shake256V2));
+        assert_eq!(wire.to_cert(), Some(cert));
+
+        // Non-panicking `try_put` round-trips valid KeyRotationWire and rejects invalid combos.
+        let mut buf = Vec::new();
+        KeyRotation.try_put(&wire, &mut buf).unwrap();
+        let mut pos = 0;
+        assert_eq!(KeyRotation.take(&buf, &mut pos), Some(wire.clone()));
+        assert_eq!(pos, buf.len());
+
+        // Both outgoing_sig and escape set -> `try_put` fails cleanly without mutating `out`.
+        let mut both_bad = wire.clone();
+        both_bad.outgoing_sig = Some(old_kp.sign(b"out").to_bytes());
+        let mut out = vec![0xaa];
+        assert!(KeyRotation.try_put(&both_bad, &mut out).is_err());
+        assert_eq!(out, vec![0xaa]);
+
+        // Bad FORS length -> `try_put` fails cleanly without mutating `out`.
+        let mut short_fors = wire;
+        short_fors.escape = Some((root, vec![0x55; 128]));
+        assert!(KeyRotation.try_put(&short_fors, &mut out).is_err());
+        assert_eq!(out, vec![0xaa]);
+    }
+
+    #[test]
+    fn escape_replacement_allows_raw_v1_v2_and_xcrpop01_envelopes_without_panicking() {
+        let old_v2 = vec![0x02; FORS_VERSIONED_SIGNATURE_BYTES];
+        let pop_v2 = vec![0x02; FORS_VERSIONED_SIGNATURE_BYTES];
+        let mut xcrpop = Vec::with_capacity(MAX_ESCAPE_REPLACEMENT_SIG_BYTES);
+        xcrpop.extend_from_slice(&ESCAPE_REPLACE_POP_MAGIC);
+        xcrpop.extend_from_slice(&(old_v2.len() as u32).to_le_bytes());
+        xcrpop.extend_from_slice(&old_v2);
+        xcrpop.extend_from_slice(&(pop_v2.len() as u32).to_le_bytes());
+        xcrpop.extend_from_slice(&pop_v2);
+
+        let req = EscapeKeyReplacementWire {
+            tx_id: Hash32([0x01; 32]),
+            account: Address([0x02; 32]),
+            old_escape_root: Hash32([0x03; 32]),
+            new_escape_root: Hash32([0x04; 32]),
+            fee: Amount::from_bits(1_000),
+            escape_sig_slot: 0,
+            escape_sig: xcrpop,
+        };
+        let mut buf = Vec::new();
+        EscapeReplacement.try_put(&req, &mut buf).unwrap();
+        let mut pos = 0;
+        assert_eq!(EscapeReplacement.take(&buf, &mut pos), Some(req.clone()));
+        assert_eq!(pos, buf.len());
+
+        // Truncated/malformed XCRPOP01 is rejected by both `try_put` and `take`.
+        let mut bad_req = req;
+        bad_req.escape_sig.pop();
+        let mut out = vec![0xbb];
+        assert!(EscapeReplacement.try_put(&bad_req, &mut out).is_err());
+        assert_eq!(out, vec![0xbb]);
     }
 }

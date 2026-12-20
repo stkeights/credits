@@ -46,7 +46,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
-use xcr_crypto::{ct_eq_slice, domain_hash};
+use xcr_crypto::{PublicKey, ct_eq_slice, domain_hash};
 use xcr_primitives::{Address, Amount, EpochId, Hash32};
 
 // ── Multi-Transport Peer Locators ───────────────────────────────────────────────────────────────
@@ -124,60 +124,73 @@ impl TransportLocator {
     }
 
     pub fn decode_from(bytes: &[u8], pos: &mut usize) -> Option<Self> {
-        let tag = *bytes.get(*pos)?;
-        *pos += 1;
-        match tag {
+        let mut cur = *pos;
+        let tag = *bytes.get(cur)?;
+        cur = cur.checked_add(1)?;
+        let out = match tag {
             1 => {
-                let ip: [u8; 4] = bytes.get(*pos..*pos + 4)?.try_into().ok()?;
-                *pos += 4;
-                let port = u16::from_le_bytes(bytes.get(*pos..*pos + 2)?.try_into().ok()?);
-                *pos += 2;
-                Some(Self::UdpIpv4 { ip, port })
+                let ip_end = cur.checked_add(4)?;
+                let ip: [u8; 4] = bytes.get(cur..ip_end)?.try_into().ok()?;
+                cur = ip_end;
+                let port_end = cur.checked_add(2)?;
+                let port = u16::from_le_bytes(bytes.get(cur..port_end)?.try_into().ok()?);
+                cur = port_end;
+                Self::UdpIpv4 { ip, port }
             }
             2 => {
-                let ip: [u8; 16] = bytes.get(*pos..*pos + 16)?.try_into().ok()?;
-                *pos += 16;
-                let port = u16::from_le_bytes(bytes.get(*pos..*pos + 2)?.try_into().ok()?);
-                *pos += 2;
-                Some(Self::UdpIpv6 { ip, port })
+                let ip_end = cur.checked_add(16)?;
+                let ip: [u8; 16] = bytes.get(cur..ip_end)?.try_into().ok()?;
+                cur = ip_end;
+                let port_end = cur.checked_add(2)?;
+                let port = u16::from_le_bytes(bytes.get(cur..port_end)?.try_into().ok()?);
+                cur = port_end;
+                Self::UdpIpv6 { ip, port }
             }
             3 => {
-                let pk: [u8; 32] = bytes.get(*pos..*pos + 32)?.try_into().ok()?;
-                *pos += 32;
-                Some(Self::OverlayPubkeyRoute(pk))
+                let pk_end = cur.checked_add(32)?;
+                let pk: [u8; 32] = bytes.get(cur..pk_end)?.try_into().ok()?;
+                cur = pk_end;
+                Self::OverlayPubkeyRoute(pk)
             }
             4 => {
-                let freq_khz = u32::from_le_bytes(bytes.get(*pos..*pos + 4)?.try_into().ok()?);
-                *pos += 4;
-                let slot = u16::from_le_bytes(bytes.get(*pos..*pos + 2)?.try_into().ok()?);
-                *pos += 2;
-                Some(Self::SubGhzLoRa { freq_khz, slot })
+                let freq_end = cur.checked_add(4)?;
+                let freq_khz = u32::from_le_bytes(bytes.get(cur..freq_end)?.try_into().ok()?);
+                cur = freq_end;
+                let slot_end = cur.checked_add(2)?;
+                let slot = u16::from_le_bytes(bytes.get(cur..slot_end)?.try_into().ok()?);
+                cur = slot_end;
+                Self::SubGhzLoRa { freq_khz, slot }
             }
             5 => {
-                let mac: [u8; 6] = bytes.get(*pos..*pos + 6)?.try_into().ok()?;
-                *pos += 6;
-                Some(Self::BleLocalMesh(mac))
+                let mac_end = cur.checked_add(6)?;
+                let mac: [u8; 6] = bytes.get(cur..mac_end)?.try_into().ok()?;
+                cur = mac_end;
+                Self::BleLocalMesh(mac)
             }
             6 => {
-                let len = *bytes.get(*pos)? as usize;
-                *pos += 1;
+                let len = *bytes.get(cur)? as usize;
+                cur = cur.checked_add(1)?;
                 if len == 0 || len > MAX_DTN_ENDPOINT_LEN {
                     return None;
                 }
-                let ep = core::str::from_utf8(bytes.get(*pos..*pos + len)?)
+                let ep_end = cur.checked_add(len)?;
+                let ep = core::str::from_utf8(bytes.get(cur..ep_end)?)
                     .ok()?
                     .to_owned();
-                *pos += len;
+                cur = ep_end;
+                let secs_end = cur.checked_add(4)?;
                 let one_way_light_secs =
-                    u32::from_le_bytes(bytes.get(*pos..*pos + 4)?.try_into().ok()?);
-                *pos += 4;
-                Some(Self::DelayTolerantBundle {
+                    u32::from_le_bytes(bytes.get(cur..secs_end)?.try_into().ok()?);
+                cur = secs_end;
+                Self::DelayTolerantBundle {
                     endpoint_id: ep,
                     one_way_light_secs,
-                })
+                }
             }
-            _ => None,
-        }
+            _ => return None,
+        };
+        *pos = cur;
+        Some(out)
     }
 }
 
@@ -304,8 +317,9 @@ pub fn decode_bridge_commit(bytes: &[u8]) -> Option<LocalityBridgeCommit> {
 pub const ALT_LINK_MAGIC: [u8; 4] = *b"XAL1";
 /// Domain separator for 16-byte truncated keyed MACs on [`AltLinkEnvelope`].
 pub const ALT_LINK_MAC_DOMAIN: &str = "XCR.NET.ALT_LINK.V1";
-/// Domain separator for deriving a symmetric pairwise key between two overlay public keys.
-pub const OVERLAY_PAIR_KEY_DOMAIN: &str = "XCR.NET.OVERLAY_PAIR_KEY.V1";
+/// Domain separator for deriving an authenticated symmetric overlay link key from an ECDH/KEM
+/// or pre-shared secret plus both endpoints' public keys (`07 HIGH-03`, `10 F-01`).
+pub const OVERLAY_AUTH_KEY_DOMAIN: &str = "XCR.NET.OVERLAY_AUTH_KEY.V2";
 /// Length in bytes of the keyed authentication tag appended to every [`AltLinkEnvelope`].
 pub const ALT_LINK_MAC_LEN: usize = 16;
 /// Maximum payload carried inside one [`AltLinkEnvelope`].
@@ -421,14 +435,42 @@ pub fn compute_alt_link_mac(link_key: &[u8; 32], covered: &[u8]) -> [u8; ALT_LIN
     tag
 }
 
-/// Derives a symmetric pairwise link key for two [`TransportLocator::OverlayPubkeyRoute`] endpoints.
-pub fn derive_overlay_link_key(pk_a: &[u8; 32], pk_b: &[u8; 32]) -> [u8; 32] {
+/// Derives an authenticated symmetric overlay link key from a 32-byte `shared_secret`
+/// (established via X25519 + ML-KEM hybrid key exchange or operator pre-shared secret) bound to
+/// the canonical sorted pair of endpoint [`PublicKey`]s (`XCR.NET.OVERLAY_AUTH_KEY.V2`).
+///
+/// Order-independent in `(local_pk, peer_pk)` so both sides derive the exact same MAC key while
+/// binding both peer identities and requiring secret key material (`07 HIGH-03`, `10 F-01`).
+#[must_use]
+pub fn derive_overlay_link_key_from_shared_secret(
+    shared_secret: &[u8; 32],
+    local_pk: &PublicKey,
+    peer_pk: &PublicKey,
+) -> [u8; 32] {
+    let mut a = [0u8; 33];
+    a[0] = local_pk.scheme as u8;
+    a[1..].copy_from_slice(local_pk.merkle_root.as_bytes());
+    let mut b = [0u8; 33];
+    b[0] = peer_pk.scheme as u8;
+    b[1..].copy_from_slice(peer_pk.merkle_root.as_bytes());
+    let (lo, hi) = if a <= b { (&a, &b) } else { (&b, &a) };
+    domain_hash(OVERLAY_AUTH_KEY_DOMAIN, &[shared_secret, lo, hi]).0
+}
+
+/// Like [`derive_overlay_link_key_from_shared_secret`] for raw 32-byte overlay route public keys
+/// (`TransportLocator::OverlayPubkeyRoute`), requiring a 32-byte `shared_secret`.
+#[must_use]
+pub fn derive_overlay_link_key_from_shared_secret_raw(
+    shared_secret: &[u8; 32],
+    pk_a: &[u8; 32],
+    pk_b: &[u8; 32],
+) -> [u8; 32] {
     let (lo, hi) = if pk_a <= pk_b {
         (pk_a, pk_b)
     } else {
         (pk_b, pk_a)
     };
-    domain_hash(OVERLAY_PAIR_KEY_DOMAIN, &[lo, hi]).0
+    domain_hash(OVERLAY_AUTH_KEY_DOMAIN, &[shared_secret, lo, hi]).0
 }
 
 /// Encodes one overlay UDP bridge packet `[dest_pk: 32][src_pk: 32][len: u16 LE][frame]`.
@@ -1168,26 +1210,25 @@ impl LoopbackEndpoint {
     }
 
     pub fn open_frame(&self, frame: &[u8]) -> Option<LoopbackMessage> {
-        if frame.len() < 4 + LOOPBACK_MAC_LEN || frame[..4] != LOOPBACK_LINK_MAGIC {
+        if frame.len() < 4 + 1 + 1 + 2 + LOOPBACK_MAC_LEN || frame[..4] != LOOPBACK_LINK_MAGIC {
             return None;
         }
+        // Verify MAC in constant time BEFORE decoding or allocating inner locator/payload fields.
+        let body_len = frame.len() - LOOPBACK_MAC_LEN;
+        let mac = &frame[body_len..];
+        let expected = compute_loopback_mac(&self.link_key, &frame[..body_len]);
+        if !ct_eq_slice(mac, &expected) {
+            return None;
+        }
+        let body = &frame[..body_len];
         let mut pos = 4usize;
-        let locator = TransportLocator::decode_from(frame, &mut pos)?;
-        let rest = frame.get(pos..)?;
-        if rest.len() < 1 + 2 + LOOPBACK_MAC_LEN {
+        let locator = TransportLocator::decode_from(body, &mut pos)?;
+        let rest = body.get(pos..)?;
+        if rest.len() < 3 {
             return None;
         }
         let payload_len = u16::from_le_bytes(rest.get(1..3)?.try_into().ok()?) as usize;
-        let body_and_mac = 3usize
-            .checked_add(payload_len)?
-            .checked_add(LOOPBACK_MAC_LEN)?;
-        if rest.len() != body_and_mac {
-            return None;
-        }
-        let mac = &frame[frame.len() - LOOPBACK_MAC_LEN..];
-        let expected =
-            compute_loopback_mac(&self.link_key, &frame[..frame.len() - LOOPBACK_MAC_LEN]);
-        if !ct_eq_slice(mac, &expected) {
+        if rest.len() != 3usize.checked_add(payload_len)? {
             return None;
         }
         if !same_loopback_link_kind(&locator, &self.locator) {
@@ -1258,8 +1299,35 @@ mod tests {
 
     #[test]
     fn xal1_envelope_kiss_xrf1_and_xdtn_roundtrip() {
-        let key = derive_overlay_link_key(&[0x11; 32], &[0x22; 32]);
-        assert_eq!(key, derive_overlay_link_key(&[0x22; 32], &[0x11; 32]));
+        let secret = [0x9du8; 32];
+        let pk_a = PublicKey {
+            scheme: xcr_crypto::SignatureScheme::HybridSchnorr25519MlDsa65,
+            merkle_root: Hash32([0x11; 32]),
+        };
+        let pk_b = PublicKey {
+            scheme: xcr_crypto::SignatureScheme::HybridSchnorr25519MlDsa65,
+            merkle_root: Hash32([0x22; 32]),
+        };
+        let key = derive_overlay_link_key_from_shared_secret(&secret, &pk_a, &pk_b);
+        assert_eq!(
+            key,
+            derive_overlay_link_key_from_shared_secret(&secret, &pk_b, &pk_a)
+        );
+        // Distinct shared secret (or raw-only attacker without secret) yields a different key.
+        assert_ne!(
+            key,
+            derive_overlay_link_key_from_shared_secret(&[0x00; 32], &pk_a, &pk_b)
+        );
+        let raw_key =
+            derive_overlay_link_key_from_shared_secret_raw(&secret, &[0x11; 32], &[0x22; 32]);
+        assert_eq!(
+            raw_key,
+            derive_overlay_link_key_from_shared_secret_raw(&secret, &[0x22; 32], &[0x11; 32])
+        );
+        assert_ne!(
+            raw_key,
+            derive_overlay_link_key_from_shared_secret_raw(&[0x01; 32], &[0x11; 32], &[0x22; 32])
+        );
 
         let src = TransportLocator::SubGhzLoRa {
             freq_khz: 915_000,

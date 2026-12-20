@@ -818,6 +818,41 @@ fn digest_width_rank(s: &str) -> Option<u8> {
     }
 }
 
+/// Parses `Debug`-formatted `PoncVmConfig { scratchpad_words: N, rounds: M }` strictly so a
+/// successor release cannot weaken PoNC memory hardness or round count on Mainnet (`06 MEDIUM-03`).
+fn parse_ponc_vm_config(s: &str) -> Option<(usize, u32)> {
+    let inner = s.strip_prefix("PoncVmConfig { ")?.strip_suffix(" }")?;
+    let (left, right) = inner.split_once(", ")?;
+    let words_str = left.strip_prefix("scratchpad_words: ")?;
+    let rounds_str = right.strip_prefix("rounds: ")?;
+    let scratchpad_words = words_str.parse::<usize>().ok()?;
+    let rounds = rounds_str.parse::<u32>().ok()?;
+    Some((scratchpad_words, rounds))
+}
+
+/// Returns `(primary_enabled_field, extra_zeroed_fields)` for a [`xcr_consensus::PausableModule`]
+/// so `PauseModule` entries can ONLY transition that single module from `true -> false` without
+/// altering any other protocol rule field (`06 MEDIUM-03`).
+fn pausable_module_fields(
+    module: xcr_consensus::PausableModule,
+) -> (&'static str, &'static [(&'static str, &'static str)]) {
+    use xcr_consensus::PausableModule;
+    match module {
+        PausableModule::ShieldedPoolDeposits => ("shielded_pool_deposits", &[]),
+        PausableModule::EdgeRelayRewards => ("edge_relay_rewards", &[]),
+        PausableModule::RecursiveZkFold => ("recursive_zk_fold_enabled", &[]),
+        PausableModule::FastPoolSpends => ("fast_pool_spends", &[]),
+        PausableModule::KeyRotation => (
+            "key_rotation.enabled",
+            &[
+                ("key_rotation.escape_signed_only", "false"),
+                ("key_rotation.max_future_epochs", "0"),
+                ("key_rotation.max_age_epochs", "0"),
+            ],
+        ),
+    }
+}
+
 /// Validates every [`ProtocolRules`] field present on a newly appended Mainnet rule entry so no
 /// successor release can silently weaken PoNC difficulty, committee BFT bounds, supply-line
 /// accounting, PQ-hybrid accounts, or constitution invariants (nor omit a known rule field).
@@ -856,14 +891,20 @@ fn check_mainnet_entry_rules(
     let parse_bool = |k: &str| get(k).parse::<bool>().ok();
 
     let version = parse_u16("version").ok_or_else(|| bad("invalid version"))?;
-    if version < 1 {
-        return Err(bad("version must be >= 1"));
-    }
-    if index > 0
-        && let Some(prev_v) = value(index - 1, "version").and_then(|v| v.parse::<u16>().ok())
-        && version < prev_v
-    {
-        return Err(bad("version must not decrease"));
+    if index == 0 {
+        if version != 1 {
+            return Err(bad("genesis version must be 1"));
+        }
+    } else {
+        let prev_v = value(index - 1, "version")
+            .and_then(|v| v.parse::<u16>().ok())
+            .ok_or_else(|| bad("previous rule entry missing valid version"))?;
+        let Some(expected_v) = prev_v.checked_add(1) else {
+            return Err(bad("rule version overflow"));
+        };
+        if version != expected_v {
+            return Err(bad("version must increment monotonically by exactly 1"));
+        }
     }
 
     let min_base_fee =
@@ -882,8 +923,13 @@ fn check_mainnet_entry_rules(
     if min_cpu < xcr_consensus::MAINNET_GENESIS_CPU_ZERO_BITS {
         return Err(bad("min_cpu_zero_bits lowered below mainnet genesis floor"));
     }
-    if get("ponc_vm").is_empty() {
-        return Err(bad("ponc_vm must not be empty"));
+    let (vm_words, vm_rounds) = parse_ponc_vm_config(get("ponc_vm"))
+        .ok_or_else(|| bad("ponc_vm is malformed or unparseable"))?;
+    if vm_words < genesis_rules.ponc_vm.scratchpad_words || vm_rounds < genesis_rules.ponc_vm.rounds
+    {
+        return Err(bad(
+            "ponc_vm weakened below mainnet constitutional minimums",
+        ));
     }
     if get("os_rng_contract") != xcr_crypto::OS_RNG_CONTRACT {
         return Err(bad("os_rng_contract was altered"));
@@ -909,6 +955,9 @@ fn check_mainnet_entry_rules(
             "demo_fiat_mediator_enabled cannot be enabled on mainnet",
         ));
     }
+    if parse_bool("polls_enabled") != Some(false) {
+        return Err(bad("polls_enabled cannot be enabled on mainnet"));
+    }
     if parse_bool("dynamic_ponc_difficulty") != Some(true) {
         return Err(bad("dynamic_ponc_difficulty cannot be disabled on mainnet"));
     }
@@ -927,6 +976,11 @@ fn check_mainnet_entry_rules(
     }
     if parse_bool("median_seal_clock") != Some(true) {
         return Err(bad("median_seal_clock cannot be disabled on mainnet"));
+    }
+    if parse_bool("cohort_committee_rotation") != Some(true) {
+        return Err(bad(
+            "cohort_committee_rotation cannot be disabled on mainnet",
+        ));
     }
 
     // Remaining boolean toggles must be valid booleans.
@@ -1014,21 +1068,54 @@ fn check_mainnet_entry_rules(
         return Err(bad("state_commitment_width must not narrow on mainnet"));
     }
 
-    // A `PauseModule` circuit breaker is pause-only: it must not modify core monetary/consensus
-    // parameters relative to the preceding entry.
+    // A `PauseModule` circuit breaker is strictly single-module pause-only (`06 MEDIUM-03`,
+    // `A2-HIGH-05`): it must target a recognized `PausableModule`, transition that module's flag
+    // strictly `true -> false`, and leave EVERY OTHER protocol rule field unchanged relative to
+    // the latest unconditional baseline (`genesis`, `fixed`, or prior `pause_module`) before
+    // `index` — NEVER relative to an intervening `signalled` entry that might fail or be pending.
     if is_pause_module && index > 0 {
-        for pinned in [
-            "min_base_fee_bits",
-            "max_committee_members",
-            "min_cpu_zero_bits",
-            "ponc_vm",
-            "max_zk_work_share_bps",
-            "max_offline_allowance_bits",
-            "state_commitment_width",
-        ] {
-            if value(index - 1, pinned).as_deref() != Some(get(pinned)) {
+        let base_idx = (0..index)
+            .rev()
+            .find(|&j| {
+                matches!(
+                    value(j, "activation.kind").as_deref(),
+                    Some("genesis" | "fixed" | "pause_module")
+                )
+            })
+            .unwrap_or(0);
+        let module_id: u16 = value(index, "activation.module_id")
+            .and_then(|v| v.parse().ok())
+            .ok_or_else(|| bad("a pause_module entry without a valid module_id"))?;
+        let pausable = xcr_consensus::PausableModule::from_module_id(module_id)
+            .ok_or_else(|| bad("a pause_module entry names an unrecognized module_id"))?;
+        let (primary_field, extra_zeroed) = pausable_module_fields(pausable);
+
+        // Primary module flag MUST transition strictly `true -> false` (never re-enable or no-op).
+        if value(base_idx, primary_field).as_deref() != Some("true")
+            || get(primary_field) != "false"
+        {
+            return Err(bad(
+                "a pause_module entry must strictly pause an enabled module (true -> false)",
+            ));
+        }
+        for &(extra_field, expected_val) in extra_zeroed {
+            if get(extra_field) != expected_val {
                 return Err(bad(
-                    "a pause_module entry cannot alter core consensus or fee parameters",
+                    "a pause_module entry did not zero its paused module sub-fields",
+                ));
+            }
+        }
+        // EVERY other field in `expected_fields` (except `version`) is unconditionally immutable!
+        for (field, _) in &expected_fields {
+            if *field == "version"
+                || *field == primary_field
+                || extra_zeroed.iter().any(|(ef, _)| ef == field)
+            {
+                continue;
+            }
+            if value(base_idx, field).as_deref() != Some(get(field)) {
+                return Err(bad(
+                    "a pause_module entry cannot alter any field outside its paused module",
                 ));
             }
         }
@@ -1061,6 +1148,15 @@ fn check_new_entries(
             .get(&format!("rule {name} {index} {field}"))
             .and_then(|l| l.split_once('=').map(|(_, v)| v.to_owned()))
     };
+    let mut last_pause_epoch: Option<u64> = None;
+    for prev_index in 0..own_count {
+        if value(prev_index, "activation.kind").as_deref() == Some("pause_module")
+            && let Some(prev_ep) =
+                value(prev_index, "activation.epoch").and_then(|v| v.parse::<u64>().ok())
+        {
+            last_pause_epoch = Some(last_pause_epoch.map_or(prev_ep, |p| p.max(prev_ep)));
+        }
+    }
     for index in own_count..their_count {
         let bad = |reason| ConstitutionViolation::BadNewEntry {
             network: name.to_owned(),
@@ -1125,6 +1221,16 @@ fn check_new_entries(
                 if value(index, "activation.reason").is_none_or(|r| r.is_empty()) {
                     return Err(bad("a pause_module entry without a reason"));
                 }
+                // `RA2-LOW-02`: Multiple `pause_module` entries MUST carry strictly increasing
+                // activation epochs so schedules stay canonically ordered and replay-unambiguous.
+                if let Some(prev_ep) = last_pause_epoch
+                    && epoch <= prev_ep
+                {
+                    return Err(bad(
+                        "a pause_module entry does not have a strictly increasing activation epoch",
+                    ));
+                }
+                last_pause_epoch = Some(epoch);
                 if network == NetworkProfile::Mainnet {
                     if epoch > xcr_consensus::BOOTSTRAP_SUNSET_EPOCHS {
                         return Err(bad(
@@ -1309,7 +1415,11 @@ mod tests {
                     && !k.starts_with("activation.")
                     && !override_keys.contains(k)
                 {
-                    t.push(format!("rule {net} {new_idx} {k}={v}"));
+                    if k == "version" {
+                        t.push(format!("rule {net} {new_idx} version={}", new_idx + 1));
+                    } else {
+                        t.push(format!("rule {net} {new_idx} {k}={v}"));
+                    }
                 }
             }
             for (k, v) in overrides {
@@ -1364,15 +1474,17 @@ mod tests {
             check_successor_report(&own, &noticed_tn, NetworkProfile::TestnetBeta, 100),
             Ok(())
         );
-        // PauseModule on Mainnet: valid pre-sunset non-core module is accepted; core module and
-        // post-sunset epoch are rejected.
+        // PauseModule on Mainnet: valid pre-sunset pausable module (`17 = EdgeRelayRewards`,
+        // strictly `true -> false`) is accepted; unrecognized module ID, core module, and
+        // post-sunset epoch are rejected (`06 MEDIUM-03`).
         let pause_ok = with_entry(
             "mainnet",
             &[
                 ("activation.kind", "pause_module"),
                 ("activation.epoch", "500"),
-                ("activation.module_id", "32"),
+                ("activation.module_id", "17"),
                 ("activation.reason", "emergency pause"),
+                ("edge_relay_rewards", "false"),
             ],
         );
         assert_eq!(
@@ -1383,6 +1495,18 @@ mod tests {
             first_new_rule_epoch(&own, &pause_ok, NetworkProfile::Mainnet),
             Some(500)
         );
+        assert!(matches!(
+            refuse(with_entry(
+                "mainnet",
+                &[
+                    ("activation.kind", "pause_module"),
+                    ("activation.epoch", "500"),
+                    ("activation.module_id", "32"),
+                    ("activation.reason", "unrecognized module pause"),
+                ],
+            )),
+            ConstitutionViolation::BadNewEntry { .. }
+        ));
         assert!(matches!(
             refuse(with_entry(
                 "mainnet",
@@ -1523,7 +1647,11 @@ mod tests {
                 if let Some(rest) = l.strip_prefix("rule mainnet 0 ")
                     && !rest.starts_with("activation.")
                 {
-                    t.push(format!("rule mainnet 1 {rest}"));
+                    if rest.starts_with("version=") {
+                        t.push("rule mainnet 1 version=2".to_owned());
+                    } else {
+                        t.push(format!("rule mainnet 1 {rest}"));
+                    }
                 }
             }
             t.push("rule mainnet 1 activation.kind=signalled".to_owned());
@@ -1607,6 +1735,278 @@ mod tests {
         assert_eq!(
             keeps_line,
             xcr_wire_protocol::update_abi::CONSTITUTION_POOL_GUARD_KEEPS_WITHIN_POOL
+        );
+    }
+
+    #[test]
+    fn medium03_constitution_pins_cohort_rotation_ponc_vm_and_strict_pause_module() {
+        let own = money_report(&challenge(19));
+        let build_entry =
+            |overrides: &[(&str, &str)], is_pause: bool, module_id: u16| -> Vec<String> {
+                let mut t: Vec<String> = own
+                    .iter()
+                    .map(|l| {
+                        if l == "rules mainnet entries=1" {
+                            "rules mainnet entries=2".to_owned()
+                        } else {
+                            l.clone()
+                        }
+                    })
+                    .collect();
+                for l in &own {
+                    if let Some(rest) = l.strip_prefix("rule mainnet 0 ")
+                        && !rest.starts_with("activation.")
+                    {
+                        let (field, val) = rest.split_once('=').unwrap();
+                        let default_val = if field == "version" { "2" } else { val };
+                        let next_val = overrides
+                            .iter()
+                            .find(|(k, _)| *k == field)
+                            .map(|(_, v)| *v)
+                            .unwrap_or(default_val);
+                        t.push(format!("rule mainnet 1 {field}={next_val}"));
+                    }
+                }
+                if is_pause {
+                    t.push("rule mainnet 1 activation.kind=pause_module".to_owned());
+                    t.push("rule mainnet 1 activation.epoch=100".to_owned());
+                    t.push(format!("rule mainnet 1 activation.module_id={module_id}"));
+                    t.push("rule mainnet 1 activation.reason=emergency".to_owned());
+                } else {
+                    t.push("rule mainnet 1 activation.kind=signalled".to_owned());
+                    t.push("rule mainnet 1 activation.bit=1".to_owned());
+                    t.push("rule mainnet 1 activation.start_epoch=100".to_owned());
+                    t.push(format!(
+                        "rule mainnet 1 activation.window_epochs={}",
+                        MIN_NOTICE_EPOCHS / 2
+                    ));
+                    t.push(format!(
+                        "rule mainnet 1 activation.grace_epochs={}",
+                        MIN_NOTICE_EPOCHS / 2
+                    ));
+                }
+                t
+            };
+
+        // 1. Disabling `cohort_committee_rotation` on Mainnet is REJECTED.
+        let no_cohort = build_entry(&[("cohort_committee_rotation", "false")], false, 0);
+        assert!(matches!(
+            check_successor_report(&own, &no_cohort, NetworkProfile::Mainnet, 100),
+            Err(ConstitutionViolation::BadNewEntry { .. })
+        ));
+
+        // 2. Weakening `ponc_vm` below Mainnet constitutional minimums is REJECTED.
+        let weak_vm = build_entry(
+            &[(
+                "ponc_vm",
+                "PoncVmConfig { scratchpad_words: 16, rounds: 1 }",
+            )],
+            false,
+            0,
+        );
+        assert!(matches!(
+            check_successor_report(&own, &weak_vm, NetworkProfile::Mainnet, 100),
+            Err(ConstitutionViolation::BadNewEntry { .. })
+        ));
+
+        // 3. Valid `PauseModule` for `EdgeRelayRewards` (`17`, `true -> false` only) is ACCEPTED.
+        let valid_pause = build_entry(&[("edge_relay_rewards", "false")], true, 17);
+        assert_eq!(
+            check_successor_report(&own, &valid_pause, NetworkProfile::Mainnet, 100),
+            Ok(())
+        );
+
+        // 4. `PauseModule` smuggling a change to any unrelated field (e.g. `heir_claim_window_epochs`)
+        //    is REJECTED.
+        let smuggled_pause = build_entry(
+            &[
+                ("edge_relay_rewards", "false"),
+                ("heir_claim_window_epochs", "1"),
+            ],
+            true,
+            17,
+        );
+        assert!(matches!(
+            check_successor_report(&own, &smuggled_pause, NetworkProfile::Mainnet, 100),
+            Err(ConstitutionViolation::BadNewEntry { .. })
+        ));
+
+        // 5. No-op `PauseModule` (leaving `edge_relay_rewards = true`) or unknown `module_id` (99)
+        //    is REJECTED.
+        let noop_pause = build_entry(&[], true, 17);
+        assert!(matches!(
+            check_successor_report(&own, &noop_pause, NetworkProfile::Mainnet, 100),
+            Err(ConstitutionViolation::BadNewEntry { .. })
+        ));
+        let unknown_mod = build_entry(&[("edge_relay_rewards", "false")], true, 99);
+        assert!(matches!(
+            check_successor_report(&own, &unknown_mod, NetworkProfile::Mainnet, 100),
+            Err(ConstitutionViolation::BadNewEntry { .. })
+        ));
+    }
+
+    #[test]
+    fn a2_high05_forbids_mainnet_polls_enforces_strict_version_step_and_pause_diff_base() {
+        let own = money_report(&challenge(23));
+        let append_entry = |report: &[String],
+                            new_idx: usize,
+                            overrides: &[(&str, &str)],
+                            activation: &[(&str, &str)]|
+         -> Vec<String> {
+            let mut t: Vec<String> = report
+                .iter()
+                .map(|l| {
+                    if l.starts_with("rules mainnet entries=") {
+                        format!("rules mainnet entries={}", new_idx + 1)
+                    } else {
+                        l.clone()
+                    }
+                })
+                .collect();
+            let default_ver = (new_idx + 1).to_string();
+            for l in &own {
+                if let Some(rest) = l.strip_prefix("rule mainnet 0 ")
+                    && !rest.starts_with("activation.")
+                {
+                    let (field, val) = rest.split_once('=').unwrap();
+                    let next_val = overrides
+                        .iter()
+                        .find(|(k, _)| *k == field)
+                        .map(|(_, v)| *v)
+                        .unwrap_or(if field == "version" {
+                            default_ver.as_str()
+                        } else {
+                            val
+                        });
+                    t.push(format!("rule mainnet {new_idx} {field}={next_val}"));
+                }
+            }
+            for (k, v) in activation {
+                t.push(format!("rule mainnet {new_idx} {k}={v}"));
+            }
+            t
+        };
+
+        let sig_act = [
+            ("activation.kind", "signalled"),
+            ("activation.bit", "1"),
+            ("activation.start_epoch", "100"),
+            ("activation.window_epochs", "720"),
+            ("activation.grace_epochs", "720"),
+        ];
+
+        // 1. `polls_enabled = true` on Mainnet MUST be rejected!
+        let polls_on = append_entry(&own, 1, &[("polls_enabled", "true")], &sig_act);
+        assert!(matches!(
+            check_successor_report(&own, &polls_on, NetworkProfile::Mainnet, 100),
+            Err(ConstitutionViolation::BadNewEntry { .. })
+        ));
+
+        // 2. Duplicate version (`version=1`) and skipped version (`version=3`) MUST be rejected!
+        let dup_ver = append_entry(&own, 1, &[("version", "1")], &sig_act);
+        assert!(matches!(
+            check_successor_report(&own, &dup_ver, NetworkProfile::Mainnet, 100),
+            Err(ConstitutionViolation::BadNewEntry { .. })
+        ));
+        let skip_ver = append_entry(&own, 1, &[("version", "3")], &sig_act);
+        assert!(matches!(
+            check_successor_report(&own, &skip_ver, NetworkProfile::Mainnet, 100),
+            Err(ConstitutionViolation::BadNewEntry { .. })
+        ));
+
+        // 3. `PauseModule` appended AFTER a `Signalled` entry MUST diff against unconditional
+        //    entry 0 (NOT against signalled entry 1!):
+        let with_sig = append_entry(&own, 1, &[("min_base_fee_bits", "9999")], &sig_act);
+        let pause_act = [
+            ("activation.kind", "pause_module"),
+            ("activation.epoch", "200"),
+            ("activation.module_id", "17"),
+            ("activation.reason", "emergency pause"),
+        ];
+        // Clean pause inheriting from unconditional entry 0 (`min_base_fee_bits=10`): ACCEPTED!
+        let clean_pause_after_sig =
+            append_entry(&with_sig, 2, &[("edge_relay_rewards", "false")], &pause_act);
+        assert_eq!(
+            check_successor_report(&own, &clean_pause_after_sig, NetworkProfile::Mainnet, 100),
+            Ok(())
+        );
+        // Smuggled pause inheriting `min_base_fee_bits=9999` from signalled entry 1: REJECTED!
+        let smuggled_pause_after_sig = append_entry(
+            &with_sig,
+            2,
+            &[
+                ("edge_relay_rewards", "false"),
+                ("min_base_fee_bits", "9999"),
+            ],
+            &pause_act,
+        );
+        assert!(matches!(
+            check_successor_report(
+                &own,
+                &smuggled_pause_after_sig,
+                NetworkProfile::Mainnet,
+                100
+            ),
+            Err(ConstitutionViolation::BadNewEntry { .. })
+        ));
+
+        // 4. `RA2-LOW-02`: Multiple `pause_module` entries MUST have strictly increasing epochs!
+        let pause_same_epoch = [
+            ("activation.kind", "pause_module"),
+            ("activation.epoch", "200"),
+            ("activation.module_id", "18"),
+            ("activation.reason", "duplicate epoch pause"),
+        ];
+        let pause_earlier_epoch = [
+            ("activation.kind", "pause_module"),
+            ("activation.epoch", "199"),
+            ("activation.module_id", "18"),
+            ("activation.reason", "regressing epoch pause"),
+        ];
+        let pause_later_epoch = [
+            ("activation.kind", "pause_module"),
+            ("activation.epoch", "201"),
+            ("activation.module_id", "18"),
+            ("activation.reason", "ordered second pause"),
+        ];
+        let dup_pause = append_entry(
+            &clean_pause_after_sig,
+            3,
+            &[
+                ("edge_relay_rewards", "false"),
+                ("recursive_zk_fold_enabled", "false"),
+            ],
+            &pause_same_epoch,
+        );
+        assert!(matches!(
+            check_successor_report(&own, &dup_pause, NetworkProfile::Mainnet, 100),
+            Err(ConstitutionViolation::BadNewEntry { .. })
+        ));
+        let earlier_pause = append_entry(
+            &clean_pause_after_sig,
+            3,
+            &[
+                ("edge_relay_rewards", "false"),
+                ("recursive_zk_fold_enabled", "false"),
+            ],
+            &pause_earlier_epoch,
+        );
+        assert!(matches!(
+            check_successor_report(&own, &earlier_pause, NetworkProfile::Mainnet, 100),
+            Err(ConstitutionViolation::BadNewEntry { .. })
+        ));
+        let ordered_pause = append_entry(
+            &clean_pause_after_sig,
+            3,
+            &[
+                ("edge_relay_rewards", "false"),
+                ("recursive_zk_fold_enabled", "false"),
+            ],
+            &pause_later_epoch,
+        );
+        assert_eq!(
+            check_successor_report(&own, &ordered_pause, NetworkProfile::Mainnet, 100),
+            Ok(())
         );
     }
 }

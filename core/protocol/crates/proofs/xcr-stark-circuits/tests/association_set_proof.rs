@@ -263,8 +263,17 @@ fn mixed_public_deposit_and_clean_shielded_note_is_rejected_and_era_is_carried_f
         Err(InnocenceError::UnscreenedPublicDeposit)
     );
     let pool_with_mixed = vec![clean_enc.cm, out_cm];
+    let mixed_tx_id = mixed_tx.tx_id(&CHAIN);
     assert_eq!(
-        clean.carry_forward(&CHAIN, &mixed_tx, &crafted_poi, 0, &pool_with_mixed),
+        clean.carry_forward(
+            &CHAIN,
+            &mixed_tx,
+            &crafted_poi,
+            &mixed_tx.root,
+            &mixed_tx_id,
+            0,
+            &pool_with_mixed,
+        ),
         Err(CarryError::Innocence(
             InnocenceError::UnscreenedPublicDeposit
         ))
@@ -314,29 +323,77 @@ fn mixed_public_deposit_and_clean_shielded_note_is_rejected_and_era_is_carried_f
     )
     .unwrap();
     let era1_pool = vec![era1_enc.cm, era1_out_cm];
+    let era1_anchor = era1_tree.root();
+    let era1_tx_id = era1_tx.tx_id(&CHAIN);
+    let mut era1_clean_cross = era1_clean.clone();
     assert_eq!(
-        era1_clean.carry_forward(&CHAIN, &era1_tx, &era1_poi, 1, &era1_pool),
+        era1_clean.carry_forward(
+            &CHAIN,
+            &era1_tx,
+            &era1_poi,
+            &era1_anchor,
+            &era1_tx_id,
+            1,
+            &era1_pool,
+        ),
         Ok(1)
     );
     assert!(era1_clean.contains_in_era(&era1_out_cm, 1, 1));
     assert!(!era1_clean.contains_in_era(&era1_out_cm, 0, 1));
+    // Re-delivering the exact same settled transaction is idempotent (adds 0).
+    assert_eq!(
+        era1_clean.carry_forward(
+            &CHAIN,
+            &era1_tx,
+            &era1_poi,
+            &era1_anchor,
+            &era1_tx_id,
+            1,
+            &era1_pool,
+        ),
+        Ok(0)
+    );
 
     // Explicit-era `carry_forward_in_era` records outputs in a newer `output_era > tx.era`
     // (cross-era rollover spend) and rejects `output_era < tx.era` or `> MAX_NOTE_ERA`:
     assert_eq!(
-        era1_clean.carry_forward_in_era(&CHAIN, &era1_tx, &era1_poi, 0, &era1_pool),
+        era1_clean_cross.carry_forward_in_era(
+            &CHAIN,
+            &era1_tx,
+            &era1_poi,
+            &era1_anchor,
+            &era1_tx_id,
+            0,
+            &era1_pool,
+        ),
         Err(CarryError::PositionOutOfRange)
     );
     assert_eq!(
-        era1_clean.carry_forward_in_era(&CHAIN, &era1_tx, &era1_poi, MAX_NOTE_ERA + 1, &era1_pool),
+        era1_clean_cross.carry_forward_in_era(
+            &CHAIN,
+            &era1_tx,
+            &era1_poi,
+            &era1_anchor,
+            &era1_tx_id,
+            MAX_NOTE_ERA + 1,
+            &era1_pool,
+        ),
         Err(CarryError::PositionOutOfRange)
     );
     let era2_pool = vec![era1_out_cm];
     assert_eq!(
-        era1_clean.carry_forward_in_era(&CHAIN, &era1_tx, &era1_poi, 2, &era2_pool),
+        era1_clean_cross.carry_forward_in_era(
+            &CHAIN,
+            &era1_tx,
+            &era1_poi,
+            &era1_anchor,
+            &era1_tx_id,
+            2,
+            &era2_pool,
+        ),
         Ok(1)
     );
-    assert!(era1_clean.contains_in_era(&era1_out_cm, 2, 0));
+    assert!(era1_clean_cross.contains_in_era(&era1_out_cm, 2, 0));
 
     let hi_pos = global_position(2, 7);
     assert_eq!(era1_clean.add_notes_global(&[(era1_out_cm, hi_pos)]), Ok(1));
@@ -346,4 +403,276 @@ fn mixed_public_deposit_and_clean_shielded_note_is_rejected_and_era_is_carried_f
         era1_clean.add_notes_global(&[(era1_out_cm, global_position(MAX_NOTE_ERA + 1, 0))]),
         Err(CarryError::PositionOutOfRange)
     );
+}
+
+/// Regression test for STARK-H01, STARK-M01, and STARK-M04:
+/// - Off-chain never-settled PoolTx laundering fails (`UnsettledTransaction`, `UnknownAnchor`).
+/// - Nullifier double-carry equivocation across distinct txs fails (`NullifierAlreadyCarried`).
+/// - Tampering ANY historical root `roots[0..n-1]` in serialized `CleanSet` fails `from_bytes`.
+/// - Out-of-range eras (`> MAX_NOTE_ERA`) are rejected without field aliasing onto era 0.
+#[test]
+fn carry_forward_hardening_historical_root_validation_and_era_bounds() {
+    use xcr_stark_circuits::association_set_air::try_clean_leaf_in_era;
+    use xcr_stark_circuits::pool::MAX_NOTE_ERA;
+
+    let alice = SpendingKey::from_seed(&[0xd1; 32]);
+    let bob = SpendingKey::from_seed(&[0xd2; 32]);
+    let mut pool_tree = NoteTree::new();
+
+    // 1. Clean note A + tainted note D already in the pool:
+    let (clean_note, clean_enc) =
+        create_note(&alice.address(), 100, b"clean", &[0xd3; 32]).unwrap();
+    let clean_pos = pool_tree.append(clean_enc.cm).unwrap() as u32;
+    let (_, tainted_enc) = create_note(&bob.address(), 90, b"tainted", &[0xd4; 32]).unwrap();
+    let _tainted_pos = pool_tree.append(tainted_enc.cm).unwrap() as u32;
+
+    let mut set = CleanSet::new();
+    assert_eq!(set.add_notes(&[(clean_enc.cm, clean_pos)]), 1);
+    let leaf_a = set.leaf(&clean_enc.cm, clean_pos).unwrap();
+
+    // Attacker crafts an off-chain never-settled `PoolTx` spending clean A to output the EXACT
+    // same commitment as `tainted_enc` (reusing identical randomness):
+    let mimic_out = create_note(&bob.address(), 90, b"tainted", &[0xd4; 32]).unwrap();
+    assert_eq!(mimic_out.1.cm, tainted_enc.cm);
+    let inp = SpendInput {
+        note: clean_note,
+        position: clean_pos,
+        path: pool_tree.path(u64::from(clean_pos)).unwrap(),
+        ask: alice.ask,
+        nk: alice.nk,
+    };
+    let fake_tx = build_pool_tx(
+        &CHAIN,
+        pool_tree.root(),
+        std::slice::from_ref(&inp),
+        &[mimic_out],
+        10,
+        None,
+        None,
+        [0xd5; 32],
+    )
+    .unwrap();
+    let fake_poi = prove_pool_innocence(
+        &CHAIN,
+        &fake_tx,
+        std::slice::from_ref(&inp),
+        std::slice::from_ref(&leaf_a),
+        set.root(),
+        [0xd6; 32],
+    )
+    .unwrap();
+    let era_pool = vec![clean_enc.cm, tainted_enc.cm];
+
+    // STARK-H01: Without matching settled_tx_id (e.g., Hash32::ZERO or a different settled tx),
+    // laundering tainted_enc fails with UnsettledTransaction!
+    assert_eq!(
+        set.carry_forward(
+            &CHAIN,
+            &fake_tx,
+            &fake_poi,
+            &pool_tree.root(),
+            &Hash32::ZERO,
+            0,
+            &era_pool,
+        ),
+        Err(CarryError::UnsettledTransaction)
+    );
+    let other_settled = Hash32([0x99; 32]);
+    assert_eq!(
+        set.carry_forward(
+            &CHAIN,
+            &fake_tx,
+            &fake_poi,
+            &pool_tree.root(),
+            &other_settled,
+            0,
+            &era_pool,
+        ),
+        Err(CarryError::UnsettledTransaction)
+    );
+
+    // Wrong verified anchor fails with UnknownAnchor!
+    let mut wrong_anchor = pool_tree.root();
+    wrong_anchor[0] += Fp::ONE;
+    let fake_id = fake_tx.tx_id(&CHAIN);
+    assert_eq!(
+        set.carry_forward(
+            &CHAIN,
+            &fake_tx,
+            &fake_poi,
+            &wrong_anchor,
+            &fake_id,
+            0,
+            &era_pool,
+        ),
+        Err(CarryError::UnknownAnchor)
+    );
+
+    // Now suppose tx1 genuinely settles and is carried forward:
+    assert_eq!(
+        set.carry_forward(
+            &CHAIN,
+            &fake_tx,
+            &fake_poi,
+            &pool_tree.root(),
+            &fake_id,
+            0,
+            &era_pool,
+        ),
+        Ok(1)
+    );
+    // Attempting to carry forward a DIFFERENT tx spending the SAME nullifier MUST be rejected!
+    let second_out = create_note(&bob.address(), 90, b"second", &[0xd7; 32]).unwrap();
+    let second_cm = second_out.1.cm;
+    let tx2 = build_pool_tx(
+        &CHAIN,
+        pool_tree.root(),
+        std::slice::from_ref(&inp),
+        &[second_out],
+        10,
+        None,
+        None,
+        [0xd8; 32],
+    )
+    .unwrap();
+    assert_ne!(tx2.tx_id(&CHAIN), fake_id);
+    let leaf_a_after = set.leaf(&clean_enc.cm, clean_pos).unwrap();
+    let poi2 = prove_pool_innocence(
+        &CHAIN,
+        &tx2,
+        std::slice::from_ref(&inp),
+        std::slice::from_ref(&leaf_a_after),
+        set.root(),
+        [0xd9; 32],
+    )
+    .unwrap();
+    let pool_with_second = vec![clean_enc.cm, tainted_enc.cm, second_cm];
+    assert_eq!(
+        set.carry_forward(
+            &CHAIN,
+            &tx2,
+            &poi2,
+            &pool_tree.root(),
+            &tx2.tx_id(&CHAIN),
+            0,
+            &pool_with_second,
+        ),
+        Err(CarryError::NullifierAlreadyCarried)
+    );
+
+    // STARK-M01: CleanSet serialization round-trips (including carried nullifiers/tx_ids),
+    // and tampering with historical `roots[0]` while keeping `roots[last]` intact MUST fail!
+    assert_eq!(set.roots().len(), 2);
+    let wire = set.to_bytes();
+    let restored = CleanSet::from_bytes(&wire).expect("valid XCS3 CleanSet decodes");
+    assert_eq!(restored.roots(), set.roots());
+    // Restored set still blocks nullifier equivocation across restarts!
+    let mut restored_mut = restored;
+    assert_eq!(
+        restored_mut.carry_forward(
+            &CHAIN,
+            &tx2,
+            &poi2,
+            &pool_tree.root(),
+            &tx2.tx_id(&CHAIN),
+            0,
+            &pool_with_second,
+        ),
+        Err(CarryError::NullifierAlreadyCarried)
+    );
+    // Flip 1 bit in historical `roots[0]` (offset: 4 magic + 8 n_roots + 8 prefix_len = 20):
+    let mut tampered = wire;
+    tampered[20] ^= 0x01;
+    assert!(
+        CleanSet::from_bytes(&tampered).is_none(),
+        "tampered historical root[0] must be rejected by CleanSet::from_bytes"
+    );
+
+    // STARK-M04: Out-of-range eras (`> MAX_NOTE_ERA`) are rejected and never alias era 0!
+    assert!(try_clean_leaf_in_era(&clean_enc.cm, MAX_NOTE_ERA, 0).is_some());
+    assert!(try_clean_leaf_in_era(&clean_enc.cm, MAX_NOTE_ERA + 1, 0).is_none());
+    assert!(try_clean_leaf_in_era(&clean_enc.cm, u32::MAX, 0).is_none());
+    assert_eq!(
+        set.try_add_notes_in_era(MAX_NOTE_ERA + 1, &[(clean_enc.cm, 0)]),
+        Err(CarryError::PositionOutOfRange)
+    );
+    assert_eq!(set.add_notes_in_era(u32::MAX, &[(clean_enc.cm, 0)]), 0);
+    assert!(!set.contains_in_era(&clean_enc.cm, u32::MAX, 0));
+    assert!(set.leaf_in_era(&clean_enc.cm, u32::MAX, 0).is_none());
+}
+
+/// Regression test for STARK-M05: PQ-128 (suite 0x02, SHA3-384) Proof of Innocence round-trips
+/// and rejects suite 0x01 downgrade under `verify_pool_innocence_pq128`.
+#[test]
+fn pool_innocence_pq128_roundtrips_and_rejects_suite_downgrade() {
+    use xcr_stark_circuits::association_set_proof::{
+        prove_pool_innocence_pq128, verify_pool_innocence_pq128,
+    };
+    use xcr_stark_circuits::pool_tx::build_pool_tx_pq128;
+
+    let alice = SpendingKey::from_seed(&[0xe1; 32]);
+    let bob = SpendingKey::from_seed(&[0xe2; 32]);
+    let mut tree = NoteTree::new();
+    let (note, enc) = create_note(&alice.address(), 1_000, b"pq128", &[0xe3; 32]).unwrap();
+    let pos = tree.append(enc.cm).unwrap() as u32;
+    let clean = CleanSet::from_notes(&[(enc.cm, pos)]);
+    let leaf = clean.leaf(&enc.cm, pos).unwrap();
+
+    let inp = SpendInput {
+        note,
+        position: pos,
+        path: tree.path(u64::from(pos)).unwrap(),
+        ask: alice.ask,
+        nk: alice.nk,
+    };
+    let out = create_note(&bob.address(), 990, b"recv", &[0xe4; 32]).unwrap();
+    let tx_pq128 = build_pool_tx_pq128(
+        &CHAIN,
+        tree.root(),
+        std::slice::from_ref(&inp),
+        std::slice::from_ref(&out),
+        10,
+        None,
+        None,
+        [0xe5; 32],
+    )
+    .unwrap();
+    let poi_pq128 = prove_pool_innocence_pq128(
+        &CHAIN,
+        &tx_pq128,
+        std::slice::from_ref(&inp),
+        std::slice::from_ref(&leaf),
+        clean.root(),
+        [0xe6; 32],
+    )
+    .unwrap();
+    assert_eq!(
+        poi_pq128.proofs[0].1.suite_id(),
+        xcr_stark::PROOF_SUITE_GOLDILOCKS_SHA3_384_V1
+    );
+
+    let wire = poi_pq128.to_bytes();
+    let decoded = PoolInnocence::from_bytes(&wire).expect("PQ-128 PoolInnocence decodes");
+    assert_eq!(decoded, poi_pq128);
+    assert_eq!(
+        verify_pool_innocence(&CHAIN, &tx_pq128, &decoded, clean.roots()),
+        Ok(())
+    );
+    assert_eq!(
+        verify_pool_innocence_pq128(&CHAIN, &tx_pq128, &decoded, clean.roots()),
+        Ok(())
+    );
+
+    // Suite 0x01 PoI on the PQ-128 tx MUST be rejected by suite-pinned `verify_pool_innocence_pq128`:
+    let poi_sha256 = prove_pool_innocence(
+        &CHAIN,
+        &tx_pq128,
+        std::slice::from_ref(&inp),
+        std::slice::from_ref(&leaf),
+        clean.root(),
+        [0xe7; 32],
+    )
+    .unwrap();
+    assert!(verify_pool_innocence(&CHAIN, &tx_pq128, &poi_sha256, clean.roots()).is_ok());
+    assert!(verify_pool_innocence_pq128(&CHAIN, &tx_pq128, &poi_sha256, clean.roots()).is_err());
 }

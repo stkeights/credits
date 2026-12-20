@@ -562,6 +562,139 @@ impl SealCertificate {
     }
 }
 
+/// One member's prevote inside a [`PolkaCertificate`] justifying a proposal's `valid_round`
+/// across arbitrary round gaps (`C-03`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SealPolkaVote {
+    pub validator: Address,
+    pub state_root: Hash32,
+    pub signature: Vec<u8>,
+    pub reported_unix: Option<u64>,
+    pub wide_state_commitment: Option<StateCommitment>,
+}
+
+/// Compact cryptographic proof that `seal_id` gathered a `>= floor(2W/3) + 1` quorum of prevotes
+/// in `round` (a Tendermint polka). Carrying or verifying a `PolkaCertificate` lets unlocked or
+/// older-locked validators unlock and prevote a re-proposed seal even when `valid_round < round - 2`
+/// (`C-03`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PolkaCertificate {
+    pub epoch: EpochId,
+    pub round: u32,
+    pub seal_id: Hash32,
+    pub prevotes: Vec<SealPolkaVote>,
+}
+
+impl PolkaCertificate {
+    pub fn verify(&self, chain: &ChainDomain, committee: &QuorumCommittee) -> bool {
+        self.verify_cached(chain, committee, None)
+    }
+
+    pub fn verify_cached(
+        &self,
+        chain: &ChainDomain,
+        committee: &QuorumCommittee,
+        cache: Option<&xcr_crypto::PreparedKeyCache>,
+    ) -> bool {
+        if committee.epoch != self.epoch
+            || self.prevotes.is_empty()
+            || self.prevotes.len() > committee.members().len()
+        {
+            return false;
+        }
+        let mut seen = BTreeSet::new();
+        let mut weight: u128 = 0;
+        for pv in &self.prevotes {
+            if !seen.insert(pv.validator)
+                || matches!(pv.wide_state_commitment, Some(StateCommitment::V1_256(_)))
+            {
+                return false;
+            }
+            let message = seal_vote_signing_bytes(
+                chain,
+                self.epoch,
+                self.round,
+                SealVoteKind::Prevote,
+                Some(self.seal_id),
+                pv.state_root,
+                pv.reported_unix,
+                pv.wide_state_commitment,
+            );
+            match verify_member_signature_bytes_cached(
+                committee,
+                &pv.validator,
+                &message,
+                &pv.signature,
+                cache,
+            ) {
+                Some(w) => weight += u128::from(w),
+                None => return false,
+            }
+        }
+        weight >= u128::from(committee.quorum_threshold())
+    }
+
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.epoch.0.to_le_bytes());
+        out.extend_from_slice(&self.round.to_le_bytes());
+        out.extend_from_slice(self.seal_id.as_bytes());
+        out.extend_from_slice(&(self.prevotes.len() as u16).to_le_bytes());
+        for p in &self.prevotes {
+            out.extend_from_slice(p.validator.as_bytes());
+            out.extend_from_slice(p.state_root.as_bytes());
+            out.extend_from_slice(&(p.signature.len() as u16).to_le_bytes());
+            out.extend_from_slice(&p.signature);
+            encode_ext_tail(p.reported_unix, p.wide_state_commitment, out);
+        }
+    }
+
+    pub fn encoded_len(&self) -> usize {
+        8 + 4
+            + 32
+            + 2
+            + self
+                .prevotes
+                .iter()
+                .map(|p| {
+                    32 + 32
+                        + 2
+                        + p.signature.len()
+                        + ext_tail_len(p.reported_unix, p.wide_state_commitment)
+                })
+                .sum::<usize>()
+    }
+
+    pub fn decode_from(bytes: &[u8], pos: &mut usize) -> Option<Self> {
+        let epoch = EpochId(take_u64(bytes, pos)?);
+        let round = take_u32(bytes, pos)?;
+        let seal_id = Hash32::from_bytes(take_array::<32>(bytes, pos)?);
+        let count = take_u16(bytes, pos)? as usize;
+        if count == 0 || count > crate::COMMITTEE_DECODE_BOUND {
+            return None;
+        }
+        let mut prevotes = Vec::with_capacity(count);
+        for _ in 0..count {
+            let validator = Address::from_bytes(take_array::<32>(bytes, pos)?);
+            let state_root = Hash32::from_bytes(take_array::<32>(bytes, pos)?);
+            let signature = take_signature(bytes, pos)?;
+            let (reported_unix, wide_state_commitment) = decode_ext_tail(bytes, pos)?;
+            prevotes.push(SealPolkaVote {
+                validator,
+                state_root,
+                signature,
+                reported_unix,
+                wide_state_commitment,
+            });
+        }
+        Some(Self {
+            epoch,
+            round,
+            seal_id,
+            prevotes,
+        })
+    }
+}
+
 /// Two conflicting messages signed by one committee member for the same round: proof that the
 /// member is faulty.
 #[allow(clippy::large_enum_variant)]

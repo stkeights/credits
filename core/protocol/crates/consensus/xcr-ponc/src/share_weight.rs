@@ -57,12 +57,7 @@ pub const MAX_PHYSICAL_WORK_ZERO_BITS: u32 = 108;
 pub fn physical_cpu_digest_work_u128(digest: &Hash32, vm_config: &PoncVmConfig) -> u128 {
     let raw_z = digest.leading_zeros();
     let z = raw_z.min(MAX_PHYSICAL_WORK_ZERO_BITS);
-    let denom = if raw_z < 64 {
-        let top64 = u64::from_be_bytes(digest.0[0..8].try_into().unwrap());
-        (((top64 << raw_z) >> 55) as u128).clamp(256, 511)
-    } else {
-        (256 + extract_post_one_frac8(digest, raw_z)) as u128
-    };
+    let denom = (256 + extract_post_one_frac8(digest, raw_z)) as u128;
     let expected_hashes = ((256u128) << z) / denom;
     let scratchpad_bytes = (vm_config.scratchpad_words as u128).saturating_mul(8);
     let mem_mib_factor = (scratchpad_bytes / (1024 * 1024)).max(1);
@@ -97,12 +92,7 @@ pub fn canonical_zk_share_weight(
         return 0;
     }
     let bonus_z = (z - min_zk_zero_bits).min(12);
-    let top64 = u64::from_be_bytes(proof_digest.0[0..8].try_into().unwrap());
-    let denom = if z < 64 {
-        (((top64 << z) >> 55) as u128).clamp(256, 511)
-    } else {
-        256
-    };
+    let denom = (256 + extract_post_one_frac8(proof_digest, z)) as u128;
     let tx_factor = 150u128 + (verified_tx_count.min(10_000) as u128) * 8;
     let numer = (tx_factor * 256u128) << bonus_z;
     (numer / denom).max(1) as u64
@@ -115,7 +105,9 @@ pub fn canonical_zk_share_weight(
 /// Decoupling the admission floor (`min_difficulty_q8`) from the weight-normalization baseline
 /// (`weight_base_q8`) ensures that mid-epoch Dead-Man silence decay never multiplies an already-mined
 /// digest's `verified_weight` by `2^k`, allowing pre-decay and post-decay shares to coexist cleanly
-/// in one epoch seal (`C-4`).
+/// in one epoch seal (`C-4`). When silence decay admits a share with `z < base_z`, its weight
+/// scales smoothly down by `2^-(base_z - z)` (floored at `1`) instead of collapsing all below-base
+/// shares to the same `rel_z = 0` weight (`MED-06`).
 pub fn canonical_cpu_share_weight_at_q8_with_baseline(
     digest: &Hash32,
     min_difficulty_q8: u32,
@@ -126,15 +118,19 @@ pub fn canonical_cpu_share_weight_at_q8_with_baseline(
     }
     let z = digest.leading_zeros();
     let base_z = (weight_base_q8 / DIFFICULTY_Q8_ONE_BIT).saturating_sub(10);
-    let rel_z = z.saturating_sub(base_z).min(36);
-    let denom = if z < 64 {
-        let top64 = u64::from_be_bytes(digest.0[0..8].try_into().unwrap());
-        (((top64 << z) >> 55) as u128).clamp(256, 511)
+    let denom = (256 + extract_post_one_frac8(digest, z)) as u128;
+    if z >= base_z {
+        let rel_z = (z - base_z).min(36);
+        let numer = (100u128 * 256u128) << rel_z;
+        (numer / denom).max(1) as u64
     } else {
-        (256 + extract_post_one_frac8(digest, z)) as u128
-    };
-    let numer = (100u128 * 256u128) << rel_z;
-    (numer / denom).max(1) as u64
+        let deficit = base_z - z;
+        if deficit >= 64 {
+            1
+        } else {
+            ((100u128 * 256u128) / (denom << deficit)).max(1) as u64
+        }
+    }
 }
 
 /// Computes the cryptographically proven computational weight of a `CpuVm` digest against a

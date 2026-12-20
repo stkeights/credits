@@ -45,7 +45,9 @@ pub fn schnorr_sign(secret: &Scalar, pub_bytes: &[u8; 32], message: &[u8]) -> [u
     );
     let r_bytes = EdwardsPoint::mul_basepoint_ct(&nonce_r).to_bytes();
     let e = Scalar::hash_from_parts("XCR.SCHNORR.CHAL.V1", &[&r_bytes, pub_bytes, message]);
-    let s = nonce_r + (e * *secret);
+    let mut es = e * *secret;
+    let s = nonce_r + es;
+    crate::zeroize_bytes(&mut es.0);
     crate::zeroize_bytes(&mut nonce_r.0);
     let mut sig = [0u8; 64];
     sig[..32].copy_from_slice(&r_bytes);
@@ -73,7 +75,9 @@ pub fn schnorr_sign_hedged(
     );
     let r_bytes = EdwardsPoint::mul_basepoint_ct(&nonce_r).to_bytes();
     let e = Scalar::hash_from_parts("XCR.SCHNORR.CHAL.V1", &[&r_bytes, pub_bytes, message]);
-    let s = nonce_r + (e * *secret);
+    let mut es = e * *secret;
+    let s = nonce_r + es;
+    crate::zeroize_bytes(&mut es.0);
     crate::zeroize_bytes(&mut nonce_r.0);
     let mut sig = [0u8; 64];
     sig[..32].copy_from_slice(&r_bytes);

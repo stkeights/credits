@@ -354,7 +354,18 @@ pub fn veto(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
         return reject(state, id, "fee below weight-scaled minimum");
     }
     match pledge.status {
-        MILESTONE_FUNDED => {}
+        MILESTONE_FUNDED => {
+            // `08 HIGH-08`: Require at least 1 sealed epoch after funding (first tranche settled,
+            // giving backers irreversible skin in the game) before a veto can be cast so a
+            // colluding proposer cannot flash-join and veto a pledge in a single seal at zero risk.
+            if pledge.released_tranches == 0 {
+                return reject(
+                    state,
+                    id,
+                    "a newly funded milestone pledge cannot be vetoed until its first tranche settles",
+                );
+            }
+        }
         MILESTONE_OPEN => {
             return reject(state, id, "the pledge is not funded yet: nothing to veto");
         }

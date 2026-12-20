@@ -870,9 +870,10 @@ fn parse_der_uint_32(input: &[u8]) -> Option<([u8; 32], &[u8])> {
 /// Verifies a WebAuthn P-256 assertion given a precomputed `client_data_hash =
 /// SHA-256(clientDataJSON)`.
 ///
-/// Checks `authenticator_data.len() >= 37`, checks the User Present (`UP`, `0x01`) flag bit,
-/// computes `SHA-256(authenticator_data || client_data_hash)`, and enforces canonical low-S
-/// verification.
+/// # Security Warning (`M-05`)
+/// This low-level primitive checks only `authenticator_data.len() >= 37`, the User Present (`UP`)
+/// bit, and the low-S ECDSA signature. It does **NOT** validate `rpIdHash`, `"type"`, `"origin"`,
+/// `"challenge"`, or `UV`. Production authenticators MUST call [`verify_webauthn_p256_strict`].
 #[must_use]
 pub fn verify_webauthn_digest(
     pk_sec1: &[u8],
@@ -895,10 +896,11 @@ pub fn verify_webauthn_digest(
 
 /// Verifies a WebAuthn P-256 assertion against raw `client_data_json` and `expected_challenge`.
 ///
-/// Checks `authenticator_data.len() >= 37`, checks the User Present (`UP`, `0x01`) flag bit,
-/// verifies that the top-level `"challenge"` field in `client_data_json` equals the unpadded
-/// RFC 4648 §5 base64url encoding of `expected_challenge`, hashes
-/// `authenticator_data || SHA-256(client_data_json)`, and enforces canonical low-S verification.
+/// # Security Warning (`M-05`)
+/// This helper checks only `UP` and `"challenge"` — it does **NOT** enforce `rpIdHash`,
+/// `"type": "webauthn.get"`, `"origin"`, `"crossOrigin"`, or `UV`. Production callers MUST use
+/// [`verify_webauthn_p256_strict`] to prevent cross-RP, cross-origin, and ceremony-confusion
+/// (`webauthn.create` vs `webauthn.get`) replays.
 #[must_use]
 pub fn verify_webauthn_p256(
     pk_sec1: &[u8],
@@ -921,7 +923,7 @@ pub fn verify_webauthn_p256(
     verify_webauthn_digest(pk_sec1, authenticator_data, &client_data_hash, sig_rs)
 }
 
-/// Strictly verifies a WebAuthn P-256 assertion per W3C WebAuthn §7.2.
+/// Strictly verifies a WebAuthn P-256 assertion per W3C WebAuthn §7.2 (`M-05`).
 ///
 /// Enforces:
 /// - `authenticator_data.len() >= 37` and constant-time equality of `authenticator_data[0..32]`
@@ -931,6 +933,7 @@ pub fn verify_webauthn_p256(
 ///   `"type" == "webauthn.get"`, `"origin" == expected_origin`, and
 ///   `"challenge" == base64url_nopad(expected_challenge)` (no duplicate target keys, no `\u`
 ///   escapes in top-level keys, no trailing non-whitespace bytes),
+/// - `"crossOrigin"` absent or explicitly `false` (rejects cross-origin iframe assertions),
 /// - canonical low-S P-256 ECDSA verification over
 ///   `SHA-256(authenticator_data || SHA-256(client_data_json))`.
 #[allow(clippy::too_many_arguments)]
@@ -959,6 +962,9 @@ pub fn verify_webauthn_p256_strict(
         return false;
     }
     if !json_top_level_string_eq(client_data_json, b"origin", expected_origin) {
+        return false;
+    }
+    if !json_top_level_bool_absent_or_false(client_data_json, b"crossOrigin") {
         return false;
     }
     let encoded_challenge = base64url_encode_nopad(expected_challenge);
@@ -1208,6 +1214,60 @@ fn json_top_level_string_eq(json: &[u8], key: &[u8], expected: &[u8]) -> bool {
             Some(&b'}') => {
                 i = skip_json_ws(json, i + 1);
                 return matched && i == json.len();
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Returns `true` iff `json` is a strictly valid RFC 8259 root JSON object where top-level `key`
+/// is either absent or uniquely present with the boolean value `false`.
+fn json_top_level_bool_absent_or_false(json: &[u8], key: &[u8]) -> bool {
+    if core::str::from_utf8(json).is_err() {
+        return false;
+    }
+    let mut i = skip_json_ws(json, 0);
+    if json.get(i) != Some(&b'{') {
+        return false;
+    }
+    i = skip_json_ws(json, i + 1);
+    if json.get(i) == Some(&b'}') {
+        return skip_json_ws(json, i + 1) == json.len();
+    }
+    let mut seen_target = false;
+    loop {
+        let Some((member_key, after_key)) = scan_json_string(json, i) else {
+            return false;
+        };
+        if contains_unicode_escape(member_key) {
+            return false;
+        }
+        i = skip_json_ws(json, after_key);
+        if json.get(i) != Some(&b':') {
+            return false;
+        }
+        i = skip_json_ws(json, i + 1);
+        if member_key == key {
+            if seen_target {
+                return false;
+            }
+            seen_target = true;
+            if !json[i..].starts_with(b"false") {
+                return false;
+            }
+            i += 5;
+        } else {
+            let Some(next) = skip_json_value(json, i, 1) else {
+                return false;
+            };
+            i = next;
+        }
+        i = skip_json_ws(json, i);
+        match json.get(i) {
+            Some(&b',') => i = skip_json_ws(json, i + 1),
+            Some(&b'}') => {
+                i = skip_json_ws(json, i + 1);
+                return i == json.len();
             }
             _ => return false,
         }
@@ -1613,5 +1673,29 @@ mod tests {
             true,
             &c_low
         ));
+        // `crossOrigin: true` -> rejected even with valid signature; `crossOrigin: false` -> accepted.
+        for (cross, expect_ok) in [("true", false), ("false", true)] {
+            let x_json = format!(
+                "{{\"type\":\"webauthn.get\",\"origin\":\"https://xcr.example\",\"challenge\":\"{b64}\",\"crossOrigin\":{cross}}}"
+            );
+            let mut x_signed = Vec::from(uv_auth);
+            x_signed.extend_from_slice(&sha256(x_json.as_bytes()));
+            let (_, x_raw) = p256_sign_deterministic(&sk, &x_signed);
+            let x_low = normalize_low_s(&x_raw).unwrap();
+            assert_eq!(
+                verify_webauthn_p256_strict(
+                    &pk,
+                    &uv_auth,
+                    x_json.as_bytes(),
+                    challenge,
+                    &rp_hash,
+                    origin,
+                    true,
+                    &x_low
+                ),
+                expect_ok,
+                "crossOrigin={cross}"
+            );
+        }
     }
 }

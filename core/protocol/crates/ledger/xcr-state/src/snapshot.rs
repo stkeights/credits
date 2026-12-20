@@ -389,15 +389,11 @@ impl LedgerState {
         }
         // `SnapshotPqPool` requires no anchor transaction ID; emit it in its exact canonical slot
         // (right after `deposit_filters`, right before `liquidity_pools`). Only non-frozen rolling
-        // anchors are emitted here because frozen era roots are carried losslessly by
-        // `push_archive_snapshot` (`ArchiveRecord::StateSnapshot`), preventing rolling FIFO
-        // eviction when `MAX_RECENT_PQ_POOL_ROOTS` rolling anchors coexist with frozen era roots.
-        let rolling_roots: Vec<Hash32> = self
-            .pq_pool_roots
-            .iter()
-            .filter(|r| !self.pq_pool_frozen_era_roots.contains(*r))
-            .copied()
-            .collect();
+        // anchors are emitted here in exact FIFO insertion order (`[C-08]`) because frozen era
+        // roots are carried losslessly by `push_archive_snapshot` (`ArchiveRecord::StateSnapshot`),
+        // ensuring post-compaction and snapshot-synced nodes perform identical FIFO eviction on
+        // shielded tx #4,097.
+        let rolling_roots: Vec<Hash32> = self.rolling_pq_pool_roots_fifo();
         if !self.pq_pool_notes.is_empty()
             || !self.pq_pool_balance.is_zero()
             || !self.pq_pool_frontier.is_empty()
@@ -543,9 +539,18 @@ impl LedgerState {
         self.push_forwarding_phi_snapshot(&mut out);
         self.push_extensions_snapshot(&mut out);
         self.push_extension_locked_snapshot(&mut out);
+        self.push_cross_shard_locked_snapshot(&mut out);
+        self.push_holder_proposal_snapshots_snapshot(&mut out);
         self.push_swap_offers_snapshot(&mut out);
         self.push_state_bond_locks_snapshot(&mut out);
         self.push_compacted_legacies_snapshot(&mut out);
+        self.push_epoch_difficulty_snapshot(&mut out);
+        self.push_lane_fee_market_snapshot(&mut out);
+        self.push_finalized_tx_order_snapshot(&mut out);
+        self.push_dust_swept_dripped_snapshot(&mut out);
+        self.push_pq_pool_sunset_snapshot(&mut out);
+        self.push_pq_pool_backup_frontier_384_snapshot(&mut out);
+        self.push_agent_quotas_snapshot(&mut out);
 
         out
     }
@@ -946,9 +951,51 @@ impl<'a> DebitOverlay<'a> {
             }
             | WalRecord::UpsertVaultState {
                 account_updates, ..
+            }
+            | WalRecord::UpsertAgentQuotaPolicy {
+                account_updates, ..
+            }
+            | WalRecord::RecordAgentQuotaSpend {
+                account_updates, ..
             } => {
                 for &(addr, bal) in account_updates {
                     self.apply_account_balance(addr, bal);
+                }
+            }
+            WalRecord::ArchiveRootOnly { addresses, .. } => {
+                for addr in addresses {
+                    self.accounts.insert(*addr, None);
+                }
+            }
+            WalRecord::ReviveRootOnly { leaf, .. } => {
+                let current = match self.accounts.get(&leaf.address) {
+                    Some(opt) => opt.clone(),
+                    None => self.base.accounts.get(&leaf.address).cloned(),
+                };
+                match current {
+                    Some(mut stored) => {
+                        stored.state.balance = stored.state.balance.saturating_add(leaf.balance);
+                        stored.state.nonce = stored.state.nonce.max(leaf.nonce);
+                        self.accounts.insert(leaf.address, Some(stored));
+                    }
+                    None => {
+                        let pk = self
+                            .base
+                            .key_records
+                            .get(&leaf.address)
+                            .map_or(leaf.public_key, |r| r.active_pubkey);
+                        let mut st =
+                            xcr_primitives::AccountState::new(leaf.balance, leaf.daily_limit);
+                        st.nonce = leaf.nonce;
+                        st.aux_commitment = leaf.aux_commitment;
+                        self.accounts.insert(
+                            leaf.address,
+                            Some(StoredAccount {
+                                public_key: pk,
+                                state: st,
+                            }),
+                        );
+                    }
                 }
             }
             WalRecord::PublishKeyBundle { .. }
@@ -978,7 +1025,18 @@ impl<'a> DebitOverlay<'a> {
             | WalRecord::RecordHolderTallyRoot { .. }
             | WalRecord::SetPqPoolMeta { .. }
             | WalRecord::SetStateBondLock { .. }
-            | WalRecord::SetCompactedLegacies { .. } => {}
+            | WalRecord::SetStateBondLockWithOwner { .. }
+            | WalRecord::SetCompactedLegacies { .. }
+            | WalRecord::SetEpochDifficulty { .. }
+            | WalRecord::SetLaneFeeMarket { .. }
+            | WalRecord::RestoreFinalizedTxOrder { .. }
+            | WalRecord::RecordPqPoolEraNullifiers { .. }
+            | WalRecord::SetDustSweptDripped { .. }
+            | WalRecord::SetPqPoolSunset { .. }
+            | WalRecord::SetPqPoolBackupFrontier384 { .. }
+            | WalRecord::SetRevivedAccountNonces { .. }
+            | WalRecord::SetHolderProposalSnapshot { .. }
+            | WalRecord::SetCrossShardLocked { .. } => {}
         }
     }
 }
@@ -1259,18 +1317,30 @@ fn collect_debited_accounts<S: DebitStateLookup>(
                 push_unique_addr(out, entry.owner);
             }
         }
-        WalRecord::Archive(ArchiveRecord::Archive { addresses, .. }) => {
+        WalRecord::Archive(ArchiveRecord::Archive { addresses, .. })
+        | WalRecord::ArchiveRootOnly { addresses, .. } => {
             for addr in addresses {
                 if state.has_account(addr) {
                     push_unique_addr(out, *addr);
                 }
             }
         }
+        WalRecord::UpsertAgentQuotaPolicy { tx_id, owner, .. } => {
+            if tx_id.is_some() && state.has_account(owner) {
+                push_unique_addr(out, *owner);
+            }
+        }
+        WalRecord::RecordAgentQuotaSpend { tx_id, owner, .. } => {
+            if tx_id.is_some() && state.has_account(owner) {
+                push_unique_addr(out, *owner);
+            }
+        }
         WalRecord::Archive(
             ArchiveRecord::Revive { .. }
             | ArchiveRecord::Snapshot { .. }
             | ArchiveRecord::StateSnapshot { .. },
-        ) => {}
+        )
+        | WalRecord::ReviveRootOnly { .. } => {}
         // Variants whose only possible account debits are carried in `account_updates()` (already
         // checked above):
         WalRecord::UpsertHtlc { .. }
@@ -1316,7 +1386,18 @@ fn collect_debited_accounts<S: DebitStateLookup>(
         | WalRecord::RecordHolderTallyRoot { .. }
         | WalRecord::SetPqPoolMeta { .. }
         | WalRecord::SetStateBondLock { .. }
-        | WalRecord::SetCompactedLegacies { .. } => {}
+        | WalRecord::SetStateBondLockWithOwner { .. }
+        | WalRecord::SetCompactedLegacies { .. }
+        | WalRecord::SetEpochDifficulty { .. }
+        | WalRecord::SetLaneFeeMarket { .. }
+        | WalRecord::RestoreFinalizedTxOrder { .. }
+        | WalRecord::RecordPqPoolEraNullifiers { .. }
+        | WalRecord::SetDustSweptDripped { .. }
+        | WalRecord::SetPqPoolSunset { .. }
+        | WalRecord::SetPqPoolBackupFrontier384 { .. }
+        | WalRecord::SetRevivedAccountNonces { .. }
+        | WalRecord::SetHolderProposalSnapshot { .. }
+        | WalRecord::SetCrossShardLocked { .. } => {}
     }
 }
 
@@ -1631,7 +1712,7 @@ mod tests {
         }
         let anchor = hash_u64(0xCAFE);
         src.insert_nullifier_mem(anchor, true);
-        src.finalized_txs.insert(anchor);
+        src.record_finalized_tx(anchor);
 
         // Populate core contracts + newer maps (`extensions`, `extension_locked`, `swap_offers`).
         src.apply_in_memory(
@@ -2504,5 +2585,466 @@ mod tests {
             ),
             vec![alice.address()]
         );
+    }
+
+    #[test]
+    fn c08_snapshot_preserves_pq_pool_recent_roots_fifo_order_and_4097_eviction() {
+        let mut src = LedgerState::new();
+        let frozen_root = Hash32([0x00; 32]);
+        src.record_pq_pool_frozen_era_root(frozen_root, true);
+
+        // Push MAX_RECENT_PQ_POOL_ROOTS (4,096) non-monotonic hashes (explicitly descending in
+        // leading byte order so lexicographical BTreeSet iteration is the exact reverse of FIFO!).
+        let count = crate::MAX_RECENT_PQ_POOL_ROOTS;
+        let mut inserted_fifo = Vec::with_capacity(count);
+        for i in 0..count {
+            let mut raw = [0u8; 32];
+            let desc = u64::MAX - (i as u64);
+            raw[..8].copy_from_slice(&desc.to_be_bytes());
+            raw[8..16].copy_from_slice(&(i as u64).to_le_bytes());
+            let r = Hash32(raw);
+            inserted_fifo.push(r);
+            src.record_pq_pool_root(r, true);
+        }
+        assert_eq!(src.pq_pool_recent_roots.len(), count);
+        let sorted_order: Vec<Hash32> = src
+            .pq_pool_roots
+            .iter()
+            .filter(|r| !src.pq_pool_frozen_era_roots.contains(*r))
+            .copied()
+            .collect();
+        assert_ne!(
+            src.rolling_pq_pool_roots_fifo(),
+            sorted_order,
+            "test precondition: FIFO order must differ from lexicographical BTreeSet order"
+        );
+
+        let root_before_recompute = src.state_merkle_root();
+        let wide_src = src.state_commitment_true_384();
+        src.recompute_state_tree();
+        assert_eq!(
+            src.state_merkle_root(),
+            root_before_recompute,
+            "incremental FIFO order leaves must match recompute_state_tree"
+        );
+
+        // Export snapshot and restore into a fresh LedgerState.
+        let snapshot_records = src.contract_snapshot_records(None);
+        let mut fresh = LedgerState::new();
+        for rec in &snapshot_records {
+            assert!(fresh.apply_snapshot_record(rec.clone(), true));
+        }
+        assert_eq!(fresh.pq_pool_recent_roots, src.pq_pool_recent_roots);
+        assert_eq!(fresh.pq_pool_roots, src.pq_pool_roots);
+        assert_eq!(fresh.state_merkle_root(), src.state_merkle_root());
+        assert_eq!(fresh.state_commitment_true_384(), wide_src);
+
+        // Adversarial check: a scrambled (lexicographically sorted) rolling_roots snapshot
+        // MUST immediately diverge in `state_merkle_root()` and `state_commitment_true_384()`.
+        let mut scrambled = LedgerState::new();
+        for rec in &snapshot_records {
+            let tampered = match rec {
+                WalRecord::SnapshotPqPool {
+                    nullifiers,
+                    notes,
+                    frontier,
+                    pool_balance,
+                    ..
+                } => WalRecord::SnapshotPqPool {
+                    nullifiers: nullifiers.clone(),
+                    notes: notes.clone(),
+                    roots: sorted_order.clone(),
+                    frontier: frontier.clone(),
+                    pool_balance: *pool_balance,
+                },
+                other => other.clone(),
+            };
+            assert!(scrambled.apply_snapshot_record(tampered, true));
+        }
+        assert_ne!(
+            scrambled.state_merkle_root(),
+            src.state_merkle_root(),
+            "permuted rolling_roots must be rejected by state_merkle_root()"
+        );
+
+        // Insert shielded tx root #4,097 into BOTH src and fresh: both must evict the EXACT
+        // chronological oldest root (`inserted_fifo[0]`), NOT the lexicographical minimum!
+        let root_4097 = Hash32([0x55; 32]);
+        src.record_pq_pool_root(root_4097, true);
+        fresh.record_pq_pool_root(root_4097, true);
+
+        assert!(!src.pq_pool_roots.contains(&inserted_fifo[0]));
+        assert!(!fresh.pq_pool_roots.contains(&inserted_fifo[0]));
+        assert!(src.pq_pool_roots.contains(&inserted_fifo[count - 1]));
+        assert!(fresh.pq_pool_roots.contains(&inserted_fifo[count - 1]));
+        assert!(src.pq_pool_roots.contains(&frozen_root));
+        assert!(fresh.pq_pool_roots.contains(&frozen_root));
+        assert_eq!(fresh.pq_pool_recent_roots, src.pq_pool_recent_roots);
+        assert_eq!(fresh.pq_pool_roots, src.pq_pool_roots);
+        assert_eq!(fresh.state_merkle_root(), src.state_merkle_root());
+        assert_eq!(
+            fresh.state_commitment_true_384(),
+            src.state_commitment_true_384()
+        );
+        let expected_after = src.state_merkle_root();
+        src.recompute_state_tree();
+        assert_eq!(src.state_merkle_root(), expected_after);
+    }
+
+    #[test]
+    fn c09_c24_c02_c15_med05_consensus_state_snapshots_roots_and_undo() {
+        let mut src = LedgerState::new();
+        let alice = account_keypair(&[0xA1; 32]);
+        let bob = account_keypair(&[0xB2; 32]);
+        let carol = account_keypair(&[0xC3; 32]);
+        let dave = account_keypair(&[0xD4; 32]);
+        let erin = account_keypair(&[0xE5; 32]);
+
+        src.apply_in_memory(
+            WalRecord::OpenSeal {
+                epoch: EpochId(10),
+                time_unix: 1_800_000_000,
+            },
+            true,
+        );
+        for kp in [&alice, &bob, &carol, &dave, &erin] {
+            src.apply_in_memory(
+                WalRecord::UpsertAccount {
+                    address: kp.address(),
+                    public_key: kp.public_key(),
+                    state: AccountState::new(Amount::from_bits(1_000), Amount::from_bits(5_000)),
+                },
+                true,
+            );
+        }
+
+        // 1. C-09: Fast-path txs record their canonical settled `epoch` (ignoring local seal_clock
+        //    = EpochId(10)), survive snapshot export/import via RestoreFinalizedTxOrder, and evict
+        //    oldest-epoch first identically on both original and snapshot-synced nodes.
+        let tx_ep1_high = Hash32([0xFF; 32]);
+        let tx_ep2_mid = Hash32([0x80; 32]);
+        let tx_ep3_low = Hash32([0x01; 32]);
+        for (i, (tx_id, ep)) in [
+            (tx_ep1_high, EpochId(1)),
+            (tx_ep2_mid, EpochId(2)),
+            (tx_ep3_low, EpochId(3)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            src.apply_in_memory(
+                WalRecord::RecordFastFinality {
+                    tx_id,
+                    sender: alice.address(),
+                    new_nonce: (i as u64) + 1,
+                    new_balance: Amount::from_bits(1_000 - ((i as u128) + 1) * 10),
+                    new_daily_spent: Amount::from_bits(((i as u128) + 1) * 10),
+                    day_index: 1,
+                    recipient_stealth: Address::from_bytes([0x90 + i as u8; 32]),
+                    stealth_amount: Amount::from_bits(10),
+                    fee_burned: Amount::ZERO,
+                    fee_worker: Amount::ZERO,
+                    nullifier: None,
+                    epoch: ep,
+                },
+                true,
+            );
+        }
+        assert!(src.finalized_tx_order.contains(&(EpochId(1), tx_ep1_high)));
+        assert!(src.finalized_tx_order.contains(&(EpochId(2), tx_ep2_mid)));
+        assert!(src.finalized_tx_order.contains(&(EpochId(3), tx_ep3_low)));
+
+        // 2. C-02 & C-24: Persisted last_epoch_difficulty_q8 and StoredLaneFeeMarket commit to
+        //    state_merkle_root(), state_commitment_true_384(), snapshots, and undo rollback.
+        let r0 = src.state_merkle_root();
+        let diff_rec = WalRecord::SetEpochDifficulty {
+            difficulty_q8: 15 * 256 + 128,
+        };
+        let mut undo = crate::LedgerUndoLog::begin(&src);
+        undo.apply_in_memory(&mut src, diff_rec.clone(), true);
+        let r1 = src.state_merkle_root();
+        assert_ne!(r1, r0);
+        assert_eq!(src.last_epoch_difficulty_q8, 15 * 256 + 128);
+        undo.rollback(&mut src);
+        assert_eq!(src.last_epoch_difficulty_q8, 0);
+        assert_eq!(src.state_merkle_root(), r0);
+        src.apply_in_memory(diff_rec, true);
+
+        let mut market =
+            crate::StoredLaneFeeMarket::new_with_capacities(1_000, true, 100, 1_000, 500);
+        market.on_epoch_sealed(900, 80, 750);
+        let fee_rec = WalRecord::SetLaneFeeMarket { market };
+        let mut undo = crate::LedgerUndoLog::begin(&src);
+        undo.apply_in_memory(&mut src, fee_rec.clone(), true);
+        let r2 = src.state_merkle_root();
+        assert_ne!(r2, r1);
+        assert_eq!(src.lane_fee_market, Some(market));
+        undo.rollback(&mut src);
+        assert_eq!(src.lane_fee_market, None);
+        assert_eq!(src.state_merkle_root(), r1);
+        src.apply_in_memory(fee_rec, true);
+
+        // 3. C-15: Canonical raw 32-byte RPO pool nullifiers stay separated from contract nullifiers,
+        //    commit to state_merkle_root(), round-trip through snapshots, and roll back via undo.
+        let raw_nf_1 = [0x11u8; 32];
+        let raw_nf_2 = [0x22u8; 32];
+        let unrelated_contract_nf = Hash32([0x99; 32]);
+        src.insert_nullifier_mem(unrelated_contract_nf, true);
+
+        let nf_rec = WalRecord::RecordPqPoolEraNullifiers {
+            era: 0,
+            keyed_nullifiers: Vec::new(),
+            raw_nullifiers: vec![Hash32(raw_nf_1), Hash32(raw_nf_2)],
+        };
+        let r_before_nf = src.state_merkle_root();
+        let mut undo = crate::LedgerUndoLog::begin(&src);
+        undo.apply_in_memory(&mut src, nf_rec.clone(), true);
+        assert_ne!(src.state_merkle_root(), r_before_nf);
+        assert_eq!(src.pq_pool_raw_nullifiers.len(), 2);
+        assert!(src.pq_pool_raw_nullifiers.contains(&raw_nf_1));
+        assert!(src.pq_pool_raw_nullifiers.contains(&raw_nf_2));
+        assert!(
+            !src.pq_pool_raw_nullifiers
+                .contains(&unrelated_contract_nf.0)
+        );
+        undo.rollback(&mut src);
+        assert!(src.pq_pool_raw_nullifiers.is_empty());
+        assert_eq!(src.state_merkle_root(), r_before_nf);
+        src.apply_in_memory(nf_rec, true);
+
+        // 4. 06 MED-05: `pq_pool_era_retired_at`, `next_archive_seq`, and
+        //    `StoredOfflineAllowance::owner_pubkey` all commit into state_merkle_root().
+        let r_pre_retire = src.state_merkle_root();
+        src.mark_era_retired(0, 10);
+        assert_ne!(src.state_merkle_root(), r_pre_retire);
+
+        let r_pre_allow = src.state_merkle_root();
+        let allow_id = Hash32([0x77; 32]);
+        let mut allow = crate::StoredOfflineAllowance {
+            allowance_id: allow_id,
+            owner: alice.address(),
+            owner_pubkey: alice.public_key(),
+            amount: Amount::from_bits(100),
+            pay_until_unix: 2_000_000_000,
+            claims_until_unix: 2_000_000_100,
+            paid_out: Amount::ZERO,
+            double_spent: false,
+            closed: false,
+            claims: Vec::new(),
+        };
+        src.apply_in_memory(
+            WalRecord::UpsertOfflineAllowance {
+                tx_id: Hash32([0x78; 32]),
+                allowance: allow.clone(),
+                auto_onboard_account: None,
+                account_updates: Vec::new(),
+                fee_burned: Amount::ZERO,
+            },
+            true,
+        );
+        let r_allow_pk1 = src.state_merkle_root();
+        assert_ne!(r_allow_pk1, r_pre_allow);
+        // Rotating `owner_pubkey` on the same `owner` address MUST change state_merkle_root()!
+        allow.owner_pubkey = bob.public_key();
+        src.apply_in_memory(
+            WalRecord::UpsertOfflineAllowance {
+                tx_id: Hash32([0x79; 32]),
+                allowance: allow,
+                auto_onboard_account: None,
+                account_updates: Vec::new(),
+                fee_burned: Amount::ZERO,
+            },
+            true,
+        );
+        assert_ne!(src.state_merkle_root(), r_allow_pk1);
+
+        // Next archive seq committed via root-only archival.
+        let r_pre_arch = src.state_merkle_root();
+        let archived_res = src
+            .archive_accounts_root_only(
+                &[erin.address()],
+                EpochId(10),
+                Amount::from_bits(1),
+                false,
+                true,
+            )
+            .unwrap();
+        assert!(archived_res.is_some());
+        assert_eq!(src.next_archive_seq, 1);
+        assert_ne!(src.state_merkle_root(), r_pre_arch);
+
+        // Verify incremental state_tree matches full recompute_state_tree AND snapshot round-trip.
+        let expected_root = src.state_merkle_root();
+        let expected_wide = src.state_commitment_true_384();
+        let mut recomputed = src.clone();
+        recomputed.recompute_state_tree();
+        assert_eq!(recomputed.state_merkle_root(), expected_root);
+
+        let snap = src.contract_snapshot_records(Some(unrelated_contract_nf));
+        let mut fresh = LedgerState::new();
+        // Mirror snapshot_server + sync_handlers: restore hot accounts, stealth UTXOs, and
+        // spent_nullifiers before replaying contract_snapshot_records.
+        for (&addr, sp) in &src.accounts {
+            fresh.upsert_account_mem(addr, sp.clone(), true);
+        }
+        for (&addr, &amt) in &src.stealth_utxos {
+            fresh.add_stealth_utxo_mem(addr, amt, true);
+        }
+        for &nf in &src.spent_nullifiers {
+            fresh.insert_nullifier_mem(nf, true);
+        }
+        for rec in snap {
+            assert!(fresh.apply_snapshot_record(rec, true));
+        }
+        assert_eq!(fresh.last_epoch_difficulty_q8, src.last_epoch_difficulty_q8);
+        assert_eq!(fresh.lane_fee_market, src.lane_fee_market);
+        assert_eq!(fresh.pq_pool_raw_nullifiers, src.pq_pool_raw_nullifiers);
+        assert_eq!(fresh.pq_pool_era_nullifiers, src.pq_pool_era_nullifiers);
+        assert_eq!(fresh.pq_pool_era_retired_at, src.pq_pool_era_retired_at);
+        assert_eq!(fresh.next_archive_seq, src.next_archive_seq);
+        assert_eq!(
+            fresh.offline_allowances[&allow_id].owner_pubkey,
+            src.offline_allowances[&allow_id].owner_pubkey
+        );
+        let src_non_nf_order: Vec<(EpochId, Hash32)> = src
+            .finalized_tx_order
+            .iter()
+            .filter(|(_, tx_id)| !src.spent_nullifiers.contains(tx_id))
+            .copied()
+            .collect();
+        let fresh_non_nf_order: Vec<(EpochId, Hash32)> = fresh
+            .finalized_tx_order
+            .iter()
+            .filter(|(_, tx_id)| !fresh.spent_nullifiers.contains(tx_id))
+            .copied()
+            .collect();
+        assert_eq!(fresh_non_nf_order, src_non_nf_order);
+        assert_eq!(fresh.state_merkle_root(), expected_root);
+        assert_eq!(fresh.state_commitment_true_384(), expected_wide);
+
+        // Prune fast tx IDs on BOTH src and fresh: oldest epoch (EpochId(1)) evicted first!
+        let mut src_pruned = src.clone();
+        let mut fresh_pruned = fresh.clone();
+        assert_eq!(src_pruned.prune_superseded_fast_tx_ids(2), 1);
+        assert_eq!(fresh_pruned.prune_superseded_fast_tx_ids(2), 1);
+        assert!(!src_pruned.finalized_txs.contains(&tx_ep1_high));
+        assert!(!fresh_pruned.finalized_txs.contains(&tx_ep1_high));
+        assert!(src_pruned.finalized_txs.contains(&tx_ep2_mid));
+        assert!(fresh_pruned.finalized_txs.contains(&tx_ep2_mid));
+        assert!(src_pruned.finalized_txs.contains(&tx_ep3_low));
+        assert!(fresh_pruned.finalized_txs.contains(&tx_ep3_low));
+        let src_after_order: Vec<(EpochId, Hash32)> = src_pruned
+            .finalized_tx_order
+            .iter()
+            .filter(|(_, tx_id)| !src_pruned.spent_nullifiers.contains(tx_id))
+            .copied()
+            .collect();
+        let fresh_after_order: Vec<(EpochId, Hash32)> = fresh_pruned
+            .finalized_tx_order
+            .iter()
+            .filter(|(_, tx_id)| !fresh_pruned.spent_nullifiers.contains(tx_id))
+            .copied()
+            .collect();
+        assert_eq!(src_after_order, fresh_after_order);
+
+        // 5. 06 MED-05: `collect_protected_accounts` / `dormant_archivable_accounts` protects
+        //    0-balance dormant accounts owning script_vaults, deeds, swap_offers, extensions, tokens.
+        let mut prot = LedgerState::new();
+        let sv_dep = account_keypair(&[0x11; 32]);
+        let deed_own = account_keypair(&[0x12; 32]);
+        let swap_maker = account_keypair(&[0x13; 32]);
+        let ext_own = account_keypair(&[0x14; 32]);
+        let tok_iss = account_keypair(&[0x15; 32]);
+        let unprotected = account_keypair(&[0x16; 32]);
+        for kp in [
+            &sv_dep,
+            &deed_own,
+            &swap_maker,
+            &ext_own,
+            &tok_iss,
+            &unprotected,
+        ] {
+            prot.upsert_account_mem(
+                kp.address(),
+                StoredAccount {
+                    public_key: kp.public_key(),
+                    state: AccountState::new(Amount::ZERO, Amount::ZERO),
+                },
+                true,
+            );
+        }
+        prot.apply_in_memory(
+            WalRecord::UpsertScriptVault {
+                vault: crate::StoredScriptVault {
+                    vault_id: hash_u64(101),
+                    depositor: sv_dep.address(),
+                    amount: Amount::from_bits(50),
+                    script_hash: hash_u64(102),
+                    spent: false,
+                },
+                account_updates: Vec::new(),
+                fee_burned: Amount::ZERO,
+            },
+            true,
+        );
+        prot.apply_in_memory(
+            WalRecord::UpsertDeedOrEndorsement {
+                tx_id: hash_u64(103),
+                deed: Some(crate::StoredDeed {
+                    deed_id: hash_u64(104),
+                    issuer: deed_own.address(),
+                    owner: deed_own.address(),
+                    collection: "art".to_owned(),
+                    title: "one".to_owned(),
+                    content_hash: hash_u64(105),
+                }),
+                endorsement: None,
+                account_updates: Vec::new(),
+                fee_burned: Amount::ZERO,
+            },
+            true,
+        );
+        prot.apply_in_memory(
+            WalRecord::UpsertSwapOffer {
+                offer: make_swap_offer(0x41, &swap_maker, 50),
+            },
+            true,
+        );
+        prot.apply_in_memory(
+            WalRecord::RecordExtensionEntry {
+                entry: ExtensionRegistryEntry::new(
+                    hash_u64(106),
+                    1,
+                    hash_u64(107),
+                    ext_own.address(),
+                    Amount::from_bits(100),
+                ),
+            },
+            true,
+        );
+        prot.apply_in_memory(
+            WalRecord::UpsertToken {
+                tx_id: hash_u64(108),
+                asset: Some(crate::StoredToken {
+                    asset_id: hash_u64(109),
+                    issuer: tok_iss.address(),
+                    ticker: "TST".to_owned(),
+                    total_supply: 1_000,
+                    decimals: 6,
+                }),
+                balance_updates: Vec::new(),
+                account_updates: Vec::new(),
+                fee_burned: Amount::ZERO,
+            },
+            true,
+        );
+        let archivable = prot.dormant_archivable_accounts(
+            crate::archival::DEFAULT_DORMANT_THRESHOLD_EPOCHS + 10,
+            2_000_000_000,
+            crate::archival::DEFAULT_DORMANT_THRESHOLD_EPOCHS,
+            16,
+            &alloc::collections::BTreeSet::new(),
+        );
+        assert_eq!(archivable, vec![unprotected.address()]);
     }
 }

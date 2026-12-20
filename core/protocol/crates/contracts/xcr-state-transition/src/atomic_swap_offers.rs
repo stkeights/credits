@@ -38,6 +38,7 @@
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::vec;
+use alloc::vec::Vec;
 
 use xcr_consensus::NetworkProfile;
 use xcr_contracts::atomic_swap_offers::{
@@ -45,13 +46,15 @@ use xcr_contracts::atomic_swap_offers::{
 };
 use xcr_crypto::{PublicKey, Signature, chain_domain_hash};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
-use xcr_state::{LedgerState, MAX_SWAP_OFFERS, StoredHtlc, WalRecord};
+use xcr_state::{ArchivedAccountStub, LedgerState, MAX_SWAP_OFFERS, StoredHtlc, WalRecord};
 use xcr_wire_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 
 use crate::htlc::htlc_opened_marker;
+use crate::staged_ledger::{archive_stub_record, credit_account_or_archived};
 use crate::{
-    Change, Ctx, MAX_CONTRACT_EXPIRY_SECS, Outcome, already_done, charge_split,
-    check_expiry_bounds, debit_balance_checked, reject, weight_min_fee,
+    Change, Ctx, MAX_CONTRACT_EXPIRY_SECS, MAX_SWEEP_ITEMS_PER_SEAL, Outcome, already_done,
+    charge_split, check_expiry_bounds, debit_balance_checked, reject, require_weight_fee,
+    weight_min_fee,
 };
 
 /// Maximum number of swap offers returned in one [`NodeRpcResponse::SwapOfferList`] (matches wire
@@ -237,6 +240,151 @@ pub fn swap_cancel_digest(
     )
 }
 
+/// Executes [`NodeRpcRequest::AcceptSwapOffer`] directly against canonical on-chain
+/// `state.swap_offers`, enforcing `require_weight_fee` (`C-18`).
+pub fn accept_rpc(
+    chain: &ChainDomain,
+    req: &NodeRpcRequest,
+    state: &LedgerState,
+    ctx: &Ctx,
+) -> Outcome {
+    let NodeRpcRequest::AcceptSwapOffer {
+        offer_id,
+        taker,
+        taker_pubkey,
+        fee,
+        signature_bytes,
+    } = req
+    else {
+        unreachable!("dispatched by request type");
+    };
+    if require_weight_fee(req, *fee, ctx).is_err() {
+        return reject(state, *offer_id, "fee below weight-scaled minimum");
+    }
+    let mut empty_board = BTreeMap::new();
+    accept(
+        chain,
+        offer_id,
+        taker,
+        taker_pubkey,
+        *fee,
+        signature_bytes,
+        &mut empty_board,
+        state,
+        ctx,
+    )
+}
+
+/// Executes [`NodeRpcRequest::CancelSwapOffer`] directly against canonical on-chain
+/// `state.swap_offers`, enforcing `require_weight_fee` (`C-18`).
+pub fn cancel_rpc(
+    chain: &ChainDomain,
+    req: &NodeRpcRequest,
+    state: &LedgerState,
+    ctx: &Ctx,
+) -> Outcome {
+    let NodeRpcRequest::CancelSwapOffer {
+        offer_id,
+        maker,
+        maker_pubkey,
+        fee,
+        signature_bytes,
+    } = req
+    else {
+        unreachable!("dispatched by request type");
+    };
+    if require_weight_fee(req, *fee, ctx).is_err() {
+        return reject(state, *offer_id, "fee below weight-scaled minimum");
+    }
+    let mut empty_board = BTreeMap::new();
+    cancel(
+        chain,
+        offer_id,
+        maker,
+        maker_pubkey,
+        *fee,
+        signature_bytes,
+        &mut empty_board,
+        state,
+        ctx,
+    )
+}
+
+/// Domain-separated settlement `tx_id` for expired swap-offer escrow refunds so it never collides
+/// with `offer.offer_id` (already recorded in `spent_nullifiers` when the offer was posted,
+/// `A3-LOW-02`).
+#[inline]
+pub fn swap_offer_expired_sweep_tx_id(offer_id: &Hash32) -> Hash32 {
+    xcr_crypto::domain_hash(
+        "XCR.STATE_LEAF.SWAP_OFFER.V1",
+        &[b"EXPIRED_SWEEP_REFUND", offer_id.as_bytes()],
+    )
+}
+
+/// Deterministic per-seal expiry-refund sweep for [`LedgerState::swap_offers`] (`C-18`,
+/// `A3-LOW-02`): refunds up to [`MAX_SWEEP_ITEMS_PER_SEAL`] expired escrowed offers
+/// (`offer.expiry_unix <= now_unix`) back to their makers (live or archived) using a
+/// domain-separated refund `tx_id` ([`swap_offer_expired_sweep_tx_id`]) and removes the expired
+/// offer rows so funds are never silently dropped or permanently locked.
+pub fn sweep_expired_swap_offers(state: &LedgerState, now_unix: u64) -> Vec<WalRecord> {
+    let mut written: BTreeMap<Address, Amount> = BTreeMap::new();
+    let mut stubs: BTreeMap<Address, ArchivedAccountStub> = BTreeMap::new();
+    let mut records = Vec::new();
+    let mut processed = 0usize;
+
+    for offer in state.swap_offers.values() {
+        if processed >= MAX_SWEEP_ITEMS_PER_SEAL {
+            break;
+        }
+        if offer.expiry_unix > now_unix {
+            continue;
+        }
+        let sweep_tx_id = swap_offer_expired_sweep_tx_id(&offer.offer_id);
+        if state.spent_nullifiers.contains(&sweep_tx_id) {
+            records.push(WalRecord::RemoveSwapOffer {
+                offer_id: offer.offer_id,
+            });
+            processed += 1;
+            continue;
+        }
+        let prev = written.get(&offer.maker_address).copied();
+        if credit_account_or_archived(
+            state,
+            &mut written,
+            &mut stubs,
+            &offer.maker_address,
+            offer.xcr_amount,
+        )
+        .is_err()
+        {
+            continue;
+        }
+        let mut account_updates = Vec::new();
+        if let Some(new_bal) = written.get(&offer.maker_address).copied()
+            && Some(new_bal) != prev
+        {
+            account_updates.push((offer.maker_address, new_bal));
+        }
+        if !account_updates.is_empty() {
+            records.push(WalRecord::UpsertLaneOrBundle {
+                tx_id: sweep_tx_id,
+                lane_update: None,
+                order_updates: Vec::new(),
+                asset_updates: Vec::new(),
+                account_updates,
+                fee_burned: Amount::ZERO,
+            });
+        }
+        records.push(WalRecord::RemoveSwapOffer {
+            offer_id: offer.offer_id,
+        });
+        processed += 1;
+    }
+
+    records.extend(archive_stub_record(stubs));
+    records
+}
+
 /// Accepts an active swap offer by charging the taker's `fee` and transitioning the maker's
 /// escrowed `offer.xcr_amount` into an on-chain [`StoredHtlc`] bound to `offer.hashlock` and
 /// `offer.timelock_secs`.
@@ -259,9 +407,10 @@ pub fn accept(
     if fee < ctx.min_fee {
         return reject(state, *offer_id, "fee below minimum");
     }
-    let Some(offer) = board
+    let Some(offer) = state
+        .swap_offers
         .get(offer_id)
-        .or_else(|| state.swap_offers.get(offer_id))
+        .or_else(|| board.get(offer_id))
         .cloned()
     else {
         return reject(state, *offer_id, "swap offer not found");
@@ -368,9 +517,10 @@ pub fn cancel(
     if state.spent_nullifiers.contains(&cancel_id) {
         return reject(state, *offer_id, "swap offer already cancelled");
     }
-    let Some(offer) = board
+    let Some(offer) = state
+        .swap_offers
         .get(offer_id)
-        .or_else(|| state.swap_offers.get(offer_id))
+        .or_else(|| board.get(offer_id))
         .cloned()
     else {
         return reject(state, *offer_id, "swap offer not found");
@@ -727,5 +877,146 @@ mod tests {
         assert_eq!(offers.len(), MAX_SWAP_OFFERS_PER_RESPONSE);
         assert_eq!(offers.len(), 64);
         assert_eq!(NodeRpcResponse::decode(&resp.encode()), Some(resp));
+    }
+
+    #[test]
+    fn c18_rpc_accept_cancel_and_expiry_refund_sweep_work_end_to_end() {
+        let chain = test_chain();
+        let now = 1_900_000_000;
+        let ctx = test_ctx(now);
+        let alice_seed = [0x61; 32];
+        let bob_seed = [0x62; 32];
+        let mut state = LedgerState::new();
+        let (alice, alice_pk) = fund_account(&mut state, &alice_seed, 100);
+        let (bob, bob_pk) = fund_account(&mut state, &bob_seed, 50);
+
+        // Post 3 offers: #1 accepted via AcceptSwapOffer RPC, #2 cancelled via CancelSwapOffer RPC,
+        // #3 left to expire and auto-refunded by sweep_expired_swap_offers!
+        let make_offer = |seed_byte: u8, credits: u128, expiry: u64| {
+            let (_, hl) = generate_htlc_secret(&[seed_byte; 32]);
+            AtomicSwapOffer::sign_new(
+                &chain,
+                &alice_seed,
+                Amount::from_credits(credits).unwrap(),
+                "BTC",
+                "0.01",
+                hl,
+                3_600,
+                expiry,
+            )
+            .unwrap()
+        };
+        let offer1 = make_offer(0x71, 10, now + 7_200);
+        let offer2 = make_offer(0x72, 5, now + 7_200);
+        let offer3 = make_offer(0x73, 7, now + 1_800);
+        for o in [&offer1, &offer2, &offer3] {
+            let req = NodeRpcRequest::PostSwapOffer {
+                offer_bytes: o.to_bytes(),
+            };
+            apply_write(post(&chain, &req, &state, &ctx), &mut state);
+        }
+        assert_eq!(state.swap_offers.len(), 3);
+
+        // 1. Accept offer1 via NodeRpcRequest::AcceptSwapOffer (enforces weight fee).
+        let mut bob_kp = account_keypair(&bob_seed);
+        let probe_accept = NodeRpcRequest::AcceptSwapOffer {
+            offer_id: offer1.offer_id,
+            taker: bob,
+            taker_pubkey: bob_pk,
+            fee: ctx.min_fee,
+            signature_bytes: vec![0u8; 5_359],
+        };
+        let accept_fee = weight_min_fee(&probe_accept, &ctx);
+        let accept_sig = sign_self_contained(
+            &mut bob_kp,
+            swap_accept_digest(&chain, &offer1.offer_id, &bob, accept_fee).as_bytes(),
+        );
+        // Under-priced 1x fee must be rejected by accept_rpc when weight fee > min_fee:
+        if accept_fee > ctx.min_fee {
+            let cheap_sig = sign_self_contained(
+                &mut bob_kp,
+                swap_accept_digest(&chain, &offer1.offer_id, &bob, ctx.min_fee).as_bytes(),
+            );
+            let cheap_req = NodeRpcRequest::AcceptSwapOffer {
+                offer_id: offer1.offer_id,
+                taker: bob,
+                taker_pubkey: bob_pk,
+                fee: ctx.min_fee,
+                signature_bytes: cheap_sig,
+            };
+            assert!(matches!(
+                accept_rpc(&chain, &cheap_req, &state, &ctx),
+                Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                    accepted: false,
+                    ..
+                })
+            ));
+        }
+        let accept_req = NodeRpcRequest::AcceptSwapOffer {
+            offer_id: offer1.offer_id,
+            taker: bob,
+            taker_pubkey: bob_pk,
+            fee: accept_fee,
+            signature_bytes: accept_sig,
+        };
+        apply_write(accept_rpc(&chain, &accept_req, &state, &ctx), &mut state);
+        assert!(!state.swap_offers.contains_key(&offer1.offer_id));
+        assert!(
+            state
+                .htlcs
+                .contains_key(&swap_htlc_escrow_id(&chain, &offer1.offer_id, &bob))
+        );
+
+        // 2. Cancel offer2 via NodeRpcRequest::CancelSwapOffer.
+        let mut alice_kp = account_keypair(&alice_seed);
+        let probe_cancel = NodeRpcRequest::CancelSwapOffer {
+            offer_id: offer2.offer_id,
+            maker: alice,
+            maker_pubkey: alice_pk,
+            fee: ctx.min_fee,
+            signature_bytes: vec![0u8; 5_359],
+        };
+        let cancel_fee = weight_min_fee(&probe_cancel, &ctx);
+        let cancel_sig = sign_self_contained(
+            &mut alice_kp,
+            swap_cancel_digest(&chain, &offer2.offer_id, &alice, cancel_fee).as_bytes(),
+        );
+        let cancel_req = NodeRpcRequest::CancelSwapOffer {
+            offer_id: offer2.offer_id,
+            maker: alice,
+            maker_pubkey: alice_pk,
+            fee: cancel_fee,
+            signature_bytes: cancel_sig,
+        };
+        apply_write(cancel_rpc(&chain, &cancel_req, &state, &ctx), &mut state);
+        assert!(!state.swap_offers.contains_key(&offer2.offer_id));
+
+        // 3. Before offer3 expiry, sweep does nothing; at/after expiry, sweep refunds 7 XCR!
+        assert!(sweep_expired_swap_offers(&state, now + 1_799).is_empty());
+        let alice_before_sweep = state.accounts[&alice].state.balance;
+        let sweep_recs = sweep_expired_swap_offers(&state, now + 1_800);
+        assert!(!sweep_recs.is_empty());
+        // `A3-LOW-02`: Refund record MUST use domain-separated `swap_offer_expired_sweep_tx_id`,
+        // NEVER colliding with `offer3.offer_id` (already in `state.spent_nullifiers` from posting!).
+        let expected_sweep_id = swap_offer_expired_sweep_tx_id(&offer3.offer_id);
+        assert_ne!(expected_sweep_id, offer3.offer_id);
+        assert!(state.spent_nullifiers.contains(&offer3.offer_id));
+        assert!(sweep_recs.iter().any(|r| matches!(
+            r,
+            WalRecord::UpsertLaneOrBundle { tx_id, .. } if *tx_id == expected_sweep_id
+        )));
+        for rec in sweep_recs {
+            state.apply_in_memory(rec, true);
+        }
+        assert!(state.swap_offers.is_empty());
+        assert!(state.spent_nullifiers.contains(&expected_sweep_id));
+        assert_eq!(
+            state.accounts[&alice].state.balance,
+            alice_before_sweep
+                .checked_add(Amount::from_credits(7).unwrap())
+                .unwrap()
+        );
+        // Second sweep is a no-op.
+        assert!(sweep_expired_swap_offers(&state, now + 1_801).is_empty());
     }
 }

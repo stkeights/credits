@@ -45,23 +45,27 @@
 //! and settlement (both sponsored and self-paid), and `F-03` [`PaymasterVoucher`] binding
 //! (`tx_id`, `payer`, `fee + tip <= max_xcr_fee`) with zero-clone post-execution settlement.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
 
 use xcr_consensus::NetworkProfile;
 use xcr_contracts::bundles::OP_ATOMIC_BUNDLE;
 use xcr_contracts::consensus_tx::{
-    BuilderTip, CONSENSUS_TX_VERSION_V1, ConsensusTx, MAX_CONSENSUS_EXTENSIONS_BYTES,
+    AccessList, BuilderTip, CONSENSUS_TX_VERSION_V1, ConsensusTx, MAX_CONSENSUS_EXTENSIONS_BYTES,
     MAX_CONSENSUS_PAYLOAD_BYTES, consensus_chain_id_hash, opcodes,
 };
 use xcr_contracts::cross_shard::{
     CrossShardReceipt, CrossShardReceiptProof, verify_cross_shard_receipt_proof,
 };
 use xcr_contracts::fee_sponsorship::paymaster_voucher_digest;
-use xcr_crypto::chain_domain_hash;
+use xcr_contracts::key_rotation::may_act;
+use xcr_crypto::{HybridKeyBundle, PublicKey, Signature, chain_domain_hash, domain_hash};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32, ShardId};
-use xcr_state::{ArchiveRecord, ArchivedAccountStub, LedgerState, WalRecord};
+use xcr_state::{
+    ArchiveInclusionProof, ArchiveRecord, ArchivedAccountLeaf, ArchivedAccountStub, LedgerState,
+    LedgerUndoLog, WalRecord, verify_revival_authorization,
+};
 use xcr_wire_protocol::rpc::NodeRpcRequest;
 
 use crate::staged_ledger::{archive_stub_record, credit_account_or_archived};
@@ -78,12 +82,65 @@ fn resolve_builder_tip_recipient(tip: &BuilderTip, state: &LedgerState) -> Optio
     state.resolve_account_ref(tip.recipient)
 }
 
-/// Computes the minimum required fee for `tx`, applying the `15%` `E-01` discount when a valid
-/// `AccessList` is present.
+/// Canonical weight-scaled minimum fee for `req` given `base_min_fee_bits`, unwrapping any
+/// `WithCookie` / `WithAdminToken` transport wrappers before measuring the payload size (`BI-H06`).
+pub fn weight_scaled_fee(req: &NodeRpcRequest, base_min_fee_bits: u128) -> Amount {
+    let mut inner = req;
+    while let NodeRpcRequest::WithCookie { inner: next, .. }
+    | NodeRpcRequest::WithAdminToken { inner: next, .. } = inner
+    {
+        inner = next;
+    }
+    let units = crate::operation_weight_units(inner, inner.encoded_size_hint());
+    Amount::from_bits(base_min_fee_bits.saturating_mul(u128::from(units)))
+}
+
+/// Canonical minimum fee in bits for a multi-output fast/batch transfer (`BI-H06`), using exact
+/// `div_ceil(2)` for additional outputs so wallets and validators never diverge.
+#[inline]
+pub const fn required_min_fee_bits(outputs: usize, base_min_fee_bits: u128) -> u128 {
+    if outputs == 0 {
+        base_min_fee_bits.saturating_mul(2)
+    } else {
+        let extra = outputs.saturating_sub(1) as u128;
+        base_min_fee_bits.saturating_add(extra.saturating_mul(base_min_fee_bits.div_ceil(2)))
+    }
+}
+
+/// Constructs a canonically sorted & deduplicated [`AccessList`] from read/write [`Address`] lists.
+pub fn access_list_for_accounts(
+    read_accounts: &[Address],
+    write_accounts: &[Address],
+) -> AccessList {
+    let read_set: BTreeSet<Hash32> = read_accounts
+        .iter()
+        .map(|a| Hash32::from_bytes(*a.as_bytes()))
+        .collect();
+    let write_set: BTreeSet<Hash32> = write_accounts
+        .iter()
+        .map(|a| Hash32::from_bytes(*a.as_bytes()))
+        .collect();
+    AccessList {
+        read_keys: read_set.into_iter().collect(),
+        write_keys: write_set.into_iter().collect(),
+    }
+}
+
+#[inline]
+fn access_list_is_non_empty(al: &AccessList) -> bool {
+    !al.read_keys.is_empty() || !al.write_keys.is_empty()
+}
+
+/// Computes the minimum required fee for `tx`, applying the `15%` `E-01` discount ONLY when a
+/// non-empty [`AccessList`] is present (`08 HIGH-02`).
 pub fn required_consensus_fee(tx: &ConsensusTx, base_fee: Amount) -> Amount {
     let weight_units = u128::from((tx.payload.len().max(1) as u64).div_ceil(512).max(1));
     let raw = base_fee.bits().saturating_mul(weight_units);
-    if tx.access_list.is_some() {
+    if tx
+        .access_list
+        .as_ref()
+        .is_some_and(access_list_is_non_empty)
+    {
         let discount = raw.saturating_mul(ACCESS_LIST_DISCOUNT_BPS) / 10_000;
         Amount::from_bits(raw.saturating_sub(discount))
     } else {
@@ -109,6 +166,17 @@ fn inner_request_payer(
 ) -> Option<Address> {
     match req {
         NodeRpcRequest::RegisterAccount { address, .. } => Some(*address),
+        NodeRpcRequest::SponsoredRegisterAccount {
+            sponsor_voucher_bytes,
+            ..
+        }
+        | NodeRpcRequest::SponsoredRegisterOrTransferHandle {
+            sponsor_voucher_bytes,
+            ..
+        } => xcr_wire_protocol::cold_sign_wire::SponsoredFeeVoucherWire::decode(
+            sponsor_voucher_bytes,
+        )
+        .map(|v| v.sponsor),
         NodeRpcRequest::LockHtlc { sender, .. }
         | NodeRpcRequest::SendToken { sender, .. }
         | NodeRpcRequest::TokenFeeTransfer { sender, .. }
@@ -205,6 +273,8 @@ fn inner_request_payer(
             )
             .map(|o| o.maker_address)
         }
+        NodeRpcRequest::AcceptSwapOffer { taker, .. } => Some(*taker),
+        NodeRpcRequest::CancelSwapOffer { maker, .. } => Some(*maker),
         NodeRpcRequest::VaultDeposit(w) => Some(w.owner),
         NodeRpcRequest::VaultQueueWithdrawal(w) => Some(w.owner),
         NodeRpcRequest::VaultEmergencyCancel(w) => Some(w.owner),
@@ -223,16 +293,19 @@ fn inner_request_payer(
     }
 }
 
-/// Collects the post-execution live account balances and archived stubs produced by `records`,
-/// without cloning [`LedgerState`].
-fn collect_post_exec_balances(
+/// Collects post-execution live account balances, archived stubs, and token balances produced by
+/// `records`, without cloning [`LedgerState`].
+#[allow(clippy::type_complexity)]
+fn collect_post_exec_state(
     records: &[WalRecord],
 ) -> (
     BTreeMap<Address, Amount>,
     BTreeMap<Address, ArchivedAccountStub>,
+    BTreeMap<(Address, Hash32), u64>,
 ) {
     let mut accounts: BTreeMap<Address, Amount> = BTreeMap::new();
     let mut stubs: BTreeMap<Address, ArchivedAccountStub> = BTreeMap::new();
+    let mut assets: BTreeMap<(Address, Hash32), u64> = BTreeMap::new();
     for rec in records {
         for &(addr, bal) in rec.account_updates() {
             accounts.insert(addr, bal);
@@ -246,12 +319,37 @@ fn collect_post_exec_balances(
             WalRecord::SettleCheck {
                 auto_onboard_account: Some((addr, _, st)),
                 ..
-            }
-            | WalRecord::UpsertHeldFundsOrBurn {
-                auto_onboard_account: Some((addr, _, st)),
-                ..
             } => {
                 accounts.insert(*addr, st.balance);
+            }
+            WalRecord::UpsertHeldFundsOrBurn {
+                auto_onboard_account,
+                asset_updates,
+                ..
+            } => {
+                if let Some((addr, _, st)) = auto_onboard_account {
+                    accounts.insert(*addr, st.balance);
+                }
+                for &(owner, asset_id, units) in asset_updates {
+                    assets.insert((owner, asset_id), units);
+                }
+            }
+            WalRecord::UpsertToken {
+                balance_updates, ..
+            } => {
+                for &(owner, asset_id, units) in balance_updates {
+                    assets.insert((owner, asset_id), units);
+                }
+            }
+            WalRecord::UpsertOrderBook { asset_updates, .. }
+            | WalRecord::UpsertLaneOrBundle { asset_updates, .. }
+            | WalRecord::UpsertLiquidityPool { asset_updates, .. }
+            | WalRecord::UpsertLiquidityPoolV2 { asset_updates, .. }
+            | WalRecord::UpsertRestrictedKey { asset_updates, .. }
+            | WalRecord::UpsertTradeKey { asset_updates, .. } => {
+                for &(owner, asset_id, units) in asset_updates {
+                    assets.insert((owner, asset_id), units);
+                }
             }
             WalRecord::Archive(ArchiveRecord::Snapshot { stubs: snap, .. }) => {
                 for &(addr, stub) in snap {
@@ -265,7 +363,20 @@ fn collect_post_exec_balances(
             _ => {}
         }
     }
-    (accounts, stubs)
+    (accounts, stubs, assets)
+}
+
+fn post_asset_balance(
+    state: &LedgerState,
+    post_assets: &BTreeMap<(Address, Hash32), u64>,
+    owner: &Address,
+    asset_id: &Hash32,
+) -> u64 {
+    post_assets
+        .get(&(*owner, *asset_id))
+        .copied()
+        .or_else(|| state.asset_balances.get(&(*owner, *asset_id)).copied())
+        .unwrap_or(0)
 }
 
 fn post_live_balance(
@@ -330,22 +441,235 @@ fn debit_post_exec(
     Ok(next)
 }
 
+fn wal_record_account_updates_mut(rec: &mut WalRecord) -> Option<&mut Vec<(Address, Amount)>> {
+    match rec {
+        WalRecord::UpsertHtlc {
+            account_updates, ..
+        }
+        | WalRecord::UpsertPayChan {
+            account_updates, ..
+        }
+        | WalRecord::SettleCheck {
+            account_updates, ..
+        }
+        | WalRecord::UpsertScriptVault {
+            account_updates, ..
+        }
+        | WalRecord::UpsertSessionState {
+            account_updates, ..
+        }
+        | WalRecord::UpsertToken {
+            account_updates, ..
+        }
+        | WalRecord::UpsertGroupPledge {
+            account_updates, ..
+        }
+        | WalRecord::UpsertOrderBook {
+            account_updates, ..
+        }
+        | WalRecord::UpsertHandle {
+            account_updates, ..
+        }
+        | WalRecord::ReleaseHandle {
+            account_updates, ..
+        }
+        | WalRecord::UpsertLaneOrBundle {
+            account_updates, ..
+        }
+        | WalRecord::UpsertDeedOrEndorsement {
+            account_updates, ..
+        }
+        | WalRecord::UpsertGovOrShield {
+            account_updates, ..
+        }
+        | WalRecord::UpsertLiquidityPool {
+            account_updates, ..
+        }
+        | WalRecord::UpsertLiquidityPoolV2 {
+            account_updates, ..
+        }
+        | WalRecord::UpsertPriceOrFreeTransfer {
+            account_updates, ..
+        }
+        | WalRecord::UpsertHeldFundsOrBurn {
+            account_updates, ..
+        }
+        | WalRecord::UpsertRestrictedKey {
+            account_updates, ..
+        }
+        | WalRecord::UpsertTradeKey {
+            account_updates, ..
+        }
+        | WalRecord::UpsertPqPool {
+            account_updates, ..
+        }
+        | WalRecord::UpsertOfflineAllowance {
+            account_updates, ..
+        }
+        | WalRecord::UpsertCancellableSend {
+            account_updates, ..
+        }
+        | WalRecord::UpsertCopilot {
+            account_updates, ..
+        }
+        | WalRecord::UpsertMilestonePledge {
+            account_updates, ..
+        }
+        | WalRecord::UpsertRecurringMandate {
+            account_updates, ..
+        }
+        | WalRecord::UpsertVaultState {
+            account_updates, ..
+        }
+        | WalRecord::SetKeyRecord {
+            account_updates, ..
+        }
+        | WalRecord::UpsertAgentQuotaPolicy {
+            account_updates, ..
+        }
+        | WalRecord::RecordAgentQuotaSpend {
+            account_updates, ..
+        } => Some(account_updates),
+        _ => None,
+    }
+}
+
+/// Rewrites `account_updates` across inner WAL records so a paymaster `sponsor` genuinely pays
+/// `actual_fee` in-place inside each inner WAL record without ever leaking `staged_advance` onto
+/// `payer` or mutating a 0-XCR `payer`'s `daily_spent` during `WalEngine` replay (`P-C08`).
+///
+/// Returns `(remaining_fee_to_charge_sponsor, final_true_payer_bal)` on success.
+fn rewrite_sponsored_inner_wal_records(
+    records: &mut [WalRecord],
+    state: &LedgerState,
+    payer: Address,
+    sponsor: Address,
+    staged_advance: Amount,
+    actual_fee: Amount,
+) -> Result<(Amount, Option<Amount>), &'static str> {
+    let Some(pre_sponsor_bal) = state.accounts.get(&sponsor).map(|a| a.state.balance) else {
+        return Err("paymaster sponsor Pocket not found");
+    };
+    let pre_payer_bal = state.accounts.get(&payer).map(|a| a.state.balance);
+    if payer == sponsor {
+        return Ok((Amount::ZERO, pre_payer_bal));
+    }
+    let Some(true_pre_payer) = pre_payer_bal else {
+        // Newly onboarded account (e.g. RegisterAccount): no staged advance, sponsor pays any fee.
+        return Ok((actual_fee, None));
+    };
+
+    let mut cur_inner_payer = true_pre_payer.saturating_add(staged_advance);
+    let mut cur_true_payer = true_pre_payer;
+    let mut cur_inner_sponsor = pre_sponsor_bal;
+    let mut cur_true_sponsor = pre_sponsor_bal;
+    let mut fee_remaining_bits = actual_fee.bits();
+
+    for rec in records.iter_mut() {
+        if let WalRecord::UpsertAccount { address, .. } = rec
+            && *address == payer
+            && !staged_advance.is_zero()
+        {
+            return Err("unsupported UpsertAccount on staged paymaster payer");
+        }
+        let Some(updates) = wal_record_account_updates_mut(rec) else {
+            continue;
+        };
+
+        // 1. Apply any inner balance delta to `sponsor` first (e.g. payer sent XCR to sponsor).
+        let sponsor_idx = updates.iter().position(|(a, _)| *a == sponsor);
+        if let Some(idx) = sponsor_idx {
+            let inner_sp = updates[idx].1;
+            if inner_sp >= cur_inner_sponsor {
+                let delta = inner_sp.checked_sub(cur_inner_sponsor).unwrap();
+                cur_true_sponsor = cur_true_sponsor
+                    .checked_add(delta)
+                    .ok_or("paymaster sponsor balance overflow")?;
+            } else {
+                let delta = cur_inner_sponsor.checked_sub(inner_sp).unwrap();
+                cur_true_sponsor = cur_true_sponsor
+                    .checked_sub(delta)
+                    .ok_or("insufficient paymaster balance for fee and tip")?;
+            }
+            cur_inner_sponsor = inner_sp;
+        }
+
+        // 2. Inspect `payer`'s inner delta and shift up to `fee_remaining_bits` directly to `sponsor`.
+        let mut shifted_here = 0u128;
+        if let Some(p_idx) = updates.iter().position(|(a, _)| *a == payer) {
+            let inner_next_payer = updates[p_idx].1;
+            if inner_next_payer < cur_inner_payer {
+                let inner_debit = cur_inner_payer.bits() - inner_next_payer.bits();
+                shifted_here = inner_debit.min(fee_remaining_bits);
+                let principal_debit = inner_debit - shifted_here;
+                let next_true_payer = cur_true_payer
+                    .checked_sub(Amount::from_bits(principal_debit))
+                    .ok_or("sponsored payer principal exceeds true XCR balance")?;
+                cur_true_sponsor = cur_true_sponsor
+                    .checked_sub(Amount::from_bits(shifted_here))
+                    .ok_or("insufficient paymaster balance for fee and tip")?;
+                fee_remaining_bits -= shifted_here;
+                if next_true_payer == cur_true_payer {
+                    // `payer`'s true balance did not change in this record (e.g. 0-XCR SendToken):
+                    // drop `(payer, ..)` entirely so WAL replay never touches `payer.daily_spent`!
+                    updates.remove(p_idx);
+                } else {
+                    updates[p_idx].1 = next_true_payer;
+                    cur_true_payer = next_true_payer;
+                }
+            } else {
+                let credit = inner_next_payer.bits() - cur_inner_payer.bits();
+                let next_true_payer = cur_true_payer
+                    .checked_add(Amount::from_bits(credit))
+                    .ok_or("payer balance overflow")?;
+                updates[p_idx].1 = next_true_payer;
+                cur_true_payer = next_true_payer;
+            }
+            cur_inner_payer = inner_next_payer;
+        }
+
+        // 3. Persist updated `sponsor` entry inside this same WAL record whenever shifted or synced.
+        if shifted_here > 0 || (sponsor_idx.is_some() && cur_true_sponsor != cur_inner_sponsor) {
+            if let Some(s_idx) = updates.iter().position(|(a, _)| *a == sponsor) {
+                updates[s_idx].1 = cur_true_sponsor;
+            } else {
+                updates.push((sponsor, cur_true_sponsor));
+            }
+        }
+    }
+
+    // Verify `payer`'s own principal debit (if any) obeys `payer`'s true balance and daily_limit.
+    if let Some(principal_debit) = true_pre_payer.checked_sub(cur_true_payer)
+        && !principal_debit.is_zero()
+    {
+        debit_balance_checked(state, &payer, principal_debit)?;
+    }
+
+    Ok((Amount::from_bits(fee_remaining_bits), Some(cur_true_payer)))
+}
+
 /// Validates and dispatches a canonical [`ConsensusTx`] against `state` on default shard `0`.
+///
+/// Uses an `O(mutations)` [`LedgerUndoLog`] checkpoint for paymaster-sponsored staging (ZERO
+/// full-state `state.clone()`) and unconditionally rolls back staging mutations before returning.
 pub fn execute_consensus_tx(
     chain: &ChainDomain,
     tx: &ConsensusTx,
-    state: &LedgerState,
+    state: &mut LedgerState,
     ctx: &Ctx,
 ) -> Outcome {
     execute_consensus_tx_on_shard(chain, 0, tx, state, ctx)
 }
 
 /// Validates and dispatches a canonical [`ConsensusTx`] against `state` for `expected_shard_id`.
+///
+/// Uses an `O(mutations)` [`LedgerUndoLog`] checkpoint for paymaster-sponsored staging (ZERO
+/// full-state `state.clone()`) and unconditionally rolls back staging mutations before returning.
 pub fn execute_consensus_tx_on_shard(
     chain: &ChainDomain,
     expected_shard_id: ShardId,
     tx: &ConsensusTx,
-    state: &LedgerState,
+    state: &mut LedgerState,
     ctx: &Ctx,
 ) -> Outcome {
     let tx_id = match tx.try_tx_id(chain) {
@@ -367,6 +691,9 @@ pub fn execute_consensus_tx_on_shard(
     if tx.extensions.len() > MAX_CONSENSUS_EXTENSIONS_BYTES {
         return reject(state, tx_id, "ConsensusTx extensions exceed maximum length");
     }
+    if tx.outer_auth().is_err() {
+        return reject(state, tx_id, "malformed ConsensusTx outer auth framing");
+    }
     let settle_id = chain_domain_hash("XCR.CONSENSUS_TX.SETTLE.V1", chain, &[tx_id.as_bytes()]);
     if state.spent_nullifiers.contains(&settle_id) {
         return reject(state, tx_id, "ConsensusTx already settled");
@@ -375,10 +702,17 @@ pub fn execute_consensus_tx_on_shard(
     if tx.expiry_epoch.0 < current_epoch.0 {
         return reject(state, tx_id, "ConsensusTx expired");
     }
-    if let Some(al) = &tx.access_list
-        && al.validate().is_err()
-    {
-        return reject(state, tx_id, "invalid ConsensusTx access list");
+    if let Some(al) = &tx.access_list {
+        if al.validate().is_err() {
+            return reject(state, tx_id, "invalid ConsensusTx access list");
+        }
+        if !access_list_is_non_empty(al) {
+            return reject(
+                state,
+                tx_id,
+                "empty ConsensusTx access list is not permitted for fee discount",
+            );
+        }
     }
 
     let req_fee = required_consensus_fee(tx, ctx.min_fee);
@@ -464,7 +798,36 @@ pub fn execute_consensus_tx_on_shard(
     };
     let tip_amt = tip_recipient.map_or(Amount::ZERO, |(_, amt)| amt);
 
-    // Validate optional F-03 paymaster voucher WITHOUT cloning `LedgerState`.
+    // `C-21`: Whenever ANY outer field (`builder_tip`, `access_list`, `paymaster_voucher`) is
+    // present, mandatorily verify the payer's cryptographic outer signature committing to the full
+    // envelope so relayers/sequencers can NEVER inject unauthorized `builder_tip`s!
+    if tx.requires_outer_auth() {
+        let Some(payer) = inner_payer else {
+            return reject(
+                state,
+                tx_id,
+                "ConsensusTx outer fields require an identified payer",
+            );
+        };
+        if !tx.verify_outer_auth_in(state, chain, &payer) {
+            return reject(
+                state,
+                tx_id,
+                "missing or invalid ConsensusTx outer payer authorization",
+            );
+        }
+    }
+
+    // Validate optional F-03 paymaster voucher (including token reimbursement & 0-XCR onboarding).
+    struct PaymasterInfo {
+        sponsor: Address,
+        payer: Address,
+        token_id: Hash32,
+        token_fee_units: u64,
+        max_xcr_fee: Amount,
+        reserve_amt: Amount,
+        voucher_nullifier: Hash32,
+    }
     let paymaster_info = if let Some(voucher) = &tx.paymaster_voucher {
         let voucher_target_tx_id = match tx.try_paymaster_tx_id(chain) {
             Ok(id) => id,
@@ -489,6 +852,24 @@ pub fn execute_consensus_tx_on_shard(
                 "paymaster max_xcr_fee below required fee plus builder tip",
             );
         }
+        let token_fee_units = if voucher.token_id != Hash32::ZERO {
+            if !state.tokens.contains_key(&voucher.token_id) {
+                return reject(state, tx_id, "paymaster reimbursement token not found");
+            }
+            let Ok(units) = u64::try_from(voucher.max_token_fee.bits()) else {
+                return reject(state, tx_id, "paymaster token reimbursement exceeds u64");
+            };
+            if units == 0 {
+                return reject(
+                    state,
+                    tx_id,
+                    "paymaster token reimbursement requires non-zero max_token_fee",
+                );
+            }
+            units
+        } else {
+            0
+        };
         let voucher_nullifier = paymaster_voucher_digest(chain, voucher);
         if state.spent_nullifiers.contains(&voucher_nullifier) {
             return reject(state, tx_id, "paymaster voucher already spent");
@@ -503,25 +884,69 @@ pub fn execute_consensus_tx_on_shard(
         if let Err(err) = debit_balance_checked(state, &voucher.sponsor, reserve_amt) {
             return reject(state, tx_id, err);
         }
-        Some((
-            voucher.sponsor,
-            voucher.payer,
-            voucher.max_xcr_fee,
+        Some(PaymasterInfo {
+            sponsor: voucher.sponsor,
+            payer: voucher.payer,
+            token_id: voucher.token_id,
+            token_fee_units,
+            max_xcr_fee: voucher.max_xcr_fee,
             reserve_amt,
             voucher_nullifier,
-        ))
+        })
     } else {
         None
     };
 
-    let effective_ctx = Ctx {
-        min_fee: if tx.access_list.is_some() {
+    let has_discount_access_list = tx
+        .access_list
+        .as_ref()
+        .is_some_and(access_list_is_non_empty);
+    let mut effective_ctx = Ctx {
+        min_fee: if has_discount_access_list {
             let disc = ctx.min_fee.bits().saturating_mul(ACCESS_LIST_DISCOUNT_BPS) / 10_000;
             Amount::from_bits(ctx.min_fee.bits().saturating_sub(disc))
         } else {
             ctx.min_fee
         },
         ..*ctx
+    };
+    // `08 HIGH-02`: Enable 0-XCR Mainnet onboarding when a valid `PaymasterVoucher` pays the fee
+    // on `RegisterAccount`.
+    if paymaster_info.is_some()
+        && matches!(
+            &decoded_payload,
+            DecodedConsensusPayload::Rpc(NodeRpcRequest::RegisterAccount { .. })
+        )
+    {
+        effective_ctx.state_hygiene.empty_account_archival_epochs = 0;
+    }
+
+    // `P-C08`: Zero-clone staging via `LedgerUndoLog`! When a valid `PaymasterVoucher` sponsors
+    // an existing account `payer` (`payer != sponsor`), temporarily raise `(balance, daily_limit)`
+    // by `reserve_amt` in-place under an `O(1)` undo checkpoint so inner handlers succeed even for
+    // a 0-XCR account with `daily_limit = 0`, then roll back `state` unconditionally right after
+    // inner execution and rewrite inner WAL records so `sponsor` truly pays the fee in-place.
+    let mut undo = LedgerUndoLog::begin(state);
+    let staged_advance = if let Some(ref pm) = paymaster_info
+        && pm.payer != pm.sponsor
+        && !pm.reserve_amt.is_zero()
+        && let Some(payer_acct) = state.accounts.get(&pm.payer)
+    {
+        let mut staged_acct = payer_acct.state.clone();
+        staged_acct.balance = staged_acct.balance.saturating_add(pm.reserve_amt);
+        staged_acct.daily_limit = staged_acct.daily_limit.saturating_add(pm.reserve_amt);
+        undo.apply_in_memory(
+            state,
+            WalRecord::UpsertAccount {
+                address: pm.payer,
+                public_key: payer_acct.public_key,
+                state: staged_acct,
+            },
+            false,
+        );
+        pm.reserve_amt
+    } else {
+        Amount::ZERO
     };
 
     let mut outcome = match &decoded_payload {
@@ -533,6 +958,15 @@ pub fn execute_consensus_tx_on_shard(
                 &effective_ctx,
                 network_profile_for_chain(chain),
             ),
+            NodeRpcRequest::SponsoredRegisterAccount { .. } => {
+                crate::account_ops::execute_sponsored_register_account(
+                    chain,
+                    decoded_req,
+                    state,
+                    &effective_ctx,
+                    network_profile_for_chain(chain),
+                )
+            }
             _ => execute(chain, decoded_req, state, &effective_ctx)
                 .or_else(|| {
                     crate::inheritance::execute_at_epoch(
@@ -580,9 +1014,11 @@ pub fn execute_consensus_tx_on_shard(
             ),
         },
     };
+    // Unconditionally restore `state` to bit-exact pre-exec before any settlement or early return.
+    undo.rollback(state);
 
-    // Settle F-03 paymaster sponsorship, fee shortfall (if any), and G-02 builder tip cleanly
-    // against post-execution balances without cloning `LedgerState` or double-debiting.
+    // Settle F-03 paymaster sponsorship (true in-place sponsor WAL rewrite + token reimbursement),
+    // fee shortfall, G-02 builder tip, AccessList write-key coverage, and unconditional `settle_id`.
     if let Outcome::Write(ref mut change) = outcome {
         let Some(actual_fee_bits) = change
             .fees
@@ -598,51 +1034,104 @@ pub fn execute_consensus_tx_on_shard(
             return reject(state, tx_id, "actual fee exceeds ConsensusTx fee_cap");
         }
 
-        if paymaster_info.is_some() || !tip_amt.is_zero() || !shortfall.is_zero() {
-            let (mut post_accounts, mut post_stubs) = collect_post_exec_balances(&change.records);
-            let mut touched_accounts: BTreeMap<Address, Amount> = BTreeMap::new();
-            let mut touched_stubs: BTreeMap<Address, ArchivedAccountStub> = BTreeMap::new();
-            let mut spent_voucher_nullifier = None;
+        let mut remaining_sponsor_fee = Amount::ZERO;
+        if let Some(ref pm) = paymaster_info {
+            if total_fee > pm.reserve_amt {
+                return reject(state, tx_id, "actual fee exceeds paymaster reservation");
+            }
+            let Some(total_charge) = total_fee.checked_add(tip_amt) else {
+                return reject(state, tx_id, "paymaster charge overflow");
+            };
+            if total_charge > pm.max_xcr_fee {
+                return reject(
+                    state,
+                    tx_id,
+                    "actual fee plus builder tip exceeds paymaster max_xcr_fee",
+                );
+            }
+            match rewrite_sponsored_inner_wal_records(
+                &mut change.records,
+                state,
+                pm.payer,
+                pm.sponsor,
+                staged_advance,
+                actual_fee,
+            ) {
+                Ok((rem, _)) => remaining_sponsor_fee = rem,
+                Err(err) => return reject(state, tx_id, err),
+            }
+        }
 
-            if let Some((sponsor, payer, max_xcr_fee, reserve_amt, voucher_nullifier)) =
-                paymaster_info
-            {
-                spent_voucher_nullifier = Some(voucher_nullifier);
-                if total_fee > reserve_amt {
-                    return reject(state, tx_id, "actual fee exceeds paymaster reservation");
-                }
-                let Some(total_charge) = total_fee.checked_add(tip_amt) else {
-                    return reject(state, tx_id, "paymaster charge overflow");
-                };
-                if total_charge > max_xcr_fee {
+        let (mut post_accounts, mut post_stubs, mut post_assets) =
+            collect_post_exec_state(&change.records);
+        let mut touched_accounts: BTreeMap<Address, Amount> = BTreeMap::new();
+        let mut touched_stubs: BTreeMap<Address, ArchivedAccountStub> = BTreeMap::new();
+        let mut touched_assets: BTreeMap<(Address, Hash32), u64> = BTreeMap::new();
+        let mut spent_voucher_nullifier = None;
+
+        if let Some(pm) = paymaster_info {
+            spent_voucher_nullifier = Some(pm.voucher_nullifier);
+
+            // Settle optional token reimbursement (`payer -> sponsor`) into `state.asset_balances`
+            // (`08 HIGH-02`).
+            if pm.token_id != Hash32::ZERO && pm.token_fee_units > 0 {
+                let cur_payer_tok =
+                    post_asset_balance(state, &post_assets, &pm.payer, &pm.token_id);
+                let Some(next_payer_tok) = cur_payer_tok.checked_sub(pm.token_fee_units) else {
                     return reject(
                         state,
                         tx_id,
-                        "actual fee plus builder tip exceeds paymaster max_xcr_fee",
+                        "insufficient payer token balance for paymaster reimbursement",
                     );
-                }
-                // Reimburse `payer` for the fee already debited by the inner handler so the
-                // sponsor covers `total_fee` with zero double-debit.
-                if !actual_fee.is_zero()
-                    && let Err(err) = credit_post_exec(
-                        state,
-                        &mut post_accounts,
-                        &mut post_stubs,
-                        &mut touched_accounts,
-                        &mut touched_stubs,
-                        &payer,
-                        actual_fee,
-                    )
-                {
-                    return reject(state, tx_id, err);
-                }
-                // Debit `sponsor` for `total_fee + tip_amt` against its post-exec balance.
-                let final_sponsor_bal = match debit_post_exec(
+                };
+                post_assets.insert((pm.payer, pm.token_id), next_payer_tok);
+                touched_assets.insert((pm.payer, pm.token_id), next_payer_tok);
+
+                let cur_sponsor_tok =
+                    post_asset_balance(state, &post_assets, &pm.sponsor, &pm.token_id);
+                let Some(next_sponsor_tok) = cur_sponsor_tok.checked_add(pm.token_fee_units) else {
+                    return reject(state, tx_id, "paymaster sponsor token balance overflow");
+                };
+                post_assets.insert((pm.sponsor, pm.token_id), next_sponsor_tok);
+                touched_assets.insert((pm.sponsor, pm.token_id), next_sponsor_tok);
+            }
+
+            // `RA3-HIGH-04`: When a net-crediting inner op (e.g., `CancelSwapOffer`, crossing
+            // `PlaceOrder`, `PoolLiquidity` remove) netted `remaining_sponsor_fee` out of an
+            // existing `payer`'s balance credit during inner execution, atomically reimburse
+            // `payer` by `+remaining_sponsor_fee` while debiting `sponsor` by
+            // `-remaining_sponsor_fee` in the same settlement WAL record (zero double-debit, zero
+            // vanished supply).
+            if !remaining_sponsor_fee.is_zero()
+                && pm.payer != pm.sponsor
+                && state.accounts.contains_key(&pm.payer)
+                && let Err(err) = credit_post_exec(
+                    state,
+                    &mut post_accounts,
+                    &mut post_stubs,
+                    &mut touched_accounts,
+                    &mut touched_stubs,
+                    &pm.payer,
+                    remaining_sponsor_fee,
+                )
+            {
+                return reject(state, tx_id, err);
+            }
+
+            // Debit `sponsor` for any remaining unshifted fee + shortfall + builder tip.
+            let Some(extra_sponsor_charge) = remaining_sponsor_fee
+                .checked_add(shortfall)
+                .and_then(|v| v.checked_add(tip_amt))
+            else {
+                return reject(state, tx_id, "paymaster charge overflow");
+            };
+            let final_sponsor_bal = if !extra_sponsor_charge.is_zero() {
+                match debit_post_exec(
                     state,
                     &mut post_accounts,
                     &mut touched_accounts,
-                    &sponsor,
-                    total_charge,
+                    &pm.sponsor,
+                    extra_sponsor_charge,
                 ) {
                     Ok(b) => b,
                     Err(_) => {
@@ -652,124 +1141,340 @@ pub fn execute_consensus_tx_on_shard(
                             "insufficient paymaster balance for fee and tip",
                         );
                     }
-                };
-                // Enforce sponsor's daily_limit against its net debit from pre-exec state.
-                if let Some(pre_sponsor_bal) = state.accounts.get(&sponsor).map(|a| a.state.balance)
-                    && let Some(net_debit) = pre_sponsor_bal.checked_sub(final_sponsor_bal)
-                    && !net_debit.is_zero()
-                    && let Err(err) = debit_balance_checked(state, &sponsor, net_debit)
-                {
-                    return reject(state, tx_id, err);
-                }
-                if let Some((tip_addr, tip_amt)) = tip_recipient
-                    && !tip_amt.is_zero()
-                    && let Err(err) = credit_post_exec(
-                        state,
-                        &mut post_accounts,
-                        &mut post_stubs,
-                        &mut touched_accounts,
-                        &mut touched_stubs,
-                        &tip_addr,
-                        tip_amt,
-                    )
-                {
-                    return reject(state, tx_id, err);
                 }
             } else {
-                // Non-sponsored envelope: charge any builder tip and/or fee shortfall from `payer`.
-                let Some(payer) = inner_payer else {
+                match post_live_balance(state, &post_accounts, &pm.sponsor) {
+                    Some(b) => b,
+                    None => return reject(state, tx_id, "paymaster sponsor Pocket not found"),
+                }
+            };
+            // Enforce sponsor's daily_limit against its total net debit from pre-exec state.
+            if let Some(pre_sponsor_bal) = state.accounts.get(&pm.sponsor).map(|a| a.state.balance)
+                && let Some(net_debit) = pre_sponsor_bal.checked_sub(final_sponsor_bal)
+                && !net_debit.is_zero()
+                && let Err(err) = debit_balance_checked(state, &pm.sponsor, net_debit)
+            {
+                return reject(state, tx_id, err);
+            }
+            if let Some((tip_addr, tip_amt)) = tip_recipient
+                && !tip_amt.is_zero()
+                && let Err(err) = credit_post_exec(
+                    state,
+                    &mut post_accounts,
+                    &mut post_stubs,
+                    &mut touched_accounts,
+                    &mut touched_stubs,
+                    &tip_addr,
+                    tip_amt,
+                )
+            {
+                return reject(state, tx_id, err);
+            }
+        } else if !tip_amt.is_zero() || !shortfall.is_zero() {
+            // Non-sponsored envelope: charge any builder tip and/or fee shortfall from `payer`.
+            let Some(payer) = inner_payer else {
+                return reject(
+                    state,
+                    tx_id,
+                    "cannot charge builder tip or fee without an identified payer",
+                );
+            };
+            let Some(extra_debit) = shortfall.checked_add(tip_amt) else {
+                return reject(state, tx_id, "payer tip and fee overflow");
+            };
+            if total_fee > tx.fee_cap {
+                return reject(state, tx_id, "actual fee exceeds ConsensusTx fee_cap");
+            }
+            if !extra_debit.is_zero() {
+                let final_payer_bal = match debit_post_exec(
+                    state,
+                    &mut post_accounts,
+                    &mut touched_accounts,
+                    &payer,
+                    extra_debit,
+                ) {
+                    Ok(b) => b,
+                    Err(_) => {
+                        return reject(
+                            state,
+                            tx_id,
+                            "insufficient payer balance for builder tip and fee",
+                        );
+                    }
+                };
+                if let Some(pre_payer_bal) = state.accounts.get(&payer).map(|a| a.state.balance)
+                    && let Some(net_debit) = pre_payer_bal.checked_sub(final_payer_bal)
+                    && !net_debit.is_zero()
+                    && let Err(err) = debit_balance_checked(state, &payer, net_debit)
+                {
+                    return reject(state, tx_id, err);
+                }
+            }
+            if let Some((tip_addr, tip_amt)) = tip_recipient
+                && !tip_amt.is_zero()
+                && let Err(err) = credit_post_exec(
+                    state,
+                    &mut post_accounts,
+                    &mut post_stubs,
+                    &mut touched_accounts,
+                    &mut touched_stubs,
+                    &tip_addr,
+                    tip_amt,
+                )
+            {
+                return reject(state, tx_id, err);
+            }
+        }
+
+        // `08 HIGH-02`: Enforce that every written account/asset owner is declared in
+        // `access_list.write_keys` before granting the 15% access-list fee discount.
+        if let Some(al) = &tx.access_list {
+            let mut written_accounts: BTreeSet<Address> = BTreeSet::new();
+            written_accounts.extend(post_accounts.keys().copied());
+            written_accounts.extend(touched_accounts.keys().copied());
+            written_accounts.extend(post_stubs.keys().copied());
+            written_accounts.extend(touched_stubs.keys().copied());
+            written_accounts.extend(post_assets.keys().map(|(owner, _)| *owner));
+            written_accounts.extend(touched_assets.keys().map(|(owner, _)| *owner));
+            for addr in written_accounts {
+                let key = Hash32::from_bytes(*addr.as_bytes());
+                if al.write_keys.binary_search(&key).is_err() {
                     return reject(
                         state,
                         tx_id,
-                        "cannot charge builder tip or fee without an identified payer",
+                        "ConsensusTx modified an account not declared in access_list.write_keys",
                     );
-                };
-                let Some(extra_debit) = shortfall.checked_add(tip_amt) else {
-                    return reject(state, tx_id, "payer tip and fee overflow");
-                };
-                if total_fee > tx.fee_cap {
-                    return reject(state, tx_id, "actual fee exceeds ConsensusTx fee_cap");
-                }
-                if !extra_debit.is_zero() {
-                    let final_payer_bal = match debit_post_exec(
-                        state,
-                        &mut post_accounts,
-                        &mut touched_accounts,
-                        &payer,
-                        extra_debit,
-                    ) {
-                        Ok(b) => b,
-                        Err(_) => {
-                            return reject(
-                                state,
-                                tx_id,
-                                "insufficient payer balance for builder tip and fee",
-                            );
-                        }
-                    };
-                    if let Some(pre_payer_bal) = state.accounts.get(&payer).map(|a| a.state.balance)
-                        && let Some(net_debit) = pre_payer_bal.checked_sub(final_payer_bal)
-                        && !net_debit.is_zero()
-                        && let Err(err) = debit_balance_checked(state, &payer, net_debit)
-                    {
-                        return reject(state, tx_id, err);
-                    }
-                }
-                if let Some((tip_addr, tip_amt)) = tip_recipient
-                    && !tip_amt.is_zero()
-                    && let Err(err) = credit_post_exec(
-                        state,
-                        &mut post_accounts,
-                        &mut post_stubs,
-                        &mut touched_accounts,
-                        &mut touched_stubs,
-                        &tip_addr,
-                        tip_amt,
-                    )
-                {
-                    return reject(state, tx_id, err);
                 }
             }
+        }
 
-            let shortfall_split = (!shortfall.is_zero())
-                .then(|| charge_split(ctx.legacy_supply_floor_bps, shortfall));
-            if let Some(fs) = shortfall_split {
-                change.fees.push(fs);
-            }
-            let settle_fee_burned = shortfall_split.map_or(Amount::ZERO, |fs| fs.burned);
+        let shortfall_split =
+            (!shortfall.is_zero()).then(|| charge_split(ctx.legacy_supply_floor_bps, shortfall));
+        if let Some(fs) = shortfall_split {
+            change.fees.push(fs);
+        }
+        let settle_fee_burned = shortfall_split.map_or(Amount::ZERO, |fs| fs.burned);
 
-            if !touched_accounts.is_empty() || !settle_fee_burned.is_zero() {
-                change.records.push(WalRecord::UpsertLaneOrBundle {
-                    tx_id: settle_id,
-                    lane_update: None,
-                    order_updates: Vec::new(),
-                    asset_updates: Vec::new(),
-                    account_updates: touched_accounts.into_iter().collect(),
-                    fee_burned: settle_fee_burned,
-                });
-            }
-            if let Some(archive_rec) = archive_stub_record(touched_stubs) {
-                change.records.push(archive_rec);
-            }
-            if let Some(nullifier) = spent_voucher_nullifier {
-                change.records.push(WalRecord::RecordSpentNullifiers {
-                    nullifiers: vec![nullifier],
-                });
-            }
+        let asset_updates: Vec<(Address, Hash32, u64)> = touched_assets
+            .into_iter()
+            .map(|((o, a), u)| (o, a, u))
+            .collect();
+        if !touched_accounts.is_empty() || !asset_updates.is_empty() || !settle_fee_burned.is_zero()
+        {
+            change.records.push(WalRecord::UpsertLaneOrBundle {
+                tx_id: settle_id,
+                lane_update: None,
+                order_updates: Vec::new(),
+                asset_updates,
+                account_updates: touched_accounts.into_iter().collect(),
+                fee_burned: settle_fee_burned,
+            });
+        } else {
+            // Unconditionally record `settle_id` on every accepted ConsensusTx write (`08 HIGH-02`).
+            change.records.push(WalRecord::RecordSpentNullifiers {
+                nullifiers: vec![settle_id],
+            });
+        }
+        if let Some(archive_rec) = archive_stub_record(touched_stubs) {
+            change.records.push(archive_rec);
+        }
+        if let Some(nullifier) = spent_voucher_nullifier {
+            change.records.push(WalRecord::RecordSpentNullifiers {
+                nullifiers: vec![nullifier],
+            });
         }
     }
 
     outcome
 }
 
+/// Deterministic turnstile escrow identifier for cross-shard bridge locks between
+/// `(source_shard, dest_shard)` inside `LedgerState::extension_locked` (`A3-HIGH-12`).
+#[inline]
+pub fn cross_shard_bridge_id(source_shard: ShardId, dest_shard: ShardId) -> Hash32 {
+    domain_hash(
+        "XCR.SHARD.TX_ROOT.V1",
+        &[
+            b"CROSS_SHARD_BRIDGE",
+            &source_shard.to_le_bytes(),
+            &dest_shard.to_le_bytes(),
+        ],
+    )
+}
+
+/// Canonical digest signed by `sender` when locking outbound cross-shard funds (`A3-HIGH-12`).
+#[allow(clippy::too_many_arguments)]
+pub fn cross_shard_outbound_lock_digest(
+    chain: &ChainDomain,
+    source_shard: ShardId,
+    dest_shard: ShardId,
+    sequence: u64,
+    sender: &Address,
+    recipient: &Address,
+    asset_id: &Hash32,
+    amount: Amount,
+    fee: Amount,
+) -> Hash32 {
+    chain_domain_hash(
+        "XCR.SHARD.TX_ROOT.V1",
+        chain,
+        &[
+            b"OUTBOUND_LOCK",
+            &source_shard.to_le_bytes(),
+            &dest_shard.to_le_bytes(),
+            &sequence.to_le_bytes(),
+            sender.as_bytes(),
+            recipient.as_bytes(),
+            asset_id.as_bytes(),
+            &amount.bits().to_le_bytes(),
+            &fee.bits().to_le_bytes(),
+        ],
+    )
+}
+
+/// Locks outbound XCR or token funds from `sender` into the dedicated `(source_shard ->
+/// dest_shard, asset_id)` bridge turnstile (`LedgerState::cross_shard_locked`, `RA3-CRIT-05`),
+/// completely isolated from extension-rollup `extension_locked` balances and enforcing strict
+/// supply conservation before a matching [`CrossShardReceipt`] can be claimed (`A3-HIGH-12`).
+#[allow(clippy::too_many_arguments)]
+pub fn execute_cross_shard_outbound_lock(
+    chain: &ChainDomain,
+    source_shard: ShardId,
+    dest_shard: ShardId,
+    sequence: u64,
+    sender: Address,
+    sender_pubkey: &PublicKey,
+    recipient: Address,
+    asset_id: Hash32,
+    amount: Amount,
+    fee: Amount,
+    signature_bytes: &[u8],
+    state: &LedgerState,
+    ctx: &Ctx,
+) -> Outcome {
+    let lock_id = cross_shard_outbound_lock_digest(
+        chain,
+        source_shard,
+        dest_shard,
+        sequence,
+        &sender,
+        &recipient,
+        &asset_id,
+        amount,
+        fee,
+    );
+    if state.spent_nullifiers.contains(&lock_id) {
+        return crate::already_done(
+            state,
+            lock_id,
+            Amount::ZERO,
+            "cross-shard outbound lock already recorded",
+        );
+    }
+    if source_shard == dest_shard {
+        return reject(
+            state,
+            lock_id,
+            "cross-shard source_shard and dest_shard must differ",
+        );
+    }
+    if amount.is_zero() {
+        return reject(state, lock_id, "cross-shard lock amount must be > 0");
+    }
+    if fee < ctx.min_fee {
+        return reject(state, lock_id, "fee below minimum");
+    }
+    if !may_act(state, &sender, sender_pubkey)
+        || Signature::from_bytes(signature_bytes)
+            .is_none_or(|sig| !sender_pubkey.verify(lock_id.as_bytes(), &sig))
+    {
+        return reject(
+            state,
+            lock_id,
+            "invalid cross-shard outbound lock signature",
+        );
+    }
+    let src_u32 = u32::from(source_shard);
+    let dst_u32 = u32::from(dest_shard);
+    let cur_locked = Amount::from_bits(state.cross_shard_locked_bits(src_u32, dst_u32, &asset_id));
+    let Some(next_locked) = cur_locked.checked_add(amount) else {
+        return reject(state, lock_id, "cross-shard bridge locked balance overflow");
+    };
+    let mut accounts = Vec::new();
+    let mut assets = Vec::new();
+    if asset_id == Hash32::ZERO {
+        let Some(total_debit) = amount.checked_add(fee) else {
+            return reject(state, lock_id, "cross-shard lock debit overflow");
+        };
+        let new_bal = match debit_balance_checked(state, &sender, total_debit) {
+            Ok(b) => b,
+            Err(err) => return reject(state, lock_id, err),
+        };
+        accounts.push((sender, new_bal));
+    } else {
+        if !state.tokens.contains_key(&asset_id) {
+            return reject(state, lock_id, "unknown token asset in cross-shard lock");
+        }
+        let Ok(units) = u64::try_from(amount.bits()) else {
+            return reject(state, lock_id, "cross-shard token lock exceeds u64 units");
+        };
+        let cur_tok = state
+            .asset_balances
+            .get(&(sender, asset_id))
+            .copied()
+            .unwrap_or(0);
+        let Some(next_tok) = cur_tok.checked_sub(units) else {
+            return reject(state, lock_id, "insufficient token balance");
+        };
+        let new_bal = match debit_balance_checked(state, &sender, fee) {
+            Ok(b) => b,
+            Err(err) => return reject(state, lock_id, err),
+        };
+        accounts.push((sender, new_bal));
+        assets.push((sender, asset_id, next_tok));
+    }
+    let fs = charge_split(ctx.legacy_supply_floor_bps, fee);
+    Change::receipt(
+        vec![
+            WalRecord::SetCrossShardLocked {
+                source_shard: src_u32,
+                dest_shard: dst_u32,
+                asset_id,
+                locked_bits: next_locked.bits(),
+            },
+            WalRecord::UpsertLaneOrBundle {
+                tx_id: lock_id,
+                lane_update: None,
+                order_updates: Vec::new(),
+                asset_updates: assets,
+                account_updates: accounts,
+                fee_burned: fs.burned,
+            },
+        ],
+        Some(fs),
+        lock_id,
+        amount,
+        alloc::format!(
+            "cross-shard outbound lock recorded for shard {} -> shard {} (seq {})",
+            source_shard,
+            dest_shard,
+            sequence
+        ),
+    )
+}
+
 /// Verifies and settles an inbound [`CrossShardReceipt`] on `expected_dest_shard` against the
-/// source shard's finalized outbound receipt Merkle root (`[E-07]`).
+/// source shard's finalized outbound receipt Merkle root (`[E-07]`, `A3-HIGH-12`, `RA3-CRIT-05`).
 ///
 /// Enforces:
 /// 1. `receipt.dest_shard == expected_dest_shard` and `receipt.source_shard != receipt.dest_shard`.
-/// 2. Positive `receipt.amount`.
+/// 2. Non-zero `expected_source_outbound_root`, non-zero `receipt.sender`, and positive `amount`.
 /// 3. Replay protection via [`CrossShardReceipt::receipt_nullifier`] in `state.spent_nullifiers`.
 /// 4. Merkle inclusion proof via [`verify_cross_shard_receipt_proof`].
+/// 5. **Isolated turnstile supply conservation (`A3-HIGH-12`, `RA3-CRIT-05`):** requires locked
+///    bridge parity `state.cross_shard_locked_bits(source, dest, asset_id) >= receipt.amount` and
+///    atomically decrements the dedicated locked balance via [`WalRecord::SetCrossShardLocked`]
+///    so neither unbacked minting nor extension-rollup hijacking is possible.
 pub fn execute_cross_shard_receipt_claim(
     expected_dest_shard: ShardId,
     receipt: &CrossShardReceipt,
@@ -784,6 +1489,20 @@ pub fn execute_cross_shard_receipt_claim(
             nullifier,
             Amount::ZERO,
             "cross-shard receipt already claimed",
+        );
+    }
+    if *expected_source_outbound_root == Hash32::ZERO {
+        return reject(
+            state,
+            nullifier,
+            "cross-shard source outbound root must be non-zero",
+        );
+    }
+    if receipt.sender == Address::ZERO {
+        return reject(
+            state,
+            nullifier,
+            "cross-shard receipt sender must be non-zero",
         );
     }
     if receipt.dest_shard != expected_dest_shard {
@@ -803,6 +1522,17 @@ pub fn execute_cross_shard_receipt_claim(
     if receipt.amount.is_zero() {
         return reject(state, nullifier, "cross-shard receipt amount must be > 0");
     }
+    let src_u32 = u32::from(receipt.source_shard);
+    let dst_u32 = u32::from(receipt.dest_shard);
+    let locked =
+        Amount::from_bits(state.cross_shard_locked_bits(src_u32, dst_u32, &receipt.asset_id));
+    let Some(next_locked) = locked.checked_sub(receipt.amount) else {
+        return reject(
+            state,
+            nullifier,
+            "cross-shard receipt exceeds locked shard bridge turnstile balance",
+        );
+    };
     if !verify_cross_shard_receipt_proof(receipt, proof, expected_source_outbound_root) {
         return reject(
             state,
@@ -851,14 +1581,22 @@ pub fn execute_cross_shard_receipt_claim(
         };
         asset_updates.push((receipt.recipient, receipt.asset_id, next));
     }
-    let mut records = vec![WalRecord::UpsertLaneOrBundle {
-        tx_id: nullifier,
-        lane_update: None,
-        order_updates: Vec::new(),
-        asset_updates,
-        account_updates: accounts.into_iter().collect(),
-        fee_burned: Amount::ZERO,
-    }];
+    let mut records = vec![
+        WalRecord::SetCrossShardLocked {
+            source_shard: src_u32,
+            dest_shard: dst_u32,
+            asset_id: receipt.asset_id,
+            locked_bits: next_locked.bits(),
+        },
+        WalRecord::UpsertLaneOrBundle {
+            tx_id: nullifier,
+            lane_update: None,
+            order_updates: Vec::new(),
+            asset_updates,
+            account_updates: accounts.into_iter().collect(),
+            fee_burned: Amount::ZERO,
+        },
+    ];
     records.extend(archive_stub_record(stubs));
     Change::receipt(
         records,
@@ -870,6 +1608,68 @@ pub fn execute_cross_shard_receipt_claim(
             receipt.source_shard,
             receipt.dest_shard,
             receipt.sequence
+        ),
+    )
+}
+
+/// On-chain `RootOnly` cold-archive revival handler (`A3-HIGH-12`):
+/// 1. Verifies the account owner's suite-agile revival authorization via
+///    [`verify_revival_authorization`].
+/// 2. Validates the `RootOnly` batch root, Merkle inclusion proof, epoch bounds, replay nullifier,
+///    and optional [`HybridKeyBundle`] commitment via
+///    [`LedgerState::revive_archived_account_root_only_records`].
+/// 3. Emits atomic `[WalRecord::ReviveRootOnly, optional WalRecord::PublishKeyBundle]`.
+pub fn execute_revive_root_only(
+    chain: &ChainDomain,
+    archive_root: Hash32,
+    leaf: &ArchivedAccountLeaf,
+    proof: &ArchiveInclusionProof,
+    signature_bytes: &[u8],
+    key_bundle: Option<HybridKeyBundle>,
+    state: &LedgerState,
+) -> Outcome {
+    let nullifier = leaf.revival_nullifier(&archive_root);
+    if state.spent_nullifiers.contains(&nullifier) {
+        return crate::already_done(
+            state,
+            nullifier,
+            Amount::ZERO,
+            "archived account already revived",
+        );
+    }
+    let active_pubkey = state
+        .key_records
+        .get(&leaf.address)
+        .map_or(leaf.public_key, |r| r.active_pubkey);
+    if verify_revival_authorization(chain, &archive_root, leaf, &active_pubkey, signature_bytes)
+        .is_err()
+    {
+        return reject(state, nullifier, "invalid RootOnly revival authorization");
+    }
+    let records = match state.revive_archived_account_root_only_records(
+        archive_root,
+        leaf,
+        proof,
+        key_bundle,
+    ) {
+        Ok(recs) => recs,
+        Err(err) => {
+            return reject(
+                state,
+                nullifier,
+                &alloc::format!("RootOnly archival revival rejected: {err:?}"),
+            );
+        }
+    };
+    Change::receipt(
+        records,
+        None,
+        nullifier,
+        leaf.balance,
+        alloc::format!(
+            "revived RootOnly archived account {} ({})",
+            leaf.address.short_hex(),
+            leaf.balance.format_symbolic()
         ),
     )
 }
@@ -888,6 +1688,8 @@ pub(crate) fn opcode_matches_request(opcode: u16, req: &NodeRpcRequest) -> bool 
             | (
                 opcodes::OP_ATOMIC_SWAP_OFFERS,
                 NodeRpcRequest::PostSwapOffer { .. }
+                    | NodeRpcRequest::AcceptSwapOffer { .. }
+                    | NodeRpcRequest::CancelSwapOffer { .. }
             )
             | (opcodes::OP_BUNDLES, NodeRpcRequest::ExecuteBundle { .. })
             | (
@@ -1018,7 +1820,10 @@ pub(crate) fn opcode_matches_request(opcode: u16, req: &NodeRpcRequest) -> bool 
                     | NodeRpcRequest::ClosePayChannelSubBit { .. }
                     | NodeRpcRequest::ReclaimPayChannel { .. }
             )
-            | (opcodes::OP_POLLS, NodeRpcRequest::PollAction { .. })
+            | (
+                opcodes::OP_POLLS,
+                NodeRpcRequest::PollAction { .. } | NodeRpcRequest::SubmitHolderSignal { .. }
+            )
             | (
                 opcodes::OP_RECURRING_MANDATES,
                 NodeRpcRequest::CreateRecurringMandate { .. }
@@ -1162,7 +1967,7 @@ mod tests {
     fn rejects_wrong_chain_id_hash_and_wrong_shard_id() {
         let s_alice = [0x11; 32];
         let s_bob = [0x22; 32];
-        let (chain, ctx, state, addrs) = setup_state(&[&s_alice, &s_bob], 100);
+        let (chain, ctx, mut state, addrs) = setup_state(&[&s_alice, &s_bob], 100);
         let fee = crate::test_fee(&ctx);
         let req = lane_pay_req(
             &chain,
@@ -1175,7 +1980,7 @@ mod tests {
         let mut bad_chain = base_consensus_tx(&chain, opcodes::OP_LANES, &req, fee);
         bad_chain.chain_id_hash = Hash32([0x99; 32]);
         assert!(matches!(
-            execute_consensus_tx(&chain, &bad_chain, &state, &ctx),
+            execute_consensus_tx(&chain, &bad_chain, &mut state, &ctx),
             Outcome::Answer(NodeRpcResponse::ContractReceipt {
                 accepted: false,
                 ..
@@ -1185,7 +1990,7 @@ mod tests {
         let mut bad_shard = base_consensus_tx(&chain, opcodes::OP_LANES, &req, fee);
         bad_shard.shard_id = 7;
         assert!(matches!(
-            execute_consensus_tx(&chain, &bad_shard, &state, &ctx),
+            execute_consensus_tx(&chain, &bad_shard, &mut state, &ctx),
             Outcome::Answer(NodeRpcResponse::ContractReceipt {
                 accepted: false,
                 ..
@@ -1206,12 +2011,23 @@ mod tests {
         let req = lane_pay_req(&chain, &s_alice, &bob, pay_amt, fee, 0);
         let mut tx = base_consensus_tx(&chain, opcodes::OP_LANES, &req, fee);
         tx.builder_tip = Some(mk_builder_tip(builder, tip));
+        // `C-21`: Unauthorized relayer-injected builder_tip (without outer payer auth) MUST fail!
+        assert!(matches!(
+            execute_consensus_tx(&chain, &tx, &mut state, &ctx),
+            Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                accepted: false,
+                ..
+            })
+        ));
+        // With payer's cryptographic outer signature committing to the envelope, it succeeds!
+        let mut alice_kp = account_keypair(&s_alice);
+        tx.sign_outer_auth(&chain, &mut alice_kp).unwrap();
 
         let initial_sum = state.accounts[&alice].state.balance.bits()
             + state.accounts[&bob].state.balance.bits()
             + state.accounts[&builder].state.balance.bits();
 
-        let Outcome::Write(ch) = execute_consensus_tx(&chain, &tx, &state, &ctx) else {
+        let Outcome::Write(ch) = execute_consensus_tx(&chain, &tx, &mut state, &ctx) else {
             panic!("self-paid builder tip tx must succeed");
         };
         let unsettled: u128 = ch
@@ -1263,6 +2079,17 @@ mod tests {
         let req = lane_pay_req(&chain, &s_alice, &sponsor, pay_amt, fee, 0);
         let mut tx = base_consensus_tx(&chain, opcodes::OP_LANES, &req, fee);
         tx.builder_tip = Some(mk_builder_tip(builder, tip));
+        // `C-21`: Unauthorized relayer-injected builder_tip (without outer payer auth) MUST fail!
+        assert!(matches!(
+            execute_consensus_tx(&chain, &tx, &mut state, &ctx),
+            Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                accepted: false,
+                ..
+            })
+        ));
+        // With payer's cryptographic outer signature committing to the envelope, it succeeds!
+        let mut alice_kp = account_keypair(&s_alice);
+        tx.sign_outer_auth(&chain, &mut alice_kp).unwrap();
         let target_id = tx.try_paymaster_tx_id(&chain).unwrap();
 
         let sign_voucher = |payer: Address, tx_id: Hash32, max_xcr_fee: Amount| {
@@ -1284,14 +2111,16 @@ mod tests {
         };
 
         // 1. Wrong voucher.tx_id rejected.
+        let mut alice_kp = account_keypair(&s_alice);
         let mut bad_txid = tx.clone();
         bad_txid.paymaster_voucher = Some(sign_voucher(
             alice,
             Hash32([0x55; 32]),
             fee.checked_add(tip).unwrap(),
         ));
+        bad_txid.sign_outer_auth(&chain, &mut alice_kp).unwrap();
         assert!(matches!(
-            execute_consensus_tx(&chain, &bad_txid, &state, &ctx),
+            execute_consensus_tx(&chain, &bad_txid, &mut state, &ctx),
             Outcome::Answer(NodeRpcResponse::ContractReceipt {
                 accepted: false,
                 ..
@@ -1305,8 +2134,9 @@ mod tests {
             target_id,
             fee.checked_add(tip).unwrap(),
         ));
+        bad_payer.sign_outer_auth(&chain, &mut alice_kp).unwrap();
         assert!(matches!(
-            execute_consensus_tx(&chain, &bad_payer, &state, &ctx),
+            execute_consensus_tx(&chain, &bad_payer, &mut state, &ctx),
             Outcome::Answer(NodeRpcResponse::ContractReceipt {
                 accepted: false,
                 ..
@@ -1316,23 +2146,25 @@ mod tests {
         // 3. fee + tip > voucher.max_xcr_fee rejected (prevents sponsor drain via builder_tip).
         let mut drain_tx = tx.clone();
         drain_tx.paymaster_voucher = Some(sign_voucher(alice, target_id, fee));
+        drain_tx.sign_outer_auth(&chain, &mut alice_kp).unwrap();
         assert!(matches!(
-            execute_consensus_tx(&chain, &drain_tx, &state, &ctx),
+            execute_consensus_tx(&chain, &drain_tx, &mut state, &ctx),
             Outcome::Answer(NodeRpcResponse::ContractReceipt {
                 accepted: false,
                 ..
             })
         ));
 
-        // 4. Valid voucher succeeds with zero double-debit, zero clobber of sponsor's +5 XCR
-        //    receipt from Alice, and exact conservation.
+        // 4. Valid voucher + outer payer signature succeeds with zero double-debit, zero clobber
+        //    of sponsor's +5 XCR receipt from Alice, and exact conservation.
         let max_fee = fee.checked_add(tip).unwrap();
         tx.paymaster_voucher = Some(sign_voucher(alice, target_id, max_fee));
+        tx.sign_outer_auth(&chain, &mut alice_kp).unwrap();
         let initial_sum = state.accounts[&alice].state.balance.bits()
             + state.accounts[&sponsor].state.balance.bits()
             + state.accounts[&builder].state.balance.bits();
 
-        let Outcome::Write(ch) = execute_consensus_tx(&chain, &tx, &state, &ctx) else {
+        let Outcome::Write(ch) = execute_consensus_tx(&chain, &tx, &mut state, &ctx) else {
             panic!("valid sponsored tx must succeed");
         };
         let unsettled: u128 = ch
@@ -1389,5 +2221,749 @@ mod tests {
             &reg
         ));
         assert!(!opcode_matches_request(opcodes::OP_LANES, &reg));
+    }
+
+    #[test]
+    fn high02_and_c21_access_list_discount_token_paymaster_and_zero_xcr_onboarding() {
+        use xcr_contracts::tokens::sign_token_send;
+        use xcr_state::StoredToken;
+
+        let s_alice = [0xA1; 32];
+        let s_bob = [0xB2; 32];
+        let s_sponsor = [0xC3; 32];
+        let (chain, ctx, mut state, addrs) = setup_state(&[&s_alice, &s_bob, &s_sponsor], 100);
+        let (alice, bob, sponsor) = (addrs[0], addrs[1], addrs[2]);
+        let mut alice_kp = account_keypair(&s_alice);
+        let mut sponsor_kp = account_keypair(&s_sponsor);
+
+        // 1. Empty AccessList MUST NOT grant 15% discount and MUST be rejected (`08 HIGH-02`).
+        let fee = crate::test_fee(&ctx);
+        let req = lane_pay_req(
+            &chain,
+            &s_alice,
+            &bob,
+            Amount::from_credits(1).unwrap(),
+            fee,
+            0,
+        );
+        let mut empty_al_tx = base_consensus_tx(&chain, opcodes::OP_LANES, &req, fee);
+        empty_al_tx.access_list = Some(AccessList {
+            read_keys: Vec::new(),
+            write_keys: Vec::new(),
+        });
+        assert_eq!(
+            required_consensus_fee(&empty_al_tx, ctx.min_fee),
+            required_consensus_fee(
+                &base_consensus_tx(&chain, opcodes::OP_LANES, &req, fee),
+                ctx.min_fee
+            )
+        );
+        empty_al_tx.sign_outer_auth(&chain, &mut alice_kp).unwrap();
+        assert!(matches!(
+            execute_consensus_tx(&chain, &empty_al_tx, &mut state, &ctx),
+            Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                accepted: false,
+                ..
+            })
+        ));
+
+        // 2. Incomplete AccessList (omitting recipient `bob` from `write_keys`) MUST be rejected;
+        //    complete AccessList declaring `[alice, bob]` succeeds with 15% discount!
+        let mut partial_al_tx = base_consensus_tx(&chain, opcodes::OP_LANES, &req, fee);
+        partial_al_tx.access_list = Some(access_list_for_accounts(&[], &[alice]));
+        partial_al_tx
+            .sign_outer_auth(&chain, &mut alice_kp)
+            .unwrap();
+        assert!(matches!(
+            execute_consensus_tx(&chain, &partial_al_tx, &mut state, &ctx),
+            Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                accepted: false,
+                ..
+            })
+        ));
+
+        let mut complete_al_tx = base_consensus_tx(&chain, opcodes::OP_LANES, &req, fee);
+        complete_al_tx.access_list = Some(access_list_for_accounts(&[], &[alice, bob]));
+        complete_al_tx
+            .sign_outer_auth(&chain, &mut alice_kp)
+            .unwrap();
+        assert!(
+            required_consensus_fee(&complete_al_tx, ctx.min_fee)
+                < required_consensus_fee(
+                    &base_consensus_tx(&chain, opcodes::OP_LANES, &req, fee),
+                    ctx.min_fee
+                )
+        );
+        let Outcome::Write(ch_al) = execute_consensus_tx(&chain, &complete_al_tx, &mut state, &ctx)
+        else {
+            panic!("complete AccessList with valid outer auth must succeed");
+        };
+        for r in ch_al.records {
+            state.apply_in_memory(r, true);
+        }
+
+        // 3. Zero-XCR account `zero_user` executes `SendToken` sponsored by `sponsor` and
+        //    reimburses `sponsor` in token units (`08 HIGH-02`)!
+        let s_zero = [0xD4; 32];
+        let mut zero_kp = account_keypair(&s_zero);
+        let zero_addr = zero_kp.address();
+        let token_id = Hash32([0x77; 32]);
+        state.apply_in_memory(
+            WalRecord::UpsertAccount {
+                address: zero_addr,
+                public_key: zero_kp.public_key(),
+                state: AccountState::new(Amount::ZERO, Amount::from_credits(10).unwrap()),
+            },
+            true,
+        );
+        state.apply_in_memory(
+            WalRecord::UpsertToken {
+                tx_id: Hash32([0x78; 32]),
+                asset: Some(StoredToken {
+                    asset_id: token_id,
+                    issuer: sponsor,
+                    ticker: alloc::string::String::from("USDX"),
+                    total_supply: 1_000,
+                    decimals: 2,
+                }),
+                balance_updates: vec![(zero_addr, token_id, 500), (sponsor, token_id, 500)],
+                account_updates: Vec::new(),
+                fee_burned: Amount::ZERO,
+            },
+            true,
+        );
+        let (snd, spk, stx_id, ssig) =
+            sign_token_send(&chain, &s_zero, &token_id, &bob, 100, fee, [0x19; 16]);
+        let send_tok_req = NodeRpcRequest::SendToken {
+            xfer_id: stx_id,
+            sender: snd,
+            sender_pubkey: spk,
+            recipient: bob,
+            asset_id: token_id,
+            units: 100,
+            fee,
+            salt: [0x19; 16],
+            signature_bytes: ssig,
+        };
+        let mut tok_tx = base_consensus_tx(&chain, opcodes::OP_TOKENS, &send_tok_req, fee);
+        let pm_target = tok_tx.try_paymaster_tx_id(&chain).unwrap();
+        let mut voucher = PaymasterVoucher {
+            sponsor,
+            payer: zero_addr,
+            nonce: 9,
+            tx_id: pm_target,
+            token_id,
+            max_token_fee: Amount::from_bits(25),
+            max_xcr_fee: fee,
+            expiry_epoch: EpochId(100),
+            sponsor_sig: Vec::new(),
+        };
+        let vd = paymaster_voucher_digest(&chain, &voucher);
+        voucher.sponsor_sig = sign_self_contained(&mut sponsor_kp, vd.as_bytes());
+        tok_tx.paymaster_voucher = Some(voucher);
+        tok_tx.sign_outer_auth(&chain, &mut zero_kp).unwrap();
+
+        let sponsor_xcr_before = state.accounts[&sponsor].state.balance;
+        let Outcome::Write(ch_tok) = execute_consensus_tx(&chain, &tok_tx, &mut state, &ctx) else {
+            panic!("0-XCR user token transfer with token-reimbursed PaymasterVoucher must succeed");
+        };
+        for r in ch_tok.records {
+            state.apply_in_memory(r, true);
+        }
+        assert_eq!(state.accounts[&zero_addr].state.balance, Amount::ZERO);
+        assert_eq!(
+            state.accounts[&sponsor].state.balance,
+            sponsor_xcr_before.checked_sub(fee).unwrap()
+        );
+        assert_eq!(state.asset_balances[&(zero_addr, token_id)], 375);
+        assert_eq!(state.asset_balances[&(bob, token_id)], 100);
+        assert_eq!(state.asset_balances[&(sponsor, token_id)], 525);
+
+        // 4. BI-H06 canonical fee helpers match exact formulas and unwrap cookies.
+        let wrapped = NodeRpcRequest::WithCookie {
+            cookie: [0xAA; 8],
+            inner: alloc::boxed::Box::new(send_tok_req.clone()),
+        };
+        assert_eq!(
+            weight_scaled_fee(&wrapped, ctx.min_fee.bits()),
+            weight_scaled_fee(&send_tok_req, ctx.min_fee.bits())
+        );
+        assert_eq!(required_min_fee_bits(0, 11), 22);
+        assert_eq!(required_min_fee_bits(1, 11), 11);
+        assert_eq!(required_min_fee_bits(3, 11), 11 + 2 * 6); // div_ceil(11, 2) == 6
+    }
+
+    #[test]
+    fn p_c08_zero_xcr_strict_daily_limit_paymaster_wal_replay_and_step_conservation() {
+        use xcr_contracts::tokens::sign_token_send;
+        use xcr_state::StoredToken;
+
+        let s_zero = [0xE1; 32];
+        let s_bob = [0xE2; 32];
+        let s_sponsor = [0xE3; 32];
+        let (chain, ctx, mut state, addrs) = setup_state(&[&s_bob, &s_sponsor], 100);
+        let (bob, sponsor) = (addrs[0], addrs[1]);
+        let mut zero_kp = account_keypair(&s_zero);
+        let zero_addr = zero_kp.address();
+        let mut sponsor_kp = account_keypair(&s_sponsor);
+        let token_id = Hash32([0x88; 32]);
+
+        // Strict 0-XCR user with `daily_limit == Amount::ZERO`!
+        let init_records = vec![
+            WalRecord::UpsertAccount {
+                address: zero_addr,
+                public_key: zero_kp.public_key(),
+                state: AccountState::new(Amount::ZERO, Amount::ZERO),
+            },
+            WalRecord::UpsertToken {
+                tx_id: Hash32([0x89; 32]),
+                asset: Some(StoredToken {
+                    asset_id: token_id,
+                    issuer: sponsor,
+                    ticker: alloc::string::String::from("ZERO"),
+                    total_supply: 500,
+                    decimals: 0,
+                }),
+                balance_updates: vec![(zero_addr, token_id, 500)],
+                account_updates: Vec::new(),
+                fee_burned: Amount::ZERO,
+            },
+        ];
+        for r in &init_records {
+            state.apply_in_memory(r.clone(), true);
+        }
+
+        // Build fresh clone of exact pre-state to verify full WAL replay from scratch.
+        let mut replay_state = state.clone();
+        let pre_root = state.compute_state_merkle_root();
+        let pre_supply_bits = state.accounts_total_bits;
+
+        let fee = crate::test_fee(&ctx);
+        let (snd, spk, stx_id, ssig) =
+            sign_token_send(&chain, &s_zero, &token_id, &bob, 120, fee, [0x2A; 16]);
+        let send_tok_req = NodeRpcRequest::SendToken {
+            xfer_id: stx_id,
+            sender: snd,
+            sender_pubkey: spk,
+            recipient: bob,
+            asset_id: token_id,
+            units: 120,
+            fee,
+            salt: [0x2A; 16],
+            signature_bytes: ssig,
+        };
+        let mut tok_tx = base_consensus_tx(&chain, opcodes::OP_TOKENS, &send_tok_req, fee);
+        let pm_target = tok_tx.try_paymaster_tx_id(&chain).unwrap();
+        let mut voucher = PaymasterVoucher {
+            sponsor,
+            payer: zero_addr,
+            nonce: 42,
+            tx_id: pm_target,
+            token_id: Hash32::ZERO,
+            max_token_fee: Amount::ZERO,
+            max_xcr_fee: fee,
+            expiry_epoch: EpochId(100),
+            sponsor_sig: Vec::new(),
+        };
+        let vd = paymaster_voucher_digest(&chain, &voucher);
+        voucher.sponsor_sig = sign_self_contained(&mut sponsor_kp, vd.as_bytes());
+        tok_tx.paymaster_voucher = Some(voucher);
+        tok_tx.sign_outer_auth(&chain, &mut zero_kp).unwrap();
+
+        let Outcome::Write(ch) = execute_consensus_tx(&chain, &tok_tx, &mut state, &ctx) else {
+            panic!("0-XCR user with strict daily_limit=0 sponsored SendToken must succeed");
+        };
+        // Zero-clone `LedgerUndoLog` rollback leaves `state` bit-identical before WAL apply!
+        assert_eq!(state.compute_state_merkle_root(), pre_root);
+        assert_eq!(state.accounts[&zero_addr].state.balance, Amount::ZERO);
+        assert_eq!(state.accounts[&zero_addr].state.daily_limit, Amount::ZERO);
+
+        // No emitted WAL record may transiently advance or touch `zero_addr`'s balance!
+        for rec in &ch.records {
+            assert!(
+                !rec.account_updates().iter().any(|(a, _)| *a == zero_addr),
+                "sponsored 0-XCR payer must not appear in inner WAL account_updates"
+            );
+        }
+
+        let unsettled_bits: u128 = ch
+            .fees
+            .iter()
+            .map(|f| f.worker_reward.bits() + f.endurance_deposit.bits())
+            .sum();
+
+        // Apply every WAL record step-by-step on BOTH `state` and `replay_state`, checking
+        // strict supply conservation (zero transient inflation!) at EVERY single step.
+        for rec in &ch.records {
+            state.apply_in_memory(rec.clone(), true);
+            replay_state.apply_in_memory(rec.clone(), true);
+            assert!(
+                state.accounts_total_bits + state.locked_contracts_total_bits <= pre_supply_bits,
+                "transient supply inflation detected at WAL step"
+            );
+            assert_eq!(state.accounts[&zero_addr].state.balance, Amount::ZERO);
+            assert_eq!(state.accounts[&zero_addr].state.daily_spent, Amount::ZERO);
+        }
+
+        assert_eq!(
+            state.accounts_total_bits
+                + state.locked_contracts_total_bits
+                + state.total_burned.bits()
+                + unsettled_bits,
+            pre_supply_bits,
+            "exact supply conservation after sponsored WAL replay"
+        );
+        assert_eq!(state.asset_balances[&(zero_addr, token_id)], 380);
+        assert_eq!(state.asset_balances[&(bob, token_id)], 120);
+        assert_eq!(
+            state.compute_state_merkle_root(),
+            replay_state.compute_state_merkle_root(),
+            "replayed LedgerState must yield bit-identical state_merkle_root"
+        );
+    }
+
+    #[test]
+    fn a3_high_12_cross_shard_turnstile_blocks_unbacked_minting_and_revive_root_only_works() {
+        use xcr_contracts::cross_shard::{
+            build_cross_shard_receipt_proof, compute_outbound_receipts_root,
+        };
+        use xcr_state::archival_revival_signing_digest;
+
+        let s_alice = [0x91; 32];
+        let s_bob = [0x92; 32];
+        let (chain, ctx, mut state, addrs) = setup_state(&[&s_alice, &s_bob], 100);
+        let (alice, bob) = (addrs[0], addrs[1]);
+        let mut alice_kp = account_keypair(&s_alice);
+        let initial_supply = state.accounts_total_bits;
+
+        let amt = Amount::from_credits(5).unwrap();
+        let receipt = CrossShardReceipt {
+            source_shard: 0,
+            dest_shard: 2,
+            source_epoch: 10,
+            sequence: 1,
+            sender: alice,
+            recipient: bob,
+            asset_id: Hash32::ZERO,
+            amount: amt,
+            payload_hash: Hash32([0x44; 32]),
+        };
+        let root = compute_outbound_receipts_root(core::slice::from_ref(&receipt)).unwrap();
+        let proof = build_cross_shard_receipt_proof(core::slice::from_ref(&receipt), 0).unwrap();
+
+        // 1. Unbacked minting MUST be rejected before outbound lock parity exists!
+        assert!(matches!(
+            execute_cross_shard_receipt_claim(2, &receipt, &proof, &root, &state),
+            Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                accepted: false,
+                ..
+            })
+        ));
+
+        // 2. Lock outbound funds into shard (0 -> 2) bridge turnstile, then claim receipt!
+        let fee = ctx.min_fee;
+        let lock_digest = cross_shard_outbound_lock_digest(
+            &chain,
+            0,
+            2,
+            1,
+            &alice,
+            &bob,
+            &Hash32::ZERO,
+            amt,
+            fee,
+        );
+        let lock_sig = sign_self_contained(&mut alice_kp, lock_digest.as_bytes());
+        let Outcome::Write(lock_ch) = execute_cross_shard_outbound_lock(
+            &chain,
+            0,
+            2,
+            1,
+            alice,
+            &alice_kp.public_key(),
+            bob,
+            Hash32::ZERO,
+            amt,
+            fee,
+            &lock_sig,
+            &state,
+            &ctx,
+        ) else {
+            panic!("cross-shard outbound lock must succeed");
+        };
+        let unsettled: u128 = lock_ch
+            .fees
+            .iter()
+            .map(|f| f.worker_reward.bits() + f.endurance_deposit.bits())
+            .sum();
+        for r in lock_ch.records {
+            state.apply_in_memory(r, true);
+        }
+        assert_eq!(
+            state.accounts_total_bits
+                + state.locked_contracts_total_bits
+                + state.total_burned.bits()
+                + unsettled,
+            initial_supply
+        );
+
+        let Outcome::Write(claim_ch) =
+            execute_cross_shard_receipt_claim(2, &receipt, &proof, &root, &state)
+        else {
+            panic!("backed cross-shard receipt claim must succeed");
+        };
+        for r in claim_ch.records {
+            state.apply_in_memory(r, true);
+        }
+        assert_eq!(
+            state.accounts[&bob].state.balance,
+            Amount::from_credits(105).unwrap()
+        );
+        assert_eq!(state.locked_contracts_total_bits, 0);
+        assert_eq!(
+            state.accounts_total_bits
+                + state.locked_contracts_total_bits
+                + state.total_burned.bits()
+                + unsettled,
+            initial_supply
+        );
+
+        // 3. On-chain `ReviveRootOnly` handler verifies owner signature + Merkle inclusion + replay!
+        let s_dormant = [0x93; 32];
+        let mut dormant_kp = account_keypair(&s_dormant);
+        let dormant = dormant_kp.address();
+        let dormant_bal = Amount::from_credits(12).unwrap();
+        state.apply_in_memory(
+            WalRecord::UpsertAccount {
+                address: dormant,
+                public_key: dormant_kp.public_key(),
+                state: AccountState::new(dormant_bal, dormant_bal),
+            },
+            true,
+        );
+        let (batch_root, batch) = state
+            .archive_accounts_root_only(&[dormant], EpochId(50), Amount::from_bits(1), false, true)
+            .unwrap()
+            .expect("RootOnly archival must produce batch");
+        assert!(!state.accounts.contains_key(&dormant));
+        let (leaf, inc_proof) = batch.tree.prove(&dormant).unwrap();
+
+        // Wrong signature rejected!
+        let bad_sig = sign_self_contained(&mut alice_kp, b"wrong");
+        assert!(matches!(
+            execute_revive_root_only(
+                &chain,
+                batch_root.root,
+                &leaf,
+                &inc_proof,
+                &bad_sig,
+                None,
+                &state
+            ),
+            Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                accepted: false,
+                ..
+            })
+        ));
+
+        // Valid owner signature revives account atomically via `WalRecord::ReviveRootOnly`!
+        let auth_digest = archival_revival_signing_digest(&chain, &batch_root.root, &leaf);
+        let good_sig = sign_self_contained(&mut dormant_kp, auth_digest.as_bytes());
+        let Outcome::Write(rev_ch) = execute_revive_root_only(
+            &chain,
+            batch_root.root,
+            &leaf,
+            &inc_proof,
+            &good_sig,
+            None,
+            &state,
+        ) else {
+            panic!("valid RootOnly revival must write WalRecord::ReviveRootOnly");
+        };
+        for r in rev_ch.records {
+            state.apply_in_memory(r, true);
+        }
+        assert_eq!(state.accounts[&dormant].state.balance, dormant_bal);
+
+        // Replay is refused as already done (no double-mint!).
+        assert!(matches!(
+            execute_revive_root_only(
+                &chain,
+                batch_root.root,
+                &leaf,
+                &inc_proof,
+                &good_sig,
+                None,
+                &state
+            ),
+            Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                accepted: false,
+                ref message,
+                ..
+            }) if message.contains("already revived")
+        ));
+    }
+
+    #[test]
+    fn ra3_crit05_extension_rollup_cannot_touch_or_drain_cross_shard_bridge_funds() {
+        use crate::extension_rollup::{
+            PROOF_SUITE_GOLDILOCKS_SHA3_384_V1, encode_authenticated_extension_proof,
+            prove_extension_stark_proof_384, register_extension, register_extension_digest,
+            submit_extension_batch,
+        };
+        use xcr_contracts::extension_rollup::{
+            ExtensionBatchSubmission, ExtensionRegistryEntry, extension_batch_digest,
+        };
+
+        let s_alice = [0xA1; 32];
+        let s_attacker = [0xA2; 32];
+        let (chain, ctx, mut state, addrs) = setup_state(&[&s_alice, &s_attacker], 100);
+        let (alice, attacker) = (addrs[0], addrs[1]);
+        let mut alice_kp = account_keypair(&s_alice);
+        let mut attacker_kp = account_keypair(&s_attacker);
+
+        // 1. Alice locks 10 XCR in the (shard 0 -> shard 1) cross-shard bridge turnstile.
+        let bridge_amt = Amount::from_credits(10).unwrap();
+        let lock_fee = ctx.min_fee;
+        let lock_dig = cross_shard_outbound_lock_digest(
+            &chain,
+            0,
+            1,
+            1,
+            &alice,
+            &alice,
+            &Hash32::ZERO,
+            bridge_amt,
+            lock_fee,
+        );
+        let lock_sig = sign_self_contained(&mut alice_kp, lock_dig.as_bytes());
+        let Outcome::Write(lock_ch) = execute_cross_shard_outbound_lock(
+            &chain,
+            0,
+            1,
+            1,
+            alice,
+            &alice_kp.public_key(),
+            alice,
+            Hash32::ZERO,
+            bridge_amt,
+            lock_fee,
+            &lock_sig,
+            &state,
+            &ctx,
+        ) else {
+            panic!("cross-shard outbound lock must succeed");
+        };
+        for r in lock_ch.records {
+            state.apply_in_memory(r, true);
+        }
+        assert_eq!(
+            state.cross_shard_locked_bits(0, 1, &Hash32::ZERO),
+            bridge_amt.bits()
+        );
+        assert!(
+            state.extension_locked.is_empty(),
+            "cross-shard locks must be completely isolated from state.extension_locked"
+        );
+
+        // 2. Attacker registers an extension rollup using `extension_id = cross_shard_bridge_id(0, 1)`
+        //    and attempts to withdraw even 1 bit of the bridge funds via a fully valid operator-signed
+        //    + STARK-proved batch -> MUST BE REJECTED!
+        let hijack_id = cross_shard_bridge_id(0, 1);
+        let root0 = Hash32([0x11; 32]);
+        let root1 = Hash32([0x22; 32]);
+        let entry = ExtensionRegistryEntry::new(
+            hijack_id,
+            PROOF_SUITE_GOLDILOCKS_SHA3_384_V1,
+            root0,
+            attacker,
+            Amount::from_credits(1).unwrap(),
+        );
+        let reg_dig = register_extension_digest(&chain, &entry, ctx.min_fee);
+        let reg_sig = sign_self_contained(&mut attacker_kp, reg_dig.as_bytes());
+        let Outcome::Write(reg_ch) = register_extension(
+            &chain,
+            entry,
+            &attacker_kp.public_key(),
+            &reg_sig,
+            ctx.min_fee,
+            &state,
+            &ctx,
+        ) else {
+            panic!("registering isolated extension id succeeds with zero extension_locked");
+        };
+        for r in reg_ch.records {
+            state.apply_in_memory(r, true);
+        }
+
+        let mut drain_sub = ExtensionBatchSubmission {
+            extension_id: hijack_id,
+            batch_nonce: 1,
+            prev_state_root: root0,
+            new_state_root: root1,
+            withdrawals: vec![(attacker, Hash32::ZERO, Amount::from_bits(1))],
+            proof_suite_id: PROOF_SUITE_GOLDILOCKS_SHA3_384_V1,
+            proof: Vec::new(),
+        };
+        let bdig = extension_batch_digest(&chain, &drain_sub);
+        let raw_stark =
+            prove_extension_stark_proof_384(&hijack_id, &root0, &bdig, [0x44; 32]).unwrap();
+        let op_sig = sign_self_contained(&mut attacker_kp, bdig.as_bytes());
+        drain_sub.proof =
+            encode_authenticated_extension_proof(&attacker_kp.public_key(), &op_sig, &raw_stark)
+                .unwrap();
+
+        assert!(
+            matches!(
+                submit_extension_batch(&chain, &drain_sub, &state, &ctx),
+                Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                    accepted: false,
+                    ref message,
+                    ..
+                }) if message.contains("turnstile")
+            ),
+            "extension rollup registered at cross_shard_bridge_id MUST NOT withdraw a single bit of cross-shard bridge funds"
+        );
+        assert_eq!(
+            state.cross_shard_locked_bits(0, 1, &Hash32::ZERO),
+            bridge_amt.bits()
+        );
+    }
+
+    #[test]
+    fn ra3_high04_sponsored_cancel_swap_offer_conserves_supply_without_double_debit() {
+        use crate::atomic_swap_offers::swap_cancel_digest;
+        use xcr_contracts::atomic_swap_offers::AtomicSwapOffer;
+
+        let s_alice = [0xB1; 32];
+        let s_sponsor = [0xB2; 32];
+        let (chain, ctx, mut state, addrs) = setup_state(&[&s_alice, &s_sponsor], 100);
+        let (alice, sponsor) = (addrs[0], addrs[1]);
+        let mut alice_kp = account_keypair(&s_alice);
+        let mut sponsor_kp = account_keypair(&s_sponsor);
+        let initial_total = state.accounts_total_bits;
+        state.circulating_supply = Amount::from_bits(initial_total);
+        let mut unsettled_worker_fees_bits = 0u128;
+
+        // 1. Alice posts an AtomicSwapOffer escrowing 5 XCR.
+        let offer_amt = Amount::from_credits(5).unwrap();
+        let offer = AtomicSwapOffer::sign_new(
+            &chain,
+            &s_alice,
+            offer_amt,
+            "BTC",
+            "0.001",
+            Hash32([0x5A; 32]),
+            3_600,
+            ctx.now_unix + 7_200,
+        )
+        .unwrap();
+        let post_req = NodeRpcRequest::PostSwapOffer {
+            offer_bytes: offer.to_bytes(),
+        };
+        let Outcome::Write(post_ch) =
+            crate::execute(&chain, &post_req, &state, &ctx).expect("PostSwapOffer handled")
+        else {
+            panic!("PostSwapOffer must succeed");
+        };
+        unsettled_worker_fees_bits += post_ch
+            .fees
+            .iter()
+            .map(|f| f.worker_reward.bits() + f.endurance_deposit.bits())
+            .sum::<u128>();
+        for r in post_ch.records {
+            state.apply_in_memory(r, true);
+        }
+        let alice_after_post = state.accounts[&alice].state.balance;
+        let sponsor_before = state.accounts[&sponsor].state.balance;
+
+        // Clone exact pre-cancel state to replay ALL emitted WAL records on a fresh LedgerState!
+        let mut replay_state = state.clone();
+
+        // 2. Alice submits `CancelSwapOffer` (net-crediting inner op: refunds 5 XCR - cancel_fee)
+        //    wrapped in `ConsensusTx` and sponsored by `sponsor` via `PaymasterVoucher`!
+        let cancel_fee = crate::test_fee(&ctx);
+        let cancel_dig = swap_cancel_digest(&chain, &offer.offer_id, &alice, cancel_fee);
+        let cancel_sig = sign_self_contained(&mut alice_kp, cancel_dig.as_bytes());
+        let cancel_req = NodeRpcRequest::CancelSwapOffer {
+            offer_id: offer.offer_id,
+            maker: alice,
+            maker_pubkey: alice_kp.public_key(),
+            fee: cancel_fee,
+            signature_bytes: cancel_sig,
+        };
+        let mut ctx_tx = base_consensus_tx(
+            &chain,
+            opcodes::OP_ATOMIC_SWAP_OFFERS,
+            &cancel_req,
+            cancel_fee,
+        );
+        let pm_target = ctx_tx.try_paymaster_tx_id(&chain).unwrap();
+        let mut voucher = PaymasterVoucher {
+            sponsor,
+            payer: alice,
+            nonce: 77,
+            tx_id: pm_target,
+            token_id: Hash32::ZERO,
+            max_token_fee: Amount::ZERO,
+            max_xcr_fee: cancel_fee,
+            expiry_epoch: EpochId(100),
+            sponsor_sig: Vec::new(),
+        };
+        let vd = paymaster_voucher_digest(&chain, &voucher);
+        voucher.sponsor_sig = sign_self_contained(&mut sponsor_kp, vd.as_bytes());
+        ctx_tx.paymaster_voucher = Some(voucher);
+        ctx_tx.sign_outer_auth(&chain, &mut alice_kp).unwrap();
+
+        let Outcome::Write(ch) = execute_consensus_tx(&chain, &ctx_tx, &mut state, &ctx) else {
+            panic!("sponsored CancelSwapOffer must succeed");
+        };
+        let cancel_unsettled: u128 = ch
+            .fees
+            .iter()
+            .map(|f| f.worker_reward.bits() + f.endurance_deposit.bits())
+            .sum();
+        unsettled_worker_fees_bits += cancel_unsettled;
+
+        for (idx, rec) in ch.records.iter().enumerate() {
+            state.apply_in_memory(rec.clone(), true);
+            replay_state.apply_in_memory(rec.clone(), true);
+            // Note: `CancelSwapOffer` emits `(UpsertLaneOrBundle [credit maker], RemoveSwapOffer [release lock])`;
+            // once `RemoveSwapOffer` has run (and on every subsequent paymaster settlement record),
+            // total supply MUST NEVER transiently inflate above `initial_total`.
+            if idx >= 1 {
+                assert!(
+                    state.accounts_total_bits + state.locked_contracts_total_bits <= initial_total,
+                    "transient supply inflation detected at WAL step {idx}"
+                );
+            }
+        }
+
+        // Exact balances: Alice receives 100% of 5 XCR escrow back (zero fee charged to Alice);
+        // Sponsor pays `cancel_fee` exactly once; total supply conserved bit-for-bit!
+        assert_eq!(
+            state.accounts[&alice].state.balance,
+            alice_after_post.checked_add(offer_amt).unwrap(),
+            "Alice must receive 100% of cancelled swap offer escrow without paying fee"
+        );
+        assert_eq!(
+            state.accounts[&sponsor].state.balance,
+            sponsor_before.checked_sub(cancel_fee).unwrap(),
+            "Sponsor must pay cancel_fee exactly once"
+        );
+        assert_eq!(state.locked_contracts_total_bits, 0);
+        assert_eq!(
+            state.accounts_total_bits
+                + state.locked_contracts_total_bits
+                + state.total_burned.bits()
+                + unsettled_worker_fees_bits,
+            initial_total,
+            "exact supply conservation violated (zero vanished XCR bits)"
+        );
+        assert_eq!(
+            state.compute_state_merkle_root(),
+            replay_state.compute_state_merkle_root(),
+            "fresh LedgerState WAL replay must yield identical state_merkle_root"
+        );
     }
 }

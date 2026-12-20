@@ -36,6 +36,7 @@
 //! may make longer, and `GenesisSeal`, which carries a field that must be zero.
 
 use alloc::vec::Vec;
+use xcr_codec::wire::WireError;
 use xcr_contracts::wire::{Amt, Codec, Hash, U16, U32, U64, UniqueSorted32};
 
 use super::fields::SealShares;
@@ -53,6 +54,54 @@ pub(super) fn special_size_hint(message: &P2pMessage) -> usize {
             1 + 4 + spends.len() * 32 + 4 + releases.len() * 32
         }
         _ => 0,
+    }
+}
+
+pub(super) fn try_encode_special(message: &P2pMessage, out: &mut Vec<u8>) -> Result<(), WireError> {
+    let start = out.len();
+    match message {
+        P2pMessage::Hello {
+            chain_id_hash,
+            protocol_version,
+            max_known_version,
+            build_number,
+            feature_bits,
+        } => {
+            out.push(HELLO_TAG);
+            Hash.put(chain_id_hash, out);
+            U16.put(protocol_version, out);
+            U16.put(max_known_version, out);
+            U64.put(build_number, out);
+            U64.put(feature_bits, out);
+            Ok(())
+        }
+        P2pMessage::GenesisSeal { time_unix, shares } => {
+            out.push(GENESIS_SEAL_TAG);
+            U64.put(time_unix, out);
+            Amt.put(&Amount::ZERO, out);
+            if let Err(err) = SealShares.try_put(shares, out) {
+                out.truncate(start);
+                return Err(err);
+            }
+            Ok(())
+        }
+        P2pMessage::SealPoolSpends { spends, releases } => {
+            if spends.is_empty() && releases.is_empty() {
+                return Err(WireError::LengthUnderflow { len: 0, min: 1 });
+            }
+            out.push(SEAL_POOL_SPENDS_TAG);
+            if let Err(err) = UniqueSorted32(0..=MAX_SEAL_POOL_SPENDS, Hash)
+                .try_put(spends, out)
+                .and_then(|()| {
+                    UniqueSorted32(0..=MAX_SEAL_POOL_RELEASES, Hash).try_put(releases, out)
+                })
+            {
+                out.truncate(start);
+                return Err(err);
+            }
+            Ok(())
+        }
+        _ => Err(WireError::InvalidDiscriminant(0)),
     }
 }
 

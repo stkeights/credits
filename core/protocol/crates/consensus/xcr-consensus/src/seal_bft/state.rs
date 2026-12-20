@@ -106,8 +106,9 @@ pub enum SealAction {
 
 /// The part of a validator's state that must survive a restart: what it is locked on, the latest
 /// polka-certified valid seal it may re-propose (`CONS-05`), every vote it has signed in this
-/// epoch, and any optional V3 vote metadata (`reported_unix`, `wide_state_commitment`) so a
-/// restarted validator re-signs the exact same payload and never self-equivocates.
+/// epoch, any optional V3 vote metadata (`reported_unix`, `wide_state_commitment`), and every
+/// signed proposal `(round -> (valid_round, seal_id))` (`HIGH-01`) so a restarted proposer or
+/// validator re-emits the exact same payload and never self-equivocates.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SealSafetyState {
     pub epoch: EpochId,
@@ -115,12 +116,39 @@ pub struct SealSafetyState {
     pub valid: Option<(u32, Hash32)>,
     pub signed: BTreeMap<(u32, SealVoteKind), Option<Hash32>>,
     pub signed_metadata: BTreeMap<(u32, SealVoteKind), (Option<u64>, Option<StateCommitment>)>,
+    /// Proposals this validator has already signed in `epoch` (`round -> (valid_round, seal_id)`),
+    /// preventing proposal equivocation if the proposer crashes before prevoting (`HIGH-01`).
+    pub proposed: BTreeMap<u32, (Option<u32>, Hash32)>,
 }
 
 const SAFETY_V2_FLAG_BIT: u8 = 0x80;
 const SAFETY_V3_FLAG_BIT: u8 = 0x40;
+const SAFETY_V4_FLAG_BIT: u8 = 0x20;
 
 impl SealSafetyState {
+    /// Returns the persisted `(valid_round, seal_id)` this validator already proposed in `round`,
+    /// if any (`HIGH-01`).
+    pub fn signed_proposal(&self, round: u32) -> Option<(Option<u32>, Hash32)> {
+        self.proposed.get(&round).copied()
+    }
+
+    /// Atomically records this validator's signed proposal for `round` before gossiping (`HIGH-01`).
+    /// Returns `false` if a conflicting `(valid_round, seal_id)` was already recorded for `round`.
+    pub fn record_own_proposal(
+        &mut self,
+        round: u32,
+        valid_round: Option<u32>,
+        seal_id: Hash32,
+    ) -> bool {
+        if let Some(&existing) = self.proposed.get(&round)
+            && existing != (valid_round, seal_id)
+        {
+            return false;
+        }
+        self.proposed.insert(round, (valid_round, seal_id));
+        true
+    }
+
     /// Returns the persisted `(reported_unix, wide_state_commitment)` metadata for a vote signed
     /// in `(round, kind)`, or `Some((None, None))` if `(round, kind)` was signed without V3
     /// extensions, or `None` if no vote was signed for `(round, kind)`.
@@ -178,24 +206,25 @@ impl SealSafetyState {
         true
     }
 
-    /// V3 wire layout (`0xC0` bits on the lock flag byte):
-    /// `epoch (8) ‖ (0xC0 | locked_flag) (1) ‖ locked round (4) ‖ locked id (32)`
-    /// `‖ valid_flag (1) ‖ valid round (4) ‖ valid id (32) ‖ count (4) ‖ votes`,
-    /// each `round (4) ‖ kind (1) ‖ has seal id (1) ‖ seal id (32) ‖ ext_flags (1)`
-    /// `[‖ reported_unix (8)] [‖ wide_state_commitment (49 or 65)]`.
-    /// [`Self::decode`] also accepts legacy V1 (`locked_flag` in `{0, 1}`, setting `valid = locked`)
-    /// and legacy V2 (`0x80 | locked_flag`, no per-vote `ext_flags`) `seal_votes.bin` bytes.
+    /// V4 wire layout (`0xE0` bits on the lock flag byte):
+    /// V3 body followed by `proposed_count (4) ‖ proposals`, each
+    /// `round (4) ‖ has_valid_round (1) ‖ valid_round (4) ‖ seal_id (32)`.
+    /// [`Self::decode`] also accepts legacy V1 (`0`/`1`), V2 (`0x80`/`0x81`), and V3 (`0xC0`/`0xC1`)
+    /// `seal_votes.bin` bytes cleanly.
     pub fn encode(&self) -> Vec<u8> {
         let skip = self.signed.len().saturating_sub(MAX_SAFETY_STATE_VOTES);
         let kept = self.signed.len() - skip;
-        let mut out = Vec::with_capacity(86 + kept.saturating_mul(39));
+        let prop_skip = self.proposed.len().saturating_sub(MAX_SAFETY_STATE_VOTES);
+        let prop_kept = self.proposed.len() - prop_skip;
+        let mut out =
+            Vec::with_capacity(90 + kept.saturating_mul(39) + prop_kept.saturating_mul(41));
         out.extend_from_slice(&self.epoch.0.to_le_bytes());
         let zero = Hash32::from_bytes([0u8; 32]);
         let (flag, round, id) = match &self.locked {
             Some((round, id)) => (1u8, *round, id),
             None => (0u8, 0, &zero),
         };
-        out.push(SAFETY_V2_FLAG_BIT | SAFETY_V3_FLAG_BIT | flag);
+        out.push(SAFETY_V2_FLAG_BIT | SAFETY_V3_FLAG_BIT | SAFETY_V4_FLAG_BIT | flag);
         out.extend_from_slice(&round.to_le_bytes());
         out.extend_from_slice(id.as_bytes());
         let (v_flag, v_round, v_id) = match &self.valid {
@@ -217,6 +246,13 @@ impl SealSafetyState {
                 .unwrap_or((None, None));
             encode_ext_tail(reported_unix, wide_state_commitment, &mut out);
         }
+        out.extend_from_slice(&(prop_kept as u32).to_le_bytes());
+        for (&round, &(valid_round, seal_id)) in self.proposed.iter().skip(prop_skip) {
+            out.extend_from_slice(&round.to_le_bytes());
+            out.push(u8::from(valid_round.is_some()));
+            out.extend_from_slice(&valid_round.unwrap_or(0).to_le_bytes());
+            out.extend_from_slice(seal_id.as_bytes());
+        }
         out
     }
 
@@ -224,13 +260,19 @@ impl SealSafetyState {
         let mut pos = 0usize;
         let epoch = EpochId(take_u64(bytes, &mut pos)?);
         let raw_lock_byte = take_array::<1>(bytes, &mut pos)?[0];
-        let (is_v2, is_v3, is_locked) = match raw_lock_byte {
-            0 => (false, false, false),
-            1 => (false, false, true),
-            b if b == SAFETY_V2_FLAG_BIT => (true, false, false),
-            b if b == (SAFETY_V2_FLAG_BIT | 1) => (true, false, true),
-            b if b == (SAFETY_V2_FLAG_BIT | SAFETY_V3_FLAG_BIT) => (true, true, false),
-            b if b == (SAFETY_V2_FLAG_BIT | SAFETY_V3_FLAG_BIT | 1) => (true, true, true),
+        let (is_v2, is_v3, is_v4, is_locked) = match raw_lock_byte {
+            0 => (false, false, false, false),
+            1 => (false, false, false, true),
+            b if b == SAFETY_V2_FLAG_BIT => (true, false, false, false),
+            b if b == (SAFETY_V2_FLAG_BIT | 1) => (true, false, false, true),
+            b if b == (SAFETY_V2_FLAG_BIT | SAFETY_V3_FLAG_BIT) => (true, true, false, false),
+            b if b == (SAFETY_V2_FLAG_BIT | SAFETY_V3_FLAG_BIT | 1) => (true, true, false, true),
+            b if b == (SAFETY_V2_FLAG_BIT | SAFETY_V3_FLAG_BIT | SAFETY_V4_FLAG_BIT) => {
+                (true, true, true, false)
+            }
+            b if b == (SAFETY_V2_FLAG_BIT | SAFETY_V3_FLAG_BIT | SAFETY_V4_FLAG_BIT | 1) => {
+                (true, true, true, true)
+            }
             _ => return None,
         };
         let locked_round = take_u32(bytes, &mut pos)?;
@@ -264,6 +306,28 @@ impl SealSafetyState {
                 }
             }
         }
+        let mut proposed = BTreeMap::new();
+        if is_v4 {
+            let prop_count = take_u32(bytes, &mut pos)? as usize;
+            if prop_count > MAX_SAFETY_STATE_VOTES {
+                return None;
+            }
+            for _ in 0..prop_count {
+                let round = take_u32(bytes, &mut pos)?;
+                let has_vr = take_flag(bytes, &mut pos)?;
+                let raw_vr = take_u32(bytes, &mut pos)?;
+                if !has_vr && raw_vr != 0 {
+                    return None;
+                }
+                let seal_id = Hash32::from_bytes(take_array::<32>(bytes, &mut pos)?);
+                if proposed
+                    .insert(round, (has_vr.then_some(raw_vr), seal_id))
+                    .is_some()
+                {
+                    return None;
+                }
+            }
+        }
         if pos != bytes.len() {
             return None;
         }
@@ -273,6 +337,7 @@ impl SealSafetyState {
             valid,
             signed,
             signed_metadata,
+            proposed,
         })
     }
 }

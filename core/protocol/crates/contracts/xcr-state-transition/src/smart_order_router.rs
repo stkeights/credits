@@ -46,8 +46,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use xcr_contracts::amm_pools::{
-    CANONICAL_POOL_FEE_TIERS_BPS, POOL_FEE_TIER_STANDARD_BPS, PoolCurve, mul_u128_wide,
-    pool_key_for_tier, stableswap_invariant_d, verify_pool_sig_in,
+    CANONICAL_POOL_FEE_TIERS_BPS, POOL_FEE_TIER_STANDARD_BPS, PoolCurve, U256, pool_key_for_tier,
+    stableswap_invariant_d, verify_pool_sig_in,
 };
 use xcr_contracts::smart_order_router::best_price_swap_digest;
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
@@ -69,9 +69,8 @@ struct PoolSplitLeg {
 }
 
 #[inline]
-fn wide_ge(a: (u128, u128), b: (u128, u128)) -> bool {
-    // mul_u128_wide returns (lo, hi)
-    (a.1, a.0) >= (b.1, b.0)
+fn wide_ge(a: U256, b: U256) -> bool {
+    a >= b
 }
 
 fn split_leg_tx_id(tx_id: &Hash32, leg_index: usize) -> Hash32 {
@@ -94,8 +93,8 @@ fn eval_pool_leg(
         match pool.curve {
             PoolCurve::ConstantProduct => {
                 let k_before =
-                    mul_u128_wide(pool.reserve_xcr.bits(), u128::from(pool.reserve_asset));
-                let k_after = mul_u128_wide(new_rxcr.bits(), u128::from(new_rast));
+                    U256::mul_u128(pool.reserve_xcr.bits(), u128::from(pool.reserve_asset));
+                let k_after = U256::mul_u128(new_rxcr.bits(), u128::from(new_rast));
                 wide_ge(k_after, k_before)
             }
             PoolCurve::StableSwap { amp } => {
@@ -859,4 +858,40 @@ fn quote_orderbook_sell(
         out_bits = next_out_bits;
     }
     (sold, out_bits, touched, maker_assets, maker_refunds)
+}
+
+#[cfg(test)]
+mod c19_wide_math_tests {
+    use super::*;
+
+    #[test]
+    fn wide_ge_and_deep_pool_eval_handle_products_crossing_two_to_128() {
+        // Construct deep reserves whose `reserve_xcr * reserve_asset` crosses 2^128
+        // (`hi` increments while `lo` wraps below `k_before.lo`).
+        let k_before = U256::from_hi_lo(1, u128::MAX - 5);
+        let k_after = U256::from_hi_lo(2, 10);
+        assert!(wide_ge(k_after, k_before));
+        assert!(!wide_ge(k_before, k_after));
+
+        let rxcr_bits = (1u128 << 80) + 123_456_789;
+        let rast_units = (1u64 << 52) + 987_654; // product ~ 2^132 > 2^128
+        let pool = StoredLiquidityPool {
+            asset_id: Hash32([0x44; 32]),
+            reserve_xcr: Amount::from_bits(rxcr_bits),
+            reserve_asset: rast_units,
+            total_lp_shares: 1_000_000,
+            curve: PoolCurve::ConstantProduct,
+        };
+        let dx = 1u128 << 70;
+        let (dy, updated) = eval_pool_leg(&pool, POOL_FEE_TIER_STANDARD_BPS, true, dx)
+            .expect("valid deep constant-product swap must pass U256 invariant check");
+        assert!(dy > 0);
+        let prod_before = U256::mul_u128(pool.reserve_xcr.bits(), u128::from(pool.reserve_asset));
+        let prod_after = U256::mul_u128(
+            updated.reserve_xcr.bits(),
+            u128::from(updated.reserve_asset),
+        );
+        assert!(prod_before.hi > 0, "test must exercise > 2^128 product");
+        assert!(prod_after >= prod_before);
+    }
 }

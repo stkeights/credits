@@ -252,33 +252,57 @@ fn unselected_ancestor_closure(
 /// `<= MAX_SEAL_SHARES_WIRE_BYTES`, `CONS-01`), pulling in any unselected ancestor authors of a
 /// candidate author before inserting it and skipping any candidate whose unselected ancestor
 /// closure exceeds remaining seal capacity so descendants never cascade-orphan high-weight work.
+///
+/// Callers holding verified receipt-bundle credits should prefer
+/// [`select_seal_shares_with_verified_relays`] so `EdgeRelay` slots rank strictly by verified
+/// receipt-bundle proof status and verified credit (`[C-07]`).
 pub fn select_seal_shares(
     dag: &EpochShareDag,
     share_meta: &BTreeMap<Address, (PublicKey, PublicKey)>,
 ) -> SealShares {
+    select_seal_shares_with_verified_relays(dag, share_meta, &BTreeMap::new())
+}
+
+/// Like [`select_seal_shares`], ranking `EdgeRelay` shares strictly by verified receipt-bundle
+/// proof status and verified credit (`verified_relay_credits`) — NEVER untrusted self-reported
+/// `relayed_packets` (`[C-07]`).
+pub fn select_seal_shares_with_verified_relays(
+    dag: &EpochShareDag,
+    share_meta: &BTreeMap<Address, (PublicKey, PublicKey)>,
+    verified_relay_credits: &BTreeMap<Address, u32>,
+) -> SealShares {
     let all = shares_with_parents_present(dag_shares(dag, share_meta));
     let per_author = author_shares(&all, |author| dag.worker_weight(author));
-    select_seal_shares_from_parts(all, &per_author)
+    select_seal_shares_from_parts_with_verified_relays(all, &per_author, verified_relay_credits)
 }
 
 pub(crate) fn select_seal_shares_from_parts(
     all: SealShares,
     per_author: &BTreeMap<Address, AuthorShares>,
 ) -> SealShares {
+    select_seal_shares_from_parts_with_verified_relays(all, per_author, &BTreeMap::new())
+}
+
+pub(crate) fn select_seal_shares_from_parts_with_verified_relays(
+    all: SealShares,
+    per_author: &BTreeMap<Address, AuthorShares>,
+    verified_relay_credits: &BTreeMap<Address, u32>,
+) -> SealShares {
     if per_author.is_empty() {
         return Vec::new();
     }
     let parent_authors = build_parent_authors(&all);
 
-    // Partition authors by work class (`[E-01]`):
+    // Partition authors by work class (`[E-01]`, `[C-07]`):
     // - `cpu_authors`: carry at least one `WorkProof::CpuVm` share (strictly protected first,
     //   >= 70% reserved; can NEVER be displaced by `RecursiveZkState`-only authors).
     // - `zk_only_authors`: carry `WorkProof::RecursiveZkState` without any `CpuVm` share
     //   (strictly capped at `<= MAX_ZK_SEAL_SHARES` / `<= MAX_ZK_SEAL_BYTES` = `<= 30%`).
-    // - `relay_authors`: carry `WorkProof::EdgeRelay` shares (dedicated ~15% quota).
+    // - `relay_authors`: carry `WorkProof::EdgeRelay` shares (dedicated ~15% quota, tracked with
+    //   PoW-auth status rather than untrusted raw `relayed_packets`).
     let mut cpu_authors: BTreeSet<Address> = BTreeSet::new();
     let mut zk_share_stats: BTreeMap<Address, (usize, usize)> = BTreeMap::new();
-    let mut relay_authors: BTreeMap<Address, u32> = BTreeMap::new();
+    let mut relay_authors: BTreeMap<Address, bool> = BTreeMap::new();
     for entry in &all {
         let sh = &entry.0;
         match sh.work {
@@ -291,13 +315,10 @@ pub(crate) fn select_seal_shares_from_parts(
                 st.1 =
                     st.1.saturating_add(seal_shares_wire_bytes(core::slice::from_ref(entry)));
             }
-            WorkProof::EdgeRelay {
-                relayed_packets, ..
-            } => {
-                let rec = relay_authors.entry(sh.author).or_insert(0);
-                if relayed_packets > *rec {
-                    *rec = relayed_packets;
-                }
+            WorkProof::EdgeRelay { .. } => {
+                let has_pow_auth = sh.vrf_anchor != [0u8; 32];
+                let entry_flag = relay_authors.entry(sh.author).or_insert(false);
+                *entry_flag |= has_pow_auth;
             }
             WorkProof::EarnOnlyCpu { .. } => {}
         }
@@ -379,18 +400,34 @@ pub(crate) fn select_seal_shares_from_parts(
         }
     }
 
-    // Pass 2: dedicated ~15% EdgeRelay quota, ranked by `(relayed_packets DESC, weight DESC, addr ASC)`.
+    // Pass 2 (`[C-07]`): dedicated ~15% EdgeRelay quota, ranked strictly by verified
+    // receipt-bundle proof status & verified credit, then PoW authentication & verified PoNC
+    // author weight, then deterministic `addr ASC` — NEVER untrusted raw `relayed_packets`!
     if !relay_authors.is_empty() {
-        let mut relay_order: Vec<(Address, u32, u64)> = relay_authors
+        let mut relay_order: Vec<(Address, bool, u32, bool, u64)> = relay_authors
             .iter()
-            .filter_map(|(&addr, &pkts)| {
+            .filter_map(|(&addr, &has_pow_auth)| {
                 let per = per_author.get(&addr)?;
-                Some((addr, pkts, per.weight))
+                let verified_credit = verified_relay_credits.get(&addr).copied().unwrap_or(0);
+                let has_verified_bundle = verified_credit > 0;
+                Some((
+                    addr,
+                    has_verified_bundle,
+                    verified_credit,
+                    has_pow_auth,
+                    per.weight,
+                ))
             })
             .collect();
-        relay_order.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)).then(a.0.cmp(&b.0)));
+        relay_order.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then(b.2.cmp(&a.2))
+                .then(b.3.cmp(&a.3))
+                .then(b.4.cmp(&a.4))
+                .then(a.0.cmp(&b.0))
+        });
         let (mut relay_used_shares, mut relay_used_bytes) = (0usize, 0usize);
-        for (author, _, _) in relay_order {
+        for (author, _, _, _, _) in relay_order {
             if chosen.contains(&author) {
                 continue;
             }
@@ -834,14 +871,18 @@ mod tests {
             );
         }
 
-        // 100 weight-0 EdgeRelay-only authors with relayed_packets = 1..=100.
+        // 100 weight-0 EdgeRelay-only authors: authors 0..100 carry verified receipt credits
+        // 1..=100, while an adversarial unverified spammer claims `relayed_packets = u32::MAX`
+        // with 0 verified credit (`[C-07]`).
         let mut relay_addrs = Vec::new();
+        let mut verified_credits: BTreeMap<Address, u32> = BTreeMap::new();
         for i in 0u16..100 {
             let mut b = [0u8; 32];
             b[0] = 0x80;
             b[1..3].copy_from_slice(&i.to_le_bytes());
             let addr = Address::from_bytes(b);
             relay_addrs.push(addr);
+            verified_credits.insert(addr, u32::from(i) + 1);
             let mut id = [0u8; 32];
             id[0] = 0x80;
             id[1..3].copy_from_slice(&i.to_le_bytes());
@@ -851,13 +892,13 @@ mod tests {
                 author: addr,
                 parents: vec![],
                 work: WorkProof::EdgeRelay {
-                    relayed_packets: u32::from(i) + 1,
+                    relayed_packets: 1, // deliberately minimal raw claim
                     receipt_root: Hash32([0xab; 32]),
                 },
                 verified_weight: 0,
                 signal_bits: 0,
                 reward: None,
-                vrf_anchor: [0u8; 32],
+                vrf_anchor: [0x11; 32],
                 shard_id: 0,
             };
             all.push((sh, pk(2), pk(2)));
@@ -870,29 +911,73 @@ mod tests {
                 },
             );
         }
+        // Unverified spammer claiming `relayed_packets = u32::MAX` with 0 verified credit.
+        let spammer_addr = Address::from_bytes([0xee; 32]);
+        all.push((
+            ComputeShare {
+                id: Hash32([0xee; 32]),
+                epoch: EpochId(1),
+                author: spammer_addr,
+                parents: vec![],
+                work: WorkProof::EdgeRelay {
+                    relayed_packets: u32::MAX,
+                    receipt_root: Hash32([0xcd; 32]),
+                },
+                verified_weight: 0,
+                signal_bits: 0,
+                reward: None,
+                vrf_anchor: [0u8; 32],
+                shard_id: 0,
+            },
+            pk(2),
+            pk(2),
+        ));
+        per_author.insert(
+            spammer_addr,
+            AuthorShares {
+                weight: 0,
+                count: 1,
+                bytes: 120,
+            },
+        );
 
-        let selected = select_seal_shares_from_parts(all.clone(), &per_author);
+        let selected = select_seal_shares_from_parts_with_verified_relays(
+            all.clone(),
+            &per_author,
+            &verified_credits,
+        );
         assert_eq!(selected.len(), MAX_EPOCH_SEAL_SHARES);
 
-        let selected_relays: Vec<u32> = selected
+        let selected_relay_addrs: Vec<Address> = selected
             .iter()
             .filter_map(|(sh, _, _)| match sh.work {
-                WorkProof::EdgeRelay {
-                    relayed_packets, ..
-                } => Some(relayed_packets),
+                WorkProof::EdgeRelay { .. } => Some(sh.author),
                 _ => None,
             })
             .collect();
-        let selected_cpus = selected.len() - selected_relays.len();
-        assert_eq!(selected_relays.len(), MAX_RESERVED_EDGE_RELAY_SEAL_SHARES);
+        let selected_cpus = selected.len() - selected_relay_addrs.len();
+        assert_eq!(
+            selected_relay_addrs.len(),
+            MAX_RESERVED_EDGE_RELAY_SEAL_SHARES
+        );
         assert_eq!(
             selected_cpus,
             MAX_EPOCH_SEAL_SHARES - MAX_RESERVED_EDGE_RELAY_SEAL_SHARES
         );
-        // Top-packet relays (25..=100 for 76 slots) are preserved!
-        let min_kept_pkts = *selected_relays.iter().min().unwrap();
+        // [C-07]: Unverified spammer claiming `relayed_packets = u32::MAX` MUST NOT be admitted
+        // ahead of honest relays with verified receipt bundles!
+        assert!(
+            !selected_relay_addrs.contains(&spammer_addr),
+            "unverified EdgeRelay spammer claiming u32::MAX packets must not evict verified relays"
+        );
+        // Top verified-credit relays (25..=100 for 76 slots) are preserved!
+        let min_kept_credit = selected_relay_addrs
+            .iter()
+            .map(|a| verified_credits[a])
+            .min()
+            .unwrap();
         assert_eq!(
-            min_kept_pkts,
+            min_kept_credit,
             100 - MAX_RESERVED_EDGE_RELAY_SEAL_SHARES as u32 + 1
         );
 
@@ -904,8 +989,8 @@ mod tests {
         }
         let omitted_cpu = cpu_addrs[0]; // lightest CPU author, excluded
         assert!(!included.contains_key(&omitted_cpu));
-        assert!(included.contains_key(&relay_addrs[99])); // highest-packet relay included
-        assert!(!included.contains_key(&relay_addrs[0])); // lowest-packet relay excluded
+        assert!(included.contains_key(&relay_addrs[99])); // highest verified-credit relay included
+        assert!(!included.contains_key(&relay_addrs[0])); // lowest verified-credit relay excluded
         assert!(omission_is_justified_with_closure(
             &included,
             &all,

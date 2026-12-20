@@ -89,9 +89,10 @@ pub const GENESIS_CROSSING_CONFIRMATIONS: usize = 6;
 /// Fewest headers a proof can hold: the crossing block and its confirmations.
 pub const MIN_GENESIS_CHAIN_HEADERS: usize = 1 + GENESIS_CROSSING_CONFIRMATIONS;
 
-/// Most headers a proof may hold (`46,080` bytes): about four days of Bitcoin blocks, twice the
-/// distance from a checkpoint pinned 48 hours before genesis to the buried crossing block.
-pub const MAX_GENESIS_CHAIN_HEADERS: usize = 576;
+/// Most headers a proof may hold (`81,920` bytes): `1,024` Bitcoin headers (~7.1 days at 10
+/// min/block), giving >2x headroom over a 72-hour checkpoint lead even under a +100% Bitcoin
+/// hashrate surge (`C-31`, `MED-01`).
+pub const MAX_GENESIS_CHAIN_HEADERS: usize = 1_024;
 
 /// The pinned checkpoint must be dated at least this long before the genesis time. A Bitcoin
 /// block cannot be dated more than two hours ahead of real time, so no block below such a
@@ -139,14 +140,9 @@ pub const BITCOIN_MAINNET_HEADER_RULES: BitcoinHeaderRules = BitcoinHeaderRules 
 /// ```
 pub const MAINNET_BTC_GENESIS_CHECKPOINT: Option<BitcoinCheckpoint> = None;
 
-/// The Bitcoin block Mainnet's `Epoch 0` was seeded from, for releases cut **after** launch.
-///
-/// `None` until then, and nothing before launch depends on it. Once the network has started,
-/// the first later release should set this to the crossing block every node logged
-/// (`[GENESIS] Mainnet Epoch 0 unlocked: ... BTC <hash> ...`), as
-/// `Some(bitcoin_block_hash_from_hex("<64 hex chars>"))`. From that release on a proof is
-/// accepted only if it selects exactly this block, so a node joining years later cannot be
-/// handed a branch that someone mined privately after the fact.
+/// Optional compiled-in crossing block pin for legacy callers. Post-launch nodes MUST NOT mutate
+/// read-only `xcr-protocol`; instead pass the observed crossing hash via
+/// [`verify_mainnet_genesis_chain_with_crossing`] (`C-31`, `MED-01`).
 pub const MAINNET_BTC_GENESIS_CROSSING: Option<Hash32> = None;
 
 /// The pinned checkpoint may not be older than this before genesis, so the proof up to the
@@ -157,13 +153,14 @@ pub const MAINNET_CHECKPOINT_MAX_LEAD_SECS: u64 = 72 * 3_600;
 /// two hours [`GENESIS_CHECKPOINT_MIN_LEAD_SECS`] strictly needs.
 pub const MAINNET_CHECKPOINT_MIN_LEAD_SECS: u64 = 12 * 3_600;
 
-/// The one way Mainnet accepts a genesis proof: against the compiled-in
-/// [`MAINNET_BTC_GENESIS_CHECKPOINT`], Bitcoin Mainnet's difficulty rules and
-/// [`MAINNET_GENESIS_UNIX`](crate::MAINNET_GENESIS_UNIX). Fails closed while the checkpoint is
-/// not pinned or the genesis time has not come.
-pub fn verify_mainnet_genesis_chain(
+/// Verifies a Mainnet Bitcoin genesis header chain against [`MAINNET_BTC_GENESIS_CHECKPOINT`],
+/// Bitcoin Mainnet difficulty rules, [`MAINNET_GENESIS_UNIX`](crate::MAINNET_GENESIS_UNIX), and
+/// an optional externally persisted `expected_crossing` hash (eliminating any need to mutate
+/// read-only `xcr-protocol` post-launch, `C-31` / `MED-01`).
+pub fn verify_mainnet_genesis_chain_with_crossing(
     proof: &BitcoinGenesisChainProof,
     now_unix: u64,
+    expected_crossing: Option<&Hash32>,
 ) -> Result<GenesisCrossing, &'static str> {
     let Some(checkpoint) = MAINNET_BTC_GENESIS_CHECKPOINT else {
         return Err(
@@ -179,8 +176,20 @@ pub fn verify_mainnet_genesis_chain(
         crate::MAINNET_GENESIS_UNIX,
         now_unix,
     )?;
-    check_recorded_crossing(&crossing, MAINNET_BTC_GENESIS_CROSSING.as_ref())?;
+    let pin = expected_crossing.or(MAINNET_BTC_GENESIS_CROSSING.as_ref());
+    check_recorded_crossing(&crossing, pin)?;
     Ok(crossing)
+}
+
+/// The one way Mainnet accepts a genesis proof: against the compiled-in
+/// [`MAINNET_BTC_GENESIS_CHECKPOINT`], Bitcoin Mainnet's difficulty rules and
+/// [`MAINNET_GENESIS_UNIX`](crate::MAINNET_GENESIS_UNIX). Fails closed while the checkpoint is
+/// not pinned or the genesis time has not come.
+pub fn verify_mainnet_genesis_chain(
+    proof: &BitcoinGenesisChainProof,
+    now_unix: u64,
+) -> Result<GenesisCrossing, &'static str> {
+    verify_mainnet_genesis_chain_with_crossing(proof, now_unix, None)
 }
 
 /// Refuses a verified crossing block that is not the one a post-launch release recorded
@@ -699,6 +708,9 @@ pub fn verify_btc_tx_inclusion(
     if headers.is_empty() {
         return Err("Bitcoin SPV proof requires at least one header");
     }
+    if headers.len() > MAX_GENESIS_CHAIN_HEADERS {
+        return Err("Bitcoin SPV proof exceeds MAX_GENESIS_CHAIN_HEADERS");
+    }
     if target_header_idx >= headers.len() {
         return Err("target header index is out of range for the supplied Bitcoin headers");
     }
@@ -958,7 +970,7 @@ fn check_header_count(count: usize) -> Result<(), &'static str> {
         );
     }
     if count > MAX_GENESIS_CHAIN_HEADERS {
-        return Err("Bitcoin genesis proof exceeds the maximum of 576 headers");
+        return Err("Bitcoin genesis proof exceeds the maximum of 1,024 headers");
     }
     Ok(())
 }
@@ -1039,7 +1051,7 @@ mod tests {
             panic!(
                 "MAINNET_BTC_GENESIS_CHECKPOINT is not pinned: this build can never unlock Mainnet \
                  Epoch 0. Pin a Bitcoin block 24 to 48 hours older than {} in \
-                 crates/xcr-consensus/src/btc_genesis.rs before the final readiness release \
+                 crates/consensus/xcr-consensus/src/btc_genesis.rs before the final readiness release \
                  (docs/RELEASE_AND_OPERATIONS.md, \"Pinning the Bitcoin genesis checkpoint\").",
                 crate::MAINNET_GENESIS_ISO8601
             );
@@ -1759,7 +1771,7 @@ mod tests {
     #[test]
     fn proof_size_is_bounded() {
         assert_eq!(MIN_GENESIS_CHAIN_HEADERS, 7);
-        assert_eq!(MAX_GENESIS_CHAIN_HEADERS * BITCOIN_HEADER_BYTES, 46_080);
+        assert_eq!(MAX_GENESIS_CHAIN_HEADERS * BITCOIN_HEADER_BYTES, 81_920);
         let cp = test_checkpoint(1);
 
         // Parsing: whole headers only, between the minimum and the maximum.
@@ -1789,7 +1801,7 @@ mod tests {
         };
         assert_eq!(
             verify(&too_long, &cp),
-            Err("Bitcoin genesis proof exceeds the maximum of 576 headers")
+            Err("Bitcoin genesis proof exceeds the maximum of 1,024 headers")
         );
         let too_short = BitcoinGenesisChainProof {
             headers: vec![[0u8; 80]; 2],
@@ -2097,6 +2109,38 @@ mod tests {
         assert_eq!(
             min_genesis_seal_time_unix(NetworkProfile::LocalDevnet, t6),
             t6
+        );
+    }
+
+    #[test]
+    fn c31_med01_low01_header_cap_is_1024_and_spv_bounds_headers() {
+        assert_eq!(MAX_GENESIS_CHAIN_HEADERS, 1_024);
+        // 72h checkpoint lead under +100% Bitcoin hashrate surge (~870 headers) fits in 1,024!
+        assert!(BitcoinGenesisChainProof::new(vec![[0u8; 80]; 900]).is_ok());
+        assert!(BitcoinGenesisChainProof::new(vec![[0u8; 80]; 1_024]).is_ok());
+        assert!(BitcoinGenesisChainProof::new(vec![[0u8; 80]; 1_025]).is_err());
+
+        // `verify_btc_tx_inclusion` refuses > MAX_GENESIS_CHAIN_HEADERS before hashing (`LOW-01`).
+        let cp =
+            BitcoinCheckpoint::mine_for_test(100, 1_798_750_000, 1_798_700_000, TEST_BITS, 0, 7);
+        let dummy_proof = BtcMerkleProof {
+            txid_le: [0u8; 32],
+            merkle_branch: Vec::new(),
+            tx_index: 0,
+        };
+        let oversized = vec![[0u8; 80]; MAX_GENESIS_CHAIN_HEADERS + 1];
+        assert_eq!(
+            verify_btc_tx_inclusion(&cp, &oversized, 0, &dummy_proof, 0, &TEST_RULES),
+            Err("Bitcoin SPV proof exceeds MAX_GENESIS_CHAIN_HEADERS")
+        );
+
+        // `verify_mainnet_genesis_chain_with_crossing` delegates cleanly without requiring
+        // post-launch mutation of read-only `xcr-protocol`.
+        let p = BitcoinGenesisChainProof::new(vec![[0u8; 80]; MIN_GENESIS_CHAIN_HEADERS]).unwrap();
+        let pin = Hash32([0xab; 32]);
+        assert!(
+            verify_mainnet_genesis_chain_with_crossing(&p, crate::MAINNET_GENESIS_UNIX, Some(&pin))
+                .is_err()
         );
     }
 }

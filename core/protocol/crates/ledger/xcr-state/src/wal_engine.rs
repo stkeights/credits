@@ -56,16 +56,19 @@ use core::ops::Deref;
 use xcr_primitives::Address;
 
 use crate::disk_formats::{
-    DiskFormatError, WAL_FRAME_HEADER_LEN, WAL_FRAME_OVERHEAD, decode_raw_wal_frame,
-    encode_wal_record_frame_into, verify_and_heal_wal_bytes,
+    DiskFormatError, WAL_FRAME_HEADER_LEN, WAL_FRAME_OVERHEAD, WalFrameError, decode_raw_wal_frame,
+    decode_wal_record_frame, encode_wal_record_frame_into, verify_and_heal_wal_bytes,
 };
 use crate::ledger_state::LedgerState;
 use crate::snapshot::debited_accounts_of_record;
 use crate::undo::LedgerUndoLog;
 use crate::wal_header::{
-    MAX_WAL_PAYLOAD_LEN, is_known_wal_tag, is_retired_wal_tag, record_checksum_16,
+    MAX_WAL_PAYLOAD_LEN, decode_var_count, is_known_wal_tag, is_retired_wal_tag, record_checksum_16,
 };
-use crate::wal_record::{WAL_MAGIC, WalRecord};
+use crate::wal_record::{
+    MAX_PQ_NOTE_BYTES, TAG_SNAPSHOT_PQ_POOL, TAG_UPSERT_PQ_POOL, TAG_UPSERT_SWAP_OFFER, WAL_MAGIC,
+    WalRecord,
+};
 
 /// Maximum corrupted byte span scanned forward looking for an intact `XCRWAL02` frame (`64 MiB`).
 /// If more unverified bytes remain past this horizon without locating an intact frame, recovery
@@ -320,6 +323,328 @@ pub struct WalReplayReport {
     pub parity_sidecar_stale_or_corrupt: bool,
 }
 
+/// Summary returned after streaming verification of an `XCRWAL02` byte stream completes cleanly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WalStreamSummary {
+    /// Total number of `XCRWAL02` frames verified and decoded in sequence order.
+    pub verified_records: u64,
+    /// Exact byte offset of the end of the last verified frame (`>= WAL_MAGIC.len()`).
+    pub valid_end_offset: u64,
+    /// Next expected monotonic sequence number (`verified_records + 1` from byte 0).
+    pub next_seq: u64,
+}
+
+/// Deterministic error returned by [`WalFrameStreamVerifier`] and [`WalEngine::verify_frame_stream`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WalStreamError<E = Infallible> {
+    /// Missing or invalid 8-byte `XCRWAL02` header magic (or fewer than 8 total bytes).
+    InvalidMagic,
+    /// Trailing partial/torn frame bytes remained at EOF past `offset`.
+    TornTrailingFrame {
+        offset: u64,
+        expected_seq: u64,
+        remaining_bytes: usize,
+        verified_records: u64,
+    },
+    /// Frame declared `payload_len > MAX_WAL_PAYLOAD_LEN` (rejected before buffering payload).
+    PayloadTooLarge {
+        offset: u64,
+        seq: u64,
+        payload_len: usize,
+    },
+    /// Frame 16-byte MAC failed verification.
+    ChecksumMismatch { offset: u64, seq: u64, tag: u8 },
+    /// Frame sequence number broke monotonic `1, 2, ...` progression.
+    SequenceMismatch {
+        offset: u64,
+        expected: u64,
+        got: u64,
+    },
+    /// Frame carried a retired pre-genesis record tag.
+    RetiredTag { offset: u64, seq: u64, tag: u8 },
+    /// Frame carried an unknown record tag.
+    UnknownTag { offset: u64, seq: u64, tag: u8 },
+    /// Frame MAC verified, but its payload failed [`WalRecord::decode`].
+    UndecodablePayload { offset: u64, seq: u64, tag: u8 },
+    /// Caller callback returned an error while processing a verified record.
+    Callback(E),
+}
+
+impl<E: fmt::Display> fmt::Display for WalStreamError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidMagic => f.write_str("invalid or truncated XCRWAL02 header magic"),
+            Self::TornTrailingFrame {
+                offset,
+                expected_seq,
+                remaining_bytes,
+                verified_records,
+            } => write!(
+                f,
+                "torn trailing XCRWAL02 frame at byte offset {offset} (expected seq {expected_seq}, {remaining_bytes} unverified bytes after {verified_records} intact records)"
+            ),
+            Self::PayloadTooLarge {
+                offset,
+                seq,
+                payload_len,
+            } => write!(
+                f,
+                "XCRWAL02 frame seq {seq} at byte offset {offset} exceeds MAX_WAL_PAYLOAD_LEN ({payload_len} bytes)"
+            ),
+            Self::ChecksumMismatch { offset, seq, tag } => write!(
+                f,
+                "XCRWAL02 frame checksum mismatch at byte offset {offset} (seq {seq}, tag {tag})"
+            ),
+            Self::SequenceMismatch {
+                offset,
+                expected,
+                got,
+            } => write!(
+                f,
+                "XCRWAL02 sequence mismatch at byte offset {offset}: expected {expected}, got {got}"
+            ),
+            Self::RetiredTag { offset, seq, tag } => write!(
+                f,
+                "XCRWAL02 frame seq {seq} at byte offset {offset} carries retired tag {tag}"
+            ),
+            Self::UnknownTag { offset, seq, tag } => write!(
+                f,
+                "XCRWAL02 frame seq {seq} at byte offset {offset} carries unknown tag {tag}"
+            ),
+            Self::UndecodablePayload { offset, seq, tag } => write!(
+                f,
+                "XCRWAL02 frame seq {seq} (tag {tag}) at byte offset {offset} failed payload decode"
+            ),
+            Self::Callback(e) => write!(f, "WAL stream callback error: {e}"),
+        }
+    }
+}
+
+impl<E: fmt::Debug + fmt::Display> core::error::Error for WalStreamError<E> {}
+
+/// Pure `#![no_std]` stateful streaming verifier for `XCRWAL02` byte streams.
+///
+/// Accepts arbitrary chunk sizes (from 1 byte to multi-MiB reads), buffers at most a single
+/// in-flight frame across chunk boundaries, verifies the 8-byte `XCRWAL02` magic, monotonic
+/// sequence numbers, 16-byte frame MACs, known non-retired tags, and full [`WalRecord::decode`],
+/// letting `xcr-wal-store` and `xcr-console-node` eliminate manual `XCRWAL02` parsing loops.
+pub struct WalFrameStreamVerifier {
+    magic_verified: bool,
+    offset: u64,
+    next_seq: u64,
+    verified_records: u64,
+    buf: Vec<u8>,
+    consumed: usize,
+}
+
+impl Default for WalFrameStreamVerifier {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WalFrameStreamVerifier {
+    /// Creates a fresh verifier starting at byte offset `0` (expecting `WAL_MAGIC` and `seq = 1`).
+    pub fn new() -> Self {
+        Self {
+            magic_verified: false,
+            offset: 0,
+            next_seq: 1,
+            verified_records: 0,
+            buf: Vec::new(),
+            consumed: 0,
+        }
+    }
+
+    /// Creates a verifier positioned after an already-verified prefix (`offset >= WAL_MAGIC.len()`,
+    /// `next_seq >= 1`) for incremental tail-following (`wal_follow`).
+    pub fn from_verified_offset(offset: u64, next_seq: u64) -> Self {
+        Self {
+            magic_verified: true,
+            offset,
+            next_seq,
+            verified_records: 0,
+            buf: Vec::new(),
+            consumed: 0,
+        }
+    }
+
+    /// Total frames verified by this instance so far.
+    #[inline]
+    pub const fn verified_records(&self) -> u64 {
+        self.verified_records
+    }
+
+    /// Byte offset of the end of the last verified frame (or `WAL_MAGIC.len()` after header).
+    #[inline]
+    pub const fn valid_end_offset(&self) -> u64 {
+        self.offset
+    }
+
+    /// Next expected monotonic frame sequence number.
+    #[inline]
+    pub const fn next_seq(&self) -> u64 {
+        self.next_seq
+    }
+
+    /// Number of unparsed partial bytes currently buffered awaiting more chunks.
+    #[inline]
+    pub fn buffered_bytes(&self) -> usize {
+        self.buf.len().saturating_sub(self.consumed)
+    }
+
+    fn compact_buf(&mut self) {
+        if self.consumed == 0 {
+            return;
+        }
+        if self.consumed >= self.buf.len() {
+            self.buf.clear();
+            self.consumed = 0;
+        } else if self.consumed >= 4_096 {
+            self.buf.drain(..self.consumed);
+            self.consumed = 0;
+        }
+    }
+
+    /// Feeds the next chunk of raw `XCRWAL02` bytes, invoking `on_record(offset, seq, tag, rec)`
+    /// for every complete verified frame in order, and returns the count of frames verified from
+    /// this chunk.
+    pub fn feed<E>(
+        &mut self,
+        chunk: &[u8],
+        mut on_record: impl FnMut(u64, u64, u8, WalRecord) -> Result<(), E>,
+    ) -> Result<usize, WalStreamError<E>> {
+        if chunk.is_empty() {
+            return Ok(0);
+        }
+        self.buf.extend_from_slice(chunk);
+        let mut chunk_frames = 0usize;
+
+        if !self.magic_verified {
+            let avail = self.buf.len() - self.consumed;
+            if avail < WAL_MAGIC.len() {
+                return Ok(0);
+            }
+            if self.buf[self.consumed..self.consumed + WAL_MAGIC.len()] != WAL_MAGIC {
+                return Err(WalStreamError::InvalidMagic);
+            }
+            self.consumed += WAL_MAGIC.len();
+            self.offset = WAL_MAGIC.len() as u64;
+            self.magic_verified = true;
+        }
+
+        loop {
+            let slice = &self.buf[self.consumed..];
+            if slice.len() < WAL_FRAME_HEADER_LEN {
+                break;
+            }
+            let seq_hdr = u64::from_le_bytes(slice[0..8].try_into().expect("8 bytes"));
+            let payload_len =
+                u32::from_le_bytes(slice[8..12].try_into().expect("4 bytes")) as usize;
+            let tag_hdr = slice[12];
+            if payload_len > MAX_WAL_PAYLOAD_LEN {
+                return Err(WalStreamError::PayloadTooLarge {
+                    offset: self.offset,
+                    seq: seq_hdr,
+                    payload_len,
+                });
+            }
+            let frame_len = WAL_FRAME_OVERHEAD + payload_len;
+            if slice.len() < frame_len {
+                break;
+            }
+            let mut rel_pos = 0usize;
+            let (seq, record) = match decode_wal_record_frame(&slice[..frame_len], &mut rel_pos) {
+                Ok(v) => v,
+                Err(WalFrameError::ChecksumMismatch { seq, tag }) => {
+                    return Err(WalStreamError::ChecksumMismatch {
+                        offset: self.offset,
+                        seq,
+                        tag,
+                    });
+                }
+                Err(WalFrameError::RetiredTag { seq, tag }) => {
+                    return Err(WalStreamError::RetiredTag {
+                        offset: self.offset,
+                        seq,
+                        tag,
+                    });
+                }
+                Err(WalFrameError::UnknownTag { seq, tag }) => {
+                    return Err(WalStreamError::UnknownTag {
+                        offset: self.offset,
+                        seq,
+                        tag,
+                    });
+                }
+                Err(WalFrameError::UndecodablePayload { seq, tag }) => {
+                    return Err(WalStreamError::UndecodablePayload {
+                        offset: self.offset,
+                        seq,
+                        tag,
+                    });
+                }
+                Err(WalFrameError::PayloadTooLarge {
+                    seq, payload_len, ..
+                }) => {
+                    return Err(WalStreamError::PayloadTooLarge {
+                        offset: self.offset,
+                        seq,
+                        payload_len,
+                    });
+                }
+                Err(WalFrameError::Truncated) => {
+                    return Err(WalStreamError::TornTrailingFrame {
+                        offset: self.offset,
+                        expected_seq: self.next_seq,
+                        remaining_bytes: slice.len(),
+                        verified_records: self.verified_records,
+                    });
+                }
+            };
+            if seq != self.next_seq {
+                return Err(WalStreamError::SequenceMismatch {
+                    offset: self.offset,
+                    expected: self.next_seq,
+                    got: seq,
+                });
+            }
+            let frame_offset = self.offset;
+            on_record(frame_offset, seq, tag_hdr, record).map_err(WalStreamError::Callback)?;
+            self.consumed += frame_len;
+            self.offset = self.offset.saturating_add(frame_len as u64);
+            self.next_seq = seq.saturating_add(1);
+            self.verified_records = self.verified_records.saturating_add(1);
+            chunk_frames += 1;
+        }
+
+        self.compact_buf();
+        Ok(chunk_frames)
+    }
+
+    /// Finalizes verification at EOF, failing closed if the header was incomplete or any torn
+    /// trailing bytes remain past the last verified frame.
+    pub fn finish<E>(self) -> Result<WalStreamSummary, WalStreamError<E>> {
+        if !self.magic_verified {
+            return Err(WalStreamError::InvalidMagic);
+        }
+        let remaining = self.buf.len().saturating_sub(self.consumed);
+        if remaining > 0 {
+            return Err(WalStreamError::TornTrailingFrame {
+                offset: self.offset,
+                expected_seq: self.next_seq,
+                remaining_bytes: remaining,
+                verified_records: self.verified_records,
+            });
+        }
+        Ok(WalStreamSummary {
+            verified_records: self.verified_records,
+            valid_end_offset: self.offset,
+            next_seq: self.next_seq,
+        })
+    }
+}
+
 // ============================================================================================== //
 // Spend guard & internal stage/group state
 // ============================================================================================== //
@@ -499,6 +824,35 @@ impl WalEngine {
         }
     }
 
+    /// Pure `#![no_std]` streaming verifier for an `XCRWAL02` byte stream supplied as an iterator
+    /// of arbitrary byte chunks (`WalFrameStreamVerifier`), verifying header magic, monotonic
+    /// frame sequences (`1, 2, ...`), 16-byte record MACs, known non-retired tags, and full
+    /// [`WalRecord::decode`] validity in bounded RAM without loading the entire WAL at once.
+    pub fn verify_frame_stream<'a, I, E>(
+        chunks: I,
+        mut on_record: impl FnMut(u64, u64, u8, WalRecord) -> Result<(), E>,
+    ) -> Result<WalStreamSummary, WalStreamError<E>>
+    where
+        I: IntoIterator<Item = &'a [u8]>,
+    {
+        let mut verifier = WalFrameStreamVerifier::new();
+        for chunk in chunks {
+            let _ = verifier.feed(chunk, &mut on_record)?;
+        }
+        verifier.finish()
+    }
+
+    /// Convenience wrapper over [`Self::verify_frame_stream`] when callers only need structural
+    /// and cryptographic stream verification without consuming decoded records.
+    pub fn verify_frame_stream_all<'a, I>(
+        chunks: I,
+    ) -> Result<WalStreamSummary, WalStreamError<Infallible>>
+    where
+        I: IntoIterator<Item = &'a [u8]>,
+    {
+        Self::verify_frame_stream(chunks, |_, _, _, _| Ok(()))
+    }
+
     /// Replays a complete `XCRWAL02` byte image (optionally healing up to 2 corrupted 4 KiB
     /// sectors per 64 KiB stripe via `parity_bytes`), strictly validating `WAL_MAGIC`, frame MACs,
     /// monotonic sequence numbers (`1, 2, ...`), shielded-pool conservation, and epoch-settlement
@@ -611,7 +965,10 @@ impl WalEngine {
                                 reason: format!("{e}"),
                             });
                         }
-                        if let Err(e) = state.refuse_epoch_settlement(&record) {
+                        if let Err(e) = state
+                            .refuse_epoch_settlement(&record)
+                            .and_then(|()| state.refuse_unburnable_record(&record))
+                        {
                             if let Some(pe) = parity_err
                                 && is_unrecoverable_parity_error(&pe)
                             {
@@ -640,7 +997,12 @@ impl WalEngine {
                             && is_known_wal_tag(hdr_tag)
                             && hdr_payload_len <= MAX_WAL_PAYLOAD_LEN
                             && offset.saturating_add(frame_bytes) > data.len();
-                        is_torn_eof_header.then_some((offset, expected_seq, hdr_tag))
+                        is_torn_eof_header.then_some((
+                            offset,
+                            expected_seq,
+                            hdr_tag,
+                            hdr_payload_len,
+                        ))
                     });
 
                     match find_intact_frame_bounded(
@@ -889,6 +1251,9 @@ impl WalEngine {
                     .map_err(|e| WalEngineError::PqPoolRefused(format!("{e}")))?;
                 self.state
                     .refuse_epoch_settlement(rec)
+                    .map_err(|e| WalEngineError::EpochSettlementRefused(format!("{e}")))?;
+                self.state
+                    .refuse_unburnable_record(rec)
                     .map_err(|e| WalEngineError::EpochSettlementRefused(format!("{e}")))?;
                 if let Some(guard) = staged_guard.as_mut()
                     && let Err(blocked) = guard.check_record(&self.state, rec)
@@ -1262,59 +1627,239 @@ fn parse_frame_header(hdr: &[u8]) -> Option<(u64, usize, u8)> {
     Some((seq, payload_len, hdr[12]))
 }
 
-/// Verifies that a candidate intact frame ending at `first_end` (`first_seq`) chains cleanly
-/// through the remainder of `bytes` (allowing only a genuine torn tail at EOF), rejecting isolated
-/// smuggled frames embedded inside user-controlled note or memo payloads.
-fn candidate_chains_to_eof(bytes: &[u8], first_end: usize, first_seq: u64) -> bool {
+/// Returns `true` iff `[cand_off..cand_end]` lies strictly inside a user-controlled byte blob
+/// (`notes[i]`, `frontier`, or `signature_bytes`) of a genuinely truncated outer frame at
+/// `outer_off` (`NODE-12`).
+///
+/// Non-blob records (e.g. `UpsertAccount`, `RecordFastFinality`, `RecordEpochSettlement`,
+/// `UpsertPayChan`) and candidates situated past the blob span (e.g. dual-field mid-log
+/// corruption where `hdr_payload_len` was inflated past EOF AND payload/MAC was damaged,
+/// `06 HIGH-03`) return `false` so intact subsequent frames are NEVER misclassified as a torn
+/// tail.
+fn is_inside_torn_outer_blob(
+    bytes: &[u8],
+    outer_off: usize,
+    outer_tag: u8,
+    outer_payload_len: usize,
+    cand_off: usize,
+    cand_end: usize,
+) -> bool {
+    let Some(payload_start) = outer_off.checked_add(WAL_FRAME_HEADER_LEN) else {
+        return false;
+    };
+    let Some(payload_end) = payload_start.checked_add(outer_payload_len) else {
+        return false;
+    };
+    if cand_off < payload_start || cand_end > payload_end {
+        return false;
+    }
+    match outer_tag {
+        TAG_UPSERT_PQ_POOL | TAG_SNAPSHOT_PQ_POOL => {
+            let mut pos = payload_start;
+            if outer_tag == TAG_UPSERT_PQ_POOL {
+                let Some(after_tx) = pos.checked_add(32) else {
+                    return false;
+                };
+                if after_tx > bytes.len() {
+                    return false;
+                }
+                pos = after_tx;
+            }
+            // `nullifiers: Many(Hash)`
+            let Some(nf_count) = decode_var_count(bytes, &mut pos, 32, usize::MAX) else {
+                return false;
+            };
+            let Some(after_nfs) = nf_count.checked_mul(32).and_then(|n| pos.checked_add(n)) else {
+                return false;
+            };
+            if after_nfs > bytes.len() {
+                return false;
+            }
+            pos = after_nfs;
+
+            // `notes: Counted16(ANY, Blob16(MAX_PQ_NOTE_BYTES))`
+            let Some(notes_hdr_end) = pos.checked_add(2) else {
+                return false;
+            };
+            if notes_hdr_end > bytes.len() {
+                return false;
+            }
+            let note_count = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+            pos = notes_hdr_end;
+            for _ in 0..note_count {
+                let Some(len_end) = pos.checked_add(2) else {
+                    return false;
+                };
+                if len_end > bytes.len() {
+                    return false;
+                }
+                let note_len = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+                if note_len > MAX_PQ_NOTE_BYTES {
+                    return false;
+                }
+                let blob_start = len_end;
+                let Some(blob_end) = blob_start.checked_add(note_len) else {
+                    return false;
+                };
+                if blob_end > payload_end {
+                    return false;
+                }
+                if cand_off >= blob_start && cand_end <= blob_end {
+                    return true;
+                }
+                if blob_end > bytes.len() {
+                    return false;
+                }
+                pos = blob_end;
+            }
+
+            // `roots: Counted32(ANY, Hash)`
+            let Some(roots_hdr_end) = pos.checked_add(4) else {
+                return false;
+            };
+            if roots_hdr_end > bytes.len() {
+                return false;
+            }
+            let root_count =
+                u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+                    as usize;
+            let Some(after_roots) = root_count
+                .checked_mul(32)
+                .and_then(|n| roots_hdr_end.checked_add(n))
+            else {
+                return false;
+            };
+            if after_roots > bytes.len() {
+                return false;
+            }
+            pos = after_roots;
+
+            // `frontier: Blob16(ANY)`
+            let Some(front_hdr_end) = pos.checked_add(2) else {
+                return false;
+            };
+            if front_hdr_end > bytes.len() {
+                return false;
+            }
+            let frontier_len = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+            let blob_start = front_hdr_end;
+            let Some(blob_end) = blob_start.checked_add(frontier_len) else {
+                return false;
+            };
+            blob_end <= payload_end && cand_off >= blob_start && cand_end <= blob_end
+        }
+        TAG_UPSERT_SWAP_OFFER => {
+            // `offer_id(32) + maker_address(32) + maker_pubkey(33) + xcr_amount(16) = 113`
+            let Some(mut pos) = payload_start.checked_add(113) else {
+                return false;
+            };
+            // `counter_asset: Text8(1..=24)`, `counter_amount: Text8(1..=32)`
+            for max_len in [24usize, 32usize] {
+                if pos >= bytes.len() {
+                    return false;
+                }
+                let text_len = usize::from(bytes[pos]);
+                if text_len == 0 || text_len > max_len {
+                    return false;
+                }
+                let Some(next) = pos.checked_add(1).and_then(|p| p.checked_add(text_len)) else {
+                    return false;
+                };
+                if next > bytes.len() {
+                    return false;
+                }
+                pos = next;
+            }
+            // `hashlock(32) + timelock_secs(8) + expiry_unix(8) = 48`
+            let Some(sig_hdr) = pos.checked_add(48) else {
+                return false;
+            };
+            let Some(sig_start) = sig_hdr.checked_add(2) else {
+                return false;
+            };
+            if sig_start > bytes.len() {
+                return false;
+            }
+            let sig_len = u16::from_le_bytes([bytes[sig_hdr], bytes[sig_hdr + 1]]) as usize;
+            if sig_len > xcr_crypto::HYBRID_SIGNATURE_WITH_KEY_BYTES {
+                return false;
+            }
+            let Some(sig_end) = sig_start.checked_add(sig_len) else {
+                return false;
+            };
+            sig_end <= payload_end && cand_off >= sig_start && cand_end <= sig_end
+        }
+        _ => false,
+    }
+}
+
+/// Walks consecutive MAC-verified and decodable `XCRWAL02` frames starting at `first_end`
+/// (`first_seq + 1`), returning `(chained_after, reaches_clean_eof)`.
+///
+/// `chained_after >= 1` proves at least TWO consecutive 128-bit MAC-verified frames (`seq` and
+/// `seq + 1`) follow the corruption point (`< 2^-256` false-positive probability), ensuring
+/// mid-log corruption fails closed even if a second corruption or torn EOF also occurs later
+/// (`06 HIGH-03`).
+fn inspect_frame_chain(bytes: &[u8], first_end: usize, first_seq: u64) -> (usize, bool) {
     let mut off = first_end;
     let mut expected_seq = first_seq.saturating_add(1);
     let mut chained_after = 0usize;
 
     while off < bytes.len() {
         if chained_after >= 1 && off.saturating_sub(first_end) > MAX_WAL_PAYLOAD_LEN {
-            return true;
+            return (chained_after, true);
         }
         if off.saturating_add(WAL_FRAME_OVERHEAD) > bytes.len() {
-            return true;
+            return (chained_after, true);
         }
         let Some((seq, payload_len, tag)) =
             parse_frame_header(&bytes[off..off + WAL_FRAME_HEADER_LEN])
         else {
-            return true;
+            return (chained_after, true);
         };
-        if seq != expected_seq || payload_len > MAX_WAL_PAYLOAD_LEN {
-            return chained_after >= 1 && off.saturating_add(4096) >= bytes.len();
+        if seq != expected_seq
+            || payload_len > MAX_WAL_PAYLOAD_LEN
+            || !(is_known_wal_tag(tag) || is_retired_wal_tag(tag))
+        {
+            return (
+                chained_after,
+                chained_after >= 1 && off.saturating_add(4096) >= bytes.len(),
+            );
         }
         let Some(frame_bytes) = WAL_FRAME_OVERHEAD.checked_add(payload_len) else {
-            return false;
+            return (chained_after, false);
         };
         let Some(end) = off.checked_add(frame_bytes) else {
-            return true;
+            return (chained_after, true);
         };
         if end > bytes.len() {
-            return true;
+            return (chained_after, true);
         }
         let payload_start = off + WAL_FRAME_HEADER_LEN;
         let payload_end = payload_start + payload_len;
         let payload = &bytes[payload_start..payload_end];
         let checksum = &bytes[payload_end..end];
         if checksum != record_checksum_16(seq, tag, payload) {
-            return chained_after >= 1 && end == bytes.len();
+            return (chained_after, chained_after >= 1 && end == bytes.len());
+        }
+        if !is_retired_wal_tag(tag) && WalRecord::decode(tag, payload).is_none() {
+            return (chained_after, false);
         }
         chained_after = chained_after.saturating_add(1);
         expected_seq = expected_seq.saturating_add(1);
         off = end;
     }
-    true
+    (chained_after, true)
 }
 
 /// Scans forward from `damage_offset + 1` (within bounded byte, hash, and probe budgets) to
-/// distinguish mid-log corruption (an intact chained frame follows) from a torn tail at EOF.
+/// distinguish mid-log corruption (an intact chained frame follows) from a torn tail at EOF
+/// (`06 HIGH-03` & `NODE-12`).
 fn find_intact_frame_bounded(
     bytes: &[u8],
     damage_offset: usize,
     expected_seq: u64,
-    torn_outer_hdr: Option<(usize, u64, u8)>,
+    torn_outer_hdr: Option<(usize, u64, u8, usize)>,
     max_scan_bytes: usize,
 ) -> Result<Option<(usize, u64)>, WalReplayError> {
     let from = damage_offset.saturating_add(1);
@@ -1337,6 +1882,7 @@ fn find_intact_frame_bounded(
         if let Some((seq, payload_len, tag)) =
             parse_frame_header(&bytes[off..off + WAL_FRAME_HEADER_LEN])
             && (min_seq..=max_seq).contains(&seq)
+            && (is_known_wal_tag(tag) || is_retired_wal_tag(tag))
             && payload_len <= MAX_WAL_PAYLOAD_LEN
             && let Some(frame_bytes) = WAL_FRAME_OVERHEAD.checked_add(payload_len)
             && let Some(cand_end) = off.checked_add(frame_bytes)
@@ -1354,8 +1900,10 @@ fn find_intact_frame_bounded(
             let payload_end = payload_start + payload_len;
             let payload = &bytes[payload_start..payload_end];
             let checksum = &bytes[payload_end..cand_end];
-            if checksum == record_checksum_16(seq, tag, payload) {
-                let outer_ok = if let Some((outer_off, outer_seq, outer_tag)) = torn_outer_hdr {
+            if checksum == record_checksum_16(seq, tag, payload)
+                && (is_retired_wal_tag(tag) || WalRecord::decode(tag, payload).is_some())
+            {
+                let outer_ok = if let Some((outer_off, outer_seq, outer_tag, _)) = torn_outer_hdr {
                     if off >= outer_off.saturating_add(WAL_FRAME_OVERHEAD) {
                         let prev_payload_len = off - outer_off - WAL_FRAME_OVERHEAD;
                         if prev_payload_len <= MAX_WAL_PAYLOAD_LEN {
@@ -1373,7 +1921,24 @@ fn find_intact_frame_bounded(
                 } else {
                     true
                 };
-                if outer_ok && candidate_chains_to_eof(bytes, cand_end, seq) {
+                let inside_torn_blob =
+                    torn_outer_hdr.is_some_and(|(outer_off, _, outer_tag, outer_payload_len)| {
+                        is_inside_torn_outer_blob(
+                            bytes,
+                            outer_off,
+                            outer_tag,
+                            outer_payload_len,
+                            off,
+                            cand_end,
+                        )
+                    });
+                let (chained_after, reaches_clean_eof) = inspect_frame_chain(bytes, cand_end, seq);
+                let confirmed_mid_damage = if inside_torn_blob {
+                    outer_ok && reaches_clean_eof
+                } else {
+                    reaches_clean_eof || chained_after >= 1
+                };
+                if confirmed_mid_damage {
                     return Ok(Some((off, seq)));
                 }
             }
@@ -1935,5 +2500,510 @@ mod tests {
         assert_eq!(engine.next_seq(), seq_before);
         assert_eq!(sink.bytes.len(), sink_len_before);
         assert!(!engine.state().accounts.contains_key(&bob));
+    }
+
+    #[test]
+    fn dual_field_mid_log_corruption_fails_closed_instead_of_truncating_tail_high_03() {
+        // Construct a valid XCRWAL02 WAL with 5 committed frames (seq 1..=5).
+        let mut engine = WalEngine::new_empty();
+        let mut sink = MemWalSink::new_initialized();
+        let mut frame_offsets = Vec::new();
+        for i in 1u8..=5 {
+            frame_offsets.push(sink.bytes.len());
+            let (_, rec) = mk_account(0x60 + i, 1_000 * u128::from(i), 5_000);
+            engine.validate_and_append(&mut sink, rec, true).unwrap();
+        }
+        assert_eq!(engine.next_seq(), 6);
+
+        // Corrupt BOTH `payload_len` (inflated past EOF while still <= MAX_WAL_PAYLOAD_LEN)
+        // AND a payload/MAC byte on frame 2. Previously `outer_ok` failed and `open_and_replay`
+        // silently truncated frames 3..=5 as a "torn tail"!
+        let mut dual_corrupt = sink.bytes.clone();
+        let frame2_off = frame_offsets[1];
+        let inflated_len: u32 = (dual_corrupt.len() as u32) + 4_096;
+        dual_corrupt[frame2_off + 12..frame2_off + 16].copy_from_slice(&inflated_len.to_le_bytes());
+        dual_corrupt[frame2_off + crate::disk_formats::WAL_FRAME_HEADER_LEN] ^= 0xFF;
+
+        let err = match WalEngine::from_replayed_wal_bytes(&dual_corrupt, None) {
+            Ok(_) => panic!("expected MidLogDamage on dual-field corruption, got Ok"),
+            Err(e) => e,
+        };
+        match err {
+            WalReplayError::MidLogDamage(dmg) => {
+                assert_eq!(dmg.offset, frame2_off);
+                assert_eq!(dmg.expected_seq, 2);
+                assert_eq!(dmg.intact_offset, frame_offsets[2]);
+                assert_eq!(dmg.intact_seq, 3);
+            }
+            other => panic!("expected MidLogDamage on dual-field corruption, got {other:?}"),
+        }
+
+        // Same dual-field corruption on a blob-carrying `UpsertPqPool` frame 2 followed by intact
+        // frames 3..=5 must ALSO fail closed with MidLogDamage (never mistaken for NODE-12)!
+        let mut engine2 = WalEngine::new_empty();
+        let mut sink2 = MemWalSink::new_initialized();
+        let off1 = sink2.bytes.len();
+        let (a1_addr, a1) = mk_account(0x71, 1_000, 5_000);
+        engine2.validate_and_append(&mut sink2, a1, true).unwrap();
+        let off2 = sink2.bytes.len();
+        let pq_rec = WalRecord::UpsertPqPool {
+            tx_id: Hash32([0xAA; 32]),
+            nullifiers: Vec::new(),
+            notes: vec![vec![0x42; 64]],
+            roots: vec![Hash32([0xBB; 32])],
+            frontier: vec![0x11; 16],
+            new_pool_balance: Amount::from_bits(500),
+            account_updates: vec![(a1_addr, Amount::from_bits(500))],
+            fee_burned: Amount::ZERO,
+        };
+        engine2
+            .validate_and_append(&mut sink2, pq_rec, true)
+            .unwrap();
+        let off3 = sink2.bytes.len();
+        for i in 3u8..=5 {
+            let (_, rec) = mk_account(0x70 + i, 2_000, 5_000);
+            engine2.validate_and_append(&mut sink2, rec, true).unwrap();
+        }
+        assert_eq!(off1, WAL_MAGIC.len());
+        let mut dual_pq = sink2.bytes.clone();
+        let inflated_pq_len: u32 = (dual_pq.len() as u32) + 8_192;
+        dual_pq[off2 + 12..off2 + 16].copy_from_slice(&inflated_pq_len.to_le_bytes());
+        dual_pq[off2 + crate::disk_formats::WAL_FRAME_HEADER_LEN + 4] ^= 0x55;
+        let err_pq = match WalEngine::from_replayed_wal_bytes(&dual_pq, None) {
+            Ok(_) => panic!("expected MidLogDamage on dual-corrupted UpsertPqPool, got Ok"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(
+                err_pq,
+                WalReplayError::MidLogDamage(WalMidLogDamage {
+                    expected_seq: 2,
+                    intact_seq: 3,
+                    ..
+                })
+            ),
+            "expected MidLogDamage on dual-corrupted UpsertPqPool, got {err_pq:?} (off3={off3})"
+        );
+
+        // Positive NODE-12 check: a genuinely torn EOF `UpsertPqPool` frame whose note payload
+        // embeds smuggled intact frames MUST still cleanly truncate at `torn_off`!
+        let mut smuggled = Vec::new();
+        let (_, sm_rec) = mk_account(0x7F, 7_777, 7_777);
+        crate::disk_formats::encode_wal_record_frame_into(&sm_rec, 3, &mut smuggled).unwrap();
+        let mut torn_wal = WAL_MAGIC.to_vec();
+        let (_, base_acc) = mk_account(0x7E, 100, 100);
+        crate::disk_formats::encode_wal_record_frame_into(&base_acc, 1, &mut torn_wal).unwrap();
+        let torn_off = torn_wal.len();
+        let mut note_blob = vec![0x99; 32];
+        note_blob.extend_from_slice(&smuggled);
+        note_blob.extend_from_slice(&[0xCC; 32]);
+        let outer_pq = WalRecord::UpsertPqPool {
+            tx_id: Hash32([0xD1; 32]),
+            nullifiers: Vec::new(),
+            notes: vec![note_blob],
+            roots: vec![Hash32([0xD2; 32])],
+            frontier: Vec::new(),
+            new_pool_balance: Amount::from_bits(100),
+            account_updates: Vec::new(),
+            fee_burned: Amount::ZERO,
+        };
+        crate::disk_formats::encode_wal_record_frame_into(&outer_pq, 2, &mut torn_wal).unwrap();
+        // Cut off the final 24 bytes (after the smuggled frame, inside outer frame 2's trailing
+        // note bytes + MAC), creating a genuine torn EOF outer frame!
+        torn_wal.truncate(torn_wal.len() - 24);
+        let replayed = WalEngine::from_replayed_wal_bytes(&torn_wal, None).unwrap();
+        assert_eq!(replayed.clean_truncate_offset, torn_off);
+        assert!(replayed.truncated_tail_bytes > 0);
+        assert_eq!(replayed.engine.next_seq(), 2);
+    }
+
+    #[test]
+    fn unburnable_records_fail_closed_without_desyncing_supply_conservation_high_05() {
+        let mut engine = WalEngine::new_empty_with_supply_floor(5_000, 0);
+        let mut sink = MemWalSink::new_initialized();
+
+        let (alice, _) = mk_account(0x81, 0, 1_000);
+        let alice_kp = account_keypair(&[0x81; 32]);
+        let stealth_addr = Address::from_bytes([0x82; 32]);
+
+        // Seed 100 bits of circulating supply (80 on Alice + 20 on stealth_addr) via epoch 1.
+        engine
+            .validate_and_append(
+                &mut sink,
+                WalRecord::OpenSeal {
+                    epoch: EpochId(1),
+                    time_unix: 86_400 * 10,
+                },
+                true,
+            )
+            .unwrap();
+        engine
+            .validate_and_append(
+                &mut sink,
+                WalRecord::RecordEpochSettlement {
+                    epoch: EpochId(1),
+                    minted_emission: Amount::from_bits(100),
+                    worker_fees: Amount::ZERO,
+                    burned_fees: Amount::ZERO,
+                    payouts: vec![(alice, Amount::from_bits(100))],
+                },
+                true,
+            )
+            .unwrap();
+        engine
+            .validate_and_append(
+                &mut sink,
+                WalRecord::UpsertAccount {
+                    address: alice,
+                    public_key: alice_kp.public_key(),
+                    state: AccountState::new(Amount::from_bits(80), Amount::from_bits(1_000)),
+                },
+                true,
+            )
+            .unwrap();
+        engine
+            .validate_and_append(
+                &mut sink,
+                WalRecord::RecordFastFinality {
+                    tx_id: Hash32([0x01; 32]),
+                    sender: alice,
+                    new_nonce: 1,
+                    new_balance: Amount::from_bits(80),
+                    new_daily_spent: Amount::ZERO,
+                    day_index: 10,
+                    recipient_stealth: stealth_addr,
+                    stealth_amount: Amount::from_bits(20),
+                    fee_burned: Amount::ZERO,
+                    fee_worker: Amount::ZERO,
+                    nullifier: None,
+                    epoch: EpochId(1),
+                },
+                true,
+            )
+            .unwrap();
+        // Zero out miner_balances (moved into Alice's account + stealth UTXO = 100 bits total).
+        engine.state_mut().miner_balances.clear();
+        engine.state_mut().miner_balances_total_bits = 0;
+        engine.state_mut().recompute_state_tree();
+        assert_eq!(engine.state().circulating_supply, Amount::from_bits(100));
+        assert_eq!(
+            engine.state().accounts_total_bits + engine.state().stealth_utxos_total_bits,
+            100
+        );
+
+        let root_before = engine.state().state_merkle_root();
+        let sink_len_before = sink.bytes.len();
+        let seq_before = engine.next_seq();
+
+        // 50% supply floor => burning 60 would push circulating_supply to 40 < 50 -> MUST FAIL!
+        let bad_records = vec![
+            WalRecord::RecordFastFinality {
+                tx_id: Hash32([0x02; 32]),
+                sender: alice,
+                new_nonce: 2,
+                new_balance: Amount::from_bits(20),
+                new_daily_spent: Amount::from_bits(60),
+                day_index: 10,
+                recipient_stealth: Address::from_bytes([0x83; 32]),
+                stealth_amount: Amount::ZERO,
+                fee_burned: Amount::from_bits(60),
+                fee_worker: Amount::ZERO,
+                nullifier: Some(Hash32([0x12; 32])),
+                epoch: EpochId(1),
+            },
+            WalRecord::ClaimStealthUtxo {
+                one_time_address: stealth_addr,
+                claimant_account: alice,
+                new_account_balance: Amount::from_bits(80),
+                fee_burned: Amount::from_bits(60),
+                claim_nullifier: Hash32([0x13; 32]),
+                tx_id: Hash32([0x03; 32]),
+            },
+            WalRecord::UpsertHeldFundsOrBurn {
+                tx_id: Hash32([0x04; 32]),
+                held_payment: None,
+                drop_entry: None,
+                asset_supply_update: None,
+                total_burned_delta: Amount::from_bits(60),
+                asset_updates: Vec::new(),
+                account_updates: vec![(alice, Amount::from_bits(20))],
+                auto_onboard_account: None,
+            },
+            WalRecord::UpsertHtlc {
+                htlc: crate::StoredHtlc {
+                    escrow_id: Hash32([0x05; 32]),
+                    sender: alice,
+                    recipient: Address::from_bytes([0x84; 32]),
+                    amount: Amount::from_bits(10),
+                    hashlock: Hash32([0x06; 32]),
+                    expiry_unix: 2_000_000_000,
+                    status: 0,
+                    revealed_preimage: None,
+                },
+                account_updates: vec![(alice, Amount::from_bits(10))],
+                fee_burned: Amount::from_bits(60),
+            },
+        ];
+
+        for bad in bad_records {
+            let err = engine
+                .validate_and_append(&mut sink, bad.clone(), true)
+                .unwrap_err();
+            assert!(
+                matches!(err, WalEngineError::EpochSettlementRefused(_)),
+                "expected EpochSettlementRefused, got {err:?}"
+            );
+            assert_eq!(engine.state().state_merkle_root(), root_before);
+            assert_eq!(sink.bytes.len(), sink_len_before);
+            assert_eq!(engine.next_seq(), seq_before);
+
+            // Direct `apply_in_memory` must ALSO fail atomically without touching any balance!
+            let mut direct = engine.state().clone();
+            direct.apply_in_memory(bad, true);
+            assert_eq!(direct.state_merkle_root(), root_before);
+            assert_eq!(direct.circulating_supply, Amount::from_bits(100));
+            assert_eq!(direct.accounts[&alice].state.balance, Amount::from_bits(80));
+            assert_eq!(
+                direct.stealth_utxos.get(&stealth_addr).copied(),
+                Some(Amount::from_bits(20))
+            );
+            assert_eq!(
+                direct.accounts_total_bits + direct.stealth_utxos_total_bits,
+                direct.circulating_supply.bits()
+            );
+        }
+
+        // Underflow check with legacy_supply_floor_bps == 0 (burning 120 > 100 circulating_supply).
+        let mut underflow_state = engine.state().clone();
+        underflow_state.legacy_supply_floor_bps = 0;
+        let underflow_rec = WalRecord::UpsertHeldFundsOrBurn {
+            tx_id: Hash32([0x07; 32]),
+            held_payment: None,
+            drop_entry: None,
+            asset_supply_update: None,
+            total_burned_delta: Amount::from_bits(120),
+            asset_updates: Vec::new(),
+            account_updates: vec![(alice, Amount::ZERO)],
+            auto_onboard_account: None,
+        };
+        underflow_state.apply_in_memory(underflow_rec, true);
+        assert_eq!(underflow_state.circulating_supply, Amount::from_bits(100));
+        assert_eq!(
+            underflow_state.accounts[&alice].state.balance,
+            Amount::from_bits(80)
+        );
+
+        // Legitimate burn within floor (10 bits: 100 - 10 = 90 >= 50) succeeds & conserves supply!
+        let valid_burn = WalRecord::UpsertHeldFundsOrBurn {
+            tx_id: Hash32([0x08; 32]),
+            held_payment: None,
+            drop_entry: None,
+            asset_supply_update: None,
+            total_burned_delta: Amount::from_bits(10),
+            asset_updates: Vec::new(),
+            account_updates: vec![(alice, Amount::from_bits(70))],
+            auto_onboard_account: None,
+        };
+        engine
+            .validate_and_append(&mut sink, valid_burn, true)
+            .unwrap();
+        assert_eq!(engine.state().circulating_supply, Amount::from_bits(90));
+        assert_eq!(engine.state().total_burned, Amount::from_bits(10));
+        assert_eq!(
+            engine.state().accounts_total_bits + engine.state().stealth_utxos_total_bits,
+            90
+        );
+    }
+
+    #[test]
+    fn verify_frame_stream_and_streaming_verifier_across_chunk_sizes_and_errors() {
+        let records = [
+            WalRecord::OpenSeal {
+                epoch: EpochId(1),
+                time_unix: 1_798_761_600,
+            },
+            WalRecord::SetDustSweptDripped {
+                dust_swept_dripped_bits: 42_000,
+            },
+            WalRecord::SetPqPoolSunset {
+                sunset: crate::PoolSunsetState {
+                    frozen_rpo_era: 0,
+                    activated_epoch: EpochId(2),
+                    frozen_pool_balance_bits: 500_000,
+                    reason_code: 1,
+                },
+            },
+        ];
+
+        let mut wal = WAL_MAGIC.to_vec();
+        let mut expected_offsets = Vec::new();
+        for (idx, rec) in records.iter().enumerate() {
+            expected_offsets.push(wal.len() as u64);
+            encode_wal_record_frame_into(rec, (idx + 1) as u64, &mut wal).unwrap();
+        }
+
+        // Verify identical streaming results across 1-byte, 3-byte, 7-byte, 64-byte, and full chunks.
+        for chunk_size in [1usize, 3, 7, 64, wal.len()] {
+            let mut seen = Vec::new();
+            let summary = WalEngine::verify_frame_stream(
+                wal.chunks(chunk_size),
+                |offset, seq, _tag, rec| -> Result<(), &'static str> {
+                    seen.push((offset, seq, rec));
+                    Ok(())
+                },
+            )
+            .expect("valid stream verifies across arbitrary chunks");
+            assert_eq!(
+                summary,
+                WalStreamSummary {
+                    verified_records: records.len() as u64,
+                    valid_end_offset: wal.len() as u64,
+                    next_seq: (records.len() + 1) as u64,
+                }
+            );
+            assert_eq!(seen.len(), records.len());
+            for (i, (off, seq, rec)) in seen.into_iter().enumerate() {
+                assert_eq!(off, expected_offsets[i]);
+                assert_eq!(seq, (i + 1) as u64);
+                assert_eq!(rec, records[i]);
+            }
+
+            let all_summary = WalEngine::verify_frame_stream_all(wal.chunks(chunk_size))
+                .expect("verify_frame_stream_all");
+            assert_eq!(all_summary, summary);
+        }
+
+        // Incremental tail-following from already-verified prefix (`from_verified_offset`).
+        let split_off = expected_offsets[1] as usize;
+        let mut tail_verifier = WalFrameStreamVerifier::from_verified_offset(split_off as u64, 2);
+        let mut tail_seqs = Vec::new();
+        for chunk in wal[split_off..].chunks(5) {
+            let _ = tail_verifier
+                .feed(chunk, |_off, seq, _tag, _rec| -> Result<(), ()> {
+                    tail_seqs.push(seq);
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let tail_summary = tail_verifier.finish::<()>().unwrap();
+        assert_eq!(tail_seqs, vec![2, 3]);
+        assert_eq!(tail_summary.verified_records, 2);
+        assert_eq!(tail_summary.valid_end_offset, wal.len() as u64);
+        assert_eq!(tail_summary.next_seq, 4);
+
+        // Fail-closed error checks:
+        // 1. InvalidMagic
+        assert_eq!(
+            WalEngine::verify_frame_stream_all([b"BADMAGIC".as_slice()]),
+            Err(WalStreamError::InvalidMagic)
+        );
+        assert_eq!(
+            WalEngine::verify_frame_stream_all([b"XCRW".as_slice()]),
+            Err(WalStreamError::InvalidMagic)
+        );
+
+        // 2. TornTrailingFrame
+        let torn = &wal[..wal.len() - 5];
+        assert!(matches!(
+            WalEngine::verify_frame_stream_all(torn.chunks(11)),
+            Err(WalStreamError::TornTrailingFrame {
+                expected_seq: 3,
+                verified_records: 2,
+                ..
+            })
+        ));
+
+        // 3. PayloadTooLarge rejected immediately on the 13-byte header (without buffering payload!)
+        let mut oversized = WAL_MAGIC.to_vec();
+        oversized.extend_from_slice(&1u64.to_le_bytes());
+        oversized.extend_from_slice(&((MAX_WAL_PAYLOAD_LEN + 1) as u32).to_le_bytes());
+        oversized.push(crate::wal_record::TAG_OPEN_SEAL);
+        assert!(matches!(
+            WalEngine::verify_frame_stream_all([oversized.as_slice()]),
+            Err(WalStreamError::PayloadTooLarge {
+                offset: 8,
+                seq: 1,
+                ..
+            })
+        ));
+
+        // 4. ChecksumMismatch
+        let mut bad_mac = wal.clone();
+        bad_mac[WAL_MAGIC.len() + WAL_FRAME_HEADER_LEN] ^= 0xFF;
+        assert!(matches!(
+            WalEngine::verify_frame_stream_all(bad_mac.chunks(13)),
+            Err(WalStreamError::ChecksumMismatch {
+                offset: 8,
+                seq: 1,
+                ..
+            })
+        ));
+
+        // 5. SequenceMismatch
+        let mut bad_seq = WAL_MAGIC.to_vec();
+        encode_wal_record_frame_into(&records[0], 1, &mut bad_seq).unwrap();
+        encode_wal_record_frame_into(&records[1], 7, &mut bad_seq).unwrap();
+        assert!(matches!(
+            WalEngine::verify_frame_stream_all(bad_seq.chunks(17)),
+            Err(WalStreamError::SequenceMismatch {
+                expected: 2,
+                got: 7,
+                ..
+            })
+        ));
+
+        // 6. RetiredTag
+        let mut retired = WAL_MAGIC.to_vec();
+        crate::disk_formats::encode_raw_wal_frame_into(
+            1,
+            crate::wal_record::TAG_RETIRED_SHIELDED_POOL,
+            &[1, 2, 3],
+            &mut retired,
+        )
+        .unwrap();
+        assert_eq!(
+            WalEngine::verify_frame_stream_all([retired.as_slice()]),
+            Err(WalStreamError::RetiredTag {
+                offset: 8,
+                seq: 1,
+                tag: crate::wal_record::TAG_RETIRED_SHIELDED_POOL,
+            })
+        );
+
+        // 7. UnknownTag
+        let mut unknown = WAL_MAGIC.to_vec();
+        crate::disk_formats::encode_raw_wal_frame_into(1, 251, &[9, 8], &mut unknown).unwrap();
+        assert_eq!(
+            WalEngine::verify_frame_stream_all([unknown.as_slice()]),
+            Err(WalStreamError::UnknownTag {
+                offset: 8,
+                seq: 1,
+                tag: 251,
+            })
+        );
+
+        // 8. UndecodablePayload (known tag with valid MAC but malformed payload)
+        let mut undecodable = WAL_MAGIC.to_vec();
+        crate::disk_formats::encode_raw_wal_frame_into(
+            1,
+            crate::wal_record::TAG_OPEN_SEAL,
+            &[0xAA],
+            &mut undecodable,
+        )
+        .unwrap();
+        assert_eq!(
+            WalEngine::verify_frame_stream_all([undecodable.as_slice()]),
+            Err(WalStreamError::UndecodablePayload {
+                offset: 8,
+                seq: 1,
+                tag: crate::wal_record::TAG_OPEN_SEAL,
+            })
+        );
+
+        // 9. Callback error propagates cleanly
+        let cb_err = WalEngine::verify_frame_stream(wal.chunks(9), |_off, seq, _tag, _rec| {
+            if seq == 2 { Err("stop-at-2") } else { Ok(()) }
+        });
+        assert_eq!(cb_err, Err(WalStreamError::Callback("stop-at-2")));
     }
 }

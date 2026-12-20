@@ -250,3 +250,58 @@ fn two_sends_due_at_one_seal_credit_the_recipient_twice() {
             .is_empty()
     );
 }
+
+#[test]
+fn a3_high_07_settle_due_refunds_owner_state_bond_to_sender_conservatively() {
+    let chain = NetworkProfile::TestnetBeta.chain_domain();
+    let alice = account_keypair(&ALICE).address();
+    let bob = account_keypair(&BOB).address();
+    let ctx = ctx(0, NOW);
+    let mut state = with_accounts();
+    let window = ctx.cancel_window.min_secs;
+    let (send_id, req) = send(&chain, xcr(3), crate::test_fee(&ctx), window, 77);
+    write(&chain, &req, &mut state, &ctx);
+
+    let bond_bits = 1_500_000u128;
+    let alice_before_bond = state.accounts[&alice].state.balance;
+    state.apply_in_memory(
+        WalRecord::UpsertAccount {
+            address: alice,
+            public_key: account_keypair(&ALICE).public_key(),
+            state: AccountState::new(
+                alice_before_bond
+                    .checked_sub(Amount::from_bits(bond_bits))
+                    .unwrap(),
+                xcr(100),
+            ),
+        },
+        true,
+    );
+    state.apply_in_memory(
+        WalRecord::SetStateBondLockWithOwner {
+            object_id: send_id,
+            owner: alice,
+            locked_bond_bits: bond_bits,
+        },
+        true,
+    );
+    // Note: `locked_contracts_total_bits` already tracks `state_bonds_total_bits` (`set_state_bond_lock_mem`).
+    let supply_before = state.accounts_total_bits + state.locked_contracts_total_bits;
+
+    let due = NOW + window + ctx.cancel_window.settle_grace_secs;
+    let records =
+        crate::cancellable_sends::settle_due(&state, ctx.cancel_window.settle_grace_secs, due);
+    for rec in records {
+        state.apply_in_memory(rec, true);
+    }
+    assert_eq!(state.accounts[&bob].state.balance, xcr(53));
+    assert_eq!(state.accounts[&alice].state.balance, alice_before_bond);
+    assert_eq!(state.locked_state_bond(&send_id), 0);
+    assert_eq!(state.state_bonds_total_bits, 0);
+    assert_eq!(state.state_bond_lock_owner(&send_id), None);
+    assert_eq!(
+        state.accounts_total_bits + state.locked_contracts_total_bits,
+        supply_before,
+        "exact supply conservation on auto-settlement bond refund"
+    );
+}

@@ -76,12 +76,20 @@ const SNAPSHOT_ITEMS_V1_DOMAIN: &str = "XCR.NODE.SNAPSHOT_ITEMS.V1";
 const SNAPSHOT_ROOT_V1_DOMAIN: &str = "XCR.NODE.SNAPSHOT_ROOT.V1";
 
 /// Returns whether `item` is covered by the canonical snapshot items digest.
+///
+/// Matches `xcr_epoch_kernel::snapshot_commitment::digest_seal_snapshot_for_width` 1:1: covers
+/// consensus-certified ledger state items while leaving out items proven independently
+/// (`KeyBundle` against account commitments, `ValidatorKeyBundle` against certified seal-chain
+/// committees, `SealLink` variants against quorum certificates, `StealthOutputV3` hot sidecar
+/// announcements against `LedgerState::stealth_utxos` + recipient `janus_tag`) and unrecognized
+/// extensions.
 #[must_use]
 pub fn sync_item_covered_by_digest(item: &SyncItem) -> bool {
     !matches!(
         item,
         SyncItem::KeyBundle { .. }
             | SyncItem::ValidatorKeyBundle(_)
+            | SyncItem::StealthOutputV3 { .. }
             | SyncItem::GenesisSealLink { .. }
             | SyncItem::SealLink { .. }
             | SyncItem::HandoverSealLink { .. }
@@ -604,6 +612,12 @@ pub enum HandoverRejectReason {
     InvalidCheckpointInterval,
     CommitteeEpochMismatch,
     InvalidSignatureOrNonMember,
+    /// Validator already signed a conflicting `(from_seal_id, to_seal_id)` pair for the same
+    /// `(from_epoch, to_epoch)` span (`07 HIGH-02`).
+    Equivocation,
+    /// All handover slots are occupied by equal-or-higher-weight slots for the same or newer
+    /// checkpoint epochs.
+    SlotCapacityExceeded,
 }
 
 impl fmt::Display for HandoverRejectReason {
@@ -619,11 +633,20 @@ impl fmt::Display for HandoverRejectReason {
             Self::InvalidSignatureOrNonMember => {
                 f.write_str("handover vote signature failed verification against quorum committee")
             }
+            Self::Equivocation => f.write_str(
+                "validator equivocated on conflicting handover seals for the same epoch span",
+            ),
+            Self::SlotCapacityExceeded => {
+                f.write_str("handover aggregator slots full with higher-or-equal weight candidates")
+            }
         }
     }
 }
 
 impl core::error::Error for HandoverRejectReason {}
+
+/// Maximum tracked `(from_epoch, to_epoch, validator)` equivocation records retained in memory.
+const MAX_TRACKED_HANDOVER_VOTES: usize = 1_024;
 
 /// Pure Sans-I/O checkpoint handover vote collector and [`HandoverCertificate`] assembler.
 #[derive(Clone, Debug)]
@@ -631,6 +654,9 @@ pub struct HandoverAggregator {
     max_slots: usize,
     checkpoint_interval: Option<u64>,
     slots: BTreeMap<HandoverCheckpointPair, BTreeMap<Address, (u64, HandoverVote)>>,
+    /// Tracks `(to_epoch, from_epoch, validator) -> (from_seal_id, to_seal_id)` to detect and
+    /// reject cross-slot equivocation across the same checkpoint span.
+    seen_votes: BTreeMap<(EpochId, EpochId, Address), (Hash32, Hash32)>,
     completed: BTreeSet<(EpochId, EpochId)>,
 }
 
@@ -649,13 +675,14 @@ impl HandoverAggregator {
             max_slots: max_slots.max(1),
             checkpoint_interval: checkpoint_interval.filter(|&i| i > 0),
             slots: BTreeMap::new(),
+            seen_votes: BTreeMap::new(),
             completed: BTreeSet::new(),
         }
     }
 
-    /// Verifies `vote` against `committee` over [`seal_handover_message`], deduplicates by
-    /// validator, enforces bounded checkpoint slots, and emits a verified [`HandoverCertificate`]
-    /// immediately once quorum weight is met.
+    /// Verifies `vote` against `committee` over [`seal_handover_message`], detects cross-slot
+    /// equivocation per `(from_epoch, to_epoch, validator)`, evicts only lowest-accumulated-weight
+    /// slots at capacity, and emits a verified [`HandoverCertificate`] once quorum weight is met.
     pub fn add_vote(
         &mut self,
         chain: &ChainDomain,
@@ -695,6 +722,15 @@ impl HandoverAggregator {
             return Ok(HandoverVoteOutcome::AlreadyCompleted);
         }
 
+        let vote_span_key = (vote.to_epoch, vote.from_epoch, vote.validator);
+        let seal_pair = (vote.from_seal_id, vote.to_seal_id);
+        if let Some(&prior_seals) = self.seen_votes.get(&vote_span_key) {
+            if prior_seals == seal_pair {
+                return Ok(HandoverVoteOutcome::Duplicate);
+            }
+            return Err(HandoverRejectReason::Equivocation);
+        }
+
         let key = HandoverCheckpointPair {
             to_epoch: vote.to_epoch,
             from_epoch: vote.from_epoch,
@@ -702,11 +738,32 @@ impl HandoverAggregator {
             to_seal_id: vote.to_seal_id,
         };
 
-        if !self.slots.contains_key(&key) {
-            while self.slots.len() >= self.max_slots {
-                self.slots.pop_first();
+        if !self.slots.contains_key(&key) && self.slots.len() >= self.max_slots {
+            // Evict strictly the lowest-accumulated-weight slot (breaking ties by oldest
+            // `to_epoch`), never letting lower-weight or same-epoch noise displace an honest slot.
+            let weakest = self
+                .slots
+                .iter()
+                .map(|(pair, votes)| {
+                    let w: u128 = votes.values().map(|(vw, _)| u128::from(*vw)).sum();
+                    (w, *pair)
+                })
+                .min();
+            match weakest {
+                Some((weak_w, weak_pair))
+                    if weak_w < u128::from(weight)
+                        || (weak_w == u128::from(weight) && key.to_epoch > weak_pair.to_epoch) =>
+                {
+                    self.slots.remove(&weak_pair);
+                }
+                _ => return Err(HandoverRejectReason::SlotCapacityExceeded),
             }
         }
+
+        if self.seen_votes.len() >= MAX_TRACKED_HANDOVER_VOTES {
+            self.seen_votes.pop_first();
+        }
+        self.seen_votes.insert(vote_span_key, seal_pair);
 
         let slot = self.slots.entry(key).or_default();
         if slot.contains_key(&vote.validator) {
@@ -721,6 +778,8 @@ impl HandoverAggregator {
             if let Some(certificate) = HandoverCertificate::from_votes(chain, committee, &gathered)
             {
                 self.slots.remove(&key);
+                self.seen_votes
+                    .retain(|&(to_ep, from_ep, _), _| (from_ep, to_ep) != epoch_pair);
                 self.mark_completed(epoch_pair);
                 return Ok(HandoverVoteOutcome::CertificateFormed(certificate));
             }
@@ -1146,5 +1205,99 @@ mod tests {
             ));
         }
         assert_eq!(agg.open_slots(), 2);
+    }
+
+    #[test]
+    fn handover_aggregator_blocks_byzantine_equivocation_and_protects_highest_weight_slot() {
+        let chain = ChainDomain::new("xcr-test", Hash32([0x66; 32]));
+        let mut kps: Vec<Keypair> = (10..=15u8)
+            .map(|i| Keypair::from_seed(SignatureScheme::Ed25519, [i; 32]))
+            .collect();
+        let members: Vec<QuorumMember> = kps
+            .iter()
+            .map(|kp| QuorumMember {
+                address: kp.address(),
+                public_key: kp.public_key(),
+                weight: 100,
+                wan_rtt_ms: 20,
+            })
+            .collect();
+        let committee = QuorumCommittee::new(EpochId(501), members);
+        let mut agg = HandoverAggregator::new(2, Some(100));
+
+        // Honest slot accumulates 2 votes (weight 200) on lexicographically SMALL seal IDs.
+        let honest_from = Hash32([0x01; 32]);
+        let honest_to = Hash32([0x02; 32]);
+        let honest_pair = HandoverCheckpointPair {
+            to_epoch: EpochId(600),
+            from_epoch: EpochId(500),
+            from_seal_id: honest_from,
+            to_seal_id: honest_to,
+        };
+        assert!(matches!(
+            agg.add_vote(
+                &chain,
+                &committee,
+                make_vote(&chain, &mut kps[0], 500, honest_from, 600, honest_to),
+            ),
+            Ok(HandoverVoteOutcome::Accepted {
+                accumulated_weight: 100,
+                ..
+            })
+        ));
+        assert!(matches!(
+            agg.add_vote(
+                &chain,
+                &committee,
+                make_vote(&chain, &mut kps[1], 500, honest_from, 600, honest_to),
+            ),
+            Ok(HandoverVoteOutcome::Accepted {
+                accumulated_weight: 200,
+                ..
+            })
+        ));
+
+        // Byzantine validator 2 votes on a lexicographically GREATER bogus seal (0xff..01), then
+        // tries to equivocate with 0xff..02, 0xff..03 to evict the honest slot -> rejected!
+        let byz_v1 = make_vote(
+            &chain,
+            &mut kps[2],
+            500,
+            honest_from,
+            600,
+            Hash32([0xf1; 32]),
+        );
+        assert!(matches!(
+            agg.add_vote(&chain, &committee, byz_v1),
+            Ok(HandoverVoteOutcome::Accepted { .. })
+        ));
+        let byz_equiv = make_vote(
+            &chain,
+            &mut kps[2],
+            500,
+            honest_from,
+            600,
+            Hash32([0xf2; 32]),
+        );
+        assert_eq!(
+            agg.add_vote(&chain, &committee, byz_equiv),
+            Err(HandoverRejectReason::Equivocation)
+        );
+
+        // Even a DIFFERENT Byzantine validator (weight 100) trying to open a 3rd same-epoch slot
+        // CANNOT evict the 200-weight honest slot (nor the equal-weight same-epoch slot).
+        let byz_other = make_vote(
+            &chain,
+            &mut kps[3],
+            500,
+            honest_from,
+            600,
+            Hash32([0xf9; 32]),
+        );
+        assert_eq!(
+            agg.add_vote(&chain, &committee, byz_other),
+            Err(HandoverRejectReason::SlotCapacityExceeded)
+        );
+        assert_eq!(agg.vote_count(&honest_pair), 2);
     }
 }

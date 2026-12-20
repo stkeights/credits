@@ -42,6 +42,11 @@ use xcr_primitives::{Address, Amount, BITS_PER_CREDIT, ChainDomain, EpochId, Has
 /// Minimum distinct reporter signatures required for an [`AggregatedOracleReport`] (`E-04`).
 pub const MIN_ORACLE_QUORUM: usize = 7;
 
+/// Minimum active, bonded reporters required on a price feed before the deviation circuit breaker
+/// activates (`C-20`: prevents a single 100-XCR reporter from locking a new/quiet feed at
+/// `price_micros = 1` before an honest quorum forms).
+pub const MIN_ORACLE_CIRCUIT_BREAKER_REPORTERS: usize = 3;
+
 /// Default Oracle Security Module (OSM) delay in epochs before a newly accepted price takes effect.
 pub const DEFAULT_OSM_DELAY_EPOCHS: u64 = 5;
 
@@ -145,6 +150,10 @@ impl OracleAttestation {
 
 /// Returns `true` when `new_price_micros` deviates from `prev_price_micros` by at most
 /// `max_deviation_bps` basis points (using exact `u128` arithmetic).
+///
+/// Whenever `max_deviation_bps > 0`, clamps the allowed deviation floor to at least `1` micro-unit
+/// so tiny reference prices (`prev_price_micros < 7`, such as `price_micros = 1`) never truncate
+/// `limit` to `0` and permanently deadlock the feed (`C-20`).
 pub const fn oracle_deviation_within_bounds(
     prev_price_micros: u64,
     new_price_micros: u64,
@@ -154,8 +163,42 @@ pub const fn oracle_deviation_within_bounds(
         return false;
     }
     let diff = prev_price_micros.abs_diff(new_price_micros) as u128;
-    let limit = (prev_price_micros as u128) * (max_deviation_bps as u128) / 10_000;
+    let raw_limit = (prev_price_micros as u128) * (max_deviation_bps as u128) / 10_000;
+    let limit = if max_deviation_bps > 0 && raw_limit == 0 {
+        1u128
+    } else {
+        raw_limit
+    };
     diff <= limit
+}
+
+/// Checks whether an incoming reporter observation `new_price_micros` passes the deviation circuit
+/// breaker given the currently active, bonded prior `active_observations` (`C-20`).
+///
+/// - Rejects `new_price_micros == 0`.
+/// - Does **not** activate the deviation circuit breaker until at least
+///   [`MIN_ORACLE_CIRCUIT_BREAKER_REPORTERS`] (`3`) active observations exist, ensuring a single
+///   100-XCR reporter submitting `price_micros = 1` can never permanently lock out honest reporters
+///   from forming a quorum.
+/// - Once `>= 3` active observations exist, enforces [`oracle_deviation_within_bounds`] against
+///   their outlier-trimmed median ([`compute_trimmed_median_micros`]).
+pub fn oracle_report_passes_circuit_breaker(
+    active_observations: &[u64],
+    new_price_micros: u64,
+    max_deviation_bps: u16,
+) -> bool {
+    if new_price_micros == 0 {
+        return false;
+    }
+    if active_observations.len() < MIN_ORACLE_CIRCUIT_BREAKER_REPORTERS {
+        return true;
+    }
+    match compute_trimmed_median_micros(active_observations) {
+        Some(prev_med) => {
+            oracle_deviation_within_bounds(prev_med, new_price_micros, max_deviation_bps)
+        }
+        None => true,
+    }
 }
 
 /// Validates canonical feed tickers (`"USD/XCR"`, `"EUR/XCR"`, `"BTC/USD"`, `"CPI-BASKET"`).
@@ -284,5 +327,72 @@ mod tests {
             fiat_cents_to_xcr(1_500, med),
             Some(Amount::from_credits(6).unwrap())
         );
+    }
+
+    #[test]
+    fn price_micros_one_cannot_permanently_lock_out_oracle_feed() {
+        // C-20 regression 1: `prev_price_micros = 1` (or any `< 7`) must never truncate `limit`
+        // to `0` when `max_deviation_bps > 0`.
+        assert!(oracle_deviation_within_bounds(
+            1,
+            2,
+            MAX_ORACLE_DEVIATION_BPS
+        ));
+        assert!(oracle_deviation_within_bounds(
+            6,
+            7,
+            MAX_ORACLE_DEVIATION_BPS
+        ));
+        assert!(!oracle_deviation_within_bounds(
+            1,
+            3,
+            MAX_ORACLE_DEVIATION_BPS
+        ));
+        // Zero prices remain rejected, and explicit 0 bps still enforces exact equality.
+        assert!(!oracle_deviation_within_bounds(
+            0,
+            1,
+            MAX_ORACLE_DEVIATION_BPS
+        ));
+        assert!(!oracle_deviation_within_bounds(
+            1,
+            0,
+            MAX_ORACLE_DEVIATION_BPS
+        ));
+        assert!(!oracle_deviation_within_bounds(1, 2, 0));
+        assert!(oracle_deviation_within_bounds(1, 1, 0));
+
+        // C-20 regression 2: A single malicious reporter submitting `price_micros = 1` must NOT
+        // activate the circuit breaker before `MIN_ORACLE_CIRCUIT_BREAKER_REPORTERS` (3) active
+        // observations establish an anchor.
+        assert!(oracle_report_passes_circuit_breaker(
+            &[1],
+            2_500_000,
+            MAX_ORACLE_DEVIATION_BPS
+        ));
+        assert!(oracle_report_passes_circuit_breaker(
+            &[1, 2_500_000],
+            2_510_000,
+            MAX_ORACLE_DEVIATION_BPS
+        ));
+        // Once 3 reporters are active (`[1, 2_500_000, 2_510_000]`), trimmed median drops the
+        // attacker's `1` and `2_510_000`, anchoring at `2_500_000`, so honest reports pass and
+        // attacker `price_micros = 1` is blocked!
+        let quorum = [1, 2_500_000, 2_510_000];
+        assert!(oracle_report_passes_circuit_breaker(
+            &quorum,
+            2_600_000,
+            MAX_ORACLE_DEVIATION_BPS
+        ));
+        assert!(!oracle_report_passes_circuit_breaker(
+            &quorum,
+            1,
+            MAX_ORACLE_DEVIATION_BPS
+        ));
+        assert!(!oracle_report_passes_circuit_breaker(
+            &quorum,
+            0,
+            MAX_ORACLE_DEVIATION_BPS
+        ));
     }
 }

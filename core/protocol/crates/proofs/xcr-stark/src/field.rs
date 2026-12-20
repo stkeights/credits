@@ -415,11 +415,18 @@ impl FieldElement for Fp3 {
     }
 }
 
-/// Inverts every element with one field inversion (Montgomery's trick). Zeros are not allowed.
-pub fn batch_inverse<E: FieldElement>(values: &[E]) -> Vec<E> {
+/// Inverts every element with one field inversion (Montgomery's trick), rejecting any zero input
+/// by returning `None`.
+pub fn try_batch_inverse<E: FieldElement>(values: &[E]) -> Option<Vec<E>> {
+    if values.is_empty() {
+        return Some(Vec::new());
+    }
     let mut prefix = Vec::with_capacity(values.len());
     let mut acc = E::ONE;
     for &v in values {
+        if v == E::ZERO {
+            return None;
+        }
         prefix.push(acc);
         acc *= v;
     }
@@ -428,6 +435,31 @@ pub fn batch_inverse<E: FieldElement>(values: &[E]) -> Vec<E> {
     for i in (0..values.len()).rev() {
         out[i] = prefix[i] * inv;
         inv *= values[i];
+    }
+    Some(out)
+}
+
+/// Inverts every element with one field inversion (Montgomery's trick).
+///
+/// Matches [`FieldElement::inverse`] element-wise: zero inputs map to `E::ZERO` without
+/// corrupting the inverses of non-zero elements. Prefer [`try_batch_inverse`] when zero inputs
+/// must be rejected explicitly.
+pub fn batch_inverse<E: FieldElement>(values: &[E]) -> Vec<E> {
+    let mut prefix = Vec::with_capacity(values.len());
+    let mut acc = E::ONE;
+    for &v in values {
+        prefix.push(acc);
+        if v != E::ZERO {
+            acc *= v;
+        }
+    }
+    let mut inv = acc.inverse();
+    let mut out = vec![E::ZERO; values.len()];
+    for i in (0..values.len()).rev() {
+        if values[i] != E::ZERO {
+            out[i] = prefix[i] * inv;
+            inv *= values[i];
+        }
     }
     out
 }
@@ -586,5 +618,55 @@ mod tests {
             assert_eq!(TWO_ADIC_ROOTS[log_n as usize], expected);
             assert_eq!(Fp::two_adic_root(log_n), expected);
         }
+    }
+
+    #[test]
+    fn batch_inverse_and_try_batch_inverse_handle_zeros_soundly() {
+        // Regression test (M-04): zero inputs must NEVER silently corrupt non-zero inverses,
+        // and `try_batch_inverse` must explicitly reject slices containing zero.
+        let mixed = [
+            Fp::new(3),
+            Fp::ZERO,
+            Fp::new(7),
+            Fp::new(P - 1),
+            Fp::ZERO,
+            Fp::new(42),
+        ];
+        assert!(try_batch_inverse(&mixed).is_none());
+        let invs = batch_inverse(&mixed);
+        assert_eq!(invs.len(), mixed.len());
+        for (&v, &inv) in mixed.iter().zip(&invs) {
+            assert_eq!(inv, v.inverse());
+            if v != Fp::ZERO {
+                assert_eq!(v * inv, Fp::ONE);
+            } else {
+                assert_eq!(inv, Fp::ZERO);
+            }
+        }
+
+        // All-zero slice:
+        assert!(try_batch_inverse(&[Fp::ZERO; 3]).is_none());
+        assert_eq!(batch_inverse(&[Fp::ZERO; 3]), vec![Fp::ZERO; 3]);
+
+        // Empty slice:
+        assert_eq!(try_batch_inverse::<Fp>(&[]), Some(Vec::new()));
+        assert_eq!(batch_inverse::<Fp>(&[]), Vec::new());
+
+        // Non-zero Fp3 slice succeeds identically in both:
+        let nonzero = [
+            Fp3::new(Fp::new(1), Fp::new(2), Fp::new(3)),
+            Fp3::new(Fp::new(4), Fp::new(5), Fp::new(6)),
+        ];
+        let checked = try_batch_inverse(&nonzero).expect("non-zero Fp3 batch inverse");
+        assert_eq!(checked, batch_inverse(&nonzero));
+        for (&v, &inv) in nonzero.iter().zip(&checked) {
+            assert_eq!(v * inv, Fp3::ONE);
+        }
+        let with_zero = [nonzero[0], Fp3::ZERO, nonzero[1]];
+        assert!(try_batch_inverse(&with_zero).is_none());
+        let partial = batch_inverse(&with_zero);
+        assert_eq!(partial[0], checked[0]);
+        assert_eq!(partial[1], Fp3::ZERO);
+        assert_eq!(partial[2], checked[1]);
     }
 }

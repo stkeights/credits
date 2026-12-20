@@ -43,8 +43,9 @@
 use super::{KeyRecord, authorised_spend_key};
 use alloc::vec::Vec;
 use xcr_crypto::{
-    FORS_SIGNATURE_BYTES, FORS_VERSIONED_SIGNATURE_BYTES, ForsFewTimeKeypair, ForsFewTimePublicKey,
-    ForsFewTimeSignature, ForsHashSuite, PublicKey, Signature, chain_domain_hash, domain_hash,
+    DurableForsSink, FORS_SIGNATURE_BYTES, FORS_VERSIONED_SIGNATURE_BYTES, ForsError,
+    ForsFewTimeKeypair, ForsFewTimePublicKey, ForsFewTimeSignature, ForsGuardError, ForsHashSuite,
+    ForsLeafGuard, PublicKey, ReservedForsSignature, Signature, chain_domain_hash, domain_hash,
     domain_hash_shake256_256,
 };
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
@@ -83,6 +84,82 @@ pub fn escape_root_pop_digest(
         chain,
         &[account.as_bytes(), escape_root.as_bytes()],
     )
+}
+
+fn encode_fors_escape_sig(suite: ForsHashSuite, sig: &ForsFewTimeSignature) -> Vec<u8> {
+    match suite {
+        ForsHashSuite::Sha256V1 => sig.to_bytes(),
+        ForsHashSuite::Shake256V2 => sig.to_versioned_bytes(ForsHashSuite::Shake256V2),
+    }
+}
+
+fn decode_fors_escape_sig(bytes: &[u8]) -> Option<(ForsHashSuite, ForsFewTimeSignature)> {
+    if bytes.len() == FORS_SIGNATURE_BYTES {
+        Some((
+            ForsHashSuite::Sha256V1,
+            ForsFewTimeSignature::from_bytes(bytes)?,
+        ))
+    } else if bytes.len() == FORS_VERSIONED_SIGNATURE_BYTES {
+        ForsFewTimeSignature::from_versioned_bytes(bytes)
+    } else {
+        None
+    }
+}
+
+/// Signs a FORS proof-of-possession over [`escape_root_pop_digest`] for `(chain, account, root)`
+/// consuming a durably reserved single-use [`ReservedForsSignature`] token produced by
+/// [`ForsLeafGuard::reserve_signature`] (`08 HIGH-07`).
+///
+/// Supports both `ForsHashSuite::Sha256V1` (9,248 B raw encoding) and `ForsHashSuite::Shake256V2`
+/// (9,249 B suite-tagged encoding), verified identically by [`verify_escape_root_pop`].
+pub fn sign_escape_root_pop(
+    chain: &ChainDomain,
+    account: &Address,
+    escape: &mut ForsFewTimeKeypair,
+    reserved: ReservedForsSignature,
+) -> Result<Vec<u8>, ForsError> {
+    let root = escape.public_key().root;
+    let digest = escape_root_pop_digest(chain, account, &root);
+    let sig = escape.sign_with_reserved_slot(digest.as_bytes(), reserved)?;
+    Ok(encode_fors_escape_sig(escape.hash_suite(), &sig))
+}
+
+/// Durably reserves a FORS signature slot via [`ForsLeafGuard`] + [`DurableForsSink`] **before**
+/// signing a proof-of-possession over [`escape_root_pop_digest`] (`08 HIGH-07`).
+pub fn sign_escape_root_pop_durable<S: DurableForsSink>(
+    chain: &ChainDomain,
+    account: &Address,
+    escape: &mut ForsFewTimeKeypair,
+    guard: &mut ForsLeafGuard,
+    sink: &mut S,
+) -> Result<Vec<u8>, ForsGuardError<S::Error>> {
+    let root = escape.public_key().root;
+    let digest = escape_root_pop_digest(chain, account, &root);
+    let sig = escape.sign_durable(digest.as_bytes(), guard, sink)?;
+    Ok(encode_fors_escape_sig(escape.hash_suite(), &sig))
+}
+
+/// Verifies a FORS proof-of-possession signature over [`escape_root_pop_digest`] for
+/// `(chain, account, escape_root)`, preventing mempool front-running DoS on `RegisterEscapeKey`
+/// and `ReplaceEscapeKey` (`08 HIGH-07`).
+///
+/// Accepts both V1 `FORS-SHA256-32x8` (9,248 B) and V2 `FORS-SHAKE256-32x8` (9,249 B versioned)
+/// signatures; never panics on untrusted bytes.
+pub fn verify_escape_root_pop(
+    chain: &ChainDomain,
+    account: &Address,
+    escape_root: &Hash32,
+    pop_sig_bytes: &[u8],
+) -> bool {
+    if *escape_root == Hash32::ZERO {
+        return false;
+    }
+    let Some((suite, sig)) = decode_fors_escape_sig(pop_sig_bytes) else {
+        return false;
+    };
+    let digest = escape_root_pop_digest(chain, account, escape_root);
+    let pk = ForsFewTimePublicKey { root: *escape_root };
+    pk.verify_with_suite(suite, digest.as_bytes(), &sig)
 }
 
 /// What the account's active key signs to register its escape root. Also the operation's id.
@@ -180,6 +257,8 @@ pub enum EscapeRootError {
     WrongEscapeKey,
     /// The FORS escape signature over the replacement digest is invalid.
     BadEscapeSignature,
+    /// The FORS proof-of-possession over the new escape root is missing or invalid (`08 HIGH-07`).
+    BadEscapePop,
     /// The FORS escape-signature budget under the old root is exhausted.
     EscapeSignaturesExhausted,
 }
@@ -196,6 +275,7 @@ impl core::fmt::Display for EscapeRootError {
             Self::NoEscapeRoot => "this account has no escape key to replace",
             Self::WrongEscapeKey => "that escape key is not the one registered for this account",
             Self::BadEscapeSignature => "invalid escape key replacement signature",
+            Self::BadEscapePop => "invalid FORS proof-of-possession for escape key root",
             Self::EscapeSignaturesExhausted => {
                 "this escape key has no remaining signature budget for a replacement"
             }
@@ -248,6 +328,37 @@ pub fn check_escape_root_registration(
     })
 }
 
+/// [`check_escape_root_registration`] plus mandatory FORS proof-of-possession verification over
+/// [`escape_root_pop_digest`] (`08 HIGH-07`), preventing mempool front-running DoS against global
+/// escape-root uniqueness.
+#[allow(clippy::too_many_arguments)]
+pub fn check_escape_root_registration_with_pop(
+    chain: &ChainDomain,
+    account: &Address,
+    current_key_record: Option<&KeyRecord>,
+    presented_pubkey: &PublicKey,
+    escape_root: &Hash32,
+    fee: Amount,
+    escape_signed_only: bool,
+    sig: &[u8],
+    escape_pop_sig: &[u8],
+) -> Result<KeyRecord, EscapeRootError> {
+    let record = check_escape_root_registration(
+        chain,
+        account,
+        current_key_record,
+        presented_pubkey,
+        escape_root,
+        fee,
+        escape_signed_only,
+        sig,
+    )?;
+    if !verify_escape_root_pop(chain, account, escape_root, escape_pop_sig) {
+        return Err(EscapeRootError::BadEscapePop);
+    }
+    Ok(record)
+}
+
 /// Digest the current escape key signs to replace the registered root with `new_escape_root`.
 ///
 /// `escape_sig_slot` is the FORS budget slot consumed under the **old** root (0..[`MAX_ESCAPE_SIGNATURES`]).
@@ -298,6 +409,36 @@ pub fn sign_escape_root_replace(
     (account, old_pk, new_escape.root, tx_id, sig.to_bytes())
 }
 
+/// Signed escape-root replacement bundle `(account, old_escape_pubkey, new_escape_root, tx_id, sig_bytes)`.
+pub type SignedEscapeRootReplace = (Address, ForsFewTimePublicKey, Hash32, Hash32, Vec<u8>);
+
+/// Durably reserves a FORS slot via `guard` + `sink` before signing an escape-root replacement
+/// under `old_escape`, supporting both V1 SHA-256 and V2 SHAKE256 FORS keypairs.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_escape_root_replace_durable<S: DurableForsSink>(
+    chain: &ChainDomain,
+    account: Address,
+    old_escape: &mut ForsFewTimeKeypair,
+    guard: &mut ForsLeafGuard,
+    sink: &mut S,
+    new_escape: &ForsFewTimePublicKey,
+    fee: Amount,
+    escape_sig_slot: u8,
+) -> Result<SignedEscapeRootReplace, ForsGuardError<S::Error>> {
+    let old_pk = old_escape.public_key();
+    let tx_id = escape_root_replace_digest(
+        chain,
+        &account,
+        &old_pk.root,
+        &new_escape.root,
+        fee,
+        escape_sig_slot,
+    );
+    let sig = old_escape.sign_durable(tx_id.as_bytes(), guard, sink)?;
+    let sig_bytes = encode_fors_escape_sig(old_escape.hash_suite(), &sig);
+    Ok((account, old_pk, new_escape.root, tx_id, sig_bytes))
+}
+
 /// The key record to store when `account` replaces its escape root, signed by the **current**
 /// escape key. Consumes FORS budget slot `escape_sig_slot` under the old root (caller records the
 /// matching nullifier). Ordinary account keys cannot authorize replacement.
@@ -324,17 +465,7 @@ pub fn check_escape_root_replacement(
     if escape_sig_slot >= MAX_ESCAPE_SIGNATURES {
         return Err(EscapeRootError::EscapeSignaturesExhausted);
     }
-    let (suite, sig) = if escape_sig.len() == FORS_SIGNATURE_BYTES {
-        let Some(sig) = ForsFewTimeSignature::from_bytes(escape_sig) else {
-            return Err(EscapeRootError::BadEscapeSignature);
-        };
-        (ForsHashSuite::Sha256V1, sig)
-    } else if escape_sig.len() == FORS_VERSIONED_SIGNATURE_BYTES {
-        let Some((suite, sig)) = ForsFewTimeSignature::from_versioned_bytes(escape_sig) else {
-            return Err(EscapeRootError::BadEscapeSignature);
-        };
-        (suite, sig)
-    } else {
+    let Some((suite, sig)) = decode_fors_escape_sig(escape_sig) else {
         return Err(EscapeRootError::BadEscapeSignature);
     };
     let digest = escape_root_replace_digest(
@@ -354,4 +485,34 @@ pub fn check_escape_root_replacement(
         escape_root: Some(*new_escape_root),
         escape_signed_only: current_key_record.escape_signed_only,
     })
+}
+
+/// [`check_escape_root_replacement`] plus mandatory FORS proof-of-possession verification over
+/// `new_escape_root` (`08 HIGH-07`), preventing replacement front-running DoS.
+#[allow(clippy::too_many_arguments)]
+pub fn check_escape_root_replacement_with_pop(
+    chain: &ChainDomain,
+    account: &Address,
+    current_key_record: &KeyRecord,
+    current_escape_pubkey: &ForsFewTimePublicKey,
+    new_escape_root: &Hash32,
+    fee: Amount,
+    escape_sig_slot: u8,
+    escape_sig: &[u8],
+    new_escape_pop_sig: &[u8],
+) -> Result<KeyRecord, EscapeRootError> {
+    let record = check_escape_root_replacement(
+        chain,
+        account,
+        current_key_record,
+        current_escape_pubkey,
+        new_escape_root,
+        fee,
+        escape_sig_slot,
+        escape_sig,
+    )?;
+    if !verify_escape_root_pop(chain, account, new_escape_root, new_escape_pop_sig) {
+        return Err(EscapeRootError::BadEscapePop);
+    }
+    Ok(record)
 }

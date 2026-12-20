@@ -58,6 +58,7 @@ pub mod backend;
 pub mod blake2b;
 pub mod chacha20poly1305;
 pub mod constant_time;
+pub mod custody_codecs;
 pub mod domain_hash;
 pub mod domain_inventory;
 pub mod edwards25519;
@@ -92,10 +93,10 @@ pub mod xmss_hypertree;
 pub mod zeroize;
 
 pub use address_text::{
-    WORD_ADDRESS, WORD_NODE, WORD_PRIVATE, WORD_SHIELDED, address_text_checksum,
-    format_address_text, format_node_address, format_payable_address, format_private_address,
-    format_shielded_address, is_node_address_text, parse_address_text, parse_node_address,
-    parse_payable_address, parse_raw_hex_unchecksummed,
+    MAX_ADDRESS_TEXT_REST_LEN, WORD_ADDRESS, WORD_NODE, WORD_PRIVATE, WORD_SHIELDED,
+    address_text_checksum, format_address_text, format_node_address, format_payable_address,
+    format_private_address, format_shielded_address, is_node_address_text, parse_address_text,
+    parse_node_address, parse_payable_address, parse_raw_hex_unchecksummed,
 };
 pub use argon2::{
     Argon2Error, Argon2Params, Argon2Variant, MAX_ARGON2_LANES, MAX_ARGON2_MEMORY_KIB,
@@ -108,17 +109,19 @@ pub use backend::{
 pub use blake2b::{Blake2b, blake2b_512, blake2b_into};
 pub use constant_time::ct_eq_slice;
 pub use domain_hash::{
-    chain_domain_hash, chain_domain_hash_384, chain_domain_hash_512,
+    SinglePartDomainHasher, chain_domain_hash, chain_domain_hash_384, chain_domain_hash_512,
     chain_domain_hash_shake256_256, chain_domain_hash_shake256_384, domain_hash, domain_hash_384,
     domain_hash_512, domain_hash_shake256_256, domain_hash_shake256_384, domain_hash_shake256_xof,
 };
 pub use domain_inventory::{ACTIVE as DOMAIN_INVENTORY_ACTIVE, RESERVED_SUCCESSORS};
 pub use edwards25519::{EdwardsPoint, PrecomputedPointTable, Scalar};
 pub use fors::{
-    FORS_SIGNATURE_BYTES, FORS_TREES, FORS_VERSIONED_SIGNATURE_BYTES, ForsError,
-    ForsFewTimeKeypair, ForsFewTimePublicKey, ForsFewTimeSignature, ForsHashSuite,
-    MAX_FORS_ESCAPE_SIGNATURES, MAX_FORS_SAFE_PQ_SIGNATURES, fors_escape_use_nullifier,
-    fors_revealed_leaf_indices, fors_signature_leaf_nullifiers, fors_signature_nullifier,
+    DurableForsSink, FORS_SIGNATURE_BYTES, FORS_TREES, FORS_USAGE_FILE_MAGIC,
+    FORS_VERSIONED_SIGNATURE_BYTES, ForsError, ForsFewTimeKeypair, ForsFewTimePublicKey,
+    ForsFewTimeSignature, ForsGuardError, ForsHashSuite, ForsLeafGuard, MAX_FORS_ESCAPE_SIGNATURES,
+    MAX_FORS_SAFE_PQ_SIGNATURES, ReservedForsSignature, format_fors_usage_counter,
+    fors_escape_rotation_nullifier, fors_escape_use_nullifier, fors_revealed_leaf_indices,
+    fors_signature_leaf_nullifiers, fors_signature_nullifier, parse_fors_usage_counter,
 };
 pub use hash_sig_reserve::{
     SLH_DSA_256S_ACCOUNT_CONTEXT, SLH_DSA_256S_SIG_WITH_PK_BYTES, SLH_DSA_ACCOUNT_CONTEXT,
@@ -165,20 +168,22 @@ pub use keystore_codec::{
     ENCRYPTED_WALLET_LEN, ENCRYPTED_WALLET_MAGIC, GUARDIAN_KEY, HARDENED_KDF_HASH_ROUNDS,
     HARDENED_KDF_MIX_STEPS, HARDENED_KDF_WORDS, HARDENED_WALLET_MAGIC, KEY_FILE_FAMILIES,
     KEYSTORE_ARGON2ID_AD, KEYSTORE_HEADER_LEN, KEYSTORE_KDF, KEYSTORE_KDF_MAX_KIB,
-    KEYSTORE_KDF_MAX_LANES, KEYSTORE_KDF_MAX_PASSES, KEYSTORE_SLOT_LEN, KeyFileFamily,
-    KeystoreError, LEGACY_PAIRED_WALLET_LEN, LEGACY_SLOT_LEN, NODE_IDENTITY, ONE_SLOT_WALLET_LEN,
-    ONE_SLOT_WALLET_MAGIC, OpenedWallet, PAIRED_ARGON2_WALLET_MAGIC, PAIRED_HARDENED_WALLET_MAGIC,
-    PAIRED_WALLET_LEN, PAIRED_WALLET_MAGIC, PLAIN_WALLET, PLAIN_WALLET_LEN, PLAIN_WALLET_MAGIC,
-    SEALED_WALLET, SlotRole, WOTS_LEAF_COUNTER, derive_keystore_key, derive_passphrase_kek,
+    KEYSTORE_KDF_MAX_LANES, KEYSTORE_KDF_MAX_PASSES, KEYSTORE_KDF_MAX_WORK_FACTOR,
+    KEYSTORE_SLOT_LEN, KeyFileFamily, KeystoreError, LEGACY_PAIRED_WALLET_LEN, LEGACY_SLOT_LEN,
+    MAX_KDF_MEM_KIB, NODE_IDENTITY, ONE_SLOT_WALLET_LEN, ONE_SLOT_WALLET_MAGIC, OpenedWallet,
+    PAIRED_ARGON2_WALLET_MAGIC, PAIRED_HARDENED_WALLET_MAGIC, PAIRED_WALLET_LEN,
+    PAIRED_WALLET_MAGIC, PLAIN_WALLET, PLAIN_WALLET_LEN, PLAIN_WALLET_MAGIC, SEALED_WALLET,
+    SlotRole, WOTS_LEAF_COUNTER, derive_keystore_key, derive_passphrase_kek,
     derive_passphrase_kek_v3, is_argon2_one_slot_wallet_bytes, is_current_paired_wallet_bytes,
     is_encrypted_wallet_bytes, is_hardened_wallet_bytes, is_legacy_paired_wallet_bytes,
     is_one_slot_wallet_bytes, is_paired_wallet_bytes, is_wallet_file_bytes, keystore_header,
     keystore_needs_upgrade, legacy_slot_range, newer_wallet_format, open_any_wallet,
     open_keystore_slot, open_legacy_slot, open_legacy_xcrenc01, open_legacy_xcrenc03,
     open_paired_wallet, open_slot, open_wallet_bytes, parse_keystore_header,
-    seal_keystore_slot_with_salt, seal_legacy_slot_with_entropy, seal_legacy_xcrenc01,
-    seal_legacy_xcrenc03, seal_one_slot_wallet_with_salt, seal_paired_wallet_with_decoy_entropy,
-    seal_paired_wallet_with_entropy, seal_plain_wallet, slot_range, unseal_keystore,
+    parse_keystore_header_with_limits, seal_keystore_slot_with_salt, seal_legacy_slot_with_entropy,
+    seal_legacy_xcrenc01, seal_legacy_xcrenc03, seal_one_slot_wallet_with_salt,
+    seal_paired_wallet_with_decoy_entropy, seal_paired_wallet_with_entropy, seal_plain_wallet,
+    slot_range, unseal_keystore,
 };
 pub use ml_dsa::{
     ML_DSA_44, ML_DSA_65, ML_DSA_87, MlDsaError, MlDsaParams, MlDsaSecretKey,
@@ -230,9 +235,10 @@ pub use stealth::{
     MAX_STEALTH_OUT_CIPHERTEXT_BYTES, STEALTH_KEM_CT_BYTES, STEALTH_KEM_EK_BYTES,
     STEALTH_MEMO_NONCE_LEN, STEALTH_META_ADDRESS_BYTES, STEALTH_OUTPUT_MIN_BYTES,
     STEALTH_OUTPUT_V4_VERSION, STEALTH_POST_LATTICE_CLAIM_BYTES, STEALTH_UNLINKABLE_CLAIM_BYTES,
-    STEALTH_URI_MAX_LEN, STEALTH_VIEW_KEY_BYTES, StealthClaim, StealthClaimMode, StealthKeypair,
-    StealthKeypairV4, StealthMetaAddress, StealthMetaAddressV4, StealthOutput, StealthOutputV4,
-    StealthViewKey, StealthViewKeyV4, compute_view_tag, compute_view_tag_v2, decrypt_stealth_memo,
+    STEALTH_URI_MAX_LEN, STEALTH_V4_DIVERSIFY_DOMAIN, STEALTH_VIEW_KEY_BYTES, StealthClaim,
+    StealthClaimMode, StealthKeypair, StealthKeypairV4, StealthMetaAddress, StealthMetaAddressV4,
+    StealthOutput, StealthOutputV4, StealthViewKey, StealthViewKeyV4, compute_view_tag,
+    compute_view_tag_v2, decrypt_stealth_memo, derive_stealth_memo_key_v3_from_kem,
     derive_stealth_output, derive_stealth_output_v4, derive_stealth_output_with_memo_key,
     derive_stealth_output_with_ovk, is_valid_stealth_announcement,
     is_valid_versioned_stealth_announcement, matches_view_tag, matches_view_tag_v2,
@@ -241,7 +247,20 @@ pub use stealth::{
     stealth_v3_one_time_address, stealth_v4_one_time_address_for, stealth_v4_spend_auth_commit,
     verify_stealth_claim,
 };
-pub use wallet_derivation::{DurableWotsLeafSink, ReservedWotsLeaf, WotsLeafError, WotsLeafGuard};
+pub use wallet_derivation::{
+    DurableWotsLeafSink, GUARDIAN_STATELESS_HYBRID87_TAG, GUARDIAN_STATELESS_SLH_DSA_256S_TAG,
+    GUARDIAN_STATELESS_SLH_DSA_TAG, HYBRID87_ACCOUNT_KEY_TAG, MAX_POOL_VIEWING_KEY_URI_LEN,
+    ReservedWotsLeaf, SLH_DSA_256S_ACCOUNT_KEY_TAG, SLH_DSA_ACCOUNT_KEY_TAG,
+    STATELESS_GUARDIAN_KEY_MAGIC, STEALTH_V4_KEY_TAG, WotsLeafError, WotsLeafGuard,
+    account_keypair_for_scheme, hybrid87_account_keypair, hybrid87_account_secret,
+    slh_dsa_256s_account_keypair, slh_dsa_256s_account_secret, slh_dsa_account_keypair,
+    slh_dsa_account_secret, stateless_guardian_hybrid87_keypair,
+    stateless_guardian_hybrid87_seed_zeroizing, stateless_guardian_keypair_for_scheme,
+    stateless_guardian_seed_for_scheme, stateless_guardian_slh_dsa_256s_keypair,
+    stateless_guardian_slh_dsa_256s_seed_zeroizing, stateless_guardian_slh_dsa_keypair,
+    stateless_guardian_slh_dsa_seed_zeroizing, stealth_keypair_v4, stealth_keypair_v4_with_kem,
+    stealth_v4_seed, stealth_view_key_v4, try_seal_pool_scan_cache,
+};
 pub use wots::{
     wots_shake256_chain_advance, wots_shake256_message_digits, wots_shake256_one_time_keygen,
     wots_shake256_one_time_sign, wots_shake256_one_time_verify, wots_shake256_pub_seed,

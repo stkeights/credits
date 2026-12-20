@@ -489,7 +489,9 @@ fn hybrid_stealth_needs_both_secrets_and_a_hybrid_claim() {
     if let crate::StealthClaim::PqHybridWithSpendKey {
         spend_pub,
         tweak_scalar,
+        pq_wots_pub_seed,
         pq_wots_root,
+        pq_wots_chains,
         hybrid_signature,
     } = hybrid_claim
     {
@@ -503,11 +505,13 @@ fn hybrid_stealth_needs_both_secrets_and_a_hybrid_claim() {
             &crate::StealthClaim::PqHybridWithSpendKey {
                 spend_pub,
                 tweak_scalar,
+                pq_wots_pub_seed,
                 pq_wots_root,
+                pq_wots_chains: pq_wots_chains.clone(),
                 hybrid_signature: bad_ml,
             }
         ));
-        let mut bad_s = hybrid_signature;
+        let mut bad_s = hybrid_signature.clone();
         bad_s[1 + 33] ^= 1;
         assert!(!verify_stealth_claim(
             &crate::TEST_CHAIN,
@@ -516,8 +520,25 @@ fn hybrid_stealth_needs_both_secrets_and_a_hybrid_claim() {
             &crate::StealthClaim::PqHybridWithSpendKey {
                 spend_pub,
                 tweak_scalar,
+                pq_wots_pub_seed,
                 pq_wots_root,
+                pq_wots_chains: pq_wots_chains.clone(),
                 hybrid_signature: bad_s,
+            }
+        ));
+        let mut bad_wots = pq_wots_chains;
+        bad_wots[0][0] ^= 1;
+        assert!(!verify_stealth_claim(
+            &crate::TEST_CHAIN,
+            &out.one_time_address,
+            &account,
+            &crate::StealthClaim::PqHybridWithSpendKey {
+                spend_pub,
+                tweak_scalar,
+                pq_wots_pub_seed,
+                pq_wots_root,
+                pq_wots_chains: bad_wots,
+                hybrid_signature,
             }
         ));
     }

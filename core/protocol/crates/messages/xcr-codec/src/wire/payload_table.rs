@@ -82,6 +82,7 @@ macro_rules! payload_table {
         $(const _: u8 = $tag;)*
 
         /// Exact length of the record's payload.
+        #[allow(dead_code)]
         pub(crate) fn size_hint(record: &$ty) -> usize {
             match record {
                 $($ty::$v $($shape)? => 0 $(+ $crate::wire::Codec::len(&$codec, $f))*,)*
@@ -89,12 +90,31 @@ macro_rules! payload_table {
         }
 
         /// Appends the record's payload and returns its tag.
+        #[allow(dead_code)]
         pub(crate) fn encode_into(record: &$ty, out: &mut Vec<u8>) -> u8 {
             out.reserve(size_hint(record));
             match record {
                 $($ty::$v $($shape)? => {
                     $($crate::wire::Codec::put(&$codec, $f, out);)*
                     $tag
+                })*
+            }
+        }
+
+        /// Fallible, non-panicking version of [`encode_into`] that rolls back `out` on error.
+        #[allow(dead_code)]
+        pub(crate) fn try_encode_into(
+            record: &$ty,
+            out: &mut Vec<u8>,
+        ) -> Result<u8, $crate::wire::WireError> {
+            let start = out.len();
+            match record {
+                $($ty::$v $($shape)? => {
+                    $(if let Err(err) = $crate::wire::Codec::try_put(&$codec, $f, out) {
+                        out.truncate(start);
+                        return Err(err);
+                    })*
+                    Ok($tag)
                 })*
             }
         }

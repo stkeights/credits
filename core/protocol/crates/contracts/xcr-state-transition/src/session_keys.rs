@@ -37,9 +37,11 @@
 use alloc::borrow::ToOwned;
 use alloc::collections::BTreeMap;
 use alloc::format;
+use alloc::string::ToString;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use xcr_contracts::consensus_tx::opcodes::OP_SESSION_KEYS;
 use xcr_contracts::fee_sponsorship::covered_fee_digest;
 use xcr_contracts::key_rotation::may_act;
 use xcr_contracts::session_keys::{
@@ -126,9 +128,6 @@ pub fn execute(
     if grant.session_id != *session_id {
         return reject(state, *session_id, "session_id mismatch");
     }
-    let Some(actor_sig) = Signature::from_bytes(actor_signature_bytes) else {
-        return reject(state, *session_id, "malformed signature");
-    };
     let cur_state = state
         .session_states
         .get(session_id)
@@ -148,6 +147,9 @@ pub fn execute(
                 "limited key already revoked",
             );
         }
+        let Some(actor_sig) = Signature::from_bytes(actor_signature_bytes) else {
+            return reject(state, *session_id, "malformed signature");
+        };
         if !may_act(state, &grant.owner, actor_pubkey)
             || !actor_pubkey.verify(
                 limited_key_revoke_digest(chain, session_id).as_bytes(),
@@ -163,11 +165,11 @@ pub fn execute(
         let mut account_updates = Vec::new();
         let mut fs_opt = None;
         if !state.session_states.contains_key(session_id) {
-            if *fee < ctx.min_fee {
+            if require_weight_fee(req, *fee, ctx).is_err() {
                 return reject(
                     state,
                     *session_id,
-                    "revoking an unused limited key requires fee >= min_fee",
+                    "revoking an unused limited key requires weight-scaled fee",
                 );
             }
             let new_owner_bal = match debit_balance_checked(state, &grant.owner, *fee) {
@@ -199,11 +201,6 @@ pub fn execute(
     if cur_state.revoked || ctx.now_unix > expiry_unix {
         return reject(state, *spend_id, "limited key revoked or expired");
     }
-    if let Some(allowed) = grant.allowed_recipient
-        && allowed != *recipient
-    {
-        return reject(state, *spend_id, "recipient violates session policy");
-    }
     // `fee` is bound directly into `limited_key_spend_digest` as `fee_cap` (preventing relayer
     // fee inflation).
     let expected_spend =
@@ -211,9 +208,7 @@ pub fn execute(
     let min_req_fee = weight_min_fee(req, ctx);
     if amount.is_zero()
         || require_weight_fee(req, *fee, ctx).is_err()
-        || *actor_pubkey != grant.session_pubkey
         || expected_spend != *spend_id
-        || !actor_pubkey.verify(expected_spend.as_bytes(), &actor_sig)
     {
         return reject(state, *spend_id, "invalid limited key spend signature");
     }
@@ -235,6 +230,17 @@ pub fn execute(
     };
     if new_cum > max_spend {
         return reject(state, *spend_id, "exceeds limited key max_spend allowance");
+    }
+    // `08 HIGH-10`: Enforce ALL V2 & V3 policy fields (`allowed_recipient`, `allowed_recipients`,
+    // `allowed_opcodes`, `per_asset_caps`, and `p256_webauthn_pk`) AND verify the delegated
+    // signature (mandatory P-256 ECDSA / WebAuthn when `p256_webauthn_pk` is bound!).
+    if let Err(err) = grant.check_v3_policy(recipient, OP_SESSION_KEYS, &Hash32::ZERO, new_cum) {
+        return reject(state, *spend_id, &err.to_string());
+    }
+    if let Err(err) =
+        grant.verify_session_spend_signature(&expected_spend, actor_pubkey, actor_signature_bytes)
+    {
+        return reject(state, *spend_id, &err.to_string());
     }
     if !state.accounts.contains_key(recipient) && !state.is_archived(recipient) {
         return reject(state, *spend_id, "recipient Pocket not found");

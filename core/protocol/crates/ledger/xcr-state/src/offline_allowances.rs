@@ -44,6 +44,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 use xcr_codec::struct_codec;
+use xcr_codec::wire::WireError;
 use xcr_contracts::wire::{Addr, Amt, Codec, Hash, Pubkey, SampleMode, Sampler, U32, U64};
 use xcr_crypto::{PublicKey, domain_hash};
 use xcr_primitives::{AccountState, Address, Amount, Hash32};
@@ -133,6 +134,24 @@ impl StoredOfflineAllowance {
         ))
     }
 
+    /// Companion state-root leaf committing [`Self::owner_pubkey`] while the allowance is open
+    /// (`06 MED-05`), ensuring two replicas with differing rotated `owner_pubkey` never share the
+    /// same `state_merkle_root()` while preserving the frozen [`Self::leaf_hash`] vector.
+    #[inline]
+    pub fn owner_pubkey_leaf_hash(&self) -> Option<Hash32> {
+        if self.closed {
+            return None;
+        }
+        Some(domain_hash(
+            "XCR.STATE.OFFLINE_ALLOWANCE_PK.V1",
+            &[
+                self.allowance_id.as_bytes(),
+                &[self.owner_pubkey.scheme as u8],
+                self.owner_pubkey.merkle_root.as_bytes(),
+            ],
+        ))
+    }
+
     /// The claim recorded for `payment_id`.
     pub fn claim(&self, payment_id: &Hash32) -> Option<&StoredOfflineClaim> {
         self.claims
@@ -182,6 +201,28 @@ impl Codec<StoredOfflineAllowance> for Allowance {
         Amt.put(&a.paid_out, out);
         FLAGS.put(&(u8::from(a.double_spent) | u8::from(a.closed) << 1), out);
         CLAIMS.put(&a.claims, out);
+    }
+    fn try_put(&self, a: &StoredOfflineAllowance, out: &mut Vec<u8>) -> Result<(), WireError> {
+        if !a.claims.is_sorted_by(|x, y| x.payment_id < y.payment_id) {
+            return Err(WireError::NotStrictlySorted);
+        }
+        let start = out.len();
+        let res = (|| {
+            Hash.try_put(&a.allowance_id, out)?;
+            Addr.try_put(&a.owner, out)?;
+            Pubkey.try_put(&a.owner_pubkey, out)?;
+            Amt.try_put(&a.amount, out)?;
+            U64.try_put(&a.pay_until_unix, out)?;
+            U64.try_put(&a.claims_until_unix, out)?;
+            Amt.try_put(&a.paid_out, out)?;
+            FLAGS.try_put(&(u8::from(a.double_spent) | u8::from(a.closed) << 1), out)?;
+            CLAIMS.try_put(&a.claims, out)?;
+            Ok(())
+        })();
+        if res.is_err() {
+            out.truncate(start);
+        }
+        res
     }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<StoredOfflineAllowance> {
         let allowance_id = Hash.take(bytes, pos)?;
@@ -323,13 +364,20 @@ impl LedgerState {
     ) {
         let new_locked = allowance.locked().bits();
         let new_leaf = allowance.leaf_hash();
+        let new_pk_leaf = allowance.owner_pubkey_leaf_hash();
         let old = self.offline_allowances.insert(id, allowance);
         let old_locked = old.as_ref().map_or(0, |o| o.locked().bits());
-        self.locked_contracts_total_bits =
-            self.locked_contracts_total_bits - old_locked + new_locked;
+        self.locked_contracts_total_bits = self
+            .locked_contracts_total_bits
+            .saturating_sub(old_locked)
+            .saturating_add(new_locked);
         if update_acc {
             let old_leaf = old.as_ref().and_then(StoredOfflineAllowance::leaf_hash);
             self.state_tree.replace(old_leaf.as_ref(), new_leaf);
+            let old_pk_leaf = old
+                .as_ref()
+                .and_then(StoredOfflineAllowance::owner_pubkey_leaf_hash);
+            self.state_tree.replace(old_pk_leaf.as_ref(), new_pk_leaf);
         }
     }
 
@@ -338,9 +386,12 @@ impl LedgerState {
     pub fn offline_allowances_into_tree(&self, tree: &mut RadixMerkleSet) -> u128 {
         let mut locked = 0u128;
         for a in self.offline_allowances.values() {
-            locked += a.locked().bits();
+            locked = locked.saturating_add(a.locked().bits());
             if let Some(h) = a.leaf_hash() {
                 tree.insert(h);
+            }
+            if let Some(pk_h) = a.owner_pubkey_leaf_hash() {
+                tree.insert(pk_h);
             }
         }
         locked
@@ -1509,7 +1560,7 @@ mod tests {
         // A new allowance id on a transaction that was already finalized does not mint.
         let mut other = replica(1_000, vec![paid_claim(0x30, 1, 10)], false);
         other.allowance_id = Hash32::from_bytes([0x88; 32]);
-        ledger.finalized_txs.insert(Hash32::from_bytes([9; 32]));
+        ledger.record_finalized_tx(Hash32::from_bytes([9; 32]));
         ledger.apply_offline_allowance(
             Hash32::from_bytes([9; 32]),
             other,
@@ -1534,7 +1585,7 @@ mod tests {
         let mut ledger = LedgerState::new();
         ledger.circulating_supply = Amount::from_bits(10_000);
         let anchor = Hash32::from_bytes([0xab; 32]);
-        ledger.finalized_txs.insert(anchor);
+        ledger.record_finalized_tx(anchor);
         let open = replica(1_000, Vec::new(), false);
         ledger.apply_offline_allowance(anchor, open.clone(), None, Vec::new(), Amount::ZERO, true);
         assert_eq!(ledger.offline_allowances[&open.allowance_id], open);

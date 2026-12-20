@@ -140,8 +140,10 @@ impl LedgerState {
                     return;
                 };
                 *occ.get_mut() = new_amt;
-                self.stealth_utxos_total_bits =
-                    self.stealth_utxos_total_bits - old_amt.bits() + new_amt.bits();
+                self.stealth_utxos_total_bits = self
+                    .stealth_utxos_total_bits
+                    .saturating_sub(old_amt.bits())
+                    .saturating_add(new_amt.bits());
                 if update_acc {
                     let old_h = (!old_amt.is_zero()).then(|| utxo_leaf_hash(&addr, old_amt));
                     let new_h = (!new_amt.is_zero()).then(|| utxo_leaf_hash(&addr, new_amt));
@@ -150,7 +152,8 @@ impl LedgerState {
             }
             Entry::Vacant(vac) => {
                 vac.insert(delta);
-                self.stealth_utxos_total_bits += delta.bits();
+                self.stealth_utxos_total_bits =
+                    self.stealth_utxos_total_bits.saturating_add(delta.bits());
                 if update_acc {
                     self.state_tree.insert(utxo_leaf_hash(&addr, delta));
                 }
@@ -160,7 +163,8 @@ impl LedgerState {
 
     pub fn remove_stealth_utxo_mem(&mut self, addr: &Address, update_acc: bool) {
         if let Some(old_amt) = self.stealth_utxos.remove(addr) {
-            self.stealth_utxos_total_bits -= old_amt.bits();
+            self.stealth_utxos_total_bits =
+                self.stealth_utxos_total_bits.saturating_sub(old_amt.bits());
             if update_acc && !old_amt.is_zero() {
                 self.state_tree.remove(&utxo_leaf_hash(addr, old_amt));
             }
@@ -202,9 +206,13 @@ impl LedgerState {
         fee_burned: Amount,
         claim_nullifier: Hash32,
         update_acc: bool,
-    ) {
-        self.remove_stealth_utxo_mem(&one_time_address, update_acc);
+    ) -> bool {
         let active_epoch = self.seal_clock.map_or(self.latest_epoch, |c| c.epoch);
+        let enforce_burn = !fee_burned.is_zero() && self.burn_supply_enforced(active_epoch);
+        if enforce_burn && !self.can_burn(active_epoch, fee_burned) {
+            return false;
+        }
+        self.remove_stealth_utxo_mem(&one_time_address, update_acc);
         if let Some(sp) = self.accounts.get_mut(&claimant_account) {
             let old_bal = sp.state.balance;
             let old_touched = sp.state.last_touched_epoch;
@@ -212,8 +220,10 @@ impl LedgerState {
             sp.state.balance = new_account_balance;
             sp.state.touch(active_epoch);
             let new_touched = sp.state.last_touched_epoch;
-            self.accounts_total_bits =
-                self.accounts_total_bits - old_bal.bits() + new_account_balance.bits();
+            self.accounts_total_bits = self
+                .accounts_total_bits
+                .saturating_sub(old_bal.bits())
+                .saturating_add(new_account_balance.bits());
             if update_acc {
                 let new_h = account_leaf_hash(&claimant_account, &sp.public_key, &sp.state);
                 self.state_tree.replace(Some(&old_h), Some(new_h));
@@ -224,8 +234,8 @@ impl LedgerState {
                 Some((new_account_balance, new_touched)),
             );
         }
-        if !fee_burned.is_zero() {
-            let _ = self.apply_burn(active_epoch, fee_burned);
+        if enforce_burn && !self.apply_burn(active_epoch, fee_burned) {
+            unreachable!("burn preconditions were verified before mutation");
         }
         self.insert_nullifier_mem(claim_nullifier, update_acc);
         // A claim runs only at a seal, so it shows its claimant alive at the seal's epoch.
@@ -233,6 +243,7 @@ impl LedgerState {
             self.touch_legacy_activity_mem(&claimant_account, clock.epoch.0, update_acc);
         }
         self.record_finalized_tx(tx_id);
+        true
     }
 
     pub(super) fn apply_auto_onboard_account(

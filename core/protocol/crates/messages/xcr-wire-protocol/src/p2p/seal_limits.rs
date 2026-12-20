@@ -36,6 +36,7 @@
 
 use super::*;
 use alloc::vec::Vec;
+use xcr_codec::wire::WireError;
 
 /// Most contract operations one seal may put in order. Operations a seal has no room for wait
 /// for the next one.
@@ -215,6 +216,68 @@ impl SealReserves {
             + self.pool.map_or(0, |_| 40)
             + self.relay.map_or(0, |_| 44)
             + self.dag_batches.map_or(0, |_| 40)
+    }
+
+    /// Fallible, non-panicking wire encoder verifying list bounds, strict ascending address order,
+    /// non-zero stealth amounts, and optional tail invariants (`A3-MED-01`). Leaves `out` unchanged
+    /// on error.
+    pub fn try_encode_into(&self, out: &mut Vec<u8>) -> Result<(), WireError> {
+        if self.account_nonce_pins.len() > MAX_SEAL_RESERVED_ACCOUNTS {
+            return Err(WireError::LengthOverflow {
+                len: self.account_nonce_pins.len(),
+                max: MAX_SEAL_RESERVED_ACCOUNTS,
+            });
+        }
+        if self.account_nonce_pins.windows(2).any(|w| w[0].0 >= w[1].0) {
+            return Err(WireError::NotStrictlySorted);
+        }
+        if self.stealth.len() > MAX_SEAL_RESERVED_STEALTH {
+            return Err(WireError::LengthOverflow {
+                len: self.stealth.len(),
+                max: MAX_SEAL_RESERVED_STEALTH,
+            });
+        }
+        if self.stealth.iter().any(|(_, amt)| amt.is_zero()) {
+            return Err(WireError::LengthUnderflow { len: 0, min: 1 });
+        }
+        if self.stealth.windows(2).any(|w| w[0].0 >= w[1].0) {
+            return Err(WireError::NotStrictlySorted);
+        }
+        if let Some(pool) = &self.pool {
+            if pool.spends as usize > MAX_SEAL_POOL_SPENDS {
+                return Err(WireError::LengthOverflow {
+                    len: pool.spends as usize,
+                    max: MAX_SEAL_POOL_SPENDS,
+                });
+            }
+            if pool.releases as usize > MAX_SEAL_POOL_RELEASES {
+                return Err(WireError::LengthOverflow {
+                    len: pool.releases as usize,
+                    max: MAX_SEAL_POOL_RELEASES,
+                });
+            }
+            if pool.spends.saturating_add(pool.releases) == 0 {
+                return Err(WireError::LengthUnderflow { len: 0, min: 1 });
+            }
+        }
+        if let Some(relay) = &self.relay
+            && relay.relay_count == 0
+        {
+            return Err(WireError::LengthUnderflow { len: 0, min: 1 });
+        }
+        if let Some(dag) = &self.dag_batches {
+            if dag.wave_count == 0 || dag.op_count == 0 {
+                return Err(WireError::LengthUnderflow { len: 0, min: 1 });
+            }
+            if dag.op_count as usize > MAX_SEAL_OPS {
+                return Err(WireError::LengthOverflow {
+                    len: dag.op_count as usize,
+                    max: MAX_SEAL_OPS,
+                });
+            }
+        }
+        self.encode_into(out);
+        Ok(())
     }
 
     pub fn encode_into(&self, out: &mut Vec<u8>) {
@@ -447,6 +510,41 @@ impl SealHeader {
         Self::ENCODED_LEN + self.extensions.len()
     }
 
+    /// Fallible wire encoder returning [`WireError`] when `extensions` exceeds
+    /// [`MAX_SEAL_HEADER_EXTENSIONS_BYTES`]. Leaves `out` unchanged on error.
+    pub fn try_encode_into(&self, out: &mut Vec<u8>) -> Result<(), WireError> {
+        let max = MAX_SEAL_HEADER_EXTENSIONS_BYTES.min(u32::MAX as usize);
+        if self.extensions.len() > max {
+            return Err(WireError::LengthOverflow {
+                len: self.extensions.len(),
+                max,
+            });
+        }
+        let ext_len =
+            u32::try_from(self.extensions.len()).map_err(|_| WireError::LengthOverflow {
+                len: self.extensions.len(),
+                max: u32::MAX as usize,
+            })?;
+        out.extend_from_slice(&self.version.to_le_bytes());
+        out.extend_from_slice(&self.shard_id.to_le_bytes());
+        out.extend_from_slice(&self.epoch.0.to_le_bytes());
+        out.extend_from_slice(self.epoch_seed.as_bytes());
+        out.extend_from_slice(self.prev_seal_id.as_bytes());
+        out.extend_from_slice(&self.time_unix.to_le_bytes());
+        out.extend_from_slice(self.chain_domain_hash.as_bytes());
+        out.extend_from_slice(self.state_root.as_bytes());
+        out.extend_from_slice(&self.cumulative_ponc_work.to_le_bytes());
+        out.extend_from_slice(self.payout_root.as_bytes());
+        out.extend_from_slice(self.relay_context_digest.as_bytes());
+        out.extend_from_slice(self.body_digest.as_bytes());
+        out.extend_from_slice(self.next_epoch_seed.as_bytes());
+        out.extend_from_slice(self.next_committee_root.as_bytes());
+        out.extend_from_slice(&self.endurance_after.bits().to_le_bytes());
+        out.extend_from_slice(&ext_len.to_le_bytes());
+        out.extend_from_slice(&self.extensions);
+        Ok(())
+    }
+
     pub fn encode_into(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.version.to_le_bytes());
         out.extend_from_slice(&self.shard_id.to_le_bytes());
@@ -463,10 +561,9 @@ impl SealHeader {
         out.extend_from_slice(self.next_epoch_seed.as_bytes());
         out.extend_from_slice(self.next_committee_root.as_bytes());
         out.extend_from_slice(&self.endurance_after.bits().to_le_bytes());
-        let ext_len = u32::try_from(self.extensions.len())
-            .expect("SealHeader extensions length exceeds u32::MAX");
-        out.extend_from_slice(&ext_len.to_le_bytes());
-        out.extend_from_slice(&self.extensions);
+        let ext_len = self.extensions.len().min(u32::MAX as usize);
+        out.extend_from_slice(&(ext_len as u32).to_le_bytes());
+        out.extend_from_slice(&self.extensions[..ext_len]);
     }
 
     pub fn decode_from(bytes: &[u8], pos: &mut usize) -> Option<Self> {
@@ -550,6 +647,22 @@ pub fn seal_shares_wire_bytes(shares: &[(ComputeShare, PublicKey, PublicKey)]) -
 /// A seal's pool-spend list fits one transport packet.
 const _: () = assert!(
     8 + (MAX_SEAL_POOL_SPENDS + MAX_SEAL_POOL_RELEASES) * 32 + 64
+        <= crate::MAX_FRAGMENTED_PACKET_BYTES
+);
+
+/// A full `MAX_COMMITTEE_MEMBERS` (`64`) `SLH-DSA-256s` `SealLink` sync item (header + 64
+/// precommits with wide state commitments + 64 next-committee seats) fits strictly inside
+/// `MAX_FRAGMENTED_PACKET_BYTES` (`4 MiB`, `A2-HIGH-04`).
+const _: () = assert!(
+    SealHeader::ENCODED_LEN
+        + MAX_SEAL_HEADER_EXTENSIONS_BYTES
+        + (8 + 4
+            + 32
+            + 2
+            + xcr_consensus::MAX_COMMITTEE_MEMBERS
+                * (32 + 32 + 2 + xcr_crypto::SLH_DSA_256S_WIRE_SIG_BYTES + 1 + 8 + 65))
+        + (4 + xcr_consensus::MAX_COMMITTEE_MEMBERS * (32 + 33 + 8))
+        + 64
         <= crate::MAX_FRAGMENTED_PACKET_BYTES
 );
 

@@ -641,17 +641,7 @@ fn h04_repeated_archive_and_revive_cycles_decrement_unreplenished_archived_bits(
             .archive_accounts_root_only(&[addr], ep, Amount::from_bits(1_000), false, true)
             .unwrap()
             .expect("archived root-only");
-        // State transition increments unreplenished_archived_bits when archival happens.
-        let next_u = st
-            .unreplenished_archived_bits
-            .saturating_add(balance.bits());
-        st.apply_in_memory(
-            WalRecord::SetTrailingFeeEms {
-                trailing_fee_ems_bits: st.trailing_fee_ems_bits,
-                unreplenished_archived_bits: next_u,
-            },
-            true,
-        );
+        // `archive_accounts_root_only` atomically increments `unreplenished_archived_bits`.
         assert_eq!(st.unreplenished_archived_bits, balance.bits());
 
         let (leaf, proof) = batch.tree.prove(&addr).unwrap();
@@ -1136,4 +1126,1329 @@ fn h01_e07_c01_u64_counters_stableswap_pool_and_state_bond_locks() {
     let released_root = dst.state_merkle_root();
     dst.recompute_state_tree();
     assert_eq!(dst.state_merkle_root(), released_root);
+}
+
+// ============================================================================================== //
+// FA4 Remediation Regression Tests (P-C07, P-C10, P-C03, HIGH state/archival/bond/quota fixes)
+// ============================================================================================== //
+
+fn test_replay_wal(records: &[WalRecord]) -> LedgerState {
+    let mut wal = crate::WAL_MAGIC.to_vec();
+    for (idx, rec) in records.iter().enumerate() {
+        crate::disk_formats::encode_wal_record_frame_into(rec, (idx + 1) as u64, &mut wal)
+            .expect("encode WAL record");
+    }
+    let report = crate::WalEngine::from_replayed_wal_bytes(&wal, None).expect("replay WAL");
+    assert_eq!(report.replayed_records, records.len());
+    assert_eq!(report.truncated_tail_bytes, 0);
+    report.engine.into_state()
+}
+
+fn test_snapshot_roundtrip(src: &LedgerState) -> LedgerState {
+    let mut recs = Vec::new();
+    for (&address, stored) in &src.accounts {
+        recs.push(WalRecord::UpsertAccount {
+            address,
+            public_key: stored.public_key,
+            state: stored.state.clone(),
+        });
+    }
+    let anchor = src.default_snapshot_anchor();
+    recs.extend(src.contract_snapshot_records(anchor));
+
+    let mut dst = LedgerState::new();
+    dst.latest_epoch = src.latest_epoch;
+    dst.circulating_supply = src.circulating_supply;
+    dst.total_burned = src.total_burned;
+    for &nf in &src.spent_nullifiers {
+        dst.insert_nullifier_mem(nf, true);
+    }
+    for rec in recs {
+        let wire = rec.to_tagged_bytes();
+        let decoded = WalRecord::from_tagged_bytes(&wire).expect("snapshot record round-trip");
+        assert_eq!(decoded, rec);
+        dst.apply_snapshot_record(decoded, true);
+    }
+    dst
+}
+
+fn reference_backup_note_tree_384_root(backup_cms: &[[u8; 48]]) -> [u8; 48] {
+    use xcr_stark::m31_suite::shake256_384;
+    const LEAF_TAG: &str = "XCR.POOL.EMERGENCY.TREE.LEAF.SHAKE256.V1";
+    const NODE_TAG: &str = "XCR.POOL.EMERGENCY.TREE.NODE.SHAKE256.V1";
+    let mut empty = vec![[0u8; 48]; crate::BACKUP_NOTE_TREE_384_DEPTH + 1];
+    for d in 0..crate::BACKUP_NOTE_TREE_384_DEPTH {
+        empty[d + 1] = shake256_384(NODE_TAG, &[&empty[d], &empty[d]]);
+    }
+    if backup_cms.is_empty() {
+        return empty[crate::BACKUP_NOTE_TREE_384_DEPTH];
+    }
+    let mut level: Vec<[u8; 48]> = backup_cms
+        .iter()
+        .map(|cm| shake256_384(LEAF_TAG, &[cm]))
+        .collect();
+    for empty_d in empty.iter().take(crate::BACKUP_NOTE_TREE_384_DEPTH) {
+        let mut next = Vec::with_capacity(level.len().div_ceil(2));
+        for j in 0..level.len().div_ceil(2) {
+            let left = &level[2 * j];
+            let right = level.get(2 * j + 1).unwrap_or(empty_d);
+            next.push(shake256_384(NODE_TAG, &[left, right]));
+        }
+        level = next;
+    }
+    level[0]
+}
+
+#[test]
+fn fa4_p_c07_era1_rollover_retired_note_root_undo_and_fail_closed_compaction() {
+    // Part A: Multi-note crossing `PQ_POOL_ERA_CAPACITY` (`2^32 - 1` -> `2^32 + 1`):
+    // Era 0 retires, Era 1 becomes active and MUST NOT be marked retired on note 0!
+    let mut st = LedgerState::new();
+    st.latest_epoch = EpochId(100);
+    st.pq_pool_total_notes = PQ_POOL_ERA_CAPACITY - 1;
+    st.pq_pool_active_era = 0;
+    let depositor = test_addr(9000);
+    st.upsert_account_mem(
+        depositor,
+        StoredAccount {
+            public_key: test_pk(90),
+            state: AccountState::new(Amount::from_bits(50_000), Amount::ZERO),
+        },
+        true,
+    );
+    st.recompute_state_tree();
+
+    let frozen_era_0 = domain_hash("XCR.TEST.FA4.PC07.ROOT", &[b"era0"]);
+    let active_era_1 = domain_hash("XCR.TEST.FA4.PC07.ROOT", &[b"era1"]);
+    let rollover_rec = WalRecord::UpsertPqPool {
+        tx_id: domain_hash("XCR.TEST.FA4.PC07.TX", &[b"cross"]),
+        nullifiers: Vec::new(),
+        notes: vec![vec![0xA0; 16], vec![0xA1; 16]],
+        roots: vec![frozen_era_0, active_era_1],
+        frontier: Vec::new(),
+        new_pool_balance: Amount::from_bits(20_000),
+        account_updates: vec![(depositor, Amount::from_bits(30_000))],
+        fee_burned: Amount::ZERO,
+    };
+
+    let root_before = st.state_merkle_root();
+    let root_384_before = st.build_state_tree_384().root();
+
+    let mut undo = LedgerUndoLog::begin(&st);
+    undo.apply_in_memory(&mut st, rollover_rec.clone(), true);
+
+    assert_eq!(st.pq_pool_total_notes, PQ_POOL_ERA_CAPACITY + 1);
+    assert_eq!(st.pq_pool_active_era, 1);
+    assert_eq!(st.pq_pool_era_retired_at.get(&0), Some(&100));
+    assert!(
+        !st.pq_pool_era_retired_at.contains_key(&1),
+        "brand-new Era 1 must NEVER be marked retired on rollover"
+    );
+    assert_eq!(st.retired_era_note_roots.get(&0), Some(&frozen_era_0.0));
+    assert!(!st.retired_era_note_roots.contains_key(&1));
+    assert!(st.pq_pool_frozen_era_roots.contains(&frozen_era_0));
+    assert!(!st.pq_pool_frozen_era_roots.contains(&active_era_1));
+    assert!(st.pq_pool_roots.contains(&active_era_1));
+
+    let inc_root = st.state_merkle_root();
+    st.recompute_state_tree();
+    assert_eq!(st.state_merkle_root(), inc_root);
+
+    // Undo rollback MUST restore `pq_pool_era_retired_at`, `retired_era_note_roots`,
+    // `pq_pool_active_era`, `pq_pool_total_notes`, and exact 256-bit & 384-bit state roots.
+    undo.rollback(&mut st);
+    assert_eq!(st.pq_pool_active_era, 0);
+    assert_eq!(st.pq_pool_total_notes, PQ_POOL_ERA_CAPACITY - 1);
+    assert!(st.pq_pool_era_retired_at.is_empty());
+    assert!(st.retired_era_note_roots.is_empty());
+    assert_eq!(st.state_merkle_root(), root_before);
+    assert_eq!(st.build_state_tree_384().root(), root_384_before);
+
+    // Part B: Exact boundary note (`2^32 - 1` -> `2^32`, single `roots = [frozen_era_0]`):
+    // `retired_era_note_roots[0]` must STILL be populated and Era 1 must NOT be retired.
+    let mut boundary_st = st.clone();
+    let boundary_rec = WalRecord::UpsertPqPool {
+        tx_id: domain_hash("XCR.TEST.FA4.PC07.TX", &[b"boundary"]),
+        nullifiers: Vec::new(),
+        notes: vec![vec![0xB0; 16]],
+        roots: vec![frozen_era_0],
+        frontier: Vec::new(),
+        new_pool_balance: Amount::from_bits(10_000),
+        account_updates: vec![(depositor, Amount::from_bits(40_000))],
+        fee_burned: Amount::ZERO,
+    };
+    boundary_st.apply_in_memory(boundary_rec, true);
+    assert_eq!(boundary_st.pq_pool_total_notes, PQ_POOL_ERA_CAPACITY);
+    assert_eq!(boundary_st.pq_pool_active_era, 1);
+    assert_eq!(boundary_st.pq_pool_era_retired_at.get(&0), Some(&100));
+    assert!(!boundary_st.pq_pool_era_retired_at.contains_key(&1));
+    assert_eq!(
+        boundary_st.retired_era_note_roots.get(&0),
+        Some(&frozen_era_0.0)
+    );
+    let b_inc = boundary_st.state_merkle_root();
+    boundary_st.recompute_state_tree();
+    assert_eq!(boundary_st.state_merkle_root(), b_inc);
+
+    // Part C: Fail-closed `compact_retired_era_nullifiers_auto` when raw RPO nullifiers are
+    // missing OR incomplete (never fall back to SHA-256 `keyed_nfs`!).
+    st.apply_in_memory(rollover_rec, true);
+    let era0_recorded_root = Hash32(
+        *st.retired_era_note_roots
+            .get(&0)
+            .expect("rollover populated retired_era_note_roots[0]"),
+    );
+    assert_eq!(era0_recorded_root, frozen_era_0);
+    let raw_1 = [0x11u8; 32];
+    let raw_2 = [0x22u8; 32];
+    let keyed_1 = crate::pq_nullifier_key(&raw_1);
+    let keyed_2 = crate::pq_nullifier_key(&raw_2);
+
+    st.record_era_nullifier(0, keyed_1);
+    st.record_era_nullifier(0, keyed_2);
+    let pre_fail_root = st.state_merkle_root();
+
+    // Case 1: zero raw RPO nullifiers recorded -> MUST FAIL CLOSED with zero state mutation.
+    assert!(
+        st.compact_retired_era_nullifiers_auto(0, 500, 100, era0_recorded_root)
+            .is_err(),
+        "missing raw RPO nullifiers must fail closed instead of building corrupted gap tree"
+    );
+    assert!(!st.is_era_compacted(0));
+    assert_eq!(st.pq_pool_era_nullifiers[&0].len(), 2);
+    assert!(st.spent_nullifiers.contains(&keyed_1));
+    assert!(st.spent_nullifiers.contains(&keyed_2));
+    assert_eq!(st.state_merkle_root(), pre_fail_root);
+
+    // Case 2: only 1 of 2 raw RPO nullifiers recorded -> MUST ALSO FAIL CLOSED cleanly.
+    st.record_era_raw_nullifier(0, raw_1, true);
+    let pre_partial_root = st.state_merkle_root();
+    assert!(
+        st.compact_retired_era_nullifiers_auto(0, 500, 100, era0_recorded_root)
+            .is_err(),
+        "partial raw RPO nullifiers must fail closed"
+    );
+    assert!(!st.is_era_compacted(0));
+    assert_eq!(st.pq_pool_era_nullifiers[&0].len(), 2);
+    assert_eq!(st.state_merkle_root(), pre_partial_root);
+
+    // Case 3: once ALL raw RPO nullifiers are present, auto compaction succeeds using the
+    // rollover-populated `retired_era_note_roots[0]` and exact RPO gap root!
+    st.record_era_raw_nullifier(0, raw_2, true);
+    let (evicted, gap_root) = st
+        .compact_retired_era_nullifiers_auto(0, 500, 100, era0_recorded_root)
+        .expect("complete raw RPO nullifiers compact cleanly");
+    assert_eq!(evicted, 2);
+    let expected_gap =
+        compute_retired_era_nullifier_gap_root(REVIVAL_GAP_TREE_DEPTH, &[raw_1, raw_2]);
+    assert_eq!(gap_root, expected_gap);
+    let rec = st.retired_era_archive(0).expect("era 0 archive record");
+    assert_eq!(rec.frozen_note_root, frozen_era_0);
+    assert_eq!(rec.unspent_archive_root, Hash32(expected_gap));
+    assert_eq!(rec.evicted_nullifier_count, 2);
+    let after_compact_root = st.state_merkle_root();
+    st.recompute_state_tree();
+    assert_eq!(st.state_merkle_root(), after_compact_root);
+
+    // Case 4: empty 0-spend retired era compacts cleanly without any raw nullifiers needed.
+    let mut empty_era_st = boundary_st;
+    let empty_era0_root = Hash32(
+        *empty_era_st
+            .retired_era_note_roots
+            .get(&0)
+            .expect("boundary rollover populated retired_era_note_roots[0]"),
+    );
+    let (empty_evicted, empty_gap) = empty_era_st
+        .compact_retired_era_nullifiers_auto(0, 500, 100, empty_era0_root)
+        .expect("0-spend era compacts cleanly");
+    assert_eq!(empty_evicted, 0);
+    assert_eq!(
+        empty_gap,
+        compute_retired_era_nullifier_gap_root(REVIVAL_GAP_TREE_DEPTH, &[])
+    );
+    assert_eq!(
+        empty_era_st
+            .retired_era_archive(0)
+            .unwrap()
+            .frozen_note_root,
+        frozen_era_0
+    );
+}
+
+#[test]
+fn fa4_p_c10_dust_swept_dripped_wal_snapshot_384_and_undo() {
+    let mut st = LedgerState::new();
+    let dust_acct = test_addr(9001);
+    let upsert_rec = WalRecord::UpsertAccount {
+        address: dust_acct,
+        public_key: test_pk(91),
+        state: AccountState::new(Amount::from_bits(750), Amount::ZERO),
+    };
+    st.apply_in_memory(upsert_rec.clone(), true);
+
+    let (arch_recs, _, dust_delta) = st
+        .archive_accounts_root_only_records(
+            &[dust_acct],
+            EpochId(25),
+            Amount::from_bits(1_000),
+            false,
+            true,
+        )
+        .expect("archive dust");
+    assert_eq!(dust_delta, 750);
+    assert_eq!(st.dust_swept_bits, 750);
+    assert_eq!(st.dust_swept_dripped_bits, 0);
+    assert_eq!(st.pending_dust_swept_bits(), 750);
+
+    let before_drip_root = st.state_merkle_root();
+    let before_drip_384 = st.build_state_tree_384().root();
+
+    let drip_rec = st.dust_swept_dripped_record(500);
+    assert_eq!(
+        drip_rec,
+        WalRecord::SetDustSweptDripped {
+            dust_swept_dripped_bits: 500
+        }
+    );
+
+    let mut undo = LedgerUndoLog::begin(&st);
+    undo.apply_in_memory(&mut st, drip_rec.clone(), true);
+    assert_eq!(st.dust_swept_dripped_bits, 500);
+    assert_eq!(st.pending_dust_swept_bits(), 250);
+    assert_ne!(st.state_merkle_root(), before_drip_root);
+    assert_ne!(st.build_state_tree_384().root(), before_drip_384);
+
+    // Undo rollback restores both 256-bit and 384-bit state roots bit-for-bit.
+    undo.rollback(&mut st);
+    assert_eq!(st.dust_swept_dripped_bits, 0);
+    assert_eq!(st.state_merkle_root(), before_drip_root);
+    assert_eq!(st.build_state_tree_384().root(), before_drip_384);
+
+    // Apply via `record_dust_swept_dripped` and verify WAL replay + snapshot round-trip.
+    st.record_dust_swept_dripped(500);
+    assert_eq!(st.dust_swept_dripped_bits, 500);
+    assert_eq!(st.pending_dust_swept_bits(), 250);
+
+    let mut wal_log = vec![upsert_rec];
+    wal_log.extend(arch_recs);
+    wal_log.push(drip_rec);
+    let replayed = test_replay_wal(&wal_log);
+    assert_eq!(replayed.dust_swept_bits, 750);
+    assert_eq!(replayed.dust_swept_dripped_bits, 500);
+    assert_eq!(replayed.state_merkle_root(), st.state_merkle_root());
+    assert_eq!(
+        replayed.build_state_tree_384().root(),
+        st.build_state_tree_384().root()
+    );
+
+    let snapped = test_snapshot_roundtrip(&st);
+    assert_eq!(snapped.dust_swept_dripped_bits, 500);
+    assert_eq!(snapped.state_merkle_root(), st.state_merkle_root());
+    assert_eq!(
+        snapped.build_state_tree_384().root(),
+        st.build_state_tree_384().root()
+    );
+}
+
+#[test]
+fn fa4_p_c03_pool_sunset_and_backup_frontier_384_parity_wal_snapshot_undo() {
+    // 1. Verify incremental `BackupNoteFrontier384` matches full reference depth-48 SHAKE256-384
+    //    Merkle tree across every boundary leaf count (powers of two and odd counts).
+    let mut leaves = Vec::new();
+    let mut st = LedgerState::new();
+    for i in 0u64..33 {
+        let mut leaf = [0u8; 48];
+        leaf[..8].copy_from_slice(&i.to_le_bytes());
+        leaf[8..40]
+            .copy_from_slice(domain_hash("XCR.TEST.FA4.PC03.LEAF", &[&i.to_le_bytes()]).as_bytes());
+        leaves.push(leaf);
+        let (leaf_idx, root) = st
+            .append_pq_pool_backup_note_384(leaf, true)
+            .expect("append backup leaf");
+        assert_eq!(leaf_idx, i);
+        let count = i + 1;
+        if matches!(count, 1 | 2 | 3 | 4 | 5 | 7 | 8 | 9 | 17 | 33) {
+            let expected = reference_backup_note_tree_384_root(&leaves);
+            assert_eq!(
+                root, expected,
+                "BackupNoteFrontier384 diverged from reference at leaf count {count}"
+            );
+        }
+    }
+    assert_eq!(st.pq_pool_backup_tree_384_leaves_count, 33);
+    assert_eq!(
+        st.pq_pool_backup_root_384,
+        reference_backup_note_tree_384_root(&leaves)
+    );
+    let inc_root = st.state_merkle_root();
+    st.recompute_state_tree();
+    assert_eq!(st.state_merkle_root(), inc_root);
+
+    // Batch helper `append_pq_pool_backup_notes_384` produces identical state.
+    let mut batch_st = LedgerState::new();
+    let batch_root = batch_st
+        .append_pq_pool_backup_notes_384(&leaves, true)
+        .expect("batch append");
+    assert_eq!(batch_root, st.pq_pool_backup_root_384);
+    assert_eq!(
+        batch_st.pq_pool_backup_frontier_384,
+        st.pq_pool_backup_frontier_384
+    );
+    assert_eq!(batch_st.state_merkle_root(), st.state_merkle_root());
+
+    // 2. Consensus-gated `PoolSunsetState` + `SetPqPoolBackupFrontier384` WAL, snapshot, 384, undo.
+    let mut live = LedgerState::new();
+    let pre_root = live.state_merkle_root();
+    let pre_384 = live.build_state_tree_384().root();
+
+    let frontier_rec = WalRecord::SetPqPoolBackupFrontier384 {
+        frontier: st.pq_pool_backup_frontier_384.clone(),
+    };
+    let sunset = crate::PoolSunsetState {
+        frozen_rpo_era: 2,
+        activated_epoch: EpochId(12_345),
+        frozen_pool_balance_bits: 987_654_321,
+        reason_code: 1,
+    };
+    let sunset_rec = WalRecord::SetPqPoolSunset { sunset };
+
+    let mut undo = LedgerUndoLog::begin(&live);
+    undo.apply_in_memory(&mut live, frontier_rec.clone(), true);
+    undo.apply_in_memory(&mut live, sunset_rec.clone(), true);
+
+    assert!(live.is_pq_pool_sunset());
+    assert_eq!(live.pq_pool_sunset, Some(sunset));
+    assert_eq!(live.pq_pool_backup_tree_384_leaves_count, 33);
+    assert_eq!(live.pq_pool_backup_root_384, st.pq_pool_backup_root_384);
+    assert_ne!(live.state_merkle_root(), pre_root);
+    assert_ne!(live.build_state_tree_384().root(), pre_384);
+
+    let after_root = live.state_merkle_root();
+    let after_384 = live.build_state_tree_384().root();
+
+    // Undo rollback restores both sunset and backup frontier cleanly.
+    undo.rollback(&mut live);
+    assert!(!live.is_pq_pool_sunset());
+    assert_eq!(live.pq_pool_backup_tree_384_leaves_count, 0);
+    assert_eq!(live.pq_pool_backup_root_384, [0u8; 48]);
+    assert_eq!(live.state_merkle_root(), pre_root);
+    assert_eq!(live.build_state_tree_384().root(), pre_384);
+
+    // WAL replay & snapshot round-trip produce bit-identical 256-bit and 384-bit state roots.
+    let replayed = test_replay_wal(&[frontier_rec, sunset_rec]);
+    assert_eq!(replayed.pq_pool_sunset, Some(sunset));
+    assert_eq!(replayed.pq_pool_backup_tree_384_leaves_count, 33);
+    assert_eq!(replayed.state_merkle_root(), after_root);
+    assert_eq!(replayed.build_state_tree_384().root(), after_384);
+
+    let snapped = test_snapshot_roundtrip(&replayed);
+    assert_eq!(snapped.pq_pool_sunset, Some(sunset));
+    assert_eq!(snapped.pq_pool_backup_tree_384_leaves_count, 33);
+    assert_eq!(snapped.state_merkle_root(), after_root);
+    assert_eq!(snapped.build_state_tree_384().root(), after_384);
+}
+
+#[test]
+fn fa4_high_root_only_archival_revival_waterlines_protected_and_dormancy_threshold() {
+    // Part A: Atomic `ArchiveRootOnly` + `ReviveRootOnly` WAL records, `unreplenished_archived_bits`,
+    // `revived_account_nonces`, `root_only_*` waterlines in both 256-bit & 384-bit trees, undo.
+    let mut st = LedgerState::new();
+    let kp = Keypair::from_seed(SignatureScheme::Ed25519, [0x42; 32]);
+    let alice = kp.public_key().to_address();
+    let mut acct_state = AccountState::new(Amount::from_bits(250_000), Amount::from_bits(50_000));
+    acct_state.nonce = 19;
+    acct_state.last_touched_epoch = EpochId(1);
+    let upsert_alice = WalRecord::UpsertAccount {
+        address: alice,
+        public_key: kp.public_key(),
+        state: acct_state,
+    };
+    st.apply_in_memory(upsert_alice.clone(), true);
+
+    let pre_arch_root = st.state_merkle_root();
+    let pre_arch_384 = st.build_state_tree_384().root();
+
+    let (arch_rec, batch_opt, dust_delta) = st
+        .archive_root_only_plan(&[alice], EpochId(500), Amount::from_bits(1_000), false)
+        .expect("plan")
+        .expect("some plan");
+    assert_eq!(dust_delta, 0);
+    let batch = batch_opt.expect("archived batch");
+    let archive_root = batch.tree.root();
+    let (leaf, proof) = batch.tree.prove(&alice).expect("proof");
+
+    let mut arch_undo = LedgerUndoLog::begin(&st);
+    arch_undo.apply_in_memory(&mut st, arch_rec.clone(), true);
+    assert!(!st.accounts.contains_key(&alice));
+    assert_eq!(st.unreplenished_archived_bits, 250_000);
+    assert_eq!(st.root_only_archive_epoch_waterline, EpochId(500));
+    assert_ne!(st.state_merkle_root(), pre_arch_root);
+    assert_ne!(st.build_state_tree_384().root(), pre_arch_384);
+
+    // Undo rollback of `ArchiveRootOnly` restores account, waterlines, unreplenished_archived_bits.
+    arch_undo.rollback(&mut st);
+    assert!(st.accounts.contains_key(&alice));
+    assert_eq!(st.unreplenished_archived_bits, 0);
+    assert_eq!(st.root_only_archive_epoch_waterline, EpochId(0));
+    assert_eq!(st.state_merkle_root(), pre_arch_root);
+    assert_eq!(st.build_state_tree_384().root(), pre_arch_384);
+
+    // Re-apply archival, open epoch 600 seal, then revive via `revive_archived_account_root_only_records`.
+    st.apply_in_memory(arch_rec.clone(), true);
+    let open_seal_600 = WalRecord::OpenSeal {
+        epoch: EpochId(600),
+        time_unix: 1_798_761_600,
+    };
+    st.apply_in_memory(open_seal_600.clone(), true);
+    let pre_revive_root = st.state_merkle_root();
+    let pre_revive_384 = st.build_state_tree_384().root();
+
+    let revive_recs = st
+        .revive_archived_account_root_only_records(archive_root, &leaf, &proof, None)
+        .expect("plan root-only revival");
+    assert_eq!(revive_recs.len(), 1);
+    assert!(matches!(revive_recs[0], WalRecord::ReviveRootOnly { .. }));
+
+    let mut rev_undo = LedgerUndoLog::begin(&st);
+    rev_undo.apply_in_memory(&mut st, revive_recs[0].clone(), true);
+    assert!(st.accounts.contains_key(&alice));
+    assert_eq!(
+        st.accounts[&alice].state.balance,
+        Amount::from_bits(250_000)
+    );
+    assert_eq!(st.accounts[&alice].state.nonce, 19);
+    assert_eq!(st.unreplenished_archived_bits, 0);
+    assert_eq!(
+        st.revived_account_nonces.get(&alice),
+        Some(&(EpochId(600), 19))
+    );
+    let post_revive_root = st.state_merkle_root();
+    let post_revive_384 = st.build_state_tree_384().root();
+
+    // Mutating `revived_account_nonces` MUST change BOTH 256-bit and 384-bit state roots.
+    let mut bumped = st.clone();
+    bumped.apply_in_memory(
+        WalRecord::SetRevivedAccountNonces {
+            entries: vec![(alice, EpochId(600), 20)],
+        },
+        true,
+    );
+    assert_ne!(bumped.state_merkle_root(), post_revive_root);
+    assert_ne!(bumped.build_state_tree_384().root(), post_revive_384);
+
+    // Undo rollback of `ReviveRootOnly` restores archived state bit-for-bit.
+    rev_undo.rollback(&mut st);
+    assert!(!st.accounts.contains_key(&alice));
+    assert_eq!(st.unreplenished_archived_bits, 250_000);
+    assert!(!st.revived_account_nonces.contains_key(&alice));
+    assert_eq!(st.state_merkle_root(), pre_revive_root);
+    assert_eq!(st.build_state_tree_384().root(), pre_revive_384);
+
+    // WAL replay & snapshot round-trip across full archive -> revive lifecycle.
+    st.apply_in_memory(revive_recs[0].clone(), true);
+    let replayed = test_replay_wal(&[
+        upsert_alice,
+        arch_rec,
+        open_seal_600,
+        revive_recs[0].clone(),
+    ]);
+    assert_eq!(replayed.revived_account_nonces, st.revived_account_nonces);
+    assert_eq!(
+        replayed.root_only_archive_epoch_waterline,
+        st.root_only_archive_epoch_waterline
+    );
+    assert_eq!(replayed.state_merkle_root(), post_revive_root);
+    assert_eq!(replayed.build_state_tree_384().root(), post_revive_384);
+
+    let snapped = test_snapshot_roundtrip(&st);
+    assert_eq!(snapped.revived_account_nonces, st.revived_account_nonces);
+    assert_eq!(
+        snapped.root_only_archive_epoch_waterline,
+        st.root_only_archive_epoch_waterline
+    );
+    assert_eq!(snapped.state_merkle_root(), post_revive_root);
+    assert_eq!(snapped.build_state_tree_384().root(), post_revive_384);
+
+    // Part B: `collect_protected_accounts` protects guardian, copilot, state-bond, deposit-filter,
+    // and active agent-quota owners (while sparing revoked agent-quota & unprotected accounts).
+    let mut prot = LedgerState::new();
+    let guardian_owner = test_addr(9101);
+    let copilot_owner = test_addr(9102);
+    let bond_owner = test_addr(9103);
+    let filter_owner = test_addr(9104);
+    let quota_active_owner = test_addr(9105);
+    let quota_revoked_owner = test_addr(9106);
+    let unprotected = test_addr(9107);
+    for (idx, addr) in [
+        guardian_owner,
+        copilot_owner,
+        bond_owner,
+        filter_owner,
+        quota_active_owner,
+        quota_revoked_owner,
+        unprotected,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut s = AccountState::new(Amount::from_bits(50_000), Amount::ZERO);
+        s.last_touched_epoch = EpochId(1);
+        prot.upsert_account_mem(
+            addr,
+            StoredAccount {
+                public_key: test_pk((idx + 1) as u8),
+                state: s,
+            },
+            true,
+        );
+    }
+    prot.apply_in_memory(
+        WalRecord::UpsertGuardianKey {
+            tx_id: domain_hash("XCR.TEST.FA4.PROT", &[b"guardian"]),
+            key: crate::StoredGuardianKey {
+                owner: guardian_owner,
+                generation: 1,
+                root: Hash32([0x11; 32]),
+                active_from_unix: 100,
+                previous_root: Hash32::ZERO,
+            },
+        },
+        true,
+    );
+    prot.apply_in_memory(
+        WalRecord::UpsertCopilot {
+            tx_id: domain_hash("XCR.TEST.FA4.PROT", &[b"copilot"]),
+            copilot: crate::StoredCopilot {
+                owner: copilot_owner,
+                current: Some(test_pk(77)),
+                pending: None,
+            },
+            account_updates: Vec::new(),
+            fee_burned: Amount::ZERO,
+        },
+        true,
+    );
+    prot.apply_in_memory(
+        WalRecord::SetStateBondLockWithOwner {
+            object_id: state_bond_object_key("order", b"o1"),
+            owner: bond_owner,
+            locked_bond_bits: 10_000,
+        },
+        true,
+    );
+    prot.apply_in_memory(
+        WalRecord::UpsertGovOrShield {
+            tx_id: domain_hash("XCR.TEST.FA4.PROT", &[b"filter"]),
+            poll: None,
+            delegate_update: None,
+            shield: Some(crate::StoredDepositFilter {
+                owner: filter_owner,
+                min_deposit: Amount::from_bits(5_000),
+                strict_allowlist_only: false,
+                allowlist: Vec::new(),
+            }),
+            account_updates: Vec::new(),
+            fee_burned: Amount::ZERO,
+        },
+        true,
+    );
+    prot.apply_in_memory(
+        WalRecord::UpsertAgentQuotaPolicy {
+            tx_id: None,
+            owner: quota_active_owner,
+            policy: xcr_contracts::restricted_keys::AgentQuotaPolicy {
+                agent_key: test_pk(81),
+                max_bits_per_epoch: 100_000,
+                max_bits_per_tx: 10_000,
+                allowed_recipients: Vec::new(),
+                revoked_by_owner: false,
+                expiry_epoch: None,
+            },
+            account_updates: Vec::new(),
+            fee_burned: Amount::ZERO,
+        },
+        true,
+    );
+    prot.apply_in_memory(
+        WalRecord::UpsertAgentQuotaPolicy {
+            tx_id: None,
+            owner: quota_revoked_owner,
+            policy: xcr_contracts::restricted_keys::AgentQuotaPolicy {
+                agent_key: test_pk(82),
+                max_bits_per_epoch: 100_000,
+                max_bits_per_tx: 10_000,
+                allowed_recipients: Vec::new(),
+                revoked_by_owner: true,
+                expiry_epoch: None,
+            },
+            account_updates: Vec::new(),
+            fee_burned: Amount::ZERO,
+        },
+        true,
+    );
+
+    let empty_excl = BTreeSet::new();
+    let archivable: BTreeSet<Address> = prot
+        .select_dormant_archivable_bucketed(1_000, 10, 10, 0, 10, 100, &empty_excl)
+        .into_iter()
+        .collect();
+    assert!(!archivable.contains(&guardian_owner));
+    assert!(!archivable.contains(&copilot_owner));
+    assert!(!archivable.contains(&bond_owner));
+    assert!(!archivable.contains(&filter_owner));
+    assert!(!archivable.contains(&quota_active_owner));
+    assert!(archivable.contains(&quota_revoked_owner));
+    assert!(archivable.contains(&unprotected));
+
+    // Part C: `dormancy_index` custom `dust_threshold_bits` parity (both above AND below default).
+    let mut dorm = LedgerState::new();
+    let default_thresh = crate::DUST_ACCOUNT_THRESHOLD_BITS;
+    let specs: [(u32, u128, u64); 4] = [
+        (9201, 0, 10),                  // tier 0 (empty), dormant at ep 10
+        (9202, default_thresh / 2, 12), // tier 1 (default dust), dormant at ep 12
+        (9203, default_thresh * 2, 15), // tier 2 (default funded), dormant at ep 15
+        (9204, default_thresh * 10, 5), // tier 2 (large funded), dormant at ep 5
+    ];
+    for (idx, (tag, bits, touched)) in specs.into_iter().enumerate() {
+        let mut s = AccountState::new(Amount::from_bits(bits), Amount::ZERO);
+        s.last_touched_epoch = EpochId(touched);
+        dorm.upsert_account_mem(
+            test_addr(tag),
+            StoredAccount {
+                public_key: test_pk((idx + 10) as u8),
+                state: s,
+            },
+            true,
+        );
+    }
+
+    // Threshold ABOVE default: account 9203 (`2 * default`) becomes dust (dormant after 50 epochs)
+    // while funded window is 500 epochs; account 9204 stays funded (dormant at ep 5 <= 600 - 500).
+    let high_thresh = default_thresh * 4;
+    let cur_ep = 600u64;
+    let (expected_high, _) = dorm.dormant_archivable_accounts_with_dust_tier(
+        cur_ep,
+        500,
+        10,
+        high_thresh,
+        50,
+        100,
+        100,
+        None,
+        &empty_excl,
+    );
+    let selected_high =
+        dorm.select_dormant_archivable_bucketed(cur_ep, 500, 10, high_thresh, 50, 100, &empty_excl);
+    let count_high = dorm.dormant_archivable_count(cur_ep, 500, 10, high_thresh, 50);
+    assert_eq!(count_high, expected_high.len());
+    assert_eq!(
+        selected_high.iter().copied().collect::<BTreeSet<_>>(),
+        expected_high.iter().copied().collect::<BTreeSet<_>>()
+    );
+    assert!(selected_high.contains(&test_addr(9203)));
+
+    // Threshold BELOW default: account 9202 (`default / 2`) becomes funded (NOT dust!).
+    // With `cur_ep_low = 100`, funded threshold = 200 (not dormant!), dust threshold = 50 (dormant):
+    // 9202 MUST NOT be selected as dust!
+    let low_thresh = default_thresh / 4;
+    let cur_ep_low = 100u64;
+    let (expected_low, _) = dorm.dormant_archivable_accounts_with_dust_tier(
+        cur_ep_low,
+        200,
+        10,
+        low_thresh,
+        50,
+        100,
+        100,
+        None,
+        &empty_excl,
+    );
+    let selected_low = dorm.select_dormant_archivable_bucketed(
+        cur_ep_low,
+        200,
+        10,
+        low_thresh,
+        50,
+        100,
+        &empty_excl,
+    );
+    let count_low = dorm.dormant_archivable_count(cur_ep_low, 200, 10, low_thresh, 50);
+    assert_eq!(count_low, expected_low.len());
+    assert_eq!(selected_low, expected_low);
+    assert!(!selected_low.contains(&test_addr(9202)));
+    assert!(selected_low.contains(&test_addr(9201)));
+}
+
+#[test]
+fn fa4_high_extension_bond_state_bond_owners_and_agent_quotas_wal_snapshot_384_undo() {
+    // Part A: `extension_rollup` `entry.bond` folded into `locked_contracts_total_bits` + undo.
+    let mut st = LedgerState::new();
+    let ext_id = domain_hash("XCR.TEST.FA4.EXT", &[b"rollup1"]);
+    let owner = test_addr(9301);
+
+    for (bond_bits, label) in [
+        (50_000u128, "register"),
+        (80_000, "topup"),
+        (30_000, "slash"),
+        (0, "release"),
+    ] {
+        let pre_locked = st.locked_contracts_total_bits;
+        let pre_root = st.state_merkle_root();
+        let entry = xcr_contracts::extension_rollup::ExtensionRegistryEntry::new(
+            ext_id,
+            xcr_contracts::extension_rollup::PROOF_SUITE_GOLDILOCKS_SHA3_384_V1,
+            Hash32([0x55; 32]),
+            owner,
+            Amount::from_bits(bond_bits),
+        );
+        let rec = WalRecord::RecordExtensionEntry { entry };
+        let mut undo = LedgerUndoLog::begin(&st);
+        undo.apply_in_memory(&mut st, rec.clone(), true);
+        assert_eq!(
+            st.locked_contracts_total_bits, bond_bits,
+            "extension bond accounting failed at step {label}"
+        );
+        let inc_locked = st.locked_contracts_total_bits;
+        st.recompute_state_tree();
+        assert_eq!(
+            st.locked_contracts_total_bits, inc_locked,
+            "recompute_state_tree diverged from incremental locked_contracts_total_bits at {label}"
+        );
+        undo.rollback(&mut st);
+        assert_eq!(st.locked_contracts_total_bits, pre_locked);
+        assert_eq!(st.state_merkle_root(), pre_root);
+
+        st.apply_in_memory(rec, true);
+    }
+
+    // Re-register with non-zero bond for combined WAL + snapshot round-trip.
+    let ext_final = WalRecord::RecordExtensionEntry {
+        entry: xcr_contracts::extension_rollup::ExtensionRegistryEntry::new(
+            ext_id,
+            xcr_contracts::extension_rollup::PROOF_SUITE_GOLDILOCKS_SHA3_384_V1,
+            Hash32([0x77; 32]),
+            owner,
+            Amount::from_bits(45_000),
+        ),
+    };
+    st.apply_in_memory(ext_final.clone(), true);
+    assert_eq!(st.locked_contracts_total_bits, 45_000);
+
+    // Part B: `state_bond_lock_owners` via `SetStateBondLockWithOwner` (WAL, snapshot, 384, undo).
+    let bond_obj = state_bond_object_key("vault", b"v99");
+    let owner_a = test_addr(9302);
+    let owner_b = test_addr(9303);
+    let lock_a = WalRecord::SetStateBondLockWithOwner {
+        object_id: bond_obj,
+        owner: owner_a,
+        locked_bond_bits: 12_345,
+    };
+    let pre_bond_root = st.state_merkle_root();
+    let pre_bond_384 = st.build_state_tree_384().root();
+    let mut bond_undo = LedgerUndoLog::begin(&st);
+    bond_undo.apply_in_memory(&mut st, lock_a.clone(), true);
+    assert_eq!(st.state_bond_lock_owner(&bond_obj), Some(owner_a));
+    assert_eq!(
+        st.locked_state_bond_with_owner(&bond_obj),
+        Some((owner_a, 12_345))
+    );
+    assert_eq!(st.locked_contracts_total_bits, 45_000 + 12_345);
+    let root_owner_a = st.state_merkle_root();
+    let root384_owner_a = st.build_state_tree_384().root();
+
+    // Changing owner changes BOTH 256-bit and 384-bit state roots.
+    let mut alt = st.clone();
+    alt.apply_in_memory(
+        WalRecord::SetStateBondLockWithOwner {
+            object_id: bond_obj,
+            owner: owner_b,
+            locked_bond_bits: 12_345,
+        },
+        true,
+    );
+    assert_ne!(alt.state_merkle_root(), root_owner_a);
+    assert_ne!(alt.build_state_tree_384().root(), root384_owner_a);
+
+    // Releasing (`locked_bond_bits == 0`) clears BOTH `state_bond_locks` and `state_bond_lock_owners`.
+    alt.apply_in_memory(
+        WalRecord::SetStateBondLockWithOwner {
+            object_id: bond_obj,
+            owner: owner_b,
+            locked_bond_bits: 0,
+        },
+        true,
+    );
+    assert_eq!(alt.locked_state_bond(&bond_obj), 0);
+    assert_eq!(alt.state_bond_lock_owner(&bond_obj), None);
+    assert_eq!(alt.state_merkle_root(), pre_bond_root);
+    assert_eq!(alt.build_state_tree_384().root(), pre_bond_384);
+
+    // Rollback of `lock_a` restores pre-bond state bit-for-bit.
+    bond_undo.rollback(&mut st);
+    assert_eq!(st.state_bond_lock_owner(&bond_obj), None);
+    assert_eq!(st.locked_contracts_total_bits, 45_000);
+    assert_eq!(st.state_merkle_root(), pre_bond_root);
+    assert_eq!(st.build_state_tree_384().root(), pre_bond_384);
+    st.apply_in_memory(lock_a.clone(), true);
+
+    // Part C: Persisted `AgentQuotaPolicy` + per-epoch spends (16-policy cap, epoch reset, WAL,
+    // snapshot, 256-bit & 384-bit state roots, undo).
+    let q_owner = test_addr(9304);
+    let agent_pk = test_pk(44);
+    let agent_addr = agent_pk.to_address();
+    let policy = xcr_contracts::restricted_keys::AgentQuotaPolicy {
+        agent_key: agent_pk,
+        max_bits_per_epoch: 500_000,
+        max_bits_per_tx: 100_000,
+        allowed_recipients: vec![test_addr(9399)],
+        revoked_by_owner: false,
+        expiry_epoch: Some(1_000),
+    };
+    let policy_rec = WalRecord::UpsertAgentQuotaPolicy {
+        tx_id: None,
+        owner: q_owner,
+        policy: policy.clone(),
+        account_updates: Vec::new(),
+        fee_burned: Amount::ZERO,
+    };
+    let spend_rec = WalRecord::RecordAgentQuotaSpend {
+        tx_id: None,
+        owner: q_owner,
+        agent: agent_addr,
+        epoch: EpochId(77),
+        epoch_spent_bits: 80_000,
+        account_updates: Vec::new(),
+        fee_burned: Amount::ZERO,
+    };
+
+    let pre_q_root = st.state_merkle_root();
+    let pre_q_384 = st.build_state_tree_384().root();
+    let mut q_undo = LedgerUndoLog::begin(&st);
+    q_undo.apply_in_memory(&mut st, policy_rec.clone(), true);
+    q_undo.apply_in_memory(&mut st, spend_rec.clone(), true);
+
+    assert_eq!(st.agent_quota_policy(&q_owner, &agent_addr), Some(&policy));
+    assert_eq!(
+        st.agent_quota_epoch_spent(&q_owner, &agent_addr, EpochId(77)),
+        80_000
+    );
+    // New epoch automatically reads as 0 spent.
+    assert_eq!(
+        st.agent_quota_epoch_spent(&q_owner, &agent_addr, EpochId(78)),
+        0
+    );
+    assert_ne!(st.state_merkle_root(), pre_q_root);
+    assert_ne!(st.build_state_tree_384().root(), pre_q_384);
+
+    // Undo rollback restores both maps and both state trees.
+    q_undo.rollback(&mut st);
+    assert!(st.agent_quota_policy(&q_owner, &agent_addr).is_none());
+    assert_eq!(
+        st.agent_quota_epoch_spent(&q_owner, &agent_addr, EpochId(77)),
+        0
+    );
+    assert_eq!(st.state_merkle_root(), pre_q_root);
+    assert_eq!(st.build_state_tree_384().root(), pre_q_384);
+
+    // Verify 16-policy per-account cap (`MAX_AGENT_POLICIES_PER_ACCOUNT`).
+    let mut cap_st = LedgerState::new();
+    for i in 0..xcr_contracts::restricted_keys::MAX_AGENT_POLICIES_PER_ACCOUNT {
+        let p = xcr_contracts::restricted_keys::AgentQuotaPolicy {
+            agent_key: test_pk((100 + i) as u8),
+            max_bits_per_epoch: 10_000,
+            max_bits_per_tx: 5_000,
+            allowed_recipients: Vec::new(),
+            revoked_by_owner: false,
+            expiry_epoch: None,
+        };
+        assert!(cap_st.upsert_agent_quota_policy_mem(q_owner, p, true));
+    }
+    let overflow_p = xcr_contracts::restricted_keys::AgentQuotaPolicy {
+        agent_key: test_pk(200),
+        max_bits_per_epoch: 10_000,
+        max_bits_per_tx: 5_000,
+        allowed_recipients: Vec::new(),
+        revoked_by_owner: false,
+        expiry_epoch: None,
+    };
+    assert!(!cap_st.upsert_agent_quota_policy_mem(q_owner, overflow_p, true));
+    assert_eq!(
+        cap_st.agent_quota_policy_count(&q_owner),
+        xcr_contracts::restricted_keys::MAX_AGENT_POLICIES_PER_ACCOUNT
+    );
+
+    // Re-apply policy + spend and verify WAL replay + snapshot round-trip for ALL three features.
+    st.apply_in_memory(policy_rec.clone(), true);
+    st.apply_in_memory(spend_rec.clone(), true);
+    let expected_root = st.state_merkle_root();
+    let expected_384 = st.build_state_tree_384().root();
+
+    let replayed = test_replay_wal(&[ext_final, lock_a, policy_rec, spend_rec]);
+    assert_eq!(replayed.locked_contracts_total_bits, 45_000 + 12_345);
+    assert_eq!(replayed.state_bond_lock_owner(&bond_obj), Some(owner_a));
+    assert_eq!(
+        replayed.agent_quota_policy(&q_owner, &agent_addr),
+        Some(&policy)
+    );
+    assert_eq!(
+        replayed.agent_quota_epoch_spent(&q_owner, &agent_addr, EpochId(77)),
+        80_000
+    );
+    assert_eq!(replayed.state_merkle_root(), expected_root);
+    assert_eq!(replayed.build_state_tree_384().root(), expected_384);
+
+    let snapped = test_snapshot_roundtrip(&st);
+    assert_eq!(snapped.locked_contracts_total_bits, 45_000 + 12_345);
+    assert_eq!(snapped.state_bond_lock_owner(&bond_obj), Some(owner_a));
+    assert_eq!(
+        snapped.agent_quota_policy(&q_owner, &agent_addr),
+        Some(&policy)
+    );
+    assert_eq!(
+        snapped.agent_quota_epoch_spent(&q_owner, &agent_addr, EpochId(77)),
+        80_000
+    );
+    assert_eq!(snapped.state_merkle_root(), expected_root);
+    assert_eq!(snapped.build_state_tree_384().root(), expected_384);
+}
+
+#[test]
+fn fb1_wal_frame_encoder_never_panics_on_refused_or_oversized_records() {
+    use crate::disk_formats::{DiskFormatError, encode_wal_record_frame_into};
+
+    for sample in crate::wal_samples::refused() {
+        let mut buf = vec![0xDE, 0xAD];
+        let res = encode_wal_record_frame_into(&sample.record, 1, &mut buf);
+        assert!(
+            matches!(res, Err(DiskFormatError::InvalidInput(_))),
+            "refused sample `{}` must fail closed without panicking, got {res:?}",
+            sample.name
+        );
+        assert_eq!(
+            buf,
+            vec![0xDE, 0xAD],
+            "failed frame encode must roll back buffer for `{}`",
+            sample.name
+        );
+    }
+
+    // Also verify oversized `Many` list (> MAX_WAL_COLLECTION_ITEMS) fails closed without panic.
+    let huge = WalRecord::SettleCheck {
+        check_id: Hash32([0x44; 32]),
+        account_updates: vec![
+            (test_addr(1), Amount::from_bits(1));
+            crate::MAX_WAL_COLLECTION_ITEMS + 1
+        ],
+        fee_burned: Amount::ZERO,
+        auto_onboard_account: None,
+    };
+    let mut buf = vec![0xCA, 0xFE];
+    assert!(matches!(
+        encode_wal_record_frame_into(&huge, 9, &mut buf),
+        Err(DiskFormatError::InvalidInput(_))
+    ));
+    assert_eq!(buf, vec![0xCA, 0xFE]);
+    assert!(huge.try_to_tagged_bytes().is_err());
+}
+
+#[test]
+fn ra3_state_foundations_holder_snapshot_cross_shard_locked_expiry_dust_and_archive_root() {
+    // 1. `RA3-CRIT-03`: HolderProposalSnapshot WAL (tag 92), snapshot, 256/384 roots, undo.
+    let mut st = LedgerState::new();
+    let snap_v1 = crate::HolderProposalSnapshot {
+        snapshot_root: [0x11; 32],
+        unspent_root: [0x22; 32],
+        pool_value_at_snapshot: 9_876_543_210,
+        snapshot_epoch: EpochId(420),
+    };
+    let snap_rec = WalRecord::SetHolderProposalSnapshot {
+        version: 3,
+        snapshot: snap_v1,
+    };
+    let r0 = st.state_merkle_root();
+    let r0_384 = st.build_state_tree_384().root();
+    let mut undo = LedgerUndoLog::begin(&st);
+    undo.apply_in_memory(&mut st, snap_rec.clone(), true);
+    assert_eq!(st.holder_proposal_snapshot(3), Some(&snap_v1));
+    assert_ne!(st.state_merkle_root(), r0);
+    assert_ne!(st.build_state_tree_384().root(), r0_384);
+    undo.rollback(&mut st);
+    assert!(st.holder_proposal_snapshot(3).is_none());
+    assert_eq!(st.state_merkle_root(), r0);
+    assert_eq!(st.build_state_tree_384().root(), r0_384);
+    st.apply_in_memory(snap_rec.clone(), true);
+
+    // 2. `RA3-CRIT-05`: Dedicated `cross_shard_locked` WAL (tag 93), isolated from
+    //    `extension_locked`, folding native XCR (`Hash32::ZERO`) into `locked_contracts_total_bits`.
+    let xcr_lock_rec = WalRecord::SetCrossShardLocked {
+        source_shard: 0,
+        dest_shard: 2,
+        asset_id: Hash32::ZERO,
+        locked_bits: 77_000,
+    };
+    let token_asset = Hash32([0x7A; 32]);
+    let tok_lock_rec = WalRecord::SetCrossShardLocked {
+        source_shard: 0,
+        dest_shard: 2,
+        asset_id: token_asset,
+        locked_bits: 500,
+    };
+    let pre_cs_root = st.state_merkle_root();
+    let pre_cs_384 = st.build_state_tree_384().root();
+    let mut cs_undo = LedgerUndoLog::begin(&st);
+    cs_undo.apply_in_memory(&mut st, xcr_lock_rec.clone(), true);
+    cs_undo.apply_in_memory(&mut st, tok_lock_rec.clone(), true);
+    assert!(st.extension_locked.is_empty());
+    assert_eq!(st.cross_shard_locked_bits(0, 2, &Hash32::ZERO), 77_000);
+    assert_eq!(st.cross_shard_locked_bits(0, 2, &token_asset), 500);
+    assert_eq!(st.locked_contracts_total_bits, 77_000);
+    assert_ne!(st.state_merkle_root(), pre_cs_root);
+    assert_ne!(st.build_state_tree_384().root(), pre_cs_384);
+    cs_undo.rollback(&mut st);
+    assert_eq!(st.locked_contracts_total_bits, 0);
+    assert!(st.cross_shard_locked.is_empty());
+    assert_eq!(st.state_merkle_root(), pre_cs_root);
+    assert_eq!(st.build_state_tree_384().root(), pre_cs_384);
+    st.apply_in_memory(xcr_lock_rec.clone(), true);
+    st.apply_in_memory(tok_lock_rec.clone(), true);
+
+    // 3. `RA3-CRIT-07`: `AgentQuotaPolicy.expiry_epoch` mutates BOTH 256-bit and 384-bit roots.
+    let q_owner = test_addr(9400);
+    let mut pol = xcr_contracts::restricted_keys::AgentQuotaPolicy {
+        agent_key: test_pk(94),
+        max_bits_per_epoch: 50_000,
+        max_bits_per_tx: 10_000,
+        allowed_recipients: Vec::new(),
+        revoked_by_owner: false,
+        expiry_epoch: None,
+    };
+    st.upsert_agent_quota_policy_mem(q_owner, pol.clone(), true);
+    let r_no_exp = st.state_merkle_root();
+    let r_no_exp_384 = st.build_state_tree_384().root();
+    pol.expiry_epoch = Some(999);
+    let pol_rec = WalRecord::UpsertAgentQuotaPolicy {
+        tx_id: None,
+        owner: q_owner,
+        policy: pol,
+        account_updates: Vec::new(),
+        fee_burned: Amount::ZERO,
+    };
+    st.apply_in_memory(pol_rec.clone(), true);
+    assert_ne!(st.state_merkle_root(), r_no_exp);
+    assert_ne!(st.build_state_tree_384().root(), r_no_exp_384);
+
+    // Verify WAL replay + snapshot round-trip + recompute match for all three.
+    let expected_root = st.state_merkle_root();
+    let expected_384 = st.build_state_tree_384().root();
+    let replayed = test_replay_wal(&[snap_rec, xcr_lock_rec, tok_lock_rec, pol_rec]);
+    assert_eq!(replayed.state_merkle_root(), expected_root);
+    assert_eq!(replayed.build_state_tree_384().root(), expected_384);
+    let snapped = test_snapshot_roundtrip(&st);
+    assert_eq!(snapped.state_merkle_root(), expected_root);
+    assert_eq!(snapped.build_state_tree_384().root(), expected_384);
+    let mut recomputed = st.clone();
+    recomputed.recompute_state_tree();
+    assert_eq!(recomputed.state_merkle_root(), expected_root);
+
+    // 4. `RA2-MED-03`: `set_dust_swept_dripped_mem` & `drain_dust_swept_bits` ALWAYS clamp
+    //    `dust_swept_dripped_bits <= dust_swept_bits`.
+    let mut dst = LedgerState::new();
+    let dust_addr = test_addr(9401);
+    dst.upsert_account_mem(
+        dust_addr,
+        StoredAccount {
+            public_key: test_pk(95),
+            state: AccountState::new(Amount::from_bits(800), Amount::ZERO),
+        },
+        true,
+    );
+    let _ = dst
+        .archive_accounts_root_only(
+            &[dust_addr],
+            EpochId(5),
+            Amount::from_bits(1_000),
+            false,
+            true,
+        )
+        .unwrap();
+    assert_eq!(dst.dust_swept_bits, 800);
+    // Attempting to set dripped > swept MUST clamp to 800.
+    dst.set_dust_swept_dripped_mem(5_000, true);
+    assert_eq!(dst.dust_swept_dripped_bits, 800);
+    // Draining 300 swept bits leaves 500 swept and MUST clamp dripped down to 500!
+    assert_eq!(dst.drain_dust_swept_bits(300, true), 300);
+    assert_eq!(dst.dust_swept_bits, 500);
+    assert_eq!(dst.dust_swept_dripped_bits, 500);
+    let d_inc = dst.state_merkle_root();
+    dst.recompute_state_tree();
+    assert_eq!(dst.state_merkle_root(), d_inc);
+
+    // 5. `RA2-LOW-06`: `ArchiveRootOnly` with mismatched `archive_root` fails closed with zero
+    //    state mutation.
+    let mut ast = LedgerState::new();
+    let target = test_addr(9402);
+    ast.upsert_account_mem(
+        target,
+        StoredAccount {
+            public_key: test_pk(96),
+            state: AccountState::new(Amount::from_bits(5_000), Amount::ZERO),
+        },
+        true,
+    );
+    let (valid_rec, _, _) = ast
+        .archive_root_only_plan(&[target], EpochId(12), Amount::from_bits(100), false)
+        .unwrap()
+        .expect("plan");
+    let bad_rec = match valid_rec.clone() {
+        WalRecord::ArchiveRootOnly {
+            archive_root,
+            epoch,
+            min_resurrection_fee,
+            evict_key_bundles,
+            addresses,
+        } => {
+            let mut wrong = archive_root.0;
+            wrong[0] ^= 0xFF;
+            WalRecord::ArchiveRootOnly {
+                archive_root: Hash32(wrong),
+                epoch,
+                min_resurrection_fee,
+                evict_key_bundles,
+                addresses,
+            }
+        }
+        _ => unreachable!(),
+    };
+    let pre_arch_root = ast.state_merkle_root();
+    ast.apply_in_memory(bad_rec, true);
+    assert!(
+        ast.accounts.contains_key(&target),
+        "mismatched archive_root must fail closed without archiving account"
+    );
+    assert_eq!(ast.state_merkle_root(), pre_arch_root);
+    ast.apply_in_memory(valid_rec, true);
+    assert!(!ast.accounts.contains_key(&target));
+}
+
+#[test]
+fn ra4_med01_handwritten_wal_codecs_return_err_without_panicking_on_invalid_records() {
+    use crate::archival::ArchiveRecord;
+    use crate::disk_formats::encode_wal_record_frame_into;
+    use crate::inheritance::{CascadingEstateEscrow, StoredLegacyState};
+    use crate::offline_allowances::{
+        MAX_STORED_OFFLINE_CLAIMS, StoredOfflineAllowance, StoredOfflineClaim,
+    };
+    use xcr_primitives::{LEGACY_BPS_TOTAL, LegacyAllocation, LegacySplitPolicy};
+
+    let mut buf = Vec::new();
+
+    // 1. ArchivePayload: empty addresses list must return Err, never panic.
+    let bad_archive = WalRecord::Archive(ArchiveRecord::Archive {
+        archive_root: Hash32::ZERO,
+        evict_key_bundles: false,
+        addresses: Vec::new(),
+    });
+    assert!(encode_wal_record_frame_into(&bad_archive, 1, &mut buf).is_err());
+    assert!(buf.is_empty());
+
+    // 2. Policy & KemCiphertext: bad KEM length and empty allocations must return Err, never panic.
+    let bad_legacy_empty = WalRecord::UpsertLegacyState {
+        owner: test_addr(9501),
+        state: StoredLegacyState {
+            policy: Some(LegacySplitPolicy {
+                version: 1,
+                owner: test_addr(9501),
+                inactivity_epochs: 100,
+                grace_epochs: 10,
+                deeds_recipient_index: 0,
+                pool_owner_commitment: Hash32::ZERO,
+                allocations: Vec::new(),
+            }),
+            last_active_epoch: 1,
+            claim_started_epoch: None,
+            finalized_epoch: None,
+        },
+    };
+    assert!(encode_wal_record_frame_into(&bad_legacy_empty, 1, &mut buf).is_err());
+    assert!(buf.is_empty());
+
+    let bad_legacy_kem = WalRecord::UpsertLegacyState {
+        owner: test_addr(9501),
+        state: StoredLegacyState {
+            policy: Some(LegacySplitPolicy {
+                version: 1,
+                owner: test_addr(9501),
+                inactivity_epochs: 100,
+                grace_epochs: 10,
+                deeds_recipient_index: 0,
+                pool_owner_commitment: Hash32::ZERO,
+                allocations: vec![LegacyAllocation {
+                    destination: test_addr(9502),
+                    share_bps: LEGACY_BPS_TOTAL,
+                    kem_alg: 1,
+                    ephemeral_pub: [0x11; 32],
+                    view_tag: 7,
+                    kem_ciphertext: vec![0xAA; 17],
+                    sealed_note: [0x22; 540],
+                }],
+            }),
+            last_active_epoch: 1,
+            claim_started_epoch: None,
+            finalized_epoch: None,
+        },
+    };
+    assert!(encode_wal_record_frame_into(&bad_legacy_kem, 1, &mut buf).is_err());
+    assert!(buf.is_empty());
+
+    // 3. EstateEscrow: empty shares / zero window must return Err, never panic.
+    let bad_escrow = WalRecord::UpsertEstateEscrow {
+        owner: test_addr(9503),
+        escrow: CascadingEstateEscrow {
+            finalized_epoch: 10,
+            claim_window_epochs: 0,
+            shares_bps: Vec::new(),
+            claimed: Vec::new(),
+            stealth_paid_bits: Vec::new(),
+            cascaded: false,
+        },
+    };
+    assert!(encode_wal_record_frame_into(&bad_escrow, 1, &mut buf).is_err());
+    assert!(buf.is_empty());
+
+    // 4. Allowance: oversized claims list must return Err, never panic.
+    let over_claims: Vec<StoredOfflineClaim> = (0..=MAX_STORED_OFFLINE_CLAIMS)
+        .map(|i| {
+            let mut id = [0u8; 32];
+            id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            StoredOfflineClaim {
+                payment_id: Hash32(id),
+                recipient: test_addr(9504),
+                counter: i as u32,
+                slice_start: Amount::ZERO,
+                amount: Amount::from_bits(1),
+                status: 0,
+                paid: Amount::ZERO,
+            }
+        })
+        .collect();
+    let bad_allowance = WalRecord::UpsertOfflineAllowance {
+        tx_id: Hash32::ZERO,
+        allowance: StoredOfflineAllowance {
+            allowance_id: Hash32([9u8; 32]),
+            owner: test_addr(9505),
+            owner_pubkey: test_pk(95),
+            amount: Amount::from_bits(10_000),
+            pay_until_unix: 100,
+            claims_until_unix: 200,
+            paid_out: Amount::ZERO,
+            double_spent: false,
+            closed: false,
+            claims: over_claims,
+        },
+        account_updates: Vec::new(),
+        auto_onboard_account: None,
+        fee_burned: Amount::ZERO,
+    };
+    assert!(encode_wal_record_frame_into(&bad_allowance, 1, &mut buf).is_err());
+    assert!(buf.is_empty());
 }

@@ -249,6 +249,140 @@ pub fn release(
     )
 }
 
+/// `SponsoredRegisterOrTransferHandle` (`tag 222`, `IFR-06`): registers or transfers an
+/// `@name.xcr` handle for `actor` while debiting the registration/transfer `fee` from a signed
+/// [`xcr_wire_protocol::cold_sign_wire::SponsoredFeeVoucherWire`]'s `sponsor` account and
+/// recording the voucher anti-replay nullifier atomically.
+pub fn execute_sponsored_register_handle(
+    chain: &ChainDomain,
+    req: &NodeRpcRequest,
+    state: &LedgerState,
+    ctx: &Ctx,
+) -> Outcome {
+    let NodeRpcRequest::SponsoredRegisterOrTransferHandle {
+        is_transfer,
+        tx_id,
+        normalized_name,
+        actor,
+        actor_pubkey,
+        target_owner,
+        stealth_uri,
+        fee,
+        salt,
+        signature_bytes,
+        sponsor_voucher_bytes,
+    } = req
+    else {
+        unreachable!("dispatched by request type")
+    };
+    if state.spent_nullifiers.contains(tx_id) {
+        return unchanged(
+            state,
+            *tx_id,
+            Amount::ZERO,
+            "handle update already finalized",
+        );
+    }
+    let Some(clean) = normalize_xcr_handle(normalized_name) else {
+        return reject(state, *tx_id, "invalid @name.xcr format");
+    };
+    if clean != *normalized_name || stealth_uri.len() > xcr_crypto::STEALTH_URI_MAX_LEN {
+        return reject(state, *tx_id, "non-canonical handle payload");
+    }
+
+    let (new_owner, new_pubkey) = if !*is_transfer {
+        if state.handles.contains_key(&clean) {
+            return reject(state, *tx_id, "handle @name.xcr is already registered");
+        }
+        let eval_epoch = state.seal_clock.map_or(state.latest_epoch.0, |c| c.epoch.0);
+        let req_fee = registration_fee_for_handle_at_epoch(
+            &clean,
+            eval_epoch,
+            ctx.state_hygiene.launch_handle_dutch_epochs,
+            state.handles.len(),
+        )
+        .max(weight_min_fee(req, ctx));
+        let expected = handle_register_digest(chain, &clean, actor, stealth_uri, *fee, salt);
+        if *fee < req_fee
+            || expected != *tx_id
+            || !verify_handle_sig_in(state, actor_pubkey, actor, tx_id, signature_bytes)
+        {
+            return reject(
+                state,
+                *tx_id,
+                "invalid handle registration signature or fee",
+            );
+        }
+        (*actor, *actor_pubkey)
+    } else {
+        let Some(cur_h) = state.handles.get(&clean) else {
+            return reject(state, *tx_id, "handle not registered");
+        };
+        let expected =
+            handle_transfer_digest(chain, &clean, actor, target_owner, stealth_uri, *fee, salt);
+        if cur_h.owner != *actor
+            || require_weight_fee(req, *fee, ctx).is_err()
+            || expected != *tx_id
+            || !verify_handle_sig_in(state, actor_pubkey, actor, tx_id, signature_bytes)
+            || !state.accounts.contains_key(target_owner)
+        {
+            return reject(state, *tx_id, "invalid handle transfer");
+        }
+        (*target_owner, state.accounts[target_owner].public_key)
+    };
+
+    let (voucher, voucher_nf) = match crate::account_ops::verify_sponsor_voucher_for_beneficiary(
+        chain,
+        sponsor_voucher_bytes,
+        actor,
+        *fee,
+        state,
+        ctx,
+    ) {
+        Ok(v) => v,
+        Err(msg) => return reject(state, *tx_id, msg),
+    };
+    let new_sponsor_bal = match debit_balance_checked(state, &voucher.sponsor, *fee) {
+        Ok(b) => b,
+        Err(err) => return reject(state, *tx_id, err),
+    };
+
+    let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
+    let now_epoch = state.latest_epoch.0;
+    let owner_since_epoch = match state.handles.get(&clean) {
+        Some(h) => h.owner_since_epoch,
+        None => now_epoch,
+    };
+    let message = format!(
+        "sponsored on-chain handle `{}` bound to {}",
+        format_xcr_handle(&clean),
+        new_owner.short_hex()
+    );
+    Change::receipt(
+        vec![
+            WalRecord::UpsertHandle {
+                tx_id: *tx_id,
+                handle: StoredOnchainHandle {
+                    name: clean,
+                    owner: new_owner,
+                    owner_pubkey: new_pubkey,
+                    stealth_uri: stealth_uri.clone(),
+                    owner_since_epoch,
+                },
+                account_updates: vec![(voucher.sponsor, new_sponsor_bal)],
+                fee_burned: fs.burned,
+            },
+            WalRecord::RecordSpentNullifiers {
+                nullifiers: vec![voucher_nf],
+            },
+        ],
+        Some(fs),
+        *tx_id,
+        *fee,
+        message,
+    )
+}
+
 /// `ResolveHandle`: who holds a handle, if anyone.
 pub fn resolve(req: &NodeRpcRequest, state: &LedgerState) -> Outcome {
     let NodeRpcRequest::ResolveHandle { name } = req else {
@@ -279,4 +413,132 @@ pub fn resolve(req: &NodeRpcRequest, state: &LedgerState) -> Outcome {
             owner_since_epoch: 0,
         },
     })
+}
+
+#[cfg(test)]
+mod sponsored_handle_tests {
+    use super::*;
+    use xcr_consensus::{NetworkProfile, RuleSchedule};
+    use xcr_contracts::handles::sign_handle_register_with_keypair_and_fee;
+    use xcr_contracts::keys::account_keypair;
+    use xcr_primitives::{AccountState, EpochId};
+    use xcr_wire_protocol::cold_sign_wire::SponsoredFeeVoucherWire;
+
+    #[test]
+    fn ifr06_sponsored_handle_register_charges_sponsor_and_blocks_voucher_replay() {
+        let chain = NetworkProfile::LocalDevnet.chain_domain();
+        let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+        let now_unix = 1_900_000_000u64;
+        let ctx = Ctx::new(schedule.rules_at(EpochId(0)), now_unix);
+
+        let mut sponsor_kp = account_keypair(&[0xE1; 32]);
+        let mut alice_kp = account_keypair(&[0xE2; 32]);
+        let mut state = LedgerState::new();
+        let sponsor_bal = Amount::from_credits(100).unwrap();
+        state.apply_in_memory(
+            WalRecord::UpsertAccount {
+                address: sponsor_kp.address(),
+                public_key: sponsor_kp.public_key(),
+                state: AccountState::new(sponsor_bal, sponsor_bal),
+            },
+            true,
+        );
+        // Alice has 0 XCR balance; sponsor pays the handle registration fee!
+        state.apply_in_memory(
+            WalRecord::UpsertAccount {
+                address: alice_kp.address(),
+                public_key: alice_kp.public_key(),
+                state: AccountState::new(Amount::ZERO, Amount::ZERO),
+            },
+            true,
+        );
+
+        let fee = Amount::from_credits(5).unwrap();
+        let salt = [0x33; 16];
+        let stealth_uri = String::new();
+        let (norm, actor, actor_pk, signed_fee, tx_id, sig) =
+            sign_handle_register_with_keypair_and_fee(
+                &chain,
+                alice_kp.address(),
+                &mut alice_kp,
+                "@alice.xcr",
+                &stealth_uri,
+                fee,
+                salt,
+            )
+            .unwrap();
+
+        let voucher = SponsoredFeeVoucherWire::sign(
+            &chain,
+            &mut sponsor_kp,
+            alice_kp.address(),
+            fee.bits(),
+            now_unix + 3_600,
+            [0x77; 16],
+        )
+        .unwrap();
+        let req = NodeRpcRequest::SponsoredRegisterOrTransferHandle {
+            is_transfer: false,
+            tx_id,
+            normalized_name: norm,
+            actor,
+            actor_pubkey: actor_pk,
+            target_owner: actor,
+            stealth_uri: stealth_uri.clone(),
+            fee: signed_fee,
+            salt,
+            signature_bytes: sig,
+            sponsor_voucher_bytes: voucher.encode(),
+        };
+        let Outcome::Write(ch) = execute_sponsored_register_handle(&chain, &req, &state, &ctx)
+        else {
+            panic!("valid sponsored handle registration must succeed");
+        };
+        for r in ch.records {
+            state.apply_in_memory(r, true);
+        }
+        assert_eq!(state.handles["alice"].owner, alice_kp.address());
+        assert_eq!(
+            state.accounts[&alice_kp.address()].state.balance,
+            Amount::ZERO
+        );
+        assert_eq!(
+            state.accounts[&sponsor_kp.address()].state.balance,
+            sponsor_bal.checked_sub(fee).unwrap()
+        );
+
+        // Replaying the same sponsor voucher on a second handle (`@alice2.xcr`) MUST be rejected!
+        let (norm2, actor2, actor_pk2, signed_fee2, tx_id2, sig2) =
+            sign_handle_register_with_keypair_and_fee(
+                &chain,
+                alice_kp.address(),
+                &mut alice_kp,
+                "@alice2.xcr",
+                &stealth_uri,
+                fee,
+                [0x34; 16],
+            )
+            .unwrap();
+        let replay_req = NodeRpcRequest::SponsoredRegisterOrTransferHandle {
+            is_transfer: false,
+            tx_id: tx_id2,
+            normalized_name: norm2,
+            actor: actor2,
+            actor_pubkey: actor_pk2,
+            target_owner: actor2,
+            stealth_uri,
+            fee: signed_fee2,
+            salt: [0x34; 16],
+            signature_bytes: sig2,
+            sponsor_voucher_bytes: voucher.encode(),
+        };
+        assert!(matches!(
+            execute_sponsored_register_handle(&chain, &replay_req, &state, &ctx),
+            Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                accepted: false,
+                message,
+                ..
+            }) if message.contains("already redeemed")
+        ));
+    }
 }

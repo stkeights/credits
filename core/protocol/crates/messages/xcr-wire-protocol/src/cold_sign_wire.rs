@@ -58,8 +58,9 @@ pub use xcr_contracts::multipart_qr::{
 use xcr_crypto::{
     HYBRID_SIGNATURE_WITH_KEY_BYTES, MAX_STEALTH_MEMO_BYTES, PublicKey,
     SLH_DSA_256S_WIRE_SIG_BYTES, SLH_DSA_SHAKE_128F_SIG_BYTES, SLH_DSA_SHAKE_128S_SIG_BYTES,
-    STEALTH_META_ADDRESS_BYTES, STEALTH_UNLINKABLE_CLAIM_BYTES, Signature, StealthMetaAddress,
-    StealthViewKey, domain_hash, verify_account_spend, zeroize_bytes, zeroize_slice, zeroize_vec,
+    STEALTH_META_ADDRESS_BYTES, STEALTH_UNLINKABLE_CLAIM_BYTES, Signature, SignatureScheme,
+    StealthMetaAddress, StealthViewKey, chain_domain_hash, domain_hash, verify_account_spend,
+    zeroize_bytes, zeroize_slice, zeroize_vec,
 };
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32, Transaction, TransactionKind};
 
@@ -739,10 +740,13 @@ const _: () = assert!(SignedColdClaims::MAX_QR_PARTS <= MAX_PARTS);
 pub const RESERVES_REPORT_PREFIX: &str = "xcrreserves1_";
 /// Text prefix of one customer's proof-of-reserves Merkle-sum inclusion entry.
 pub const RESERVES_ENTRY_PREFIX: &str = "xcrreserve1_";
-/// Legacy V2 wire version of [`ReservesEntryWire`] (`u32` leaf index).
+/// Legacy V2 wire version of [`ReservesEntryWire`] (`u32` leaf index, `u64` sibling sum).
 pub const RESERVES_ENTRY_VERSION_V2: u8 = 2;
-/// Current wire version of [`ReservesEntryWire`] (`3`: `u64` leaf index, `[H-01]`).
-pub const RESERVES_ENTRY_VERSION: u8 = 3;
+/// Legacy V3 wire version of [`ReservesEntryWire`] (`u64` leaf index, `u64` sibling sum).
+pub const RESERVES_ENTRY_VERSION_V3: u8 = 3;
+/// Current V4 wire version of [`ReservesEntryWire`] (`4`: `u64` leaf index, 120-bit `u128`
+/// sibling sum matching `PqCustomerSumSiblingV3`, `[STARK-H03]`).
+pub const RESERVES_ENTRY_VERSION: u8 = 4;
 /// Legacy V3 wire version of [`ReservesReportWire`] (`u32` entry count).
 pub const RESERVES_REPORT_VERSION_V3: u8 = 3;
 /// Current wire version of [`ReservesReportWire`] (`4`: `u64` entry count, `[H-01]`).
@@ -760,8 +764,10 @@ pub const MAX_CUSTOMER_ID_BYTES: usize = 128;
 pub const MAX_OWNERSHIP_PROOF_CHARS: usize = 128 * 1024;
 /// Maximum customer Merkle-sum tree depth (`40`: up to `2^40` leaves, `[H-01]`).
 pub const MAX_RESERVES_TREE_DEPTH: usize = 40;
-/// Maximum 60-bit note/liability value (`2^60 - 1`).
+/// Maximum 60-bit legacy V2/V3 note/liability value (`2^60 - 1`).
 pub const MAX_RESERVES_NOTE_VALUE: u64 = (1u64 << 60) - 1;
+/// Maximum 120-bit V4 solvency liability/sum value (`2^120 - 1`, matching `MAX_SOLVENCY_VALUE`).
+pub const MAX_RESERVES_SOLVENCY_VALUE: u128 = (1u128 << 120) - 1;
 /// Goldilocks prime modulus `P = 2^64 - 2^32 + 1`.
 const GOLDILOCKS_MODULUS: u64 = 0xFFFF_FFFF_0000_0001;
 
@@ -949,14 +955,16 @@ impl ReservesReportWire {
     }
 }
 
-/// Wire form of one `RPO-256` Merkle-sum sibling (`32` canonical Goldilocks digest bytes + `8`-byte sum).
+/// Wire form of one `RPO-256` Merkle-sum sibling (`32` canonical Goldilocks digest bytes +
+/// 120-bit `u128` sum in V4, or `u64` sum in legacy V2/V3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReservesSiblingWire {
     pub hash_bytes: [u8; 32],
-    pub sum_bits: u64,
+    pub sum_bits: u128,
 }
 
-/// Pure wire representation of a V3 `xcrreserve1_` customer Merkle-sum inclusion entry (`u64` leaf index).
+/// Pure wire representation of an `xcrreserve1_` customer Merkle-sum inclusion entry (encodes V4
+/// with `u64` leaf index and 120-bit `u128` sibling sums; decodes V4, V3, and legacy V2).
 #[derive(Clone, PartialEq, Eq)]
 pub struct ReservesEntryWire {
     pub label: String,
@@ -1003,7 +1011,7 @@ impl ReservesEntryWire {
 
     pub fn to_code(&self) -> String {
         let depth = self.siblings.len().min(MAX_RESERVES_TREE_DEPTH) as u8;
-        let mut raw = Vec::with_capacity(64 + (depth as usize) * 40);
+        let mut raw = Vec::with_capacity(64 + (depth as usize) * 48);
         raw.push(RESERVES_ENTRY_VERSION);
         push_str8(&mut raw, &self.label);
         raw.extend_from_slice(&self.as_of_unix.to_le_bytes());
@@ -1030,20 +1038,31 @@ impl ReservesEntryWire {
         let res = (|| {
             let mut r = ReservesReader::new(&raw);
             let version = r.u8()?;
-            if version != RESERVES_ENTRY_VERSION && version != RESERVES_ENTRY_VERSION_V2 {
+            if version != RESERVES_ENTRY_VERSION
+                && version != RESERVES_ENTRY_VERSION_V3
+                && version != RESERVES_ENTRY_VERSION_V2
+            {
                 return Err(ReservesWireError);
             }
             let label = r.str8()?;
             let as_of_unix = r.u64()?;
-            let index = if version == RESERVES_ENTRY_VERSION {
+            let index = if version >= RESERVES_ENTRY_VERSION_V3 {
                 r.u64()?
             } else {
                 u64::from(r.u32()?)
             };
             let customer_id = r.str8()?;
+            if customer_id.is_empty() || customer_id.len() > MAX_CUSTOMER_ID_BYTES {
+                return Err(ReservesWireError);
+            }
             let salt = r.array::<16>()?;
             let balance_bits = r.u128()?;
-            if balance_bits > u128::from(MAX_RESERVES_NOTE_VALUE) {
+            let max_value = if version >= RESERVES_ENTRY_VERSION {
+                MAX_RESERVES_SOLVENCY_VALUE
+            } else {
+                u128::from(MAX_RESERVES_NOTE_VALUE)
+            };
+            if balance_bits > max_value {
                 return Err(ReservesWireError);
             }
             let balance = Amount::from_bits(balance_bits);
@@ -1057,8 +1076,12 @@ impl ReservesEntryWire {
                 if !is_canonical_goldilocks_digest(&hash_bytes) {
                     return Err(ReservesWireError);
                 }
-                let sum_bits = r.u64()?;
-                if sum_bits > MAX_RESERVES_NOTE_VALUE {
+                let sum_bits = if version >= RESERVES_ENTRY_VERSION {
+                    r.u128()?
+                } else {
+                    u128::from(r.u64()?)
+                };
+                if sum_bits > max_value {
                     return Err(ReservesWireError);
                 }
                 siblings.push(ReservesSiblingWire {
@@ -1131,6 +1154,219 @@ impl<'a> ReservesReader<'a> {
         let s = self.raw.get(self.pos..).ok_or(ReservesWireError)?;
         self.pos = self.raw.len();
         Ok(s)
+    }
+}
+
+// ── Sponsored Registration Fee Voucher (`IFR-06`, `xcrsponsor1:`) ───────────────────────────────
+
+/// URI prefix of a sponsored registration fee voucher (`xcrsponsor1:<base64url>`).
+pub const SPONSOR_VOUCHER_PREFIX: &str = "xcrsponsor1:";
+/// Chain-bound signing domain for [`SponsoredFeeVoucherWire`] (`IFR-06`).
+pub const SPONSOR_VOUCHER_DOMAIN: &str = "XCR.WALLET.SPONSORED_FEE_VOUCHER.V2";
+/// Fixed binary header length of [`SponsoredFeeVoucherWire`] before `signature_bytes`:
+/// `sponsor(32) + sponsor_pubkey(33) + beneficiary(32) + max_fee_bits(16) + expires_unix(8)
+/// + nonce(16) + sig_len(4) = 141`.
+pub const SPONSOR_VOUCHER_FIXED_LEN: usize = 32 + 33 + 32 + 16 + 8 + 16 + 4;
+/// Maximum canonical encoded length of a [`SponsoredFeeVoucherWire`], accommodating full agile PQ
+/// and `SLH-DSA-256s` self-contained signatures (`[E-04]`).
+pub const MAX_SPONSOR_VOUCHER_BYTES: usize =
+    SPONSOR_VOUCHER_FIXED_LEN + xcr_contracts::wire::MAX_ACCOUNT_SIG_BYTES;
+
+/// Signed off-chain fee sponsorship voucher (`IFR-06`) authorizing a `sponsor` account to pay the
+/// onboarding fee (up to `max_fee_bits`, before `expires_unix`) for `beneficiary`'s
+/// `SponsoredRegisterAccount` or `SponsoredRegisterOrTransferHandle` operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SponsoredFeeVoucherWire {
+    pub sponsor: Address,
+    pub sponsor_pubkey: PublicKey,
+    pub beneficiary: Address,
+    pub max_fee_bits: u128,
+    pub expires_unix: u64,
+    pub nonce: [u8; 16],
+    pub signature_bytes: Vec<u8>,
+}
+
+impl SponsoredFeeVoucherWire {
+    /// Canonical chain-bound signing digest (`XCR.WALLET.SPONSORED_FEE_VOUCHER.V2`).
+    #[must_use]
+    pub fn signing_digest(&self, chain: &ChainDomain) -> Hash32 {
+        chain_domain_hash(
+            SPONSOR_VOUCHER_DOMAIN,
+            chain,
+            &[
+                self.sponsor.as_bytes(),
+                &[self.sponsor_pubkey.scheme as u8],
+                self.sponsor_pubkey.merkle_root.as_bytes(),
+                self.beneficiary.as_bytes(),
+                &self.max_fee_bits.to_le_bytes(),
+                &self.expires_unix.to_le_bytes(),
+                &self.nonce,
+            ],
+        )
+    }
+
+    /// Creates and signs a [`SponsoredFeeVoucherWire`] using `sponsor_kp`.
+    pub fn sign(
+        chain: &ChainDomain,
+        sponsor_kp: &mut xcr_crypto::Keypair,
+        beneficiary: Address,
+        max_fee_bits: u128,
+        expires_unix: u64,
+        nonce: [u8; 16],
+    ) -> Result<Self, &'static str> {
+        Self::sign_for_sponsor(
+            chain,
+            sponsor_kp.address(),
+            sponsor_kp,
+            beneficiary,
+            max_fee_bits,
+            expires_unix,
+            nonce,
+        )
+    }
+
+    /// Creates and signs a [`SponsoredFeeVoucherWire`] for an explicit `sponsor` address
+    /// (supporting sponsors whose active signing key has been rotated on-chain).
+    pub fn sign_for_sponsor(
+        chain: &ChainDomain,
+        sponsor: Address,
+        sponsor_kp: &mut xcr_crypto::Keypair,
+        beneficiary: Address,
+        max_fee_bits: u128,
+        expires_unix: u64,
+        nonce: [u8; 16],
+    ) -> Result<Self, &'static str> {
+        if max_fee_bits == 0 {
+            return Err("sponsor voucher max_fee_bits must be positive");
+        }
+        let mut voucher = Self {
+            sponsor,
+            sponsor_pubkey: sponsor_kp.public_key(),
+            beneficiary,
+            max_fee_bits,
+            expires_unix,
+            nonce,
+            signature_bytes: Vec::new(),
+        };
+        let digest = voucher.signing_digest(chain);
+        voucher.signature_bytes =
+            xcr_contracts::keys::sign_self_contained(sponsor_kp, digest.as_bytes());
+        if voucher.signature_bytes.is_empty()
+            || voucher.signature_bytes.len() > xcr_contracts::wire::MAX_ACCOUNT_SIG_BYTES
+        {
+            return Err("sponsor voucher signature length out of bounds");
+        }
+        Ok(voucher)
+    }
+
+    /// Verifies `signature_bytes` against `sponsor_pubkey` over [`Self::signing_digest`].
+    #[must_use]
+    pub fn verify_signature(&self, chain: &ChainDomain) -> bool {
+        if self.signature_bytes.is_empty()
+            || self.signature_bytes.len() > xcr_contracts::wire::MAX_ACCOUNT_SIG_BYTES
+        {
+            return false;
+        }
+        let digest = self.signing_digest(chain);
+        Signature::from_bytes(&self.signature_bytes)
+            .is_some_and(|sig| self.sponsor_pubkey.verify(digest.as_bytes(), &sig))
+    }
+
+    /// Verifies voucher bounds (`max_fee_bits > 0`, `now_unix <= expires_unix`) and signature
+    /// without pinning `sponsor_pubkey.to_address() == sponsor` — callers with ledger state MUST
+    /// additionally check `may_act(state, &voucher.sponsor, &voucher.sponsor_pubkey)`.
+    #[must_use]
+    pub fn verify_for_state_lookup(&self, chain: &ChainDomain, now_unix: u64) -> bool {
+        self.max_fee_bits > 0 && now_unix <= self.expires_unix && self.verify_signature(chain)
+    }
+
+    /// Statelessly verifies voucher bounds, `sponsor_pubkey.to_address() == sponsor`, and signature.
+    #[must_use]
+    pub fn verify(&self, chain: &ChainDomain, now_unix: u64) -> bool {
+        self.sponsor_pubkey.to_address() == self.sponsor
+            && self.verify_for_state_lookup(chain, now_unix)
+    }
+
+    /// Fallible, non-panicking binary encoder.
+    pub fn try_encode(&self) -> Result<Vec<u8>, &'static str> {
+        if self.signature_bytes.is_empty()
+            || self.signature_bytes.len() > xcr_contracts::wire::MAX_ACCOUNT_SIG_BYTES
+        {
+            return Err("sponsor voucher signature length out of bounds");
+        }
+        let sig_len = u32::try_from(self.signature_bytes.len())
+            .map_err(|_| "sponsor voucher signature length exceeds u32")?;
+        let mut out = Vec::with_capacity(SPONSOR_VOUCHER_FIXED_LEN + self.signature_bytes.len());
+        out.extend_from_slice(self.sponsor.as_bytes());
+        out.push(self.sponsor_pubkey.scheme as u8);
+        out.extend_from_slice(self.sponsor_pubkey.merkle_root.as_bytes());
+        out.extend_from_slice(self.beneficiary.as_bytes());
+        out.extend_from_slice(&self.max_fee_bits.to_le_bytes());
+        out.extend_from_slice(&self.expires_unix.to_le_bytes());
+        out.extend_from_slice(&self.nonce);
+        out.extend_from_slice(&sig_len.to_le_bytes());
+        out.extend_from_slice(&self.signature_bytes);
+        Ok(out)
+    }
+
+    /// Encodes this voucher into canonical wire bytes (returning an empty `Vec` if invalid).
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        self.try_encode().unwrap_or_default()
+    }
+
+    /// Decodes a canonical [`SponsoredFeeVoucherWire`], failing closed on truncated, oversized,
+    /// or trailing bytes.
+    #[must_use]
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < SPONSOR_VOUCHER_FIXED_LEN || bytes.len() > MAX_SPONSOR_VOUCHER_BYTES {
+            return None;
+        }
+        let sponsor = Address::from_bytes(bytes[0..32].try_into().ok()?);
+        let scheme = SignatureScheme::from_u8(bytes[32])?;
+        let merkle_root = Hash32::from_bytes(bytes[33..65].try_into().ok()?);
+        let sponsor_pubkey = PublicKey {
+            scheme,
+            merkle_root,
+        };
+        let beneficiary = Address::from_bytes(bytes[65..97].try_into().ok()?);
+        let max_fee_bits = u128::from_le_bytes(bytes[97..113].try_into().ok()?);
+        let expires_unix = u64::from_le_bytes(bytes[113..121].try_into().ok()?);
+        let nonce: [u8; 16] = bytes[121..137].try_into().ok()?;
+        let sig_len = u32::from_le_bytes(bytes[137..141].try_into().ok()?) as usize;
+        if sig_len == 0
+            || sig_len > xcr_contracts::wire::MAX_ACCOUNT_SIG_BYTES
+            || SPONSOR_VOUCHER_FIXED_LEN.checked_add(sig_len)? != bytes.len()
+        {
+            return None;
+        }
+        Some(Self {
+            sponsor,
+            sponsor_pubkey,
+            beneficiary,
+            max_fee_bits,
+            expires_unix,
+            nonce,
+            signature_bytes: bytes[SPONSOR_VOUCHER_FIXED_LEN..].to_vec(),
+        })
+    }
+
+    /// Encodes as an `xcrsponsor1:<base64url>` shareable URI.
+    #[must_use]
+    pub fn to_uri(&self) -> String {
+        format!("{SPONSOR_VOUCHER_PREFIX}{}", b64url_encode(&self.encode()))
+    }
+
+    /// Parses an `xcrsponsor1:<base64url>` URI into a [`SponsoredFeeVoucherWire`].
+    #[must_use]
+    pub fn from_uri(uri: &str) -> Option<Self> {
+        let body = uri.trim().strip_prefix(SPONSOR_VOUCHER_PREFIX)?;
+        let max_b64_len = MAX_SPONSOR_VOUCHER_BYTES.div_ceil(3) * 4;
+        if body.is_empty() || body.len() > max_b64_len {
+            return None;
+        }
+        let raw = b64url_decode(body)?;
+        Self::decode(&raw)
     }
 }
 
@@ -1274,5 +1510,54 @@ mod tests {
         bad_entry.siblings[0].hash_bytes[0..8].copy_from_slice(&GOLDILOCKS_MODULUS.to_le_bytes());
         let bad_code = bad_entry.to_code();
         assert!(ReservesEntryWire::from_code(&bad_code).is_err());
+    }
+
+    #[test]
+    fn sponsored_fee_voucher_wire_roundtrips_verifies_and_rejects_tampering() {
+        let chain = ChainDomain::new("xcr-mainnet-2027", Hash32([1; 32]));
+        let other_chain = ChainDomain::new("xcr-testnet-beta-2027", Hash32([2; 32]));
+        let mut sponsor_kp =
+            xcr_crypto::Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x41; 32]);
+        let beneficiary = Address::from_bytes([0x99; 32]);
+        let now_unix = 1_800_000_000u64;
+
+        let voucher = SponsoredFeeVoucherWire::sign(
+            &chain,
+            &mut sponsor_kp,
+            beneficiary,
+            5_000_000,
+            now_unix + 3_600,
+            [0x7A; 16],
+        )
+        .expect("sign voucher");
+        assert!(voucher.verify(&chain, now_unix));
+        assert!(!voucher.verify(&other_chain, now_unix));
+        assert!(!voucher.verify(&chain, now_unix + 3_601));
+
+        let wire = voucher.try_encode().expect("encode voucher");
+        assert_eq!(
+            SponsoredFeeVoucherWire::decode(&wire),
+            Some(voucher.clone())
+        );
+        let uri = voucher.to_uri();
+        assert!(uri.starts_with(SPONSOR_VOUCHER_PREFIX));
+        assert_eq!(
+            SponsoredFeeVoucherWire::from_uri(&uri),
+            Some(voucher.clone())
+        );
+
+        // Tampering with beneficiary, max_fee_bits, or signature bytes fails verification.
+        let mut bad_beneficiary = voucher.clone();
+        bad_beneficiary.beneficiary = Address::from_bytes([0x88; 32]);
+        assert!(!bad_beneficiary.verify(&chain, now_unix));
+
+        let mut bad_cap = voucher.clone();
+        bad_cap.max_fee_bits += 1;
+        assert!(!bad_cap.verify(&chain, now_unix));
+
+        let mut bad_sig = voucher;
+        let last = bad_sig.signature_bytes.len() - 1;
+        bad_sig.signature_bytes[last] ^= 0x01;
+        assert!(!bad_sig.verify(&chain, now_unix));
     }
 }

@@ -34,7 +34,6 @@
 
 //! A compute share: the unit of work a miner submits, its proof, id and validity rules.
 
-use crate::vm::PONC_PAD;
 use alloc::vec;
 use alloc::vec::Vec;
 use xcr_crypto::{Sha256, domain_hash};
@@ -159,6 +158,73 @@ pub const fn effective_zk_min_zero_bits(min_difficulty_q8: u32) -> u32 {
     }
 }
 
+/// Computes the effective minimum leading-zero bits required on a `RecursiveZkState` `proof_digest`
+/// for an epoch with `Q8.8` CPU difficulty floor `min_difficulty_q8` and claimed `verified_tx_count`,
+/// combining epoch-difficulty scaling with tx-count work scaling (`C-01`).
+pub const fn effective_zk_min_zero_bits_for_tx_count(
+    min_difficulty_q8: u32,
+    verified_tx_count: u32,
+) -> u32 {
+    let epoch_floor = effective_zk_min_zero_bits(min_difficulty_q8);
+    let tx_floor = crate::zk_fold_vm::min_zk_zero_bits_for_tx_count(verified_tx_count);
+    if epoch_floor > tx_floor {
+        epoch_floor
+    } else {
+        tx_floor
+    }
+}
+
+/// Hard per-share upper bound on `WorkProof::EdgeRelay::relayed_packets`, matching
+/// [`crate::forwarding_pay::MAX_RELAY_RECEIPTS_PER_BUNDLE`] so forged `u32::MAX` relay spam
+/// can never enter or dominate `EpochShareDag` eviction (`C-07`).
+pub const MAX_EDGE_RELAY_PACKETS_PER_SHARE: u32 =
+    crate::forwarding_pay::MAX_RELAY_RECEIPTS_PER_BUNDLE as u32;
+
+/// Minimum leading-zero PoW bits required to authenticate a non-bundle-verified `EdgeRelay`
+/// commitment share at baseline epoch difficulties (`C-07`).
+pub const EDGE_RELAY_POW_MIN_ZERO_BITS: u32 = 8;
+
+/// Upper cap on `EdgeRelay` anti-spam PoW leading-zero bits.
+pub const EDGE_RELAY_POW_MAX_ZERO_BITS: u32 = 24;
+
+/// Computes the effective minimum anti-spam PoW leading-zero bits for an `EdgeRelay` commitment
+/// share at `Q8.8` CPU difficulty `min_difficulty_q8` (`C-07`).
+pub const fn effective_edge_relay_pow_bits(min_difficulty_q8: u32) -> u32 {
+    let cpu_bits = min_difficulty_q8 / DIFFICULTY_Q8_ONE_BIT;
+    let extra = cpu_bits.saturating_sub(ZK_DIFFICULTY_SCALE_BASE_CPU_BITS);
+    let scaled = EDGE_RELAY_POW_MIN_ZERO_BITS.saturating_add(extra);
+    if scaled > EDGE_RELAY_POW_MAX_ZERO_BITS {
+        EDGE_RELAY_POW_MAX_ZERO_BITS
+    } else {
+        scaled
+    }
+}
+
+/// Deterministic anti-spam PoW digest for an `EdgeRelay` commitment share, binding
+/// `(epoch, epoch_seed, author, receipt_root, relayed_packets, auth_nonce)` under the active
+/// `XCR.RELAY.RECEIPT_ROOT.V1` domain with an explicit sub-tag (`C-07`).
+pub fn edge_relay_pow_digest(
+    epoch: EpochId,
+    epoch_seed: &Hash32,
+    author: &Address,
+    receipt_root: &Hash32,
+    relayed_packets: u32,
+    auth_nonce: &[u8; 32],
+) -> Hash32 {
+    domain_hash(
+        crate::forwarding_pay::RELAY_RECEIPT_ROOT_DOMAIN,
+        &[
+            b"EDGE_RELAY_POW",
+            &epoch.0.to_le_bytes(),
+            epoch_seed.as_bytes(),
+            author.as_bytes(),
+            receipt_root.as_bytes(),
+            &relayed_packets.to_le_bytes(),
+            auth_nonce,
+        ],
+    )
+}
+
 /// `Q8.8` fixed-point scale for one full leading-zero bit (`256 == 1.00` zero bits, `0.27%` per unit).
 pub const DIFFICULTY_Q8_ONE_BIT: u32 = 256;
 
@@ -245,31 +311,26 @@ impl ComputeShare {
         cfg: &PoncVmConfig,
     ) -> (Option<Self>, u64) {
         let worker = share_worker(&author, reward.as_ref());
-        let words = cfg.scratchpad_words.max(64).next_power_of_two();
-        let (found, next_nonce) = PONC_PAD.with(|cell| {
-            let mut buf = cell.borrow_mut();
-            if buf.len() < words {
-                buf.resize(words, 0);
+        let words = cfg.normalized_scratchpad_words();
+        let mut buf = vec![0u64; words];
+        let mut nonce = start_nonce;
+        let mut best: Option<(u64, Hash32, u64)> = None;
+        for _ in 0..max_hashes {
+            let digest = execute_ponc_vm_core(
+                epoch_seed,
+                &worker,
+                nonce,
+                signal_bits,
+                cfg.rounds,
+                &mut buf[..words],
+            );
+            let weight = canonical_cpu_share_weight_at_q8(&digest, min_difficulty_q8);
+            if weight > 0 && best.as_ref().is_none_or(|b| weight > b.2) {
+                best = Some((nonce, digest, weight));
             }
-            let mut nonce = start_nonce;
-            let mut best: Option<(u64, Hash32, u64)> = None;
-            for _ in 0..max_hashes {
-                let digest = execute_ponc_vm_core(
-                    epoch_seed,
-                    &worker,
-                    nonce,
-                    signal_bits,
-                    cfg.rounds,
-                    &mut buf[..words],
-                );
-                let weight = canonical_cpu_share_weight_at_q8(&digest, min_difficulty_q8);
-                if weight > 0 && best.as_ref().is_none_or(|b| weight > b.2) {
-                    best = Some((nonce, digest, weight));
-                }
-                nonce = nonce.wrapping_add(1);
-            }
-            (best, nonce)
-        });
+            nonce = nonce.wrapping_add(1);
+        }
+        let (found, next_nonce) = (best, nonce);
         let share = found.map(|(nonce, digest, weight)| {
             let id = compute_share_id(epoch, &author, &parents, &digest, signal_bits);
             Self {
@@ -305,35 +366,30 @@ impl ComputeShare {
         cfg: &PoncVmConfig,
     ) -> (Option<Self>, u64) {
         let worker = share_worker(&author, reward.as_ref());
-        let words = cfg.scratchpad_words.max(64).next_power_of_two();
-        let (found, next_nonce) = PONC_PAD.with(|cell| {
-            let mut buf = cell.borrow_mut();
-            if buf.len() < words {
-                buf.resize(words, 0);
+        let words = cfg.normalized_scratchpad_words();
+        let mut buf = vec![0u64; words];
+        let mut nonce = start_nonce;
+        let mut best: Option<(u64, Hash32, u64)> = None;
+        for _ in 0..max_hashes {
+            let digest = execute_ponc_vm_core(
+                epoch_seed,
+                &worker,
+                nonce,
+                signal_bits,
+                cfg.rounds,
+                &mut buf[..words],
+            );
+            let weight = canonical_cpu_share_weight_at_q8_with_baseline(
+                &digest,
+                min_difficulty_q8,
+                weight_base_q8,
+            );
+            if weight > 0 && best.as_ref().is_none_or(|b| weight > b.2) {
+                best = Some((nonce, digest, weight));
             }
-            let mut nonce = start_nonce;
-            let mut best: Option<(u64, Hash32, u64)> = None;
-            for _ in 0..max_hashes {
-                let digest = execute_ponc_vm_core(
-                    epoch_seed,
-                    &worker,
-                    nonce,
-                    signal_bits,
-                    cfg.rounds,
-                    &mut buf[..words],
-                );
-                let weight = canonical_cpu_share_weight_at_q8_with_baseline(
-                    &digest,
-                    min_difficulty_q8,
-                    weight_base_q8,
-                );
-                if weight > 0 && best.as_ref().is_none_or(|b| weight > b.2) {
-                    best = Some((nonce, digest, weight));
-                }
-                nonce = nonce.wrapping_add(1);
-            }
-            (best, nonce)
-        });
+            nonce = nonce.wrapping_add(1);
+        }
+        let (found, next_nonce) = (best, nonce);
         let share = found.map(|(nonce, digest, weight)| {
             let id = compute_share_id(epoch, &author, &parents, &digest, signal_bits);
             Self {
@@ -368,33 +424,28 @@ impl ComputeShare {
         cfg: &PoncVmConfig,
     ) -> Self {
         let worker = share_worker(&author, reward.as_ref());
-        let words = cfg.scratchpad_words.max(64).next_power_of_two();
-        let (nonce, digest, weight) = PONC_PAD.with(|cell| {
-            let mut buf = cell.borrow_mut();
-            if buf.len() < words {
-                buf.resize(words, 0);
+        let words = cfg.normalized_scratchpad_words();
+        let mut buf = vec![0u64; words];
+        let mut nonce = start_nonce;
+        let (nonce, digest, weight) = loop {
+            let digest = execute_ponc_vm_core(
+                epoch_seed,
+                &worker,
+                nonce,
+                signal_bits,
+                cfg.rounds,
+                &mut buf[..words],
+            );
+            let weight = canonical_cpu_share_weight_at_q8_with_baseline(
+                &digest,
+                min_difficulty_q8,
+                weight_base_q8,
+            );
+            if weight > 0 {
+                break (nonce, digest, weight);
             }
-            let mut nonce = start_nonce;
-            loop {
-                let digest = execute_ponc_vm_core(
-                    epoch_seed,
-                    &worker,
-                    nonce,
-                    signal_bits,
-                    cfg.rounds,
-                    &mut buf[..words],
-                );
-                let weight = canonical_cpu_share_weight_at_q8_with_baseline(
-                    &digest,
-                    min_difficulty_q8,
-                    weight_base_q8,
-                );
-                if weight > 0 {
-                    return (nonce, digest, weight);
-                }
-                nonce = nonce.wrapping_add(1);
-            }
-        });
+            nonce = nonce.wrapping_add(1);
+        };
         let id = compute_share_id(epoch, &author, &parents, &digest, signal_bits);
         Self {
             id,
@@ -465,6 +516,7 @@ impl ComputeShare {
             return false;
         };
         if *relayed_packets == 0
+            || *relayed_packets > MAX_EDGE_RELAY_PACKETS_PER_SHARE
             || *receipt_root == Hash32::ZERO
             || self.signal_bits != 0
             || self.reward.is_some()
@@ -491,7 +543,12 @@ impl ComputeShare {
 
     /// Constructs a canonical `WorkProof::EdgeRelay` share binding `receipt_root` into the
     /// Share-DAG with `verified_weight = 0` (relay shares never carry PoNC compute or committee
-    /// election weight). Returns `None` if `relayed_packets == 0` or `receipt_root == Hash32::ZERO`.
+    /// election weight). Returns `None` if `relayed_packets == 0`,
+    /// `relayed_packets > MAX_EDGE_RELAY_PACKETS_PER_SHARE`, or `receipt_root == Hash32::ZERO`.
+    ///
+    /// Note: `EpochShareDag` requires either a registered verified receipt bundle matching
+    /// `(author, receipt_root, relayed_packets)` OR PoNC eligibility plus an anti-spam PoW
+    /// authentication seal produced by [`Self::mine_edge_relay_share`] (`C-07`).
     pub fn new_edge_relay_share(
         epoch: EpochId,
         author: Address,
@@ -499,7 +556,10 @@ impl ComputeShare {
         relayed_packets: u32,
         receipt_root: Hash32,
     ) -> Option<Self> {
-        if relayed_packets == 0 || receipt_root == Hash32::ZERO {
+        if relayed_packets == 0
+            || relayed_packets > MAX_EDGE_RELAY_PACKETS_PER_SHARE
+            || receipt_root == Hash32::ZERO
+        {
             return None;
         }
         let id = compute_share_id(epoch, &author, &parents, &receipt_root, 0);
@@ -518,6 +578,70 @@ impl ComputeShare {
             vrf_anchor: [0u8; 32],
             shard_id: 0,
         })
+    }
+
+    /// Constructs a canonical `WorkProof::EdgeRelay` share carrying an explicit `auth_nonce`
+    /// inside `vrf_anchor` (bound into V3 `share.id`, `C-07`).
+    pub fn new_authenticated_edge_relay_share(
+        epoch: EpochId,
+        author: Address,
+        parents: Vec<Hash32>,
+        relayed_packets: u32,
+        receipt_root: Hash32,
+        auth_nonce: [u8; 32],
+    ) -> Option<Self> {
+        if auth_nonce == [0u8; 32] {
+            return None;
+        }
+        Self::new_edge_relay_share(epoch, author, parents, relayed_packets, receipt_root)
+            .map(|sh| sh.with_vrf_anchor_and_shard(auth_nonce, 0))
+    }
+
+    /// Mines an anti-spam PoW-authenticated `WorkProof::EdgeRelay` commitment share satisfying
+    /// `edge_relay_pow_digest(...).leading_zeros() >= min_pow_zero_bits.max(EDGE_RELAY_POW_MIN_ZERO_BITS)`
+    /// (`C-07`).
+    pub fn mine_edge_relay_share(
+        epoch: EpochId,
+        epoch_seed: &Hash32,
+        author: Address,
+        parents: Vec<Hash32>,
+        relayed_packets: u32,
+        receipt_root: Hash32,
+        min_pow_zero_bits: u32,
+    ) -> Option<Self> {
+        if relayed_packets == 0
+            || relayed_packets > MAX_EDGE_RELAY_PACKETS_PER_SHARE
+            || receipt_root == Hash32::ZERO
+        {
+            return None;
+        }
+        let target_bits =
+            min_pow_zero_bits.clamp(EDGE_RELAY_POW_MIN_ZERO_BITS, EDGE_RELAY_POW_MAX_ZERO_BITS);
+        let mut auth_nonce = [0u8; 32];
+        auth_nonce[..4].copy_from_slice(b"ERPW");
+        let mut ctr = 0u64;
+        loop {
+            auth_nonce[4..12].copy_from_slice(&ctr.to_le_bytes());
+            let d = edge_relay_pow_digest(
+                epoch,
+                epoch_seed,
+                &author,
+                &receipt_root,
+                relayed_packets,
+                &auth_nonce,
+            );
+            if d.leading_zeros() >= target_bits {
+                return Self::new_authenticated_edge_relay_share(
+                    epoch,
+                    author,
+                    parents,
+                    relayed_packets,
+                    receipt_root,
+                    auth_nonce,
+                );
+            }
+            ctr = ctr.wrapping_add(1);
+        }
     }
 
     /// Mines a valid `CpuVm` share paying `reward` (see [`ComputeShare::reward`]) and meeting
@@ -559,29 +683,24 @@ impl ComputeShare {
         cfg: &PoncVmConfig,
     ) -> Self {
         let worker = share_worker(&author, reward.as_ref());
-        let words = cfg.scratchpad_words.max(64).next_power_of_two();
-        let (nonce, digest, weight) = PONC_PAD.with(|cell| {
-            let mut buf = cell.borrow_mut();
-            if buf.len() < words {
-                buf.resize(words, 0);
+        let words = cfg.normalized_scratchpad_words();
+        let mut buf = vec![0u64; words];
+        let mut nonce = start_nonce;
+        let (nonce, digest, weight) = loop {
+            let digest = execute_ponc_vm_core(
+                epoch_seed,
+                &worker,
+                nonce,
+                signal_bits,
+                cfg.rounds,
+                &mut buf[..words],
+            );
+            let weight = canonical_cpu_share_weight(&digest, min_zero_bits);
+            if weight > 0 {
+                break (nonce, digest, weight);
             }
-            let mut nonce = start_nonce;
-            loop {
-                let digest = execute_ponc_vm_core(
-                    epoch_seed,
-                    &worker,
-                    nonce,
-                    signal_bits,
-                    cfg.rounds,
-                    &mut buf[..words],
-                );
-                let weight = canonical_cpu_share_weight(&digest, min_zero_bits);
-                if weight > 0 {
-                    return (nonce, digest, weight);
-                }
-                nonce = nonce.wrapping_add(1);
-            }
-        });
+            nonce = nonce.wrapping_add(1);
+        };
         let id = compute_share_id(epoch, &author, &parents, &digest, signal_bits);
         Self {
             id,
@@ -611,7 +730,8 @@ impl ComputeShare {
         zk_nonce: u64,
         min_zk_zero_bits: u32,
     ) -> Option<Self> {
-        if verified_tx_count == 0 {
+        if verified_tx_count == 0 || verified_tx_count > crate::zk_fold_vm::MAX_ZK_VERIFIED_TX_COUNT
+        {
             return None;
         }
         let min_bits = min_zk_zero_bits.max(MIN_ZK_ZERO_BITS);
@@ -687,33 +807,37 @@ impl ComputeShare {
         state_root: Hash32,
         min_zk_zero_bits: u32,
     ) -> Self {
-        let tx_count = verified_tx_count.max(1);
-        let min_bits = min_zk_zero_bits.max(MIN_ZK_ZERO_BITS);
+        let tx_count = verified_tx_count.clamp(1, crate::zk_fold_vm::MAX_ZK_VERIFIED_TX_COUNT);
+        let epoch_min_bits = min_zk_zero_bits.max(MIN_ZK_ZERO_BITS);
+        let required_bits =
+            epoch_min_bits.max(crate::zk_fold_vm::min_zk_zero_bits_for_tx_count(tx_count));
         let worker = share_worker(&author, reward.as_ref());
         let ctx = zk_fold_context_hash(epoch, epoch_seed, &worker, &state_root, tx_count, 0);
         let mut zk_nonce = 0u64;
         loop {
             let proof_digest = execute_zk_fold_from_context(&ctx, zk_nonce);
-            let weight = canonical_zk_share_weight(&proof_digest, tx_count, min_bits);
-            if weight > 0 {
-                let id = compute_share_id(epoch, &author, &parents, &proof_digest, 0);
-                return Self {
-                    id,
-                    epoch,
-                    author,
-                    parents,
-                    work: WorkProof::RecursiveZkState {
-                        verified_tx_count: tx_count,
-                        zk_nonce,
-                        state_root,
-                        proof_digest,
-                    },
-                    verified_weight: weight,
-                    signal_bits: 0,
-                    reward,
-                    vrf_anchor: [0u8; 32],
-                    shard_id: 0,
-                };
+            if proof_digest.leading_zeros() >= required_bits {
+                let weight = canonical_zk_share_weight(&proof_digest, tx_count, epoch_min_bits);
+                if weight > 0 {
+                    let id = compute_share_id(epoch, &author, &parents, &proof_digest, 0);
+                    return Self {
+                        id,
+                        epoch,
+                        author,
+                        parents,
+                        work: WorkProof::RecursiveZkState {
+                            verified_tx_count: tx_count,
+                            zk_nonce,
+                            state_root,
+                            proof_digest,
+                        },
+                        verified_weight: weight,
+                        signal_bits: 0,
+                        reward,
+                        vrf_anchor: [0u8; 32],
+                        shard_id: 0,
+                    };
+                }
             }
             zk_nonce = zk_nonce.wrapping_add(1);
         }
@@ -884,6 +1008,9 @@ pub enum ShareError {
     /// Unauthenticated `EdgeRelay` shares cannot claim consensus PoNC weight without verifiable receipts.
     /// Also returned while [`crate::edge_relay_accepted`] is false (sims-green gate + activation latch).
     EdgeRelayDisabled,
+    /// `EdgeRelay` share failed anti-spam authentication: neither backed by a registered verified
+    /// receipt bundle nor by a PoNC-eligible relay author with valid anti-spam PoW (`C-07`).
+    UnauthenticatedEdgeRelay,
     /// Earn-only work (`WorkProof::EarnOnlyCpu`) is retired: no network accepts it.
     EarnOnlyRefused,
     /// `RecursiveZkState` shares are disabled by the active network's protocol rules, or no

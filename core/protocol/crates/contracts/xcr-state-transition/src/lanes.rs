@@ -228,9 +228,7 @@ fn settle_lane_pay(
         account_updates,
         fee_burned: fs.burned,
     }];
-    if let Some(rec) = archive_rec {
-        records.push(rec);
-    }
+    records.extend(archive_rec);
     Change::receipt(
         records,
         Some(fs),

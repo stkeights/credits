@@ -42,11 +42,15 @@
 //!   releases; incompatible edits stall or abort fleet auto-upgrades.
 
 use alloc::borrow::ToOwned;
+use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt;
 
 use xcr_codec::hex::hex_decode_array;
-use xcr_primitives::Hash32;
+use xcr_consensus::NetworkProfile;
+use xcr_primitives::{Hash32, hex_encode};
 
 pub use crate::release_wire::{
     NODE_RELEASE_MANIFEST_FORMAT, RELEASE_POLICY_ROTATION_FORMAT, RELEASE_SIGNAL_FORMAT,
@@ -82,6 +86,9 @@ pub fn parse_self_check_ok(stdout: &str) -> Option<(String, u64)> {
         return None;
     }
     let build = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
     Some((version.to_owned(), build))
 }
 
@@ -89,6 +96,12 @@ pub fn parse_self_check_ok(stdout: &str) -> Option<(String, u64)> {
 
 /// CLI flag invoked to ask a staged binary for its money-rule constitution report.
 pub const CONSTITUTION_REPORT_FLAG: &str = "--constitution-report";
+
+/// First line of every canonical `--constitution-report` stdout stream.
+pub const CONSTITUTION_REPORT_MAGIC: &str = "XCR_MONEY_CONSTITUTION_V1";
+
+/// Prefix of the challenge echo line inside a `--constitution-report` stream.
+pub const CONSTITUTION_CHALLENGE_PREFIX: &str = "challenge ";
 
 /// Sentinel line terminating a complete `--constitution-report` stdout stream.
 pub const CONSTITUTION_REPORT_END: &str = "end";
@@ -99,6 +112,134 @@ pub const CONSTITUTION_POOL_GUARD_CREATES_ONE_BIT: &str = "guard pool creates_on
 /// Expected ledger pool-guard verdict line confirming an in-bounds pool update is accepted.
 pub const CONSTITUTION_POOL_GUARD_KEEPS_WITHIN_POOL: &str =
     "guard pool keeps_within_the_pool accepted";
+
+/// Why a candidate binary's `--constitution-report` output failed protocol verification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConstitutionReportError {
+    MissingMagic,
+    MissingEnd,
+    ChallengeMismatch,
+    MissingPoolTurnstileGuards,
+    MoneyRuleMismatch,
+    FrozenMainnetRuleMutation,
+}
+
+impl fmt::Display for ConstitutionReportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::MissingMagic => "constitution report missing XCR_MONEY_CONSTITUTION_V1 header",
+            Self::MissingEnd => "constitution report missing terminating 'end' line",
+            Self::ChallengeMismatch => "constitution report challenge echo does not match",
+            Self::MissingPoolTurnstileGuards => {
+                "constitution report missing passing shielded-pool turnstile guard verdicts"
+            }
+            Self::MoneyRuleMismatch => {
+                "constitution report disagreed with running node on a money rule or guard line"
+            }
+            Self::FrozenMainnetRuleMutation => {
+                "frozen mainnet protocol: candidate release mutates or pauses Mainnet RuleSchedule"
+            }
+        })
+    }
+}
+
+impl core::error::Error for ConstitutionReportError {}
+
+/// Enforces the **Frozen Mainnet Protocol Invariant** on a candidate `--constitution-report`:
+/// on [`NetworkProfile::Mainnet`], the candidate's `rules mainnet` / `rule mainnet ...` lines
+/// MUST match the running node's canonical Mainnet report identically (no added or mutated rule
+/// entries and no `PauseModule` entries).
+pub fn check_frozen_mainnet_constitution_report(
+    own: &[String],
+    theirs: &[String],
+    network: NetworkProfile,
+) -> Result<(), String> {
+    if network != NetworkProfile::Mainnet {
+        return Ok(());
+    }
+    let is_mainnet_rule =
+        |l: &&String| l.starts_with("rules mainnet") || l.starts_with("rule mainnet ");
+    let own_rules: Vec<&str> = own
+        .iter()
+        .filter(is_mainnet_rule)
+        .map(String::as_str)
+        .collect();
+    let their_rules: Vec<&str> = theirs
+        .iter()
+        .filter(is_mainnet_rule)
+        .map(String::as_str)
+        .collect();
+    if own_rules.is_empty() || their_rules != own_rules {
+        return Err(
+            "frozen mainnet protocol: candidate release adds or mutates Mainnet RuleSchedule or pause entries"
+                .to_owned(),
+        );
+    }
+    if theirs.iter().any(|l| {
+        let lower = l.to_ascii_lowercase();
+        lower.starts_with("rule mainnet ") && lower.contains("pause")
+    }) {
+        return Err(
+            "frozen mainnet protocol: candidate release contains a Mainnet PauseModule entry"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+/// Validates a candidate binary's `--constitution-report` lines against `own` and `challenge` for
+/// `network`: magic header, `end` sentinel, exact challenge echo, both shielded-pool turnstile
+/// guard lines, verbatim agreement on all money/emission/fee/guard lines in `own`, and
+/// [`check_frozen_mainnet_constitution_report`] on [`NetworkProfile::Mainnet`].
+pub fn verify_constitution_report_evidence(
+    own: &[String],
+    theirs: &[String],
+    challenge: &Hash32,
+    network: NetworkProfile,
+) -> Result<(), ConstitutionReportError> {
+    if !has_constitution_report_end(own) || !has_constitution_report_end(theirs) {
+        return Err(ConstitutionReportError::MissingEnd);
+    }
+    if own.first().map(String::as_str) != Some(CONSTITUTION_REPORT_MAGIC)
+        || theirs.first().map(String::as_str) != Some(CONSTITUTION_REPORT_MAGIC)
+    {
+        return Err(ConstitutionReportError::MissingMagic);
+    }
+    let expected_challenge_line = format!(
+        "{CONSTITUTION_CHALLENGE_PREFIX}{}",
+        hex_encode(challenge.as_bytes())
+    );
+    if own.get(1).map(String::as_str) != Some(expected_challenge_line.as_str())
+        || theirs.get(1).map(String::as_str) != Some(expected_challenge_line.as_str())
+    {
+        return Err(ConstitutionReportError::ChallengeMismatch);
+    }
+    let their_set: BTreeSet<&str> = theirs.iter().map(String::as_str).collect();
+    if !their_set.contains(CONSTITUTION_POOL_GUARD_CREATES_ONE_BIT)
+        || !their_set.contains(CONSTITUTION_POOL_GUARD_KEEPS_WITHIN_POOL)
+        || their_set.contains("guard pool creates_one_bit accepted")
+        || their_set.contains("guard pool keeps_within_the_pool refused")
+    {
+        return Err(ConstitutionReportError::MissingPoolTurnstileGuards);
+    }
+    for line in own {
+        let s = line.as_str();
+        let is_money_invariant_line = s.starts_with("network_run ")
+            || s.starts_with("emission ")
+            || s.starts_with("issuance_cap ")
+            || s.starts_with("feesplit ")
+            || s.starts_with("guard ")
+            || s.starts_with("supply_line ")
+            || s.starts_with("fee_ems ");
+        if is_money_invariant_line && !their_set.contains(s) {
+            return Err(ConstitutionReportError::MoneyRuleMismatch);
+        }
+    }
+    if check_frozen_mainnet_constitution_report(own, theirs, network).is_err() {
+        return Err(ConstitutionReportError::FrozenMainnetRuleMutation);
+    }
+    Ok(())
+}
 
 /// Formats the two ledger pool-guard lines appended to the kernel constitution report.
 #[must_use]
@@ -241,6 +382,25 @@ pub fn format_shadow_alive(next_seq: u64) -> String {
     format!("{SHADOW_ALIVE_LINE} {next_seq}")
 }
 
+/// Strictly parses a shadow replay heartbeat line (`SHADOW_ALIVE` or `SHADOW_ALIVE <u64>`),
+/// rejecting trailing garbage or malformed sequence tokens.
+#[must_use]
+pub fn parse_shadow_alive(line: &str) -> Option<Option<u64>> {
+    let mut parts = line.split_whitespace();
+    if parts.next()? != SHADOW_ALIVE_LINE {
+        return None;
+    }
+    match parts.next() {
+        None => Some(None),
+        Some(seq_str) => {
+            if parts.next().is_some() {
+                return None;
+            }
+            seq_str.parse::<u64>().ok().map(Some)
+        }
+    }
+}
+
 /// Computes how many agreeing seals a release must shadow: [`SHADOW_SEALS`], or half the epochs
 /// remaining before `required_by_epoch` clamped to `[MIN_SHADOW_SEALS, SHADOW_SEALS]`.
 #[must_use]
@@ -302,7 +462,62 @@ mod tests {
             Some(("0.5.7.abc1234".to_owned(), 42))
         );
         assert!(parse_self_check_ok("SELF_CHECK_OK 0.5.7").is_none());
+        assert!(parse_self_check_ok("SELF_CHECK_OK 0.5.7 42 trailing").is_none());
         assert!(parse_self_check_ok("OTHER_OK 0.5.7 42").is_none());
+        assert_eq!(parse_shadow_alive("SHADOW_ALIVE"), Some(None));
+        assert_eq!(parse_shadow_alive("SHADOW_ALIVE 42"), Some(Some(42)));
+        assert_eq!(parse_shadow_alive("SHADOW_ALIVE 42 extra"), None);
+        assert_eq!(parse_shadow_alive("SHADOW_ALIVE_SPOOF"), None);
+    }
+
+    #[test]
+    fn frozen_mainnet_constitution_report_checks_guards_challenge_and_rules() {
+        let ch = Hash32([0x42; 32]);
+        let ch_line = format!(
+            "{CONSTITUTION_CHALLENGE_PREFIX}{}",
+            hex_encode(ch.as_bytes())
+        );
+        let base = alloc::vec![
+            CONSTITUTION_REPORT_MAGIC.to_owned(),
+            ch_line,
+            "emission 0 1000".to_owned(),
+            "rules mainnet entries=1".to_owned(),
+            "rule mainnet 0 version=1".to_owned(),
+            CONSTITUTION_POOL_GUARD_CREATES_ONE_BIT.to_owned(),
+            CONSTITUTION_POOL_GUARD_KEEPS_WITHIN_POOL.to_owned(),
+            CONSTITUTION_REPORT_END.to_owned(),
+        ];
+        assert_eq!(
+            verify_constitution_report_evidence(&base, &base, &ch, NetworkProfile::Mainnet),
+            Ok(())
+        );
+        // Wrong challenge rejected.
+        assert_eq!(
+            verify_constitution_report_evidence(
+                &base,
+                &base,
+                &Hash32([0x99; 32]),
+                NetworkProfile::Mainnet
+            ),
+            Err(ConstitutionReportError::ChallengeMismatch)
+        );
+        // Missing pool guard rejected.
+        let no_guard: Vec<String> = base
+            .iter()
+            .filter(|l| l.as_str() != CONSTITUTION_POOL_GUARD_CREATES_ONE_BIT)
+            .cloned()
+            .collect();
+        assert_eq!(
+            verify_constitution_report_evidence(&base, &no_guard, &ch, NetworkProfile::Mainnet),
+            Err(ConstitutionReportError::MissingPoolTurnstileGuards)
+        );
+        // Mutated Mainnet rule rejected.
+        let mut mutated = base.clone();
+        mutated.insert(5, "rule mainnet 1 activation.kind=pause_module".to_owned());
+        assert_eq!(
+            verify_constitution_report_evidence(&base, &mutated, &ch, NetworkProfile::Mainnet),
+            Err(ConstitutionReportError::FrozenMainnetRuleMutation)
+        );
     }
 
     #[test]

@@ -44,8 +44,12 @@ use alloc::borrow::ToOwned;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use xcr_crypto::{PublicKey, chain_domain_hash};
+use xcr_crypto::{Keypair, PublicKey, chain_domain_hash};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
+
+/// Mainnet launch Dutch-auction decay window for scarce `3..=4`-char handles (`30 days` =
+/// `43,200` 1-minute epochs, matching `StateHygieneRules::launch_handle_dutch_epochs`).
+pub const DEFAULT_HANDLE_LAUNCH_DUTCH_EPOCHS: u64 = 43_200;
 
 /// Normalizes `@alice.xcr`, `@alice`, or `alice.xcr` into canonical lowercase `alice`.
 pub fn normalize_xcr_handle(raw: &str) -> Option<String> {
@@ -107,6 +111,41 @@ pub fn registration_fee_for_handle_at_epoch(
         bits = bits.saturating_add(dutch_extra);
     }
     Amount::from_bits(bits)
+}
+
+/// Computes the exact consensus handle registration fee in `Amount` for `raw_handle` at
+/// `(current_epoch, launch_dutch_epochs, active_handle_count)`, returning `None` if `raw_handle`
+/// is invalid (`20 HIGH-11`).
+pub fn handle_registration_fee_at(
+    raw_handle: &str,
+    current_epoch: u64,
+    launch_dutch_epochs: u64,
+    active_handle_count: usize,
+) -> Option<Amount> {
+    let name = normalize_xcr_handle(raw_handle)?;
+    Some(registration_fee_for_handle_at_epoch(
+        &name,
+        current_epoch,
+        launch_dutch_epochs,
+        active_handle_count,
+    ))
+}
+
+/// Computes the exact Mainnet consensus handle registration fee in base `bits` using
+/// [`DEFAULT_HANDLE_LAUNCH_DUTCH_EPOCHS`] (`43,200` epochs = 30-day 50× -> 1× launch Dutch decay
+/// for scarce 3–4 char handles plus `+1×` per `100,000` active handles, `20 HIGH-11`).
+pub fn handle_registration_fee_bits_at(
+    raw_handle: &str,
+    current_epoch: u64,
+    active_handle_count: usize,
+) -> Option<u128> {
+    handle_registration_fee_at(
+        raw_handle,
+        current_epoch,
+        DEFAULT_HANDLE_LAUNCH_DUTCH_EPOCHS,
+        active_handle_count,
+    )
+    .map(Amount::bits)
 }
 
 /// Validates and normalizes a hierarchical sub-handle `label.parent.xcr` (e.g. `pay.alice.xcr`,
@@ -182,28 +221,26 @@ pub fn handle_register_digest(
 
 pub type SignedHandleRegistration = (String, Address, PublicKey, Amount, Hash32, Vec<u8>);
 
+/// Signs a handle registration at the flat `1×` base fee (`salt = [0; 16]`).
+///
+/// NOTE (`20 HIGH-11`): On Mainnet during the 30-day launch Dutch-auction window
+/// (`current_epoch < DEFAULT_HANDLE_LAUNCH_DUTCH_EPOCHS`) for scarce `3..=4`-char handles or when
+/// `active_handle_count >= 100_000`, callers MUST use [`sign_handle_register_at_epoch`] or
+/// [`sign_handle_register_with_fee`] so the signed fee matches consensus.
 pub fn sign_handle_register(
     chain: &ChainDomain,
     master_seed: &[u8; 32],
     raw_handle: &str,
     stealth_uri: &str,
 ) -> Result<SignedHandleRegistration, &'static str> {
-    let Some(name) = normalize_xcr_handle(raw_handle) else {
-        return Err("handle must be 3..=24 chars of [a-z0-9_-] (e.g. `@alice.xcr`)");
-    };
-    if stealth_uri.len() > xcr_crypto::STEALTH_URI_MAX_LEN {
-        return Err("stealth URI exceeds 200 bytes");
-    }
-    let fee = registration_fee_for_handle(&name);
-    let mut kp = crate::keys::account_keypair(master_seed);
-    let owner = kp.address();
-    let tx_id = handle_register_digest(chain, &name, &owner, stealth_uri, fee, &[0u8; 16]);
-    let signature_bytes = crate::keys::sign_self_contained(&mut kp, tx_id.as_bytes());
-    Ok((name, owner, kp.public_key(), fee, tx_id, signature_bytes))
+    sign_handle_register_with_salt(chain, master_seed, raw_handle, stealth_uri, [0u8; 16])
 }
 
-/// Signs a handle registration with an explicit `salt` (required when re-registering a previously
-/// released handle).
+/// Signs a handle registration at the flat `1×` base fee with an explicit `salt` (required when
+/// re-registering a previously released handle).
+///
+/// NOTE (`20 HIGH-11`): During Mainnet's 30-day launch Dutch-auction window or above `100,000`
+/// active handles, use [`sign_handle_register_at_epoch`] or [`sign_handle_register_with_fee`].
 pub fn sign_handle_register_with_salt(
     chain: &ChainDomain,
     master_seed: &[u8; 32],
@@ -214,15 +251,88 @@ pub fn sign_handle_register_with_salt(
     let Some(name) = normalize_xcr_handle(raw_handle) else {
         return Err("handle must be 3..=24 chars of [a-z0-9_-] (e.g. `@alice.xcr`)");
     };
+    let fee = registration_fee_for_handle(&name);
+    sign_handle_register_with_fee(chain, master_seed, raw_handle, stealth_uri, fee, salt)
+}
+
+/// Signs a handle registration with an explicit consensus `fee` (e.g. from
+/// [`registration_fee_for_handle_at_epoch`] or [`handle_registration_fee_at`]) and `salt`
+/// (`20 HIGH-11`). Refuses fees below the 1× base floor for the handle length.
+pub fn sign_handle_register_with_fee(
+    chain: &ChainDomain,
+    master_seed: &[u8; 32],
+    raw_handle: &str,
+    stealth_uri: &str,
+    fee: Amount,
+    salt: [u8; 16],
+) -> Result<SignedHandleRegistration, &'static str> {
+    let mut kp = crate::keys::account_keypair(master_seed);
+    let owner = kp.address();
+    sign_handle_register_with_keypair_and_fee(
+        chain,
+        owner,
+        &mut kp,
+        raw_handle,
+        stealth_uri,
+        fee,
+        salt,
+    )
+}
+
+/// Signs a handle registration at the exact consensus Dutch-decay & namespace-density fee for
+/// `(current_epoch, launch_dutch_epochs, active_handle_count)` (`20 HIGH-11`).
+#[allow(clippy::too_many_arguments)]
+pub fn sign_handle_register_at_epoch(
+    chain: &ChainDomain,
+    master_seed: &[u8; 32],
+    raw_handle: &str,
+    stealth_uri: &str,
+    current_epoch: u64,
+    launch_dutch_epochs: u64,
+    active_handle_count: usize,
+    salt: [u8; 16],
+) -> Result<SignedHandleRegistration, &'static str> {
+    let Some(fee) = handle_registration_fee_at(
+        raw_handle,
+        current_epoch,
+        launch_dutch_epochs,
+        active_handle_count,
+    ) else {
+        return Err("handle must be 3..=24 chars of [a-z0-9_-] (e.g. `@alice.xcr`)");
+    };
+    sign_handle_register_with_fee(chain, master_seed, raw_handle, stealth_uri, fee, salt)
+}
+
+/// Signs a handle registration with an explicit active account keypair (supporting rotated
+/// post-lattice keys) and explicit consensus `fee` (`20 HIGH-11`).
+pub fn sign_handle_register_with_keypair_and_fee(
+    chain: &ChainDomain,
+    owner: Address,
+    owner_kp: &mut Keypair,
+    raw_handle: &str,
+    stealth_uri: &str,
+    fee: Amount,
+    salt: [u8; 16],
+) -> Result<SignedHandleRegistration, &'static str> {
+    let Some(name) = normalize_xcr_handle(raw_handle) else {
+        return Err("handle must be 3..=24 chars of [a-z0-9_-] (e.g. `@alice.xcr`)");
+    };
     if stealth_uri.len() > xcr_crypto::STEALTH_URI_MAX_LEN {
         return Err("stealth URI exceeds STEALTH_URI_MAX_LEN");
     }
-    let fee = registration_fee_for_handle(&name);
-    let mut kp = crate::keys::account_keypair(master_seed);
-    let owner = kp.address();
+    if fee < registration_fee_for_handle(&name) {
+        return Err("handle registration fee is below the base handle fee floor");
+    }
     let tx_id = handle_register_digest(chain, &name, &owner, stealth_uri, fee, &salt);
-    let signature_bytes = crate::keys::sign_self_contained(&mut kp, tx_id.as_bytes());
-    Ok((name, owner, kp.public_key(), fee, tx_id, signature_bytes))
+    let signature_bytes = crate::keys::sign_self_contained(owner_kp, tx_id.as_bytes());
+    Ok((
+        name,
+        owner,
+        owner_kp.public_key(),
+        fee,
+        tx_id,
+        signature_bytes,
+    ))
 }
 
 pub fn handle_transfer_digest(
@@ -396,6 +506,76 @@ mod tests {
         assert_ne!(
             digest,
             handle_release_digest(&crate::TEST_CHAIN, "sam", &owner, fee, &[4; 16])
+        );
+    }
+
+    #[test]
+    fn launch_month_dutch_decay_and_density_tier_handle_signing() {
+        // 20 HIGH-11 regression: scarce 3-4 char handles start at 50x (50.0 XCR) at Epoch 0,
+        // decay linearly to 1x (1.0 XCR) at epoch 43,200, and scale with active_handle_count.
+        assert_eq!(
+            handle_registration_fee_bits_at("@sam.xcr", 0, 0),
+            Some(Amount::from_credits(50).unwrap().bits())
+        );
+        assert_eq!(
+            handle_registration_fee_bits_at("@sam.xcr", DEFAULT_HANDLE_LAUNCH_DUTCH_EPOCHS / 2, 0),
+            Some(Amount::from_chips(2_550).unwrap().bits()) // 25.50 XCR
+        );
+        assert_eq!(
+            handle_registration_fee_bits_at("@sam.xcr", DEFAULT_HANDLE_LAUNCH_DUTCH_EPOCHS, 0),
+            Some(Amount::from_credits(1).unwrap().bits())
+        );
+        // 5+ char handles are unaffected by launch Dutch decay, but scale +1x per 100k handles.
+        assert_eq!(
+            handle_registration_fee_bits_at("@alice.xcr", 0, 0),
+            Some(Amount::from_chips(10).unwrap().bits())
+        );
+        assert_eq!(
+            handle_registration_fee_bits_at("@alice.xcr", 0, 100_000),
+            Some(Amount::from_chips(20).unwrap().bits())
+        );
+        assert_eq!(
+            handle_registration_fee_bits_at("@alice.xcr", 0, 2_000_000),
+            Some(Amount::from_chips(170).unwrap().bits()) // capped at 17x
+        );
+
+        let (name, owner, pk, signed_fee, tx_id, sig) = sign_handle_register_at_epoch(
+            &crate::TEST_CHAIN,
+            &[0x77; 32],
+            "@dao.xcr",
+            "",
+            0,
+            DEFAULT_HANDLE_LAUNCH_DUTCH_EPOCHS,
+            0,
+            [0x12; 16],
+        )
+        .unwrap();
+        assert_eq!(name, "dao");
+        assert_eq!(signed_fee, Amount::from_credits(50).unwrap());
+        assert_eq!(
+            tx_id,
+            handle_register_digest(
+                &crate::TEST_CHAIN,
+                "dao",
+                &owner,
+                "",
+                signed_fee,
+                &[0x12; 16]
+            )
+        );
+        assert!(verify_handle_sig(&pk, &owner, &tx_id, &sig));
+
+        // Explicitly passing a fee below the base floor is refused.
+        assert!(
+            sign_handle_register_with_fee(
+                &crate::TEST_CHAIN,
+                &[0x77; 32],
+                "@dao.xcr",
+                "",
+                Amount::from_chips(50).unwrap(),
+                [0; 16],
+            )
+            .is_err()
         );
     }
 }

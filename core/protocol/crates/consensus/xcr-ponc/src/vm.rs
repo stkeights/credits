@@ -36,31 +36,34 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cell::RefCell;
 use xcr_crypto::blake2b::blake2b_512;
 use xcr_crypto::domain_hash;
 use xcr_primitives::{Address, EpochId, Hash32};
 
-#[cfg(feature = "std")]
-thread_local! {
-    /// The work function's scratch pad, reused across calls on a thread.
-    pub(crate) static PONC_PAD: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+/// Caller-owned reusable PoNC VM scratchpad avoiding per-hash heap allocations and forbidding
+/// global `thread_local!` state inside `xcr-protocol`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PoncScratchpad {
+    buf: Vec<u64>,
 }
 
-#[cfg(not(feature = "std"))]
-pub(crate) struct PoncPad;
+impl PoncScratchpad {
+    /// Allocates a scratchpad sized for `cfg.normalized_scratchpad_words()`.
+    #[must_use]
+    pub fn for_config(cfg: &PoncVmConfig) -> Self {
+        Self {
+            buf: vec![0u64; cfg.normalized_scratchpad_words()],
+        }
+    }
 
-#[cfg(not(feature = "std"))]
-impl PoncPad {
-    #[inline]
-    pub(crate) fn with<R>(&self, f: impl FnOnce(&RefCell<Vec<u64>>) -> R) -> R {
-        let cell = RefCell::new(Vec::new());
-        f(&cell)
+    /// Ensures the internal buffer holds at least `words` `u64` entries and returns `&mut [u64]`.
+    pub fn as_mut_slice_for(&mut self, words: usize) -> &mut [u64] {
+        if self.buf.len() < words {
+            self.buf.resize(words, 0);
+        }
+        &mut self.buf[..words]
     }
 }
-
-#[cfg(not(feature = "std"))]
-pub(crate) static PONC_PAD: PoncPad = PoncPad;
 
 /// Upper cap on `PoncVmConfig::scratchpad_words` before `.next_power_of_two()` (fits on 32-bit
 /// and 64-bit targets without overflow).
@@ -89,10 +92,24 @@ impl PoncVmConfig {
             rounds: 256,
         }
     }
+
+    /// Returns the bounded power-of-two scratchpad length (`64..=MAX_PONC_SCRATCHPAD_WORDS`)
+    /// so untrusted or extreme configs can never overflow `.next_power_of_two()` or panic.
+    #[inline]
+    pub const fn normalized_scratchpad_words(&self) -> usize {
+        let clamped = if self.scratchpad_words < 64 {
+            64
+        } else if self.scratchpad_words > MAX_PONC_SCRATCHPAD_WORDS {
+            MAX_PONC_SCRATCHPAD_WORDS
+        } else {
+            self.scratchpad_words
+        };
+        clamped.next_power_of_two()
+    }
 }
 
 /// Executes the memory-hard randomized CPU virtual machine over a caller-supplied `scratchpad`
-/// (`scratchpad.len() >= cfg.scratchpad_words.max(64).next_power_of_two()`) with zero allocations.
+/// (`scratchpad.len() >= cfg.normalized_scratchpad_words()`) with zero allocations.
 pub fn execute_ponc_vm_with_buf(
     epoch_seed: &Hash32,
     worker: &Address,
@@ -101,10 +118,7 @@ pub fn execute_ponc_vm_with_buf(
     cfg: &PoncVmConfig,
     scratchpad: &mut [u64],
 ) -> Hash32 {
-    let words = cfg
-        .scratchpad_words
-        .clamp(64, MAX_PONC_SCRATCHPAD_WORDS)
-        .next_power_of_two();
+    let words = cfg.normalized_scratchpad_words();
     if scratchpad.len() < words {
         let mut fallback = vec![0u64; words];
         return execute_ponc_vm_core(
@@ -213,8 +227,24 @@ pub(crate) fn execute_ponc_vm_core(
     )
 }
 
-/// Executes the memory-hard randomized CPU virtual machine over a reusable thread-local L2/L3 scratchpad
-/// so zero `2 MiB` heap allocations occur per hash.
+/// Executes the memory-hard randomized CPU virtual machine using a caller-owned
+/// [`PoncScratchpad`] with zero per-hash heap allocations and zero global mutable state.
+pub fn execute_ponc_vm_with_scratchpad(
+    epoch_seed: &Hash32,
+    worker: &Address,
+    nonce: u64,
+    signal_bits: u32,
+    cfg: &PoncVmConfig,
+    scratchpad: &mut PoncScratchpad,
+) -> Hash32 {
+    let words = cfg.normalized_scratchpad_words();
+    let buf = scratchpad.as_mut_slice_for(words);
+    execute_ponc_vm_core(epoch_seed, worker, nonce, signal_bits, cfg.rounds, buf)
+}
+
+/// Executes the memory-hard randomized CPU virtual machine over a fresh scratchpad buffer.
+/// Hot mining loops should reuse [`PoncScratchpad`] via [`execute_ponc_vm_with_scratchpad`] or
+/// [`execute_ponc_vm_with_buf`] to avoid repeated `2 MiB` heap allocations.
 pub fn execute_ponc_vm(
     epoch_seed: &Hash32,
     worker: &Address,
@@ -222,24 +252,16 @@ pub fn execute_ponc_vm(
     signal_bits: u32,
     cfg: &PoncVmConfig,
 ) -> Hash32 {
-    let words = cfg
-        .scratchpad_words
-        .clamp(64, MAX_PONC_SCRATCHPAD_WORDS)
-        .next_power_of_two();
-    PONC_PAD.with(|cell| {
-        let mut buf = cell.borrow_mut();
-        if buf.len() < words {
-            buf.resize(words, 0);
-        }
-        execute_ponc_vm_core(
-            epoch_seed,
-            worker,
-            nonce,
-            signal_bits,
-            cfg.rounds,
-            &mut buf[..words],
-        )
-    })
+    let words = cfg.normalized_scratchpad_words();
+    let mut buf = vec![0u64; words];
+    execute_ponc_vm_core(
+        epoch_seed,
+        worker,
+        nonce,
+        signal_bits,
+        cfg.rounds,
+        &mut buf[..words],
+    )
 }
 
 // ============================================================================================== //
@@ -428,8 +450,33 @@ where
     )
 }
 
+/// Fail-closed digest (`0` leading zero bits) returned by [`hash_v2_light`] / [`hash_v2_full`] on
+/// invalid or mismatched cache/dataset dimensions so malformed inputs can never produce a
+/// 256-leading-zero `Hash32::ZERO` digest (`MED-05`).
+pub const CPU_VM_V2_FAIL_CLOSED_DIGEST: Hash32 = Hash32([0xff; 32]);
+
+/// Fallible version of [`hash_v2_light`], returning `None` if `cache` is empty,
+/// `cache.len() != profile.cache_items`, or `profile.dataset_items == 0`.
+pub fn try_hash_v2_light(
+    cache: &[[u8; 64]],
+    profile: &CpuVmProfile,
+    worker: &Address,
+    nonce: u64,
+    signal_bits: u32,
+) -> Option<Hash32> {
+    if cache.is_empty() || cache.len() != profile.cache_items || profile.dataset_items == 0 {
+        return None;
+    }
+    Some(hash_v2_with(profile, worker, nonce, signal_bits, |idx| {
+        compute_dataset_item(cache, idx)
+    }))
+}
+
 /// Evaluates `CpuVm v2` in **light-verifier** mode using only the epoch `cache`, computing the
 /// `profile.accesses` touched 64-byte dataset items on-the-fly.
+///
+/// Fails closed to [`CPU_VM_V2_FAIL_CLOSED_DIGEST`] (`0` leading zero bits) if `cache` is empty
+/// or does not match `profile.cache_items`.
 pub fn hash_v2_light(
     cache: &[[u8; 64]],
     profile: &CpuVmProfile,
@@ -437,16 +484,32 @@ pub fn hash_v2_light(
     nonce: u64,
     signal_bits: u32,
 ) -> Hash32 {
-    if cache.is_empty() || cache.len() != profile.cache_items {
-        return Hash32::ZERO;
+    try_hash_v2_light(cache, profile, worker, nonce, signal_bits)
+        .unwrap_or(CPU_VM_V2_FAIL_CLOSED_DIGEST)
+}
+
+/// Fallible version of [`hash_v2_full`], returning `None` if `dataset` is empty or
+/// `dataset.len() != profile.dataset_items`.
+pub fn try_hash_v2_full(
+    dataset: &[[u8; 64]],
+    profile: &CpuVmProfile,
+    worker: &Address,
+    nonce: u64,
+    signal_bits: u32,
+) -> Option<Hash32> {
+    if dataset.is_empty() || dataset.len() != profile.dataset_items {
+        return None;
     }
-    hash_v2_with(profile, worker, nonce, signal_bits, |idx| {
-        compute_dataset_item(cache, idx)
-    })
+    Some(hash_v2_with(profile, worker, nonce, signal_bits, |idx| {
+        dataset[idx]
+    }))
 }
 
 /// Evaluates `CpuVm v2` in **full-miner** mode against a pre-materialized `dataset` slice
 /// (`dataset[i] == compute_dataset_item(cache, i)`). Bit-identical to [`hash_v2_light`].
+///
+/// Fails closed to [`CPU_VM_V2_FAIL_CLOSED_DIGEST`] (`0` leading zero bits) if `dataset` is empty
+/// or does not match `profile.dataset_items`.
 pub fn hash_v2_full(
     dataset: &[[u8; 64]],
     profile: &CpuVmProfile,
@@ -454,14 +517,13 @@ pub fn hash_v2_full(
     nonce: u64,
     signal_bits: u32,
 ) -> Hash32 {
-    if dataset.is_empty() || dataset.len() != profile.dataset_items {
-        return Hash32::ZERO;
-    }
-    hash_v2_with(profile, worker, nonce, signal_bits, |idx| dataset[idx])
+    try_hash_v2_full(dataset, profile, worker, nonce, signal_bits)
+        .unwrap_or(CPU_VM_V2_FAIL_CLOSED_DIGEST)
 }
 
 /// Verifies a `CpuVm v2` digest in light mode without materializing the full dataset.
-/// Returns `false` if `cache.len() != profile.cache_items` or the computed digest differs.
+/// Returns `false` if `cache.len() != profile.cache_items`, `profile.dataset_items == 0`, or the
+/// computed digest differs.
 pub fn verify_light(
     cache: &[[u8; 64]],
     profile: &CpuVmProfile,
@@ -470,8 +532,6 @@ pub fn verify_light(
     signal_bits: u32,
     expected_digest: &Hash32,
 ) -> bool {
-    if cache.is_empty() || cache.len() != profile.cache_items {
-        return false;
-    }
-    &hash_v2_light(cache, profile, worker, nonce, signal_bits) == expected_digest
+    try_hash_v2_light(cache, profile, worker, nonce, signal_bits)
+        .is_some_and(|digest| &digest == expected_digest)
 }

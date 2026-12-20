@@ -100,11 +100,11 @@ impl StoredRecurringMandate {
         if self.closed {
             0
         } else {
-            self.deposit_bond.bits()
-                + self
-                    .escrowed_pull
+            self.deposit_bond.bits().saturating_add(
+                self.escrowed_pull
                     .as_ref()
-                    .map_or(0u128, |p| p.amount.bits())
+                    .map_or(0u128, |p| p.amount.bits()),
+            )
         }
     }
 

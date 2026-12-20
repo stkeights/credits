@@ -46,7 +46,7 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
-use xcr_crypto::{HandshakeInit, ct_eq_slice, domain_hash};
+use xcr_crypto::{HandshakeInit, HandshakeInitV4, ct_eq_slice, domain_hash};
 use xcr_primitives::Hash32;
 
 use crate::{ChannelTag, MAX_FRAGMENTED_PACKET_BYTES, WireFrame};
@@ -196,43 +196,25 @@ pub fn compute_frag_mac(
 
 /// Verifies the framing, bounds, and 16-byte MAC of an `XQF3` authenticated fragment datagram.
 pub fn verify_authenticated_fragment(datagram: &[u8], frag_key: &[u8; 32]) -> bool {
-    if datagram.len() <= FRAG_HEADER_LEN || datagram[0..4] != FRAG_AUTH_MAGIC {
+    let Some(parsed) = parse_fragment(datagram) else {
+        return false;
+    };
+    if !parsed.is_authenticated {
         return false;
     }
-    let Ok(mac16) = <[u8; 16]>::try_from(&datagram[4..20]) else {
-        return false;
-    };
-    let Ok(msg_bytes) = <[u8; 8]>::try_from(&datagram[20..28]) else {
-        return false;
-    };
-    let Ok(idx_bytes) = <[u8; 2]>::try_from(&datagram[28..30]) else {
-        return false;
-    };
-    let Ok(cnt_bytes) = <[u8; 2]>::try_from(&datagram[30..32]) else {
-        return false;
-    };
-    let message_id = u64::from_le_bytes(msg_bytes);
-    let index = u16::from_le_bytes(idx_bytes);
-    let count = u16::from_le_bytes(cnt_bytes);
-    let chunk = &datagram[FRAG_HEADER_LEN..];
-    let is_last = (index as usize) + 1 == (count as usize);
-    if !(2..=MAX_FRAGMENTS).contains(&(count as usize))
-        || (index as usize) >= (count as usize)
-        || chunk.len() > FRAG_CHUNK_BYTES
-        || (!is_last && chunk.len() != FRAG_CHUNK_BYTES)
-    {
-        return false;
-    }
-    let expected = compute_frag_mac(frag_key, message_id, index, count, chunk);
-    ct_eq_slice(&mac16, &expected)
+    let expected = compute_frag_mac(
+        frag_key,
+        parsed.message_id,
+        parsed.index,
+        parsed.count,
+        parsed.chunk,
+    );
+    ct_eq_slice(&parsed.mac, &expected)
 }
 
 /// Extracts the 64-bit `message_id` from a well-formed `XQF2`/`XQF3` fragment datagram.
 pub fn fragment_message_id(datagram: &[u8]) -> Option<u64> {
-    if datagram.len() <= FRAG_HEADER_LEN {
-        return None;
-    }
-    Some(u64::from_le_bytes(datagram[20..28].try_into().ok()?))
+    parse_fragment(datagram).map(|f| f.message_id)
 }
 
 /// Sliding 128-bit replay window for completed `XQF3` fragment `message_id`s (`M-1`), defeating
@@ -316,6 +298,139 @@ impl FragmentHeader {
             index: u16::from_le_bytes(datagram[28..30].try_into().ok()?) as usize,
         })
     }
+}
+
+/// Complete validated view of a single `XQF2` or `XQF3` fragment datagram (`10 F-15`), eliminating
+/// duplicated header offset math in downstream transport reassemblers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParsedFragment<'a> {
+    /// `true` for `XQF3` MAC-authenticated fragments, `false` for `XQF2` cookie-bearing fragments.
+    pub is_authenticated: bool,
+    /// Cookie pair carried in `XQF2` bytes `4..20` (zeroed when `is_authenticated == true`).
+    pub cookies: FragmentCookies,
+    /// 16-byte MAC carried in `XQF3` bytes `4..20` (zeroed when `is_authenticated == false`).
+    pub mac: [u8; 16],
+    pub message_id: u64,
+    pub index: u16,
+    pub count: u16,
+    pub chunk: &'a [u8],
+}
+
+impl ParsedFragment<'_> {
+    /// Returns `true` iff this fragment is the final chunk of its message.
+    #[inline]
+    #[must_use]
+    pub const fn is_last(&self) -> bool {
+        (self.index as usize) + 1 == (self.count as usize)
+    }
+}
+
+/// Parses and validates an `XQF2` or `XQF3` fragment datagram header and chunk bounds without
+/// allocating (`10 F-15`).
+#[must_use]
+pub fn parse_fragment(datagram: &[u8]) -> Option<ParsedFragment<'_>> {
+    if datagram.len() <= FRAG_HEADER_LEN {
+        return None;
+    }
+    let is_authenticated = if datagram[0..4] == FRAG_AUTH_MAGIC {
+        true
+    } else if datagram[0..4] == FRAG_MAGIC {
+        false
+    } else {
+        return None;
+    };
+    let message_id = u64::from_le_bytes(datagram[20..28].try_into().ok()?);
+    let index = u16::from_le_bytes(datagram[28..30].try_into().ok()?);
+    let count = u16::from_le_bytes(datagram[30..32].try_into().ok()?);
+    let chunk = &datagram[FRAG_HEADER_LEN..];
+    let is_last = (index as usize) + 1 == (count as usize);
+    if !(2..=MAX_FRAGMENTS).contains(&(count as usize))
+        || (index as usize) >= (count as usize)
+        || chunk.len() > FRAG_CHUNK_BYTES
+        || (!is_last && chunk.len() != FRAG_CHUNK_BYTES)
+    {
+        return None;
+    }
+    let (cookies, mac) = if is_authenticated {
+        (FragmentCookies::default(), datagram[4..20].try_into().ok()?)
+    } else {
+        (
+            FragmentCookies {
+                echo: datagram[4..12].try_into().ok()?,
+                ret: datagram[12..20].try_into().ok()?,
+            },
+            [0u8; 16],
+        )
+    };
+    Some(ParsedFragment {
+        is_authenticated,
+        cookies,
+        mac,
+        message_id,
+        index,
+        count,
+        chunk,
+    })
+}
+
+/// Encodes one `XQF2` cookie-bearing fragment datagram (`10 F-15`), returning `None` if fragment
+/// indices or chunk bounds violate wire framing rules.
+#[must_use]
+pub fn encode_xqf2_fragment(
+    cookies: FragmentCookies,
+    message_id: u64,
+    index: u16,
+    count: u16,
+    chunk: &[u8],
+) -> Option<Vec<u8>> {
+    let is_last = (index as usize) + 1 == (count as usize);
+    if !(2..=MAX_FRAGMENTS).contains(&(count as usize))
+        || (index as usize) >= (count as usize)
+        || chunk.is_empty()
+        || chunk.len() > FRAG_CHUNK_BYTES
+        || (!is_last && chunk.len() != FRAG_CHUNK_BYTES)
+    {
+        return None;
+    }
+    let mut d = Vec::with_capacity(FRAG_HEADER_LEN + chunk.len());
+    d.extend_from_slice(&FRAG_MAGIC);
+    d.extend_from_slice(&cookies.echo);
+    d.extend_from_slice(&cookies.ret);
+    d.extend_from_slice(&message_id.to_le_bytes());
+    d.extend_from_slice(&index.to_le_bytes());
+    d.extend_from_slice(&count.to_le_bytes());
+    d.extend_from_slice(chunk);
+    Some(d)
+}
+
+/// Encodes one `XQF3` MAC-authenticated fragment datagram (`10 F-15`), returning `None` if
+/// fragment indices or chunk bounds violate wire framing rules.
+#[must_use]
+pub fn encode_xqf3_fragment(
+    frag_key: &[u8; 32],
+    message_id: u64,
+    index: u16,
+    count: u16,
+    chunk: &[u8],
+) -> Option<Vec<u8>> {
+    let is_last = (index as usize) + 1 == (count as usize);
+    if !(2..=MAX_FRAGMENTS).contains(&(count as usize))
+        || (index as usize) >= (count as usize)
+        || chunk.is_empty()
+        || chunk.len() > FRAG_CHUNK_BYTES
+        || (!is_last && chunk.len() != FRAG_CHUNK_BYTES)
+    {
+        return None;
+    }
+    let mac = compute_frag_mac(frag_key, message_id, index, count, chunk);
+    let mut d = Vec::with_capacity(FRAG_HEADER_LEN + chunk.len());
+    d.extend_from_slice(&FRAG_AUTH_MAGIC);
+    d.extend_from_slice(&mac);
+    d.extend_from_slice(&message_id.to_le_bytes());
+    d.extend_from_slice(&index.to_le_bytes());
+    d.extend_from_slice(&count.to_le_bytes());
+    d.extend_from_slice(chunk);
+    Some(d)
 }
 
 /// Error returned when a packet exceeds [`MAX_FRAGMENTED_PACKET_BYTES`].
@@ -655,6 +770,9 @@ impl PreauthByteCount {
 /// Domain tag for deduplicating retransmitted flight-1 `HandshakeInit` messages.
 pub const INBOUND_HANDSHAKE_ID_DOMAIN: &str = "XCR.NET.INBOUND_HANDSHAKE_ID.V1";
 
+/// Domain tag for deduplicating retransmitted flight-1 suite-agile [`HandshakeInitV4`] messages.
+pub const INBOUND_HANDSHAKE_V4_ID: &str = "XCR.NET.INBOUND_HANDSHAKE_V4_ID.V1";
+
 /// Pure deterministic identifier for a flight-1 [`HandshakeInit`] message.
 pub fn inbound_handshake_init_id(init: &HandshakeInit) -> Hash32 {
     domain_hash(
@@ -665,6 +783,17 @@ pub fn inbound_handshake_init_id(init: &HandshakeInit) -> Hash32 {
             &init.kem_encapsulation_key,
         ],
     )
+}
+
+/// Pure deterministic identifier for a flight-1 suite-agile [`HandshakeInitV4`] message.
+pub fn inbound_handshake_v4_id(init: &HandshakeInitV4) -> Hash32 {
+    domain_hash(INBOUND_HANDSHAKE_V4_ID, &[&init.to_bytes()])
+}
+
+/// Alias for [`inbound_handshake_v4_id`] matching the V3 helper naming convention.
+#[inline]
+pub fn inbound_handshake_v4_init_id(init: &HandshakeInitV4) -> Hash32 {
+    inbound_handshake_v4_id(init)
 }
 
 #[cfg(test)]
@@ -722,6 +851,22 @@ mod tests {
             assert_eq!(hdr.cookies, cookies);
             assert_eq!(hdr.index, i);
             assert_eq!(fragment_message_id(frag), Some(99));
+            let parsed = parse_fragment(frag).unwrap();
+            assert!(!parsed.is_authenticated);
+            assert_eq!(parsed.cookies, cookies);
+            assert_eq!(parsed.message_id, 99);
+            assert_eq!(parsed.index, i as u16);
+            assert_eq!(parsed.count, 3);
+            assert_eq!(parsed.is_last(), i == 2);
+            let reencoded = encode_xqf2_fragment(
+                parsed.cookies,
+                parsed.message_id,
+                parsed.index,
+                parsed.count,
+                parsed.chunk,
+            )
+            .unwrap();
+            assert_eq!(reencoded, *frag);
         }
 
         // XQF3 directional key derivation & MAC verification
@@ -735,15 +880,34 @@ mod tests {
 
         let auth_frags = fragment_packet_authenticated(77, &init_tx, &payload).unwrap();
         assert_eq!(auth_frags.len(), 3);
-        for frag in &auth_frags {
+        for (i, frag) in auth_frags.iter().enumerate() {
             assert_eq!(&frag[..4], &FRAG_AUTH_MAGIC);
             assert!(verify_authenticated_fragment(frag, &resp_rx));
             assert!(!verify_authenticated_fragment(frag, &resp_tx));
+            let parsed = parse_fragment(frag).unwrap();
+            assert!(parsed.is_authenticated);
+            assert_eq!(parsed.message_id, 77);
+            assert_eq!(parsed.index, i as u16);
+            assert_eq!(parsed.count, 3);
+            let reencoded = encode_xqf3_fragment(
+                &init_tx,
+                parsed.message_id,
+                parsed.index,
+                parsed.count,
+                parsed.chunk,
+            )
+            .unwrap();
+            assert_eq!(reencoded, *frag);
             let mut tampered = frag.clone();
             let last = tampered.len() - 1;
             tampered[last] ^= 0x01;
             assert!(!verify_authenticated_fragment(&tampered, &resp_rx));
         }
+
+        // Invalid single-fragment / short non-last chunk rejected by parse_fragment & encoders.
+        assert!(encode_xqf2_fragment(cookies, 1, 0, 1, &[1, 2, 3]).is_none());
+        assert!(encode_xqf2_fragment(cookies, 1, 0, 2, &[1, 2, 3]).is_none());
+        assert!(encode_xqf3_fragment(&init_tx, 1, 2, 2, &[1, 2, 3]).is_none());
 
         // Oversized packet rejected
         let err = fragment_packet(1, cookies, &vec![0u8; MAX_FRAGMENTED_PACKET_BYTES + 1]);
@@ -811,6 +975,29 @@ mod tests {
                 &init.kem_encapsulation_key,
             ],
         );
+        assert_eq!(id1, expected);
+    }
+
+    #[test]
+    fn inbound_handshake_v4_id_is_deterministic_and_domain_bound() {
+        let alice = xcr_crypto::AgilePeerIdentity::from_seed_with_scheme(
+            [0x44; 32],
+            xcr_crypto::SignatureScheme::SlhDsa256s,
+        )
+        .expect("SLH-DSA-256s identity");
+        let net_id = xcr_crypto::handshake_network_id("xcr-test", 1);
+        let (_, init_v4) = xcr_crypto::InitiatorHandshakeV4::start_with_entropy(
+            &alice,
+            &net_id,
+            xcr_crypto::KemSuiteId::X25519MlKem1024Shake256,
+            xcr_crypto::SUITE_MASK_V4_MLKEM1024_SLHDSA256S,
+            &[0x55; 32],
+        )
+        .expect("start v4 handshake");
+        let id1 = inbound_handshake_v4_id(&init_v4);
+        let id2 = inbound_handshake_v4_init_id(&init_v4);
+        assert_eq!(id1, id2);
+        let expected = domain_hash(INBOUND_HANDSHAKE_V4_ID, &[&init_v4.to_bytes()]);
         assert_eq!(id1, expected);
     }
 }

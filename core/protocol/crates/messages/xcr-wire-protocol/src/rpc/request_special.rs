@@ -37,12 +37,14 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use xcr_codec::wire::WireError;
 use xcr_primitives::Transaction;
 
 use super::NodeRpcRequest;
 use crate::p2p::{
     decode_fast_tx_head, decode_fast_tx_tail, encode_fast_tx_head, encode_fast_tx_tail,
-    fast_tx_head_encoded_len, fast_tx_tail_encoded_len,
+    fast_tx_head_encoded_len, fast_tx_tail_encoded_len, try_encode_fast_tx_head,
+    try_encode_fast_tx_tail,
 };
 use xcr_contracts::wire::{Bytes, Codec, MAX_ACCOUNT_SIG_BYTES, Raw};
 
@@ -73,6 +75,45 @@ pub(crate) fn request_size_hint(req: &NodeRpcRequest) -> usize {
         }
         NodeRpcRequest::WithAdminToken { inner, .. } => 1 + 32 + 4 + inner.encoded_size_hint(),
         _ => 0,
+    }
+}
+
+pub(crate) fn try_encode_request(req: &NodeRpcRequest, out: &mut Vec<u8>) -> Result<(), WireError> {
+    let start = out.len();
+    match req {
+        NodeRpcRequest::SubmitBulletproofFastPay {
+            tx,
+            value_commitment,
+            bulletproof_672,
+        } => {
+            out.push(FAST_PAY_TAG);
+            if let Err(err) = try_encode_fast_tx_head(&tx.id, &tx.kind, out)
+                .and_then(|()| FAST_PAY_SIG.try_put(&tx.signature_bytes, out))
+                .and_then(|()| try_encode_fast_tx_tail(tx, out))
+                .and_then(|()| {
+                    Raw.put(value_commitment, out);
+                    FAST_PAY_PROOF.try_put(bulletproof_672, out)
+                })
+            {
+                out.truncate(start);
+                return Err(err);
+            }
+            Ok(())
+        }
+        NodeRpcRequest::WithAdminToken { token, inner } => {
+            let inner_bytes = inner.try_encode()?;
+            if let Some(tag @ (ADMIN_TOKEN_TAG | 175)) = inner_bytes.first().copied() {
+                return Err(WireError::InvalidDiscriminant(tag));
+            }
+            out.push(ADMIN_TOKEN_TAG);
+            Raw.put(token, out);
+            if let Err(err) = ADMIN_INNER.try_put(&inner_bytes, out) {
+                out.truncate(start);
+                return Err(err);
+            }
+            Ok(())
+        }
+        _ => Err(WireError::InvalidDiscriminant(0)),
     }
 }
 

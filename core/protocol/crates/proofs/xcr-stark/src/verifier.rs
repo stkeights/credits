@@ -34,7 +34,7 @@
 
 //! The STARK verifier.
 
-use crate::field::{FieldElement, Fp, Fp3, batch_inverse};
+use crate::field::{FieldElement, Fp, Fp3, try_batch_inverse};
 use crate::fri;
 use crate::merkle::{DigestTree, MerkleTree, MerkleTree384};
 use crate::poly::eval;
@@ -42,7 +42,7 @@ use crate::proof::{ProofRef, StarkProof, StarkProof384, StarkProofRpo, query_lea
 use crate::rpo_merkle::{RpoMerkleTree, digest_from_bytes};
 use crate::rpo_transcript::RpoTranscript;
 use crate::transcript::{FiatShamirTranscript, Transcript, Transcript384};
-use crate::{Air, DigestMode, Layout, ProofEnvelope, StarkParams};
+use crate::{Air, DigestMode, Layout, LayoutDims, ProofEnvelope, StarkParams};
 use alloc::vec::Vec;
 
 /// Why a proof was rejected.
@@ -141,6 +141,22 @@ pub(crate) fn check_rpo_roots(proof: &StarkProofRpo) -> Result<(), VerifyError> 
             .fri_roots
             .iter()
             .any(|r| digest_from_bytes(r).is_none())
+        || proof
+            .trace
+            .proof
+            .iter()
+            .any(|n| digest_from_bytes(n).is_none())
+        || proof
+            .composition
+            .proof
+            .iter()
+            .any(|n| digest_from_bytes(n).is_none())
+        || proof
+            .fri
+            .iter()
+            .flat_map(|o| o.proof.iter())
+            .any(|n| digest_from_bytes(n).is_none())
+        || Fp::from_canonical(proof.pow_nonce).is_none()
     {
         return Err(VerifyError::Malformed);
     }
@@ -171,17 +187,32 @@ pub fn verify_rpo_unchecked_params<A: Air>(
     verify_inner::<A, RpoMerkleTree, RpoTranscript>(air, &proof.as_ref(), params)
 }
 
-/// Verifies a [`ProofEnvelope`] by dispatching on `envelope.suite_id` (`0x01` SHA-256 or `0x02`
-/// SHA3-384), enforcing [`MIN_VERIFIER_QUERIES`] and [`MIN_VERIFIER_BLOWUP`].
+/// Verifies a [`ProofEnvelope`] by dispatching on `envelope.suite_id` (`0x01` SHA-256, `0x02`
+/// SHA3-384, or `0x05` RPO-256), enforcing [`MIN_VERIFIER_QUERIES`] and [`MIN_VERIFIER_BLOWUP`].
 ///
-/// Unknown or unsupported suite identifiers return [`VerifyError::BadStatement`]; corrupt or
-/// mismatched payload encodings return [`VerifyError::Malformed`].
+/// Prefer [`verify_envelope_with_expected_suite`] whenever policy mandates a specific suite (e.g.,
+/// pinning suite `0x02` SHA3-384 to prevent silent post-quantum downgrade to `0x01` / `0x05`).
 pub fn verify_envelope<A: Air>(
     air: &A,
     envelope: &ProofEnvelope,
     params: &StarkParams,
 ) -> Result<(), VerifyError> {
     check_security_floor(params)?;
+    verify_envelope_inner(air, envelope, params)
+}
+
+/// Verifies a [`ProofEnvelope`] pinned strictly to `expected_suite`, rejecting any mismatched
+/// suite tag with [`VerifyError::BadStatement`] before parsing or verifying the payload.
+pub fn verify_envelope_with_expected_suite<A: Air>(
+    air: &A,
+    envelope: &ProofEnvelope,
+    params: &StarkParams,
+    expected_suite: u8,
+) -> Result<(), VerifyError> {
+    check_security_floor(params)?;
+    if envelope.suite_id != expected_suite {
+        return Err(VerifyError::BadStatement);
+    }
     verify_envelope_inner(air, envelope, params)
 }
 
@@ -194,6 +225,94 @@ pub fn verify_envelope_unchecked_params<A: Air>(
     params: &StarkParams,
 ) -> Result<(), VerifyError> {
     verify_envelope_inner(air, envelope, params)
+}
+
+/// Suite-pinned companion to [`verify_envelope_unchecked_params`] for tests and release probes.
+#[cfg(any(test, feature = "release-suite"))]
+pub fn verify_envelope_with_expected_suite_unchecked_params<A: Air>(
+    air: &A,
+    envelope: &ProofEnvelope,
+    params: &StarkParams,
+    expected_suite: u8,
+) -> Result<(), VerifyError> {
+    if envelope.suite_id != expected_suite {
+        return Err(VerifyError::BadStatement);
+    }
+    verify_envelope_inner(air, envelope, params)
+}
+
+/// Pre-validates outer proof vector lengths and grinding proof-of-work using only lightweight
+/// [`LayoutDims`] metadata — BEFORE compiling multi-megabyte periodic schedules or running INTTs.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn precheck_outer_proof_pow<M: DigestTree, T: FiatShamirTranscript>(
+    air_id: &str,
+    public_inputs: &[u8],
+    dims: &LayoutDims,
+    boundaries_len: usize,
+    proof: &ProofRef<'_, M::Digest>,
+    params: &StarkParams,
+) -> Result<(), VerifyError> {
+    let (n, lde, w) = (dims.n, dims.lde, dims.width);
+    if proof.ood_trace.len() != w
+        || proof.ood_trace_next.len() != w
+        || proof.ood_composition.len() != dims.chunks
+        || proof.fri_roots.len() != dims.fri_layers
+        || proof.fri_remainder.len() != dims.remainder_len
+    {
+        return Err(VerifyError::Malformed);
+    }
+
+    let mut tr = T::new(air_id.as_bytes());
+    tr.absorb(public_inputs);
+    tr.absorb(&params.to_bytes());
+    let mut shape = Vec::with_capacity(24);
+    shape.extend_from_slice(&(dims.rows as u64).to_le_bytes());
+    shape.extend_from_slice(&(dims.width as u64).to_le_bytes());
+    shape.extend_from_slice(&(dims.num_constraints as u64).to_le_bytes());
+    tr.absorb(&shape);
+
+    M::absorb_digest(proof.trace_root, &mut tr);
+    for _ in 0..dims.num_constraints + boundaries_len {
+        let _ = tr.draw_fp3();
+    }
+    M::absorb_digest(proof.composition_root, &mut tr);
+    let offset_lde = Fp3::from(dims.offset.pow(lde as u64));
+    loop {
+        let z = tr.draw_fp3();
+        if z.pow(n as u64) != Fp3::ONE && z.pow(lde as u64) != offset_lde {
+            break;
+        }
+    }
+    let mut ood_elems = Vec::with_capacity(
+        (proof.ood_trace.len() + proof.ood_trace_next.len() + proof.ood_composition.len()) * 3,
+    );
+    for e in proof
+        .ood_trace
+        .iter()
+        .chain(proof.ood_trace_next)
+        .chain(proof.ood_composition)
+    {
+        ood_elems.extend_from_slice(&e.0);
+    }
+    tr.absorb_elements(&ood_elems);
+    for _ in 0..(2 * w + dims.chunks) {
+        let _ = tr.draw_fp3();
+    }
+    for root in proof.fri_roots {
+        let _ = tr.draw_fp3();
+        M::absorb_digest(root, &mut tr);
+    }
+    let _ = tr.draw_fp3();
+    let mut rem_elems = Vec::with_capacity(proof.fri_remainder.len() * 3);
+    proof
+        .fri_remainder
+        .iter()
+        .for_each(|c| rem_elems.extend_from_slice(&c.0));
+    tr.absorb_elements(&rem_elems);
+    if !tr.check_pow(proof.pow_nonce, params.grinding_bits) {
+        return Err(VerifyError::ProofOfWork);
+    }
+    Ok(())
 }
 
 fn verify_envelope_inner<A: Air>(
@@ -214,6 +333,7 @@ fn verify_envelope_inner<A: Air>(
         Some(DigestMode::Rpo256) => {
             let proof =
                 StarkProofRpo::from_bytes(&envelope.payload).ok_or(VerifyError::Malformed)?;
+            check_rpo_roots(&proof)?;
             verify_inner::<A, RpoMerkleTree, RpoTranscript>(air, &proof.as_ref(), params)
         }
         None => Err(VerifyError::BadStatement),
@@ -251,21 +371,9 @@ pub(crate) fn verify_inner<A: Air, M: DigestTree, T: FiatShamirTranscript>(
     };
     let zg = z.mul_base(lay.g);
 
-    // The constraints, evaluated at z from the claimed trace values, must match the claimed
-    // composition chunks: H(z) = sum_j z^(j * chunk_size) H_j(z).
-    let h = lay.composition_at(
-        air,
-        &alphas,
-        &betas,
-        proof.ood_trace,
-        proof.ood_trace_next,
-        z,
-    );
-    let z_chunk = z.pow(lay.chunk_size as u64);
-    let claimed = eval(proof.ood_composition, z_chunk);
-    if h != claimed {
-        return Err(VerifyError::OodMismatch);
-    }
+    // Replay the Fiat-Shamir transcript through PoW grinding BEFORE calling `lay.composition_at`
+    // (which interpolates all periodic columns via INTT). That prevents zero-PoW / bad-PoW
+    // payloads from triggering heavy periodic-column INTTs and allocations (03 H-02).
     let mut ood_elems = Vec::with_capacity(
         (proof.ood_trace.len() + proof.ood_trace_next.len() + proof.ood_composition.len()) * 3,
     );
@@ -296,6 +404,22 @@ pub(crate) fn verify_inner<A: Air, M: DigestTree, T: FiatShamirTranscript>(
     tr.absorb_elements(&rem_elems);
     if !tr.check_pow(proof.pow_nonce, params.grinding_bits) {
         return Err(VerifyError::ProofOfWork);
+    }
+
+    // The constraints, evaluated at z from the claimed trace values, must match the claimed
+    // composition chunks: H(z) = sum_j z^(j * chunk_size) H_j(z).
+    let h = lay.composition_at(
+        air,
+        &alphas,
+        &betas,
+        proof.ood_trace,
+        proof.ood_trace_next,
+        z,
+    );
+    let z_chunk = z.pow(lay.chunk_size as u64);
+    let claimed = eval(proof.ood_composition, z_chunk);
+    if h != claimed {
+        return Err(VerifyError::OodMismatch);
     }
     let positions: Vec<usize> = (0..params.queries).map(|_| tr.draw_index(half)).collect();
 
@@ -410,7 +534,7 @@ pub(crate) fn verify_inner<A: Air, M: DigestTree, T: FiatShamirTranscript>(
         deep_denoms.push(neg_xe - z);
         deep_denoms.push(neg_xe - zg);
     }
-    let inv_deep_denoms = batch_inverse(&deep_denoms);
+    let inv_deep_denoms = try_batch_inverse(&deep_denoms).ok_or(VerifyError::Malformed)?;
 
     for (q, &p) in positions.iter().enumerate() {
         // Layer 0: the DEEP polynomial at x and -x, from the trace and composition openings.
@@ -457,4 +581,86 @@ pub(crate) fn verify_inner<A: Air, M: DigestTree, T: FiatShamirTranscript>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::field::P;
+    use crate::prover::prove_rpo;
+    use crate::recursive::{RpoStatementAir, rpo_statement_trace};
+
+    #[test]
+    fn verify_rpo_rejects_non_canonical_goldilocks_limbs_upfront() {
+        let start = [Fp::new(1), Fp::new(2), Fp::new(3), Fp::new(4)];
+        let steps = [[Fp::new(5), Fp::new(6), Fp::new(7), Fp::new(8)]];
+        let (trace, stmt) = rpo_statement_trace(start, &steps);
+        let air = RpoStatementAir { statement: stmt };
+        let params = StarkParams::RECURSION_INNER;
+        let proof = prove_rpo(&air, &trace, &params, [0x2a; 32]).unwrap();
+        assert_eq!(verify_rpo(&air, &proof, &params), Ok(()));
+
+        let mut non_canon_digest = [0u8; 32];
+        non_canon_digest[..8].copy_from_slice(&P.to_le_bytes());
+
+        // Non-canonical root limbs rejected upfront as Malformed:
+        let mut bad_trace_root = proof.clone();
+        bad_trace_root.trace_root = non_canon_digest;
+        assert_eq!(
+            verify_rpo(&air, &bad_trace_root, &params),
+            Err(VerifyError::Malformed)
+        );
+
+        let mut bad_comp_root = proof.clone();
+        bad_comp_root.composition_root = non_canon_digest;
+        assert_eq!(
+            verify_rpo(&air, &bad_comp_root, &params),
+            Err(VerifyError::Malformed)
+        );
+
+        if !proof.fri_roots.is_empty() {
+            let mut bad_fri_root = proof.clone();
+            bad_fri_root.fri_roots[0] = non_canon_digest;
+            assert_eq!(
+                verify_rpo(&air, &bad_fri_root, &params),
+                Err(VerifyError::Malformed)
+            );
+        }
+
+        // Non-canonical opening Merkle auth path limbs rejected upfront as Malformed:
+        if !proof.trace.proof.is_empty() {
+            let mut bad_trace_open = proof.clone();
+            bad_trace_open.trace.proof[0] = non_canon_digest;
+            assert_eq!(
+                verify_rpo(&air, &bad_trace_open, &params),
+                Err(VerifyError::Malformed)
+            );
+        }
+        if !proof.composition.proof.is_empty() {
+            let mut bad_comp_open = proof.clone();
+            bad_comp_open.composition.proof[0] = non_canon_digest;
+            assert_eq!(
+                verify_rpo(&air, &bad_comp_open, &params),
+                Err(VerifyError::Malformed)
+            );
+        }
+        if let Some(fri_layer) = proof.fri.first()
+            && !fri_layer.proof.is_empty()
+        {
+            let mut bad_fri_open = proof.clone();
+            bad_fri_open.fri[0].proof[0] = non_canon_digest;
+            assert_eq!(
+                verify_rpo(&air, &bad_fri_open, &params),
+                Err(VerifyError::Malformed)
+            );
+        }
+
+        // Non-canonical pow_nonce (>= P) rejected upfront as Malformed:
+        let mut bad_nonce = proof;
+        bad_nonce.pow_nonce = P;
+        assert_eq!(
+            verify_rpo(&air, &bad_nonce, &params),
+            Err(VerifyError::Malformed)
+        );
+    }
 }

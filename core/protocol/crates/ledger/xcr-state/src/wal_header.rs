@@ -353,6 +353,21 @@ pub const fn is_known_wal_tag(tag: u8) -> bool {
         || tag == crate::wal_record::TAG_UPSERT_LIQUIDITY_POOL_V2
         || tag == crate::wal_record::TAG_SET_STATE_BOND_LOCK
         || tag == crate::wal_record::TAG_SET_COMPACTED_LEGACIES
+        || tag == crate::wal_record::TAG_SET_EPOCH_DIFFICULTY
+        || tag == crate::wal_record::TAG_SET_LANE_FEE_MARKET
+        || tag == crate::wal_record::TAG_RESTORE_FINALIZED_TX_ORDER
+        || tag == crate::wal_record::TAG_RECORD_PQ_POOL_ERA_NULLIFIERS
+        || tag == crate::wal_record::TAG_SET_DUST_SWEPT_DRIPPED
+        || tag == crate::wal_record::TAG_SET_PQ_POOL_SUNSET
+        || tag == crate::wal_record::TAG_SET_PQ_POOL_BACKUP_FRONTIER_384
+        || tag == crate::wal_record::TAG_SET_REVIVED_ACCOUNT_NONCES
+        || tag == crate::wal_record::TAG_ARCHIVE_ROOT_ONLY
+        || tag == crate::wal_record::TAG_REVIVE_ROOT_ONLY
+        || tag == crate::wal_record::TAG_SET_STATE_BOND_LOCK_WITH_OWNER
+        || tag == crate::wal_record::TAG_UPSERT_AGENT_QUOTA_POLICY
+        || tag == crate::wal_record::TAG_RECORD_AGENT_QUOTA_SPEND
+        || tag == crate::wal_record::TAG_SET_HOLDER_PROPOSAL_SNAPSHOT
+        || tag == crate::wal_record::TAG_SET_CROSS_SHARD_LOCKED
 }
 
 // xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)

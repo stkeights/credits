@@ -36,14 +36,14 @@
 
 use super::{
     ACC, ASSET_CM_DOMAIN, Air, BIT, BoundaryConstraint, CAPACITY_START, CM_DOMAIN, CMR, CYCLE,
-    DEFAULT_SCRIPT_ROOT, Digest, FieldElement, Fp, Hash32, K_AK, K_ASSET, K_CM, K_NF, K_NKC, K_OUT,
-    K_OWNER, K_PATH, Kind, LOAD_CMR, LVL, MAX_NOTE_ERA, MAX_NOTE_VALUE, NATIVE_ASSET_ID, NK,
-    NKC_DOMAIN, NUM_ROUNDS, Note, OWNER_DOMAIN, POS, PROOF_SUITE_GOLDILOCKS_SHA3_384_V1,
-    PROOF_SUITE_GOLDILOCKS_SHA256_V1, ProofEnvelope, RB, RC, RC_END, RC_WIN, STATE_WIDTH,
-    StarkError, StarkParams, StarkProof, StarkProof384, TREE_DEPTH, VALUE_BITS, VerifyError, WIDTH,
-    asset_digest, digest_bytes, konst, nf_base, nullifier_in_era, nullifier_key_commitment,
-    owner_of, push_era_and_asset, round_constraints, round_periodic_columns, rpo,
-    schedule_with_asset,
+    DEFAULT_SCRIPT_ROOT, DIVERSIFIER_BYTES, DIVERSIFY_OWNER_RPO_DOMAIN, Digest, FieldElement, Fp,
+    Hash32, K_AK, K_ASSET, K_CM, K_DIV, K_NF, K_NKC, K_OUT, K_OWNER, K_PATH, Kind, LOAD_CMR, LVL,
+    MAX_NOTE_ERA, MAX_NOTE_VALUE, NATIVE_ASSET_ID, NK, NKC_DOMAIN, NUM_ROUNDS, Note, OWNER_DOMAIN,
+    POS, PROOF_SUITE_GOLDILOCKS_SHA3_384_V1, PROOF_SUITE_GOLDILOCKS_SHA256_V1, ProofEnvelope, RB,
+    RC, RC_END, RC_WIN, STATE_WIDTH, StarkError, StarkParams, StarkProof, StarkProof384,
+    TREE_DEPTH, VALUE_BITS, VerifyError, WIDTH, asset_digest, digest_bytes, diversifier_to_fps,
+    diversify_owner, konst, nf_base, nullifier_in_era, nullifier_key_commitment, owner_of,
+    push_era_and_asset, round_constraints, round_periodic_columns, rpo, schedule_with_asset,
 };
 use crate::pool::{AK_DOMAIN, spend_auth_key};
 use alloc::vec;
@@ -139,7 +139,7 @@ impl Air for SpendAir {
         let mut cols = round_periodic_columns();
         let len = self.rows().next_power_of_two();
         let has_asset = self.has_asset();
-        let sel_count = if has_asset { 12 } else { 11 };
+        let sel_count = if has_asset { 13 } else { 12 };
         let mut sel = vec![vec![Fp::ZERO; len]; sel_count];
         let mut set = |col: usize, row: usize, v: Fp| sel[col - K_AK][row] = v;
         for (c, kind) in self.sched.iter().enumerate() {
@@ -152,6 +152,7 @@ impl Air for SpendAir {
                     Kind::Ak(_) => Some(K_AK),
                     Kind::Nkc(_) => Some(K_NKC),
                     Kind::Owner(_) => Some(K_OWNER),
+                    Kind::Diversify(_) => Some(K_DIV),
                     Kind::Cm(_) => Some(K_CM),
                     Kind::Path(_, _) => Some(K_PATH),
                     Kind::Nf(_) => Some(K_NF),
@@ -163,15 +164,19 @@ impl Air for SpendAir {
                     set(LVL, t - 1, Fp::new(1 << l));
                 }
             }
+            // Load `CMR` after `Ak` (holding `ak` for `Owner`), after `Owner` (holding base
+            // `owner` across `Diversify`), and after `Cm` / `AssetBindIn` (holding `cm` for `Nf`).
             let load_cmr = if has_asset {
-                matches!(kind, Kind::Ak(_) | Kind::AssetBindIn(_))
+                matches!(kind, Kind::Ak(_) | Kind::Owner(_) | Kind::AssetBindIn(_))
             } else {
-                matches!(kind, Kind::Ak(_) | Kind::Cm(_))
+                matches!(kind, Kind::Ak(_) | Kind::Owner(_) | Kind::Cm(_))
             };
             if load_cmr {
                 set(LOAD_CMR, t + CYCLE - 1, Fp::ONE);
             }
-            if let Kind::Out(_) = kind {
+            // Range-check BOTH output note values (`Kind::Out`) AND input note values
+            // (`Kind::Cm`) to `< 2^60` in-circuit (`STARK-M03`).
+            if matches!(kind, Kind::Out(_) | Kind::Cm(_)) {
                 for r in t..t + VALUE_BITS {
                     set(RC_WIN, r, Fp::ONE);
                 }
@@ -186,7 +191,8 @@ impl Air for SpendAir {
         let one = E::ONE;
         let f = per[0];
         let round = round_constraints(cur, next, &per[1..13], &per[13..25]);
-        let (k_ak, k_nkc, k_owner, k_cm) = (per[K_AK], per[K_NKC], per[K_OWNER], per[K_CM]);
+        let (k_ak, k_nkc, k_owner, k_div, k_cm) =
+            (per[K_AK], per[K_NKC], per[K_OWNER], per[K_DIV], per[K_CM]);
         let (k_path, lvl, k_nf, k_out) = (per[K_PATH], per[LVL], per[K_NF], per[K_OUT]);
         let k_asset = self.asset_digest.map(|_| per[K_ASSET]);
         let b = next[BIT];
@@ -194,10 +200,11 @@ impl Air for SpendAir {
         // RPO state: rounds inside a permutation, the selected wiring between permutations.
         for j in 0..STATE_WIDTH {
             let n = next[j];
-            let cap = |len: u64, domain: E| -> E {
+            let cap = |len: u64, domain: E, is_hash: bool| -> E {
                 match j - CAPACITY_START {
                     0 => n - konst::<E>(len),
                     1 => n - domain,
+                    2 if is_hash => n - one,
                     _ => n,
                 }
             };
@@ -207,7 +214,7 @@ impl Air for SpendAir {
                 } else if j < CAPACITY_START {
                     n - right
                 } else {
-                    cap(len, domain)
+                    cap(len, domain, false)
                 }
             };
             let zero = E::ZERO;
@@ -215,22 +222,33 @@ impl Air for SpendAir {
             let ak = if j < CAPACITY_START {
                 if j < 4 { zero } else { n }
             } else {
-                cap(4, konst(AK_DOMAIN))
+                cap(4, konst(AK_DOMAIN), true)
             };
             let nkc = if j < 4 {
                 n - cur[NK + j]
             } else if j < CAPACITY_START {
                 n
             } else {
-                cap(4, konst(NKC_DOMAIN))
+                cap(4, konst(NKC_DOMAIN), true)
             };
             let owner = wire(cur[CMR + j % 4], cur[j % 4], 0, konst(OWNER_DOMAIN));
-            let cm = if j < 4 {
+            // Diversify: `RPO_merge_in_domain(base_owner, diversifier_fps, DIVERSIFY_OWNER_RPO_DOMAIN)`.
+            // `base_owner` is also saved in `CMR` across this cycle; `cur[BIT]` at `Cm` selects
+            // either `base_owner` (`BIT == 0`) or the diversified digest (`BIT == 1`) in zero knowledge.
+            let div_step = if j < 4 {
                 n - cur[j]
             } else if j < CAPACITY_START {
                 zero
             } else {
-                cap(0, konst(CM_DOMAIN))
+                cap(0, konst(DIVERSIFY_OWNER_RPO_DOMAIN), false)
+            };
+            let cm = if j < 4 {
+                let eff_owner = cur[CMR + j] + cur[BIT] * (cur[j] - cur[CMR + j]);
+                n - eff_owner
+            } else if j < CAPACITY_START {
+                zero
+            } else {
+                cap(0, konst(CM_DOMAIN), false)
             };
             let path = if j < 4 {
                 (one - b) * (n - cur[j])
@@ -248,12 +266,13 @@ impl Air for SpendAir {
             let out_note = if j < CAPACITY_START {
                 zero
             } else {
-                cap(0, konst(CM_DOMAIN))
+                cap(0, konst(CM_DOMAIN), false)
             };
             let mut term = f * round[j]
                 + k_ak * ak
                 + k_nkc * nkc
                 + k_owner * owner
+                + k_div * div_step
                 + k_cm * cm
                 + k_path * path
                 + k_nf * nf
@@ -290,9 +309,10 @@ impl Air for SpendAir {
         // ACC: + each input value, - each output value.
         out[c] = next[ACC] - cur[ACC] - k_cm * next[4] + k_out * next[4];
         c += 1;
-        // Range check: RC starts at the output value and sheds one bit per row, ending at 0.
+        // Range check: RC starts at each output AND input note value and sheds one bit per row,
+        // ending at 0 after 60 rows (`0 <= v < 2^60`).
         out[c] = per[RC_WIN] * (cur[RC] - cur[RB] - konst::<E>(2) * next[RC])
-            + k_out * (next[RC] - next[4])
+            + (k_out + k_cm) * (next[RC] - next[4])
             + per[RC_END] * cur[RC];
         c += 1;
         out[c] = cur[RB] * (cur[RB] - one);

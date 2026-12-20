@@ -155,14 +155,16 @@ fn h_prime(parts: &[&[u8]], out: &mut [u8]) {
     }
     h.finalize_into(&mut v);
     out[..32].copy_from_slice(&v[..32]);
+    let mut prev = [0u8; 64];
     for i in 1..r {
-        let prev = v;
+        prev.copy_from_slice(&v);
         blake2b_into(&[&prev], &mut v);
         out[i * 32..i * 32 + 32].copy_from_slice(&v[..32]);
     }
     let tail = out.len() - 32 * r;
-    let prev = v;
+    prev.copy_from_slice(&v);
     blake2b_into(&[&prev], &mut out[32 * r..32 * r + tail]);
+    crate::zeroize_bytes(&mut prev);
     crate::zeroize_bytes(&mut v);
 }
 
@@ -223,6 +225,8 @@ fn fill_block(x: &Block, y: &Block, out: &mut Block, xor: bool) {
     for k in 0..QWORDS {
         out[k] = tmp[k] ^ r[k];
     }
+    crate::zeroize_slice(&mut r);
+    crate::zeroize_slice(&mut tmp);
 }
 
 fn block_from_bytes(bytes: &[u8; 1024]) -> Block {
@@ -291,6 +295,7 @@ impl Instance {
             let mut tmp = [0u64; QWORDS];
             fill_block(&zero, input, &mut tmp, false);
             fill_block(&zero, &tmp, address, false);
+            crate::zeroize_slice(&mut tmp);
         };
         let mut start = 0u32;
         if pass == 0 && slice == 0 {
@@ -321,10 +326,14 @@ impl Instance {
             };
             let ref_index = self.index_alpha(pass, slice, i, pseudo as u32, ref_lane == lane);
             let r = ref_lane as usize * lane_len + ref_index as usize;
-            let prev_block = self.memory[prev];
-            let ref_block = self.memory[r];
+            let mut prev_block = self.memory[prev];
+            let mut ref_block = self.memory[r];
             fill_block(&prev_block, &ref_block, &mut self.memory[curr], pass != 0);
+            crate::zeroize_slice(&mut prev_block);
+            crate::zeroize_slice(&mut ref_block);
         }
+        crate::zeroize_slice(&mut input);
+        crate::zeroize_slice(&mut address);
     }
 }
 

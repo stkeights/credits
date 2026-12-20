@@ -39,9 +39,10 @@ use xcr_crypto::{PublicKey, domain_hash, domain_hash_shake256_384};
 use xcr_primitives::{Address, Amount, Hash32, VaultState};
 
 use crate::records::{
-    StoredDeed, StoredDepositFilter, StoredDrop, StoredEndorsement, StoredGroupPledge,
-    StoredHeldPayment, StoredHtlc, StoredLiquidityPool, StoredOnchainHandle, StoredOrder,
-    StoredPayChannel, StoredPoll, StoredScriptVault, StoredSessionState, StoredToken,
+    BackupNoteFrontier384, HolderProposalSnapshot, PoolSunsetState, StoredDeed,
+    StoredDepositFilter, StoredDrop, StoredEndorsement, StoredGroupPledge, StoredHeldPayment,
+    StoredHtlc, StoredLiquidityPool, StoredOnchainHandle, StoredOrder, StoredPayChannel,
+    StoredPoll, StoredScriptVault, StoredSessionState, StoredToken,
 };
 
 #[inline]
@@ -254,6 +255,14 @@ pub fn shield_leaf_hash(sh: &StoredDepositFilter) -> Hash32 {
 /// domain, so it can never collide with a transaction id).
 pub fn pq_nullifier_key(nf: &[u8; 32]) -> Hash32 {
     domain_hash("XCR.POOL.NULLIFIER.KEY.V1", &[nf])
+}
+
+/// Domain-separated `spent_nullifiers` key for a fast-path payment's `innocence_nullifier`
+/// (`08 CRIT-02`), guaranteeing fast-path nullifiers can never collide with vault, WOTS+, FORS,
+/// stealth, shielded-pool, or contract nullifiers in shared [`crate::LedgerState::spent_nullifiers`].
+#[inline]
+pub fn fast_nullifier_key(nf: &Hash32) -> Hash32 {
+    domain_hash("XCR.STATE.FAST_NULLIFIER.V1", &[nf.as_bytes()])
 }
 
 pub fn pq_note_leaf_hash(idx: u64, note: &[u8]) -> Hash32 {
@@ -704,6 +713,235 @@ pub fn state_bond_lock_leaf_hash(object_id: &Hash32, locked_bond_bits: u128) -> 
 #[inline]
 pub fn htlc_opened_marker(escrow_id: &[u8; 32]) -> Hash32 {
     domain_hash("XCR.NULLIFIER.HTLC_OPEN.V1", &[escrow_id])
+}
+
+/// State-root leaf committing the persisted bounded PoNC admission difficulty (`q8`, `[C-02]`).
+#[inline]
+pub fn epoch_difficulty_leaf_hash(difficulty_q8: u32) -> Hash32 {
+    domain_hash(
+        "XCR.STATE.EPOCH_DIFFICULTY.V1",
+        &[&difficulty_q8.to_le_bytes()],
+    )
+}
+
+/// State-root leaf committing [`crate::LedgerState::next_archive_seq`] (`06 MED-05`).
+#[inline]
+pub fn archive_seq_leaf_hash(next_archive_seq: u64) -> Hash32 {
+    domain_hash(
+        "XCR.STATE.ARCHIVE_SEQ.V1",
+        &[&next_archive_seq.to_le_bytes()],
+    )
+}
+
+/// State-root leaf committing a hot shielded-pool era nullifier entry (`06 MED-05`).
+#[inline]
+pub fn pq_pool_era_nullifier_leaf_hash(era: u32, nf: &Hash32) -> Hash32 {
+    domain_hash(
+        "XCR.STATE.PQ_ERA_NF.V1",
+        &[&era.to_le_bytes(), nf.as_bytes()],
+    )
+}
+
+/// State-root leaf committing a retired shielded-pool era's retirement epoch (`06 MED-05`).
+#[inline]
+pub fn pq_pool_era_retired_at_leaf_hash(era: u32, retired_at_epoch: u64) -> Hash32 {
+    domain_hash(
+        "XCR.STATE.PQ_ERA_RETIRED_AT.V1",
+        &[&era.to_le_bytes(), &retired_at_epoch.to_le_bytes()],
+    )
+}
+
+/// State-root leaf committing a canonical raw 32-byte RPO shielded-pool spend nullifier (`[C-15]`).
+#[inline]
+pub fn pq_pool_raw_nullifier_leaf_hash(raw_nf: &[u8; 32]) -> Hash32 {
+    domain_hash("XCR.STATE.PQ_RAW_NF.V1", &[raw_nf])
+}
+
+/// State-root leaf committing the oldest element (head) of the FIFO rolling
+/// [`crate::LedgerState::pq_pool_recent_roots`] queue (`[C-08]`).
+#[inline]
+pub fn pq_recent_root_head_leaf_hash(first: &Hash32) -> Hash32 {
+    domain_hash("XCR.STATE.PQ_RECENT_HEAD.V1", &[first.as_bytes()])
+}
+
+/// State-root leaf committing an adjacent `(prev -> next)` FIFO ordering edge in
+/// [`crate::LedgerState::pq_pool_recent_roots`] (`[C-08]`).
+#[inline]
+pub fn pq_recent_root_edge_leaf_hash(prev: &Hash32, next: &Hash32) -> Hash32 {
+    domain_hash(
+        "XCR.STATE.PQ_RECENT_EDGE.V1",
+        &[prev.as_bytes(), next.as_bytes()],
+    )
+}
+
+/// State-root leaf committing the newest element (tail) of the FIFO rolling
+/// [`crate::LedgerState::pq_pool_recent_roots`] queue (`[C-08]`).
+#[inline]
+pub fn pq_recent_root_tail_leaf_hash(last: &Hash32) -> Hash32 {
+    domain_hash("XCR.STATE.PQ_RECENT_TAIL.V1", &[last.as_bytes()])
+}
+
+/// State-root leaf committing cumulative swept dust bits already dripped into the Security
+/// Endurance Pool (`P-C10`).
+#[inline]
+pub fn dust_swept_dripped_leaf_hash(dripped_bits: u128) -> Hash32 {
+    domain_hash(
+        "XCR.STATE.DUST_SWEPT_DRIPPED.V1",
+        &[&dripped_bits.to_le_bytes()],
+    )
+}
+
+/// State-root leaf committing consensus-gated shielded-pool sunset state (`P-C03`).
+#[inline]
+pub fn pq_pool_sunset_leaf_hash(sunset: &PoolSunsetState) -> Hash32 {
+    domain_hash(
+        "XCR.STATE.POOL_SUNSET.V1",
+        &[
+            &sunset.frozen_rpo_era.to_le_bytes(),
+            &sunset.activated_epoch.0.to_le_bytes(),
+            &sunset.frozen_pool_balance_bits.to_le_bytes(),
+            &[sunset.reason_code],
+        ],
+    )
+}
+
+/// State-root leaf committing the incremental `SHAKE256-384` emergency backup note tree frontier
+/// (`P-C03`).
+pub fn pq_pool_backup_frontier_384_leaf_hash(frontier: &BackupNoteFrontier384) -> Hash32 {
+    let mut subtrees = Vec::with_capacity(frontier.filled_subtrees.len() * 49);
+    for (level, hash) in &frontier.filled_subtrees {
+        subtrees.push(*level);
+        subtrees.extend_from_slice(hash);
+    }
+    domain_hash(
+        "XCR.STATE.PQ_BACKUP_FRONTIER_384.V1",
+        &[
+            &frontier.leaves_count.to_le_bytes(),
+            &(frontier.filled_subtrees.len() as u32).to_le_bytes(),
+            &subtrees,
+        ],
+    )
+}
+
+/// State-root leaf committing a per-account `(revival_epoch, nonce_floor)` entry from `RootOnly`
+/// cold-archive revival.
+#[inline]
+pub fn revived_account_nonce_leaf_hash(
+    address: &Address,
+    revival_epoch: xcr_primitives::EpochId,
+    nonce_floor: u64,
+) -> Hash32 {
+    domain_hash(
+        "XCR.STATE.REVIVED_ACCOUNT_NONCE.V1",
+        &[
+            address.as_bytes(),
+            &revival_epoch.0.to_le_bytes(),
+            &nonce_floor.to_le_bytes(),
+        ],
+    )
+}
+
+/// State-root leaf binding a locked state-rent bond `object_id` to its refund owner address.
+#[inline]
+pub fn state_bond_lock_owner_leaf_hash(object_id: &Hash32, owner: &Address) -> Hash32 {
+    domain_hash(
+        "XCR.STATE.BOND_LOCK_OWNER.V1",
+        &[object_id.as_bytes(), owner.as_bytes()],
+    )
+}
+
+/// State-root leaf committing an autonomous [`xcr_contracts::restricted_keys::AgentQuotaPolicy`]
+/// bound to `owner` (including optional `expiry_epoch`, `RA3-CRIT-07`).
+pub fn agent_quota_policy_leaf_hash(
+    owner: &Address,
+    policy: &xcr_contracts::restricted_keys::AgentQuotaPolicy,
+) -> Hash32 {
+    let mut allow_buf = Vec::with_capacity(policy.allowed_recipients.len() * 32);
+    for addr in &policy.allowed_recipients {
+        allow_buf.extend_from_slice(addr.as_bytes());
+    }
+    let (has_expiry, expiry_val) = match policy.expiry_epoch {
+        Some(ep) => (1u8, ep),
+        None => (0u8, 0u64),
+    };
+    domain_hash(
+        "XCR.STATE.AGENT_QUOTA_POLICY.V1",
+        &[
+            owner.as_bytes(),
+            &[policy.agent_key.scheme as u8],
+            policy.agent_key.merkle_root.as_bytes(),
+            &policy.max_bits_per_epoch.to_le_bytes(),
+            &policy.max_bits_per_tx.to_le_bytes(),
+            &[u8::from(policy.revoked_by_owner)],
+            &(policy.allowed_recipients.len() as u32).to_le_bytes(),
+            &allow_buf,
+            &[has_expiry],
+            &expiry_val.to_le_bytes(),
+        ],
+    )
+}
+
+/// State-root leaf committing a frozen [`HolderProposalSnapshot`] bound to upgrade proposal
+/// `version` (`RA3-CRIT-03`), domain-separated under `"XCR.STATE.HOLDER_TALLY.V1"` with an
+/// explicit `b"HOLDER_SNAPSHOT"` subtag.
+#[inline]
+pub fn holder_proposal_snapshot_leaf_hash(
+    version: u16,
+    snapshot: &HolderProposalSnapshot,
+) -> Hash32 {
+    domain_hash(
+        "XCR.STATE.HOLDER_TALLY.V1",
+        &[
+            b"HOLDER_SNAPSHOT",
+            &version.to_le_bytes(),
+            &snapshot.snapshot_root,
+            &snapshot.unspent_root,
+            &snapshot.pool_value_at_snapshot.to_le_bytes(),
+            &snapshot.snapshot_epoch.0.to_le_bytes(),
+        ],
+    )
+}
+
+/// State-root leaf committing a dedicated cross-shard locked turnstile balance
+/// `(source_shard, dest_shard, asset_id) -> locked_bits` (`RA3-CRIT-05`), domain-separated under
+/// `"XCR.STATE_LEAF.EXTENSION_LOCKED.V1"` with an explicit `b"CROSS_SHARD_LOCKED"` subtag.
+#[inline]
+pub fn cross_shard_locked_leaf_hash(
+    source_shard: u32,
+    dest_shard: u32,
+    asset_id: &Hash32,
+    locked_bits: u128,
+) -> Hash32 {
+    domain_hash(
+        "XCR.STATE_LEAF.EXTENSION_LOCKED.V1",
+        &[
+            b"CROSS_SHARD_LOCKED",
+            &source_shard.to_le_bytes(),
+            &dest_shard.to_le_bytes(),
+            asset_id.as_bytes(),
+            &locked_bits.to_le_bytes(),
+        ],
+    )
+}
+
+/// State-root leaf committing the cumulative per-epoch spend consumed by an AI agent under
+/// [`xcr_contracts::restricted_keys::AgentQuotaPolicy`].
+#[inline]
+pub fn agent_quota_spend_leaf_hash(
+    owner: &Address,
+    agent: &Address,
+    epoch: xcr_primitives::EpochId,
+    epoch_spent_bits: u128,
+) -> Hash32 {
+    domain_hash(
+        "XCR.STATE.AGENT_QUOTA_SPEND.V1",
+        &[
+            owner.as_bytes(),
+            agent.as_bytes(),
+            &epoch.0.to_le_bytes(),
+            &epoch_spent_bits.to_le_bytes(),
+        ],
+    )
 }
 
 // xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)

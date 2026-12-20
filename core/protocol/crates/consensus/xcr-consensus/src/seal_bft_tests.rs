@@ -2399,3 +2399,259 @@ fn e04_slh_dsa_256s_bft_votes_seals_handover_and_dag_verify_and_roundtrip() {
     assert_eq!(dpos, dag_wire.len());
     assert_eq!(decoded_dv.verify(&CHAIN, &comm), Some(100));
 }
+
+/// Regression test for `C-03`: an unlocked or older-locked validator that has advanced to
+/// `round = 6` (`keep_floor = 4`) MUST NOT livelock when a re-proposal carries `valid_round = 0`
+/// (`vr < round - 2`). Both re-gossiped round-0 prevotes AND compact `PolkaCertificate`s must
+/// justify the proposal and let the validator prevote `Some(s0)`!
+#[test]
+fn c03_old_valid_round_polka_past_pruning_window_does_not_livelock() {
+    let mut keys: Vec<Keypair> = (0..4).map(keypair).collect();
+    let comm = committee_of(&keys, &[100, 100, 100, 100]);
+    let seed = seal("c03-seed");
+    let s0 = seal("polka-round-0");
+
+    // Helper: sign a round-0 polka from validators 0, 1, 2 (weight 300 >= 267).
+    let r0_prevotes: Vec<SealVote> = (0..3)
+        .map(|i| sign_vote(&mut keys[i], 0, SealVoteKind::Prevote, Some(s0)))
+        .collect();
+
+    // Build a PolkaCertificate using an observer engine that witnessed round 0.
+    let mut holder = SealEngine::new(
+        CHAIN,
+        comm.clone(),
+        &seed,
+        Some(keys[0].address()),
+        SealTimeouts::default(),
+    )
+    .unwrap();
+    let _ = holder.start();
+    for v in &r0_prevotes {
+        let _ = holder.on_vote(v.clone());
+    }
+    let polka_cert = holder
+        .polka_certificate(0, &s0)
+        .expect("holder must produce compact PolkaCertificate for round 0");
+    assert!(polka_cert.verify(&CHAIN, &comm));
+    let mut cert_bytes = Vec::new();
+    polka_cert.encode_into(&mut cert_bytes);
+    let mut pos = 0;
+    let decoded_cert = PolkaCertificate::decode_from(&cert_bytes, &mut pos).expect("decode polka");
+    assert_eq!(pos, cert_bytes.len());
+    assert_eq!(decoded_cert, polka_cert);
+
+    // Path 1: Unlocked validator at round 6 receives proposal(round=6, valid_round=Some(0), s0)
+    // followed by re-gossiped round-0 prevotes (which old `is_pruned_past_round` dropped!).
+    let mut victim_gossip = SealEngine::new(
+        CHAIN,
+        comm.clone(),
+        &seed,
+        Some(keys[3].address()),
+        SealTimeouts::default(),
+    )
+    .unwrap();
+    let _ = victim_gossip.start();
+    for r in 0..6u32 {
+        let _ = victim_gossip.on_timeout(r, SealStep::Propose);
+        let _ = victim_gossip.on_timeout(r, SealStep::Prevote);
+        let _ = victim_gossip.on_timeout(r, SealStep::Precommit);
+    }
+    assert_eq!(victim_gossip.round(), 6);
+    assert_eq!(victim_gossip.step(), SealStep::Propose);
+
+    let prop6_addr = victim_gossip.proposer(6);
+    let prop6_idx = keys.iter().position(|k| k.address() == prop6_addr).unwrap();
+    let prop6_msg = seal_proposal_message(&CHAIN, EPOCH, 6, Some(0), &s0);
+    let prop6 = SealProposal {
+        epoch: EPOCH,
+        round: 6,
+        valid_round: Some(0),
+        seal_id: s0,
+        proposer: prop6_addr,
+        signature: keys[prop6_idx].sign(prop6_msg.as_bytes()).to_bytes(),
+    };
+
+    // Feed proposal first: victim cannot prevote yet without round-0 polka.
+    let acts = victim_gossip.on_proposal(prop6.clone(), true);
+    assert!(acts.is_empty());
+    // Now feed round-0 prevotes (vr = 0 < 6 - 2 = 4): victim MUST accept them and prevote `Some(s0)`!
+    let mut prevoted_s0 = false;
+    for v in &r0_prevotes {
+        for act in victim_gossip.on_vote(v.clone()) {
+            if act
+                == (SealAction::Vote {
+                    round: 6,
+                    kind: SealVoteKind::Prevote,
+                    seal_id: Some(s0),
+                })
+            {
+                prevoted_s0 = true;
+            }
+        }
+    }
+    assert!(
+        prevoted_s0,
+        "unlocked node at round 6 must accept valid_round=0 prevotes and prevote Some(s0)"
+    );
+
+    // Path 2: Validator at round 10 receives proposal(round=10, valid_round=Some(0), s0) paired
+    // with `PolkaCertificate` via `on_proposal_with_polka` -> immediately prevotes `Some(s0)`!
+    let mut victim_cert = SealEngine::new(
+        CHAIN,
+        comm.clone(),
+        &seed,
+        Some(keys[3].address()),
+        SealTimeouts::default(),
+    )
+    .unwrap();
+    let _ = victim_cert.start();
+    for r in 0..10u32 {
+        let _ = victim_cert.on_timeout(r, SealStep::Propose);
+        let _ = victim_cert.on_timeout(r, SealStep::Prevote);
+        let _ = victim_cert.on_timeout(r, SealStep::Precommit);
+    }
+    assert_eq!(victim_cert.round(), 10);
+    let prop10_addr = victim_cert.proposer(10);
+    let prop10_idx = keys
+        .iter()
+        .position(|k| k.address() == prop10_addr)
+        .unwrap();
+    let prop10_msg = seal_proposal_message(&CHAIN, EPOCH, 10, Some(0), &s0);
+    let prop10 = SealProposal {
+        epoch: EPOCH,
+        round: 10,
+        valid_round: Some(0),
+        seal_id: s0,
+        proposer: prop10_addr,
+        signature: keys[prop10_idx].sign(prop10_msg.as_bytes()).to_bytes(),
+    };
+    let acts = victim_cert.on_proposal_with_polka(prop10, true, Some(decoded_cert));
+    assert!(acts.contains(&SealAction::Vote {
+        round: 10,
+        kind: SealVoteKind::Prevote,
+        seal_id: Some(s0),
+    }));
+}
+
+/// Regression test for `05 HIGH-01`: persisting signed `SealProposal` inside `SealSafetyState`
+/// prevents an honest proposer that crashes before prevoting from proposing a conflicting seal
+/// on restart!
+#[test]
+fn high01_persisted_proposal_prevents_proposer_equivocation_on_crash_before_prevote() {
+    let mut keys: Vec<Keypair> = (0..4).map(keypair).collect();
+    let comm = committee_of(&keys, &[100, 100, 100, 100]);
+    let seed = seal("high01-seed");
+
+    let probe = SealEngine::new(CHAIN, comm.clone(), &seed, None, SealTimeouts::default()).unwrap();
+    let r0_proposer = probe.proposer(0);
+    let prop_idx = keys
+        .iter()
+        .position(|k| k.address() == r0_proposer)
+        .unwrap();
+
+    let mut engine = SealEngine::new(
+        CHAIN,
+        comm.clone(),
+        &seed,
+        Some(r0_proposer),
+        SealTimeouts::default(),
+    )
+    .unwrap();
+    let start_acts = engine.start();
+    assert!(start_acts.contains(&SealAction::Propose {
+        round: 0,
+        valid_round: None,
+        seal_id: None,
+    }));
+
+    // Proposer builds seal `s_first`, records it into safety state BEFORE gossiping, and crashes
+    // BEFORE prevoting!
+    let s_first = seal("first-proposed-seal");
+    let s_second = seal("conflicting-seal");
+    assert!(engine.record_own_proposal(0, None, s_first));
+    assert!(!engine.record_own_proposal(0, None, s_second));
+    assert_eq!(engine.signed_proposal(0), Some((None, s_first)));
+
+    let safety = engine.safety_state();
+    assert!(safety.signed.is_empty(), "crashed before prevoting");
+    assert_eq!(safety.signed_proposal(0), Some((None, s_first)));
+    let encoded = safety.encode();
+    let decoded = SealSafetyState::decode(&encoded).expect("V4 safety state decodes");
+    assert_eq!(decoded, safety);
+
+    // On restart, `resume()` MUST instruct the proposer to re-emit the exact same `Some(s_first)`
+    // instead of `None` (which would cause proposal equivocation!).
+    let mut restarted = SealEngine::new(
+        CHAIN,
+        comm,
+        &seed,
+        Some(r0_proposer),
+        SealTimeouts::default(),
+    )
+    .unwrap();
+    let resume_acts = restarted.resume(&decoded);
+    assert!(
+        resume_acts.contains(&SealAction::Propose {
+            round: 0,
+            valid_round: None,
+            seal_id: Some(s_first),
+        }),
+        "restarted proposer must re-propose persisted s_first, got {resume_acts:?}"
+    );
+    assert!(!restarted.record_own_proposal(0, None, s_second));
+    let _ = &mut keys[prop_idx];
+}
+
+/// Regression test for `05 MED-02`: a poisoned `votes[0]` (forged, wrong-seal, or wrong-epoch)
+/// MUST NOT abort `HandoverCertificate::from_votes` when a valid quorum exists in `votes[1..]`.
+#[test]
+fn med02_handover_certificate_from_votes_ignores_poisoned_first_vote() {
+    let mut keys: Vec<Keypair> = (0..4).map(keypair).collect();
+    let comm = committee_of(&keys, &[100, 100, 100, 100]); // epoch 7 => from_epoch = 6
+    let from_epoch = EpochId(EPOCH.0 - 1);
+    let to_epoch = EpochId(from_epoch.0 + 16);
+    let from_seal = seal("from-cp");
+    let to_seal = seal("to-cp");
+    let fake_to = seal("poisoned-cp");
+
+    let forged_first = HandoverVote {
+        from_epoch,
+        from_seal_id: from_seal,
+        to_epoch,
+        to_seal_id: fake_to,
+        validator: keys[3].address(),
+        signature: vec![0xde; 64], // invalid signature & wrong seal
+    };
+    let msg = seal_handover_message(&CHAIN, from_epoch, &from_seal, to_epoch, &to_seal);
+    let mut votes = vec![forged_first];
+    for kp in keys.iter_mut().take(3) {
+        votes.push(HandoverVote {
+            from_epoch,
+            from_seal_id: from_seal,
+            to_epoch,
+            to_seal_id: to_seal,
+            validator: kp.address(),
+            signature: kp.sign(msg.as_bytes()).to_bytes(),
+        });
+    }
+    // Also test a VALID minority conflicting `votes[0]` (signed by Byzantine validator 3):
+    let bad_msg = seal_handover_message(&CHAIN, from_epoch, &from_seal, to_epoch, &fake_to);
+    let signed_minority_first = HandoverVote {
+        from_epoch,
+        from_seal_id: from_seal,
+        to_epoch,
+        to_seal_id: fake_to,
+        validator: keys[3].address(),
+        signature: keys[3].sign(bad_msg.as_bytes()).to_bytes(),
+    };
+    let mut votes_with_signed_minority = vec![signed_minority_first];
+    votes_with_signed_minority.extend(votes[1..].iter().cloned());
+
+    for case in [&votes, &votes_with_signed_minority] {
+        let cert = HandoverCertificate::from_votes(&CHAIN, &comm, case)
+            .expect("valid quorum in votes[1..] must assemble despite poisoned votes[0]");
+        assert_eq!(cert.to_seal_id, to_seal);
+        assert_eq!(cert.signatures.len(), 3);
+        assert!(cert.verify(&CHAIN, &comm));
+    }
+}

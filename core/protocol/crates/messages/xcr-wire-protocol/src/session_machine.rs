@@ -232,8 +232,12 @@ pub struct PeerAdmissionTable {
     ip_counts: BTreeMap<IpAddr, usize>,
     subnet_counts: BTreeMap<IpSubnetBucket, usize>,
     inbound_count: usize,
-    penalties: BTreeMap<SocketAddr, PeerPenaltyEntry>,
-    preauth: BTreeMap<SocketAddr, PreauthEntry>,
+    /// Keyed by canonical [`IpAddr`] (IPv4-mapped IPv6 unwrapped to IPv4) so UDP source-port
+    /// rotation cannot evade bans or evict legitimate bans (`07 HIGH-04`).
+    penalties: BTreeMap<IpAddr, PeerPenaltyEntry>,
+    /// Keyed by canonical [`IpAddr`] so UDP source-port rotation shares one pre-auth
+    /// amplification budget (`07 HIGH-04`).
+    preauth: BTreeMap<IpAddr, PreauthEntry>,
 }
 
 impl Default for PeerAdmissionTable {
@@ -263,21 +267,21 @@ impl PeerAdmissionTable {
         self.seeds.insert(canonical_peer_addr(addr));
     }
 
-    /// Returns whether `addr` is currently under an active ban at `now_ms`.
+    /// Returns whether `addr`'s canonical IP is currently under an active ban at `now_ms`.
     #[must_use]
     pub fn is_banned(&self, addr: SocketAddr, now_ms: u64) -> bool {
-        let canonical = canonical_peer_addr(addr);
+        let ip = canonical_peer_addr(addr).ip();
         self.penalties
-            .get(&canonical)
+            .get(&ip)
             .and_then(|p| p.banned_until_ms)
             .is_some_and(|until| now_ms < until)
     }
 
-    /// Returns the peer's current misbehavior score at `now_ms` (`0` after a ban has expired).
+    /// Returns the peer IP's current misbehavior score at `now_ms` (`0` after a ban has expired).
     #[must_use]
     pub fn misbehavior_score(&self, addr: SocketAddr, now_ms: u64) -> u32 {
-        let canonical = canonical_peer_addr(addr);
-        let Some(entry) = self.penalties.get(&canonical) else {
+        let ip = canonical_peer_addr(addr).ip();
+        let Some(entry) = self.penalties.get(&ip) else {
             return 0;
         };
         if let Some(until) = entry.banned_until_ms
@@ -289,7 +293,8 @@ impl PeerAdmissionTable {
     }
 
     /// Attempts to admit `addr` in `direction` at `now_ms`, enforcing unicast validation,
-    /// active bans, total/inbound capacity, per-IP caps, and IPv4 `/24` + IPv6 `/32` subnet caps.
+    /// active IP-level bans, total/inbound capacity, per-IP caps, and IPv4 `/24` + IPv6 `/32`
+    /// subnet caps.
     pub fn try_admit(
         &mut self,
         addr: SocketAddr,
@@ -300,13 +305,14 @@ impl PeerAdmissionTable {
         if !is_unicast_peer(&canonical) {
             return Err(PeerAdmitError::InvalidAddress);
         }
-        if let Some(entry) = self.penalties.get(&canonical).copied()
+        let ip = canonical.ip();
+        if let Some(entry) = self.penalties.get(&ip).copied()
             && let Some(until_ms) = entry.banned_until_ms
         {
             if now_ms < until_ms {
                 return Err(PeerAdmitError::Banned { until_ms });
             }
-            self.penalties.remove(&canonical);
+            self.penalties.remove(&ip);
         }
         if let Some(existing) = self.active.get_mut(&canonical) {
             existing.last_seen_ms = existing.last_seen_ms.max(now_ms);
@@ -373,16 +379,17 @@ impl PeerAdmissionTable {
         true
     }
 
-    /// Adds `points` to `addr`'s misbehavior score at `now_ms`. Once the score reaches
-    /// `ban_threshold`, the peer is evicted from the active table and banned for `ban_duration_ms`.
+    /// Adds `points` to `addr`'s canonical IP misbehavior score at `now_ms`. Once the score
+    /// reaches `ban_threshold`, all active sockets from that IP are evicted and the IP is banned
+    /// for `ban_duration_ms`.
     pub fn record_misbehavior(
         &mut self,
         addr: SocketAddr,
         points: u32,
         now_ms: u64,
     ) -> MisbehaviorVerdict {
-        let canonical = canonical_peer_addr(addr);
-        let mut entry = match self.penalties.get(&canonical).copied() {
+        let ip = canonical_peer_addr(addr).ip();
+        let mut entry = match self.penalties.get(&ip).copied() {
             Some(existing) if existing.banned_until_ms.is_some_and(|u| now_ms >= u) => {
                 PeerPenaltyEntry {
                     score: 0,
@@ -400,7 +407,7 @@ impl PeerAdmissionTable {
         entry.score = entry.score.saturating_add(points);
         entry.updated_at_ms = now_ms;
 
-        if !self.penalties.contains_key(&canonical)
+        if !self.penalties.contains_key(&ip)
             && self.config.max_penalty_entries > 0
             && self.penalties.len() >= self.config.max_penalty_entries
         {
@@ -409,7 +416,9 @@ impl PeerAdmissionTable {
                 && let Some(evict_key) = self
                     .penalties
                     .iter()
-                    .min_by_key(|(k, v)| (v.banned_until_ms.is_some(), v.updated_at_ms, *k))
+                    .min_by_key(|(k, v)| {
+                        (v.banned_until_ms.is_some(), v.score, v.updated_at_ms, *k)
+                    })
                     .map(|(k, _)| *k)
             {
                 self.penalties.remove(&evict_key);
@@ -424,14 +433,22 @@ impl PeerAdmissionTable {
                     .banned_until_ms
                     .map_or(until_ms, |prev| prev.max(until_ms)),
             );
-            self.penalties.insert(canonical, entry);
-            self.remove_peer(canonical);
+            self.penalties.insert(ip, entry);
+            let to_evict: Vec<SocketAddr> = self
+                .active
+                .keys()
+                .copied()
+                .filter(|sa| sa.ip() == ip)
+                .collect();
+            for sa in to_evict {
+                self.remove_peer(sa);
+            }
             return MisbehaviorVerdict::Banned {
                 score: entry.score,
                 until_ms: entry.banned_until_ms.unwrap_or(until_ms),
             };
         }
-        self.penalties.insert(canonical, entry);
+        self.penalties.insert(ip, entry);
         MisbehaviorVerdict::Warned {
             score: entry.score,
             remaining: threshold.saturating_sub(entry.score),
@@ -446,11 +463,11 @@ impl PeerAdmissionTable {
         before.saturating_sub(self.penalties.len())
     }
 
-    /// Notes `nbytes` received from an unauthenticated source `addr` at `now_ms`.
+    /// Notes `nbytes` received from an unauthenticated source `addr`'s canonical IP at `now_ms`.
     pub fn note_preauth_received(&mut self, addr: SocketAddr, nbytes: u64, now_ms: u64) {
-        let canonical = canonical_peer_addr(addr);
-        self.ensure_preauth_capacity(&canonical);
-        let entry = self.preauth.entry(canonical).or_insert(PreauthEntry {
+        let ip = canonical_peer_addr(addr).ip();
+        self.ensure_preauth_capacity(&ip);
+        let entry = self.preauth.entry(ip).or_insert(PreauthEntry {
             counts: PreauthByteCount::default(),
             last_activity_ms: now_ms,
         });
@@ -459,7 +476,7 @@ impl PeerAdmissionTable {
     }
 
     /// Checks and accounts for an outbound pre-authentication datagram of `outgoing` bytes to
-    /// `addr` under [`PreauthByteCount`]'s amplification bounds.
+    /// `addr`'s canonical IP under [`PreauthByteCount`]'s amplification bounds.
     pub fn allow_preauth_send(
         &mut self,
         addr: SocketAddr,
@@ -471,8 +488,9 @@ impl PeerAdmissionTable {
         if self.is_banned(canonical, now_ms) {
             return false;
         }
-        self.ensure_preauth_capacity(&canonical);
-        let entry = self.preauth.entry(canonical).or_insert(PreauthEntry {
+        let ip = canonical.ip();
+        self.ensure_preauth_capacity(&ip);
+        let entry = self.preauth.entry(ip).or_insert(PreauthEntry {
             counts: PreauthByteCount::default(),
             last_activity_ms: now_ms,
         });
@@ -480,20 +498,23 @@ impl PeerAdmissionTable {
         entry.counts.allow(outgoing, kind)
     }
 
-    /// Clears pre-authentication amplification state for `addr` once a session is established.
+    /// Clears pre-authentication amplification state for `addr`'s canonical IP once a session is
+    /// established.
     pub fn clear_preauth(&mut self, addr: SocketAddr) -> bool {
-        self.preauth.remove(&canonical_peer_addr(addr)).is_some()
+        self.preauth
+            .remove(&canonical_peer_addr(addr).ip())
+            .is_some()
     }
 
-    /// Returns the tracked pre-authentication byte counters for `addr`, if any.
+    /// Returns the tracked pre-authentication byte counters for `addr`'s canonical IP, if any.
     #[must_use]
     pub fn preauth_counts(&self, addr: SocketAddr) -> Option<PreauthByteCount> {
         self.preauth
-            .get(&canonical_peer_addr(addr))
+            .get(&canonical_peer_addr(addr).ip())
             .map(|e| e.counts)
     }
 
-    fn ensure_preauth_capacity(&mut self, incoming: &SocketAddr) {
+    fn ensure_preauth_capacity(&mut self, incoming: &IpAddr) {
         if self.preauth.contains_key(incoming) || self.config.max_preauth_entries == 0 {
             return;
         }
@@ -1233,6 +1254,54 @@ mod tests {
         assert!(table.allow_preauth_send(unauth, 280, PreauthSend::Handshake, 13_020));
         assert!(!table.allow_preauth_send(unauth, 1, PreauthSend::Handshake, 13_030));
         assert!(table.clear_preauth(unauth));
+
+        // 07 HIGH-04 regression: UDP source-port rotation & IPv4-mapped IPv6 CANNOT evade bans
+        // or reset pre-auth amplification budgets, and banning evicts all sockets on that IP.
+        let attacker_a = v4(203, 0, 113, 5, 9730);
+        let attacker_b = v4(203, 0, 113, 5, 9731);
+        let attacker_v6_mapped = v6([0, 0, 0, 0, 0, 0xffff, 0xcb00, 0x7105], 9732);
+        let mut ip_table = PeerAdmissionTable::new(PeerAdmissionConfig {
+            max_total_peers: 8,
+            max_inbound_peers: 8,
+            max_peers_per_ip: 4,
+            max_peers_per_subnet: 8,
+            ban_threshold: 50,
+            ban_duration_ms: 10_000,
+            max_penalty_entries: 4,
+            max_preauth_entries: 4,
+        });
+        assert_eq!(
+            ip_table.try_admit(attacker_a, PeerDirection::Inbound, 1_000),
+            Ok(PeerAdmitOutcome::Admitted)
+        );
+        assert_eq!(
+            ip_table.try_admit(attacker_b, PeerDirection::Inbound, 1_000),
+            Ok(PeerAdmitOutcome::Admitted)
+        );
+        assert!(matches!(
+            ip_table.record_misbehavior(attacker_a, 50, 2_000),
+            MisbehaviorVerdict::Banned { .. }
+        ));
+        assert!(!ip_table.contains(attacker_a));
+        assert!(!ip_table.contains(attacker_b));
+        assert!(ip_table.is_banned(attacker_b, 2_001));
+        assert!(ip_table.is_banned(attacker_v6_mapped, 2_001));
+        assert_eq!(
+            ip_table.try_admit(attacker_b, PeerDirection::Inbound, 2_001),
+            Err(PeerAdmitError::Banned { until_ms: 12_000 })
+        );
+        assert_eq!(
+            ip_table.try_admit(attacker_v6_mapped, PeerDirection::Inbound, 2_001),
+            Err(PeerAdmitError::Banned { until_ms: 12_000 })
+        );
+
+        // Source-port rotation shares the same pre-auth amplification bucket per canonical IP.
+        let unauth_p1 = v4(192, 0, 2, 55, 40_001);
+        let unauth_p2 = v4(192, 0, 2, 55, 40_002);
+        let unauth_v6 = v6([0, 0, 0, 0, 0, 0xffff, 0xc000, 0x0237], 40_003);
+        assert!(ip_table.allow_preauth_send(unauth_p1, 20, PreauthSend::RetryCookie, 3_000));
+        assert!(!ip_table.allow_preauth_send(unauth_p2, 20, PreauthSend::RetryCookie, 3_000));
+        assert!(!ip_table.allow_preauth_send(unauth_v6, 20, PreauthSend::RetryCookie, 3_000));
     }
 
     #[test]

@@ -175,7 +175,7 @@ fn certified_link(keys: &mut BTreeMap<Address, Keypair>, tip: &ChainTip, root: H
             epoch_seed: tip.next_epoch_seed,
             prev_seal_id: tip.seal_id,
             time_unix: tip.time_unix + 60,
-            cumulative_ponc_work: tip.cumulative_work,
+            cumulative_ponc_work: tip.claimed_header_work.max(tip.cumulative_work),
             body_digest: hash(&format!("body {}", epoch.0)),
             next_epoch_seed: hash(&format!("seed {}", epoch.0 + 1)),
             next_committee_root: Hash32::ZERO,
@@ -1208,6 +1208,7 @@ mod remediation_tests {
             committee: Some(f.committee()),
             endurance: Amount::ZERO,
             cumulative_work: 1,
+            claimed_header_work: 1,
         };
         let mut overflow_link = f.links[1].clone();
         overflow_link.header.epoch = EpochId(u64::MAX);
@@ -1428,7 +1429,7 @@ mod remediation_tests {
                     epoch_seed: tip.next_epoch_seed,
                     prev_seal_id: tip.seal_id,
                     time_unix: tip.time_unix + 60,
-                    cumulative_ponc_work: tip.cumulative_work,
+                    cumulative_ponc_work: tip.claimed_header_work.max(tip.cumulative_work),
                     body_digest: hash(&format!("wide-body-{}", epoch.0)),
                     next_epoch_seed: hash(&format!("wide-seed-{}", epoch.0 + 1)),
                     next_committee_root: Hash32::ZERO,
@@ -1600,11 +1601,17 @@ mod remediation_tests {
             ));
         }
         let tips = f.chain(&f.genesis(), &f.links).expect("increasing work ok");
-        assert_eq!(tips.last().unwrap().cumulative_work, base_work + 9_000);
+        assert_eq!(tips.last().unwrap().claimed_header_work, base_work + 9_000);
+        // P-C01: Without share witnesses, certified links NEVER inflate verified `cumulative_work`!
+        assert_eq!(tips.last().unwrap().cumulative_work, base_work);
 
         let skip = f.skip_chain(8);
         let skip_tips = f.chain(&f.genesis(), &skip).expect("skip increasing ok");
-        assert_eq!(skip_tips.last().unwrap().cumulative_work, base_work + 9_000);
+        assert_eq!(
+            skip_tips.last().unwrap().claimed_header_work,
+            base_work + 9_000
+        );
+        assert_eq!(skip_tips.last().unwrap().cumulative_work, base_work);
 
         // Decreasing cumulative_ponc_work on a certified link is rejected.
         let mut bad = f.links[..=2].to_vec();
@@ -1652,10 +1659,13 @@ mod remediation_tests {
             ),
             Ok(())
         );
-        // Even with unlock_unix == None on Mainnet, MAINNET_GENESIS_UNIX + 1_800 is enforced!
-        assert!(
-            validate_genesis_open_window(NetworkProfile::Mainnet, MAINNET_GENESIS_UNIX + 60, None)
-                .is_err()
+        // P-C02: On Mainnet, missing `btc_genesis_unlock_unix` (`None`) MUST fail closed
+        // (NEVER silently fall back to `MAINNET_GENESIS_UNIX + 1_800`!).
+        assert_eq!(
+            validate_genesis_open_window(NetworkProfile::Mainnet, MAINNET_GENESIS_UNIX + 60, None),
+            Err(ChainRejected(
+                "Mainnet Epoch 0 requires a verified Bitcoin genesis unlock timestamp"
+            ))
         );
         assert_eq!(
             validate_genesis_open_window(
@@ -1663,7 +1673,9 @@ mod remediation_tests {
                 MAINNET_GENESIS_UNIX + 1_800,
                 None
             ),
-            Ok(())
+            Err(ChainRejected(
+                "Mainnet Epoch 0 requires a verified Bitcoin genesis unlock timestamp"
+            ))
         );
 
         // Full end-to-end SealLink rejection on TestnetBeta (`min_genesis_open_secs = 120`):
@@ -1841,83 +1853,463 @@ mod remediation_tests {
             "post-convergence rival genesis fork must be rejected"
         );
 
-        // Post-convergence MESS check (`mess_required_work`) scales quadratically with delay!
+        // Post-convergence MESS check (`mess_required_work`) scales quadratically with delay and
+        // enforces strictly `>` (`A2-MED-01`)!
         let local_w = post_conv.cumulative_work();
-        assert!(post_conv.post_convergence_fork_meets_mess(local_w, 0));
+        assert!(!post_conv.post_convergence_fork_meets_mess(local_w, 0));
+        assert!(post_conv.post_convergence_fork_meets_mess(local_w + 1, 0));
         assert!(!post_conv.post_convergence_fork_meets_mess(local_w * 5, 5)); // 5s / 1s -> 26x needed on Devnet
-        assert!(post_conv.post_convergence_fork_meets_mess(local_w * 26, 5));
+        assert!(!post_conv.post_convergence_fork_meets_mess(local_w * 26, 5));
+        assert!(post_conv.post_convergence_fork_meets_mess(local_w * 26 + 1, 5));
     }
 
     #[test]
     fn c03_silence_decayed_attacker_fork_with_16384x_less_physical_work_loses_fork_choice() {
+        use crate::seal::seal_header_v2;
+        use crate::seal_chain::EpochWorkWitness;
+
+        // Build real verified Epoch 0 + Epoch 1 chains WITH cryptographic `EpochWorkWitness`es
+        // so both forks' physical PoNC work is cryptographically verified against `body_digest`!
         let rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
         let seed = hash("c03-silence-fork-attack");
 
-        // Honest chain mines real Epoch 0 and adds Epoch 1 carrying high physical PoNC work
-        // (192 shares at Mainnet z=28 -> 192 * 2^29 = 103,079,215,104 units).
-        let mut honest_links = chain_mined_by(&rules, &seed, &[0, 1, 2, 3], 1);
-        let mut honest_keys: BTreeMap<Address, Keypair> = [0u8, 1, 2, 3]
-            .into_iter()
-            .map(keypair)
-            .map(|kp| (kp.address(), kp))
-            .collect();
-        let honest_signers: Vec<Address> = honest_links[0]
-            .next_committee
-            .iter()
-            .map(|(a, _, _)| *a)
-            .collect();
-        let honest_e1_phys: u128 = 192u128 * (1u128 << 29);
-        honest_links[1].header.cumulative_ponc_work =
-            honest_links[0].header.cumulative_ponc_work + honest_e1_phys;
-        honest_links[1].proof = SealProof::Certified(certify(
-            &mut honest_keys,
-            &honest_signers,
-            &honest_links[1],
-            &[hash("honest-z28-state")],
-        ));
+        let build_verified_2_epoch_chain =
+            |miner_ids: &[u8],
+             extra_min_zero_bits: u32,
+             root_tag: &str|
+             -> (Vec<SealLink>, BTreeMap<EpochId, EpochWorkWitness>) {
+                let miners: Vec<Keypair> = miner_ids.iter().map(|&i| keypair(i)).collect();
+                let shares0 = mine_shares(&rules, &seed, &miners);
+                let mut keys: BTreeMap<Address, Keypair> = miners
+                    .iter()
+                    .map(|kp| (kp.address(), kp.try_clone().unwrap()))
+                    .collect();
+                let l0 = genesis_link(&rules, &seed, shares0.clone());
+                let tip0 = ChainTip::after_with_rules(&CHAIN, &rules, &l0);
 
-        // Silence-decayed attacker fork mines a disjoint Epoch 0 and 10 decayed epochs at z=14
-        // (16,384x less physical work per share: 10 * 192 * 2^15 = 62,914,560 units << honest!).
-        let mut attacker_links = chain_mined_by(&rules, &seed, &[20, 21, 22], 1);
-        let mut atk_keys: BTreeMap<Address, Keypair> = [20u8, 21, 22]
-            .into_iter()
-            .map(keypair)
-            .map(|kp| (kp.address(), kp))
-            .collect();
-        let atk_signers: Vec<Address> = attacker_links[0]
-            .next_committee
-            .iter()
-            .map(|(a, _, _)| *a)
-            .collect();
-        let decayed_10_epochs_phys: u128 = 10u128 * 192u128 * (1u128 << 15);
-        attacker_links[1].header.cumulative_ponc_work =
-            attacker_links[0].header.cumulative_ponc_work + decayed_10_epochs_phys;
-        attacker_links[1].proof = SealProof::Certified(certify(
-            &mut atk_keys,
-            &atk_signers,
-            &attacker_links[1],
-            &[hash("attacker-z14-state")],
-        ));
+                // Mine real Epoch 1 shares at `extra_min_zero_bits` (`>= min_cpu_zero_bits`).
+                let r1 = rules.rules_at(EpochId(1));
+                let shares1: SealShares = miners
+                    .iter()
+                    .map(|kp| {
+                        let sh = ComputeShare::mine_cpu_share(
+                            EpochId(1),
+                            &tip0.next_epoch_seed,
+                            kp.address(),
+                            None,
+                            vec![],
+                            0,
+                            extra_min_zero_bits.max(r1.min_cpu_zero_bits),
+                            &r1.ponc_vm,
+                        );
+                        (sh, kp.public_key(), kp.public_key())
+                    })
+                    .collect();
+                let verified1 = verify_seal_shares(
+                    &rules,
+                    EpochId(1),
+                    &tip0.next_epoch_seed,
+                    &shares0,
+                    &shares1,
+                )
+                .expect("e1 shares verify");
+                let outcome1 = seal_outcome(
+                    &rules,
+                    EpochId(1),
+                    &tip0.next_epoch_seed,
+                    Amount::ZERO,
+                    crate::seal::SupplyBeforeSeal::default(),
+                    &verified1,
+                    SecurityEndurancePool {
+                        balance: tip0.endurance,
+                    },
+                );
+                let hdr1 = seal_header_v2(
+                    &CHAIN,
+                    0,
+                    EpochId(1),
+                    &tip0.next_epoch_seed,
+                    &tip0.seal_id,
+                    tip0.time_unix + 60,
+                    Hash32::ZERO,
+                    tip0.cumulative_work,
+                    &[],
+                    &SealReserves::default(),
+                    Amount::ZERO,
+                    &shares1,
+                    &outcome1,
+                );
+                let mut l1 = SealLink {
+                    header: hdr1,
+                    proof: SealProof::Genesis(Vec::new()),
+                    next_committee: SealLink::seats_of(&outcome1.next_committee),
+                };
+                let signers: Vec<Address> = l0.next_committee.iter().map(|(a, _, _)| *a).collect();
+                l1.proof =
+                    SealProof::Certified(certify(&mut keys, &signers, &l1, &[hash(root_tag)]));
 
-        // Attacker fork with 16,384x less physical compute LOSES fork choice to honest Mainnet!
+                let mut witnesses = BTreeMap::new();
+                witnesses.insert(
+                    EpochId(1),
+                    EpochWorkWitness {
+                        ops: Vec::new(),
+                        reserves: SealReserves::default(),
+                        settled_fees: Amount::ZERO,
+                        shares: shares1,
+                        trailing_fee_ems_after_bits: outcome1
+                            .uses_supply_line_body_v2
+                            .then_some(outcome1.trailing_fee_ems_after_bits),
+                        prev_difficulty_q8: None,
+                        prev_seal_shares: shares0,
+                        silent_intervals: 0,
+                    },
+                );
+                (vec![l0, l1], witnesses)
+            };
+
+        // Honest chain mines real high-difficulty shares (`z >= 10`) on Epoch 1;
+        // silence-decayed attacker mines minimal `z >= 3` shares (128x less physical work!).
+        let (honest_links, honest_witnesses) =
+            build_verified_2_epoch_chain(&[0, 1, 2, 3], 10, "honest-high-phys");
+        let (attacker_links, attacker_witnesses) =
+            build_verified_2_epoch_chain(&[20, 21, 22], 3, "attacker-low-phys");
+        assert!(
+            honest_links[1].header.cumulative_ponc_work
+                > attacker_links[1].header.cumulative_ponc_work
+        );
+
+        let now_unix = 2_000;
         let mut node = SealChain::new(CHAIN, rules.clone(), MIN_AUTHORS, seed)
             .with_genesis_convergence_epochs(60);
         assert!(
-            node.replace_chain_if_better(&attacker_links, &BTreeMap::new(), 0)
-                .unwrap()
+            node.replace_chain_if_better_with_witnesses_at(
+                &attacker_links,
+                &attacker_witnesses,
+                &BTreeMap::new(),
+                0,
+                now_unix,
+            )
+            .unwrap()
         );
         assert!(
-            node.replace_chain_if_better(&honest_links, &BTreeMap::new(), 0)
-                .unwrap(),
-            "honest high-physical-work chain must beat silence-decayed attacker fork"
+            node.replace_chain_if_better_with_witnesses_at(
+                &honest_links,
+                &honest_witnesses,
+                &BTreeMap::new(),
+                0,
+                now_unix,
+            )
+            .unwrap(),
+            "honest high-physical-work chain with verified witness must beat low-work attacker fork"
         );
         assert_eq!(node.epoch0_seal_id(), Some(honest_links[0].seal_id(&CHAIN)));
-        // Re-offering the silence-decayed attacker fork MUST NOT dislodge honest Mainnet!
+        // Re-offering the low-work attacker fork MUST NOT dislodge honest Mainnet!
         assert!(
             !node
-                .replace_chain_if_better(&attacker_links, &BTreeMap::new(), 0)
+                .replace_chain_if_better_with_witnesses_at(
+                    &attacker_links,
+                    &attacker_witnesses,
+                    &BTreeMap::new(),
+                    0,
+                    now_unix,
+                )
                 .unwrap()
         );
         assert_eq!(node.epoch0_seal_id(), Some(honest_links[0].seal_id(&CHAIN)));
+    }
+
+    #[test]
+    fn pc01_forged_u128_max_and_unverified_cumulative_work_cannot_hijack_convergence() {
+        use crate::seal_chain::{
+            EpochWorkWitness, check_seal_link, check_seal_link_with_witness_at,
+        };
+
+        let rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+        let seed = hash("pc01-sybil-convergence-hijack");
+
+        // Honest Mainnet-like island: 10 miners `[0..10]`.
+        let honest_links = chain_mined_by(&rules, &seed, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9], 2);
+        let mut honest_node = SealChain::new(CHAIN, rules.clone(), MIN_AUTHORS, seed)
+            .with_genesis_convergence_epochs(60);
+        assert!(
+            honest_node
+                .replace_chain_if_better(&honest_links, &BTreeMap::new(), 0)
+                .unwrap()
+        );
+        let honest_e0 = honest_node.epoch0_seal_id();
+        let honest_work = honest_node.cumulative_work();
+
+        // 3 Sybils `[40, 41, 42]` mine a trivial Epoch 0 (`W_sybil < W_honest`).
+        let sybil_links = chain_mined_by(&rules, &seed, &[40, 41, 42], 2);
+        let mut sybil_keys: BTreeMap<Address, Keypair> = [40u8, 41, 42]
+            .into_iter()
+            .map(keypair)
+            .map(|kp| (kp.address(), kp))
+            .collect();
+        let sybil_signers: Vec<Address> = sybil_links[0]
+            .next_committee
+            .iter()
+            .map(|(a, _, _)| *a)
+            .collect();
+        assert!(sybil_links[0].header.cumulative_ponc_work < honest_work);
+
+        // Attack 1: 3 Sybils self-certify Epoch 1 with `cumulative_ponc_work = u128::MAX`!
+        let mut max_attack = sybil_links.clone();
+        max_attack[1].header.cumulative_ponc_work = u128::MAX;
+        max_attack[1].proof = SealProof::Certified(certify(
+            &mut sybil_keys,
+            &sybil_signers,
+            &max_attack[1],
+            &[hash("sybil-max-state")],
+        ));
+        let tip0 = ChainTip::after_with_rules(&CHAIN, &rules, &max_attack[0]);
+        assert_eq!(
+            check_seal_link(
+                &CHAIN,
+                &rules,
+                MIN_AUTHORS,
+                &tip0,
+                &max_attack[1],
+                &BTreeMap::new(),
+            )
+            .unwrap_err(),
+            ChainRejected("a seal's cumulative PoNC work exceeds the physical epoch upper bound")
+        );
+        assert!(
+            honest_node
+                .replace_chain_if_better(&max_attack[..=1], &BTreeMap::new(), 0)
+                .is_err(),
+            "3-Sybil u128::MAX convergence-window hijack MUST be rejected!"
+        );
+        assert_eq!(honest_node.epoch0_seal_id(), honest_e0);
+
+        // Attack 2: 3 Sybils forge a sub-cap `cumulative_ponc_work = honest_work + 1_000_000_000`
+        // (below physical epoch cap, WITHOUT real shares!) and attempt to hijack convergence!
+        let mut sneaky_attack = sybil_links.clone();
+        sneaky_attack[1].header.cumulative_ponc_work = honest_work + 1_000_000_000;
+        sneaky_attack[1].proof = SealProof::Certified(certify(
+            &mut sybil_keys,
+            &sybil_signers,
+            &sneaky_attack[1],
+            &[hash("sybil-sneaky-state")],
+        ));
+        let switched = honest_node
+            .replace_chain_if_better(&sneaky_attack[..=1], &BTreeMap::new(), 0)
+            .expect("returns Ok(false) because verified work is strictly weaker than honest");
+        assert!(
+            !switched,
+            "unverified self-asserted cumulative_ponc_work on Certified link MUST add 0 verified work and NEVER beat honest chain!"
+        );
+        assert_eq!(honest_node.epoch0_seal_id(), honest_e0);
+
+        // Attack 3: 3 Sybils supply an EpochWorkWitness whose real shares do NOT match the
+        // inflated `cumulative_ponc_work` -> strictly REJECTED!
+        let r1 = rules.rules_at(EpochId(1));
+        let tiny_e1_shares: SealShares = [40u8, 41, 42]
+            .into_iter()
+            .map(keypair)
+            .map(|kp| {
+                let sh = ComputeShare::mine_cpu_share(
+                    EpochId(1),
+                    &tip0.next_epoch_seed,
+                    kp.address(),
+                    None,
+                    vec![],
+                    0,
+                    r1.min_cpu_zero_bits,
+                    &r1.ponc_vm,
+                );
+                (sh, kp.public_key(), kp.public_key())
+            })
+            .collect();
+        let bad_witness = EpochWorkWitness {
+            ops: Vec::new(),
+            reserves: SealReserves::default(),
+            settled_fees: Amount::ZERO,
+            shares: tiny_e1_shares,
+            trailing_fee_ems_after_bits: None,
+            prev_difficulty_q8: None,
+            prev_seal_shares: Vec::new(),
+            silent_intervals: 0,
+        };
+        assert_eq!(
+            check_seal_link_with_witness_at(
+                &CHAIN,
+                &rules,
+                MIN_AUTHORS,
+                None,
+                None,
+                5_000,
+                Some(&bad_witness),
+                &tip0,
+                &sneaky_attack[1],
+                &BTreeMap::new(),
+            )
+            .unwrap_err(),
+            ChainRejected(
+                "a certified seal's cumulative PoNC work does not match its verified shares"
+            )
+        );
+    }
+
+    #[test]
+    fn pc02_and_a2_med02_future_dated_genesis_bypass_rejected_and_handover_batch_uses_real_delay() {
+        use crate::seal_chain::check_seal_link_with_clock;
+        use xcr_consensus::{MAINNET_GENESIS_UNIX, TESTNET_MIN_GENESIS_OPEN_SECS};
+
+        // 1. P-C02: 3 Sybils on TestnetBeta set `header.time_unix = T_conf + 120` at
+        //    `now_unix = T_conf + 1` to bypass `min_genesis_open_secs` -> REJECTED fail-closed!
+        let tn_rules = RuleSchedule::for_network(NetworkProfile::TestnetBeta);
+        let tn_chain = NetworkProfile::TestnetBeta.chain_domain();
+        let seed = hash("pc02-future-date-attack");
+        let sybils: Vec<Keypair> = [50u8, 51, 52].into_iter().map(keypair).collect();
+        let shares = mine_shares(&tn_rules, &seed, &sybils);
+        let verified = verify_seal_shares(&tn_rules, EpochId(0), &seed, &[], &shares).unwrap();
+        let outcome = seal_outcome(
+            &tn_rules,
+            EpochId(0),
+            &seed,
+            Amount::ZERO,
+            crate::seal::SupplyBeforeSeal::default(),
+            &verified,
+            SecurityEndurancePool::new(),
+        );
+        let t_conf = MAINNET_GENESIS_UNIX + 3_600;
+        let future_hdr = seal_header(
+            EpochId(0),
+            &seed,
+            &Hash32::ZERO,
+            t_conf + TESTNET_MIN_GENESIS_OPEN_SECS,
+            &[],
+            &SealReserves::default(),
+            Amount::ZERO,
+            &shares,
+            &outcome,
+        );
+        let future_link = SealLink {
+            header: future_hdr,
+            next_committee: SealLink::seats_of(&outcome.next_committee),
+            proof: SealProof::Genesis(shares),
+        };
+        assert_eq!(
+            check_seal_link_with_clock(
+                &tn_chain,
+                &tn_rules,
+                3,
+                None,
+                Some(t_conf),
+                t_conf + 1, // local clock is only 1 second past unlock!
+                &ChainTip::genesis(seed),
+                &future_link,
+                &BTreeMap::new(),
+            )
+            .unwrap_err(),
+            ChainRejected("a seal is dated ahead of the local wall clock")
+        );
+
+        // And `SealChain::replace_chain_if_better_at` rejects the same future-dated genesis!
+        let mut tn_seal_chain = SealChain::new(tn_chain, tn_rules.clone(), 3, seed)
+            .with_btc_genesis_unlock_unix(t_conf);
+        assert_eq!(
+            tn_seal_chain
+                .replace_chain_if_better_at(
+                    std::slice::from_ref(&future_link),
+                    &BTreeMap::new(),
+                    0,
+                    t_conf + 1,
+                )
+                .unwrap_err(),
+            ChainRejected("a seal is dated ahead of the local wall clock")
+        );
+        // Once real wall-clock reaches `t_conf + TESTNET_MIN_GENESIS_OPEN_SECS`, it succeeds!
+        assert!(
+            tn_seal_chain
+                .replace_chain_if_better_at(
+                    std::slice::from_ref(&future_link),
+                    &BTreeMap::new(),
+                    0,
+                    t_conf + TESTNET_MIN_GENESIS_OPEN_SECS,
+                )
+                .unwrap()
+        );
+
+        // 2. A2-MED-02: `accept_handover_batch_at` passes real `delay_secs = max(local, now) - incoming_tip`
+        //    so a stale surprise rival chain (even backed by >1/3 of own Epoch 0 committee!) fails
+        //    MESS when delayed by 60 seconds without 32x work!
+        let dev_rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+        let dev_seed = hash("a2-med02-real-delay");
+        let own_links = chain_mined_by(&dev_rules, &dev_seed, &[0, 1, 2], 0);
+        let backed_rival = chain_mined_by(&dev_rules, &dev_seed, &[0, 1, 3, 4], 1);
+        let rival_tip_time = backed_rival.last().unwrap().header.time_unix;
+
+        let mut chain = SealChain::new(CHAIN, dev_rules, MIN_AUTHORS, dev_seed);
+        chain
+            .accept_handover_batch_at(&own_links, &BTreeMap::new(), own_links[0].header.time_unix)
+            .unwrap();
+        // Presenting `backed_rival` 60 seconds late (delay_secs = 60 -> 32x MESS on 1s Devnet!)
+        // MUST be rejected by `accept_handover_batch_at`!
+        assert!(
+            chain
+                .accept_handover_batch_at(&backed_rival, &BTreeMap::new(), rival_tip_time + 60)
+                .is_err(),
+            "accept_handover_batch_at must pass real delay_secs and reject stale delayed rival under MESS"
+        );
+    }
+
+    #[test]
+    fn ra2_med01_withheld_rival_stamping_tip_to_now_unix_still_triggers_mess_and_ra2_low01_tip_work()
+     {
+        let dev_rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+        let dev_seed = hash("ra2-med01-withheld-fork-now-stamp");
+        let own_links = chain_mined_by(&dev_rules, &dev_seed, &[0, 1, 2], 0);
+        let mut rival_links = chain_mined_by(&dev_rules, &dev_seed, &[0, 1, 3, 4], 1);
+
+        // `RA2-LOW-01`: `ChainTip::after_with_vm` NEVER copies unverified self-asserted
+        // `cumulative_ponc_work` from Certified / Handover links into `cumulative_work`.
+        let mut forged_cert = rival_links[1].clone();
+        forged_cert.header.cumulative_ponc_work = 999_999_999_999;
+        let tip_cert = ChainTip::after_with_rules(&CHAIN, &dev_rules, &forged_cert);
+        assert_eq!(tip_cert.cumulative_work, 0);
+        assert_eq!(tip_cert.claimed_header_work, 999_999_999_999);
+
+        // `RA2-MED-01`: Attacker withholds a rival fork for 60s and stamps
+        // `rival_links.last().header.time_unix = now_unix` so `now_unix - incoming_tip_time == 0`.
+        let now_unix = own_links[0].header.time_unix + 60;
+        let mut rival_keys: BTreeMap<Address, Keypair> = [0u8, 1, 3, 4]
+            .into_iter()
+            .map(|s| {
+                let kp = keypair(s);
+                (kp.address(), kp)
+            })
+            .collect();
+        let rival_signers: Vec<Address> = rival_links[0]
+            .next_committee
+            .iter()
+            .map(|(a, _, _)| *a)
+            .collect();
+        rival_links[1].header.time_unix = now_unix;
+        rival_links[1].proof = SealProof::Certified(certify(
+            &mut rival_keys,
+            &rival_signers,
+            &rival_links[1],
+            &[hash("ra2-med01-state")],
+        ));
+
+        let mut chain = SealChain::new(CHAIN, dev_rules, MIN_AUTHORS, dev_seed);
+        chain
+            .accept_handover_batch_at(&own_links, &BTreeMap::new(), own_links[0].header.time_unix)
+            .unwrap();
+        assert_eq!(
+            now_unix.saturating_sub(rival_links.last().unwrap().header.time_unix),
+            0,
+            "attacker zeroed out naive tip_delay"
+        );
+        // Fork-point-anchored `delay_secs` is STILL 60s -> MESS 32x penalty REJECTS the withheld fork!
+        assert!(
+            chain
+                .accept_handover_batch_at(&rival_links, &BTreeMap::new(), now_unix)
+                .is_err(),
+            "withheld rival fork stamping incoming.last().time_unix = now_unix MUST still trigger MESS penalty"
+        );
     }
 }

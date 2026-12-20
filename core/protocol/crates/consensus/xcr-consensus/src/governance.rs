@@ -264,6 +264,8 @@ impl UpgradeGovernanceEngine {
 
 /// Maximum per-window relative parameter change permitted for [`TunableParams`] (`1,000 bps` = 10%).
 pub const RISK_STEWARD_MAX_DELTA_BPS: u16 = 1_000;
+/// Default cooldown between consecutive [`TunableParams`] transitions (`1,440` epochs = 1 day).
+pub const RISK_STEWARD_COOLDOWN_EPOCHS: u64 = 1_440;
 
 /// Minimum/maximum clamp bounds for [`TunableParams`] (`G-01`).
 pub const TARGET_WEIGHT_PER_EPOCH_MIN: u64 = 1_000;
@@ -291,26 +293,22 @@ pub struct TunableParams {
     pub vdf_iterations: u32,
 }
 
+/// Returns `true` iff `|new - old| <= max(1, floor(old * max_delta_bps / 10_000))` when
+/// `max_delta_bps > 0`, ensuring small bounded parameters such as `free_transfer_cap_bps` in
+/// `0..=9` can still step by `±1` instead of freezing permanently (`MED-03`).
 fn within_delta_bps(old: u128, new: u128, max_delta_bps: u16) -> bool {
     if old == new {
         return true;
     }
-    if old == 0 {
+    if max_delta_bps == 0 {
         return false;
     }
     let diff = old.abs_diff(new);
-    match (
-        diff.checked_mul(10_000),
-        old.checked_mul(u128::from(max_delta_bps)),
-    ) {
-        (Some(lhs), Some(rhs)) => lhs <= rhs,
-        _ => {
-            // Fall back to dividing first if `diff` or `old` is near `u128::MAX`.
-            let max_step = (old / 10_000) * u128::from(max_delta_bps)
-                + ((old % 10_000) * u128::from(max_delta_bps)) / 10_000;
-            diff <= max_step
-        }
-    }
+    let max_step = (old / 10_000)
+        .saturating_mul(u128::from(max_delta_bps))
+        .saturating_add(((old % 10_000).saturating_mul(u128::from(max_delta_bps))) / 10_000)
+        .max(1);
+    diff <= max_step
 }
 
 impl TunableParams {
@@ -381,6 +379,23 @@ impl TunableParams {
             return Err("vdf_iterations step exceeds 10% limit");
         }
         Ok(())
+    }
+
+    /// Validates a [`TunableParams`] transition AND enforces that at least `cooldown_epochs` have
+    /// elapsed since `last_change_epoch` (`MED-03`).
+    pub fn validate_transition_with_cooldown(
+        old: &Self,
+        new: &Self,
+        last_change_epoch: Option<EpochId>,
+        current_epoch: EpochId,
+        cooldown_epochs: u64,
+    ) -> Result<(), &'static str> {
+        if let Some(last) = last_change_epoch
+            && current_epoch.0 < last.0.saturating_add(cooldown_epochs)
+        {
+            return Err("tunable parameter transition cooldown has not elapsed");
+        }
+        Self::validate_transition(old, new)
     }
 }
 
@@ -479,5 +494,93 @@ mod tests {
         assert_eq!(mk(yes_85, big_total).approval_bps(), 8_500);
         assert_eq!(mk(yes_85 - 1, big_total).approval_bps(), 8_499);
         assert_eq!(mk(yes_85 + 1, big_total).approval_bps(), 8_500);
+    }
+
+    #[test]
+    fn med03_tunable_params_free_transfer_cap_unfreezes_in_zero_to_nine_and_enforces_cooldown() {
+        let base = TunableParams {
+            target_weight_per_epoch: 100_000,
+            free_transfer_cap_bps: 0,
+            storage_deposit_per_byte: 10_000,
+            oracle_deviation_bps: 100,
+            vdf_iterations: 65_536,
+        };
+        // Stepping from 0 -> 1 succeeds (min step = 1), while 0 -> 2 is rejected!
+        let step1 = TunableParams {
+            free_transfer_cap_bps: 1,
+            ..base
+        };
+        let step2 = TunableParams {
+            free_transfer_cap_bps: 2,
+            ..base
+        };
+        assert_eq!(TunableParams::validate_transition(&base, &step1), Ok(()));
+        assert!(TunableParams::validate_transition(&base, &step2).is_err());
+
+        // Stepping across 0..=9 by ±1 always succeeds; stepping by ±2 fails.
+        for v in 0..=9u16 {
+            let cur = TunableParams {
+                free_transfer_cap_bps: v,
+                ..base
+            };
+            let up1 = TunableParams {
+                free_transfer_cap_bps: v + 1,
+                ..base
+            };
+            let up2 = TunableParams {
+                free_transfer_cap_bps: v + 2,
+                ..base
+            };
+            assert_eq!(TunableParams::validate_transition(&cur, &up1), Ok(()));
+            assert!(TunableParams::validate_transition(&cur, &up2).is_err());
+        }
+
+        // At 100, 10% = 10 -> 110 passes, 111 fails.
+        let p100 = TunableParams {
+            free_transfer_cap_bps: 100,
+            ..base
+        };
+        assert_eq!(
+            TunableParams::validate_transition(
+                &p100,
+                &TunableParams {
+                    free_transfer_cap_bps: 110,
+                    ..p100
+                }
+            ),
+            Ok(())
+        );
+        assert!(
+            TunableParams::validate_transition(
+                &p100,
+                &TunableParams {
+                    free_transfer_cap_bps: 111,
+                    ..p100
+                }
+            )
+            .is_err()
+        );
+
+        // Cooldown enforcement.
+        assert!(
+            TunableParams::validate_transition_with_cooldown(
+                &base,
+                &step1,
+                Some(EpochId(100)),
+                EpochId(100 + RISK_STEWARD_COOLDOWN_EPOCHS - 1),
+                RISK_STEWARD_COOLDOWN_EPOCHS,
+            )
+            .is_err()
+        );
+        assert_eq!(
+            TunableParams::validate_transition_with_cooldown(
+                &base,
+                &step1,
+                Some(EpochId(100)),
+                EpochId(100 + RISK_STEWARD_COOLDOWN_EPOCHS),
+                RISK_STEWARD_COOLDOWN_EPOCHS,
+            ),
+            Ok(())
+        );
     }
 }

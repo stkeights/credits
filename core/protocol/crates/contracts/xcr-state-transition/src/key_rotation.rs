@@ -58,15 +58,18 @@
 use alloc::format;
 use alloc::string::ToString;
 use alloc::vec;
+use alloc::vec::Vec;
 use xcr_contracts::key_rotation::{
-    MultisigEscapePolicy, MultisigEscapeShare, RotationLimits, check_escape_root_registration,
-    check_escape_root_replacement, check_key_rotation, check_multisig_escape_registration,
-    check_multisig_escape_rotation_with_nullifiers, escape_root_pop_digest,
-    escape_root_register_digest_for, escape_sig_use_nullifier, next_escape_sig_nullifier,
+    KeyRecord, MAX_MULTISIG_FORS_ESCAPE_USES, MultisigEscapePolicy, MultisigEscapeShare,
+    RotationLimits, authorised_spend_key, check_escape_root_registration_with_pop,
+    check_escape_root_replacement_with_pop, check_key_rotation, check_multisig_escape_registration,
+    escape_root_pop_digest, escape_root_register_digest_for, escape_sig_use_nullifier,
+    multisig_fors_use_nullifier, next_escape_sig_nullifier, sign_escape_root_register,
 };
+use xcr_contracts::wire::MAX_MULTISIG_AGILE_SIG_BYTES;
 use xcr_crypto::{
-    ForsFewTimePublicKey, ForsFewTimeSignature, KeyRotationCert, PublicKey, RotationAuth,
-    Signature, SignatureScheme,
+    ForsFewTimeKeypair, ForsFewTimePublicKey, KeyRotationCert, PublicKey, RotationAuth, Signature,
+    SignatureScheme, chain_domain_hash, fors_escape_rotation_nullifier,
 };
 use xcr_primitives::{Address, Amount, ChainDomain, EpochId, Hash32};
 use xcr_state::{LedgerState, WalRecord};
@@ -78,22 +81,136 @@ use xcr_wire_protocol::rpc_key_rotation::{
 use crate::inheritance::touch_owner_liveness;
 use crate::{Change, Ctx, Outcome, charge_split, debit_balance_checked, reject, unchanged};
 
-/// Verifies a FORS proof-of-possession signature over [`escape_root_pop_digest`] for `escape_root`.
+/// Wire prefix inside [`EscapeKeyRegistrationWire::sig`] carrying both the account signature and
+/// the mandatory FORS proof-of-possession signature (`08 HIGH-07`):
+/// `XCRPOP01 (8 B) || u32_le(account_sig_len) || account_sig || u32_le(pop_sig_len) || pop_sig`.
+pub const ESCAPE_REG_POP_MAGIC: [u8; 8] = *b"XCRPOP01";
+
+/// Encodes `(account_sig, escape_pop_sig)` into the canonical `XCRPOP01` envelope carried in
+/// [`EscapeKeyRegistrationWire::sig`] (`08 HIGH-07`).
+pub fn encode_escape_reg_sig_with_pop(
+    account_sig: &[u8],
+    escape_pop_sig: &[u8],
+) -> Option<Vec<u8>> {
+    if account_sig.is_empty() || escape_pop_sig.is_empty() {
+        return None;
+    }
+    let total = 8usize
+        .checked_add(4)?
+        .checked_add(account_sig.len())?
+        .checked_add(4)?
+        .checked_add(escape_pop_sig.len())?;
+    if total > MAX_MULTISIG_AGILE_SIG_BYTES {
+        return None;
+    }
+    let account_len = u32::try_from(account_sig.len()).ok()?;
+    let pop_len = u32::try_from(escape_pop_sig.len()).ok()?;
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&ESCAPE_REG_POP_MAGIC);
+    out.extend_from_slice(&account_len.to_le_bytes());
+    out.extend_from_slice(account_sig);
+    out.extend_from_slice(&pop_len.to_le_bytes());
+    out.extend_from_slice(escape_pop_sig);
+    Some(out)
+}
+
+/// Decodes a canonical `XCRPOP01` `(account_sig, escape_pop_sig)` envelope (`08 HIGH-07`).
+/// Never panics on untrusted input and rejects trailing bytes.
+pub fn decode_escape_reg_sig_with_pop(raw: &[u8]) -> Option<(&[u8], &[u8])> {
+    if raw.len() < 16 || raw.get(..8)? != ESCAPE_REG_POP_MAGIC.as_slice() {
+        return None;
+    }
+    let account_len = u32::from_le_bytes(raw.get(8..12)?.try_into().ok()?) as usize;
+    let account_end = 12usize.checked_add(account_len)?;
+    let account_sig = raw.get(12..account_end)?;
+    let pop_len_end = account_end.checked_add(4)?;
+    let pop_len = u32::from_le_bytes(raw.get(account_end..pop_len_end)?.try_into().ok()?) as usize;
+    let pop_end = pop_len_end.checked_add(pop_len)?;
+    if pop_end != raw.len() || account_sig.is_empty() || pop_len == 0 {
+        return None;
+    }
+    let escape_pop_sig = raw.get(pop_len_end..pop_end)?;
+    Some((account_sig, escape_pop_sig))
+}
+
+/// Builds a fully signed [`EscapeKeyRegistrationWire`] embedding the mandatory FORS
+/// proof-of-possession inside `sig` via [`encode_escape_reg_sig_with_pop`] (`08 HIGH-07`).
+pub fn sign_escape_root_register_with_pop(
+    chain: &ChainDomain,
+    master_seed: &[u8; 32],
+    escape: &mut ForsFewTimeKeypair,
+    fee: Amount,
+    escape_signed_only: bool,
+) -> Result<EscapeKeyRegistrationWire, &'static str> {
+    let escape_pk = escape.public_key();
+    let (account, pubkey, tx_id, account_sig) =
+        sign_escape_root_register(chain, master_seed, &escape_pk, fee, escape_signed_only);
+    let pop_digest = escape_root_pop_digest(chain, &account, &escape_pk.root);
+    let pop_sig = escape
+        .sign(pop_digest.as_bytes())
+        .map_err(|_| "FORS escape signature budget exhausted")?;
+    let pop_bytes = match escape.hash_suite() {
+        xcr_crypto::ForsHashSuite::Sha256V1 => pop_sig.to_bytes(),
+        xcr_crypto::ForsHashSuite::Shake256V2 => {
+            pop_sig.to_versioned_bytes(xcr_crypto::ForsHashSuite::Shake256V2)
+        }
+    };
+    let sig = encode_escape_reg_sig_with_pop(&account_sig, &pop_bytes)
+        .ok_or("escape registration PoP envelope too large")?;
+    Ok(EscapeKeyRegistrationWire {
+        tx_id,
+        account,
+        pubkey,
+        escape_root: escape_pk.root,
+        fee,
+        escape_signed_only,
+        sig,
+    })
+}
+
+/// Verifies a FORS proof-of-possession signature over [`escape_root_pop_digest`] for `escape_root`
+/// (supporting both V1 SHA-256 and V2 SHAKE256 FORS suites, `08 HIGH-07`).
 pub fn verify_escape_root_pop(
     chain: &ChainDomain,
     account: &Address,
     escape_root: &Hash32,
     pop_sig_bytes: &[u8],
 ) -> bool {
-    if *escape_root == Hash32::ZERO {
+    xcr_contracts::key_rotation::verify_escape_root_pop(chain, account, escape_root, pop_sig_bytes)
+}
+
+/// Global `O(log N)` claim marker recorded in `state.spent_nullifiers` when any account registers
+/// or replaces a PoP-verified escape root / multisig escape policy commitment, avoiding `O(N)`
+/// full-table `state.key_records` scans (`A3-HIGH-09`).
+#[inline]
+pub fn escape_root_global_claim_marker(chain: &ChainDomain, escape_root: &Hash32) -> Hash32 {
+    chain_domain_hash(
+        "XCR.ACCOUNT.KEY_ROTATION.V2",
+        chain,
+        &[b"ESCAPE_ROOT_CLAIMED", escape_root.as_bytes()],
+    )
+}
+
+/// Returns `true` in `O(log N)` time when `escape_root` is already bound to another account that
+/// proved cryptographic FORS proof-of-possession or registered a multisig escape policy (`08 HIGH-07`,
+/// `A3-HIGH-09`).
+fn is_escape_root_claimed_with_pop(
+    chain: &ChainDomain,
+    state: &LedgerState,
+    self_account: &Address,
+    escape_root: &Hash32,
+) -> bool {
+    if state
+        .key_records
+        .get(self_account)
+        .and_then(|r| r.escape_root)
+        == Some(*escape_root)
+    {
         return false;
     }
-    let Some(sig) = ForsFewTimeSignature::from_bytes(pop_sig_bytes) else {
-        return false;
-    };
-    let digest = escape_root_pop_digest(chain, account, escape_root);
-    let pk = ForsFewTimePublicKey { root: *escape_root };
-    pk.verify(digest.as_bytes(), &sig)
+    state
+        .spent_nullifiers
+        .contains(&escape_root_global_claim_marker(chain, escape_root))
 }
 
 /// What a node answers to a key change or escape key registration before key rotation is
@@ -257,7 +374,9 @@ pub fn rotate(
     )
 }
 
-/// `RegisterEscapeKey`: one `SetKeyRecord` record.
+/// `RegisterEscapeKey`: one `SetKeyRecord` record plus the mandatory FORS proof-of-possession
+/// marker (`08 HIGH-07`). Expects `r.sig` to carry the canonical `XCRPOP01` envelope produced by
+/// [`encode_escape_reg_sig_with_pop`] / [`sign_escape_root_register_with_pop`].
 pub fn register_escape_key(
     chain: &ChainDomain,
     r: &EscapeKeyRegistrationWire,
@@ -268,6 +387,40 @@ pub fn register_escape_key(
     if !ctx.key_rotation.enabled {
         return reject(state, r.tx_id, NOT_ACTIVE);
     }
+    let Some((account_sig, escape_pop_sig)) = decode_escape_reg_sig_with_pop(&r.sig) else {
+        return reject(
+            state,
+            r.tx_id,
+            "escape key registration requires FORS proof-of-possession (XCRPOP01)",
+        );
+    };
+    register_escape_key_inner(chain, r, account_sig, escape_pop_sig, state, ctx, epoch)
+}
+
+/// [`register_escape_key`] accepting detached `(r.sig, escape_pop_sig)` slices (`08 HIGH-07`).
+pub fn register_escape_key_with_pop(
+    chain: &ChainDomain,
+    r: &EscapeKeyRegistrationWire,
+    escape_pop_sig: &[u8],
+    state: &LedgerState,
+    ctx: &Ctx,
+    epoch: EpochId,
+) -> Outcome {
+    if !ctx.key_rotation.enabled {
+        return reject(state, r.tx_id, NOT_ACTIVE);
+    }
+    register_escape_key_inner(chain, r, &r.sig, escape_pop_sig, state, ctx, epoch)
+}
+
+fn register_escape_key_inner(
+    chain: &ChainDomain,
+    r: &EscapeKeyRegistrationWire,
+    account_sig: &[u8],
+    escape_pop_sig: &[u8],
+    state: &LedgerState,
+    ctx: &Ctx,
+    epoch: EpochId,
+) -> Outcome {
     if state.spent_nullifiers.contains(&r.tx_id) {
         return unchanged(
             state,
@@ -307,8 +460,9 @@ pub fn register_escape_key(
         Ok(b) => b,
         Err(err) => return reject(state, r.tx_id, err),
     };
-    // Verify signature and fee BEFORE scanning `state.key_records`.
-    let record = match check_escape_root_registration(
+    // Verify BOTH account signature AND FORS proof-of-possession BEFORE scanning `state.key_records`
+    // (`08 HIGH-07`: prevents mempool front-running DoS against global escape-root uniqueness).
+    let record = match check_escape_root_registration_with_pop(
         chain,
         &r.account,
         state.key_records.get(&r.account),
@@ -316,30 +470,34 @@ pub fn register_escape_key(
         &r.escape_root,
         r.fee,
         r.escape_signed_only,
-        &r.sig,
+        account_sig,
+        escape_pop_sig,
     ) {
         Ok(record) => record,
         Err(e) => return reject(state, r.tx_id, &e.to_string()),
     };
-    if state
-        .key_records
-        .iter()
-        .any(|(addr, rec)| addr != &r.account && rec.escape_root == Some(r.escape_root))
-    {
+    if is_escape_root_claimed_with_pop(chain, state, &r.account, &r.escape_root) {
         return reject(
             state,
             r.tx_id,
             "escape key root is already registered to another account",
         );
     }
+    let pop_marker = escape_root_pop_digest(chain, &r.account, &r.escape_root);
+    let global_claim = escape_root_global_claim_marker(chain, &r.escape_root);
     let fs = charge_split(ctx.legacy_supply_floor_bps, r.fee);
-    let mut records = vec![WalRecord::SetKeyRecord {
-        tx_id: Some(r.tx_id),
-        address: r.account,
-        record,
-        fee_burned: fs.burned,
-        account_updates: vec![(r.account, new_bal)],
-    }];
+    let mut records = vec![
+        WalRecord::SetKeyRecord {
+            tx_id: Some(r.tx_id),
+            address: r.account,
+            record,
+            fee_burned: fs.burned,
+            account_updates: vec![(r.account, new_bal)],
+        },
+        WalRecord::RecordSpentNullifiers {
+            nullifiers: vec![pop_marker, global_claim],
+        },
+    ];
     records.extend(touch_owner_liveness(state, &r.account, epoch));
     Change::receipt(
         records,
@@ -354,7 +512,12 @@ pub fn register_escape_key(
     )
 }
 
-/// `ReplaceEscapeKey`: one `SetKeyRecord` plus a FORS-use nullifier under the old root.
+/// `ReplaceEscapeKey`: one `SetKeyRecord` plus a FORS-use nullifier under the old root and a
+/// mandatory FORS proof-of-possession marker over `r.new_escape_root` (`Audit 2A #7`).
+///
+/// Requires `r.escape_sig` to carry an `XCRPOP01`-framed `(old_escape_sig, new_escape_pop)`
+/// envelope ([`encode_escape_reg_sig_with_pop`]). Unverified raw-wire replacements without a FORS
+/// PoP over `r.new_escape_root` are unconditionally rejected fail-closed.
 pub fn replace_escape_key(
     chain: &ChainDomain,
     r: &EscapeKeyReplacementWire,
@@ -365,6 +528,50 @@ pub fn replace_escape_key(
     if !ctx.key_rotation.enabled {
         return reject(state, r.tx_id, NOT_ACTIVE);
     }
+    let Some((old_escape_sig, new_escape_pop)) = decode_escape_reg_sig_with_pop(&r.escape_sig)
+    else {
+        return reject(
+            state,
+            r.tx_id,
+            "escape key replacement requires XCRPOP01 FORS proof-of-possession over new_escape_root",
+        );
+    };
+    replace_escape_key_inner(chain, r, old_escape_sig, new_escape_pop, state, ctx, epoch)
+}
+
+/// [`replace_escape_key`] enforcing mandatory FORS proof-of-possession over `r.new_escape_root`
+/// (`08 HIGH-07`, `Audit 2A #7`).
+pub fn replace_escape_key_with_pop(
+    chain: &ChainDomain,
+    r: &EscapeKeyReplacementWire,
+    new_escape_pop_sig: &[u8],
+    state: &LedgerState,
+    ctx: &Ctx,
+    epoch: EpochId,
+) -> Outcome {
+    if !ctx.key_rotation.enabled {
+        return reject(state, r.tx_id, NOT_ACTIVE);
+    }
+    replace_escape_key_inner(
+        chain,
+        r,
+        &r.escape_sig,
+        new_escape_pop_sig,
+        state,
+        ctx,
+        epoch,
+    )
+}
+
+fn replace_escape_key_inner(
+    chain: &ChainDomain,
+    r: &EscapeKeyReplacementWire,
+    old_escape_sig: &[u8],
+    new_escape_pop_sig: &[u8],
+    state: &LedgerState,
+    ctx: &Ctx,
+    epoch: EpochId,
+) -> Outcome {
     if state.spent_nullifiers.contains(&r.tx_id) {
         return unchanged(state, r.tx_id, Amount::ZERO, "escape key already replaced");
     }
@@ -422,27 +629,26 @@ pub fn replace_escape_key(
         Ok(b) => b,
         Err(err) => return reject(state, r.tx_id, err),
     };
-    // Verify signature and fee BEFORE scanning `state.key_records`.
-    let record = match check_escape_root_replacement(
+    // Verify old-root signature AND mandatory FORS PoP over `r.new_escape_root` BEFORE scanning
+    // `state.key_records` (`Audit 2A #7`).
+    let old_pk = ForsFewTimePublicKey {
+        root: r.old_escape_root,
+    };
+    let record = match check_escape_root_replacement_with_pop(
         chain,
         &r.account,
         current,
-        &ForsFewTimePublicKey {
-            root: r.old_escape_root,
-        },
+        &old_pk,
         &r.new_escape_root,
         r.fee,
         r.escape_sig_slot,
-        &r.escape_sig,
+        old_escape_sig,
+        new_escape_pop_sig,
     ) {
         Ok(record) => record,
         Err(e) => return reject(state, r.tx_id, &e.to_string()),
     };
-    if state
-        .key_records
-        .iter()
-        .any(|(addr, rec)| addr != &r.account && rec.escape_root == Some(r.new_escape_root))
-    {
+    if is_escape_root_claimed_with_pop(chain, state, &r.account, &r.new_escape_root) {
         return reject(
             state,
             r.tx_id,
@@ -450,6 +656,11 @@ pub fn replace_escape_key(
         );
     }
     let fs = charge_split(ctx.legacy_supply_floor_bps, r.fee);
+    let nullifiers = vec![
+        nullifier,
+        escape_root_pop_digest(chain, &r.account, &r.new_escape_root),
+        escape_root_global_claim_marker(chain, &r.new_escape_root),
+    ];
     let mut records = vec![
         WalRecord::SetKeyRecord {
             tx_id: Some(r.tx_id),
@@ -458,9 +669,7 @@ pub fn replace_escape_key(
             fee_burned: fs.burned,
             account_updates: vec![(r.account, new_bal)],
         },
-        WalRecord::RecordSpentNullifiers {
-            nullifiers: vec![nullifier],
-        },
+        WalRecord::RecordSpentNullifiers { nullifiers },
     ];
     records.extend(touch_owner_liveness(state, &r.account, epoch));
     Change::receipt(
@@ -527,25 +736,46 @@ pub fn register_multisig_escape_policy(
         Ok(record) => record,
         Err(e) => return reject(state, tx_id, &e.to_string()),
     };
-    if state
-        .key_records
-        .iter()
-        .any(|(addr, rec)| addr != account && rec.escape_root == Some(commitment))
-    {
+    if is_escape_root_claimed_with_pop(chain, state, account, &commitment) {
         return reject(
             state,
             tx_id,
             "multisig escape policy commitment is already registered to another account",
         );
     }
+    // `RA3-MED-02`: Claim EVERY individual FORS member root in the unified
+    // `escape_root_global_claim_marker` namespace so the same FORS root CANNOT be registered in
+    // BOTH a single-sig account (8 uses) AND a multisig policy (4 uses) — killing 8+4=12 reuse!
+    let mut claim_nullifiers = vec![escape_root_global_claim_marker(chain, &commitment)];
+    for kind in &policy.escape_keys {
+        if kind.fors_suite().is_some() {
+            let member_root = kind.root();
+            let member_marker = escape_root_global_claim_marker(chain, &member_root);
+            if state.spent_nullifiers.contains(&member_marker)
+                || is_escape_root_claimed_with_pop(chain, state, account, &member_root)
+            {
+                return reject(
+                    state,
+                    tx_id,
+                    "multisig FORS escape member root is already claimed by an account or policy",
+                );
+            }
+            claim_nullifiers.push(member_marker);
+        }
+    }
     let fs = charge_split(ctx.legacy_supply_floor_bps, fee);
-    let mut records = vec![WalRecord::SetKeyRecord {
-        tx_id: Some(tx_id),
-        address: *account,
-        record,
-        fee_burned: fs.burned,
-        account_updates: vec![(*account, new_bal)],
-    }];
+    let mut records = vec![
+        WalRecord::SetKeyRecord {
+            tx_id: Some(tx_id),
+            address: *account,
+            record,
+            fee_burned: fs.burned,
+            account_updates: vec![(*account, new_bal)],
+        },
+        WalRecord::RecordSpentNullifiers {
+            nullifiers: claim_nullifiers,
+        },
+    ];
     records.extend(touch_owner_liveness(state, account, epoch));
     Change::receipt(
         records,
@@ -557,9 +787,14 @@ pub fn register_multisig_escape_policy(
 }
 
 /// Rotates a `HybridMultisig` account authorized by its registered [`MultisigEscapePolicy`]
-/// using [`check_multisig_escape_rotation_with_nullifiers`], persisting EVERY returned FORS
-/// escape-use, revealed-leaf, and member-slot nullifier in `WalRecord::RecordSpentNullifiers`
-/// so replaying any FORS escape share fails deterministically on-chain (`[C-05]`).
+/// (`[C-05]`, `A3-HIGH-09`):
+/// - Enforces generation monotonicity, active key authorization, PQ replacement scheme, epoch
+///   validity window, and mandatory proof-of-possession (`new_key_pop_sig`) on the replacement key.
+/// - Replaces leaf-index collision nullifiers (`fors_signature_leaf_nullifiers`, which hit a
+///   52.9% birthday-paradox self-DoS over 4 uses!) with collision-free
+///   [`fors_escape_rotation_nullifier`] + monotonic per-member `use_count <= 4` budget slots
+///   (`O(log N)` lookup in `state.spent_nullifiers`), allowing all 4 consecutive escape rotations
+///   cleanly while rejecting replays and `use_count > 4`.
 #[allow(clippy::too_many_arguments)]
 pub fn rotate_multisig_with_escape(
     chain: &ChainDomain,
@@ -586,6 +821,9 @@ pub fn rotate_multisig_with_escape(
     if !ctx.key_rotation.enabled {
         return reject(state, id, NOT_ACTIVE);
     }
+    if state.spent_nullifiers.contains(&id) {
+        return reject(state, id, "multisig escape rotation already recorded");
+    }
     if !state.accounts.contains_key(account) {
         return reject(
             state,
@@ -600,31 +838,129 @@ pub fn rotate_multisig_with_escape(
             "the new key's signature scheme must be post-quantum safe on this network",
         );
     }
-    let limits = RotationLimits {
-        max_future_epochs: ctx.key_rotation.max_future_epochs,
-        max_age_epochs: ctx.key_rotation.max_age_epochs,
-        allowed_new_schemes: ALLOWED_MULTISIG_ESCAPE_NEW_SCHEMES,
-        escape_signed_only: ctx.key_rotation.escape_signed_only,
+    if policy.account != *account {
+        return reject(state, id, "multisig escape policy account mismatch");
+    }
+    let current_key_record = state.key_records.get(account);
+    let stored_generation = current_key_record.map_or(0, |r| r.generation);
+    let Some(expected_gen) = stored_generation.checked_add(1) else {
+        return reject(state, id, "key rotation generation exhausted");
     };
-    let (record, fors_nullifiers) = match check_multisig_escape_rotation_with_nullifiers(
-        chain,
-        account,
-        state.key_records.get(account),
-        previous_pubkey,
-        new_pubkey,
-        generation,
-        effective_epoch,
-        epoch,
-        &limits,
-        policy,
-        escape_shares,
-        new_key_pop_sig,
-        |nf| state.spent_nullifiers.contains(nf),
-    ) {
-        Ok(res) => res,
-        Err(e) => return reject(state, id, &e.to_string()),
+    if generation != expected_gen {
+        return reject(state, id, "key rotation generation mismatch");
+    }
+    if !authorised_spend_key(account, current_key_record, previous_pubkey) {
+        return reject(state, id, "previous_pubkey is not the active spend key");
+    }
+    if *new_pubkey == *previous_pubkey {
+        return reject(state, id, "replacement key must differ from active key");
+    }
+    if !ALLOWED_MULTISIG_ESCAPE_NEW_SCHEMES.contains(&new_pubkey.scheme)
+        || !new_pubkey.scheme.is_pq_safe()
+    {
+        return reject(
+            state,
+            id,
+            "replacement key signature scheme not allowed for multisig escape rotation",
+        );
+    }
+    let effective = effective_epoch.0;
+    if effective > epoch.0.saturating_add(ctx.key_rotation.max_future_epochs) {
+        return reject(
+            state,
+            id,
+            "key rotation effective_epoch is too far in the future",
+        );
+    }
+    if epoch.0 > effective.saturating_add(ctx.key_rotation.max_age_epochs) {
+        return reject(state, id, "key rotation certificate expired");
+    }
+    // Verify mandatory Proof-of-Possession on the replacement key (`A3-HIGH-09`).
+    if !new_pubkey.verify(id.as_bytes(), new_key_pop_sig) {
+        return reject(
+            state,
+            id,
+            "missing or invalid proof of possession on replacement key",
+        );
+    }
+    let Some(stored_root) = current_key_record.and_then(|r| r.escape_root) else {
+        return reject(
+            state,
+            id,
+            "account has no registered multisig escape policy",
+        );
     };
-    let fee = ctx.min_fee;
+    let Some(validated) = MultisigEscapePolicy::decode(&policy.encode()) else {
+        return reject(state, id, "malformed multisig escape policy");
+    };
+    if validated.commitment() != stored_root {
+        return reject(state, id, "multisig escape policy commitment mismatch");
+    }
+    if !validated.verify_escape_shares(&id, escape_shares) {
+        return reject(state, id, "invalid multisig escape share signatures");
+    }
+
+    // Allocate monotonic per-member FORS use slots (`1..=MAX_MULTISIG_FORS_ESCAPE_USES = 4`)
+    // and derive collision-free `fors_escape_rotation_nullifier` (`A3-HIGH-09`).
+    let mut fors_nullifiers: Vec<Hash32> = Vec::new();
+    for share in escape_shares {
+        let Some(&kind) = validated.escape_keys.get(usize::from(share.index())) else {
+            return reject(state, id, "escape share index out of policy bounds");
+        };
+        if kind.fors_suite().is_some() {
+            let root = kind.root();
+            let mut allocated = None;
+            for slot in 0..MAX_MULTISIG_FORS_ESCAPE_USES {
+                let slot_nf = multisig_fors_use_nullifier(&root, slot);
+                if !state.spent_nullifiers.contains(&slot_nf) {
+                    allocated = Some((slot, slot_nf));
+                    break;
+                }
+            }
+            let Some((slot, slot_nf)) = allocated else {
+                return reject(
+                    state,
+                    id,
+                    "multisig FORS escape signature budget exhausted (use_count > 4)",
+                );
+            };
+            let use_count = slot + 1;
+            let rot_nf = fors_escape_rotation_nullifier(&root, &id, u32::from(use_count));
+            if state.spent_nullifiers.contains(&rot_nf) {
+                return reject(state, id, "FORS escape rotation nullifier already spent");
+            }
+            fors_nullifiers.push(slot_nf);
+            fors_nullifiers.push(rot_nf);
+        }
+    }
+
+    let record = KeyRecord {
+        generation: expected_gen,
+        active_pubkey: *new_pubkey,
+        escape_root: Some(stored_root),
+        escape_signed_only: current_key_record.is_some_and(|r| r.escape_signed_only),
+    };
+    // `RA3-MED-02`: Charge weight-scaled fee covering up to 16 large `SLH-DSA-256s` escape shares
+    // + policy + replacement PoP (`ceil(encoded_len / 512).max(1) * ctx.min_fee`) instead of flat
+    // `ctx.min_fee`.
+    let shares_encoded_len: usize = escape_shares
+        .iter()
+        .map(|s| match s {
+            MultisigEscapeShare::Fors { escape_sig, .. } => {
+                1usize + 1 + 32 + 4 + escape_sig.to_bytes().len()
+            }
+            MultisigEscapeShare::SlhDsa { signature, .. } => {
+                1usize + 1 + 4 + signature.to_bytes().len()
+            }
+        })
+        .sum();
+    let encoded_len = 1usize
+        .saturating_add(32 + 33 + 33 + 4 + 8 + 4 + 4 + 4)
+        .saturating_add(validated.encode().len())
+        .saturating_add(shares_encoded_len)
+        .saturating_add(new_key_pop_sig.to_bytes().len());
+    let weight_units = (encoded_len.max(1) as u64).div_ceil(512).max(1);
+    let fee = Amount::from_bits(ctx.min_fee.bits().saturating_mul(u128::from(weight_units)));
     let new_bal = match debit_balance_checked(state, account, fee) {
         Ok(b) => b,
         Err(err) => return reject(state, id, err),
@@ -696,17 +1032,46 @@ mod crypto_03_tests {
         }
 
         let mut esc = escape_keypair(&s_alice);
-        let (_, pubkey, tx_id, sig) =
-            sign_escape_root_register(&chain, &s_alice, &esc.public_key(), ctx.min_fee, true);
-        let reg_alice = EscapeKeyRegistrationWire {
-            tx_id,
-            account: alice.address(),
-            pubkey,
+        // 08 HIGH-07: Front-running Bob without Alice's FORS secret is rejected BEFORE Alice
+        // even registers, and legacy raw-sig registration without PoP is rejected too!
+        let (_, b_pk_front, b_tx_front, b_sig_front) =
+            sign_escape_root_register(&chain, &s_bob, &esc.public_key(), ctx.min_fee, false);
+        let reg_bob_no_pop = EscapeKeyRegistrationWire {
+            tx_id: b_tx_front,
+            account: bob.address(),
+            pubkey: b_pk_front,
             escape_root: esc.public_key().root,
             fee: ctx.min_fee,
-            escape_signed_only: true,
-            sig,
+            escape_signed_only: false,
+            sig: b_sig_front.clone(),
         };
+        match register_escape_key(&chain, &reg_bob_no_pop, &state, &ctx, EpochId(10)) {
+            Outcome::Answer(NodeRpcResponse::ContractReceipt { accepted, .. }) => {
+                assert!(!accepted, "registration without FORS PoP must be rejected");
+            }
+            other => panic!("expected rejection without PoP, got {other:?}"),
+        }
+        // Bob attempting to forge a PoP with his own FORS key for Alice's root is also rejected!
+        let mut bob_esc = escape_keypair(&s_bob);
+        let forged_pop = bob_esc
+            .sign(escape_root_pop_digest(&chain, &bob.address(), &esc.public_key().root).as_bytes())
+            .unwrap()
+            .to_bytes();
+        let reg_bob_forged_pop = EscapeKeyRegistrationWire {
+            sig: encode_escape_reg_sig_with_pop(&b_sig_front, &forged_pop).unwrap(),
+            ..reg_bob_no_pop
+        };
+        match register_escape_key(&chain, &reg_bob_forged_pop, &state, &ctx, EpochId(10)) {
+            Outcome::Answer(NodeRpcResponse::ContractReceipt { accepted, .. }) => {
+                assert!(!accepted, "forged FORS PoP front-run must be rejected");
+            }
+            other => panic!("expected rejection on forged PoP, got {other:?}"),
+        }
+
+        // Alice registers with genuine FORS PoP -> succeeds!
+        let reg_alice =
+            sign_escape_root_register_with_pop(&chain, &s_alice, &mut esc, ctx.min_fee, true)
+                .expect("Alice PoP registration");
         let Outcome::Write(c_reg) =
             register_escape_key(&chain, &reg_alice, &state, &ctx, EpochId(10))
         else {
@@ -716,18 +1081,12 @@ mod crypto_03_tests {
             state.apply_in_memory(r, true);
         }
 
-        // Bob tries to register the exact same escape_root -> rejected!
-        let (_, b_pk, b_tx, b_sig) =
-            sign_escape_root_register(&chain, &s_bob, &esc.public_key(), ctx.min_fee, false);
-        let reg_bob_reuse = EscapeKeyRegistrationWire {
-            tx_id: b_tx,
-            account: bob.address(),
-            pubkey: b_pk,
-            escape_root: esc.public_key().root,
-            fee: ctx.min_fee,
-            escape_signed_only: false,
-            sig: b_sig,
-        };
+        // Even if Bob steals Alice's FORS key and produces a valid PoP for Bob's account,
+        // cross-account escape_root reuse against Alice's PoP-verified root is STILL rejected!
+        let mut stolen_esc = escape_keypair(&s_alice);
+        let reg_bob_reuse =
+            sign_escape_root_register_with_pop(&chain, &s_bob, &mut stolen_esc, ctx.min_fee, false)
+                .expect("Bob reuse wire");
         match register_escape_key(&chain, &reg_bob_reuse, &state, &ctx, EpochId(10)) {
             Outcome::Answer(NodeRpcResponse::ContractReceipt { accepted, .. }) => {
                 assert!(
@@ -738,23 +1097,27 @@ mod crypto_03_tests {
             other => panic!("expected rejection, got {other:?}"),
         }
 
-        // Alice rotates 8 times with her FORS escape key -> all 8 succeed; 9th is rejected!
+        // Alice's on-chain FORS escape budget allows 8 rotations; 9th is rejected on-chain!
+        let mut fresh_esc = escape_keypair(&s_alice);
         let mut cur_pk = alice.public_key();
         for g in 1..=9u32 {
             let next_seed = [g as u8 + 0x30; 32];
-            let cert_res = sign_key_rotation_with_escape(
+            if g == 9 {
+                fresh_esc = escape_keypair(&s_alice);
+            }
+            let cert = sign_key_rotation_with_escape(
                 &chain,
                 &alice.address(),
                 g,
                 &cur_pk,
-                &mut esc,
+                &mut fresh_esc,
                 &next_seed,
                 EpochId(10),
-            );
+            )
+            .unwrap();
+            let wire = KeyRotationWire::from_cert(&cert);
+            let out = rotate(&chain, &wire, &state, &ctx, EpochId(10));
             if g <= 8 {
-                let cert = cert_res.unwrap();
-                let wire = KeyRotationWire::from_cert(&cert);
-                let out = rotate(&chain, &wire, &state, &ctx, EpochId(10));
                 let Outcome::Write(ch) = out else {
                     panic!("FORS escape rotation #{g} must succeed");
                 };
@@ -762,9 +1125,7 @@ mod crypto_03_tests {
                     state.apply_in_memory(r, true);
                 }
                 cur_pk = account_keypair(&next_seed).public_key();
-            } else if let Ok(cert) = cert_res {
-                let wire = KeyRotationWire::from_cert(&cert);
-                let out = rotate(&chain, &wire, &state, &ctx, EpochId(10));
+            } else {
                 match out {
                     Outcome::Answer(NodeRpcResponse::ContractReceipt { accepted, .. }) => {
                         assert!(!accepted, "9th FORS escape signature must be rejected");
@@ -773,6 +1134,132 @@ mod crypto_03_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn high07_replace_escape_key_with_pop_blocks_front_running_and_verifies_v2_shake256() {
+        use xcr_contracts::key_rotation::{escape_keypair_shake256, sign_escape_root_replace};
+
+        let chain = NetworkProfile::LocalDevnet.chain_domain();
+        let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+        let rules = schedule.rules_at(EpochId(0));
+        let mut ctx = Ctx::new(rules, 1_900_000_000);
+        ctx.key_rotation = KeyRotationRules::DEPLOYMENT;
+
+        let s_alice = [0x71; 32];
+        let s_bob = [0x72; 32];
+        let alice = account_keypair(&s_alice);
+        let bob = account_keypair(&s_bob);
+        let mut state = LedgerState::new();
+        let bal = Amount::from_credits(50).unwrap();
+        for kp in [&alice, &bob] {
+            state.apply_in_memory(
+                WalRecord::UpsertAccount {
+                    address: kp.address(),
+                    public_key: kp.public_key(),
+                    state: AccountState::new(bal, bal),
+                },
+                true,
+            );
+        }
+
+        // Bob registers his own escape root first.
+        let mut bob_esc1 = escape_keypair(&s_bob);
+        let bob_reg =
+            sign_escape_root_register_with_pop(&chain, &s_bob, &mut bob_esc1, ctx.min_fee, false)
+                .unwrap();
+        let Outcome::Write(ch_bob) =
+            register_escape_key(&chain, &bob_reg, &state, &ctx, EpochId(5))
+        else {
+            panic!("Bob registration must succeed");
+        };
+        for r in ch_bob.records {
+            state.apply_in_memory(r, true);
+        }
+
+        // Bob attempts to front-run Alice's V2 SHAKE256 escape root via raw ReplaceEscapeKey
+        // without possessing Alice's FORS key: even if Bob burns a slot on his own key, Bob gets
+        // NO PoP marker, so Alice's PoP-verified registration MUST still succeed!
+        let mut alice_esc_v2 = escape_keypair_shake256(&s_alice);
+        let (b_acct, b_old_pk, target_root, r_tx, r_sig) =
+            sign_escape_root_replace(&chain, &s_bob, &alice_esc_v2.public_key(), ctx.min_fee, 0);
+        let bob_replace = EscapeKeyReplacementWire {
+            tx_id: r_tx,
+            account: b_acct,
+            old_escape_root: b_old_pk.root,
+            new_escape_root: target_root,
+            fee: ctx.min_fee,
+            escape_sig_slot: 0,
+            escape_sig: r_sig,
+        };
+        // Detaching bad PoP MUST fail `replace_escape_key_with_pop`:
+        assert!(matches!(
+            replace_escape_key_with_pop(&chain, &bob_replace, &[0u8; 64], &state, &ctx, EpochId(5)),
+            Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                accepted: false,
+                ..
+            })
+        ));
+        // Raw wire `replace_escape_key` without XCRPOP01 FORS PoP MUST be rejected fail-closed (`Audit 2A #7`)!
+        assert!(matches!(
+            replace_escape_key(&chain, &bob_replace, &state, &ctx, EpochId(5)),
+            Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                accepted: false,
+                ..
+            })
+        ));
+        // Legitimate Bob replacement with a genuine XCRPOP01 FORS PoP over Bob's own new V2 SHAKE256
+        // escape key SUCCEEDS and records the PoP nullifier!
+        let mut bob_esc_v2 = escape_keypair_shake256(&[0x73; 32]);
+        let (b2_acct, b2_old_pk, b2_new_root, b2_tx, b2_old_sig) =
+            sign_escape_root_replace(&chain, &s_bob, &bob_esc_v2.public_key(), ctx.min_fee, 0);
+        let b2_pop_digest = escape_root_pop_digest(&chain, &b2_acct, &b2_new_root);
+        let b2_pop_sig = bob_esc_v2
+            .sign(b2_pop_digest.as_bytes())
+            .expect("sign new escape PoP")
+            .to_versioned_bytes(xcr_crypto::ForsHashSuite::Shake256V2);
+        let bob_replace_pop = EscapeKeyReplacementWire {
+            tx_id: b2_tx,
+            account: b2_acct,
+            old_escape_root: b2_old_pk.root,
+            new_escape_root: b2_new_root,
+            fee: ctx.min_fee,
+            escape_sig_slot: 0,
+            escape_sig: encode_escape_reg_sig_with_pop(&b2_old_sig, &b2_pop_sig).unwrap(),
+        };
+        let Outcome::Write(ch_rep) =
+            replace_escape_key(&chain, &bob_replace_pop, &state, &ctx, EpochId(5))
+        else {
+            panic!("XCRPOP01-wrapped replace_escape_key with valid PoP must succeed");
+        };
+        for r in ch_rep.records {
+            state.apply_in_memory(r, true);
+        }
+        assert_eq!(
+            state.key_records[&bob.address()].escape_root,
+            Some(b2_new_root)
+        );
+        assert!(state.spent_nullifiers.contains(&b2_pop_digest));
+        let alice_reg_v2 = sign_escape_root_register_with_pop(
+            &chain,
+            &s_alice,
+            &mut alice_esc_v2,
+            ctx.min_fee,
+            false,
+        )
+        .expect("V2 SHAKE256 PoP registration");
+        let Outcome::Write(ch_alice) =
+            register_escape_key(&chain, &alice_reg_v2, &state, &ctx, EpochId(5))
+        else {
+            panic!("Alice V2 SHAKE256 PoP registration must not be blocked by Bob front-run");
+        };
+        for r in ch_alice.records {
+            state.apply_in_memory(r, true);
+        }
+        assert_eq!(
+            state.key_records[&alice.address()].escape_root,
+            Some(alice_esc_v2.public_key().root)
+        );
     }
 
     #[test]
@@ -869,5 +1356,280 @@ mod crypto_03_tests {
         }
         assert_eq!(state.key_records[&addr].active_pubkey, pk_slh);
         assert_eq!(state.key_records[&addr].generation, 2);
+    }
+
+    #[test]
+    fn ra3_med02_blocks_cross_domain_fors_reuse_and_charges_weight_scaled_multisig_escape_fee() {
+        use xcr_contracts::key_rotation::{EscapeKeyKind, escape_keypair_shake256};
+        use xcr_crypto::{Keypair, MultisigPolicy, SignatureScheme};
+
+        let chain = NetworkProfile::LocalDevnet.chain_domain();
+        let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+        let rules = schedule.rules_at(EpochId(0));
+        let mut ctx = Ctx::new(rules, 1_900_000_000);
+        ctx.key_rotation = KeyRotationRules {
+            enabled: true,
+            max_future_epochs: 4,
+            max_age_epochs: 100,
+            escape_signed_only: false,
+        };
+        let epoch = EpochId(10);
+
+        let s_alice = [0x81; 32];
+        let alice = account_keypair(&s_alice);
+        let mut m0 = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x82; 32]);
+        let mut m1 = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x83; 32]);
+        let msig_policy = MultisigPolicy::new(2, vec![m0.public_key(), m1.public_key()]).unwrap();
+        let msig_pk = msig_policy.account_public_key();
+        let msig_addr = msig_pk.to_address();
+
+        let mut state = LedgerState::new();
+        let bal = Amount::from_credits(100).unwrap();
+        state.apply_in_memory(
+            WalRecord::UpsertAccount {
+                address: alice.address(),
+                public_key: alice.public_key(),
+                state: AccountState::new(bal, bal),
+            },
+            true,
+        );
+        state.apply_in_memory(
+            WalRecord::UpsertAccount {
+                address: msig_addr,
+                public_key: msig_pk,
+                state: AccountState::new(bal, bal),
+            },
+            true,
+        );
+
+        // Direction 1: Register FORS root `R_a` on single-sig Alice -> attempting to reuse `R_a`
+        // inside a multisig escape policy MUST BE REJECTED!
+        let mut fors_a = escape_keypair(&[0x84; 32]);
+        let wire_alice =
+            sign_escape_root_register_with_pop(&chain, &s_alice, &mut fors_a, ctx.min_fee, false)
+                .unwrap();
+        let Outcome::Write(ch_a) = register_escape_key(&chain, &wire_alice, &state, &ctx, epoch)
+        else {
+            panic!("single-sig escape registration must succeed");
+        };
+        for r in ch_a.records {
+            state.apply_in_memory(r, true);
+        }
+
+        let reuse_policy =
+            MultisigEscapePolicy::single_fors(msig_addr, fors_a.public_key().root, false).unwrap();
+        let reuse_dig = escape_root_register_digest_for(
+            &chain,
+            &msig_addr,
+            &msig_pk,
+            &reuse_policy.commitment(),
+            ctx.min_fee,
+            false,
+        );
+        let sh0 = msig_policy
+            .sign_share(&mut m0, reuse_dig.as_bytes())
+            .unwrap();
+        let sh1 = msig_policy
+            .sign_share(&mut m1, reuse_dig.as_bytes())
+            .unwrap();
+        let reuse_sig = msig_policy
+            .combine(&[sh0, sh1], reuse_dig.as_bytes())
+            .unwrap()
+            .to_bytes();
+        assert!(
+            matches!(
+                register_multisig_escape_policy(
+                    &chain,
+                    &msig_addr,
+                    &msig_pk,
+                    &reuse_policy,
+                    ctx.min_fee,
+                    &reuse_sig,
+                    &state,
+                    &ctx,
+                    epoch,
+                ),
+                Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                    accepted: false,
+                    ref message,
+                    ..
+                }) if message.contains("FORS escape member root")
+            ),
+            "reusing single-sig FORS root inside multisig escape policy must be rejected"
+        );
+
+        // Direction 2: Register fresh FORS root `R_b` + SLH-DSA-256s in multisig policy ->
+        // attempting to reuse `R_b` on another single-sig account MUST BE REJECTED!
+        let mut fors_b = escape_keypair_shake256(&[0x85; 32]);
+        let mut slh_b = Keypair::from_seed(SignatureScheme::SlhDsa256s, [0x86; 32]);
+        let msig_esc = MultisigEscapePolicy::new(
+            msig_addr,
+            2,
+            vec![
+                EscapeKeyKind::ForsShake256Root(fors_b.public_key().root),
+                EscapeKeyKind::SlhDsa256sKey(slh_b.public_key().merkle_root),
+            ],
+            false,
+        )
+        .unwrap();
+        let reg_dig_b = escape_root_register_digest_for(
+            &chain,
+            &msig_addr,
+            &msig_pk,
+            &msig_esc.commitment(),
+            ctx.min_fee,
+            false,
+        );
+        let sh0b = msig_policy
+            .sign_share(&mut m0, reg_dig_b.as_bytes())
+            .unwrap();
+        let sh1b = msig_policy
+            .sign_share(&mut m1, reg_dig_b.as_bytes())
+            .unwrap();
+        let reg_sig_b = msig_policy
+            .combine(&[sh0b, sh1b], reg_dig_b.as_bytes())
+            .unwrap()
+            .to_bytes();
+        let Outcome::Write(ch_msig) = register_multisig_escape_policy(
+            &chain,
+            &msig_addr,
+            &msig_pk,
+            &msig_esc,
+            ctx.min_fee,
+            &reg_sig_b,
+            &state,
+            &ctx,
+            epoch,
+        ) else {
+            panic!("multisig escape policy registration must succeed");
+        };
+        for r in ch_msig.records {
+            state.apply_in_memory(r, true);
+        }
+
+        let s_bob = [0x87; 32];
+        let bob = account_keypair(&s_bob);
+        state.apply_in_memory(
+            WalRecord::UpsertAccount {
+                address: bob.address(),
+                public_key: bob.public_key(),
+                state: AccountState::new(bal, bal),
+            },
+            true,
+        );
+        let mut fors_b_copy = escape_keypair_shake256(&[0x85; 32]);
+        let wire_bob = sign_escape_root_register_with_pop(
+            &chain,
+            &s_bob,
+            &mut fors_b_copy,
+            ctx.min_fee,
+            false,
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                register_escape_key(&chain, &wire_bob, &state, &ctx, epoch),
+                Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                    accepted: false,
+                    ..
+                })
+            ),
+            "reusing multisig FORS root on a single-sig account must be rejected"
+        );
+
+        // Weight-scaled fee check on `rotate_multisig_with_escape`:
+        // Rotate with FORS + SLH-DSA-256s shares -> fee MUST strictly exceed flat `ctx.min_fee`!
+        let mut target = Keypair::from_seed(SignatureScheme::SlhDsa256s, [0x88; 32]);
+        let rot_dig = KeyRotationCert::signing_digest(
+            &chain,
+            &msig_addr,
+            1,
+            &msig_pk,
+            &target.public_key(),
+            epoch,
+        );
+        let pop = target.sign(rot_dig.as_bytes());
+        let fors_idx = msig_esc
+            .escape_keys
+            .iter()
+            .position(|k| k.fors_suite().is_some())
+            .unwrap() as u8;
+        let slh_idx = msig_esc
+            .escape_keys
+            .iter()
+            .position(|k| k.fors_suite().is_none())
+            .unwrap() as u8;
+        let mut shares = vec![
+            MultisigEscapeShare::Fors {
+                index: fors_idx,
+                escape_pubkey: fors_b.public_key(),
+                escape_sig: fors_b.sign(rot_dig.as_bytes()).unwrap(),
+            },
+            MultisigEscapeShare::SlhDsa {
+                index: slh_idx,
+                signature: slh_b.sign(rot_dig.as_bytes()),
+            },
+        ];
+        shares.sort_by_key(MultisigEscapeShare::index);
+
+        // If account only holds flat `ctx.min_fee`, rotation MUST be rejected for insufficient balance!
+        let mut low_bal_state = state.clone();
+        low_bal_state
+            .accounts
+            .get_mut(&msig_addr)
+            .unwrap()
+            .state
+            .balance = ctx.min_fee;
+        assert!(matches!(
+            rotate_multisig_with_escape(
+                &chain,
+                &msig_addr,
+                &msig_pk,
+                &target.public_key(),
+                1,
+                epoch,
+                &msig_esc,
+                &shares,
+                &pop,
+                &low_bal_state,
+                &ctx,
+                epoch,
+            ),
+            Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                accepted: false,
+                ..
+            })
+        ));
+
+        let bal_before = state.accounts[&msig_addr].state.balance;
+        let Outcome::Write(rot_ch) = rotate_multisig_with_escape(
+            &chain,
+            &msig_addr,
+            &msig_pk,
+            &target.public_key(),
+            1,
+            epoch,
+            &msig_esc,
+            &shares,
+            &pop,
+            &state,
+            &ctx,
+            epoch,
+        ) else {
+            panic!("funded multisig escape rotation must succeed");
+        };
+        let charged_fee = rot_ch.fees[0].total;
+        assert!(
+            charged_fee > ctx.min_fee,
+            "SLH-DSA-256s multisig escape rotation must charge weight-scaled fee > flat ctx.min_fee (charged={charged_fee:?}, min={:?})",
+            ctx.min_fee
+        );
+        for r in rot_ch.records {
+            state.apply_in_memory(r, true);
+        }
+        assert_eq!(
+            state.accounts[&msig_addr].state.balance,
+            bal_before.checked_sub(charged_fee).unwrap()
+        );
     }
 }

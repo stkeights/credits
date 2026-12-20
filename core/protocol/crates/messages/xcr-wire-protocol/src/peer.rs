@@ -37,6 +37,7 @@
 use alloc::vec::Vec;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
+use xcr_codec::wire::WireError;
 use xcr_primitives::{Address, Hash32};
 
 /// Current [`PeerDescriptor`] protocol version (`2`).
@@ -87,6 +88,39 @@ impl PeerDescriptor {
         2 + 32 + 32 + 32 + sock_len + 8 + 8 + 4 + self.signature.len()
     }
 
+    /// Fallible wire encoder returning [`WireError`] when `self.signature` exceeds
+    /// [`MAX_PEER_DESCRIPTOR_SIG_BYTES`] or `protocol_version != PEER_DESCRIPTOR_VERSION_V2`.
+    /// Leaves `out` unchanged on error.
+    pub fn try_encode_into(&self, out: &mut Vec<u8>) -> Result<(), WireError> {
+        if self.protocol_version != PEER_DESCRIPTOR_VERSION_V2 {
+            return Err(WireError::InvalidDiscriminant(
+                (self.protocol_version & 0xff) as u8,
+            ));
+        }
+        let max = MAX_PEER_DESCRIPTOR_SIG_BYTES.min(u32::MAX as usize);
+        if self.signature.len() > max {
+            return Err(WireError::LengthOverflow {
+                len: self.signature.len(),
+                max,
+            });
+        }
+        let sig_len =
+            u32::try_from(self.signature.len()).map_err(|_| WireError::LengthOverflow {
+                len: self.signature.len(),
+                max: u32::MAX as usize,
+            })?;
+        out.extend_from_slice(&self.protocol_version.to_le_bytes());
+        out.extend_from_slice(self.address.as_bytes());
+        out.extend_from_slice(&self.static_x25519);
+        out.extend_from_slice(self.static_pq_commit.as_bytes());
+        encode_socket_addr(&self.socket_addr, out);
+        out.extend_from_slice(&self.capabilities.to_le_bytes());
+        out.extend_from_slice(&self.timestamp_unix.to_le_bytes());
+        out.extend_from_slice(&sig_len.to_le_bytes());
+        out.extend_from_slice(&self.signature);
+        Ok(())
+    }
+
     pub fn encode_into(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.protocol_version.to_le_bytes());
         out.extend_from_slice(self.address.as_bytes());
@@ -95,10 +129,9 @@ impl PeerDescriptor {
         encode_socket_addr(&self.socket_addr, out);
         out.extend_from_slice(&self.capabilities.to_le_bytes());
         out.extend_from_slice(&self.timestamp_unix.to_le_bytes());
-        let sig_len = u32::try_from(self.signature.len())
-            .expect("PeerDescriptor signature length exceeds u32::MAX");
-        out.extend_from_slice(&sig_len.to_le_bytes());
-        out.extend_from_slice(&self.signature);
+        let len = self.signature.len().min(u32::MAX as usize);
+        out.extend_from_slice(&(len as u32).to_le_bytes());
+        out.extend_from_slice(&self.signature[..len]);
     }
 
     pub fn decode_from(bytes: &[u8], pos: &mut usize) -> Option<Self> {

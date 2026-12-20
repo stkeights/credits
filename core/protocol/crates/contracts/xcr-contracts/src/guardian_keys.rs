@@ -51,7 +51,7 @@
 //! verifier needs: [`GuardianRecord::key_in_force`].
 
 use alloc::vec::Vec;
-use xcr_crypto::{PublicKey, Signature, SignatureScheme, chain_domain_hash};
+use xcr_crypto::{Keypair, PublicKey, Signature, SignatureScheme, chain_domain_hash};
 use xcr_primitives::{Address, ChainDomain, Hash32};
 
 /// How long a replacement guardian key waits before it takes over: 7 days (matching `vault.rs`).
@@ -280,8 +280,39 @@ pub fn sign_guardian_registration(
     }
 }
 
-/// Checks a registration's signature: it must come from the account's own hybrid key. A
-/// guardian (WOTS+) key, a Schnorr-only key or a multisig policy can never register one.
+/// Signs a registration of `new_root` with an explicit active stateless post-quantum account
+/// keypair (`HybridSchnorr25519MlDsa65`, `HybridMlDsa87`, `SlhDsa`, or `SlhDsa256s`), supporting
+/// accounts that have rotated away from their initial genesis key (`08 HIGH-05`).
+pub fn sign_guardian_registration_with_keypair(
+    chain: &ChainDomain,
+    owner: Address,
+    owner_kp: &mut Keypair,
+    generation: u32,
+    new_root: Hash32,
+    active_from_unix: u64,
+) -> Result<SignedGuardianRegistration, &'static str> {
+    let owner_pubkey = owner_kp.public_key();
+    if !owner_pubkey.scheme.is_quantum_safe_account()
+        || owner_pubkey.scheme == SignatureScheme::HybridMultisig
+    {
+        return Err("guardian registration requires a single-signer post-quantum account key");
+    }
+    let tx_id = guardian_register_digest(chain, &owner, generation, &new_root, active_from_unix);
+    let sig = crate::keys::sign_self_contained(owner_kp, tx_id.as_bytes());
+    Ok(SignedGuardianRegistration {
+        tx_id,
+        owner,
+        owner_pubkey,
+        generation,
+        new_root,
+        active_from_unix,
+        sig,
+    })
+}
+
+/// Checks a registration's signature: it must come from the account's own single-signer
+/// post-quantum key (`HybridSchnorr25519MlDsa65`, `HybridMlDsa87`, `SlhDsa`, or `SlhDsa256s`).
+/// A guardian (WOTS+) key, a Schnorr-only key or a multisig policy can never register one.
 ///
 /// Stateless: valid if the account has not rotated its key (`docs/KEY_ROTATION_PLAN.md` §4,
 /// problem 1). A node checks through the ledger with the `_in` form.
@@ -309,8 +340,8 @@ pub fn verify_guardian_registration_sig_in(
     sig: &[u8],
 ) -> bool {
     owner_pubkey.scheme.is_quantum_safe_account()
-        && crate::key_rotation::may_act(keys, owner, owner_pubkey)
-        && Signature::from_bytes(sig).is_some_and(|s| owner_pubkey.verify(tx_id.as_bytes(), &s))
+        && owner_pubkey.scheme != SignatureScheme::HybridMultisig
+        && crate::key_rotation::verify_agile_account_sig_in(keys, owner, owner_pubkey, tx_id, sig)
 }
 
 /// Checks a guardian authorization against the network's record at `now_unix`: it must verify
@@ -344,4 +375,99 @@ pub fn verify_guardian_authorization(
         merkle_root: root,
     }
     .verify(message, sig)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::key_rotation::KeyRecord;
+
+    #[test]
+    fn rotated_post_lattice_accounts_register_and_verify_guardians_without_lockout() {
+        let genesis_kp = crate::keys::account_keypair(&[0x31; 32]);
+        let owner = genesis_kp.address();
+        let new_root = Hash32::from_bytes([0xaa; 32]);
+        let now = 1_800_000_000;
+
+        // Every stateless post-lattice / Category-5 account scheme works after key rotation.
+        for (scheme, seed) in [
+            (SignatureScheme::HybridMlDsa87, [0x42; 32]),
+            (SignatureScheme::SlhDsa, [0x43; 32]),
+            (SignatureScheme::SlhDsa256s, [0x44; 32]),
+        ] {
+            let mut rotated_kp = Keypair::from_seed(scheme, seed);
+            let rec = KeyRecord {
+                generation: 1,
+                active_pubkey: rotated_kp.public_key(),
+                escape_root: None,
+                escape_signed_only: false,
+            };
+            let reg = sign_guardian_registration_with_keypair(
+                &crate::TEST_CHAIN,
+                owner,
+                &mut rotated_kp,
+                1,
+                new_root,
+                now,
+            )
+            .expect("post-quantum rotated account signs guardian registration");
+            assert!(verify_guardian_registration_sig_in(
+                &(owner, Some(rec)),
+                &reg.owner,
+                &reg.owner_pubkey,
+                &reg.tx_id,
+                &reg.sig,
+            ));
+            // Old genesis key is refused once rotated.
+            let old_reg =
+                sign_guardian_registration(&crate::TEST_CHAIN, &[0x31; 32], 1, new_root, now);
+            assert!(!verify_guardian_registration_sig_in(
+                &(owner, Some(rec)),
+                &old_reg.owner,
+                &old_reg.owner_pubkey,
+                &old_reg.tx_id,
+                &old_reg.sig,
+            ));
+        }
+
+        // Classical Schnorr and WOTS+ guardian keys are refused.
+        let mut classical = crate::keys::legacy_account_keypair(&[0x51; 32]);
+        assert!(
+            sign_guardian_registration_with_keypair(
+                &crate::TEST_CHAIN,
+                classical.address(),
+                &mut classical,
+                1,
+                new_root,
+                now,
+            )
+            .is_err()
+        );
+        let classical_tx =
+            guardian_register_digest(&crate::TEST_CHAIN, &classical.address(), 1, &new_root, now);
+        let classical_sig =
+            crate::keys::sign_self_contained(&mut classical, classical_tx.as_bytes());
+        assert!(!verify_guardian_registration_sig(
+            &classical.address(),
+            &classical.public_key(),
+            &classical_tx,
+            &classical_sig,
+        ));
+
+        // Multisig policy is refused from registering a guardian.
+        let m1 = crate::keys::account_keypair(&[0x61; 32]);
+        let m2 = crate::keys::account_keypair(&[0x62; 32]);
+        let policy =
+            xcr_crypto::MultisigPolicy::new(2, alloc::vec![m1.public_key(), m2.public_key()])
+                .unwrap();
+        let msig_pk = policy.account_public_key();
+        let msig_addr = msig_pk.to_address();
+        let msig_tx = guardian_register_digest(&crate::TEST_CHAIN, &msig_addr, 1, &new_root, now);
+        assert!(!verify_guardian_registration_sig(
+            &msig_addr,
+            &msig_pk,
+            &msig_tx,
+            &[],
+        ));
+    }
 }

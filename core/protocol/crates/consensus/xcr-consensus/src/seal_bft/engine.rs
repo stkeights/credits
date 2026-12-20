@@ -114,6 +114,15 @@ pub struct SealEngine {
     pub(super) signed: BTreeMap<(u32, SealVoteKind), Option<Hash32>>,
     pub(super) signed_metadata:
         BTreeMap<(u32, SealVoteKind), (Option<u64>, Option<StateCommitment>)>,
+    /// Proposals this validator has already signed in this epoch (`round -> (valid_round, seal_id)`)
+    /// so a crash before prevoting never causes proposal equivocation (`HIGH-01`).
+    pub(super) proposed: BTreeMap<u32, (Option<u32>, Hash32)>,
+    /// Compact verified polka cache (`round -> {seal_id}`) retained across round advances in this
+    /// epoch so `valid_round < round - 2` proposals never livelock (`C-03`).
+    pub(super) verified_polkas: BTreeMap<u32, BTreeSet<Hash32>>,
+    /// Compact verified [`PolkaCertificate`]s retained for re-gossiping and direct `valid_round`
+    /// justification across round gaps (`C-03`).
+    pub(super) polka_certs: BTreeMap<(u32, Hash32), PolkaCertificate>,
     pub(super) pending_reported_unix: Option<u64>,
     pub(super) pending_wide_state_commitment: Option<StateCommitment>,
     pub(super) require_clock_samples: bool,
@@ -179,6 +188,9 @@ impl SealEngine {
             future_rounds: BTreeMap::new(),
             signed: BTreeMap::new(),
             signed_metadata: BTreeMap::new(),
+            proposed: BTreeMap::new(),
+            verified_polkas: BTreeMap::new(),
+            polka_certs: BTreeMap::new(),
             pending_reported_unix: None,
             pending_wide_state_commitment: None,
             require_clock_samples: false,
@@ -244,7 +256,7 @@ impl SealEngine {
     }
 
     /// Configures whether `Precommit` votes and certificates require signed validator clock
-    /// samples (`ProtocolRules::median_seal_clock`, `CLAIM-SAFE-10b`). Defaults to `false`.
+    /// samples (`ProtocolRules::median_seal_clock`). Defaults to `false`.
     #[inline]
     pub const fn with_clock_policy(mut self, require_clock_samples: bool) -> Self {
         self.require_clock_samples = require_clock_samples;
@@ -252,7 +264,7 @@ impl SealEngine {
     }
 
     /// Configures the required state-commitment width on `Precommit` votes and certificates
-    /// (`ProtocolRules::state_commitment_width`, `CLAIM-SAFE-14`). Defaults to `Bits256`.
+    /// (`ProtocolRules::state_commitment_width`). Defaults to `Bits256`.
     #[inline]
     pub const fn with_commitment_width(mut self, width: DigestWidth) -> Self {
         self.commitment_width = width;
@@ -338,7 +350,40 @@ impl SealEngine {
         true
     }
 
-    /// What must be on disk before a vote from this engine is gossiped.
+    /// Returns the persisted `(valid_round, seal_id)` this validator already proposed for `round`,
+    /// if any (`HIGH-01`).
+    pub fn signed_proposal(&self, round: u32) -> Option<(Option<u32>, Hash32)> {
+        self.proposed.get(&round).copied()
+    }
+
+    /// Atomically records this validator's signed proposal `(valid_round, seal_id)` for `round`
+    /// BEFORE gossiping it (`HIGH-01`). Returns `false` if a conflicting proposal was already
+    /// recorded for `round`.
+    pub fn record_own_proposal(
+        &mut self,
+        round: u32,
+        valid_round: Option<u32>,
+        seal_id: Hash32,
+    ) -> bool {
+        if let Some(&existing) = self.proposed.get(&round)
+            && existing != (valid_round, seal_id)
+        {
+            return false;
+        }
+        self.proposed.insert(round, (valid_round, seal_id));
+        true
+    }
+
+    /// Returns a compact verified [`PolkaCertificate`] proving `seal_id` gathered a `>= 2f + 1`
+    /// prevote quorum in `round`, if this engine holds one (`C-03`).
+    pub fn polka_certificate(&self, round: u32, seal_id: &Hash32) -> Option<PolkaCertificate> {
+        if let Some(cert) = self.polka_certs.get(&(round, *seal_id)) {
+            return Some(cert.clone());
+        }
+        self.build_polka_certificate(round, *seal_id)
+    }
+
+    /// What must be on disk before a proposal or vote from this engine is gossiped (`HIGH-01`).
     pub fn safety_state(&self) -> SealSafetyState {
         SealSafetyState {
             epoch: self.committee.epoch,
@@ -346,6 +391,7 @@ impl SealEngine {
             valid: self.valid,
             signed: self.signed.clone(),
             signed_metadata: self.signed_metadata.clone(),
+            proposed: self.proposed.clone(),
         }
     }
 
@@ -383,28 +429,60 @@ impl SealEngine {
             (self.round, SealVoteKind::Prevote),
             (self.round, SealVoteKind::Precommit),
         ];
-        if let Some((valid_round, _)) = self.valid
-            && valid_round != self.round
+        let mut push_prevote_round = |r: u32| {
+            let key = (r, SealVoteKind::Prevote);
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        };
+        if let Some((valid_round, _)) = self.valid {
+            push_prevote_round(valid_round);
+        }
+        if let Some((locked_round, _)) = self.locked {
+            push_prevote_round(locked_round);
+        }
+        if let Some(ref p) = proposal
+            && let Some(vr) = p.valid_round
         {
-            keys.push((valid_round, SealVoteKind::Prevote));
+            push_prevote_round(vr);
         }
         let mut votes = Vec::new();
         for (round, kind) in keys {
-            let Some(set) = self.votes.get(&(round, kind)) else {
-                continue;
-            };
-            for (validator, stored) in &set.votes {
-                votes.push(SealVote {
-                    epoch: self.committee.epoch,
-                    round,
-                    kind,
-                    seal_id: stored.seal_id,
-                    state_root: stored.state_root,
-                    validator: *validator,
-                    signature: stored.signature.clone(),
-                    reported_unix: stored.reported_unix,
-                    wide_state_commitment: stored.wide_state_commitment,
-                });
+            if let Some(set) = self.votes.get(&(round, kind)) {
+                for (validator, stored) in &set.votes {
+                    votes.push(SealVote {
+                        epoch: self.committee.epoch,
+                        round,
+                        kind,
+                        seal_id: stored.seal_id,
+                        state_root: stored.state_root,
+                        validator: *validator,
+                        signature: stored.signature.clone(),
+                        reported_unix: stored.reported_unix,
+                        wide_state_commitment: stored.wide_state_commitment,
+                    });
+                }
+            } else if kind == SealVoteKind::Prevote {
+                // Re-emit prevotes from retained compact PolkaCertificates even after older raw
+                // vote sets were pruned, so lagging peers always receive `valid_round` polkas (`C-03`).
+                for ((cert_round, _), cert) in &self.polka_certs {
+                    if *cert_round != round {
+                        continue;
+                    }
+                    for pv in &cert.prevotes {
+                        votes.push(SealVote {
+                            epoch: cert.epoch,
+                            round: cert.round,
+                            kind: SealVoteKind::Prevote,
+                            seal_id: Some(cert.seal_id),
+                            state_root: pv.state_root,
+                            validator: pv.validator,
+                            signature: pv.signature.clone(),
+                            reported_unix: pv.reported_unix,
+                            wide_state_commitment: pv.wide_state_commitment,
+                        });
+                    }
+                }
             }
         }
         (proposal, votes)
@@ -436,9 +514,12 @@ impl SealEngine {
         self.started = true;
         self.locked = state.locked;
         self.valid = state.valid.or(state.locked);
-        let round = state.signed.keys().map(|(r, _)| *r).max().unwrap_or(0);
-        // H-3: Retain only the latest signed round (`<= 2` entries) and keep `self.round`
-        // monotonic so `signed.len()` stays bounded across restarts.
+        let signed_max = state.signed.keys().map(|(r, _)| *r).max().unwrap_or(0);
+        let proposed_max = state.proposed.keys().copied().max().unwrap_or(0);
+        let round = signed_max.max(proposed_max);
+        // H-3 & HIGH-01: Retain only the latest signed/proposed round (`<= 2` vote entries, `<= 1`
+        // proposal entry) and keep `self.round` monotonic so a restarted proposer/validator never
+        // equivocates across restarts.
         self.signed = state
             .signed
             .iter()
@@ -450,6 +531,12 @@ impl SealEngine {
             .iter()
             .filter(|&(&k, _)| self.signed.contains_key(&k))
             .map(|(&k, &v)| (k, v))
+            .collect();
+        self.proposed = state
+            .proposed
+            .iter()
+            .filter(|&(&r, _)| r >= round)
+            .map(|(&r, &v)| (r, v))
             .collect();
         let mut actions = Vec::new();
         self.round = self.round.max(round);
@@ -479,10 +566,16 @@ impl SealEngine {
         match self.step {
             SealStep::Propose => {
                 if self.proposer(round) == self.me.expect("validator") {
+                    let (valid_round, seal_id) =
+                        if let Some(&(prev_vr, prev_id)) = self.proposed.get(&round) {
+                            (prev_vr, Some(prev_id))
+                        } else {
+                            (self.valid.map(|(r, _)| r), self.valid.map(|(_, id)| id))
+                        };
                     actions.push(SealAction::Propose {
                         round,
-                        valid_round: self.valid.map(|(r, _)| r),
-                        seal_id: self.valid.map(|(_, id)| id),
+                        valid_round,
+                        seal_id,
                     });
                 }
                 self.schedule(round, SealStep::Propose, &mut actions);
@@ -531,9 +624,45 @@ impl SealEngine {
         if !proposal.verify_signature(&self.chain, &self.committee) {
             return actions;
         }
+        if self.me == Some(proposal.proposer) {
+            self.proposed
+                .entry(proposal.round)
+                .or_insert((proposal.valid_round, proposal.seal_id));
+        }
         self.proposals
             .insert(proposal.round, ProposalEntry { proposal, valid });
         self.evaluate(&mut actions);
+        actions
+    }
+
+    /// Accepts a verified [`PolkaCertificate`] justifying a prior round's prevote quorum even when
+    /// `certificate.round < self.round - 2` (`C-03`), allowing unlocked or older-locked validators
+    /// to unlock and prevote a re-proposed seal without epoch livelock.
+    pub fn on_polka_certificate(&mut self, certificate: PolkaCertificate) -> Vec<SealAction> {
+        let mut actions = Vec::new();
+        if self.decided.is_some() || !certificate.verify(&self.chain, &self.committee) {
+            return actions;
+        }
+        let round = certificate.round;
+        let seal_id = certificate.seal_id;
+        self.record_verified_polka(round, seal_id, Some(certificate));
+        self.evaluate(&mut actions);
+        actions
+    }
+
+    /// Handles a proposal together with an optional [`PolkaCertificate`] justifying
+    /// `proposal.valid_round` (`C-03`).
+    pub fn on_proposal_with_polka(
+        &mut self,
+        proposal: SealProposal,
+        valid: bool,
+        polka: Option<PolkaCertificate>,
+    ) -> Vec<SealAction> {
+        let mut actions = Vec::new();
+        if let Some(cert) = polka {
+            actions.extend(self.on_polka_certificate(cert));
+        }
+        actions.extend(self.on_proposal(proposal, valid));
         actions
     }
 
@@ -543,7 +672,7 @@ impl SealEngine {
         let mut actions = Vec::new();
         if self.decided.is_some()
             || vote.epoch != self.committee.epoch
-            || self.is_pruned_past_round(vote.round)
+            || self.is_pruned_past_round_for(vote.round, vote.kind)
         {
             return actions;
         }
@@ -612,6 +741,14 @@ impl SealEngine {
             },
             weight,
         );
+        if vote.kind == SealVoteKind::Prevote
+            && let Some(sid) = vote.seal_id
+        {
+            let threshold = u128::from(self.committee.quorum_threshold());
+            if self.weight_for(vote.round, SealVoteKind::Prevote, &Some(sid)) >= threshold {
+                self.record_verified_polka(vote.round, sid, None);
+            }
+        }
         self.evaluate(&mut actions);
         actions
     }

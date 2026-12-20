@@ -64,6 +64,8 @@
 //! The macro expands, in the calling module, to:
 //! - `size_hint(&T) -> usize`, the exact encoded length for table messages;
 //! - `encode_into(&T, &mut Vec<u8>)`;
+//! - `try_encode_into(&T, &mut Vec<u8>) -> Result<(), WireError>`, non-panicking with rollback;
+//! - `try_encode(&T) -> Result<Vec<u8>, WireError>`, non-panicking convenience encoder;
 //! - `decode(&[u8]) -> Option<T>`, which must consume the input exactly;
 //! - `decode_from(&[u8], &mut usize) -> Option<T>`, which reads one message and moves on;
 //! - `TAGS`, each table message's tag and name;
@@ -75,13 +77,25 @@ macro_rules! wire_table {
         $ty:ident, delegates($enc:ident, $dec:ident, $hint:ident);
         $($rest:tt)*
     ) => {
-        $crate::wire_table!(@collect $ty ($enc $dec $hint ()) [] [] $($rest)*);
+        $crate::wire_table!(@collect $ty ($enc $dec $hint () ()) [] [] $($rest)*);
     };
     (
         $ty:ident, delegates($enc:ident, $dec:ident, $hint:ident, $dec_from:ident);
         $($rest:tt)*
     ) => {
-        $crate::wire_table!(@collect $ty ($enc $dec $hint ($dec_from)) [] [] $($rest)*);
+        $crate::wire_table!(@collect $ty ($enc $dec $hint ($dec_from) ()) [] [] $($rest)*);
+    };
+    (
+        $ty:ident, delegates($enc:ident, $dec:ident, $hint:ident, try_encode: $try_enc:ident);
+        $($rest:tt)*
+    ) => {
+        $crate::wire_table!(@collect $ty ($enc $dec $hint () ($try_enc)) [] [] $($rest)*);
+    };
+    (
+        $ty:ident, delegates($enc:ident, $dec:ident, $hint:ident, $dec_from:ident, try_encode: $try_enc:ident);
+        $($rest:tt)*
+    ) => {
+        $crate::wire_table!(@collect $ty ($enc $dec $hint ($dec_from) ($try_enc)) [] [] $($rest)*);
     };
 
     // tag => Variant { field: codec, ... },
@@ -111,18 +125,63 @@ macro_rules! wire_table {
     ) => {
         $crate::wire_table!(@collect $ty $d [$($n)* [$tag $v () (true)]] [$($c)*] $($rest)*);
     };
+    // tags => [Variant, ...] via module { decode_from: decode_from_fn, try_encode: try_enc_fn },
+    (@collect $ty:ident $d:tt [$($n:tt)*] [$($c:tt)*]
+        $tags:pat => [$($v:ident),+ $(,)?] via $path:path { decode_from: $dec_from:ident, try_encode: $try_enc:ident $(,)? }, $($rest:tt)*
+    ) => {
+        $crate::wire_table!(@collect $ty $d [$($n)*] [$($c)* [($tags) ($path) (cursor $dec_from) (try $try_enc) $($v)+]] $($rest)*);
+    };
+    // tags => [Variant, ...] via module { try_encode: try_enc_fn },
+    (@collect $ty:ident $d:tt [$($n:tt)*] [$($c:tt)*]
+        $tags:pat => [$($v:ident),+ $(,)?] via $path:path { try_encode: $try_enc:ident $(,)? }, $($rest:tt)*
+    ) => {
+        $crate::wire_table!(@collect $ty $d [$($n)*] [$($c)* [($tags) ($path) (default) (try $try_enc) $($v)+]] $($rest)*);
+    };
     // tags => [Variant, ...] via module { decode_from: decode_from_fn },
     (@collect $ty:ident $d:tt [$($n:tt)*] [$($c:tt)*]
-        $tags:pat => [$($v:ident),+ $(,)?] via $path:path { decode_from: $dec_from:ident }, $($rest:tt)*
+        $tags:pat => [$($v:ident),+ $(,)?] via $path:path { decode_from: $dec_from:ident $(,)? }, $($rest:tt)*
     ) => {
-        $crate::wire_table!(@collect $ty $d [$($n)*] [$($c)* [($tags) ($path) (cursor $dec_from) $($v)+]] $($rest)*);
+        $crate::wire_table!(@collect $ty $d [$($n)*] [$($c)* [($tags) ($path) (cursor $dec_from) (default) $($v)+]] $($rest)*);
     };
     // tags => [Variant, ...] via module,
     (@collect $ty:ident $d:tt [$($n:tt)*] [$($c:tt)*]
         $tags:pat => [$($v:ident),+ $(,)?] via $path:path, $($rest:tt)*
     ) => {
-        $crate::wire_table!(@collect $ty $d [$($n)*] [$($c)* [($tags) ($path) (default) $($v)+]] $($rest)*);
+        $crate::wire_table!(@collect $ty $d [$($n)*] [$($c)* [($tags) ($path) (default) (default) $($v)+]] $($rest)*);
     };
+
+    (@try_encode_delegate
+        $cpath:path, (try $try_enc:ident), ($enc:ident $default_try_enc:tt),
+        $message:ident, $out:ident
+    ) => {{
+        use $cpath as delegate;
+        let start = $out.len();
+        if let Err(err) = delegate::$try_enc($message, $out) {
+            $out.truncate(start);
+            return Err(err);
+        }
+        Ok(())
+    }};
+    (@try_encode_delegate
+        $cpath:path, (default), ($enc:ident ($try_enc:ident)),
+        $message:ident, $out:ident
+    ) => {{
+        use $cpath as delegate;
+        let start = $out.len();
+        if let Err(err) = delegate::$try_enc($message, $out) {
+            $out.truncate(start);
+            return Err(err);
+        }
+        Ok(())
+    }};
+    (@try_encode_delegate
+        $cpath:path, (default), ($enc:ident ()),
+        $message:ident, $out:ident
+    ) => {{
+        use $cpath as delegate;
+        delegate::$enc($message, $out);
+        Ok(())
+    }};
 
     (@decode_from_delegate
         $cpath:path, (cursor $dec_from:ident), ($dec:ident $default_dec_from:tt),
@@ -170,11 +229,12 @@ macro_rules! wire_table {
         delegate::$dec($tag, $bytes)
     }};
 
-    (@collect $ty:ident ($enc:ident $dec:ident $hint:ident $default_dec_from:tt)
+    (@collect $ty:ident ($enc:ident $dec:ident $hint:ident $default_dec_from:tt $default_try_enc:tt)
         [$([$tag:literal $v:ident ($($shape:tt)?) ($rule:expr) $(($f:ident $codec:expr))*])*]
-        [$([($ctags:pat) ($cpath:path) $mode:tt $($cv:ident)+])*]
+        [$([($ctags:pat) ($cpath:path) $mode:tt $enc_mode:tt $($cv:ident)+])*]
     ) => {
         /// Encoded length. Exact for table messages; hand-written modules give their own.
+        #[allow(dead_code)]
         pub(crate) fn size_hint(message: &$ty) -> usize {
             match message {
                 $($ty::$v $($shape)? => 1 $(+ $crate::wire::Codec::len(&$codec, $f))*,)*
@@ -185,6 +245,7 @@ macro_rules! wire_table {
             }
         }
 
+        #[allow(dead_code)]
         pub(crate) fn encode_into(message: &$ty, out: &mut Vec<u8>) {
             out.reserve(size_hint(message));
             match message {
@@ -197,6 +258,43 @@ macro_rules! wire_table {
                     delegate::$enc(message, out)
                 })*
             }
+        }
+
+        /// Fallible, non-panicking version of [`encode_into`] that rolls back `out` on error.
+        #[allow(dead_code, unused_variables)]
+        pub(crate) fn try_encode_into(
+            message: &$ty,
+            out: &mut Vec<u8>,
+        ) -> Result<(), $crate::wire::WireError> {
+            let start = out.len();
+            match message {
+                $($ty::$v $($shape)? => {
+                    out.push($tag);
+                    $(if let Err(err) = $crate::wire::Codec::try_put(&$codec, $f, out) {
+                        out.truncate(start);
+                        return Err(err);
+                    })*
+                    Ok(())
+                })*
+                $($($ty::$cv { .. })|+ => {
+                    let res = $crate::wire_table!(
+                        @try_encode_delegate $cpath, $enc_mode, ($enc $default_try_enc),
+                        message, out
+                    );
+                    if res.is_err() {
+                        out.truncate(start);
+                    }
+                    res
+                })*
+            }
+        }
+
+        /// Fallible, non-panicking convenience encoder returning a newly allocated wire buffer.
+        #[allow(dead_code)]
+        pub(crate) fn try_encode(message: &$ty) -> Result<Vec<u8>, $crate::wire::WireError> {
+            let mut out = Vec::new();
+            try_encode_into(message, &mut out)?;
+            Ok(out)
         }
 
         /// Reads one message starting at `pos` and moves `pos` past it.

@@ -306,10 +306,8 @@ fn a_legacy_policy_request_clears_or_sets_and_its_shares_are_checked() {
     for request in accepted {
         assert_eq!(NodeRpcRequest::decode(&sent(&request)), Some(request));
     }
-    let refused = [
-        // Neither clears nor sets; does both.
-        set_policy(false, None),
-        set_policy(true, Some(vec![allocation(10_000, 0)])),
+    // Wire-bounds violations are refused cleanly by fallible `try_encode()` without panicking.
+    let encode_refused = [
         // No recipients; too many.
         set_policy(false, Some(Vec::new())),
         set_policy(
@@ -319,19 +317,65 @@ fn a_legacy_policy_request_clears_or_sets_and_its_shares_are_checked() {
         // A share outside 1..=10,000 basis points.
         set_policy(false, Some(vec![allocation(0, 0)])),
         set_policy(false, Some(vec![allocation(10_001, 0)])),
+        // A ciphertext that is neither absent nor whole.
+        set_policy(false, Some(vec![allocation(10_000, kem - 1)])),
+        set_policy(false, Some(vec![allocation(10_000, kem + 1)])),
+    ];
+    for request in encode_refused {
+        assert!(request.try_encode().is_err(), "{request:?}");
+    }
+
+    // Semantic violations & mutated wire bytes are refused on decode.
+    let decode_refused = [
+        // Neither clears nor sets; does both.
+        set_policy(false, None),
+        set_policy(true, Some(vec![allocation(10_000, 0)])),
         // Shares not summing to 10,000.
         set_policy(false, Some(vec![allocation(9_999, 0)])),
         set_policy(
             false,
             Some(vec![allocation(5_000, 0), allocation(4_999, 0)]),
         ),
-        // A ciphertext that is neither absent nor whole.
-        set_policy(false, Some(vec![allocation(10_000, kem - 1)])),
-        set_policy(false, Some(vec![allocation(10_000, kem + 1)])),
     ];
-    for request in refused {
+    for request in decode_refused {
         assert_eq!(NodeRpcRequest::decode(&sent(&request)), None, "{request:?}");
     }
+
+    // Mutated raw bytes for out-of-range share_bps (0 and 10,001), empty recipient list, and
+    // truncated KEM ciphertext are also rejected by the decoder.
+    let valid_wire = sent(&set_policy(false, Some(vec![allocation(10_000, 0)])));
+    // Offset to allocations count in SetPolicy:
+    // tag(1) + tx_id(32) + owner(32) + pubkey(33) + clear(1) + opt_policy(1)
+    // + version(1) + owner(32) + inactivity(8) + grace(8) + deeds_idx(1) + pool_commit(32) = 182
+    let alloc_count_off = 1 + 32 + 32 + 33 + 1 + 1 + 1 + 32 + 8 + 8 + 1 + 32;
+    assert_eq!(valid_wire[alloc_count_off], 1);
+    let mut zero_allocs = valid_wire.clone();
+    zero_allocs[alloc_count_off] = 0;
+    assert_eq!(NodeRpcRequest::decode(&zero_allocs), None);
+    let share_bps_off = alloc_count_off + 1 + 32;
+    assert_eq!(
+        u16::from_le_bytes([valid_wire[share_bps_off], valid_wire[share_bps_off + 1]]),
+        10_000
+    );
+    for bad_bps in [0u16, 10_001] {
+        let mut mutated = valid_wire.clone();
+        mutated[share_bps_off..share_bps_off + 2].copy_from_slice(&bad_bps.to_le_bytes());
+        assert_eq!(NodeRpcRequest::decode(&mutated), None);
+    }
+    let valid_kem_wire = sent(&set_policy(false, Some(vec![allocation(10_000, kem)])));
+    let kem_len_off = share_bps_off + 2 + 1 + 32 + 1;
+    assert_eq!(
+        u32::from_le_bytes(
+            valid_kem_wire[kem_len_off..kem_len_off + 4]
+                .try_into()
+                .unwrap()
+        ) as usize,
+        kem
+    );
+    let mut bad_kem = valid_kem_wire.clone();
+    bad_kem[kem_len_off..kem_len_off + 4].copy_from_slice(&((kem - 1) as u32).to_le_bytes());
+    bad_kem.remove(kem_len_off + 4);
+    assert_eq!(NodeRpcRequest::decode(&bad_kem), None);
 }
 
 #[test]

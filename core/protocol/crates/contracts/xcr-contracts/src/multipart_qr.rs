@@ -82,6 +82,19 @@ pub const SMS_PART_CHARS: usize = 130;
 /// Most parts one code may be split into.
 pub const MAX_PARTS: usize = 250;
 
+/// Maximum byte length of a single part's payload text (exceeds QR v40 binary capacity of
+/// 2,953 bytes while preventing unbounded per-part allocation DoS, `08 MED-12`).
+pub const MAX_QR_PART_BYTES: usize = 4_096;
+
+/// Maximum total reassembled payload size in bytes across all parts in a [`PartCollector`]
+/// (`512 KiB`, accommodating base64url-encoded agile multisig replies while eliminating OOM DoS,
+/// `08 MED-12`).
+pub const MAX_QR_TOTAL_BYTES: usize = 512 * 1024;
+
+/// Maximum total input byte length of one serialized `xcrpart1_<id>_<i>_<n>_<text>` frame
+/// (prefix + 8 hex id + indices + separators + [`MAX_QR_PART_BYTES`]).
+const MAX_SERIALIZED_PART_BYTES: usize = PART_PREFIX.len() + 32 + MAX_QR_PART_BYTES;
+
 /// Eight hex characters naming a long code, so parts of two codes never mix.
 pub fn code_id(text: &str) -> String {
     let h = domain_hash(TEXT_PARTS_DOMAIN, &[text.as_bytes()]);
@@ -90,13 +103,17 @@ pub fn code_id(text: &str) -> String {
 
 /// Splits `text` into numbered parts of at most `part_chars` characters of code each. A code
 /// that already fits comes back unchanged, as the only part. `None` if it would take more than
-/// [`MAX_PARTS`] parts, `part_chars` is zero, or `text` is not ASCII.
+/// [`MAX_PARTS`] parts, `part_chars` is zero or exceeds [`MAX_QR_PART_BYTES`] when splitting,
+/// `text` exceeds [`MAX_QR_TOTAL_BYTES`], or `text` is not ASCII.
 pub fn split_into_parts(text: &str, part_chars: usize) -> Option<Vec<String>> {
-    if part_chars == 0 || !text.is_ascii() {
+    if part_chars == 0 || !text.is_ascii() || text.len() > MAX_QR_TOTAL_BYTES {
         return None;
     }
     if text.len() <= part_chars {
         return Some(vec![text.to_owned()]);
+    }
+    if part_chars > MAX_QR_PART_BYTES {
+        return None;
     }
     let n = text.len().div_ceil(part_chars);
     if n > MAX_PARTS {
@@ -126,9 +143,14 @@ pub struct Part {
     pub text: String,
 }
 
-/// Reads one `xcrpart1_` part. `None` for anything else.
+/// Reads one `xcrpart1_` part, enforcing [`MAX_PARTS`], [`MAX_QR_PART_BYTES`], and ASCII payload
+/// before allocating (`08 MED-12`). `None` for anything else.
 pub fn parse_part(s: &str) -> Option<Part> {
-    let rest = s.trim().strip_prefix(PART_PREFIX)?;
+    let trimmed = s.trim();
+    if trimmed.len() > MAX_SERIALIZED_PART_BYTES {
+        return None;
+    }
+    let rest = trimmed.strip_prefix(PART_PREFIX)?;
     let mut it = rest.splitn(4, '_');
     let id = it.next()?;
     let index: usize = it.next()?.parse().ok()?;
@@ -140,6 +162,8 @@ pub fn parse_part(s: &str) -> Option<Part> {
         || index > count
         || count > MAX_PARTS
         || text.is_empty()
+        || text.len() > MAX_QR_PART_BYTES
+        || !text.is_ascii()
     {
         return None;
     }
@@ -163,11 +187,13 @@ pub enum PartProgress {
 }
 
 /// Collects the parts of one long code, in any order and with repeats (a camera sees each part
-/// many times). Starts over when a part of a different code arrives.
+/// many times). Starts over when a part of a different code arrives. Strictly bounds buffered
+/// memory to [`MAX_QR_TOTAL_BYTES`] (`08 MED-12`).
 #[derive(Clone, Debug, Default)]
 pub struct PartCollector {
     id: String,
     parts: Vec<Option<String>>,
+    total_bytes: usize,
 }
 
 impl PartCollector {
@@ -183,20 +209,33 @@ impl PartCollector {
         )
     }
 
+    /// Total payload bytes currently buffered in this collector (`<= MAX_QR_TOTAL_BYTES`).
+    #[inline]
+    pub const fn buffered_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
     pub fn reset(&mut self) {
         self.id.clear();
         self.parts.clear();
+        self.total_bytes = 0;
     }
 
     /// Adds one scanned or pasted piece of text. Text that holds several parts (a gateway's text
-    /// message batch, or parts pasted together) is read part by part.
+    /// message batch, or parts pasted together) is read part by part. Refuses unbounded payloads
+    /// exceeding [`MAX_QR_TOTAL_BYTES`] without allocating.
     pub fn add(&mut self, scanned: &str) -> PartProgress {
-        let pieces: Vec<&str> = scanned.split_whitespace().collect();
+        let trimmed = scanned.trim();
+        let pieces: Vec<&str> = trimmed.split_whitespace().collect();
         if pieces.is_empty() || !pieces.iter().all(|p| p.starts_with(PART_PREFIX)) {
-            return PartProgress::Whole(scanned.trim().to_owned());
+            if trimmed.len() > MAX_QR_TOTAL_BYTES {
+                let (have, count) = self.progress();
+                return PartProgress::Partial { have, count };
+            }
+            return PartProgress::Whole(trimmed.to_owned());
         }
         let mut last = PartProgress::Partial { have: 0, count: 0 };
-        for piece in pieces {
+        for piece in pieces.into_iter().take(MAX_PARTS) {
             last = self.add_one(piece);
             if matches!(last, PartProgress::Complete(_)) {
                 return last;
@@ -210,16 +249,40 @@ impl PartCollector {
             let (have, count) = self.progress();
             return PartProgress::Partial { have, count };
         };
-        if part.id != self.id || part.count != self.parts.len() {
+        let is_new_code = part.id != self.id || part.count != self.parts.len();
+        let old_slot_len = if is_new_code {
+            0
+        } else {
+            self.parts[part.index - 1].as_ref().map_or(0, String::len)
+        };
+        let base_total = if is_new_code { 0 } else { self.total_bytes };
+        let Some(new_total) = base_total
+            .checked_sub(old_slot_len)
+            .and_then(|b| b.checked_add(part.text.len()))
+        else {
+            let (have, count) = self.progress();
+            return PartProgress::Partial { have, count };
+        };
+        if new_total > MAX_QR_TOTAL_BYTES {
+            // Do not allow cumulative parts to exceed `MAX_QR_TOTAL_BYTES` (`08 MED-12`).
+            let (have, count) = self.progress();
+            return PartProgress::Partial { have, count };
+        }
+        if is_new_code {
             self.id = part.id.clone();
             self.parts = vec![None; part.count];
+            self.total_bytes = 0;
         }
         self.parts[part.index - 1] = Some(part.text);
+        self.total_bytes = new_total;
         let (have, count) = self.progress();
         if have < count {
             return PartProgress::Partial { have, count };
         }
-        let joined: String = self.parts.iter().flatten().map(String::as_str).collect();
+        let mut joined = String::with_capacity(self.total_bytes);
+        for chunk in self.parts.iter().flatten() {
+            joined.push_str(chunk);
+        }
         if code_id(&joined) != self.id {
             // A damaged or foreign part: start again rather than return the wrong code.
             self.reset();
@@ -293,5 +356,38 @@ mod tests {
         assert!(split_into_parts("abc", 0).is_none());
         assert!(split_into_parts("héllo", 2).is_none());
         assert!(split_into_parts(&"A".repeat(MAX_PARTS + 1), 1).is_none());
+    }
+
+    #[test]
+    fn oversized_part_and_total_reassembly_caps_prevent_oom_dos() {
+        // 08 MED-12 regression: single part exceeding MAX_QR_PART_BYTES is refused.
+        let huge_part = format!(
+            "xcrpart1_aabbccdd_1_2_{}",
+            "A".repeat(MAX_QR_PART_BYTES + 1)
+        );
+        assert!(parse_part(&huge_part).is_none());
+        let max_part = format!("xcrpart1_aabbccdd_1_2_{}", "A".repeat(MAX_QR_PART_BYTES));
+        assert!(parse_part(&max_part).is_some());
+
+        // Cumulative parts exceeding MAX_QR_TOTAL_BYTES (512 KiB) are capped and never exceed budget.
+        let mut c = PartCollector::new();
+        let max_chunks = MAX_QR_TOTAL_BYTES / MAX_QR_PART_BYTES; // 128
+        let chunk = "A".repeat(MAX_QR_PART_BYTES);
+        for i in 1..=(max_chunks + 5) {
+            let part = format!("xcrpart1_deadbeef_{i}_{}_{chunk}", max_chunks + 5);
+            let _ = c.add(&part);
+            assert!(c.buffered_bytes() <= MAX_QR_TOTAL_BYTES);
+        }
+        assert_eq!(c.buffered_bytes(), MAX_QR_TOTAL_BYTES);
+        assert_eq!(c.progress().0, max_chunks);
+
+        // Oversized non-part whole payload is refused without allocating `Whole`.
+        let mut c2 = PartCollector::new();
+        let giant_whole = "X".repeat(MAX_QR_TOTAL_BYTES + 1);
+        assert_eq!(
+            c2.add(&giant_whole),
+            PartProgress::Partial { have: 0, count: 0 }
+        );
+        assert!(split_into_parts(&giant_whole, QR_PART_CHARS).is_none());
     }
 }

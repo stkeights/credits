@@ -65,16 +65,17 @@
 //! an exclusion nullifier per input and the STARK proofs. It learns no Merkle path, leaf, leaf
 //! position, note commitment, value or owner.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use core::fmt;
 
 use xcr_crypto::domain_hash;
-use xcr_primitives::ChainDomain;
+use xcr_primitives::{ChainDomain, Hash32};
 
 use crate::association_set_air::{
     CleanOriginProof, CleanOriginStatement, CleanOriginWitness, clean_leaf_in_era,
-    prove_clean_origin, verify_clean_origin,
+    prove_clean_origin, prove_clean_origin_pq128, try_clean_leaf_in_era, verify_clean_origin,
+    verify_clean_origin_pq128,
 };
 use crate::pool::{
     CLEAN_SET_DEPTH, MAX_NOTE_ERA, NoteTree, digest_bytes, digest_from_bytes, nullifier_in_era,
@@ -83,15 +84,15 @@ use crate::pool_air::SpendInput;
 use crate::pool_tx::PoolTx;
 use xcr_stark::proof::MAX_PROOF_BYTES;
 use xcr_stark::rpo::Digest;
-use xcr_stark::{StarkError, VerifyError};
+use xcr_stark::{PROOF_SUITE_GOLDILOCKS_SHA3_384_V1, StarkError, VerifyError};
 
 /// Wire tag and version of an encoded [`PoolInnocence`].
 const MAGIC: [u8; 4] = *b"XPI2";
 /// A pool transaction spends at most two notes.
 pub const MAX_POI_INPUTS: usize = 2;
-/// Largest encoded [`PoolInnocence`].
+/// Largest encoded [`PoolInnocence`] (accommodating both suite `0x01` and suite `0x02` headers).
 pub const MAX_POI_BYTES: usize =
-    MAGIC.len() + 1 + MAX_POI_INPUTS * (CleanOriginStatement::WIRE_BYTES + 4 + 1 + MAX_PROOF_BYTES);
+    MAGIC.len() + 1 + MAX_POI_INPUTS * (CleanOriginStatement::WIRE_BYTES + 4 + 2 + MAX_PROOF_BYTES);
 
 /// Maximum encoded byte length accepted by [`CleanSet::from_bytes`] (`16 MiB`) to prevent
 /// unbounded OOM allocation DoS on untrusted snapshots.
@@ -106,10 +107,20 @@ pub struct CleanSet {
     tree: NoteTree,
     leaves: BTreeMap<[u8; 32], u64>,
     roots: Vec<Digest>,
+    /// Exact leaf count at which each published root in `roots` was snapshot, enabling full
+    /// cryptographic verification of every historical root in [`CleanSet::from_bytes`].
+    root_leaf_counts: Vec<u64>,
+    /// Pool spend nullifiers already carried forward into this set, blocking double-carry
+    /// equivocation across distinct transactions.
+    carried_nullifiers: BTreeSet<[u8; 32]>,
+    /// Settled transaction ids already carried forward into this set (making exact re-delivery
+    /// of the same settled transaction idempotent).
+    carried_tx_ids: BTreeSet<Hash32>,
 }
 
-/// Wire tag and version of an encoded [`CleanSet`] (checked 64-bit little-endian counts).
-const CLEAN_SET_MAGIC: [u8; 4] = *b"XCS2";
+/// Wire tag and version of an encoded [`CleanSet`] (verifying every historical root prefix and
+/// persisting carried-forward nullifier/tx-id anti-replay sets).
+const CLEAN_SET_MAGIC: [u8; 4] = *b"XCS3";
 
 impl Default for CleanSet {
     fn default() -> Self {
@@ -124,6 +135,9 @@ impl CleanSet {
             tree: NoteTree::with_depth(CLEAN_SET_DEPTH),
             leaves: BTreeMap::new(),
             roots: Vec::new(),
+            root_leaf_counts: Vec::new(),
+            carried_nullifiers: BTreeSet::new(),
+            carried_tx_ids: BTreeSet::new(),
         }
     }
 
@@ -141,8 +155,16 @@ impl CleanSet {
         self.add_notes_in_era(0, notes)
     }
 
-    /// [`CleanSet::add_notes`] for notes at `(cm, index)` in note-tree era `era`.
-    pub fn add_notes_in_era(&mut self, era: u32, notes: &[(Digest, u32)]) -> usize {
+    /// Checked [`CleanSet::add_notes`] for notes at `(cm, index)` in note-tree era `era`,
+    /// rejecting `era > MAX_NOTE_ERA` so out-of-range eras cannot alias earlier eras mod `P`.
+    pub fn try_add_notes_in_era(
+        &mut self,
+        era: u32,
+        notes: &[(Digest, u32)],
+    ) -> Result<usize, CarryError> {
+        if era > MAX_NOTE_ERA {
+            return Err(CarryError::PositionOutOfRange);
+        }
         let mut added = 0;
         for (cm, position) in notes {
             let leaf = clean_leaf_in_era(cm, era, *position);
@@ -156,8 +178,17 @@ impl CleanSet {
         }
         if added > 0 {
             self.roots.push(self.tree.root());
+            self.root_leaf_counts
+                .push(u64::try_from(self.tree.len()).expect("clean set leaf count fits in u64"));
         }
-        added
+        Ok(added)
+    }
+
+    /// [`CleanSet::add_notes`] for notes at `(cm, index)` in note-tree era `era`.
+    /// Returns `0` without mutating the set if `era > MAX_NOTE_ERA`; use
+    /// [`CleanSet::try_add_notes_in_era`] to distinguish out-of-range eras explicitly.
+    pub fn add_notes_in_era(&mut self, era: u32, notes: &[(Digest, u32)]) -> usize {
+        self.try_add_notes_in_era(era, notes).unwrap_or(0)
     }
 
     /// Adds notes specified by their full 64-bit [`crate::pool::global_position`]
@@ -179,7 +210,9 @@ impl CleanSet {
     fn add_notes_resolved(&mut self, notes: &[(u32, Digest, u32)]) -> usize {
         let mut added = 0;
         for &(era, cm, index) in notes {
-            let leaf = clean_leaf_in_era(&cm, era, index);
+            let Some(leaf) = try_clean_leaf_in_era(&cm, era, index) else {
+                continue;
+            };
             if let alloc::collections::btree_map::Entry::Vacant(e) =
                 self.leaves.entry(digest_bytes(&leaf))
             {
@@ -190,6 +223,8 @@ impl CleanSet {
         }
         if added > 0 {
             self.roots.push(self.tree.root());
+            self.root_leaf_counts
+                .push(u64::try_from(self.tree.len()).expect("clean set leaf count fits in u64"));
         }
         added
     }
@@ -219,8 +254,10 @@ impl CleanSet {
 
     /// Whether the pool note `cm` at `index` of note-tree era `era` is clean.
     pub fn contains_in_era(&self, cm: &Digest, era: u32, index: u32) -> bool {
-        self.leaves
-            .contains_key(&digest_bytes(&clean_leaf_in_era(cm, era, index)))
+        let Some(leaf) = try_clean_leaf_in_era(cm, era, index) else {
+            return false;
+        };
+        self.leaves.contains_key(&digest_bytes(&leaf))
     }
 
     /// Where the pool note `cm` at `position` (in era 0) sits in the set, if it is clean.
@@ -230,22 +267,25 @@ impl CleanSet {
 
     /// Where the pool note `cm` at `index` of note-tree era `era` sits in the set, if clean.
     pub fn leaf_in_era(&self, cm: &Digest, era: u32, index: u32) -> Option<CleanLeaf> {
-        let at = *self
-            .leaves
-            .get(&digest_bytes(&clean_leaf_in_era(cm, era, index)))?;
+        let leaf = try_clean_leaf_in_era(cm, era, index)?;
+        let at = *self.leaves.get(&digest_bytes(&leaf))?;
         Some(CleanLeaf {
             position: at,
             siblings: self.tree.path(at)?,
         })
     }
 
-    /// Wire form: tag (`XCS2`), checked `u64` root count, the published roots, checked `u64`
-    /// leaf count, then the leaves (32 bytes each).
+    /// Wire form (`XCS3`): tag, `u64` root count, `(prefix_leaf_count: u64 LE, root: 32 B)` for
+    /// every published root, `u64` leaf count, leaves (`32 B` each), `u64` carried-nullifier
+    /// count, sorted canonical carried nullifiers (`32 B` each), `u64` carried-tx-id count,
+    /// sorted carried tx ids (`32 B` each).
     pub fn to_bytes(&self) -> Vec<u8> {
+        debug_assert_eq!(self.roots.len(), self.root_leaf_counts.len());
         let mut out = CLEAN_SET_MAGIC.to_vec();
         let n_roots = u64::try_from(self.roots.len()).expect("clean set root count fits in u64");
         out.extend_from_slice(&n_roots.to_le_bytes());
-        for r in &self.roots {
+        for (&count, r) in self.root_leaf_counts.iter().zip(&self.roots) {
+            out.extend_from_slice(&count.to_le_bytes());
             out.extend_from_slice(&digest_bytes(r));
         }
         let n_leaves = u64::try_from(self.tree.len()).expect("clean set leaf count fits in u64");
@@ -255,74 +295,187 @@ impl CleanSet {
                 out.extend_from_slice(&digest_bytes(&leaf));
             }
         }
+        let n_nfs = u64::try_from(self.carried_nullifiers.len())
+            .expect("carried nullifier count fits in u64");
+        out.extend_from_slice(&n_nfs.to_le_bytes());
+        for nf in &self.carried_nullifiers {
+            out.extend_from_slice(nf);
+        }
+        let n_txs =
+            u64::try_from(self.carried_tx_ids.len()).expect("carried tx id count fits in u64");
+        out.extend_from_slice(&n_txs.to_le_bytes());
+        for tx_id in &self.carried_tx_ids {
+            out.extend_from_slice(&tx_id.0);
+        }
         out
     }
 
-    /// Parses [`CleanSet::to_bytes`]. Refused if larger than [`MAX_CLEAN_SET_BYTES`] or unless
-    /// the last published root is the root of the leaves.
+    /// Parses [`CleanSet::to_bytes`]. Refused if larger than [`MAX_CLEAN_SET_BYTES`], if any
+    /// leaf is duplicated, if anti-replay sets are non-canonical, or if **any** historical
+    /// published root (`roots[0..n_roots]`) fails to match the Merkle root of the corresponding
+    /// leaf prefix.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         if bytes.len() > MAX_CLEAN_SET_BYTES {
             return None;
         }
-        let rest = bytes.strip_prefix(&CLEAN_SET_MAGIC)?;
-        let digests = |b: &[u8], n: usize| -> Option<Vec<Digest>> {
-            let (chunks, tail) = b.get(..n.checked_mul(32)?)?.as_chunks::<32>();
-            debug_assert!(tail.is_empty());
-            chunks.iter().map(|c| digest_from_bytes(c)).collect()
-        };
-        let n_roots = usize::try_from(u64::from_le_bytes(rest.get(..8)?.try_into().ok()?)).ok()?;
-        let roots_end = n_roots.checked_mul(32)?.checked_add(8)?;
-        let roots = digests(rest.get(8..roots_end)?, n_roots)?;
-        let rest = rest.get(roots_end..)?;
-        let n_leaves = usize::try_from(u64::from_le_bytes(rest.get(..8)?.try_into().ok()?)).ok()?;
-        let expected_len = n_leaves.checked_mul(32)?.checked_add(8)?;
-        if rest.len() != expected_len {
+        let mut rest = bytes.strip_prefix(&CLEAN_SET_MAGIC)?;
+        fn take<'a>(buf: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+            if buf.len() < n {
+                return None;
+            }
+            let (head, tail) = buf.split_at(n);
+            *buf = tail;
+            Some(head)
+        }
+        fn take_u64(buf: &mut &[u8]) -> Option<u64> {
+            Some(u64::from_le_bytes(take(buf, 8)?.try_into().ok()?))
+        }
+
+        let n_roots = usize::try_from(take_u64(&mut rest)?).ok()?;
+        let roots_bytes = take(&mut rest, n_roots.checked_mul(40)?)?;
+        let mut roots = Vec::with_capacity(n_roots);
+        let mut root_leaf_counts = Vec::with_capacity(n_roots);
+        let mut prev_count = 0u64;
+        for chunk in roots_bytes.as_chunks::<40>().0 {
+            let count = u64::from_le_bytes(chunk[..8].try_into().ok()?);
+            if count <= prev_count {
+                return None;
+            }
+            prev_count = count;
+            let root = digest_from_bytes(&chunk[8..40])?;
+            root_leaf_counts.push(count);
+            roots.push(root);
+        }
+
+        let n_leaves = usize::try_from(take_u64(&mut rest)?).ok()?;
+        let n_leaves_u64 = u64::try_from(n_leaves).ok()?;
+        if (n_leaves > 0) == roots.is_empty() {
             return None;
         }
+        if let Some(&last_count) = root_leaf_counts.last()
+            && last_count != n_leaves_u64
+        {
+            return None;
+        }
+        let leaves_bytes = take(&mut rest, n_leaves.checked_mul(32)?)?;
         let mut tree = NoteTree::with_depth(CLEAN_SET_DEPTH);
         let mut leaves = BTreeMap::new();
-        for leaf in digests(&rest[8..], n_leaves)? {
+        let mut next_root_idx = 0usize;
+        for (idx, chunk) in leaves_bytes.as_chunks::<32>().0.iter().enumerate() {
+            let leaf = digest_from_bytes(chunk)?;
             let pos = tree.append(leaf).ok()?;
             if leaves.insert(digest_bytes(&leaf), pos).is_some() {
                 return None;
             }
+            let count = (idx as u64) + 1;
+            if next_root_idx < n_roots && root_leaf_counts[next_root_idx] == count {
+                if tree.root() != roots[next_root_idx] {
+                    return None;
+                }
+                next_root_idx += 1;
+            }
         }
-        if roots.last().copied().unwrap_or(tree.root()) != tree.root()
-            || (n_leaves > 0) == roots.is_empty()
-        {
+        if next_root_idx != n_roots || roots.last().copied().unwrap_or(tree.root()) != tree.root() {
+            return None;
+        }
+
+        let n_nfs = usize::try_from(take_u64(&mut rest)?).ok()?;
+        let nfs_bytes = take(&mut rest, n_nfs.checked_mul(32)?)?;
+        let mut carried_nullifiers = BTreeSet::new();
+        let mut prev_nf: Option<[u8; 32]> = None;
+        for chunk in nfs_bytes.as_chunks::<32>().0 {
+            let _ = digest_from_bytes(chunk)?;
+            let nf = *chunk;
+            if let Some(prev) = prev_nf
+                && nf <= prev
+            {
+                return None;
+            }
+            prev_nf = Some(nf);
+            carried_nullifiers.insert(nf);
+        }
+
+        let n_txs = usize::try_from(take_u64(&mut rest)?).ok()?;
+        let txs_bytes = take(&mut rest, n_txs.checked_mul(32)?)?;
+        let mut carried_tx_ids = BTreeSet::new();
+        let mut prev_tx: Option<Hash32> = None;
+        for chunk in txs_bytes.as_chunks::<32>().0 {
+            let tx_id = Hash32(*chunk);
+            if tx_id == Hash32::ZERO {
+                return None;
+            }
+            if let Some(prev) = prev_tx
+                && tx_id <= prev
+            {
+                return None;
+            }
+            prev_tx = Some(tx_id);
+            carried_tx_ids.insert(tx_id);
+        }
+
+        if !rest.is_empty() {
             return None;
         }
         Some(Self {
             tree,
             leaves,
             roots,
+            root_leaf_counts,
+            carried_nullifiers,
+            carried_tx_ids,
         })
     }
 
-    /// **Carry-forward** (`docs/ZK_COMPLIANCE.md` §4 item 6): adds the outputs of `tx` to the set
-    /// in the explicit `output_era` (matching [`CleanSet::carry_forward_in_era`]) so cross-era
-    /// spends never silently misattribute outputs to `tx.era`.
+    /// **Carry-forward** (`docs/ZK_COMPLIANCE.md` §4 item 6): adds the outputs of a **finalized
+    /// on-chain** `tx` to the set in the explicit `output_era` (matching
+    /// [`CleanSet::carry_forward_in_era`]).
+    ///
+    /// Callers MUST supply `expected_anchor` (a finalized historical note-tree root verified by
+    /// the node for `tx.era`) and `settled_tx_id` (the finalized transaction id observed in
+    /// settled chain state) so an attacker cannot launder tainted pool outputs using an off-chain,
+    /// never-settled `PoolTx` that mimics a dirty transaction's output commitment.
+    #[allow(clippy::too_many_arguments)]
     pub fn carry_forward(
         &mut self,
         chain: &ChainDomain,
         tx: &PoolTx,
         poi: &PoolInnocence,
+        expected_anchor: &Digest,
+        settled_tx_id: &Hash32,
         output_era: u32,
         pool: &[Digest],
     ) -> Result<usize, CarryError> {
-        self.carry_forward_in_era(chain, tx, poi, output_era, pool)
+        self.carry_forward_in_era(
+            chain,
+            tx,
+            poi,
+            expected_anchor,
+            settled_tx_id,
+            output_era,
+            pool,
+        )
     }
 
-    /// Explicit-era [`CleanSet::carry_forward`]: records `tx`'s outputs in `output_era` at their
-    /// unique index inside `era_pool` (the commitment slice for `output_era`).
+    /// Explicit-era [`CleanSet::carry_forward`]: records the outputs of a verified, settled `tx`
+    /// in `output_era` at their unique index inside `era_pool` (the commitment slice for
+    /// `output_era`).
     ///
-    /// Handles cross-era spends where `tx.era < output_era` without misattributing outputs to
-    /// `tx.era`. Rejects `output_era < tx.era`, `output_era > MAX_NOTE_ERA`, or indices `>= 2^32`.
+    /// Enforces:
+    /// - `settled_tx_id != Hash32::ZERO && *settled_tx_id == tx.tx_id(chain)` (prevents
+    ///   laundering via off-chain never-settled transactions);
+    /// - `tx.root == *expected_anchor` (binds the transaction's spend anchor to a finalized pool
+    ///   note-tree root);
+    /// - single-use nullifier tracking across distinct transactions (prevents double-carry
+    ///   equivocation while remaining idempotent on exact re-delivery of the same `settled_tx_id`);
+    /// - `tx.era <= output_era <= MAX_NOTE_ERA` and unique output resolution inside `era_pool`.
+    #[allow(clippy::too_many_arguments)]
     pub fn carry_forward_in_era(
         &mut self,
         chain: &ChainDomain,
         tx: &PoolTx,
         poi: &PoolInnocence,
+        expected_anchor: &Digest,
+        settled_tx_id: &Hash32,
         output_era: u32,
         era_pool: &[Digest],
     ) -> Result<usize, CarryError> {
@@ -331,10 +484,29 @@ impl CleanSet {
                 InnocenceError::UnscreenedPublicDeposit,
             ));
         }
-        verify_pool_innocence(chain, tx, poi, &self.roots).map_err(CarryError::Innocence)?;
+        if tx.nullifiers.is_empty() || tx.legacy_sweep.is_some() {
+            return Err(CarryError::Innocence(InnocenceError::NoShieldedInputs));
+        }
+        let tx_id = tx.tx_id(chain);
+        if *settled_tx_id == Hash32::ZERO || *settled_tx_id != tx_id {
+            return Err(CarryError::UnsettledTransaction);
+        }
+        if tx.root != *expected_anchor {
+            return Err(CarryError::UnknownAnchor);
+        }
         if tx.era > MAX_NOTE_ERA || output_era > MAX_NOTE_ERA || output_era < tx.era {
             return Err(CarryError::PositionOutOfRange);
         }
+        let already_carried_tx = self.carried_tx_ids.contains(&tx_id);
+        if !already_carried_tx
+            && tx
+                .nullifiers
+                .iter()
+                .any(|nf| self.carried_nullifiers.contains(&digest_bytes(nf)))
+        {
+            return Err(CarryError::NullifierAlreadyCarried);
+        }
+        verify_pool_innocence(chain, tx, poi, &self.roots).map_err(CarryError::Innocence)?;
         let mut outputs = Vec::with_capacity(tx.outputs.len());
         for out in &tx.outputs {
             let mut at = era_pool.iter().enumerate().filter(|(_, cm)| **cm == out.cm);
@@ -348,6 +520,13 @@ impl CleanSet {
                 (Some(_), Some(_)) => return Err(CarryError::AmbiguousOutput),
             }
         }
+        if already_carried_tx {
+            return Ok(0);
+        }
+        self.carried_tx_ids.insert(tx_id);
+        for nf in &tx.nullifiers {
+            self.carried_nullifiers.insert(digest_bytes(nf));
+        }
         Ok(self.add_notes_resolved(&outputs))
     }
 }
@@ -357,6 +536,12 @@ impl CleanSet {
 pub enum CarryError {
     /// The proofs don't hold against this set for this payment.
     Innocence(InnocenceError),
+    /// The transaction id does not match a finalized on-chain settled transaction.
+    UnsettledTransaction,
+    /// The transaction's note-tree anchor does not match the verified pool anchor.
+    UnknownAnchor,
+    /// A spent input nullifier was already carried forward by a different transaction.
+    NullifierAlreadyCarried,
     /// An output is not in the pool: the network has not settled this payment.
     OutputNotInPool,
     /// An output commitment appears more than once in the pool, so its position is ambiguous.
@@ -369,6 +554,15 @@ impl fmt::Display for CarryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Innocence(e) => e.fmt(f),
+            Self::UnsettledTransaction => {
+                f.write_str("the payment does not match a finalized on-chain settled transaction")
+            }
+            Self::UnknownAnchor => {
+                f.write_str("the payment's anchor does not match the verified pool note-tree root")
+            }
+            Self::NullifierAlreadyCarried => f.write_str(
+                "a spent input nullifier was already carried forward by another payment",
+            ),
             Self::OutputNotInPool => f.write_str("the payment's outputs are not in the pool"),
             Self::AmbiguousOutput => {
                 f.write_str("an output commitment appears more than once in the pool")
@@ -489,16 +683,14 @@ impl fmt::Display for InnocenceError {
     }
 }
 
-/// Proves that every note `tx` spends is in the clean-deposit set `association_root`, bound to
-/// `tx` on the network `chain`. `inputs` are the transaction's inputs in order and `leaves` where
-/// each sits in the clean set.
-pub fn prove_pool_innocence(
+fn prove_pool_innocence_inner(
     chain: &ChainDomain,
     tx: &PoolTx,
     inputs: &[SpendInput],
     leaves: &[CleanLeaf],
     association_root: Digest,
     seed: [u8; 32],
+    pq128: bool,
 ) -> Result<PoolInnocence, StarkError> {
     if tx.deposit.is_some() || tx.legacy_sweep.is_some() || tx.era > MAX_NOTE_ERA {
         return Err(StarkError::InvalidTrace(
@@ -532,14 +724,40 @@ pub fn prove_pool_innocence(
         )
         .in_pool_era(tx.era);
         let input_seed = domain_hash("XCR.POOL.POI.SEED.V1", &[&seed, &[i as u8]]).0;
-        proofs.push(prove_clean_origin(
-            association_root,
-            &witness,
-            tx_binding,
-            input_seed,
-        )?);
+        let pair = if pq128 {
+            prove_clean_origin_pq128(association_root, &witness, tx_binding, input_seed)?
+        } else {
+            prove_clean_origin(association_root, &witness, tx_binding, input_seed)?
+        };
+        proofs.push(pair);
     }
     Ok(PoolInnocence { proofs })
+}
+
+/// Proves that every note `tx` spends is in the clean-deposit set `association_root`, bound to
+/// `tx` on the network `chain` (suite `0x01`, `StarkParams::DEFAULT`). `inputs` are the
+/// transaction's inputs in order and `leaves` where each sits in the clean set.
+pub fn prove_pool_innocence(
+    chain: &ChainDomain,
+    tx: &PoolTx,
+    inputs: &[SpendInput],
+    leaves: &[CleanLeaf],
+    association_root: Digest,
+    seed: [u8; 32],
+) -> Result<PoolInnocence, StarkError> {
+    prove_pool_innocence_inner(chain, tx, inputs, leaves, association_root, seed, false)
+}
+
+/// PQ-128 (suite `0x02`, SHA3-384, `StarkParams::PQ_128`) variant of [`prove_pool_innocence`].
+pub fn prove_pool_innocence_pq128(
+    chain: &ChainDomain,
+    tx: &PoolTx,
+    inputs: &[SpendInput],
+    leaves: &[CleanLeaf],
+    association_root: Digest,
+    seed: [u8; 32],
+) -> Result<PoolInnocence, StarkError> {
+    prove_pool_innocence_inner(chain, tx, inputs, leaves, association_root, seed, true)
 }
 
 /// The recipient's check of a Proof of Innocence for `tx` on the network `chain`, against the
@@ -555,6 +773,21 @@ pub fn verify_pool_innocence(
     verify_pool_innocence_with_policy(chain, tx, poi, accepted_roots, true)
 }
 
+/// Suite-pinned PQ-128 (`0x02`, SHA3-384) Proof of Innocence verifier: requires every
+/// `CleanOriginProof` in `poi` AND `tx`'s own spend proof to use suite `0x02`, rejecting
+/// suite `0x01` downgrades.
+pub fn verify_pool_innocence_pq128(
+    chain: &ChainDomain,
+    tx: &PoolTx,
+    poi: &PoolInnocence,
+    accepted_roots: &[Digest],
+) -> Result<(), InnocenceError> {
+    if tx.proof_suite_id != PROOF_SUITE_GOLDILOCKS_SHA3_384_V1 {
+        return Err(InnocenceError::SpendProof(VerifyError::BadStatement));
+    }
+    verify_pool_innocence_inner(chain, tx, poi, accepted_roots, true, true)
+}
+
 /// Same as [`verify_pool_innocence`], with explicit `require_shared_root` control.
 pub fn verify_pool_innocence_with_policy(
     chain: &ChainDomain,
@@ -562,6 +795,17 @@ pub fn verify_pool_innocence_with_policy(
     poi: &PoolInnocence,
     accepted_roots: &[Digest],
     require_shared_root: bool,
+) -> Result<(), InnocenceError> {
+    verify_pool_innocence_inner(chain, tx, poi, accepted_roots, require_shared_root, false)
+}
+
+fn verify_pool_innocence_inner(
+    chain: &ChainDomain,
+    tx: &PoolTx,
+    poi: &PoolInnocence,
+    accepted_roots: &[Digest],
+    require_shared_root: bool,
+    require_pq128: bool,
 ) -> Result<(), InnocenceError> {
     if tx.nullifiers.is_empty() || tx.legacy_sweep.is_some() {
         return Err(InnocenceError::NoShieldedInputs);
@@ -593,7 +837,11 @@ pub fn verify_pool_innocence_with_policy(
     }
     tx.verify_proof(chain).map_err(InnocenceError::SpendProof)?;
     for (st, pf) in &poi.proofs {
-        verify_clean_origin(st, pf).map_err(InnocenceError::CleanOrigin)?;
+        if require_pq128 {
+            verify_clean_origin_pq128(st, pf).map_err(InnocenceError::CleanOrigin)?;
+        } else {
+            verify_clean_origin(st, pf).map_err(InnocenceError::CleanOrigin)?;
+        }
     }
     Ok(())
 }

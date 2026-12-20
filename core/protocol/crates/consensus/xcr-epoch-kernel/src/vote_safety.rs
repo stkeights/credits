@@ -47,15 +47,23 @@
 //! ([`PersistedSealVote`], [`PersistedDagVote`], [`PersistedDagVertex`]) that can ONLY be minted
 //! after [`DurableVoteJournal::persist_and_fsync`] has succeeded on the updated safety state bytes.
 
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::convert::Infallible;
 use core::fmt;
 
 use xcr_consensus::{
-    DagOrderVote, DagSafetyState, SealSafetyState, SealVote, SealVoteKind, dag_order_vote_message,
-    seal_vote_signing_bytes,
+    DagOrderVote, DagSafetyState, SealProposal, SealSafetyState, SealVote, SealVoteKind,
+    dag_order_vote_message, seal_proposal_message, seal_vote_signing_bytes,
 };
 use xcr_primitives::{Address, ChainDomain, EpochId, Hash32, StateCommitment};
+
+/// Magic prefix for V5 persisted [`SealVoteSafetyGuard`] images carrying both the canonical
+/// [`SealSafetyState`] (including V4 persisted proposals) and per-`(round, kind)` attested
+/// `state_root` bindings (`06 HIGH-01`).
+const SEAL_VOTE_GUARD_V5_MAGIC: &[u8; 8] = b"XCRSVS05";
+/// Hard upper bound on persisted `(round, kind) -> state_root` entries accepted during decode.
+const MAX_PERSISTED_STATE_ROOTS: usize = 8_192;
 
 // ============================================================================================== //
 // Pure Sans-I/O durability journal trait & error taxonomy
@@ -242,15 +250,111 @@ impl PersistedSealVote {
     }
 }
 
+/// Parameters for one validator epoch-seal proposal guarded by [`SealVoteSafetyGuard`]
+/// (`06 HIGH-01`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SealProposalRequest {
+    pub epoch: EpochId,
+    pub round: u32,
+    /// Earlier round in which `seal_id` gathered a prevote quorum when re-proposing.
+    pub valid_round: Option<u32>,
+    /// Target seal ID being proposed.
+    pub seal_id: Hash32,
+    /// Proposing validator address.
+    pub proposer: Address,
+}
+
+/// Sealed, non-`Copy`, non-`Clone` capability token proving that the updated [`SealSafetyState`]
+/// (including `proposed[round]`) was durably persisted and `fsync`ed through [`DurableVoteJournal`]
+/// BEFORE the [`SealProposal`] was signed (`06 HIGH-01`).
+#[derive(Debug, PartialEq, Eq)]
+pub struct PersistedSealProposal {
+    proposal: SealProposal,
+    persisted_bytes_len: usize,
+}
+
+impl PersistedSealProposal {
+    /// Read-only view of the signed [`SealProposal`] ready for P2P gossip.
+    #[must_use]
+    #[inline]
+    pub const fn proposal(&self) -> &SealProposal {
+        &self.proposal
+    }
+
+    /// Consumes the token and returns the signed [`SealProposal`].
+    #[must_use]
+    #[inline]
+    pub fn into_proposal(self) -> SealProposal {
+        self.proposal
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn epoch(&self) -> EpochId {
+        self.proposal.epoch
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn round(&self) -> u32 {
+        self.proposal.round
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn valid_round(&self) -> Option<u32> {
+        self.proposal.valid_round
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn seal_id(&self) -> Hash32 {
+        self.proposal.seal_id
+    }
+
+    /// Byte length of the persisted safety image durably `fsync`ed before signing.
+    #[must_use]
+    #[inline]
+    pub const fn persisted_bytes_len(&self) -> usize {
+        self.persisted_bytes_len
+    }
+}
+
+fn encode_seal_guard_state(
+    state: &SealSafetyState,
+    signed_state_roots: &BTreeMap<(u32, SealVoteKind), Hash32>,
+) -> Vec<u8> {
+    let inner = state.encode();
+    let mut out =
+        Vec::with_capacity(8 + 4 + inner.len() + 4 + signed_state_roots.len().saturating_mul(37));
+    out.extend_from_slice(SEAL_VOTE_GUARD_V5_MAGIC);
+    out.extend_from_slice(&(inner.len() as u32).to_le_bytes());
+    out.extend_from_slice(&inner);
+    out.extend_from_slice(&(signed_state_roots.len() as u32).to_le_bytes());
+    for (&(round, kind), root) in signed_state_roots {
+        out.extend_from_slice(&round.to_le_bytes());
+        out.push(match kind {
+            SealVoteKind::Prevote => 0,
+            SealVoteKind::Precommit => 1,
+        });
+        out.extend_from_slice(root.as_bytes());
+    }
+    out
+}
+
+type SignedStateRootsMap = BTreeMap<(u32, SealVoteKind), Hash32>;
+
 /// Pure `#![no_std]` anti-equivocation state machine enforcing Tendermint monotonic epoch/round,
-/// lock/unlock, and write-before-sign durability over [`SealSafetyState`].
+/// lock/unlock (`self.state.valid`), per-slot `state_root` binding, signed proposal durability,
+/// and write-before-sign durability over [`SealSafetyState`] (`06 HIGH-01`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SealVoteSafetyGuard {
     state: SealSafetyState,
+    signed_state_roots: SignedStateRootsMap,
 }
 
 impl SealVoteSafetyGuard {
-    /// Creates a fresh guard initialized for `epoch` with no prior votes or locks.
+    /// Creates a fresh guard initialized for `epoch` with no prior votes, proposals, or locks.
     #[must_use]
     pub fn new(epoch: EpochId) -> Self {
         Self {
@@ -258,18 +362,72 @@ impl SealVoteSafetyGuard {
                 epoch,
                 ..SealSafetyState::default()
             },
+            signed_state_roots: BTreeMap::new(),
         }
     }
 
     /// Restores a guard directly from an existing [`SealSafetyState`].
     #[must_use]
     pub const fn from_safety_state(state: SealSafetyState) -> Self {
-        Self { state }
+        Self {
+            state,
+            signed_state_roots: BTreeMap::new(),
+        }
     }
 
-    /// Restores a guard from persisted `seal_votes.bin` bytes via [`SealSafetyState::decode`].
+    /// Encodes the full guard image (`XCRSVS05`, wrapping [`SealSafetyState::encode`] plus
+    /// persisted `(round, kind) -> state_root` bindings).
+    #[must_use]
+    pub fn encode_persisted_bytes(&self) -> Vec<u8> {
+        encode_seal_guard_state(&self.state, &self.signed_state_roots)
+    }
+
+    /// Restores a guard from persisted `seal_votes.bin` bytes, accepting both the V5 guard
+    /// envelope (`XCRSVS05`, with persisted `state_root` bindings) and legacy V1–V4
+    /// [`SealSafetyState::decode`] bytes.
     #[must_use]
     pub fn from_persisted_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.starts_with(SEAL_VOTE_GUARD_V5_MAGIC) {
+            if bytes.len() < 12 {
+                return None;
+            }
+            let inner_len = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
+            let inner_end = 12usize.checked_add(inner_len)?;
+            if bytes.len() < inner_end.checked_add(4)? {
+                return None;
+            }
+            let state = SealSafetyState::decode(&bytes[12..inner_end])?;
+            let sr_count =
+                u32::from_le_bytes(bytes[inner_end..inner_end + 4].try_into().ok()?) as usize;
+            if sr_count > MAX_PERSISTED_STATE_ROOTS {
+                return None;
+            }
+            let expected_end = inner_end
+                .checked_add(4)?
+                .checked_add(sr_count.checked_mul(37)?)?;
+            if bytes.len() != expected_end {
+                return None;
+            }
+            let mut cursor = inner_end + 4;
+            let mut signed_state_roots = BTreeMap::new();
+            for _ in 0..sr_count {
+                let round = u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().ok()?);
+                let kind = match bytes[cursor + 4] {
+                    0 => SealVoteKind::Prevote,
+                    1 => SealVoteKind::Precommit,
+                    _ => return None,
+                };
+                let root = Hash32::from_bytes(bytes[cursor + 5..cursor + 37].try_into().ok()?);
+                cursor += 37;
+                if signed_state_roots.insert((round, kind), root).is_some() {
+                    return None;
+                }
+            }
+            return Some(Self {
+                state,
+                signed_state_roots,
+            });
+        }
         SealSafetyState::decode(bytes).map(Self::from_safety_state)
     }
 
@@ -280,6 +438,12 @@ impl SealVoteSafetyGuard {
         &self.state
     }
 
+    /// Returns the persisted attested `state_root` for `(round, kind)`, if recorded (`06 HIGH-01`).
+    #[must_use]
+    pub fn signed_state_root(&self, round: u32, kind: SealVoteKind) -> Option<Hash32> {
+        self.signed_state_roots.get(&(round, kind)).copied()
+    }
+
     /// Active epoch protected by this guard.
     #[must_use]
     #[inline]
@@ -287,14 +451,19 @@ impl SealVoteSafetyGuard {
         self.state.epoch
     }
 
-    /// Highest round in which this guard has already persisted a vote, if any.
+    /// Highest round in which this guard has already persisted a vote or proposal, if any.
     #[must_use]
     pub fn highest_signed_round(&self) -> Option<u32> {
-        self.state.signed.keys().map(|&(r, _)| r).max()
+        self.state
+            .signed
+            .keys()
+            .map(|&(r, _)| r)
+            .chain(self.state.proposed.keys().copied())
+            .max()
     }
 
     /// Advances the guard strictly forward to `next_epoch` (`next_epoch > self.epoch()`),
-    /// durably persisting the reset [`SealSafetyState`] before mutating in-memory state.
+    /// durably persisting the reset safety image before mutating in-memory state.
     pub fn advance_epoch<J: DurableVoteJournal>(
         &mut self,
         next_epoch: EpochId,
@@ -310,11 +479,13 @@ impl SealVoteSafetyGuard {
             epoch: next_epoch,
             ..SealSafetyState::default()
         };
-        let encoded = candidate.encode();
+        let empty_roots = BTreeMap::new();
+        let encoded = encode_seal_guard_state(&candidate, &empty_roots);
         journal
             .persist_and_fsync(&encoded)
             .map_err(VoteSafetyError::PersistFailed)?;
         self.state = candidate;
+        self.signed_state_roots = empty_roots;
         Ok(())
     }
 
@@ -341,7 +512,7 @@ impl SealVoteSafetyGuard {
         }
         let mut candidate = self.state.clone();
         candidate.valid = Some((round, seal_id));
-        let encoded = candidate.encode();
+        let encoded = encode_seal_guard_state(&candidate, &self.signed_state_roots);
         journal
             .persist_and_fsync(&encoded)
             .map_err(VoteSafetyError::PersistFailed)?;
@@ -350,7 +521,115 @@ impl SealVoteSafetyGuard {
     }
 
     /// Pure pre-check validating whether `request` satisfies all monotonic epoch/round,
-    /// anti-equivocation, V3 metadata, and Tendermint lock rules without mutating state.
+    /// anti-equivocation, and Tendermint lock rules for proposing a seal (`06 HIGH-01`).
+    pub fn can_propose(
+        &self,
+        request: &SealProposalRequest,
+    ) -> Result<(), VoteSafetyError<Infallible>> {
+        self.prepare_proposal_candidate(request).map(|_| ())
+    }
+
+    /// Validates `request` against a cloned candidate [`SealSafetyState`], durably persists and
+    /// `fsync`s the updated safety state (`record_own_proposal`) via `journal` **BEFORE**
+    /// committing in-memory state and invoking `signer`, and mints a sealed
+    /// [`PersistedSealProposal`] (`06 HIGH-01`).
+    pub fn sign_and_persist_seal_proposal<J: DurableVoteJournal>(
+        &mut self,
+        chain: &ChainDomain,
+        request: &SealProposalRequest,
+        journal: &mut J,
+        signer: impl FnOnce(&[u8]) -> Vec<u8>,
+    ) -> Result<PersistedSealProposal, VoteSafetyError<J::Error>> {
+        let candidate = self
+            .prepare_proposal_candidate(request)
+            .map_err(VoteSafetyError::widen)?;
+        let encoded = encode_seal_guard_state(&candidate, &self.signed_state_roots);
+        journal
+            .persist_and_fsync(&encoded)
+            .map_err(VoteSafetyError::PersistFailed)?;
+        self.state = candidate;
+
+        let msg = seal_proposal_message(
+            chain,
+            request.epoch,
+            request.round,
+            request.valid_round,
+            &request.seal_id,
+        );
+        let signature = signer(msg.as_bytes());
+        let proposal = SealProposal {
+            epoch: request.epoch,
+            round: request.round,
+            valid_round: request.valid_round,
+            seal_id: request.seal_id,
+            proposer: request.proposer,
+            signature,
+        };
+        Ok(PersistedSealProposal {
+            proposal,
+            persisted_bytes_len: encoded.len(),
+        })
+    }
+
+    fn prepare_proposal_candidate(
+        &self,
+        request: &SealProposalRequest,
+    ) -> Result<SealSafetyState, VoteSafetyError<Infallible>> {
+        if request.epoch != self.state.epoch {
+            return Err(VoteSafetyError::EpochMismatch {
+                expected: self.state.epoch,
+                got: request.epoch,
+            });
+        }
+        if let Some(vr) = request.valid_round
+            && vr >= request.round
+        {
+            return Err(VoteSafetyError::InvalidVoteMetadata(
+                "proposal valid_round must be strictly less than round",
+            ));
+        }
+        if let Some(highest) = self.highest_signed_round()
+            && request.round < highest
+        {
+            return Err(VoteSafetyError::RoundRegression {
+                highest_signed: highest,
+                got: request.round,
+            });
+        }
+        if let Some(vr) = request.valid_round
+            && self.state.valid != Some((vr, request.seal_id))
+        {
+            return Err(VoteSafetyError::InvalidVoteMetadata(
+                "proposal valid_round does not match recorded valid polka",
+            ));
+        }
+        if let Some((locked_round, locked_id)) = self.state.locked
+            && locked_id != request.seal_id
+        {
+            let unlocked_by_polka = request.valid_round.is_some_and(|vr| {
+                vr < request.round
+                    && locked_round <= vr
+                    && self.state.valid == Some((vr, request.seal_id))
+            });
+            if !unlocked_by_polka {
+                return Err(VoteSafetyError::LockViolation {
+                    locked_round,
+                    locked_seal_id: locked_id,
+                });
+            }
+        }
+        let mut candidate = self.state.clone();
+        if !candidate.record_own_proposal(request.round, request.valid_round, request.seal_id) {
+            return Err(VoteSafetyError::Equivocation {
+                reason: "conflicting SealProposal already signed for round",
+            });
+        }
+        Ok(candidate)
+    }
+
+    /// Pure pre-check validating whether `request` satisfies all monotonic epoch/round,
+    /// anti-equivocation (including `state_root` and V3 metadata), and Tendermint lock rules
+    /// without mutating state.
     pub fn can_vote(&self, request: &SealVoteRequest) -> Result<(), VoteSafetyError<Infallible>> {
         self.prepare_candidate(request).map(|_| ())
     }
@@ -368,13 +647,13 @@ impl SealVoteSafetyGuard {
         journal: &mut J,
         signer: impl FnOnce(&[u8]) -> Vec<u8>,
     ) -> Result<PersistedSealVote, VoteSafetyError<J::Error>> {
-        // 1. Validate every safety invariant on a cloned candidate state FIRST.
-        let candidate = self
+        // 1. Validate every safety invariant on cloned candidate state FIRST.
+        let (candidate, candidate_roots) = self
             .prepare_candidate(request)
             .map_err(VoteSafetyError::widen)?;
 
-        // 2. Encode the updated SealSafetyState deterministically.
-        let encoded = candidate.encode();
+        // 2. Encode the updated guard image deterministically (including `state_root` bindings).
+        let encoded = encode_seal_guard_state(&candidate, &candidate_roots);
 
         // 3. Persist & fsync BEFORE mutating memory or invoking the signer closure.
         journal
@@ -383,6 +662,7 @@ impl SealVoteSafetyGuard {
 
         // 4. Commit updated safety state in memory only after durable persistence succeeded.
         self.state = candidate;
+        self.signed_state_roots = candidate_roots;
 
         // 5. Compute canonical V2/V3 signing bytes and invoke the caller's signer closure.
         let signing_bytes = seal_vote_signing_bytes(
@@ -417,7 +697,7 @@ impl SealVoteSafetyGuard {
     fn prepare_candidate(
         &self,
         request: &SealVoteRequest,
-    ) -> Result<SealSafetyState, VoteSafetyError<Infallible>> {
+    ) -> Result<(SealSafetyState, SignedStateRootsMap), VoteSafetyError<Infallible>> {
         if request.epoch != self.state.epoch {
             return Err(VoteSafetyError::EpochMismatch {
                 expected: self.state.epoch,
@@ -447,11 +727,19 @@ impl SealVoteSafetyGuard {
             });
         }
 
-        // Anti-equivocation check on `(round, kind)` including V3 vote metadata.
+        // Anti-equivocation check on `(round, kind)` including `state_root` (`06 HIGH-01`,
+        // matching `SealEquivocation::verify`) and V3 vote metadata.
         if let Some(existing_seal_id) = already_signed_slot {
             if existing_seal_id != request.seal_id {
                 return Err(VoteSafetyError::Equivocation {
                     reason: "conflicting seal_id already signed for (round, kind)",
+                });
+            }
+            if let Some(&existing_state_root) = self.signed_state_roots.get(&key)
+                && existing_state_root != request.state_root
+            {
+                return Err(VoteSafetyError::Equivocation {
+                    reason: "conflicting state_root already signed for (round, kind)",
                 });
             }
             if let Some((existing_unix, existing_wide)) =
@@ -474,7 +762,8 @@ impl SealVoteSafetyGuard {
             });
         }
 
-        // Tendermint lock/unlock safety rules.
+        // Tendermint lock/unlock safety rules strictly verified against `self.state.valid`
+        // (`06 HIGH-01`).
         match (request.kind, request.seal_id) {
             (SealVoteKind::Prevote, Some(target_id)) => {
                 if let Some(vr) = request.valid_round
@@ -485,9 +774,11 @@ impl SealVoteSafetyGuard {
                     ));
                 }
                 if let Some((locked_round, locked_id)) = self.state.locked {
-                    let unlocked_by_polka = request
-                        .valid_round
-                        .is_some_and(|vr| vr < request.round && locked_round <= vr);
+                    let unlocked_by_polka = request.valid_round.is_some_and(|vr| {
+                        vr < request.round
+                            && locked_round <= vr
+                            && self.state.valid == Some((vr, target_id))
+                    });
                     if locked_id != target_id && !unlocked_by_polka {
                         return Err(VoteSafetyError::LockViolation {
                             locked_round,
@@ -497,14 +788,23 @@ impl SealVoteSafetyGuard {
                 }
             }
             (SealVoteKind::Precommit, Some(target_id)) => {
-                if let Some((locked_round, locked_id)) = self.state.locked
-                    && (locked_round > request.round
-                        || (locked_round == request.round && locked_id != target_id))
-                {
-                    return Err(VoteSafetyError::LockViolation {
-                        locked_round,
-                        locked_seal_id: locked_id,
-                    });
+                if let Some((locked_round, locked_id)) = self.state.locked {
+                    if locked_round > request.round
+                        || (locked_round == request.round && locked_id != target_id)
+                    {
+                        return Err(VoteSafetyError::LockViolation {
+                            locked_round,
+                            locked_seal_id: locked_id,
+                        });
+                    }
+                    if locked_id != target_id
+                        && self.state.valid != Some((request.round, target_id))
+                    {
+                        return Err(VoteSafetyError::LockViolation {
+                            locked_round,
+                            locked_seal_id: locked_id,
+                        });
+                    }
                 }
             }
             (_, None) => {
@@ -524,6 +824,8 @@ impl SealVoteSafetyGuard {
                 reason: "SealSafetyState::record_own_vote rejected conflicting vote",
             });
         }
+        let mut candidate_roots = self.signed_state_roots.clone();
+        candidate_roots.insert(key, request.state_root);
 
         // Locking rule: a non-nil precommit locks on `(round, seal_id)` and records it as valid.
         if request.kind == SealVoteKind::Precommit
@@ -533,7 +835,7 @@ impl SealVoteSafetyGuard {
             candidate.valid = Some((request.round, target_id));
         }
 
-        Ok(candidate)
+        Ok((candidate, candidate_roots))
     }
 }
 
@@ -1019,8 +1321,13 @@ mod tests {
         assert_eq!(locked_vote.kind(), SealVoteKind::Precommit);
         assert_eq!(guard.safety_state().locked, Some((0, seal_a)));
 
-        // 6. Lock enforcement: in round 1, prevoting seal_b without a polka unlock is refused;
-        //    prevoting seal_b with valid_round = Some(0) (>= locked_round=0) is allowed.
+        // 6. Lock enforcement (`06 HIGH-01`):
+        //    - In round 1, prevoting `seal_b` without a recorded polka for `seal_b` is refused
+        //      even if caller spoofs `valid_round = Some(0)`!
+        //    - Precommitting `seal_b` in round 1 without a recorded polka `valid == Some((1, seal_b))`
+        //      is ALSO refused!
+        //    - Once a valid polka `(1, seal_b)` is durably recorded, prevoting `seal_b` in round 2
+        //      with `valid_round = Some(1)` succeeds!
         let bad_lock_req = SealVoteRequest {
             round: 1,
             kind: SealVoteKind::Prevote,
@@ -1035,9 +1342,42 @@ mod tests {
                 locked_seal_id: seal_a,
             })
         );
-        let unlocked_req = SealVoteRequest {
+        let spoofed_valid_round_req = SealVoteRequest {
             valid_round: Some(0),
             ..bad_lock_req
+        };
+        assert_eq!(
+            guard.can_vote(&spoofed_valid_round_req),
+            Err(VoteSafetyError::LockViolation {
+                locked_round: 0,
+                locked_seal_id: seal_a,
+            }),
+            "spoofing valid_round without matching self.state.valid polka must fail"
+        );
+        let spoofed_precommit_req = SealVoteRequest {
+            round: 1,
+            kind: SealVoteKind::Precommit,
+            seal_id: Some(seal_b),
+            valid_round: None,
+            ..req_prevote
+        };
+        assert_eq!(
+            guard.can_vote(&spoofed_precommit_req),
+            Err(VoteSafetyError::LockViolation {
+                locked_round: 0,
+                locked_seal_id: seal_a,
+            }),
+            "precommitting conflicting seal_b in round 1 without valid polka must fail"
+        );
+        guard
+            .record_valid_polka(1, seal_b, &mut journal)
+            .expect("durably record valid polka for (round 1, seal_b)");
+        let unlocked_req = SealVoteRequest {
+            round: 2,
+            kind: SealVoteKind::Prevote,
+            seal_id: Some(seal_b),
+            valid_round: Some(1),
+            ..req_prevote
         };
         assert!(guard.can_vote(&unlocked_req).is_ok());
         guard
@@ -1046,7 +1386,7 @@ mod tests {
             })
             .expect("polka-unlocked prevote succeeds");
 
-        // 7. Round regression (attempting round 0 after signing in round 1) is refused.
+        // 7. Round regression (attempting round 0 after signing in round 2) is refused.
         let regressed = SealVoteRequest {
             round: 0,
             kind: SealVoteKind::Prevote,
@@ -1057,10 +1397,103 @@ mod tests {
         assert_eq!(
             guard.can_vote(&regressed),
             Err(VoteSafetyError::RoundRegression {
-                highest_signed: 1,
+                highest_signed: 2,
                 got: 0,
             })
         );
+    }
+
+    #[test]
+    fn high01_seal_vote_guard_persists_state_root_and_proposals_across_restart() {
+        let chain = NetworkProfile::LocalDevnet.chain_domain();
+        let mut kp = Keypair::from_seed(SignatureScheme::Ed25519, [0x47; 32]);
+        let mut guard = SealVoteSafetyGuard::new(EpochId(9));
+        let mut journal = RecordingJournal::new();
+        let seal_a = Hash32([0xa1; 32]);
+        let seal_b = Hash32([0xb2; 32]);
+        let root_a = Hash32([0x11; 32]);
+        let root_b = Hash32([0x22; 32]);
+
+        // 1. Durably persist and sign a SealProposal for round 0 before gossip.
+        let prop_req = SealProposalRequest {
+            epoch: EpochId(9),
+            round: 0,
+            valid_round: None,
+            seal_id: seal_a,
+            proposer: kp.address(),
+        };
+        let persisted_prop = guard
+            .sign_and_persist_seal_proposal(&chain, &prop_req, &mut journal, |msg| {
+                kp.sign(msg).to_bytes()
+            })
+            .expect("first proposal succeeds");
+        assert_eq!(persisted_prop.seal_id(), seal_a);
+        assert_eq!(
+            guard.safety_state().signed_proposal(0),
+            Some((None, seal_a))
+        );
+
+        // 2. Sign a Prevote attesting `root_a` in round 0.
+        let vote_req = SealVoteRequest {
+            epoch: EpochId(9),
+            round: 0,
+            kind: SealVoteKind::Prevote,
+            seal_id: Some(seal_a),
+            valid_round: None,
+            state_root: root_a,
+            validator: kp.address(),
+            reported_unix: None,
+            wide_state_commitment: None,
+        };
+        guard
+            .sign_and_persist_seal_vote(&chain, &vote_req, &mut journal, |msg| {
+                kp.sign(msg).to_bytes()
+            })
+            .expect("prevote with root_a succeeds");
+
+        // 3. Simulate crash-restart from persisted `seal_votes.bin` bytes (`XCRSVS05`).
+        let mut reloaded = SealVoteSafetyGuard::from_persisted_bytes(&journal.last_bytes)
+            .expect("XCRSVS05 persisted bytes decode cleanly");
+        assert_eq!(reloaded, guard);
+        assert_eq!(
+            reloaded.signed_state_root(0, SealVoteKind::Prevote),
+            Some(root_a)
+        );
+        assert_eq!(
+            reloaded.safety_state().signed_proposal(0),
+            Some((None, seal_a))
+        );
+
+        // 4. Conflicting proposal in round 0 after restart MUST fail with Equivocation.
+        let bad_prop = SealProposalRequest {
+            seal_id: seal_b,
+            ..prop_req
+        };
+        assert!(matches!(
+            reloaded.sign_and_persist_seal_proposal(&chain, &bad_prop, &mut journal, |msg| {
+                kp.sign(msg).to_bytes()
+            }),
+            Err(VoteSafetyError::Equivocation { .. })
+        ));
+
+        // 5. Conflicting `state_root` for same `(round=0, Prevote, seal_a)` after restart MUST
+        //    fail with Equivocation (closing the `SealEquivocation::verify` mismatch!).
+        let bad_root_vote = SealVoteRequest {
+            state_root: root_b,
+            ..vote_req
+        };
+        assert!(matches!(
+            reloaded.sign_and_persist_seal_vote(&chain, &bad_root_vote, &mut journal, |msg| {
+                kp.sign(msg).to_bytes()
+            }),
+            Err(VoteSafetyError::Equivocation { .. })
+        ));
+
+        // 6. Legacy V1-V4 `SealSafetyState::encode()` bytes still decode cleanly for upgrade compat.
+        let legacy_bytes = guard.safety_state().encode();
+        let legacy_reloaded = SealVoteSafetyGuard::from_persisted_bytes(&legacy_bytes)
+            .expect("legacy SealSafetyState bytes remain decodable");
+        assert_eq!(legacy_reloaded.safety_state(), guard.safety_state());
     }
 
     #[test]

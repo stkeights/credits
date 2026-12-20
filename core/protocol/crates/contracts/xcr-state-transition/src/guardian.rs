@@ -48,12 +48,22 @@ use xcr_contracts::guardian_keys::GUARDIAN_ROTATION_DELAY_SECS;
 use xcr_contracts::guardian_keys::{
     GuardianRecord, guardian_register_digest, verify_guardian_registration_sig_in,
 };
-use xcr_primitives::{Address, Amount, ChainDomain};
+use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 use xcr_state::{LedgerState, StoredGuardianKey, WalRecord};
 use xcr_wire_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 use xcr_wire_protocol::rpc_guardian::{GuardianKeyWire, GuardianRegistrationWire};
 
 use crate::{Change, Ctx, Outcome, charge_split, debit_balance_checked, reject, unchanged};
+
+/// Deterministic spent-nullifier marker recording that `root` has already been registered as a
+/// guardian key for `owner`, blocking `A -> B -> C -> A` rotation reuse across `> 2` generations
+/// (`08 MED-05`).
+pub fn guardian_used_root_nullifier(owner: &Address, root: &Hash32) -> Hash32 {
+    xcr_crypto::domain_hash(
+        "XCR.GUARDIAN.REG_FEE.V1",
+        &[b"used_root", owner.as_bytes(), root.as_bytes()],
+    )
+}
 
 /// The guardian registration and the read of the stored key.
 pub fn execute(
@@ -141,8 +151,17 @@ fn register_guardian_key(
     {
         return reject(state, r.tx_id, &e.to_string());
     }
-    let next = match GuardianRecord::after_registration(
+    // `08 MED-05`: Reject reusing ANY previously registered guardian root for this owner
+    // (blocking `A -> B -> C -> A` rotation reuse across `> 2` generations).
+    let used_marker = guardian_used_root_nullifier(&r.owner, &r.new_root);
+    let history: Vec<Hash32> = if state.spent_nullifiers.contains(&used_marker) {
+        vec![r.new_root]
+    } else {
+        Vec::new()
+    };
+    let next = match GuardianRecord::after_registration_with_history(
         prev.as_ref(),
+        &history,
         r.generation,
         r.new_root,
         r.active_from_unix,
@@ -176,6 +195,9 @@ fn register_guardian_key(
                     active_from_unix: next.active_from_unix,
                     previous_root: next.previous_root,
                 },
+            },
+            WalRecord::RecordSpentNullifiers {
+                nullifiers: vec![used_marker],
             },
             WalRecord::UpsertLaneOrBundle {
                 tx_id: fee_tx,

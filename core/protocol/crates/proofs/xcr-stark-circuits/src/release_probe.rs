@@ -7,8 +7,9 @@ use xcr_stark::proof::{Opening, StarkProof};
 use xcr_stark::{StarkError, VerifyError};
 
 use crate::association_set_air::{
-    CleanOriginProof, CleanOriginStatement, CleanOriginWitness, clean_leaf, clean_leaf_in_era,
-    compute_exclusion_nullifier, prove_clean_origin, tx_binding_elements, verify_clean_origin,
+    CleanOriginProof, CleanOriginStatement, CleanOriginWitness, MAX_CLEAN_ASSOC_DEPTH, clean_leaf,
+    clean_leaf_in_era, compute_exclusion_nullifier, prove_clean_origin, tx_binding_elements,
+    verify_clean_origin,
 };
 use crate::association_set_proof::{
     CarryError, CleanSet, InnocenceError, PoolInnocence, prove_pool_innocence,
@@ -346,7 +347,7 @@ fn holder_and_clean() -> Result<String, String> {
         "stark.holder_signal a statement did not round-trip, or a short one was accepted",
     )?;
     let mut huge = wire;
-    huge[97..105].copy_from_slice(&(MAX_NOTE_VALUE + 1).to_le_bytes());
+    huge[97..113].copy_from_slice(&(u128::from(MAX_NOTE_VALUE) + 1).to_le_bytes());
     yes(
         HolderSignalStatement::from_bytes(&huge).is_none(),
         "stark.holder_signal a value past 60 bits was accepted",
@@ -367,6 +368,7 @@ fn holder_and_clean() -> Result<String, String> {
         nk: [Fp::ONE; 4],
         value: 1,
         rcv: [Fp::ONE; 3],
+        diversifier: [0; 16],
         pool_position: 0,
         pool_era: 0,
         position: 0,
@@ -389,13 +391,10 @@ fn holder_and_clean() -> Result<String, String> {
     yes(
         verify_holder_signal(
             &HolderSignalStatement {
-                value: MAX_NOTE_VALUE + 1,
+                value: u128::from(MAX_NOTE_VALUE) + 1,
                 ..statement.clone()
             },
-            &HolderSignalProof(CleanOriginProof {
-                tree_depth: 1,
-                stark_proof: empty_proof(),
-            }),
+            &HolderSignalProof(CleanOriginProof::new_sha256(1, empty_proof())),
         ) == Err(VerifyError::BadStatement),
         "stark.holder_signal a value past 60 bits reached the verifier",
     )?;
@@ -405,10 +404,7 @@ fn holder_and_clean() -> Result<String, String> {
                 value: 1,
                 ..statement.clone()
             },
-            &HolderSignalProof(CleanOriginProof {
-                tree_depth: 0,
-                stark_proof: empty_proof(),
-            }),
+            &HolderSignalProof(CleanOriginProof::new_sha256(0, empty_proof())),
         ) == Err(VerifyError::BadStatement),
         "stark.holder_signal depth 0 was not a bad statement",
     )?;
@@ -495,24 +491,13 @@ fn holder_and_clean() -> Result<String, String> {
         "stark.clean_origin a path that misses the root started a proof",
     )?;
     yes(
-        verify_clean_origin(
-            &clean,
-            &CleanOriginProof {
-                tree_depth: 0,
-                stark_proof: empty_proof(),
-            },
-        ) == Err(VerifyError::BadStatement),
+        verify_clean_origin(&clean, &CleanOriginProof::new_sha256(0, empty_proof()))
+            == Err(VerifyError::BadStatement),
         "stark.clean_origin depth 0 was not a bad statement",
     )?;
     yes(
         matches!(
-            verify_clean_origin(
-                &clean,
-                &CleanOriginProof {
-                    tree_depth: 1,
-                    stark_proof: empty_proof(),
-                },
-            ),
+            verify_clean_origin(&clean, &CleanOriginProof::new_sha256(1, empty_proof())),
             Err(VerifyError::Malformed)
         ),
         "stark.clean_origin an empty proof at depth 1 was not malformed",
@@ -520,7 +505,7 @@ fn holder_and_clean() -> Result<String, String> {
     yes(
         CleanOriginProof::from_bytes(&[]).is_none()
             && CleanOriginProof::from_bytes(&[0]).is_none()
-            && CleanOriginProof::from_bytes(&[33]).is_none(),
+            && CleanOriginProof::from_bytes(&[MAX_CLEAN_ASSOC_DEPTH as u8 + 1]).is_none(),
         "stark.clean_origin an empty or out-of-range proof depth was parsed",
     )?;
     Ok("stark.holder_signal choice=both_sides path=refuse stark.clean_origin path=refuse root=refuse empty_proof=malformed full_prove_not_in_suite".to_owned())
@@ -556,6 +541,7 @@ fn proofs() -> Result<String, String> {
         memo: Vec::new(),
         asset_id: [0; 32],
         script_root: [0; 32],
+        diversifier: [0; 16],
     };
     yes(
         matches!(
@@ -571,6 +557,7 @@ fn proofs() -> Result<String, String> {
         memo: Vec::new(),
         asset_id: [0; 32],
         script_root: [0; 32],
+        diversifier: [0; 16],
     };
     yes(
         spend_trace([Fp::ONE; 4], &[], &[small], [0; 32]).is_ok(),
@@ -591,6 +578,7 @@ fn proofs() -> Result<String, String> {
             memo: Vec::new(),
             asset_id: [0; 32],
             script_root: [0; 32],
+            diversifier: [0; 16],
         },
         EncryptedNote {
             cm: [Fp::ZERO; 4],
@@ -657,10 +645,7 @@ fn proofs() -> Result<String, String> {
             == Err(InnocenceError::WrongProofCount),
         "stark.pool_innocence a missing proof was not refused",
     )?;
-    let empty_origin = CleanOriginProof {
-        tree_depth: 1,
-        stark_proof: empty_proof(),
-    };
+    let empty_origin = CleanOriginProof::new_sha256(1, empty_proof());
     let wrong_note = PoolInnocence {
         proofs: vec![(
             CleanOriginStatement {
@@ -737,12 +722,16 @@ fn proofs() -> Result<String, String> {
         set.contains(&cm, 0) && !set.contains(&cm, 1),
         "stark.pool_innocence membership ignored the position",
     )?;
+    let bare = bare_tx(Vec::new(), 0);
+    let bare_id = bare.tx_id(&CHAIN);
     yes(
         matches!(
             set.carry_forward(
                 &CHAIN,
-                &bare_tx(Vec::new(), 0),
+                &bare,
                 &PoolInnocence { proofs: Vec::new() },
+                &bare.root,
+                &bare_id,
                 0,
                 &[]
             ),
@@ -821,6 +810,7 @@ fn proofs() -> Result<String, String> {
                 custodian_id: [0; 32],
             },
             stark_proof: empty_proof(),
+            stark_proof_384: None,
         }) == Err(VerifyError::BadStatement),
         "stark.pq_reserves assets past 60 bits were not a bad statement",
     )?;
@@ -835,6 +825,7 @@ fn proofs() -> Result<String, String> {
                 custodian_id: [0; 32],
             },
             stark_proof: empty_proof(),
+            stark_proof_384: None,
         }) == Err(VerifyError::Malformed),
         "stark.pq_reserves an empty solvency proof was not malformed",
     )?;

@@ -62,9 +62,10 @@ use crate::rpo_xmss::{
     RPO_WOTS_W, RPO_XMSS_HEIGHT,
 };
 use crate::transcript::{Transcript, Transcript384};
-use crate::verifier::{VerifyError, check_security_floor, verify_inner};
+use crate::verifier::{VerifyError, check_security_floor, precheck_outer_proof_pow, verify_inner};
 use crate::{
-    PROOF_SUITE_GOLDILOCKS_SHA3_384_V1, PROOF_SUITE_GOLDILOCKS_SHA256_V1, StarkError, StarkParams,
+    LayoutDims, PROOF_SUITE_GOLDILOCKS_SHA3_384_V1, PROOF_SUITE_GOLDILOCKS_SHA256_V1, StarkError,
+    StarkParams,
 };
 
 const COMMITTEE_L0_AIR_ID: &str = "xcr-stark-committee-quorum-l0-v2";
@@ -735,6 +736,7 @@ impl CommitteeQuorumLayer0Air {
                     rpo_state[4..8].copy_from_slice(&pk);
                     rpo_state[CAPACITY_START] = Fp::new(2);
                     rpo_state[CAPACITY_START + 1] = Fp::new(DOMAIN_MSG);
+                    rpo_state[CAPACITY_START + 2] = Fp::ONE;
                 }
                 Kind::Msg1(_) => {
                     rpo_state[0] = xmss_idx;
@@ -779,6 +781,7 @@ impl CommitteeQuorumLayer0Air {
                     rpo_state[4..8].copy_from_slice(&ep);
                     if k == 0 {
                         rpo_state[CAPACITY_START + 1] = Fp::new(DOMAIN_LEAF) + xmss_idx;
+                        rpo_state[CAPACITY_START + 2] = Fp::ONE;
                     } else {
                         rpo_state[CAPACITY_START..STATE_WIDTH].copy_from_slice(&sponge_cap);
                     }
@@ -812,6 +815,7 @@ impl CommitteeQuorumLayer0Air {
                     rpo_state[5..8].copy_from_slice(&weight[0..3]);
                     rpo_state[CAPACITY_START] = Fp::ONE;
                     rpo_state[CAPACITY_START + 1] = Fp::new(DOMAIN_EPOCH_COMMITTEE_MEMBER);
+                    rpo_state[CAPACITY_START + 2] = Fp::ONE;
                 }
                 Kind::CommLeaf1(_) => {
                     rpo_state[0] = weight[3];
@@ -1183,6 +1187,8 @@ impl Air for CommitteeQuorumLayer0Air {
                 n - two
             } else if j == CAPACITY_START + 1 {
                 n - dom_msg
+            } else if j == CAPACITY_START + 2 {
+                n - one
             } else {
                 n
             };
@@ -1223,6 +1229,8 @@ impl Air for CommitteeQuorumLayer0Air {
                 n - ep[j - 4]
             } else if j == CAPACITY_START + 1 {
                 n - (dom_leaf + cur[COL_XMSS_IDX])
+            } else if j == CAPACITY_START + 2 {
+                n - one
             } else {
                 n
             };
@@ -1252,6 +1260,8 @@ impl Air for CommitteeQuorumLayer0Air {
                 n - one
             } else if j == CAPACITY_START + 1 {
                 n - dom_cmem
+            } else if j == CAPACITY_START + 2 {
+                n - one
             } else {
                 n
             };
@@ -1649,21 +1659,88 @@ pub fn verify_committee_quorum_chunk(
     outer_params: &StarkParams,
 ) -> Result<(), VerifyError> {
     check_security_floor(outer_params)?;
-    verify_committee_quorum_chunk_inner(proof, outer_params)
+    verify_committee_quorum_chunk_inner(proof, outer_params, None)
+}
+
+/// Suite-pinned companion to [`verify_committee_quorum_chunk`], rejecting any proof whose
+/// `outer_suite` does not match `expected_outer_suite`.
+pub fn verify_committee_quorum_chunk_with_suite(
+    proof: &CommitteeQuorumChunkProof,
+    outer_params: &StarkParams,
+    expected_outer_suite: u8,
+) -> Result<(), VerifyError> {
+    check_security_floor(outer_params)?;
+    verify_committee_quorum_chunk_inner(proof, outer_params, Some(expected_outer_suite))
 }
 
 pub(crate) fn verify_committee_quorum_chunk_inner(
     proof: &CommitteeQuorumChunkProof,
     outer_params: &StarkParams,
+    expected_outer_suite: Option<u8>,
 ) -> Result<(), VerifyError> {
-    let air = CommitteeQuorumLayer0Air::new(proof.statement).ok_or(VerifyError::BadStatement)?;
+    if let Some(expected) = expected_outer_suite
+        && proof.outer_suite != expected
+    {
+        return Err(VerifyError::BadStatement);
+    }
+    if !proof.statement.check_invariants() {
+        return Err(VerifyError::BadStatement);
+    }
+    // Pre-validate outer proof shape and grinding PoW using allocation-free `LayoutDims`
+    // BEFORE allocating `CommitteeQuorumLayer0Air`'s schedule or multi-megabyte periodic columns.
+    let vc = usize::from(proof.statement.chunk_voter_count);
+    let tree_depth = proof.statement.tree_depth();
+    let pad_count = usize::from(proof.statement.chunk_steps) - vc;
+    let per_voter = 3
+        + RPO_WOTS_CHAINS * (RPO_WOTS_W as usize - 1)
+        + 34
+        + RPO_XMSS_HEIGHT
+        + 2
+        + tree_depth
+        + 1
+        + 2;
+    let sched_len = 1 + vc * per_voter + pad_count + 1;
+    let rows = CYCLE * sched_len;
+    let longest_period = rows.next_power_of_two();
+    let boundaries_len = 18 + 4 * usize::from(proof.statement.chunk_steps);
+    let dims = LayoutDims::compute(
+        rows,
+        TRACE_WIDTH,
+        NUM_CONSTRAINTS,
+        ALPHA as usize + 1,
+        longest_period,
+        outer_params,
+    )
+    .map_err(|_| VerifyError::BadStatement)?;
+    let public_inputs = proof.statement.to_bytes();
+
     match proof.outer_suite {
         PROOF_SUITE_GOLDILOCKS_SHA256_V1 => {
             let sp = StarkProof::from_bytes(&proof.proof_bytes).ok_or(VerifyError::Malformed)?;
+            precheck_outer_proof_pow::<MerkleTree, Transcript>(
+                COMMITTEE_L0_AIR_ID,
+                &public_inputs,
+                &dims,
+                boundaries_len,
+                &sp.as_ref(),
+                outer_params,
+            )?;
+            let air =
+                CommitteeQuorumLayer0Air::new(proof.statement).ok_or(VerifyError::BadStatement)?;
             verify_inner::<_, MerkleTree, Transcript>(&air, &sp.as_ref(), outer_params)
         }
         PROOF_SUITE_GOLDILOCKS_SHA3_384_V1 => {
             let sp = StarkProof384::from_bytes(&proof.proof_bytes).ok_or(VerifyError::Malformed)?;
+            precheck_outer_proof_pow::<MerkleTree384, Transcript384>(
+                COMMITTEE_L0_AIR_ID,
+                &public_inputs,
+                &dims,
+                boundaries_len,
+                &sp.as_ref(),
+                outer_params,
+            )?;
+            let air =
+                CommitteeQuorumLayer0Air::new(proof.statement).ok_or(VerifyError::BadStatement)?;
             verify_inner::<_, MerkleTree384, Transcript384>(&air, &sp.as_ref(), outer_params)
         }
         _ => Err(VerifyError::BadStatement),
@@ -1845,15 +1922,134 @@ mod tests {
                 [0x55; 32],
             )
             .unwrap();
-            assert_eq!(verify_committee_quorum_chunk_inner(&proof, &toy), Ok(()));
+            assert_eq!(
+                verify_committee_quorum_chunk_inner(&proof, &toy, None),
+                Ok(())
+            );
+            assert_eq!(
+                verify_committee_quorum_chunk_inner(
+                    &proof,
+                    &toy,
+                    Some(PROOF_SUITE_GOLDILOCKS_SHA256_V1),
+                ),
+                Ok(())
+            );
+            assert_eq!(
+                verify_committee_quorum_chunk_inner(
+                    &proof,
+                    &toy,
+                    Some(PROOF_SUITE_GOLDILOCKS_SHA3_384_V1),
+                ),
+                Err(VerifyError::BadStatement)
+            );
             // Tampering vote_msg, committee_root, or chunk_weight MUST fail verification!
             let mut bad_msg = proof.clone();
             bad_msg.statement.vote_msg[0] ^= 1;
-            assert!(verify_committee_quorum_chunk_inner(&bad_msg, &toy).is_err());
+            assert!(verify_committee_quorum_chunk_inner(&bad_msg, &toy, None).is_err());
 
             let mut bad_weight = proof.clone();
             bad_weight.statement.chunk_weight += 1;
-            assert!(verify_committee_quorum_chunk_inner(&bad_weight, &toy).is_err());
+            assert!(verify_committee_quorum_chunk_inner(&bad_weight, &toy, None).is_err());
         }
+    }
+
+    #[test]
+    fn committee_l0_precheck_pow_rejects_before_allocating_air_and_matches_exact_dims() {
+        use crate::field::Fp3;
+        use crate::proof::Opening384;
+
+        // Verify allocation-free dimension formulas match `CommitteeQuorumLayer0Air` identically
+        // across single-voter, multi-voter, padded, and unpadded chunks:
+        for (committee_size, vc, steps) in [(1u16, 1u16, 1u16), (5, 1, 2), (16, 4, 4), (64, 3, 8)] {
+            let stmt = CommitteeQuorumChunkStatement {
+                committee_root: digest_to_bytes(&[Fp::new(1); 4]),
+                committee_size,
+                vote_msg: [0x11; 32],
+                chunk_voter_count: vc,
+                first_member_index: 0,
+                last_member_index: vc - 1,
+                chunk_weight: 100,
+                chunk_start_digest: [Fp::new(2); 4],
+                chunk_end_digest: [Fp::new(3); 4],
+                chunk_steps: steps,
+                chunk_slot_offset: 0,
+                statement_digest: [Fp::new(4); 4],
+            };
+            let air = CommitteeQuorumLayer0Air::new(stmt).unwrap();
+            let tree_depth = stmt.tree_depth();
+            let pad_count = usize::from(steps) - usize::from(vc);
+            let per_voter = 3
+                + RPO_WOTS_CHAINS * (RPO_WOTS_W as usize - 1)
+                + 34
+                + RPO_XMSS_HEIGHT
+                + 2
+                + tree_depth
+                + 1
+                + 2;
+            let expected_sched_len = 1 + usize::from(vc) * per_voter + pad_count + 1;
+            assert_eq!(air.sched.len(), expected_sched_len);
+            assert_eq!(air.trace_rows(), CYCLE * expected_sched_len);
+            assert_eq!(air.boundaries().len(), 18 + 4 * usize::from(steps));
+        }
+
+        // Hostile max-fan-in chunk with bogus PoW MUST fail immediately in `precheck_outer_proof_pow`
+        // with `VerifyError::ProofOfWork` (zero multi-hundred-MiB periodic column allocation):
+        let params = StarkParams::DEFAULT;
+        let max_vc = EPOCH_COMMITTEE_MAX_FAN_IN as u16;
+        let stmt = CommitteeQuorumChunkStatement {
+            committee_root: digest_to_bytes(&[Fp::new(1); 4]),
+            committee_size: EPOCH_COMMITTEE_MAX_VALIDATORS as u16,
+            vote_msg: [0x22; 32],
+            chunk_voter_count: max_vc,
+            first_member_index: 0,
+            last_member_index: max_vc - 1,
+            chunk_weight: 1000,
+            chunk_start_digest: [Fp::new(2); 4],
+            chunk_end_digest: [Fp::new(3); 4],
+            chunk_steps: max_vc,
+            chunk_slot_offset: 0,
+            statement_digest: [Fp::new(4); 4],
+        };
+        let tree_depth = stmt.tree_depth();
+        let per_voter = 3
+            + RPO_WOTS_CHAINS * (RPO_WOTS_W as usize - 1)
+            + 34
+            + RPO_XMSS_HEIGHT
+            + 2
+            + tree_depth
+            + 1
+            + 2;
+        let rows = CYCLE * (1 + usize::from(max_vc) * per_voter + 1);
+        let dims = LayoutDims::compute(
+            rows,
+            TRACE_WIDTH,
+            NUM_CONSTRAINTS,
+            ALPHA as usize + 1,
+            rows.next_power_of_two(),
+            &params,
+        )
+        .unwrap();
+        let bogus_sp = StarkProof384 {
+            trace_root: [0x11; 48],
+            composition_root: [0x22; 48],
+            ood_trace: vec![Fp3::ZERO; dims.width],
+            ood_trace_next: vec![Fp3::ZERO; dims.width],
+            ood_composition: vec![Fp3::ZERO; dims.chunks],
+            fri_roots: vec![[0x33; 48]; dims.fri_layers],
+            fri_remainder: vec![Fp3::ZERO; dims.remainder_len],
+            pow_nonce: 0,
+            trace: Opening384::default(),
+            composition: Opening384::default(),
+            fri: Vec::new(),
+        };
+        let fake_chunk = CommitteeQuorumChunkProof {
+            statement: stmt,
+            outer_suite: PROOF_SUITE_GOLDILOCKS_SHA3_384_V1,
+            proof_bytes: bogus_sp.to_bytes(),
+        };
+        assert_eq!(
+            verify_committee_quorum_chunk(&fake_chunk, &params),
+            Err(VerifyError::ProofOfWork)
+        );
     }
 }

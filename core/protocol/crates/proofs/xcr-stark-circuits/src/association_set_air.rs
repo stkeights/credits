@@ -59,8 +59,9 @@
 //! (`docs/ZK_COMPLIANCE.md` §4 item 6) without a duplicate commitment inheriting the claim.
 
 use crate::pool::{
-    AK_DOMAIN, CLEAN_SET_DEPTH, CM_DOMAIN, MAX_NOTE_ERA, MAX_NOTE_VALUE, NF_DOMAIN, NKC_DOMAIN,
-    Note, OWNER_DOMAIN, VALUE_BITS, digest_bytes, digest_from_bytes, global_position,
+    AK_DOMAIN, CLEAN_SET_DEPTH, CM_DOMAIN, DIVERSIFIER_BYTES, DIVERSIFY_OWNER_RPO_DOMAIN,
+    MAX_NOTE_ERA, MAX_NOTE_VALUE, NF_DOMAIN, NKC_DOMAIN, Note, OWNER_DOMAIN, VALUE_BITS,
+    digest_bytes, digest_from_bytes, diversifier_to_fps, diversify_owner, global_position,
     note_commitment, nullifier_domain, nullifier_in_era, nullifier_key_commitment, owner_of,
     root_from_path_u64, spend_auth_key, zeroize_fp4,
 };
@@ -68,10 +69,13 @@ use alloc::vec;
 use alloc::vec::Vec;
 use xcr_stark::air::{Air, BoundaryConstraint};
 use xcr_stark::field::{FieldElement, Fp};
-use xcr_stark::proof::{MAX_PROOF_BYTES, StarkProof};
+use xcr_stark::proof::{MAX_PROOF_BYTES, Opening, StarkProof, StarkProof384};
 use xcr_stark::rpo::{self, CAPACITY_START, Digest, NUM_ROUNDS, STATE_WIDTH};
 use xcr_stark::rpo_air::{CYCLE, round_constraints, round_periodic_columns};
-use xcr_stark::{StarkError, StarkParams, VerifyError};
+use xcr_stark::{
+    PROOF_SUITE_GOLDILOCKS_SHA3_384_V1, PROOF_SUITE_GOLDILOCKS_SHA256_V1, ProofEnvelope,
+    StarkError, StarkParams, VerifyError,
+};
 
 /// Domain tags separating clean-origin RPO hashes from all shielded pool spend domains.
 pub const CLEAN_CM_NK_DOMAIN: u64 = 0x434C_4E31;
@@ -85,12 +89,13 @@ pub fn clean_leaf(cm: &Digest, position: u32) -> Digest {
     clean_leaf_in_era(cm, 0, position)
 }
 
-/// The clean-set leaf of the pool note `cm` at `index` of note-tree era `era`:
-/// `H_LEAF(cm, [global_position(era, index), 0, 0, 0])`. A leaf naming a note in one era never
-/// vouches for a copy of the same commitment at the same index of another era. Every global
-/// position up to era `MAX_NOTE_ERA` is below the field modulus, so none wraps onto another.
-pub fn clean_leaf_in_era(cm: &Digest, era: u32, index: u32) -> Digest {
-    rpo::merge_in_domain(
+/// Checked variant of [`clean_leaf_in_era`] returning `None` if `era > MAX_NOTE_ERA`
+/// (preventing field-modulus wraparound aliasing onto earlier eras).
+pub fn try_clean_leaf_in_era(cm: &Digest, era: u32, index: u32) -> Option<Digest> {
+    if era > MAX_NOTE_ERA {
+        return None;
+    }
+    Some(rpo::merge_in_domain(
         cm,
         &[
             Fp::new(global_position(era, index)),
@@ -99,7 +104,17 @@ pub fn clean_leaf_in_era(cm: &Digest, era: u32, index: u32) -> Digest {
             Fp::ZERO,
         ],
         Fp::new(CLEAN_LEAF_DOMAIN),
-    )
+    ))
+}
+
+/// The clean-set leaf of the pool note `cm` at `index` of note-tree era `era`:
+/// `H_LEAF(cm, [global_position(era, index), 0, 0, 0])`. A leaf naming a note in one era never
+/// vouches for a copy of the same commitment at the same index of another era. Every global
+/// position up to era `MAX_NOTE_ERA` is below the field modulus, so none wraps onto another.
+///
+/// Panics if `era > MAX_NOTE_ERA`; use [`try_clean_leaf_in_era`] on untrusted inputs.
+pub fn clean_leaf_in_era(cm: &Digest, era: u32, index: u32) -> Digest {
+    try_clean_leaf_in_era(cm, era, index).expect("note era exceeds MAX_NOTE_ERA")
 }
 
 /// The clean-set leaf of the pool note `cm` at 64-bit `global_position` (`> u32::MAX` supported
@@ -125,18 +140,19 @@ const WIDTH: usize = 25;
 /// Periodic selector columns after the 25 RPO round columns (`0..25`).
 const K_NKC: usize = 25;
 const K_OWNER: usize = 26;
-const K_CM: usize = 27;
-const K_PATH: usize = 28;
-const LVL: usize = 29;
-const K_CM_NK: usize = 30;
-const K_BIND: usize = 31;
-const K_EXCL: usize = 32;
-const LOAD_CMR: usize = 33;
-const RC_WIN: usize = 34;
-const RC_END: usize = 35;
-const K_SPEND_NF: usize = 36;
-const K_LEAF: usize = 37;
-const NUM_SELECTORS: usize = 13;
+const K_DIV: usize = 27;
+const K_CM: usize = 28;
+const K_PATH: usize = 29;
+const LVL: usize = 30;
+const K_CM_NK: usize = 31;
+const K_BIND: usize = 32;
+const K_EXCL: usize = 33;
+const LOAD_CMR: usize = 34;
+const RC_WIN: usize = 35;
+const RC_END: usize = 36;
+const K_SPEND_NF: usize = 37;
+const K_LEAF: usize = 38;
+const NUM_SELECTORS: usize = 14;
 
 // Holder signals only (`crate::holder_signal`): the note was unspent at the snapshot. The first
 // element of its spend nullifier (the key) lies strictly inside a gap `(low, next)` of the
@@ -151,11 +167,11 @@ const RB2: usize = 29;
 const RC3: usize = 30;
 const RB3: usize = 31;
 const HS_WIDTH: usize = 32;
-const K_GAP_LEAF: usize = 38;
-const K_GAP_PATH: usize = 39;
-const LOAD_NF0: usize = 40;
-const GAP_WIN: usize = 41;
-const GAP_END: usize = 42;
+const K_GAP_LEAF: usize = 39;
+const K_GAP_PATH: usize = 40;
+const LOAD_NF0: usize = 41;
+const GAP_WIN: usize = 42;
+const GAP_END: usize = 43;
 const HS_SELECTORS: usize = 5;
 /// Bits of each gap range check. Every gap of an honest tree is at most `2^61`
 /// ([`crate::holder_signal::GAP_SENTINEL_STEP`]), so both differences fit; a key outside its gap
@@ -269,7 +285,7 @@ impl CleanOriginStatement {
     }
 }
 
-/// Private prover witness `(ask, nk, value, rcv, pool_position, position, merkle_siblings)`.
+/// Private prover witness `(ask, nk, value, rcv, diversifier, pool_position, position, merkle_siblings)`.
 /// Redacted in `Debug` output and zeroized automatically on `Drop`.
 #[derive(Clone)]
 pub struct CleanOriginWitness {
@@ -277,6 +293,8 @@ pub struct CleanOriginWitness {
     pub nk: [Fp; 4],
     pub value: u64,
     pub rcv: [Fp; 3],
+    /// Diversifier used to derive the note's owner (`[0u8; 16]` for the base shielded address).
+    pub diversifier: [u8; DIVERSIFIER_BYTES],
     /// The note's position (index) in its pool note-tree era (it scopes the spend nullifier).
     pub pool_position: u32,
     /// The note-tree era the note sits in (0 unless the pool has rolled over; see
@@ -294,6 +312,7 @@ impl core::fmt::Debug for CleanOriginWitness {
             .field("nk", &"[REDACTED]")
             .field("value", &self.value)
             .field("rcv", &"[REDACTED]")
+            .field("diversifier", &"[REDACTED]")
             .field("pool_position", &self.pool_position)
             .field("pool_era", &self.pool_era)
             .field("position", &self.position)
@@ -316,6 +335,7 @@ impl CleanOriginWitness {
             nk,
             value: note.value,
             rcv: note.r,
+            diversifier: note.diversifier,
             pool_position,
             pool_era: 0,
             position,
@@ -339,11 +359,19 @@ impl CleanOriginWitness {
             nk,
             value: note.value,
             rcv: note.r,
+            diversifier: note.diversifier,
             pool_position,
             pool_era,
             position,
             merkle_siblings,
         })
+    }
+
+    /// Sets the note's address diversifier (for notes sent to a diversified address).
+    #[must_use]
+    pub fn with_diversifier(mut self, diversifier: [u8; DIVERSIFIER_BYTES]) -> Self {
+        self.diversifier = diversifier;
+        self
     }
 
     /// The same witness for a note in note-tree era `era`.
@@ -364,6 +392,7 @@ impl Drop for CleanOriginWitness {
         zeroize_fp4(&mut self.ask);
         zeroize_fp4(&mut self.nk);
         xcr_crypto::zeroize_slice(&mut self.rcv);
+        xcr_crypto::zeroize_bytes(&mut self.diversifier);
         xcr_crypto::zeroize_slice(core::slice::from_mut(&mut self.value));
         xcr_crypto::zeroize_slice(core::slice::from_mut(&mut self.pool_position));
         xcr_crypto::zeroize_slice(core::slice::from_mut(&mut self.pool_era));
@@ -371,35 +400,115 @@ impl Drop for CleanOriginWitness {
     }
 }
 
-/// Post-Quantum STARK Clean-Origin Proof (`tree_depth` + hash-based Goldilocks/RPO `StarkProof`).
+pub(crate) fn empty_stark_proof() -> StarkProof {
+    StarkProof {
+        trace_root: xcr_primitives::Hash32::ZERO,
+        composition_root: xcr_primitives::Hash32::ZERO,
+        ood_trace: Vec::new(),
+        ood_trace_next: Vec::new(),
+        ood_composition: Vec::new(),
+        fri_roots: Vec::new(),
+        fri_remainder: Vec::new(),
+        pow_nonce: 0,
+        trace: Opening::default(),
+        composition: Opening::default(),
+        fri: Vec::new(),
+    }
+}
+
+/// Post-Quantum STARK Clean-Origin Proof (`tree_depth` + hash-based Goldilocks/RPO STARK,
+/// supporting both suite `0x01` SHA-256 and PQ-128 suite `0x02` SHA3-384).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CleanOriginProof {
     pub tree_depth: u8,
     pub stark_proof: StarkProof,
+    /// Optional PQ-128 suite `0x02` (SHA3-384, `StarkParams::PQ_128`) proof. When `Some`,
+    /// verification and serialization use suite `0x02`.
+    pub stark_proof_384: Option<StarkProof384>,
 }
 
 impl CleanOriginProof {
+    /// Constructs a suite `0x01` (SHA-256, `StarkParams::DEFAULT`) clean-origin proof.
+    pub fn new_sha256(tree_depth: u8, stark_proof: StarkProof) -> Self {
+        Self {
+            tree_depth,
+            stark_proof,
+            stark_proof_384: None,
+        }
+    }
+
+    /// Constructs a PQ-128 suite `0x02` (SHA3-384, `StarkParams::PQ_128`) clean-origin proof.
+    pub fn new_pq128(tree_depth: u8, stark_proof_384: StarkProof384) -> Self {
+        Self {
+            tree_depth,
+            stark_proof: empty_stark_proof(),
+            stark_proof_384: Some(stark_proof_384),
+        }
+    }
+
+    /// Returns the active proof suite identifier (`0x01` SHA-256 or `0x02` SHA3-384).
+    pub fn suite_id(&self) -> u8 {
+        if self.stark_proof_384.is_some() {
+            PROOF_SUITE_GOLDILOCKS_SHA3_384_V1
+        } else {
+            PROOF_SUITE_GOLDILOCKS_SHA256_V1
+        }
+    }
+
+    /// Wraps the inner STARK proof in a versioned [`ProofEnvelope`].
+    pub fn to_envelope(&self) -> ProofEnvelope {
+        if let Some(ref p384) = self.stark_proof_384 {
+            ProofEnvelope::from_stark_proof_384(p384)
+        } else {
+            ProofEnvelope::from_stark_proof(&self.stark_proof)
+        }
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
-        let proof_bytes = self.stark_proof.to_bytes();
-        let mut out = Vec::with_capacity(1 + proof_bytes.len());
-        out.push(self.tree_depth);
-        out.extend_from_slice(&proof_bytes);
-        out
+        if let Some(ref p384) = self.stark_proof_384 {
+            let proof_bytes = p384.to_bytes();
+            let mut out = Vec::with_capacity(2 + proof_bytes.len());
+            out.push(self.tree_depth | 0x80);
+            out.push(PROOF_SUITE_GOLDILOCKS_SHA3_384_V1);
+            out.extend_from_slice(&proof_bytes);
+            out
+        } else {
+            let proof_bytes = self.stark_proof.to_bytes();
+            let mut out = Vec::with_capacity(1 + proof_bytes.len());
+            out.push(self.tree_depth);
+            out.extend_from_slice(&proof_bytes);
+            out
+        }
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        if bytes.is_empty() || bytes.len() > 1 + MAX_PROOF_BYTES {
+        if bytes.is_empty() {
             return None;
         }
-        let tree_depth = bytes[0];
+        let header = bytes[0];
+        if header & 0x80 != 0 {
+            if bytes.len() < 2 || bytes.len() > 2 + MAX_PROOF_BYTES {
+                return None;
+            }
+            let tree_depth = header & 0x7F;
+            if !(1..=MAX_CLEAN_ASSOC_DEPTH as u8).contains(&tree_depth) {
+                return None;
+            }
+            if bytes[1] != PROOF_SUITE_GOLDILOCKS_SHA3_384_V1 {
+                return None;
+            }
+            let p384 = StarkProof384::from_bytes(&bytes[2..])?;
+            return Some(Self::new_pq128(tree_depth, p384));
+        }
+        if bytes.len() > 1 + MAX_PROOF_BYTES {
+            return None;
+        }
+        let tree_depth = header;
         if !(1..=MAX_CLEAN_ASSOC_DEPTH as u8).contains(&tree_depth) {
             return None;
         }
         let stark_proof = StarkProof::from_bytes(&bytes[1..])?;
-        Some(Self {
-            tree_depth,
-            stark_proof,
-        })
+        Some(Self::new_sha256(tree_depth, stark_proof))
     }
 }
 
@@ -408,6 +517,7 @@ enum StepKind {
     Ak,
     Nkc,
     Owner,
+    Diversify,
     Cm,
     Leaf,
     Path(usize),
@@ -421,10 +531,11 @@ enum StepKind {
 }
 
 fn schedule(tree_depth: usize, unspent_check: bool) -> Vec<StepKind> {
-    let mut s = Vec::with_capacity((9 + tree_depth).max(11));
+    let mut s = Vec::with_capacity((10 + tree_depth).max(12));
     s.push(StepKind::Ak);
     s.push(StepKind::Nkc);
     s.push(StepKind::Owner);
+    s.push(StepKind::Diversify);
     let cm_idx = s.len();
     s.push(StepKind::Cm);
     s.push(StepKind::Leaf);
@@ -443,7 +554,7 @@ fn schedule(tree_depth: usize, unspent_check: bool) -> Vec<StepKind> {
             s.push(StepKind::GapPath(l));
         }
     }
-    // Ensure at least `VALUE_BITS + 2` rows follow `StepKind::Cm` (`cm_idx == 3`) for the 60-bit range check:
+    // Ensure at least `VALUE_BITS + 2` rows follow `StepKind::Cm` (`cm_idx == 4`) for the 60-bit range check:
     while CYCLE * s.len() < CYCLE * cm_idx + VALUE_BITS + 2 {
         s.push(StepKind::Dummy);
     }
@@ -540,6 +651,7 @@ impl Air for CleanOriginAir {
                     StepKind::Ak | StepKind::Dummy => None,
                     StepKind::Nkc => Some(K_NKC),
                     StepKind::Owner => Some(K_OWNER),
+                    StepKind::Diversify => Some(K_DIV),
                     StepKind::Cm => Some(K_CM),
                     StepKind::Leaf => Some(K_LEAF),
                     StepKind::Path(_) => Some(K_PATH),
@@ -557,7 +669,10 @@ impl Air for CleanOriginAir {
                     set(LVL, t - 1, Fp::new(1u64 << l));
                 }
             }
-            if matches!(kind, StepKind::Ak | StepKind::Cm | StepKind::CmNk) {
+            if matches!(
+                kind,
+                StepKind::Ak | StepKind::Owner | StepKind::Cm | StepKind::CmNk
+            ) {
                 set(LOAD_CMR, t + CYCLE - 1, Fp::ONE);
             }
             if kind == StepKind::Cm {
@@ -589,6 +704,7 @@ impl Air for CleanOriginAir {
 
         let k_nkc = per[K_NKC];
         let k_owner = per[K_OWNER];
+        let k_div = per[K_DIV];
         let k_cm = per[K_CM];
         let k_path = per[K_PATH];
         let lvl = per[LVL];
@@ -608,20 +724,27 @@ impl Air for CleanOriginAir {
 
         for j in 0..STATE_WIDTH {
             let n = next[j];
-            let cap = |len: u64, domain: E| -> E {
+            let cap = |len: u64, domain: E, is_hash: bool| -> E {
                 match j - CAPACITY_START {
                     0 => n - konst::<E>(len),
                     1 => n - domain,
+                    2 => {
+                        if is_hash {
+                            n - one
+                        } else {
+                            n
+                        }
+                    }
                     _ => n,
                 }
             };
-            let wire = |left: E, right: E, len: u64, domain: E| -> E {
+            let wire = |left: E, right: E, len: u64, domain: E, is_hash: bool| -> E {
                 if j < 4 {
                     n - left
                 } else if j < CAPACITY_START {
                     n - right
                 } else {
-                    cap(len, domain)
+                    cap(len, domain, is_hash)
                 }
             };
 
@@ -630,15 +753,22 @@ impl Air for CleanOriginAir {
             } else if j < CAPACITY_START {
                 n
             } else {
-                cap(4, konst(NKC_DOMAIN))
+                cap(4, konst(NKC_DOMAIN), true)
             };
-            let owner = wire(cur[CMR + j % 4], cur[j % 4], 0, konst(OWNER_DOMAIN));
-            let cm = if j < 4 {
+            let owner = wire(cur[CMR + j % 4], cur[j % 4], 0, konst(OWNER_DOMAIN), false);
+            let div_step = if j < 4 {
                 n - cur[j]
             } else if j < CAPACITY_START {
                 zero
             } else {
-                cap(0, konst(CM_DOMAIN))
+                cap(0, konst(DIVERSIFY_OWNER_RPO_DOMAIN), false)
+            };
+            let cm = if j < 4 {
+                n - (cur[CMR + j] + cur[BIT] * (cur[j] - cur[CMR + j]))
+            } else if j < CAPACITY_START {
+                zero
+            } else {
+                cap(0, konst(CM_DOMAIN), false)
             };
             let path = if j < 4 {
                 (one - b) * (n - cur[j])
@@ -647,18 +777,25 @@ impl Air for CleanOriginAir {
             } else {
                 n
             };
-            let cm_nk = wire(cur[CMR + j % 4], cur[NK + j % 4], 0, konst(cm_nk_domain));
+            let cm_nk = wire(
+                cur[CMR + j % 4],
+                cur[NK + j % 4],
+                0,
+                konst(cm_nk_domain),
+                false,
+            );
             // Rate elements `0..8` of `BindHash` are locked directly to `tx_binding_elements` via
-            // public boundary constraints; capacity `8..12` is locked to `[0, bind_domain, 0, 0]`:
+            // public boundary constraints; capacity `8..12` is locked to `[0, bind_domain, 1, 0]`
+            // matching `rpo::hash_elements_in_domain`:
             let bind_hash = if j < CAPACITY_START {
                 zero
             } else {
-                cap(0, konst(bind_domain))
+                cap(0, konst(bind_domain), true)
             };
-            let excl_nf = wire(cur[CMR + j % 4], cur[j % 4], 0, konst(nf_domain));
+            let excl_nf = wire(cur[CMR + j % 4], cur[j % 4], 0, konst(nf_domain), false);
             // Pool spend nullifier `H(cm, nk; NF_DOMAIN + pool_position)` from the same `cm`
             // (in `CMR`) and `nk`, in the private domain column:
-            let spend_nf = wire(cur[CMR + j % 4], cur[NK + j % 4], 0, cur[NFD]);
+            let spend_nf = wire(cur[CMR + j % 4], cur[NK + j % 4], 0, cur[NFD], false);
             // Clean leaf `H_LEAF(cm, [pool_position, 0, 0, 0])` from the `cm` digest that ends the
             // `Cm` cycle and the pool position in the nullifier domain column:
             let leaf = if j < 4 {
@@ -668,7 +805,7 @@ impl Air for CleanOriginAir {
             } else if j < CAPACITY_START {
                 n
             } else {
-                cap(0, konst(CLEAN_LEAF_DOMAIN))
+                cap(0, konst(CLEAN_LEAF_DOMAIN), false)
             };
 
             // A gap of the spent-key tree: `H_GAP([low, next, 0, 0], [0; 4])`.
@@ -681,7 +818,7 @@ impl Air for CleanOriginAir {
             } else if j < CAPACITY_START {
                 n
             } else {
-                cap(0, konst(crate::holder_signal::GAP_LEAF_DOMAIN))
+                cap(0, konst(crate::holder_signal::GAP_LEAF_DOMAIN), false)
             };
 
             out[j] = f * round[j]
@@ -689,6 +826,7 @@ impl Air for CleanOriginAir {
                 + k_gap_path * path
                 + k_nkc * nkc
                 + k_owner * owner
+                + k_div * div_step
                 + k_cm * cm
                 + k_path * path
                 + k_cm_nk * cm_nk
@@ -769,7 +907,7 @@ impl Air for CleanOriginAir {
             }
         };
 
-        // Cycle 0 (`StepKind::Ak`) initial state constraints: `s[4..8] == 0`, `s[8..12] == [4, AK_DOMAIN, 0, 0]`, `POS == 0`.
+        // Cycle 0 (`StepKind::Ak`) initial state constraints: `s[4..8] == 0`, `s[8..12] == [4, AK_DOMAIN, 1, 0]`, `POS == 0`.
         for column in 4..8 {
             b.push(BoundaryConstraint {
                 column,
@@ -790,7 +928,7 @@ impl Air for CleanOriginAir {
         b.push(BoundaryConstraint {
             column: CAPACITY_START + 2,
             row: 0,
-            value: Fp::ZERO,
+            value: Fp::ONE,
         });
         b.push(BoundaryConstraint {
             column: CAPACITY_START + 3,
@@ -899,52 +1037,76 @@ pub(crate) fn build_trace(
         let digest = rpo::digest_of(&prev);
         let mut s = [Fp::ZERO; STATE_WIDTH];
         let mut bit = Fp::ZERO;
-        let mut set = |l: &[Fp], r: &[Fp], len: u64, domain: Fp| {
+        let mut set = |l: &[Fp], r: &[Fp], len: u64, domain: Fp, is_hash: bool| {
             s[..4].copy_from_slice(l);
             s[4..8].copy_from_slice(r);
             s[CAPACITY_START] = Fp::new(len);
             s[CAPACITY_START + 1] = domain;
+            s[CAPACITY_START + 2] = if is_hash { Fp::ONE } else { Fp::ZERO };
         };
 
         match kind {
-            StepKind::Ak => set(&witness.ask, &[Fp::ZERO; 4], 4, Fp::new(AK_DOMAIN)),
-            StepKind::Nkc => set(&nk, &[Fp::ZERO; 4], 4, Fp::new(NKC_DOMAIN)),
-            StepKind::Owner => set(&cmr, &digest, 0, Fp::new(OWNER_DOMAIN)),
-            StepKind::Cm => set(
-                &digest,
-                &[
-                    Fp::new(witness.value),
-                    witness.rcv[0],
-                    witness.rcv[1],
-                    witness.rcv[2],
-                ],
-                0,
-                Fp::new(CM_DOMAIN),
-            ),
+            StepKind::Ak => set(&witness.ask, &[Fp::ZERO; 4], 4, Fp::new(AK_DOMAIN), true),
+            StepKind::Nkc => set(&nk, &[Fp::ZERO; 4], 4, Fp::new(NKC_DOMAIN), true),
+            StepKind::Owner => set(&cmr, &digest, 0, Fp::new(OWNER_DOMAIN), false),
+            StepKind::Diversify => {
+                if witness.diversifier != [0u8; DIVERSIFIER_BYTES] {
+                    bit = Fp::ONE;
+                }
+                let d_fps = diversifier_to_fps(&witness.diversifier);
+                set(
+                    &digest,
+                    &d_fps,
+                    0,
+                    Fp::new(DIVERSIFY_OWNER_RPO_DOMAIN),
+                    false,
+                );
+            }
+            StepKind::Cm => {
+                let eff_owner = if witness.diversifier == [0u8; DIVERSIFIER_BYTES] {
+                    cmr
+                } else {
+                    digest
+                };
+                set(
+                    &eff_owner,
+                    &[
+                        Fp::new(witness.value),
+                        witness.rcv[0],
+                        witness.rcv[1],
+                        witness.rcv[2],
+                    ],
+                    0,
+                    Fp::new(CM_DOMAIN),
+                    false,
+                );
+            }
             StepKind::Leaf => set(
                 &digest,
                 &[Fp::new(global), Fp::ZERO, Fp::ZERO, Fp::ZERO],
                 0,
                 Fp::new(CLEAN_LEAF_DOMAIN),
+                false,
             ),
             StepKind::Path(l) => {
                 let sib = witness.merkle_siblings[l];
                 if (witness.position >> l) & 1 == 1 {
                     bit = Fp::ONE;
                     pos += Fp::new(1u64 << l);
-                    set(&sib, &digest, 0, Fp::ZERO);
+                    set(&sib, &digest, 0, Fp::ZERO, false);
                 } else {
-                    set(&digest, &sib, 0, Fp::ZERO);
+                    set(&digest, &sib, 0, Fp::ZERO, false);
                 }
             }
-            StepKind::SpendNf => set(&cmr, &nk, 0, nf_domain),
-            StepKind::CmNk => set(&cmr, &nk, 0, Fp::new(cm_nk_domain)),
+            StepKind::SpendNf => set(&cmr, &nk, 0, nf_domain, false),
+            StepKind::CmNk => set(&cmr, &nk, 0, Fp::new(cm_nk_domain), false),
             StepKind::BindHash => {
                 s[..8].copy_from_slice(&bind_limbs);
                 s[CAPACITY_START] = Fp::ZERO;
                 s[CAPACITY_START + 1] = Fp::new(bind_domain);
+                s[CAPACITY_START + 2] = Fp::ONE;
             }
-            StepKind::ExclNf => set(&cmr, &digest, 0, Fp::new(excl_domain)),
+            StepKind::ExclNf => set(&cmr, &digest, 0, Fp::new(excl_domain), false),
             StepKind::GapLeaf => {
                 if let Some(g) = gap {
                     s[0] = Fp::new(g.low);
@@ -957,9 +1119,9 @@ pub(crate) fn build_trace(
                     let sib = g.siblings[l];
                     if (g.position >> l) & 1 == 1 {
                         bit = Fp::ONE;
-                        set(&sib, &digest, 0, Fp::ZERO);
+                        set(&sib, &digest, 0, Fp::ZERO, false);
                     } else {
-                        set(&digest, &sib, 0, Fp::ZERO);
+                        set(&digest, &sib, 0, Fp::ZERO, false);
                     }
                 }
             }
@@ -988,7 +1150,10 @@ pub(crate) fn build_trace(
             }
         }
 
-        if matches!(kind, StepKind::Ak | StepKind::Cm | StepKind::CmNk) {
+        if matches!(
+            kind,
+            StepKind::Ak | StepKind::Owner | StepKind::Cm | StepKind::CmNk
+        ) {
             cmr = rpo::digest_of(&s);
         }
         if kind == StepKind::SpendNf {
@@ -1024,17 +1189,11 @@ pub(crate) fn build_trace(
     t
 }
 
-/// Generates a 100% hash/STARK zero-knowledge `CleanOriginProof` (with `StarkParams::DEFAULT`)
-/// attesting that `(ask, nk, value, rcv, position, merkle_siblings)` opens a clean note inside
-/// `association_root`, that the same note's pool spend nullifier (at `pool_position`) is the
-/// statement's `spend_nullifier`, and deterministically binds `exclusion_nullifier` to
-/// `(cm, nk, tx_binding)`.
-pub fn prove_clean_origin(
+fn prepare_clean_origin(
     association_root: Digest,
     witness: &CleanOriginWitness,
     tx_binding: [u8; 32],
-    seed: [u8; 32],
-) -> Result<(CleanOriginStatement, CleanOriginProof), StarkError> {
+) -> Result<(CleanOriginStatement, CleanOriginAir, usize), StarkError> {
     let depth = witness.merkle_siblings.len();
     if !(1..=MAX_CLEAN_ASSOC_DEPTH).contains(&depth) {
         return Err(StarkError::InvalidTrace(
@@ -1055,7 +1214,7 @@ pub fn prove_clean_origin(
 
     let ak = spend_auth_key(&witness.ask);
     let nkc = nullifier_key_commitment(&witness.nk);
-    let owner = owner_of(&ak, &nkc);
+    let owner = diversify_owner(&owner_of(&ak, &nkc), &witness.diversifier);
     let cm = note_commitment(&owner, witness.value, &witness.rcv);
 
     let leaf = clean_leaf_in_era(&cm, witness.pool_era, witness.pool_position);
@@ -1074,6 +1233,21 @@ pub fn prove_clean_origin(
     };
     let air = CleanOriginAir::new(statement.clone(), depth)
         .ok_or(StarkError::InvalidParams("invalid clean-origin tree depth"))?;
+    Ok((statement, air, depth))
+}
+
+/// Generates a 100% hash/STARK zero-knowledge `CleanOriginProof` (suite `0x01`,
+/// `StarkParams::DEFAULT`) attesting that `(ask, nk, value, rcv, diversifier, position,
+/// merkle_siblings)` opens a clean note inside `association_root`, that the same note's pool
+/// spend nullifier (at `pool_position`) is the statement's `spend_nullifier`, and
+/// deterministically binds `exclusion_nullifier` to `(cm, nk, tx_binding)`.
+pub fn prove_clean_origin(
+    association_root: Digest,
+    witness: &CleanOriginWitness,
+    tx_binding: [u8; 32],
+    seed: [u8; 32],
+) -> Result<(CleanOriginStatement, CleanOriginProof), StarkError> {
+    let (statement, air, depth) = prepare_clean_origin(association_root, witness, tx_binding)?;
     let mut trace = build_trace(&air, witness, None);
     let res = xcr_stark::prove(&air, &trace, &StarkParams::DEFAULT, seed);
     for col in &mut trace {
@@ -1082,21 +1256,58 @@ pub fn prove_clean_origin(
     let stark_proof = res?;
     Ok((
         statement,
-        CleanOriginProof {
-            tree_depth: depth as u8,
-            stark_proof,
-        },
+        CleanOriginProof::new_sha256(depth as u8, stark_proof),
     ))
 }
 
-/// Verifies a post-quantum `CleanOriginProof` against `statement` under `StarkParams::DEFAULT`.
+/// Generates a PQ-128 (suite `0x02`, SHA3-384, `StarkParams::PQ_128`) `CleanOriginProof`.
+pub fn prove_clean_origin_pq128(
+    association_root: Digest,
+    witness: &CleanOriginWitness,
+    tx_binding: [u8; 32],
+    seed: [u8; 32],
+) -> Result<(CleanOriginStatement, CleanOriginProof), StarkError> {
+    let (statement, air, depth) = prepare_clean_origin(association_root, witness, tx_binding)?;
+    let mut trace = build_trace(&air, witness, None);
+    let res = xcr_stark::prove_384(&air, &trace, &StarkParams::PQ_128, seed);
+    for col in &mut trace {
+        xcr_crypto::zeroize_slice(col);
+    }
+    let stark_proof_384 = res?;
+    Ok((
+        statement,
+        CleanOriginProof::new_pq128(depth as u8, stark_proof_384),
+    ))
+}
+
+/// Verifies a post-quantum `CleanOriginProof` against `statement`, dispatching suite `0x01`
+/// (`StarkParams::DEFAULT`) and PQ-128 suite `0x02` (`StarkParams::PQ_128`).
 pub fn verify_clean_origin(
     statement: &CleanOriginStatement,
     proof: &CleanOriginProof,
 ) -> Result<(), VerifyError> {
     let air = CleanOriginAir::new(statement.clone(), proof.tree_depth as usize)
         .ok_or(VerifyError::BadStatement)?;
-    xcr_stark::verify(&air, &proof.stark_proof, &StarkParams::DEFAULT)
+    if let Some(ref p384) = proof.stark_proof_384 {
+        xcr_stark::verify_384(&air, p384, &StarkParams::PQ_128)
+    } else {
+        xcr_stark::verify(&air, &proof.stark_proof, &StarkParams::DEFAULT)
+    }
+}
+
+/// Suite-pinned verifier requiring a PQ-128 (suite `0x02`, SHA3-384, `StarkParams::PQ_128`)
+/// `CleanOriginProof`; rejects suite `0x01` downgrades with [`VerifyError::BadStatement`].
+pub fn verify_clean_origin_pq128(
+    statement: &CleanOriginStatement,
+    proof: &CleanOriginProof,
+) -> Result<(), VerifyError> {
+    let p384 = proof
+        .stark_proof_384
+        .as_ref()
+        .ok_or(VerifyError::BadStatement)?;
+    let air = CleanOriginAir::new(statement.clone(), proof.tree_depth as usize)
+        .ok_or(VerifyError::BadStatement)?;
+    xcr_stark::verify_384(&air, p384, &StarkParams::PQ_128)
 }
 
 #[cfg(test)]
@@ -1447,6 +1658,7 @@ mod tests {
                 nk: bad_nk,
                 value: clean_note.value,
                 rcv: clean_note.r,
+                diversifier: clean_note.diversifier,
                 pool_position: 7,
                 pool_era: 0,
                 position: 19,
@@ -1497,5 +1709,44 @@ mod tests {
             }
         }
         assert!(checked >= 20);
+    }
+
+    /// Regression test for STARK-M04 and STARK-M05:
+    /// - `try_clean_leaf_in_era` rejects `era > MAX_NOTE_ERA` without field aliasing.
+    /// - PQ-128 (suite 0x02, SHA3-384) `CleanOriginProof` proves, round-trips, verifies, and
+    ///   rejects suite 0x01 downgrades under `verify_clean_origin_pq128`.
+    #[test]
+    fn clean_origin_pq128_roundtrips_rejects_downgrade_and_checks_era_bounds() {
+        let cm = [Fp::new(42); 4];
+        assert!(try_clean_leaf_in_era(&cm, MAX_NOTE_ERA, 0).is_some());
+        assert!(try_clean_leaf_in_era(&cm, MAX_NOTE_ERA + 1, 0).is_none());
+        assert!(try_clean_leaf_in_era(&cm, u32::MAX, 0).is_none());
+
+        let alice = SpendingKey::from_seed(&[0x91; 32]);
+        let (note, _) = create_note(&alice.address(), 12_345, b"pq128-co", &[0x92; 32]).unwrap();
+        let (root, path_of) = build_small_rpo_tree(4, &[(2, clean_leaf(&note.commitment(), 5))]);
+        let witness = CleanOriginWitness::from_note(&note, alice.ask, alice.nk, 5, 2, path_of(2));
+
+        let (st_pq, pf_pq) =
+            prove_clean_origin_pq128(root, &witness, [0xab; 32], [0xcd; 32]).unwrap();
+        assert_eq!(pf_pq.suite_id(), PROOF_SUITE_GOLDILOCKS_SHA3_384_V1);
+        let wire = pf_pq.to_bytes();
+        let decoded = CleanOriginProof::from_bytes(&wire).expect("PQ-128 proof decodes");
+        assert_eq!(decoded, pf_pq);
+        assert_eq!(verify_clean_origin(&st_pq, &decoded), Ok(()));
+        assert_eq!(verify_clean_origin_pq128(&st_pq, &decoded), Ok(()));
+
+        // Corrupt header suite byte -> decode fails:
+        let mut bad_suite = wire;
+        bad_suite[1] = 0x99;
+        assert!(CleanOriginProof::from_bytes(&bad_suite).is_none());
+
+        // Suite 0x01 proof fails suite-pinned PQ-128 verification:
+        let (st_01, pf_01) = prove_clean_origin(root, &witness, [0xab; 32], [0xce; 32]).unwrap();
+        assert_eq!(verify_clean_origin(&st_01, &pf_01), Ok(()));
+        assert_eq!(
+            verify_clean_origin_pq128(&st_01, &pf_01),
+            Err(VerifyError::BadStatement)
+        );
     }
 }

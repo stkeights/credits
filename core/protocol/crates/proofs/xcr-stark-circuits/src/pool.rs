@@ -106,21 +106,24 @@ mod notes;
 mod viewing_keys;
 
 pub use emergency_exit::{
-    BackupNoteTree384, EMERGENCY_EXIT_M31_AIR_ID, EmergencyExitM31Air, EmergencyExitOpening,
-    EmergencyExitProof, EmergencyExitStatement, EmergencyExitWitness, M31_DIGEST_ELEMS,
-    M31_DOMAIN_BIND, M31_DOMAIN_EXIT_NF, M31_DOMAIN_OWNER, M31_HASH_WIDTH, M31_PERM_ROUNDS,
-    M31Digest, SunsetTrigger, TurnstileSunsetCondition, backup_note_commitment,
-    backup_root_from_path_u64, derive_emergency_m31_keys, encode_exit_context_m31, m31_apply_round,
-    m31_compress, m31_digest_from_bytes, m31_digest_to_bytes, m31_exit_nullifier, m31_linear_layer,
-    m31_owner_commitment, m31_permute, m31_round_constants, prove_emergency_exit,
-    prove_emergency_exit_with_params, verify_emergency_exit, verify_emergency_exit_with_params,
+    BackupNoteTree384, EMERGENCY_EXIT_BINDING_DOMAIN, EMERGENCY_EXIT_M31_AIR_ID,
+    EmergencyExitM31Air, EmergencyExitOpening, EmergencyExitProof, EmergencyExitStatement,
+    EmergencyExitWitness, M31_DIGEST_ELEMS, M31_DOMAIN_EXIT_NF, M31_DOMAIN_OWNER, M31_HASH_WIDTH,
+    M31_PERM_ROUNDS, M31Digest, RPO_SUNSET_ASK_AUTH_AIR_ID, SunsetTrigger,
+    TurnstileSunsetCondition, backup_note_commitment, backup_root_from_path_u64,
+    derive_emergency_m31_keys, derive_rpo_sunset_nk_m31, emergency_exit_binding,
+    encode_exit_context_m31, m31_apply_round, m31_compress, m31_digest_from_bytes,
+    m31_digest_to_bytes, m31_exit_nullifier, m31_linear_layer, m31_owner_commitment, m31_permute,
+    m31_round_constants, prove_emergency_exit, prove_emergency_exit_with_params,
+    prove_rpo_sunset_ask_auth, prove_rpo_sunset_ask_auth_default, verify_emergency_exit,
+    verify_emergency_exit_with_params, verify_rpo_sunset_ask_auth,
 };
 
 pub use keys::{
-    AK_DOMAIN, DIVERSIFIER_BYTES, DIVERSIFY_OWNER_DOMAIN, LEGACY_SWEEP_KEY_PREFIX, LK_DOMAIN,
-    LegacySweepKey, NKC_DOMAIN, OWNER_DOMAIN, ShieldedAddress, ShieldedPaymentAddress, SpendingKey,
-    compute_legacy_pool_commitment, diversify_owner, legacy_auth_key, nullifier_key_commitment,
-    owner_of, spend_auth_key,
+    AK_DOMAIN, DIVERSIFIER_BYTES, DIVERSIFY_OWNER_DOMAIN, DIVERSIFY_OWNER_RPO_DOMAIN,
+    LEGACY_SWEEP_KEY_PREFIX, LK_DOMAIN, LegacySweepKey, NKC_DOMAIN, OWNER_DOMAIN, ShieldedAddress,
+    ShieldedPaymentAddress, SpendingKey, compute_legacy_pool_commitment, diversifier_to_fps,
+    diversify_owner, legacy_auth_key, nullifier_key_commitment, owner_of, spend_auth_key,
 };
 pub use note_tree::{
     CLEAN_SET_DEPTH, DEFAULT_ERA_COMPACTION_GRACE_EPOCHS, EraCompactionPolicy, MAX_NOTE_ERA,

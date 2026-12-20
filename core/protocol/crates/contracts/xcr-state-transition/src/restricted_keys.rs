@@ -47,12 +47,12 @@ use alloc::vec;
 use alloc::vec::Vec;
 use xcr_contracts::key_rotation::may_act;
 use xcr_contracts::restricted_keys::{
-    AgentQuotaPolicy, KEY_ROLE_POLL_ONLY, KEY_ROLE_TRADE_ONLY, TradeKeyBand, TradeKeyUsage,
-    check_trade_key_order_with_caps, restricted_key_bind_digest, restricted_key_use_digest,
-    verify_restricted_key_sig, verify_trade_key_bind_in,
+    AgentQuotaPolicy, KEY_ROLE_POLL_ONLY, KEY_ROLE_TRADE_ONLY, MAX_AGENT_POLICIES_PER_ACCOUNT,
+    TradeKeyBand, TradeKeyUsage, check_trade_key_order_with_caps, restricted_key_bind_digest,
+    restricted_key_use_digest, verify_restricted_key_sig, verify_trade_key_bind_in,
 };
-use xcr_crypto::{chain_domain_hash, verify_agile_signature_bytes};
-use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
+use xcr_crypto::{PublicKey, chain_domain_hash, verify_agile_signature_bytes};
+use xcr_primitives::{Address, Amount, ChainDomain, EpochId, Hash32};
 use xcr_state::{
     ArchivedAccountStub, LedgerState, MAX_POLL_VOTERS, StoredOrder, StoredTradeKey, WalRecord,
 };
@@ -627,16 +627,257 @@ pub fn agent_quota_spend_digest(
     )
 }
 
-/// Executes an autonomous AI-agent spend guarded by [`AgentQuotaPolicy`] (`[E-07]`), returning
-/// `(Outcome, Some(updated_epoch_spent_bits))` on acceptance or `(Outcome, None)` on rejection.
-///
-/// Enforces:
-/// 1. Replay nullifier check (`tx_id` not in `state.spent_nullifiers`).
-/// 2. [`AgentQuotaPolicy::check_spend`] (owner kill-switch, recipient allowlist, per-tx cap,
-///    and checked cumulative per-epoch cap).
-/// 3. Suite-agile PQ signature verification by `policy.agent_key` (`SLH-DSA-256s` `0x07`,
-///    `SLH-DSA-128s/f`, `HybridMlDsa87`, `HybridSchnorr25519MlDsa65`).
-/// 4. Minimum execution fee, deposit filter, owner balance + daily limit, and exact conservation.
+/// Canonical digest signed by `owner` to register or update an on-chain [`AgentQuotaPolicy`]
+/// (`A3-HIGH-12`).
+#[allow(clippy::too_many_arguments)]
+pub fn agent_quota_policy_register_digest(
+    chain: &ChainDomain,
+    owner: &Address,
+    policy: &AgentQuotaPolicy,
+    fee: Amount,
+    salt: &[u8; 16],
+) -> Hash32 {
+    let mut allow_buf = Vec::with_capacity(policy.allowed_recipients.len() * 32);
+    for addr in &policy.allowed_recipients {
+        allow_buf.extend_from_slice(addr.as_bytes());
+    }
+    chain_domain_hash(
+        "XCR.AGENT_QUOTA.SPEND.V1",
+        chain,
+        &[
+            b"REGISTER_POLICY",
+            owner.as_bytes(),
+            &[policy.agent_key.scheme as u8],
+            policy.agent_key.merkle_root.as_bytes(),
+            &policy.max_bits_per_epoch.to_le_bytes(),
+            &policy.max_bits_per_tx.to_le_bytes(),
+            &allow_buf,
+            &[u8::from(policy.revoked_by_owner)],
+            &[u8::from(policy.expiry_epoch.is_some())],
+            &policy.expiry_epoch.unwrap_or(0).to_le_bytes(),
+            &fee.bits().to_le_bytes(),
+            salt,
+        ],
+    )
+}
+
+/// Canonical digest signed by `owner` to revoke a persisted on-chain [`AgentQuotaPolicy`]
+/// (`A3-HIGH-12`).
+pub fn agent_quota_policy_revoke_digest(
+    chain: &ChainDomain,
+    owner: &Address,
+    agent: &Address,
+    fee: Amount,
+    salt: &[u8; 16],
+) -> Hash32 {
+    chain_domain_hash(
+        "XCR.AGENT_QUOTA.SPEND.V1",
+        chain,
+        &[
+            b"REVOKE_POLICY",
+            owner.as_bytes(),
+            agent.as_bytes(),
+            &fee.bits().to_le_bytes(),
+            salt,
+        ],
+    )
+}
+
+/// Registers (or updates) a persisted [`AgentQuotaPolicy`] in `LedgerState::agent_quota_policies`
+/// via [`WalRecord::UpsertAgentQuotaPolicy`] (`A3-HIGH-12`).
+#[allow(clippy::too_many_arguments)]
+pub fn register_agent_quota_policy(
+    chain: &ChainDomain,
+    owner: &Address,
+    owner_pubkey: &PublicKey,
+    policy: AgentQuotaPolicy,
+    fee: Amount,
+    salt: &[u8; 16],
+    owner_signature_bytes: &[u8],
+    state: &LedgerState,
+    ctx: &Ctx,
+) -> Outcome {
+    let tx_id = agent_quota_policy_register_digest(chain, owner, &policy, fee, salt);
+    if state.spent_nullifiers.contains(&tx_id) {
+        return unchanged(state, tx_id, Amount::ZERO, "agent quota policy registered");
+    }
+    if fee < ctx.min_fee {
+        return reject(state, tx_id, "fee below minimum");
+    }
+    if let Err(err) = policy.validate() {
+        return reject(state, tx_id, err);
+    }
+    if policy.revoked_by_owner {
+        return reject(
+            state,
+            tx_id,
+            "new AgentQuotaPolicy cannot be registered already revoked",
+        );
+    }
+    let agent = policy.agent_key.to_address();
+    if state.agent_quota_policy(owner, &agent).is_none()
+        && state.agent_quota_policy_count(owner) >= MAX_AGENT_POLICIES_PER_ACCOUNT
+    {
+        return reject(state, tx_id, "maximum agent quota policies reached");
+    }
+    if !may_act(state, owner, owner_pubkey)
+        || verify_agile_signature_bytes(
+            owner_pubkey,
+            tx_id.as_bytes(),
+            owner_signature_bytes,
+            None,
+            None,
+        )
+        .is_err()
+    {
+        return reject(state, tx_id, "invalid owner signature for AgentQuotaPolicy");
+    }
+    let new_owner_bal = match debit_balance_checked(state, owner, fee) {
+        Ok(b) => b,
+        Err(err) => return reject(state, tx_id, err),
+    };
+    let fs = charge_split(ctx.legacy_supply_floor_bps, fee);
+    Change::receipt(
+        vec![WalRecord::UpsertAgentQuotaPolicy {
+            tx_id: Some(tx_id),
+            owner: *owner,
+            policy,
+            account_updates: vec![(*owner, new_owner_bal)],
+            fee_burned: fs.burned,
+        }],
+        Some(fs),
+        tx_id,
+        fee,
+        format!("AgentQuotaPolicy persisted for agent {}", agent.short_hex()),
+    )
+}
+
+/// Revokes a persisted on-chain [`AgentQuotaPolicy`] via [`WalRecord::UpsertAgentQuotaPolicy`],
+/// permanently blocking all future spends by `agent` (`A3-HIGH-12`).
+#[allow(clippy::too_many_arguments)]
+pub fn revoke_agent_quota_policy(
+    chain: &ChainDomain,
+    owner: &Address,
+    owner_pubkey: &PublicKey,
+    agent: &Address,
+    fee: Amount,
+    salt: &[u8; 16],
+    owner_signature_bytes: &[u8],
+    state: &LedgerState,
+    ctx: &Ctx,
+) -> Outcome {
+    let tx_id = agent_quota_policy_revoke_digest(chain, owner, agent, fee, salt);
+    if state.spent_nullifiers.contains(&tx_id) {
+        return unchanged(state, tx_id, Amount::ZERO, "agent quota policy revoked");
+    }
+    if fee < ctx.min_fee {
+        return reject(state, tx_id, "fee below minimum");
+    }
+    let Some(mut policy) = state.agent_quota_policy(owner, agent).cloned() else {
+        return reject(state, tx_id, "AgentQuotaPolicy not found");
+    };
+    if !may_act(state, owner, owner_pubkey)
+        || verify_agile_signature_bytes(
+            owner_pubkey,
+            tx_id.as_bytes(),
+            owner_signature_bytes,
+            None,
+            None,
+        )
+        .is_err()
+    {
+        return reject(
+            state,
+            tx_id,
+            "invalid owner signature for AgentQuotaPolicy revocation",
+        );
+    }
+    let new_owner_bal = match debit_balance_checked(state, owner, fee) {
+        Ok(b) => b,
+        Err(err) => return reject(state, tx_id, err),
+    };
+    policy.revoke();
+    let fs = charge_split(ctx.legacy_supply_floor_bps, fee);
+    Change::receipt(
+        vec![WalRecord::UpsertAgentQuotaPolicy {
+            tx_id: Some(tx_id),
+            owner: *owner,
+            policy,
+            account_updates: vec![(*owner, new_owner_bal)],
+            fee_burned: fs.burned,
+        }],
+        Some(fs),
+        tx_id,
+        fee,
+        format!("AgentQuotaPolicy revoked for agent {}", agent.short_hex()),
+    )
+}
+
+/// Executes an autonomous agent spend strictly against the on-chain persisted
+/// [`LedgerState::agent_quota_policies`] and [`LedgerState::agent_quota_epoch_spends`], enforcing
+/// exact active ledger epoch binding (`epoch == current_ledger_epoch`), on-chain
+/// `AgentQuotaPolicy::expiry_epoch`, `amount + fee` accounting against BOTH per-tx and per-epoch
+/// caps, recipient allowlist, and owner revocation, and persisting the updated epoch spend via
+/// [`WalRecord::RecordAgentQuotaSpend`] (`A3-HIGH-12`, `RA3-CRIT-07`).
+#[allow(clippy::too_many_arguments)]
+pub fn execute_persisted_agent_quota_spend(
+    chain: &ChainDomain,
+    owner: &Address,
+    agent: &Address,
+    recipient: &Address,
+    amount: Amount,
+    fee: Amount,
+    epoch: u64,
+    expiry_epoch: Option<u64>,
+    salt: &[u8; 16],
+    agent_signature_bytes: &[u8],
+    state: &LedgerState,
+    ctx: &Ctx,
+) -> Outcome {
+    let tx_id = agent_quota_spend_digest(chain, owner, recipient, amount, fee, epoch, salt);
+    if state.spent_nullifiers.contains(&tx_id) {
+        return unchanged(state, tx_id, Amount::ZERO, "agent quota spend recorded");
+    }
+    let current_ledger_epoch = state
+        .seal_clock()
+        .map_or(state.latest_epoch.0, |c| c.epoch.0);
+    if epoch != current_ledger_epoch {
+        return reject(
+            state,
+            tx_id,
+            "agent quota spend epoch does not match current ledger epoch",
+        );
+    }
+    if let Some(exp) = expiry_epoch
+        && current_ledger_epoch >= exp
+    {
+        return reject(state, tx_id, "AgentQuotaPolicy authorization expired");
+    }
+    let Some(policy) = state.agent_quota_policy(owner, agent) else {
+        return reject(state, tx_id, "persisted AgentQuotaPolicy not found");
+    };
+    if policy.is_expired_at(current_ledger_epoch) {
+        return reject(state, tx_id, "AgentQuotaPolicy expired");
+    }
+    let persisted_spent =
+        state.agent_quota_epoch_spent(owner, agent, EpochId(current_ledger_epoch));
+    execute_agent_quota_spend_tracked(
+        chain,
+        owner,
+        policy,
+        persisted_spent,
+        recipient,
+        amount,
+        fee,
+        epoch,
+        salt,
+        agent_signature_bytes,
+        state,
+        ctx,
+    )
+    .0
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn execute_agent_quota_spend_tracked(
     chain: &ChainDomain,
@@ -659,15 +900,78 @@ pub fn execute_agent_quota_spend_tracked(
             None,
         );
     }
+    // `RA3-CRIT-07` (1): Strictly bind spend `epoch` to the authoritative ledger epoch so an
+    // agent can never self-choose arbitrary fresh epochs or backdate past expiry.
+    let current_ledger_epoch = state
+        .seal_clock()
+        .map_or(state.latest_epoch.0, |c| c.epoch.0);
+    if epoch != current_ledger_epoch {
+        return (
+            reject(
+                state,
+                tx_id,
+                "agent quota spend epoch does not match current ledger epoch",
+            ),
+            None,
+        );
+    }
+    if amount.is_zero() {
+        return (reject(state, tx_id, "agent spend amount must be > 0"), None);
+    }
     if fee < ctx.min_fee {
         return (reject(state, tx_id, "fee below minimum"), None);
     }
-    let next_epoch_spent = match policy.check_spend(amount.bits(), epoch_spent_bits, recipient) {
+    // `RA3-CRIT-07` (4): ALWAYS load and require the exact on-chain persisted policy, rejecting
+    // any unpersisted or caller-relaxed policy struct.
+    let agent = policy.agent_key.to_address();
+    let Some(persisted_policy) = state.agent_quota_policy(owner, &agent) else {
+        return (
+            reject(state, tx_id, "persisted AgentQuotaPolicy not found"),
+            None,
+        );
+    };
+    if persisted_policy != policy {
+        return (
+            reject(
+                state,
+                tx_id,
+                "caller-supplied AgentQuotaPolicy does not match on-chain persisted policy",
+            ),
+            None,
+        );
+    }
+    if persisted_policy.revoked_by_owner {
+        return (
+            reject(state, tx_id, "AgentQuotaPolicy revoked on-chain by owner"),
+            None,
+        );
+    }
+    // `RA3-CRIT-07` (2): Unconditionally enforce persisted on-chain `expiry_epoch`.
+    if persisted_policy.is_expired_at(current_ledger_epoch) {
+        return (reject(state, tx_id, "AgentQuotaPolicy expired"), None);
+    }
+    // `RA3-CRIT-07` (3): Charge BOTH `amount` AND `fee` against per-tx and per-epoch caps so an
+    // agent can never drain owner balance by attaching huge fees to tiny transfers.
+    let Some(total_debit_bits) = amount.bits().checked_add(fee.bits()) else {
+        return (
+            reject(state, tx_id, "agent spend amount + fee overflow"),
+            None,
+        );
+    };
+    let effective_spent = state
+        .agent_quota_epoch_spent(owner, &agent, EpochId(current_ledger_epoch))
+        .max(epoch_spent_bits);
+    let next_epoch_spent = match persisted_policy.check_spend_at_epoch(
+        total_debit_bits,
+        effective_spent,
+        recipient,
+        current_ledger_epoch,
+    ) {
         Ok(next) => next,
         Err(err) => return (reject(state, tx_id, err), None),
     };
     if verify_agile_signature_bytes(
-        &policy.agent_key,
+        &persisted_policy.agent_key,
         tx_id.as_bytes(),
         agent_signature_bytes,
         None,
@@ -688,15 +992,7 @@ pub fn execute_agent_quota_spend_tracked(
     let net_debit = if owner == recipient {
         fee
     } else {
-        match amount.checked_add(fee) {
-            Some(tot) => tot,
-            None => {
-                return (
-                    reject(state, tx_id, "agent spend amount + fee overflow"),
-                    None,
-                );
-            }
-        }
+        Amount::from_bits(total_debit_bits)
     };
     let new_owner_bal = match debit_balance_checked(state, owner, net_debit) {
         Ok(b) => b,
@@ -712,11 +1008,12 @@ pub fn execute_agent_quota_spend_tracked(
         return (reject(state, tx_id, err), None);
     }
     let fs = charge_split(ctx.legacy_supply_floor_bps, fee);
-    let mut records = vec![WalRecord::UpsertLaneOrBundle {
-        tx_id,
-        lane_update: None,
-        order_updates: Vec::new(),
-        asset_updates: Vec::new(),
+    let mut records = vec![WalRecord::RecordAgentQuotaSpend {
+        tx_id: Some(tx_id),
+        owner: *owner,
+        agent,
+        epoch: EpochId(current_ledger_epoch),
+        epoch_spent_bits: next_epoch_spent,
         account_updates: accounts.into_iter().collect(),
         fee_burned: fs.burned,
     }];
@@ -731,7 +1028,7 @@ pub fn execute_agent_quota_spend_tracked(
             amount.format_symbolic(),
             recipient.short_hex(),
             next_epoch_spent,
-            policy.max_bits_per_epoch
+            persisted_policy.max_bits_per_epoch
         ),
     );
     (outcome, Some(next_epoch_spent))
@@ -1075,5 +1372,374 @@ mod state_14_16_17_tests {
             state.accounts[&bob.address()].state.balance.bits(),
             bob_archived_before + expected_bond + pledge_amt.bits()
         );
+    }
+
+    #[test]
+    fn ra3_crit07_agent_quota_blocks_all_four_bypasses() {
+        use xcr_crypto::{Keypair, SignatureScheme, sign_agile_envelope};
+
+        let chain = NetworkProfile::LocalDevnet.chain_domain();
+        let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+        let ctx = Ctx::new(schedule.rules_at(EpochId(0)), 1_900_000_000);
+        let fee = ctx.min_fee;
+
+        let s_owner = [0xC1; 32];
+        let s_vendor = [0xC2; 32];
+        let mut owner = account_keypair(&s_owner);
+        let vendor = account_keypair(&s_vendor);
+        let mut agent = Keypair::from_seed(SignatureScheme::SlhDsa256s, [0xC3; 32]);
+        let mut unpersisted_agent = Keypair::from_seed(SignatureScheme::SlhDsa256s, [0xC4; 32]);
+
+        let mut state = LedgerState::new();
+        state.latest_epoch = EpochId(10);
+        let bal = Amount::from_credits(100).unwrap();
+        for kp in [&owner, &vendor] {
+            state.apply_in_memory(
+                WalRecord::UpsertAccount {
+                    address: kp.address(),
+                    public_key: kp.public_key(),
+                    state: AccountState::new(bal, bal),
+                },
+                true,
+            );
+        }
+
+        // Register persisted policy expiring at epoch 12 (`expiry_epoch: Some(12)`),
+        // per-tx cap `fee + 10_000` bits, per-epoch cap `fee + 15_000` bits.
+        let max_per_tx = fee.bits() + 10_000;
+        let max_per_epoch = fee.bits() + 15_000;
+        let policy = AgentQuotaPolicy {
+            agent_key: agent.public_key(),
+            max_bits_per_epoch: max_per_epoch,
+            max_bits_per_tx: max_per_tx,
+            allowed_recipients: vec![vendor.address()],
+            revoked_by_owner: false,
+            expiry_epoch: Some(12),
+        };
+        let agent_addr = agent.public_key().to_address();
+        let reg_dig =
+            agent_quota_policy_register_digest(&chain, &owner.address(), &policy, fee, &[0x11; 16]);
+        let reg_sig = sign_agile_envelope(&mut owner, reg_dig.as_bytes()).unwrap();
+        let Outcome::Write(reg_ch) = register_agent_quota_policy(
+            &chain,
+            &owner.address(),
+            &owner.public_key(),
+            policy.clone(),
+            fee,
+            &[0x11; 16],
+            &reg_sig,
+            &state,
+            &ctx,
+        ) else {
+            panic!("register_agent_quota_policy must succeed");
+        };
+        for r in reg_ch.records {
+            state.apply_in_memory(r, true);
+        }
+
+        let sign_spend =
+            |kp: &mut Keypair, amt: Amount, spend_fee: Amount, ep: u64, salt: [u8; 16]| {
+                let d = agent_quota_spend_digest(
+                    &chain,
+                    &owner.address(),
+                    &vendor.address(),
+                    amt,
+                    spend_fee,
+                    ep,
+                    &salt,
+                );
+                sign_agile_envelope(kp, d.as_bytes()).unwrap()
+            };
+
+        // Bypass 1: Self-chosen epoch (`epoch = 11 != latest_epoch 10`) -> REJECTED!
+        let sig_wrong_ep = sign_spend(&mut agent, Amount::from_bits(5_000), fee, 11, [1; 16]);
+        assert!(matches!(
+            execute_persisted_agent_quota_spend(
+                &chain,
+                &owner.address(),
+                &agent_addr,
+                &vendor.address(),
+                Amount::from_bits(5_000),
+                fee,
+                11,
+                None,
+                &[1; 16],
+                &sig_wrong_ep,
+                &state,
+                &ctx,
+            ),
+            Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                accepted: false,
+                ref message,
+                ..
+            }) if message.contains("current ledger epoch")
+        ));
+
+        // Bypass 3: Huge-fee drain (`amount = 100`, `fee = max_per_tx + 50_000 > max_bits_per_tx`) -> REJECTED!
+        let huge_fee = Amount::from_bits(max_per_tx + 50_000);
+        let sig_huge_fee = sign_spend(&mut agent, Amount::from_bits(100), huge_fee, 10, [2; 16]);
+        assert!(matches!(
+            execute_persisted_agent_quota_spend(
+                &chain,
+                &owner.address(),
+                &agent_addr,
+                &vendor.address(),
+                Amount::from_bits(100),
+                huge_fee,
+                10,
+                None,
+                &[2; 16],
+                &sig_huge_fee,
+                &state,
+                &ctx,
+            ),
+            Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                accepted: false,
+                ..
+            })
+        ));
+
+        // Bypass 4a: Unpersisted policy struct passed to `execute_agent_quota_spend` -> REJECTED!
+        let unpersisted_policy = AgentQuotaPolicy {
+            agent_key: unpersisted_agent.public_key(),
+            max_bits_per_epoch: max_per_epoch * 10,
+            max_bits_per_tx: max_per_tx * 10,
+            allowed_recipients: vec![vendor.address()],
+            revoked_by_owner: false,
+            expiry_epoch: None,
+        };
+        let sig_unp = sign_spend(
+            &mut unpersisted_agent,
+            Amount::from_bits(5_000),
+            fee,
+            10,
+            [3; 16],
+        );
+        assert!(matches!(
+            execute_agent_quota_spend(
+                &chain,
+                &owner.address(),
+                &unpersisted_policy,
+                0,
+                &vendor.address(),
+                Amount::from_bits(5_000),
+                fee,
+                10,
+                &[3; 16],
+                &sig_unp,
+                &state,
+                &ctx,
+            ),
+            Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                accepted: false,
+                ref message,
+                ..
+            }) if message.contains("persisted AgentQuotaPolicy not found")
+        ));
+
+        // Bypass 4b: Caller-relaxed copy of persisted policy (higher caps / no expiry) -> REJECTED!
+        let relaxed_policy = AgentQuotaPolicy {
+            max_bits_per_epoch: 999_999_999,
+            max_bits_per_tx: 999_999_999,
+            expiry_epoch: None,
+            ..policy.clone()
+        };
+        let sig_rel = sign_spend(&mut agent, Amount::from_bits(5_000), fee, 10, [4; 16]);
+        assert!(matches!(
+            execute_agent_quota_spend(
+                &chain,
+                &owner.address(),
+                &relaxed_policy,
+                0,
+                &vendor.address(),
+                Amount::from_bits(5_000),
+                fee,
+                10,
+                &[4; 16],
+                &sig_rel,
+                &state,
+                &ctx,
+            ),
+            Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                accepted: false,
+                ref message,
+                ..
+            }) if message.contains("does not match on-chain persisted policy")
+        ));
+
+        // Legitimate spend at current epoch 10 records `amount + fee` in epoch_spent_bits!
+        let spend_amt = Amount::from_bits(9_000);
+        let sig_ok = sign_spend(&mut agent, spend_amt, fee, 10, [5; 16]);
+        let Outcome::Write(ok_ch) = execute_persisted_agent_quota_spend(
+            &chain,
+            &owner.address(),
+            &agent_addr,
+            &vendor.address(),
+            spend_amt,
+            fee,
+            10,
+            None,
+            &[5; 16],
+            &sig_ok,
+            &state,
+            &ctx,
+        ) else {
+            panic!("valid agent spend at current ledger epoch must succeed");
+        };
+        for r in ok_ch.records {
+            state.apply_in_memory(r, true);
+        }
+        assert_eq!(
+            state.agent_quota_epoch_spent(&owner.address(), &agent_addr, EpochId(10)),
+            spend_amt.bits() + fee.bits(),
+            "RecordAgentQuotaSpend must record amount + fee"
+        );
+
+        // Second spend whose `amount + fee` pushes cumulative past `max_per_epoch` -> REJECTED!
+        let second_amt = Amount::from_bits(1_000);
+        let sig_over_epoch = sign_spend(&mut agent, second_amt, fee, 10, [6; 16]);
+        assert!(matches!(
+            execute_persisted_agent_quota_spend(
+                &chain,
+                &owner.address(),
+                &agent_addr,
+                &vendor.address(),
+                second_amt,
+                fee,
+                10,
+                None,
+                &[6; 16],
+                &sig_over_epoch,
+                &state,
+                &ctx,
+            ),
+            Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                accepted: false,
+                ..
+            })
+        ));
+
+        // Bypass 2: Advance ledger to epoch 12 (`>= expiry_epoch 12`). BOTH current epoch 12
+        // AND forged past epoch 11 MUST BE REJECTED!
+        state.latest_epoch = EpochId(12);
+        let sig_exp12 = sign_spend(&mut agent, Amount::from_bits(1_000), fee, 12, [7; 16]);
+        assert!(matches!(
+            execute_persisted_agent_quota_spend(
+                &chain,
+                &owner.address(),
+                &agent_addr,
+                &vendor.address(),
+                Amount::from_bits(1_000),
+                fee,
+                12,
+                None,
+                &[7; 16],
+                &sig_exp12,
+                &state,
+                &ctx,
+            ),
+            Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                accepted: false,
+                ref message,
+                ..
+            }) if message.contains("expired")
+        ));
+        let sig_forged11 = sign_spend(&mut agent, Amount::from_bits(1_000), fee, 11, [8; 16]);
+        assert!(matches!(
+            execute_persisted_agent_quota_spend(
+                &chain,
+                &owner.address(),
+                &agent_addr,
+                &vendor.address(),
+                Amount::from_bits(1_000),
+                fee,
+                11,
+                None,
+                &[8; 16],
+                &sig_forged11,
+                &state,
+                &ctx,
+            ),
+            Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                accepted: false,
+                ref message,
+                ..
+            }) if message.contains("current ledger epoch")
+        ));
+
+        // RA4-HIGH-01: Mutating `policy.expiry_epoch` (`Some(12)` -> `None` or `Some(13)`) MUST
+        // change `agent_quota_policy_register_digest` and reject the owner's signature!
+        let mut reg_state = LedgerState::new();
+        reg_state.latest_epoch = EpochId(10);
+        reg_state.upsert_account_mem(
+            owner.address(),
+            xcr_state::StoredAccount {
+                public_key: owner.public_key(),
+                state: AccountState::new(Amount::from_bits(1_000_000), Amount::ZERO),
+            },
+            true,
+        );
+        let reg_salt = [0x42; 16];
+        let digest_orig =
+            agent_quota_policy_register_digest(&chain, &owner.address(), &policy, fee, &reg_salt);
+        let sig_orig = sign_agile_envelope(&mut owner, digest_orig.as_bytes()).unwrap();
+        let mut tampered_none = policy.clone();
+        tampered_none.expiry_epoch = None;
+        assert_ne!(
+            digest_orig,
+            agent_quota_policy_register_digest(
+                &chain,
+                &owner.address(),
+                &tampered_none,
+                fee,
+                &reg_salt
+            )
+        );
+        assert!(matches!(
+            register_agent_quota_policy(
+                &chain,
+                &owner.address(),
+                &owner.public_key(),
+                tampered_none,
+                fee,
+                &reg_salt,
+                &sig_orig,
+                &reg_state,
+                &ctx,
+            ),
+            Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                accepted: false,
+                ..
+            })
+        ));
+        let mut tampered_13 = policy.clone();
+        tampered_13.expiry_epoch = Some(13);
+        assert_ne!(
+            digest_orig,
+            agent_quota_policy_register_digest(
+                &chain,
+                &owner.address(),
+                &tampered_13,
+                fee,
+                &reg_salt
+            )
+        );
+        assert!(matches!(
+            register_agent_quota_policy(
+                &chain,
+                &owner.address(),
+                &owner.public_key(),
+                tampered_13,
+                fee,
+                &reg_salt,
+                &sig_orig,
+                &reg_state,
+                &ctx,
+            ),
+            Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                accepted: false,
+                ..
+            })
+        ));
     }
 }

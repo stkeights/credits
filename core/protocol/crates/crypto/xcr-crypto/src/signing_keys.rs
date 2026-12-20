@@ -420,6 +420,9 @@ impl PublicKey {
     }
 
     /// Verifies a [`SignatureScheme::HybridMlDsa87`] signature against a stored `bundle`.
+    ///
+    /// Non-Hybrid87 keys and signatures fall back to [`PublicKey::verify`], matching
+    /// [`PublicKey::verify_with_key_bundle`] parity (`ID-09`).
     pub fn verify_with_key_bundle87(
         &self,
         message: &[u8],
@@ -449,7 +452,38 @@ impl PublicKey {
                         cache,
                     )
             }
-            _ => false,
+            _ => self.verify(message, signature),
+        }
+    }
+
+    /// Suite-agile account spend verification supporting `HybridSchnorr25519MlDsa65` (with
+    /// stored [`HybridKeyBundle`]), `HybridMlDsa87` (with stored [`HybridKeyBundle87`]),
+    /// `SlhDsa`, `SlhDsa256s`, `HybridMultisig`, `WotsPlusMerkle`, and `FastSchnorr` (`ID-09`).
+    ///
+    /// Rejects cross-suite stored-bundle mismatches (e.g. a `Hybrid65` bundle supplied for a
+    /// `HybridMlDsa87` key or vice versa) instead of silently bypassing bundle verification.
+    #[must_use]
+    pub fn verify_account_spend_any(
+        &self,
+        message: &[u8],
+        signature: &Signature,
+        stored_bundle: Option<crate::key_rotation_cert::StoredKeyBundle<'_>>,
+        cache: Option<&PreparedKeyCache>,
+    ) -> bool {
+        use crate::key_rotation_cert::StoredKeyBundle;
+        match (self.scheme, stored_bundle) {
+            (SignatureScheme::HybridSchnorr25519MlDsa65, Some(StoredKeyBundle::Hybrid65(b))) => {
+                match cache {
+                    Some(c) => self.verify_with_key_bundle_cached(message, signature, b, c),
+                    None => self.verify_with_key_bundle(message, signature, b),
+                }
+            }
+            (SignatureScheme::HybridMlDsa87, Some(StoredKeyBundle::Hybrid87(b))) => {
+                self.verify_with_key_bundle87(message, signature, b, cache)
+            }
+            (SignatureScheme::HybridSchnorr25519MlDsa65, Some(StoredKeyBundle::Hybrid87(_)))
+            | (SignatureScheme::HybridMlDsa87, Some(StoredKeyBundle::Hybrid65(_))) => false,
+            (_, _) => self.verify(message, signature),
         }
     }
 

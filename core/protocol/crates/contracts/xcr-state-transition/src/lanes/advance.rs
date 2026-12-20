@@ -110,9 +110,7 @@ pub fn lane_advance(
         account_updates,
         fee_burned: fs.burned,
     }];
-    if let Some(rec) = archive_rec {
-        records.push(rec);
-    }
+    records.extend(archive_rec);
     Change::receipt(
         records,
         Some(fs),

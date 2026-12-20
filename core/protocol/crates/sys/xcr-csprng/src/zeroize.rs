@@ -240,6 +240,7 @@ impl<T: Zeroize> fmt::Debug for Zeroizing<T> {
 #[allow(unsafe_code)]
 mod wipe_tests {
     use super::*;
+    use alloc::format;
 
     #[test]
     fn wipes_every_byte_and_the_spare_capacity() {

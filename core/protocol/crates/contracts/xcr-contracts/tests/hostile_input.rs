@@ -475,6 +475,7 @@ fn hostile_contract_records_never_panic() {
         max_bits_per_tx: 250,
         allowed_recipients: vec![addr(6), addr(7)],
         revoked_by_owner: false,
+        expiry_epoch: Some(1_000),
     };
     never_panics(
         "agent quota policy",

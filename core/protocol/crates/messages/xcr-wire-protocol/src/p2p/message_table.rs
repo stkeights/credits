@@ -46,6 +46,7 @@
 #![allow(deprecated)]
 
 use alloc::vec::Vec;
+use xcr_codec::wire::WireError;
 use xcr_codec::wire_table;
 use xcr_contracts::wire::{
     Addr, Amt, Bundle, Bytes, Epoch, Flag, Hash, Kem, List8, List32, NonEmptyBytes, Opt, Pubkey,
@@ -54,11 +55,11 @@ use xcr_contracts::wire::{
 use xcr_crypto::MAX_AGILE_SIG_BYTES;
 
 use super::fields::{
-    BtcHeaders, DagOrderCertCodec, DagOrderVoteCodec, DagVertexCodec, EncryptedEnvelopeCodec,
-    FastTx, GossipPayload, HandoverCert, HandoverVoteCodec, NonEmptyStr, PacketBounded,
-    PacketBoundedBytes, Peer, PeerEndpointRecordCodec, Proof, Proposal, QuorumCert, RangeU32,
-    RelayReceiptCodec, Reserves, SealCert, SealLinkItem, SealShares, Share, SockAddr,
-    SwarmBitfieldCodec, SyncPageItems, SyncRangeItems, Vote, VoteV2,
+    AgileKem, BtcHeaders, DagOrderCertCodec, DagOrderVoteCodec, DagVertexCodec,
+    EncryptedEnvelopeCodec, FastTx, GossipPayload, HandoverCert, HandoverVoteCodec, NonEmptyStr,
+    PacketBounded, PacketBoundedBytes, Peer, PeerEndpointRecordCodec, Proof, Proposal, QuorumCert,
+    RangeU32, RelayReceiptCodec, Reserves, SealCert, SealLinkItem, SealShares, Share, SockAddr,
+    SwarmBitfieldCodec, SyncPageItems, SyncRangeItems, Vote, VoteV2, ZkFoldBatchProofCodec,
 };
 use super::*;
 use crate::rpc::fields::AtMost;
@@ -67,7 +68,7 @@ use crate::rpc_node_update::{
 };
 
 wire_table! {
-    P2pMessage, delegates(encode_special, decode_special, special_size_hint);
+    P2pMessage, delegates(encode_special, decode_special, special_size_hint, try_encode: try_encode_special);
     1 => DiscoverPing { target: Addr },
     2 => DiscoverPong { observed_caller_addr: SockAddr, closest_peers: PacketBounded(Peer, 20) },
     3 => RequestHolePunch { target_peer: Addr },
@@ -197,6 +198,31 @@ wire_table! {
     89 => ReleaseChunkNotHeld {
         build_number: U64, target: NonEmptyStr(32), chunk_index: U32,
     },
+    90 => GossipStealthOutputV3 {
+        one_time_address: Addr,
+        kem_ciphertext: AgileKem,
+        ephemeral_x25519: Raw,
+        view_tag: U8,
+        memo_encrypted: Bytes(crate::rpc::MAX_STEALTH_MEMO_V3_BYTES),
+        janus_tag: Raw,
+        out_ciphertext: Bytes(xcr_crypto::MAX_STEALTH_OUT_CIPHERTEXT_BYTES),
+        epoch: Epoch,
+    },
+    91 => GossipHolderSignal {
+        signal_bytes: NonEmptyBytes(crate::rpc::MAX_HOLDER_SIGNAL_WIRE_BYTES),
+    },
+    92 => GossipZkFoldBatchProof {
+        proof: ZkFoldBatchProofCodec,
+    },
+    93 => RequestZkFoldBatchProof {
+        epoch: Epoch,
+        proof_digest: Hash,
+    },
+    94 => GossipDa2DCellSample {
+        commitment: Hash,
+        matrix_k: U16,
+        sample_bytes: NonEmptyBytes(MAX_DA_2D_CELL_SAMPLE_WIRE_BYTES),
+    },
     26 | 44 | 62 => [Hello, GenesisSeal, SealPoolSpends] via super::message_special,
 }
 
@@ -214,6 +240,18 @@ impl P2pMessage {
     /// Exact encoded length.
     pub fn encoded_size_hint(&self) -> usize {
         size_hint(self)
+    }
+
+    /// Fallible wire encoder appending to `out`, returning [`WireError`] instead of panicking
+    /// when any field violates its wire bounds. Leaves `out` unchanged on error.
+    pub fn try_encode_into(&self, out: &mut Vec<u8>) -> Result<(), WireError> {
+        try_encode_into(self, out)
+    }
+
+    /// Fallible wire encoder returning [`WireError`] instead of panicking when any field
+    /// violates its wire bounds.
+    pub fn try_encode(&self) -> Result<Vec<u8>, WireError> {
+        try_encode(self)
     }
 
     pub fn encode(&self) -> Vec<u8> {

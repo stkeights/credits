@@ -1496,8 +1496,29 @@ fn wave4b_hardening_bounds_and_new_messages() {
     };
     assert_eq!(P2pMessage::decode(&bad_v2.encode_unchecked()), None);
 
-    // 13. Custom ChainDomain round-trips via tag 0.
+    // 13. Canonical ChainDomain tags 1..=3 round-trip deterministically; non-canonical custom
+    // tag-0 ChainDomains are refused on both `try_encode` and `decode` (07 HIGH-05: zero OnceLock
+    // / Box::leak and 100% std/no_std parity).
     let mut recv = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x79; 32]);
+    let canonical_chain = ChainDomain::new(
+        NetworkProfile::Mainnet.chain_id(),
+        Hash32::from_bytes([1; 32]),
+    );
+    let canonical_receipt = SignedRelayReceipt::sign_with_hybrid(
+        canonical_chain,
+        EpochId(5),
+        Address::from_bytes([2; 32]),
+        RelayTrafficKind::FastPayment,
+        Hash32::from_bytes([3; 32]),
+        &mut recv,
+    )
+    .unwrap();
+    let canonical_ack = P2pMessage::RelayAckReceipt {
+        receipt: canonical_receipt,
+    };
+    let canonical_bytes = canonical_ack.try_encode().expect("canonical chain encodes");
+    assert_eq!(P2pMessage::decode(&canonical_bytes), Some(canonical_ack));
+
     let custom_receipt = SignedRelayReceipt::sign_with_hybrid(
         c1,
         EpochId(5),
@@ -1507,10 +1528,14 @@ fn wave4b_hardening_bounds_and_new_messages() {
         &mut recv,
     )
     .unwrap();
-    let ack = P2pMessage::RelayAckReceipt {
+    let custom_ack = P2pMessage::RelayAckReceipt {
         receipt: custom_receipt,
     };
-    assert_eq!(P2pMessage::decode(&ack.encode()), Some(ack));
+    assert_eq!(
+        custom_ack.try_encode(),
+        Err(xcr_codec::wire::WireError::InvalidDiscriminant(0))
+    );
+    assert_eq!(P2pMessage::decode(&custom_ack.encode_unchecked()), None);
 
     // 14. KeyRotationWire rejects both-None and both-Some.
     let pk = PublicKey {
@@ -1593,4 +1618,318 @@ fn sync_header_unsettled_fee_bits_round_trips_full_i128_range() {
         assert_eq!(SyncItem::decode_framed(&framed, &mut pos), Some(item));
         assert_eq!(pos, framed.len());
     }
+}
+
+#[test]
+fn stealth_v3_gossip_sync_holder_signal_and_encrypted_stealth_lookup_roundtrip() {
+    use xcr_codec::wire::WireError;
+    use xcr_consensus::holder_consent::{
+        HolderChoiceWire, SealedHolderSignal, decode_holder_signal_op, encode_holder_signal_op,
+    };
+    use xcr_crypto::{ML_KEM_768, ML_KEM_1024};
+
+    // C-10: GossipStealthOutputV3 & SyncItem::StealthOutputV3 round-trip BOTH ML-KEM-768 (1,088 B)
+    // and ML-KEM-1024 (1,568 B) while preserving janus_tag, out_ciphertext, memo_encrypted, epoch.
+    for kem_len in [ML_KEM_768.ciphertext_bytes, ML_KEM_1024.ciphertext_bytes] {
+        let gossip = P2pMessage::GossipStealthOutputV3 {
+            one_time_address: Address::from_bytes([0x11; 32]),
+            kem_ciphertext: vec![0x22; kem_len],
+            ephemeral_x25519: [0x33; 32],
+            view_tag: 0x44,
+            memo_encrypted: vec![0x55; 92],
+            janus_tag: [0x66; 16],
+            out_ciphertext: vec![0x77; 128],
+            epoch: EpochId(1_234),
+        };
+        let raw = gossip.try_encode().expect("valid V3 stealth gossip");
+        assert_eq!(raw[0], 90);
+        assert_eq!(raw.len(), gossip.encoded_size_hint());
+        assert_eq!(P2pMessage::decode(&raw), Some(gossip));
+
+        let item = SyncItem::StealthOutputV3 {
+            one_time_address: Address::from_bytes([0x11; 32]),
+            kem_ciphertext: vec![0x22; kem_len],
+            ephemeral_x25519: [0x33; 32],
+            view_tag: 0x44,
+            memo_encrypted: vec![0x55; 92],
+            janus_tag: [0x66; 16],
+            out_ciphertext: vec![0x77; 128],
+            epoch: EpochId(1_234),
+        };
+        let mut framed = Vec::new();
+        item.try_encode_framed(&mut framed)
+            .expect("valid V3 stealth sync item");
+        assert_eq!(framed.len(), item.framed_len());
+        let mut pos = 0;
+        let decoded = SyncItem::decode_framed(&framed, &mut pos).expect("decode V3 sync item");
+        assert_eq!(pos, framed.len());
+        assert_eq!(decoded, item);
+        if let SyncItem::StealthOutputV3 {
+            janus_tag,
+            out_ciphertext,
+            ..
+        } = decoded
+        {
+            assert_eq!(janus_tag, [0x66; 16]);
+            assert_eq!(out_ciphertext, vec![0x77; 128]);
+        }
+    }
+
+    // Invalid KEM ciphertext lengths are rejected by BOTH try_encode and decode without panicking.
+    for bad_kem_len in [0usize, 1087, 1089, 1567, 1569] {
+        let bad = P2pMessage::GossipStealthOutputV3 {
+            one_time_address: Address::from_bytes([0x11; 32]),
+            kem_ciphertext: vec![0x22; bad_kem_len],
+            ephemeral_x25519: [0x33; 32],
+            view_tag: 0x44,
+            memo_encrypted: Vec::new(),
+            janus_tag: [0x66; 16],
+            out_ciphertext: Vec::new(),
+            epoch: EpochId(1),
+        };
+        assert!(bad.try_encode().is_err());
+        let mut raw_bad = Vec::new();
+        raw_bad.push(90);
+        raw_bad.extend_from_slice(&[0x11; 32]);
+        raw_bad.extend_from_slice(&(bad_kem_len as u32).to_le_bytes());
+        raw_bad.extend(core::iter::repeat_n(0x22u8, bad_kem_len));
+        raw_bad.extend_from_slice(&[0x33; 32]);
+        raw_bad.push(0x44);
+        raw_bad.extend_from_slice(&0u32.to_le_bytes());
+        raw_bad.extend_from_slice(&[0x66; 16]);
+        raw_bad.extend_from_slice(&0u32.to_le_bytes());
+        raw_bad.extend_from_slice(&1u64.to_le_bytes());
+        assert_eq!(P2pMessage::decode(&raw_bad), None);
+    }
+
+    // Holder Consent GossipHolderSignal (tag 91) round-trips full SealedHolderSignal bytes.
+    let sealed = SealedHolderSignal {
+        snapshot_root: [0x11; 32],
+        unspent_root: [0x22; 32],
+        proposal: [0x33; 32],
+        choice: HolderChoiceWire::No,
+        value: u128::from(u64::MAX) + 777,
+        signal_nullifier: [0x44; 32],
+        version: 2,
+        pool_value_at_snapshot: 1_000_000_000_000,
+        proof: vec![0xaa; 512],
+    };
+    let signal_bytes = encode_holder_signal_op(&sealed);
+    let gossip_sig = P2pMessage::GossipHolderSignal {
+        signal_bytes: signal_bytes.clone(),
+    };
+    let raw_sig = gossip_sig.try_encode().expect("holder signal encodes");
+    assert_eq!(raw_sig[0], 91);
+    assert_eq!(P2pMessage::decode(&raw_sig), Some(gossip_sig));
+    assert_eq!(decode_holder_signal_op(&signal_bytes), Some(sealed));
+
+    // Empty GossipHolderSignal rejected by try_encode without panicking.
+    assert_eq!(
+        P2pMessage::GossipHolderSignal {
+            signal_bytes: Vec::new()
+        }
+        .try_encode(),
+        Err(WireError::LengthUnderflow { len: 0, min: 1 })
+    );
+
+    // BI-H02: Encrypted stealth lookup prefix 0xfeXCRSL is reserved and round-trips cleanly.
+    assert!(
+        !message_table::TAGS
+            .iter()
+            .any(|&(t, _)| t == RESERVED_STEALTH_LOOKUP_TAG)
+    );
+    let id = Hash32::from_bytes([0xab; 32]);
+    let meta = vec![0x5a; xcr_crypto::STEALTH_META_ADDRESS_BYTES];
+    let framed_lookup =
+        encode_encrypted_stealth_lookup_reply(id, &meta).expect("stealth lookup reply");
+    assert_eq!(&framed_lookup[..6], &ENCRYPTED_STEALTH_LOOKUP_PREFIX);
+    assert_eq!(P2pMessage::decode(&framed_lookup), None);
+    assert_eq!(
+        decode_encrypted_stealth_lookup_reply(&framed_lookup),
+        Some((id, meta))
+    );
+    assert_eq!(decode_encrypted_stealth_lookup_reply(b"\xfeXCRSL"), None);
+}
+
+#[test]
+fn a2_high_04_sync_range_allows_single_oversize_64_validator_slh_dsa_256s_seal_link() {
+    use xcr_consensus::{SealCertificate, SealPrecommit};
+    use xcr_crypto::SLH_DSA_256S_WIRE_SIG_BYTES;
+
+    // Build a realistic 64-validator SLH-DSA-256s SealLink (> 1.9 MiB >> 512 KiB batch target,
+    // strictly < 4 MiB MAX_FRAGMENTED_PACKET_BYTES).
+    let precommits: Vec<SealPrecommit> = (0..xcr_consensus::MAX_COMMITTEE_MEMBERS)
+        .map(|i| {
+            let mut a = [0u8; 32];
+            a[0] = i as u8;
+            a[31] = 0x77;
+            SealPrecommit {
+                validator: Address::from_bytes(a),
+                state_root: Hash32::from_bytes([0x22; 32]),
+                signature: vec![0x07; SLH_DSA_256S_WIRE_SIG_BYTES],
+                reported_unix: Some(1_800_000_000 + i as u64),
+                wide_state_commitment: None,
+            }
+        })
+        .collect();
+    let link = SyncItem::SealLink {
+        header: SealHeader {
+            epoch: EpochId(777),
+            ..SealHeader::default()
+        },
+        certificate: SealCertificate {
+            epoch: EpochId(777),
+            round: 0,
+            seal_id: Hash32::from_bytes([0x33; 32]),
+            precommits,
+        },
+        next_committee: Vec::new(),
+    };
+    let link_bytes = link.framed_len();
+    assert!(
+        link_bytes > MAX_SYNC_RANGE_BYTES,
+        "64-validator SLH-DSA-256s SealLink ({link_bytes} B) must exceed 512 KiB target"
+    );
+    assert!(link_bytes < crate::MAX_FRAGMENTED_PACKET_BYTES);
+
+    // Single oversized SealLink MUST encode & decode cleanly in SyncRangeResponse!
+    let msg = P2pMessage::SyncRangeResponse {
+        root: Hash32::from_bytes([0x44; 32]),
+        items: vec![link.clone()],
+        boundary_proof: Vec::new(),
+        has_more: true,
+    };
+    let raw = msg
+        .try_encode()
+        .expect("single 64-val SLH-DSA-256s SealLink must encode cleanly");
+    assert_eq!(raw[0], 80);
+    assert!(raw.len() <= crate::MAX_FRAGMENTED_PACKET_BYTES);
+    assert_eq!(P2pMessage::decode(&raw), Some(msg));
+
+    // Multi-item batch exceeding 512 KiB MUST STILL be rejected by both try_encode and decode!
+    let two_items = P2pMessage::SyncRangeResponse {
+        root: Hash32::from_bytes([0x44; 32]),
+        items: vec![link.clone(), link],
+        boundary_proof: Vec::new(),
+        has_more: false,
+    };
+    assert!(two_items.try_encode().is_err());
+}
+
+#[test]
+fn a3_med_01_reserves_and_consensus_codecs_try_put_fail_closed_without_panicking() {
+    use xcr_codec::wire::{Codec, WireError};
+
+    // Unsorted account_nonce_pins in SealReserves fails closed via try_encode_into without
+    // mutating `out` or panicking.
+    let unsorted = SealReserves {
+        account_nonce_pins: vec![
+            (Address::from_bytes([2u8; 32]), 1),
+            (Address::from_bytes([1u8; 32]), 1),
+        ],
+        ..SealReserves::default()
+    };
+    let mut out = vec![0xaa];
+    assert_eq!(
+        fields::Reserves.try_put(&unsorted, &mut out),
+        Err(WireError::NotStrictlySorted)
+    );
+    assert_eq!(out, vec![0xaa]);
+
+    // Zero stealth amount in SealReserves fails closed.
+    let zero_stealth = SealReserves {
+        stealth: vec![(Address::from_bytes([1u8; 32]), Amount::ZERO)],
+        ..SealReserves::default()
+    };
+    assert!(fields::Reserves.try_put(&zero_stealth, &mut out).is_err());
+    assert_eq!(out, vec![0xaa]);
+
+    // SealVoteV2 with illegal V1_256 wide_state_commitment fails closed in try_encode without
+    // panicking (A3-MED-01).
+    let bad_vote = SealVote {
+        epoch: EpochId(1),
+        round: 0,
+        kind: xcr_consensus::SealVoteKind::Prevote,
+        seal_id: None,
+        state_root: Hash32::ZERO,
+        validator: Address::from_bytes([1u8; 32]),
+        signature: vec![0x55; 65],
+        reported_unix: None,
+        wide_state_commitment: Some(StateCommitment::V1_256(Hash32::ZERO)),
+    };
+    assert!(
+        P2pMessage::SealVoteV2 { vote: bad_vote }
+            .try_encode()
+            .is_err()
+    );
+
+    // Oversized signature inside SealProposal fails closed in consensus_codec!::try_put!
+    let bad_proposal = P2pMessage::SealProposal {
+        proposal: xcr_consensus::SealProposal {
+            epoch: EpochId(1),
+            round: 0,
+            valid_round: None,
+            seal_id: Hash32::ZERO,
+            proposer: Address::from_bytes([1u8; 32]),
+            signature: vec![0x55; xcr_consensus::MAX_SEAL_SIGNATURE_BYTES + 1],
+        },
+        time_unix: 0,
+        settled_fees: Amount::ZERO,
+        shares: Vec::new(),
+        ops: Vec::new(),
+        reserves: SealReserves::default(),
+        next_epoch_seed: Hash32::ZERO,
+        next_committee_root: Hash32::ZERO,
+        endurance_after: Amount::ZERO,
+    };
+    assert!(bad_proposal.try_encode().is_err());
+}
+
+#[test]
+fn stage2_p2p_tags_92_to_94_zk_fold_and_da_2d_cell_roundtrip() {
+    use xcr_ponc::ZkFoldBatchProof;
+
+    let step_commitments = [
+        Hash32::from_bytes([0x11; 32]),
+        Hash32::from_bytes([0x22; 32]),
+    ];
+    let proof = ZkFoldBatchProof::prove(
+        EpochId(42),
+        Hash32::from_bytes([0x33; 32]),
+        Hash32::from_bytes([0x44; 32]),
+        &step_commitments,
+    )
+    .expect("prove real Suite-0x02 STARK ZkFoldBatchProof");
+    assert!(proof.verify());
+
+    let gossip_zk = P2pMessage::GossipZkFoldBatchProof {
+        proof: proof.clone(),
+    };
+    let raw_zk = gossip_zk
+        .try_encode()
+        .expect("GossipZkFoldBatchProof encodes");
+    assert_eq!(raw_zk[0], 92);
+    assert_eq!(raw_zk.len(), gossip_zk.encoded_size_hint());
+    assert_eq!(P2pMessage::decode(&raw_zk), Some(gossip_zk));
+
+    let req_zk = P2pMessage::RequestZkFoldBatchProof {
+        epoch: EpochId(42),
+        proof_digest: proof.transcript_digest(),
+    };
+    let raw_req = req_zk
+        .try_encode()
+        .expect("RequestZkFoldBatchProof encodes");
+    assert_eq!(raw_req[0], 93);
+    assert_eq!(P2pMessage::decode(&raw_req), Some(req_zk));
+
+    let da_sample = P2pMessage::GossipDa2DCellSample {
+        commitment: Hash32::from_bytes([0x55; 32]),
+        matrix_k: 4,
+        sample_bytes: vec![0xab; 512],
+    };
+    let raw_da = da_sample
+        .try_encode()
+        .expect("GossipDa2DCellSample encodes");
+    assert_eq!(raw_da[0], 94);
+    assert_eq!(P2pMessage::decode(&raw_da), Some(da_sample));
 }

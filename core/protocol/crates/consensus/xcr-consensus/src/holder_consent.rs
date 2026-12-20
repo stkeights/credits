@@ -66,12 +66,20 @@ pub const fn holder_snapshot_epoch(window_start: EpochId) -> EpochId {
     EpochId(window_start.0.saturating_sub(HOLDER_SNAPSHOT_EPOCHS))
 }
 
-/// The holder signals counted for one proposal: weight for and against, the signal
-/// nullifiers already counted, and the frozen snapshot pool value once initialized (`M-2`).
+/// The holder signals counted for one proposal: shielded pool weight for and against, separate
+/// transparent snapshot weight for and against (`HIGH-06`), the signal nullifiers already counted,
+/// and the frozen snapshot denominators once initialized (`M-2`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HolderTally {
     pub yes_weight: u128,
     pub no_weight: u128,
+    /// Transparent snapshot-weighted yes votes kept strictly separate from shielded `yes_weight`
+    /// so transparent votes are never divided by the shielded-only `pool_value_at_snapshot`
+    /// (`HIGH-06`).
+    pub transparent_yes_weight: u128,
+    /// Transparent snapshot-weighted no votes kept strictly separate from shielded `no_weight`
+    /// (`HIGH-06`).
+    pub transparent_no_weight: u128,
     counted: BTreeSet<[u8; 32]>,
     snapshot_pool_value: Option<u128>,
     pub snapshot_transparent_supply: Option<u128>,
@@ -157,8 +165,13 @@ impl HolderTally {
         {
             return false;
         }
-        if !self.count_u128(signal.nullifier(), val, signal.choice.is_yes()) {
+        if !self.counted.insert(signal.nullifier()) {
             return false;
+        }
+        if signal.choice.is_yes() {
+            self.transparent_yes_weight = self.transparent_yes_weight.saturating_add(val);
+        } else {
+            self.transparent_no_weight = self.transparent_no_weight.saturating_add(val);
         }
         self.snapshot_transparent_supply = Some(authoritative_supply_at_snapshot);
         self.transparent_context = Some(ctx);
@@ -172,9 +185,43 @@ impl HolderTally {
         self.snapshot_pool_value
     }
 
-    /// Whether these signals refuse the proposal, given the pool's value at the snapshot.
-    pub fn refuses(&self, pool_value_at_snapshot: u128) -> bool {
+    /// The frozen `(proposal, version, snapshot_epoch)` context for transparent holder signals.
+    #[inline]
+    pub const fn transparent_context(&self) -> Option<([u8; 32], u16, EpochId)> {
+        self.transparent_context
+    }
+
+    /// Evaluates refusal strictly over shielded pool signals against `pool_value_at_snapshot`.
+    pub fn refuses_shielded(&self, pool_value_at_snapshot: u128) -> bool {
         holders_refuse(self.yes_weight, self.no_weight, pool_value_at_snapshot)
+    }
+
+    /// Evaluates refusal strictly over transparent snapshot signals against
+    /// `transparent_supply_at_snapshot`.
+    pub fn refuses_transparent(&self, transparent_supply_at_snapshot: u128) -> bool {
+        holders_refuse(
+            self.transparent_yes_weight,
+            self.transparent_no_weight,
+            transparent_supply_at_snapshot,
+        )
+    }
+
+    /// Whether these signals refuse the proposal, given the shielded pool's value at the snapshot.
+    ///
+    /// When transparent signals were also recorded (`snapshot_transparent_supply = Some(t)`),
+    /// combines `(shielded + transparent)` weights against the matching combined denominator
+    /// `pool_value_at_snapshot + t` so transparent holdings are NEVER divided by a small
+    /// shielded-only denominator (`HIGH-06`).
+    pub fn refuses(&self, pool_value_at_snapshot: u128) -> bool {
+        match self.snapshot_transparent_supply {
+            Some(t_supply) => {
+                let total_yes = self.yes_weight.saturating_add(self.transparent_yes_weight);
+                let total_no = self.no_weight.saturating_add(self.transparent_no_weight);
+                let total_denom = pool_value_at_snapshot.saturating_add(t_supply);
+                holders_refuse(total_yes, total_no, total_denom)
+            }
+            None => holders_refuse(self.yes_weight, self.no_weight, pool_value_at_snapshot),
+        }
     }
 }
 
@@ -254,8 +301,46 @@ pub struct SealedHolderSignal {
 }
 
 impl SealedHolderSignal {
-    /// Statement body size (without version / pool / proof): `32 + 32 + 32 + 1 + 16 + 32 = 145` bytes.
+    /// Statement body size (without version / pool / proof): `32 + 32 + 32 + 1 + 16 + 32 = 145` bytes
+    /// (matching the 128-bit `value` `HolderSignalStatement` layout, `HIGH-06`).
     pub const STATEMENT_BYTES: usize = 32 + 32 + 32 + 1 + 16 + 32;
+
+    /// Canonical 145-byte `u128` statement encoding:
+    /// `snapshot_root (32) ‖ unspent_root (32) ‖ proposal (32) ‖ choice (1) ‖ value_u128_le (16) ‖ signal_nullifier (32)`.
+    pub fn statement_bytes(&self) -> [u8; Self::STATEMENT_BYTES] {
+        let mut out = [0u8; Self::STATEMENT_BYTES];
+        out[0..32].copy_from_slice(&self.snapshot_root);
+        out[32..64].copy_from_slice(&self.unspent_root);
+        out[64..96].copy_from_slice(&self.proposal);
+        out[96] = self.choice.to_byte();
+        out[97..113].copy_from_slice(&self.value.to_le_bytes());
+        out[113..145].copy_from_slice(&self.signal_nullifier);
+        out
+    }
+
+    /// Parses the canonical 145-byte `u128` statement prefix produced by [`Self::statement_bytes`].
+    #[allow(clippy::type_complexity)]
+    pub fn parse_statement_bytes(
+        bytes: &[u8; Self::STATEMENT_BYTES],
+    ) -> Option<(
+        [u8; 32],
+        [u8; 32],
+        [u8; 32],
+        HolderChoiceWire,
+        u128,
+        [u8; 32],
+    )> {
+        let choice = HolderChoiceWire::from_byte(bytes[96])?;
+        let value = u128::from_le_bytes(bytes[97..113].try_into().ok()?);
+        Some((
+            bytes[0..32].try_into().ok()?,
+            bytes[32..64].try_into().ok()?,
+            bytes[64..96].try_into().ok()?,
+            choice,
+            value,
+            bytes[113..145].try_into().ok()?,
+        ))
+    }
 }
 
 /// Domain for the sealed-op id a seal lists in its body.
@@ -264,16 +349,11 @@ pub const HOLDER_SIGNAL_OP_DOMAIN: &str = "XCR.HOLDER.SIGNAL.OP.V1";
 /// Largest STARK proof a sealed holder signal may carry.
 pub const MAX_HOLDER_SIGNAL_PROOF_BYTES: usize = 256 * 1024;
 
-/// Encodes a holder signal as sealed-operation bytes: statement ‖ version ‖ pool ‖ proof.
+/// Encodes a holder signal as sealed-operation bytes: statement (145 B `u128`) ‖ version ‖ pool ‖ proof.
 pub fn encode_holder_signal_op(signal: &SealedHolderSignal) -> Vec<u8> {
     let mut out =
         Vec::with_capacity(SealedHolderSignal::STATEMENT_BYTES + 2 + 16 + 4 + signal.proof.len());
-    out.extend_from_slice(&signal.snapshot_root);
-    out.extend_from_slice(&signal.unspent_root);
-    out.extend_from_slice(&signal.proposal);
-    out.push(signal.choice.to_byte());
-    out.extend_from_slice(&signal.value.to_le_bytes());
-    out.extend_from_slice(&signal.signal_nullifier);
+    out.extend_from_slice(&signal.statement_bytes());
     out.extend_from_slice(&signal.version.to_le_bytes());
     out.extend_from_slice(&signal.pool_value_at_snapshot.to_le_bytes());
     out.extend_from_slice(&(signal.proof.len() as u32).to_le_bytes());
@@ -288,8 +368,12 @@ pub fn decode_holder_signal_op(bytes: &[u8]) -> Option<SealedHolderSignal> {
     if bytes.len() < HEAD {
         return None;
     }
-    let choice = HolderChoiceWire::from_byte(bytes[96])?;
-    let value = u128::from_le_bytes(bytes[97..113].try_into().ok()?);
+    let stmt_arr: [u8; SealedHolderSignal::STATEMENT_BYTES] = bytes
+        [0..SealedHolderSignal::STATEMENT_BYTES]
+        .try_into()
+        .ok()?;
+    let (snapshot_root, unspent_root, proposal, choice, value, signal_nullifier) =
+        SealedHolderSignal::parse_statement_bytes(&stmt_arr)?;
     let version = u16::from_le_bytes(bytes[145..147].try_into().ok()?);
     let pool_value_at_snapshot = u128::from_le_bytes(bytes[147..163].try_into().ok()?);
     let proof_len = u32::from_le_bytes(bytes[163..167].try_into().ok()?) as usize;
@@ -300,12 +384,12 @@ pub fn decode_holder_signal_op(bytes: &[u8]) -> Option<SealedHolderSignal> {
         return None;
     }
     Some(SealedHolderSignal {
-        snapshot_root: bytes[0..32].try_into().ok()?,
-        unspent_root: bytes[32..64].try_into().ok()?,
-        proposal: bytes[64..96].try_into().ok()?,
+        snapshot_root,
+        unspent_root,
+        proposal,
         choice,
         value,
-        signal_nullifier: bytes[113..145].try_into().ok()?,
+        signal_nullifier,
         version,
         pool_value_at_snapshot,
         proof: bytes[167..].to_vec(),
@@ -401,18 +485,47 @@ pub fn count_sealed_holder_signal(
     )
 }
 
-/// One deployment's holder tally as the ledger stores it after a seal.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One deployment's holder tally as the ledger stores it after a seal, preserving both shielded
+/// and transparent snapshot weights & metadata across WAL / catch-up restarts (`HIGH-06`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HolderTallyRow {
     pub version: u16,
     pub yes_weight: u128,
     pub no_weight: u128,
     pub pool_value_at_snapshot: u128,
     pub nullifiers: Vec<[u8; 32]>,
+    pub transparent_yes_weight: u128,
+    pub transparent_no_weight: u128,
+    pub snapshot_transparent_supply: Option<u128>,
+    pub transparent_context: Option<([u8; 32], u16, EpochId)>,
+}
+
+impl HolderTallyRow {
+    /// Constructs a shielded-only [`HolderTallyRow`] with zeroed transparent fields.
+    pub fn new_shielded(
+        version: u16,
+        yes_weight: u128,
+        no_weight: u128,
+        pool_value_at_snapshot: u128,
+        nullifiers: Vec<[u8; 32]>,
+    ) -> Self {
+        Self {
+            version,
+            yes_weight,
+            no_weight,
+            pool_value_at_snapshot,
+            nullifiers,
+            transparent_yes_weight: 0,
+            transparent_no_weight: 0,
+            snapshot_transparent_supply: None,
+            transparent_context: None,
+        }
+    }
 }
 
 impl HolderTally {
-    /// Snapshot rows for WAL / catch-up (`nullifiers` sorted).
+    /// Snapshot rows for WAL / catch-up (`nullifiers` sorted), preserving transparent snapshot
+    /// metadata (`HIGH-06`).
     pub fn to_row(&self, version: u16, pool_value_at_snapshot: u128) -> HolderTallyRow {
         let mut nullifiers: Vec<[u8; 32]> = self.counted.iter().copied().collect();
         nullifiers.sort_unstable();
@@ -422,10 +535,15 @@ impl HolderTally {
             no_weight: self.no_weight,
             pool_value_at_snapshot,
             nullifiers,
+            transparent_yes_weight: self.transparent_yes_weight,
+            transparent_no_weight: self.transparent_no_weight,
+            snapshot_transparent_supply: self.snapshot_transparent_supply,
+            transparent_context: self.transparent_context,
         }
     }
 
-    /// Restores a row written by [`Self::to_row`].
+    /// Restores a row written by [`Self::to_row`], preserving transparent snapshot metadata
+    /// (`HIGH-06`).
     pub fn from_row(row: &HolderTallyRow) -> Self {
         let mut counted = BTreeSet::new();
         for nf in &row.nullifiers {
@@ -434,11 +552,13 @@ impl HolderTally {
         Self {
             yes_weight: row.yes_weight,
             no_weight: row.no_weight,
+            transparent_yes_weight: row.transparent_yes_weight,
+            transparent_no_weight: row.transparent_no_weight,
             counted,
             snapshot_pool_value: (row.pool_value_at_snapshot > 0)
                 .then_some(row.pool_value_at_snapshot),
-            snapshot_transparent_supply: None,
-            transparent_context: None,
+            snapshot_transparent_supply: row.snapshot_transparent_supply.filter(|&v| v > 0),
+            transparent_context: row.transparent_context,
         }
     }
 }
@@ -651,5 +771,104 @@ mod tests {
         assert_eq!(tally.no_weight, huge_note);
         // 50M / 400M = 12.5% >= 10% -> refuses!
         assert!(tally.refuses(huge_pool));
+    }
+
+    #[test]
+    fn high06_transparent_and_shielded_denominators_are_separated_and_round_trip() {
+        let mut tally = HolderTally::default();
+        let small_pool = 100_000u128;
+        let large_transparent_supply = 10_000_000u128;
+
+        // A 1% transparent holder (100_000 / 10_000_000) votes No.
+        // Under the old denominator-mixing bug, 100_000 was compared against `small_pool` (100_000)
+        // and falsely triggered a 100% refusal!
+        let t_sig = TransparentHolderSignal {
+            voter: Address::from_bytes([0x11; 32]),
+            proposal: [0xaa; 32],
+            version: 3,
+            choice: HolderChoiceWire::No,
+            snapshot_balance: Amount::from_bits(100_000),
+            snapshot_epoch: EpochId(500),
+            signature: vec![0x99; 4],
+        };
+        assert!(tally.count_transparent_signal(&t_sig, large_transparent_supply));
+        assert_eq!(tally.no_weight, 0);
+        assert_eq!(tally.transparent_no_weight, 100_000);
+        assert!(
+            !tally.refuses(small_pool),
+            "1% of combined supply (100k / 10.1M) must NEVER trigger a 10% refusal"
+        );
+        assert!(!tally.refuses_transparent(large_transparent_supply));
+        assert!(!tally.refuses_shielded(small_pool));
+
+        // Round-trip via `to_row`/`from_row` MUST preserve transparent weights & metadata!
+        let row = tally.to_row(3, small_pool);
+        assert_eq!(row.transparent_no_weight, 100_000);
+        assert_eq!(
+            row.snapshot_transparent_supply,
+            Some(large_transparent_supply)
+        );
+        assert_eq!(row.transparent_context, Some(([0xaa; 32], 3, EpochId(500))));
+        let mut restored = HolderTally::from_row(&row);
+        assert_eq!(restored.yes_weight, tally.yes_weight);
+        assert_eq!(restored.no_weight, tally.no_weight);
+        assert_eq!(
+            restored.transparent_yes_weight,
+            tally.transparent_yes_weight
+        );
+        assert_eq!(restored.transparent_no_weight, tally.transparent_no_weight);
+        assert_eq!(
+            restored.snapshot_transparent_supply,
+            tally.snapshot_transparent_supply
+        );
+        assert_eq!(restored.transparent_context(), tally.transparent_context());
+        assert_eq!(restored.snapshot_pool_value(), Some(small_pool));
+        assert!(!restored.refuses(small_pool));
+
+        // After restart, conflicting transparent supply or epoch MUST still be rejected!
+        let mut bad_t_sig = t_sig.clone();
+        bad_t_sig.voter = Address::from_bytes([0x22; 32]);
+        assert!(!restored.count_transparent_signal(&bad_t_sig, large_transparent_supply + 1));
+        bad_t_sig.snapshot_epoch = EpochId(501);
+        assert!(!restored.count_transparent_signal(&bad_t_sig, large_transparent_supply));
+
+        // A genuine >= 10% combined refusal (1_010_000 / 10_100_000 = 10%) DOES refuse!
+        let big_no = TransparentHolderSignal {
+            voter: Address::from_bytes([0x33; 32]),
+            proposal: [0xaa; 32],
+            version: 3,
+            choice: HolderChoiceWire::No,
+            snapshot_balance: Amount::from_bits(910_000),
+            snapshot_epoch: EpochId(500),
+            signature: vec![0x99; 4],
+        };
+        assert!(restored.count_transparent_signal(&big_no, large_transparent_supply));
+        assert!(restored.refuses(small_pool));
+
+        // Statement bytes alignment: 145B `u128` prefix round-trips cleanly.
+        let sig = SealedHolderSignal {
+            snapshot_root: [1; 32],
+            unspent_root: [2; 32],
+            proposal: [3; 32],
+            choice: HolderChoiceWire::Yes,
+            value: u128::from(u64::MAX) + 42,
+            signal_nullifier: [4; 32],
+            version: 7,
+            pool_value_at_snapshot: u128::from(u64::MAX) * 10,
+            proof: vec![0xab; 16],
+        };
+        let stmt = sig.statement_bytes();
+        assert_eq!(stmt.len(), 145);
+        assert_eq!(
+            SealedHolderSignal::parse_statement_bytes(&stmt),
+            Some((
+                [1; 32],
+                [2; 32],
+                [3; 32],
+                HolderChoiceWire::Yes,
+                u128::from(u64::MAX) + 42,
+                [4; 32]
+            ))
+        );
     }
 }

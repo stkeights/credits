@@ -48,8 +48,12 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
+use xcr_codec::wire::WireError;
 use xcr_consensus::NetworkProfile;
-use xcr_crypto::{ct_eq_slice, domain_hash, sha3_256};
+use xcr_crypto::{
+    Keypair, PublicKey, SignatureScheme, ct_eq_slice, domain_hash, domain_hash_shake256_256,
+    sha3_256, sign_agile_envelope, verify_agile_signature_bytes,
+};
 use xcr_primitives::{Address, EpochId, Hash32};
 
 use crate::p2p::{
@@ -62,20 +66,31 @@ use crate::peer::{decode_socket_addr, decode_socket_addr_allow_loopback, encode_
 /// Seconds per UTC day (`86,400`), rotating the global Mainline DHT rendezvous topic every 24 hours.
 pub const SECONDS_PER_UTC_DAY: u64 = 86_400;
 
-/// Standard public BitTorrent Mainline DHT bootstrap routers (independent global DHT infrastructure).
-pub const PUBLIC_MAINLINE_DHT_ROUTERS: &[&str] = &[
-    "router.bittorrent.com:6881",
-    "dht.transmissionbt.com:6881",
-    "router.utorrent.com:6881",
-];
-
-/// Extended list of third-party BEP-5 Mainline DHT entry routers for ownerless discovery.
-pub const MAINLINE_DHT_ROUTERS: &[&str] = &[
-    "router.bittorrent.com:6881",
-    "dht.transmissionbt.com:6881",
-    "router.utorrent.com:6881",
-    "dht.aelitis.com:6881",
-];
+/// Epoch rotation duration for sharded Mainline DHT rendezvous hashes (`1` UTC day).
+pub const DHT_SHARD_EPOCH_SECS: u64 = SECONDS_PER_UTC_DAY;
+/// Pre-midnight lookahead window (`30` minutes) during which `utc_day + 1` is also probed so
+/// nodes crossing `00:00:00 UTC` with clock skew converge seamlessly (`C-32`).
+pub const DHT_MIDNIGHT_LOOKAHEAD_SECS: u64 = 30 * 60;
+/// Default Mainnet rendezvous shard count (`64` shards, with mandatory shard `0` bootstrap
+/// rendezvous bucket eliminating launch cold-start misses, `C-32`).
+pub const DHT_SHARD_COUNT_MAINNET: u16 = 64;
+/// Default TestnetBeta rendezvous shard count (`8` shards).
+pub const DHT_SHARD_COUNT_TESTNET: u16 = 8;
+/// Minimum adaptive Mainnet shard count (`64`, power of 2).
+pub const MIN_ADAPTIVE_DHT_SHARDS: u16 = 64;
+/// Maximum adaptive power-of-2 shard count (`32,768`) for billion-node swarms.
+pub const MAX_DHT_SHARDS: u16 = 32_768;
+/// Mandatory bootstrap rendezvous shard index (`0`) included in every announce and lookup plan so
+/// small Genesis launch swarms converge with 0% miss rate while scaling across `1..K` (`C-32`).
+pub const MANDATORY_BOOTSTRAP_SHARD: u16 = 0;
+/// Number of distinct shards queried per cold bootstrap pass (shard `0` + 2 random shards in `1..K`).
+pub const BOOTSTRAP_QUERY_SHARDS: usize = 3;
+/// Target healthy public announcers per DHT shard for the `O(1/N)` self-regulating lottery.
+pub const DEFAULT_TARGET_SHARD_ANNOUNCERS: usize = 128;
+/// Minimum clamped target shard announcers for the `O(1/N)` lottery.
+pub const MIN_TARGET_SHARD_ANNOUNCERS: usize = 64;
+/// Maximum clamped target shard announcers for the `O(1/N)` lottery (`<= 256`).
+pub const MAX_TARGET_SHARD_ANNOUNCERS: usize = 256;
 
 /// Administratively scoped IPv4 multicast address (`239.255.88.67`, `'X' = 88, 'C' = 67`) for LAN rendezvous.
 pub const LAN_RENDEZVOUS_MULTICAST_IPV4: Ipv4Addr = Ipv4Addr::new(239, 255, 88, 67);
@@ -85,6 +100,15 @@ pub const LAN_RENDEZVOUS_PORT: u16 = 9_509;
 pub const LAN_RENDEZVOUS_MAGIC: [u8; 4] = *b"XCL1";
 /// Fixed 102-byte length of a [`LanRendezvousFrame`].
 pub const LAN_FRAME_LEN: usize = 102;
+/// Wire magic for authenticated `XCL2` LAN rendezvous beacons signed by the sender's agile PQ
+/// validator keypair (`[S3-09]`, `[CRIT-2]`).
+pub const SIGNED_LAN_BEACON_MAGIC: [u8; 4] = *b"XCL2";
+/// Signing domain for `XCL2` authenticated LAN rendezvous beacons.
+pub const SIGNED_LAN_BEACON_DOMAIN: &str = "XCR.SERVERLESS.LAN_BEACON_SIGNED.V2";
+/// Maximum allowed timestamp skew (`120` seconds) for `XCL2` signed LAN beacons.
+pub const SIGNED_LAN_BEACON_MAX_SKEW_SECS: u64 = 120;
+/// Maximum wire length of one `XCL2` signed LAN beacon (`40 KiB`, accommodating `SLH-DSA-256s`).
+pub const MAX_SIGNED_LAN_BEACON_BYTES: usize = 40 * 1024;
 
 /// 4-byte wire magic for coordinated UDP hole-punch plans (`"XCHP"`).
 pub const HOLE_PUNCH_PLAN_MAGIC: [u8; 4] = *b"XCHP";
@@ -102,6 +126,8 @@ pub const MAX_BENCODE_ITEMS: usize = 512;
 
 /// Domain tag for daily rotating BEP-5 `info_hash` derivation.
 pub const DHT_RENDEZVOUS_DOMAIN: &str = "XCR.SERVERLESS.DHT_RENDEZVOUS.V1";
+/// Domain tag for epoch-salted sharded dual-stack Mainline DHT rendezvous hashes (`C-32`, `BI-H03`).
+pub const DHT_SHARD_DOMAIN: &str = "XCR.MAINLINE_DHT.SHARD.V1";
 /// Domain prefix for static `NetworkProfile` Mainline DHT `sha3_256` rendezvous derivation.
 pub const MAINLINE_DHT_RENDEZVOUS_PREFIX: &str = "XCR.MAINLINE_DHT.RENDEZVOUS.V1:";
 /// Domain tag for the 16-byte chain tag inside `XCL1` LAN rendezvous beacons.
@@ -176,6 +202,262 @@ pub fn xor_distance(a: &[u8; 20], b: &[u8; 20]) -> [u8; 20] {
     d
 }
 
+// ── Unified Sharded Dual-Stack Mainline DHT Rendezvous (`C-32`, `BI-H03`) ───────────────────────
+
+/// Returns the default deterministic rendezvous shard count `K` for `network` (`0` on `LocalDevnet`).
+#[inline]
+#[must_use]
+pub const fn dht_shard_count(network: NetworkProfile) -> u16 {
+    match network {
+        NetworkProfile::Mainnet => DHT_SHARD_COUNT_MAINNET,
+        NetworkProfile::TestnetBeta => DHT_SHARD_COUNT_TESTNET,
+        NetworkProfile::LocalDevnet => 0,
+    }
+}
+
+/// Computes an adaptive power-of-2 shard count scaled to `estimated_network_nodes` so each shard
+/// targets `<= 256` healthy announcers from Genesis launch through `1,000,000,000` nodes.
+///
+/// When `estimated_network_nodes == 0`, returns [`dht_shard_count(network)`].
+#[must_use]
+pub fn adaptive_dht_shard_count(network: NetworkProfile, estimated_network_nodes: u64) -> u16 {
+    match network {
+        NetworkProfile::LocalDevnet => 0,
+        NetworkProfile::TestnetBeta => {
+            if estimated_network_nodes == 0 {
+                return DHT_SHARD_COUNT_TESTNET;
+            }
+            let raw = estimated_network_nodes
+                .div_ceil(MAX_TARGET_SHARD_ANNOUNCERS as u64)
+                .max(u64::from(DHT_SHARD_COUNT_TESTNET));
+            let pow2 = raw.checked_next_power_of_two().unwrap_or(1_024).min(1_024);
+            pow2 as u16
+        }
+        NetworkProfile::Mainnet => {
+            if estimated_network_nodes == 0 {
+                return DHT_SHARD_COUNT_MAINNET;
+            }
+            let raw = estimated_network_nodes
+                .div_ceil(MAX_TARGET_SHARD_ANNOUNCERS as u64)
+                .max(u64::from(MIN_ADAPTIVE_DHT_SHARDS));
+            let pow2 = raw
+                .checked_next_power_of_two()
+                .unwrap_or(u64::from(MAX_DHT_SHARDS))
+                .min(u64::from(MAX_DHT_SHARDS));
+            pow2 as u16
+        }
+    }
+}
+
+/// Self-regulating `O(1/N)` Mainline DHT announce lottery:
+/// - Returns `true` unconditionally when `observed_shard_peers < target_announcers`.
+/// - When `observed_shard_peers >= target_announcers`, returns `true` with exact integer
+///   probability `target_announcers / observed_shard_peers` using uniform 64-bit `random_u64`.
+/// - Returns `false` when `target_announcers == 0`.
+#[must_use]
+pub fn should_announce_to_dht(
+    observed_shard_peers: usize,
+    target_announcers: usize,
+    random_u64: u64,
+) -> bool {
+    if target_announcers == 0 {
+        return false;
+    }
+    if observed_shard_peers < target_announcers {
+        return true;
+    }
+    let lhs = u128::from(random_u64).saturating_mul(observed_shard_peers as u128);
+    let rhs = (target_announcers as u128).saturating_mul(1u128 << 64);
+    lhs < rhs
+}
+
+/// Returns the active UTC day numbers to query at `unix_timestamp_secs` (`C-32`):
+/// - Always includes BOTH `utc_day` AND `utc_day.saturating_sub(1)` (eliminating the
+///   `2027-01-01T00:00:00Z` UTC midnight cold-start partition; deduplicated at day `0`).
+/// - During the last [`DHT_MIDNIGHT_LOOKAHEAD_SECS`] (30 min) before UTC midnight, ALSO includes
+///   `utc_day.saturating_add(1)` so nodes crossing midnight with clock skew converge seamlessly.
+#[must_use]
+pub fn active_dht_utc_days(unix_timestamp_secs: u64) -> Vec<u64> {
+    let utc_day = unix_timestamp_secs / DHT_SHARD_EPOCH_SECS;
+    let secs_in_day = unix_timestamp_secs % DHT_SHARD_EPOCH_SECS;
+    let mut days = Vec::with_capacity(3);
+    days.push(utc_day);
+    let prev = utc_day.saturating_sub(1);
+    if !days.contains(&prev) {
+        days.push(prev);
+    }
+    if secs_in_day >= DHT_SHARD_EPOCH_SECS - DHT_MIDNIGHT_LOOKAHEAD_SECS {
+        let next = utc_day.saturating_add(1);
+        if !days.contains(&next) {
+            days.push(next);
+        }
+    }
+    days
+}
+
+/// Derives the deterministic 20-byte epoch-salted BEP-5/BEP-32 `info_hash` for
+/// `(network, utc_day, shard)` reduced modulo `shard_count`.
+///
+/// Returns `None` on `NetworkProfile::LocalDevnet` or when `shard_count == 0`.
+#[must_use]
+pub fn network_dht_shard_infohash_for_count(
+    network: NetworkProfile,
+    utc_day: u64,
+    shard: u16,
+    shard_count: u16,
+) -> Option<[u8; 20]> {
+    if matches!(network, NetworkProfile::LocalDevnet) || shard_count == 0 {
+        return None;
+    }
+    let bucket = shard % shard_count;
+    let digest = domain_hash(
+        DHT_SHARD_DOMAIN,
+        &[
+            network.chain_id().as_bytes(),
+            &utc_day.to_le_bytes(),
+            &bucket.to_le_bytes(),
+        ],
+    );
+    let mut out = [0u8; 20];
+    out.copy_from_slice(&digest.0[..20]);
+    Some(out)
+}
+
+/// Derives the deterministic 20-byte epoch-salted BEP-5/BEP-32 `info_hash` for
+/// `(network, utc_day, shard)` modulo [`dht_shard_count(network)`].
+///
+/// Returns `None` on `NetworkProfile::LocalDevnet`.
+#[must_use]
+pub fn network_dht_shard_infohash(
+    network: NetworkProfile,
+    utc_day: u64,
+    shard: u16,
+) -> Option<[u8; 20]> {
+    network_dht_shard_infohash_for_count(network, utc_day, shard, dht_shard_count(network))
+}
+
+/// Deterministic shard plan for one Mainline DHT bootstrap / refresh pass (`C-32`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DhtBootstrapShardPlan {
+    /// Shards to query across the active UTC day window (`utc_day`, `utc_day.saturating_sub(1)`,
+    /// and pre-midnight lookahead `utc_day + 1`). ALWAYS includes mandatory shard `0` plus
+    /// uniform-random shards in `1..K`.
+    pub query_shards: Vec<(u16, [u8; 20])>,
+    /// Shards to announce this node's listening port to when `announce == true`: ALWAYS includes
+    /// mandatory shard `0` (on `utc_day`, plus `utc_day - 1` when within 30 min after midnight? No,
+    /// `utc_day` shard `0` + secondary random shard in `1..K` so all queries across `utc_day` and
+    /// `utc_day - 1` overlap deterministically).
+    pub announce_shards: Vec<(u16, [u8; 20])>,
+    /// Primary announce shard (`announce_shards.first().copied()`, mandatory shard `0` when
+    /// `announce == true`).
+    pub announce_shard: Option<(u16, [u8; 20])>,
+}
+
+/// Selects bootstrap query and announce shards across an adaptive shard count for
+/// `estimated_network_nodes` (`0` uses [`dht_shard_count(network)`]):
+/// 1. Always includes BOTH `utc_day` and `utc_day.saturating_sub(1)` (plus `utc_day + 1` in the
+///    30-minute pre-midnight lookahead window) to eliminate UTC midnight launch partitions (`C-32`).
+/// 2. Always includes [`MANDATORY_BOOTSTRAP_SHARD`] (`0`) in BOTH `query_shards` AND
+///    `announce_shards`, plus uniform-random shards in `1..K` for horizontal load spread.
+#[must_use]
+pub fn select_adaptive_bootstrap_shard_plan(
+    network: NetworkProfile,
+    unix_timestamp_secs: u64,
+    announce: bool,
+    estimated_network_nodes: u64,
+    entropy: &[u8; 32],
+) -> DhtBootstrapShardPlan {
+    let k = adaptive_dht_shard_count(network, estimated_network_nodes);
+    if k == 0 {
+        return DhtBootstrapShardPlan {
+            query_shards: Vec::new(),
+            announce_shards: Vec::new(),
+            announce_shard: None,
+        };
+    }
+    let days = active_dht_utc_days(unix_timestamp_secs);
+    let current_day = days[0];
+    let target_count = BOOTSTRAP_QUERY_SHARDS.min(usize::from(k));
+
+    let mut chosen: Vec<u16> = Vec::with_capacity(target_count);
+    // C-32: Always include mandatory shard `0` bootstrap rendezvous bucket.
+    chosen.push(MANDATORY_BOOTSTRAP_SHARD);
+
+    let secondary_announce_bucket = if k > 1 {
+        let span = k - 1;
+        Some(1 + (u16::from_le_bytes([entropy[0], entropy[1]]) % span))
+    } else {
+        None
+    };
+    if announce
+        && let Some(sec) = secondary_announce_bucket
+        && !chosen.contains(&sec)
+    {
+        chosen.push(sec);
+    }
+
+    let mut offset = 2usize;
+    while chosen.len() < target_count && offset + 1 < entropy.len() {
+        let raw = u16::from_le_bytes([entropy[offset], entropy[offset + 1]]);
+        offset += 2;
+        let candidate = raw % k;
+        if !chosen.contains(&candidate) {
+            chosen.push(candidate);
+        }
+    }
+    let mut step = 1u16;
+    while chosen.len() < target_count && step < k {
+        let candidate = step % k;
+        step += 1;
+        if !chosen.contains(&candidate) {
+            chosen.push(candidate);
+        }
+    }
+
+    let mut query_shards = Vec::with_capacity(chosen.len() * days.len());
+    for &day in &days {
+        for &bucket in &chosen {
+            if let Some(ih) = network_dht_shard_infohash_for_count(network, day, bucket, k) {
+                query_shards.push((bucket, ih));
+            }
+        }
+    }
+
+    let mut announce_shards = Vec::new();
+    if announce {
+        if let Some(ih0) =
+            network_dht_shard_infohash_for_count(network, current_day, MANDATORY_BOOTSTRAP_SHARD, k)
+        {
+            announce_shards.push((MANDATORY_BOOTSTRAP_SHARD, ih0));
+        }
+        if let Some(sec) = secondary_announce_bucket
+            && let Some(ih_sec) = network_dht_shard_infohash_for_count(network, current_day, sec, k)
+        {
+            announce_shards.push((sec, ih_sec));
+        }
+    }
+    let announce_shard = announce_shards.first().copied();
+
+    DhtBootstrapShardPlan {
+        query_shards,
+        announce_shards,
+        announce_shard,
+    }
+}
+
+/// Selects bootstrap query and announce shards using [`dht_shard_count(network)`] (`64` on Mainnet,
+/// `8` on TestnetBeta), enforcing both `utc_day` + `utc_day - 1` overlap and mandatory shard `0`
+/// in both announce and lookup plans (`C-32`).
+#[must_use]
+pub fn select_bootstrap_shard_plan(
+    network: NetworkProfile,
+    unix_timestamp_secs: u64,
+    announce: bool,
+    entropy: &[u8; 32],
+) -> DhtBootstrapShardPlan {
+    select_adaptive_bootstrap_shard_plan(network, unix_timestamp_secs, announce, 0, entropy)
+}
+
 // ── IP Classification Helpers ───────────────────────────────────────────────────────────────────
 
 /// Returns `true` iff `ip` is globally routable public unicast (excluding loopback, RFC 1918,
@@ -214,23 +496,22 @@ pub fn is_public_ip(ip: &IpAddr) -> bool {
         IpAddr::V6(v6) => {
             let segs = v6.segments();
             let first = segs[0];
+            // Restrict public IPv6 strictly to IANA Global Unicast `2000::/3` minus special-purpose
+            // reservations (documentation, Teredo, 6to4, benchmarking, ORCHID).
+            let is_global_unicast = (first & 0xe000) == 0x2000;
             let is_documentation = first == 0x2001 && segs[1] == 0x0db8;
             let is_teredo = first == 0x2001 && segs[1] == 0x0000;
+            let is_benchmarking = first == 0x2001 && segs[1] == 0x0002 && segs[2] == 0x0000;
+            let is_orchid = first == 0x2001 && (segs[1] & 0xfff0) == 0x0010;
+            let is_orchid_v2 = first == 0x2001 && (segs[1] & 0xfff0) == 0x0020;
             let is_6to4 = first == 0x2002;
-            let is_nat64 = first == 0x0064 && segs[1] == 0xff9b;
-            let is_discard = first == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0;
-            let is_v4_compat = segs[0..6] == [0; 6] && !v6.is_loopback() && !v6.is_unspecified();
-            !(v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || is_documentation
-                || is_teredo
-                || is_6to4
-                || is_nat64
-                || is_discard
-                || is_v4_compat
-                || (first & 0xfe00) == 0xfc00
-                || (first & 0xffc0) == 0xfe80)
+            is_global_unicast
+                && !(is_documentation
+                    || is_teredo
+                    || is_benchmarking
+                    || is_orchid
+                    || is_orchid_v2
+                    || is_6to4)
         }
     }
 }
@@ -328,6 +609,199 @@ impl LanRendezvousFrame {
             p2p_port,
             nonce: u64::from_le_bytes(bytes[86..94].try_into().ok()?),
         })
+    }
+}
+
+// ── XCL2 Signed LAN Rendezvous Frame ────────────────────────────────────────────────────────────
+
+/// Cryptographically authenticated LAN discovery beacon (`XCL2`) proving ownership of
+/// `node_address` via an agile PQ signature over `(chain_id, run, node_address, static_x25519,
+/// p2p_port, timestamp_unix, nonce)` (`[S3-09]`, `[CRIT-2]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedLanRendezvousFrame {
+    pub node_address: Address,
+    pub static_x25519: [u8; 32],
+    pub p2p_port: u16,
+    pub timestamp_unix: u64,
+    pub nonce: u64,
+    pub public_key: PublicKey,
+    pub signature: Vec<u8>,
+}
+
+impl SignedLanRendezvousFrame {
+    /// Fixed 137-byte header length preceding the agile PQ signature bytes.
+    pub const FIXED_HEADER_LEN: usize = 4 + 16 + 32 + 32 + 2 + 8 + 8 + 1 + 32 + 2;
+
+    /// Computes the canonical SHAKE256-256 signing digest covering every beacon field and
+    /// `(chain_id, run)`.
+    #[must_use]
+    pub fn signing_digest(&self, chain_id: &str, run: u32) -> Hash32 {
+        domain_hash_shake256_256(
+            SIGNED_LAN_BEACON_DOMAIN,
+            &[
+                chain_id.as_bytes(),
+                &run.to_le_bytes(),
+                self.node_address.as_bytes(),
+                &self.static_x25519,
+                &self.p2p_port.to_le_bytes(),
+                &self.timestamp_unix.to_le_bytes(),
+                &self.nonce.to_le_bytes(),
+                &[self.public_key.scheme as u8],
+                self.public_key.merkle_root.as_bytes(),
+            ],
+        )
+    }
+
+    /// Creates and signs an `XCL2` LAN beacon using `kp`.
+    #[must_use]
+    pub fn sign(
+        kp: &mut Keypair,
+        chain_id: &str,
+        run: u32,
+        static_x25519: [u8; 32],
+        p2p_port: u16,
+        timestamp_unix: u64,
+        nonce: u64,
+    ) -> Option<Self> {
+        if p2p_port == 0 {
+            return None;
+        }
+        let mut frame = Self {
+            node_address: kp.address(),
+            static_x25519,
+            p2p_port,
+            timestamp_unix,
+            nonce,
+            public_key: kp.public_key(),
+            signature: Vec::new(),
+        };
+        let digest = frame.signing_digest(chain_id, run);
+        frame.signature = sign_agile_envelope(kp, digest.as_bytes()).ok()?;
+        Some(frame)
+    }
+
+    /// Fallible, non-panicking `XCL2` wire encoder checking port, signature bounds, and
+    /// [`MAX_SIGNED_LAN_BEACON_BYTES`].
+    pub fn try_encode(&self, chain_id: &str, run: u32) -> Result<Vec<u8>, WireError> {
+        if self.p2p_port == 0 {
+            return Err(WireError::InvalidDiscriminant(0));
+        }
+        if self.signature.is_empty() {
+            return Err(WireError::LengthUnderflow { len: 0, min: 1 });
+        }
+        let max_sig = MAX_SIGNED_LAN_BEACON_BYTES
+            .saturating_sub(Self::FIXED_HEADER_LEN)
+            .min(usize::from(u16::MAX));
+        if self.signature.len() > max_sig {
+            return Err(WireError::LengthOverflow {
+                len: self.signature.len(),
+                max: max_sig,
+            });
+        }
+        let sig_len =
+            u16::try_from(self.signature.len()).map_err(|_| WireError::LengthOverflow {
+                len: self.signature.len(),
+                max: usize::from(u16::MAX),
+            })?;
+        let mut out = Vec::with_capacity(Self::FIXED_HEADER_LEN + self.signature.len());
+        out.extend_from_slice(&SIGNED_LAN_BEACON_MAGIC);
+        out.extend_from_slice(&compute_lan_chain_tag(chain_id, run));
+        out.extend_from_slice(self.node_address.as_bytes());
+        out.extend_from_slice(&self.static_x25519);
+        out.extend_from_slice(&self.p2p_port.to_le_bytes());
+        out.extend_from_slice(&self.timestamp_unix.to_le_bytes());
+        out.extend_from_slice(&self.nonce.to_le_bytes());
+        out.push(self.public_key.scheme as u8);
+        out.extend_from_slice(self.public_key.merkle_root.as_bytes());
+        out.extend_from_slice(&sig_len.to_le_bytes());
+        out.extend_from_slice(&self.signature);
+        Ok(out)
+    }
+
+    /// Encodes this `XCL2` beacon into wire bytes bound to `(chain_id, run)`.
+    #[must_use]
+    pub fn encode(&self, chain_id: &str, run: u32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(Self::FIXED_HEADER_LEN + self.signature.len());
+        out.extend_from_slice(&SIGNED_LAN_BEACON_MAGIC);
+        out.extend_from_slice(&compute_lan_chain_tag(chain_id, run));
+        out.extend_from_slice(self.node_address.as_bytes());
+        out.extend_from_slice(&self.static_x25519);
+        out.extend_from_slice(&self.p2p_port.to_le_bytes());
+        out.extend_from_slice(&self.timestamp_unix.to_le_bytes());
+        out.extend_from_slice(&self.nonce.to_le_bytes());
+        out.push(self.public_key.scheme as u8);
+        out.extend_from_slice(self.public_key.merkle_root.as_bytes());
+        let len = self.signature.len().min(usize::from(u16::MAX));
+        out.extend_from_slice(&(len as u16).to_le_bytes());
+        out.extend_from_slice(&self.signature[..len]);
+        out
+    }
+
+    /// Decodes and cryptographically verifies an `XCL2` LAN beacon for `(chain_id, run)` within
+    /// `±SIGNED_LAN_BEACON_MAX_SKEW_SECS` of `now_unix`.
+    #[must_use]
+    pub fn decode_and_verify(
+        bytes: &[u8],
+        expected_chain_id: &str,
+        expected_run: u32,
+        now_unix: u64,
+    ) -> Option<Self> {
+        if bytes.len() < Self::FIXED_HEADER_LEN
+            || bytes.len() > MAX_SIGNED_LAN_BEACON_BYTES
+            || bytes[0..4] != SIGNED_LAN_BEACON_MAGIC
+        {
+            return None;
+        }
+        let expected_tag = compute_lan_chain_tag(expected_chain_id, expected_run);
+        if !ct_eq_slice(&bytes[4..20], &expected_tag) {
+            return None;
+        }
+        let node_address = Address::from_bytes(bytes[20..52].try_into().ok()?);
+        let static_x25519: [u8; 32] = bytes[52..84].try_into().ok()?;
+        if !xcr_crypto::is_canonical_high_order_x25519_point(&static_x25519) {
+            return None;
+        }
+        let p2p_port = u16::from_le_bytes(bytes[84..86].try_into().ok()?);
+        if p2p_port == 0 {
+            return None;
+        }
+        let timestamp_unix = u64::from_le_bytes(bytes[86..94].try_into().ok()?);
+        if timestamp_unix.abs_diff(now_unix) > SIGNED_LAN_BEACON_MAX_SKEW_SECS {
+            return None;
+        }
+        let nonce = u64::from_le_bytes(bytes[94..102].try_into().ok()?);
+        let scheme = SignatureScheme::from_u8(bytes[102])?;
+        let merkle_root = Hash32(bytes[103..135].try_into().ok()?);
+        let public_key = PublicKey {
+            scheme,
+            merkle_root,
+        };
+        if public_key.to_address() != node_address {
+            return None;
+        }
+        let sig_len = usize::from(u16::from_le_bytes([bytes[135], bytes[136]]));
+        if sig_len == 0 || Self::FIXED_HEADER_LEN.checked_add(sig_len)? != bytes.len() {
+            return None;
+        }
+        let frame = Self {
+            node_address,
+            static_x25519,
+            p2p_port,
+            timestamp_unix,
+            nonce,
+            public_key,
+            signature: bytes[Self::FIXED_HEADER_LEN..].to_vec(),
+        };
+        let digest = frame.signing_digest(expected_chain_id, expected_run);
+        verify_agile_signature_bytes(
+            &frame.public_key,
+            digest.as_bytes(),
+            &frame.signature,
+            None,
+            None,
+        )
+        .ok()?;
+        Some(frame)
     }
 }
 
@@ -723,6 +1197,113 @@ pub fn encode_get_peers_response_v6(
     out
 }
 
+/// Encodes a BEP-32 dual-stack `get_peers` KRPC query requesting both IPv4 (`"n4"`) and IPv6
+/// (`"n6"`) compact nodes and peers (`C-32`).
+#[must_use]
+pub fn encode_get_peers_bep32(tx_id: &[u8], node_id: &[u8; 20], info_hash: &[u8; 20]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(144 + tx_id.len());
+    out.push(b'd');
+    push_bencode_bytes(&mut out, b"a");
+    out.push(b'd');
+    push_bencode_bytes(&mut out, b"id");
+    push_bencode_bytes(&mut out, node_id);
+    push_bencode_bytes(&mut out, b"info_hash");
+    push_bencode_bytes(&mut out, info_hash);
+    push_bencode_bytes(&mut out, b"want");
+    out.push(b'l');
+    push_bencode_bytes(&mut out, b"n4");
+    push_bencode_bytes(&mut out, b"n6");
+    out.push(b'e');
+    out.push(b'e');
+    push_bencode_bytes(&mut out, b"q");
+    push_bencode_bytes(&mut out, b"get_peers");
+    push_bencode_bytes(&mut out, b"t");
+    push_bencode_bytes(&mut out, tx_id);
+    push_bencode_bytes(&mut out, b"y");
+    push_bencode_bytes(&mut out, b"q");
+    out.push(b'e');
+    out
+}
+
+/// Encodes a dual-stack BEP-5 + BEP-32 `get_peers` KRPC response carrying compact 6-byte IPv4
+/// `values`, 18-byte IPv6 `values6`, 26-byte `nodes`, 38-byte `nodes6`, and `token` (`C-32`).
+#[must_use]
+pub fn encode_get_peers_response_dual(
+    tx_id: &[u8],
+    responder_id: &[u8; 20],
+    peers_v4: &[SocketAddrV4],
+    peers_v6: &[SocketAddrV6],
+    nodes_v4: &[MainlineDhtNode],
+    nodes_v6: &[MainlineDhtNode6],
+    token: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(
+        128 + peers_v4.len() * 8
+            + peers_v6.len() * 20
+            + nodes_v4.len() * 26
+            + nodes_v6.len() * 38
+            + token.len(),
+    );
+    out.push(b'd');
+    push_bencode_bytes(&mut out, b"r");
+    out.push(b'd');
+    push_bencode_bytes(&mut out, b"id");
+    push_bencode_bytes(&mut out, responder_id);
+    if !nodes_v4.is_empty() {
+        let mut packed = Vec::with_capacity(nodes_v4.len() * 26);
+        for n in nodes_v4 {
+            packed.extend_from_slice(&n.node_id);
+            packed.extend_from_slice(&n.addr.ip().octets());
+            packed.extend_from_slice(&n.addr.port().to_be_bytes());
+        }
+        push_bencode_bytes(&mut out, b"nodes");
+        push_bencode_bytes(&mut out, &packed);
+    }
+    if !nodes_v6.is_empty() {
+        let mut packed = Vec::with_capacity(nodes_v6.len() * 38);
+        for n in nodes_v6 {
+            packed.extend_from_slice(&n.node_id);
+            packed.extend_from_slice(&n.addr.ip().octets());
+            packed.extend_from_slice(&n.addr.port().to_be_bytes());
+        }
+        push_bencode_bytes(&mut out, b"nodes6");
+        push_bencode_bytes(&mut out, &packed);
+    }
+    if !token.is_empty() {
+        push_bencode_bytes(&mut out, b"token");
+        push_bencode_bytes(&mut out, token);
+    }
+    if !peers_v4.is_empty() {
+        push_bencode_bytes(&mut out, b"values");
+        out.push(b'l');
+        for peer in peers_v4 {
+            let mut compact = [0u8; 6];
+            compact[0..4].copy_from_slice(&peer.ip().octets());
+            compact[4..6].copy_from_slice(&peer.port().to_be_bytes());
+            push_bencode_bytes(&mut out, &compact);
+        }
+        out.push(b'e');
+    }
+    if !peers_v6.is_empty() {
+        push_bencode_bytes(&mut out, b"values6");
+        out.push(b'l');
+        for peer in peers_v6 {
+            let mut compact = [0u8; 18];
+            compact[0..16].copy_from_slice(&peer.ip().octets());
+            compact[16..18].copy_from_slice(&peer.port().to_be_bytes());
+            push_bencode_bytes(&mut out, &compact);
+        }
+        out.push(b'e');
+    }
+    out.push(b'e');
+    push_bencode_bytes(&mut out, b"t");
+    push_bencode_bytes(&mut out, tx_id);
+    push_bencode_bytes(&mut out, b"y");
+    push_bencode_bytes(&mut out, b"r");
+    out.push(b'e');
+    out
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum BencodeVal<'a> {
     Int(i64),
@@ -985,6 +1566,24 @@ fn decode_krpc_inner(packet: &[u8], allow_loopback: bool) -> Option<KrpcDecodedR
                             }
                         }
                     } else if b.len() == 18 {
+                        let ip_octets: [u8; 16] = b[0..16].try_into().ok()?;
+                        let port = u16::from_be_bytes([b[16], b[17]]);
+                        let ip = Ipv6Addr::from(ip_octets);
+                        if port != 0 && is_acceptable_krpc_v6(ip, allow_loopback) {
+                            let sa = SocketAddr::V6(SocketAddrV6::new(ip, port, 0, 0));
+                            if !out.peers.contains(&sa) {
+                                out.peers.push(sa);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(vals6) = r_dict.get_list(b"values6") {
+                for item in vals6 {
+                    let BencodeVal::Bytes(b) = item else {
+                        continue;
+                    };
+                    if b.len() == 18 {
                         let ip_octets: [u8; 16] = b[0..16].try_into().ok()?;
                         let port = u16::from_be_bytes([b[16], b[17]]);
                         let ip = Ipv6Addr::from(ip_octets);
@@ -1379,6 +1978,119 @@ mod tests {
         assert_eq!(dr.peers, alloc::vec![SocketAddr::V4(peer_v4)]);
         assert_eq!(dr.nodes, alloc::vec![node_v4]);
         assert_eq!(dr.token.as_deref(), Some(b"tok".as_slice()));
+
+        // Dual-stack BEP-32 query & response (IPv4 + IPv6 nodes & values/values6).
+        let q_dual = encode_get_peers_bep32(b"t2", &node_id, &ih);
+        let dq_dual = decode_krpc_peers_and_nodes(&q_dual).unwrap();
+        assert_eq!(dq_dual.query_method.as_deref(), Some("get_peers"));
+        assert_eq!(dq_dual.target_or_info_hash, Some(ih));
+
+        let peer_v6 =
+            SocketAddrV6::new(Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, 1), 9400, 0, 0);
+        let node_v6 = MainlineDhtNode6 {
+            node_id: [0xdd; 20],
+            addr: SocketAddrV6::new(Ipv6Addr::new(0x2001, 0x4860, 0, 0, 0, 0, 0, 1), 6881, 0, 0),
+        };
+        let dual_resp = encode_get_peers_response_dual(
+            b"t2",
+            &node_id,
+            &[peer_v4],
+            &[peer_v6],
+            &[node_v4],
+            &[node_v6],
+            b"tok2",
+        );
+        let d_dual = decode_krpc_peers_and_nodes(&dual_resp).unwrap();
+        assert!(d_dual.peers.contains(&SocketAddr::V4(peer_v4)));
+        assert!(d_dual.peers.contains(&SocketAddr::V6(peer_v6)));
+        assert_eq!(d_dual.nodes, alloc::vec![node_v4]);
+        assert_eq!(d_dual.nodes6, alloc::vec![node_v6]);
+    }
+
+    #[test]
+    fn sharded_dht_plan_fixes_midnight_cold_start_and_mandatory_shard_zero() {
+        // 2027-01-01T00:00:00Z (`MAINNET_GENESIS_UNIX = 1_798_761_600`).
+        let genesis_unix = 1_798_761_600u64;
+        let genesis_day = genesis_unix / DHT_SHARD_EPOCH_SECS;
+        assert_eq!(
+            active_dht_utc_days(genesis_unix),
+            alloc::vec![genesis_day, genesis_day - 1]
+        );
+        // 5 seconds before midnight: includes today, yesterday, AND tomorrow lookahead!
+        assert_eq!(
+            active_dht_utc_days(genesis_unix - 5),
+            alloc::vec![genesis_day - 1, genesis_day - 2, genesis_day]
+        );
+
+        let plan_a = select_bootstrap_shard_plan(
+            NetworkProfile::Mainnet,
+            genesis_unix - 5,
+            true,
+            &[0x11; 32],
+        );
+        let plan_b =
+            select_bootstrap_shard_plan(NetworkProfile::Mainnet, genesis_unix, true, &[0x99; 32]);
+        // Both plans ALWAYS include mandatory shard `0` in announce AND query plans!
+        assert_eq!(
+            plan_a.announce_shard.map(|(s, _)| s),
+            Some(MANDATORY_BOOTSTRAP_SHARD)
+        );
+        assert_eq!(
+            plan_b.announce_shard.map(|(s, _)| s),
+            Some(MANDATORY_BOOTSTRAP_SHARD)
+        );
+        assert!(
+            plan_a
+                .announce_shards
+                .iter()
+                .any(|(s, _)| *s == MANDATORY_BOOTSTRAP_SHARD)
+        );
+        assert!(
+            plan_b
+                .announce_shards
+                .iter()
+                .any(|(s, _)| *s == MANDATORY_BOOTSTRAP_SHARD)
+        );
+        // Secondary shard spreads load across `1..K`.
+        assert!(
+            plan_a
+                .announce_shards
+                .iter()
+                .any(|(s, _)| *s >= 1 && *s < DHT_SHARD_COUNT_MAINNET)
+        );
+        assert!(
+            plan_b
+                .announce_shards
+                .iter()
+                .any(|(s, _)| *s >= 1 && *s < DHT_SHARD_COUNT_MAINNET)
+        );
+        // Node B starting at exact UTC midnight overlaps Node A's pre-midnight shard 0 announce!
+        let a_shard0 = plan_a.announce_shards[0].1;
+        assert!(
+            plan_b
+                .query_shards
+                .iter()
+                .any(|&(s, h)| s == 0 && h == a_shard0)
+        );
+        // Node A in pre-midnight lookahead overlaps Node B's post-midnight shard 0 announce!
+        let b_shard0 = plan_b.announce_shards[0].1;
+        assert!(
+            plan_a
+                .query_shards
+                .iter()
+                .any(|&(s, h)| s == 0 && h == b_shard0)
+        );
+
+        // IPv6 public classification restricts strictly to global unicast `2000::/3`.
+        assert!(is_public_ip(&IpAddr::V6(Ipv6Addr::new(
+            0x2606, 0x4700, 0, 0, 0, 0, 0, 1
+        ))));
+        assert!(!is_public_ip(&IpAddr::V6(Ipv6Addr::new(
+            0x1000, 0, 0, 0, 0, 0, 0, 1
+        ))));
+        assert!(!is_public_ip(&IpAddr::V6(Ipv6Addr::new(
+            0x2001, 0x0db8, 0, 0, 0, 0, 0, 1
+        ))));
     }
 
     #[test]
@@ -1416,5 +2128,108 @@ mod tests {
         assert_eq!(missing.len(), 2);
         let resolved = resolve_requested_short_ids(&a, &b, EpochId(5), 7, &missing, &items_a);
         assert_eq!(resolved, alloc::vec![items_a[1], items_a[2]]);
+    }
+
+    #[test]
+    fn signed_lan_rendezvous_xcl2_roundtrip_and_rejection() {
+        let now_unix = 1_800_000_000u64;
+        let valid_x25519 = xcr_crypto::x25519_basepoint(&[0x11; 32]);
+        for scheme in [
+            SignatureScheme::HybridSchnorr25519MlDsa65,
+            SignatureScheme::SlhDsa256s,
+        ] {
+            let mut kp = Keypair::from_seed(scheme, [0x71; 32]);
+            let frame = SignedLanRendezvousFrame::sign(
+                &mut kp,
+                "xcr-mainnet-2027",
+                1,
+                valid_x25519,
+                9501,
+                now_unix,
+                42,
+            )
+            .expect("sign XCL2 beacon");
+            let wire = frame
+                .try_encode("xcr-mainnet-2027", 1)
+                .expect("try_encode XCL2");
+            assert_eq!(wire, frame.encode("xcr-mainnet-2027", 1));
+            assert_eq!(&wire[..4], &SIGNED_LAN_BEACON_MAGIC);
+            assert_eq!(
+                SignedLanRendezvousFrame::decode_and_verify(&wire, "xcr-mainnet-2027", 1, now_unix),
+                Some(frame.clone())
+            );
+            // Wrong chain_id, wrong run, stale timestamp, and tampered sig all fail closed.
+            assert!(
+                SignedLanRendezvousFrame::decode_and_verify(&wire, "xcr-testnet", 1, now_unix)
+                    .is_none()
+            );
+            assert!(
+                SignedLanRendezvousFrame::decode_and_verify(&wire, "xcr-mainnet-2027", 2, now_unix)
+                    .is_none()
+            );
+            assert!(
+                SignedLanRendezvousFrame::decode_and_verify(
+                    &wire,
+                    "xcr-mainnet-2027",
+                    1,
+                    now_unix + SIGNED_LAN_BEACON_MAX_SKEW_SECS + 1
+                )
+                .is_none()
+            );
+            let mut tampered = wire;
+            let last = tampered.len() - 1;
+            tampered[last] ^= 0x01;
+            assert!(
+                SignedLanRendezvousFrame::decode_and_verify(
+                    &tampered,
+                    "xcr-mainnet-2027",
+                    1,
+                    now_unix
+                )
+                .is_none()
+            );
+        }
+        // `RA2-LOW-04`: Low-order & non-canonical X25519 points MUST fail closed even when validly signed!
+        let mut kp_bad = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x73; 32]);
+        let non_canonical = {
+            let mut p = valid_x25519;
+            p[31] |= 0x80;
+            p
+        };
+        let mut low_order_one = [0u8; 32];
+        low_order_one[0] = 1;
+        for bad_point in [[0u8; 32], low_order_one, non_canonical] {
+            let bad_frame = SignedLanRendezvousFrame::sign(
+                &mut kp_bad,
+                "xcr-mainnet-2027",
+                1,
+                bad_point,
+                9501,
+                now_unix,
+                9,
+            )
+            .expect("sign bad-point frame");
+            let wire = bad_frame.encode("xcr-mainnet-2027", 1);
+            assert!(
+                SignedLanRendezvousFrame::decode_and_verify(&wire, "xcr-mainnet-2027", 1, now_unix)
+                    .is_none(),
+                "low-order / non-canonical static_x25519 must be rejected by decode_and_verify"
+            );
+        }
+
+        // Zero port refused by both sign() and try_encode().
+        let mut kp = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x72; 32]);
+        assert!(
+            SignedLanRendezvousFrame::sign(
+                &mut kp,
+                "xcr-mainnet-2027",
+                1,
+                valid_x25519,
+                0,
+                now_unix,
+                1
+            )
+            .is_none()
+        );
     }
 }

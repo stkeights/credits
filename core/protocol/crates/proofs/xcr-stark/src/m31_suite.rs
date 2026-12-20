@@ -241,8 +241,11 @@ impl CM31 {
         re: M31::new(2),
         im: M31::ONE,
     };
-    /// Coset offset $\gamma = 2 + i$: disjoint from $H_N$ for every $N = 2^k \le 2^{31}$.
-    pub const COSET_OFFSET: Self = Self::NON_RESIDUE;
+    /// Coset offset $\delta = g_{2^{32}}$ (primitive $2^{32}$-th root of unity): disjoint from
+    /// $H_{\text{lde}}$ for every $\text{lde} = 2^m \le 2^{31}$, and satisfies
+    /// $\overline{u} = -u^{-1}$ at every coset point $u = \delta \cdot w^j$, enabling exact
+    /// algebraic base-field `M31` membership verification on $H_n$.
+    pub const COSET_OFFSET: Self = Self::TWO_ADIC_GENERATOR;
     /// Primitive $2^{32}$-th root of unity in `CM31*`: $\gamma^{2^{30} - 1}$.
     pub const TWO_ADIC_GENERATOR: Self = Self::NON_RESIDUE.pow_const((1u64 << 30) - 1);
 
@@ -254,6 +257,15 @@ impl CM31 {
     #[inline]
     pub const fn from_m31(re: M31) -> Self {
         Self { re, im: M31::ZERO }
+    }
+
+    /// Frobenius complex conjugate $\overline{a + bi} = (a + bi)^p = a - bi$ in `CM31`.
+    #[inline]
+    pub const fn conj(self) -> Self {
+        Self {
+            re: self.re,
+            im: self.im.neg_const(),
+        }
     }
 
     #[inline]
@@ -1128,6 +1140,11 @@ impl M31Layout {
                 "1..255 queries, <= 32 grinding bits",
             ));
         }
+        if params.fri_arity != 2 {
+            return Err(StarkError::InvalidParams(
+                "M31 suite requires fri_arity == 2",
+            ));
+        }
         if !params.remainder_degree.is_power_of_two() || params.remainder_degree < 2 {
             return Err(StarkError::InvalidParams(
                 "remainder degree must be power of two >= 2",
@@ -1154,7 +1171,14 @@ impl M31Layout {
         {
             return Err(StarkError::InvalidParams("boundary outside trace"));
         }
-        let zk = params.zk();
+        // Reserve `4 * queries + 10` random M31 rows per column (strictly exceeding the
+        // `2 * queries + 9` independent M31 linear functionals revealed by trace openings,
+        // `ood_trace`, `ood_trace_next`, and `trace_const_terms`).
+        let zk = if params.queries == 0 {
+            0
+        } else {
+            params.zk() + 4
+        };
         let longest_period = periodic.iter().map(Vec::len).max().unwrap_or(0);
         let min_rows = rows
             .checked_add(zk)
@@ -1289,6 +1313,11 @@ pub struct OpeningM31<E> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StarkProofM31 {
     pub trace_root: DigestShake384,
+    /// Base-field constant term `a_0 in M31` of each trace polynomial on `H_n` (enforces exact
+    /// Hermitian conjugate symmetry `T(-u) - u^n * conj(T(u)) == a_0 * (1 - u^n)` so every
+    /// trace evaluation on `H_n` is cryptographically bound to `M31`, blocking `CM31 \ M31`
+    /// witness forgery).
+    pub trace_const_terms: Vec<M31>,
     pub composition_root: DigestShake384,
     pub ood_trace: Vec<QM31>,
     pub ood_trace_next: Vec<QM31>,
@@ -1308,6 +1337,7 @@ impl StarkProofM31 {
         let mut out = Vec::new();
         out.push(M31_PROOF_VERSION);
         out.extend_from_slice(&self.trace_root);
+        write_elem_vec(&self.trace_const_terms, &mut out);
         out.extend_from_slice(&self.composition_root);
         write_elem_vec(&self.ood_trace, &mut out);
         write_elem_vec(&self.ood_trace_next, &mut out);
@@ -1336,6 +1366,7 @@ impl StarkProofM31 {
             return None;
         }
         let trace_root = read_digest(&mut r)?;
+        let trace_const_terms = read_elem_vec(&mut r)?;
         let composition_root = read_digest(&mut r)?;
         let ood_trace = read_elem_vec(&mut r)?;
         let ood_trace_next = read_elem_vec(&mut r)?;
@@ -1355,6 +1386,7 @@ impl StarkProofM31 {
         }
         r.is_empty().then_some(Self {
             trace_root,
+            trace_const_terms,
             composition_root,
             ood_trace,
             ood_trace_next,
@@ -1510,7 +1542,8 @@ pub fn prove_m31<A: M31Air>(
     }
     let mut rng = M31MaskPrf { seed, counter: 0 };
 
-    // 1. Pad trace with random CM31 rows for ZK, interpolate over H_n, and LDE-evaluate.
+    // 1. Pad trace with random base-field `M31` rows for ZK so every evaluation on `H_n` stays
+    //    strictly inside `M31`, interpolate over `H_n`, and LDE-evaluate on `offset * H_lde`.
     let trace_polys: Vec<Vec<CM31>> = trace
         .iter()
         .map(|col| {
@@ -1519,9 +1552,16 @@ pub fn prove_m31<A: M31Air>(
                 padded.push(CM31::from_m31(v));
             }
             for _ in lay.rows..lay.n {
-                padded.push(rng.cm31());
+                padded.push(CM31::from_m31(rng.m31()));
             }
             coset_interpolate_cm31(&padded, CM31::ONE)
+        })
+        .collect();
+    let trace_const_terms: Vec<M31> = trace_polys
+        .iter()
+        .map(|p| {
+            debug_assert_eq!(p[0].im, M31::ZERO);
+            p[0].re
         })
         .collect();
     let trace_lde: Vec<Vec<CM31>> = par_map(&trace_polys, |p| {
@@ -1532,6 +1572,11 @@ pub fn prove_m31<A: M31Air>(
 
     let mut tr = lay.init_transcript(air, params);
     tr.absorb(&trace_root);
+    let mut const_bytes = Vec::with_capacity(trace_const_terms.len() * M31::BYTES);
+    for &c in &trace_const_terms {
+        c.write_bytes(&mut const_bytes);
+    }
+    tr.absorb(&const_bytes);
     let alphas: Vec<QM31> = (0..lay.num_constraints).map(|_| tr.draw_qm31()).collect();
     let betas: Vec<QM31> = (0..lay.boundaries.len()).map(|_| tr.draw_qm31()).collect();
 
@@ -1849,6 +1894,7 @@ pub fn prove_m31<A: M31Air>(
 
     Ok(StarkProofM31 {
         trace_root,
+        trace_const_terms,
         composition_root,
         ood_trace,
         ood_trace_next,
@@ -1913,7 +1959,8 @@ fn verify_m31_inner<A: M31Air>(
 ) -> Result<(), VerifyError> {
     let lay = M31Layout::new(air, params).map_err(|_| VerifyError::BadStatement)?;
     let comp_cols = lay.chunks + 1;
-    if proof.ood_trace.len() != lay.width
+    if proof.trace_const_terms.len() != lay.width
+        || proof.ood_trace.len() != lay.width
         || proof.ood_trace_next.len() != lay.width
         || proof.ood_composition.len() != comp_cols
         || proof.fri_roots.len() != lay.fri_layers
@@ -1925,6 +1972,11 @@ fn verify_m31_inner<A: M31Air>(
 
     let mut tr = lay.init_transcript(air, params);
     tr.absorb(&proof.trace_root);
+    let mut const_bytes = Vec::with_capacity(proof.trace_const_terms.len() * M31::BYTES);
+    for &c in &proof.trace_const_terms {
+        c.write_bytes(&mut const_bytes);
+    }
+    tr.absorb(&const_bytes);
     let alphas: Vec<QM31> = (0..lay.num_constraints).map(|_| tr.draw_qm31()).collect();
     let betas: Vec<QM31> = (0..lay.boundaries.len()).map(|_| tr.draw_qm31()).collect();
     tr.absorb(&proof.composition_root);
@@ -1939,26 +1991,8 @@ fn verify_m31_inner<A: M31Air>(
     };
     let zg = z * QM31::from_cm31(lay.g);
 
-    // 1. Out-of-domain AIR composition check (the last composition column is the FRI blind poly).
-    let expected_h = lay.composition_at(
-        air,
-        &alphas,
-        &betas,
-        &proof.ood_trace,
-        &proof.ood_trace_next,
-        z,
-    );
-    let z_chunk = z.pow(lay.chunk_size as u64);
-    let mut claimed_h = QM31::ZERO;
-    let mut zp = QM31::ONE;
-    for &c in &proof.ood_composition[..lay.chunks] {
-        claimed_h += c * zp;
-        zp *= z_chunk;
-    }
-    if claimed_h != expected_h {
-        return Err(VerifyError::OodMismatch);
-    }
-
+    // Replay the Fiat-Shamir transcript through PoW grinding BEFORE running `lay.composition_at`
+    // (which runs periodic-column INTTs), preventing pre-PoW INTT CPU/memory DoS (`A1-M2`).
     let mut ood_bytes = Vec::new();
     for &e in proof
         .ood_trace
@@ -1987,6 +2021,26 @@ fn verify_m31_inner<A: M31Air>(
 
     if !tr.check_pow(proof.pow_nonce, params.grinding_bits) {
         return Err(VerifyError::ProofOfWork);
+    }
+
+    // 1. Out-of-domain AIR composition check (the last composition column is the FRI blind poly).
+    let expected_h = lay.composition_at(
+        air,
+        &alphas,
+        &betas,
+        &proof.ood_trace,
+        &proof.ood_trace_next,
+        z,
+    );
+    let z_chunk = z.pow(lay.chunk_size as u64);
+    let mut claimed_h = QM31::ZERO;
+    let mut zp = QM31::ONE;
+    for &c in &proof.ood_composition[..lay.chunks] {
+        claimed_h += c * zp;
+        zp *= z_chunk;
+    }
+    if claimed_h != expected_h {
+        return Err(VerifyError::OodMismatch);
     }
 
     // 2. Verify SHAKE256-384 Merkle openings for trace, composition, and all FRI layers.
@@ -2106,8 +2160,24 @@ fn verify_m31_inner<A: M31Air>(
         let x_lo = lay.offset * lay.w.pow_const(idx as u64);
         let x_hi = -x_lo;
 
-        let d_lo = eval_deep(x_lo, &t_pair[..lay.width], &c_pair[..comp_cols]);
-        let d_hi = eval_deep(x_hi, &t_pair[lay.width..], &c_pair[comp_cols..]);
+        // Enforce base-field `M31` membership of every trace polynomial on `H_n` (`A1-H1`):
+        // since `conj(x_lo) == -x_lo^-1`, a degree-< n polynomial `T` satisfies `T(x) in M31`
+        // for all `x in H_n` iff `T(-x) - x^n * conj(T(x)) == a_0 * (1 - x^n)` for `a_0 in M31`.
+        let x_n = x_lo.pow_const(lay.n as u64);
+        let one_minus_xn = CM31::ONE - x_n;
+        let t_lo_row = &t_pair[..lay.width];
+        let t_hi_row = &t_pair[lay.width..];
+        for c in 0..lay.width {
+            let rhs = CM31::from_m31(proof.trace_const_terms[c]) * one_minus_xn;
+            if t_hi_row[c] - x_n * t_lo_row[c].conj() != rhs
+                || t_lo_row[c] - x_n * t_hi_row[c].conj() != rhs
+            {
+                return Err(VerifyError::FriMismatch);
+            }
+        }
+
+        let d_lo = eval_deep(x_lo, t_lo_row, &c_pair[..comp_cols]);
+        let d_hi = eval_deep(x_hi, t_hi_row, &c_pair[comp_cols..]);
 
         let even0 = (d_lo + d_hi) * inv_two;
         let odd0 = (d_lo - d_hi) * inv_two * QM31::from_cm31(x_lo.inverse_const());
@@ -2297,14 +2367,20 @@ mod tests {
             Err(VerifyError::BadStatement)
         );
 
-        // Tampered OOD, trace opening, composition opening, FRI layer, remainder, PoW, or public input ALL rejected!
+        // Tampered OOD (changes transcript -> PoW check rejects BEFORE running OOD INTTs!),
+        // trace opening, composition opening, FRI layer, remainder, PoW, or public input ALL rejected!
         {
             let mut bad = proof.clone();
             bad.ood_trace[0] += QM31::ONE;
-            assert_eq!(
+            assert!(matches!(
                 verify_m31(&air, &bad, &params),
-                Err(VerifyError::OodMismatch)
-            );
+                Err(VerifyError::ProofOfWork | VerifyError::OodMismatch)
+            ));
+        }
+        {
+            let mut bad = proof.clone();
+            bad.trace_const_terms[0] += M31::ONE;
+            assert!(verify_m31(&air, &bad, &params).is_err());
         }
         {
             let mut bad = proof.clone();
@@ -2370,5 +2446,426 @@ mod tests {
             Err(VerifyError::BadStatement)
         );
         assert_eq!(verify_m31_unchecked_params(&air, &toy_proof, &toy), Ok(()));
+    }
+
+    /// Adversarial AIR whose constraint `x^2 + 1 == 0` has NO root in `M31` (`p = 2^31 - 1 ≡ 3 mod 4`),
+    /// but DOES have roots `±i` in `CM31 \ M31`!
+    struct SqrtNegOneAir {
+        rows: usize,
+    }
+
+    impl M31Air for SqrtNegOneAir {
+        fn id(&self) -> &'static str {
+            "xcr-stark-m31-sqrt-neg-one-test-v1"
+        }
+        fn width(&self) -> usize {
+            1
+        }
+        fn trace_rows(&self) -> usize {
+            self.rows
+        }
+        fn constraint_degree(&self) -> usize {
+            2
+        }
+        fn num_constraints(&self) -> usize {
+            1
+        }
+        fn evaluate<E: M31FieldElement>(&self, cur: &[E], _next: &[E], _per: &[E], out: &mut [E]) {
+            out[0] = cur[0] * cur[0] + E::ONE;
+        }
+        fn boundaries(&self) -> Vec<M31BoundaryConstraint> {
+            Vec::new()
+        }
+        fn public_inputs(&self) -> Vec<u8> {
+            (self.rows as u64).to_le_bytes().to_vec()
+        }
+    }
+
+    /// Cheating prover that feeds an arbitrary `CM31` trace (with non-zero imaginary parts on `H_n`)
+    /// through the exact DEEP-ALI + FRI + PoW pipeline, trying to smuggle `CM31 \ M31` witnesses.
+    fn prove_m31_cheating_cm31_trace<A: M31Air>(
+        air: &A,
+        trace_cm31: &[Vec<CM31>],
+        params: &StarkParams,
+        seed: [u8; 32],
+    ) -> StarkProofM31 {
+        let lay = M31Layout::new(air, params).unwrap();
+        let mut rng = M31MaskPrf { seed, counter: 0 };
+
+        let trace_polys: Vec<Vec<CM31>> = trace_cm31
+            .iter()
+            .map(|col| {
+                let mut padded = col.clone();
+                for _ in lay.rows..lay.n {
+                    padded.push(CM31::from_m31(rng.m31()));
+                }
+                coset_interpolate_cm31(&padded, CM31::ONE)
+            })
+            .collect();
+        // Best-effort forged M31 constant term (takes real part of `p[0]`).
+        let trace_const_terms: Vec<M31> = trace_polys.iter().map(|p| p[0].re).collect();
+        let trace_lde: Vec<Vec<CM31>> = trace_polys
+            .iter()
+            .map(|p| coset_evaluate_cm31(p, lay.offset, lay.lde))
+            .collect();
+        let (trace_tree, _) = commit_paired_cols(&trace_lde, lay.lde);
+        let trace_root = trace_tree.root();
+
+        let mut tr = lay.init_transcript(air, params);
+        tr.absorb(&trace_root);
+        let mut const_bytes = Vec::new();
+        for &c in &trace_const_terms {
+            c.write_bytes(&mut const_bytes);
+        }
+        tr.absorb(&const_bytes);
+        let alphas: Vec<QM31> = (0..lay.num_constraints).map(|_| tr.draw_qm31()).collect();
+        let betas: Vec<QM31> = (0..lay.boundaries.len()).map(|_| tr.draw_qm31()).collect();
+
+        let mut xs = Vec::with_capacity(lay.lde);
+        let mut x = lay.offset;
+        for _ in 0..lay.lde {
+            xs.push(x);
+            x *= lay.w;
+        }
+        let g_start = lay.g.pow_const((lay.rows - 1) as u64);
+        let mut trans_num = Vec::with_capacity(lay.lde);
+        let mut trans_den = Vec::with_capacity(lay.lde);
+        for &xj in &xs {
+            let mut excl = CM31::ONE;
+            let mut gr = g_start;
+            for _ in (lay.rows - 1)..lay.n {
+                excl *= xj - gr;
+                gr *= lay.g;
+            }
+            trans_num.push(excl);
+            trans_den.push(xj.pow_const(lay.n as u64) - CM31::ONE);
+        }
+        let trans_den_inv = batch_inverse(&trans_den);
+        let b_points: Vec<CM31> = lay
+            .boundaries
+            .iter()
+            .map(|b| lay.g.pow_const(b.row as u64))
+            .collect();
+        let h_lde: Vec<QM31> = (0..lay.lde)
+            .map(|j| {
+                let j_next = (j + params.blowup) % lay.lde;
+                let cur: Vec<CM31> = (0..lay.width).map(|c| trace_lde[c][j]).collect();
+                let next: Vec<CM31> = (0..lay.width).map(|c| trace_lde[c][j_next]).collect();
+                let mut out = vec![QM31::ZERO; lay.num_constraints];
+                let cur_q: Vec<QM31> = cur.iter().copied().map(QM31::from_cm31).collect();
+                let next_q: Vec<QM31> = next.iter().copied().map(QM31::from_cm31).collect();
+                air.evaluate(&cur_q, &next_q, &[], &mut out);
+                let mut acc = QM31::ZERO;
+                for (a, &v) in alphas.iter().zip(&out) {
+                    acc += *a * v;
+                }
+                acc *= QM31::from_cm31(trans_num[j] * trans_den_inv[j]);
+                if !lay.boundaries.is_empty() {
+                    let b_denoms: Vec<CM31> = b_points.iter().map(|&bp| xs[j] - bp).collect();
+                    let inv_d = batch_inverse(&b_denoms);
+                    for ((b, beta), id) in lay.boundaries.iter().zip(&betas).zip(inv_d) {
+                        let diff = cur[b.column] - CM31::from_m31(b.value);
+                        acc += *beta * QM31::from_cm31(diff * id);
+                    }
+                }
+                acc
+            })
+            .collect();
+
+        let h_coeffs = coset_interpolate_qm31(&h_lde, lay.offset);
+        let mut comp_polys: Vec<Vec<QM31>> = (0..lay.chunks)
+            .map(|k| {
+                let start = k * lay.chunk_size;
+                let end = (start + lay.chunk_size).min(h_coeffs.len());
+                let mut poly = vec![QM31::ZERO; lay.n];
+                if start < end {
+                    poly[..end - start].copy_from_slice(&h_coeffs[start..end]);
+                }
+                poly
+            })
+            .collect();
+        comp_polys.push((0..lay.n).map(|_| rng.qm31()).collect());
+
+        let comp_lde: Vec<Vec<QM31>> = comp_polys
+            .iter()
+            .map(|p| coset_evaluate_qm31(p, lay.offset, lay.lde))
+            .collect();
+        let (comp_tree, _) = commit_paired_cols(&comp_lde, lay.lde);
+        let composition_root = comp_tree.root();
+        tr.absorb(&composition_root);
+
+        let z = loop {
+            let z = tr.draw_qm31();
+            if z.pow(lay.n as u64) != QM31::ONE
+                && z.pow(lay.lde as u64) != QM31::from_cm31(lay.offset.pow_const(lay.lde as u64))
+            {
+                break z;
+            }
+        };
+        let zg = z * QM31::from_cm31(lay.g);
+        let ood_trace: Vec<QM31> = trace_polys
+            .iter()
+            .map(|p| eval_cm31_at_qm31(p, z))
+            .collect();
+        let ood_trace_next: Vec<QM31> = trace_polys
+            .iter()
+            .map(|p| eval_cm31_at_qm31(p, zg))
+            .collect();
+        let ood_composition: Vec<QM31> = comp_polys.iter().map(|p| eval_qm31(p, z)).collect();
+        let mut ood_bytes = Vec::new();
+        for &e in ood_trace
+            .iter()
+            .chain(&ood_trace_next)
+            .chain(&ood_composition)
+        {
+            e.write_bytes(&mut ood_bytes);
+        }
+        tr.absorb(&ood_bytes);
+
+        let num_deep = 2 * lay.width + lay.chunks + 1;
+        let gammas: Vec<QM31> = (0..num_deep).map(|_| tr.draw_qm31()).collect();
+        let inv_xz = batch_inverse(
+            &xs.iter()
+                .map(|&xj| QM31::from_cm31(xj) - z)
+                .collect::<Vec<_>>(),
+        );
+        let inv_xzg = batch_inverse(
+            &xs.iter()
+                .map(|&xj| QM31::from_cm31(xj) - zg)
+                .collect::<Vec<_>>(),
+        );
+        let deep_evals: Vec<QM31> = (0..lay.lde)
+            .map(|j| {
+                let mut sum_z = QM31::ZERO;
+                let mut sum_zg = QM31::ZERO;
+                let mut g_idx = 0;
+                for c in 0..lay.width {
+                    let v = QM31::from_cm31(trace_lde[c][j]);
+                    sum_z += gammas[g_idx] * (v - ood_trace[c]);
+                    g_idx += 1;
+                    sum_zg += gammas[g_idx] * (v - ood_trace_next[c]);
+                    g_idx += 1;
+                }
+                for k in 0..(lay.chunks + 1) {
+                    sum_z += gammas[g_idx] * (comp_lde[k][j] - ood_composition[k]);
+                    g_idx += 1;
+                }
+                sum_z * inv_xz[j] + sum_zg * inv_xzg[j]
+            })
+            .collect();
+
+        let inv_two = QM31::from(M31::INV_TWO);
+        let fold_layer = |evals: &[QM31], off: CM31, w: CM31, alpha: QM31| -> Vec<QM31> {
+            let half = evals.len() / 2;
+            let mut pts = Vec::with_capacity(half);
+            let mut p = off;
+            for _ in 0..half {
+                pts.push(p);
+                p *= w;
+            }
+            let inv_pts = batch_inverse(&pts);
+            (0..half)
+                .map(|j| {
+                    let lo = evals[j];
+                    let hi = evals[j + half];
+                    let even = (lo + hi) * inv_two;
+                    let odd = (lo - hi) * inv_two * QM31::from_cm31(inv_pts[j]);
+                    even + alpha * odd
+                })
+                .collect()
+        };
+        let alpha0 = tr.draw_qm31();
+        let mut cur_evals = fold_layer(&deep_evals, lay.offset, lay.w, alpha0);
+        let mut cur_off = lay.offset * lay.offset;
+        let mut cur_w = lay.w * lay.w;
+        let mut fri_trees = Vec::with_capacity(lay.fri_layers);
+        let mut fri_roots = Vec::with_capacity(lay.fri_layers);
+        let mut fri_layers_evals = Vec::with_capacity(lay.fri_layers);
+        for _ in 0..lay.fri_layers {
+            let half = cur_evals.len() / 2;
+            let leaves: Vec<Vec<u8>> = (0..half)
+                .map(|j| row_bytes(&[cur_evals[j]], &[cur_evals[j + half]]))
+                .collect();
+            let tree = Shake256MerkleTree::new(leaves.iter().map(|l| hash_leaf_shake(l)).collect());
+            let root = tree.root();
+            tr.absorb(&root);
+            let alpha = tr.draw_qm31();
+            let next_evals = fold_layer(&cur_evals, cur_off, cur_w, alpha);
+            fri_trees.push(tree);
+            fri_roots.push(root);
+            fri_layers_evals.push(cur_evals);
+            cur_evals = next_evals;
+            cur_off *= cur_off;
+            cur_w *= cur_w;
+        }
+        let rem_full = coset_interpolate_qm31(&cur_evals, cur_off);
+        let fri_remainder = rem_full[..lay.remainder_len].to_vec();
+        let mut rem_bytes = Vec::new();
+        for &c in &fri_remainder {
+            c.write_bytes(&mut rem_bytes);
+        }
+        tr.absorb(&rem_bytes);
+        let pow_nonce = tr.grind(params.grinding_bits);
+        let half = lay.lde / 2;
+        let raw_queries: Vec<usize> = (0..params.queries).map(|_| tr.draw_index(half)).collect();
+        let base_indices = sorted_unique(&raw_queries);
+
+        let mut trace_vals = Vec::new();
+        for &idx in &base_indices {
+            for col in trace_lde.iter().take(lay.width) {
+                trace_vals.push(col[idx]);
+            }
+            for col in trace_lde.iter().take(lay.width) {
+                trace_vals.push(col[idx + half]);
+            }
+        }
+        let comp_cols = lay.chunks + 1;
+        let mut comp_vals = Vec::new();
+        for &idx in &base_indices {
+            for col in comp_lde.iter().take(comp_cols) {
+                comp_vals.push(col[idx]);
+            }
+            for col in comp_lde.iter().take(comp_cols) {
+                comp_vals.push(col[idx + half]);
+            }
+        }
+        let mut fri_openings = Vec::with_capacity(lay.fri_layers);
+        let mut cur_indices = base_indices.clone();
+        let mut cur_half = half;
+        for (layer_evals, tree) in fri_layers_evals.iter().zip(&fri_trees) {
+            cur_half /= 2;
+            cur_indices = sorted_unique(
+                &cur_indices
+                    .iter()
+                    .map(|&i| i % cur_half)
+                    .collect::<Vec<_>>(),
+            );
+            let mut vals = Vec::new();
+            for &idx in &cur_indices {
+                vals.push(layer_evals[idx]);
+                vals.push(layer_evals[idx + cur_half]);
+            }
+            fri_openings.push(OpeningM31 {
+                values: vals,
+                proof: tree.prove_batch(&cur_indices),
+            });
+        }
+        StarkProofM31 {
+            trace_root,
+            trace_const_terms,
+            composition_root,
+            ood_trace,
+            ood_trace_next,
+            ood_composition,
+            fri_roots,
+            fri_remainder,
+            pow_nonce,
+            trace: OpeningM31 {
+                values: trace_vals,
+                proof: trace_tree.prove_batch(&base_indices),
+            },
+            composition: OpeningM31 {
+                values: comp_vals,
+                proof: comp_tree.prove_batch(&base_indices),
+            },
+            fri: fri_openings,
+        }
+    }
+
+    #[test]
+    fn m31_rejects_cheating_cm31_non_base_field_trace_on_domain() {
+        let params = StarkParams {
+            blowup: 16,
+            queries: 32,
+            grinding_bits: 0,
+            fri_arity: 2,
+            remainder_degree: 8,
+        };
+        // 1. Constant pure-imaginary witness `x = i` satisfying `x^2 + 1 == 0` in `CM31 \ M31`:
+        let air = SqrtNegOneAir { rows: 16 };
+        let imag_trace = vec![vec![CM31::new(M31::ZERO, M31::ONE); 16]];
+        let forged = prove_m31_cheating_cm31_trace(&air, &imag_trace, &params, [0x61; 32]);
+        assert_eq!(
+            verify_m31(&air, &forged, &params),
+            Err(VerifyError::FriMismatch)
+        );
+
+        // 2. Single-row imaginary injection (`row 0 = i`, all other rows = `i`, or alternating `±i`
+        //    so `a_0 = 0 in M31`!):
+        let alt_trace = vec![
+            (0..16)
+                .map(|r| {
+                    if r % 2 == 0 {
+                        CM31::new(M31::ZERO, M31::ONE)
+                    } else {
+                        CM31::new(M31::ZERO, -M31::ONE)
+                    }
+                })
+                .collect(),
+        ];
+        let forged_zero_const =
+            prove_m31_cheating_cm31_trace(&air, &alt_trace, &params, [0x62; 32]);
+        assert_eq!(
+            verify_m31(&air, &forged_zero_const, &params),
+            Err(VerifyError::FriMismatch)
+        );
+    }
+
+    #[test]
+    fn m31_checks_pow_before_ood_composition_and_rejects_non_arity2() {
+        let (trace, end_val) = fib_trace(32);
+        let air = M31FibAir { rows: 32, end_val };
+
+        // Non-arity-2 params explicitly rejected by both prover and verifier:
+        let bad_arity = StarkParams {
+            blowup: 16,
+            queries: 32,
+            grinding_bits: 0,
+            fri_arity: 8,
+            remainder_degree: 8,
+        };
+        assert!(matches!(
+            prove_m31(&air, &trace, &bad_arity, [0x71; 32]),
+            Err(StarkError::InvalidParams(_))
+        ));
+
+        let good_params = StarkParams {
+            blowup: 16,
+            queries: 32,
+            grinding_bits: 12,
+            fri_arity: 2,
+            remainder_degree: 8,
+        };
+        let proof = prove_m31(&air, &trace, &good_params, [0x72; 32]).unwrap();
+        assert_eq!(verify_m31(&air, &proof, &good_params), Ok(()));
+        assert_eq!(
+            verify_m31(&air, &proof, &bad_arity),
+            Err(VerifyError::BadStatement)
+        );
+
+        // Pre-PoW INTT DoS check (`A1-M2`): corrupting BOTH `ood_trace` AND `pow_nonce` MUST return
+        // `VerifyError::ProofOfWork` (proving `check_pow` executes BEFORE `lay.composition_at`!).
+        let mut bad_pow_and_ood = proof.clone();
+        bad_pow_and_ood.ood_trace[0] += QM31::ONE;
+        bad_pow_and_ood.pow_nonce = proof.pow_nonce.wrapping_add(1);
+        // Find a nonce guaranteed not to satisfy 12-bit PoW (at least one of +1/+2 fails with prob 1 - 2^-24).
+        let res = verify_m31(&air, &bad_pow_and_ood, &good_params);
+        assert_eq!(res, Err(VerifyError::ProofOfWork));
+
+        // With `grinding_bits == 0` (PoW passes), corrupting `ood_trace` reaches `OodMismatch`:
+        let no_pow_params = StarkParams {
+            blowup: 16,
+            queries: 32,
+            grinding_bits: 0,
+            fri_arity: 2,
+            remainder_degree: 8,
+        };
+        let proof0 = prove_m31(&air, &trace, &no_pow_params, [0x73; 32]).unwrap();
+        let mut bad_ood = proof0;
+        bad_ood.ood_trace[0] += QM31::ONE;
+        assert_eq!(
+            verify_m31(&air, &bad_ood, &no_pow_params),
+            Err(VerifyError::OodMismatch)
+        );
     }
 }

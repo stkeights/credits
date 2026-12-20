@@ -220,6 +220,48 @@ pub fn chain_domain_hash_shake256_384(
     out
 }
 
+/// Streaming single-part SHA-256 domain hasher producing the exact same digest as
+/// `domain_hash(domain, &[payload])` without buffering the entire payload in memory (`BI-M02`).
+///
+/// The caller MUST supply the exact total payload byte length upfront (`payload_len`); calling
+/// [`Self::finalize`] before or after feeding `payload_len` bytes returns `None` rather than
+/// silently returning a mis-framed digest.
+#[derive(Clone)]
+pub struct SinglePartDomainHasher {
+    hasher: Sha256,
+    expected_len: u64,
+    fed_len: u64,
+}
+
+impl SinglePartDomainHasher {
+    #[must_use]
+    pub fn new(domain: &str, payload_len: u64) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(&(domain.len() as u32).to_le_bytes());
+        hasher.update(domain.as_bytes());
+        hasher.update(&1u32.to_le_bytes());
+        hasher.update(&payload_len.to_le_bytes());
+        Self {
+            hasher,
+            expected_len: payload_len,
+            fed_len: 0,
+        }
+    }
+
+    pub fn update(&mut self, chunk: &[u8]) {
+        self.fed_len = self.fed_len.saturating_add(chunk.len() as u64);
+        self.hasher.update(chunk);
+    }
+
+    #[must_use]
+    pub fn finalize(self) -> Option<Hash32> {
+        if self.fed_len != self.expected_len {
+            return None;
+        }
+        Some(Hash32(self.hasher.finalize()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -378,5 +420,21 @@ mod tests {
             cs384,
             chain_domain_hash_shake256_384("XCR.SIGN.V1", &chain_b, &[b"p1", b"p2"])
         );
+    }
+
+    #[test]
+    fn single_part_domain_hasher_matches_domain_hash_and_rejects_length_mismatch() {
+        let payload = b"streaming-archive-checkpoint-body";
+        let mut h = SinglePartDomainHasher::new("XCR.TEST.STREAM.V1", payload.len() as u64);
+        h.update(&payload[..10]);
+        h.update(&payload[10..]);
+        assert_eq!(
+            h.finalize(),
+            Some(domain_hash("XCR.TEST.STREAM.V1", &[payload]))
+        );
+
+        let mut short = SinglePartDomainHasher::new("XCR.TEST.STREAM.V1", payload.len() as u64);
+        short.update(&payload[..5]);
+        assert_eq!(short.finalize(), None);
     }
 }

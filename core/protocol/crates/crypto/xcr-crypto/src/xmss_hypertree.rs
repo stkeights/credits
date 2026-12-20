@@ -49,10 +49,10 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use xcr_primitives::Hash32;
+use xcr_primitives::{ChainDomain, Hash32};
 
 use crate::constant_time::ct_eq_slice;
-use crate::domain_hash::domain_hash_shake256_256;
+use crate::domain_hash::{chain_domain_hash_shake256_256, domain_hash_shake256_256};
 use crate::wots::{
     WOTS_SHAKE256_LEAF_TAG, WOTS_SHAKE256_NODE_TAG, WOTS_SHAKE256_ROOT_TAG,
     wots_shake256_chain_advance, wots_shake256_message_digits, wots_shake256_pub_seed,
@@ -74,7 +74,9 @@ pub const XMSS_HYPERTREE_DEFAULT_HEIGHT: u8 = 20;
 pub const XMSS_HYPERTREE_DEFAULT_MAX_LEAVES: u32 = 1 << XMSS_HYPERTREE_DEFAULT_HEIGHT;
 
 const XMSS_SHAKE256_MSG_DOMAIN: &str = "XCR.XMSS.SHAKE256.MSG.V2";
+const XMSS_SHAKE256_CHAIN_MSG_DOMAIN: &str = "XCR.XMSS.SHAKE256.MSG.CHAIN.V1";
 const XMSS_ROLLOVER_DOMAIN: &str = "XCR.XMSS.SHAKE256.ROLLOVER.V1";
+const XMSS_ROLLOVER_CHAIN_DOMAIN: &str = "XCR.XMSS.SHAKE256.ROLLOVER.CHAIN.V1";
 
 /// Computes a SHAKE256 message digest bound to `(pub_seed, root, leaf_index, message)` for
 /// XMSS / `RpoXmss` signatures (`[M-05]`, `[E-06]`), replacing SHA-256 message hashing.
@@ -335,6 +337,46 @@ impl XmssHypertreePublicKey {
         };
         sig.leaf_index == expected_leaf && self.verify(message, sig)
     }
+
+    /// Computes a `ChainDomain`-bound SHAKE256 signing digest binding `message` to this public key
+    /// and `chain` (preventing cross-network replay across mainnet/testnet/devnet).
+    #[must_use]
+    pub fn signing_digest_for_chain(&self, chain: &ChainDomain, message: &[u8]) -> Hash32 {
+        chain_domain_hash_shake256_256(
+            XMSS_SHAKE256_CHAIN_MSG_DOMAIN,
+            chain,
+            &[&self.to_bytes(), message],
+        )
+    }
+
+    /// Verifies a `ChainDomain`-bound signature produced by
+    /// [`XmssHypertreeKeypair::sign_one_time_for_chain`].
+    #[must_use]
+    pub fn verify_for_chain(
+        &self,
+        chain: &ChainDomain,
+        message: &[u8],
+        sig: &XmssHypertreeSignature,
+    ) -> bool {
+        let digest = self.signing_digest_for_chain(chain, message);
+        self.verify(digest.as_bytes(), sig)
+    }
+
+    /// Verifies a `ChainDomain`-bound signature for a specific consensus `(round, step)` slot.
+    #[must_use]
+    pub fn verify_for_slot_and_chain(
+        &self,
+        chain: &ChainDomain,
+        round: u64,
+        step: u8,
+        message: &[u8],
+        sig: &XmssHypertreeSignature,
+    ) -> bool {
+        let Some(expected_leaf) = hypertree_leaf_index(self.params, round, step) else {
+            return false;
+        };
+        sig.leaf_index == expected_leaf && self.verify_for_chain(chain, message, sig)
+    }
 }
 
 /// One layer (WOTS+ signature + subtree Merkle authentication path) of an [`XmssHypertreeSignature`].
@@ -450,6 +492,43 @@ impl XmssRootRolloverCert {
             return false;
         }
         let digest = Self::signing_digest(&self.previous_pk, self.next_epoch, &self.next_pk);
+        self.previous_pk
+            .verify(digest.as_bytes(), &self.rollover_sig)
+    }
+
+    /// Deterministic `ChainDomain`-bound SHAKE256 digest signed by `previous_pk` to certify
+    /// `next_pk` on `chain` (prevents cross-network replay of root rollover certificates).
+    #[must_use]
+    pub fn signing_digest_for_chain(
+        chain: &ChainDomain,
+        previous_pk: &XmssHypertreePublicKey,
+        next_epoch: u64,
+        next_pk: &XmssHypertreePublicKey,
+    ) -> Hash32 {
+        chain_domain_hash_shake256_256(
+            XMSS_ROLLOVER_CHAIN_DOMAIN,
+            chain,
+            &[
+                &previous_pk.to_bytes(),
+                &next_epoch.to_le_bytes(),
+                &next_pk.to_bytes(),
+            ],
+        )
+    }
+
+    /// Verifies a `ChainDomain`-bound root rollover certificate produced by
+    /// [`XmssHypertreeKeypair::sign_root_rollover_for_chain`].
+    #[must_use]
+    pub fn verify_for_chain(&self, chain: &ChainDomain) -> bool {
+        if self.previous_pk == self.next_pk {
+            return false;
+        }
+        let digest = Self::signing_digest_for_chain(
+            chain,
+            &self.previous_pk,
+            self.next_epoch,
+            &self.next_pk,
+        );
         self.previous_pk
             .verify(digest.as_bytes(), &self.rollover_sig)
     }
@@ -581,6 +660,17 @@ impl XmssHypertreeKeypair {
         self.sign_at_reserved_leaf(leaf_index, message)
     }
 
+    /// Signs `message` bound to `chain` with the next unused one-time leaf reserved via `store`.
+    pub fn sign_one_time_for_chain<S: OneTimeLeafStore + ?Sized>(
+        &mut self,
+        chain: &ChainDomain,
+        message: &[u8],
+        store: &mut S,
+    ) -> Result<XmssHypertreeSignature, OneTimeSignError> {
+        let digest = self.public.signing_digest_for_chain(chain, message);
+        self.sign_one_time(digest.as_bytes(), store)
+    }
+
     /// Signs a chained root-rollover certificate authorizing `next_pk` starting at `next_epoch`.
     pub fn sign_root_rollover<S: OneTimeLeafStore + ?Sized>(
         &mut self,
@@ -589,6 +679,30 @@ impl XmssHypertreeKeypair {
         store: &mut S,
     ) -> Result<XmssRootRolloverCert, OneTimeSignError> {
         let digest = XmssRootRolloverCert::signing_digest(&self.public, next_epoch, next_pk);
+        let rollover_sig = self.sign_one_time(digest.as_bytes(), store)?;
+        Ok(XmssRootRolloverCert {
+            previous_pk: self.public,
+            next_epoch,
+            next_pk: *next_pk,
+            rollover_sig,
+        })
+    }
+
+    /// Signs a `ChainDomain`-bound root-rollover certificate authorizing `next_pk` starting at
+    /// `next_epoch` on `chain` (preventing cross-network replay).
+    pub fn sign_root_rollover_for_chain<S: OneTimeLeafStore + ?Sized>(
+        &mut self,
+        chain: &ChainDomain,
+        next_epoch: u64,
+        next_pk: &XmssHypertreePublicKey,
+        store: &mut S,
+    ) -> Result<XmssRootRolloverCert, OneTimeSignError> {
+        let digest = XmssRootRolloverCert::signing_digest_for_chain(
+            chain,
+            &self.public,
+            next_epoch,
+            next_pk,
+        );
         let rollover_sig = self.sign_one_time(digest.as_bytes(), store)?;
         Ok(XmssRootRolloverCert {
             previous_pk: self.public,
@@ -878,5 +992,33 @@ mod tests {
             kp.sign_one_time(b"overflow", &mut end_store),
             Err(OneTimeSignError::Exhausted)
         );
+    }
+
+    #[test]
+    fn xmss_hypertree_chain_domain_binding_blocks_cross_network_replay() {
+        let mainnet = ChainDomain::new("xcr-mainnet-2027", Hash32([0x11; 32]));
+        let testnet = ChainDomain::new("xcr-testnet-beta-2027", Hash32([0x22; 32]));
+        let mut kp = XmssHypertreeKeypair::from_seed([0x91; 32], XmssHypertreeParams::H12_D2);
+        let next_kp = XmssHypertreeKeypair::from_seed([0x92; 32], XmssHypertreeParams::H12_D2);
+        let pk = kp.public_key();
+        let mut store = EphemeralHypertreeLeafStore::default();
+
+        // 1. General message signature bound to ChainDomain.
+        let sig = kp
+            .sign_one_time_for_chain(&mainnet, b"seal-vote-round-0", &mut store)
+            .unwrap();
+        assert!(pk.verify_for_chain(&mainnet, b"seal-vote-round-0", &sig));
+        assert!(pk.verify_for_slot_and_chain(&mainnet, 0, 0, b"seal-vote-round-0", &sig));
+        assert!(!pk.verify_for_chain(&testnet, b"seal-vote-round-0", &sig));
+        assert!(!pk.verify_for_slot_and_chain(&testnet, 0, 0, b"seal-vote-round-0", &sig));
+        assert!(!pk.verify(b"seal-vote-round-0", &sig));
+
+        // 2. Root rollover certificate bound to ChainDomain.
+        let cert = kp
+            .sign_root_rollover_for_chain(&mainnet, 50_000, &next_kp.public_key(), &mut store)
+            .unwrap();
+        assert!(cert.verify_for_chain(&mainnet));
+        assert!(!cert.verify_for_chain(&testnet));
+        assert!(!cert.verify());
     }
 }

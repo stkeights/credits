@@ -42,7 +42,7 @@ use xcr_contracts::bundles::{
 };
 use xcr_crypto::{PublicKey, SignatureScheme, chain_domain_hash};
 use xcr_primitives::{Amount, ChainDomain, FeeSplit, Hash32};
-use xcr_state::{LedgerState, WalRecord};
+use xcr_state::{LedgerState, LedgerUndoLog, WalRecord};
 use xcr_wire_protocol::rpc::NodeRpcRequest;
 
 use crate::staged_ledger::{StagedLedger, checked_quote_bits_u128};
@@ -280,18 +280,37 @@ pub fn decode_atomic_bundle_payload(bytes: &[u8]) -> Option<(AtomicOpBundle, Pub
     ))
 }
 
+/// Computes the outer weight-scaled minimum fee floor for an [`AtomicOpBundle`] (`A3-HIGH-10`):
+/// `ceil(max(encoded_bundle + 37 + sig_len, 1) / 512) * ctx.min_fee`.
+pub fn atomic_bundle_weight_min_fee(
+    bundle: &AtomicOpBundle,
+    signature_len: usize,
+    ctx: &Ctx,
+) -> Amount {
+    let inner_len = bundle.encode().map_or(0, |b| b.len());
+    let total_len = inner_len
+        .saturating_add(37)
+        .saturating_add(signature_len)
+        .max(1);
+    let weight_units = (total_len as u64).div_ceil(512).max(1);
+    Amount::from_bits(ctx.min_fee.bits().saturating_mul(u128::from(weight_units)))
+}
+
 /// Executes a bounded (`1..=8` ops, non-nested) [`AtomicOpBundle`] (`OP_ATOMIC_BUNDLE = 0x0103`)
-/// all-or-nothing (`[E-07]`, `[E-04]`):
-/// - Verifies structural bounds, expiry epoch, replay nullifier, and suite-agile signature via
-///   [`AtomicOpBundle::verify_sig_in`] (accepting `SLH-DSA-256s` `0x07` up to `36,864 B`).
-/// - Executes every inner operation against a staged ledger view; if ANY op fails or cumulative
-///   fees exceed `bundle.max_fee_bits`, the entire bundle rejects cleanly with zero writes.
+/// all-or-nothing (`[E-07]`, `[E-04]`, `A3-HIGH-10`):
+/// - Verifies structural bounds, expiry epoch, outer weight-scaled fee floor, replay nullifier,
+///   and suite-agile signature via [`AtomicOpBundle::verify_sig_in`] (accepting `SLH-DSA-256s`
+///   `0x07` up to `36,864 B`).
+/// - Executes every inner operation in-place against `state` under an `O(mutations)`
+///   [`LedgerUndoLog`] checkpoint (ZERO `O(|State|)` full-state clone!) and unconditionally rolls
+///   back the temporary staging mutations before returning `Outcome`, so callers always observe
+///   an untouched `state` on both failure and success.
 pub fn execute_atomic_op_bundle(
     chain: &ChainDomain,
     bundle: &AtomicOpBundle,
     sender_pubkey: &PublicKey,
     signature_bytes: &[u8],
-    state: &LedgerState,
+    state: &mut LedgerState,
     ctx: &Ctx,
 ) -> Outcome {
     let bundle_id = bundle.signing_digest(chain);
@@ -311,17 +330,26 @@ pub fn execute_atomic_op_bundle(
     if bundle.expiry_epoch < current_epoch.0 {
         return reject(state, bundle_id, "AtomicOpBundle expired");
     }
+    let outer_min_fee = atomic_bundle_weight_min_fee(bundle, signature_bytes.len(), ctx);
+    if bundle.max_fee_bits < outer_min_fee.bits() {
+        return reject(
+            state,
+            bundle_id,
+            "AtomicOpBundle max_fee_bits below outer weight-scaled minimum fee",
+        );
+    }
     if !bundle.verify_sig_in(state, chain, sender_pubkey, signature_bytes) {
         return reject(state, bundle_id, "invalid AtomicOpBundle signature");
     }
 
-    let mut scratch = state.clone();
+    let mut undo = LedgerUndoLog::begin(state);
     let mut all_records: Vec<WalRecord> = Vec::new();
     let mut all_fees: Vec<FeeSplit> = Vec::new();
     let mut total_fee_bits: u128 = 0;
 
     for op in &bundle.ops {
         if !crate::consensus_dispatch::is_contract_opcode(op.opcode) {
+            undo.rollback(state);
             return reject(
                 state,
                 bundle_id,
@@ -329,6 +357,7 @@ pub fn execute_atomic_op_bundle(
             );
         }
         let Some(req) = NodeRpcRequest::decode(&op.payload) else {
+            undo.rollback(state);
             return reject(
                 state,
                 bundle_id,
@@ -336,20 +365,22 @@ pub fn execute_atomic_op_bundle(
             );
         };
         if !crate::consensus_dispatch::opcode_matches_request(op.opcode, &req) {
+            undo.rollback(state);
             return reject(
                 state,
                 bundle_id,
                 "reverted: inner opcode/payload mismatch inside AtomicOpBundle",
             );
         }
-        let outcome = execute(chain, &req, &scratch, ctx)
+        let outcome = execute(chain, &req, state, ctx)
             .or_else(|| {
-                crate::inheritance::execute_at_epoch(chain, &req, &scratch, ctx, current_epoch)
+                crate::inheritance::execute_at_epoch(chain, &req, state, ctx, current_epoch)
             })
             .or_else(|| {
-                crate::key_rotation::execute_at_epoch(chain, &req, &scratch, ctx, current_epoch)
+                crate::key_rotation::execute_at_epoch(chain, &req, state, ctx, current_epoch)
             });
         let Some(Outcome::Write(change)) = outcome else {
+            undo.rollback(state);
             return reject(
                 state,
                 bundle_id,
@@ -358,11 +389,13 @@ pub fn execute_atomic_op_bundle(
         };
         for f in &change.fees {
             let Some(next_total) = total_fee_bits.checked_add(f.total.bits()) else {
+                undo.rollback(state);
                 return reject(state, bundle_id, "reverted: AtomicOpBundle fee overflow");
             };
             total_fee_bits = next_total;
         }
         if total_fee_bits > bundle.max_fee_bits {
+            undo.rollback(state);
             return reject(
                 state,
                 bundle_id,
@@ -370,15 +403,42 @@ pub fn execute_atomic_op_bundle(
             );
         }
         for rec in &change.records {
-            scratch.apply_in_memory(rec.clone(), false);
+            undo.apply_in_memory(state, rec.clone(), false);
         }
         all_records.extend(change.records);
         all_fees.extend(change.fees);
     }
 
-    all_records.push(WalRecord::RecordSpentNullifiers {
-        nullifiers: vec![nullifier],
-    });
+    // Enforce the outer bundle weight/fee floor by charging any shortfall from `bundle.sender`
+    // against its post-inner balance (`A3-HIGH-10`).
+    let outer_shortfall_bits = outer_min_fee.bits().saturating_sub(total_fee_bits);
+    if outer_shortfall_bits > 0 {
+        let shortfall = Amount::from_bits(outer_shortfall_bits);
+        let new_sender_bal = match debit_balance_checked(state, &bundle.sender, shortfall) {
+            Ok(b) => b,
+            Err(err) => {
+                undo.rollback(state);
+                return reject(state, bundle_id, err);
+            }
+        };
+        let fs = charge_split(ctx.legacy_supply_floor_bps, shortfall);
+        all_records.push(WalRecord::UpsertLaneOrBundle {
+            tx_id: nullifier,
+            lane_update: None,
+            order_updates: Vec::new(),
+            asset_updates: Vec::new(),
+            account_updates: vec![(bundle.sender, new_sender_bal)],
+            fee_burned: fs.burned,
+        });
+        all_fees.push(fs);
+        total_fee_bits = total_fee_bits.saturating_add(outer_shortfall_bits);
+    } else {
+        all_records.push(WalRecord::RecordSpentNullifiers {
+            nullifiers: vec![nullifier],
+        });
+    }
+
+    undo.rollback(state);
     Outcome::Write(Change {
         records: all_records,
         fees: all_fees,

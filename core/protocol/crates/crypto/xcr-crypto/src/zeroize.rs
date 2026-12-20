@@ -65,9 +65,19 @@ impl Drop for ZeroizingSeed {
 }
 
 /// A passphrase held only as long as it is needed. Its bytes (including spare capacity) are
-/// overwritten on `Drop` with volatile writes, and `Debug` prints `<hidden>`.
-#[derive(Clone, PartialEq, Eq)]
+/// overwritten on `Drop` with volatile writes, `Debug` prints `<hidden>`, and equality uses
+/// constant-time byte comparison.
+#[derive(Clone)]
 pub struct ZeroizingPassphrase(String);
+
+impl PartialEq for ZeroizingPassphrase {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        crate::constant_time::ct_eq_slice(self.0.as_bytes(), other.0.as_bytes())
+    }
+}
+
+impl Eq for ZeroizingPassphrase {}
 
 impl ZeroizingPassphrase {
     /// Takes ownership of `text`, dropping one trailing line break (`\n` or `\r\n`) as typed at a

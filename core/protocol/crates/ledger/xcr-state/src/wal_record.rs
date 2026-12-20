@@ -40,10 +40,11 @@ use alloc::vec;
 use alloc::vec::Vec;
 use xcr_contracts::atomic_swap_offers::AtomicSwapOffer;
 use xcr_contracts::extension_rollup::ExtensionRegistryEntry;
+use xcr_contracts::restricted_keys::AgentQuotaPolicy;
 use xcr_crypto::{HybridKeyBundle, PublicKey};
 use xcr_primitives::{AccountState, Address, Amount, EpochId, Hash32, VaultState};
 
-use crate::archival::{ArchiveRecord, ArchivedBatchRoot};
+use crate::archival::{ArchiveRecord, ArchivedAccountLeaf, ArchivedBatchRoot};
 use crate::cancellable_sends::StoredCancellableSend;
 use crate::cosigner_cancel::StoredCopilot;
 use crate::family::{StoredLimitedKeyLimits, StoredLimitedKeySpend};
@@ -52,8 +53,9 @@ use crate::inheritance::StoredLegacyState;
 use crate::milestone_pledges::StoredMilestonePledge;
 use crate::offline_allowances::StoredOfflineAllowance;
 use crate::records::{
-    StoredDeed, StoredDepositFilter, StoredDrop, StoredEndorsement, StoredGroupPledge,
-    StoredHeldPayment, StoredHtlc, StoredLiquidityPool, StoredOnchainHandle, StoredOrder,
+    BackupNoteFrontier384, HolderProposalSnapshot, PoolSunsetState, StoredDeed,
+    StoredDepositFilter, StoredDrop, StoredEndorsement, StoredGroupPledge, StoredHeldPayment,
+    StoredHtlc, StoredLaneFeeMarket, StoredLiquidityPool, StoredOnchainHandle, StoredOrder,
     StoredPayChannel, StoredPoll, StoredScriptVault, StoredSessionState, StoredToken,
 };
 use crate::recurring_mandates::StoredRecurringMandate;
@@ -145,6 +147,47 @@ pub const TAG_UPSERT_LIQUIDITY_POOL_V2: u8 = 76;
 pub const TAG_SET_STATE_BOND_LOCK: u8 = 77;
 /// WAL record tag for [`WalRecord::SetCompactedLegacies`] (`[C-06]` settled-legacy compaction root).
 pub const TAG_SET_COMPACTED_LEGACIES: u8 = 78;
+/// WAL record tag for [`WalRecord::SetEpochDifficulty`] (`[C-02]` / `[C-24]` persisted PoNC
+/// admission difficulty `q8`).
+pub const TAG_SET_EPOCH_DIFFICULTY: u8 = 79;
+/// WAL record tag for [`WalRecord::SetLaneFeeMarket`] (`[C-24]` persisted three-room fee market).
+pub const TAG_SET_LANE_FEE_MARKET: u8 = 80;
+/// WAL record tag for [`WalRecord::RestoreFinalizedTxOrder`] (`[C-09]` per-tx settled epoch order).
+pub const TAG_RESTORE_FINALIZED_TX_ORDER: u8 = 81;
+/// WAL record tag for [`WalRecord::RecordPqPoolEraNullifiers`] (`[C-15]` / `06 MED-05` active-era
+/// raw RPO & keyed shielded-pool nullifiers).
+pub const TAG_RECORD_PQ_POOL_ERA_NULLIFIERS: u8 = 82;
+/// WAL record tag for [`WalRecord::SetDustSweptDripped`] (`P-C10` cumulative dust swept dripped
+/// into the Security Endurance Pool).
+pub const TAG_SET_DUST_SWEPT_DRIPPED: u8 = 83;
+/// WAL record tag for [`WalRecord::SetPqPoolSunset`] (`P-C03` consensus-gated pool sunset state).
+pub const TAG_SET_PQ_POOL_SUNSET: u8 = 84;
+/// WAL record tag for [`WalRecord::SetPqPoolBackupFrontier384`] (`P-C03` incremental 384-bit
+/// emergency backup note-tree frontier).
+pub const TAG_SET_PQ_POOL_BACKUP_FRONTIER_384: u8 = 85;
+/// WAL record tag for [`WalRecord::SetRevivedAccountNonces`] (per-account `RootOnly` revival
+/// nonce floors).
+pub const TAG_SET_REVIVED_ACCOUNT_NONCES: u8 = 86;
+/// WAL record tag for [`WalRecord::ArchiveRootOnly`] (atomic `RootOnly` dormant account archival).
+pub const TAG_ARCHIVE_ROOT_ONLY: u8 = 87;
+/// WAL record tag for [`WalRecord::ReviveRootOnly`] (atomic `RootOnly` cold-archive revival).
+pub const TAG_REVIVE_ROOT_ONLY: u8 = 88;
+/// WAL record tag for [`WalRecord::SetStateBondLockWithOwner`] (owner-bound exact state-rent bond).
+pub const TAG_SET_STATE_BOND_LOCK_WITH_OWNER: u8 = 89;
+/// WAL record tag for [`WalRecord::UpsertAgentQuotaPolicy`] (persisted AI-agent spend policy).
+pub const TAG_UPSERT_AGENT_QUOTA_POLICY: u8 = 90;
+/// WAL record tag for [`WalRecord::RecordAgentQuotaSpend`] (persisted AI-agent epoch spend).
+pub const TAG_RECORD_AGENT_QUOTA_SPEND: u8 = 91;
+/// WAL record tag for [`WalRecord::SetHolderProposalSnapshot`] (`RA3-CRIT-03` frozen shielded-pool
+/// holder-consent snapshot per proposal version).
+pub const TAG_SET_HOLDER_PROPOSAL_SNAPSHOT: u8 = 92;
+/// WAL record tag for [`WalRecord::SetCrossShardLocked`] (`RA3-CRIT-05` dedicated cross-shard
+/// locked turnstile balance).
+pub const TAG_SET_CROSS_SHARD_LOCKED: u8 = 93;
+/// Maximum `(Address, EpochId, u64)` entries carried by one [`WalRecord::SetRevivedAccountNonces`].
+pub const MAX_REVIVED_NONCES_PER_RECORD: usize = 1_024;
+/// Maximum `(EpochId, Hash32)` entries carried by one [`WalRecord::RestoreFinalizedTxOrder`] frame.
+pub const MAX_FINALIZED_TX_ORDER_PER_RECORD: usize = 8_192;
 /// Maximum items per list in a single [`WalRecord::SetPqPoolMeta`] frame.
 pub const MAX_PQ_POOL_META_ITEMS: usize = 2_048;
 /// Maximum number of active cross-chain atomic swap offers retained in `LedgerState::swap_offers`.
@@ -612,9 +655,111 @@ pub enum WalRecord {
         compacted_root: Hash32,
         compacted_count: u64,
     },
+    /// Persists the canonical bounded PoNC admission difficulty (`q8` fixed-point bits) derived
+    /// for the most recently sealed epoch (`TAG_SET_EPOCH_DIFFICULTY = 79`, `[C-02]` / `[C-24]`).
+    SetEpochDifficulty { difficulty_q8: u32 },
+    /// Persists the canonical three-room congestion fee controller state
+    /// (`TAG_SET_LANE_FEE_MARKET = 80`, `[C-24]`).
+    SetLaneFeeMarket { market: StoredLaneFeeMarket },
+    /// Restores canonical `(settled_epoch, tx_id)` entries into `finalized_tx_order` and
+    /// `finalized_txs` across snapshots and compaction (`TAG_RESTORE_FINALIZED_TX_ORDER = 81`,
+    /// `[C-09]`).
+    RestoreFinalizedTxOrder { entries: Vec<(EpochId, Hash32)> },
+    /// Records active-era shielded-pool nullifiers — both canonical raw 32-byte RPO spend
+    /// nullifiers (for `SpentKeyGaps` / retired-era gap-root compaction, `[C-15]`) and keyed
+    /// `spent_nullifiers` entries (`06 MED-05`, `TAG_RECORD_PQ_POOL_ERA_NULLIFIERS = 82`).
+    RecordPqPoolEraNullifiers {
+        era: u32,
+        keyed_nullifiers: Vec<Hash32>,
+        raw_nullifiers: Vec<Hash32>,
+    },
+    /// Persists cumulative swept dust bits already dripped into the Security Endurance Pool
+    /// (`TAG_SET_DUST_SWEPT_DRIPPED = 83`, `P-C10`).
+    SetDustSweptDripped { dust_swept_dripped_bits: u128 },
+    /// Persists consensus-gated shielded-pool sunset state (`TAG_SET_PQ_POOL_SUNSET = 84`,
+    /// `P-C03`).
+    SetPqPoolSunset { sunset: PoolSunsetState },
+    /// Persists the incremental `SHAKE256-384` emergency backup note tree frontier
+    /// (`TAG_SET_PQ_POOL_BACKUP_FRONTIER_384 = 85`, `P-C03`).
+    SetPqPoolBackupFrontier384 { frontier: BackupNoteFrontier384 },
+    /// Persists per-account `(revival_epoch, nonce_floor)` records from `RootOnly` cold-archive
+    /// revivals (`TAG_SET_REVIVED_ACCOUNT_NONCES = 86`).
+    SetRevivedAccountNonces {
+        entries: Vec<(Address, EpochId, u64)>,
+    },
+    /// Atomically evicts dormant accounts in `RootOnly` mode (`0 B` hot stub per account),
+    /// sweeping sub-`min_resurrection_fee` balances to `dust_swept_bits`, recording the batch root
+    /// in `archived_batch_roots`, incrementing `unreplenished_archived_bits`, and pruning dormant
+    /// `lane_nonces` (`TAG_ARCHIVE_ROOT_ONLY = 87`).
+    ArchiveRootOnly {
+        archive_root: Hash32,
+        epoch: EpochId,
+        min_resurrection_fee: Amount,
+        evict_key_bundles: bool,
+        addresses: Vec<Address>,
+    },
+    /// Atomically revives an account from a `RootOnly` [`ArchivedBatchRoot`], restoring its
+    /// balance and per-account nonce floor, decrementing `archived_batch_roots` and
+    /// `unreplenished_archived_bits`, and burning its one-time revival nullifier
+    /// (`TAG_REVIVE_ROOT_ONLY = 88`).
+    ReviveRootOnly {
+        archive_root: Hash32,
+        leaf: ArchivedAccountLeaf,
+    },
+    /// Records or releases an owner-bound exact state-rent bond lock for `object_id`
+    /// (`locked_bond_bits = 0` releases both lock and owner binding,
+    /// `TAG_SET_STATE_BOND_LOCK_WITH_OWNER = 89`).
+    SetStateBondLockWithOwner {
+        object_id: Hash32,
+        owner: Address,
+        locked_bond_bits: u128,
+    },
+    /// Persists or revokes an autonomous [`AgentQuotaPolicy`] bound to `owner`
+    /// (`TAG_UPSERT_AGENT_QUOTA_POLICY = 90`).
+    UpsertAgentQuotaPolicy {
+        tx_id: Option<Hash32>,
+        owner: Address,
+        policy: AgentQuotaPolicy,
+        account_updates: Vec<(Address, Amount)>,
+        fee_burned: Amount,
+    },
+    /// Persists cumulative per-epoch spend consumed by an autonomous agent under an active
+    /// [`AgentQuotaPolicy`], together with its atomic balance updates and burned fee
+    /// (`TAG_RECORD_AGENT_QUOTA_SPEND = 91`).
+    RecordAgentQuotaSpend {
+        tx_id: Option<Hash32>,
+        owner: Address,
+        agent: Address,
+        epoch: EpochId,
+        epoch_spent_bits: u128,
+        account_updates: Vec<(Address, Amount)>,
+        fee_burned: Amount,
+    },
+    /// Persists a frozen shielded-pool holder-consent snapshot for upgrade proposal `version`
+    /// (`TAG_SET_HOLDER_PROPOSAL_SNAPSHOT = 92`, `RA3-CRIT-03`).
+    SetHolderProposalSnapshot {
+        version: u16,
+        snapshot: HolderProposalSnapshot,
+    },
+    /// Persists the dedicated cross-shard locked turnstile balance for
+    /// `(source_shard, dest_shard, asset_id)` (`TAG_SET_CROSS_SHARD_LOCKED = 93`, `RA3-CRIT-05`).
+    SetCrossShardLocked {
+        source_shard: u32,
+        dest_shard: u32,
+        asset_id: Hash32,
+        locked_bits: u128,
+    },
 }
 
 impl WalRecord {
+    /// Fallible `tag ‖ payload` encoder returning [`xcr_codec::wire::WireError`] instead of
+    /// panicking on invalid or oversized record fields (`FB1-wal-store`).
+    pub fn try_to_tagged_bytes(&self) -> Result<Vec<u8>, xcr_codec::wire::WireError> {
+        let mut out = vec![0u8];
+        out[0] = self.try_encode_payload_into(&mut out)?;
+        Ok(out)
+    }
+
     /// `tag ‖ payload`, for carrying a record outside the WAL (catch-up sync).
     pub fn to_tagged_bytes(&self) -> Vec<u8> {
         let mut out = vec![0u8];
@@ -633,6 +778,15 @@ impl WalRecord {
     /// Parses [`WalRecord::to_tagged_bytes`].
     pub fn from_tagged_bytes(bytes: &[u8]) -> Option<Self> {
         Self::decode(*bytes.first()?, &bytes[1..])
+    }
+
+    /// Fallible `version ‖ tag ‖ payload` encoder (`XCRWAL02` versioned record framing).
+    pub fn try_to_versioned_tagged_bytes(&self) -> Result<Vec<u8>, xcr_codec::wire::WireError> {
+        let mut out = Vec::new();
+        out.push(crate::wal_header::WAL_RECORD_VERSION);
+        out.push(0);
+        out[1] = self.try_encode_payload_into(&mut out)?;
+        Ok(out)
     }
 
     /// `version ‖ tag ‖ payload` (`XCRWAL02` versioned record framing).
@@ -743,8 +897,102 @@ impl WalRecord {
             }
             | Self::SetKeyRecord {
                 account_updates, ..
+            }
+            | Self::UpsertAgentQuotaPolicy {
+                account_updates, ..
+            }
+            | Self::RecordAgentQuotaSpend {
+                account_updates, ..
             } => account_updates,
             _ => &[],
+        }
+    }
+
+    /// Returns the immediate supply burn carried by this record (excluding
+    /// [`Self::RecordEpochSettlement`], which is validated separately alongside its emission mint).
+    ///
+    /// Exhaustively matches every [`WalRecord`] variant so newly added burn-bearing records cannot
+    /// silently bypass `can_burn` pre-checks (`06 HIGH-05`).
+    pub fn immediate_burn_amount(&self) -> Amount {
+        match self {
+            Self::RecordFastFinality { fee_burned, .. }
+            | Self::ClaimStealthUtxo { fee_burned, .. }
+            | Self::UpsertHtlc { fee_burned, .. }
+            | Self::UpsertPayChan { fee_burned, .. }
+            | Self::SettleCheck { fee_burned, .. }
+            | Self::UpsertScriptVault { fee_burned, .. }
+            | Self::UpsertSessionState { fee_burned, .. }
+            | Self::UpsertToken { fee_burned, .. }
+            | Self::UpsertGroupPledge { fee_burned, .. }
+            | Self::UpsertOrderBook { fee_burned, .. }
+            | Self::UpsertHandle { fee_burned, .. }
+            | Self::ReleaseHandle { fee_burned, .. }
+            | Self::UpsertLaneOrBundle { fee_burned, .. }
+            | Self::UpsertDeedOrEndorsement { fee_burned, .. }
+            | Self::UpsertGovOrShield { fee_burned, .. }
+            | Self::UpsertLiquidityPool { fee_burned, .. }
+            | Self::UpsertLiquidityPoolV2 { fee_burned, .. }
+            | Self::UpsertPriceOrFreeTransfer { fee_burned, .. }
+            | Self::UpsertRestrictedKey { fee_burned, .. }
+            | Self::UpsertTradeKey { fee_burned, .. }
+            | Self::UpsertPqPool { fee_burned, .. }
+            | Self::UpsertOfflineAllowance { fee_burned, .. }
+            | Self::UpsertCancellableSend { fee_burned, .. }
+            | Self::UpsertCopilot { fee_burned, .. }
+            | Self::UpsertMilestonePledge { fee_burned, .. }
+            | Self::UpsertRecurringMandate { fee_burned, .. }
+            | Self::UpsertVaultState { fee_burned, .. }
+            | Self::SetKeyRecord { fee_burned, .. }
+            | Self::UpsertAgentQuotaPolicy { fee_burned, .. }
+            | Self::RecordAgentQuotaSpend { fee_burned, .. } => *fee_burned,
+            Self::UpsertHeldFundsOrBurn {
+                total_burned_delta, ..
+            } => *total_burned_delta,
+            Self::UpsertAccount { .. }
+            | Self::PublishKeyBundle { .. }
+            | Self::OpenSeal { .. }
+            | Self::RecordSealCompute { .. }
+            | Self::RestoreReleaseHandover { .. }
+            | Self::SetPqPoolFastState { .. }
+            | Self::SetSignalTally { .. }
+            | Self::SetHolderTally { .. }
+            | Self::SetTrailingFeeEms { .. }
+            | Self::RecordEpochSettlement { .. }
+            | Self::UpsertVault { .. }
+            | Self::KeepStealthRemainder { .. }
+            | Self::RecordSpentNullifiers { .. }
+            | Self::UpsertGuardianKey { .. }
+            | Self::UpsertLimitedKeyLimits { .. }
+            | Self::LimitedKeySpendNote(_)
+            | Self::UpsertLegacyState { .. }
+            | Self::UpsertEstateEscrow { .. }
+            | Self::Archive(_)
+            | Self::SetWorkRate { .. }
+            | Self::SetForwardingPhi { .. }
+            | Self::SnapshotPqPool { .. }
+            | Self::RecordPayoutRoot { .. }
+            | Self::RecordArchivedBatchRoot { .. }
+            | Self::RecordExtensionEntry { .. }
+            | Self::RecordHolderTallyRoot { .. }
+            | Self::UpsertSwapOffer { .. }
+            | Self::RemoveSwapOffer { .. }
+            | Self::SetExtensionLocked { .. }
+            | Self::SetPqPoolMeta { .. }
+            | Self::SetStateBondLock { .. }
+            | Self::SetCompactedLegacies { .. }
+            | Self::SetEpochDifficulty { .. }
+            | Self::SetLaneFeeMarket { .. }
+            | Self::RestoreFinalizedTxOrder { .. }
+            | Self::RecordPqPoolEraNullifiers { .. }
+            | Self::SetDustSweptDripped { .. }
+            | Self::SetPqPoolSunset { .. }
+            | Self::SetPqPoolBackupFrontier384 { .. }
+            | Self::SetRevivedAccountNonces { .. }
+            | Self::ArchiveRootOnly { .. }
+            | Self::ReviveRootOnly { .. }
+            | Self::SetStateBondLockWithOwner { .. }
+            | Self::SetHolderProposalSnapshot { .. }
+            | Self::SetCrossShardLocked { .. } => Amount::ZERO,
         }
     }
 }

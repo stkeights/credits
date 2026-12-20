@@ -51,6 +51,7 @@ use core::fmt;
 use core::hint::black_box;
 
 use crate::chacha20poly1305::{open_in_place, seal_in_place};
+use crate::constant_time::ct_eq_slice;
 use crate::domain_hash::domain_hash;
 use crate::keccak::keccak_f1600;
 use crate::operator_keys::ed25519_public_key_from_seed;
@@ -103,6 +104,11 @@ pub const BASE58_BITCOIN: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefg
 pub const BASE58_RIPPLE: &[u8; 58] = b"rpshnaf39wBUDNEGHJKLM4PQRST7VWXYZ2bcdeCg65jkm8oFqi1tuvAxyz";
 /// Maximum Base58 string length accepted by [`base58_decode`].
 pub const MAX_BASE58_DECODE_CHARS: usize = 128;
+
+/// Domain tag isolating `MultichainNetwork::Practice` external-chain root seeds from live
+/// `MultichainNetwork::Mainnet` seeds (`ID-10`), ensuring practice-mode exports and testnet
+/// signing NEVER expose mainnet EVM, Solana, XRPL, or UTXO private keys.
+pub const MULTICHAIN_PRACTICE_SEED_DOMAIN: &str = "XCR.MULTICHAIN.PRACTICE_SEED.V1";
 
 /// Sealed record magic for encrypted multichain transaction history (`XCRXHST1`).
 pub const MULTICHAIN_HISTORY_MAGIC: [u8; 8] = *b"XCRXHST1";
@@ -1397,14 +1403,30 @@ impl Drop for ExternalKeys {
 
 impl ExternalKeys {
     /// Derives every external-chain account key from a Credits 32-byte master seed.
+    ///
+    /// `MultichainNetwork::Mainnet` derives directly from `master_seed` (matching BIP-32/SLIP-0010
+    /// frozen golden vectors). `MultichainNetwork::Practice` domain-separates the root seed under
+    /// [`MULTICHAIN_PRACTICE_SEED_DOMAIN`] so practice wallets NEVER derive or export live Mainnet
+    /// EVM, Solana, XRPL, or UTXO private keys (`ID-10`).
     pub fn derive(
         master_seed: &[u8; 32],
         network: MultichainNetwork,
     ) -> Result<Self, MultichainHdError> {
-        let root = ExtendedKey::master(master_seed)?;
+        let mut isolated_practice_seed = match network {
+            MultichainNetwork::Mainnet => None,
+            MultichainNetwork::Practice => {
+                Some(domain_hash(MULTICHAIN_PRACTICE_SEED_DOMAIN, &[master_seed]).0)
+            }
+        };
+        let effective_seed: &[u8; 32] = isolated_practice_seed.as_ref().unwrap_or(master_seed);
+        let root = ExtendedKey::master(effective_seed);
+        let ed = Ed25519Node::master(effective_seed);
+        if let Some(ref mut s) = isolated_practice_seed {
+            zeroize_bytes(s);
+        }
+        let root = root?;
         let btc_path = utxo_account_path(MultichainId::Bitcoin, network).expect("UTXO chain");
         let ltc_path = utxo_account_path(MultichainId::Litecoin, network).expect("UTXO chain");
-        let ed = Ed25519Node::master(master_seed);
         let xrpl_node = ed.derive(&XRPL_PATH)?;
         let mut xrpl_seed = [0u8; 16];
         xrpl_seed.copy_from_slice(&xrpl_node.secret()[..16]);
@@ -1434,12 +1456,18 @@ impl ExternalKeys {
     }
 
     /// Derives the BIP-84 child key for one Bitcoin or Litecoin address (`m/84'/coin'/0'/branch/index`).
+    ///
+    /// Rejects hardened indices (`index & HARDENED != 0`) because BIP-84 leaf addresses are always
+    /// non-hardened (`0..2^31`).
     pub fn utxo_key(
         &self,
         chain: MultichainId,
         branch: UtxoBranch,
         index: u32,
     ) -> Option<ExtendedKey> {
+        if index & HARDENED != 0 {
+            return None;
+        }
         let (account, _) = self.utxo_account(chain)?;
         account.derive(&[branch as u32, index]).ok()
     }
@@ -1583,9 +1611,10 @@ pub fn seal_multichain_record(
 ) -> Vec<u8> {
     let mut data = plaintext.to_vec();
     let mut key = domain_hash(kind.key_domain, &[master_seed]).0;
-    let nonce_hash = domain_hash(kind.nonce_domain, &[&key, &data]).0;
+    let mut nonce_hash = domain_hash(kind.nonce_domain, &[&key, &data]).0;
     let mut nonce = [0u8; 12];
     nonce.copy_from_slice(&nonce_hash[..12]);
+    zeroize_bytes(&mut nonce_hash);
     let tag = seal_in_place(&key, &nonce, &kind.magic, &mut data);
     zeroize_bytes(&mut key);
     let mut out = Vec::with_capacity(8 + 12 + data.len() + 16);
@@ -1599,7 +1628,8 @@ pub fn seal_multichain_record(
 
 /// Opens a ChaCha20-Poly1305 record sealed by [`seal_multichain_record`].
 ///
-/// Returns `None` if the magic mismatches, the record is truncated, or Poly1305 authentication fails.
+/// Returns `None` if the magic mismatches, the record is truncated, Poly1305 authentication fails,
+/// or the embedded synthetic nonce does not match `domain_hash(kind.nonce_domain, &[&key, plaintext])[..12]`.
 pub fn open_multichain_record(
     kind: &SealedRecordKind,
     master_seed: &[u8; 32],
@@ -1613,8 +1643,16 @@ pub fn open_multichain_record(
     let mut data = raw[20..raw.len() - 16].to_vec();
     let mut key = domain_hash(kind.key_domain, &[master_seed]).0;
     let ok = open_in_place(&key, &nonce, &kind.magic, &mut data, &tag);
-    zeroize_bytes(&mut key);
     if !ok {
+        zeroize_bytes(&mut key);
+        zeroize_vec(&mut data);
+        return None;
+    }
+    let mut expected_nonce_hash = domain_hash(kind.nonce_domain, &[&key, &data]).0;
+    let nonce_ok = ct_eq_slice(&nonce, &expected_nonce_hash[..12]);
+    zeroize_bytes(&mut expected_nonce_hash);
+    zeroize_bytes(&mut key);
+    if !nonce_ok {
         zeroize_vec(&mut data);
         return None;
     }
@@ -1864,76 +1902,66 @@ mod tests {
             assert_eq!(main.address(chain), want[0]);
         }
 
-        let practice_utxo = [
-            (
-                MultichainId::Bitcoin,
-                [
-                    "tb1qe26kwdaskhqq8ud570razgvzuanmtg5emg37ln",
-                    "tb1qm79vpapgkntzegcp4tflffht4z9ul2lg06d36v",
-                    "tb1qm66wh657u78md270p7jmemqrahalrffguxfkcg",
-                    "tb1qd86fgphasge93nr8wgckrzlktpppr7kjzxxqps",
-                ],
-            ),
-            (
-                MultichainId::Litecoin,
-                [
-                    "tltc1qe26kwdaskhqq8ud570razgvzuanmtg5ezqnq06",
-                    "tltc1qm79vpapgkntzegcp4tflffht4z9ul2lgkj0029",
-                    "tltc1qm66wh657u78md270p7jmemqrahalrffg9wtggp",
-                    "tltc1qd86fgphasge93nr8wgckrzlktpppr7kjmwy73e",
-                ],
-            ),
-        ];
-        for (chain, want) in practice_utxo {
+        // Mainnet EVM, Solana, and XRPL golden vectors remain bit-for-bit identical forever.
+        for chain in [
+            MultichainId::Ethereum,
+            MultichainId::Base,
+            MultichainId::Arbitrum,
+        ] {
             assert_eq!(
-                practice
-                    .utxo_address(chain, UtxoBranch::Receive, 0)
-                    .as_deref(),
-                Some(want[0])
-            );
-            assert_eq!(
-                practice
-                    .utxo_address(chain, UtxoBranch::Receive, 1)
-                    .as_deref(),
-                Some(want[1])
-            );
-            assert_eq!(
-                practice
-                    .utxo_address(chain, UtxoBranch::Change, 0)
-                    .as_deref(),
-                Some(want[2])
-            );
-            assert_eq!(
-                practice
-                    .utxo_address(chain, UtxoBranch::Change, 1)
-                    .as_deref(),
-                Some(want[3])
-            );
-            assert_eq!(practice.address(chain), want[0]);
-        }
-
-        for keys in [&main, &practice] {
-            for chain in [
-                MultichainId::Ethereum,
-                MultichainId::Base,
-                MultichainId::Arbitrum,
-            ] {
-                assert_eq!(
-                    keys.address(chain),
-                    "0x250Cd076687dbDB7b6B88E83aF5a5d8Eba850f6e"
-                );
-            }
-            assert_eq!(
-                keys.address(MultichainId::Solana),
-                "DVEqKrqiNPB8XLN9UmgLuEjEbdEovS9qKiLfcENTo23F"
-            );
-            assert_eq!(
-                keys.address(MultichainId::Xrpl),
-                "raH4GCtncpFBZHtxTsZAU5ieinSp9yCchk"
+                main.address(chain),
+                "0x250Cd076687dbDB7b6B88E83aF5a5d8Eba850f6e"
             );
         }
+        assert_eq!(
+            main.address(MultichainId::Solana),
+            "DVEqKrqiNPB8XLN9UmgLuEjEbdEovS9qKiLfcENTo23F"
+        );
+        assert_eq!(
+            main.address(MultichainId::Xrpl),
+            "raH4GCtncpFBZHtxTsZAU5ieinSp9yCchk"
+        );
 
-        // Exported secrets match frozen golden vectors bit-for-bit.
+        // `ID-10`: Practice mode MUST isolate its root seed from Mainnet across ALL chains
+        // (EVM, Solana, XRPL, Bitcoin, Litecoin) so practice exports never leak mainnet secrets!
+        assert!(practice.address(MultichainId::Bitcoin).starts_with("tb1q"));
+        assert!(
+            practice
+                .address(MultichainId::Litecoin)
+                .starts_with("tltc1q")
+        );
+        assert_ne!(
+            practice.evm_key().private_key(),
+            main.evm_key().private_key()
+        );
+        assert_ne!(practice.evm_address(), main.evm_address());
+        assert_ne!(practice.solana_node().secret(), main.solana_node().secret());
+        assert_ne!(practice.solana_pubkey(), main.solana_pubkey());
+        assert_ne!(practice.xrpl_family_seed(), main.xrpl_family_seed());
+        assert_ne!(practice.xrpl_account(), main.xrpl_account());
+        for chain in MultichainId::ALL {
+            assert_ne!(
+                practice.address(chain),
+                main.address(chain),
+                "Practice and Mainnet must not share address for {chain:?}"
+            );
+            assert_ne!(
+                practice.export(chain).secret,
+                main.export(chain).secret,
+                "Practice and Mainnet must not share private key export for {chain:?}"
+            );
+        }
+        // Hardened leaf indices rejected by `utxo_key`:
+        assert!(
+            main.utxo_key(MultichainId::Bitcoin, UtxoBranch::Receive, HARDENED)
+                .is_none()
+        );
+        assert!(
+            main.utxo_key(MultichainId::Bitcoin, UtxoBranch::Receive, hardened(5))
+                .is_none()
+        );
+
+        // Exported Mainnet secrets match frozen golden vectors bit-for-bit.
         let btc_m = main.export(MultichainId::Bitcoin);
         assert_eq!(
             btc_m.secret,
@@ -1954,24 +1982,17 @@ mod tests {
             Some("T7QvH81sR8HW2ki3r1nqRtizr6ohYbbF7UmFg9dvhEsEhEPrWNda")
         );
 
-        let btc_p = practice.export(MultichainId::Bitcoin);
-        assert_eq!(
-            btc_p.secret,
-            "vprv9K9zEqhS6xcN3h1j3hx6zt6d82nzTmJHHiG7Xqc7V7Mh4HoaPueixUPwfGxe4Z4VWcUGXkJy21JDeMM3JC1i3jfTwbGbtoBP1hNcjJAi7Vu"
+        assert!(
+            practice
+                .export(MultichainId::Bitcoin)
+                .secret
+                .starts_with("vprv")
         );
-        assert_eq!(
-            btc_p.extra.as_deref(),
-            Some("cP2BqaASYutrwVkT7TFi5SajmMTtarRJkFRnVLiKgPPHCfjG7Egb")
-        );
-
-        let ltc_p = practice.export(MultichainId::Litecoin);
-        assert_eq!(
-            ltc_p.secret,
-            "ttpv9BzQ7yKdMoGf7mDz4AcNC1q69DXcozDWdSKyccmyX3WHvpLbn4X4pm9v1CATN1N4s22pUxKQRpoKUGNRsMZriV4YskPC4Y8oMtHSi5LnLTv"
-        );
-        assert_eq!(
-            ltc_p.extra.as_deref(),
-            Some("cP2BqaASYutrwVkT7TFi5SajmMTtarRJkFRnVLiKgPPHCfjG7Egb")
+        assert!(
+            practice
+                .export(MultichainId::Litecoin)
+                .secret
+                .starts_with("ttpv")
         );
 
         assert_eq!(

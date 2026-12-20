@@ -42,22 +42,23 @@ use alloc::vec::Vec;
 use xcr_crypto::{MAX_STEALTH_OUT_CIPHERTEXT_BYTES, STEALTH_META_ADDRESS_BYTES};
 
 use super::NodeRpcResponse;
-use super::fields::{CompactStealthHeader, FinalizedLegacyList, PqPoolNotesList};
+use super::fields::{CompactStealthHeader, FinalizedLegacyList, OmrDigestBytes, PqPoolNotesList};
 use super::offline_wire::{Allowance, MAX_OFFLINE_ALLOWANCE_QUERY};
 use super::wire::{
     MAX_CANCELLABLE_SENDS_REPLY, MAX_COMPACT_HEADERS_PER_REPLY, MAX_LIMITED_KEY_QUERY,
-    MAX_LOCALITY_STATUS_MESSAGE_BYTES, MAX_MILESTONE_PLEDGE_LIST, MAX_OMR_DIGEST_BYTES,
-    MAX_POOL_WITNESS_DEPTH, MAX_POOL_WITNESS_POSITIONS, MAX_PQ_NOTE_WIRE_BYTES,
-    MAX_PQ_NULLIFIER_QUERY, MAX_RECURSIVE_CHECKPOINT_BYTES, MAX_STATE_COMMITMENT_WIRE_BYTES,
+    MAX_LOCALITY_STATUS_MESSAGE_BYTES, MAX_MILESTONE_PLEDGE_LIST, MAX_POOL_WITNESS_DEPTH,
+    MAX_POOL_WITNESS_POSITIONS, MAX_PQ_NOTE_WIRE_BYTES, MAX_PQ_NULLIFIER_QUERY,
+    MAX_RECURSIVE_CHECKPOINT_BYTES, MAX_STATE_COMMITMENT_WIRE_BYTES,
     MAX_STEALTH_ANNOUNCEMENTS_BY_SEQ, MAX_STEALTH_HEADERS_PER_PAGE,
     MAX_STEALTH_OUTPUTS_SINCE_PER_PAGE, MAX_TRANSPORT_LOCATOR_RECORD_BYTES,
     MAX_TRANSPORT_LOCATORS_REPLY,
 };
+use xcr_codec::wire::WireError;
 use xcr_codec::wire_table;
 use xcr_contracts::atomic_swap_offers::AtomicSwapOffer;
 use xcr_contracts::restricted_keys::TradeKeyBand;
 use xcr_contracts::wire::{
-    Addr, Amt, Bytes, Bytes16, Epoch, Flag, Flag01, Hash, Kem, List8, List16, List32,
+    Addr, AgileKem, Amt, Bytes, Bytes16, Epoch, Flag, Flag01, Hash, List8, List16, List32,
     NonEmptyBytes, Opt, Pubkey, Raw, Str, U8, U16, U32, U64, U128,
 };
 
@@ -71,7 +72,7 @@ use crate::rpc_vault::Vault;
 const SWAP_OFFER_BYTES: usize = AtomicSwapOffer::MAX_RAW_LEN;
 
 wire_table! {
-    NodeRpcResponse, delegates(encode_response, decode_response, response_size_hint);
+    NodeRpcResponse, delegates(encode_response, decode_response, response_size_hint, try_encode: try_encode_response);
     1 => Status {
         epoch: Epoch, circulating_supply: Amt, total_burned: Amt, finalized_tx_count: U64,
         state_root: Hash, validator_address: Addr,
@@ -92,17 +93,17 @@ wire_table! {
         unlocked: Flag, active_epoch: Epoch, epoch0_seed: Hash, message: Str(256),
     },
     8 => AckStealthAnnounce,
-    9 => StealthOutputs { outputs: List32(0..=64, (Addr, Amt, Raw, U8, Kem)) },
+    9 => StealthOutputs { outputs: List32(0..=64, (Addr, Amt, Raw, U8, AgileKem)) },
     10 => StealthClaimReceipt {
         accepted: Flag, claimed_amount: Amt, fee_burned: Amt, new_account_balance: Amt,
         new_state_root: Hash, message: Str(256),
     },
-    12 => StealthOutputsV2 { outputs: List32(0..=64, (Addr, Amt, Raw, U8, Bytes(92), Kem)) },
+    12 => StealthOutputsV2 { outputs: List32(0..=64, (Addr, Amt, Raw, U8, Bytes(92), AgileKem)) },
     13 => InspectResult {
         kind: U8, target_hex: Str(160), address: Addr, balance: Amt, nonce: U64,
         daily_limit: Amt, daily_spent: Amt, current_day: U64, key_record_commitment: Hash,
         public_key: Pubkey, last_touched_epoch: Epoch, epoch: Epoch, authenticated_root: Hash,
-        inclusion_proof_bytes: Bytes(1024),
+        inclusion_proof_bytes: Bytes(9_216),
     },
     14 => ContractReceipt {
         accepted: Flag, contract_id: Hash, amount: Amt, new_state_root: Hash, message: Str(256),
@@ -160,7 +161,7 @@ wire_table! {
     11 | 100 => [NetworkTelemetry, Peers] via super::response_special,
     // Offline allowances (records in `offline_wire.rs`).
     80 => OfflineAllowanceStates { states: List8(0..=MAX_OFFLINE_ALLOWANCE_QUERY, Allowance) },
-    // Guardian keys and Family Accounts (records in `rpc_family_guardian.rs`).
+    // Guardian keys and Family Accounts (records in `rpc_guardian.rs` and `rpc_family.rs`).
     75 => GuardianKeyRecord(record: GuardianKey),
     76 => FamilyAccountRecord(record: FamilyAccount),
     // Retry cookies, pending contract operations, vaults and legacy splits (records in
@@ -227,7 +228,7 @@ wire_table! {
     147 => StealthOutputsV3 {
         outputs: List32(
             0..=64,
-            (Addr, Amt, Raw, U8, Bytes(92), Kem, Raw, Bytes(MAX_STEALTH_OUT_CIPHERTEXT_BYTES)),
+            (Addr, Amt, Raw, U8, Bytes(92), AgileKem, Raw, Bytes(MAX_STEALTH_OUT_CIPHERTEXT_BYTES)),
         ),
     },
     148 => PqPoolCompactHeaders {
@@ -244,7 +245,7 @@ wire_table! {
                 Raw,
                 U8,
                 Bytes(92),
-                Kem,
+                AgileKem,
                 Raw,
                 Bytes(MAX_STEALTH_OUT_CIPHERTEXT_BYTES),
             ),
@@ -281,7 +282,7 @@ wire_table! {
                     Raw,
                     U8,
                     Bytes(92),
-                    Kem,
+                    AgileKem,
                     Raw,
                     Bytes(MAX_STEALTH_OUT_CIPHERTEXT_BYTES),
                 ),
@@ -306,8 +307,8 @@ wire_table! {
         hint_id: Hash,
         covered_from_epoch: U64,
         covered_to_epoch: U64,
-        digest_bytes: Bytes(MAX_OMR_DIGEST_BYTES),
-    },
+        digest_bytes: OmrDigestBytes,
+    } if found == !digest_bytes.is_empty(),
     156 => RecursiveCheckpoint {
         found: Flag,
         proof_suite_id: U8,
@@ -317,12 +318,57 @@ wire_table! {
         committee_root: Hash,
         checkpoint_bytes: Bytes(MAX_RECURSIVE_CHECKPOINT_BYTES),
     },
+    157 => HolderTally {
+        found: Flag,
+        proposal_id: Hash,
+        version: U16,
+        yes_weight: U128,
+        no_weight: U128,
+        pool_value_at_snapshot: U128,
+        transparent_yes_weight: U128,
+        transparent_no_weight: U128,
+        snapshot_transparent_supply: Opt(U128),
+        signal_count: U64,
+        refuses: Flag,
+    },
+    158 => FeeMarket4DInfo {
+        epoch: Epoch,
+        compute_price_bits: U128,
+        bandwidth_price_bits: U128,
+        state_growth_price_bits: U128,
+        verify_price_bits: U128,
+        state_bond_per_byte_bits: U128,
+        locked_bond_bits: U128,
+    },
 }
 
 impl NodeRpcResponse {
     /// Encoded length: exact for table messages, an estimate for the hand-written ones.
     pub fn encoded_size_hint(&self) -> usize {
         size_hint(self)
+    }
+
+    /// Fallible wire encoder appending to `out`, returning [`WireError`] instead of panicking
+    /// when any field violates its wire bounds. Leaves `out` unchanged on error.
+    pub fn try_encode_into(&self, out: &mut Vec<u8>) -> Result<(), WireError> {
+        if let Self::OmrDigestResponse {
+            found,
+            digest_bytes,
+            ..
+        } = self
+            && *found != !digest_bytes.is_empty()
+        {
+            return Err(WireError::InvalidDiscriminant(u8::from(*found)));
+        }
+        try_encode_into(self, out)
+    }
+
+    /// Fallible wire encoder returning [`WireError`] instead of panicking when any field
+    /// violates its wire bounds.
+    pub fn try_encode(&self) -> Result<Vec<u8>, WireError> {
+        let mut out = Vec::new();
+        self.try_encode_into(&mut out)?;
+        Ok(out)
     }
 
     pub fn encode(&self) -> Vec<u8> {

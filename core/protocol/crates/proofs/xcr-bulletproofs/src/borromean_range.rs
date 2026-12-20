@@ -59,6 +59,46 @@ fn ct_select_scalar(a: Scalar, b: Scalar, bit: u8) -> Scalar {
     Scalar(out)
 }
 
+struct RangeProverSecrets {
+    total_blinding: Scalar,
+    r_bits: [Scalar; 64],
+    weighted_tail: Scalar,
+    ks: [Scalar; 64],
+    fake_ss: [Scalar; 64],
+}
+
+impl RangeProverSecrets {
+    fn new(total_blinding: Scalar) -> Self {
+        Self {
+            total_blinding,
+            r_bits: [Scalar::ZERO; 64],
+            weighted_tail: Scalar::ZERO,
+            ks: [Scalar::ZERO; 64],
+            fake_ss: [Scalar::ZERO; 64],
+        }
+    }
+
+    fn zeroize_all(&mut self) {
+        xcr_crypto::zeroize_bytes(&mut self.total_blinding.0);
+        xcr_crypto::zeroize_bytes(&mut self.weighted_tail.0);
+        for s in &mut self.r_bits {
+            xcr_crypto::zeroize_bytes(&mut s.0);
+        }
+        for s in &mut self.ks {
+            xcr_crypto::zeroize_bytes(&mut s.0);
+        }
+        for s in &mut self.fake_ss {
+            xcr_crypto::zeroize_bytes(&mut s.0);
+        }
+    }
+}
+
+impl Drop for RangeProverSecrets {
+    fn drop(&mut self) {
+        self.zeroize_all();
+    }
+}
+
 /// Zero-knowledge range proof attesting `amount in [0, 2^bit_width)` (`bit_width <= 64`)
 /// for a `PedersenCommitment`.
 ///
@@ -96,50 +136,45 @@ impl RangeProof64 {
         let total_bytes = total_commitment.to_bytes();
 
         let width = bit_width as usize;
-        let mut r_bits = [Scalar::ZERO; 64];
-        let mut weighted_tail = Scalar::ZERO;
-        for (i, r_slot) in r_bits[..width].iter_mut().enumerate().skip(1) {
-            let ri = Scalar::hash_from_parts(
+        let mut secrets = RangeProverSecrets::new(total_blinding);
+        for (i, r_slot) in secrets.r_bits[..width].iter_mut().enumerate().skip(1) {
+            *r_slot = Scalar::hash_from_parts(
                 "XCR.ZK.RANGE_BIT_BLIND.V1",
                 &[entropy_seed, &total_bytes, &(i as u8).to_le_bytes()],
             );
-            *r_slot = ri;
             let two_pow_i = Scalar::from_u64(1u64 << i);
-            weighted_tail = weighted_tail + (two_pow_i * ri);
+            secrets.weighted_tail = secrets.weighted_tail + (two_pow_i * *r_slot);
         }
         // Choose `r_0 = total_blinding - sum_{i=1..w-1} 2^i * r_i (mod l)` so `sum_{i=0..w-1} 2^i * C_i == C`!
-        r_bits[0] = total_blinding - weighted_tail;
+        secrets.r_bits[0] = secrets.total_blinding - secrets.weighted_tail;
 
         // 1. Constant-time bit commitments `C_i = b_i * B + r_i * H` + batch Z-inversion:
         let mut ci_pts = [EdwardsPoint::identity(); 64];
-        for (i, (ci_slot, &ri)) in ci_pts[..width]
+        for (i, (ci_slot, ri)) in ci_pts[..width]
             .iter_mut()
-            .zip(r_bits[..width].iter())
+            .zip(secrets.r_bits[..width].iter())
             .enumerate()
         {
             let bit = (val >> i) & 1;
-            let rh = EdwardsPoint::mul_pedersen_h_ct(&ri);
+            let rh = EdwardsPoint::mul_pedersen_h_ct(ri);
             let b_plus_rh = b_gen + rh;
             *ci_slot = EdwardsPoint::ct_select(&rh, &b_plus_rh, bit);
         }
         let ci_bytes_all = EdwardsPoint::batch_to_bytes(&ci_pts[..width]);
 
         // 2. Real-branch nonces `k_i * H` + batch Z-inversion:
-        let mut ks = [Scalar::ZERO; 64];
-        let mut fake_ss = [Scalar::ZERO; 64];
         let mut k_pts = [EdwardsPoint::identity(); 64];
         for (i, ci_bytes) in ci_bytes_all.iter().enumerate() {
             let idx_bytes = (i as u8).to_le_bytes();
-            let k_i = Scalar::hash_from_parts(
+            secrets.ks[i] = Scalar::hash_from_parts(
                 "XCR.ZK.RANGE_NONCE.V1",
                 &[entropy_seed, ci_bytes, &idx_bytes, b"k"],
             );
-            ks[i] = k_i;
-            fake_ss[i] = Scalar::hash_from_parts(
+            secrets.fake_ss[i] = Scalar::hash_from_parts(
                 "XCR.ZK.RANGE_NONCE.V1",
                 &[entropy_seed, ci_bytes, &idx_bytes, b"fake_s"],
             );
-            k_pts[i] = EdwardsPoint::mul_pedersen_h_ct(&k_i);
+            k_pts[i] = EdwardsPoint::mul_pedersen_h_ct(&secrets.ks[i]);
         }
         let k_bytes_all = EdwardsPoint::batch_to_bytes(&k_pts[..width]);
 
@@ -157,7 +192,8 @@ impl RangeProof64 {
             e_firsts[i] = e_first;
             let c_minus_b = ci_pts[i] - b_gen;
             let target_pt = EdwardsPoint::ct_select(&c_minus_b, &ci_pts[i], bit as u64);
-            second_pts[i] = EdwardsPoint::mul_pedersen_h_ct(&fake_ss[i]) - (e_first * &target_pt);
+            second_pts[i] =
+                EdwardsPoint::mul_pedersen_h_ct(&secrets.fake_ss[i]) - (e_first * &target_pt);
         }
         let second_bytes_all = EdwardsPoint::batch_to_bytes(&second_pts[..width]);
 
@@ -175,10 +211,11 @@ impl RangeProof64 {
                 dom_str,
                 &[&total_bytes, &idx_byte, ci_bytes, second_bytes],
             );
-            let real_s = ks[i] + (e_second * r_bits[i]);
+            let mut real_s = secrets.ks[i] + (e_second * secrets.r_bits[i]);
             let e0 = ct_select_scalar(e_second, e_firsts[i], bit);
-            let s0 = ct_select_scalar(real_s, fake_ss[i], bit);
-            let s1 = ct_select_scalar(fake_ss[i], real_s, bit);
+            let s0 = ct_select_scalar(real_s, secrets.fake_ss[i], bit);
+            let s1 = ct_select_scalar(secrets.fake_ss[i], real_s, bit);
+            xcr_crypto::zeroize_bytes(&mut real_s.0);
 
             proofs.push(BitOrProof {
                 bit_commitment: ci_bytes_all[i],
@@ -188,6 +225,7 @@ impl RangeProof64 {
             });
         }
 
+        drop(secrets);
         Some((
             total_commitment,
             Self {
@@ -510,5 +548,22 @@ mod tests {
             forged.excess_nonce_point = bad;
             assert!(!forged.verify());
         }
+    }
+
+    #[test]
+    fn range_prover_secrets_zeroizes_all_secret_arrays() {
+        let mut secrets = RangeProverSecrets::new(Scalar::from_u64(0x1234_5678));
+        secrets.weighted_tail = Scalar::from_u64(0xdead_beef);
+        for i in 0..64 {
+            secrets.r_bits[i] = Scalar::from_u64((i as u64) + 1);
+            secrets.ks[i] = Scalar::from_u64((i as u64) + 101);
+            secrets.fake_ss[i] = Scalar::from_u64((i as u64) + 201);
+        }
+        secrets.zeroize_all();
+        assert_eq!(secrets.total_blinding, Scalar::ZERO);
+        assert_eq!(secrets.weighted_tail, Scalar::ZERO);
+        assert!(secrets.r_bits.iter().all(|s| *s == Scalar::ZERO));
+        assert!(secrets.ks.iter().all(|s| *s == Scalar::ZERO));
+        assert!(secrets.fake_ss.iter().all(|s| *s == Scalar::ZERO));
     }
 }

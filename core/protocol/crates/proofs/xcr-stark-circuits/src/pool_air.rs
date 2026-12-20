@@ -63,9 +63,10 @@
 //! and the nullifier. Each output is one commitment.
 
 pub(super) use crate::pool::{
-    ASSET_CM_DOMAIN, CM_DOMAIN, DEFAULT_SCRIPT_ROOT, MAX_NOTE_ERA, MAX_NOTE_VALUE, NATIVE_ASSET_ID,
-    NKC_DOMAIN, Note, OWNER_DOMAIN, TREE_DEPTH, VALUE_BITS, asset_digest, digest_bytes,
-    nullifier_in_era, nullifier_key_commitment, owner_of,
+    ASSET_CM_DOMAIN, CM_DOMAIN, DEFAULT_SCRIPT_ROOT, DIVERSIFIER_BYTES, DIVERSIFY_OWNER_RPO_DOMAIN,
+    MAX_NOTE_ERA, MAX_NOTE_VALUE, NATIVE_ASSET_ID, NKC_DOMAIN, Note, OWNER_DOMAIN, TREE_DEPTH,
+    VALUE_BITS, asset_digest, digest_bytes, diversifier_to_fps, diversify_owner, nullifier_in_era,
+    nullifier_key_commitment, owner_of,
 };
 use crate::pool::{NF_DOMAIN, global_position, nullifier_domain};
 use alloc::vec;
@@ -101,9 +102,13 @@ pub(super) const K_OUT: usize = 32;
 pub(super) const LOAD_CMR: usize = 33;
 pub(super) const RC_WIN: usize = 34;
 pub(super) const RC_END: usize = 35;
-/// Optional 12th selector column present only when `SpendStatement::asset_id != Hash32::ZERO`
+/// Selector column activating the in-circuit RPO diversifier permutation (`Kind::Diversify`)
+/// immediately between `Owner` and `Cm`, enabling zero-knowledge spending of diversified addresses
+/// without leaking whether `diversifier == 0` or `diversifier != 0`.
+pub(super) const K_DIV: usize = 36;
+/// Optional 13th selector column present only when `SpendStatement::asset_id != Hash32::ZERO`
 /// (PQ-MASP multi-asset note commitment binding).
-pub(super) const K_ASSET: usize = 36;
+pub(super) const K_ASSET: usize = 37;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -113,6 +118,7 @@ pub(super) enum Kind {
     Ak(usize),
     Nkc(usize),
     Owner(usize),
+    Diversify(usize),
     Cm(usize),
     AssetBindIn(usize),
     Path(usize, usize),
@@ -125,21 +131,34 @@ pub(super) fn schedule(inputs: usize, outputs: usize) -> Vec<Kind> {
 
 pub(super) fn schedule_with_asset(inputs: usize, outputs: usize, has_asset: bool) -> Vec<Kind> {
     let mut s = vec![Kind::Dummy];
-    let mut last_out = 0;
+    // Track the cycle index of the most recent range-checked value (`Kind::Out` or `Kind::Cm`)
+    // so no two 60-bit range-check windows ever overlap (`STARK-M03`).
+    let mut last_rc: Option<usize> = None;
     for i in 0..inputs.max(outputs) {
         if i < outputs {
-            // Keep range-check windows apart (outputs are adjacent when there are no inputs).
-            while i > 0 && CYCLE * (s.len() - last_out) <= VALUE_BITS + 1 {
+            while last_rc.is_some_and(|prev| CYCLE * (s.len() - prev) <= VALUE_BITS + 1) {
                 s.push(Kind::Dummy);
             }
-            last_out = s.len();
+            last_rc = Some(s.len());
             s.push(Kind::Out(i));
             if has_asset {
                 s.push(Kind::AssetBindOut(i));
             }
         }
         if i < inputs {
-            s.extend([Kind::Ak(i), Kind::Nkc(i), Kind::Owner(i), Kind::Cm(i)]);
+            // `Kind::Cm(i)` sits 4 cycles after `Kind::Ak(i)` (`Ak, Nkc, Owner, Diversify, Cm`),
+            // so ensure `Cm(i)` starts strictly past the previous range-check window.
+            while last_rc.is_some_and(|prev| CYCLE * (s.len() + 4 - prev) <= VALUE_BITS + 1) {
+                s.push(Kind::Dummy);
+            }
+            s.extend([
+                Kind::Ak(i),
+                Kind::Nkc(i),
+                Kind::Owner(i),
+                Kind::Diversify(i),
+            ]);
+            last_rc = Some(s.len());
+            s.push(Kind::Cm(i));
             if has_asset {
                 s.push(Kind::AssetBindIn(i));
             }
@@ -147,8 +166,8 @@ pub(super) fn schedule_with_asset(inputs: usize, outputs: usize, has_asset: bool
             s.push(Kind::Nf(i));
         }
     }
-    // Every range check needs VALUE_BITS + 2 rows after its output starts.
-    while CYCLE * s.len() < CYCLE * last_out + VALUE_BITS + 2 {
+    // Every range check needs VALUE_BITS + 2 rows after its `Out` / `Cm` starts.
+    while last_rc.is_some_and(|prev| CYCLE * s.len() < CYCLE * prev + VALUE_BITS + 2) {
         s.push(Kind::Dummy);
     }
     s
@@ -192,12 +211,17 @@ mod legacy_sweep;
 mod spend;
 
 pub use era_migration::{
-    ERA_MIGRATION_REVIVAL_AIR_ID, ERA_MIGRATION_REVIVAL_STATEMENT_BYTES, EraMigrationRevivalAir,
-    EraMigrationRevivalProof, EraMigrationRevivalStatement, EraMigrationRevivalWitness,
-    MAX_REVIVAL_GAP_DEPTH, NullifierGapWitness, REVIVAL_GAP_LEAF_DOMAIN, REVIVAL_NF_DOMAIN,
-    RetiredEraNullifierSet, compute_revival_nullifier, prove_era_migration_revival,
-    prove_era_migration_revival_pq128, prove_era_migration_revival_with_suite, revival_gap_leaf,
-    revival_nullifier_key, verify_era_migration_revival,
+    ERA_MIGRATION_REVIVAL_AIR_ID, ERA_MIGRATION_REVIVAL_BINDING_DOMAIN,
+    ERA_MIGRATION_REVIVAL_STATEMENT_BYTES, EraMigrationAuth, EraMigrationLegacyRevivalWitness,
+    EraMigrationRevivalAir, EraMigrationRevivalProof, EraMigrationRevivalStatement,
+    EraMigrationRevivalWitness, MAX_REVIVAL_GAP_DEPTH, NullifierGapWitness,
+    REVIVAL_GAP_LEAF_DOMAIN, REVIVAL_NF_DOMAIN, RetiredEraNullifierSet, compute_revival_nullifier,
+    era_migration_revival_binding, prove_era_migration_revival,
+    prove_era_migration_revival_legacy_sweep, prove_era_migration_revival_legacy_sweep_pq128,
+    prove_era_migration_revival_legacy_sweep_with_suite, prove_era_migration_revival_pq128,
+    prove_era_migration_revival_with_suite, revival_gap_leaf, revival_nullifier_key,
+    verify_era_migration_revival, verify_era_migration_revival_legacy_sweep,
+    verify_era_migration_revival_legacy_sweep_pq128, verify_era_migration_revival_pq128,
 };
 pub use legacy_sweep::{
     LegacySweepAir, LegacySweepInput, LegacySweepStatement, prove_legacy_sweep,
@@ -311,17 +335,18 @@ mod tests {
         for has_asset in [false, true] {
             for (i, o) in [(0, 1), (0, 2), (1, 1), (1, 2), (2, 1), (2, 2)] {
                 let s = schedule_with_asset(i, o, has_asset);
-                let last_out = s.iter().rposition(|k| matches!(k, Kind::Out(_))).unwrap();
-                assert!(CYCLE * s.len() >= CYCLE * last_out + VALUE_BITS + 2);
-                // Range windows never overlap another output.
-                let outs: Vec<usize> = s
+                let rc_cycles: Vec<usize> = s
                     .iter()
                     .enumerate()
-                    .filter(|(_, k)| matches!(k, Kind::Out(_)))
+                    .filter(|(_, k)| matches!(k, Kind::Out(_) | Kind::Cm(_)))
                     .map(|(c, _)| c)
                     .collect();
+                let last_rc = *rc_cycles.last().unwrap();
+                assert!(CYCLE * s.len() >= CYCLE * last_rc + VALUE_BITS + 2);
+                // Range windows never overlap across outputs and inputs.
                 assert!(
-                    outs.windows(2)
+                    rc_cycles
+                        .windows(2)
                         .all(|w| CYCLE * (w[1] - w[0]) > VALUE_BITS + 1)
                 );
             }

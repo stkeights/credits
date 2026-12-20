@@ -128,10 +128,25 @@ fn kind(record: &WalRecord) -> &'static str {
         WalRecord::UpsertLiquidityPoolV2 { .. } => "UpsertLiquidityPoolV2",
         WalRecord::SetStateBondLock { .. } => "SetStateBondLock",
         WalRecord::SetCompactedLegacies { .. } => "SetCompactedLegacies",
+        WalRecord::SetEpochDifficulty { .. } => "SetEpochDifficulty",
+        WalRecord::SetLaneFeeMarket { .. } => "SetLaneFeeMarket",
+        WalRecord::RestoreFinalizedTxOrder { .. } => "RestoreFinalizedTxOrder",
+        WalRecord::RecordPqPoolEraNullifiers { .. } => "RecordPqPoolEraNullifiers",
+        WalRecord::SetDustSweptDripped { .. } => "SetDustSweptDripped",
+        WalRecord::SetPqPoolSunset { .. } => "SetPqPoolSunset",
+        WalRecord::SetPqPoolBackupFrontier384 { .. } => "SetPqPoolBackupFrontier384",
+        WalRecord::SetRevivedAccountNonces { .. } => "SetRevivedAccountNonces",
+        WalRecord::ArchiveRootOnly { .. } => "ArchiveRootOnly",
+        WalRecord::ReviveRootOnly { .. } => "ReviveRootOnly",
+        WalRecord::SetStateBondLockWithOwner { .. } => "SetStateBondLockWithOwner",
+        WalRecord::UpsertAgentQuotaPolicy { .. } => "UpsertAgentQuotaPolicy",
+        WalRecord::RecordAgentQuotaSpend { .. } => "RecordAgentQuotaSpend",
+        WalRecord::SetHolderProposalSnapshot { .. } => "SetHolderProposalSnapshot",
+        WalRecord::SetCrossShardLocked { .. } => "SetCrossShardLocked",
     }
 }
 
-const KIND_COUNT: usize = 64;
+const KIND_COUNT: usize = 79;
 
 /// One line per sample: its name, size, tag, length and the SHA-256 of `tag ‖ payload`, and
 /// the bytes themselves when there are few.

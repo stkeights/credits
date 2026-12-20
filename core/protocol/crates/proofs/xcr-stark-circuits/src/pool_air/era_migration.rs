@@ -60,7 +60,8 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use xcr_primitives::Hash32;
+use xcr_crypto::chain_domain_hash;
+use xcr_primitives::{Amount, ChainDomain, Hash32};
 use xcr_stark::air::{Air, BoundaryConstraint};
 use xcr_stark::field::{FieldElement, Fp, P};
 use xcr_stark::proof::{MAX_PROOF_BYTES, StarkProof, StarkProof384};
@@ -73,11 +74,12 @@ use xcr_stark::{
 
 use crate::association_set_air::GAP_TREE_DEPTH;
 use crate::pool::{
-    AK_DOMAIN, ASSET_CM_DOMAIN, CM_DOMAIN, DEFAULT_SCRIPT_ROOT, MAX_NOTE_ERA, MAX_NOTE_VALUE,
-    NATIVE_ASSET_ID, NF_DOMAIN, NKC_DOMAIN, Note, NoteTree, OWNER_DOMAIN, TREE_DEPTH, VALUE_BITS,
-    asset_digest, digest_bytes, digest_from_bytes, global_position, nullifier_domain,
-    nullifier_global, nullifier_key_commitment, owner_of, spend_auth_key, split_global_position,
-    zeroize_fp4,
+    AK_DOMAIN, ASSET_CM_DOMAIN, CM_DOMAIN, DEFAULT_SCRIPT_ROOT, DIVERSIFIER_BYTES,
+    DIVERSIFY_OWNER_RPO_DOMAIN, LK_DOMAIN, MAX_NOTE_ERA, MAX_NOTE_VALUE, NATIVE_ASSET_ID,
+    NF_DOMAIN, NKC_DOMAIN, Note, NoteTree, OWNER_DOMAIN, TREE_DEPTH, VALUE_BITS, asset_digest,
+    digest_bytes, digest_from_bytes, diversifier_to_fps, diversify_owner, global_position,
+    legacy_auth_key, nullifier_domain, nullifier_global, nullifier_key_commitment, owner_of,
+    spend_auth_key, split_global_position, zeroize_fp4,
 };
 
 /// AIR identifier for [`EraMigrationRevivalAir`].
@@ -88,6 +90,39 @@ pub const REVIVAL_NF_DOMAIN: u64 = 0x5245_5631;
 
 /// RPO domain separating 128-bit sorted non-membership gap leaves (`< NF_DOMAIN`).
 pub const REVIVAL_GAP_LEAF_DOMAIN: u64 = 0x5245_5632;
+
+/// Domain tag binding a [`NodeRpcRequest::SubmitEraMigrationRevival`] payload into
+/// [`EraMigrationRevivalStatement::binding`].
+pub const ERA_MIGRATION_REVIVAL_BINDING_DOMAIN: &str = "XCR.POOL.ERA_MIGRATION_REVIVAL.BINDING.V1";
+
+/// Canonical transcript binding for a shielded-pool retired-era note revival proof (`[E-05]`).
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn era_migration_revival_binding(
+    chain: &ChainDomain,
+    tx_id: &Hash32,
+    source_era: u32,
+    note_position: u64,
+    nullifier: &Hash32,
+    archive_root: &Hash32,
+    new_encrypted_note: &[u8],
+    fee: Amount,
+) -> [u8; 32] {
+    chain_domain_hash(
+        ERA_MIGRATION_REVIVAL_BINDING_DOMAIN,
+        chain,
+        &[
+            tx_id.as_bytes(),
+            &source_era.to_le_bytes(),
+            &note_position.to_le_bytes(),
+            nullifier.as_bytes(),
+            archive_root.as_bytes(),
+            new_encrypted_note,
+            &fee.bits().to_le_bytes(),
+        ],
+    )
+    .0
+}
 
 const _: () = assert!(REVIVAL_NF_DOMAIN < NF_DOMAIN);
 const _: () = assert!(REVIVAL_GAP_LEAF_DOMAIN < NF_DOMAIN);
@@ -325,6 +360,59 @@ impl Drop for EraMigrationRevivalWitness {
     }
 }
 
+/// Authorization mode for [`EraMigrationRevivalAir`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EraMigrationAuth {
+    /// Standard owner authorization proving knowledge of `ask` (zero-knowledge: `owner` and `lk`
+    /// remain private, and `new_note.owner` may be any destination address).
+    Owner,
+    /// Restricted estate / legacy executor authorization using a [`crate::pool::LegacySweepKey`]
+    /// (requires no `ask`): proves `H_LK(lsk) == lk` and `H_OWNER(ak, H_NKC(nk)) == owner`,
+    /// commits `(owner, lk)` in public inputs, and locks `new_note.owner == owner` in-circuit so
+    /// an heir/executor can NEVER divert retired-era funds away from the owner's finalized
+    /// `LegacySplitPolicy`.
+    LegacySweep { owner: Digest, lk: Digest },
+}
+
+/// Private witness for reviving one unspent retired-era note using a restricted
+/// [`crate::pool::LegacySweepKey`] (requires no `ask`). Secrets are redacted in `Debug` and
+/// zeroized on `Drop`.
+#[derive(Clone)]
+pub struct EraMigrationLegacyRevivalWitness {
+    pub old_note: Note,
+    /// Full 64-bit global note position in the retired era (`retired_era << 32 | local_idx`).
+    pub retired_global_position: u64,
+    /// Depth-32 Merkle inclusion path in `retired_era_note_root`.
+    pub note_merkle_path: Vec<Digest>,
+    pub ak: Digest,
+    pub nk: [Fp; 4],
+    pub lsk: [Fp; 4],
+    /// Non-membership gap witness against `retired_nullifier_root`.
+    pub gap_witness: NullifierGapWitness,
+    /// Destination active-era note (must carry the EXACT same `value`, `asset_id`, and `owner`).
+    pub new_note: Note,
+}
+
+impl core::fmt::Debug for EraMigrationLegacyRevivalWitness {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("EraMigrationLegacyRevivalWitness")
+            .field("retired_global_position", &self.retired_global_position)
+            .field("note_path_len", &self.note_merkle_path.len())
+            .field("gap_depth", &self.gap_witness.siblings.len())
+            .field("ak", &self.ak)
+            .field("nk", &"[REDACTED]")
+            .field("lsk", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for EraMigrationLegacyRevivalWitness {
+    fn drop(&mut self) {
+        zeroize_fp4(&mut self.nk);
+        zeroize_fp4(&mut self.lsk);
+    }
+}
+
 /// Complete STARK proof for an [`EraMigrationRevivalStatement`] (supports suite `0x01` SHA-256
 /// and suite `0x02` SHA3-384 via [`ProofEnvelope`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -418,7 +506,8 @@ const P_CAN_2: usize = P_BASE + 28; // row 3: (F3, F2) < P
 const P_CAN_3: usize = P_BASE + 29; // row 4: (F1, F0) < P
 const P_CAN_4: usize = P_BASE + 30; // row 5: (N3, N2) < P
 const P_CAN_5: usize = P_BASE + 31; // row 6: (N1, N0) < P
-const NUM_SEL: usize = 32;
+const P_DIV: usize = P_BASE + 32; // in-circuit V2 address diversifier (`Kind::Diversify`)
+const NUM_SEL: usize = 33;
 
 const NUM_CONSTRAINTS: usize = 56;
 
@@ -428,6 +517,7 @@ enum Kind {
     Ak,
     Nkc,
     Owner,
+    Diversify,
     OldCm,
     OldAsset,
     NotePath(usize),
@@ -440,7 +530,14 @@ enum Kind {
 }
 
 fn build_schedule(has_asset: bool, gap_depth: usize) -> Vec<Kind> {
-    let mut s = vec![Kind::Dummy, Kind::Ak, Kind::Nkc, Kind::Owner, Kind::OldCm];
+    let mut s = vec![
+        Kind::Dummy,
+        Kind::Ak,
+        Kind::Nkc,
+        Kind::Owner,
+        Kind::Diversify,
+        Kind::OldCm,
+    ];
     if has_asset {
         s.push(Kind::OldAsset);
     }
@@ -460,18 +557,35 @@ fn build_schedule(has_asset: bool, gap_depth: usize) -> Vec<Kind> {
     s
 }
 
-/// STARK AIR proving retired-era note membership, 128-bit sorted nullifier non-membership,
-/// anti-double-revival nullifier derivation, and active-era value/asset conservation.
+/// STARK AIR proving retired-era note membership (including V2 diversified notes), 128-bit sorted
+/// nullifier non-membership, anti-double-revival nullifier derivation, and active-era value/asset
+/// conservation under either standard owner authorization or restricted `LegacySweep` estate
+/// executor authorization.
 pub struct EraMigrationRevivalAir {
     pub statement: EraMigrationRevivalStatement,
+    auth: EraMigrationAuth,
     gap_tree_depth: usize,
     asset_dig: Option<Digest>,
     sched: Vec<Kind>,
 }
 
+enum AuthSecret<'a> {
+    Owner { ask: &'a [Fp; 4] },
+    LegacySweep { ak: &'a Digest, lsk: &'a [Fp; 4] },
+}
+
 impl EraMigrationRevivalAir {
     #[must_use]
     pub fn new(statement: EraMigrationRevivalStatement, gap_tree_depth: usize) -> Option<Self> {
+        Self::new_with_auth(statement, gap_tree_depth, EraMigrationAuth::Owner)
+    }
+
+    #[must_use]
+    pub fn new_with_auth(
+        statement: EraMigrationRevivalStatement,
+        gap_tree_depth: usize,
+        auth: EraMigrationAuth,
+    ) -> Option<Self> {
         if !statement.check_invariants() || !(1..=MAX_REVIVAL_GAP_DEPTH).contains(&gap_tree_depth) {
             return None;
         }
@@ -480,10 +594,16 @@ impl EraMigrationRevivalAir {
         let sched = build_schedule(asset_dig.is_some(), gap_tree_depth);
         Some(Self {
             statement,
+            auth,
             gap_tree_depth,
             asset_dig,
             sched,
         })
+    }
+
+    #[inline]
+    pub const fn auth(&self) -> EraMigrationAuth {
+        self.auth
     }
 
     fn rows(&self) -> usize {
@@ -495,71 +615,144 @@ impl EraMigrationRevivalAir {
         nullifier_domain(global_position(era, 0)).unwrap_or(Fp::new(NF_DOMAIN))
     }
 
-    /// Builds the execution trace for `witness`, checking all witness invariants up front.
+    /// Builds the execution trace for a standard owner `witness`, checking all witness invariants
+    /// up front (supports both canonical base and V2 diversified retired notes).
     pub fn build_trace(
         &self,
         witness: &EraMigrationRevivalWitness,
     ) -> Result<Vec<Vec<Fp>>, StarkError> {
+        if !matches!(self.auth, EraMigrationAuth::Owner) {
+            return Err(StarkError::InvalidTrace(
+                "build_trace requires EraMigrationAuth::Owner",
+            ));
+        }
+        self.build_trace_inner(
+            &witness.old_note,
+            witness.retired_global_position,
+            &witness.note_merkle_path,
+            &witness.nk,
+            &witness.gap_witness,
+            &witness.new_note,
+            AuthSecret::Owner { ask: &witness.ask },
+        )
+    }
+
+    /// Builds the execution trace for a restricted `LegacySweep` heir/executor `witness` (no `ask`
+    /// required; supports both canonical base and V2 diversified retired notes and locks
+    /// `new_note.owner == owner`).
+    pub fn build_legacy_sweep_trace(
+        &self,
+        witness: &EraMigrationLegacyRevivalWitness,
+    ) -> Result<Vec<Vec<Fp>>, StarkError> {
+        if !matches!(self.auth, EraMigrationAuth::LegacySweep { .. }) {
+            return Err(StarkError::InvalidTrace(
+                "build_legacy_sweep_trace requires EraMigrationAuth::LegacySweep",
+            ));
+        }
+        self.build_trace_inner(
+            &witness.old_note,
+            witness.retired_global_position,
+            &witness.note_merkle_path,
+            &witness.nk,
+            &witness.gap_witness,
+            &witness.new_note,
+            AuthSecret::LegacySweep {
+                ak: &witness.ak,
+                lsk: &witness.lsk,
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_trace_inner(
+        &self,
+        old_note: &Note,
+        retired_global_position: u64,
+        note_merkle_path: &[Digest],
+        nk: &[Fp; 4],
+        gap_witness: &NullifierGapWitness,
+        new_note: &Note,
+        auth_secret: AuthSecret<'_>,
+    ) -> Result<Vec<Vec<Fp>>, StarkError> {
         let bad = StarkError::InvalidTrace;
-        if witness.old_note.script_root != DEFAULT_SCRIPT_ROOT
-            || witness.new_note.script_root != DEFAULT_SCRIPT_ROOT
+        if old_note.script_root != DEFAULT_SCRIPT_ROOT
+            || new_note.script_root != DEFAULT_SCRIPT_ROOT
         {
             return Err(bad("custom script_root unsupported in revival v1"));
         }
-        if witness.old_note.asset_id != self.statement.asset_id.0
-            || witness.new_note.asset_id != self.statement.asset_id.0
+        if old_note.asset_id != self.statement.asset_id.0
+            || new_note.asset_id != self.statement.asset_id.0
         {
             return Err(bad("asset_id mismatch between witness notes and statement"));
         }
-        if witness.old_note.value != witness.new_note.value
-            || witness.old_note.value > MAX_NOTE_VALUE
-        {
+        if old_note.value != new_note.value || old_note.value > MAX_NOTE_VALUE {
             return Err(bad("revival must conserve exact value <= MAX_NOTE_VALUE"));
         }
-        let (era_u32, local_pos) = split_global_position(witness.retired_global_position)
+        let (era_u32, local_pos) = split_global_position(retired_global_position)
             .ok_or(bad("retired_global_position exceeds MAX_NOTE_ERA"))?;
         if u64::from(era_u32) != self.statement.retired_era {
             return Err(bad("retired_global_position era mismatch"));
         }
-        if witness.note_merkle_path.len() != TREE_DEPTH
-            || witness.gap_witness.siblings.len() != self.gap_tree_depth
+        if note_merkle_path.len() != TREE_DEPTH || gap_witness.siblings.len() != self.gap_tree_depth
         {
             return Err(bad("Merkle path depth mismatch"));
         }
-        let derived_owner = owner_of(
-            &spend_auth_key(&witness.ask),
-            &nullifier_key_commitment(&witness.nk),
-        );
-        if derived_owner != witness.old_note.owner {
-            return Err(bad("spending keys do not own retired note"));
+        let nkc = nullifier_key_commitment(nk);
+        match (self.auth, &auth_secret) {
+            (EraMigrationAuth::Owner, AuthSecret::Owner { ask }) => {
+                let base_owner = owner_of(&spend_auth_key(ask), &nkc);
+                let expected_owner = diversify_owner(&base_owner, &old_note.diversifier);
+                if expected_owner != old_note.owner {
+                    return Err(bad("spending keys do not own retired note"));
+                }
+            }
+            (EraMigrationAuth::LegacySweep { owner, lk }, AuthSecret::LegacySweep { ak, lsk }) => {
+                if legacy_auth_key(lsk) != lk {
+                    return Err(bad("legacy sweep lsk does not match lk"));
+                }
+                let base_owner = owner_of(ak, &nkc);
+                if base_owner != owner {
+                    return Err(bad("legacy sweep (ak, nk) does not match owner"));
+                }
+                let expected_owner = diversify_owner(&base_owner, &old_note.diversifier);
+                if expected_owner != old_note.owner {
+                    return Err(bad("legacy sweep keys do not own retired note"));
+                }
+                if new_note.owner != owner {
+                    return Err(bad(
+                        "legacy sweep revival must keep new_note.owner locked to deceased owner",
+                    ));
+                }
+            }
+            _ => return Err(bad("mismatched revival authorization mode")),
         }
-        let old_cm = witness.old_note.commitment();
-        let old_nf = nullifier_global(&old_cm, &witness.nk, witness.retired_global_position)
+        let old_cm = old_note.commitment();
+        let old_nf = nullifier_global(&old_cm, nk, retired_global_position)
             .ok_or(bad("invalid global position"))?;
         let rev_nf = compute_revival_nullifier(&old_nf, self.statement.retired_era);
         if rev_nf != self.statement.revival_nullifier {
             return Err(StarkError::ConstraintsNotSatisfied);
         }
-        if witness.new_note.commitment() != self.statement.new_commitment {
+        if new_note.commitment() != self.statement.new_commitment {
             return Err(StarkError::ConstraintsNotSatisfied);
         }
         let nf_key = revival_nullifier_key(&old_nf);
-        if !(witness.gap_witness.low < nf_key && nf_key < witness.gap_witness.next) {
+        if !(gap_witness.low < nf_key && nf_key < gap_witness.next) {
             return Err(StarkError::ConstraintsNotSatisfied);
         }
 
         let rows = self.rows();
         let mut t = vec![vec![Fp::ZERO; rows]; TRACE_WIDTH];
 
-        let l_limbs = split_u128_pair(witness.gap_witness.low);
+        let l_limbs = split_u128_pair(gap_witness.low);
         let f_limbs = split_u128_pair(nf_key);
-        let n_limbs = split_u128_pair(witness.gap_witness.next);
-        let val_fp = Fp::new(witness.old_note.value);
+        let n_limbs = split_u128_pair(gap_witness.next);
+        let val_fp = Fp::new(old_note.value);
 
         // Fill constant witness columns (`NK`, `VAL`, `L`, `F`, `N`) across all rows.
         for row in 0..rows {
             for j in 0..4 {
-                t[COL_NK + j][row] = witness.nk[j];
+                t[COL_NK + j][row] = nk[j];
                 t[COL_L + j][row] = Fp::new(l_limbs[j]);
                 t[COL_F + j][row] = Fp::new(f_limbs[j]);
                 t[COL_N + j][row] = Fp::new(n_limbs[j]);
@@ -616,14 +809,7 @@ impl EraMigrationRevivalAir {
         fill_rc(&mut t, COL_RC_A, COL_RB_A, 133, 32, f_limbs[0]);
         fill_rc(&mut t, COL_RC_A, COL_RB_A, 166, 32, f_limbs[1]);
         fill_rc(&mut t, COL_RC_A, COL_RB_A, 199, 32, diff_lo);
-        fill_rc(
-            &mut t,
-            COL_RC_A,
-            COL_RB_A,
-            232,
-            VALUE_BITS,
-            witness.old_note.value,
-        );
+        fill_rc(&mut t, COL_RC_A, COL_RB_A, 232, VALUE_BITS, old_note.value);
         // Lane B: F1, F0, N3, N2, N1, N0, diff_hi (32b each).
         fill_rc(&mut t, COL_RC_B, COL_RB_B, 1, 32, f_limbs[2]);
         fill_rc(&mut t, COL_RC_B, COL_RB_B, 34, 32, f_limbs[3]);
@@ -643,44 +829,77 @@ impl EraMigrationRevivalAir {
             let dig = rpo::digest_of(&prev);
             let mut s = [Fp::ZERO; STATE_WIDTH];
             let mut bit = Fp::ZERO;
-            let mut set = |l: &[Fp], r: &[Fp], len: u64, dom: Fp| {
+            let mut set = |l: &[Fp], r: &[Fp], len: u64, dom: Fp, is_hash: bool| {
                 s[0..4].copy_from_slice(l);
                 s[4..8].copy_from_slice(r);
                 s[CAPACITY_START] = Fp::new(len);
                 s[CAPACITY_START + 1] = dom;
+                s[CAPACITY_START + 2] = if is_hash { Fp::ONE } else { Fp::ZERO };
             };
             match kind {
                 Kind::Dummy => {}
                 Kind::Ak => {
                     pos = Fp::ZERO;
-                    set(&witness.ask, &[Fp::ZERO; 4], 4, Fp::new(AK_DOMAIN));
+                    match &auth_secret {
+                        AuthSecret::Owner { ask } => {
+                            set(*ask, &[Fp::ZERO; 4], 4, Fp::new(AK_DOMAIN), true);
+                        }
+                        AuthSecret::LegacySweep { lsk, .. } => {
+                            set(*lsk, &[Fp::ZERO; 4], 4, Fp::new(LK_DOMAIN), true);
+                        }
+                    }
                 }
-                Kind::Nkc => set(&witness.nk, &[Fp::ZERO; 4], 4, Fp::new(NKC_DOMAIN)),
-                Kind::Owner => set(&cmr, &dig, 0, Fp::new(OWNER_DOMAIN)),
+                Kind::Nkc => set(nk, &[Fp::ZERO; 4], 4, Fp::new(NKC_DOMAIN), true),
+                Kind::Owner => match &auth_secret {
+                    AuthSecret::Owner { .. } => {
+                        set(&cmr, &dig, 0, Fp::new(OWNER_DOMAIN), false);
+                    }
+                    AuthSecret::LegacySweep { ak, .. } => {
+                        set(*ak, &dig, 0, Fp::new(OWNER_DOMAIN), false);
+                    }
+                },
+                Kind::Diversify => {
+                    let d = &old_note.diversifier;
+                    if *d != [0u8; DIVERSIFIER_BYTES] {
+                        bit = Fp::ONE;
+                    }
+                    let d_fps = diversifier_to_fps(d);
+                    set(&dig, &d_fps, 0, Fp::new(DIVERSIFY_OWNER_RPO_DOMAIN), false);
+                }
                 Kind::OldCm => {
-                    let n = &witness.old_note;
+                    let eff_owner = if old_note.diversifier == [0u8; DIVERSIFIER_BYTES] {
+                        cmr
+                    } else {
+                        dig
+                    };
                     set(
-                        &dig,
-                        &[Fp::new(n.value), n.r[0], n.r[1], n.r[2]],
+                        &eff_owner,
+                        &[
+                            Fp::new(old_note.value),
+                            old_note.r[0],
+                            old_note.r[1],
+                            old_note.r[2],
+                        ],
                         0,
                         Fp::new(CM_DOMAIN),
+                        false,
                     );
                 }
                 Kind::OldAsset | Kind::NewAsset => {
                     let ad = self.asset_dig.expect("asset_dig present");
-                    set(&dig, &ad, 0, Fp::new(ASSET_CM_DOMAIN));
+                    set(&dig, &ad, 0, Fp::new(ASSET_CM_DOMAIN), false);
                 }
                 Kind::NotePath(l) => {
-                    let sib = witness.note_merkle_path[l];
+                    let sib = note_merkle_path[l];
                     if (local_pos >> l) & 1 == 1 {
                         bit = Fp::ONE;
                         pos += Fp::new(1u64 << l);
-                        set(&sib, &dig, 0, Fp::ZERO);
+                        set(&sib, &dig, 0, Fp::ZERO, false);
                     } else {
-                        set(&dig, &sib, 0, Fp::ZERO);
+                        set(&dig, &sib, 0, Fp::ZERO, false);
                     }
                 }
-                Kind::OldNf => set(&cmr, &witness.nk, 0, self.retired_nf_base() + pos),
+                Kind::OldNf => set(&cmr, nk, 0, self.retired_nf_base() + pos, false),
                 Kind::RevNf => set(
                     &dig,
                     &[
@@ -691,42 +910,49 @@ impl EraMigrationRevivalAir {
                     ],
                     0,
                     Fp::new(REVIVAL_NF_DOMAIN),
+                    false,
                 ),
                 Kind::GapLeaf => set(
                     &[
-                        Fp::new(witness.gap_witness.low.0),
-                        Fp::new(witness.gap_witness.low.1),
-                        Fp::new(witness.gap_witness.next.0),
-                        Fp::new(witness.gap_witness.next.1),
+                        Fp::new(gap_witness.low.0),
+                        Fp::new(gap_witness.low.1),
+                        Fp::new(gap_witness.next.0),
+                        Fp::new(gap_witness.next.1),
                     ],
                     &[Fp::ZERO; 4],
                     0,
                     Fp::new(REVIVAL_GAP_LEAF_DOMAIN),
+                    false,
                 ),
                 Kind::GapPath(l) => {
-                    let sib = witness.gap_witness.siblings[l];
-                    if (witness.gap_witness.position >> l) & 1 == 1 {
+                    let sib = gap_witness.siblings[l];
+                    if (gap_witness.position >> l) & 1 == 1 {
                         bit = Fp::ONE;
-                        set(&sib, &dig, 0, Fp::ZERO);
+                        set(&sib, &dig, 0, Fp::ZERO, false);
                     } else {
-                        set(&dig, &sib, 0, Fp::ZERO);
+                        set(&dig, &sib, 0, Fp::ZERO, false);
                     }
                 }
                 Kind::NewCm => {
-                    let n = &witness.new_note;
                     set(
-                        &n.owner,
-                        &[Fp::new(n.value), n.r[0], n.r[1], n.r[2]],
+                        &new_note.owner,
+                        &[
+                            Fp::new(new_note.value),
+                            new_note.r[0],
+                            new_note.r[1],
+                            new_note.r[2],
+                        ],
                         0,
                         Fp::new(CM_DOMAIN),
+                        false,
                     );
                 }
             }
 
             let load_cmr = if has_asset {
-                matches!(kind, Kind::Ak | Kind::OldAsset)
+                matches!(kind, Kind::Ak | Kind::Owner | Kind::OldAsset)
             } else {
-                matches!(kind, Kind::Ak | Kind::OldCm)
+                matches!(kind, Kind::Ak | Kind::Owner | Kind::OldCm)
             };
 
             for r in 0..CYCLE {
@@ -787,7 +1013,11 @@ impl Air for EraMigrationRevivalAir {
                     set(P_LOAD_CMR, t_end, Fp::ONE);
                 }
                 Kind::Nkc => set(P_NKC, t - 1, Fp::ONE),
-                Kind::Owner => set(P_OWNER, t - 1, Fp::ONE),
+                Kind::Owner => {
+                    set(P_OWNER, t - 1, Fp::ONE);
+                    set(P_LOAD_CMR, t_end, Fp::ONE);
+                }
+                Kind::Diversify => set(P_DIV, t - 1, Fp::ONE),
                 Kind::OldCm => {
                     set(P_OLD_CM, t - 1, Fp::ONE);
                     if !has_asset {
@@ -874,6 +1104,7 @@ impl Air for EraMigrationRevivalAir {
         let k_ak = per[P_AK];
         let k_nkc = per[P_NKC];
         let k_owner = per[P_OWNER];
+        let k_div = per[P_DIV];
         let k_old_cm = per[P_OLD_CM];
         let k_asset = per[P_ASSET];
         let k_npath = per[P_NOTE_PATH];
@@ -896,12 +1127,15 @@ impl Air for EraMigrationRevivalAir {
         // 1. RPO 12 state columns (slots 0..12).
         let retired_era_e = E::from(Fp::new(self.statement.retired_era));
         let nf_base_e = E::from(self.retired_nf_base());
+        let is_legacy = matches!(self.auth, EraMigrationAuth::LegacySweep { .. });
+        let ak_or_lk_domain = if is_legacy { LK_DOMAIN } else { AK_DOMAIN };
         for j in 0..STATE_WIDTH {
             let n = next[j];
-            let cap = |len: u64, dom: E| -> E {
+            let cap = |len: u64, dom: E, is_hash: bool| -> E {
                 match j - CAPACITY_START {
                     0 => n - E::from(Fp::new(len)),
                     1 => n - dom,
+                    2 if is_hash => n - one,
                     _ => n,
                 }
             };
@@ -910,30 +1144,43 @@ impl Air for EraMigrationRevivalAir {
             } else if j < CAPACITY_START {
                 n
             } else {
-                cap(4, E::from(Fp::new(AK_DOMAIN)))
+                cap(4, E::from(Fp::new(ak_or_lk_domain)), true)
             };
             let nkc = if j < 4 {
                 n - cur[COL_NK + j]
             } else if j < CAPACITY_START {
                 n
             } else {
-                cap(4, E::from(Fp::new(NKC_DOMAIN)))
+                cap(4, E::from(Fp::new(NKC_DOMAIN)), true)
             };
             let owner = if j < 4 {
-                n - cur[COL_CMR + j]
+                if is_legacy {
+                    // Free-witnessed `ak` locked by the `Kind::Owner` output boundary `== owner`.
+                    zero
+                } else {
+                    n - cur[COL_CMR + j]
+                }
             } else if j < CAPACITY_START {
                 n - cur[j - 4]
             } else {
-                cap(0, E::from(Fp::new(OWNER_DOMAIN)))
+                cap(0, E::from(Fp::new(OWNER_DOMAIN)), false)
+            };
+            let div_step = if j < 4 {
+                n - cur[j]
+            } else if j < CAPACITY_START {
+                zero
+            } else {
+                cap(0, E::from(Fp::new(DIVERSIFY_OWNER_RPO_DOMAIN)), false)
             };
             let old_cm = if j < 4 {
-                n - cur[j]
+                let eff_owner = cur[COL_CMR + j] + cur[COL_BIT] * (cur[j] - cur[COL_CMR + j]);
+                n - eff_owner
             } else if j == 4 {
                 n - cur[COL_VAL]
             } else if j < CAPACITY_START {
                 zero
             } else {
-                cap(0, E::from(Fp::new(CM_DOMAIN)))
+                cap(0, E::from(Fp::new(CM_DOMAIN)), false)
             };
             let path = if j < 4 {
                 (one - b) * (n - cur[j])
@@ -947,7 +1194,7 @@ impl Air for EraMigrationRevivalAir {
             } else if j < CAPACITY_START {
                 n - cur[COL_NK + (j - 4)]
             } else {
-                cap(0, nf_base_e + cur[COL_POS])
+                cap(0, nf_base_e + cur[COL_POS], false)
             };
             let rev_nf = if j < 4 {
                 n - cur[j]
@@ -956,7 +1203,7 @@ impl Air for EraMigrationRevivalAir {
             } else if j < CAPACITY_START {
                 n
             } else {
-                cap(0, E::from(Fp::new(REVIVAL_NF_DOMAIN)))
+                cap(0, E::from(Fp::new(REVIVAL_NF_DOMAIN)), false)
             };
             let gleaf = match j {
                 0 => n - low0,
@@ -964,7 +1211,7 @@ impl Air for EraMigrationRevivalAir {
                 2 => n - nxt0,
                 3 => n - nxt1,
                 4..=7 => n,
-                _ => cap(0, E::from(Fp::new(REVIVAL_GAP_LEAF_DOMAIN))),
+                _ => cap(0, E::from(Fp::new(REVIVAL_GAP_LEAF_DOMAIN)), false),
             };
             let new_cm = if j < 4 {
                 zero
@@ -974,13 +1221,14 @@ impl Air for EraMigrationRevivalAir {
             } else if j < CAPACITY_START {
                 zero
             } else {
-                cap(0, E::from(Fp::new(CM_DOMAIN)))
+                cap(0, E::from(Fp::new(CM_DOMAIN)), false)
             };
 
             let mut term = f * round[j]
                 + k_ak * ak
                 + k_nkc * nkc
                 + k_owner * owner
+                + k_div * div_step
                 + k_old_cm * old_cm
                 + (k_npath + k_gpath) * path
                 + k_old_nf * old_nf
@@ -993,7 +1241,7 @@ impl Air for EraMigrationRevivalAir {
                 } else if j < CAPACITY_START {
                     n - E::from(ad[j - 4])
                 } else {
-                    cap(0, E::from(Fp::new(ASSET_CM_DOMAIN)))
+                    cap(0, E::from(Fp::new(ASSET_CM_DOMAIN)), false)
                 };
                 term += k_asset * abind;
             }
@@ -1153,8 +1401,19 @@ impl Air for EraMigrationRevivalAir {
         };
         let has_asset = self.asset_dig.is_some();
         for (c_idx, &kind) in self.sched.iter().enumerate() {
-            let end = CYCLE * c_idx + CYCLE - 1;
+            let start = CYCLE * c_idx;
+            let end = start + CYCLE - 1;
             match kind {
+                Kind::Ak => {
+                    if let EraMigrationAuth::LegacySweep { lk, .. } = self.auth {
+                        pin(&mut b, end, &lk);
+                    }
+                }
+                Kind::Owner => {
+                    if let EraMigrationAuth::LegacySweep { owner, .. } = self.auth {
+                        pin(&mut b, end, &owner);
+                    }
+                }
                 Kind::NotePath(l) if l == TREE_DEPTH - 1 => {
                     pin(&mut b, end, &self.statement.retired_era_note_root);
                 }
@@ -1162,7 +1421,16 @@ impl Air for EraMigrationRevivalAir {
                 Kind::GapPath(l) if l == self.gap_tree_depth - 1 => {
                     pin(&mut b, end, &self.statement.retired_nullifier_root);
                 }
-                Kind::NewCm if !has_asset => pin(&mut b, end, &self.statement.new_commitment),
+                Kind::NewCm => {
+                    if let EraMigrationAuth::LegacySweep { owner, .. } = self.auth {
+                        // Lock active-era destination note owner to the deceased owner's canonical
+                        // address so heirs can only sweep via the finalized `LegacySplitPolicy`.
+                        pin(&mut b, start, &owner);
+                    }
+                    if !has_asset {
+                        pin(&mut b, end, &self.statement.new_commitment);
+                    }
+                }
                 Kind::NewAsset if has_asset => pin(&mut b, end, &self.statement.new_commitment),
                 _ => {}
             }
@@ -1171,9 +1439,14 @@ impl Air for EraMigrationRevivalAir {
     }
 
     fn public_inputs(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(1 + ERA_MIGRATION_REVIVAL_STATEMENT_BYTES);
+        let mut out = Vec::with_capacity(1 + ERA_MIGRATION_REVIVAL_STATEMENT_BYTES + 65);
         out.push(self.gap_tree_depth as u8);
         out.extend_from_slice(&self.statement.to_bytes());
+        if let EraMigrationAuth::LegacySweep { owner, lk } = self.auth {
+            out.push(1);
+            out.extend_from_slice(&digest_bytes(&owner));
+            out.extend_from_slice(&digest_bytes(&lk));
+        }
         out
     }
 }
@@ -1263,6 +1536,147 @@ pub fn verify_era_migration_revival(
         }
         _ => Err(VerifyError::BadStatement),
     }
+}
+
+/// Verifies a post-quantum 128-bit BHT-hardened (`PROOF_SUITE_GOLDILOCKS_SHA3_384_V1`,
+/// [`StarkParams::PQ_128`]) [`EraMigrationRevivalProof`], rejecting any suite-`0x01` downgrade.
+pub fn verify_era_migration_revival_pq128(
+    statement: &EraMigrationRevivalStatement,
+    proof: &EraMigrationRevivalProof,
+) -> Result<(), VerifyError> {
+    if proof.envelope.suite_id != PROOF_SUITE_GOLDILOCKS_SHA3_384_V1 {
+        return Err(VerifyError::BadStatement);
+    }
+    let air = EraMigrationRevivalAir::new(statement.clone(), usize::from(proof.gap_tree_depth))
+        .ok_or(VerifyError::BadStatement)?;
+    let sp = StarkProof384::from_bytes(&proof.envelope.payload).ok_or(VerifyError::Malformed)?;
+    xcr_stark::verify_384(&air, &sp, &StarkParams::PQ_128)
+}
+
+/// Proves revival of an unspent retired-era note using a restricted [`crate::pool::LegacySweepKey`]
+/// (no `ask` required) under suite `0x01` ([`StarkParams::DEFAULT`], SHA-256).
+pub fn prove_era_migration_revival_legacy_sweep(
+    statement: &EraMigrationRevivalStatement,
+    owner: Digest,
+    lk: Digest,
+    witness: &EraMigrationLegacyRevivalWitness,
+    seed: [u8; 32],
+) -> Result<EraMigrationRevivalProof, StarkError> {
+    prove_era_migration_revival_legacy_sweep_with_suite(
+        statement,
+        owner,
+        lk,
+        witness,
+        PROOF_SUITE_GOLDILOCKS_SHA256_V1,
+        &StarkParams::DEFAULT,
+        seed,
+    )
+}
+
+/// Proves revival of an unspent retired-era note using a restricted [`crate::pool::LegacySweepKey`]
+/// (no `ask` required) under suite `0x02` ([`StarkParams::PQ_128`], SHA3-384).
+pub fn prove_era_migration_revival_legacy_sweep_pq128(
+    statement: &EraMigrationRevivalStatement,
+    owner: Digest,
+    lk: Digest,
+    witness: &EraMigrationLegacyRevivalWitness,
+    seed: [u8; 32],
+) -> Result<EraMigrationRevivalProof, StarkError> {
+    prove_era_migration_revival_legacy_sweep_with_suite(
+        statement,
+        owner,
+        lk,
+        witness,
+        PROOF_SUITE_GOLDILOCKS_SHA3_384_V1,
+        &StarkParams::PQ_128,
+        seed,
+    )
+}
+
+/// Proves a restricted `LegacySweep` revival under explicit `suite_id` (`0x01` or `0x02`) and
+/// `params`.
+pub fn prove_era_migration_revival_legacy_sweep_with_suite(
+    statement: &EraMigrationRevivalStatement,
+    owner: Digest,
+    lk: Digest,
+    witness: &EraMigrationLegacyRevivalWitness,
+    suite_id: u8,
+    params: &StarkParams,
+    seed: [u8; 32],
+) -> Result<EraMigrationRevivalProof, StarkError> {
+    let depth = witness.gap_witness.siblings.len();
+    let air = EraMigrationRevivalAir::new_with_auth(
+        statement.clone(),
+        depth,
+        EraMigrationAuth::LegacySweep { owner, lk },
+    )
+    .ok_or(StarkError::InvalidParams(
+        "invalid legacy sweep era migration revival statement",
+    ))?;
+    let trace = air.build_legacy_sweep_trace(witness)?;
+    let envelope = match suite_id {
+        PROOF_SUITE_GOLDILOCKS_SHA256_V1 => {
+            ProofEnvelope::from_stark_proof(&xcr_stark::prove(&air, &trace, params, seed)?)
+        }
+        PROOF_SUITE_GOLDILOCKS_SHA3_384_V1 => {
+            ProofEnvelope::from_stark_proof_384(&xcr_stark::prove_384(&air, &trace, params, seed)?)
+        }
+        _ => return Err(StarkError::InvalidParams("unsupported revival proof suite")),
+    };
+    Ok(EraMigrationRevivalProof {
+        gap_tree_depth: depth as u8,
+        envelope,
+    })
+}
+
+/// Verifies a restricted `LegacySweep` [`EraMigrationRevivalProof`] under consensus parameters
+/// (`DEFAULT` for suite `0x01`, `PQ_128` for suite `0x02`).
+pub fn verify_era_migration_revival_legacy_sweep(
+    statement: &EraMigrationRevivalStatement,
+    owner: Digest,
+    lk: Digest,
+    proof: &EraMigrationRevivalProof,
+) -> Result<(), VerifyError> {
+    let air = EraMigrationRevivalAir::new_with_auth(
+        statement.clone(),
+        usize::from(proof.gap_tree_depth),
+        EraMigrationAuth::LegacySweep { owner, lk },
+    )
+    .ok_or(VerifyError::BadStatement)?;
+    match proof.envelope.suite_id {
+        PROOF_SUITE_GOLDILOCKS_SHA256_V1 => {
+            let sp =
+                StarkProof::from_bytes(&proof.envelope.payload).ok_or(VerifyError::Malformed)?;
+            xcr_stark::verify(&air, &sp, &StarkParams::DEFAULT)
+        }
+        PROOF_SUITE_GOLDILOCKS_SHA3_384_V1 => {
+            let sp =
+                StarkProof384::from_bytes(&proof.envelope.payload).ok_or(VerifyError::Malformed)?;
+            xcr_stark::verify_384(&air, &sp, &StarkParams::PQ_128)
+        }
+        _ => Err(VerifyError::BadStatement),
+    }
+}
+
+/// Suite-`0x02`-pinned (`StarkParams::PQ_128`, SHA3-384) companion to
+/// [`verify_era_migration_revival_legacy_sweep`].
+pub fn verify_era_migration_revival_legacy_sweep_pq128(
+    statement: &EraMigrationRevivalStatement,
+    owner: Digest,
+    lk: Digest,
+    proof: &EraMigrationRevivalProof,
+) -> Result<(), VerifyError> {
+    if proof.envelope.suite_id != PROOF_SUITE_GOLDILOCKS_SHA3_384_V1 {
+        return Err(VerifyError::BadStatement);
+    }
+    let air = EraMigrationRevivalAir::new_with_auth(
+        statement.clone(),
+        usize::from(proof.gap_tree_depth),
+        EraMigrationAuth::LegacySweep { owner, lk },
+    )
+    .ok_or(VerifyError::BadStatement)?;
+    let sp = StarkProof384::from_bytes(&proof.envelope.payload).ok_or(VerifyError::Malformed)?;
+    xcr_stark::verify_384(&air, &sp, &StarkParams::PQ_128)
 }
 
 #[inline]
@@ -1480,5 +1894,196 @@ mod tests {
         let tok_proof =
             prove_era_migration_revival_pq128(&tok_stmt, &tok_witness, [0x7a; 32]).unwrap();
         assert_eq!(verify_era_migration_revival(&tok_stmt, &tok_proof), Ok(()));
+        assert_eq!(
+            verify_era_migration_revival_pq128(&tok_stmt, &tok_proof),
+            Ok(())
+        );
+        // Suite-0x01 proof MUST be rejected by `verify_era_migration_revival_pq128` (anti-downgrade!):
+        assert_eq!(
+            verify_era_migration_revival_pq128(&stmt, &proof),
+            Err(VerifyError::BadStatement)
+        );
+    }
+
+    #[test]
+    fn era_migration_revival_supports_diversified_v2_notes_and_legacy_sweep_heirs() {
+        let alice = SpendingKey::from_seed(&[0x31; 32]);
+        let bob = SpendingKey::from_seed(&[0x42; 32]);
+        let heir_lsk = alice.legacy_sweep_key();
+
+        let retired_era: u64 = 2;
+        let active_era: u64 = 7;
+        let mut retired_tree = NoteTree::new();
+
+        // Diversified V2 note received by Alice in retired Era 2!
+        let div_a = [0x9a; DIVERSIFIER_BYTES];
+        let div_b = [0x4c; DIVERSIFIER_BYTES];
+        let (div_note_a, _) = create_note(
+            &alice.diversified_address(div_a),
+            90_000,
+            b"div-owner",
+            &[0x21; 32],
+        )
+        .unwrap();
+        let (div_note_b, _) = create_note(
+            &alice.diversified_address(div_b),
+            45_000,
+            b"div-heir",
+            &[0x22; 32],
+        )
+        .unwrap();
+        let local_a = retired_tree.append(div_note_a.commitment()).unwrap() as u32;
+        let local_b = retired_tree.append(div_note_b.commitment()).unwrap() as u32;
+
+        let global_a = global_position(retired_era as u32, local_a);
+        let global_b = global_position(retired_era as u32, local_b);
+        let nf_a = nullifier_global(&div_note_a.commitment(), &alice.nk, global_a).unwrap();
+        let nf_b = nullifier_global(&div_note_b.commitment(), &alice.nk, global_b).unwrap();
+
+        let spent_dummy = [Fp::new(999), Fp::new(888), Fp::new(777), Fp::new(666)];
+        let retired_nf_set = RetiredEraNullifierSet::with_depth(16, [&spent_dummy]);
+        let gap_a = retired_nf_set.prove_non_membership(&nf_a).unwrap();
+        let gap_b = retired_nf_set.prove_non_membership(&nf_b).unwrap();
+
+        // 1. Owner revives diversified V2 note (`Kind::Diversify`, `A1-H4`) with PQ-128 proof:
+        let (revived_a, _) =
+            create_note(&bob.address(), 90_000, b"revived-div", &[0x23; 32]).unwrap();
+        let stmt_a = EraMigrationRevivalStatement {
+            retired_era,
+            active_era,
+            retired_era_note_root: retired_tree.root(),
+            retired_nullifier_root: retired_nf_set.root(),
+            asset_id: Hash32::ZERO,
+            revival_nullifier: compute_revival_nullifier(&nf_a, retired_era),
+            new_commitment: revived_a.commitment(),
+            binding: [0xaa; 32],
+        };
+        let witness_a = EraMigrationRevivalWitness {
+            old_note: div_note_a.clone(),
+            retired_global_position: global_a,
+            note_merkle_path: retired_tree.path(u64::from(local_a)).unwrap(),
+            ask: alice.ask,
+            nk: alice.nk,
+            gap_witness: gap_a,
+            new_note: revived_a,
+        };
+        let air_a = EraMigrationRevivalAir::new(stmt_a.clone(), 16).unwrap();
+        let trace_a = air_a.build_trace(&witness_a).unwrap();
+        assert_air_satisfied(&air_a, &trace_a);
+
+        let proof_a = prove_era_migration_revival_pq128(&stmt_a, &witness_a, [0x81; 32]).unwrap();
+        assert_eq!(
+            verify_era_migration_revival_pq128(&stmt_a, &proof_a),
+            Ok(())
+        );
+        assert_eq!(verify_era_migration_revival(&stmt_a, &proof_a), Ok(()));
+
+        // Wrong diversifier in witness MUST fail trace construction:
+        let mut bad_div_witness = witness_a;
+        bad_div_witness.old_note.diversifier[0] ^= 1;
+        assert!(air_a.build_trace(&bad_div_witness).is_err());
+
+        // 2. Heir holding `LegacySweepKey` (NO `ask`!) revives Alice's diversified retired-era note
+        //    into Alice's canonical active-era address (`A7-HIGH-3`)!
+        let (revived_for_alice, _) =
+            create_note(&alice.address(), 45_000, b"heir-revived", &[0x24; 32]).unwrap();
+        let stmt_b = EraMigrationRevivalStatement {
+            retired_era,
+            active_era,
+            retired_era_note_root: retired_tree.root(),
+            retired_nullifier_root: retired_nf_set.root(),
+            asset_id: Hash32::ZERO,
+            revival_nullifier: compute_revival_nullifier(&nf_b, retired_era),
+            new_commitment: revived_for_alice.commitment(),
+            binding: [0xbb; 32],
+        };
+        let legacy_witness = EraMigrationLegacyRevivalWitness {
+            old_note: div_note_b.clone(),
+            retired_global_position: global_b,
+            note_merkle_path: retired_tree.path(u64::from(local_b)).unwrap(),
+            ak: heir_lsk.ak,
+            nk: heir_lsk.fvk.nk,
+            lsk: heir_lsk.lsk,
+            gap_witness: gap_b.clone(),
+            new_note: revived_for_alice,
+        };
+        let owner = alice.owner();
+        let lk = heir_lsk.lk();
+        let air_b = EraMigrationRevivalAir::new_with_auth(
+            stmt_b.clone(),
+            16,
+            EraMigrationAuth::LegacySweep { owner, lk },
+        )
+        .unwrap();
+        let trace_b = air_b.build_legacy_sweep_trace(&legacy_witness).unwrap();
+        assert_air_satisfied(&air_b, &trace_b);
+
+        let legacy_proof = prove_era_migration_revival_legacy_sweep_pq128(
+            &stmt_b,
+            owner,
+            lk,
+            &legacy_witness,
+            [0x82; 32],
+        )
+        .unwrap();
+        assert_eq!(
+            verify_era_migration_revival_legacy_sweep_pq128(&stmt_b, owner, lk, &legacy_proof),
+            Ok(())
+        );
+        assert_eq!(
+            verify_era_migration_revival_legacy_sweep(&stmt_b, owner, lk, &legacy_proof),
+            Ok(())
+        );
+
+        // Cross-mode replay: LegacySweep proof MUST NOT verify under Owner verifier!
+        assert!(verify_era_migration_revival(&stmt_b, &legacy_proof).is_err());
+        // Tampered `lk` or `owner` MUST fail verification!
+        let mut bad_lk = lk;
+        bad_lk[0] += Fp::ONE;
+        assert!(
+            verify_era_migration_revival_legacy_sweep_pq128(&stmt_b, owner, bad_lk, &legacy_proof)
+                .is_err()
+        );
+        let mut bad_owner = owner;
+        bad_owner[0] += Fp::ONE;
+        assert!(
+            verify_era_migration_revival_legacy_sweep_pq128(&stmt_b, bad_owner, lk, &legacy_proof)
+                .is_err()
+        );
+
+        // Malicious heir trying to divert revived note to heir's OWN address (bypassing LegacySplitPolicy!)
+        // MUST be rejected in-circuit!
+        let (diverted_note, _) =
+            create_note(&bob.address(), 45_000, b"steal", &[0x25; 32]).unwrap();
+        let diverted_stmt = EraMigrationRevivalStatement {
+            new_commitment: diverted_note.commitment(),
+            ..stmt_b.clone()
+        };
+        let mut diverted_witness = legacy_witness.clone();
+        diverted_witness.new_note = diverted_note;
+        assert!(
+            prove_era_migration_revival_legacy_sweep_pq128(
+                &diverted_stmt,
+                owner,
+                lk,
+                &diverted_witness,
+                [0x83; 32]
+            )
+            .is_err()
+        );
+
+        // Wrong `lsk` (unauthorized stranger) MUST fail!
+        let mut bad_lsk_witness = legacy_witness;
+        bad_lsk_witness.lsk[0] += Fp::ONE;
+        assert!(
+            prove_era_migration_revival_legacy_sweep_pq128(
+                &stmt_b,
+                owner,
+                lk,
+                &bad_lsk_witness,
+                [0x84; 32]
+            )
+            .is_err()
+        );
     }
 }

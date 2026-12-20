@@ -42,10 +42,12 @@ use xcr_stark::rpo::{self, Digest};
 
 use crate::archival::RetiredEraRecord;
 use crate::ledger_state::LedgerState;
-use crate::records::StoredAccount;
+use crate::records::{BackupNoteFrontier384, StoredAccount};
 use crate::state_leaves::{
     null_leaf_hash, pq_bal_leaf_hash, pq_frontier_leaf_hash, pq_nullifier_key,
-    pq_pool_meta_leaf_hash, pq_pool_note_acc_step, pq_root_leaf_hash,
+    pq_pool_era_nullifier_leaf_hash, pq_pool_era_retired_at_leaf_hash, pq_pool_meta_leaf_hash,
+    pq_pool_note_acc_step, pq_pool_raw_nullifier_leaf_hash, pq_recent_root_edge_leaf_hash,
+    pq_recent_root_head_leaf_hash, pq_recent_root_tail_leaf_hash, pq_root_leaf_hash,
     retired_era_note_root_leaf_hash, retired_era_nullifier_root_leaf_hash,
     revival_nullifier_leaf_hash,
 };
@@ -63,6 +65,39 @@ pub const MAX_HOT_POOL_NOTE_CIPHERTEXTS: usize = 4_096;
 
 /// Capacity of a single shielded-pool note era (`2^32` notes, matching `TREE_DEPTH = 32`).
 pub const PQ_POOL_ERA_CAPACITY: u64 = 1u64 << 32;
+
+/// Canonical encoded byte length of a depth-32 `NoteFrontier` (`len: u64 (8 B) || 32 × 32 B`).
+pub const PQ_POOL_FRONTIER_ENCODED_LEN: usize = 8 + 32 * 32;
+
+/// Extracts the leaf count (`len: u64`) from an encoded `NoteFrontier` byte slice, returning `0`
+/// for the empty slice (`NoteFrontier::default()`), or `None` if malformed (`RA2-CRIT-01`).
+#[inline]
+pub fn pq_pool_frontier_len(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() {
+        return Some(0);
+    }
+    if bytes.len() != PQ_POOL_FRONTIER_ENCODED_LEN {
+        return None;
+    }
+    Some(u64::from_le_bytes(bytes[..8].try_into().ok()?))
+}
+
+/// Computes the canonical spend-anchor lookup key stored in [`LedgerState::pq_pool_roots`] and
+/// [`LedgerState::pq_pool_frozen_era_roots`] for `(era, raw_note_root)` (`RA2-HIGH-01`).
+///
+/// Matches `xcr_stark_circuits::pool::anchor_key` bit-for-bit: Era 0 uses the raw 32-byte RPO
+/// digest directly; Era `>= 1` hashes `(era, raw_note_root)` under `"XCR.POOL.ERA_ANCHOR.V1"`.
+#[inline]
+pub fn pq_pool_era_anchor_key(era: u32, raw_note_root: &Hash32) -> Hash32 {
+    if era == 0 {
+        *raw_note_root
+    } else {
+        xcr_crypto::domain_hash(
+            "XCR.POOL.ERA_ANCHOR.V1",
+            &[&era.to_le_bytes(), raw_note_root.as_bytes()],
+        )
+    }
+}
 
 /// Maximum valid shielded-pool era index (`u32::MAX - 2`, matching `MAX_NOTE_ERA`).
 pub const MAX_PQ_POOL_ERA: u32 = u32::MAX - 2;
@@ -213,9 +248,109 @@ impl LedgerState {
         }
     }
 
-    /// Records a raw 32-byte RPO shielded-pool spend nullifier for `era`, indexing both the raw
-    /// digest (for exact `RetiredEraNullifierSet` gap-root compaction) and its keyed entry
-    /// [`pq_nullifier_key`] in `pq_pool_era_nullifiers` + `spent_nullifiers` (`[E-05]`).
+    /// Appends one 48-byte `SHAKE256-384` backup note commitment to
+    /// [`Self::pq_pool_backup_frontier_384`], advancing
+    /// [`Self::pq_pool_backup_tree_384_leaves_count`] and [`Self::pq_pool_backup_root_384`]
+    /// atomically (`P-C03`), returning `(global_position, new_backup_root_384)`.
+    pub fn append_pq_pool_backup_note_384(
+        &mut self,
+        backup_cm: [u8; 48],
+        update_acc: bool,
+    ) -> Result<(u64, [u8; 48]), &'static str> {
+        let old_frontier_leaf = (update_acc && !self.pq_pool_backup_frontier_384.is_empty())
+            .then(|| self.pq_pool_backup_frontier_384.leaf_hash());
+        let pos = self.pq_pool_backup_frontier_384.append(backup_cm)?;
+        self.pq_pool_backup_tree_384_leaves_count = self.pq_pool_backup_frontier_384.leaves_count;
+        let new_root = self.pq_pool_backup_frontier_384.root();
+        self.set_pq_pool_backup_root_384(new_root, update_acc);
+        if update_acc {
+            let new_frontier_leaf = Some(self.pq_pool_backup_frontier_384.leaf_hash());
+            self.state_tree
+                .replace(old_frontier_leaf.as_ref(), new_frontier_leaf);
+        }
+        Ok((pos, new_root))
+    }
+
+    /// Appends a batch of 48-byte `SHAKE256-384` backup note commitments atomically (`P-C03`),
+    /// returning the updated [`Self::pq_pool_backup_root_384`].
+    pub fn append_pq_pool_backup_notes_384(
+        &mut self,
+        backup_cms: &[[u8; 48]],
+        update_acc: bool,
+    ) -> Result<[u8; 48], &'static str> {
+        if backup_cms.is_empty() {
+            return Ok(self.pq_pool_backup_root_384);
+        }
+        let mut staged = self.pq_pool_backup_frontier_384.clone();
+        for &cm in backup_cms {
+            let _ = staged.append(cm)?;
+        }
+        let new_root = staged.root();
+        self.set_pq_pool_backup_frontier_384_mem(staged, update_acc);
+        Ok(new_root)
+    }
+
+    /// Restores or sets [`Self::pq_pool_backup_frontier_384`], synchronizing
+    /// [`Self::pq_pool_backup_tree_384_leaves_count`] and (when non-empty)
+    /// [`Self::pq_pool_backup_root_384`] (`P-C03`).
+    pub fn set_pq_pool_backup_frontier_384_mem(
+        &mut self,
+        frontier: BackupNoteFrontier384,
+        update_acc: bool,
+    ) {
+        if !frontier.is_valid() {
+            return;
+        }
+        let old_leaf = (update_acc && !self.pq_pool_backup_frontier_384.is_empty())
+            .then(|| self.pq_pool_backup_frontier_384.leaf_hash());
+        let new_leaf = (update_acc && !frontier.is_empty()).then(|| frontier.leaf_hash());
+        self.pq_pool_backup_tree_384_leaves_count = frontier.leaves_count;
+        let computed_root = (!frontier.is_empty()).then(|| frontier.root());
+        self.pq_pool_backup_frontier_384 = frontier;
+        if update_acc && old_leaf != new_leaf {
+            self.state_tree.replace(old_leaf.as_ref(), new_leaf);
+        }
+        if let Some(root) = computed_root {
+            self.set_pq_pool_backup_root_384(root, update_acc);
+        }
+    }
+
+    /// Appends [`crate::WalRecord::SetPqPoolBackupFrontier384`] when the incremental 384-bit
+    /// backup note frontier is non-empty.
+    pub fn push_pq_pool_backup_frontier_384_snapshot(&self, out: &mut Vec<crate::WalRecord>) {
+        if !self.pq_pool_backup_frontier_384.is_empty() {
+            out.push(crate::WalRecord::SetPqPoolBackupFrontier384 {
+                frontier: self.pq_pool_backup_frontier_384.clone(),
+            });
+        }
+    }
+
+    /// Records `note_root` as the frozen note-tree root for retired shielded-pool `era` (`P-C07`),
+    /// updating [`Self::retired_era_note_roots`] and `state_tree` when non-zero.
+    pub fn record_retired_era_note_root_mem(
+        &mut self,
+        era: u32,
+        note_root: [u8; 32],
+        update_acc: bool,
+    ) {
+        if note_root == [0u8; 32] {
+            return;
+        }
+        let old = self.retired_era_note_roots.insert(era, note_root);
+        if update_acc && old != Some(note_root) {
+            let old_leaf = old
+                .as_ref()
+                .map(|r| retired_era_note_root_leaf_hash(era, r));
+            let new_leaf = retired_era_note_root_leaf_hash(era, &note_root);
+            self.state_tree.replace(old_leaf.as_ref(), Some(new_leaf));
+        }
+    }
+
+    /// Records a raw 32-byte RPO shielded-pool spend nullifier for `era`, indexing the raw digest
+    /// in both [`Self::pq_pool_raw_nullifiers`] (canonical pool-only RPO set for `SpentKeyGaps`,
+    /// `[C-15]`) and [`Self::pq_pool_era_raw_nullifiers`] (for exact `RetiredEraNullifierSet`
+    /// gap-root compaction, `[E-05]`), plus its keyed [`pq_nullifier_key`] entry in
+    /// `pq_pool_era_nullifiers` and `spent_nullifiers`.
     pub fn record_era_raw_nullifier(&mut self, era: u32, raw_nf: [u8; 32], update_acc: bool) {
         if self.retired_era_archives.contains_key(&era) {
             return;
@@ -224,6 +359,10 @@ impl LedgerState {
             .entry(era)
             .or_default()
             .insert(raw_nf);
+        if self.pq_pool_raw_nullifiers.insert(raw_nf) && update_acc {
+            self.state_tree
+                .insert(pq_pool_raw_nullifier_leaf_hash(&raw_nf));
+        }
         let key = pq_nullifier_key(&raw_nf);
         self.record_era_nullifier_mem(era, key, update_acc);
     }
@@ -232,8 +371,21 @@ impl LedgerState {
     /// [`Self::pq_pool_era_nullifiers`] and hot [`Self::spent_nullifiers`] + [`Self::state_tree`]
     /// (`Upgrade #15b`). Ignored if `era` has already been compacted.
     pub fn record_era_nullifier(&mut self, era: u32, nf: Hash32) {
+        let was_in_era = self
+            .pq_pool_era_nullifiers
+            .get(&era)
+            .is_some_and(|s| s.contains(&nf));
         if self.record_era_nullifier_mem(era, nf, true) {
             self.epoch_mutated_keys.insert(null_leaf_hash(&nf));
+        }
+        if !was_in_era
+            && self
+                .pq_pool_era_nullifiers
+                .get(&era)
+                .is_some_and(|s| s.contains(&nf))
+        {
+            self.epoch_mutated_keys
+                .insert(pq_pool_era_nullifier_leaf_hash(era, &nf));
         }
     }
 
@@ -244,10 +396,16 @@ impl LedgerState {
         if self.retired_era_archives.contains_key(&era) {
             return false;
         }
-        self.pq_pool_era_nullifiers
+        if self
+            .pq_pool_era_nullifiers
             .entry(era)
             .or_default()
-            .insert(nf);
+            .insert(nf)
+            && update_acc
+        {
+            self.state_tree
+                .insert(pq_pool_era_nullifier_leaf_hash(era, &nf));
+        }
         if self.spent_nullifiers.insert(nf) {
             if update_acc {
                 self.state_tree.insert(null_leaf_hash(&nf));
@@ -258,13 +416,34 @@ impl LedgerState {
     }
 
     /// Marks shielded-pool `era` as retired at `retired_at_epoch`, starting the post-retirement
-    /// grace period enforced by [`Self::compact_retired_era_nullifiers`] (`Upgrade #15b`).
+    /// grace period enforced by [`Self::compact_retired_era_nullifiers`] (`Upgrade #15b`) and
+    /// committing the retirement epoch to `state_tree` (`06 MED-05`).
     pub fn mark_era_retired(&mut self, era: u32, retired_at_epoch: u64) {
-        if !self.retired_era_archives.contains_key(&era) {
-            self.pq_pool_era_retired_at
-                .entry(era)
-                .or_insert(retired_at_epoch);
+        if self.mark_era_retired_mem(era, retired_at_epoch, true) {
+            self.epoch_mutated_keys
+                .insert(pq_pool_era_retired_at_leaf_hash(era, retired_at_epoch));
         }
+    }
+
+    /// Like [`Self::mark_era_retired`], with explicit `update_acc` control. Returns `true` iff
+    /// `era` was newly marked retired.
+    pub fn mark_era_retired_mem(
+        &mut self,
+        era: u32,
+        retired_at_epoch: u64,
+        update_acc: bool,
+    ) -> bool {
+        if self.retired_era_archives.contains_key(&era)
+            || self.pq_pool_era_retired_at.contains_key(&era)
+        {
+            return false;
+        }
+        self.pq_pool_era_retired_at.insert(era, retired_at_epoch);
+        if update_acc {
+            self.state_tree
+                .insert(pq_pool_era_retired_at_leaf_hash(era, retired_at_epoch));
+        }
+        true
     }
 
     /// Returns the compact [`RetiredEraRecord`] for a compacted shielded-pool era, if any.
@@ -312,30 +491,66 @@ impl LedgerState {
             return Err("era retirement grace period has not elapsed");
         }
 
+        // Validate raw RPO nullifier completeness BEFORE mutating any state (`P-C07`): never fall
+        // back to SHA-256 `keyed_nfs`, which would build a corrupted gap tree letting spent notes
+        // pass revival non-membership proofs.
+        let effective_unspent_archive_root = if unspent_archive_root != Hash32::ZERO {
+            unspent_archive_root
+        } else {
+            let keyed_opt = self.pq_pool_era_nullifiers.get(&era);
+            let raw_opt = self.pq_pool_era_raw_nullifiers.get(&era);
+            let has_keyed = keyed_opt.is_some_and(|k| !k.is_empty());
+            if has_keyed {
+                let Some(raw) = raw_opt.filter(|r| !r.is_empty()) else {
+                    return Err("missing raw RPO nullifiers for retired era gap-root derivation");
+                };
+                let raw_keys: alloc::collections::BTreeSet<Hash32> =
+                    raw.iter().map(pq_nullifier_key).collect();
+                if keyed_opt.is_some_and(|keyed| keyed.iter().any(|k| !raw_keys.contains(k))) {
+                    return Err(
+                        "incomplete raw RPO nullifiers for retired era gap-root derivation",
+                    );
+                }
+                Hash32(compute_retired_era_nullifier_gap_root(
+                    REVIVAL_GAP_TREE_DEPTH,
+                    raw.iter(),
+                ))
+            } else if let Some(raw) = raw_opt.filter(|r| !r.is_empty()) {
+                Hash32(compute_retired_era_nullifier_gap_root(
+                    REVIVAL_GAP_TREE_DEPTH,
+                    raw.iter(),
+                ))
+            } else {
+                Hash32(compute_retired_era_nullifier_gap_root(
+                    REVIVAL_GAP_TREE_DEPTH,
+                    core::iter::empty::<&[u8; 32]>(),
+                ))
+            }
+        };
+
         let mut evicted = 0u64;
         let raw_nfs = self.pq_pool_era_raw_nullifiers.remove(&era);
         let keyed_nfs = self.pq_pool_era_nullifiers.remove(&era);
-        let effective_unspent_archive_root = if unspent_archive_root != Hash32::ZERO {
-            unspent_archive_root
-        } else if let Some(ref raw) = raw_nfs {
-            Hash32(compute_retired_era_nullifier_gap_root(
-                REVIVAL_GAP_TREE_DEPTH,
-                raw.iter(),
-            ))
-        } else if let Some(ref keyed) = keyed_nfs {
-            Hash32(compute_retired_era_nullifier_gap_root(
-                REVIVAL_GAP_TREE_DEPTH,
-                keyed.iter().map(|h| &h.0),
-            ))
-        } else {
-            Hash32(compute_retired_era_nullifier_gap_root(
-                REVIVAL_GAP_TREE_DEPTH,
-                core::iter::empty::<&[u8; 32]>(),
-            ))
-        };
+
+        if let Some(era_raw_nfs) = raw_nfs {
+            for raw_nf in era_raw_nfs {
+                let still_in_other_era = self
+                    .pq_pool_era_raw_nullifiers
+                    .values()
+                    .any(|other| other.contains(&raw_nf));
+                if !still_in_other_era && self.pq_pool_raw_nullifiers.remove(&raw_nf) {
+                    let raw_leaf = pq_pool_raw_nullifier_leaf_hash(&raw_nf);
+                    self.state_tree.remove(&raw_leaf);
+                    self.epoch_mutated_keys.insert(raw_leaf);
+                }
+            }
+        }
 
         if let Some(era_nfs) = keyed_nfs {
             for nf in era_nfs {
+                let era_leaf = pq_pool_era_nullifier_leaf_hash(era, &nf);
+                self.state_tree.remove(&era_leaf);
+                self.epoch_mutated_keys.insert(era_leaf);
                 let still_in_other_era = self
                     .pq_pool_era_nullifiers
                     .values()
@@ -349,12 +564,14 @@ impl LedgerState {
             }
         }
 
-        // Deactivate `frozen_note_root` from active spend anchors so spent notes from the
-        // compacted era cannot be replayed once their hot nullifiers are evicted.
-        self.pq_pool_frozen_era_roots.remove(&frozen_note_root);
-        self.pq_pool_recent_roots.retain(|r| r != &frozen_note_root);
-        if self.pq_pool_roots.remove(&frozen_note_root) {
-            let root_leaf = pq_root_leaf_hash(&frozen_note_root);
+        // Deactivate `era`'s spend anchor from active anchors so spent notes from the compacted
+        // era cannot be replayed once their hot nullifiers are evicted (`RA2-HIGH-01`: Era 0 uses
+        // the raw RPO root directly; Era >= 1 keys active anchors under `XCR.POOL.ERA_ANCHOR.V1`).
+        let anchor = pq_pool_era_anchor_key(era, &frozen_note_root);
+        self.pq_pool_frozen_era_roots.remove(&anchor);
+        self.remove_from_recent_pq_pool_roots(&anchor, true);
+        if self.pq_pool_roots.remove(&anchor) {
+            let root_leaf = pq_root_leaf_hash(&anchor);
             self.state_tree.remove(&root_leaf);
             self.epoch_mutated_keys.insert(root_leaf);
         }
@@ -392,7 +609,11 @@ impl LedgerState {
             .replace(old_nf_leaf.as_ref(), Some(new_nf_leaf));
         self.epoch_mutated_keys.insert(new_nf_leaf);
 
-        self.pq_pool_era_retired_at.remove(&era);
+        if let Some(prev_retired_at) = self.pq_pool_era_retired_at.remove(&era) {
+            let retired_leaf = pq_pool_era_retired_at_leaf_hash(era, prev_retired_at);
+            self.state_tree.remove(&retired_leaf);
+            self.epoch_mutated_keys.insert(retired_leaf);
+        }
         Ok(evicted)
     }
 
@@ -472,8 +693,9 @@ impl LedgerState {
             self.epoch_mutated_keys.insert(nf_leaf);
         }
 
+        let pre_era = self.pq_pool_active_era;
         let old_meta = update_acc.then(|| self.pq_pool_meta_leaf()).flatten();
-        let new_note_idx = self.append_pool_note_decoupled(new_encrypted_note);
+        let new_note_idx = self.append_pool_note_decoupled(new_encrypted_note, update_acc);
         if let Some(backup_root) = new_backup_root_384 {
             self.pq_pool_backup_root_384 = backup_root;
         }
@@ -485,7 +707,20 @@ impl LedgerState {
             }
         }
 
-        if !new_frontier.is_empty() {
+        let completed_exact_era_boundary = pq_pool_frontier_len(&new_frontier)
+            == Some(PQ_POOL_ERA_CAPACITY)
+            || (self.pq_pool_active_era > pre_era
+                && self
+                    .pq_pool_total_notes
+                    .is_multiple_of(PQ_POOL_ERA_CAPACITY));
+        if completed_exact_era_boundary {
+            if update_acc && !self.pq_pool_frontier.is_empty() {
+                let old_h = pq_frontier_leaf_hash(&self.pq_pool_frontier);
+                self.state_tree.remove(&old_h);
+                self.epoch_mutated_keys.insert(old_h);
+            }
+            self.pq_pool_frontier.clear();
+        } else if !new_frontier.is_empty() {
             if update_acc && self.pq_pool_frontier != new_frontier {
                 let old_h = (!self.pq_pool_frontier.is_empty())
                     .then(|| pq_frontier_leaf_hash(&self.pq_pool_frontier));
@@ -642,52 +877,146 @@ impl LedgerState {
         }
     }
 
+    /// Appends [`crate::WalRecord::RecordPqPoolEraNullifiers`] snapshot records covering every
+    /// uncompacted era's raw RPO spend nullifiers (`[C-15]`) and keyed era nullifiers
+    /// (`06 MED-05`).
+    pub fn push_pq_pool_era_nullifiers_snapshot(&self, out: &mut Vec<crate::WalRecord>) {
+        use alloc::collections::BTreeSet;
+        const CHUNK: usize = 1_024;
+        let mut eras: BTreeSet<u32> = BTreeSet::new();
+        for &era in self.pq_pool_era_nullifiers.keys() {
+            if !self.retired_era_archives.contains_key(&era) {
+                eras.insert(era);
+            }
+        }
+        for &era in self.pq_pool_era_raw_nullifiers.keys() {
+            if !self.retired_era_archives.contains_key(&era) {
+                eras.insert(era);
+            }
+        }
+        let mut covered_raw: BTreeSet<[u8; 32]> = BTreeSet::new();
+        for era in eras {
+            let raw_list: Vec<Hash32> = self
+                .pq_pool_era_raw_nullifiers
+                .get(&era)
+                .map(|set| {
+                    set.iter()
+                        .map(|&raw| {
+                            covered_raw.insert(raw);
+                            Hash32(raw)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let raw_keys: BTreeSet<Hash32> =
+                raw_list.iter().map(|r| pq_nullifier_key(&r.0)).collect();
+            let keyed_only: Vec<Hash32> = self
+                .pq_pool_era_nullifiers
+                .get(&era)
+                .map(|set| {
+                    set.iter()
+                        .filter(|nf| !raw_keys.contains(*nf))
+                        .copied()
+                        .collect()
+                })
+                .unwrap_or_default();
+            if raw_list.is_empty() && keyed_only.is_empty() {
+                continue;
+            }
+            let raw_chunks: Vec<&[Hash32]> = raw_list.chunks(CHUNK).collect();
+            let keyed_chunks: Vec<&[Hash32]> = keyed_only.chunks(CHUNK).collect();
+            let count = raw_chunks.len().max(keyed_chunks.len());
+            for i in 0..count {
+                out.push(crate::WalRecord::RecordPqPoolEraNullifiers {
+                    era,
+                    keyed_nullifiers: keyed_chunks.get(i).map_or(Vec::new(), |c| c.to_vec()),
+                    raw_nullifiers: raw_chunks.get(i).map_or(Vec::new(), |c| c.to_vec()),
+                });
+            }
+        }
+        let orphan_raw: Vec<Hash32> = self
+            .pq_pool_raw_nullifiers
+            .iter()
+            .filter(|raw| !covered_raw.contains(*raw))
+            .map(|&raw| Hash32(raw))
+            .collect();
+        for chunk in orphan_raw.chunks(CHUNK) {
+            out.push(crate::WalRecord::RecordPqPoolEraNullifiers {
+                era: self.pq_pool_active_era,
+                keyed_nullifiers: Vec::new(),
+                raw_nullifiers: chunk.to_vec(),
+            });
+        }
+    }
+
     /// Appends one or more [`crate::WalRecord::SetPqPoolMeta`] snapshot records whenever decoupled
-    /// shielded-pool metadata or retired-era revival state is present (`[E-05]`).
+    /// shielded-pool metadata or retired-era revival state is present (`[E-05]`), followed by
+    /// [`Self::push_pq_pool_era_nullifiers_snapshot`] (`[C-15]` / `06 MED-05`).
     pub fn push_pq_pool_meta_snapshot(&self, out: &mut Vec<crate::WalRecord>) {
-        if !self.has_pq_pool_meta()
-            && self.retired_era_note_roots.is_empty()
-            && self.retired_era_nullifier_roots.is_empty()
-            && self.revival_nullifiers.is_empty()
+        if self.has_pq_pool_meta()
+            || !self.retired_era_note_roots.is_empty()
+            || !self.retired_era_nullifier_roots.is_empty()
+            || !self.revival_nullifiers.is_empty()
         {
+            const CHUNK: usize = 512;
+            let note_roots: Vec<(u32, Hash32)> = self
+                .retired_era_note_roots
+                .iter()
+                .map(|(&era, &r)| (era, Hash32(r)))
+                .collect();
+            let nf_roots: Vec<(u32, Hash32)> = self
+                .retired_era_nullifier_roots
+                .iter()
+                .map(|(&era, &r)| (era, Hash32(r)))
+                .collect();
+            let rev_nfs: Vec<Hash32> = self.revival_nullifiers.iter().map(|&r| Hash32(r)).collect();
+            let note_chunks: Vec<&[(u32, Hash32)]> = note_roots.chunks(CHUNK).collect();
+            let nf_chunks: Vec<&[(u32, Hash32)]> = nf_roots.chunks(CHUNK).collect();
+            let rev_chunks: Vec<&[Hash32]> = rev_nfs.chunks(CHUNK).collect();
+            let count = note_chunks
+                .len()
+                .max(nf_chunks.len())
+                .max(rev_chunks.len())
+                .max(1);
+            for i in 0..count {
+                out.push(crate::WalRecord::SetPqPoolMeta {
+                    total_notes: self.pq_pool_total_notes,
+                    active_era: self.pq_pool_active_era,
+                    note_acc: self.pq_pool_note_acc,
+                    backup_root_384: self.pq_pool_backup_root_384,
+                    retired_era_note_roots: note_chunks.get(i).map_or(Vec::new(), |c| c.to_vec()),
+                    retired_era_nullifier_roots: nf_chunks
+                        .get(i)
+                        .map_or(Vec::new(), |c| c.to_vec()),
+                    revival_nullifiers: rev_chunks.get(i).map_or(Vec::new(), |c| c.to_vec()),
+                });
+            }
+        }
+        self.push_pq_pool_era_nullifiers_snapshot(out);
+    }
+
+    /// Applies [`crate::WalRecord::RecordPqPoolEraNullifiers`] (`[C-15]` / `06 MED-05`).
+    pub(crate) fn apply_record_pq_pool_era_nullifiers(
+        &mut self,
+        era: u32,
+        keyed_nullifiers: Vec<Hash32>,
+        raw_nullifiers: Vec<Hash32>,
+        update_acc: bool,
+    ) {
+        if self.retired_era_archives.contains_key(&era) {
             return;
         }
-        const CHUNK: usize = 512;
-        let note_roots: Vec<(u32, Hash32)> = self
-            .retired_era_note_roots
-            .iter()
-            .map(|(&era, &r)| (era, Hash32(r)))
-            .collect();
-        let nf_roots: Vec<(u32, Hash32)> = self
-            .retired_era_nullifier_roots
-            .iter()
-            .map(|(&era, &r)| (era, Hash32(r)))
-            .collect();
-        let rev_nfs: Vec<Hash32> = self.revival_nullifiers.iter().map(|&r| Hash32(r)).collect();
-        let note_chunks: Vec<&[(u32, Hash32)]> = note_roots.chunks(CHUNK).collect();
-        let nf_chunks: Vec<&[(u32, Hash32)]> = nf_roots.chunks(CHUNK).collect();
-        let rev_chunks: Vec<&[Hash32]> = rev_nfs.chunks(CHUNK).collect();
-        let count = note_chunks
-            .len()
-            .max(nf_chunks.len())
-            .max(rev_chunks.len())
-            .max(1);
-        for i in 0..count {
-            out.push(crate::WalRecord::SetPqPoolMeta {
-                total_notes: self.pq_pool_total_notes,
-                active_era: self.pq_pool_active_era,
-                note_acc: self.pq_pool_note_acc,
-                backup_root_384: self.pq_pool_backup_root_384,
-                retired_era_note_roots: note_chunks.get(i).map_or(Vec::new(), |c| c.to_vec()),
-                retired_era_nullifier_roots: nf_chunks.get(i).map_or(Vec::new(), |c| c.to_vec()),
-                revival_nullifiers: rev_chunks.get(i).map_or(Vec::new(), |c| c.to_vec()),
-            });
+        for raw in raw_nullifiers {
+            self.record_era_raw_nullifier(era, raw.0, update_acc);
+        }
+        for nf in keyed_nullifiers {
+            let _ = self.record_era_nullifier_mem(era, nf, update_acc);
         }
     }
 
     /// Appends a single encrypted note ciphertext to the decoupled bounded hot window while
     /// advancing authoritative `pq_pool_total_notes`, `pq_pool_active_era`, and `pq_pool_note_acc`.
-    fn append_pool_note_decoupled(&mut self, note: Vec<u8>) -> u64 {
+    fn append_pool_note_decoupled(&mut self, note: Vec<u8>, update_acc: bool) -> u64 {
         let idx = self.pq_pool_total_notes;
         self.pq_pool_note_acc = pq_pool_note_acc_step(&self.pq_pool_note_acc, idx, &note);
         self.pq_pool_total_notes = self.pq_pool_total_notes.saturating_add(1);
@@ -695,7 +1024,7 @@ impl LedgerState {
         if next_era > self.pq_pool_active_era {
             let active_epoch = self.seal_clock.map_or(self.latest_epoch.0, |c| c.epoch.0);
             for retired in self.pq_pool_active_era..next_era {
-                self.mark_era_retired(retired, active_epoch);
+                let _ = self.mark_era_retired_mem(retired, active_epoch, update_acc);
             }
             self.pq_pool_active_era = next_era;
         }
@@ -710,13 +1039,53 @@ impl LedgerState {
         idx
     }
 
+    /// Removes any occurrences of `root` from [`Self::pq_pool_recent_roots`] while maintaining the
+    /// `O(1)` FIFO order leaves (`HEAD`/`EDGE`/`TAIL`) in `state_tree` (`[C-08]`).
+    fn remove_from_recent_pq_pool_roots(&mut self, root: &Hash32, update_acc: bool) {
+        while let Some(idx) = self.pq_pool_recent_roots.iter().position(|r| r == root) {
+            let prev = idx
+                .checked_sub(1)
+                .and_then(|i| self.pq_pool_recent_roots.get(i).copied());
+            let next = self.pq_pool_recent_roots.get(idx + 1).copied();
+            self.pq_pool_recent_roots.remove(idx);
+            if update_acc {
+                match (prev, next) {
+                    (None, None) => {
+                        self.state_tree.remove(&pq_recent_root_head_leaf_hash(root));
+                        self.state_tree.remove(&pq_recent_root_tail_leaf_hash(root));
+                    }
+                    (None, Some(n)) => {
+                        self.state_tree.remove(&pq_recent_root_head_leaf_hash(root));
+                        self.state_tree
+                            .remove(&pq_recent_root_edge_leaf_hash(root, &n));
+                        self.state_tree.insert(pq_recent_root_head_leaf_hash(&n));
+                    }
+                    (Some(p), None) => {
+                        self.state_tree
+                            .remove(&pq_recent_root_edge_leaf_hash(&p, root));
+                        self.state_tree.remove(&pq_recent_root_tail_leaf_hash(root));
+                        self.state_tree.insert(pq_recent_root_tail_leaf_hash(&p));
+                    }
+                    (Some(p), Some(n)) => {
+                        self.state_tree
+                            .remove(&pq_recent_root_edge_leaf_hash(&p, root));
+                        self.state_tree
+                            .remove(&pq_recent_root_edge_leaf_hash(root, &n));
+                        self.state_tree
+                            .insert(pq_recent_root_edge_leaf_hash(&p, &n));
+                    }
+                }
+            }
+        }
+    }
+
     /// Permanently records a frozen Era anchor root in [`Self::pq_pool_roots`], exempting it from
     /// rolling FIFO eviction.
     pub fn record_pq_pool_frozen_era_root(&mut self, root: Hash32, update_acc: bool) {
         let newly_frozen = self.pq_pool_frozen_era_roots.insert(root);
         let newly_inserted = self.pq_pool_roots.insert(root);
         if newly_frozen && !newly_inserted {
-            self.pq_pool_recent_roots.retain(|r| r != &root);
+            self.remove_from_recent_pq_pool_roots(&root, update_acc);
         }
         if newly_inserted && update_acc {
             self.state_tree.insert(pq_root_leaf_hash(&root));
@@ -734,17 +1103,47 @@ impl LedgerState {
             return;
         }
         if self.pq_pool_roots.insert(root) {
+            let prev_tail = self.pq_pool_recent_roots.back().copied();
             self.pq_pool_recent_roots.push_back(root);
             if update_acc {
                 self.state_tree.insert(pq_root_leaf_hash(&root));
+                match prev_tail {
+                    None => {
+                        self.state_tree.insert(pq_recent_root_head_leaf_hash(&root));
+                        self.state_tree.insert(pq_recent_root_tail_leaf_hash(&root));
+                    }
+                    Some(prev) => {
+                        self.state_tree
+                            .remove(&pq_recent_root_tail_leaf_hash(&prev));
+                        self.state_tree
+                            .insert(pq_recent_root_edge_leaf_hash(&prev, &root));
+                        self.state_tree.insert(pq_recent_root_tail_leaf_hash(&root));
+                    }
+                }
             }
             while self.pq_pool_recent_roots.len() > MAX_RECENT_PQ_POOL_ROOTS {
-                if let Some(evicted) = self.pq_pool_recent_roots.pop_front()
-                    && !self.pq_pool_frozen_era_roots.contains(&evicted)
-                    && self.pq_pool_roots.remove(&evicted)
-                    && update_acc
-                {
-                    self.state_tree.remove(&pq_root_leaf_hash(&evicted));
+                if let Some(evicted) = self.pq_pool_recent_roots.pop_front() {
+                    if update_acc {
+                        self.state_tree
+                            .remove(&pq_recent_root_head_leaf_hash(&evicted));
+                        match self.pq_pool_recent_roots.front().copied() {
+                            Some(next) => {
+                                self.state_tree
+                                    .remove(&pq_recent_root_edge_leaf_hash(&evicted, &next));
+                                self.state_tree.insert(pq_recent_root_head_leaf_hash(&next));
+                            }
+                            None => {
+                                self.state_tree
+                                    .remove(&pq_recent_root_tail_leaf_hash(&evicted));
+                            }
+                        }
+                    }
+                    if !self.pq_pool_frozen_era_roots.contains(&evicted)
+                        && self.pq_pool_roots.remove(&evicted)
+                        && update_acc
+                    {
+                        self.state_tree.remove(&pq_root_leaf_hash(&evicted));
+                    }
                 }
             }
         }
@@ -852,7 +1251,48 @@ impl LedgerState {
         freeze_prefix_eras: bool,
         update_acc: bool,
     ) {
-        if !frontier.is_empty() {
+        // Snapshot `pq_pool_active_era` BEFORE appending `notes` (`P-C07`), because crossing
+        // `PQ_POOL_ERA_CAPACITY` (`2^32`) advances `pq_pool_active_era` (`0 -> 1`) during note
+        // append; prefix-freezing MUST retire `pre_notes_active_era` (never brand-new Era 1!).
+        let pre_notes_active_era = self.pq_pool_active_era;
+
+        // `RA2-CRIT-02`: Record `UpsertPqPool.nullifiers` / `SnapshotPqPool.nullifiers` into global
+        // `spent_nullifiers` ONLY — NEVER blindly file them into `pq_pool_era_nullifiers[active_era]`,
+        // which would misfile cross-era Era 0 spends during Era 1's grace period and non-RPO
+        // emergency-exit / revival markers and brick Era 1 compaction! Explicit era-scoped
+        // attribution arrives canonically via `WalRecord::RecordPqPoolEraNullifiers`.
+        for nf in nullifiers {
+            self.insert_nullifier_mem(nf, update_acc);
+        }
+
+        if !notes.is_empty() {
+            let old_meta = update_acc.then(|| self.pq_pool_meta_leaf()).flatten();
+            for n in notes {
+                let _ = self.append_pool_note_decoupled(n, update_acc);
+            }
+            if update_acc {
+                let new_meta = self.pq_pool_meta_leaf();
+                self.state_tree.replace(old_meta.as_ref(), new_meta);
+            }
+        }
+
+        // `RA2-CRIT-01`: Enforce ONE canonical invariant across exact `2^32` note boundaries:
+        // `pq_pool_active_era == total_notes / 2^32` ALWAYS matches
+        // `pq_pool_frontier.len() == total_notes % 2^32`. Whenever an era reaches its exact
+        // `2^32`-th note, eagerly reset `pq_pool_frontier` to empty (`NoteFrontier::default()`).
+        let completed_exact_era_boundary = freeze_prefix_eras
+            && (pq_pool_frontier_len(&frontier) == Some(PQ_POOL_ERA_CAPACITY)
+                || (self.pq_pool_active_era > pre_notes_active_era
+                    && self
+                        .pq_pool_total_notes
+                        .is_multiple_of(PQ_POOL_ERA_CAPACITY)));
+        if completed_exact_era_boundary {
+            if update_acc && !self.pq_pool_frontier.is_empty() {
+                let old_h = pq_frontier_leaf_hash(&self.pq_pool_frontier);
+                self.state_tree.remove(&old_h);
+            }
+            self.pq_pool_frontier.clear();
+        } else if !frontier.is_empty() {
             if update_acc && self.pq_pool_frontier != frontier {
                 let old_h = (!self.pq_pool_frontier.is_empty())
                     .then(|| pq_frontier_leaf_hash(&self.pq_pool_frontier));
@@ -861,45 +1301,39 @@ impl LedgerState {
             }
             self.pq_pool_frontier = frontier;
         }
-        let active_era = self.pq_pool_active_era;
-        if freeze_prefix_eras {
-            for nf in nullifiers {
-                let _ = self.record_era_nullifier_mem(active_era, nf, update_acc);
-            }
-        } else {
-            for nf in nullifiers {
-                self.insert_nullifier_mem(nf, update_acc);
-                if !self.retired_era_archives.contains_key(&active_era) {
-                    self.pq_pool_era_nullifiers
-                        .entry(active_era)
-                        .or_default()
-                        .insert(nf);
-                }
-            }
-        }
-        if !notes.is_empty() {
-            let old_meta = update_acc.then(|| self.pq_pool_meta_leaf()).flatten();
-            for n in notes {
-                let _ = self.append_pool_note_decoupled(n);
-            }
-            if update_acc {
-                let new_meta = self.pq_pool_meta_leaf();
-                self.state_tree.replace(old_meta.as_ref(), new_meta);
-            }
-        }
+
         if freeze_prefix_eras && roots.len() > 1 {
             // In `UpsertPqPool`, any roots before the last are frozen completed Era roots; the
             // final root is the active era's rolling per-tx anchor.
             let last_idx = roots.len() - 1;
             let active_epoch = self.seal_clock.map_or(self.latest_epoch.0, |c| c.epoch.0);
             for (era_offset, &r) in roots[..last_idx].iter().enumerate() {
+                let retired_era = pre_notes_active_era.saturating_add(era_offset as u32);
                 self.record_pq_pool_frozen_era_root(r, update_acc);
-                self.mark_era_retired(
-                    self.pq_pool_active_era.saturating_add(era_offset as u32),
-                    active_epoch,
-                );
+                let _ = self.mark_era_retired_mem(retired_era, active_epoch, update_acc);
+                // `RA2-HIGH-01`: Only Era 0 uses raw RPO `Digest` directly as its anchor key;
+                // Era >= 1 stores a BLAKE3 `XCR.POOL.ERA_ANCHOR.V1` key in `roots`, so raw RPO
+                // `retired_era_note_roots[retired_era]` for Era >= 1 MUST come from `SetPqPoolMeta`.
+                if retired_era == 0 && r != Hash32::ZERO {
+                    self.record_retired_era_note_root_mem(0, r.0, update_acc);
+                }
             }
             self.record_pq_pool_root(roots[last_idx], update_acc);
+        } else if freeze_prefix_eras
+            && roots.len() == 1
+            && self.pq_pool_active_era > pre_notes_active_era
+            && self.pq_pool_total_notes
+                == u64::from(self.pq_pool_active_era).saturating_mul(PQ_POOL_ERA_CAPACITY)
+        {
+            // Exact boundary note (`2^32`-th note): `roots[0]` is the completed frozen era's
+            // anchor key (`completed_era = active_era - 1`). Record its raw RPO root directly
+            // ONLY for Era 0 (`RA2-HIGH-01`); Era >= 1 supplies raw RPO via `SetPqPoolMeta`.
+            let completed_era = self.pq_pool_active_era - 1;
+            let r = roots[0];
+            self.record_pq_pool_frozen_era_root(r, update_acc);
+            if completed_era == 0 && r != Hash32::ZERO {
+                self.record_retired_era_note_root_mem(0, r.0, update_acc);
+            }
         } else {
             for r in roots {
                 self.record_pq_pool_root(r, update_acc);
@@ -907,8 +1341,10 @@ impl LedgerState {
         }
         if self.pq_pool_balance != new_pool_balance {
             let old_pool = self.pq_pool_balance;
-            self.locked_contracts_total_bits =
-                self.locked_contracts_total_bits - old_pool.bits() + new_pool_balance.bits();
+            self.locked_contracts_total_bits = self
+                .locked_contracts_total_bits
+                .saturating_sub(old_pool.bits())
+                .saturating_add(new_pool_balance.bits());
             self.pq_pool_balance = new_pool_balance;
             if update_acc {
                 let old_h = (!old_pool.is_zero()).then(|| pq_bal_leaf_hash(old_pool));
@@ -1011,12 +1447,14 @@ mod bounded_root_tests {
 
         // Mark Era 0 retired at epoch 500; grace window is 200 epochs (eligible at epoch 700).
         st.mark_era_retired(0, 500);
+        let root_after_retire = st.state_merkle_root();
+        assert_ne!(root_after_retire, root_before);
         assert!(
             st.compact_retired_era_nullifiers(0, 699, 200, era0_root, era0_unspent)
                 .is_err()
         );
         assert_eq!(st.spent_nullifiers.len(), 72);
-        assert_eq!(st.state_merkle_root(), root_before);
+        assert_eq!(st.state_merkle_root(), root_after_retire);
 
         // Zero frozen_note_root MUST be rejected.
         assert!(
@@ -1083,5 +1521,255 @@ mod bounded_root_tests {
         assert_ne!(zero_hot_root, compacted_root);
         st.recompute_state_tree();
         assert_eq!(st.state_merkle_root(), zero_hot_root);
+    }
+
+    fn make_frontier_bytes(len: u64, fill_byte: u8) -> Vec<u8> {
+        let mut out = vec![0u8; PQ_POOL_FRONTIER_ENCODED_LEN];
+        out[..8].copy_from_slice(&len.to_le_bytes());
+        if len > 0 {
+            out[8..40].fill(fill_byte);
+        }
+        out
+    }
+
+    #[test]
+    fn ra2_crit01_exact_2_32_boundary_resets_frontier_and_preserves_era1() {
+        let mut st = LedgerState::new();
+        st.latest_epoch = EpochId(200);
+        st.pq_pool_total_notes = PQ_POOL_ERA_CAPACITY - 1;
+        st.pq_pool_active_era = 0;
+        st.pq_pool_frontier = make_frontier_bytes(PQ_POOL_ERA_CAPACITY - 1, 0x33);
+        st.recompute_state_tree();
+
+        // Exact 2^32-th note completes Era 0 and MUST eagerly reset `pq_pool_frontier` to empty
+        // (`NoteFrontier::default()`, `len() == 0`) so `active_era == total_notes / 2^32` ALWAYS
+        // agrees with `frontier.len() == total_notes % 2^32`.
+        let era0_frozen_root = hash_from_u64(0xAA00_0001);
+        let boundary_rec = WalRecord::UpsertPqPool {
+            tx_id: hash_from_u64(0xBB00_0001),
+            nullifiers: Vec::new(),
+            notes: vec![vec![0x01; 16]],
+            roots: vec![era0_frozen_root],
+            frontier: make_frontier_bytes(PQ_POOL_ERA_CAPACITY, 0x44),
+            new_pool_balance: Amount::ZERO,
+            account_updates: Vec::new(),
+            fee_burned: Amount::ZERO,
+        };
+        let pre_root = st.state_merkle_root();
+        let mut undo = crate::LedgerUndoLog::begin(&st);
+        undo.apply_in_memory(&mut st, boundary_rec.clone(), true);
+
+        assert_eq!(st.pq_pool_total_notes, PQ_POOL_ERA_CAPACITY);
+        assert_eq!(st.pq_pool_active_era, 1);
+        assert!(st.pq_pool_frontier.is_empty());
+        assert_eq!(pq_pool_frontier_len(&st.pq_pool_frontier), Some(0));
+        assert_eq!(st.pq_pool_era_retired_at.get(&0), Some(&200));
+        assert!(!st.pq_pool_era_retired_at.contains_key(&1));
+        assert_eq!(st.retired_era_note_roots.get(&0), Some(&era0_frozen_root.0));
+        let boundary_inc_root = st.state_merkle_root();
+        st.recompute_state_tree();
+        assert_eq!(st.state_merkle_root(), boundary_inc_root);
+
+        // Undo rollback restores full pre-boundary frontier and Era 0 state bit-for-bit.
+        undo.rollback(&mut st);
+        assert_eq!(st.pq_pool_active_era, 0);
+        assert_eq!(
+            pq_pool_frontier_len(&st.pq_pool_frontier),
+            Some(PQ_POOL_ERA_CAPACITY - 1)
+        );
+        assert_eq!(st.state_merkle_root(), pre_root);
+
+        // Re-apply boundary note, then apply the (2^32 + 1)-th note in Era 1.
+        st.apply_in_memory(boundary_rec, true);
+        let era1_anchor_1 = pq_pool_era_anchor_key(1, &hash_from_u64(0xAA01_0001));
+        let next_rec = WalRecord::UpsertPqPool {
+            tx_id: hash_from_u64(0xBB00_0002),
+            nullifiers: Vec::new(),
+            notes: vec![vec![0x02; 16]],
+            roots: vec![era1_anchor_1],
+            frontier: make_frontier_bytes(1, 0x55),
+            new_pool_balance: Amount::ZERO,
+            account_updates: Vec::new(),
+            fee_burned: Amount::ZERO,
+        };
+        st.apply_in_memory(next_rec, true);
+
+        assert_eq!(st.pq_pool_total_notes, PQ_POOL_ERA_CAPACITY + 1);
+        assert_eq!(st.pq_pool_active_era, 1);
+        assert_eq!(pq_pool_frontier_len(&st.pq_pool_frontier), Some(1));
+        assert!(
+            !st.pq_pool_era_retired_at.contains_key(&1),
+            "Era 1 must NOT be prematurely retired after (2^32 + 1)-th note"
+        );
+        assert!(st.pq_pool_roots.contains(&era1_anchor_1));
+        assert!(!st.pq_pool_frozen_era_roots.contains(&era1_anchor_1));
+        let inc2 = st.state_merkle_root();
+        st.recompute_state_tree();
+        assert_eq!(st.state_merkle_root(), inc2);
+    }
+
+    #[test]
+    fn ra2_crit02_cross_era_spend_and_emergency_exit_do_not_poison_active_era_compaction() {
+        let mut st = LedgerState::new();
+        st.latest_epoch = EpochId(300);
+        st.pq_pool_total_notes = PQ_POOL_ERA_CAPACITY + 5;
+        st.pq_pool_active_era = 1;
+        let era0_root = hash_from_u64(0xE0_AA00);
+        let era1_raw_root = hash_from_u64(0xE1_BB00);
+        let era1_anchor = pq_pool_era_anchor_key(1, &era1_raw_root);
+        st.record_pq_pool_frozen_era_root(era0_root, true);
+        st.mark_era_retired(0, 250);
+        st.record_pq_pool_frozen_era_root(era1_anchor, true);
+        st.recompute_state_tree();
+
+        // Spend an Era 0 note during Era 1's grace period: `UpsertPqPool` carries the keyed
+        // nullifier + `RecordPqPoolEraNullifiers` explicitly attributes it to `era: 0`.
+        let era0_raw_nf = [0x11u8; 32];
+        let era0_keyed_nf = pq_nullifier_key(&era0_raw_nf);
+        st.apply_in_memory(
+            WalRecord::UpsertPqPool {
+                tx_id: hash_from_u64(0xCC01),
+                nullifiers: vec![era0_keyed_nf],
+                notes: Vec::new(),
+                roots: Vec::new(),
+                frontier: Vec::new(),
+                new_pool_balance: Amount::ZERO,
+                account_updates: Vec::new(),
+                fee_burned: Amount::ZERO,
+            },
+            true,
+        );
+        st.apply_in_memory(
+            WalRecord::RecordPqPoolEraNullifiers {
+                era: 0,
+                keyed_nullifiers: Vec::new(),
+                raw_nullifiers: vec![Hash32(era0_raw_nf)],
+            },
+            true,
+        );
+
+        // Also record a non-RPO emergency-exit / revival marker inside `UpsertPqPool.nullifiers`:
+        // it must stay in global `spent_nullifiers` and NEVER pollute `pq_pool_era_nullifiers[1]`.
+        let emergency_marker = hash_from_u64(0xDEAD_BEEF);
+        st.apply_in_memory(
+            WalRecord::UpsertPqPool {
+                tx_id: hash_from_u64(0xCC02),
+                nullifiers: vec![emergency_marker],
+                notes: Vec::new(),
+                roots: Vec::new(),
+                frontier: Vec::new(),
+                new_pool_balance: Amount::ZERO,
+                account_updates: Vec::new(),
+                fee_burned: Amount::ZERO,
+            },
+            true,
+        );
+
+        // Record an authentic Era 1 spend via `RecordPqPoolEraNullifiers { era: 1, ... }`.
+        let era1_raw_nf = [0x22u8; 32];
+        let era1_keyed_nf = pq_nullifier_key(&era1_raw_nf);
+        st.apply_in_memory(
+            WalRecord::RecordPqPoolEraNullifiers {
+                era: 1,
+                keyed_nullifiers: Vec::new(),
+                raw_nullifiers: vec![Hash32(era1_raw_nf)],
+            },
+            true,
+        );
+
+        assert!(!st.pq_pool_era_nullifiers[&1].contains(&era0_keyed_nf));
+        assert!(!st.pq_pool_era_nullifiers[&1].contains(&emergency_marker));
+        assert!(st.pq_pool_era_nullifiers[&0].contains(&era0_keyed_nf));
+        assert!(st.pq_pool_era_nullifiers[&1].contains(&era1_keyed_nf));
+
+        // Era 0 compacts cleanly and evicts `era0_keyed_nf` from hot `spent_nullifiers`.
+        let (ev0, _) = st
+            .compact_retired_era_nullifiers_auto(0, 400, 100, era0_root)
+            .expect("Era 0 must compact cleanly");
+        assert_eq!(ev0, 1);
+        assert!(!st.spent_nullifiers.contains(&era0_keyed_nf));
+        assert!(st.spent_nullifiers.contains(&emergency_marker));
+
+        // Era 1 also compacts cleanly with zero poisoning from Era 0 or emergency markers!
+        st.mark_era_retired(1, 450);
+        let (ev1, _) = st
+            .compact_retired_era_nullifiers_auto(1, 600, 100, era1_raw_root)
+            .expect("Era 1 must compact cleanly without misfiled nullifier poisoning");
+        assert_eq!(ev1, 1);
+        assert!(!st.spent_nullifiers.contains(&era1_keyed_nf));
+        assert!(st.spent_nullifiers.contains(&emergency_marker));
+        let inc = st.state_merkle_root();
+        st.recompute_state_tree();
+        assert_eq!(st.state_merkle_root(), inc);
+    }
+
+    #[test]
+    fn ra2_high01_era1_compaction_deactivates_anchor_key_and_preserves_raw_rpo_root() {
+        let mut st = LedgerState::new();
+        st.latest_epoch = EpochId(500);
+        st.pq_pool_total_notes = PQ_POOL_ERA_CAPACITY * 2 - 1;
+        st.pq_pool_active_era = 1;
+        st.recompute_state_tree();
+
+        // Roll over Era 1 -> Era 2 with BLAKE3 `anchor_key(1, era1_raw_rpo)` in `UpsertPqPool.roots`.
+        let era1_raw_rpo = hash_from_u64(0x1111_2222);
+        let era1_anchor = pq_pool_era_anchor_key(1, &era1_raw_rpo);
+        assert_ne!(era1_anchor, era1_raw_rpo);
+        let era2_anchor = pq_pool_era_anchor_key(2, &hash_from_u64(0x2222_3333));
+
+        st.apply_in_memory(
+            WalRecord::UpsertPqPool {
+                tx_id: hash_from_u64(0xDD01),
+                nullifiers: Vec::new(),
+                notes: vec![vec![0xA1; 16], vec![0xA2; 16]],
+                roots: vec![era1_anchor, era2_anchor],
+                frontier: make_frontier_bytes(1, 0x77),
+                new_pool_balance: Amount::ZERO,
+                account_updates: Vec::new(),
+                fee_burned: Amount::ZERO,
+            },
+            true,
+        );
+
+        // `apply_pq_pool_mutations` MUST NOT pollute `retired_era_note_roots[1]` with BLAKE3 `anchor_key`!
+        assert!(st.pq_pool_frozen_era_roots.contains(&era1_anchor));
+        assert!(st.pq_pool_roots.contains(&era1_anchor));
+        assert_eq!(st.pq_pool_era_retired_at.get(&1), Some(&500));
+        assert!(
+            !st.retired_era_note_roots.contains_key(&1),
+            "BLAKE3 anchor_key(1, r) must NEVER be written into retired_era_note_roots[1]"
+        );
+
+        // Supply canonical raw RPO root via `SetPqPoolMeta` and compact Era 1 after grace window.
+        st.apply_in_memory(
+            WalRecord::SetPqPoolMeta {
+                total_notes: st.pq_pool_total_notes,
+                active_era: st.pq_pool_active_era,
+                note_acc: st.pq_pool_note_acc,
+                backup_root_384: st.pq_pool_backup_root_384,
+                retired_era_note_roots: vec![(1, era1_raw_rpo)],
+                retired_era_nullifier_roots: Vec::new(),
+                revival_nullifiers: Vec::new(),
+            },
+            true,
+        );
+        assert_eq!(st.retired_era_note_roots.get(&1), Some(&era1_raw_rpo.0));
+
+        let (evicted, _) = st
+            .compact_retired_era_nullifiers_auto(1, 700, 100, era1_raw_rpo)
+            .expect("Era 1 compaction");
+        assert_eq!(evicted, 0);
+        // Active BLAKE3 spend anchor MUST be deactivated, while raw RPO root stays in `retired_era_note_roots[1]`.
+        assert!(!st.pq_pool_roots.contains(&era1_anchor));
+        assert!(!st.pq_pool_frozen_era_roots.contains(&era1_anchor));
+        assert!(st.pq_pool_roots.contains(&era2_anchor));
+        assert_eq!(st.retired_era_note_roots.get(&1), Some(&era1_raw_rpo.0));
+        assert_eq!(
+            st.retired_era_archive(1).unwrap().frozen_note_root,
+            era1_raw_rpo
+        );
+        let inc = st.state_merkle_root();
+        st.recompute_state_tree();
+        assert_eq!(st.state_merkle_root(), inc);
     }
 }

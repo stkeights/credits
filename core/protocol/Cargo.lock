@@ -36,6 +36,7 @@ dependencies = [
 name = "xcr-crypto"
 version = "0.5.7"
 dependencies = [
+ "xcr-codec",
  "xcr-csprng",
  "xcr-primitives",
 ]
@@ -62,6 +63,8 @@ version = "0.5.7"
 dependencies = [
  "xcr-crypto",
  "xcr-primitives",
+ "xcr-stark",
+ "xcr-stark-circuits",
 ]
 
 [[package]]

@@ -45,6 +45,7 @@
 //! - **Bearer Cash Voucher URI:** `xcr://claim#<64-hex-secret>?chips=500&memo=Gift`
 
 use alloc::borrow::ToOwned;
+use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -161,32 +162,56 @@ impl PaymentRequestUri {
         let mut amount = None;
         let mut invoice = None;
         let mut memo = None;
+        let mut seen_keys: BTreeSet<&str> = BTreeSet::new();
+        let mut seen_amount = false;
+        let mut seen_invoice = false;
+        let mut seen_memo = false;
 
         for pair in query.split('&').filter(|p| !p.is_empty()) {
-            let Some((k, v)) = pair.split_once('=') else {
-                continue;
-            };
+            let (k, v) = pair.split_once('=')?;
+            // Reject duplicate query keys / HTTP Parameter Pollution (08 MED-13).
+            if k.is_empty() || !seen_keys.insert(k) {
+                return None;
+            }
             match k {
                 "chips" => {
-                    if let Ok(c) = v.parse::<u128>() {
-                        amount = Amount::from_chips(c);
+                    if seen_amount || v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+                        return None;
                     }
+                    seen_amount = true;
+                    let c = v.parse::<u128>().ok()?;
+                    amount = Some(Amount::from_chips(c)?);
                 }
                 "bits" => {
-                    if let Ok(b) = v.parse::<u128>() {
-                        amount = Some(Amount::from_bits(b));
+                    if seen_amount || v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+                        return None;
                     }
+                    seen_amount = true;
+                    let b = v.parse::<u128>().ok()?;
+                    amount = Some(Amount::from_bits(b));
                 }
                 "amount" => {
-                    amount = parse_decimal_xcr(v);
+                    if seen_amount {
+                        return None;
+                    }
+                    seen_amount = true;
+                    amount = Some(parse_decimal_xcr(v)?);
                 }
                 "inv" | "invoice" => {
+                    if seen_invoice {
+                        return None;
+                    }
+                    seen_invoice = true;
                     let dec = url_decode(v);
                     if !dec.is_empty() {
                         invoice = Some(dec);
                     }
                 }
                 "memo" | "note" => {
+                    if seen_memo {
+                        return None;
+                    }
+                    seen_memo = true;
                     let dec = url_decode(v);
                     if !dec.is_empty() {
                         memo = Some(dec);
@@ -333,14 +358,34 @@ impl BearerVoucher {
         let secret = hex_decode_array::<32>(hex_part)?;
         let mut amount = None;
         let mut memo = None;
+        let mut seen_keys: BTreeSet<&str> = BTreeSet::new();
+        let mut seen_amount = false;
+        let mut seen_memo = false;
         for pair in query.split('&').filter(|p| !p.is_empty()) {
-            let Some((k, v)) = pair.split_once('=') else {
-                continue;
-            };
+            let (k, v) = pair.split_once('=')?;
+            if k.is_empty() || !seen_keys.insert(k) {
+                return None;
+            }
             match k {
-                "chips" => amount = v.parse::<u128>().ok().and_then(Amount::from_chips),
-                "bits" => amount = v.parse::<u128>().ok().map(Amount::from_bits),
+                "chips" => {
+                    if seen_amount || v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+                        return None;
+                    }
+                    seen_amount = true;
+                    amount = Some(Amount::from_chips(v.parse::<u128>().ok()?)?);
+                }
+                "bits" => {
+                    if seen_amount || v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+                        return None;
+                    }
+                    seen_amount = true;
+                    amount = Some(Amount::from_bits(v.parse::<u128>().ok()?));
+                }
                 "memo" => {
+                    if seen_memo {
+                        return None;
+                    }
+                    seen_memo = true;
                     let dec = url_decode(v);
                     if !dec.is_empty() {
                         memo = Some(dec);
@@ -358,6 +403,9 @@ impl BearerVoucher {
 }
 
 /// Parses a human-friendly decimal `XCR` string (e.g. `"4.95"`, `"0.000500"`, `"25"`) into `Amount`.
+///
+/// Requires at least one ASCII digit and rejects leading `'+'` / `'-'` signs or bare `"."`
+/// (`08 MED-13`).
 pub fn parse_decimal_xcr(s: &str) -> Option<Amount> {
     let clean = s.trim().trim_start_matches('∀').trim();
     let clean = clean.strip_suffix("XCR").unwrap_or(clean).trim();
@@ -365,13 +413,19 @@ pub fn parse_decimal_xcr(s: &str) -> Option<Amount> {
         return None;
     }
     let (whole_s, frac_s) = clean.split_once('.').unwrap_or((clean, ""));
+    if (whole_s.is_empty() && frac_s.is_empty())
+        || !whole_s.bytes().all(|b| b.is_ascii_digit())
+        || !frac_s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
     let whole: u128 = if whole_s.is_empty() {
         0
     } else {
         whole_s.parse().ok()?
     };
     let decimals = AMOUNT_DECIMALS as usize;
-    if frac_s.len() > decimals || !frac_s.bytes().all(|b| b.is_ascii_digit()) {
+    if frac_s.len() > decimals {
         return None;
     }
     let mut padded = frac_s.to_owned();
@@ -497,10 +551,45 @@ mod tests {
         assert_eq!(parse_decimal_xcr("0.0000000000001"), None); // 13 decimals
         assert_eq!(parse_decimal_xcr(""), None);
         assert_eq!(parse_decimal_xcr("-1"), None);
+        // 08 MED-13 regressions: bare "." and leading "+" must be rejected.
+        assert_eq!(parse_decimal_xcr("."), None);
+        assert_eq!(parse_decimal_xcr("+5"), None);
+        assert_eq!(parse_decimal_xcr("+0.5"), None);
 
         let raw = "Flat White & 50% off @cafe!";
         let enc = url_encode(raw);
         assert_eq!(url_decode(&enc), raw);
         assert_eq!(BearerVoucher::parse("xcr://claim#deadbeef"), None);
+    }
+
+    #[test]
+    fn payment_uri_and_voucher_reject_duplicate_params_and_invalid_amounts() {
+        // 08 MED-13: duplicate keys & aliased amount/invoice/memo smuggling rejected.
+        assert!(PaymentRequestUri::parse("xcr:@cafe.xcr?chips=10&chips=999").is_none());
+        assert!(PaymentRequestUri::parse("xcr:@cafe.xcr?chips=10&bits=999").is_none());
+        assert!(PaymentRequestUri::parse("xcr:@cafe.xcr?chips=10&amount=5").is_none());
+        assert!(PaymentRequestUri::parse("xcr:@cafe.xcr?inv=A&invoice=B").is_none());
+        assert!(PaymentRequestUri::parse("xcr:@cafe.xcr?memo=A&note=B").is_none());
+        assert!(PaymentRequestUri::parse("xcr:@cafe.xcr?foo=1&foo=2").is_none());
+        // Malformed or overflowing amounts fail closed (never silently turn into `amount: None`).
+        assert!(PaymentRequestUri::parse("xcr:@cafe.xcr?chips=abc").is_none());
+        assert!(PaymentRequestUri::parse("xcr:@cafe.xcr?chips=+10").is_none());
+        assert!(PaymentRequestUri::parse("xcr:@cafe.xcr?bits=+10").is_none());
+        assert!(PaymentRequestUri::parse("xcr:@cafe.xcr?amount=.").is_none());
+        assert!(
+            PaymentRequestUri::parse("xcr:@cafe.xcr?chips=999999999999999999999999999999999999999")
+                .is_none()
+        );
+        assert!(PaymentRequestUri::parse("xcr:@cafe.xcr?badpair").is_none());
+
+        // BearerVoucher::parse also rejects duplicate keys and malformed amounts.
+        let secret_hex = "ab".repeat(32);
+        assert!(
+            BearerVoucher::parse(&format!("xcr://claim#{secret_hex}?chips=5&chips=50")).is_none()
+        );
+        assert!(
+            BearerVoucher::parse(&format!("xcr://claim#{secret_hex}?chips=5&bits=1")).is_none()
+        );
+        assert!(BearerVoucher::parse(&format!("xcr://claim#{secret_hex}?chips=bad")).is_none());
     }
 }

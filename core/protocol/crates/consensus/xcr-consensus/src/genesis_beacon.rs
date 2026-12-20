@@ -43,6 +43,7 @@ use xcr_primitives::{ChainDomain, EpochId, Hash32, MonetaryPhase};
 use crate::btc_genesis::{
     BitcoinCheckpoint, BitcoinGenesisChainProof, BitcoinHeaderRules,
     GENESIS_CROSSING_CONFIRMATIONS, GenesisCrossing, verify_mainnet_genesis_chain,
+    verify_mainnet_genesis_chain_with_crossing,
 };
 
 /// Canonical Mainnet `Epoch 0` Fair-Launch unlock timestamp:
@@ -98,11 +99,14 @@ impl NetworkProfile {
         }
     }
 
-    /// The hash naming this network's genesis: its chain id, its run and, for mainnet, the
-    /// launch time and the pinned Bitcoin checkpoint its `Epoch 0` is seeded after
-    /// ([`crate::MAINNET_BTC_GENESIS_CHECKPOINT`]). Everything in it is fixed before the network
-    /// starts, so a wallet that has never been online computes the same value as every node.
-    pub fn genesis_hash(self) -> Hash32 {
+    /// Computes this network's genesis hash for an explicit practice-network `run` (`BI-H09`),
+    /// allowing `xcr-core` to launch future `TestnetBeta` runs without mutating read-only
+    /// `xcr-protocol`. `Mainnet` and `LocalDevnet` are always pinned to run `1`.
+    pub fn genesis_hash_with_run(self, run: u32) -> Hash32 {
+        let effective_run = match self {
+            Self::TestnetBeta => run.max(1),
+            Self::Mainnet | Self::LocalDevnet => 1,
+        };
         let checkpoint = match self {
             Self::Mainnet => crate::btc_genesis::MAINNET_BTC_GENESIS_CHECKPOINT
                 .map_or(Hash32::ZERO, |c| c.block_hash()),
@@ -116,18 +120,32 @@ impl NetworkProfile {
             "XCR.GENESIS.V1",
             &[
                 self.chain_id().as_bytes(),
-                &self.run().to_le_bytes(),
+                &effective_run.to_le_bytes(),
                 &launch_unix.to_le_bytes(),
                 checkpoint.as_bytes(),
             ],
         )
     }
 
+    /// The hash naming this network's genesis: its chain id, its run and, for mainnet, the
+    /// launch time and the pinned Bitcoin checkpoint its `Epoch 0` is seeded after
+    /// ([`crate::MAINNET_BTC_GENESIS_CHECKPOINT`]). Everything in it is fixed before the network
+    /// starts, so a wallet that has never been online computes the same value as every node.
+    pub fn genesis_hash(self) -> Hash32 {
+        self.genesis_hash_with_run(self.run())
+    }
+
+    /// [`ChainDomain`] for an explicit practice-network `run` (`BI-H09`). `Mainnet` and
+    /// `LocalDevnet` always ignore `run` and remain pinned to run `1`.
+    pub fn chain_domain_with_run(self, run: u32) -> ChainDomain {
+        ChainDomain::new(self.chain_id(), self.genesis_hash_with_run(run))
+    }
+
     /// What every signature on this network commits to ([`ChainDomain`]): the chain id and
     /// [`Self::genesis_hash`]. A signature made for another network, or for an earlier run of
     /// this one, never verifies here.
     pub fn chain_domain(self) -> ChainDomain {
-        ChainDomain::new(self.chain_id(), self.genesis_hash())
+        self.chain_domain_with_run(self.run())
     }
 
     /// Canonical consensus epoch interval in milliseconds (`60_000` ms on Mainnet and
@@ -310,6 +328,25 @@ impl VerifiableGenesisBeacon {
         ))
     }
 
+    /// Same as [`Self::from_mainnet_bitcoin_chain`], optionally pinning an externally stored
+    /// `expected_crossing` hash so post-launch nodes never need to mutate read-only `xcr-protocol`
+    /// (`C-31`, `MED-01`).
+    pub fn from_mainnet_bitcoin_chain_with_crossing(
+        current_unix_secs: u64,
+        proof: &BitcoinGenesisChainProof,
+        expected_crossing: Option<&Hash32>,
+    ) -> Result<(Self, GenesisCrossing), &'static str> {
+        let crossing = verify_mainnet_genesis_chain_with_crossing(
+            proof,
+            current_unix_secs,
+            expected_crossing,
+        )?;
+        Ok((
+            Self::from_crossing(&crossing, MAINNET_GENESIS_UNIX),
+            crossing,
+        ))
+    }
+
     /// Deterministically derives the unpredictable `Epoch 0` PoNC VM seed strictly from the
     /// canonical lowercase external randomness anchor and launch timestamp (never from free-form
     /// `public_headline` text, so all peers verifying the same Bitcoin block derive bit-identical
@@ -331,7 +368,7 @@ impl VerifiableGenesisBeacon {
     /// Mainnet never reads it: [`Self::from_mainnet_bitcoin_chain`] still requires the pinned
     /// checkpoint and the compiled genesis window.
     pub fn devnet_rehearsal_genesis_proof() -> BitcoinGenesisChainProof {
-        devnet_rehearsal_materials().1.clone()
+        devnet_rehearsal_materials().1
     }
 
     /// Verifies `proof` against the devnet rehearsal checkpoint. A node on LocalDevnet uses this
@@ -405,14 +442,6 @@ fn compute_devnet_rehearsal_materials() -> (BitcoinCheckpoint, BitcoinGenesisCha
     (checkpoint, proof)
 }
 
-#[cfg(feature = "std")]
-fn devnet_rehearsal_materials() -> &'static (BitcoinCheckpoint, BitcoinGenesisChainProof) {
-    use std::sync::OnceLock;
-    static CACHE: OnceLock<(BitcoinCheckpoint, BitcoinGenesisChainProof)> = OnceLock::new();
-    CACHE.get_or_init(compute_devnet_rehearsal_materials)
-}
-
-#[cfg(not(feature = "std"))]
 fn devnet_rehearsal_materials() -> (BitcoinCheckpoint, BitcoinGenesisChainProof) {
     compute_devnet_rehearsal_materials()
 }
@@ -471,5 +500,40 @@ mod tests {
             assert_eq!(profile.min_genesis_quorum_peers(), quorum);
             assert_eq!(profile.allows_operator_consensus_overrides(), overrides);
         }
+    }
+
+    #[test]
+    fn bih09_configurable_practice_network_run_isolates_testnet_without_touching_mainnet() {
+        assert_eq!(PRACTICE_NETWORK_RUN, 5);
+        assert_eq!(
+            NetworkProfile::TestnetBeta.genesis_hash(),
+            NetworkProfile::TestnetBeta.genesis_hash_with_run(PRACTICE_NETWORK_RUN)
+        );
+        assert_eq!(
+            NetworkProfile::TestnetBeta.chain_domain(),
+            NetworkProfile::TestnetBeta.chain_domain_with_run(PRACTICE_NETWORK_RUN)
+        );
+        // Future practice-network runs produce distinct domain-separated hashes without mutating protocol code.
+        assert_ne!(
+            NetworkProfile::TestnetBeta.genesis_hash_with_run(5),
+            NetworkProfile::TestnetBeta.genesis_hash_with_run(6)
+        );
+        assert_ne!(
+            NetworkProfile::TestnetBeta.chain_domain_with_run(5),
+            NetworkProfile::TestnetBeta.chain_domain_with_run(6)
+        );
+        // Mainnet and LocalDevnet are strictly invariant to `run` (always pinned to run 1).
+        assert_eq!(
+            NetworkProfile::Mainnet.genesis_hash_with_run(1),
+            NetworkProfile::Mainnet.genesis_hash_with_run(99)
+        );
+        assert_eq!(
+            NetworkProfile::Mainnet.chain_domain_with_run(1),
+            NetworkProfile::Mainnet.chain_domain_with_run(99)
+        );
+        assert_eq!(
+            NetworkProfile::LocalDevnet.genesis_hash_with_run(1),
+            NetworkProfile::LocalDevnet.genesis_hash_with_run(99)
+        );
     }
 }

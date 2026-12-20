@@ -182,93 +182,176 @@ where
     None
 }
 
+/// Exact unsigned 256-bit integer with named `hi` and `lo` limbs (`(hi << 128) | lo`).
+///
+/// Field order (`hi` then `lo`) guarantees derived `Ord` performs exact big-endian 256-bit
+/// comparison, eliminating `(hi, lo)` vs `(lo, hi)` tuple-unpacking inversions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct U256 {
+    pub hi: u128,
+    pub lo: u128,
+}
+
+impl U256 {
+    /// Additive identity (`0`).
+    pub const ZERO: Self = Self { hi: 0, lo: 0 };
+    /// Multiplicative identity (`1`).
+    pub const ONE: Self = Self { hi: 0, lo: 1 };
+
+    /// Constructs `U256` from explicit `(hi, lo)` limbs: `(hi << 128) | lo`.
+    #[inline]
+    pub const fn from_hi_lo(hi: u128, lo: u128) -> Self {
+        Self { hi, lo }
+    }
+
+    /// Widens a `u128` into `U256`.
+    #[inline]
+    pub const fn from_u128(lo: u128) -> Self {
+        Self { hi: 0, lo }
+    }
+
+    /// Returns `true` when both limbs are zero.
+    #[inline]
+    pub const fn is_zero(self) -> bool {
+        self.hi == 0 && self.lo == 0
+    }
+
+    /// Exact `u128 * u128 -> U256` widening multiplication (zero unsafe, zero floating point).
+    #[inline]
+    pub const fn mul_u128(a: u128, b: u128) -> Self {
+        let al = a as u64 as u128;
+        let ah = a >> 64;
+        let bl = b as u64 as u128;
+        let bh = b >> 64;
+
+        let p0 = al * bl;
+        let p1 = al * bh;
+        let p2 = ah * bl;
+        let p3 = ah * bh;
+
+        let (mid, c_mid) = p1.overflowing_add(p2);
+        let (lo, c_lo) = p0.overflowing_add(mid << 64);
+        let hi = p3 + (mid >> 64) + ((c_mid as u128) << 64) + (c_lo as u128);
+        Self { hi, lo }
+    }
+
+    /// Wrapping 256-bit addition `(self + rhs) mod 2^256`.
+    #[inline]
+    pub const fn wrapping_add(self, rhs: Self) -> Self {
+        let (lo, carry) = self.lo.overflowing_add(rhs.lo);
+        let hi = self.hi.wrapping_add(rhs.hi).wrapping_add(carry as u128);
+        Self { hi, lo }
+    }
+
+    /// Wrapping 256-bit subtraction `(self - rhs) mod 2^256`.
+    #[inline]
+    pub const fn wrapping_sub(self, rhs: Self) -> Self {
+        let (lo, borrow) = self.lo.overflowing_sub(rhs.lo);
+        let hi = self.hi.wrapping_sub(rhs.hi).wrapping_sub(borrow as u128);
+        Self { hi, lo }
+    }
+
+    /// Exact `(floor(self / denom), self % denom)`, returning `None` if `denom == 0` or the
+    /// quotient overflows `u128` (`self.hi >= denom`).
+    pub const fn div_rem_u128(self, denom: u128) -> Option<(u128, u128)> {
+        if denom == 0 || self.hi >= denom {
+            return None;
+        }
+        let mut rem = self.hi;
+        let mut q = 0u128;
+        let mut bit = 128u32;
+        while bit > 0 {
+            bit -= 1;
+            let carry = rem >> 127;
+            rem = (rem << 1) | ((self.lo >> bit) & 1);
+            q <<= 1;
+            if carry != 0 || rem >= denom {
+                rem = rem.wrapping_sub(denom);
+                q |= 1;
+            }
+        }
+        Some((q, rem))
+    }
+
+    /// Exact `floor(self / denom)`, returning `None` if `denom == 0` or the quotient overflows `u128`.
+    #[inline]
+    pub const fn div_floor_u128(self, denom: u128) -> Option<u128> {
+        match self.div_rem_u128(denom) {
+            Some((q, _)) => Some(q),
+            None => None,
+        }
+    }
+
+    /// Exact `ceil(self / denom)`, returning `None` if `denom == 0` or the rounded-up quotient
+    /// overflows `u128`.
+    #[inline]
+    pub const fn div_ceil_u128(self, denom: u128) -> Option<u128> {
+        match self.div_rem_u128(denom) {
+            Some((q, 0)) => Some(q),
+            Some((q, _)) => q.checked_add(1),
+            None => None,
+        }
+    }
+
+    /// Exact `floor((a * b) / denom)` using 256-bit intermediate precision.
+    #[inline]
+    pub const fn mul_div_floor(a: u128, b: u128, denom: u128) -> Option<u128> {
+        Self::mul_u128(a, b).div_floor_u128(denom)
+    }
+
+    /// Exact `ceil((a * b) / denom)` using 256-bit intermediate precision.
+    #[inline]
+    pub const fn mul_div_ceil(a: u128, b: u128, denom: u128) -> Option<u128> {
+        Self::mul_u128(a, b).div_ceil_u128(denom)
+    }
+}
+
 /// Exact `u128 * u128 -> (hi, lo)` widening multiplication (zero unsafe, zero floating point).
+///
+/// Prefer [`U256::mul_u128`], which names `hi` and `lo` explicitly and eliminates `(hi, lo)`
+/// tuple-unpacking inversions.
 #[inline]
 pub const fn mul_u128_wide(a: u128, b: u128) -> (u128, u128) {
-    let al = a as u64 as u128;
-    let ah = a >> 64;
-    let bl = b as u64 as u128;
-    let bh = b >> 64;
-
-    let p0 = al * bl;
-    let p1 = al * bh;
-    let p2 = ah * bl;
-    let p3 = ah * bh;
-
-    let (mid, c_mid) = p1.overflowing_add(p2);
-    let (lo, c_lo) = p0.overflowing_add(mid << 64);
-    let hi = p3 + (mid >> 64) + ((c_mid as u128) << 64) + (c_lo as u128);
-    (hi, lo)
+    let p = U256::mul_u128(a, b);
+    (p.hi, p.lo)
 }
 
 /// Exact `floor(((hi << 128) | lo) / denom)`, returning `None` if `denom == 0` or `hi >= denom`.
 const fn div_u256_by_u128_floor(hi: u128, lo: u128, denom: u128) -> Option<u128> {
-    if denom == 0 || hi >= denom {
-        return None;
-    }
-    let mut rem = hi;
-    let mut q = 0u128;
-    let mut bit = 128u32;
-    while bit > 0 {
-        bit -= 1;
-        let carry = rem >> 127;
-        rem = (rem << 1) | ((lo >> bit) & 1);
-        q <<= 1;
-        if carry != 0 || rem >= denom {
-            rem = rem.wrapping_sub(denom);
-            q |= 1;
-        }
-    }
-    Some(q)
+    U256::from_hi_lo(hi, lo).div_floor_u128(denom)
 }
 
 #[inline]
 const fn u256_wrapping_add(a: [u128; 2], b: [u128; 2]) -> [u128; 2] {
-    let (lo, carry) = a[0].overflowing_add(b[0]);
-    let hi = a[1].wrapping_add(b[1]).wrapping_add(carry as u128);
-    [lo, hi]
+    let sum = U256::from_hi_lo(a[1], a[0]).wrapping_add(U256::from_hi_lo(b[1], b[0]));
+    [sum.lo, sum.hi]
 }
 
 #[inline]
 const fn u256_wrapping_sub(a: [u128; 2], b: [u128; 2]) -> [u128; 2] {
-    let (lo, borrow) = a[0].overflowing_sub(b[0]);
-    let hi = a[1].wrapping_sub(b[1]).wrapping_sub(borrow as u128);
-    [lo, hi]
+    let diff = U256::from_hi_lo(a[1], a[0]).wrapping_sub(U256::from_hi_lo(b[1], b[0]));
+    [diff.lo, diff.hi]
 }
 
 /// Exact `floor((a * b) / denom)` and remainder `(a * b) % denom` using 256-bit intermediate precision.
 ///
 /// Returns `None` if `denom == 0` or the quotient overflows `u128`.
 pub const fn mul_div_rem_u128(a: u128, b: u128, denom: u128) -> Option<(u128, u128)> {
-    if denom == 0 {
-        return None;
-    }
-    let (hi, lo) = mul_u128_wide(a, b);
-    if hi >= denom {
-        return None;
-    }
-    let mut rem = hi;
-    let mut q = 0u128;
-    let mut bit = 128u32;
-    while bit > 0 {
-        bit -= 1;
-        let carry = rem >> 127;
-        rem = (rem << 1) | ((lo >> bit) & 1);
-        q <<= 1;
-        if carry != 0 || rem >= denom {
-            rem = rem.wrapping_sub(denom);
-            q |= 1;
-        }
-    }
-    Some((q, rem))
+    U256::mul_u128(a, b).div_rem_u128(denom)
 }
 
 /// Exact `floor((a * b) / denom)` using 256-bit intermediate precision.
 ///
 /// Returns `None` if `denom == 0` or the quotient overflows `u128`.
 pub const fn mul_div_floor_u128(a: u128, b: u128, denom: u128) -> Option<u128> {
-    let (hi, lo) = mul_u128_wide(a, b);
-    div_u256_by_u128_floor(hi, lo, denom)
+    U256::mul_div_floor(a, b, denom)
+}
+
+/// Exact `ceil((a * b) / denom)` using 256-bit intermediate precision.
+///
+/// Returns `None` if `denom == 0` or the rounded-up quotient overflows `u128`.
+pub const fn mul_div_ceil_u128(a: u128, b: u128, denom: u128) -> Option<u128> {
+    U256::mul_div_ceil(a, b, denom)
 }
 
 /// Pure safe, deterministic 384-bit unsigned integer (`[u64; 6]` little-endian) for overflow-free
@@ -658,15 +741,17 @@ impl TwapAccumulator {
             Some(v) => v,
             None => u128::MAX,
         };
-        let (hi0, lo0) = mul_u128_wide(p0, elapsed);
-        self.price0_cumulative = u256_wrapping_add(self.price0_cumulative, [lo0, hi0]);
+        let p0_wide = U256::mul_u128(p0, elapsed);
+        self.price0_cumulative =
+            u256_wrapping_add(self.price0_cumulative, [p0_wide.lo, p0_wide.hi]);
 
         let p1 = match mul_div_floor_u128(reserve0, TWAP_Q64_SCALE, reserve1) {
             Some(v) => v,
             None => u128::MAX,
         };
-        let (hi1, lo1) = mul_u128_wide(p1, elapsed);
-        self.price1_cumulative = u256_wrapping_add(self.price1_cumulative, [lo1, hi1]);
+        let p1_wide = U256::mul_u128(p1, elapsed);
+        self.price1_cumulative =
+            u256_wrapping_add(self.price1_cumulative, [p1_wide.lo, p1_wide.hi]);
 
         self.last_epoch = epoch;
     }
@@ -1088,5 +1173,71 @@ mod tests {
             pool_key_for_pair_and_curve(&token_a, &token_a, PoolCurve::ConstantProduct, 30)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn u256_ordering_and_mul_div_ceil_hold_across_2_pow_128_wrap_boundaries() {
+        // C-19 regression: derived Ord on `U256 { hi, lo }` must treat `hi` as most-significant,
+        // even when `lo` wraps downward across a `2^128` boundary.
+        let k_before = U256::from_hi_lo(1, u128::MAX - 5);
+        let k_after = U256::from_hi_lo(2, 10);
+        assert!(k_after > k_before);
+        assert!(k_after >= k_before);
+        assert_ne!(k_after, k_before);
+
+        // Decreasing `hi` while increasing `lo` must strictly decrease `U256`.
+        let k_decreased = U256::from_hi_lo(0, u128::MAX);
+        assert!(k_decreased < k_before);
+
+        // Realistic deep pool crossing `2^128` (`100M XCR * 4e18` > `3.4e38`).
+        let r_xcr: u128 = 100_000_000 * 1_000_000_000_000; // 10^20
+        let r_tok: u128 = 4_000_000_000_000_000_000; // 4 * 10^18
+        let k0 = U256::mul_u128(r_xcr, r_tok);
+        assert!(k0.hi >= 1, "product must exceed 2^128");
+        assert_eq!((k0.hi, k0.lo), mul_u128_wide(r_xcr, r_tok));
+
+        let dx = 10_000_000_000_000_000u128; // 10,000 XCR
+        let dy = pool_swap_out(r_xcr, r_tok, dx).unwrap();
+        let k1 = U256::mul_u128(r_xcr + dx, r_tok - dy);
+        assert!(k1 >= k0, "constant-product invariant must hold above 2^128");
+
+        // Exact division with `lo == 0` and `hi != 0` (`(1 << 120) * (1 << 12) = 2^132`).
+        let a = 1u128 << 120;
+        let b = 1u128 << 12;
+        let p = U256::mul_u128(a, b);
+        assert_eq!(p, U256::from_hi_lo(16, 0));
+        // Exact multiple of `denom = 32`: floor == ceil == 2^127.
+        assert_eq!(U256::mul_div_floor(a, b, 32), Some(1u128 << 127));
+        assert_eq!(U256::mul_div_ceil(a, b, 32), Some(1u128 << 127));
+        // Non-exact divisor `denom = 33`: ceil == floor + 1, even though `p.lo == 0`!
+        let floor_33 = U256::mul_div_floor(a, b, 33).unwrap();
+        let ceil_33 = U256::mul_div_ceil(a, b, 33).unwrap();
+        assert_eq!(ceil_33, floor_33 + 1);
+        assert_eq!(mul_div_ceil_u128(a, b, 33), Some(ceil_33));
+
+        // Both `hi != 0` and `lo != 0`: verify `(q * denom) + rem == a * b`.
+        let x = u128::MAX - 17;
+        let y = (1u128 << 65) + 12345;
+        let d = (1u128 << 66) + 7;
+        let (q, rem) = U256::mul_u128(x, y).div_rem_u128(d).unwrap();
+        assert!(rem < d);
+        assert_eq!(U256::mul_div_floor(x, y, d), Some(q));
+        assert_eq!(U256::mul_div_ceil(x, y, d), Some(q + u128::from(rem != 0)));
+        let reconstructed = U256::mul_u128(q, d).wrapping_add(U256::from_u128(rem));
+        assert_eq!(reconstructed, U256::mul_u128(x, y));
+
+        // Edge cases: `denom == 0`, quotient overflow, and ceil bump past `u128::MAX`.
+        assert_eq!(U256::mul_div_floor(10, 10, 0), None);
+        assert_eq!(U256::mul_div_ceil(10, 10, 0), None);
+        assert_eq!(U256::mul_div_floor(u128::MAX, 2, 1), None);
+        assert_eq!(
+            U256::mul_div_ceil(u128::MAX, u128::MAX, u128::MAX),
+            Some(u128::MAX)
+        );
+        // `(u128::MAX * (u128::MAX - 1) + ...)`: construct `q = u128::MAX, rem = 1`:
+        // `U256::mul_u128(u128::MAX, 2) + 1` divided by 2 -> `hi=1, lo=u128::MAX-1` + 1 = `hi=1, lo=u128::MAX`.
+        let just_over_max = U256::from_hi_lo(1, u128::MAX);
+        assert_eq!(just_over_max.div_floor_u128(2), Some(u128::MAX));
+        assert_eq!(just_over_max.div_ceil_u128(2), None);
     }
 }

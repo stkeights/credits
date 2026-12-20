@@ -1241,10 +1241,13 @@ pub fn check_multisig_escape_rotation(
 mod escape_root;
 pub use escape_root::{
     ESCAPE_KEY_SHAKE256_TAG, ESCAPE_KEY_TAG, ESCAPE_ROOT_REPLACE_TAG, EscapeRootError,
-    MAX_ESCAPE_SIGNATURES, check_escape_root_registration, check_escape_root_replacement,
-    escape_keypair, escape_keypair_shake256, escape_root_pop_digest, escape_root_register_digest,
-    escape_root_register_digest_for, escape_root_replace_digest, escape_sig_use_nullifier,
-    sign_escape_root_register, sign_escape_root_replace,
+    MAX_ESCAPE_SIGNATURES, SignedEscapeRootReplace, check_escape_root_registration,
+    check_escape_root_registration_with_pop, check_escape_root_replacement,
+    check_escape_root_replacement_with_pop, escape_keypair, escape_keypair_shake256,
+    escape_root_pop_digest, escape_root_register_digest, escape_root_register_digest_for,
+    escape_root_replace_digest, escape_sig_use_nullifier, sign_escape_root_pop,
+    sign_escape_root_pop_durable, sign_escape_root_register, sign_escape_root_replace,
+    sign_escape_root_replace_durable, verify_escape_root_pop,
 };
 
 #[cfg(test)]
@@ -2633,5 +2636,192 @@ mod tests {
             ),
             Err(KeyRotationError::EscapeSignaturesExhausted)
         );
+    }
+
+    #[test]
+    fn escape_root_pop_durable_fors_guard_blocks_front_running_on_v1_and_v2() {
+        use xcr_crypto::{DurableForsSink, ForsGuardError, ForsLeafGuard};
+
+        struct MemForsSink {
+            persisted: u32,
+            fail_next: bool,
+        }
+        impl DurableForsSink for MemForsSink {
+            type Error = &'static str;
+            fn persist_used_signatures_bytes(
+                &mut self,
+                _key_root: Hash32,
+                expected_prev_used: u32,
+                next_used: u32,
+                _encoded_counter: &[u8],
+            ) -> Result<(), Self::Error> {
+                if self.fail_next {
+                    return Err("simulated fsync failure");
+                }
+                assert_eq!(self.persisted, expected_prev_used);
+                assert_eq!(next_used, expected_prev_used + 1);
+                self.persisted = next_used;
+                Ok(())
+            }
+        }
+
+        let fee = Amount::from_bits(1_000);
+        let victim = account_keypair(&S0).address();
+        let attacker = account_keypair(&THIEF).address();
+
+        // Test both V1 (SHA-256) and V2 (SHAKE256) FORS escape keys with durable ForsLeafGuard.
+        for mut esc in [escape_keypair(&S0), escape_keypair_shake256(&S0)] {
+            let root = esc.public_key().root;
+            let mut guard = ForsLeafGuard::new_for_key(root, 0);
+            let mut sink = MemForsSink {
+                persisted: 0,
+                fail_next: true,
+            };
+
+            // Write-before-sign invariant: sink failure aborts BEFORE signing or advancing guard.
+            assert_eq!(
+                sign_escape_root_pop_durable(
+                    &crate::TEST_CHAIN,
+                    &victim,
+                    &mut esc,
+                    &mut guard,
+                    &mut sink,
+                ),
+                Err(ForsGuardError::PersistFailed("simulated fsync failure"))
+            );
+            assert_eq!(guard.used_signatures(), 0);
+            assert_eq!(esc.used_signatures(), 0);
+
+            sink.fail_next = false;
+            let pop = sign_escape_root_pop_durable(
+                &crate::TEST_CHAIN,
+                &victim,
+                &mut esc,
+                &mut guard,
+                &mut sink,
+            )
+            .unwrap();
+            assert_eq!(guard.used_signatures(), 1);
+            assert_eq!(sink.persisted, 1);
+            assert!(verify_escape_root_pop(
+                &crate::TEST_CHAIN,
+                &victim,
+                &root,
+                &pop
+            ));
+
+            // 08 HIGH-07 regression: mempool front-runner trying to register victim's escape_root
+            // under attacker's account is refused!
+            assert!(!verify_escape_root_pop(
+                &crate::TEST_CHAIN,
+                &attacker,
+                &root,
+                &pop
+            ));
+            let (att_acc, att_pk, _att_tx, att_sig) = sign_escape_root_register(
+                &crate::TEST_CHAIN,
+                &THIEF,
+                &esc.public_key(),
+                fee,
+                false,
+            );
+            assert_eq!(
+                check_escape_root_registration_with_pop(
+                    &crate::TEST_CHAIN,
+                    &att_acc,
+                    None,
+                    &att_pk,
+                    &root,
+                    fee,
+                    false,
+                    &att_sig,
+                    &pop,
+                ),
+                Err(EscapeRootError::BadEscapePop)
+            );
+
+            // Legitimate victim registration with PoP succeeds!
+            let (vic_acc, vic_pk, _vic_tx, vic_sig) =
+                sign_escape_root_register(&crate::TEST_CHAIN, &S0, &esc.public_key(), fee, false);
+            let rec0 = check_escape_root_registration_with_pop(
+                &crate::TEST_CHAIN,
+                &vic_acc,
+                None,
+                &vic_pk,
+                &root,
+                fee,
+                false,
+                &vic_sig,
+                &pop,
+            )
+            .unwrap();
+            assert_eq!(rec0.escape_root, Some(root));
+
+            // Replacement with durable FORS guard + new escape root PoP succeeds, while missing
+            // or cross-account PoP fails closed with `BadEscapePop`!
+            let mut next_esc = escape_keypair_shake256(&S1);
+            let next_root = next_esc.public_key().root;
+            let mut next_guard = ForsLeafGuard::new_for_key(next_root, 0);
+            let mut next_sink = MemForsSink {
+                persisted: 0,
+                fail_next: false,
+            };
+            let reserved = next_guard.reserve_signature(&mut next_sink).unwrap();
+            let next_pop =
+                sign_escape_root_pop(&crate::TEST_CHAIN, &victim, &mut next_esc, reserved).unwrap();
+
+            let (_acc, old_pk, _nr, _tx_id, rep_sig) = sign_escape_root_replace_durable(
+                &crate::TEST_CHAIN,
+                victim,
+                &mut esc,
+                &mut guard,
+                &mut sink,
+                &next_esc.public_key(),
+                fee,
+                0,
+            )
+            .unwrap();
+            assert_eq!(
+                check_escape_root_replacement_with_pop(
+                    &crate::TEST_CHAIN,
+                    &victim,
+                    &rec0,
+                    &old_pk,
+                    &next_root,
+                    fee,
+                    0,
+                    &rep_sig,
+                    &[],
+                ),
+                Err(EscapeRootError::BadEscapePop)
+            );
+            let rec1 = check_escape_root_replacement_with_pop(
+                &crate::TEST_CHAIN,
+                &victim,
+                &rec0,
+                &old_pk,
+                &next_root,
+                fee,
+                0,
+                &rep_sig,
+                &next_pop,
+            )
+            .unwrap();
+            assert_eq!(rec1.escape_root, Some(next_root));
+        }
+
+        // Zero root and malformed bytes never panic and always return false.
+        assert!(!verify_escape_root_pop(
+            &crate::TEST_CHAIN,
+            &victim,
+            &Hash32::ZERO,
+            &[0u8; 9_248]
+        ));
+        assert!(!verify_escape_root_pop(
+            &crate::TEST_CHAIN,
+            &victim,
+            &Hash32([0x55; 32]),
+            b"short"
+        ));
     }
 }

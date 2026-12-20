@@ -43,17 +43,21 @@
 //! To add an item, add its variant to [`SyncItem`] and one line here with a new tag.
 
 use alloc::vec::Vec;
+use xcr_codec::wire::WireError;
 use xcr_codec::wire_table;
 use xcr_consensus::COMMITTEE_DECODE_BOUND;
 use xcr_contracts::wire::{
-    Addr, Amt, Bundle, Epoch, Hash, I128, List32, NonEmptyBytes, Pubkey, U64, Unique32,
+    Addr, Amt, Bundle, Bytes, Epoch, Hash, I128, List32, NonEmptyBytes, Pubkey, Raw, U8, U64,
+    Unique32,
 };
 
-use super::fields::{Account, HandoverCert, Header, Reserves, SEAT, SealCert, SealShares, Share};
+use super::fields::{
+    Account, AgileKem, HandoverCert, Header, Reserves, SEAT, SealCert, SealShares, Share,
+};
 use super::*;
 
 wire_table! {
-    SyncItem, delegates(encode_unrecognized, decode_unrecognized, unrecognized_len);
+    SyncItem, delegates(encode_unrecognized, decode_unrecognized, unrecognized_len, try_encode: try_encode_unrecognized);
     1 => Header {
         active_epoch: Epoch, settled_epoch: Epoch, active_epoch_seed: Hash,
         circulating_supply: Amt, total_burned: Amt, endurance_balance: Amt,
@@ -85,6 +89,16 @@ wire_table! {
         header: Header, handover: HandoverCert,
         next_committee: List32(0..=COMMITTEE_DECODE_BOUND, SEAT),
     },
+    20 => StealthOutputV3 {
+        one_time_address: Addr,
+        kem_ciphertext: AgileKem,
+        ephemeral_x25519: Raw,
+        view_tag: U8,
+        memo_encrypted: Bytes(crate::rpc::MAX_STEALTH_MEMO_V3_BYTES),
+        janus_tag: Raw,
+        out_ciphertext: Bytes(xcr_crypto::MAX_STEALTH_OUT_CIPHERTEXT_BYTES),
+        epoch: Epoch,
+    },
     // An unrecognised item has no tag of its own: it is the bytes it arrived as. `0` is
     // never read here, because a frame with an unknown tag is kept before the table is asked.
     0 => [Unrecognized] via super::sync_item_table::unrecognized,
@@ -94,6 +108,7 @@ wire_table! {
 pub(super) mod unrecognized {
     use super::SyncItem;
     use alloc::vec::Vec;
+    use xcr_codec::wire::WireError;
 
     pub(crate) fn unrecognized_len(item: &SyncItem) -> usize {
         match item {
@@ -108,6 +123,25 @@ pub(super) mod unrecognized {
         }
     }
 
+    pub(crate) fn try_encode_unrecognized(
+        item: &SyncItem,
+        out: &mut Vec<u8>,
+    ) -> Result<(), WireError> {
+        if let SyncItem::Unrecognized { body, .. } = item {
+            if body.is_empty() {
+                return Err(WireError::LengthUnderflow { len: 0, min: 1 });
+            }
+            if body.len() > crate::p2p::MAX_SYNC_CONTRACT_RECORD_BYTES {
+                return Err(WireError::LengthOverflow {
+                    len: body.len(),
+                    max: crate::p2p::MAX_SYNC_CONTRACT_RECORD_BYTES,
+                });
+            }
+            out.extend_from_slice(body);
+        }
+        Ok(())
+    }
+
     pub(crate) fn decode_unrecognized(_tag: u8, _bytes: &[u8]) -> Option<SyncItem> {
         None
     }
@@ -120,6 +154,17 @@ pub(super) fn is_known_tag(tag: u8) -> bool {
 }
 
 impl SyncItem {
+    /// Checked version of [`Self::encode_into`] returning [`WireError`] instead of panicking when
+    /// any field violates its wire bounds. Leaves `out` unchanged on error.
+    pub fn try_encode_into(&self, out: &mut Vec<u8>) -> Result<(), WireError> {
+        try_encode_into(self, out)
+    }
+
+    /// Checked version of [`Self::encode_into`] returning the newly encoded bytes.
+    pub fn try_encode(&self) -> Result<Vec<u8>, WireError> {
+        try_encode(self)
+    }
+
     /// Appends the item: its tag and its fields.
     pub fn encode_into(&self, out: &mut Vec<u8>) {
         encode_into(self, out);

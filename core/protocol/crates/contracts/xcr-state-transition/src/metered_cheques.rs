@@ -77,7 +77,7 @@ use xcr_state::{ArchivedAccountStub, LedgerState, WalRecord};
 use xcr_wire_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 
 use crate::staged_ledger::{archive_stub_record, credit_account_or_archived};
-use crate::{Change, Ctx, Outcome, charge_split, debit_balance_checked, reject};
+use crate::{Change, Ctx, Outcome, charge_split, debit_balance_checked, reject, weight_min_fee};
 
 /// `CashOrCancelMeteredCheck`: the payee cashes the cheque up to the meter's signed reading,
 /// or the drawer cancels it.
@@ -87,7 +87,7 @@ pub fn cash_or_cancel(
     state: &LedgerState,
     ctx: &Ctx,
 ) -> Outcome {
-    let min_fee = ctx.min_fee;
+    let min_fee = weight_min_fee(req, ctx);
     let NodeRpcRequest::CashOrCancelMeteredCheck {
         is_cancel,
         check_bytes,

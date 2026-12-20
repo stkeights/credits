@@ -46,6 +46,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 use xcr_codec::struct_codec;
+use xcr_codec::wire::WireError;
 use xcr_contracts::wire::{
     Addr, Codec, Flag01, Hash, Opt, Raw, SampleMode, Sampler, U8, U16, U64, U128,
 };
@@ -175,6 +176,22 @@ impl Codec<Vec<u8>> for KemCiphertext {
     fn put(&self, value: &Vec<u8>, out: &mut Vec<u8>) {
         Blob16(ANY).put(value, out);
     }
+    fn try_put(&self, value: &Vec<u8>, out: &mut Vec<u8>) -> Result<(), WireError> {
+        if !value.is_empty() && value.len() != LEGACY_KEM_CT_BYTES {
+            return Err(if value.len() > LEGACY_KEM_CT_BYTES {
+                WireError::LengthOverflow {
+                    len: value.len(),
+                    max: LEGACY_KEM_CT_BYTES,
+                }
+            } else {
+                WireError::LengthUnderflow {
+                    len: value.len(),
+                    min: LEGACY_KEM_CT_BYTES,
+                }
+            });
+        }
+        Blob16(LEGACY_KEM_CT_BYTES).try_put(value, out)
+    }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
         Blob16(LEGACY_KEM_CT_BYTES)
             .take(bytes, pos)
@@ -220,6 +237,27 @@ struct Policy;
 impl Codec<LegacySplitPolicy> for Policy {
     fn put(&self, value: &LegacySplitPolicy, out: &mut Vec<u8>) {
         PolicyFields.put(value, out);
+    }
+    fn try_put(&self, value: &LegacySplitPolicy, out: &mut Vec<u8>) -> Result<(), WireError> {
+        let shares: u32 = value
+            .allocations
+            .iter()
+            .map(|a| u32::from(a.share_bps))
+            .sum();
+        if value.allocations.is_empty() {
+            return Err(WireError::LengthUnderflow { len: 0, min: 1 });
+        }
+        if usize::from(value.deeds_recipient_index) >= value.allocations.len()
+            || shares != u32::from(LEGACY_BPS_TOTAL)
+        {
+            return Err(WireError::InvalidDiscriminant(value.deeds_recipient_index));
+        }
+        let start = out.len();
+        if let Err(err) = PolicyFields.try_put(value, out) {
+            out.truncate(start);
+            return Err(err);
+        }
+        Ok(())
     }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<LegacySplitPolicy> {
         let policy = PolicyFields.take(bytes, pos)?;
@@ -777,6 +815,32 @@ impl Codec<CascadingEstateEscrow> for EstateEscrow {
         Flag01.put(&value.cascaded, out);
         // Each heir: share, whether they claimed, and the estate bits paid into their output.
         Counted8(MAX_LEGACY_RECIPIENTS, (U16, Flag01, U128)).put(&heirs(value), out);
+    }
+    fn try_put(&self, value: &CascadingEstateEscrow, out: &mut Vec<u8>) -> Result<(), WireError> {
+        let entries = heirs(value);
+        if entries.is_empty() {
+            return Err(WireError::LengthUnderflow { len: 0, min: 1 });
+        }
+        let shares: u32 = entries.iter().map(|h| u32::from(h.0)).sum();
+        if value.claim_window_epochs == 0
+            || value.shares_bps.len() != value.claimed.len()
+            || value.shares_bps.len() != value.stealth_paid_bits.len()
+            || shares != u32::from(LEGACY_BPS_TOTAL)
+        {
+            return Err(WireError::InvalidDiscriminant(0));
+        }
+        let start = out.len();
+        let res = (|| {
+            U64.try_put(&value.finalized_epoch, out)?;
+            U64.try_put(&value.claim_window_epochs, out)?;
+            Flag01.try_put(&value.cascaded, out)?;
+            Counted8(MAX_LEGACY_RECIPIENTS, (U16, Flag01, U128)).try_put(&entries, out)?;
+            Ok(())
+        })();
+        if res.is_err() {
+            out.truncate(start);
+        }
+        res
     }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<CascadingEstateEscrow> {
         let finalized_epoch = U64.take(bytes, pos)?;

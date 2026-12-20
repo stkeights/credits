@@ -45,11 +45,11 @@
 use alloc::vec::Vec;
 use xcr_codec::payload_table;
 use xcr_contracts::wire::{
-    Addr, Amt, Bundle, Epoch, Hash, Opt, Pubkey, Raw, U8, U16, U32, U64, U128,
+    Addr, Amt, Bundle, Epoch, Flag01, Hash, List32, Opt, Pubkey, Raw, U8, U16, U32, U64, U128,
 };
 
-use crate::archival::TAG_ARCHIVE;
-use crate::archival::wire::ArchivePayload;
+use crate::archival::wire::{ArchivePayload, Leaf};
+use crate::archival::{MAX_ARCHIVE_BATCH, TAG_ARCHIVE};
 use crate::cancellable_sends::CancellableSend;
 use crate::cosigner_cancel::{Copilot, TAG_UPSERT_COPILOT};
 use crate::family::{
@@ -70,9 +70,10 @@ use crate::trade_keys::TradeKey;
 use crate::wal_fields::{ACCOUNTS, ANY, ASSETS, Blob16, Counted16, Counted32, Many, Text8};
 use crate::wal_record::*;
 use crate::wal_structs::{
-    Account, ArchivedBatchRootCodec, Deed, DepositFilter, DropEntry, Endorsement, ExtensionEntry,
-    Handle, HeldPayment, Htlc, LiquidityPool, LiquidityPoolV2, ORDERS, PayChan, Pledge, Poll,
-    ScriptVault, Session, SwapOffer, Token, Vault,
+    Account, AgentQuotaPolicyCodec, ArchivedBatchRootCodec, BackupNoteFrontier384Codec, Deed,
+    DepositFilter, DropEntry, Endorsement, ExtensionEntry, Handle, HeldPayment,
+    HolderProposalSnapshotCodec, Htlc, LaneFeeMarketCodec, LiquidityPool, LiquidityPoolV2, ORDERS,
+    PayChan, Pledge, Poll, PoolSunsetCodec, ScriptVault, Session, SwapOffer, Token, Vault,
 };
 
 payload_table! {
@@ -272,6 +273,74 @@ payload_table! {
     TAG_SET_COMPACTED_LEGACIES => SetCompactedLegacies {
         compacted_root: Hash, compacted_count: U64,
     },
+    TAG_SET_EPOCH_DIFFICULTY => SetEpochDifficulty {
+        difficulty_q8: U32,
+    },
+    TAG_SET_LANE_FEE_MARKET => SetLaneFeeMarket {
+        market: LaneFeeMarketCodec,
+    },
+    TAG_RESTORE_FINALIZED_TX_ORDER => RestoreFinalizedTxOrder {
+        entries: Counted32(MAX_FINALIZED_TX_ORDER_PER_RECORD, (Epoch, Hash)),
+    },
+    TAG_RECORD_PQ_POOL_ERA_NULLIFIERS => RecordPqPoolEraNullifiers {
+        era: U32,
+        keyed_nullifiers: Counted32(MAX_NULLIFIERS_PER_RECORD, Hash),
+        raw_nullifiers: Counted32(MAX_NULLIFIERS_PER_RECORD, Hash),
+    },
+    TAG_SET_DUST_SWEPT_DRIPPED => SetDustSweptDripped {
+        dust_swept_dripped_bits: U128,
+    },
+    TAG_SET_PQ_POOL_SUNSET => SetPqPoolSunset {
+        sunset: PoolSunsetCodec,
+    },
+    TAG_SET_PQ_POOL_BACKUP_FRONTIER_384 => SetPqPoolBackupFrontier384 {
+        frontier: BackupNoteFrontier384Codec,
+    },
+    TAG_SET_REVIVED_ACCOUNT_NONCES => SetRevivedAccountNonces {
+        entries: Counted32(MAX_REVIVED_NONCES_PER_RECORD, (Addr, Epoch, U64)),
+    },
+    TAG_ARCHIVE_ROOT_ONLY => ArchiveRootOnly {
+        archive_root: Hash,
+        epoch: Epoch,
+        min_resurrection_fee: Amt,
+        evict_key_bundles: Flag01,
+        addresses: List32(1..=MAX_ARCHIVE_BATCH, Addr),
+    },
+    TAG_REVIVE_ROOT_ONLY => ReviveRootOnly {
+        archive_root: Hash,
+        leaf: Leaf,
+    },
+    TAG_SET_STATE_BOND_LOCK_WITH_OWNER => SetStateBondLockWithOwner {
+        object_id: Hash,
+        owner: Addr,
+        locked_bond_bits: U128,
+    },
+    TAG_UPSERT_AGENT_QUOTA_POLICY => UpsertAgentQuotaPolicy {
+        tx_id: Opt(Hash),
+        owner: Addr,
+        policy: AgentQuotaPolicyCodec,
+        fee_burned: Amt,
+        account_updates: ACCOUNTS,
+    },
+    TAG_RECORD_AGENT_QUOTA_SPEND => RecordAgentQuotaSpend {
+        tx_id: Opt(Hash),
+        owner: Addr,
+        agent: Addr,
+        epoch: Epoch,
+        epoch_spent_bits: U128,
+        fee_burned: Amt,
+        account_updates: ACCOUNTS,
+    },
+    TAG_SET_HOLDER_PROPOSAL_SNAPSHOT => SetHolderProposalSnapshot {
+        version: U16,
+        snapshot: HolderProposalSnapshotCodec,
+    },
+    TAG_SET_CROSS_SHARD_LOCKED => SetCrossShardLocked {
+        source_shard: U32,
+        dest_shard: U32,
+        asset_id: Hash,
+        locked_bits: U128,
+    },
 }
 
 impl WalRecord {
@@ -283,6 +352,15 @@ impl WalRecord {
     /// Appends the record's payload and returns its tag.
     pub fn encode_payload_into(&self, out: &mut Vec<u8>) -> u8 {
         encode_into(self, out)
+    }
+
+    /// Fallible, non-panicking payload encoder returning its tag or [`xcr_codec::wire::WireError`]
+    /// while leaving `out` unchanged on error (`FB1-wal-store`).
+    pub fn try_encode_payload_into(
+        &self,
+        out: &mut Vec<u8>,
+    ) -> Result<u8, xcr_codec::wire::WireError> {
+        try_encode_into(self, out)
     }
 
     /// Reads the payload of a record with tag `tag`; `None` unless it is exactly one valid

@@ -372,7 +372,7 @@ fn btc_genesis() -> Result<String, String> {
     )?;
     yes(
         BitcoinGenesisChainProof::new(vec![[0u8; 80]; MAX_GENESIS_CHAIN_HEADERS + 1]).is_err(),
-        "consensus.btc_genesis a proof past 576 headers was accepted",
+        "consensus.btc_genesis a proof past MAX_GENESIS_CHAIN_HEADERS was accepted",
     )?;
     yes(
         BitcoinGenesisChainProof::from_bytes(&[]).is_none()
@@ -903,6 +903,7 @@ fn seal_votes() -> Result<String, String> {
         valid: Some((2, seal)),
         signed: BTreeMap::from([((1, SealVoteKind::Precommit), Some(other))]),
         signed_metadata: BTreeMap::new(),
+        proposed: BTreeMap::from([(2, (Some(1), seal))]),
     };
     let bytes = safety.encode();
     yes(

@@ -69,8 +69,10 @@ pub const WORD_NODE: &str = "node";
 const DOMAIN: &str = "XCR.ADDRESS.TEXT.V1";
 const CHECKSUM_HEX_LEN: usize = 8;
 /// Hard ceiling on the hex+checksum payload portion of any `<word>:<hex><checksum>` string,
-/// preventing unbounded heap allocation in `decode_hex_vec` on untrusted inputs.
-const MAX_ADDRESS_TEXT_REST_LEN: usize = 2 * crate::stealth::STEALTH_META_ADDRESS_BYTES + 32;
+/// preventing unbounded heap allocation in `decode_hex_vec` on untrusted inputs while
+/// accommodating both Stealth V3 (`2,568` chars) and Stealth V4 (`2,640` chars for ML-KEM-768,
+/// `3,408` chars for ML-KEM-1024) meta-addresses.
+pub const MAX_ADDRESS_TEXT_REST_LEN: usize = 4_096;
 
 /// First four bytes of `domain_hash("XCR.ADDRESS.TEXT.V1", [word, value])`.
 pub fn address_text_checksum(word: &str, value: &[u8]) -> [u8; 4] {
@@ -289,12 +291,54 @@ mod tests {
     fn oversized_address_text_is_rejected_before_allocation() {
         let huge = format!("address/private:{}", "aa".repeat(4096));
         assert!(parse_address_text(WORD_PRIVATE, &huge).is_none());
-        // Maximum legitimate stealth meta-address (1,248 bytes) still parses cleanly.
+        // Just over the 4,096-char ceiling (4,098 rest chars = 2,045 payload bytes + 4-byte checksum).
+        let just_over = format_private_address(&vec![0x5bu8; 2_045]);
+        assert_eq!(just_over.len() - "address/private:".len(), 4_098);
+        assert!(parse_address_text(WORD_PRIVATE, &just_over).is_none());
+        // Exact 4,096-char ceiling (2,044 payload bytes + 4-byte checksum) parses cleanly.
+        let at_cap = vec![0x5cu8; 2_044];
+        let at_cap_uri = format_private_address(&at_cap);
+        assert_eq!(at_cap_uri.len() - "address/private:".len(), 4_096);
+        assert_eq!(parse_address_text(WORD_PRIVATE, &at_cap_uri), Some(at_cap));
+        // Maximum legitimate Stealth V3 meta-address (1,280 bytes) still parses cleanly.
         let max_stealth = vec![0x5au8; crate::stealth::STEALTH_META_ADDRESS_BYTES];
         let encoded = format_private_address(&max_stealth);
         assert_eq!(
             parse_address_text(WORD_PRIVATE, &encoded),
             Some(max_stealth)
+        );
+    }
+
+    #[test]
+    fn stealth_v4_ml_kem_768_and_1024_uris_round_trip_cleanly() {
+        use crate::hybrid_handshake::KemSuiteId;
+        use crate::stealth::{StealthKeypairV4, StealthMetaAddressV4};
+
+        // ML-KEM-768 V4 meta-address: 1,316 bytes -> 2,632 hex + 8 checksum = 2,640 rest chars.
+        let kp768 =
+            StealthKeypairV4::from_seed_with_kem_suite(&[0x31; 32], KemSuiteId::X25519MlKem768)
+                .expect("ML-KEM-768 V4 keypair");
+        let meta768 = kp768.meta_address();
+        let raw768 = meta768.to_bytes();
+        assert_eq!(raw768.len(), 1_316);
+        let uri768 = format_private_address(&raw768);
+        assert_eq!(uri768.len() - "address/private:".len(), 2_640);
+        let decoded768 = parse_address_text(WORD_PRIVATE, &uri768)
+            .expect("ML-KEM-768 StealthMetaAddressV4 URI must parse");
+        assert_eq!(StealthMetaAddressV4::from_bytes(&decoded768), Some(meta768));
+
+        // ML-KEM-1024 V4 meta-address: 1,700 bytes -> 3,400 hex + 8 checksum = 3,408 rest chars.
+        let kp1024 = StealthKeypairV4::from_seed(&[0x32; 32]);
+        let meta1024 = kp1024.meta_address();
+        let raw1024 = meta1024.to_bytes();
+        assert_eq!(raw1024.len(), 1_700);
+        let uri1024 = format_private_address(&raw1024);
+        assert_eq!(uri1024.len() - "address/private:".len(), 3_408);
+        let decoded1024 = parse_address_text(WORD_PRIVATE, &uri1024)
+            .expect("ML-KEM-1024 StealthMetaAddressV4 URI must parse");
+        assert_eq!(
+            StealthMetaAddressV4::from_bytes(&decoded1024),
+            Some(meta1024)
         );
     }
 }
