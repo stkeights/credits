@@ -241,8 +241,11 @@ const _: () = assert!(
 );
 const _: () = assert!(MAX_OMR_DIGEST_BYTES + 128 <= crate::MAX_FRAGMENTED_PACKET_BYTES);
 /// Maximum verified Suite `0x04` recursive checkpoint chain bytes returned in
-/// [`crate::rpc::NodeRpcResponse::RecursiveCheckpoint`] (`512 KiB`, `[S5-E6]`).
-pub const MAX_RECURSIVE_CHECKPOINT_BYTES: usize = 512 * 1024;
+/// [`crate::rpc::NodeRpcResponse::RecursiveCheckpoint`] (`2 MiB`, matching
+/// `xcr_state::disk_formats::MAX_RECURSIVE_ANCHOR_BYTES` and accommodating live
+/// `~552 KiB` Suite-`0x04` checkpoints inside `4 MiB` fragmented transport, `[S5-E6]`).
+pub const MAX_RECURSIVE_CHECKPOINT_BYTES: usize = 2 * 1024 * 1024;
+const _: () = assert!(MAX_RECURSIVE_CHECKPOINT_BYTES + 256 <= crate::MAX_FRAGMENTED_PACKET_BYTES);
 /// Maximum retired-era revival proof bytes carried in
 /// [`crate::rpc::NodeRpcRequest::SubmitEraMigrationRevival`] (`160 KiB`, `[E-05]`).
 pub const MAX_ERA_REVIVAL_PROOF_BYTES: usize = 160 * 1024;
