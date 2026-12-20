@@ -370,10 +370,10 @@ impl Canvas {
         Some(x + 1)
     }
 
-    /// Blends every cell's `fg` and `bg` toward `#040a14` by `amount` and clears `bold` so
+    /// Blends every cell's `fg` and `bg` toward `#060709` by `amount` and clears `bold` so
     /// floating modal overlays sit over a dimmed live glass dashboard.
     pub fn dim_all(&mut self, amount: f32) {
-        const SCRIM: Rgb = Rgb(0x04, 0x0a, 0x14);
+        const SCRIM: Rgb = Rgb(0x06, 0x07, 0x09);
         let t = amount.clamp(0.0, 1.0);
         for cell in &mut self.cells {
             cell.fg = lerp(cell.fg, SCRIM, t);

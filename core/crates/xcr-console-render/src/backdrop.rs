@@ -50,9 +50,9 @@ const RAIN_SYMBOLS: &[char] = &[
 const RING_LEN: usize = 64;
 const DEPTH_PATTERN: [f32; 8] = [0.08, 0.96, 0.30, 0.66, 0.14, 0.58, 0.92, 0.26];
 
-const WAKE_ICE: Rgb = Rgb(0xc8, 0xee, 0xff);
-const WAKE_HOT: Rgb = Rgb(0x9b, 0xde, 0xff);
-const WAKE_MID: Rgb = Rgb(0x38, 0xbd, 0xf8);
+const WAKE_ICE: Rgb = Rgb(0xd4, 0xec, 0xfa);
+const WAKE_HOT: Rgb = Rgb(0xa4, 0xd6, 0xf2);
+const WAKE_MID: Rgb = Rgb(0x4a, 0xa8, 0xde);
 
 #[derive(Clone)]
 struct Stream {
@@ -222,7 +222,7 @@ impl RainField {
             let dist_center = ((s.col as f32) - mid_x).abs();
             let edge = ((dist_center - (center_half - 4.0)) / 12.0).clamp(0.0, 1.0);
             let gutter_boost = quiet + (1.0 - quiet) * edge * edge * (3.0 - 2.0 * edge);
-            let base_alpha = s.depth * gutter_boost;
+            let base_alpha = s.depth * gutter_boost * 0.82;
 
             for idx in 1..=s.len {
                 let cell_world = head_row - idx;

@@ -76,38 +76,38 @@ fn level() -> Mode {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rgb(pub u8, pub u8, pub u8);
 
-/// Backdrop vertical sky stops (`theme.js` dark gradient).
-pub const SKY_TOP: Rgb = Rgb(0x09, 0x1b, 0x34);
-pub const SKY_MID: Rgb = Rgb(0x07, 0x13, 0x24);
-pub const SKY_BOT: Rgb = Rgb(0x05, 0x0d, 0x1a);
+/// Backdrop vertical sky stops (`theme.js` Smoked Gunmetal dark gradient).
+pub const SKY_TOP: Rgb = Rgb(0x10, 0x13, 0x18);
+pub const SKY_MID: Rgb = Rgb(0x0c, 0x0e, 0x11);
+pub const SKY_BOT: Rgb = Rgb(0x08, 0x0a, 0x0d);
 
 /// Brand gradient stops (`credits.css` `--brand-teal`, `--brand-blue`, darkened for white text).
 pub const TEAL: Rgb = Rgb(0x18, 0x88, 0xb8);
 pub const HERO_TEAL: Rgb = Rgb(0x13, 0x72, 0xa2);
 pub const BLUE: Rgb = Rgb(0x09, 0x4d, 0x8e);
 
-/// Elevated card and control surfaces (`credits.css` `[data-theme="dark"]`).
-pub const SURFACE: Rgb = Rgb(0x0d, 0x1d, 0x36);
-pub const SURFACE_RAISED: Rgb = Rgb(0x13, 0x27, 0x46);
-pub const SURFACE_SUNKEN: Rgb = Rgb(0x0a, 0x16, 0x29);
+/// Elevated card and control surfaces (`credits.css` `[data-theme="dark"]` Smoked Gunmetal).
+pub const SURFACE: Rgb = Rgb(0x13, 0x16, 0x1b);
+pub const SURFACE_RAISED: Rgb = Rgb(0x1b, 0x1f, 0x26);
+pub const SURFACE_SUNKEN: Rgb = Rgb(0x09, 0x0b, 0x0e);
 
 /// Borders and text hierarchy.
-pub const BORDER: Rgb = Rgb(0x20, 0x37, 0x58);
-pub const BORDER_STRONG: Rgb = Rgb(0x31, 0x54, 0x82);
-pub const TEXT: Rgb = Rgb(0xe8, 0xf0, 0xf9);
+pub const BORDER: Rgb = Rgb(0x26, 0x2b, 0x33);
+pub const BORDER_STRONG: Rgb = Rgb(0x36, 0x3d, 0x49);
+pub const TEXT: Rgb = Rgb(0xed, 0xf0, 0xf5);
 pub const HERO_MUTED: Rgb = Rgb(0xd4, 0xe6, 0xf7);
 pub const WHITE: Rgb = Rgb(0xff, 0xff, 0xff);
-pub const MUTED: Rgb = Rgb(0x93, 0xa8, 0xc3);
+pub const MUTED: Rgb = Rgb(0x9d, 0xa5, 0xb4);
 
 /// Semantic accents and soft pill fills (`credits.css`).
 pub const PRIMARY: Rgb = Rgb(0x4a, 0xa8, 0xde);
-pub const PRIMARY_SOFT: Rgb = Rgb(0x12, 0x30, 0x4d);
-pub const SUCCESS: Rgb = Rgb(0x2e, 0xc4, 0x8d);
-pub const SUCCESS_SOFT: Rgb = Rgb(0x0e, 0x31, 0x2b);
-pub const WARNING: Rgb = Rgb(0xf0, 0xb4, 0x3c);
-pub const WARNING_SOFT: Rgb = Rgb(0x33, 0x27, 0x11);
-pub const DANGER: Rgb = Rgb(0xf0, 0x68, 0x68);
-pub const DANGER_SOFT: Rgb = Rgb(0x36, 0x16, 0x1c);
+pub const PRIMARY_SOFT: Rgb = Rgb(0x13, 0x27, 0x38);
+pub const SUCCESS: Rgb = Rgb(0x34, 0xd3, 0x99);
+pub const SUCCESS_SOFT: Rgb = Rgb(0x0e, 0x2a, 0x21);
+pub const WARNING: Rgb = Rgb(0xfb, 0xbf, 0x24);
+pub const WARNING_SOFT: Rgb = Rgb(0x2e, 0x24, 0x0c);
+pub const DANGER: Rgb = Rgb(0xf8, 0x71, 0x71);
+pub const DANGER_SOFT: Rgb = Rgb(0x36, 0x17, 0x17);
 
 /// Semantic tone for figures and status chips.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,7 +152,7 @@ pub fn lerp(a: Rgb, b: Rgb, t: f32) -> Rgb {
     Rgb(m(a.0, b.0), m(a.1, b.1), m(a.2, b.2))
 }
 
-/// Computes the website's vertical dark-navy sky + top-centre radial teal glow at `(x, y)`.
+/// Computes the website's Smoked Gunmetal sky + subtle top-centre radial teal glow at `(x, y)`.
 pub fn backdrop_bg(x: usize, y: usize, cols: usize, rows: usize) -> Rgb {
     let v = if rows <= 1 {
         0.0
@@ -174,7 +174,7 @@ pub fn backdrop_bg(x: usize, y: usize, cols: usize, rows: usize) -> Rgb {
         sky
     } else {
         let falloff = 1.0 - (dist / radius);
-        lerp(sky, TEAL, 0.18 * falloff * falloff)
+        lerp(sky, TEAL, 0.07 * falloff * falloff)
     }
 }
 
