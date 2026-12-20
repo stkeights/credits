@@ -3,11 +3,21 @@
 //! and automatic `/root/testnet-peer` / `/root/mainnet-peer` detection on cloud seed servers).
 
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use xcr_consensus::NetworkProfile;
+
+/// Automatic network mode (`network.txt = "auto"`): runs Testnet before `MAINNET_GENESIS_UNIX`
+/// (`2027-01-01T00:00:00Z`) and automatically cuts over to Mainnet at genesis (`[CRIT-1]`).
+pub const NETWORK_MODE_AUTO: &str = "auto";
+/// Explicit operator opt-out (`network.txt = "testnet-pinned"`): keeps the node on Testnet even
+/// on and after `MAINNET_GENESIS_UNIX` (`[CRIT-1]`).
+pub const NETWORK_MODE_TESTNET_PINNED: &str = "testnet-pinned";
+/// Alias for [`NETWORK_MODE_TESTNET_PINNED`] accepted in `network.txt` and `set_network_name`.
+pub const NETWORK_MODE_TESTNET_ONLY: &str = "testnet-only";
 
 /// Root directory for this computer's wallet and node.
 #[derive(Clone, Debug)]
@@ -25,29 +35,65 @@ impl Layout {
     /// when attaching to a live cloud seed server (`/root/testnet-peer`, `/root/mainnet-peer`).
     ///
     /// Refuses any unsafe shared-temp fallback directory (for example a pre-created symlink or
-    /// foreign-owned `/tmp/credits-<user>`) when neither `CREDITS_HOME`, `XDG_DATA_HOME`, nor
-    /// `HOME` is set.
+    /// foreign-owned `/tmp/credits-<user>`) when standard user-home environment variables are
+    /// unset, falling back to an owner-only `.xcr-console` folder inside the current working
+    /// directory before returning an error.
     pub fn try_from_env() -> io::Result<Self> {
-        let root = match env_nonempty("CREDITS_HOME") {
+        let temp_dir = std::env::temp_dir();
+        let cwd = std::env::current_dir().ok();
+        Self::try_from_env_with(env_nonempty, &temp_dir, cwd.as_deref())
+    }
+
+    /// Non-blocking environment layout (`CREDITS_HOME`, `CREDITS_NODE_DIR`).
+    ///
+    /// Never panics even in minimal headless/container environments missing `HOME`, `USERPROFILE`,
+    /// `APPDATA`, and `LOCALAPPDATA` (`[S5-M4]`): when [`Self::try_from_env`] cannot verify a
+    /// standard home or owner-only temp root, emits a diagnostic warning to `stderr` and falls
+    /// back cleanly to `<cwd>/.xcr-console` or `<temp_dir>/xcr-console`.
+    pub fn from_env() -> Self {
+        let temp_dir = std::env::temp_dir();
+        let cwd = std::env::current_dir().ok();
+        Self::from_env_with(env_nonempty, &temp_dir, cwd.as_deref())
+    }
+
+    fn try_from_env_with(
+        env_get: impl Fn(&str) -> Option<OsString>,
+        temp_dir: &Path,
+        cwd: Option<&Path>,
+    ) -> io::Result<Self> {
+        let root = match env_get("CREDITS_HOME") {
             Some(home) => PathBuf::from(home),
-            None => try_default_root()?,
+            None => try_default_root_with(&env_get, temp_dir, cwd)?,
         };
-        let node_dir_override = env_nonempty("CREDITS_NODE_DIR").map(PathBuf::from);
+        let node_dir_override = env_get("CREDITS_NODE_DIR").map(PathBuf::from);
         Ok(Self {
             root,
             node_dir_override,
         })
     }
 
-    /// Non-blocking environment layout (`CREDITS_HOME`, `CREDITS_NODE_DIR`).
-    ///
-    /// Panics fail-closed if no home directory is configured and the shared-temp fallback cannot
-    /// be created/verified as owner-only (`Audit P2.6`); use [`Self::try_from_env`] to handle
-    /// that error explicitly.
-    pub fn from_env() -> Self {
-        Self::try_from_env().unwrap_or_else(|err| {
-            panic!("refusing insecure CREDITS_HOME fallback ({err}); set CREDITS_HOME or HOME")
-        })
+    fn from_env_with(
+        env_get: impl Fn(&str) -> Option<OsString>,
+        temp_dir: &Path,
+        cwd: Option<&Path>,
+    ) -> Self {
+        match Self::try_from_env_with(&env_get, temp_dir, cwd) {
+            Ok(layout) => layout,
+            Err(err) => {
+                let fallback = cwd
+                    .map(|dir| dir.join(".xcr-console"))
+                    .unwrap_or_else(|| temp_dir.join("xcr-console"));
+                eprintln!(
+                    "[xcr-console] warning: could not resolve standard CREDITS_HOME ({err}); \
+                     falling back to {} (set CREDITS_HOME or HOME to override).",
+                    fallback.display()
+                );
+                Self {
+                    root: fallback,
+                    node_dir_override: env_get("CREDITS_NODE_DIR").map(PathBuf::from),
+                }
+            }
+        }
     }
 
     /// Explicitly probes well-known cloud seed directories (`/root/mainnet-peer`,
@@ -251,6 +297,53 @@ impl Layout {
         self.root.join("network.txt")
     }
 
+    /// Per-network `PeerBook` persistence path (`<root>/peers-<network>.txt`), aligned with
+    /// `xcr-wallet` (`peers-mainnet.txt` / `peers-testnet.txt` / `peers-devnet.txt`).
+    pub fn peer_book_file_for_network(&self, network_name: &str) -> PathBuf {
+        let canonical = match network_name.trim() {
+            "mainnet" => "mainnet",
+            "devnet" => "devnet",
+            _ => "testnet",
+        };
+        self.root.join(format!("peers-{canonical}.txt"))
+    }
+
+    /// Active network's `PeerBook` persistence path (`<root>/peers-<active>.txt`).
+    pub fn peer_book_file(&self) -> PathBuf {
+        self.peer_book_file_for_network(&self.network_name())
+    }
+
+    /// Returns `true` when `root/network.txt` explicitly pins this installation to stay on
+    /// Testnet (`"testnet-pinned"` or `"testnet-only"`) even on and after `MAINNET_GENESIS_UNIX`.
+    pub fn is_testnet_pinned(&self) -> bool {
+        matches!(
+            fs::read_to_string(self.network_file())
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some(NETWORK_MODE_TESTNET_PINNED | NETWORK_MODE_TESTNET_ONLY)
+        )
+    }
+
+    /// Returns `true` when a Testnet node launched under this `Layout` should automatically flush
+    /// and cut over to Mainnet at `MAINNET_GENESIS_UNIX` (`2027-01-01T00:00:00Z`, `[CRIT-1]`).
+    ///
+    /// Missing `network.txt`, `"auto"`, and legacy pre-launch `"testnet"` all honor automatic
+    /// cutover unless explicitly opted out via `"testnet-pinned"`/`"testnet-only"`,
+    /// `XCR_PIN_TESTNET=1`, or [`xcr_node::set_auto_cutover_to_mainnet`].
+    pub fn auto_cutover_to_mainnet(&self) -> bool {
+        if self.is_testnet_pinned() || !xcr_node::auto_cutover_to_mainnet_enabled() {
+            return false;
+        }
+        !matches!(
+            fs::read_to_string(self.network_file())
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some("mainnet" | "devnet")
+        )
+    }
+
     /// Creates the root, wallets, and node data directories with owner-only permissions
     /// (refusing symbolic links via `xcr_secrets::ensure_owner_only_dir`).
     pub fn ensure_dirs(&self) -> io::Result<()> {
@@ -299,18 +392,57 @@ impl Layout {
         network_profile_for_name(&self.network_name())
     }
 
-    /// Writes `testnet`, `mainnet`, or `devnet` with owner-only permissions and ensures the
+    /// Writes the network selection to `network.txt` with owner-only permissions and ensures the
     /// newly selected network's node data directory exists. Does not start or stop a node.
+    ///
+    /// Accepted values:
+    /// - `"auto"`: Testnet before `MAINNET_GENESIS_UNIX`, automatic Mainnet cutover at launch.
+    /// - `"testnet"`: Testnet with automatic Mainnet cutover when selected pre-launch, or explicit
+    ///   `"testnet-pinned"` if deliberately chosen on/after `MAINNET_GENESIS_UNIX`.
+    /// - `"testnet-pinned"` / `"testnet-only"`: Explicit opt-out staying on Testnet past launch.
+    /// - `"mainnet"` / `"devnet"`: Direct network selection.
     pub fn set_network_name(&self, name: &str) -> Result<(), String> {
-        let name = name.trim();
-        if !matches!(name, "testnet" | "mainnet" | "devnet") {
-            return Err("Network must be testnet, mainnet, or devnet.".to_owned());
-        }
+        self.set_network_name_at(name, Self::current_unix_secs())
+    }
+
+    /// Timestamp-parameterized variant of [`Self::set_network_name`] for deterministic tests.
+    pub fn set_network_name_at(&self, name: &str, now_unix: u64) -> Result<(), String> {
+        let persisted = match name.trim() {
+            NETWORK_MODE_AUTO => NETWORK_MODE_AUTO,
+            "mainnet" => "mainnet",
+            "devnet" => "devnet",
+            NETWORK_MODE_TESTNET_PINNED | NETWORK_MODE_TESTNET_ONLY => NETWORK_MODE_TESTNET_PINNED,
+            "testnet" => {
+                if now_unix >= xcr_consensus::MAINNET_GENESIS_UNIX {
+                    NETWORK_MODE_TESTNET_PINNED
+                } else {
+                    "testnet"
+                }
+            }
+            _ => {
+                return Err(
+                    "Network must be auto, testnet, testnet-pinned, mainnet, or devnet.".to_owned(),
+                );
+            }
+        };
         xcr_secrets::ensure_owner_only_dir(&self.root).map_err(|e| e.to_string())?;
         xcr_secrets::ensure_owner_only_dir(&self.wallets_dir()).map_err(|e| e.to_string())?;
-        xcr_secrets::write_owner_only_file(&self.network_file(), format!("{name}\n").as_bytes())
-            .map_err(|e| e.to_string())?;
-        xcr_secrets::ensure_owner_only_dir(&self.node_dir()).map_err(|e| e.to_string())
+        xcr_secrets::write_owner_only_file(
+            &self.network_file(),
+            format!("{persisted}\n").as_bytes(),
+        )
+        .map_err(|e| e.to_string())?;
+        xcr_secrets::ensure_owner_only_dir(&self.node_dir_at(now_unix)).map_err(|e| e.to_string())
+    }
+
+    /// Explicitly opts this installation out of automatic Mainnet cutover (`"testnet-pinned"`).
+    pub fn pin_testnet(&self) -> Result<(), String> {
+        self.set_network_name(NETWORK_MODE_TESTNET_PINNED)
+    }
+
+    /// Configures automatic Testnet-to-Mainnet cutover at `MAINNET_GENESIS_UNIX` (`"auto"`).
+    pub fn set_network_auto(&self) -> Result<(), String> {
+        self.set_network_name(NETWORK_MODE_AUTO)
     }
 
     pub fn read_pid(&self) -> Option<u32> {
@@ -345,11 +477,40 @@ fn resolve_active_network_in_root(root: &Path, now_unix: u64) -> &'static str {
         Ok(text) => match text.trim() {
             "mainnet" => "mainnet",
             "devnet" => "devnet",
-            "testnet" => "testnet",
+            NETWORK_MODE_TESTNET_PINNED | NETWORK_MODE_TESTNET_ONLY => "testnet",
+            // `"auto"` and legacy pre-launch `"testnet"` both honor automatic Mainnet cutover at
+            // `MAINNET_GENESIS_UNIX` so pre-launch users are never trapped off Mainnet (`[CRIT-1]`).
+            NETWORK_MODE_AUTO | "testnet" => Layout::default_network_name_at(now_unix),
             _ => Layout::default_network_name_at(now_unix),
         },
         Err(_) => Layout::default_network_name_at(now_unix),
     }
+}
+
+/// Derives the sibling Mainnet node data directory for an explicit `--data-dir` / `CREDITS_NODE_DIR`
+/// override when a `TestnetBeta` node automatically cuts over to Mainnet at `MAINNET_GENESIS_UNIX`.
+///
+/// Always maps to a distinct directory from a Testnet directory so Mainnet never attempts to open
+/// a Testnet `credit.wal`.
+pub fn derive_mainnet_cutover_dir(testnet_dir: &Path) -> PathBuf {
+    let Some(name_os) = testnet_dir.file_name() else {
+        return testnet_dir.join("node-mainnet");
+    };
+    let name = name_os.to_string_lossy();
+    let mapped = if name == "node-testnet" {
+        "node-mainnet".to_owned()
+    } else if name == "testnet-peer" {
+        "mainnet-peer".to_owned()
+    } else if let Some(prefix) = name.strip_suffix("-testnet") {
+        format!("{prefix}-mainnet")
+    } else if let Some(suffix) = name.strip_prefix("testnet-") {
+        format!("mainnet-{suffix}")
+    } else if name == "node-mainnet" || name == "mainnet-peer" {
+        name.into_owned()
+    } else {
+        format!("{name}-mainnet")
+    };
+    testnet_dir.with_file_name(mapped)
 }
 
 /// Returns `true` ONLY when `legacy_dir/network.txt` exists and explicitly matches `network_name`
@@ -401,11 +562,43 @@ fn detect_server_node_dir(root: &Path, now_unix: u64) -> Option<PathBuf> {
 }
 
 #[cfg(any(unix, test))]
+fn server_candidate_dir_safe_for_network(path: &Path, active_net: &str) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return false;
+    }
+    let marker = path.join("network.txt");
+    if marker.exists() {
+        return legacy_node_dir_matches_network(path, active_net);
+    }
+    true
+}
+
+#[cfg(any(unix, test))]
 fn detect_server_node_dir_with(
     root: &Path,
     now_unix: u64,
     credits_home_set: bool,
     mut probe_live: impl FnMut(&Path) -> bool,
+) -> Option<PathBuf> {
+    detect_server_node_dir_candidates_with(
+        root,
+        now_unix,
+        credits_home_set,
+        server_node_dir_candidates_for_network(resolve_active_network_in_root(root, now_unix)),
+        &mut probe_live,
+    )
+}
+
+#[cfg(any(unix, test))]
+fn detect_server_node_dir_candidates_with(
+    root: &Path,
+    now_unix: u64,
+    credits_home_set: bool,
+    candidates: &[&str],
+    probe_live: &mut impl FnMut(&Path) -> bool,
 ) -> Option<PathBuf> {
     if credits_home_set {
         return None;
@@ -413,12 +606,17 @@ fn detect_server_node_dir_with(
     let active_net = resolve_active_network_in_root(root, now_unix);
     let local_layout = Layout::from_root(root);
     let local_node = local_layout.node_dir_for_network(active_net);
-    if bound_port_file(&local_node).exists() {
+    // Always verify live RPC before letting a stale `bound_port` left by SIGKILL shadow a live
+    // server node directory (`[MED-1]`).
+    if bound_port_file(&local_node).exists() && probe_live(&local_node) {
         return None;
     }
-    for candidate in server_node_dir_candidates_for_network(active_net) {
+    for candidate in candidates {
         let path = Path::new(candidate);
-        if bound_port_file(path).exists() && probe_live(path) {
+        if server_candidate_dir_safe_for_network(path, active_net)
+            && bound_port_file(path).exists()
+            && probe_live(path)
+        {
             return Some(path.to_path_buf());
         }
     }
@@ -427,48 +625,85 @@ fn detect_server_node_dir_with(
 
 /// Validates and creates (or verifies owner-only) a shared-temp fallback directory
 /// `<temp_root>/credits-<user>`, refusing pre-created symlinks or foreign-owned directories.
-#[cfg(any(not(windows), test))]
 fn validated_temp_fallback_dir(temp_root: &Path, user: &str) -> io::Result<PathBuf> {
     let dir = temp_root.join(format!("credits-{user}"));
     xcr_secrets::create_owner_only_dir(&dir)?;
     Ok(dir)
 }
 
-fn try_default_root() -> io::Result<PathBuf> {
+fn sanitize_fallback_username(env_get: &impl Fn(&str) -> Option<OsString>) -> String {
+    env_get("USER")
+        .or_else(|| env_get("LOGNAME"))
+        .or_else(|| env_get("USERNAME"))
+        .and_then(|u| u.into_string().ok())
+        .filter(|u| {
+            !u.is_empty()
+                && u.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        })
+        .unwrap_or_else(|| "local".to_owned())
+}
+
+fn try_default_root_with(
+    env_get: &impl Fn(&str) -> Option<OsString>,
+    temp_dir: &Path,
+    cwd: Option<&Path>,
+) -> io::Result<PathBuf> {
     #[cfg(windows)]
     {
-        if let Some(local) = env_nonempty("LOCALAPPDATA") {
+        if let Some(local) = env_get("LOCALAPPDATA") {
             return Ok(PathBuf::from(local).join("Credits"));
         }
-        if let Some(profile) = env_nonempty("USERPROFILE") {
+        if let Some(profile) = env_get("USERPROFILE") {
             return Ok(PathBuf::from(profile)
                 .join("AppData")
                 .join("Local")
                 .join("Credits"));
         }
-        Ok(PathBuf::from(r"C:\Users\Default\AppData\Local\Credits"))
-    }
-    #[cfg(not(windows))]
-    {
-        if let Some(xdg) = env_nonempty("XDG_DATA_HOME") {
-            return Ok(PathBuf::from(xdg).join("credits"));
+        if let Some(appdata) = env_get("APPDATA") {
+            return Ok(PathBuf::from(appdata).join("Credits"));
         }
-        if let Some(home) = env_nonempty("HOME") {
+        if let Some(home) = env_get("HOME") {
             return Ok(PathBuf::from(home)
                 .join(".local")
                 .join("share")
                 .join("credits"));
         }
-        let user = env_nonempty("USER")
-            .or_else(|| env_nonempty("LOGNAME"))
-            .and_then(|u| u.into_string().ok())
-            .filter(|u| {
-                !u.is_empty()
-                    && u.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-            })
-            .unwrap_or_else(|| "local".to_owned());
-        validated_temp_fallback_dir(&std::env::temp_dir(), &user)
+        let user = sanitize_fallback_username(env_get);
+        if let Ok(dir) = validated_temp_fallback_dir(temp_dir, &user) {
+            return Ok(dir);
+        }
+        if let Some(cwd_path) = cwd {
+            let local_fallback = cwd_path.join(".xcr-console");
+            xcr_secrets::create_owner_only_dir(&local_fallback)?;
+            return Ok(local_fallback);
+        }
+        validated_temp_fallback_dir(temp_dir, &user)
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg) = env_get("XDG_DATA_HOME") {
+            return Ok(PathBuf::from(xdg).join("credits"));
+        }
+        if let Some(home) = env_get("HOME") {
+            return Ok(PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("credits"));
+        }
+        let user = sanitize_fallback_username(env_get);
+        match validated_temp_fallback_dir(temp_dir, &user) {
+            Ok(dir) => Ok(dir),
+            Err(temp_err) => {
+                if let Some(cwd_path) = cwd {
+                    let local_fallback = cwd_path.join(".xcr-console");
+                    if xcr_secrets::create_owner_only_dir(&local_fallback).is_ok() {
+                        return Ok(local_fallback);
+                    }
+                }
+                Err(temp_err)
+            }
+        }
     }
 }
 
@@ -510,9 +745,10 @@ mod tests {
     fn network_round_trip_and_missing_defaults_to_testnet() {
         let tmp = TempLayout::new("network");
         let layout = &tmp.layout;
+        let pre_cutover = xcr_consensus::MAINNET_GENESIS_UNIX - 1;
         layout.ensure_dirs().unwrap();
-        assert_eq!(layout.network_name(), "testnet");
-        assert_eq!(layout.network_profile(), NetworkProfile::TestnetBeta);
+        assert_eq!(layout.network_name_at(pre_cutover), "testnet");
+        assert_eq!(layout.network_name(), Layout::default_network_name_now());
 
         layout.set_network_name("mainnet").unwrap();
         assert_eq!(layout.network_name(), "mainnet");
@@ -526,13 +762,179 @@ mod tests {
         assert_eq!(layout.network_name(), "devnet");
         assert_eq!(layout.network_profile(), NetworkProfile::LocalDevnet);
 
-        layout.set_network_name("testnet").unwrap();
-        assert_eq!(layout.network_name(), "testnet");
+        layout.set_network_name_at("testnet", pre_cutover).unwrap();
+        assert_eq!(layout.network_name_at(pre_cutover), "testnet");
 
         fs::write(layout.network_file(), "nope\n").unwrap();
-        assert_eq!(layout.network_name(), "testnet");
+        assert_eq!(layout.network_name_at(pre_cutover), "testnet");
         assert!(layout.set_network_name("sidechain").is_err());
-        assert_eq!(layout.network_name(), "testnet");
+        assert_eq!(layout.network_name_at(pre_cutover), "testnet");
+    }
+
+    #[test]
+    fn network_txt_auto_and_legacy_testnet_cutover_while_testnet_pinned_stays() {
+        let genesis = xcr_consensus::MAINNET_GENESIS_UNIX;
+        let pre = genesis - 1;
+        let at = genesis;
+        let post = genesis + 3_600;
+
+        let tmp = TempLayout::new("network-cutover-modes");
+        let layout = &tmp.layout;
+        layout.ensure_dirs().unwrap();
+
+        // 1) Missing `network.txt` defaults to auto cutover:
+        assert!(!layout.is_testnet_pinned());
+        assert!(layout.auto_cutover_to_mainnet());
+        assert_eq!(layout.network_name_at(pre), "testnet");
+        assert_eq!(layout.network_name_at(at), "mainnet");
+        assert_eq!(layout.network_name_at(post), "mainnet");
+
+        // 2) Explicit `"auto"` runs Testnet before genesis and cuts over at genesis:
+        layout.set_network_auto().unwrap();
+        assert_eq!(
+            fs::read_to_string(layout.network_file()).unwrap().trim(),
+            NETWORK_MODE_AUTO
+        );
+        assert!(!layout.is_testnet_pinned());
+        assert!(layout.auto_cutover_to_mainnet());
+        assert_eq!(layout.network_name_at(pre), "testnet");
+        assert_eq!(layout.network_name_at(at), "mainnet");
+        assert_eq!(layout.node_dir_at(at), layout.root.join("node-mainnet"));
+
+        // 3) Legacy pre-launch `network.txt = "testnet"` does NOT trap users off Mainnet:
+        fs::write(layout.network_file(), "testnet\n").unwrap();
+        assert!(!layout.is_testnet_pinned());
+        assert!(layout.auto_cutover_to_mainnet());
+        assert_eq!(layout.network_name_at(pre), "testnet");
+        assert_eq!(layout.network_name_at(at), "mainnet");
+        assert_eq!(layout.node_dir_at(at), layout.root.join("node-mainnet"));
+
+        // 4) Explicit `"testnet-pinned"` (and `"testnet-only"`) opts out and stays on Testnet:
+        layout.pin_testnet().unwrap();
+        assert_eq!(
+            fs::read_to_string(layout.network_file()).unwrap().trim(),
+            NETWORK_MODE_TESTNET_PINNED
+        );
+        assert!(layout.is_testnet_pinned());
+        assert!(!layout.auto_cutover_to_mainnet());
+        assert_eq!(layout.network_name_at(pre), "testnet");
+        assert_eq!(layout.network_name_at(at), "testnet");
+        assert_eq!(layout.network_name_at(post), "testnet");
+        assert_eq!(layout.node_dir_at(at), layout.root.join("node-testnet"));
+
+        fs::write(layout.network_file(), "testnet-only\n").unwrap();
+        assert!(layout.is_testnet_pinned());
+        assert!(!layout.auto_cutover_to_mainnet());
+        assert_eq!(layout.network_name_at(at), "testnet");
+
+        // 5) Selecting `"testnet"` AFTER genesis pins explicitly so post-launch testnet testing works:
+        layout.set_network_name_at("testnet", post).unwrap();
+        assert!(layout.is_testnet_pinned());
+        assert_eq!(layout.network_name_at(post), "testnet");
+
+        // 6) Verify Mainnet cutover dir derivation for explicit overrides:
+        assert_eq!(
+            derive_mainnet_cutover_dir(Path::new("/root/testnet-peer")),
+            PathBuf::from("/root/mainnet-peer")
+        );
+        assert_eq!(
+            derive_mainnet_cutover_dir(Path::new("/var/lib/credits/node-testnet")),
+            PathBuf::from("/var/lib/credits/node-mainnet")
+        );
+        assert_eq!(
+            derive_mainnet_cutover_dir(Path::new("/srv/my-testnet")),
+            PathBuf::from("/srv/my-mainnet")
+        );
+        assert_eq!(
+            derive_mainnet_cutover_dir(Path::new("./peer-data")),
+            PathBuf::from("./peer-data-mainnet")
+        );
+    }
+
+    #[test]
+    fn from_env_never_panics_when_all_home_env_vars_are_unset() {
+        let tmp = TempLayout::new("no-env-fallback");
+        let fake_temp = tmp.layout.root.join("tmp");
+        let fake_cwd = tmp.layout.root.join("cwd");
+        fs::create_dir_all(&fake_temp).unwrap();
+        fs::create_dir_all(&fake_cwd).unwrap();
+
+        // All HOME/USERPROFILE/APPDATA/LOCALAPPDATA/XDG_DATA_HOME/CREDITS_HOME unset:
+        let no_env = |_key: &str| -> Option<OsString> { None };
+        let resolved = Layout::try_from_env_with(no_env, &fake_temp, Some(&fake_cwd))
+            .expect("missing env vars must fall back cleanly without panicking");
+        assert!(resolved.root.starts_with(&fake_temp));
+        assert!(xcr_secrets::is_owner_only(&resolved.root));
+
+        let non_panicking = Layout::from_env_with(no_env, &fake_temp, Some(&fake_cwd));
+        assert_eq!(non_panicking.root, resolved.root);
+
+        // Even when temp fallback is poisoned by a regular file AND all env vars are unset,
+        // `try_from_env_with` falls back to owner-only `<cwd>/.xcr-console`, and `from_env_with`
+        // NEVER panics even when `cwd` is also unavailable:
+        let poisoned_temp = tmp.layout.root.join("poisoned-tmp");
+        fs::create_dir_all(&poisoned_temp).unwrap();
+        fs::write(poisoned_temp.join("credits-local"), b"poisoned").unwrap();
+
+        let cwd_fallback = Layout::try_from_env_with(no_env, &poisoned_temp, Some(&fake_cwd))
+            .expect("poisoned temp must fall back cleanly to cwd/.xcr-console");
+        assert_eq!(cwd_fallback.root, fake_cwd.join(".xcr-console"));
+        assert!(xcr_secrets::is_owner_only(&cwd_fallback.root));
+
+        // Even with BOTH poisoned temp AND no cwd, `from_env_with` still does NOT panic:
+        assert!(Layout::try_from_env_with(no_env, &poisoned_temp, None).is_err());
+        let emergency = Layout::from_env_with(no_env, &poisoned_temp, None);
+        assert_eq!(emergency.root, poisoned_temp.join("xcr-console"));
+    }
+
+    #[test]
+    fn stale_local_bound_port_is_probed_before_blocking_live_server_attach() {
+        let tmp = TempLayout::new("stale-bound-port");
+        let genesis = xcr_consensus::MAINNET_GENESIS_UNIX;
+        let local_node = tmp.layout.node_dir_at(genesis);
+        let server_node = tmp.layout.root.join("live-server-mainnet");
+        fs::create_dir_all(&local_node).unwrap();
+        fs::create_dir_all(&server_node).unwrap();
+        // Local node left behind a stale `bound_port` after SIGKILL; server node is live:
+        fs::write(bound_port_file(&local_node), "9501\n").unwrap();
+        fs::write(bound_port_file(&server_node), "9501\n").unwrap();
+        fs::write(server_node.join("network.txt"), "mainnet\n").unwrap();
+
+        let server_str = server_node.to_string_lossy().into_owned();
+        let candidates = [server_str.as_str()];
+        let found = detect_server_node_dir_candidates_with(
+            &tmp.layout.root,
+            genesis,
+            false,
+            &candidates,
+            &mut |p| p == server_node,
+        );
+        assert_eq!(
+            found,
+            Some(server_node.clone()),
+            "stale local bound_port must not shadow a live server node"
+        );
+
+        // When local node IS live, local node wins and server node is not attached:
+        let found_when_local_live = detect_server_node_dir_candidates_with(
+            &tmp.layout.root,
+            genesis,
+            false,
+            &candidates,
+            &mut |p| p == local_node || p == server_node,
+        );
+        assert_eq!(found_when_local_live, None);
+
+        // Mismatched `network.txt` on server dir is refused:
+        fs::write(server_node.join("network.txt"), "testnet\n").unwrap();
+        let found_wrong_net = detect_server_node_dir_candidates_with(
+            &tmp.layout.root,
+            genesis,
+            false,
+            &candidates,
+            &mut |p| p == server_node,
+        );
+        assert_eq!(found_wrong_net, None);
     }
 
     #[test]

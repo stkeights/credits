@@ -1,18 +1,114 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Local AEAD-encrypted wallet activity log (`<wallet>.history`) and decrypted stealth memo feed
-//! with strict terminal-escape sanitization (`sanitize_terminal_text`).
+//! Local AEAD-encrypted segmented wallet activity log (`<wallet>.history` rolling 4 MiB segments,
+//! `[S5-E7]`, `[S5-C3]`) and streaming decrypted stealth memo feed with strict terminal-escape
+//! sanitization (`sanitize_terminal_text`).
 
+use std::fs;
 use std::path::Path;
 
 use xcr_consensus::NetworkProfile;
 use xcr_console_node::Layout;
 use xcr_console_sys::sanitize_terminal_text;
-use xcr_sdk::{ActivityEntry, EncryptedActivityLog, SlotRole, ZeroizingPassphrase, ZeroizingSeed};
+use xcr_sdk::{
+    ActivityEntry, EncryptedActivityLog, EncryptedSegmentedLog, SlotRole, ZeroizingPassphrase,
+    ZeroizingSeed,
+};
 use xcr_types::{Amount, BITS_PER_CREDIT};
 
-use crate::ops::{open_wallet_for_layout, with_network_lock};
+use crate::ops::{load_stealth_cursor_for_role, open_wallet_for_layout, with_network_lock};
 use crate::passphrase::PIN_REFUSED;
 use crate::profiles::active_wallet_path;
+
+/// Bounded tail window inspected for duplicate `(kind, reference)` suppression on append so
+/// appends remain strictly `O(1)` even when the segmented history holds 100,000+ entries.
+const DEDUP_TAIL_WINDOW: usize = 256;
+
+/// Storage metrics for the wallet's rolling AEAD-encrypted segmented activity log
+/// (`[S5-E7]`, `[S5-C3]`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ActivityLogStats {
+    pub total_entries: u64,
+    pub segment_count: usize,
+    pub total_bytes: u64,
+}
+
+/// Counts total authenticated activity entries across rolling segmented (and any legacy
+/// monolithic) history files for the active wallet (`[S5-E7]`, `[S5-C3]`).
+///
+/// Under a duress decoy PIN (`SlotRole::Decoy`), always returns `Ok(0)` without reading disk.
+pub fn activity_history_count(layout: &Layout, pin: &ZeroizingPassphrase) -> Result<u64, String> {
+    let wallet = open_wallet_for_layout(layout, pin)?;
+    let (master, role) = xcr_wallet::load_master_seed_with_role_zeroizing(&wallet)
+        .map_err(|_| PIN_REFUSED.to_owned())?;
+    activity_history_count_with_seed(layout, &master, role)
+}
+
+/// Zero-Argon2id cached-session variant of [`activity_history_count`] (`[S5-E7]`, `[S5-C3]`).
+pub fn activity_history_count_with_seed(
+    layout: &Layout,
+    master_seed: &ZeroizingSeed,
+    role: SlotRole,
+) -> Result<u64, String> {
+    if role.is_decoy() {
+        return Ok(0);
+    }
+    let network = layout.network_profile();
+    let keys = xcr_sdk::wallet_keys::network_seed_zeroizing(master_seed.as_bytes(), network);
+    let wallet_path = active_wallet_path(layout);
+    let history_path = xcr_wallet::sidecar_path_for_network(&wallet_path, network, "history");
+    EncryptedActivityLog::total_entries_checked(&history_path, keys.as_bytes())
+        .map_err(|e| sanitize_terminal_text(&e.to_string()))
+}
+
+/// Returns entry count, rolling segment count, and total encrypted byte footprint for the active
+/// wallet's segmented activity history via [`EncryptedActivityLog::open_segmented_log`] and
+/// [`EncryptedActivityLog::total_entries_checked`] (`[S5-E7]`, `[S5-C3]`).
+///
+/// Under `SlotRole::Decoy` or when no history exists yet, returns zero stats without creating any
+/// sidecar or lock files on disk.
+pub fn activity_history_stats_with_seed(
+    layout: &Layout,
+    master_seed: &ZeroizingSeed,
+    role: SlotRole,
+) -> Result<ActivityLogStats, String> {
+    if role.is_decoy() {
+        return Ok(ActivityLogStats::default());
+    }
+    let network = layout.network_profile();
+    let keys = xcr_sdk::wallet_keys::network_seed_zeroizing(master_seed.as_bytes(), network);
+    let wallet_path = active_wallet_path(layout);
+    let history_path = xcr_wallet::sidecar_path_for_network(&wallet_path, network, "history");
+
+    let total_entries = EncryptedActivityLog::total_entries_checked(&history_path, keys.as_bytes())
+        .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
+
+    let mut segment_count = 0usize;
+    let mut total_bytes = 0u64;
+
+    if EncryptedSegmentedLog::has_segments(&history_path) {
+        let seg_log = EncryptedActivityLog::open_segmented_log(&history_path, keys.as_bytes())
+            .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
+        segment_count = seg_log
+            .segment_paths()
+            .map_err(|e| sanitize_terminal_text(&e.to_string()))?
+            .len();
+        total_bytes = seg_log
+            .total_bytes()
+            .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
+    }
+    if let Ok(meta) = fs::symlink_metadata(&history_path)
+        && meta.is_file()
+    {
+        segment_count = segment_count.saturating_add(1);
+        total_bytes = total_bytes.saturating_add(meta.len());
+    }
+
+    Ok(ActivityLogStats {
+        total_entries,
+        segment_count,
+        total_bytes,
+    })
+}
 
 /// Reads up to `limit` recent activity lines (newest first) from the wallet's AEAD-encrypted
 /// `<wallet>.history` log plus any live unclaimed stealth outputs on the local node, sanitizing
@@ -49,49 +145,61 @@ pub fn recent_activity_lines_with_seed(
     let wallet_path = active_wallet_path(layout);
 
     // H3: Under a duress decoy PIN, never read or expose the real wallet's `.history` sidecar.
+    // S5-E7 / S5-C3: Read ONLY the bounded authenticated tail in O(limit) I/O from rolling 4 MiB
+    // AEAD segments without loading the full multi-year history or swallowing corruption errors.
     let entries: Vec<ActivityEntry> = if role.is_decoy() {
         Vec::new()
     } else {
         let history_path = xcr_wallet::sidecar_path_for_network(&wallet_path, network, "history");
-        EncryptedActivityLog::load(&history_path, keys.as_bytes())
-            .entries()
-            .to_vec()
+        let tail_window = limit.max(64);
+        EncryptedActivityLog::read_tail_checked(&history_path, keys.as_bytes(), tail_window)
+            .map_err(|e| sanitize_terminal_text(&e.to_string()))?
     };
 
     let mut lines = Vec::new();
 
-    // Best-effort live scan for unclaimed stealth outputs (with decrypted memos) when local node is online:
-    if let Ok(addr) = xcr_console_node::local_rpc(layout)
-        && let Ok((_scanned, live_matches)) = with_network_lock(network, || {
-            xcr_wallet::cli_scan_and_claim_stealth_v2_with_seed(keys.as_bytes(), addr, false, None)
-        })
-    {
-        for (one_time_addr, amt, _claimed, _bal, dec_memo) in live_matches.into_iter().rev() {
-            if lines.len() >= limit {
-                break;
-            }
-            let short_ref = one_time_addr.short_hex();
-            let already_logged = entries.iter().any(|e| e.reference == short_ref);
-            if !already_logged {
-                let memo_clean = dec_memo
-                    .as_deref()
-                    .map(sanitize_terminal_text)
-                    .unwrap_or_default();
-                let line = if memo_clean.is_empty() {
-                    format!(
-                        "[pending stealth] +{}  ref {}",
-                        format_exact_xcr(amt),
-                        sanitize_terminal_text(&short_ref)
-                    )
-                } else {
-                    format!(
-                        "[pending stealth] +{}  ref {}  memo: \"{}\"",
-                        format_exact_xcr(amt),
-                        sanitize_terminal_text(&short_ref),
-                        memo_clean
-                    )
-                };
-                lines.push(sanitize_terminal_text(&line));
+    // Best-effort live streaming compact-header scan for unclaimed stealth outputs (with decrypted
+    // memos) when local node is online. Uses explicit cursor so scan-only UI refreshes never freeze
+    // or advance persisted cursors past unclaimed outputs (`[S5-E3]`, `[S5-H6]`).
+    if let Ok(addr) = xcr_console_node::local_rpc(layout) {
+        let cursor_owner = xcr_sdk::account_keypair(keys.as_bytes()).address();
+        let from_seq =
+            load_stealth_cursor_for_role(&wallet_path, network, &cursor_owner, addr, role);
+        if let Ok((_scanned, _next_seq, live_matches)) = with_network_lock(network, || {
+            xcr_wallet::stealth::cli_scan_and_claim_stealth_v2_since(
+                keys.as_bytes(),
+                addr,
+                from_seq,
+                false,
+            )
+        }) {
+            for (one_time_addr, amt, _claimed, _bal, dec_memo) in live_matches.into_iter().rev() {
+                if lines.len() >= limit {
+                    break;
+                }
+                let short_ref = one_time_addr.short_hex();
+                let already_logged = entries.iter().any(|e| e.reference == short_ref);
+                if !already_logged {
+                    let memo_clean = dec_memo
+                        .as_deref()
+                        .map(sanitize_terminal_text)
+                        .unwrap_or_default();
+                    let line = if memo_clean.is_empty() {
+                        format!(
+                            "[pending stealth] +{}  ref {}",
+                            format_exact_xcr(amt),
+                            sanitize_terminal_text(&short_ref)
+                        )
+                    } else {
+                        format!(
+                            "[pending stealth] +{}  ref {}  memo: \"{}\"",
+                            format_exact_xcr(amt),
+                            sanitize_terminal_text(&short_ref),
+                            memo_clean
+                        )
+                    };
+                    lines.push(sanitize_terminal_text(&line));
+                }
             }
         }
     }
@@ -142,9 +250,12 @@ fn format_sanitized_activity_entry(entry: &ActivityEntry) -> String {
     sanitize_terminal_text(&line)
 }
 
-/// Appends an entry to `<wallet>.history` if no entry with the same `(kind, reference)` exists yet.
+/// Appends an entry in `O(1)` to the wallet's rolling 4 MiB AEAD-encrypted segmented history log
+/// (`<wallet>.history.seg.*`) if no entry with the same `(kind, reference)` appears in the recent
+/// authenticated tail (`[S5-E7]`, `[S5-C3]`).
+///
 /// No-op when `role.is_decoy()` so a duress session never reads or overwrites the real wallet's
-/// `<wallet>.history` sidecar (`H3`).
+/// `<wallet>.history` sidecars (`H3`). Never silently drops I/O or AEAD authentication errors.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_history_dedup(
     wallet_path: &Path,
@@ -155,27 +266,31 @@ pub(crate) fn append_history_dedup(
     amount: Amount,
     reference: &str,
     memo: &str,
-) {
+) -> Result<(), String> {
     if role.is_decoy() {
-        return;
+        return Ok(());
     }
     let history_path = xcr_wallet::sidecar_path_for_network(wallet_path, network, "history");
-    let existing = EncryptedActivityLog::load(&history_path, net_seed);
-    if existing
-        .entries()
-        .iter()
-        .any(|e| e.kind == kind && !reference.is_empty() && e.reference == reference)
-    {
-        return;
+    if !reference.is_empty() {
+        let recent =
+            EncryptedActivityLog::read_tail_checked(&history_path, net_seed, DEDUP_TAIL_WINDOW)
+                .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
+        if recent
+            .iter()
+            .any(|e| e.kind == kind && e.reference == reference)
+        {
+            return Ok(());
+        }
     }
-    EncryptedActivityLog::append_and_persist(
+    EncryptedActivityLog::try_append_and_persist(
         &history_path,
         net_seed,
         kind,
         amount,
         reference,
         memo,
-    );
+    )
+    .map_err(|e| sanitize_terminal_text(&e.to_string()))
 }
 
 fn format_exact_xcr(amount: Amount) -> String {
@@ -185,4 +300,149 @@ fn format_exact_xcr(amount: Amount) -> String {
         bits / BITS_PER_CREDIT,
         bits % BITS_PER_CREDIT
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xcr_console_node::TempLayout;
+    use xcr_types::Amount;
+
+    use crate::ops::{create_wallet, unlock_active_wallet};
+
+    #[test]
+    fn segmented_activity_log_exceeds_16_mib_and_10000_entries_without_draining_or_decoy_leak() {
+        let tmp = TempLayout::new("seg-activity-s5");
+        let layout = &tmp.layout;
+        let real_pass = "segmented-history-pass-1";
+        let decoy_pass = "decoy-history-pass-99";
+
+        let _w = create_wallet(layout, real_pass, false).expect("create wallet");
+        let wallet_path = active_wallet_path(layout);
+        let mut decoy_raw = xcr_sdk::new_master_seed();
+        let decoy_words = xcr_sdk::encode_mnemonic_24(&decoy_raw);
+        xcr_secrets::zeroize_bytes(&mut decoy_raw);
+        xcr_wallet::duress_pin::set_duress_pin(
+            &wallet_path,
+            real_pass,
+            decoy_pass,
+            Some(&decoy_words),
+        )
+        .expect("install duress decoy slot");
+
+        let real_pin = ZeroizingPassphrase::new(real_pass.to_owned());
+        let decoy_pin = ZeroizingPassphrase::new(decoy_pass.to_owned());
+        let (real_master, real_role, _, _) = unlock_active_wallet(layout, &real_pin).unwrap();
+        let (decoy_master, decoy_role, _, _) = unlock_active_wallet(layout, &decoy_pin).unwrap();
+        assert!(!real_role.is_decoy());
+        assert!(decoy_role.is_decoy());
+
+        let network = layout.network_profile();
+        let real_net =
+            xcr_sdk::wallet_keys::network_seed_zeroizing(real_master.as_bytes(), network);
+        let history_path = xcr_wallet::sidecar_path_for_network(&wallet_path, network, "history");
+
+        // Write 10,050 authenticated activity entries (~1.8 KiB memo each => > 18 MiB across
+        // >= 5 rolling 4 MiB segments) directly through `EncryptedActivityLog::open_segmented_log`,
+        // surpassing BOTH the legacy 10,000-entry silent-drain cap ([S5-C3]) AND the 16 MiB
+        // monolithic owner-only ceiling ([S5-E7])!
+        const TOTAL_BULK: usize = 10_050;
+        let pad_memo = "M".repeat(1_800);
+        let seg_log =
+            EncryptedActivityLog::open_segmented_log(&history_path, real_net.as_bytes()).unwrap();
+        let mut encoded_batch: Vec<Vec<u8>> = Vec::with_capacity(TOTAL_BULK);
+        for i in 0..TOTAL_BULK {
+            let mut pt = Vec::with_capacity(1_900);
+            let ts: u64 = 1_800_000_000 + i as u64;
+            let amt = Amount::from_bits((i as u128 + 1) * BITS_PER_CREDIT);
+            let kind = b"received";
+            let reference = format!("tx_seg_{i:06}");
+            let memo = format!("entry-{i:06} {pad_memo}");
+            pt.extend_from_slice(&ts.to_le_bytes());
+            pt.extend_from_slice(&amt.bits().to_le_bytes());
+            pt.extend_from_slice(&(kind.len() as u32).to_le_bytes());
+            pt.extend_from_slice(kind);
+            pt.extend_from_slice(&(reference.len() as u32).to_le_bytes());
+            pt.extend_from_slice(reference.as_bytes());
+            pt.extend_from_slice(&(memo.len() as u32).to_le_bytes());
+            pt.extend_from_slice(memo.as_bytes());
+            encoded_batch.push(pt);
+        }
+        let refs: Vec<&[u8]> = encoded_batch.iter().map(Vec::as_slice).collect();
+        seg_log.append_batch(&refs).expect("batch append >18 MiB");
+        for buf in &mut encoded_batch {
+            xcr_secrets::zeroize_vec(buf);
+        }
+
+        // Now perform an O(1) deduplicated append via `append_history_dedup` (and verify a repeat
+        // with the same `(kind, reference)` is suppressed without rewriting the whole log!):
+        append_history_dedup(
+            &wallet_path,
+            network,
+            real_net.as_bytes(),
+            real_role,
+            "sent",
+            Amount::from_credits(42).unwrap(),
+            "tx_latest_tail",
+            "final segmented entry",
+        )
+        .expect("O(1) segmented append");
+        append_history_dedup(
+            &wallet_path,
+            network,
+            real_net.as_bytes(),
+            real_role,
+            "sent",
+            Amount::from_credits(42).unwrap(),
+            "tx_latest_tail",
+            "final segmented entry",
+        )
+        .expect("duplicate suppressed cleanly");
+
+        let count = activity_history_count_with_seed(layout, &real_master, real_role).unwrap();
+        assert_eq!(
+            count,
+            (TOTAL_BULK + 1) as u64,
+            "segmented history must preserve all >10,000 entries with zero drain"
+        );
+        let stats = activity_history_stats_with_seed(layout, &real_master, real_role).unwrap();
+        assert_eq!(stats.total_entries, (TOTAL_BULK + 1) as u64);
+        assert!(
+            stats.segment_count >= 5,
+            "expected >= 5 rolling 4 MiB segments, got {}",
+            stats.segment_count
+        );
+        assert!(
+            stats.total_bytes > 16 * 1024 * 1024,
+            "expected > 16 MiB total segmented history, got {} bytes",
+            stats.total_bytes
+        );
+
+        // `recent_activity_lines_with_seed` reads ONLY the tail in O(limit) without hitting 16 MiB!
+        let tail = recent_activity_lines_with_seed(layout, &real_master, real_role, 3).unwrap();
+        assert_eq!(tail.len(), 3);
+        assert!(
+            tail[0].contains("Sent -42.000000000000 XCR")
+                && tail[0].contains("final segmented entry"),
+            "tail[0]={}",
+            tail[0]
+        );
+        assert!(tail[1].contains("entry-010049"), "tail[1]={}", tail[1]);
+        assert!(tail[2].contains("entry-010048"), "tail[2]={}", tail[2]);
+
+        // Decoy session sees zero history, zero count, and zero storage stats:
+        assert!(
+            recent_activity_lines_with_seed(layout, &decoy_master, decoy_role, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            activity_history_count_with_seed(layout, &decoy_master, decoy_role).unwrap(),
+            0
+        );
+        assert_eq!(
+            activity_history_stats_with_seed(layout, &decoy_master, decoy_role).unwrap(),
+            ActivityLogStats::default()
+        );
+    }
 }

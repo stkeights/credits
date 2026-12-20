@@ -12,10 +12,15 @@ mod node_tab;
 mod sanitize;
 mod wallet_tab;
 
-pub use modal::overlay_modal;
+pub use modal::{
+    build_escape_key_recovery_modal, build_pq_key_rotation_modal, build_stateless_guardian_modal,
+    overlay_modal,
+};
 pub use model::{
-    AppTab, DialogLine, Identity, ModalInput, ModalView, NODE_ACTIONS, WALLET_ACTIONS,
-    action_cols_per_row, actions_for_tab, container_bounds,
+    AccountSignatureScheme, AppTab, CutoverStatus, DashboardExtras, DialogLine,
+    GuardianDisplayStatus, Identity, ModalInput, ModalSpec, ModalView, NODE_ACTIONS,
+    WALLET_ACTIONS, WOTS_LOW_LEAVES_WARNING_THRESHOLD, WalletSecurityStatus, action_cols_per_row,
+    actions_for_tab, container_bounds,
 };
 
 use xcr_console_node::LiveSnapshot;
@@ -28,6 +33,36 @@ pub fn build_dashboard_canvas(
     network_name: &str,
     who: &Identity,
     snap: &LiveSnapshot,
+    selected_action: usize,
+    cols: usize,
+    rows: usize,
+    cache: &mut BackdropCache,
+    rain: Option<&RainField>,
+) -> Canvas {
+    build_dashboard_canvas_with_extras(
+        tab,
+        network_name,
+        who,
+        snap,
+        &DashboardExtras::default(),
+        selected_action,
+        cols,
+        rows,
+        cache,
+        rain,
+    )
+}
+
+/// Builds the full-screen live dashboard `Canvas` with extended zero-I/O metadata (`S5-E5`,
+/// `S5-C4`, `CRIT-1`): Post-Lattice `SLH-DSA-256s` signature scheme badge, Stateless Guardian /
+/// WOTS+ low-leaves warning, and pre-genesis Testnet → Mainnet automatic cutover banner.
+#[allow(clippy::too_many_arguments)]
+pub fn build_dashboard_canvas_with_extras(
+    tab: AppTab,
+    network_name: &str,
+    who: &Identity,
+    snap: &LiveSnapshot,
+    extras: &DashboardExtras,
     selected_action: usize,
     cols: usize,
     rows: usize,
@@ -47,13 +82,20 @@ pub fn build_dashboard_canvas(
             network_name,
             who,
             snap,
+            &extras.wallet_security,
             selected_action,
             cx,
             cw,
         ),
-        AppTab::Node => {
-            node_tab::draw_node_body(&mut canvas, network_name, snap, selected_action, cx, cw)
-        }
+        AppTab::Node => node_tab::draw_node_body(
+            &mut canvas,
+            network_name,
+            snap,
+            &extras.cutover,
+            selected_action,
+            cx,
+            cw,
+        ),
     }
 
     chrome::draw_bottom_status_bar(&mut canvas, snap.readings, network_name, cx, cw);
@@ -608,6 +650,321 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn post_lattice_slh_dsa_guardian_warning_and_cutover_render_safely_across_viewports() {
+        let snap = sample_snapshot();
+        let id = Identity::Open {
+            text: format!("@alice.xcr · profile: main\naddress:{}", "ab12".repeat(16)),
+        };
+        let mut cache = BackdropCache::new();
+
+        // 1. Rotated Post-Lattice SLH-DSA-256s + WOTS+ low-leaves (< 100) warning + pre-genesis cutover:
+        let low_wots_extras = DashboardExtras {
+            wallet_security: WalletSecurityStatus {
+                signature_scheme: AccountSignatureScheme::SlhDsa256s,
+                key_rotated: true,
+                rotated_account_address: Some("address:deadbeef12345678".to_owned()),
+                escape_key_registered: true,
+                escape_signed_only: false,
+                guardian: GuardianDisplayStatus::LegacyWots {
+                    remaining_leaves: 42,
+                    total_leaves: 1_024,
+                },
+            },
+            cutover: CutoverStatus::from_unix_clock(
+                1_798_761_600 - (11 * 86_400 + 21 * 3_600 + 15 * 60),
+                1_798_761_600,
+                "testnet",
+                true,
+            ),
+        };
+        assert!(
+            low_wots_extras
+                .wallet_security
+                .guardian
+                .needs_rotation_warning()
+        );
+
+        for (cols, rows) in [(64, 22), (80, 24), (100, 30), (144, 42)] {
+            let wallet_plain = build_dashboard_canvas_with_extras(
+                AppTab::Wallet,
+                "testnet",
+                &id,
+                &snap,
+                &low_wots_extras,
+                0,
+                cols,
+                rows,
+                &mut cache,
+                None,
+            )
+            .render_full(Mode::Plain, None);
+            assert!(
+                wallet_plain.contains("SLH-DSA-256s (Post-Lattice)"),
+                "missing SLH-DSA-256s badge on {cols}x{rows}:\n{wallet_plain}"
+            );
+            assert!(
+                wallet_plain.contains("WOTS+ LOW"),
+                "missing WOTS+ <100 leaves warning on {cols}x{rows}:\n{wallet_plain}"
+            );
+            assert!(
+                wallet_plain.contains("[k] Rotate PQ key"),
+                "missing [k] shortcut on {cols}x{rows}:\n{wallet_plain}"
+            );
+            assert!(
+                wallet_plain.contains("[e] Escape key"),
+                "missing [e] shortcut on {cols}x{rows}:\n{wallet_plain}"
+            );
+            assert!(
+                wallet_plain.contains("[g] Guardian"),
+                "missing [g] shortcut on {cols}x{rows}:\n{wallet_plain}"
+            );
+            for line in wallet_plain.lines() {
+                assert!(
+                    str_display_width(line) <= cols,
+                    "wallet overflow on {cols}x{rows}: {line:?}"
+                );
+            }
+
+            let node_plain = build_dashboard_canvas_with_extras(
+                AppTab::Node,
+                "testnet",
+                &id,
+                &snap,
+                &low_wots_extras,
+                0,
+                cols,
+                rows,
+                &mut cache,
+                None,
+            )
+            .render_full(Mode::Plain, None);
+            assert!(
+                node_plain.contains("AUTO-CUTOVER"),
+                "missing cutover chip on {cols}x{rows}:\n{node_plain}"
+            );
+            assert!(
+                node_plain.contains("11d 21h 15m"),
+                "missing cutover countdown on {cols}x{rows}:\n{node_plain}"
+            );
+            for line in node_plain.lines() {
+                assert!(
+                    str_display_width(line) <= cols,
+                    "node overflow on {cols}x{rows}: {line:?}"
+                );
+            }
+        }
+
+        // 2. Stateless SLH-DSA-256s Guardian renders cleanly across viewports:
+        let stateless_extras = DashboardExtras {
+            wallet_security: WalletSecurityStatus {
+                signature_scheme: AccountSignatureScheme::SlhDsa256s,
+                key_rotated: true,
+                rotated_account_address: None,
+                escape_key_registered: true,
+                escape_signed_only: true,
+                guardian: GuardianDisplayStatus::StatelessSlhDsa256s {
+                    label: Some("yubikey-vault".to_owned()),
+                },
+            },
+            cutover: CutoverStatus::AwaitingBeacon {
+                target_unix: 1_798_761_600,
+                auto_cutover_armed: true,
+            },
+        };
+        assert!(
+            !stateless_extras
+                .wallet_security
+                .guardian
+                .needs_rotation_warning()
+        );
+        for (cols, rows) in [(64, 22), (100, 30), (144, 42)] {
+            let plain = build_dashboard_canvas_with_extras(
+                AppTab::Wallet,
+                "testnet",
+                &id,
+                &snap,
+                &stateless_extras,
+                0,
+                cols,
+                rows,
+                &mut cache,
+                None,
+            )
+            .render_full(Mode::Plain, None);
+            assert!(
+                plain.contains("Stateless SLH-DSA-256s"),
+                "missing Stateless SLH-DSA-256s guardian status on {cols}x{rows}:\n{plain}"
+            );
+            for line in plain.lines() {
+                assert!(str_display_width(line) <= cols);
+            }
+        }
+    }
+
+    #[test]
+    fn security_modals_and_extras_sanitize_ansi_osc_and_bidi_payloads() {
+        let snap = sample_snapshot();
+        let id = Identity::Open {
+            text: format!("address:{}", "ab12".repeat(16)),
+        };
+        let mut cache = BackdropCache::new();
+        let hostile_security = WalletSecurityStatus {
+            signature_scheme: AccountSignatureScheme::SlhDsa256s,
+            key_rotated: true,
+            rotated_account_address: Some(
+                "\x1b]52;c;evil\x07\u{202e}address:cafe0123\x1b[31m\u{e0041}".to_owned(),
+            ),
+            escape_key_registered: true,
+            escape_signed_only: true,
+            guardian: GuardianDisplayStatus::StatelessSlhDsa256s {
+                label: Some("\x1bP1;2|dcs\x1b\\\u{2066}guardian-ok\u{200b}".to_owned()),
+            },
+        };
+        let hostile_extras = DashboardExtras {
+            wallet_security: hostile_security.clone(),
+            cutover: CutoverStatus::Countdown {
+                seconds_remaining: 3_660,
+                target_unix: 1_798_761_600,
+                auto_cutover_armed: true,
+                target_label: Some("\x1b[31m2027-01-01\u{202e}\x1b]0;pwn\x07".to_owned()),
+            },
+        };
+
+        for tab in [AppTab::Wallet, AppTab::Node] {
+            let canvas = build_dashboard_canvas_with_extras(
+                tab,
+                "testnet",
+                &id,
+                &snap,
+                &hostile_extras,
+                0,
+                110,
+                36,
+                &mut cache,
+                None,
+            );
+            let plain = canvas.render_full(Mode::Plain, None);
+            for forbidden in ['\x1b', '\u{202e}', '\u{2066}', '\u{200b}', '\u{e0041}'] {
+                assert!(!plain.contains(forbidden), "leaked {forbidden:?}:\n{plain}");
+            }
+            assert!(!plain.contains("dcs"), "{plain}");
+        }
+
+        let specs = [
+            build_pq_key_rotation_modal(
+                "\x1b[31maddress:deadbeef\u{202e}",
+                &hostile_security,
+                "\x1b]52;c;x\x07slh-dsa-256s\u{202e}",
+                Some("\x1b[31merr-clean\u{2066}"),
+            ),
+            build_escape_key_recovery_modal(
+                "\x1b[32maddress:deadbeef\u{202e}",
+                &hostile_security,
+                "rotate-slh-dsa-256s\u{e0001}",
+                None,
+            ),
+            build_stateless_guardian_modal(
+                "\x1b[33maddress:deadbeef\u{202e}",
+                &GuardianDisplayStatus::LegacyWots {
+                    remaining_leaves: 12,
+                    total_leaves: 1_024,
+                },
+                "rotate-stateless\x1b[0m",
+                Some("\x1bPbad\x1b\\retry-clean"),
+            ),
+        ];
+
+        for spec in &specs {
+            let mut canvas = build_dashboard_canvas(
+                AppTab::Wallet,
+                "testnet",
+                &id,
+                &snap,
+                0,
+                100,
+                30,
+                &mut cache,
+                None,
+            );
+            let view = spec.as_view();
+            let cursor = overlay_modal(&mut canvas, &view);
+            assert!(cursor.is_some());
+            let plain = canvas.render_full(Mode::Plain, cursor);
+            for forbidden in [
+                '\x1b',
+                '\u{202e}',
+                '\u{2066}',
+                '\u{200b}',
+                '\u{e0001}',
+                '\u{e0041}',
+            ] {
+                assert!(
+                    !plain.contains(forbidden),
+                    "modal leaked {forbidden:?}:\n{plain}"
+                );
+            }
+            for line in plain.lines() {
+                assert!(str_display_width(line) <= 100, "modal overflow: {line:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_80_col_tiles_format_100_billion_xcr_without_magnitude_truncation() {
+        let hundred_billion_bits = 100_000_000_000u128 * BITS_PER_CREDIT;
+        let treasury_bits = 1_234_567_890u128 * BITS_PER_CREDIT + 120_000_000_000u128;
+        let mut snap = LiveSnapshot::empty("mainnet".to_owned());
+        snap.apply(LiveData {
+            network_name: "mainnet".to_owned(),
+            node_status: NodeStatus {
+                running: true,
+                pid: Some(9001),
+                network: "mainnet".to_owned(),
+                reward_line: "Rewards go to your wallet.".to_owned(),
+                rpc: Some("127.0.0.1:9502".parse().expect("socket addr")),
+            },
+            net: Some(Net {
+                epoch: 500_000_000,
+                supply_bits: hundred_billion_bits,
+                burned_bits: treasury_bits,
+                payments: 999_999_999,
+                peers: 64,
+                miners: 1_000,
+            }),
+            via: Some(Via::Local),
+            account: Some(Account {
+                found: true,
+                bits: treasury_bits,
+            }),
+            log_lines: Vec::new(),
+        });
+        let id = Identity::Open {
+            text: format!("address:{}", "ab12".repeat(16)),
+        };
+        let mut cache = BackdropCache::new();
+        let plain = build_dashboard_canvas(
+            AppTab::Wallet,
+            "mainnet",
+            &id,
+            &snap,
+            0,
+            80,
+            30,
+            &mut cache,
+            None,
+        )
+        .render_full(Mode::Plain, None);
+        // Hero preserves full precision + XCR unit, while 15-col narrow tiles scale cleanly to "1.23B":
+        assert!(plain.contains("1,234,567,890.12 XCR"), "{plain}");
+        assert!(plain.contains("1.23B"), "{plain}");
+        assert!(!plain.contains("1,234,567,890.…"), "{plain}");
+        assert!(!plain.contains("100,000,000,00…"), "{plain}");
+        for line in plain.lines() {
+            assert!(str_display_width(line) <= 80, "overflow: {line:?}");
         }
     }
 }

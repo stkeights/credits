@@ -13,6 +13,8 @@ use std::env;
 use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use xcr_consensus::{
@@ -20,13 +22,20 @@ use xcr_consensus::{
     VerifiableGenesisBeacon,
 };
 use xcr_node::{
-    AutoUpdateMode, MeshPeerConfig, check_startup_boot_watchdog, current_ponc_miner_threads,
-    execute_local_self_check, is_gpu_zk_boost_enabled, run_mesh_peer, run_node_daemon,
+    AutoUpdateMode, DEFAULT_MAX_HOT_ACCOUNTS, MeshPeerConfig, NodeRunOptions, NodeShutdownReason,
+    auto_cutover_to_mainnet_enabled, check_startup_boot_watchdog, current_ponc_miner_threads,
+    execute_local_self_check, is_gpu_zk_boost_enabled, run_mesh_peer_with_options, run_node_daemon,
     set_gpu_zk_boost_enabled, set_node_auto_update_mode, set_ponc_miner_threads,
+    should_cutover_to_mainnet,
 };
 use xcr_types::Amount;
 
-use crate::lifecycle::{NodeLockGuard, clear_own_pid_in_dir, try_acquire_node_lock};
+use crate::layout::derive_mainnet_cutover_dir;
+use crate::lifecycle::{
+    CooperativeStopGuard, NodeLockGuard, clear_own_pid_in_dir, migrate_pay_to_for_mainnet_cutover,
+    start_log_rotation_monitor_from_env_or_path, try_acquire_node_lock,
+    verify_existing_node_identity,
+};
 use crate::wal::{run_compact_wal_cmd, run_repair_wal_cmd};
 
 #[cfg(target_os = "linux")]
@@ -114,6 +123,12 @@ fn configure_runtime_inner(
         ));
     }
 
+    // Fail closed if an existing `node_identity.bin` is corrupt or unreadable rather than
+    // allowing silent validator identity regeneration (`[MED-1]`).
+    if let Err(msg) = verify_existing_node_identity(data_dir) {
+        return Err((ExitCode::from(1), msg));
+    }
+
     let node_lock = if acquire_lock {
         match try_acquire_node_lock(data_dir) {
             Ok(guard) => Some(guard),
@@ -135,18 +150,23 @@ fn configure_runtime_inner(
     };
     set_node_auto_update_mode(chosen_mode);
 
+    // Capture `current_exe()` BEFORE `check_startup_boot_watchdog` can swap/unlink the running
+    // executable so Linux `/proc/self/exe` never resolves to `"<path> (deleted)"` -> `ENOENT`.
+    let pre_watchdog_exe = env::current_exe().ok();
+
     match check_startup_boot_watchdog(data_dir) {
         Err(err) => {
             return Err((ExitCode::from(1), format!("boot watchdog failed: {err}")));
         }
         Ok(false) => {}
         Ok(true) => {
-            let restored_exe = match env::current_exe() {
-                Ok(exe) => exe,
-                Err(err) => {
+            let restored_exe = match pre_watchdog_exe.or_else(|| env::current_exe().ok()) {
+                Some(exe) => exe,
+                None => {
                     return Err((
                         ExitCode::from(1),
-                        format!("failed re-launching rolled-back node binary: {err}"),
+                        "failed re-launching rolled-back node binary: could not resolve executable path"
+                            .to_owned(),
                     ));
                 }
             };
@@ -373,12 +393,15 @@ fn print_genesis_status() {
 struct ParsedPeerArgs {
     network: NetworkProfile,
     bind_addr: SocketAddr,
+    explicit_bind: Option<SocketAddr>,
     data_dir: PathBuf,
+    mainnet_data_dir: Option<PathBuf>,
     seed_peers: Vec<SocketAddr>,
     min_quorum_peers: usize,
     epoch_ms: u64,
     threads: Option<usize>,
     disable_gpu: bool,
+    stay_on_testnet: bool,
     auto_update_mode: Option<AutoUpdateMode>,
 }
 
@@ -395,11 +418,13 @@ fn parse_peer_args(args: &[String]) -> Result<ParsedPeerArgs, String> {
     let mut network = NetworkProfile::LocalDevnet;
     let mut explicit_bind: Option<SocketAddr> = None;
     let mut data_dir = PathBuf::from("./peer-data");
+    let mut mainnet_data_dir: Option<PathBuf> = None;
     let mut seed_peers: Vec<SocketAddr> = Vec::new();
     let mut explicit_min_quorum_peers: Option<usize> = None;
     let mut explicit_epoch_ms: Option<u64> = None;
     let mut threads: Option<usize> = None;
     let mut disable_gpu = false;
+    let mut stay_on_testnet = false;
     let mut auto_update_mode: Option<AutoUpdateMode> = None;
 
     let mut i = 0usize;
@@ -411,6 +436,10 @@ fn parse_peer_args(args: &[String]) -> Result<ParsedPeerArgs, String> {
             }
             "--testnet" => {
                 network = NetworkProfile::TestnetBeta;
+                i += 1;
+            }
+            "--stay-on-testnet" | "--no-auto-cutover" => {
+                stay_on_testnet = true;
                 i += 1;
             }
             "--mainnet" => {
@@ -427,11 +456,15 @@ fn parse_peer_args(args: &[String]) -> Result<ParsedPeerArgs, String> {
             "--network" if i + 1 < args.len() => {
                 network = match args[i + 1].as_str() {
                     "testnet" => NetworkProfile::TestnetBeta,
+                    "testnet-pinned" | "testnet-only" => {
+                        stay_on_testnet = true;
+                        NetworkProfile::TestnetBeta
+                    }
                     "mainnet" => NetworkProfile::Mainnet,
                     "devnet" => NetworkProfile::LocalDevnet,
                     other => {
                         return Err(format!(
-                            "invalid --network '{other}' (expected testnet|mainnet|devnet)"
+                            "invalid --network '{other}' (expected testnet|testnet-pinned|mainnet|devnet)"
                         ));
                     }
                 };
@@ -448,6 +481,18 @@ fn parse_peer_args(args: &[String]) -> Result<ParsedPeerArgs, String> {
             "--data-dir" if i + 1 < args.len() => {
                 data_dir = PathBuf::from(&args[i + 1]);
                 i += 2;
+            }
+            "--mainnet-data-dir" if i + 1 < args.len() => {
+                mainnet_data_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            arg if arg.starts_with("--mainnet-data-dir=") => {
+                let val = arg.trim_start_matches("--mainnet-data-dir=");
+                if val.is_empty() {
+                    return Err("invalid --mainnet-data-dir: path must not be empty".to_owned());
+                }
+                mainnet_data_dir = Some(PathBuf::from(val));
+                i += 1;
             }
             "--seed" if i + 1 < args.len() => {
                 let resolved = resolve_peer_endpoint(&args[i + 1])
@@ -529,17 +574,42 @@ fn parse_peer_args(args: &[String]) -> Result<ParsedPeerArgs, String> {
     Ok(ParsedPeerArgs {
         network,
         bind_addr,
+        explicit_bind,
         data_dir,
+        mainnet_data_dir,
         seed_peers,
         min_quorum_peers,
         epoch_ms,
         threads,
         disable_gpu,
+        stay_on_testnet,
         auto_update_mode,
     })
 }
 
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn resolve_cutover_mainnet_dir(testnet_dir: &Path, explicit_mainnet_dir: Option<&Path>) -> PathBuf {
+    match explicit_mainnet_dir {
+        Some(dir) => dir.to_path_buf(),
+        None => derive_mainnet_cutover_dir(testnet_dir),
+    }
+}
+
 fn run_peer_cmd(args: &[String]) -> ExitCode {
+    run_peer_with_stop_flag(args, Arc::new(AtomicBool::new(false)))
+}
+
+/// Runs `xcr-console peer` with OS signal graceful shutdown (`[S5-C5]`), continuous runtime log
+/// rotation (`[S5-C6]`), and automatic Testnet -> Mainnet midnight cutover with atomic
+/// `pay_to.pub` / `pay_to.policy` preservation (`[CRIT-1]`, `[HIGH-1]`).
+pub fn run_peer_with_stop_flag(args: &[String], stop: Arc<AtomicBool>) -> ExitCode {
+    let _ = xcr_console_sys::install_graceful_shutdown_handlers();
     let mut parsed = match parse_peer_args(args) {
         Ok(p) => p,
         Err(msg) => {
@@ -553,42 +623,147 @@ fn run_peer_cmd(args: &[String]) -> ExitCode {
     if parsed.disable_gpu {
         set_gpu_zk_boost_enabled(false);
     }
-    let data_dir = parsed.data_dir.clone();
-    let _node_lock = match configure_runtime_and_watchdog_with_lock(
-        &data_dir,
-        &mut parsed.seed_peers,
-        parsed.bind_addr,
-        parsed.network,
-        parsed.auto_update_mode,
-    ) {
-        Ok(lock) => lock,
-        Err((code, msg)) => {
-            if !msg.is_empty() {
-                eprintln!("{msg}");
-            }
-            return code;
-        }
-    };
 
-    let mesh = MeshPeerConfig {
-        network: crate::lifecycle::to_node_network(parsed.network),
-        bind_addr: parsed.bind_addr,
-        data_dir: parsed.data_dir,
-        seed_peers: parsed.seed_peers,
-        min_quorum_peers: parsed.min_quorum_peers,
-        epoch_interval: Duration::from_millis(parsed.epoch_ms.max(100)),
-        rules: None,
-    };
-    let res = run_mesh_peer(mesh);
-    clear_own_pid_in_dir(&data_dir);
-    if let Err(err) = res {
-        eprintln!("xcr-console peer exited with error: {err}");
-        return ExitCode::from(1);
+    let _log_rotator = start_log_rotation_monitor_from_env_or_path(None);
+
+    let mut active_network = parsed.network;
+    let mut active_data_dir = parsed.data_dir.clone();
+    let mut active_bind_addr = parsed.bind_addr;
+    let mut active_seed_peers = std::mem::take(&mut parsed.seed_peers);
+    let mut active_min_quorum = parsed.min_quorum_peers;
+    let mut active_epoch_ms = parsed.epoch_ms;
+    let mut auto_cutover = active_network == NetworkProfile::TestnetBeta
+        && !parsed.stay_on_testnet
+        && auto_cutover_to_mainnet_enabled();
+
+    // If booted on `TestnetBeta` at or after `MAINNET_GENESIS_UNIX` without `--stay-on-testnet`,
+    // preserve reward routing and transition directly onto Mainnet cleanly.
+    if should_cutover_to_mainnet(
+        crate::lifecycle::to_node_network(active_network),
+        auto_cutover,
+        current_unix_secs(),
+    ) {
+        let mainnet_dir =
+            resolve_cutover_mainnet_dir(&active_data_dir, parsed.mainnet_data_dir.as_deref());
+        eprintln!(
+            "[CUTOVER] Mainnet genesis ({MAINNET_GENESIS_ISO8601}) already reached; migrating reward routing from {} into {} and launching Mainnet.",
+            active_data_dir.display(),
+            mainnet_dir.display()
+        );
+        if let Err(err) = migrate_pay_to_for_mainnet_cutover(&active_data_dir, &mainnet_dir) {
+            eprintln!("xcr-console peer failed preserving Testnet pay_to into Mainnet: {err}");
+            return ExitCode::from(1);
+        }
+        active_network = NetworkProfile::Mainnet;
+        active_data_dir = mainnet_dir;
+        active_bind_addr = parsed
+            .explicit_bind
+            .unwrap_or_else(|| default_peer_bind_addr(NetworkProfile::Mainnet));
+        active_seed_peers.clear();
+        active_min_quorum = NetworkProfile::Mainnet.min_genesis_quorum_peers();
+        active_epoch_ms = NetworkProfile::Mainnet.epoch_interval_ms();
+        auto_cutover = false;
     }
-    ExitCode::SUCCESS
+
+    loop {
+        if xcr_console_sys::sync_shutdown_into(&stop) {
+            return ExitCode::SUCCESS;
+        }
+        let node_lock = match configure_runtime_and_watchdog_with_lock(
+            &active_data_dir,
+            &mut active_seed_peers,
+            active_bind_addr,
+            active_network,
+            parsed.auto_update_mode,
+        ) {
+            Ok(lock) => lock,
+            Err((code, msg)) => {
+                if !msg.is_empty() {
+                    eprintln!("{msg}");
+                }
+                return code;
+            }
+        };
+        let stop_guard = CooperativeStopGuard::start(active_data_dir.clone(), Arc::clone(&stop));
+
+        let mesh = MeshPeerConfig {
+            network: crate::lifecycle::to_node_network(active_network),
+            bind_addr: active_bind_addr,
+            data_dir: active_data_dir.clone(),
+            seed_peers: active_seed_peers,
+            min_quorum_peers: active_min_quorum,
+            epoch_interval: Duration::from_millis(active_epoch_ms.max(100)),
+            rules: None,
+        };
+        let opts = NodeRunOptions {
+            reward_pubkey_override: None,
+            auto_cutover_to_mainnet: auto_cutover,
+            max_hot_accounts: DEFAULT_MAX_HOT_ACCOUNTS,
+        };
+        let res = run_mesh_peer_with_options(mesh, opts);
+        drop(stop_guard);
+        clear_own_pid_in_dir(&active_data_dir);
+        drop(node_lock);
+
+        match res {
+            Ok(NodeShutdownReason::Stopped) => return ExitCode::SUCCESS,
+            Ok(NodeShutdownReason::MainnetCutoverReached) => {
+                if xcr_console_sys::sync_shutdown_into(&stop) {
+                    return ExitCode::SUCCESS;
+                }
+                let mainnet_dir = resolve_cutover_mainnet_dir(
+                    &active_data_dir,
+                    parsed.mainnet_data_dir.as_deref(),
+                );
+                eprintln!(
+                    "[CUTOVER] TestnetBeta flushed WAL and released {} cleanly at {MAINNET_GENESIS_ISO8601}; transitioning to Mainnet in {}.",
+                    active_bind_addr,
+                    mainnet_dir.display()
+                );
+                match migrate_pay_to_for_mainnet_cutover(&active_data_dir, &mainnet_dir) {
+                    Ok(migrated) => {
+                        if migrated.any_copied() {
+                            eprintln!(
+                                "[CUTOVER] Preserved reward routing into {} (pay_to.pub={}, pay_to.policy={}).",
+                                mainnet_dir.display(),
+                                migrated.copied_pay_to_pub,
+                                migrated.copied_pay_to_policy
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "xcr-console peer failed preserving Testnet pay_to into Mainnet: {err}"
+                        );
+                        return ExitCode::from(1);
+                    }
+                }
+                active_network = NetworkProfile::Mainnet;
+                active_data_dir = mainnet_dir;
+                active_bind_addr = parsed
+                    .explicit_bind
+                    .unwrap_or_else(|| default_peer_bind_addr(NetworkProfile::Mainnet));
+                active_seed_peers = Vec::new();
+                active_min_quorum = NetworkProfile::Mainnet.min_genesis_quorum_peers();
+                active_epoch_ms = NetworkProfile::Mainnet.epoch_interval_ms();
+                auto_cutover = false;
+            }
+            Err(err) => {
+                eprintln!("xcr-console peer exited with error: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    }
 }
 
 fn run_daemon_cmd(args: &[String]) -> ExitCode {
+    run_daemon_with_stop_flag(args, Arc::new(AtomicBool::new(false)))
+}
+
+/// Runs `xcr-console daemon` (single-node devnet) with OS graceful shutdown handlers (`[S5-C5]`),
+/// caller-owned cooperative `stop` flag, and corrupt-identity protection (`[MED-1]`).
+pub fn run_daemon_with_stop_flag(args: &[String], stop: Arc<AtomicBool>) -> ExitCode {
+    let _ = xcr_console_sys::install_graceful_shutdown_handlers();
     let mut bind_addr: SocketAddr = SocketAddr::from((Ipv4Addr::LOCALHOST, 9400));
     let mut data_dir = PathBuf::from("./credit-data");
 
@@ -616,11 +791,19 @@ fn run_daemon_cmd(args: &[String]) -> ExitCode {
         }
     }
 
+    if xcr_console_sys::sync_shutdown_into(&stop) {
+        return ExitCode::SUCCESS;
+    }
+
     if let Err(err) = xcr_secrets::ensure_owner_only_dir(&data_dir) {
         eprintln!(
             "failed to prepare owner-only data directory {}: {err}",
             data_dir.display()
         );
+        return ExitCode::from(1);
+    }
+    if let Err(msg) = verify_existing_node_identity(&data_dir) {
+        eprintln!("{msg}");
         return ExitCode::from(1);
     }
 
@@ -635,8 +818,11 @@ fn run_daemon_cmd(args: &[String]) -> ExitCode {
         &data_dir.join("node.pid"),
         format!("{}\n", std::process::id()).as_bytes(),
     );
+    let _log_rotator = start_log_rotation_monitor_from_env_or_path(None);
+    let stop_guard = CooperativeStopGuard::start(data_dir.clone(), stop);
 
     let res = run_node_daemon(bind_addr, &data_dir);
+    drop(stop_guard);
     clear_own_pid_in_dir(&data_dir);
     if let Err(err) = res {
         eprintln!("xcr-console daemon exited with error: {err}");
@@ -756,5 +942,75 @@ mod tests {
             );
             assert_eq!(parsed.epoch_ms, parsed.network.epoch_interval_ms());
         }
+    }
+
+    #[test]
+    fn peer_cutover_flags_and_stop_flag_short_circuit_cleanly() {
+        let to_vec = |slice: &[&str]| slice.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+
+        let pinned = parse_peer_args(&to_vec(&[
+            "--testnet",
+            "--stay-on-testnet",
+            "--data-dir",
+            "/root/testnet-peer",
+            "--mainnet-data-dir=/root/custom-mainnet",
+        ]))
+        .expect("parse cutover flags");
+        assert_eq!(pinned.network, NetworkProfile::TestnetBeta);
+        assert!(pinned.stay_on_testnet);
+        assert_eq!(
+            resolve_cutover_mainnet_dir(&pinned.data_dir, pinned.mainnet_data_dir.as_deref()),
+            PathBuf::from("/root/custom-mainnet")
+        );
+
+        let default_target =
+            parse_peer_args(&to_vec(&["--testnet", "--data-dir", "/root/testnet-peer"]))
+                .expect("parse default cutover target");
+        assert!(!default_target.stay_on_testnet);
+        assert_eq!(
+            resolve_cutover_mainnet_dir(
+                &default_target.data_dir,
+                default_target.mainnet_data_dir.as_deref()
+            ),
+            PathBuf::from("/root/mainnet-peer")
+        );
+
+        let pinned_via_net =
+            parse_peer_args(&to_vec(&["--network", "testnet-pinned"])).expect("testnet-pinned");
+        assert_eq!(pinned_via_net.network, NetworkProfile::TestnetBeta);
+        assert!(pinned_via_net.stay_on_testnet);
+
+        // Pre-triggered stop flag exits `run_peer_with_stop_flag` cleanly without launching:
+        let tmp = crate::layout::TempLayout::new("peer-pre-stop");
+        let dir = tmp.layout.root.join("dev-peer");
+        let stop = Arc::new(AtomicBool::new(true));
+        let code = run_peer_with_stop_flag(
+            &to_vec(&["--devnet", "--data-dir", &dir.to_string_lossy()]),
+            stop,
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn configure_runtime_refuses_corrupt_node_identity() {
+        let tmp = crate::layout::TempLayout::new("headless-corrupt-id");
+        let data_dir = tmp.layout.root.join("node-mainnet");
+        xcr_secrets::ensure_owner_only_dir(&data_dir).unwrap();
+        xcr_secrets::write_owner_only_file(
+            &data_dir.join(crate::lifecycle::NODE_IDENTITY_FILE),
+            b"BAD_ID_DATA",
+        )
+        .unwrap();
+        let mut seeds = Vec::new();
+        let res = configure_runtime_and_watchdog_with_lock(
+            &data_dir,
+            &mut seeds,
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 9500)),
+            NetworkProfile::LocalDevnet,
+            None,
+        );
+        let (code, msg) = res.unwrap_err();
+        assert_eq!(code, ExitCode::from(1));
+        assert!(msg.contains("corrupt node identity"), "msg={msg}");
     }
 }

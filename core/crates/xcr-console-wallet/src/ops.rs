@@ -13,19 +13,33 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use xcr_consensus::NetworkProfile;
 use xcr_console_node::Layout;
 use xcr_console_sys::{is_unsafe_terminal_char, sanitize_terminal_text};
-use xcr_crypto::PublicKey;
+use xcr_crypto::{PublicKey, Signature, SignatureScheme};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
-use xcr_sdk::{SlotRole, ZeroizingPassphrase, ZeroizingSeed};
+use xcr_sdk::{
+    MobileLightClient, RotatedAccountBinding, SlotRole, StealthMetaAddressV4, StealthViewKeyV4,
+    ZeroizingPassphrase, ZeroizingSeed,
+};
 use xcr_types::{Address, Amount, BITS_PER_CREDIT, MIN_BASE_FEE_BITS};
+use xcr_wallet::guardian::{
+    GUARDIAN_LOW_SIGNATURES_WARNING, GuardianAction, GuardianStatus, GuardianView,
+    STATELESS_GUARDIAN_UNLIMITED_SIGNATURES,
+};
+use xcr_wallet::node_rpc::RecursiveCheckpointReply;
+use xcr_wallet::pq_wallet::{
+    ConsolidationBatchReport, EmergencyPoolExitRequest, EraMigrationRevivalRequest,
+    PoolScanOptions, PoolView,
+};
 use xcr_wallet::private_default::{PayChoice, PayRoute, PaySent};
+use xcr_wallet::stealth::StealthScanOptions;
 
 use crate::activity::append_history_dedup;
 use crate::passphrase::{PIN_REFUSED, parse_pin, parse_unlock_secret};
 use crate::profiles::{
     DEFAULT_PROFILE, active_profile_name, active_wallet_path, any_wallet_exists,
-    claimed_handle_path, has_active_wallet, normalize_profile_slug, pending_handle_path,
-    profile_wallet_path, promote_pending_handle_for_role, read_pending_handle_norm_for_role,
-    read_wallet_handle_display, read_wallet_handle_display_for_role, save_pending_handle,
+    claimed_handle_path, format_signature_scheme, has_active_wallet, normalize_profile_slug,
+    pending_handle_path, profile_wallet_path, promote_pending_handle_for_role,
+    read_pending_handle_norm_for_role, read_wallet_handle_display,
+    read_wallet_handle_display_for_role, resolve_active_account_address, save_pending_handle,
     write_active_profile,
 };
 use crate::rpc_fast::rpc_call_bounded_patience;
@@ -182,10 +196,15 @@ pub fn create_wallet(layout: &Layout, pin: &str, replace: bool) -> Result<NewWal
     xcr_secrets::zeroize_bytes(&mut raw_seed);
 
     let passphrase = ZeroizingPassphrase::new(pin.to_owned());
+    let replacing_existing = wallet_present(&path) || wallet_present(&watch_path);
     save_wallet_seed_atomic(&path, &passphrase, seed.as_bytes(), replace)?;
+    if replacing_existing {
+        clear_replaced_wallet_sidecars(&path, layout.network_profile());
+    }
     if wallet_present(&watch_path) {
         let _ = fs::remove_file(&watch_path);
     }
+    record_new_wallet_birthday_epoch(layout, &path, &passphrase)?;
     let words = xcr_sdk::encode_mnemonic_24(seed.as_bytes());
     let card = xcr_sdk::format_backup_card_24(seed.as_bytes());
     let note = register_note_with_seed(layout, &seed);
@@ -248,12 +267,14 @@ pub fn create_profile_wallet(
     let passphrase = ZeroizingPassphrase::new(pin.to_owned());
     save_wallet_seed_atomic(&path, &passphrase, seed.as_bytes(), replace)?;
     if replacing_existing {
+        clear_replaced_wallet_sidecars(&path, layout.network_profile());
         if wallet_present(&watch_path) {
             let _ = fs::remove_file(&watch_path);
         }
         let _ = fs::remove_file(pending_handle_path(&path));
         let _ = fs::remove_file(claimed_handle_path(&path));
     }
+    record_new_wallet_birthday_epoch(layout, &path, &passphrase)?;
 
     let words = xcr_sdk::encode_mnemonic_24(seed.as_bytes());
     let card = xcr_sdk::format_backup_card_24(seed.as_bytes());
@@ -337,7 +358,12 @@ pub fn unlock_active_wallet(
         .map_err(|_| PIN_REFUSED.to_owned())?;
     let keys =
         xcr_sdk::wallet_keys::network_seed_zeroizing(master.as_bytes(), layout.network_profile());
-    let address = xcr_sdk::account_keypair(keys.as_bytes()).address();
+    let address = resolve_active_account_address(
+        wallet.path(),
+        layout.network_profile(),
+        keys.as_bytes(),
+        role,
+    );
     Ok((
         master,
         role,
@@ -349,7 +375,7 @@ pub fn unlock_active_wallet(
 /// Zero-Argon2id cached-session variant of [`receive_address`] (`C3` & `H3`).
 ///
 /// Under a duress PIN (`role.is_decoy()`), never reads, exposes, or promotes the real wallet's
-/// `.pending_handle` / `.claimed_handle` sidecars.
+/// `.pending_handle` / `.claimed_handle` / `.accountbinding` sidecars.
 pub fn receive_address_with_seed(
     layout: &Layout,
     master_seed: &ZeroizingSeed,
@@ -358,7 +384,7 @@ pub fn receive_address_with_seed(
     let wallet_path = active_wallet_path(layout);
     let network = layout.network_profile();
     let keys = xcr_sdk::wallet_keys::network_seed_zeroizing(master_seed.as_bytes(), network);
-    let account_addr = xcr_sdk::account_keypair(keys.as_bytes()).address();
+    let account_addr = resolve_active_account_address(&wallet_path, network, keys.as_bytes(), role);
     let address = xcr_crypto::format_payable_address(&account_addr);
     let meta = xcr_sdk::stealth_keypair(keys.as_bytes()).meta_address();
     let short_code = Some(meta.short_code());
@@ -531,7 +557,7 @@ fn balance_line_with_seed_at(
     let wallet_path = active_wallet_path(layout);
     let network = layout.network_profile();
     let keys = xcr_sdk::wallet_keys::network_seed_zeroizing(master_seed.as_bytes(), network);
-    let account_addr = xcr_sdk::account_keypair(keys.as_bytes()).address();
+    let account_addr = resolve_active_account_address(&wallet_path, network, keys.as_bytes(), role);
 
     let mut response = xcr_p2p::rpc_call(
         addr,
@@ -696,10 +722,10 @@ pub fn send_payment(
                         amount,
                         &contract_id.to_hex(),
                         memo.trim(),
-                    );
+                    )?;
                     Ok(format!(
                         "Sent publicly ({}, {} fee).",
-                        amount.format_display(),
+                        format_exact_xcr(amount),
                         format_exact_xcr(Amount::ZERO)
                     ))
                 }
@@ -747,8 +773,11 @@ pub fn send_payment(
     }
 
     // 3. Stealth short codes (`xcrsid1_...`), `@handle.xcr`, `address/private:...`, and `xcr:` URIs:
+    // Routes arbitrary `u128` amounts (`> u64::MAX` via compact zero-range-proof `FastTransfer`,
+    // `[S5-M1]`), honors rotated `<wallet>.accountbinding` (`SLH-DSA-256s` `0x07`, `[S5-E5]`),
+    // isolates `SlotRole::Decoy`, and surfaces `AnnounceStealthOutputV3` errors (`[S5-H6]`).
     let resp = with_network_lock(network, || {
-        xcr_wallet::cli_send_bulletproof_payment_with_memo(
+        xcr_wallet::transfers::cli_send_stealth_payment_u128(
             &wallet,
             trimmed.as_bytes(),
             amount,
@@ -760,7 +789,13 @@ pub fn send_payment(
     .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
 
     Ok(match resp {
-        NodeRpcResponse::FastPayReceipt { accepted: true, .. } => "Sent privately.".to_owned(),
+        NodeRpcResponse::FastPayReceipt { accepted: true, .. } => {
+            if amount.bits() > u128::from(u64::MAX) {
+                format!("Sent privately ({}).", format_exact_xcr(amount))
+            } else {
+                "Sent privately.".to_owned()
+            }
+        }
         NodeRpcResponse::FastPayReceipt {
             accepted: false,
             message,
@@ -769,6 +804,1132 @@ pub fn send_payment(
         | NodeRpcResponse::Error(message) => refusal(&message),
         _ => "The node answered, but the payment result was not a receipt.".to_owned(),
     })
+}
+
+/// Sends a compact zero-range-proof stealth payment of arbitrary `u128` amount signed under an
+/// explicit [`RotatedAccountBinding`] (e.g. a post-lattice `SLH-DSA-256s` `0x07` rotated account,
+/// `[S5-E5]`, `[S5-M1]`) via [`xcr_wallet::transfers::cli_send_compact_fast_payment_for_account`].
+///
+/// Enforces watch-only refusal, terminal BiDi/control-char filtering, `SlotRole::Decoy` isolation,
+/// and surfaces `AnnounceStealthOutputV3` errors (`[S5-H6]`).
+pub fn send_compact_payment_for_account(
+    layout: &Layout,
+    pin: &ZeroizingPassphrase,
+    binding: &RotatedAccountBinding,
+    to: &str,
+    amount: &str,
+    memo: &str,
+) -> Result<String, String> {
+    if crate::watch_only::is_active_profile_watch_only(layout) {
+        return Err(
+            "Active profile is watch-only (cold treasury mode) and holds zero spending keys."
+                .to_owned(),
+        );
+    }
+    if to.chars().any(is_unsafe_terminal_char)
+        || amount.chars().any(is_unsafe_terminal_char)
+        || memo.chars().any(is_unsafe_terminal_char)
+    {
+        return Err(
+            "Payment fields cannot contain control, BiDi, or hidden formatting characters."
+                .to_owned(),
+        );
+    }
+    let trimmed = to.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "Enter a recipient address, @handle.xcr, or xcrsid1_... short code.".to_owned(),
+        );
+    }
+    let addr = require_node_for_wallet(layout)?;
+    let amount = xcr_sdk::parse_decimal_xcr(amount)
+        .ok_or_else(|| "Could not read that amount. Use a number such as 1.50.".to_owned())?;
+    let wallet = open_wallet_for_layout(layout, pin)?;
+    let (_master, role) = xcr_wallet::load_master_seed_with_role_zeroizing(&wallet)
+        .map_err(|_| PIN_REFUSED.to_owned())?;
+    if role.is_decoy() {
+        return Err("Account-bound compact payment is unavailable for this session.".to_owned());
+    }
+    let network = layout.network_profile();
+    let resp = with_network_lock(network, || {
+        xcr_wallet::transfers::cli_send_compact_fast_payment_for_account(
+            &wallet,
+            binding,
+            trimmed.as_bytes(),
+            amount,
+            DEFAULT_TX_FEE,
+            memo,
+            addr,
+        )
+    })
+    .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
+
+    Ok(match resp {
+        NodeRpcResponse::FastPayReceipt { accepted: true, .. } => format!(
+            "Sent privately ({}, {}).",
+            format_exact_xcr(amount),
+            format_signature_scheme(binding.active_scheme)
+        ),
+        NodeRpcResponse::FastPayReceipt {
+            accepted: false,
+            message,
+            ..
+        }
+        | NodeRpcResponse::Error(message) => refusal(&message),
+        _ => "The node answered, but the payment result was not a receipt.".to_owned(),
+    })
+}
+
+// ============================================================================================== //
+// Post-Lattice `SLH-DSA-256s` (`0x07`) Rotation & Hash-Based Escape Recovery (`[S5-E5]`)         //
+// ============================================================================================== //
+
+fn resolve_target_spending_wallet(
+    layout: &Layout,
+    current_wallet: &xcr_wallet::WalletFile,
+    target_profile: Option<(&str, &ZeroizingPassphrase)>,
+) -> Result<xcr_wallet::WalletFile, String> {
+    let Some((raw_profile, target_pin)) = target_profile else {
+        return Ok(current_wallet.clone());
+    };
+    let slug = normalize_profile_slug(raw_profile)?;
+    let path = profile_wallet_path(layout, &slug);
+    if crate::watch_only::is_wallet_path_watch_only(&path) {
+        return Err(format!(
+            "Target profile '{slug}' is watch-only and holds zero spending keys."
+        ));
+    }
+    if !wallet_present(&path) {
+        return Err(format!(
+            "Target profile '{slug}' does not have a wallet yet. Create it first."
+        ));
+    }
+    if parse_unlock_secret(target_pin.as_str()).is_err() {
+        return Err(PIN_REFUSED.to_owned());
+    }
+    let target_wallet = xcr_wallet::WalletFile::with_passphrase(path, target_pin.clone());
+    let (_master, target_role) = xcr_wallet::load_master_seed_with_role_zeroizing(&target_wallet)
+        .map_err(|_| PIN_REFUSED.to_owned())?;
+    if target_role.is_decoy() {
+        return Err("Account key rotation is unavailable for this session.".to_owned());
+    }
+    Ok(target_wallet)
+}
+
+/// Rotates the active wallet's account to NIST Level-5 post-lattice **`SLH-DSA-256s` (`0x07`)**
+/// via [`xcr_wallet::key_change::cli_rotate_account_to_slh_dsa_256s`] (`[S5-E5]`).
+///
+/// - When `target_profile` is `None`, rotates in-place onto the active wallet's domain-separated
+///   `SLH-DSA-256s` keypair and persists `<wallet>.accountbinding`.
+/// - When `target_profile` is `Some((profile_name, target_pin))`, rotates ownership onto that
+///   existing spending profile wallet and persists `<target>.accountbinding`.
+/// - Enforces watch-only refusal and strict `SlotRole::Decoy` isolation (`H3`).
+pub fn rotate_account_to_slh_dsa_256s(
+    layout: &Layout,
+    pin: &ZeroizingPassphrase,
+    target_profile: Option<(&str, &ZeroizingPassphrase)>,
+) -> Result<String, String> {
+    if crate::watch_only::is_active_profile_watch_only(layout) {
+        return Err(
+            "Active profile is watch-only (cold treasury mode) and holds zero spending keys."
+                .to_owned(),
+        );
+    }
+    let addr = require_node_for_wallet(layout)?;
+    let current_wallet = open_wallet_for_layout(layout, pin)?;
+    let (_master, role) = xcr_wallet::load_master_seed_with_role_zeroizing(&current_wallet)
+        .map_err(|_| PIN_REFUSED.to_owned())?;
+    if role.is_decoy() {
+        return Err("Account key rotation is unavailable for this session.".to_owned());
+    }
+    let target_wallet = resolve_target_spending_wallet(layout, &current_wallet, target_profile)?;
+    let network = layout.network_profile();
+    let resp = with_network_lock(network, || {
+        xcr_wallet::key_change::cli_rotate_account_to_slh_dsa_256s(
+            &current_wallet,
+            &target_wallet,
+            None,
+            addr,
+        )
+    })
+    .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
+
+    match resp {
+        NodeRpcResponse::ContractReceipt {
+            accepted: true,
+            message,
+            ..
+        } => {
+            let clean = sanitize_terminal_text(&message);
+            if clean.is_empty() {
+                Ok("Account rotated to SLH-DSA-256s (0x07). Binding saved.".to_owned())
+            } else {
+                Ok(format!("Account rotated to SLH-DSA-256s (0x07): {clean}"))
+            }
+        }
+        NodeRpcResponse::ContractPending { .. } => {
+            Ok("SLH-DSA-256s (0x07) key rotation queued — settles next epoch.".to_owned())
+        }
+        NodeRpcResponse::ContractReceipt {
+            accepted: false,
+            message,
+            ..
+        }
+        | NodeRpcResponse::Error(message) => Err(format!(
+            "Key rotation refused: {}",
+            sanitize_terminal_text(&message)
+        )),
+        _ => Err("Unexpected reply from node during key rotation.".to_owned()),
+    }
+}
+
+/// Synchronizes the active wallet's on-chain [`RotatedAccountBinding`] (`GetKeyRecord`) and
+/// refreshes `<wallet>.accountbinding` when rotated (`[S5-E5]`).
+///
+/// Under `SlotRole::Decoy`, never reads or writes the real wallet's `<wallet>.accountbinding`
+/// sidecar (`H3`).
+pub fn sync_account_binding(
+    layout: &Layout,
+    pin: &ZeroizingPassphrase,
+) -> Result<RotatedAccountBinding, String> {
+    if crate::watch_only::is_active_profile_watch_only(layout) {
+        return Err(
+            "Active profile is watch-only (cold treasury mode) and holds zero spending keys."
+                .to_owned(),
+        );
+    }
+    let addr = require_node_for_wallet(layout)?;
+    let wallet = open_wallet_for_layout(layout, pin)?;
+    let (master, role) = xcr_wallet::load_master_seed_with_role_zeroizing(&wallet)
+        .map_err(|_| PIN_REFUSED.to_owned())?;
+    let network = layout.network_profile();
+    let keys = xcr_sdk::wallet_keys::network_seed_zeroizing(master.as_bytes(), network);
+    let sidecar_wallet = (!role.is_decoy()).then_some(wallet.path());
+    with_network_lock(network, || {
+        xcr_wallet::key_change::resolve_account_binding(sidecar_wallet, keys.as_bytes(), None, addr)
+    })
+    .map_err(|e| sanitize_terminal_text(&e.to_string()))
+}
+
+/// Registers the century-hardened **`FORS-SHAKE256-32x8`** hash-based escape key for the active
+/// wallet via [`xcr_wallet::key_change::cli_register_escape_key_shake256`] (`[S5-E5]`).
+///
+/// When `escape_signed_only` is `true`, future key rotations must be authorized via
+/// [`rotate_account_with_escape_key`]. Enforces watch-only refusal and `SlotRole::Decoy` isolation.
+pub fn register_escape_key_shake256(
+    layout: &Layout,
+    pin: &ZeroizingPassphrase,
+    escape_signed_only: bool,
+) -> Result<String, String> {
+    if crate::watch_only::is_active_profile_watch_only(layout) {
+        return Err(
+            "Active profile is watch-only (cold treasury mode) and holds zero spending keys."
+                .to_owned(),
+        );
+    }
+    let addr = require_node_for_wallet(layout)?;
+    let wallet = open_wallet_for_layout(layout, pin)?;
+    let (_master, role) = xcr_wallet::load_master_seed_with_role_zeroizing(&wallet)
+        .map_err(|_| PIN_REFUSED.to_owned())?;
+    if role.is_decoy() {
+        return Err("Escape key registration is unavailable for this session.".to_owned());
+    }
+    let network = layout.network_profile();
+    let resp = with_network_lock(network, || {
+        xcr_wallet::key_change::cli_register_escape_key_shake256(&wallet, escape_signed_only, addr)
+    })
+    .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
+
+    match resp {
+        NodeRpcResponse::ContractReceipt {
+            accepted: true,
+            message,
+            ..
+        } => {
+            let mode = if escape_signed_only {
+                "escape-signed-only mode enabled"
+            } else {
+                "standard + escape rotation enabled"
+            };
+            let clean = sanitize_terminal_text(&message);
+            if clean.is_empty() {
+                Ok(format!("Registered FORS-SHAKE256 escape key ({mode})."))
+            } else {
+                Ok(format!(
+                    "Registered FORS-SHAKE256 escape key ({mode}): {clean}"
+                ))
+            }
+        }
+        NodeRpcResponse::ContractPending { .. } => {
+            Ok("FORS-SHAKE256 escape key registration queued — settles next epoch.".to_owned())
+        }
+        NodeRpcResponse::ContractReceipt {
+            accepted: false,
+            message,
+            ..
+        }
+        | NodeRpcResponse::Error(message) => Err(format!(
+            "Escape key registration refused: {}",
+            sanitize_terminal_text(&message)
+        )),
+        _ => Err("Unexpected reply from node during escape key registration.".to_owned()),
+    }
+}
+
+/// Rotates an account (including `--escape-only` accounts, eliminating `[S5-E5]` lockout!) using
+/// the active wallet's registered hash-based FORS escape key (`FORS-SHAKE256` or legacy
+/// `FORS-SHA256`) to `new_scheme` (e.g. `SignatureScheme::SlhDsa256s` `0x07`).
+///
+/// Persists `<target>.accountbinding` when accepted. Enforces watch-only refusal and
+/// `SlotRole::Decoy` isolation.
+pub fn rotate_account_with_escape_key(
+    layout: &Layout,
+    pin: &ZeroizingPassphrase,
+    target_profile: Option<(&str, &ZeroizingPassphrase)>,
+    new_scheme: SignatureScheme,
+) -> Result<String, String> {
+    if crate::watch_only::is_active_profile_watch_only(layout) {
+        return Err(
+            "Active profile is watch-only (cold treasury mode) and holds zero spending keys."
+                .to_owned(),
+        );
+    }
+    let addr = require_node_for_wallet(layout)?;
+    let escape_wallet = open_wallet_for_layout(layout, pin)?;
+    let (_master, role) = xcr_wallet::load_master_seed_with_role_zeroizing(&escape_wallet)
+        .map_err(|_| PIN_REFUSED.to_owned())?;
+    if role.is_decoy() {
+        return Err("Escape key rotation is unavailable for this session.".to_owned());
+    }
+    let target_wallet = resolve_target_spending_wallet(layout, &escape_wallet, target_profile)?;
+    let network = layout.network_profile();
+    let resp = with_network_lock(network, || {
+        xcr_wallet::key_change::cli_rotate_account_with_escape_key(
+            &escape_wallet,
+            &target_wallet,
+            None,
+            new_scheme,
+            addr,
+        )
+    })
+    .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
+
+    let scheme_label = format_signature_scheme(new_scheme);
+    match resp {
+        NodeRpcResponse::ContractReceipt {
+            accepted: true,
+            message,
+            ..
+        } => {
+            let clean = sanitize_terminal_text(&message);
+            if clean.is_empty() {
+                Ok(format!(
+                    "Account rotated via escape key to {scheme_label}. Binding saved."
+                ))
+            } else {
+                Ok(format!(
+                    "Account rotated via escape key to {scheme_label}: {clean}"
+                ))
+            }
+        }
+        NodeRpcResponse::ContractPending { .. } => Ok(format!(
+            "Escape-key rotation to {scheme_label} queued — settles next epoch."
+        )),
+        NodeRpcResponse::ContractReceipt {
+            accepted: false,
+            message,
+            ..
+        }
+        | NodeRpcResponse::Error(message) => Err(format!(
+            "Escape key rotation refused: {}",
+            sanitize_terminal_text(&message)
+        )),
+        _ => Err("Unexpected reply from node during escape key rotation.".to_owned()),
+    }
+}
+
+// ============================================================================================== //
+// `StatelessGuardianKey` (`SLH-DSA-256s`) & Legacy WOTS+ Low-Leaf Warnings (`[S5-C4]`)           //
+// ============================================================================================== //
+
+/// Structured guardian status returned by [`guardian_status_summary`] and
+/// [`guardian_status_summary_with_seed`] (`[S5-C4]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuardianStatusSummary {
+    pub status: GuardianStatus,
+    /// `true` when backed by an unlimited stateless post-quantum [`xcr_sdk::StatelessGuardianKey`]
+    /// (`signatures_left == STATELESS_GUARDIAN_UNLIMITED_SIGNATURES`).
+    pub is_stateless: bool,
+    /// `true` when zero-gap proactive rotation is available (including while `Ready`).
+    pub can_rotate_proactively: bool,
+    /// `true` when a legacy stateful WOTS+ guardian has `< 100` one-time signatures remaining.
+    pub low_signatures_warning: bool,
+    pub signatures_left: Option<u32>,
+    pub generation: Option<u32>,
+    pub active_from_unix: Option<u64>,
+    pub summary: String,
+}
+
+/// Converts a [`GuardianStatus`] into a human-readable [`GuardianStatusSummary`] surfacing
+/// unlimited stateless status, proactive zero-gap rotation availability, and `< 100` WOTS+ leaf
+/// warnings (`[S5-C4]`).
+pub fn summarize_guardian_status(status: GuardianStatus) -> GuardianStatusSummary {
+    let can_rotate_proactively = status.can_rotate_proactively();
+    let low_signatures_warning = status.low_signatures_warning();
+    let is_stateless = matches!(
+        status,
+        GuardianStatus::Ready {
+            signatures_left: STATELESS_GUARDIAN_UNLIMITED_SIGNATURES,
+            ..
+        }
+    );
+    let (signatures_left, generation, active_from_unix, summary) = match status {
+        GuardianStatus::Unknown => (None, None, None, "Guardian status unknown.".to_owned()),
+        GuardianStatus::NoneRegistered => (
+            None,
+            None,
+            None,
+            "No guardian key registered yet. Register Stateless SLH-DSA-256s (0x07) for unlimited 1,000-year vault protection.".to_owned(),
+        ),
+        GuardianStatus::Ready {
+            generation,
+            signatures_left,
+        } if signatures_left == STATELESS_GUARDIAN_UNLIMITED_SIGNATURES => (
+            Some(signatures_left),
+            Some(generation),
+            None,
+            format!(
+                "Guardian ready (Stateless PQ · gen {generation} · unlimited 1,000-year signing · proactive zero-gap rotation available)."
+            ),
+        ),
+        GuardianStatus::Ready {
+            generation,
+            signatures_left,
+        } if signatures_left < GUARDIAN_LOW_SIGNATURES_WARNING => (
+            Some(signatures_left),
+            Some(generation),
+            None,
+            format!(
+                "WARNING: Legacy WOTS+ guardian (gen {generation}) has only {signatures_left} one-time signatures left (< {GUARDIAN_LOW_SIGNATURES_WARNING}) — rotate proactively to Stateless SLH-DSA-256s (zero-gap)."
+            ),
+        ),
+        GuardianStatus::Ready {
+            generation,
+            signatures_left,
+        } => (
+            Some(signatures_left),
+            Some(generation),
+            None,
+            format!(
+                "Legacy WOTS+ guardian ready (gen {generation} · {signatures_left} signatures left · proactive zero-gap upgrade to Stateless SLH-DSA-256s available)."
+            ),
+        ),
+        GuardianStatus::WaitingForThisDevice {
+            generation,
+            active_from_unix,
+        } => (
+            None,
+            Some(generation),
+            Some(active_from_unix),
+            format!(
+                "Guardian gen {generation} registered on this device — activates at {} (current guardian stays in force with zero gap).",
+                xcr_sdk::format_utc_minute(active_from_unix)
+            ),
+        ),
+        GuardianStatus::WaitingFromElsewhere {
+            generation,
+            active_from_unix,
+        } => (
+            None,
+            Some(generation),
+            Some(active_from_unix),
+            format!(
+                "ALERT: Guardian gen {generation} was registered from another device and activates at {}.",
+                xcr_sdk::format_utc_minute(active_from_unix)
+            ),
+        ),
+        GuardianStatus::NotOnThisDevice { generation } => (
+            None,
+            Some(generation),
+            None,
+            format!(
+                "Guardian gen {generation} was created on another device — register Stateless SLH-DSA-256s here (zero-gap proactive rotation)."
+            ),
+        ),
+        GuardianStatus::UsedUp { generation } => (
+            Some(0),
+            Some(generation),
+            None,
+            format!(
+                "WARNING: Legacy WOTS+ guardian gen {generation} exhausted all 1,024 signatures — register Stateless SLH-DSA-256s immediately."
+            ),
+        ),
+    };
+    GuardianStatusSummary {
+        status,
+        is_stateless,
+        can_rotate_proactively,
+        low_signatures_warning,
+        signatures_left,
+        generation,
+        active_from_unix,
+        summary: sanitize_terminal_text(&summary),
+    }
+}
+
+/// Registers (or proactively rotates with zero gap) a stateless post-quantum
+/// [`xcr_sdk::StatelessGuardianKey`] (defaulting to NIST Level-5 `SignatureScheme::SlhDsa256s`
+/// `0x07`) via [`xcr_wallet::guardian::cli_register_stateless_guardian`] (`[S5-C4]`).
+///
+/// Enforces watch-only refusal and `SlotRole::Decoy` isolation so decoy sessions never mutate
+/// guardian files on disk.
+pub fn register_stateless_guardian(
+    layout: &Layout,
+    pin: &ZeroizingPassphrase,
+    scheme: Option<SignatureScheme>,
+) -> Result<String, String> {
+    if crate::watch_only::is_active_profile_watch_only(layout) {
+        return Err(
+            "Active profile is watch-only (cold treasury mode) and holds zero spending keys."
+                .to_owned(),
+        );
+    }
+    let addr = require_node_for_wallet(layout)?;
+    let wallet = open_wallet_for_layout(layout, pin)?;
+    let (_master, role) = xcr_wallet::load_master_seed_with_role_zeroizing(&wallet)
+        .map_err(|_| PIN_REFUSED.to_owned())?;
+    if role.is_decoy() {
+        return Err("Guardian registration is unavailable for this session.".to_owned());
+    }
+    let target_scheme = scheme.unwrap_or(SignatureScheme::SlhDsa256s);
+    let network = layout.network_profile();
+    let msg = with_network_lock(network, || {
+        xcr_wallet::guardian::cli_register_stateless_guardian(
+            &wallet,
+            &layout.root,
+            target_scheme,
+            now_unix(),
+            addr,
+        )
+    })
+    .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
+    Ok(sanitize_terminal_text(&msg))
+}
+
+/// Signs a vault recovery or emergency cancel authorization using the active guardian key
+/// (preferring stateless [`xcr_sdk::StatelessGuardianKey`] with zero WOTS+ leaf state) via
+/// [`xcr_wallet::guardian::cli_authorize_stateless_guardian`] (`[S5-C4]`).
+pub fn authorize_stateless_guardian(
+    layout: &Layout,
+    pin: &ZeroizingPassphrase,
+    message: &[u8],
+) -> Result<(PublicKey, Signature), String> {
+    if crate::watch_only::is_active_profile_watch_only(layout) {
+        return Err(
+            "Active profile is watch-only (cold treasury mode) and holds zero spending keys."
+                .to_owned(),
+        );
+    }
+    let addr = require_node_for_wallet(layout)?;
+    let wallet = open_wallet_for_layout(layout, pin)?;
+    let (_master, role) = xcr_wallet::load_master_seed_with_role_zeroizing(&wallet)
+        .map_err(|_| PIN_REFUSED.to_owned())?;
+    if role.is_decoy() {
+        return Err("Guardian authorization is unavailable for this session.".to_owned());
+    }
+    let network = layout.network_profile();
+    with_network_lock(network, || {
+        xcr_wallet::guardian::cli_authorize_stateless_guardian(
+            &wallet,
+            &layout.root,
+            message,
+            now_unix(),
+            addr,
+        )
+    })
+    .map_err(|e| sanitize_terminal_text(&e.to_string()))
+}
+
+/// Queries live guardian status for the active wallet, exposing `StatelessGuardianKey` status,
+/// proactive zero-gap rotation availability, and `< 100` WOTS+ leaf exhaustion warnings (`[S5-C4]`).
+pub fn guardian_status_summary(
+    layout: &Layout,
+    pin: &ZeroizingPassphrase,
+) -> Result<GuardianStatusSummary, String> {
+    if crate::watch_only::is_active_profile_watch_only(layout) {
+        return Err(
+            "Active profile is watch-only (cold treasury mode) and holds zero guardian keys."
+                .to_owned(),
+        );
+    }
+    let wallet = open_wallet_for_layout(layout, pin)?;
+    let (master, role) = xcr_wallet::load_master_seed_with_role_zeroizing(&wallet)
+        .map_err(|_| PIN_REFUSED.to_owned())?;
+    guardian_status_summary_with_seed(layout, &master, role)
+}
+
+/// Zero-Argon2id cached-session variant of [`guardian_status_summary`] (`[S5-C4]`, `H3`).
+///
+/// Under `SlotRole::Decoy`, never inspects the real wallet's `<wallet>.accountbinding` or
+/// `guardian/` directory.
+pub fn guardian_status_summary_with_seed(
+    layout: &Layout,
+    master_seed: &ZeroizingSeed,
+    role: SlotRole,
+) -> Result<GuardianStatusSummary, String> {
+    let addr = require_node_for_wallet(layout)?;
+    let network = layout.network_profile();
+    let keys = xcr_sdk::wallet_keys::network_seed_zeroizing(master_seed.as_bytes(), network);
+    let genesis_owner = xcr_sdk::account_keypair(keys.as_bytes()).address();
+    let wallet_path = active_wallet_path(layout);
+
+    if role.is_decoy() {
+        let record = with_network_lock(network, || {
+            xcr_wallet::guardian::fetch_record(addr, &genesis_owner)
+        })
+        .map_err(|e| sanitize_terminal_text(&e))?;
+        let status = match record {
+            None => GuardianStatus::NoneRegistered,
+            Some(r) => GuardianStatus::NotOnThisDevice {
+                generation: r.generation,
+            },
+        };
+        return Ok(summarize_guardian_status(status));
+    }
+
+    let active_owner = resolve_active_account_address(&wallet_path, network, keys.as_bytes(), role);
+    let net_tag = network_dir_tag(network);
+    let now = now_unix();
+
+    if active_owner == genesis_owner {
+        let mut ctx = xcr_wallet::payments::PaymentsCtx {
+            seed: Some(*keys.as_bytes()),
+            node: addr,
+            dir: &layout.root,
+            network: net_tag,
+            now_unix: now,
+        };
+        let mut view = GuardianView::default();
+        let res = with_network_lock(network, || {
+            xcr_wallet::guardian::run(GuardianAction::Refresh, &ctx, &mut view)
+        });
+        if let Some(ref mut s) = ctx.seed {
+            xcr_secrets::zeroize_bytes(s);
+        }
+        res.map_err(|e| sanitize_terminal_text(&e))?;
+        return Ok(summarize_guardian_status(view.status));
+    }
+
+    // Rotated account (`active_owner != genesis_owner`): fetch record for the bound account and
+    // inspect matching stateless/WOTS+ keys under `layout.root/guardian/`.
+    let record = with_network_lock(network, || {
+        xcr_wallet::guardian::fetch_record(addr, &active_owner)
+    })
+    .map_err(|e| sanitize_terminal_text(&e))?;
+    let Some(r) = record else {
+        return Ok(summarize_guardian_status(GuardianStatus::NoneRegistered));
+    };
+    let mut ctx = xcr_wallet::payments::PaymentsCtx {
+        seed: Some(*keys.as_bytes()),
+        node: addr,
+        dir: &layout.root,
+        network: net_tag,
+        now_unix: now,
+    };
+    let s_keys = xcr_wallet::guardian::stateless_keys(&ctx, &active_owner);
+    let d_keys = xcr_wallet::guardian::device_keys(&ctx, &active_owner);
+    if let Some(ref mut s) = ctx.seed {
+        xcr_secrets::zeroize_bytes(s);
+    }
+    let has_stateless = |root| {
+        s_keys.iter().any(|k| k.root == root)
+            || [
+                SignatureScheme::SlhDsa256s,
+                SignatureScheme::HybridSchnorr25519MlDsa65,
+                SignatureScheme::HybridMlDsa87,
+                SignatureScheme::SlhDsa,
+            ]
+            .into_iter()
+            .any(|scheme| {
+                xcr_sdk::StatelessGuardianKey::derive_with_scheme(
+                    scheme,
+                    keys.as_bytes(),
+                    &active_owner,
+                    r.generation,
+                )
+                .is_some_and(|k| k.root == root)
+                    || r.generation.checked_sub(1).is_some_and(|prev| {
+                        xcr_sdk::StatelessGuardianKey::derive_with_scheme(
+                            scheme,
+                            keys.as_bytes(),
+                            &active_owner,
+                            prev,
+                        )
+                        .is_some_and(|k| k.root == root)
+                    })
+            })
+    };
+    let in_force = r.key_in_force(now);
+    let status = if r.is_waiting(now) {
+        if has_stateless(r.root) || d_keys.iter().any(|k| k.root == r.root) {
+            GuardianStatus::WaitingForThisDevice {
+                generation: r.generation,
+                active_from_unix: r.active_from_unix,
+            }
+        } else {
+            GuardianStatus::WaitingFromElsewhere {
+                generation: r.generation,
+                active_from_unix: r.active_from_unix,
+            }
+        }
+    } else if in_force.is_some_and(has_stateless) {
+        GuardianStatus::Ready {
+            generation: r.generation,
+            signatures_left: STATELESS_GUARDIAN_UNLIMITED_SIGNATURES,
+        }
+    } else if let Some(wots_key) = in_force.and_then(|root| d_keys.iter().find(|k| k.root == root))
+    {
+        let leaves_path = layout
+            .root
+            .join("guardian")
+            .join(format!("{}-{}", active_owner.short_hex(), net_tag))
+            .join("leaves");
+        match xcr_sdk::FileLeafStore::open(leaves_path)
+            .ok()
+            .and_then(|s| s.remaining_signatures(&wots_key.root).ok())
+        {
+            Some(0) => GuardianStatus::UsedUp {
+                generation: r.generation,
+            },
+            Some(left) => GuardianStatus::Ready {
+                generation: r.generation,
+                signatures_left: left,
+            },
+            None => GuardianStatus::NotOnThisDevice {
+                generation: r.generation,
+            },
+        }
+    } else {
+        GuardianStatus::NotOnThisDevice {
+            generation: r.generation,
+        }
+    };
+    Ok(summarize_guardian_status(status))
+}
+
+// ============================================================================================== //
+// Stealth V4, Streaming Compact Stealth Options, Re-Announce, Birthday & Suite-`0x04` Sync       //
+// ============================================================================================== //
+
+/// Derives the active wallet's Year-80 / Year-150 hardened V4 Stealth Meta-Address
+/// (`ML-KEM-1024 + SHAKE256 + SLH-DSA-256s` spend root) and its canonical `address/private:...`
+/// URI via [`xcr_wallet::stealth::cli_stealth_address_v4`] (`[S5-E3]`, `[S5-E5]`).
+pub fn stealth_address_v4(
+    layout: &Layout,
+    pin: &ZeroizingPassphrase,
+) -> Result<(StealthMetaAddressV4, String), String> {
+    if crate::watch_only::is_active_profile_watch_only(layout) {
+        return Err(
+            "Active profile is watch-only (cold treasury mode) and holds zero spending keys."
+                .to_owned(),
+        );
+    }
+    let wallet = open_wallet_for_layout(layout, pin)?;
+    with_network_lock(layout.network_profile(), || {
+        xcr_wallet::stealth::cli_stealth_address_v4(&wallet)
+    })
+    .map_err(|e| sanitize_terminal_text(&e.to_string()))
+}
+
+/// Zero-Argon2id cached-session variant of [`stealth_address_v4`], matching
+/// [`xcr_wallet::stealth::cli_stealth_address_v4`] bit-for-bit (`[S5-E3]`, `[S5-E5]`).
+pub fn stealth_address_v4_with_seed(
+    layout: &Layout,
+    master_seed: &ZeroizingSeed,
+) -> (StealthMetaAddressV4, String) {
+    let keys = xcr_sdk::wallet_keys::network_seed_zeroizing(
+        master_seed.as_bytes(),
+        layout.network_profile(),
+    );
+    let kp = xcr_sdk::stealth_keypair_v4(keys.as_bytes());
+    let meta = kp.meta_address();
+    let uri = xcr_crypto::format_private_address(&meta.to_bytes());
+    (meta, uri)
+}
+
+/// Derives the active wallet's watch-only V4 [`StealthViewKeyV4`] (zero spend secrets) via
+/// [`xcr_wallet::stealth::cli_stealth_view_key_v4`] (`[S5-E3]`).
+pub fn stealth_view_key_v4(
+    layout: &Layout,
+    pin: &ZeroizingPassphrase,
+) -> Result<StealthViewKeyV4, String> {
+    if crate::watch_only::is_active_profile_watch_only(layout) {
+        return Err(
+            "Active profile is watch-only (cold treasury mode) and holds zero spending keys."
+                .to_owned(),
+        );
+    }
+    let wallet = open_wallet_for_layout(layout, pin)?;
+    with_network_lock(layout.network_profile(), || {
+        xcr_wallet::stealth::cli_stealth_view_key_v4(&wallet)
+    })
+    .map_err(|e| sanitize_terminal_text(&e.to_string()))
+}
+
+/// Scans (and optionally claims) incoming stealth outputs via streaming 16-byte compact headers
+/// (`GetStealthHeadersSince` -> `GetStealthAnnouncementsBySeq`, `[S5-E3]`) using
+/// [`xcr_wallet::stealth::cli_scan_and_claim_stealth_v2_with_options`].
+///
+/// Automatically supplies the wallet's persisted `birthday_epoch` when `options.birthday_epoch`
+/// is `None` (skipped under `SlotRole::Decoy`, `H3`).
+pub fn scan_and_claim_stealth_with_options(
+    layout: &Layout,
+    pin: &ZeroizingPassphrase,
+    claim_matches: bool,
+    options: &StealthScanOptions,
+) -> Result<PassiveStealthScan, String> {
+    if crate::watch_only::is_active_profile_watch_only(layout) {
+        return Err(
+            "Active profile is watch-only (cold treasury mode) — use watch_only_audit_lines_with_options instead."
+                .to_owned(),
+        );
+    }
+    let addr = require_node_for_wallet(layout)?;
+    let wallet = open_wallet_for_layout(layout, pin)?;
+    let network = layout.network_profile();
+    let mut effective_opts = options.clone();
+    if effective_opts.birthday_epoch.is_none()
+        && let Ok(Some((birthday_epoch, _))) = with_network_lock(network, || {
+            xcr_wallet::pq_wallet::load_wallet_birthday_epoch(&wallet)
+        })
+        && birthday_epoch > 0
+    {
+        effective_opts.birthday_epoch = Some(birthday_epoch);
+    }
+    let (scanned, matches) = with_network_lock(network, || {
+        xcr_wallet::stealth::cli_scan_and_claim_stealth_v2_with_options(
+            &wallet,
+            addr,
+            claim_matches,
+            &effective_opts,
+        )
+    })
+    .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
+
+    let mut pending_bits = 0u128;
+    let mut settled_bits = 0u128;
+    let mut updated_balance = None;
+    for (_ota, amt, was_claimed, new_bal, _memo) in matches {
+        if was_claimed {
+            settled_bits = settled_bits.saturating_add(amt.bits());
+            updated_balance = Some(new_bal);
+        } else {
+            pending_bits = pending_bits.saturating_add(amt.bits());
+        }
+    }
+
+    let (master, role) = xcr_wallet::load_master_seed_with_role_zeroizing(&wallet)
+        .map_err(|_| PIN_REFUSED.to_owned())?;
+    let keys = xcr_sdk::wallet_keys::network_seed_zeroizing(master.as_bytes(), network);
+    let cursor_owner = xcr_sdk::account_keypair(keys.as_bytes()).address();
+    let next_seq = load_stealth_cursor_for_role(wallet.path(), network, &cursor_owner, addr, role);
+
+    Ok(PassiveStealthScan {
+        scanned,
+        next_seq,
+        pending_bits,
+        settled_bits,
+        updated_balance,
+    })
+}
+
+/// Explicitly resets the stealth scan cursor (`.stealthcursor` & `.stealthpending`) for the active
+/// profile (`[S5-H6]`). Under `SlotRole::Decoy`, clears only in-memory decoy cursors without
+/// touching the real wallet's on-disk sidecars (`H3`).
+pub fn reset_active_stealth_cursor(layout: &Layout, role: SlotRole) -> Result<(), String> {
+    let network = layout.network_profile();
+    if role.is_decoy() {
+        let tag = network_tag(network);
+        if let Ok(mut m) = decoy_stealth_cursors().lock() {
+            m.retain(|(net_t, _, _), _| *net_t != tag);
+        }
+        return Ok(());
+    }
+    let wallet_path = active_wallet_path(layout);
+    with_network_lock(network, || {
+        xcr_wallet::stealth::reset_stealth_cursor(&wallet_path)
+    })
+    .map_err(|e| sanitize_terminal_text(&e.to_string()))
+}
+
+/// Explicitly re-announces a previously derived V3 stealth output (`AnnounceStealthOutputV3`) to
+/// the local node, confirming `AckStealthAnnounce` (`[S5-H6]`).
+pub fn reannounce_stealth_output(
+    layout: &Layout,
+    output_bytes: Vec<u8>,
+    encrypted_memo: Vec<u8>,
+) -> Result<(), String> {
+    let addr = xcr_console_node::local_rpc(layout)?;
+    reannounce_stealth_output_at(layout.network_profile(), addr, output_bytes, encrypted_memo)
+}
+
+/// Explicitly re-announces a previously derived V3 stealth output (`AnnounceStealthOutputV3`) to
+/// `node_addr`, confirming `AckStealthAnnounce` (`[S5-H6]`).
+pub fn reannounce_stealth_output_at(
+    network: NetworkProfile,
+    node_addr: SocketAddr,
+    output_bytes: Vec<u8>,
+    encrypted_memo: Vec<u8>,
+) -> Result<(), String> {
+    with_network_lock(network, || {
+        xcr_wallet::transfers::cli_reannounce_stealth_output(
+            node_addr,
+            output_bytes,
+            encrypted_memo,
+        )
+    })
+    .map_err(|e| sanitize_terminal_text(&e.to_string()))
+}
+
+/// Loads the persisted `(birthday_epoch, start_note_index)` stored inside the active wallet's
+/// encrypted segmented `.poolcache` (`[S5-E2]`). Returns `Ok(None)` under `SlotRole::Decoy`.
+pub fn wallet_birthday_epoch(
+    layout: &Layout,
+    pin: &ZeroizingPassphrase,
+) -> Result<Option<(u64, u64)>, String> {
+    if crate::watch_only::is_active_profile_watch_only(layout) {
+        return Err(
+            "Active profile is watch-only (cold treasury mode) and holds zero spending keys."
+                .to_owned(),
+        );
+    }
+    let wallet = open_wallet_for_layout(layout, pin)?;
+    with_network_lock(layout.network_profile(), || {
+        xcr_wallet::pq_wallet::load_wallet_birthday_epoch(&wallet)
+    })
+    .map_err(|e| sanitize_terminal_text(&e.to_string()))
+}
+
+/// Explicitly records `(birthday_epoch, start_note_index)` inside the active wallet's encrypted
+/// segmented `.poolcache` (`[S5-E2]`). No-op under `SlotRole::Decoy`.
+pub fn set_active_wallet_birthday_epoch(
+    layout: &Layout,
+    pin: &ZeroizingPassphrase,
+    birthday_epoch: u64,
+    start_note_index: u64,
+) -> Result<(), String> {
+    if crate::watch_only::is_active_profile_watch_only(layout) {
+        return Err(
+            "Active profile is watch-only (cold treasury mode) and holds zero spending keys."
+                .to_owned(),
+        );
+    }
+    let wallet = open_wallet_for_layout(layout, pin)?;
+    with_network_lock(layout.network_profile(), || {
+        xcr_wallet::pq_wallet::set_wallet_birthday_epoch(&wallet, birthday_epoch, start_note_index)
+    })
+    .map_err(|e| sanitize_terminal_text(&e.to_string()))
+}
+
+/// Requests a Suite `0x04` recursive `VerifiedEpochCheckpoint` from the local node via
+/// [`xcr_wallet::node_rpc::fetch_recursive_checkpoint`] (`[S5-E6]`).
+pub fn fetch_light_client_checkpoint(
+    layout: &Layout,
+    from_epoch: u64,
+    to_epoch: Option<u64>,
+) -> Result<RecursiveCheckpointReply, String> {
+    let addr = xcr_console_node::local_rpc(layout)?;
+    with_network_lock(layout.network_profile(), || {
+        xcr_wallet::node_rpc::fetch_recursive_checkpoint(addr, from_epoch, to_epoch)
+    })
+    .map_err(|e| sanitize_terminal_text(&e.to_string()))
+}
+
+/// Syncs a [`MobileLightClient`] across arbitrary epoch spans (100–1,000 years in `O(1)`
+/// `< 100 KiB`) against the local node via Suite `0x04` recursive STARK checkpoint verification
+/// ([`xcr_wallet::node_rpc::sync_light_client_via_recursive_checkpoint`], `[S5-E6]`).
+pub fn sync_light_client_checkpoint(
+    layout: &Layout,
+    client: &mut MobileLightClient,
+    to_epoch: Option<u64>,
+) -> Result<RecursiveCheckpointReply, String> {
+    let addr = xcr_console_node::local_rpc(layout)?;
+    sync_light_client_checkpoint_at(layout.network_profile(), addr, client, to_epoch)
+}
+
+/// Variant of [`sync_light_client_checkpoint`] targeting an explicit RPC `node_addr` (`[S5-E6]`).
+pub fn sync_light_client_checkpoint_at(
+    network: NetworkProfile,
+    node_addr: SocketAddr,
+    client: &mut MobileLightClient,
+    to_epoch: Option<u64>,
+) -> Result<RecursiveCheckpointReply, String> {
+    with_network_lock(network, || {
+        xcr_wallet::node_rpc::sync_light_client_via_recursive_checkpoint(
+            client, node_addr, to_epoch,
+        )
+    })
+    .map_err(|e| sanitize_terminal_text(&e.to_string()))
+}
+
+/// Scans the shielded pool for the active wallet with explicit [`PoolScanOptions`] (auto-filling
+/// persisted `birthday_epoch` / `birthday_start_index` when unset, `[S5-E2]`, `[S5-C1]`).
+pub fn scan_shielded_pool_with_options(
+    layout: &Layout,
+    pin: &ZeroizingPassphrase,
+    options: &PoolScanOptions,
+) -> Result<PoolView, String> {
+    if crate::watch_only::is_active_profile_watch_only(layout) {
+        return Err(
+            "Active profile is watch-only (cold treasury mode) and holds zero spending keys."
+                .to_owned(),
+        );
+    }
+    let addr = require_node_for_wallet(layout)?;
+    let wallet = open_wallet_for_layout(layout, pin)?;
+    let network = layout.network_profile();
+    let mut effective = options.clone();
+    if effective.birthday_epoch.is_none()
+        && effective.birthday_start_index.is_none()
+        && let Ok(Some((ep, idx))) = with_network_lock(network, || {
+            xcr_wallet::pq_wallet::load_wallet_birthday_epoch(&wallet)
+        })
+    {
+        if ep > 0 {
+            effective.birthday_epoch = Some(ep);
+        }
+        if idx > 0 {
+            effective.birthday_start_index = Some(idx);
+        }
+    }
+    with_network_lock(network, || {
+        xcr_wallet::pq_wallet::cli_pool_scan_with_options(&wallet, addr, &effective)
+    })
+    .map_err(|e| sanitize_terminal_text(&e.to_string()))
+}
+
+/// Consolidates fragmented unspent shielded-pool notes in parallel epoch waves via
+/// [`xcr_wallet::pq_wallet::consolidate_notes_batched`] (`[S5-C2]`).
+pub fn consolidate_shielded_notes_batched(
+    layout: &Layout,
+    pin: &ZeroizingPassphrase,
+    target_max_notes: usize,
+    batch_size: usize,
+) -> Result<(PoolView, ConsolidationBatchReport), String> {
+    if crate::watch_only::is_active_profile_watch_only(layout) {
+        return Err(
+            "Active profile is watch-only (cold treasury mode) and holds zero spending keys."
+                .to_owned(),
+        );
+    }
+    let addr = require_node_for_wallet(layout)?;
+    let wallet = open_wallet_for_layout(layout, pin)?;
+    with_network_lock(layout.network_profile(), || {
+        xcr_wallet::pq_wallet::consolidate_notes_batched(
+            &wallet,
+            DEFAULT_TX_FEE,
+            target_max_notes,
+            batch_size,
+            addr,
+        )
+    })
+    .map_err(|e| sanitize_terminal_text(&e.to_string()))
+}
+
+/// Builds, proves, and submits a retired-era shielded note revival (`SubmitEraMigrationRevival`)
+/// via [`xcr_wallet::pq_wallet::revive_retired_era_note`] (`[S5-E1]`).
+pub fn revive_retired_era_note(
+    layout: &Layout,
+    pin: &ZeroizingPassphrase,
+    req: &EraMigrationRevivalRequest,
+) -> Result<String, String> {
+    if crate::watch_only::is_active_profile_watch_only(layout) {
+        return Err(
+            "Active profile is watch-only (cold treasury mode) and holds zero spending keys."
+                .to_owned(),
+        );
+    }
+    let addr = require_node_for_wallet(layout)?;
+    let wallet = open_wallet_for_layout(layout, pin)?;
+    let resp = with_network_lock(layout.network_profile(), || {
+        xcr_wallet::pq_wallet::revive_retired_era_note(&wallet, req, addr)
+    })
+    .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
+    match resp {
+        NodeRpcResponse::ContractReceipt {
+            accepted: true,
+            message,
+            ..
+        } => {
+            let clean = sanitize_terminal_text(&message);
+            if clean.is_empty() {
+                Ok("Retired-era shielded note revived cleanly.".to_owned())
+            } else {
+                Ok(format!("Retired-era shielded note revived: {clean}"))
+            }
+        }
+        NodeRpcResponse::ContractPending { .. } => {
+            Ok("Retired-era shielded note revival queued — settles next epoch.".to_owned())
+        }
+        NodeRpcResponse::ContractReceipt {
+            accepted: false,
+            message,
+            ..
+        }
+        | NodeRpcResponse::Error(message) => Err(format!(
+            "Retired-era note revival refused: {}",
+            sanitize_terminal_text(&message)
+        )),
+        _ => Err("Unexpected reply from node during retired-era note revival.".to_owned()),
+    }
+}
+
+/// Builds, proves (under Suite `0x03`), and submits an emergency shielded-pool exit
+/// (`SubmitEmergencyPoolExit`) via [`xcr_wallet::pq_wallet::emergency_exit_pool_note`] (`[S5-E1]`).
+pub fn emergency_exit_pool_note(
+    layout: &Layout,
+    pin: &ZeroizingPassphrase,
+    req: &EmergencyPoolExitRequest,
+) -> Result<String, String> {
+    if crate::watch_only::is_active_profile_watch_only(layout) {
+        return Err(
+            "Active profile is watch-only (cold treasury mode) and holds zero spending keys."
+                .to_owned(),
+        );
+    }
+    let addr = require_node_for_wallet(layout)?;
+    let wallet = open_wallet_for_layout(layout, pin)?;
+    let resp = with_network_lock(layout.network_profile(), || {
+        xcr_wallet::pq_wallet::emergency_exit_pool_note(&wallet, req, addr)
+    })
+    .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
+    match resp {
+        NodeRpcResponse::ContractReceipt {
+            accepted: true,
+            message,
+            ..
+        } => {
+            let clean = sanitize_terminal_text(&message);
+            if clean.is_empty() {
+                Ok("Emergency shielded-pool exit accepted.".to_owned())
+            } else {
+                Ok(format!("Emergency shielded-pool exit accepted: {clean}"))
+            }
+        }
+        NodeRpcResponse::ContractPending { .. } => {
+            Ok("Emergency shielded-pool exit queued — settles next epoch.".to_owned())
+        }
+        NodeRpcResponse::ContractReceipt {
+            accepted: false,
+            message,
+            ..
+        }
+        | NodeRpcResponse::Error(message) => Err(format!(
+            "Emergency pool exit refused: {}",
+            sanitize_terminal_text(&message)
+        )),
+        _ => Err("Unexpected reply from node during emergency pool exit.".to_owned()),
+    }
 }
 
 /// Saves this wallet's public key (`pay_to.pub`) for the node to pay on next startup, refusing
@@ -1165,6 +2326,16 @@ fn network_tag(network: NetworkProfile) -> u8 {
     }
 }
 
+/// Canonical network tag matching `xcr_wallet::wallet_file::network_file_name` (`"mainnet"` /
+/// `"testnet"` / `"devnet"`).
+fn network_dir_tag(network: NetworkProfile) -> &'static str {
+    match network {
+        NetworkProfile::Mainnet => "mainnet",
+        NetworkProfile::TestnetBeta => "testnet",
+        NetworkProfile::LocalDevnet => "devnet",
+    }
+}
+
 fn load_decoy_cursor(
     network: NetworkProfile,
     account_addr: &Address,
@@ -1196,7 +2367,83 @@ fn save_decoy_cursor(
     }
 }
 
-fn load_stealth_cursor_for_role(
+fn clear_replaced_wallet_sidecars(wallet_path: &Path, network: NetworkProfile) {
+    for suffix in [
+        "accountbinding",
+        "stealthcursor",
+        "stealthpending",
+        "poolcache",
+    ] {
+        let base = xcr_wallet::sidecar_path_for_network(wallet_path, network, suffix);
+        let _ = fs::remove_file(&base);
+        if suffix == "poolcache"
+            && let Some(parent) = base.parent()
+            && let Some(base_name) = base.file_name().and_then(|n| n.to_str())
+        {
+            let prefix = format!("{base_name}.seg.");
+            if let Ok(rd) = fs::read_dir(parent) {
+                for entry in rd.flatten() {
+                    if let Some(name) = entry.file_name().to_str()
+                        && name.starts_with(&prefix)
+                    {
+                        let _ = fs::remove_file(entry.path());
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn record_new_wallet_birthday_epoch(
+    layout: &Layout,
+    wallet_path: &Path,
+    passphrase: &ZeroizingPassphrase,
+) -> Result<(), String> {
+    let network = layout.network_profile();
+    let (mut birthday_epoch, mut start_note_index) = match network {
+        NetworkProfile::Mainnet => {
+            let now = now_unix();
+            let interval = network.epoch_interval_secs().max(1);
+            let est = now
+                .saturating_sub(xcr_consensus::MAINNET_GENESIS_UNIX)
+                .checked_div(interval)
+                .unwrap_or(0)
+                .saturating_sub(1_440);
+            (est, 0u64)
+        }
+        NetworkProfile::TestnetBeta | NetworkProfile::LocalDevnet => (0u64, 0u64),
+    };
+
+    if let Ok(addr) = xcr_console_node::local_rpc(layout) {
+        if let Ok(
+            NodeRpcResponse::Status { epoch, .. } | NodeRpcResponse::NetworkTelemetry { epoch, .. },
+        ) = rpc_call_bounded_patience(addr, &NodeRpcRequest::GetStatus, Duration::from_secs(3))
+        {
+            birthday_epoch = epoch.0;
+        }
+        if let Ok(NodeRpcResponse::PqPoolCompactHeaders { total_notes, .. }) =
+            rpc_call_bounded_patience(
+                addr,
+                &NodeRpcRequest::GetPqPoolCompactHeaders {
+                    start_index: 0,
+                    shard_hint: None,
+                    limit: 1,
+                },
+                Duration::from_secs(3),
+            )
+        {
+            start_note_index = total_notes;
+        }
+    }
+
+    let wallet = xcr_wallet::WalletFile::with_passphrase(wallet_path, passphrase.clone());
+    with_network_lock(network, || {
+        xcr_wallet::pq_wallet::set_wallet_birthday_epoch(&wallet, birthday_epoch, start_note_index)
+    })
+    .map_err(|e| sanitize_terminal_text(&e.to_string()))
+}
+
+pub(crate) fn load_stealth_cursor_for_role(
     wallet_path: &Path,
     network: NetworkProfile,
     account_addr: &Address,
@@ -1216,7 +2463,10 @@ fn load_stealth_cursor_for_role(
     if &bytes[8..40] != account_addr.as_bytes() {
         return 0;
     }
-    u64::from_le_bytes(bytes[40..48].try_into().expect("8 bytes"))
+    let Ok(arr) = bytes[40..48].try_into() else {
+        return 0;
+    };
+    u64::from_le_bytes(arr)
 }
 
 fn save_stealth_cursor_for_role(
@@ -1226,17 +2476,18 @@ fn save_stealth_cursor_for_role(
     node_addr: SocketAddr,
     role: SlotRole,
     next_seq: u64,
-) {
+) -> Result<(), String> {
     if role.is_decoy() {
         save_decoy_cursor(network, account_addr, node_addr, next_seq);
-        return;
+        return Ok(());
     }
     let path = xcr_wallet::sidecar_path_for_network(wallet_path, network, "stealthcursor");
     let mut buf = [0u8; STEALTH_CURSOR_BYTES];
     buf[..8].copy_from_slice(&STEALTH_CURSOR_MAGIC);
     buf[8..40].copy_from_slice(account_addr.as_bytes());
     buf[40..48].copy_from_slice(&next_seq.to_le_bytes());
-    let _ = xcr_secrets::write_owner_only_file(&path, &buf);
+    xcr_secrets::write_owner_only_file(&path, &buf)
+        .map_err(|e| sanitize_terminal_text(&e.to_string()))
 }
 
 fn scan_and_claim_stealth_for_wallet(
@@ -1279,7 +2530,7 @@ fn scan_and_claim_stealth_for_wallet(
             amt,
             &one_time_address.short_hex(),
             dec_memo.as_deref().unwrap_or(""),
-        );
+        )?;
     }
 
     if explicit_from_seq.is_none() && next_seq != start_seq {
@@ -1290,7 +2541,7 @@ fn scan_and_claim_stealth_for_wallet(
             node_addr,
             role,
             next_seq,
-        );
+        )?;
     }
 
     Ok(PassiveStealthScan {
@@ -1396,7 +2647,7 @@ fn register_account_with_seed(
         return Ok(MAINNET_ACCOUNT_NOTE.to_owned());
     }
     let keys = xcr_sdk::wallet_keys::network_seed_zeroizing(master_seed.as_bytes(), network);
-    let grant = Amount::from_credits(20).expect("20 XCR fits in Amount");
+    let grant = Amount::from_bits(20u128 * BITS_PER_CREDIT);
     let daily = xcr_types::DEFAULT_ACCOUNT_DAILY_LIMIT;
     let (address, public_key, signature) =
         xcr_sdk::sign_account_registration(&network.chain_domain(), keys.as_bytes(), daily, grant);
@@ -1432,7 +2683,9 @@ fn registration_note(response: NodeRpcResponse) -> String {
     }
 }
 
-fn format_exact_xcr(amount: Amount) -> String {
+/// Formats any full-range `u128` [`Amount`] with exact 12-decimal precision and zero `u64`
+/// truncation (`[S5-M1]`).
+pub fn format_exact_xcr(amount: Amount) -> String {
     let bits = amount.bits();
     format!(
         "{}.{:012} XCR",
@@ -1907,7 +3160,8 @@ mod tests {
             Amount::from_credits(12).unwrap(),
             hostile_ref,
             hostile_memo,
-        );
+        )
+        .unwrap();
         // Duplicate `(kind, reference)` must not double-append:
         append_history_dedup(
             &layout.wallet_file(),
@@ -1918,7 +3172,8 @@ mod tests {
             Amount::from_credits(12).unwrap(),
             hostile_ref,
             hostile_memo,
-        );
+        )
+        .unwrap();
 
         let lines = recent_activity_lines(layout, &pin, 10).unwrap();
         assert_eq!(lines.len(), 1);
@@ -2066,7 +3321,8 @@ mod tests {
             Amount::from_credits(50).unwrap(),
             "tx_real_secret_1",
             "real salary",
-        );
+        )
+        .unwrap();
         append_history_dedup(
             &wallet_path,
             layout.network_profile(),
@@ -2076,7 +3332,8 @@ mod tests {
             Amount::from_credits(1).unwrap(),
             "tx_decoy_noop",
             "decoy memo",
-        );
+        )
+        .unwrap();
         let real_hist =
             recent_activity_lines_with_seed(layout, &real_master, real_role, 10).unwrap();
         assert_eq!(real_hist.len(), 1);
@@ -2374,5 +3631,722 @@ mod tests {
                 .unwrap_err()
                 .contains("BiDi")
         );
+    }
+
+    #[test]
+    fn slh_dsa_256s_rotation_escape_recovery_stateless_guardian_and_decoy_isolation() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use xcr_p2p::{ChannelTag, DatagramEndpoint, GuardianKeyWire};
+        use xcr_sdk::guardian_keys::GuardianRecord;
+        use xcr_sdk::key_rotation::{KeyRecord, escape_keypair_shake256};
+
+        use crate::profiles::{
+            active_account_binding, active_account_binding_for_role, active_account_scheme,
+            active_account_scheme_badge, active_account_scheme_for_role, switch_wallet_profile,
+        };
+
+        let tmp = TempLayout::new("slh-guardian-s5");
+        let layout = &tmp.layout;
+        let real_pass = "slh-real-passphrase-1";
+        let decoy_pass = "slh-decoy-passphrase-9";
+        let target_pass = "slh-target-passphrase-2";
+
+        // Create a second target profile for cross-profile `SLH-DSA-256s` rotation before
+        // switching back to the primary profile `@vaultowner.xcr`:
+        let _target_created =
+            create_profile_wallet(layout, Some("@slhtarget.xcr"), target_pass, false).unwrap();
+        let target_pin = ZeroizingPassphrase::new(target_pass.to_owned());
+        let (target_master, _, _, _) = unlock_active_wallet(layout, &target_pin).unwrap();
+
+        let _created =
+            create_profile_wallet(layout, Some("@vaultowner.xcr"), real_pass, false).unwrap();
+        let wallet_path = active_wallet_path(layout);
+
+        // Install duress decoy slot inside the same XCRENC06 file:
+        let mut decoy_raw = xcr_sdk::new_master_seed();
+        let decoy_words = xcr_sdk::encode_mnemonic_24(&decoy_raw);
+        xcr_secrets::zeroize_bytes(&mut decoy_raw);
+        xcr_wallet::duress_pin::set_duress_pin(
+            &wallet_path,
+            real_pass,
+            decoy_pass,
+            Some(&decoy_words),
+        )
+        .expect("install duress decoy");
+
+        let real_pin = ZeroizingPassphrase::new(real_pass.to_owned());
+        let decoy_pin = ZeroizingPassphrase::new(decoy_pass.to_owned());
+        let (real_master, real_role, _, real_genesis_addr) =
+            unlock_active_wallet(layout, &real_pin).unwrap();
+        let (decoy_master, decoy_role, _, _) = unlock_active_wallet(layout, &decoy_pin).unwrap();
+        assert!(!real_role.is_decoy());
+        assert!(decoy_role.is_decoy());
+
+        let network = layout.network_profile();
+        let real_net =
+            xcr_sdk::wallet_keys::network_seed_zeroizing(real_master.as_bytes(), network);
+        let target_net =
+            xcr_sdk::wallet_keys::network_seed_zeroizing(target_master.as_bytes(), network);
+        let expected_slh_pk =
+            xcr_sdk::slh_dsa_256s_account_keypair(real_net.as_bytes()).public_key();
+        let expected_target_slh_pk =
+            xcr_sdk::slh_dsa_256s_account_keypair(target_net.as_bytes()).public_key();
+        let expected_shake_root = escape_keypair_shake256(real_net.as_bytes())
+            .public_key()
+            .root;
+
+        // Before rotation: Genesis Hybrid65 scheme.
+        assert_eq!(active_account_scheme(layout), xcr_sdk::ACCOUNT_SCHEME);
+        assert_eq!(active_account_binding(layout), None);
+
+        let key_record_state: Arc<Mutex<Option<KeyRecord>>> = Arc::new(Mutex::new(None));
+        let guardian_state: Arc<Mutex<Option<GuardianRecord>>> = Arc::new(Mutex::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut server =
+            DatagramEndpoint::bind_loopback(0xc5f1, Duration::from_millis(25)).unwrap();
+        let server_addr = server.local_addr();
+        layout.ensure_dirs().unwrap();
+        let _node_lock = xcr_console_node::try_acquire_node_lock(&layout.node_dir()).unwrap();
+        fs::write(
+            xcr_console_node::layout::bound_port_file(&layout.node_dir()),
+            format!("{}\n", server_addr.port()),
+        )
+        .unwrap();
+
+        let kr_bg = Arc::clone(&key_record_state);
+        let gd_bg = Arc::clone(&guardian_state);
+        let stop_bg = Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((src, pkt)) = server.recv_packet() else {
+                    continue;
+                };
+                let Some(req) = NodeRpcRequest::decode(&pkt.frame.payload) else {
+                    continue;
+                };
+                let inner = match req {
+                    NodeRpcRequest::WithCookie { inner, .. } => *inner,
+                    other => other,
+                };
+                let resp = match inner {
+                    NodeRpcRequest::GetStatus => NodeRpcResponse::Status {
+                        epoch: xcr_types::EpochId(1_000),
+                        circulating_supply: Amount::from_credits(1_000_000).unwrap(),
+                        total_burned: Amount::ZERO,
+                        finalized_tx_count: 10,
+                        state_root: Hash32::from_bytes([0x11; 32]),
+                        validator_address: Address::ZERO,
+                    },
+                    NodeRpcRequest::GetKeyRecord { account } => {
+                        let rec = if account == real_genesis_addr {
+                            *kr_bg.lock().unwrap()
+                        } else {
+                            None
+                        };
+                        NodeRpcResponse::KeyRecordInfo {
+                            account,
+                            record: rec,
+                        }
+                    }
+                    NodeRpcRequest::RotateAccountKey(wire) => {
+                        assert_eq!(wire.account, real_genesis_addr);
+                        assert_eq!(wire.new_pubkey.scheme, SignatureScheme::SlhDsa256s);
+                        if wire.generation == 1 {
+                            assert_eq!(wire.new_pubkey, expected_slh_pk);
+                        } else {
+                            assert_eq!(wire.generation, 2);
+                            assert_eq!(wire.new_pubkey, expected_target_slh_pk);
+                        }
+                        let mut g = kr_bg.lock().unwrap();
+                        let prev = *g;
+                        *g = Some(KeyRecord {
+                            active_pubkey: wire.new_pubkey,
+                            generation: wire.generation,
+                            escape_root: prev.and_then(|p| p.escape_root),
+                            escape_signed_only: prev.is_some_and(|p| p.escape_signed_only),
+                        });
+                        NodeRpcResponse::ContractReceipt {
+                            accepted: true,
+                            contract_id: Hash32::from_bytes([0xaa; 32]),
+                            amount: Amount::ZERO,
+                            new_state_root: Hash32::from_bytes([0x22; 32]),
+                            message: "rotated".into(),
+                        }
+                    }
+                    NodeRpcRequest::RegisterEscapeKey(reg) => {
+                        assert_eq!(reg.account, real_genesis_addr);
+                        assert_eq!(reg.escape_root, expected_shake_root);
+                        assert!(reg.escape_signed_only);
+                        let mut g = kr_bg.lock().unwrap();
+                        let prev_gen = g.map_or(0, |r| r.generation);
+                        let active_pk = g.map_or(reg.pubkey, |r| r.active_pubkey);
+                        *g = Some(KeyRecord {
+                            active_pubkey: active_pk,
+                            generation: prev_gen,
+                            escape_root: Some(reg.escape_root),
+                            escape_signed_only: reg.escape_signed_only,
+                        });
+                        NodeRpcResponse::ContractReceipt {
+                            accepted: true,
+                            contract_id: reg.tx_id,
+                            amount: reg.fee,
+                            new_state_root: Hash32::from_bytes([0x23; 32]),
+                            message: "escape registered".into(),
+                        }
+                    }
+                    NodeRpcRequest::GetGuardianKey { owner } => {
+                        let wire = match (owner == real_genesis_addr)
+                            .then(|| *gd_bg.lock().unwrap())
+                            .flatten()
+                        {
+                            Some(r) => GuardianKeyWire {
+                                owner,
+                                registered: true,
+                                generation: r.generation,
+                                root: r.root,
+                                active_from_unix: r.active_from_unix,
+                                previous_root: r.previous_root,
+                            },
+                            None => GuardianKeyWire {
+                                owner,
+                                registered: false,
+                                generation: 0,
+                                root: Hash32::ZERO,
+                                active_from_unix: 0,
+                                previous_root: Hash32::ZERO,
+                            },
+                        };
+                        NodeRpcResponse::GuardianKeyRecord(wire)
+                    }
+                    NodeRpcRequest::RegisterGuardianKey(reg) => {
+                        assert_eq!(reg.owner, real_genesis_addr);
+                        let mut guard = gd_bg.lock().unwrap();
+                        let next = GuardianRecord::after_registration(
+                            guard.as_ref(),
+                            reg.generation,
+                            reg.new_root,
+                            reg.active_from_unix,
+                        )
+                        .expect("valid guardian record");
+                        *guard = Some(next);
+                        NodeRpcResponse::ContractReceipt {
+                            accepted: true,
+                            contract_id: reg.tx_id,
+                            amount: Amount::ZERO,
+                            new_state_root: Hash32::from_bytes([0x24; 32]),
+                            message: "guardian registered".into(),
+                        }
+                    }
+                    other => panic!("unexpected RPC in slh/guardian test: {other:?}"),
+                };
+                let _ = server.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+            }
+        });
+
+        // 1. Decoy PIN refuses rotation / escape registration / stateless guardian cleanly without
+        //    mutating any real sidecars:
+        assert!(rotate_account_to_slh_dsa_256s(layout, &decoy_pin, None).is_err());
+        assert!(register_escape_key_shake256(layout, &decoy_pin, true).is_err());
+        assert!(
+            rotate_account_with_escape_key(layout, &decoy_pin, None, SignatureScheme::SlhDsa256s)
+                .is_err()
+        );
+        assert!(register_stateless_guardian(layout, &decoy_pin, None).is_err());
+        assert_eq!(active_account_binding(layout), None);
+
+        // 2. Register FORS-SHAKE256 escape key with `--escape-only` (`escape_signed_only = true`),
+        //    then rotate directly via `rotate_account_with_escape_key` to `SLH-DSA-256s` (`0x07`)!
+        let esc_reg = register_escape_key_shake256(layout, &real_pin, true)
+            .expect("register FORS-SHAKE256 escape key");
+        assert!(esc_reg.contains("FORS-SHAKE256") && esc_reg.contains("escape-signed-only"));
+
+        let esc_rot =
+            rotate_account_with_escape_key(layout, &real_pin, None, SignatureScheme::SlhDsa256s)
+                .expect("escape-only rotation to SLH-DSA-256s");
+        assert!(esc_rot.contains("SLH-DSA-256s (0x07)"));
+
+        // Verify scheme detection & decoy isolation after rotation:
+        assert_eq!(active_account_scheme(layout), SignatureScheme::SlhDsa256s);
+        assert_eq!(
+            active_account_scheme_for_role(layout, real_role),
+            SignatureScheme::SlhDsa256s
+        );
+        assert_eq!(
+            active_account_scheme_for_role(layout, decoy_role),
+            xcr_sdk::ACCOUNT_SCHEME
+        );
+        assert_eq!(active_account_binding_for_role(layout, decoy_role), None);
+        let badge = active_account_scheme_badge(layout, real_role);
+        assert!(badge.contains("SLH-DSA-256s (0x07)") && badge.contains("gen 1"));
+        assert!(!active_account_scheme_badge(layout, decoy_role).contains("SLH-DSA-256s"));
+
+        // Re-syncing binding via `sync_account_binding` returns gen 1 SlhDsa256s for real PIN:
+        let synced = sync_account_binding(layout, &real_pin).expect("sync binding");
+        assert_eq!(synced.account_address, real_genesis_addr);
+        assert_eq!(synced.active_scheme, SignatureScheme::SlhDsa256s);
+        assert_eq!(synced.generation, 1);
+
+        // 3. Register `StatelessGuardianKey` (`SLH-DSA-256s`), check status summary, and sign!
+        let g_msg = register_stateless_guardian(layout, &real_pin, None)
+            .expect("register stateless SLH-DSA-256s guardian");
+        assert!(g_msg.contains("unlimited"));
+
+        let g_summary = guardian_status_summary_with_seed(layout, &real_master, real_role)
+            .expect("guardian status summary");
+        assert!(g_summary.is_stateless);
+        assert!(g_summary.can_rotate_proactively);
+        assert!(!g_summary.low_signatures_warning);
+        assert_eq!(
+            g_summary.signatures_left,
+            Some(STATELESS_GUARDIAN_UNLIMITED_SIGNATURES)
+        );
+        assert!(g_summary.summary.contains("Stateless PQ"));
+
+        // Decoy guardian status stays isolated (NoneRegistered, never leaks real guardian):
+        let decoy_g = guardian_status_summary_with_seed(layout, &decoy_master, decoy_role)
+            .expect("decoy guardian summary");
+        assert_eq!(decoy_g.status, GuardianStatus::NoneRegistered);
+        assert!(!decoy_g.is_stateless);
+
+        let (g_pk, g_sig) =
+            authorize_stateless_guardian(layout, &real_pin, b"cancel-vault-emergency")
+                .expect("authorize stateless guardian");
+        assert_eq!(g_pk.scheme, SignatureScheme::SlhDsa256s);
+        let stored_rec = guardian_state.lock().unwrap().unwrap();
+        assert!(xcr_sdk::StatelessGuardianKey::verify_against_record(
+            &stored_rec,
+            now_unix(),
+            b"cancel-vault-emergency",
+            &g_sig
+        ));
+
+        // 3b. Direct `rotate_account_to_slh_dsa_256s` respects `escape_signed_only`, rejects
+        //     rotating to the identical active key, and succeeds rotating `SLH-DSA-256s` gen 1 ->
+        //     a second profile `@slhtarget.xcr` (`gen 2`) once `escape_signed_only` is cleared:
+        assert!(rotate_account_to_slh_dsa_256s(layout, &real_pin, None).is_err());
+        {
+            let mut g = key_record_state.lock().unwrap();
+            if let Some(ref mut r) = *g {
+                r.escape_signed_only = false;
+            }
+        }
+        let same_key_err = rotate_account_to_slh_dsa_256s(layout, &real_pin, None).unwrap_err();
+        assert!(
+            same_key_err.contains("same key"),
+            "expected same-key refusal: {same_key_err}"
+        );
+        let rot2 = rotate_account_to_slh_dsa_256s(
+            layout,
+            &real_pin,
+            Some(("@slhtarget.xcr", &target_pin)),
+        )
+        .expect("cross-profile direct SLH-DSA-256s rotation");
+        assert!(rot2.contains("SLH-DSA-256s (0x07)"));
+        switch_wallet_profile(layout, "@slhtarget.xcr").expect("switch to target profile");
+        let target_binding = active_account_binding(layout).expect("target accountbinding saved");
+        assert_eq!(target_binding.account_address, real_genesis_addr);
+        assert_eq!(target_binding.active_scheme, SignatureScheme::SlhDsa256s);
+        assert_eq!(target_binding.generation, 2);
+        switch_wallet_profile(layout, "@vaultowner.xcr").expect("switch back to owner profile");
+
+        // 4. Verify legacy WOTS+ `< 100` leaves warning helper (`[S5-C4]`):
+        let low_wots = summarize_guardian_status(GuardianStatus::Ready {
+            generation: 1,
+            signatures_left: 42,
+        });
+        assert!(!low_wots.is_stateless);
+        assert!(low_wots.low_signatures_warning);
+        assert!(low_wots.can_rotate_proactively);
+        assert!(
+            low_wots.summary.contains("WARNING") && low_wots.summary.contains("42"),
+            "low_wots={}",
+            low_wots.summary
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn u128_payment_announce_errors_reannounce_stealth_v4_birthday_and_suite04_sync() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use xcr_p2p::{ChannelTag, DatagramEndpoint};
+
+        let tmp = TempLayout::new("u128-v4-bday-s04");
+        let layout = &tmp.layout;
+        layout.ensure_dirs().unwrap();
+
+        let reject_announce = Arc::new(AtomicBool::new(false));
+        let announce_attempts = Arc::new(AtomicUsize::new(0));
+        let saw_compact_u128 = Arc::new(AtomicBool::new(false));
+        let saw_slh_compact_sig = Arc::new(AtomicBool::new(false));
+        let fetched_stealth_seqs = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let expected_slh_pub: Arc<Mutex<Option<PublicKey>>> = Arc::new(Mutex::new(None));
+        let stealth_headers_slot: Arc<Mutex<Vec<xcr_p2p::rpc::CompactStealthHeaderWire>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let stealth_records_slot: Arc<Mutex<Vec<xcr_p2p::rpc::StealthOutputRecordV3>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let serve_bad_suite = Arc::new(AtomicBool::new(true));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let mut server =
+            DatagramEndpoint::bind_loopback(0xc5f2, Duration::from_millis(25)).unwrap();
+        let server_addr = server.local_addr();
+        let _node_lock = xcr_console_node::try_acquire_node_lock(&layout.node_dir()).unwrap();
+        fs::write(
+            xcr_console_node::layout::bound_port_file(&layout.node_dir()),
+            format!("{}\n", server_addr.port()),
+        )
+        .unwrap();
+
+        let rej_bg = Arc::clone(&reject_announce);
+        let att_bg = Arc::clone(&announce_attempts);
+        let u128_bg = Arc::clone(&saw_compact_u128);
+        let slh_bg = Arc::clone(&saw_slh_compact_sig);
+        let slh_pub_bg = Arc::clone(&expected_slh_pub);
+        let sh_bg = Arc::clone(&stealth_headers_slot);
+        let sr_bg = Arc::clone(&stealth_records_slot);
+        let fseq_bg = Arc::clone(&fetched_stealth_seqs);
+        let bad_suite_bg = Arc::clone(&serve_bad_suite);
+        let stop_bg = Arc::clone(&stop);
+
+        let srv = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((src, pkt)) = server.recv_packet() else {
+                    continue;
+                };
+                let Some(req) = NodeRpcRequest::decode(&pkt.frame.payload) else {
+                    continue;
+                };
+                let inner = match req {
+                    NodeRpcRequest::WithCookie { inner, .. } => *inner,
+                    other => other,
+                };
+                let resp = match inner {
+                    NodeRpcRequest::GetStatus => NodeRpcResponse::Status {
+                        epoch: xcr_types::EpochId(55_000),
+                        circulating_supply: Amount::from_credits(10_000_000_000).unwrap(),
+                        total_burned: Amount::ZERO,
+                        finalized_tx_count: 100,
+                        state_root: Hash32::from_bytes([0x44; 32]),
+                        validator_address: Address::ZERO,
+                    },
+                    NodeRpcRequest::GetPqPoolCompactHeaders { start_index, .. } => {
+                        NodeRpcResponse::PqPoolCompactHeaders {
+                            total_notes: 987_654,
+                            start_index,
+                            headers: Vec::new(),
+                        }
+                    }
+                    NodeRpcRequest::RegisterAccount { .. } => NodeRpcResponse::ContractReceipt {
+                        accepted: true,
+                        contract_id: Hash32::ZERO,
+                        amount: Amount::ZERO,
+                        new_state_root: Hash32::ZERO,
+                        message: "registered".into(),
+                    },
+                    NodeRpcRequest::PublishStealthAddress { .. } => {
+                        NodeRpcResponse::StealthAddressPublished { id: Hash32::ZERO }
+                    }
+                    NodeRpcRequest::GetAccount { .. } => NodeRpcResponse::AccountInfo {
+                        found: true,
+                        balance: Amount::from_credits(5_000_000_000).unwrap(),
+                        nonce: 7,
+                        daily_limit: Amount::from_credits(5_000_000_000).unwrap(),
+                    },
+                    NodeRpcRequest::SubmitBulletproofFastPay {
+                        tx,
+                        bulletproof_672,
+                        ..
+                    } => {
+                        if let xcr_types::TransactionKind::FastTransfer { amount, .. } = &tx.kind
+                            && amount.bits() > u128::from(u64::MAX)
+                        {
+                            assert!(
+                                bulletproof_672.is_empty(),
+                                "u128 payments > u64::MAX must route via 0-byte compact proof"
+                            );
+                            u128_bg.store(true, Ordering::Relaxed);
+                        }
+                        if let Some(pk) = *slh_pub_bg.lock().unwrap()
+                            && tx.signature_bytes.len() == xcr_sdk::SLH_DSA_256S_WIRE_SIG_BYTES
+                        {
+                            xcr_sdk::verify_agile_account_message(
+                                &pk,
+                                tx.id.as_bytes(),
+                                &tx.signature_bytes,
+                            )
+                            .expect("SLH-DSA-256s compact signature must verify");
+                            slh_bg.store(true, Ordering::Relaxed);
+                        }
+                        NodeRpcResponse::FastPayReceipt {
+                            accepted: true,
+                            tx_id: tx.id,
+                            finality_latency_ms: 25,
+                            fee_worker: Amount::from_bits(5),
+                            fee_burned: Amount::from_bits(2),
+                            new_state_root: Hash32::from_bytes([0x55; 32]),
+                            message: "accepted".into(),
+                        }
+                    }
+                    NodeRpcRequest::AnnounceStealthOutputV3 { .. } => {
+                        att_bg.fetch_add(1, Ordering::Relaxed);
+                        if rej_bg.load(Ordering::Relaxed) {
+                            NodeRpcResponse::Error("rate limited".into())
+                        } else {
+                            NodeRpcResponse::AckStealthAnnounce
+                        }
+                    }
+                    NodeRpcRequest::GetStealthHeadersSince {
+                        since_seq, limit, ..
+                    } => {
+                        let hdrs = sh_bg.lock().unwrap();
+                        let start = (since_seq as usize).min(hdrs.len());
+                        let end = (start + (limit as usize).min(4)).min(hdrs.len());
+                        NodeRpcResponse::StealthHeadersSince {
+                            headers: hdrs[start..end].to_vec(),
+                            next_seq: end as u64,
+                            total_seq: hdrs.len() as u64,
+                            has_more: end < hdrs.len(),
+                        }
+                    }
+                    NodeRpcRequest::GetStealthAnnouncementsBySeq { seqs } => {
+                        fseq_bg.lock().unwrap().extend_from_slice(&seqs);
+                        let recs = sr_bg.lock().unwrap();
+                        let out = seqs
+                            .into_iter()
+                            .filter_map(|s| recs.get(s as usize).cloned().map(|r| (s, r)))
+                            .collect();
+                        NodeRpcResponse::StealthAnnouncementsBySeq { records: out }
+                    }
+                    NodeRpcRequest::GetRecursiveCheckpoint {
+                        from_epoch,
+                        to_epoch,
+                    } => {
+                        if bad_suite_bg.load(Ordering::Relaxed) {
+                            NodeRpcResponse::RecursiveCheckpoint {
+                                found: true,
+                                proof_suite_id: 0x01,
+                                from_epoch,
+                                to_epoch: to_epoch.unwrap_or(55_000),
+                                state_root: Hash32::from_bytes([0x44; 32]),
+                                committee_root: Hash32::from_bytes([0x77; 32]),
+                                checkpoint_bytes: vec![0x01, 0x02, 0x03],
+                            }
+                        } else {
+                            NodeRpcResponse::RecursiveCheckpoint {
+                                found: true,
+                                proof_suite_id: xcr_sdk::PROOF_SUITE_RECURSIVE_STARK,
+                                from_epoch,
+                                to_epoch: to_epoch.unwrap_or(55_000),
+                                state_root: Hash32::from_bytes([0x44; 32]),
+                                committee_root: Hash32::from_bytes([0x77; 32]),
+                                checkpoint_bytes: vec![0xDE, 0xAD, 0xBE, 0xEF],
+                            }
+                        }
+                    }
+                    other => panic!("unexpected RPC in u128/v4/s04 test: {other:?}"),
+                };
+                let _ = server.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+            }
+        });
+
+        // 1. Newly created wallet automatically persists live `(birthday_epoch, start_note_index)`:
+        let pass = "treasury-pass-1234";
+        let _w = create_wallet(layout, pass, false).expect("create wallet online");
+        let pin = ZeroizingPassphrase::new(pass.to_owned());
+        assert_eq!(
+            wallet_birthday_epoch(layout, &pin).expect("load birthday"),
+            Some((55_000, 987_654))
+        );
+        set_active_wallet_birthday_epoch(layout, &pin, 60_000, 1_000_000).expect("update birthday");
+        assert_eq!(
+            wallet_birthday_epoch(layout, &pin).expect("load updated birthday"),
+            Some((60_000, 1_000_000))
+        );
+
+        // 2. Stealth V4 (`ML-KEM-1024 + SHAKE256 + SLH-DSA-256s`) URI & view key round-trip:
+        let (master, role, _, acct_addr) = unlock_active_wallet(layout, &pin).unwrap();
+        let (meta_v4, uri_v4) = stealth_address_v4(layout, &pin).expect("stealth_address_v4");
+        let (meta_v4_seed, uri_v4_seed) = stealth_address_v4_with_seed(layout, &master);
+        assert_eq!(meta_v4, meta_v4_seed);
+        assert_eq!(uri_v4, uri_v4_seed);
+        assert_eq!(
+            xcr_wallet::stealth::parse_stealth_v4_uri(&uri_v4),
+            Some(meta_v4)
+        );
+        let (out_v4, ss_v4, mk_v4) =
+            xcr_wallet::stealth::derive_stealth_payment_v4_for_uri(&uri_v4, None)
+                .expect("derive V4 payment");
+        let vk_v4 = stealth_view_key_v4(layout, &pin).expect("stealth_view_key_v4");
+        let (got_ss, got_mk) = vk_v4.scan_and_open_v4(&out_v4).expect("V4 view key opens");
+        assert_eq!(&got_ss, ss_v4.as_bytes());
+        assert_eq!(&got_mk, mk_v4.as_bytes());
+
+        // 3. Multi-billion `u128` payment (`2,500,000,000.123456789012 XCR` > `u64::MAX`!):
+        let huge_amt = xcr_sdk::parse_decimal_xcr("2500000000.123456789012").unwrap();
+        assert!(huge_amt.bits() > u128::from(u64::MAX));
+        assert_eq!(format_exact_xcr(huge_amt), "2500000000.123456789012 XCR");
+
+        let rcpt_meta = xcr_sdk::stealth_keypair(&[0x73; 32]).meta_address();
+        let rcpt_uri = rcpt_meta.to_uri();
+        let sent_msg = send_payment(
+            layout,
+            &pin,
+            &rcpt_uri,
+            "2500000000.123456789012",
+            "institutional settlement",
+        )
+        .expect("u128 multi-billion payment succeeds");
+        assert_eq!(sent_msg, "Sent privately (2500000000.123456789012 XCR).");
+        assert!(saw_compact_u128.load(Ordering::Relaxed));
+
+        // 3b. Compact payment under explicit `SLH-DSA-256s` `RotatedAccountBinding`:
+        let net_seed = xcr_sdk::wallet_keys::network_seed_zeroizing(
+            master.as_bytes(),
+            layout.network_profile(),
+        );
+        *expected_slh_pub.lock().unwrap() =
+            Some(xcr_sdk::slh_dsa_256s_account_keypair(net_seed.as_bytes()).public_key());
+        let slh_binding = RotatedAccountBinding {
+            account_address: acct_addr,
+            active_scheme: SignatureScheme::SlhDsa256s,
+            generation: 1,
+        };
+        let slh_msg = send_compact_payment_for_account(
+            layout,
+            &pin,
+            &slh_binding,
+            &rcpt_uri,
+            "25000000",
+            "post-lattice settlement",
+        )
+        .expect("SLH-DSA-256s u128 compact send");
+        assert!(slh_msg.contains("25000000.000000000000 XCR") && slh_msg.contains("SLH-DSA-256s"));
+        assert!(saw_slh_compact_sig.load(Ordering::Relaxed));
+
+        // 4. Surfaced `AnnounceStealthOutputV3` failure (NEVER swallowed) + `reannounce_stealth_output`:
+        reject_announce.store(true, Ordering::Relaxed);
+        announce_attempts.store(0, Ordering::Relaxed);
+        let ann_err = send_payment(layout, &pin, &rcpt_uri, "1.0", "must surface announce err")
+            .expect_err("AnnounceStealthOutputV3 failure must be surfaced");
+        assert!(
+            ann_err.contains("AnnounceStealthOutputV3 failed"),
+            "ann_err={ann_err}"
+        );
+        assert!(announce_attempts.load(Ordering::Relaxed) >= 3);
+
+        reject_announce.store(false, Ordering::Relaxed);
+        let (reann_out, _, reann_mk) =
+            xcr_crypto::derive_stealth_output_with_memo_key(&rcpt_meta, &[0x84; 32]).unwrap();
+        let reann_memo = xcr_crypto::seal_stealth_memo(&reann_mk, "reannounced");
+        reannounce_stealth_output(layout, reann_out.to_bytes(), reann_memo)
+            .expect("explicit reannounce succeeds");
+
+        // 5. Streaming compact stealth header scan (`scan_and_claim_stealth_with_options`) & cursor reset:
+        let my_meta = xcr_sdk::stealth_keypair(net_seed.as_bytes()).meta_address();
+        let (my_out, _, my_mk) =
+            xcr_crypto::derive_stealth_output_with_memo_key(&my_meta, &[0x95; 32]).unwrap();
+        let my_enc_memo = xcr_crypto::seal_stealth_memo(&my_mk, "compact hit");
+        let other_out = reann_out;
+        {
+            let mut hdrs = stealth_headers_slot.lock().unwrap();
+            let mut recs = stealth_records_slot.lock().unwrap();
+            for seq in 0..8u64 {
+                if seq == 6 {
+                    hdrs.push(xcr_p2p::rpc::CompactStealthHeaderWire {
+                        seq,
+                        view_tag: my_out.view_tag,
+                        pq_view_tag: my_out.view_tag,
+                        epoch_hint: 65_000,
+                        short_digest: [my_out.one_time_address.0[0], my_out.one_time_address.0[1]],
+                    });
+                    recs.push((
+                        my_out.one_time_address,
+                        Amount::from_credits(3).unwrap(),
+                        my_out.ephemeral_pub,
+                        my_out.view_tag,
+                        my_enc_memo.clone(),
+                        my_out.kem_ciphertext.clone(),
+                        my_out.janus_tag,
+                        my_out.out_ciphertext.clone(),
+                    ));
+                } else {
+                    hdrs.push(xcr_p2p::rpc::CompactStealthHeaderWire {
+                        seq,
+                        view_tag: my_out.view_tag.wrapping_add(1),
+                        pq_view_tag: my_out.view_tag.wrapping_add(1),
+                        epoch_hint: 10,
+                        short_digest: [
+                            other_out.one_time_address.0[0],
+                            other_out.one_time_address.0[1],
+                        ],
+                    });
+                    recs.push((
+                        other_out.one_time_address,
+                        Amount::from_credits(1).unwrap(),
+                        other_out.ephemeral_pub,
+                        other_out.view_tag,
+                        Vec::new(),
+                        other_out.kem_ciphertext.clone(),
+                        other_out.janus_tag,
+                        other_out.out_ciphertext.clone(),
+                    ));
+                }
+            }
+        }
+        let scan_opts = StealthScanOptions {
+            birthday_epoch: None, // auto-loaded from wallet birthday (60_000)!
+            view_tag_filter: Some(my_out.view_tag),
+            pq_view_tag_filter: Some(my_out.view_tag),
+            max_headers_per_page: 4,
+        };
+        let scan_res = scan_and_claim_stealth_with_options(layout, &pin, false, &scan_opts)
+            .expect("streaming compact stealth scan");
+        assert_eq!(scan_res.scanned, 1);
+        assert_eq!(
+            scan_res.pending_bits,
+            Amount::from_credits(3).unwrap().bits()
+        );
+        assert_eq!(scan_res.next_seq, 8);
+        assert_eq!(*fetched_stealth_seqs.lock().unwrap(), vec![6u64]);
+
+        let cursor_file = xcr_wallet::sidecar_path_for_network(
+            &active_wallet_path(layout),
+            layout.network_profile(),
+            "stealthcursor",
+        );
+        assert!(cursor_file.is_file());
+        // Decoy cursor reset must NOT delete real `.stealthcursor`:
+        reset_active_stealth_cursor(layout, SlotRole::Decoy).unwrap();
+        assert!(cursor_file.is_file());
+        // Real cursor reset deletes `.stealthcursor`:
+        reset_active_stealth_cursor(layout, role).unwrap();
+        assert!(!cursor_file.is_file());
+
+        // 6. Suite `0x04` recursive checkpoint sync (`sync_light_client_checkpoint`):
+        let mut lc = MobileLightClient::from_pinned_genesis(Hash32::from_bytes([0x77; 32]))
+            .expect("pinned light client");
+        let suite_err = sync_light_client_checkpoint(layout, &mut lc, Some(55_000))
+            .expect_err("non-0x04 suite must be rejected");
+        assert!(
+            suite_err.contains("non-0x04") || suite_err.contains("SECURITY ALERT"),
+            "suite_err={suite_err}"
+        );
+        assert_eq!(lc.verifier().latest_epoch.0, 0);
+
+        serve_bad_suite.store(false, Ordering::Relaxed);
+        let bad_proof_err = sync_light_client_checkpoint(layout, &mut lc, Some(55_000))
+            .expect_err("tampered Suite 0x04 bytes must fail closed");
+        assert!(
+            bad_proof_err.contains("SECURITY ALERT") || bad_proof_err.contains("rejected"),
+            "bad_proof_err={bad_proof_err}"
+        );
+        assert_eq!(lc.verifier().latest_epoch.0, 0);
+
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
     }
 }

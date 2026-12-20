@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Background telemetry & sanitized `node.log` polling (`fetch_snapshot`) and rolling sparkline history.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use xcr_consensus::NetworkProfile;
 use xcr_console_sys::sanitize_terminal_text;
+use xcr_p2p::wallet_peers::{PeerBook, find_nearby_nodes_for_network};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
 use xcr_types::{Address, Amount, BITS_PER_CREDIT};
 
@@ -15,8 +19,17 @@ use crate::layout::Layout;
 use crate::lifecycle::{self, NodeStatus};
 
 const RPC_TIMEOUT: Duration = Duration::from_millis(700);
+const REMOTE_TELEMETRY_TIMEOUT: Duration = Duration::from_millis(450);
+const MAX_REMOTE_PROBES_PER_TICK: usize = 4;
+const LAN_DISCOVERY_WAIT: Duration = Duration::from_millis(120);
+const LAN_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+const PEER_BOOK_INTRODUCE_INTERVAL: Duration = Duration::from_secs(90);
+const PEER_BACKOFF_BASE: Duration = Duration::from_secs(2);
+const PEER_BACKOFF_MAX: Duration = Duration::from_secs(60);
+const MAX_TRACKED_PEER_HEALTH: usize = 128;
 const MAX_HISTORY_SAMPLES: usize = 160;
 const SEED_CACHE_EMPTY_TTL: Duration = Duration::from_secs(60);
+const SEED_CACHE_DEGRADED_TTL: Duration = Duration::from_secs(30);
 const SEED_CACHE_POPULATED_TTL: Duration = Duration::from_secs(15 * 60);
 const LOG_TAIL_SEEK_BYTES: u64 = 4096;
 const LOG_TAIL_MAX_READ_BYTES: u64 = 8192;
@@ -190,12 +203,14 @@ fn push_capped(buf: &mut Vec<f64>, val: f64) {
     buf.push(val);
 }
 
+#[cfg(test)]
 struct SeedCacheEntry {
     network_name: String,
     seeds: Vec<SocketAddr>,
     fetched_at: Instant,
 }
 
+#[cfg(test)]
 impl SeedCacheEntry {
     fn is_fresh(&self, network_name: &str, now: Instant) -> bool {
         if self.network_name != network_name {
@@ -210,6 +225,7 @@ impl SeedCacheEntry {
     }
 }
 
+#[cfg(test)]
 fn cached_seeds_with(
     cache: &Mutex<Option<SeedCacheEntry>>,
     network_name: &str,
@@ -234,15 +250,444 @@ fn cached_seeds_with(
     list
 }
 
-fn cached_seeds(layout: &Layout, network_name: &str) -> Vec<SocketAddr> {
-    static CACHE: Mutex<Option<SeedCacheEntry>> = Mutex::new(None);
-    cached_seeds_with(&CACHE, network_name, Instant::now(), || {
-        lifecycle::seed_peers(layout.network_profile())
-    })
+/// Per-peer telemetry health and exponential backoff state (`[S5-H3]`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PeerHealth {
+    consecutive_failures: u32,
+    successes: u32,
+    avg_latency_ms: u32,
+    backoff_until: Option<Instant>,
+    last_probed: Option<Instant>,
 }
 
-/// Queries local node status, network telemetry + wallet balance (local RPC first, then up to
-/// 2 seed nodes with a 700ms timeout), and tails the last 8 sanitized lines of `node.log`.
+impl PeerHealth {
+    fn record_success(&mut self, latency: Duration, now: Instant) {
+        self.consecutive_failures = 0;
+        self.successes = self.successes.saturating_add(1);
+        let sample_ms = u32::try_from(latency.as_millis()).unwrap_or(u32::MAX);
+        self.avg_latency_ms = if self.avg_latency_ms == 0 {
+            sample_ms
+        } else {
+            (self.avg_latency_ms.saturating_mul(3) + sample_ms) / 4
+        };
+        self.backoff_until = None;
+        self.last_probed = Some(now);
+    }
+
+    fn record_failure(&mut self, now: Instant) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let shift = self.consecutive_failures.saturating_sub(1).min(5);
+        let wait = PEER_BACKOFF_BASE
+            .saturating_mul(1u32 << shift)
+            .min(PEER_BACKOFF_MAX);
+        self.backoff_until = Some(now + wait);
+        self.last_probed = Some(now);
+    }
+
+    fn is_backed_off(&self, now: Instant) -> bool {
+        self.backoff_until.is_some_and(|until| now < until)
+    }
+
+    /// Lower score sorts first: zero-failure responsive peers rank ahead of slow or degraded ones.
+    fn rank_score(&self) -> u64 {
+        let fail_penalty = u64::from(self.consecutive_failures).saturating_mul(100_000);
+        let latency = if self.avg_latency_ms == 0 {
+            500
+        } else {
+            u64::from(self.avg_latency_ms)
+        };
+        let bonus = u64::from(self.successes.min(10)).saturating_mul(15);
+        fail_penalty.saturating_add(latency).saturating_sub(bonus)
+    }
+}
+
+/// Dynamic rotating telemetry peer pool combining local RPC, persisted [`PeerBook`] peers,
+/// LAN discovery (`find_nearby_nodes_for_network`), health scoring, and exponential failure
+/// backoff so dashboard telemetry stays live under extreme peer churn (`[S5-H3]`).
+pub struct TelemetryPeerPool {
+    network_name: String,
+    peer_book_path: Option<std::path::PathBuf>,
+    peer_book: PeerBook,
+    seeds: Vec<SocketAddr>,
+    health: BTreeMap<SocketAddr, PeerHealth>,
+    rotation_cursor: usize,
+    probe_counter: u64,
+    last_seed_refresh: Option<Instant>,
+    last_lan_refresh: Option<Instant>,
+    last_introduce: Option<Instant>,
+    last_remote_succeeded: bool,
+}
+
+impl TelemetryPeerPool {
+    /// Creates a new telemetry peer pool for `network_name` backed by an optional `PeerBook` file
+    /// and initial `seed_peers`.
+    pub fn new(
+        network_name: impl Into<String>,
+        peer_book_path: Option<std::path::PathBuf>,
+        seed_peers: &[SocketAddr],
+    ) -> Self {
+        let peer_book = PeerBook::open(peer_book_path.clone(), seed_peers);
+        Self {
+            network_name: network_name.into(),
+            peer_book_path,
+            peer_book,
+            seeds: seed_peers.to_vec(),
+            health: BTreeMap::new(),
+            rotation_cursor: 0,
+            probe_counter: 0,
+            last_seed_refresh: None,
+            last_lan_refresh: None,
+            last_introduce: None,
+            last_remote_succeeded: true,
+        }
+    }
+
+    /// Creates a pool synced with `layout`'s persisted `peers-<network>.txt` and any saved node
+    /// peers in `<node_dir>/peers.txt`.
+    pub fn for_layout(layout: &Layout, network_name: &str) -> Self {
+        let book_path = layout.peer_book_file_for_network(network_name);
+        let mut pool = Self::new(network_name, Some(book_path), &[]);
+        pool.absorb_node_saved_peers(&layout.node_dir_for_network(network_name));
+        pool
+    }
+
+    /// Reads `<node_dir>/peers.txt` (if present) and registers non-duplicate peers as nearby
+    /// telemetry candidates without modifying the node's own peer file.
+    fn absorb_node_saved_peers(&mut self, node_dir: &Path) {
+        let path = node_dir.join(xcr_node::PEERS_FILE);
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return;
+        };
+        for line in text.lines().take(64) {
+            if let Some(addr) = line
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<SocketAddr>().ok())
+            {
+                self.peer_book.add_nearby(addr);
+            }
+        }
+    }
+
+    /// Adds a newly discovered peer into the pool's `PeerBook`.
+    pub fn add_peer(&mut self, addr: SocketAddr) {
+        self.peer_book.add_nearby(addr);
+    }
+
+    /// Returns the number of consecutive failures recorded for `addr`.
+    pub fn consecutive_failures(&self, addr: &SocketAddr) -> u32 {
+        self.health.get(addr).map_or(0, |h| h.consecutive_failures)
+    }
+
+    /// Returns `true` if `addr` is currently cooling down in failure backoff at `now`.
+    pub fn is_backed_off(&self, addr: &SocketAddr, now: Instant) -> bool {
+        self.health.get(addr).is_some_and(|h| h.is_backed_off(now))
+    }
+
+    fn matches_layout(&self, layout: &Layout, network_name: &str) -> bool {
+        let expected_path = layout.peer_book_file_for_network(network_name);
+        self.network_name == network_name && self.peer_book_path.as_ref() == Some(&expected_path)
+    }
+
+    fn seed_refresh_due(&self, now: Instant) -> bool {
+        let Some(last) = self.last_seed_refresh else {
+            return true;
+        };
+        let ttl = if !self.last_remote_succeeded {
+            SEED_CACHE_DEGRADED_TTL
+        } else if self.seeds.is_empty() && self.peer_book.known().is_empty() {
+            SEED_CACHE_EMPTY_TTL
+        } else {
+            SEED_CACHE_POPULATED_TTL
+        };
+        now.saturating_duration_since(last) >= ttl
+    }
+
+    fn lan_refresh_due(&self, now: Instant, force_degraded: bool) -> bool {
+        match self.last_lan_refresh {
+            None => true,
+            Some(last) => {
+                let interval = if force_degraded {
+                    SEED_CACHE_DEGRADED_TTL
+                } else {
+                    LAN_REFRESH_INTERVAL
+                };
+                now.saturating_duration_since(last) >= interval
+            }
+        }
+    }
+
+    fn next_entropy(&mut self) -> [u8; 32] {
+        self.probe_counter = self.probe_counter.wrapping_add(1);
+        let mut out = [0u8; 32];
+        let ctr = self.probe_counter.to_le_bytes();
+        let rot = (self.rotation_cursor as u64).to_le_bytes();
+        let pid = std::process::id().to_le_bytes();
+        out[0..8].copy_from_slice(&ctr);
+        out[8..16].copy_from_slice(&rot);
+        out[16..20].copy_from_slice(&pid);
+        for (i, b) in self.network_name.bytes().take(12).enumerate() {
+            out[20 + i] = b;
+        }
+        out
+    }
+
+    fn prune_health_cap(&mut self) {
+        if self.health.len() <= MAX_TRACKED_PEER_HEALTH {
+            return;
+        }
+        let mut worst: Vec<(u64, SocketAddr)> = self
+            .health
+            .iter()
+            .map(|(&addr, h)| (h.rank_score(), addr))
+            .collect();
+        worst.sort_by_key(|a| std::cmp::Reverse(a.0));
+        let drop_count = self.health.len().saturating_sub(MAX_TRACKED_PEER_HEALTH);
+        for (_, addr) in worst.into_iter().take(drop_count) {
+            self.health.remove(&addr);
+        }
+    }
+
+    fn record_success(&mut self, addr: SocketAddr, latency: Duration, now: Instant) {
+        self.health
+            .entry(addr)
+            .or_default()
+            .record_success(latency, now);
+        self.peer_book.succeeded(addr);
+        self.peer_book.save();
+        self.last_remote_succeeded = true;
+        self.rotation_cursor = self.rotation_cursor.wrapping_add(1);
+        self.prune_health_cap();
+    }
+
+    fn record_failure(&mut self, addr: SocketAddr, now: Instant) {
+        self.health.entry(addr).or_default().record_failure(now);
+        self.peer_book.failed(addr);
+        self.prune_health_cap();
+    }
+
+    /// Builds a rotating, health-ranked remote candidate list (excluding `exclude_local`),
+    /// skipping peers in backoff unless every known peer is currently backed off.
+    pub fn select_remote_candidates(
+        &mut self,
+        now: Instant,
+        exclude_local: Option<SocketAddr>,
+        max_candidates: usize,
+    ) -> Vec<SocketAddr> {
+        let entropy = self.next_entropy();
+        let mut raw = self.peer_book.candidate_peers(&entropy);
+        for &seed in &self.seeds {
+            if !raw.contains(&seed) {
+                raw.push(seed);
+            }
+        }
+        if let Some(local) = exclude_local {
+            raw.retain(|&a| a != local);
+        }
+        if raw.is_empty() {
+            return Vec::new();
+        }
+
+        let mut ready_healthy = Vec::new();
+        let mut ready_recovering = Vec::new();
+        let mut backed_off = Vec::new();
+        for addr in raw {
+            let h = self.health.get(&addr).copied().unwrap_or_default();
+            if h.is_backed_off(now) {
+                backed_off.push((h.backoff_until.unwrap_or(now), addr));
+            } else if h.consecutive_failures == 0 {
+                ready_healthy.push((h.rank_score(), addr));
+            } else {
+                ready_recovering.push((h.rank_score(), addr));
+            }
+        }
+
+        ready_healthy.sort_by_key(|(score, _)| *score);
+        if ready_healthy.len() > 1 {
+            let shift = self.rotation_cursor % ready_healthy.len();
+            ready_healthy.rotate_left(shift);
+        }
+        ready_recovering.sort_by_key(|(score, _)| *score);
+
+        let mut ordered: Vec<SocketAddr> = ready_healthy
+            .into_iter()
+            .map(|(_, a)| a)
+            .chain(ready_recovering.into_iter().map(|(_, a)| a))
+            .collect();
+
+        // If every known peer is backed off, probe the one closest to backoff expiry so recovery
+        // happens quickly without blind waiting.
+        if ordered.is_empty() {
+            backed_off.sort_by_key(|(until, _)| *until);
+            ordered.extend(backed_off.into_iter().map(|(_, a)| a));
+        }
+
+        ordered.truncate(max_candidates.max(1));
+        ordered
+    }
+
+    /// Probes telemetry across Tier 1 (local node), Tier 2 (live rotating `PeerBook`), and
+    /// Tier 3 (LAN discovery + adaptive seed refresh) using injectable callbacks for deterministic
+    /// testing and production RPC execution (`[S5-H3]`).
+    pub fn probe_telemetry<F, L, S, I>(
+        &mut self,
+        now: Instant,
+        local_addr: Option<SocketAddr>,
+        mut probe_rpc: F,
+        mut discover_lan: L,
+        mut refresh_seeds: S,
+        mut introduce_peers: I,
+    ) -> Option<(Net, Via, SocketAddr)>
+    where
+        F: FnMut(SocketAddr, Duration) -> Option<(Net, Duration)>,
+        L: FnMut() -> Vec<SocketAddr>,
+        S: FnMut() -> Vec<SocketAddr>,
+        I: FnMut(&mut PeerBook),
+    {
+        // Tier 1: Local running node always wins first (lowest latency + enables local GetAccount).
+        if let Some(local) = local_addr
+            && let Some((net, _latency)) = probe_rpc(local, RPC_TIMEOUT)
+        {
+            return Some((net, Via::Local, local));
+        }
+
+        // Refresh bootstrap seeds when empty, expired, or degraded (30s retry vs old 15m cliff).
+        if self.seed_refresh_due(now) {
+            let fresh_seeds = refresh_seeds();
+            self.last_seed_refresh = Some(now);
+            if !fresh_seeds.is_empty() {
+                self.seeds = fresh_seeds;
+                for &addr in &self.seeds {
+                    self.peer_book.add_nearby(addr);
+                }
+            }
+        }
+
+        // Periodic LAN discovery when local node is offline/unreachable.
+        if self.lan_refresh_due(now, false) {
+            let nearby = discover_lan();
+            self.last_lan_refresh = Some(now);
+            for addr in nearby {
+                self.peer_book.add_nearby(addr);
+            }
+        }
+
+        // Tier 2: Rotating health-scored PeerBook + seed probes.
+        let candidates = self.select_remote_candidates(now, local_addr, MAX_REMOTE_PROBES_PER_TICK);
+        for addr in &candidates {
+            if let Some((net, latency)) = probe_rpc(*addr, REMOTE_TELEMETRY_TIMEOUT) {
+                self.record_success(*addr, latency, now);
+                if self.peer_book.needs_introductions()
+                    && self.last_introduce.is_none_or(|t| {
+                        now.saturating_duration_since(t) >= PEER_BOOK_INTRODUCE_INTERVAL
+                    })
+                {
+                    self.last_introduce = Some(now);
+                    introduce_peers(&mut self.peer_book);
+                }
+                return Some((net, Via::Seed, *addr));
+            }
+            self.record_failure(*addr, now);
+        }
+
+        // Tier 3: Every probed candidate failed — immediately probe LAN discovery if due on the
+        // degraded schedule so local/LAN peers rescue telemetry without waiting 15 minutes!
+        self.last_remote_succeeded = false;
+        if self.lan_refresh_due(now, true) {
+            let nearby = discover_lan();
+            self.last_lan_refresh = Some(now);
+            let mut fresh_lan = Vec::new();
+            for addr in nearby {
+                if Some(addr) != local_addr && !candidates.contains(&addr) {
+                    self.peer_book.add_nearby(addr);
+                    fresh_lan.push(addr);
+                }
+            }
+            for addr in fresh_lan.into_iter().take(MAX_REMOTE_PROBES_PER_TICK) {
+                if let Some((net, latency)) = probe_rpc(addr, REMOTE_TELEMETRY_TIMEOUT) {
+                    self.record_success(addr, latency, now);
+                    return Some((net, Via::Seed, addr));
+                }
+                self.record_failure(addr, now);
+            }
+        }
+
+        None
+    }
+}
+
+fn network_profile_for_label(network_name: &str) -> NetworkProfile {
+    match network_name.trim() {
+        "mainnet" => NetworkProfile::Mainnet,
+        "devnet" => NetworkProfile::LocalDevnet,
+        _ => NetworkProfile::TestnetBeta,
+    }
+}
+
+fn probe_network_telemetry_rpc(addr: SocketAddr, timeout: Duration) -> Option<(Net, Duration)> {
+    let started = Instant::now();
+    let Ok(NodeRpcResponse::NetworkTelemetry {
+        epoch,
+        circulating_supply,
+        total_burned,
+        finalized_tx_count,
+        connected_peers,
+        active_miners,
+        ..
+    }) = rpc_call(addr, &NodeRpcRequest::GetNetworkTelemetry, timeout)
+    else {
+        return None;
+    };
+    Some((
+        Net {
+            epoch: epoch.0,
+            supply_bits: circulating_supply.bits(),
+            burned_bits: total_burned.bits(),
+            payments: finalized_tx_count,
+            peers: u64::from(connected_peers),
+            miners: u64::from(active_miners),
+        },
+        started.elapsed(),
+    ))
+}
+
+fn poll_shared_telemetry_pool(
+    layout: &Layout,
+    network_name: &str,
+    local_addr: Option<SocketAddr>,
+) -> Option<(Net, Via, SocketAddr)> {
+    static POOL: Mutex<Option<TelemetryPeerPool>> = Mutex::new(None);
+    let profile = network_profile_for_label(network_name);
+    let local_port = local_addr.map(|a| a.port());
+    let mut guard = POOL.lock().unwrap_or_else(|poison| poison.into_inner());
+    let needs_init = guard
+        .as_ref()
+        .is_none_or(|p| !p.matches_layout(layout, network_name));
+    if needs_init {
+        *guard = Some(TelemetryPeerPool::for_layout(layout, network_name));
+    }
+    let pool = guard.as_mut().expect("initialized above");
+    pool.probe_telemetry(
+        Instant::now(),
+        local_addr,
+        probe_network_telemetry_rpc,
+        || {
+            if matches!(profile, NetworkProfile::LocalDevnet) {
+                Vec::new()
+            } else {
+                find_nearby_nodes_for_network(profile, local_port, LAN_DISCOVERY_WAIT)
+            }
+        },
+        || lifecycle::seed_peers(profile),
+        |book| {
+            let _ = book.introduce_over_rpc(REMOTE_TELEMETRY_TIMEOUT);
+        },
+    )
+}
+
+/// Queries local node status, network telemetry + wallet balance (Tier 1 local node, Tier 2
+/// health-scored rotating `PeerBook` peers, Tier 3 LAN discovery via
+/// `find_nearby_nodes_for_network`), and tails the last 8 sanitized lines of `node.log`.
 pub fn fetch_snapshot(layout: &Layout, address: Option<&Address>) -> LiveData {
     let mut raw_status = lifecycle::status_at(layout);
     raw_status.network = sanitize_terminal_text(&raw_status.network);
@@ -251,45 +696,29 @@ pub fn fetch_snapshot(layout: &Layout, address: Option<&Address>) -> LiveData {
     }
     raw_status.reward_line = sanitize_terminal_text(&raw_status.reward_line);
     let network_name = raw_status.network.clone();
+    let expected_layout_network = layout.network_name();
 
-    let mut targets: Vec<(SocketAddr, Via)> = Vec::with_capacity(3);
-    if let Ok(local) = lifecycle::local_rpc(layout) {
-        targets.push((local, Via::Local));
-    }
-    for seed in cached_seeds(layout, &network_name).into_iter().take(2) {
-        targets.push((seed, Via::Seed));
-    }
+    // Prefer `raw_status.rpc` when running (including a Testnet daemon mid-cutover handoff) or
+    // fall back to `lifecycle::local_rpc(layout)`.
+    let local_addr = if raw_status.running {
+        raw_status.rpc.or_else(|| lifecycle::local_rpc(layout).ok())
+    } else {
+        lifecycle::local_rpc(layout).ok()
+    };
 
     let mut net = None;
     let mut via = None;
     let mut account = None;
 
-    for (addr, source) in targets {
-        let Ok(NodeRpcResponse::NetworkTelemetry {
-            epoch,
-            circulating_supply,
-            total_burned,
-            finalized_tx_count,
-            connected_peers,
-            active_miners,
-            ..
-        }) = rpc_call(addr, &NodeRpcRequest::GetNetworkTelemetry, RPC_TIMEOUT)
-        else {
-            continue;
-        };
-
-        net = Some(Net {
-            epoch: epoch.0,
-            supply_bits: circulating_supply.bits(),
-            burned_bits: total_burned.bits(),
-            payments: finalized_tx_count,
-            peers: u64::from(connected_peers),
-            miners: u64::from(active_miners),
-        });
+    if let Some((probed_net, source, addr)) =
+        poll_shared_telemetry_pool(layout, &network_name, local_addr)
+    {
+        net = Some(probed_net);
         via = Some(source);
-        // Privacy boundary: NEVER transmit the user's wallet `Address` over unencrypted UDP
-        // to remote public seed nodes; query `GetAccount` strictly against the local node.
-        account = if source == Via::Local {
+        // Privacy & network-isolation boundary: NEVER transmit the user's wallet `Address` over
+        // unencrypted UDP to remote peers, and only query `GetAccount` when the local node matches
+        // the layout's active network.
+        account = if source == Via::Local && network_name == expected_layout_network {
             address.and_then(|target_addr| {
                 match rpc_call(
                     addr,
@@ -308,7 +737,6 @@ pub fn fetch_snapshot(layout: &Layout, address: Option<&Address>) -> LiveData {
         } else {
             None
         };
-        break;
     }
 
     let log_lines = tail_log_lines(layout, 8);
@@ -572,5 +1000,166 @@ mod tests {
             reader.bytes_read,
             LOG_TAIL_MAX_READ_BYTES
         );
+    }
+
+    #[test]
+    fn dynamic_telemetry_peer_rotation_fails_over_when_primary_peer_is_dead() {
+        let dead_peer: SocketAddr = "127.0.0.1:19501".parse().unwrap();
+        let healthy_peer: SocketAddr = "127.0.0.1:19502".parse().unwrap();
+        let lan_peer: SocketAddr = "127.0.0.1:19503".parse().unwrap();
+
+        let mut pool = TelemetryPeerPool::new("mainnet", None, &[dead_peer, healthy_peer]);
+        let t0 = Instant::now();
+        let sample_net = Net {
+            epoch: 99,
+            supply_bits: 1_000,
+            burned_bits: 10,
+            payments: 7,
+            peers: 12,
+            miners: 5,
+        };
+
+        // Tick 1: primary `dead_peer` fails, pool immediately falls back to `healthy_peer`:
+        let mut probed_t1 = Vec::new();
+        let got1 = pool.probe_telemetry(
+            t0,
+            None,
+            |addr, _timeout| {
+                probed_t1.push(addr);
+                if addr == healthy_peer {
+                    Some((sample_net, Duration::from_millis(18)))
+                } else {
+                    None
+                }
+            },
+            Vec::new,
+            || vec![dead_peer, healthy_peer],
+            |_| {},
+        );
+        let (net1, via1, winner1) = got1.expect("must fail over cleanly to healthy peer");
+        assert_eq!(net1, sample_net);
+        assert_eq!(via1, Via::Seed);
+        assert_eq!(winner1, healthy_peer);
+        if probed_t1.contains(&dead_peer) {
+            assert!(
+                pool.is_backed_off(&dead_peer, t0),
+                "failed primary peer must enter exponential backoff"
+            );
+        }
+
+        // Force dead_peer failure explicitly and confirm Tick 2 skips dead_peer while backed off:
+        pool.record_failure(dead_peer, t0);
+        assert!(pool.is_backed_off(&dead_peer, t0 + Duration::from_secs(1)));
+
+        let mut probed_t2 = Vec::new();
+        let got2 = pool.probe_telemetry(
+            t0 + Duration::from_secs(1),
+            None,
+            |addr, _timeout| {
+                probed_t2.push(addr);
+                if addr == healthy_peer {
+                    Some((sample_net, Duration::from_millis(12)))
+                } else {
+                    None
+                }
+            },
+            Vec::new,
+            Vec::new,
+            |_| {},
+        );
+        assert_eq!(got2.map(|(_, _, a)| a), Some(healthy_peer));
+        assert!(
+            !probed_t2.contains(&dead_peer),
+            "backed-off dead peer must not be hammered on next tick: {probed_t2:?}"
+        );
+
+        // Tick 3: Now BOTH `dead_peer` and `healthy_peer` die — LAN discovery rescues telemetry
+        // immediately and seed refresh TTL shortens to 30s instead of a 15-minute blind window:
+        let t3 = t0 + Duration::from_secs(65);
+        let mut lan_calls = 0usize;
+        let got3 = pool.probe_telemetry(
+            t3,
+            None,
+            |addr, _timeout| {
+                if addr == lan_peer {
+                    Some((sample_net, Duration::from_millis(4)))
+                } else {
+                    None
+                }
+            },
+            || {
+                lan_calls += 1;
+                vec![lan_peer]
+            },
+            Vec::new,
+            |_| {},
+        );
+        assert!(lan_calls >= 1, "LAN discovery must activate under churn");
+        assert_eq!(got3.map(|(_, _, a)| a), Some(lan_peer));
+
+        // Verify live loopback UDP RPC failover end-to-end (dead port + live mock DatagramEndpoint):
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use xcr_p2p::{ChannelTag, DatagramEndpoint};
+        use xcr_types::{EpochId, Hash32};
+
+        let dead_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let dead_udp_addr = dead_sock.local_addr().unwrap();
+        drop(dead_sock);
+
+        let mut live_server =
+            DatagramEndpoint::bind_loopback(0x77b1_0001, Duration::from_millis(40)).unwrap();
+        let live_udp_addr = live_server.local_addr();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((src, pkt)) = live_server.recv_packet() else {
+                    continue;
+                };
+                if pkt.frame.channel != ChannelTag::ClientRpcRequest {
+                    continue;
+                }
+                if let Some(NodeRpcRequest::GetNetworkTelemetry) =
+                    NodeRpcRequest::decode(&pkt.frame.payload)
+                {
+                    let reply = NodeRpcResponse::NetworkTelemetry {
+                        epoch: EpochId(321),
+                        circulating_supply: Amount::ZERO,
+                        total_burned: Amount::ZERO,
+                        finalized_tx_count: 55,
+                        state_root: Hash32::ZERO,
+                        validator_address: Address::from_bytes([0u8; 32]),
+                        connected_peers: 9,
+                        active_miners: 4,
+                        peers_seen_24h: 11,
+                    };
+                    let _ = live_server.send_1rtt_raw(
+                        src,
+                        ChannelTag::ClientRpcResponse,
+                        &reply.encode(),
+                    );
+                }
+            }
+        });
+
+        let mut udp_pool = TelemetryPeerPool::new("testnet", None, &[dead_udp_addr, live_udp_addr]);
+        let live_res = udp_pool.probe_telemetry(
+            Instant::now(),
+            None,
+            probe_network_telemetry_rpc,
+            Vec::new,
+            Vec::new,
+            |_| {},
+        );
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+
+        let (live_net, live_via, live_addr) =
+            live_res.expect("real UDP telemetry probe must fail over to live peer");
+        assert_eq!(live_via, Via::Seed);
+        assert_eq!(live_addr, live_udp_addr);
+        assert_eq!(live_net.epoch, 321);
+        assert_eq!(live_net.peers, 9);
     }
 }

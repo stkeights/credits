@@ -6,17 +6,19 @@ use xcr_console_node::{LiveSnapshot, NodeStatus};
 use xcr_console_render::{
     BLUE, BORDER, Canvas, HERO_MUTED, HERO_TEAL, MUTED, PRIMARY, Rect, SUCCESS, SUCCESS_SOFT,
     SURFACE, SURFACE_SUNKEN, Span, TEXT, Tile, Tone, WHITE, draw_tile_row, group, sparkline,
-    str_display_width,
+    str_display_width, tile_inner_width,
 };
 
 use crate::chrome::{draw_actions_bar, draw_network_card, kv_spans, network_tiles};
-use crate::model::{NODE_ACTIONS, action_rows_needed};
+use crate::model::{CutoverStatus, NODE_ACTIONS, action_rows_needed};
 use crate::sanitize::sanitize_display_text;
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_node_body(
     canvas: &mut Canvas,
     network_name: &str,
     snap: &LiveSnapshot,
+    cutover: &CutoverStatus,
     selected_action: usize,
     cx: usize,
     cw: usize,
@@ -99,7 +101,26 @@ pub(crate) fn draw_node_body(
     }
     y += hero_h + usize::from(rows >= 36);
 
-    let [epoch, peers, miners, supply, burned, payments] = network_tiles(snap.net);
+    if let Some((tone, chip_label, detail)) = cutover.banner_parts(cw < 72)
+        && y + 5 < rows
+    {
+        canvas.fill_surface(Rect::new(cx, y, cw, 1), tone.pill_bg(), 0.94);
+        canvas.put_spans(
+            cx + 1,
+            y,
+            cw.saturating_sub(2),
+            &[
+                Span::chip(tone, chip_label),
+                Span::plain(" ", TEXT),
+                Span::bold(detail, WHITE),
+            ],
+        );
+        y += 1;
+    }
+
+    let tile_cols = if cw >= 72 { 4 } else { 2 };
+    let tile_inner = tile_inner_width(cw, tile_cols).max(6);
+    let [epoch, peers, miners, supply, burned, payments] = network_tiles(snap.net, tile_inner);
     let tile_h = if rows >= 38 { 5 } else { 4 };
     if cw >= 72 && rows >= 30 {
         draw_tile_row(

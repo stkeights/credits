@@ -7,10 +7,208 @@ use xcr_console_render::{
 };
 
 use crate::chrome::kv_spans;
-use crate::model::{DialogLine, ModalView, container_bounds};
+use crate::model::{
+    DialogLine, GuardianDisplayStatus, ModalSpec, ModalView, WOTS_LOW_LEAVES_WARNING_THRESHOLD,
+    WalletSecurityStatus, container_bounds,
+};
 use crate::sanitize::{
     sanitize_display_multiline, sanitize_display_preserve_spaces, sanitize_display_text,
 };
+
+/// Builds a pre-sanitized modal specification for Post-Lattice `SLH-DSA-256s` (`0x07`) account
+/// key rotation (`S5-E5`).
+pub fn build_pq_key_rotation_modal(
+    account_address: &str,
+    security: &WalletSecurityStatus,
+    input_value: &str,
+    error: Option<&str>,
+) -> ModalSpec {
+    let clean_addr = sanitize_display_text(account_address);
+    let mut lines = vec![
+        DialogLine::Chip(
+            security.signature_scheme.tone(),
+            format!("Active scheme: {}", security.signature_scheme.badge_label()),
+        ),
+        DialogLine::Blank,
+        DialogLine::Text(
+            "Rotate this account's signing key to FIPS 205 SLH-DSA-256s (hash-based Post-Lattice, tag 0x07) while preserving your persistent on-chain account address."
+                .to_owned(),
+        ),
+    ];
+    if !clean_addr.is_empty() {
+        lines.push(DialogLine::Address(clean_addr));
+    }
+    if let Some(ref rot) = security.rotated_account_address {
+        let clean_rot = sanitize_display_text(rot);
+        if !clean_rot.is_empty() {
+            lines.push(DialogLine::KeyVal("Account ID".to_owned(), clean_rot));
+        }
+    }
+    if security.escape_signed_only {
+        lines.push(DialogLine::Blank);
+        lines.push(DialogLine::Chip(
+            Tone::Warning,
+            "Escape-only policy active — standard rotation is locked; press [e] Escape key."
+                .to_owned(),
+        ));
+    }
+    if let Some(err) = error {
+        let clean_err = sanitize_display_text(err);
+        if !clean_err.is_empty() {
+            lines.push(DialogLine::Blank);
+            lines.push(DialogLine::Chip(Tone::Danger, clean_err));
+        }
+    }
+    let tone = if error.is_some() {
+        Tone::Danger
+    } else if security.escape_signed_only {
+        Tone::Warning
+    } else {
+        Tone::Primary
+    };
+    ModalSpec {
+        title: "Post-Lattice PQ Key Rotation (SLH-DSA-256s)".to_owned(),
+        tone,
+        lines,
+        input_label: Some("Target scheme".to_owned()),
+        input_value: ModalSpec::sanitized_input_value(input_value),
+        input_secret: false,
+        input_placeholder: "slh-dsa-256s (or hybrid)".to_owned(),
+        footer_hint: "[Enter] Rotate signing key  ·  [Esc] Cancel".to_owned(),
+    }
+}
+
+/// Builds a pre-sanitized modal specification for hash-based Escape-key registration and
+/// emergency Escape-key rotation recovery (`S5-E5`).
+pub fn build_escape_key_recovery_modal(
+    account_address: &str,
+    security: &WalletSecurityStatus,
+    input_value: &str,
+    error: Option<&str>,
+) -> ModalSpec {
+    let clean_addr = sanitize_display_text(account_address);
+    let (status_tone, status_text) = if security.escape_signed_only {
+        (
+            Tone::Warning,
+            "Escape-only mode active: only your hash-based escape key can authorize rotation.",
+        )
+    } else if security.escape_key_registered {
+        (
+            Tone::Success,
+            "Hash-based Escape key registered on-chain for emergency account recovery.",
+        )
+    } else {
+        (
+            Tone::Neutral,
+            "No Escape key registered yet — register one before enabling escape-only policy.",
+        )
+    };
+    let mut lines = vec![
+        DialogLine::Chip(status_tone, status_text.to_owned()),
+        DialogLine::KeyVal(
+            "Scheme".to_owned(),
+            security.signature_scheme.badge_label().to_owned(),
+        ),
+        DialogLine::Blank,
+        DialogLine::Text(
+            "Use Escape-key recovery to rotate directly to Post-Lattice SLH-DSA-256s even if ML-DSA-65 is weakened or --escape-only is enabled."
+                .to_owned(),
+        ),
+    ];
+    if !clean_addr.is_empty() {
+        lines.push(DialogLine::Address(clean_addr));
+    }
+    if let Some(err) = error {
+        let clean_err = sanitize_display_text(err);
+        if !clean_err.is_empty() {
+            lines.push(DialogLine::Blank);
+            lines.push(DialogLine::Chip(Tone::Danger, clean_err));
+        }
+    }
+    ModalSpec {
+        title: "Escape-Key Registration & Recovery".to_owned(),
+        tone: if error.is_some() {
+            Tone::Danger
+        } else {
+            status_tone
+        },
+        lines,
+        input_label: Some("Action".to_owned()),
+        input_value: ModalSpec::sanitized_input_value(input_value),
+        input_secret: false,
+        input_placeholder: "rotate-slh-dsa-256s / register".to_owned(),
+        footer_hint: "[Enter] Continue  ·  [Esc] Cancel".to_owned(),
+    }
+}
+
+/// Builds a pre-sanitized modal specification for Stateless `SLH-DSA-256s` Guardian registration
+/// and proactive zero-gap rotation away from legacy WOTS+ (`S5-C4`).
+pub fn build_stateless_guardian_modal(
+    account_address: &str,
+    guardian: &GuardianDisplayStatus,
+    input_value: &str,
+    error: Option<&str>,
+) -> ModalSpec {
+    let clean_addr = sanitize_display_text(account_address);
+    let mut lines = vec![DialogLine::Chip(guardian.tone(), guardian.badge_label())];
+    match guardian {
+        GuardianDisplayStatus::StatelessSlhDsa256s { .. } => {
+            lines.push(DialogLine::Blank);
+            lines.push(DialogLine::Text(
+                "Stateless SLH-DSA-256s Guardian provides unlimited 1,000-year vault & legacy signing with deterministic seed recovery (no WOTS+ leaf exhaustion)."
+                    .to_owned(),
+            ));
+        }
+        GuardianDisplayStatus::LegacyWots {
+            remaining_leaves,
+            total_leaves,
+        } => {
+            lines.push(DialogLine::Blank);
+            if *remaining_leaves < WOTS_LOW_LEAVES_WARNING_THRESHOLD {
+                lines.push(DialogLine::Text(format!(
+                    "Only {remaining_leaves}/{total_leaves} one-time WOTS+ signatures remain (< {WOTS_LOW_LEAVES_WARNING_THRESHOLD}). Rotate atomically to Stateless SLH-DSA-256s now with zero 24-hour unprotected gap."
+                )));
+            } else {
+                lines.push(DialogLine::Text(format!(
+                    "Legacy WOTS+ guardian has {remaining_leaves}/{total_leaves} leaves remaining. You may upgrade atomically to Stateless SLH-DSA-256s at any time."
+                )));
+            }
+        }
+        GuardianDisplayStatus::None => {
+            lines.push(DialogLine::Blank);
+            lines.push(DialogLine::Text(
+                "Register a Stateless SLH-DSA-256s Guardian key for unlimited vault veto/approval and inheritance protection without WOTS+ leaf exhaustion."
+                    .to_owned(),
+            ));
+        }
+    }
+    if !clean_addr.is_empty() {
+        lines.push(DialogLine::Address(clean_addr));
+    }
+    if let Some(err) = error {
+        let clean_err = sanitize_display_text(err);
+        if !clean_err.is_empty() {
+            lines.push(DialogLine::Blank);
+            lines.push(DialogLine::Chip(Tone::Danger, clean_err));
+        }
+    }
+    ModalSpec {
+        title: "Stateless Guardian (SLH-DSA-256s)".to_owned(),
+        tone: if error.is_some() {
+            Tone::Danger
+        } else if guardian.needs_rotation_warning() {
+            Tone::Warning
+        } else {
+            Tone::Primary
+        },
+        lines,
+        input_label: Some("Guardian action".to_owned()),
+        input_value: ModalSpec::sanitized_input_value(input_value),
+        input_secret: false,
+        input_placeholder: "register / rotate-stateless".to_owned(),
+        footer_hint: "[Enter] Apply guardian action  ·  [Esc] Cancel".to_owned(),
+    }
+}
 
 /// Dims the entire live dashboard + `∀` rain behind an elevated centred modal card.
 ///

@@ -384,8 +384,8 @@ impl Canvas {
 
     /// Blends a translucent/opaque frosted surface over `rect` and clears background glyphs.
     pub fn fill_surface(&mut self, rect: Rect, surface: Rgb, alpha: f32) {
-        let x_end = (rect.x + rect.w).min(self.cols);
-        let y_end = (rect.y + rect.h).min(self.rows);
+        let x_end = rect.x.saturating_add(rect.w).min(self.cols);
+        let y_end = rect.y.saturating_add(rect.h).min(self.rows);
         for y in rect.y..y_end {
             if rect.x < x_end {
                 self.clear_wide_overlap(rect.x, y);
@@ -403,8 +403,8 @@ impl Canvas {
 
     /// Fills `rect` with the 135° Credits brand gradient (`#1372a2` -> `#094d8e`).
     pub fn fill_gradient(&mut self, rect: Rect, c0: Rgb, c1: Rgb) {
-        let x_end = (rect.x + rect.w).min(self.cols);
-        let y_end = (rect.y + rect.h).min(self.rows);
+        let x_end = rect.x.saturating_add(rect.w).min(self.cols);
+        let y_end = rect.y.saturating_add(rect.h).min(self.rows);
         let denom = ((rect.w as f32) + (rect.h as f32) * 3.0).max(1.0);
         for y in rect.y..y_end {
             if rect.x < x_end {
@@ -439,9 +439,9 @@ impl Canvas {
         }
         self.fill_surface(rect, surface, alpha);
         let x0 = rect.x;
-        let x1 = (rect.x + rect.w - 1).min(self.cols - 1);
+        let x1 = rect.x.saturating_add(rect.w - 1).min(self.cols - 1);
         let y0 = rect.y;
-        let y1 = (rect.y + rect.h - 1).min(self.rows - 1);
+        let y1 = rect.y.saturating_add(rect.h - 1).min(self.rows - 1);
 
         self.put_char(x0, y0, '╭', border_fg, false);
         self.put_char(x1, y0, '╮', border_fg, false);

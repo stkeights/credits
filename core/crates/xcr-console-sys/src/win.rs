@@ -3,11 +3,12 @@
 //! with pre-init code-page/mode snapshots, `SetConsoleCtrlHandler` restoration, and unbuffered secret reads.
 
 use std::collections::VecDeque;
+use std::io;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::{Event, Key, push_coalesced_resize, size, wipe_option_u16};
+use crate::{Event, Key, ShutdownSignal, push_coalesced_resize, size, wipe_option_u16};
 
 const STD_INPUT_HANDLE: u32 = -10i32 as u32;
 const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
@@ -35,6 +36,12 @@ const LEFT_CTRL_PRESSED: u32 = 0x0008;
 const PROCESS_TERMINATE: u32 = 0x0001;
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 const STILL_ACTIVE: u32 = 259;
+
+const CTRL_C_EVENT: u32 = 0;
+const CTRL_BREAK_EVENT: u32 = 1;
+const CTRL_CLOSE_EVENT: u32 = 2;
+const CTRL_LOGOFF_EVENT: u32 = 5;
+const CTRL_SHUTDOWN_EVENT: u32 = 6;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -187,7 +194,46 @@ static CTRL_ORIG_OUT_CP: AtomicU32 = AtomicU32::new(0);
 static CTRL_ORIG_IN_CP: AtomicU32 = AtomicU32::new(0);
 static CTRL_ALT_SCREEN: AtomicBool = AtomicBool::new(false);
 
-unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> i32 {
+#[inline]
+pub(crate) const fn map_win_ctrl_type(ctrl_type: u32) -> Option<ShutdownSignal> {
+    match ctrl_type {
+        CTRL_C_EVENT | CTRL_BREAK_EVENT => Some(ShutdownSignal::Interrupt),
+        CTRL_CLOSE_EVENT => Some(ShutdownSignal::ConsoleClose),
+        CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT => Some(ShutdownSignal::Terminate),
+        _ => None,
+    }
+}
+
+unsafe extern "system" fn graceful_shutdown_ctrl_handler(ctrl_type: u32) -> i32 {
+    let Some(sig) = map_win_ctrl_type(ctrl_type) else {
+        return 0;
+    };
+    crate::record_shutdown_signal(sig);
+    // Return TRUE (1) so Windows grants the shutdown grace window instead of immediately
+    // hard-killing the process mid-WAL-write (`S5-C5`).
+    1
+}
+
+pub(crate) fn install_graceful_shutdown_handlers() -> io::Result<()> {
+    // SAFETY: Registers `graceful_shutdown_ctrl_handler` once via Win32 `SetConsoleCtrlHandler`.
+    let ok = unsafe { SetConsoleCtrlHandler(Some(graceful_shutdown_ctrl_handler), 1) != 0 };
+    if ok {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> i32 {
+    if crate::is_graceful_shutdown_installed() {
+        if let Some(sig) = map_win_ctrl_type(ctrl_type) {
+            crate::record_shutdown_signal(sig);
+            // Let the cooperative TUI/daemon loop observe `shutdown_requested()`, flush WAL,
+            // and restore console modes cleanly via RAII `Drop` without racing stdout.
+            return 1;
+        }
+        return 0;
+    }
     if CTRL_STATE.load(Ordering::Acquire) == 2 {
         let stdin_h = CTRL_STDIN_HANDLE.load(Ordering::Relaxed);
         let stdout_h = CTRL_STDOUT_HANDLE.load(Ordering::Relaxed);
@@ -440,6 +486,9 @@ pub(crate) fn poll_console_events(
     let mut buf = WipeInputRecords([InputRecord::default(); 32]);
 
     loop {
+        if crate::shutdown_requested() {
+            return;
+        }
         let mut avail: u32 = 0;
         // SAFETY: `stdin_handle` is a valid console input handle checked in `enter_raw_mode`.
         let ok = unsafe { GetNumberOfConsoleInputEvents(stdin_handle, &raw mut avail) != 0 };

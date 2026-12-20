@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Shared UI view-model types, tab definitions, action items, and responsive container geometry.
 
-use xcr_console_render::Tone;
+use xcr_console_render::{Tone, format_countdown, format_utc_timestamp};
+
+use crate::sanitize::{sanitize_display_preserve_spaces, sanitize_display_text};
+
+/// Remaining WOTS+ guardian one-time signature count below which the UI displays a prominent
+/// proactive rotation warning (`S5-C4`).
+pub const WOTS_LOW_LEAVES_WARNING_THRESHOLD: u32 = 100;
 
 /// Active top-level dashboard tab (`Wallet` or `Node`), switchable live with `[Tab]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,6 +36,9 @@ pub const WALLET_ACTIONS: &[(&str, &str)] = &[
     ("p", "Profiles"),
     ("v", "Verify backup"),
     ("s", "Sweep node"),
+    ("k", "Rotate PQ key"),
+    ("e", "Escape key"),
+    ("g", "Guardian"),
     ("u", "Unlock/Lock"),
     ("r", "Refresh"),
     ("q", "Quit"),
@@ -78,6 +87,356 @@ pub struct ModalInput<'a> {
     pub value: &'a str,
     pub secret: bool,
     pub placeholder: &'a str,
+}
+
+/// Active account signature scheme displayed on the Wallet dashboard and PQ rotation modal (`S5-E5`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AccountSignatureScheme {
+    /// Genesis default hybrid signature scheme (Schnorr-25519 + ML-DSA-65).
+    #[default]
+    HybridMlDsa65,
+    /// Post-lattice hash-based signature scheme (`0x07`, FIPS 205 SLH-DSA-SHAKE-256s).
+    SlhDsa256s,
+}
+
+impl AccountSignatureScheme {
+    /// Human-readable full scheme badge label.
+    #[inline]
+    pub const fn badge_label(self) -> &'static str {
+        match self {
+            Self::HybridMlDsa65 => "Hybrid ML-DSA-65",
+            Self::SlhDsa256s => "SLH-DSA-256s (Post-Lattice)",
+        }
+    }
+
+    /// Compact scheme badge label for tight terminals.
+    #[inline]
+    pub const fn compact_badge_label(self) -> &'static str {
+        match self {
+            Self::HybridMlDsa65 => "ML-DSA-65",
+            Self::SlhDsa256s => "SLH-DSA-256s",
+        }
+    }
+
+    /// Semantic display tone for the signature scheme badge.
+    #[inline]
+    pub const fn tone(self) -> Tone {
+        match self {
+            Self::HybridMlDsa65 => Tone::Primary,
+            Self::SlhDsa256s => Tone::Success,
+        }
+    }
+
+    /// Returns `true` when the account has migrated to hash-based post-lattice `SLH-DSA-256s`.
+    #[inline]
+    pub const fn is_post_lattice(self) -> bool {
+        matches!(self, Self::SlhDsa256s)
+    }
+}
+
+/// Guardian protection status surfaced on the Wallet dashboard and Guardian modal (`S5-C4`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum GuardianDisplayStatus {
+    /// No guardian key registered for this wallet.
+    #[default]
+    None,
+    /// Stateless 1,000-year `SLH-DSA-256s` guardian (`StatelessGuardianKey`, unlimited signatures).
+    StatelessSlhDsa256s {
+        /// Optional untrusted fingerprint or device label (sanitized before display).
+        label: Option<String>,
+    },
+    /// Legacy height-10 WOTS+ Merkle-tree guardian (`1,024` total one-time signatures).
+    LegacyWots {
+        /// Remaining unused one-time WOTS+ signature leaves.
+        remaining_leaves: u32,
+        /// Total WOTS+ tree capacity (typically `1_024`).
+        total_leaves: u32,
+    },
+}
+
+impl GuardianDisplayStatus {
+    /// Returns `true` when a legacy WOTS+ guardian has fewer than
+    /// [`WOTS_LOW_LEAVES_WARNING_THRESHOLD`] (`100`) leaves left and should rotate proactively
+    /// to [`GuardianDisplayStatus::StatelessSlhDsa256s`].
+    #[inline]
+    pub const fn needs_rotation_warning(&self) -> bool {
+        matches!(
+            self,
+            Self::LegacyWots {
+                remaining_leaves,
+                ..
+            } if *remaining_leaves < WOTS_LOW_LEAVES_WARNING_THRESHOLD
+        )
+    }
+
+    /// Semantic badge tone for this guardian status.
+    #[inline]
+    pub const fn tone(&self) -> Tone {
+        match self {
+            Self::None => Tone::Neutral,
+            Self::StatelessSlhDsa256s { .. } => Tone::Success,
+            Self::LegacyWots {
+                remaining_leaves: 0,
+                ..
+            } => Tone::Danger,
+            Self::LegacyWots {
+                remaining_leaves, ..
+            } if *remaining_leaves < WOTS_LOW_LEAVES_WARNING_THRESHOLD => Tone::Warning,
+            Self::LegacyWots { .. } => Tone::Primary,
+        }
+    }
+
+    /// Sanitized full guardian badge text for dashboard and modal surfaces.
+    pub fn badge_label(&self) -> String {
+        match self {
+            Self::None => "Guardian: None".to_owned(),
+            Self::StatelessSlhDsa256s { label } => {
+                let clean = label
+                    .as_deref()
+                    .map(sanitize_display_text)
+                    .filter(|s| !s.is_empty());
+                match clean {
+                    Some(lbl) => format!("Stateless SLH-DSA-256s ({lbl})"),
+                    None => "Stateless SLH-DSA-256s".to_owned(),
+                }
+            }
+            Self::LegacyWots {
+                remaining_leaves: 0,
+                total_leaves,
+            } => format!("WOTS+ EXHAUSTED (0/{total_leaves}) — [g] rotate"),
+            Self::LegacyWots {
+                remaining_leaves,
+                total_leaves,
+            } if *remaining_leaves < WOTS_LOW_LEAVES_WARNING_THRESHOLD => {
+                format!("WOTS+ LOW ({remaining_leaves}/{total_leaves} leaves) — [g] rotate")
+            }
+            Self::LegacyWots {
+                remaining_leaves,
+                total_leaves,
+            } => format!("WOTS+ ({remaining_leaves}/{total_leaves} leaves)"),
+        }
+    }
+
+    /// Compact guardian status label for narrow viewports.
+    pub fn compact_badge_label(&self) -> String {
+        match self {
+            Self::None => "No guardian".to_owned(),
+            Self::StatelessSlhDsa256s { .. } => "Stateless SLH-DSA-256s".to_owned(),
+            Self::LegacyWots {
+                remaining_leaves: 0,
+                ..
+            } => "WOTS+ 0 leaves! [g]".to_owned(),
+            Self::LegacyWots {
+                remaining_leaves, ..
+            } if *remaining_leaves < WOTS_LOW_LEAVES_WARNING_THRESHOLD => {
+                format!("WOTS+ LOW {remaining_leaves} left [g]")
+            }
+            Self::LegacyWots {
+                remaining_leaves,
+                total_leaves,
+            } => format!("WOTS+ {remaining_leaves}/{total_leaves}"),
+        }
+    }
+}
+
+/// Post-lattice PQ signing, escape-key policy, and guardian state surfaced on the Wallet tab
+/// (`S5-E5`, `S5-C4`). All fields default safely for backwards compatibility.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WalletSecurityStatus {
+    /// Active on-chain account signature scheme.
+    pub signature_scheme: AccountSignatureScheme,
+    /// `true` once the account has rotated onto a newer signing key while preserving its
+    /// persistent on-chain `account_address`.
+    pub key_rotated: bool,
+    /// Optional explicit persistent `account_address` displayed after key rotation (sanitized).
+    pub rotated_account_address: Option<String>,
+    /// `true` when a hash-based escape key is registered on-chain.
+    pub escape_key_registered: bool,
+    /// `true` when `--escape-only` policy is active (requiring `[e] Escape key` rotation).
+    pub escape_signed_only: bool,
+    /// Active guardian status (`None`, `StatelessSlhDsa256s`, or legacy `LegacyWots`).
+    pub guardian: GuardianDisplayStatus,
+}
+
+/// Pre-genesis Testnet → Mainnet automatic cutover status banner for the Node tab (`CRIT-1`).
+///
+/// Pure zero-I/O value type: callers supply the current Unix clock or standby evaluation rather
+/// than reading `SystemTime::now()` inside `xcr-console-ui`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum CutoverStatus {
+    /// No cutover banner (already post-genesis live Mainnet, or LocalDevnet).
+    #[default]
+    Inactive,
+    /// Pre-genesis countdown toward automatic Mainnet launch (`2027-01-01T00:00:00Z`).
+    Countdown {
+        /// Seconds remaining until `target_unix`.
+        seconds_remaining: u64,
+        /// Mainnet Genesis Unix timestamp (`1_798_761_600`).
+        target_unix: u64,
+        /// `true` when automatic Testnet → Mainnet cutover is armed for this node.
+        auto_cutover_armed: bool,
+        /// Optional custom target timestamp label (sanitized; defaults to UTC timestamp).
+        target_label: Option<String>,
+    },
+    /// Genesis timestamp reached; waiting for the first verifiable public Bitcoin crossing header.
+    AwaitingBeacon {
+        /// Mainnet Genesis Unix timestamp (`1_798_761_600`).
+        target_unix: u64,
+        /// `true` when automatic cutover is armed and watching the beacon.
+        auto_cutover_armed: bool,
+    },
+    /// Automatic Testnet → Mainnet cutover has completed.
+    CutoverComplete {
+        /// Optional sanitized status summary (e.g. genesis anchor / block height).
+        detail: Option<String>,
+    },
+}
+
+impl CutoverStatus {
+    /// Derives a deterministic pre-genesis cutover status from an explicit Unix timestamp
+    /// (zero wall-clock I/O inside `xcr-console-ui`).
+    pub fn from_unix_clock(
+        now_unix: u64,
+        genesis_unix: u64,
+        network_name: &str,
+        auto_cutover_armed: bool,
+    ) -> Self {
+        let net = sanitize_display_text(network_name).to_ascii_lowercase();
+        if matches!(net.as_str(), "local" | "devnet" | "localdevnet") {
+            return Self::Inactive;
+        }
+        if now_unix < genesis_unix {
+            return Self::Countdown {
+                seconds_remaining: genesis_unix - now_unix,
+                target_unix: genesis_unix,
+                auto_cutover_armed,
+                target_label: None,
+            };
+        }
+        if matches!(net.as_str(), "testnet" | "practice" | "testnet-beta") {
+            return Self::AwaitingBeacon {
+                target_unix: genesis_unix,
+                auto_cutover_armed,
+            };
+        }
+        Self::Inactive
+    }
+
+    /// Returns sanitized `(tone, chip_label, banner_detail)` when a cutover banner should be
+    /// displayed on the Node tab, or `None` when [`Self::Inactive`].
+    pub fn banner_parts(&self, compact: bool) -> Option<(Tone, &'static str, String)> {
+        match self {
+            Self::Inactive => None,
+            Self::Countdown {
+                seconds_remaining,
+                target_unix,
+                auto_cutover_armed,
+                target_label,
+            } => {
+                let tone = if *auto_cutover_armed {
+                    Tone::Primary
+                } else {
+                    Tone::Warning
+                };
+                let chip = if *auto_cutover_armed {
+                    "AUTO-CUTOVER"
+                } else {
+                    "PRE-GENESIS"
+                };
+                let countdown = format_countdown(*seconds_remaining);
+                let target = target_label
+                    .as_deref()
+                    .map(sanitize_display_text)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format_utc_timestamp(*target_unix));
+                let detail = if compact {
+                    format!("Testnet → Mainnet in {countdown}")
+                } else if *auto_cutover_armed {
+                    format!("Testnet → Mainnet in {countdown} · target {target}")
+                } else {
+                    format!("Testnet → Mainnet in {countdown} · target {target} · manual switch")
+                };
+                Some((tone, chip, detail))
+            }
+            Self::AwaitingBeacon {
+                target_unix,
+                auto_cutover_armed,
+            } => {
+                let chip = if *auto_cutover_armed {
+                    "CUTOVER READY"
+                } else {
+                    "GENESIS OPEN"
+                };
+                let detail = if compact {
+                    "Mainnet open · awaiting BTC beacon".to_owned()
+                } else {
+                    format!(
+                        "Mainnet Genesis window open ({}) · awaiting Bitcoin crossing beacon",
+                        format_utc_timestamp(*target_unix)
+                    )
+                };
+                Some((Tone::Warning, chip, detail))
+            }
+            Self::CutoverComplete { detail } => {
+                let clean = detail
+                    .as_deref()
+                    .map(sanitize_display_text)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| {
+                        if compact {
+                            "Testnet → Mainnet live".to_owned()
+                        } else {
+                            "Automatic Testnet → Mainnet cutover complete.".to_owned()
+                        }
+                    });
+                Some((Tone::Success, "MAINNET LIVE", clean))
+            }
+        }
+    }
+}
+
+/// Extended zero-I/O dashboard metadata passed to [`crate::build_dashboard_canvas_with_extras`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DashboardExtras {
+    /// Post-lattice PQ signing scheme, escape-key policy, and guardian status for the Wallet tab.
+    pub wallet_security: WalletSecurityStatus,
+    /// Pre-genesis Testnet → Mainnet automatic cutover status banner for the Node tab.
+    pub cutover: CutoverStatus,
+}
+
+/// Owned, pre-sanitized modal specification convertible to [`ModalView`] via [`ModalSpec::as_view`].
+#[derive(Clone, Debug)]
+pub struct ModalSpec {
+    pub title: String,
+    pub tone: Tone,
+    pub lines: Vec<DialogLine>,
+    pub input_label: Option<String>,
+    pub input_value: String,
+    pub input_secret: bool,
+    pub input_placeholder: String,
+    pub footer_hint: String,
+}
+
+impl ModalSpec {
+    /// Borrows this owned specification as a [`ModalView`] ready for [`crate::overlay_modal`].
+    pub fn as_view(&self) -> ModalView<'_> {
+        ModalView {
+            title: &self.title,
+            tone: self.tone,
+            lines: &self.lines,
+            input: self.input_label.as_deref().map(|label| ModalInput {
+                label,
+                value: &self.input_value,
+                secret: self.input_secret,
+                placeholder: &self.input_placeholder,
+            }),
+            footer_hint: &self.footer_hint,
+        }
+    }
+
+    pub(crate) fn sanitized_input_value(raw: &str) -> String {
+        sanitize_display_preserve_spaces(raw)
+    }
 }
 
 /// Specification for `overlay_modal`.

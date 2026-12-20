@@ -320,4 +320,74 @@ mod tests {
         );
         assert_eq!(painter.diff_into(&canvas, Mode::True, None), "");
     }
+
+    #[test]
+    fn resize_storm_clamps_to_512x256_and_presents_without_overflow_or_panic() {
+        use crate::backdrop::RainField;
+        use crate::format::{Tile, draw_tile_row};
+
+        let mut cache = BackdropCache::new();
+        let mut painter = ScreenPainter::new();
+        let mut rain = RainField::new(80, 24);
+        let storm = [
+            (0usize, 0usize),
+            (1, 1),
+            (60, 20),
+            (512, 256),
+            (65_535, 65_535),
+            (usize::MAX, usize::MAX),
+            (1, 256),
+            (512, 1),
+            (80, 24),
+            (144, 42),
+        ];
+
+        let mut prev_dims = None;
+        for &(raw_cols, raw_rows) in &storm {
+            rain.resize(raw_cols, raw_rows);
+            rain.step(0.016);
+            rain.step(f32::NAN);
+            rain.step(f32::INFINITY);
+
+            let mut canvas = Canvas::with_backdrop(
+                raw_cols,
+                raw_rows,
+                raw_cols.min(132),
+                &mut cache,
+                Some(&rain),
+            );
+            assert!(canvas.cols >= 1 && canvas.cols <= usize::from(xcr_console_sys::MAX_TUI_COLS));
+            assert!(canvas.rows >= 1 && canvas.rows <= usize::from(xcr_console_sys::MAX_TUI_ROWS));
+            assert_eq!(canvas.cells.len(), canvas.cols * canvas.rows);
+
+            // Hostile saturating rect bounds and tile rows must never overflow or panic:
+            let (cols, rows) = (canvas.cols, canvas.rows);
+            canvas.fill_surface(
+                Rect::new(usize::MAX - 2, usize::MAX - 2, 10, 10),
+                SURFACE,
+                0.9,
+            );
+            draw_tile_row(
+                &mut canvas,
+                Rect::new(0, 0, cols, rows.min(5)),
+                &[
+                    Tile::new("Supply", "100.00B", "XCR", Tone::Primary),
+                    Tile::new("Balance", "1.23B", "XCR", Tone::Success),
+                ],
+            );
+
+            let frame = painter.diff_into(&canvas, Mode::True, Some((cols, rows)));
+            if prev_dims != Some((cols, rows)) {
+                assert!(
+                    !frame.is_empty(),
+                    "expected repaint on resize to {cols}x{rows}"
+                );
+            }
+            prev_dims = Some((cols, rows));
+            assert_eq!(
+                painter.diff_into(&canvas, Mode::True, Some((cols, rows))),
+                ""
+            );
+        }
+    }
 }

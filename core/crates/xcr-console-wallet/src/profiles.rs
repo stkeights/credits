@@ -5,8 +5,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use xcr_consensus::NetworkProfile;
 use xcr_console_node::Layout;
-use xcr_sdk::SlotRole;
+use xcr_crypto::SignatureScheme;
+use xcr_sdk::{RotatedAccountBinding, SlotRole};
+use xcr_types::Address;
+
+use crate::ops::with_network_lock;
 
 /// Built-in backward-compatible profile name backed by `layout.wallet_file()` (`wallet.xcr`).
 pub const DEFAULT_PROFILE: &str = "default";
@@ -285,4 +290,101 @@ pub(crate) fn promote_pending_handle_for_role(
         return Ok(());
     }
     promote_pending_handle(wallet_path, norm)
+}
+
+/// Human-readable display label for a [`SignatureScheme`] suitable for Console status badges.
+pub fn format_signature_scheme(scheme: SignatureScheme) -> &'static str {
+    match scheme {
+        SignatureScheme::HybridSchnorr25519MlDsa65 => "Hybrid65 (Schnorr25519+ML-DSA-65)",
+        SignatureScheme::HybridMlDsa87 => "Hybrid87 (Schnorr25519+ML-DSA-87)",
+        SignatureScheme::SlhDsa => "SLH-DSA-128s (0x03)",
+        SignatureScheme::SlhDsa256s => "SLH-DSA-256s (0x07)",
+        SignatureScheme::HybridMultisig => "Hybrid Multisig",
+        SignatureScheme::WotsPlusMerkle => "WOTS+ Merkle",
+        SignatureScheme::AccountSchnorr25519 => "Schnorr25519",
+        SignatureScheme::Ed25519 => "Ed25519",
+    }
+}
+
+/// Loads any persisted rotated-account binding (`<wallet>.accountbinding`) for the active
+/// spending profile without running Argon2id (`[S5-E5]`). Returns `None` for unrotated or
+/// watch-only profiles.
+pub fn active_account_binding(layout: &Layout) -> Option<RotatedAccountBinding> {
+    let path = active_wallet_path(layout);
+    if crate::watch_only::is_wallet_path_watch_only(&path) {
+        return None;
+    }
+    let network = layout.network_profile();
+    with_network_lock(network, || {
+        xcr_wallet::key_change::load_any_rotated_account_binding(&path)
+    })
+}
+
+/// Role-aware variant of [`active_account_binding`] enforcing strict duress decoy isolation (`H3`):
+/// under `SlotRole::Decoy`, NEVER reads or exposes the real wallet's `<wallet>.accountbinding`.
+pub fn active_account_binding_for_role(
+    layout: &Layout,
+    role: SlotRole,
+) -> Option<RotatedAccountBinding> {
+    if role.is_decoy() {
+        return None;
+    }
+    active_account_binding(layout)
+}
+
+/// Returns the active signing [`SignatureScheme`] for the active profile by inspecting
+/// `<wallet>.accountbinding` (or the watch-only descriptor's public key scheme), defaulting to
+/// Genesis [`xcr_sdk::ACCOUNT_SCHEME`] (`HybridSchnorr25519MlDsa65`) when unrotated (`[S5-E5]`).
+pub fn active_account_scheme(layout: &Layout) -> SignatureScheme {
+    let path = active_wallet_path(layout);
+    if crate::watch_only::is_wallet_path_watch_only(&path) {
+        return crate::watch_only::load_watch_descriptor(&path)
+            .map(|d| d.account_pubkey.scheme)
+            .unwrap_or(xcr_sdk::ACCOUNT_SCHEME);
+    }
+    active_account_binding(layout).map_or(xcr_sdk::ACCOUNT_SCHEME, |b| b.active_scheme)
+}
+
+/// Role-aware variant of [`active_account_scheme`] (`H3`): always reports the default Genesis
+/// scheme under `SlotRole::Decoy` so a duress session never reveals that the real wallet rotated
+/// to `SLH-DSA-256s`.
+pub fn active_account_scheme_for_role(layout: &Layout, role: SlotRole) -> SignatureScheme {
+    if role.is_decoy() {
+        return xcr_sdk::ACCOUNT_SCHEME;
+    }
+    active_account_scheme(layout)
+}
+
+/// Concise UI badge text for the active account's signing scheme (e.g.
+/// `"SLH-DSA-256s (0x07) · gen 1"` after post-lattice rotation, or
+/// `"Hybrid65 (Schnorr25519+ML-DSA-65)"` before rotation; `[S5-E5]`), isolated under
+/// `SlotRole::Decoy`.
+pub fn active_account_scheme_badge(layout: &Layout, role: SlotRole) -> String {
+    if let Some(binding) = active_account_binding_for_role(layout, role) {
+        format!(
+            "{} · gen {}",
+            format_signature_scheme(binding.active_scheme),
+            binding.generation
+        )
+    } else {
+        format_signature_scheme(active_account_scheme_for_role(layout, role)).to_owned()
+    }
+}
+
+/// Resolves the on-chain `Account` address for `wallet_path` and `net_seed`, honoring any
+/// persisted `<wallet>.accountbinding` when `!role.is_decoy()` (`[S5-E5]`, `H3`).
+pub(crate) fn resolve_active_account_address(
+    wallet_path: &Path,
+    network: NetworkProfile,
+    net_seed: &[u8; 32],
+    role: SlotRole,
+) -> Address {
+    if !role.is_decoy()
+        && let Some(binding) = with_network_lock(network, || {
+            xcr_wallet::key_change::load_any_rotated_account_binding(wallet_path)
+        })
+    {
+        return binding.account_address;
+    }
+    xcr_sdk::account_keypair(net_seed).address()
 }

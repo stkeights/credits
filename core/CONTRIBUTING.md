@@ -6,6 +6,14 @@ Thank you for your interest in Credits. `xcr-console` is the Day-1 unified 40-FP
 
 Please report security vulnerabilities **privately** through [GitHub Security Advisories](https://github.com/xcr-org/xcr-core/security/advisories/new), never in a public issue or pull request (see [docs/SECURITY.md](https://github.com/xcr-org/.github/blob/main/docs/SECURITY.md) §5 and [docs/GOVERNANCE.md](https://github.com/xcr-org/.github/blob/main/docs/GOVERNANCE.md) §9).
 
+## Required reading before making changes
+
+Before editing any file in `xcr-console` (human contributors and AI coding agents alike), read:
+
+- **[`AGENTS.md`](AGENTS.md)** — `xcr-console` headless ABI delegation, boot-watchdog/rollback safety, terminal sanitization, multi-profile layout rules, and verification commands.
+- **[Coding Standards and Hardening (`docs/CODING_STANDARDS_AND_HARDENING.md`)](https://github.com/xcr-org/.github/blob/main/docs/CODING_STANDARDS_AND_HARDENING.md)** — mandatory defensive-Rust, end-to-end wiring, secret hygiene, and cross-platform OS hardening standards.
+- **[Post-Launch Change Boundaries (`docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`)](https://github.com/xcr-org/.github/blob/main/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md)** — read-only `xcr-protocol` boundary rules, `[UPGRADE-ABI-FROZEN]` / `[CUSTODY-STORAGE-FROZEN]` contracts, and release tiers.
+
 ## How changes are made
 
 [docs/GOVERNANCE.md](https://github.com/xcr-org/.github/blob/main/docs/GOVERNANCE.md) is the full process, and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains how `crates/`, `core/`, and `protocol/` fit together.
@@ -32,8 +40,9 @@ Every source file starts with the 33-line, 100-column Credits banner carrying `S
 Run the same checks that CI runs ([docs/testing.md](docs/testing.md)), with a stable Rust toolchain (1.88 or later; `rust-toolchain.toml` pins `1.100.0`):
 
 ```sh
-# 1. Confirm Cargo.lock has zero third-party crates
+# 1. Confirm Cargo.lock has zero third-party crates and passes deny.toml
 ! grep '^source =' Cargo.lock | grep -v 'github.com/xcr-org/'
+cargo deny check
 
 # 2. Check formatting, Clippy, and all console tests
 cargo fmt --all -- --check

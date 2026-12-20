@@ -16,8 +16,9 @@ pub use canvas::{
     Canvas, Cell, Rect, Span, WIDE_CONTINUATION, char_display_width, str_display_width,
 };
 pub use format::{
-    Tile, address_span_rows, amount, draw_tile_row, ellipsize, group, group_u128, sparkline,
-    whole_credits, wrap_words,
+    Tile, address_span_rows, amount, amount_compact, amount_xcr_compact, draw_tile_row, ellipsize,
+    format_countdown, format_utc_timestamp, group, group_u128, sparkline, tile_inner_width,
+    whole_credits, whole_credits_compact, wrap_words,
 };
 pub use painter::ScreenPainter;
 pub use palette::{

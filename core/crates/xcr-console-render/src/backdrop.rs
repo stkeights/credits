@@ -152,7 +152,7 @@ impl RainField {
 
     /// Advances all descending `∀` heads and mutates trailing symbols (`dt` in seconds).
     pub fn step(&mut self, dt: f32) {
-        if dt <= 0.0 {
+        if !dt.is_finite() || dt <= 0.0 {
             return;
         }
         let p_hot = 1.0 - (-dt * 8.5).exp();
@@ -172,7 +172,10 @@ impl RainField {
             let cycle = (self.rows as i32).max(1) + self.streams[i].len + self.streams[i].gap + 2;
             let period = cycle.saturating_mul(RING_LEN as i32).max(RING_LEN as i32);
             let period_f = period as f32;
-            if next_w >= period_f || next_w < 0.0 {
+            if !next_w.is_finite() {
+                next_w = 0.0;
+                cur = 0;
+            } else if next_w >= period_f || next_w < 0.0 {
                 let wraps = (next_w / period_f).floor() as i32;
                 let shift = wraps.saturating_mul(period);
                 next_w -= shift as f32;

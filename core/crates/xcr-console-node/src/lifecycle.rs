@@ -2,14 +2,19 @@
 //! Start, stop, and inspect the local Credits node without spawning OS utility subprocesses.
 
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use xcr_consensus::NetworkProfile;
-use xcr_node::{MeshPeerConfig, RewardTarget};
+use xcr_node::{
+    DEFAULT_MAX_HOT_ACCOUNTS, MeshPeerConfig, NodeRunOptions, NodeShutdownReason, RewardTarget,
+};
 
 use crate::headless;
 use crate::layout::{self, Layout};
@@ -21,11 +26,39 @@ pub const START_NODE: &str =
 /// Canonical exclusive OS lockfile name inside each node data directory (`<node_dir>/node.lock`).
 pub const NODE_LOCK_FILE: &str = "node.lock";
 
-/// Maximum active `node.log` size (`10 MiB`) before rotating to `node.log.1` (`2 × 10 MiB` cap).
-pub const MAX_NODE_LOG_BYTES: u64 = 10 * 1024 * 1024;
+/// Canonical node validator/peer identity file (`<node_dir>/node_identity.bin`).
+pub const NODE_IDENTITY_FILE: &str = "node_identity.bin";
 
-/// Maximum wait after `AckShutdown` for a graceful WAL flush before falling back to OS termination.
-pub const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Cooperative stop request marker file (`<node_dir>/shutdown.req`) polled by running daemons
+/// alongside OS termination signals (`[S5-C5]`).
+pub const STOP_REQUEST_FILE: &str = "shutdown.req";
+
+/// Environment variable passing the active `node.log` path to a detached child so it runs
+/// continuous runtime log rotation (`[S5-C6]`).
+pub(crate) const NODE_LOG_FILE_ENV: &str = "XCR_NODE_LOG_FILE";
+
+/// Maximum active `node.log` size (`16 MiB`) before rotating into `node.log.1`..`node.log.4`
+/// (`<= 80 MiB` total bounded disk usage forever, `[S5-C6]`).
+pub const MAX_NODE_LOG_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Maximum number of rotated historical log generations (`node.log.1`..`node.log.4`) retained
+/// alongside the active `node.log` (`5 × 16 MiB = 80 MiB` hard ceiling, `[S5-C6]`).
+pub const MAX_ROTATED_LOG_FILES: usize = 4;
+
+/// Maximum cooperative wait (`30s`) for a running node to flush its WAL and exit cleanly before
+/// falling back to verified OS termination (`[S5-C5]`).
+pub const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Poll interval (`100ms`) used while waiting for graceful WAL flush and clean process exit.
+pub const GRACEFUL_STOP_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+const NODE_LOG_MONITOR_INTERVAL: Duration = Duration::from_secs(5);
+const MAX_PAY_TO_PUB_MIGRATE_BYTES: usize = 64 * 1024;
+const MAX_PAY_TO_POLICY_MIGRATE_BYTES: usize = 256 * 1024;
+const MAX_PAY_TO_META_MIGRATE_BYTES: usize = 4 * 1024;
+const NODE_IDENTITY_FILE_LEN: usize = 40;
+const PAY_TO_HANDLE_FILE: &str = "pay_to";
+const PAY_TO_OWNER_FILE: &str = "pay_to.owner";
 
 /// Persistent exclusive OS kernel lock on `<node_dir>/node.lock`.
 ///
@@ -102,7 +135,231 @@ pub struct NodeStatus {
 /// Maximum total wall-clock wait when resolving DNS seed hostnames at startup.
 pub const SEED_DNS_TIMEOUT: Duration = Duration::from_millis(1_500);
 
-/// Entrypoint for `xcr-console run`. Blocks until shut down or terminated.
+/// Summary of reward-routing files atomically preserved during Testnet -> Mainnet cutover
+/// (`[HIGH-1]`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PayToCutoverMigration {
+    pub copied_pay_to_pub: bool,
+    pub copied_pay_to_policy: bool,
+    pub copied_pay_to_handle: bool,
+    pub copied_pay_to_owner: bool,
+}
+
+impl PayToCutoverMigration {
+    /// Returns `true` if at least one reward-routing file was migrated into `node-mainnet/`.
+    pub const fn any_copied(&self) -> bool {
+        self.copied_pay_to_pub
+            || self.copied_pay_to_policy
+            || self.copied_pay_to_handle
+            || self.copied_pay_to_owner
+    }
+}
+
+fn copy_regular_file_if_missing_owner_only(
+    src: &Path,
+    dst: &Path,
+    max_bytes: usize,
+) -> io::Result<bool> {
+    let src_meta = match fs::symlink_metadata(src) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    if src_meta.file_type().is_symlink() || !src_meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to migrate non-regular or symlink reward file {}",
+                src.display()
+            ),
+        ));
+    }
+    if src_meta.len() == 0 {
+        return Ok(false);
+    }
+    if src_meta.len() > max_bytes as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "reward file {} exceeds {} byte safety cap",
+                src.display(),
+                max_bytes
+            ),
+        ));
+    }
+    // NEVER overwrite an existing Mainnet file (including pre-configured Mainnet `pay_to.pub` or
+    // `pay_to.policy`, or any pre-existing entry at `dst`).
+    match fs::symlink_metadata(dst) {
+        Ok(_) => return Ok(false),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+
+    let file = fs::File::open(src)?;
+    let mut bytes = Vec::with_capacity((src_meta.len() as usize).min(max_bytes));
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.is_empty() {
+        return Ok(false);
+    }
+    if bytes.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "reward file {} grew beyond {} byte safety cap while reading",
+                src.display(),
+                max_bytes
+            ),
+        ));
+    }
+    // `write_owner_only_file` creates an exclusive owner-only temp file, writes all bytes,
+    // calls `sync_all()`, and atomically renames + syncs the parent directory.
+    xcr_secrets::write_owner_only_file(dst, &bytes)?;
+    Ok(true)
+}
+
+/// Atomically preserves reward intent (`pay_to.pub`, `pay_to.policy`, and companion `pay_to` /
+/// `pay_to.owner` files) from `testnet_dir` into `mainnet_dir` during automatic Testnet -> Mainnet
+/// cutover (`[HIGH-1]`).
+///
+/// - Creates `mainnet_dir` with strict owner-only permissions if needed.
+/// - Writes every migrated file atomically via [`xcr_secrets::write_owner_only_file`] (owner-only
+///   mode/ACL + `sync_all()` + durable rename).
+/// - **NEVER** overwrites an already-existing file in `mainnet_dir`.
+/// - Refuses symlinks and oversized files fail-closed.
+pub fn migrate_pay_to_for_mainnet_cutover(
+    testnet_dir: &Path,
+    mainnet_dir: &Path,
+) -> io::Result<PayToCutoverMigration> {
+    if testnet_dir == mainnet_dir || !testnet_dir.is_dir() {
+        return Ok(PayToCutoverMigration::default());
+    }
+    xcr_secrets::ensure_owner_only_dir(mainnet_dir)?;
+
+    let copied_pay_to_pub = copy_regular_file_if_missing_owner_only(
+        &testnet_dir.join(xcr_node::PAY_TO_FILE),
+        &mainnet_dir.join(xcr_node::PAY_TO_FILE),
+        MAX_PAY_TO_PUB_MIGRATE_BYTES,
+    )?;
+    let copied_pay_to_policy = copy_regular_file_if_missing_owner_only(
+        &testnet_dir.join(xcr_node::PAY_TO_POLICY_FILE),
+        &mainnet_dir.join(xcr_node::PAY_TO_POLICY_FILE),
+        MAX_PAY_TO_POLICY_MIGRATE_BYTES,
+    )?;
+    let copied_pay_to_handle = copy_regular_file_if_missing_owner_only(
+        &testnet_dir.join(PAY_TO_HANDLE_FILE),
+        &mainnet_dir.join(PAY_TO_HANDLE_FILE),
+        MAX_PAY_TO_META_MIGRATE_BYTES,
+    )?;
+    let copied_pay_to_owner = copy_regular_file_if_missing_owner_only(
+        &testnet_dir.join(PAY_TO_OWNER_FILE),
+        &mainnet_dir.join(PAY_TO_OWNER_FILE),
+        MAX_PAY_TO_META_MIGRATE_BYTES,
+    )?;
+
+    Ok(PayToCutoverMigration {
+        copied_pay_to_pub,
+        copied_pay_to_policy,
+        copied_pay_to_handle,
+        copied_pay_to_owner,
+    })
+}
+
+/// Validates an existing `<data_dir>/node_identity.bin` before starting `xcr-node`, failing closed
+/// with an explicit diagnostic if the file is unreadable, symlinked, truncated, zeroed, or corrupt
+/// instead of allowing silent validator identity regeneration (`[MED-1]`).
+///
+/// Returns `Ok(())` when `node_identity.bin` does not yet exist (first-run fresh directory) or
+/// holds a valid 40-byte `XCRNKEY1` identity record.
+pub fn verify_existing_node_identity(data_dir: &Path) -> Result<(), String> {
+    let key_path = data_dir.join(NODE_IDENTITY_FILE);
+    let meta = match fs::symlink_metadata(&key_path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(format!(
+                "refusing to start node: could not inspect existing node identity {}: {err}",
+                key_path.display()
+            ));
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(format!(
+            "refusing to start node: {} is not a regular file (symlink or directory detected). \
+             Restore a valid {} file from backup before starting.",
+            key_path.display(),
+            NODE_IDENTITY_FILE
+        ));
+    }
+    let raw = fs::read(&key_path).map_err(|err| {
+        format!(
+            "refusing to start node: existing node identity {} is unreadable ({err}). \
+             Fix permissions or restore from backup; refusing silent validator identity replacement.",
+            key_path.display()
+        )
+    })?;
+    xcr_secrets::key_file::NODE_IDENTITY
+        .refuse_newer(&key_path, &raw)
+        .map_err(|err| err.to_string())?;
+    let expected_magic = xcr_secrets::key_file::NODE_IDENTITY.magic(1);
+    let version_ok = xcr_secrets::key_file::NODE_IDENTITY.version(&raw) == Some(1);
+    let seed_nonzero = raw.len() == NODE_IDENTITY_FILE_LEN && raw[8..40] != [0u8; 32];
+    if !version_ok || !seed_nonzero {
+        return Err(format!(
+            "refusing to replace corrupt node identity {} (expected {}-byte {} file with non-zero seed, got {} bytes). \
+             Restore {} from backup, or manually move/remove it to explicitly generate a new validator identity.",
+            key_path.display(),
+            NODE_IDENTITY_FILE_LEN,
+            expected_magic,
+            raw.len(),
+            key_path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Information about a Testnet daemon still running across the `MAINNET_GENESIS_UNIX` cutover
+/// transition (`[CRIT-1]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CutoverDaemonInfo {
+    pub data_dir: PathBuf,
+    pub pid: Option<u32>,
+    pub rpc: Option<SocketAddr>,
+    pub lock_held: bool,
+}
+
+/// Detects an active Testnet daemon (`node-testnet/node.pid`, `node.lock`, or live RPC) when the
+/// active `Layout` has flipped to Mainnet at/after `MAINNET_GENESIS_UNIX`, eliminating midnight
+/// TUI/CLI split-brain (`[CRIT-1]`).
+pub fn detect_cutover_testnet_daemon(layout: &Layout) -> Option<CutoverDaemonInfo> {
+    if layout.node_dir_override().is_some() || layout.network_name() != "mainnet" {
+        return None;
+    }
+    let active_dir = layout.node_dir();
+    let testnet_dir = layout.node_dir_for_network("testnet");
+    if testnet_dir == active_dir || !testnet_dir.is_dir() {
+        return None;
+    }
+    let lock_held = is_node_lock_held(&testnet_dir);
+    let pid = live_pid_in_dir(&testnet_dir, |p| is_live_node_pid_for_dir(p, &testnet_dir));
+    let rpc = match pid {
+        Some(_) => rpc_addr_in_dir(&testnet_dir),
+        None => probe_live_rpc_in_dir(&testnet_dir),
+    };
+    if pid.is_some() || rpc.is_some() || lock_held {
+        Some(CutoverDaemonInfo {
+            data_dir: testnet_dir,
+            pid,
+            rpc,
+            lock_held,
+        })
+    } else {
+        None
+    }
+}
+
+/// Entrypoint for `xcr-console run`. Blocks until shut down or terminated, automatically cutting
+/// over from `TestnetBeta` to `Mainnet` at `MAINNET_GENESIS_UNIX` unless explicitly pinned.
 pub fn run_blocking() -> Result<(), String> {
     run_at(&Layout::from_env())
 }
@@ -115,30 +372,137 @@ pub(crate) const fn to_node_network(network: NetworkProfile) -> xcr_node::Networ
     }
 }
 
+/// Runs the node foreground loop for `layout` with OS signal graceful shutdown (`[S5-C5]`),
+/// continuous runtime `node.log` rotation (`[S5-C6]`), and automatic Testnet -> Mainnet midnight
+/// cutover with `pay_to` preservation (`[CRIT-1]`, `[HIGH-1]`).
 pub fn run_at(layout: &Layout) -> Result<(), String> {
+    run_at_with_stop_flag(layout, Arc::new(AtomicBool::new(false)))
+}
+
+/// Same as [`run_at`], additionally observing a caller-owned cooperative `stop` flag (`[S5-C5]`).
+pub fn run_at_with_stop_flag(layout: &Layout, stop: Arc<AtomicBool>) -> Result<(), String> {
+    let _ = xcr_console_sys::install_graceful_shutdown_handlers();
+    let _log_rotator = start_log_rotation_monitor_from_env_or_path(Some(layout.log_file()));
+
     let mut prepared = prepare(layout)?;
-    let data_dir = prepared.cfg.mesh.data_dir.clone();
-    let _node_lock = match headless::configure_runtime_and_watchdog_with_lock(
-        &data_dir,
-        &mut prepared.cfg.mesh.seed_peers,
-        prepared.cfg.mesh.bind_addr,
-        layout.network_profile(),
-        None,
-    ) {
-        Ok(lock) => lock,
-        Err((code, msg)) => {
-            if code == std::process::ExitCode::SUCCESS {
-                return Ok(());
+    let mut current_network = layout.network_profile();
+    let mut auto_cutover =
+        current_network == NetworkProfile::TestnetBeta && layout.auto_cutover_to_mainnet();
+
+    // If starting directly on Mainnet (e.g., first boot after 2027-01-01), preserve Testnet reward
+    // intent (`pay_to.pub` / `pay_to.policy`) without ever overwriting existing Mainnet files.
+    if current_network == NetworkProfile::Mainnet && layout.node_dir_override().is_none() {
+        let testnet_dir = layout.node_dir_for_network("testnet");
+        if testnet_dir != prepared.cfg.mesh.data_dir && testnet_dir.is_dir() {
+            let migrated =
+                migrate_pay_to_for_mainnet_cutover(&testnet_dir, &prepared.cfg.mesh.data_dir)
+                    .map_err(|e| format!("failed preserving Testnet pay_to into Mainnet: {e}"))?;
+            if migrated.any_copied() {
+                prepared.reward_line = describe_reward_routing(&prepared.cfg.mesh.data_dir);
+                println!(
+                    "[CUTOVER] Preserved reward routing into {} ({}).",
+                    prepared.cfg.mesh.data_dir.display(),
+                    prepared.reward_line
+                );
             }
-            return Err(msg);
         }
-    };
-    println!("xcr-console is running on {}.", prepared.cfg.network_name);
-    println!("{}", prepared.reward_line);
-    let _ = io::stdout().flush();
-    let res = xcr_node::run_mesh_peer(prepared.cfg.mesh).map_err(|e| e.to_string());
-    clear_own_pid_in_dir(&data_dir);
-    res
+    }
+
+    loop {
+        if xcr_console_sys::sync_shutdown_into(&stop) {
+            return Ok(());
+        }
+        let data_dir = prepared.cfg.mesh.data_dir.clone();
+        let node_lock = match headless::configure_runtime_and_watchdog_with_lock(
+            &data_dir,
+            &mut prepared.cfg.mesh.seed_peers,
+            prepared.cfg.mesh.bind_addr,
+            current_network,
+            None,
+        ) {
+            Ok(lock) => lock,
+            Err((code, msg)) => {
+                if code == std::process::ExitCode::SUCCESS {
+                    return Ok(());
+                }
+                return Err(msg);
+            }
+        };
+        let stop_guard = CooperativeStopGuard::start(data_dir.clone(), Arc::clone(&stop));
+
+        println!("xcr-console is running on {}.", prepared.cfg.network_name);
+        println!("{}", prepared.reward_line);
+        let _ = io::stdout().flush();
+
+        let opts = NodeRunOptions {
+            reward_pubkey_override: None,
+            auto_cutover_to_mainnet: auto_cutover,
+            max_hot_accounts: DEFAULT_MAX_HOT_ACCOUNTS,
+        };
+        let res = xcr_node::run_mesh_peer_with_options(prepared.cfg.mesh, opts)
+            .map_err(|e| e.to_string());
+        drop(stop_guard);
+        clear_own_pid_in_dir(&data_dir);
+        drop(node_lock);
+
+        match res? {
+            NodeShutdownReason::Stopped => return Ok(()),
+            NodeShutdownReason::MainnetCutoverReached => {
+                if xcr_console_sys::sync_shutdown_into(&stop) {
+                    return Ok(());
+                }
+                let mainnet_dir = if layout.node_dir_override().is_some() {
+                    crate::layout::derive_mainnet_cutover_dir(&data_dir)
+                } else {
+                    layout.node_dir_for_network("mainnet")
+                };
+                println!(
+                    "[CUTOVER] Mainnet genesis reached ({}); TestnetBeta flushed cleanly. Transitioning to Mainnet in {}...",
+                    xcr_consensus::MAINNET_GENESIS_ISO8601,
+                    mainnet_dir.display()
+                );
+                let _ = io::stdout().flush();
+
+                let migrated = migrate_pay_to_for_mainnet_cutover(&data_dir, &mainnet_dir)
+                    .map_err(|e| {
+                        format!(
+                            "failed preserving Testnet reward routing from {} into {}: {e}",
+                            data_dir.display(),
+                            mainnet_dir.display()
+                        )
+                    })?;
+                if migrated.any_copied() {
+                    println!(
+                        "[CUTOVER] Preserved reward routing files into {} (pub={}, policy={}).",
+                        mainnet_dir.display(),
+                        migrated.copied_pay_to_pub,
+                        migrated.copied_pay_to_policy
+                    );
+                }
+
+                current_network = NetworkProfile::Mainnet;
+                auto_cutover = false;
+                let reward_line = describe_reward_routing(&mainnet_dir);
+                prepared = Prepared {
+                    cfg: PreparedConfig {
+                        mesh: MeshPeerConfig {
+                            network: to_node_network(current_network),
+                            bind_addr: select_bind_addr(9501),
+                            data_dir: mainnet_dir,
+                            seed_peers: Vec::new(),
+                            min_quorum_peers: current_network.min_genesis_quorum_peers(),
+                            epoch_interval: Duration::from_millis(
+                                current_network.epoch_interval_ms(),
+                            ),
+                            rules: None,
+                        },
+                        network_name: "mainnet".to_owned(),
+                    },
+                    reward_line,
+                };
+            }
+        }
+    }
 }
 
 struct Prepared {
@@ -285,11 +649,33 @@ pub fn start_detached(exe: &Path) -> Result<u32, String> {
 
 pub fn start_detached_at(layout: &Layout, exe: &Path) -> Result<u32, String> {
     layout.ensure_dirs().map_err(|e| e.to_string())?;
+    let active_dir = layout.node_dir();
+    verify_existing_node_identity(&active_dir)?;
     if let Some(pid) = live_pid(layout) {
         return Ok(pid);
     }
+
+    // Across the 2027-01-01 Mainnet cutover, if an older/in-flight Testnet daemon is still running
+    // in `node-testnet/`, hand off cleanly (flushing WAL & releasing port 9501) and preserve
+    // `pay_to.pub` / `pay_to.policy` into `node-mainnet/` before spawning Mainnet (`[CRIT-1]`,
+    // `[HIGH-1]`).
+    if layout.node_dir_override().is_none() && layout.network_name() == "mainnet" {
+        if let Some(cutover_info) = detect_cutover_testnet_daemon(layout) {
+            let _ = stop_node_in_dir(&cutover_info.data_dir)?;
+            // If the Testnet daemon self-cutover into `node-mainnet/` while we waited, return it!
+            if let Some(pid) = live_pid(layout) {
+                return Ok(pid);
+            }
+        }
+        let testnet_dir = layout.node_dir_for_network("testnet");
+        if testnet_dir != active_dir && testnet_dir.is_dir() {
+            migrate_pay_to_for_mainnet_cutover(&testnet_dir, &active_dir)
+                .map_err(|e| format!("failed preserving Testnet pay_to into Mainnet: {e}"))?;
+        }
+    }
+
     // Probe exclusive OS `node.lock` before spawning so duplicate nodes can never corrupt `credit.wal`.
-    match try_acquire_node_lock(&layout.node_dir()) {
+    match try_acquire_node_lock(&active_dir) {
         Ok(probe_lock) => drop(probe_lock),
         Err(err) => {
             if let Some(pid) = live_pid(layout) {
@@ -476,21 +862,53 @@ const fn unix_o_nonblock() -> Option<i32> {
 #[cfg(unix)]
 fn current_uid() -> io::Result<u32> {
     use std::os::unix::fs::MetadataExt;
+    use std::sync::OnceLock;
+    static CACHED_UID: OnceLock<u32> = OnceLock::new();
+    if let Some(&uid) = CACHED_UID.get() {
+        return Ok(uid);
+    }
     let (reader, _writer) = io::pipe()?;
-    Ok(fs::File::from(std::os::fd::OwnedFd::from(reader))
+    let uid = fs::File::from(std::os::fd::OwnedFd::from(reader))
         .metadata()?
-        .uid())
+        .uid();
+    let _ = CACHED_UID.set(uid);
+    Ok(uid)
 }
 
-fn rotated_log_path(path: &Path) -> PathBuf {
+fn rotated_log_path_for(path: &Path, index: usize) -> PathBuf {
     let mut os = path.as_os_str().to_os_string();
-    os.push(".1");
+    os.push(format!(".{index}"));
     PathBuf::from(os)
 }
 
-/// Opens `path` for append without following symbolic links and enforces owner-only permissions
-/// directly on the opened handle (eliminating close-then-reopen TOCTOU races).
+#[cfg(test)]
+fn rotated_log_path(path: &Path) -> PathBuf {
+    rotated_log_path_for(path, 1)
+}
+
+/// Ensures `path` exists as a regular owner-only file before opening for append (creating it
+/// exclusively via `xcr_secrets::create_new_owner_only_file` when absent so Windows gets an
+/// explicit owner-only DACL as well as Unix `0600`), then opens for append without following
+/// symbolic links.
 fn open_log_handle_nofollow(path: &Path) -> io::Result<fs::File> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{} is not a regular file", path.display()),
+            ));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            match xcr_secrets::create_new_owner_only_file(path) {
+                Ok(created) => drop(created),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(err) => return Err(err),
+    }
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -564,28 +982,509 @@ fn open_log_handle_nofollow(path: &Path) -> io::Result<fs::File> {
     }
 }
 
+fn open_log_write_nofollow(path: &Path) -> io::Result<fs::File> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true);
+        let flags = match (unix_o_nofollow(), unix_o_nonblock()) {
+            (Some(nf), Some(nb)) => Some(nf | nb),
+            (Some(nf), None) => Some(nf),
+            (None, Some(nb)) => Some(nb),
+            (None, None) => None,
+        };
+        if let Some(f) = flags {
+            opts.custom_flags(f);
+        }
+        let file = opts.open(path)?;
+        let fmeta = file.metadata()?;
+        if !fmeta.file_type().is_file() || fmeta.uid() != current_uid()? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{} is not an owner-only regular file", path.display()),
+            ));
+        }
+        Ok(file)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        if !file.metadata()?.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{} is not a regular file", path.display()),
+            ));
+        }
+        Ok(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        fs::OpenOptions::new().write(true).open(path)
+    }
+}
+
+fn remove_rotated_slot_safely(slot: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(slot) {
+        Ok(meta) if meta.file_type().is_dir() => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} is a directory", slot.display()),
+        )),
+        Ok(_) => fs::remove_file(slot),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn shift_rotated_slots(base: &Path, max_rotated: usize) -> io::Result<()> {
+    if max_rotated == 0 {
+        return Ok(());
+    }
+    // Remove oldest slot `.<max_rotated>` first to cap total generations strictly at `max_rotated`.
+    let oldest = rotated_log_path_for(base, max_rotated);
+    remove_rotated_slot_safely(&oldest)?;
+
+    // Shift `.(max_rotated - 1) -> .max_rotated`, ..., `.1 -> .2`.
+    for idx in (1..max_rotated).rev() {
+        let src = rotated_log_path_for(base, idx);
+        let dst = rotated_log_path_for(base, idx + 1);
+        match fs::symlink_metadata(&src) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("{} is not a regular file", src.display()),
+                ));
+            }
+            Ok(_) => {
+                remove_rotated_slot_safely(&dst)?;
+                // On Windows, if a reader temporarily locks an archived slot, tolerate rename error
+                // by removing the source rather than aborting rotation.
+                if let Err(rename_err) = fs::rename(&src, &dst) {
+                    #[cfg(windows)]
+                    {
+                        let _ = rename_err;
+                        let _ = fs::copy(&src, &dst);
+                        let _ = fs::remove_file(&src);
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        return Err(rename_err);
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn copy_log_to_owner_only_slot(src: &Path, dst: &Path, copy_cap: u64) -> io::Result<()> {
+    let mut reader = fs::File::open(src)?;
+    let mut tmp_name = dst
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("node.log.1"));
+    tmp_name.push(format!(".{}.rot.tmp", std::process::id()));
+    let tmp = dst.with_file_name(tmp_name);
+    let _ = fs::remove_file(&tmp);
+
+    let mut writer = xcr_secrets::create_new_owner_only_file(&tmp)?;
+    let mut remaining = copy_cap;
+    let mut buf = [0u8; 64 * 1024];
+    let copy_res = (|| -> io::Result<()> {
+        while remaining > 0 {
+            let to_read = (buf.len() as u64).min(remaining) as usize;
+            let n = reader.read(&mut buf[..to_read])?;
+            if n == 0 {
+                break;
+            }
+            writer.write_all(&buf[..n])?;
+            remaining = remaining.saturating_sub(n as u64);
+        }
+        writer.sync_all()?;
+        Ok(())
+    })();
+    drop(writer);
+    if let Err(err) = copy_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    remove_rotated_slot_safely(dst)?;
+    if let Err(err) = fs::rename(&tmp, dst) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Performs copy-truncate rotation on `path` when its size exceeds `max_bytes`:
+/// shifts `node.log.1..max_rotated`, copies `node.log` into an owner-only `node.log.1`, and
+/// truncates `node.log` in place to 0 bytes so open `O_APPEND` / `FILE_APPEND_DATA` child FDs
+/// immediately resume at byte 0 with zero lost descriptors (`[S5-C6]`, `[MED-1]`).
+pub fn rotate_log_file_copy_truncate(
+    path: &Path,
+    max_bytes: u64,
+    max_rotated: usize,
+) -> io::Result<bool> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    let cur_len = meta.len();
+    if cur_len <= max_bytes {
+        return Ok(false);
+    }
+    if max_rotated > 0 {
+        shift_rotated_slots(path, max_rotated)?;
+        let slot1 = rotated_log_path_for(path, 1);
+        copy_log_to_owner_only_slot(path, &slot1, cur_len)?;
+    }
+    let f = open_log_write_nofollow(path)?;
+    f.set_len(0)?;
+    let _ = f.sync_data();
+    Ok(true)
+}
+
+fn rotate_log_ring(path: &Path, max_rotated: usize, copy_cap: u64) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    if max_rotated == 0 {
+        let f = open_log_write_nofollow(path)?;
+        f.set_len(0)?;
+        return Ok(());
+    }
+    shift_rotated_slots(path, max_rotated)?;
+    let slot1 = rotated_log_path_for(path, 1);
+    remove_rotated_slot_safely(&slot1)?;
+    match fs::rename(path, &slot1) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            // Windows open-file fallback (`[MED-1]`): if another terminal (`Get-Content -Wait`)
+            // holds `node.log` open for reading, copy into `node.log.1` and truncate in place.
+            copy_log_to_owner_only_slot(path, &slot1, copy_cap.max(meta.len()))?;
+            let f = open_log_write_nofollow(path)?;
+            f.set_len(0)?;
+            Ok(())
+        }
+    }
+}
+
+/// Continuous runtime size-rotating, symlink-safe, owner-only node log writer (`[S5-C6]`).
+///
+/// Enforces a hard per-file cap (`max_bytes`, default [`MAX_NODE_LOG_BYTES`] = 16 MiB) and
+/// bounded archive ring (`max_rotated`, default [`MAX_ROTATED_LOG_FILES`] = 4 -> `node.log` plus
+/// `node.log.1`..`node.log.4`, total `<= 80 MiB` forever).
+pub struct RotatingNodeLog {
+    path: PathBuf,
+    max_bytes: u64,
+    max_rotated: usize,
+    file: Option<fs::File>,
+    current_len: u64,
+}
+
+impl RotatingNodeLog {
+    /// Opens or creates a rotating owner-only log at `path` with explicit size and archive caps.
+    pub fn open(path: impl Into<PathBuf>, max_bytes: u64, max_rotated: usize) -> io::Result<Self> {
+        let path = path.into();
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            xcr_secrets::create_owner_only_dir(parent)?;
+        }
+        let max_bytes = max_bytes.max(1);
+        let mut file = open_log_handle_nofollow(&path)?;
+        let mut current_len = file.metadata()?.len();
+        if current_len > max_bytes {
+            drop(file);
+            rotate_log_ring(&path, max_rotated, current_len)?;
+            file = open_log_handle_nofollow(&path)?;
+            current_len = file.metadata()?.len();
+        }
+        Ok(Self {
+            path,
+            max_bytes,
+            max_rotated,
+            file: Some(file),
+            current_len,
+        })
+    }
+
+    /// Opens or creates a rotating log using canonical defaults ([`MAX_NODE_LOG_BYTES`] = 16 MiB,
+    /// [`MAX_ROTATED_LOG_FILES`] = 4).
+    pub fn open_default(path: impl Into<PathBuf>) -> io::Result<Self> {
+        Self::open(path, MAX_NODE_LOG_BYTES, MAX_ROTATED_LOG_FILES)
+    }
+
+    /// Path of the `index`-th rotated generation (`<base>.<index>`, 1-based).
+    pub fn rotated_path(base: &Path, index: usize) -> PathBuf {
+        rotated_log_path_for(base, index)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub const fn max_bytes(&self) -> u64 {
+        self.max_bytes
+    }
+
+    pub const fn max_rotated(&self) -> usize {
+        self.max_rotated
+    }
+
+    pub const fn current_len(&self) -> u64 {
+        self.current_len
+    }
+
+    /// Forces an immediate atomic rotation of the active log file into `.1`..`.max_rotated`.
+    pub fn rotate_now(&mut self) -> io::Result<()> {
+        if let Some(mut f) = self.file.take() {
+            let _ = f.flush();
+        }
+        rotate_log_ring(&self.path, self.max_rotated, self.current_len)?;
+        let reopened = open_log_handle_nofollow(&self.path)?;
+        self.current_len = reopened.metadata()?.len();
+        self.file = Some(reopened);
+        Ok(())
+    }
+
+    /// Appends a single log line (adding a trailing `\n` when absent) and rotates if needed.
+    pub fn write_line(&mut self, line: &str) -> io::Result<()> {
+        self.write_all(line.as_bytes())?;
+        if !line.ends_with('\n') {
+            self.write_all(b"\n")?;
+        }
+        Ok(())
+    }
+}
+
+impl Write for RotatingNodeLog {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let max_chunk = usize::try_from(self.max_bytes).unwrap_or(usize::MAX).max(1);
+        let mut written_total = 0usize;
+        while written_total < buf.len() {
+            let remaining = &buf[written_total..];
+            let chunk_len = remaining.len().min(max_chunk);
+            if self.current_len > 0
+                && self.current_len.saturating_add(chunk_len as u64) > self.max_bytes
+            {
+                self.rotate_now()?;
+            }
+            if self.file.is_none() {
+                let reopened = open_log_handle_nofollow(&self.path)?;
+                self.current_len = reopened.metadata()?.len();
+                self.file = Some(reopened);
+            }
+            let file = self.file.as_mut().expect("opened above");
+            file.write_all(&remaining[..chunk_len])?;
+            self.current_len = self.current_len.saturating_add(chunk_len as u64);
+            written_total += chunk_len;
+        }
+        Ok(written_total)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if let Some(file) = self.file.as_mut() {
+            file.flush()?;
+        }
+        Ok(())
+    }
+}
+
+/// RAII background monitor that continuously rotates an active `node.log` during multi-year
+/// unattended uptime via [`rotate_log_file_copy_truncate`] (`[S5-C6]`). Wakes and joins
+/// immediately on [`Drop`].
+pub(crate) struct LogRotationMonitorGuard {
+    cancel: Arc<(Mutex<bool>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl LogRotationMonitorGuard {
+    pub(crate) fn start(
+        log_path: PathBuf,
+        max_bytes: u64,
+        max_rotated: usize,
+        poll_interval: Duration,
+    ) -> Self {
+        let cancel = Arc::new((Mutex::new(false), Condvar::new()));
+        let cancel_bg = Arc::clone(&cancel);
+        let interval = poll_interval.clamp(Duration::from_millis(20), Duration::from_secs(60));
+        let thread = std::thread::Builder::new()
+            .name("xcr-log-rotator".to_owned())
+            .spawn(move || {
+                let (lock, cvar) = &*cancel_bg;
+                let Ok(mut stopped) = lock.lock() else {
+                    return;
+                };
+                while !*stopped {
+                    let _ = rotate_log_file_copy_truncate(&log_path, max_bytes, max_rotated);
+                    match cvar.wait_timeout(stopped, interval) {
+                        Ok((guard, _)) => stopped = guard,
+                        Err(_) => break,
+                    }
+                }
+            })
+            .ok();
+        Self { cancel, thread }
+    }
+}
+
+impl Drop for LogRotationMonitorGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.cancel;
+        if let Ok(mut stopped) = lock.lock() {
+            *stopped = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+pub(crate) fn start_log_rotation_monitor_from_env_or_path(
+    fallback_path: Option<PathBuf>,
+) -> Option<LogRotationMonitorGuard> {
+    let target = std::env::var_os(NODE_LOG_FILE_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or(fallback_path)?;
+    Some(LogRotationMonitorGuard::start(
+        target,
+        MAX_NODE_LOG_BYTES,
+        MAX_ROTATED_LOG_FILES,
+        NODE_LOG_MONITOR_INTERVAL,
+    ))
+}
+
+/// RAII watcher thread translating OS termination signals (`xcr_console_sys::shutdown_requested`),
+/// caller `stop: Arc<AtomicBool>`, and cooperative `<data_dir>/shutdown.req` markers into an
+/// authenticated loopback `ShutdownDaemon` RPC so `xcr-node` flushes `credit.wal` cleanly before
+/// exiting (`[S5-C5]`).
+pub(crate) struct CooperativeStopGuard {
+    data_dir: PathBuf,
+    cancel: Arc<(Mutex<bool>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl CooperativeStopGuard {
+    pub(crate) fn start(data_dir: PathBuf, stop: Arc<AtomicBool>) -> Self {
+        let req_path = data_dir.join(STOP_REQUEST_FILE);
+        // Clear any stale stop marker from a prior shutdown before entering the node loop.
+        let _ = fs::remove_file(&req_path);
+        let cancel = Arc::new((Mutex::new(false), Condvar::new()));
+        let cancel_bg = Arc::clone(&cancel);
+        let dir_bg = data_dir.clone();
+        let thread = std::thread::Builder::new()
+            .name("xcr-stop-watcher".to_owned())
+            .spawn(move || {
+                let (lock, cvar) = &*cancel_bg;
+                let Ok(mut done) = lock.lock() else {
+                    return;
+                };
+                let mut announced = false;
+                while !*done {
+                    let triggered = xcr_console_sys::sync_shutdown_into(&stop)
+                        || dir_bg.join(STOP_REQUEST_FILE).exists();
+                    if triggered {
+                        stop.store(true, Ordering::SeqCst);
+                        if !announced {
+                            announced = true;
+                            let sig = xcr_console_sys::shutdown_signal();
+                            eprintln!(
+                                "[SHUTDOWN] Graceful stop requested (signal={sig}); flushing WAL via loopback ShutdownDaemon RPC..."
+                            );
+                        }
+                        if send_local_shutdown_rpc(&dir_bg, Duration::from_millis(500)) {
+                            break;
+                        }
+                    }
+                    let wait = if triggered {
+                        Duration::from_millis(200)
+                    } else {
+                        GRACEFUL_STOP_POLL_INTERVAL
+                    };
+                    match cvar.wait_timeout(done, wait) {
+                        Ok((guard, _)) => done = guard,
+                        Err(_) => break,
+                    }
+                }
+            })
+            .ok();
+        Self {
+            data_dir,
+            cancel,
+            thread,
+        }
+    }
+}
+
+impl Drop for CooperativeStopGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.cancel;
+        if let Ok(mut done) = lock.lock() {
+            *done = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+        let _ = fs::remove_file(self.data_dir.join(STOP_REQUEST_FILE));
+    }
+}
+
+fn send_local_shutdown_rpc(node_dir: &Path, timeout: Duration) -> bool {
+    let Some(addr) = rpc_addr_in_dir(node_dir) else {
+        return false;
+    };
+    let Some(token) = xcr_secrets::read_admin_token(node_dir) else {
+        return false;
+    };
+    let req = xcr_p2p::NodeRpcRequest::WithAdminToken {
+        token,
+        inner: Box::new(xcr_p2p::NodeRpcRequest::ShutdownDaemon),
+    };
+    matches!(
+        xcr_p2p::rpc_call(addr, &req, timeout),
+        Ok(xcr_p2p::NodeRpcResponse::AckShutdown)
+    )
+}
+
 fn open_owner_only_log_with_cap(path: &Path, max_bytes: u64) -> io::Result<fs::File> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         xcr_secrets::create_owner_only_dir(parent)?;
     }
     let file = open_log_handle_nofollow(path)?;
-    if file.metadata()?.len() > max_bytes {
+    let cur_len = file.metadata()?.len();
+    if cur_len > max_bytes {
         drop(file);
-        let rotated = rotated_log_path(path);
-        match fs::symlink_metadata(&rotated) {
-            Ok(meta) if meta.file_type().is_dir() => {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("{} is a directory", rotated.display()),
-                ));
-            }
-            Ok(_) => {
-                fs::remove_file(&rotated)?;
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-        fs::rename(path, &rotated)?;
+        rotate_log_ring(path, MAX_ROTATED_LOG_FILES, cur_len)?;
         return open_log_handle_nofollow(path);
     }
     Ok(file)
@@ -596,7 +1495,8 @@ fn open_owner_only_log(path: &Path) -> io::Result<fs::File> {
 }
 
 fn spawn_child(exe: &Path, layout: &Layout, breakaway: bool) -> io::Result<Child> {
-    let log = open_owner_only_log(&layout.log_file())?;
+    let log_path = layout.log_file();
+    let log = open_owner_only_log(&log_path)?;
     let log_err = log.try_clone()?;
     let mut cmd = Command::new(exe);
     cmd.arg("run")
@@ -604,7 +1504,8 @@ fn spawn_child(exe: &Path, layout: &Layout, breakaway: bool) -> io::Result<Child
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(log_err))
         .current_dir(&layout.root)
-        .env("CREDITS_HOME", &layout.root);
+        .env("CREDITS_HOME", &layout.root)
+        .env(NODE_LOG_FILE_ENV, &log_path);
     if let Some(override_dir) = layout.node_dir_override() {
         cmd.env("CREDITS_NODE_DIR", override_dir);
     }
@@ -633,76 +1534,103 @@ fn spawn_child(exe: &Path, layout: &Layout, breakaway: bool) -> io::Result<Child
     cmd.spawn()
 }
 
-/// Stops the recorded node process gracefully via `ShutdownDaemon` RPC (waiting up to 5s for
-/// WAL flush before verified native OS termination fallback).
+/// Stops the recorded node process gracefully via cooperative stop marker + `ShutdownDaemon` RPC,
+/// polling every 100ms for up to 30 seconds (`GRACEFUL_SHUTDOWN_TIMEOUT`) so `credit.wal` flushes
+/// cleanly before falling back to verified native OS termination (`[S5-C5]`).
 pub fn stop() -> Result<String, String> {
     stop_at(&Layout::from_env().with_live_server_node_dir())
 }
 
 pub fn stop_at(layout: &Layout) -> Result<String, String> {
-    let node_dir = layout.node_dir();
-    let pid_opt = live_pid(layout);
+    let active_dir = layout.node_dir();
+    let active_has_node =
+        live_pid_in_dir(&active_dir, |p| is_live_node_pid_for_dir(p, &active_dir)).is_some()
+            || is_node_lock_held(&active_dir)
+            || probe_live_rpc_in_dir(&active_dir).is_some();
+
+    if active_has_node {
+        return stop_node_in_dir(&active_dir);
+    }
+
+    // Clear any stale PID in the active directory, then check whether a Testnet daemon is still
+    // running across the `2027-01-01` midnight cutover so `xcr-console stop` never orphans it
+    // (`[CRIT-1]`).
+    clear_pid_in_dir(&active_dir);
+    if let Some(cutover) = detect_cutover_testnet_daemon(layout) {
+        return stop_node_in_dir(&cutover.data_dir);
+    }
+
+    Ok("The node is stopped.".to_owned())
+}
+
+fn clear_pid_in_dir(node_dir: &Path) {
+    let _ = fs::remove_file(node_dir.join("node.pid"));
+}
+
+fn stop_node_in_dir(node_dir: &Path) -> Result<String, String> {
+    let pid_opt = live_pid_in_dir(node_dir, |p| is_live_node_pid_for_dir(p, node_dir));
 
     if pid_opt.is_none() {
-        let _ = layout.clear_pid();
-        // Even if no PID file is present (e.g. external node), attempt clean `ShutdownDaemon` RPC.
-        if let Some(addr) = live_external_rpc(layout)
-            && let Some(token) = xcr_secrets::read_admin_token(&node_dir)
-        {
-            let req = xcr_p2p::NodeRpcRequest::WithAdminToken {
-                token,
-                inner: Box::new(xcr_p2p::NodeRpcRequest::ShutdownDaemon),
-            };
-            if matches!(
-                xcr_p2p::rpc_call(addr, &req, Duration::from_millis(600)),
-                Ok(xcr_p2p::NodeRpcResponse::AckShutdown)
-            ) {
-                let _ = wait_for_lock_release(&node_dir, GRACEFUL_SHUTDOWN_TIMEOUT);
+        clear_pid_in_dir(node_dir);
+        let has_external_rpc = probe_live_rpc_in_dir(node_dir).is_some();
+        let lock_held = is_node_lock_held(node_dir);
+        if !has_external_rpc && !lock_held {
+            return Ok("The node is stopped.".to_owned());
+        }
+        // Write cooperative stop marker and request graceful WAL flush via ShutdownDaemon RPC.
+        let stop_marker = node_dir.join(STOP_REQUEST_FILE);
+        let _ = xcr_secrets::write_owner_only_file(&stop_marker, b"stop\n");
+        let rpc_acked = send_local_shutdown_rpc(node_dir, Duration::from_millis(800));
+        if rpc_acked {
+            let released = wait_for_lock_release(node_dir, GRACEFUL_SHUTDOWN_TIMEOUT);
+            let _ = fs::remove_file(&stop_marker);
+            if released {
                 return Ok("Stopped xcr-console node via ShutdownDaemon RPC.".to_owned());
             }
+            return Ok(
+                "Stop sent to xcr-console node via ShutdownDaemon RPC; WAL flush still finishing."
+                    .to_owned(),
+            );
         }
-        if is_node_lock_held(&node_dir) {
+        if wait_for_lock_release(node_dir, GRACEFUL_SHUTDOWN_TIMEOUT) {
+            let _ = fs::remove_file(&stop_marker);
+            return Ok("Stopped xcr-console node.".to_owned());
+        }
+        let _ = fs::remove_file(&stop_marker);
+        if is_node_lock_held(node_dir) {
             return Err(format!(
                 "a node is holding {} but has no verifiable PID or responsive admin RPC",
-                layout.lock_file().display()
+                node_dir.join(NODE_LOCK_FILE).display()
             ));
         }
         return Ok("The node is stopped.".to_owned());
     }
 
     let pid = pid_opt.expect("checked Some above");
-    let mut rpc_acked = false;
-    if let Some(addr) = rpc_addr(layout)
-        && let Some(token) = xcr_secrets::read_admin_token(&node_dir)
-    {
-        let req = xcr_p2p::NodeRpcRequest::WithAdminToken {
-            token,
-            inner: Box::new(xcr_p2p::NodeRpcRequest::ShutdownDaemon),
-        };
-        if matches!(
-            xcr_p2p::rpc_call(addr, &req, Duration::from_millis(600)),
-            Ok(xcr_p2p::NodeRpcResponse::AckShutdown)
-        ) {
-            rpc_acked = true;
-            if wait_for_exit(pid, GRACEFUL_SHUTDOWN_TIMEOUT) {
-                let _ = layout.clear_pid();
-                return Ok(format!("Stopped xcr-console node (pid {pid})."));
-            }
-        }
+    let stop_marker = node_dir.join(STOP_REQUEST_FILE);
+    let _ = xcr_secrets::write_owner_only_file(&stop_marker, b"stop\n");
+
+    let mut rpc_acked = send_local_shutdown_rpc(node_dir, Duration::from_millis(800));
+    if wait_for_graceful_exit_and_unlock(pid, node_dir, GRACEFUL_SHUTDOWN_TIMEOUT, &mut rpc_acked) {
+        let _ = fs::remove_file(&stop_marker);
+        clear_pid_in_dir(node_dir);
+        return Ok(format!("Stopped xcr-console node (pid {pid})."));
     }
 
-    // Never send a hard OS termination signal unless we verified both image name + target data_dir
-    // / headless subcommand (Linux `/proc/<pid>/cmdline`) AND that `node.lock` is actively held.
-    if !verify_pid_for_termination(pid, &node_dir) {
+    // Never send a hard OS termination signal unless we waited the full 30s WAL-flush budget AND
+    // verified both image name + target data_dir / headless subcommand (Linux `/proc/<pid>/cmdline`)
+    // AND that `node.lock` is actively held.
+    if !verify_pid_for_termination(pid, node_dir) {
+        let _ = fs::remove_file(&stop_marker);
         if rpc_acked {
-            let _ = wait_for_lock_release(&node_dir, Duration::from_millis(500));
-            let _ = layout.clear_pid();
+            let _ = wait_for_lock_release(node_dir, Duration::from_millis(500));
+            clear_pid_in_dir(node_dir);
             return Ok(format!(
                 "Stop sent to xcr-console node via ShutdownDaemon RPC (did not hard-signal unverified pid {pid})."
             ));
         }
-        if !is_node_lock_held(&node_dir) {
-            let _ = layout.clear_pid();
+        if !is_node_lock_held(node_dir) {
+            clear_pid_in_dir(node_dir);
             return Ok("The node is stopped.".to_owned());
         }
         return Err(format!(
@@ -712,9 +1640,10 @@ pub fn stop_at(layout: &Layout) -> Result<String, String> {
     }
 
     let terminated = xcr_console_sys::terminate_process(pid);
+    let _ = fs::remove_file(&stop_marker);
     if terminated || rpc_acked || !node_process_alive(pid) {
-        if wait_for_exit(pid, Duration::from_millis(1500)) {
-            let _ = layout.clear_pid();
+        if wait_for_exit(pid, Duration::from_millis(2_000)) {
+            clear_pid_in_dir(node_dir);
             Ok(format!("Stopped xcr-console node (pid {pid})."))
         } else {
             Ok(format!(
@@ -726,13 +1655,57 @@ pub fn stop_at(layout: &Layout) -> Result<String, String> {
     }
 }
 
+fn wait_for_graceful_exit_and_unlock(
+    pid: u32,
+    node_dir: &Path,
+    max_wait: Duration,
+    rpc_acked: &mut bool,
+) -> bool {
+    let started = Instant::now();
+    let deadline = started + max_wait;
+    let mut last_rpc_retry = started;
+    #[cfg(unix)]
+    let mut sent_sigterm = false;
+
+    loop {
+        if !node_process_alive(pid) && !is_node_lock_held(node_dir) {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        if !*rpc_acked && now.saturating_duration_since(last_rpc_retry) >= Duration::from_secs(2) {
+            last_rpc_retry = now;
+            if send_local_shutdown_rpc(node_dir, Duration::from_millis(500)) {
+                *rpc_acked = true;
+            }
+        }
+        // On Unix, `terminate_process` sends cooperative `SIGTERM` (caught by our graceful
+        // shutdown handler). If RPC was not yet acknowledged after 1s, send `SIGTERM` once while
+        // still honoring the full 30s WAL-flush budget. On Windows, `TerminateProcess` is an
+        // instant hard kill so we NEVER call it before the full 30s deadline.
+        #[cfg(unix)]
+        if !*rpc_acked
+            && !sent_sigterm
+            && now.saturating_duration_since(started) >= Duration::from_secs(1)
+            && verify_pid_for_termination(pid, node_dir)
+        {
+            sent_sigterm = true;
+            let _ = xcr_console_sys::terminate_process(pid);
+        }
+        let sleep_for = GRACEFUL_STOP_POLL_INTERVAL.min(deadline.saturating_duration_since(now));
+        std::thread::sleep(sleep_for);
+    }
+}
+
 fn wait_for_exit(pid: u32, max_wait: Duration) -> bool {
     let deadline = Instant::now() + max_wait;
     while node_process_alive(pid) {
         if Instant::now() >= deadline {
             return false;
         }
-        std::thread::sleep(Duration::from_millis(25));
+        std::thread::sleep(GRACEFUL_STOP_POLL_INTERVAL);
     }
     true
 }
@@ -743,7 +1716,7 @@ fn wait_for_lock_release(node_dir: &Path, max_wait: Duration) -> bool {
         if Instant::now() >= deadline {
             return false;
         }
-        std::thread::sleep(Duration::from_millis(25));
+        std::thread::sleep(GRACEFUL_STOP_POLL_INTERVAL);
     }
     true
 }
@@ -758,26 +1731,52 @@ pub fn status_at(layout: &Layout) -> NodeStatus {
 }
 
 fn status_at_with(layout: &Layout, check_alive: impl Fn(u32) -> bool) -> NodeStatus {
-    let lock_held = is_node_lock_held(&layout.node_dir());
+    let active_dir = layout.node_dir();
+    let active_net = layout.network_name();
+    let lock_held = is_node_lock_held(&active_dir);
     let pid = live_pid_with(layout, check_alive);
     let rpc = match pid {
-        Some(_) => rpc_addr(layout),
-        None => live_external_rpc(layout),
+        Some(_) => rpc_addr_in_dir(&active_dir),
+        None => probe_live_rpc_in_dir(&active_dir),
     };
     let running = pid.is_some() || rpc.is_some() || lock_held;
+    if running {
+        return NodeStatus {
+            running: true,
+            pid,
+            network: active_net,
+            reward_line: describe_reward_routing(&active_dir),
+            rpc,
+        };
+    }
+
+    // Across `MAINNET_GENESIS_UNIX` midnight cutover, report a still-running Testnet daemon in
+    // `node-testnet/` as running on `"testnet"` instead of falsely claiming `STOPPED` while port
+    // `9501` is bound (`[CRIT-1]`).
+    if let Some(cutover) = detect_cutover_testnet_daemon(layout) {
+        return NodeStatus {
+            running: true,
+            pid: cutover.pid,
+            network: "testnet".to_owned(),
+            reward_line: describe_reward_routing(&cutover.data_dir),
+            rpc: cutover.rpc,
+        };
+    }
+
     NodeStatus {
-        running,
-        pid,
-        network: layout.network_name(),
-        reward_line: reward_target_line(layout),
-        rpc,
+        running: false,
+        pid: None,
+        network: active_net,
+        reward_line: describe_reward_routing(&active_dir),
+        rpc: None,
     }
 }
 
 /// The wallet RPC address when a node process is alive and has written its port.
 pub fn local_rpc(layout: &Layout) -> Result<SocketAddr, String> {
-    if live_pid(layout).is_some() || is_node_lock_held(&layout.node_dir()) {
-        return rpc_addr(layout).ok_or_else(|| START_NODE.to_owned());
+    let node_dir = layout.node_dir();
+    if live_pid(layout).is_some() || is_node_lock_held(&node_dir) {
+        return rpc_addr_in_dir(&node_dir).ok_or_else(|| START_NODE.to_owned());
     }
     live_external_rpc(layout).ok_or_else(|| START_NODE.to_owned())
 }
@@ -824,27 +1823,36 @@ pub(crate) fn live_node_in_data_dir(data_dir: &Path) -> Option<Option<u32>> {
     None
 }
 
-fn rpc_addr(layout: &Layout) -> Option<SocketAddr> {
-    rpc_addr_in_dir(&layout.node_dir())
-}
-
 fn rpc_addr_in_dir(node_dir: &Path) -> Option<SocketAddr> {
-    let text = fs::read_to_string(layout::bound_port_file(node_dir)).ok()?;
+    let port_path = layout::bound_port_file(node_dir);
+    let meta = fs::symlink_metadata(&port_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    let text = fs::read_to_string(&port_path).ok()?;
     let port: u16 = text.trim().parse().ok()?;
-    Some(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+    (port != 0).then(|| SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
 }
 
 fn live_pid(layout: &Layout) -> Option<u32> {
     let node_dir = layout.node_dir();
-    live_pid_with(layout, |pid| is_live_node_pid_for_dir(pid, &node_dir))
+    live_pid_in_dir(&node_dir, |pid| is_live_node_pid_for_dir(pid, &node_dir))
 }
 
 fn live_pid_with(layout: &Layout, check_alive: impl Fn(u32) -> bool) -> Option<u32> {
-    if layout.pid_file().exists() {
-        match layout.read_pid() {
+    live_pid_in_dir(&layout.node_dir(), check_alive)
+}
+
+fn live_pid_in_dir(node_dir: &Path, check_alive: impl Fn(u32) -> bool) -> Option<u32> {
+    let pid_path = node_dir.join("node.pid");
+    if pid_path.exists() {
+        let parsed = fs::read_to_string(&pid_path)
+            .ok()
+            .and_then(|t| t.trim().parse::<u32>().ok());
+        match parsed {
             Some(pid) if check_alive(pid) => return Some(pid),
             _ => {
-                let _ = layout.clear_pid();
+                let _ = fs::remove_file(&pid_path);
             }
         }
     }
@@ -1077,7 +2085,7 @@ mod tests {
         assert!(!status.running);
         assert_eq!(status.pid, None);
         assert_eq!(layout.read_pid(), None);
-        assert_eq!(status.network, "testnet");
+        assert_eq!(status.network, Layout::default_network_name_now());
         assert!(status.rpc.is_none());
 
         let self_pid = std::process::id();
@@ -1249,20 +2257,23 @@ mod tests {
     }
 
     #[test]
-    fn node_log_rotates_at_10_mib_and_caps_to_two_files() {
-        let tmp = TempLayout::new("log-rotate-10mib");
+    fn node_log_rotates_at_16_mib_and_caps_to_four_rotated_files() {
+        assert_eq!(MAX_NODE_LOG_BYTES, 16 * 1024 * 1024);
+        assert_eq!(MAX_ROTATED_LOG_FILES, 4);
+
+        let tmp = TempLayout::new("log-rotate-16mib");
         tmp.layout.ensure_dirs().unwrap();
         let log_path = tmp.layout.log_file();
-        let rotated_path = rotated_log_path(&log_path);
+        let rotated_1 = rotated_log_path(&log_path);
 
-        // Under 10 MiB: appends without rotating:
+        // Under 16 MiB: appends without rotating:
         {
             let mut f = open_owner_only_log(&log_path).expect("open fresh log");
             f.write_all(b"initial line\n").unwrap();
         }
-        assert!(!rotated_path.exists());
+        assert!(!rotated_1.exists());
 
-        // Exceed 10 MiB (`MAX_NODE_LOG_BYTES + 1`): next open rotates `node.log` -> `node.log.1`:
+        // Exceed 16 MiB (`MAX_NODE_LOG_BYTES + 1`): next open rotates `node.log` -> `node.log.1`:
         let oversized_len = MAX_NODE_LOG_BYTES + 1;
         {
             let f = fs::OpenOptions::new().write(true).open(&log_path).unwrap();
@@ -1273,14 +2284,14 @@ mod tests {
             assert_eq!(fresh.metadata().unwrap().len(), 0);
             fresh.write_all(b"post-rotation line\n").unwrap();
         }
-        assert!(rotated_path.is_file());
-        assert_eq!(fs::metadata(&rotated_path).unwrap().len(), oversized_len);
+        assert!(rotated_1.is_file());
+        assert_eq!(fs::metadata(&rotated_1).unwrap().len(), oversized_len);
         assert_eq!(
             fs::read_to_string(&log_path).unwrap(),
             "post-rotation line\n"
         );
 
-        // Second rotation overwrites `node.log.1` (strict 2 x 10 MiB cap, no `.2` file):
+        // Second rotation shifts `.1 -> .2` and moves active -> `.1`:
         {
             let f = fs::OpenOptions::new().write(true).open(&log_path).unwrap();
             f.set_len(MAX_NODE_LOG_BYTES + 64).unwrap();
@@ -1289,10 +2300,13 @@ mod tests {
             let mut fresh2 = open_owner_only_log(&log_path).expect("second rotation");
             fresh2.write_all(b"third generation\n").unwrap();
         }
+        let rotated_2 = RotatingNodeLog::rotated_path(&log_path, 2);
+        assert!(rotated_2.is_file());
         assert_eq!(
-            fs::metadata(&rotated_path).unwrap().len(),
+            fs::metadata(&rotated_1).unwrap().len(),
             MAX_NODE_LOG_BYTES + 64
         );
+        assert_eq!(fs::metadata(&rotated_2).unwrap().len(), oversized_len);
         assert_eq!(fs::read_to_string(&log_path).unwrap(), "third generation\n");
 
         // Directory at log path is refused:
@@ -1302,8 +2316,344 @@ mod tests {
     }
 
     #[test]
+    fn rotating_node_log_rotates_continuously_and_caps_rotated_files() {
+        let tmp = TempLayout::new("rotating-runtime-log");
+        tmp.layout.ensure_dirs().unwrap();
+        let log_path = tmp.layout.root.join("runtime.log");
+
+        // Use a small 128-byte cap to exercise 10+ continuous runtime rotations fast:
+        let max_bytes = 128u64;
+        let mut log =
+            RotatingNodeLog::open(&log_path, max_bytes, MAX_ROTATED_LOG_FILES).expect("open log");
+        for i in 0..40usize {
+            log.write_line(&format!(
+                "epoch={i:04} continuous-uptime-log-payload-0123456789"
+            ))
+            .expect("write log line");
+        }
+        log.flush().expect("flush");
+        assert!(log.current_len() <= max_bytes);
+
+        // Active log and `.1..=.4` must all exist, be owner-only, and stay `<= max_bytes`:
+        assert!(log_path.is_file());
+        assert!(fs::metadata(&log_path).unwrap().len() <= max_bytes);
+        for idx in 1..=MAX_ROTATED_LOG_FILES {
+            let slot = RotatingNodeLog::rotated_path(&log_path, idx);
+            assert!(slot.is_file(), "expected rotated slot {}", slot.display());
+            assert!(
+                fs::metadata(&slot).unwrap().len() <= max_bytes,
+                "rotated slot {} exceeded cap",
+                slot.display()
+            );
+        }
+        // `.5` MUST NEVER exist (`<= MAX_ROTATED_LOG_FILES` hard ceiling):
+        assert!(
+            !RotatingNodeLog::rotated_path(&log_path, MAX_ROTATED_LOG_FILES + 1).exists(),
+            "rotated files must never exceed MAX_ROTATED_LOG_FILES"
+        );
+
+        // Verify continuous copy-truncate rotation works even while an append handle remains open:
+        let ct_path = tmp.layout.root.join("copy-truncate.log");
+        {
+            let mut open_append = open_log_handle_nofollow(&ct_path).unwrap();
+            open_append.write_all(&[b'A'; 200]).unwrap();
+            open_append.flush().unwrap();
+            let rotated = rotate_log_file_copy_truncate(&ct_path, 128, MAX_ROTATED_LOG_FILES)
+                .expect("copy-truncate rotation while append handle is open");
+            assert!(rotated);
+            assert_eq!(fs::metadata(&ct_path).unwrap().len(), 0);
+            assert_eq!(
+                fs::metadata(RotatingNodeLog::rotated_path(&ct_path, 1))
+                    .unwrap()
+                    .len(),
+                200
+            );
+            // Subsequent write on the existing open append handle lands cleanly at offset 0:
+            open_append.write_all(b"after-rotate\n").unwrap();
+            open_append.flush().unwrap();
+        }
+        assert_eq!(fs::read_to_string(&ct_path).unwrap(), "after-rotate\n");
+    }
+
+    #[test]
+    fn migrate_pay_to_preserves_owner_only_files_and_never_overwrites_existing_mainnet() {
+        let tmp = TempLayout::new("pay-to-cutover");
+        let testnet_dir = tmp.layout.root.join("node-testnet");
+        let mainnet_dir = tmp.layout.root.join("node-mainnet");
+        xcr_secrets::ensure_owner_only_dir(&testnet_dir).unwrap();
+
+        let pub_bytes = xcr_node::pay_to_handle_bytes("@alice.xcr").unwrap();
+        let policy = xcr_node::SignedRewardPolicy::sign(
+            &[0x44; 32],
+            1,
+            vec![xcr_node::RewardTargetSpec::handle("@alice.xcr", 1).unwrap()],
+        )
+        .unwrap();
+        xcr_secrets::write_owner_only_file(&testnet_dir.join(xcr_node::PAY_TO_FILE), &pub_bytes)
+            .unwrap();
+        xcr_node::save_reward_policy_to_dir(&testnet_dir, &policy).unwrap();
+
+        // 1) Fresh Mainnet dir receives both `pay_to.pub` and `pay_to.policy` with owner-only perms:
+        let migrated = migrate_pay_to_for_mainnet_cutover(&testnet_dir, &mainnet_dir)
+            .expect("migrate pay_to into fresh mainnet dir");
+        assert!(migrated.copied_pay_to_pub);
+        assert!(migrated.copied_pay_to_policy);
+        assert!(migrated.any_copied());
+
+        let dst_pub = mainnet_dir.join(xcr_node::PAY_TO_FILE);
+        let dst_pol = mainnet_dir.join(xcr_node::PAY_TO_POLICY_FILE);
+        assert!(xcr_secrets::is_owner_only(&dst_pub));
+        assert!(xcr_secrets::is_owner_only(&dst_pol));
+        assert_eq!(fs::read(&dst_pub).unwrap(), pub_bytes);
+        let loaded_pol = xcr_node::load_reward_policy_from_dir(&mainnet_dir)
+            .unwrap()
+            .expect("migrated policy verifies");
+        assert_eq!(loaded_pol.targets.len(), 1);
+
+        // 2) Existing Mainnet `pay_to.pub` is NEVER overwritten even if Testnet changes:
+        let mainnet_custom = xcr_node::pay_to_handle_bytes("@mainnet_boss.xcr").unwrap();
+        xcr_secrets::write_owner_only_file(&dst_pub, &mainnet_custom).unwrap();
+        let testnet_other = xcr_node::pay_to_handle_bytes("@testnet_other.xcr").unwrap();
+        xcr_secrets::write_owner_only_file(
+            &testnet_dir.join(xcr_node::PAY_TO_FILE),
+            &testnet_other,
+        )
+        .unwrap();
+
+        let second = migrate_pay_to_for_mainnet_cutover(&testnet_dir, &mainnet_dir)
+            .expect("second migration is a safe no-op");
+        assert!(!second.copied_pay_to_pub);
+        assert!(!second.copied_pay_to_policy);
+        assert!(!second.any_copied());
+        assert_eq!(
+            fs::read(&dst_pub).unwrap(),
+            mainnet_custom,
+            "existing Mainnet pay_to.pub must NEVER be overwritten"
+        );
+    }
+
+    #[test]
+    fn corrupt_existing_node_identity_fails_closed_without_regenerating() {
+        let tmp = TempLayout::new("corrupt-identity");
+        tmp.layout.ensure_dirs().unwrap();
+        let node_dir = tmp.layout.node_dir();
+        let key_path = node_dir.join(NODE_IDENTITY_FILE);
+
+        // Fresh directory without `node_identity.bin` is permitted (first run):
+        assert!(verify_existing_node_identity(&node_dir).is_ok());
+
+        // Valid 40-byte `XCRNKEY1` identity passes:
+        let mut valid = Vec::with_capacity(NODE_IDENTITY_FILE_LEN);
+        valid.extend_from_slice(xcr_secrets::key_file::NODE_IDENTITY.magic(1).as_bytes());
+        valid.extend_from_slice(&xcr_secrets::new_master_seed());
+        xcr_secrets::write_owner_only_file(&key_path, &valid).unwrap();
+        assert!(verify_existing_node_identity(&node_dir).is_ok());
+
+        // Corrupt/truncated `node_identity.bin` MUST fail closed and remain untouched on disk:
+        let corrupt_bytes = b"CORRUPTED_IDENTITY_BYTES".to_vec();
+        xcr_secrets::write_owner_only_file(&key_path, &corrupt_bytes).unwrap();
+        let err = verify_existing_node_identity(&node_dir).unwrap_err();
+        assert!(
+            err.contains("refusing to replace corrupt node identity"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            fs::read(&key_path).unwrap(),
+            corrupt_bytes,
+            "corrupt node_identity.bin must not be silently overwritten or moved"
+        );
+        assert!(
+            !node_dir.join("node_identity.unreadable.bin").exists(),
+            "must not silently rename to node_identity.unreadable.bin"
+        );
+
+        // `run_at` and `start_detached_at` BOTH refuse to launch on corrupt identity:
+        let run_err = run_at(&tmp.layout).unwrap_err();
+        assert!(run_err.contains("corrupt node identity"), "err={run_err}");
+        let start_err =
+            start_detached_at(&tmp.layout, Path::new("xcr-console-never-spawned")).unwrap_err();
+        assert!(
+            start_err.contains("corrupt node identity"),
+            "err={start_err}"
+        );
+
+        // Zero-filled 40-byte file (power-loss zeroed block) also fails closed:
+        let mut zeroed = Vec::with_capacity(NODE_IDENTITY_FILE_LEN);
+        zeroed.extend_from_slice(xcr_secrets::key_file::NODE_IDENTITY.magic(1).as_bytes());
+        zeroed.extend_from_slice(&[0u8; 32]);
+        xcr_secrets::write_owner_only_file(&key_path, &zeroed).unwrap();
+        assert!(verify_existing_node_identity(&node_dir).is_err());
+    }
+
+    #[test]
+    fn cutover_status_detects_active_testnet_daemon_instead_of_claiming_stopped() {
+        let tmp = TempLayout::new("cutover-status-split-brain");
+        let layout = &tmp.layout;
+        layout.ensure_dirs().unwrap();
+        // Simulate post-midnight Mainnet view while a Testnet daemon still holds `node-testnet/node.lock`:
+        layout.set_network_name("mainnet").unwrap();
+        let testnet_dir = layout.node_dir_for_network("testnet");
+        xcr_secrets::ensure_owner_only_dir(&testnet_dir).unwrap();
+        let _testnet_lock = try_acquire_node_lock(&testnet_dir).unwrap();
+
+        let cutover = detect_cutover_testnet_daemon(layout)
+            .expect("must detect active Testnet daemon during midnight cutover");
+        assert_eq!(cutover.data_dir, testnet_dir);
+        assert!(cutover.lock_held);
+
+        let st = status_at(layout);
+        assert!(
+            st.running,
+            "status_at must not claim STOPPED while Testnet daemon holds lock/port"
+        );
+        assert_eq!(st.network, "testnet");
+    }
+
+    #[test]
+    fn cooperative_stop_guard_and_cutover_stop_send_authenticated_shutdown_rpc() {
+        use xcr_p2p::{ChannelTag, DatagramEndpoint, NodeRpcRequest, NodeRpcResponse};
+        use xcr_types::{Address, Amount, EpochId, Hash32};
+
+        let tmp = TempLayout::new("coop-stop-and-cutover");
+        let layout = &tmp.layout;
+        layout.ensure_dirs().unwrap();
+        layout.set_network_name("mainnet").unwrap();
+        let testnet_dir = layout.node_dir_for_network("testnet");
+        xcr_secrets::ensure_owner_only_dir(&testnet_dir).unwrap();
+
+        let expected_token = xcr_secrets::load_or_create_admin_token(&testnet_dir).unwrap();
+        let mut server =
+            DatagramEndpoint::bind_loopback(0x77c1_0001, Duration::from_millis(25)).unwrap();
+        let port = server.local_addr().port();
+        xcr_secrets::write_owner_only_file(
+            &layout::bound_port_file(&testnet_dir),
+            format!("{port}\n").as_bytes(),
+        )
+        .unwrap();
+
+        let shutdown_seen = Arc::new(AtomicBool::new(false));
+        let shutdown_seen_bg = Arc::clone(&shutdown_seen);
+        let server_stop = Arc::new(AtomicBool::new(false));
+        let server_stop_bg = Arc::clone(&server_stop);
+        let lock_dir_bg = testnet_dir.clone();
+        let server_handle = std::thread::spawn(move || {
+            let mut lock_guard = Some(try_acquire_node_lock(&lock_dir_bg).unwrap());
+            while !server_stop_bg.load(Ordering::Relaxed) {
+                let Ok((src, pkt)) = server.recv_packet() else {
+                    continue;
+                };
+                if pkt.frame.channel != ChannelTag::ClientRpcRequest {
+                    continue;
+                }
+                match NodeRpcRequest::decode(&pkt.frame.payload) {
+                    Some(NodeRpcRequest::GetNetworkTelemetry) => {
+                        let reply = NodeRpcResponse::NetworkTelemetry {
+                            epoch: EpochId(5),
+                            circulating_supply: Amount::ZERO,
+                            total_burned: Amount::ZERO,
+                            finalized_tx_count: 1,
+                            state_root: Hash32::ZERO,
+                            validator_address: Address::from_bytes([0u8; 32]),
+                            connected_peers: 1,
+                            active_miners: 1,
+                            peers_seen_24h: 1,
+                        };
+                        let _ = server.send_1rtt_raw(
+                            src,
+                            ChannelTag::ClientRpcResponse,
+                            &reply.encode(),
+                        );
+                    }
+                    Some(NodeRpcRequest::WithAdminToken { token, inner })
+                        if token == expected_token
+                            && matches!(*inner, NodeRpcRequest::ShutdownDaemon) =>
+                    {
+                        shutdown_seen_bg.store(true, Ordering::SeqCst);
+                        // Simulate clean WAL flush + lock release on shutdown:
+                        lock_guard.take();
+                        let _ = server.send_1rtt_raw(
+                            src,
+                            ChannelTag::ClientRpcResponse,
+                            &NodeRpcResponse::AckShutdown.encode(),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        // Wait briefly for mock server to acquire `node-testnet/node.lock`:
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while !is_node_lock_held(&testnet_dir) && Instant::now() < wait_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(is_node_lock_held(&testnet_dir));
+
+        // 1) `stop_at` on a Mainnet layout cleanly stops the lingering Testnet cutover daemon:
+        let stop_msg = stop_at(layout).expect("cutover stop_at must stop Testnet daemon");
+        assert!(
+            stop_msg.contains("ShutdownDaemon"),
+            "expected graceful RPC stop message, got: {stop_msg}"
+        );
+        assert!(shutdown_seen.load(Ordering::SeqCst));
+        assert!(!is_node_lock_held(&testnet_dir));
+
+        // 2) `CooperativeStopGuard` responds to `stop: Arc<AtomicBool>` by sending ShutdownDaemon:
+        shutdown_seen.store(false, Ordering::SeqCst);
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let guard = CooperativeStopGuard::start(testnet_dir.clone(), Arc::clone(&stop_flag));
+        stop_flag.store(true, Ordering::SeqCst);
+        let rpc_deadline = Instant::now() + Duration::from_secs(2);
+        while !shutdown_seen.load(Ordering::SeqCst) && Instant::now() < rpc_deadline {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            shutdown_seen.load(Ordering::SeqCst),
+            "CooperativeStopGuard must deliver authenticated ShutdownDaemon RPC"
+        );
+        drop(guard);
+
+        server_stop.store(true, Ordering::Relaxed);
+        let _ = server_handle.join();
+    }
+
+    #[test]
+    fn log_rotation_monitor_guard_rotates_live_file_and_drops_cleanly() {
+        let tmp = TempLayout::new("log-monitor-guard");
+        tmp.layout.ensure_dirs().unwrap();
+        let log_path = tmp.layout.log_file();
+        fs::write(&log_path, [b'X'; 256]).unwrap();
+
+        let monitor = LogRotationMonitorGuard::start(
+            log_path.clone(),
+            128,
+            MAX_ROTATED_LOG_FILES,
+            Duration::from_millis(25),
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while fs::metadata(&log_path).map(|m| m.len()).unwrap_or(999) > 128
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(fs::metadata(&log_path).unwrap().len(), 0);
+        assert_eq!(
+            fs::metadata(RotatingNodeLog::rotated_path(&log_path, 1))
+                .unwrap()
+                .len(),
+            256
+        );
+        let drop_start = Instant::now();
+        drop(monitor);
+        assert!(
+            drop_start.elapsed() < Duration::from_millis(500),
+            "LogRotationMonitorGuard must wake and join immediately on Drop"
+        );
+    }
+
+    #[test]
     fn stop_pid_verification_never_matches_tui_or_other_profile() {
-        assert_eq!(GRACEFUL_SHUTDOWN_TIMEOUT, Duration::from_secs(5));
+        assert_eq!(GRACEFUL_SHUTDOWN_TIMEOUT, Duration::from_secs(30));
 
         let target_dir = Path::new("/var/lib/credits/node-mainnet");
         let other_dir = Path::new("/var/lib/credits/node-testnet");

@@ -59,16 +59,53 @@ fn expected_contract_op_id(req: &NodeRpcRequest) -> Hash32 {
 
 fn zeroize_rpc_request_secrets(req: &mut NodeRpcRequest) {
     match req {
-        NodeRpcRequest::WithCookie { inner, .. } => zeroize_rpc_request_secrets(inner),
+        NodeRpcRequest::WithCookie { cookie, inner } => {
+            xcr_secrets::zeroize_bytes(cookie);
+            zeroize_rpc_request_secrets(inner);
+        }
         NodeRpcRequest::WithAdminToken { token, inner } => {
             xcr_secrets::zeroize_bytes(token);
             zeroize_rpc_request_secrets(inner);
         }
-        NodeRpcRequest::ClaimStealthUtxo { stealth_tweak, .. } => {
+        NodeRpcRequest::ClaimStealthUtxo {
+            stealth_tweak,
+            claim_signature,
+            ..
+        } => {
             xcr_secrets::zeroize_bytes(stealth_tweak);
+            xcr_secrets::zeroize_vec(claim_signature);
         }
         NodeRpcRequest::ClaimStealthUtxoV3 { claim_bytes, .. } => {
             xcr_secrets::zeroize_vec(claim_bytes);
+        }
+        NodeRpcRequest::ClaimHtlc { preimage, .. } => {
+            xcr_secrets::zeroize_bytes(preimage);
+        }
+        NodeRpcRequest::AnnounceStealthOutput { kem_ciphertext, .. } => {
+            xcr_secrets::zeroize_vec(kem_ciphertext);
+        }
+        NodeRpcRequest::AnnounceStealthOutputV2 {
+            encrypted_memo,
+            kem_ciphertext,
+            ..
+        } => {
+            xcr_secrets::zeroize_vec(encrypted_memo);
+            xcr_secrets::zeroize_vec(kem_ciphertext);
+        }
+        NodeRpcRequest::AnnounceStealthOutputV3 {
+            output_bytes,
+            encrypted_memo,
+        } => {
+            xcr_secrets::zeroize_vec(output_bytes);
+            xcr_secrets::zeroize_vec(encrypted_memo);
+        }
+        NodeRpcRequest::SubmitBulletproofFastPay {
+            value_commitment,
+            bulletproof_672,
+            ..
+        } => {
+            xcr_secrets::zeroize_bytes(value_commitment);
+            xcr_secrets::zeroize_vec(bulletproof_672);
         }
         _ => {}
     }
@@ -137,14 +174,12 @@ pub(crate) fn rpc_call_bounded_patience(
     max_wait: Duration,
 ) -> io::Result<NodeRpcResponse> {
     let local_bind: SocketAddr = match node_addr {
-        SocketAddr::V4(v4) if v4.ip().is_loopback() => {
-            "127.0.0.1:0".parse().expect("loopback ipv4 socket address")
-        }
-        SocketAddr::V4(_) => "0.0.0.0:0".parse().expect("any ipv4 socket address"),
+        SocketAddr::V4(v4) if v4.ip().is_loopback() => SocketAddr::from(([127, 0, 0, 1], 0)),
+        SocketAddr::V4(_) => SocketAddr::from(([0, 0, 0, 0], 0)),
         SocketAddr::V6(v6) if v6.ip().is_loopback() => {
-            "[::1]:0".parse().expect("loopback ipv6 socket address")
+            SocketAddr::from(([0u16, 0, 0, 0, 0, 0, 0, 1], 0))
         }
-        SocketAddr::V6(_) => "[::]:0".parse().expect("any ipv6 socket address"),
+        SocketAddr::V6(_) => SocketAddr::from(([0u16; 8], 0)),
     };
     let attempt_timeout = max_wait.clamp(Duration::from_millis(80), Duration::from_millis(450));
     let mut ep = DatagramEndpoint::bind(local_bind, 0xc11e_0003, attempt_timeout)?;
@@ -157,10 +192,19 @@ pub(crate) fn rpc_call_bounded_patience(
     };
     let mut payload_buf = ZeroizingBuf::with_capacity(512);
 
+    struct ZeroizingCookie(Option<[u8; 8]>);
+    impl Drop for ZeroizingCookie {
+        fn drop(&mut self) {
+            if let Some(ref mut c) = self.0 {
+                xcr_secrets::zeroize_bytes(c);
+            }
+        }
+    }
+
     let deadline = Instant::now() + max_wait;
     let mut pending: Option<NodeRpcResponse> = None;
     let mut pending_receipt_op_id: Option<Hash32> = None;
-    let mut active_cookie: Option<[u8; 8]> = None;
+    let mut active_cookie = ZeroizingCookie(None);
     let mut need_send = true;
     let mut cookie_retries = 0usize;
 
@@ -168,7 +212,7 @@ pub(crate) fn rpc_call_bounded_patience(
         if need_send {
             encode_send_and_zeroize(
                 request,
-                active_cookie,
+                active_cookie.0,
                 pending_receipt_op_id,
                 &mut payload_buf.0,
                 |bytes| {
@@ -178,18 +222,22 @@ pub(crate) fn rpc_call_bounded_patience(
             )?;
         }
         match ep.recv_packet() {
-            Ok((src, pkt)) => {
+            Ok((src, mut pkt)) => {
                 if src.port() != node_addr.port()
                     || (!node_addr.ip().is_unspecified() && src.ip() != node_addr.ip())
                 {
+                    xcr_secrets::zeroize_vec(&mut pkt.frame.payload);
                     need_send = false;
                     continue;
                 }
                 if pkt.frame.channel != ChannelTag::ClientRpcResponse {
+                    xcr_secrets::zeroize_vec(&mut pkt.frame.payload);
                     need_send = false;
                     continue;
                 }
-                let Some(decoded) = NodeRpcResponse::decode(&pkt.frame.payload) else {
+                let decoded_opt = NodeRpcResponse::decode(&pkt.frame.payload);
+                xcr_secrets::zeroize_vec(&mut pkt.frame.payload);
+                let Some(decoded) = decoded_opt else {
                     need_send = false;
                     continue;
                 };
@@ -201,7 +249,7 @@ pub(crate) fn rpc_call_bounded_patience(
                             "RPC server rejected return-routability cookie repeatedly",
                         ));
                     }
-                    active_cookie = Some(cookie);
+                    active_cookie.0 = Some(cookie);
                     need_send = true;
                     continue;
                 }
@@ -227,16 +275,19 @@ pub(crate) fn rpc_call_bounded_patience(
                     let remain = deadline.saturating_duration_since(now);
                     let wait =
                         Duration::from_millis(u64::from(retry_after_ms).clamp(25, 250)).min(remain);
-                    pending = Some(decoded);
                     if wait.is_zero() {
-                        return Ok(pending.expect("set above"));
+                        return Ok(decoded);
                     }
                     std::thread::sleep(wait);
                     if Instant::now() >= deadline {
-                        return Ok(pending.expect("set above"));
+                        return Ok(decoded);
                     }
+                    pending = Some(decoded);
                     pending_receipt_op_id = Some(op_id);
-                    active_cookie = None;
+                    if let Some(ref mut c) = active_cookie.0 {
+                        xcr_secrets::zeroize_bytes(c);
+                    }
+                    active_cookie.0 = None;
                     cookie_retries = 0;
                     need_send = true;
                     continue;
@@ -311,13 +362,42 @@ mod tests {
         // Verify helper wipes secret fields directly on request structs too:
         let mut claim_copy = claim_req;
         zeroize_rpc_request_secrets(&mut claim_copy);
-        if let NodeRpcRequest::ClaimStealthUtxo { stealth_tweak, .. } = claim_copy {
+        if let NodeRpcRequest::ClaimStealthUtxo {
+            stealth_tweak,
+            claim_signature,
+            ..
+        } = claim_copy
+        {
             assert_eq!(stealth_tweak, [0u8; 32]);
+            assert!(claim_signature.is_empty());
         }
         let mut admin_copy = admin_req;
         zeroize_rpc_request_secrets(&mut admin_copy);
         if let NodeRpcRequest::WithAdminToken { token, .. } = admin_copy {
             assert_eq!(token, [0u8; 32]);
+        }
+
+        let mut announce_req = NodeRpcRequest::AnnounceStealthOutputV3 {
+            output_bytes: vec![0xAB; 64],
+            encrypted_memo: vec![0xCD; 48],
+        };
+        zeroize_rpc_request_secrets(&mut announce_req);
+        if let NodeRpcRequest::AnnounceStealthOutputV3 {
+            output_bytes,
+            encrypted_memo,
+        } = announce_req
+        {
+            assert!(output_bytes.is_empty());
+            assert!(encrypted_memo.is_empty());
+        }
+
+        let mut htlc_req = NodeRpcRequest::ClaimHtlc {
+            escrow_id: Hash32::ZERO,
+            preimage: [0xEF; 32],
+        };
+        zeroize_rpc_request_secrets(&mut htlc_req);
+        if let NodeRpcRequest::ClaimHtlc { preimage, .. } = htlc_req {
+            assert_eq!(preimage, [0u8; 32]);
         }
     }
 

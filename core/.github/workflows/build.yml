@@ -1,10 +1,16 @@
 name: Build and release xcr-console
 
-# Builds the Credits Console binary from this repository, linking the canonical
+# Builds the Credits Console binary reproducibly from this repository, linking the canonical
 # xcr-org/xcr-protocol and xcr-org/xcr-core crates pinned in Cargo.lock.
-# A tag named v* also publishes the archives on that GitHub release.
-# The Windows archive is the unsigned xcr-console.exe. Authenticode is not
-# required for this console release.
+# A tag named v* runs the Mainnet readiness gate (hard-failing non-prerelease Mainnet tags
+# until both MAINNET_BTC_GENESIS_CHECKPOINT and OFFICIAL_RELEASE_AUTHORITY_KEY_HEX are pinned),
+# builds Linux (x86_64, aarch64), macOS (arm64), and Windows (x86_64) archives with deterministic
+# build flags, attests build provenance, and publishes archives + checksums + unsigned manifest
+# inventory to the GitHub release.
+#
+# After this workflow completes on a tag, sign and attach `credits-archives.manifest` (and
+# `<archive>.hybrid-sig`) on the offline release-key machine via:
+#   scripts/publish-node-release.sh --console <tag> --wallet <launch-key>
 
 on:
   workflow_dispatch:
@@ -16,17 +22,319 @@ permissions:
   contents: read
 
 env:
+  RUST_TOOLCHAIN: "1.100.0"
   CARGO_TERM_COLOR: always
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  CARGO_INCREMENTAL: "0"
+  TZ: UTC
+  LC_ALL: C.UTF-8
 
 concurrency:
   group: xcr-console-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  linux:
-    name: xcr-console (linux-x86_64)
+  readiness-gate:
+    name: Mainnet readiness & workspace verification
     runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Configure private xcr-org git authentication
+        shell: bash
+        env:
+          ORG_TOKEN: ${{ secrets.XCR_ORG_CHECKOUT_TOKEN }}
+        run: |
+          if [ -n "$ORG_TOKEN" ]; then
+            git config --global "url.https://x-access-token:${ORG_TOKEN}@github.com/xcr-org/.insteadOf" "https://github.com/xcr-org/"
+          fi
+
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-12-04
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - name: Verify toolchain alignment and pinned dependency revisions
+        id: pins
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, sys
+          from pathlib import Path
+
+          want_rust = os.environ["RUST_TOOLCHAIN"].strip()
+          tc_text = Path("rust-toolchain.toml").read_text(encoding="utf-8")
+          m = re.search(r'^channel\s*=\s*"([^"]+)"', tc_text, re.MULTILINE)
+          if not m or m.group(1) != want_rust:
+              got = m.group(1) if m else "<missing>"
+              sys.exit(f"::error::rust-toolchain.toml channel '{got}' does not match workflow RUST_TOOLCHAIN '{want_rust}'")
+          print(f"Rust toolchain aligned: {want_rust}")
+
+          rev_path = Path("contrib/repro/xcr-core.rev")
+          if not rev_path.is_file():
+              sys.exit("::error::Missing contrib/repro/xcr-core.rev")
+          rev_lines = [
+              re.sub(r"#.*$", "", line).strip()
+              for line in rev_path.read_text(encoding="utf-8").splitlines()
+          ]
+          rev_lines = [l for l in rev_lines if l]
+          if len(rev_lines) != 1 or not re.fullmatch(r"[0-9a-f]{40}", rev_lines[0]):
+              got = rev_lines[0] if rev_lines else "<empty>"
+              sys.exit(f"::error::contrib/repro/xcr-core.rev must pin a single 40-hex commit SHA (never HEAD); got '{got}'")
+          rev_core = rev_lines[0]
+
+          lock_text = Path("Cargo.lock").read_text(encoding="utf-8")
+          proto_shas = sorted(set(re.findall(r'source = "git\+https://github\.com/xcr-org/xcr-protocol\.git#([0-9a-f]{40})"', lock_text)))
+          core_shas = sorted(set(re.findall(r'source = "git\+https://github\.com/xcr-org/xcr-core\.git#([0-9a-f]{40})"', lock_text)))
+          if len(proto_shas) != 1:
+              sys.exit(f"::error::Expected exactly 1 pinned xcr-protocol SHA in Cargo.lock, found: {proto_shas}")
+          if len(core_shas) != 1:
+              sys.exit(f"::error::Expected exactly 1 pinned xcr-core SHA in Cargo.lock, found: {core_shas}")
+
+          ref = os.environ.get("GITHUB_REF", "")
+          if rev_core != core_shas[0]:
+              msg = f"contrib/repro/xcr-core.rev ({rev_core}) does not match Cargo.lock xcr-core ({core_shas[0]})"
+              if ref.startswith("refs/tags/v"):
+                  sys.exit(f"::error::{msg}")
+              print(f"::warning::{msg}")
+          else:
+              print(f"contrib/repro/xcr-core.rev matches Cargo.lock: {rev_core}")
+
+          print(f"Locked xcr-protocol SHA: {proto_shas[0]}")
+          print(f"Locked xcr-core SHA:     {core_shas[0]}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"proto_sha={proto_shas[0]}\n")
+              out.write(f"core_sha={core_shas[0]}\n")
+          PY
+
+      - name: Verify no hardcoded public IPv4 addresses in source tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import ipaddress, re, sys
+          from pathlib import Path
+
+          ipv4_re = re.compile(r"(?<![0-9.])(\d{1,3}(?:\.\d{1,3}){3})(?![0-9.])")
+          hits = []
+          for path in sorted(Path("crates").rglob("*.rs")):
+              for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                  for m in ipv4_re.finditer(line):
+                      cand = m.group(1)
+                      try:
+                          ip = ipaddress.IPv4Address(cand)
+                      except ValueError:
+                          continue
+                      # Allow unspecified (0.0.0.0/8), loopback (127.0.0.0/8), private/RFC1918,
+                      # link-local, RFC 5737 documentation ranges, and multicast/reserved.
+                      if ip.is_global:
+                          hits.append(f"{path}:{lineno}: {cand}  ({line.strip()})")
+          if hits:
+              print("::error::Hardcoded public IPv4 address(es) found in crates/:")
+              for h in hits:
+                  print(f"  {h}")
+              sys.exit(1)
+          print("Zero hardcoded public IPv4 addresses found in crates/.")
+          PY
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Test the console workspace
+        run: cargo test --locked --workspace
+
+      - name: Mainnet readiness gate (pinned release authority & Bitcoin genesis checkpoint)
+        shell: bash
+        env:
+          PROTO_SHA: ${{ steps.pins.outputs.proto_sha }}
+          CORE_SHA: ${{ steps.pins.outputs.core_sha }}
+        run: |
+          set -euo pipefail
+          IS_MAINNET_TAG=0
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]] && [[ "${GITHUB_REF_NAME:-}" != *testnet* ]] && [[ "${GITHUB_REF_NAME:-}" != *-* ]]; then
+            IS_MAINNET_TAG=1
+          fi
+          echo "Release ref=${GITHUB_REF:-<none>} is_non_prerelease_mainnet_tag=${IS_MAINNET_TAG}"
+
+          GATE_DIR="${RUNNER_TEMP}/mainnet-readiness-gate"
+          rm -rf "$GATE_DIR"
+          mkdir -p "$GATE_DIR"
+
+          # Fetch the exact xcr-protocol commit locked in Cargo.lock.
+          git init -q "$GATE_DIR/xcr-protocol"
+          git -C "$GATE_DIR/xcr-protocol" remote add origin https://github.com/xcr-org/xcr-protocol.git
+          git -C "$GATE_DIR/xcr-protocol" fetch --depth 1 origin "$PROTO_SHA"
+          git -C "$GATE_DIR/xcr-protocol" checkout -q --detach FETCH_HEAD
+          [ "$(git -C "$GATE_DIR/xcr-protocol" rev-parse HEAD)" = "$PROTO_SHA" ]
+
+          # Fetch the exact xcr-core commit locked in Cargo.lock.
+          git init -q "$GATE_DIR/xcr-core"
+          git -C "$GATE_DIR/xcr-core" remote add origin https://github.com/xcr-org/xcr-core.git
+          git -C "$GATE_DIR/xcr-core" fetch --depth 1 origin "$CORE_SHA"
+          git -C "$GATE_DIR/xcr-core" checkout -q --detach FETCH_HEAD
+          [ "$(git -C "$GATE_DIR/xcr-core" rev-parse HEAD)" = "$CORE_SHA" ]
+
+          GATE_OK=1
+          if ! python3 - "$GATE_DIR/xcr-protocol" <<'PY'
+          import re, sys
+          from pathlib import Path
+
+          proto = Path(sys.argv[1])
+          wire = (proto / "crates/messages/xcr-wire-protocol/src/release_wire.rs").read_text(encoding="utf-8")
+          btc = (proto / "crates/consensus/xcr-consensus/src/btc_genesis.rs").read_text(encoding="utf-8")
+
+          errors = []
+
+          def extract_const(text: str, name: str):
+              m = re.search(rf'pub const {re.escape(name)}:\s*&str\s*=\s*"([^"]*)"\s*;', text, re.MULTILINE)
+              return m.group(1) if m else None
+
+          classical = extract_const(wire, "OFFICIAL_RELEASE_CLASSICAL_PUBKEY_HEX")
+          authority = extract_const(wire, "OFFICIAL_RELEASE_AUTHORITY_KEY_HEX")
+
+          if not classical or not re.fullmatch(r"[0-9a-f]{64}", classical) or classical == "0" * 64:
+              errors.append(f"OFFICIAL_RELEASE_CLASSICAL_PUBKEY_HEX is not pinned to a valid 64-hex key (got {classical!r})")
+          if not authority or not re.fullmatch(r"0[45][0-9a-f]{64}", authority) or re.fullmatch(r"0[45]0{64}", authority):
+              errors.append(f"OFFICIAL_RELEASE_AUTHORITY_KEY_HEX is not pinned to a real 04/05 66-hex release authority key (got {authority!r})")
+
+          m_ckpt = re.search(
+              r"^pub const MAINNET_BTC_GENESIS_CHECKPOINT:\s*Option<[A-Za-z0-9_:]+>\s*=\s*([^;]+);",
+              btc,
+              re.MULTILINE | re.DOTALL,
+          )
+          if not m_ckpt or m_ckpt.group(1).strip() == "None" or not m_ckpt.group(1).strip().startswith("Some("):
+              got = m_ckpt.group(1).strip() if m_ckpt else "<missing>"
+              errors.append(f"MAINNET_BTC_GENESIS_CHECKPOINT is not pinned (got {got!r})")
+
+          if errors:
+              for e in errors:
+                  print(f"MAINNET READINESS CHECK FAILED: {e}", file=sys.stderr)
+              sys.exit(1)
+          print("Pinned OFFICIAL_RELEASE_CLASSICAL_PUBKEY_HEX, OFFICIAL_RELEASE_AUTHORITY_KEY_HEX, and MAINNET_BTC_GENESIS_CHECKPOINT verified.")
+          PY
+          then
+            GATE_OK=0
+          fi
+
+          # Also run the canonical cryptographic readiness tests in the locked xcr-core checkout
+          # (validates Bitcoin checkpoint PoW header, lead time, and ReleaseAuthority curve/scheme).
+          if ! cargo test --manifest-path "$GATE_DIR/xcr-core/Cargo.toml" --locked \
+              -p xcr-node -p xcr-release --lib -- --ignored --exact \
+              btc_genesis::tests::mainnet_bitcoin_genesis_checkpoint_is_pinned \
+              release_authority::tests::official_release_authority_is_pinned; then
+            GATE_OK=0
+          fi
+
+          if [ "$GATE_OK" -ne 1 ]; then
+            if [ "$IS_MAINNET_TAG" -eq 1 ]; then
+              echo "::error::Mainnet release tag ${GITHUB_REF_NAME} blocked: OFFICIAL_RELEASE_AUTHORITY_KEY_HEX and MAINNET_BTC_GENESIS_CHECKPOINT must both be pinned and pass readiness tests before shipping Mainnet."
+              exit 1
+            else
+              echo "::warning title=Not ready for Mainnet::Pinned release authority or Bitcoin genesis checkpoint is not set yet. Non-prerelease Mainnet tags (vX.Y.Z) will fail closed until both are pinned."
+            fi
+          fi
+
+  linux:
+    name: xcr-console (linux-${{ matrix.arch }})
+    needs: [readiness-gate]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            os: ubuntu-22.04
+            triple: x86_64-unknown-linux-gnu
+          - arch: aarch64
+            os: ubuntu-22.04-arm
+            triple: aarch64-unknown-linux-gnu
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Configure private xcr-org git authentication
+        shell: bash
+        env:
+          ORG_TOKEN: ${{ secrets.XCR_ORG_CHECKOUT_TOKEN }}
+        run: |
+          if [ -n "$ORG_TOKEN" ]; then
+            git config --global "url.https://x-access-token:${ORG_TOKEN}@github.com/xcr-org/.insteadOf" "https://github.com/xcr-org/"
+          fi
+
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }} (${{ matrix.triple }})
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-12-04
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: ${{ matrix.triple }}
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: linux-${{ matrix.arch }}-${{ env.RUST_TOOLCHAIN }}
+
+      - name: Configure reproducible build environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          XCR_GIT_SHA="$(git rev-parse HEAD)"
+          CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
+          RUSTFLAGS="--remap-path-prefix=${GITHUB_WORKSPACE}=/xcr-console --remap-path-prefix=${CARGO_HOME_DIR}=/cargo --remap-path-prefix=${GITHUB_WORKSPACE}/target=/target"
+          {
+            echo "SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}"
+            echo "XCR_GIT_SHA=${XCR_GIT_SHA}"
+            echo "CARGO_INCREMENTAL=0"
+            echo "RUSTFLAGS=${RUSTFLAGS}"
+          } >> "$GITHUB_ENV"
+          echo "Reproducible build configured: commit=${XCR_GIT_SHA} SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}"
+
+      - name: Test the console workspace
+        run: cargo test --locked --workspace
+
+      - name: Build release xcr-console (${{ matrix.triple }})
+        run: cargo build --release --locked --target ${{ matrix.triple }} -p xcr-console --bin xcr-console
+
+      - name: Run self-check, release-suite, and genesis-status verification
+        run: |
+          set -euo pipefail
+          BIN="./target/${{ matrix.triple }}/release/xcr-console"
+          "$BIN" --version
+          "$BIN" self-check
+          "$BIN" release-suite
+          "$BIN" genesis-status
+
+      - name: Package deterministic xcr-console-linux-${{ matrix.arch }}.tar.gz
+        run: |
+          set -euo pipefail
+          ARCHIVE="xcr-console-linux-${{ matrix.arch }}.tar.gz"
+          mkdir -p dist
+          install -m 0755 "target/${{ matrix.triple }}/release/xcr-console" dist/xcr-console
+          tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
+            --mode='u=rwX,go=rX' --format=gnu -C dist -cf - xcr-console | gzip -9 -n > "dist/${ARCHIVE}"
+          (cd dist && sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256" && sha256sum -c --strict "${ARCHIVE}.sha256")
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: xcr-console-linux-${{ matrix.arch }}
+          path: |
+            dist/xcr-console-linux-${{ matrix.arch }}.tar.gz
+            dist/xcr-console-linux-${{ matrix.arch }}.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  macos:
+    name: xcr-console (macos-arm64)
+    needs: [readiness-gate]
+    runs-on: macos-15
     timeout-minutes: 90
     steps:
       - name: Checkout repository
@@ -43,45 +351,83 @@ jobs:
             git config --global "url.https://x-access-token:${ORG_TOKEN}@github.com/xcr-org/.insteadOf" "https://github.com/xcr-org/"
           fi
 
-      - name: Install Rust 1.100.0
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }} (aarch64-apple-darwin)
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-12-04
         with:
-          toolchain: 1.100.0
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: aarch64-apple-darwin
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: macos-arm64-${{ env.RUST_TOOLCHAIN }}
+
+      - name: Configure reproducible build environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          XCR_GIT_SHA="$(git rev-parse HEAD)"
+          CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
+          RUSTFLAGS="--remap-path-prefix=${GITHUB_WORKSPACE}=/xcr-console --remap-path-prefix=${CARGO_HOME_DIR}=/cargo --remap-path-prefix=${GITHUB_WORKSPACE}/target=/target"
+          {
+            echo "SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}"
+            echo "XCR_GIT_SHA=${XCR_GIT_SHA}"
+            echo "CARGO_INCREMENTAL=0"
+            echo "RUSTFLAGS=${RUSTFLAGS}"
+          } >> "$GITHUB_ENV"
 
       - name: Test the console workspace
         run: cargo test --locked --workspace
 
-      - name: Build release xcr-console
-        run: cargo build --release --locked -p xcr-console --bin xcr-console
+      - name: Build release xcr-console (aarch64-apple-darwin)
+        run: cargo build --release --locked --target aarch64-apple-darwin -p xcr-console --bin xcr-console
 
-      - name: Run self-check and release-suite verification
+      - name: Run self-check, release-suite, and genesis-status verification
         run: |
-          ./target/release/xcr-console --version
-          ./target/release/xcr-console self-check
-          ./target/release/xcr-console release-suite
+          set -euo pipefail
+          BIN="./target/aarch64-apple-darwin/release/xcr-console"
+          "$BIN" --version
+          "$BIN" self-check
+          "$BIN" release-suite
+          "$BIN" genesis-status
 
-      - name: Package xcr-console-linux-x86_64.tar.gz
+      - name: Package deterministic xcr-console-macos-arm64.tar.gz
         run: |
+          set -euo pipefail
           mkdir -p dist
-          install -m 0755 target/release/xcr-console dist/xcr-console
-          tar -C dist -czf dist/xcr-console-linux-x86_64.tar.gz xcr-console
-          (cd dist && sha256sum xcr-console-linux-x86_64.tar.gz > xcr-console-linux-x86_64.tar.gz.sha256)
+          install -m 0755 target/aarch64-apple-darwin/release/xcr-console dist/xcr-console
+          python3 - <<'PY'
+          import gzip, os, tarfile
+          epoch = int(os.environ["SOURCE_DATE_EPOCH"])
+          with open("dist/xcr-console-macos-arm64.tar.gz", "wb") as raw:
+              with gzip.GzipFile(filename="", mode="wb", fileobj=raw, compresslevel=9, mtime=0) as gz:
+                  with tarfile.open(fileobj=gz, mode="w", format=tarfile.GNU_FORMAT) as tf:
+                      info = tf.gettarinfo("dist/xcr-console", arcname="xcr-console")
+                      info.uid = 0
+                      info.gid = 0
+                      info.uname = ""
+                      info.gname = ""
+                      info.mode = 0o755
+                      info.mtime = epoch
+                      with open("dist/xcr-console", "rb") as src:
+                          tf.addfile(info, src)
+          PY
+          (cd dist && shasum -a 256 xcr-console-macos-arm64.tar.gz > xcr-console-macos-arm64.tar.gz.sha256 && shasum -a 256 -c xcr-console-macos-arm64.tar.gz.sha256)
 
-      - name: Upload Linux artifact
+      - name: Upload macOS artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: xcr-console-linux-x86_64
+          name: xcr-console-macos-arm64
           path: |
-            dist/xcr-console-linux-x86_64.tar.gz
-            dist/xcr-console-linux-x86_64.tar.gz.sha256
+            dist/xcr-console-macos-arm64.tar.gz
+            dist/xcr-console-macos-arm64.tar.gz.sha256
           if-no-files-found: error
           retention-days: 14
 
   windows:
     name: xcr-console (windows-x86_64)
+    needs: [readiness-gate]
     runs-on: windows-latest
     timeout-minutes: 90
     steps:
@@ -99,33 +445,59 @@ jobs:
             git config --global "url.https://x-access-token:${ORG_TOKEN}@github.com/xcr-org/.insteadOf" "https://github.com/xcr-org/"
           fi
 
-      - name: Install Rust 1.100.0
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }} (x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-12-04
         with:
-          toolchain: 1.100.0
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: x86_64-pc-windows-msvc
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: windows-x86_64-${{ env.RUST_TOOLCHAIN }}
+
+      - name: Configure reproducible build environment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $epoch = (git log -1 --format=%ct).Trim()
+          $sha = (git rev-parse HEAD).Trim()
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+          $targetDir = Join-Path $env:GITHUB_WORKSPACE 'target'
+          $rustflags = "--remap-path-prefix=$($env:GITHUB_WORKSPACE)=/xcr-console --remap-path-prefix=$cargoHome=/cargo --remap-path-prefix=$targetDir=/target"
+          "SOURCE_DATE_EPOCH=$epoch" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "XCR_GIT_SHA=$sha" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CARGO_INCREMENTAL=0" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "RUSTFLAGS=$rustflags" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Test the console workspace
         run: cargo test --locked --workspace
 
-      - name: Build release xcr-console
-        run: cargo build --release --locked -p xcr-console --bin xcr-console
+      - name: Build release xcr-console (x86_64-pc-windows-msvc)
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc -p xcr-console --bin xcr-console
 
-      - name: Run self-check and release-suite verification
-        run: |
-          .\target\release\xcr-console.exe --version
-          .\target\release\xcr-console.exe self-check
-          .\target\release\xcr-console.exe release-suite
-
-      - name: Package xcr-console-windows-x86_64.zip
+      - name: Run self-check, release-suite, and genesis-status verification
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = '.\target\x86_64-pc-windows-msvc\release\xcr-console.exe'
+          & $bin --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $bin self-check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $bin release-suite
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $bin genesis-status
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package deterministic xcr-console-windows-x86_64.zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target\release\xcr-console.exe dist\xcr-console.exe
-          Compress-Archive -Path dist\xcr-console.exe -DestinationPath dist\xcr-console-windows-x86_64.zip
-          $hash = (Get-FileHash dist\xcr-console-windows-x86_64.zip -Algorithm SHA256).Hash.ToLower()
+          Copy-Item target\x86_64-pc-windows-msvc\release\xcr-console.exe dist\xcr-console.exe
+          python -c "import datetime, os, zipfile; epoch = max(int(os.environ['SOURCE_DATE_EPOCH']), 315532800); dt = datetime.datetime.fromtimestamp(epoch, datetime.timezone.utc); zinfo = zipfile.ZipInfo('xcr-console.exe', date_time=(dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second)); zinfo.compress_type = zipfile.ZIP_DEFLATED; zinfo.external_attr = 0o755 << 16; zf = zipfile.ZipFile('dist/xcr-console-windows-x86_64.zip', 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9); zf.writestr(zinfo, open('dist/xcr-console.exe', 'rb').read()); zf.close()"
+          $hash = (Get-FileHash dist\xcr-console-windows-x86_64.zip -Algorithm SHA256).Hash.ToLowerInvariant()
           Set-Content -NoNewline -Path dist\xcr-console-windows-x86_64.zip.sha256 -Value "$hash  xcr-console-windows-x86_64.zip`n"
 
       - name: Upload Windows artifact
@@ -140,24 +512,122 @@ jobs:
 
   release:
     name: Publish the console release
-    needs: [linux, windows]
+    needs: [readiness-gate, linux, macos, windows]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-22.04
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
       - name: Download the archives
-        uses: actions/download-artifact@d3f86a106a0bac45b974f628e3bdae1d3b2b2d0d # v4.3.0
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: dist
           merge-multiple: true
 
-      - name: Create the GitHub release
+      - name: Verify SHA-256 checksums and generate unsigned credits-archives.manifest inventory
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          case "$tag" in
+            *testnet*) channel="testnet" ;;
+            *) channel="mainnet" ;;
+          esac
+
+          cd dist
+          for f in \
+            xcr-console-linux-x86_64.tar.gz \
+            xcr-console-linux-aarch64.tar.gz \
+            xcr-console-macos-arm64.tar.gz \
+            xcr-console-windows-x86_64.zip; do
+            [ -s "$f" ] || { echo "::error::Missing release archive $f"; exit 1; }
+            [ -s "$f.sha256" ] || { echo "::error::Missing checksum file $f.sha256"; exit 1; }
+            sha256sum -c --strict "$f.sha256"
+          done
+
+          # Consolidated sorted SHA256SUMS for reproducible verification & builder attestation.
+          SUMS_FILE="xcr-console-${tag}-SHA256SUMS.txt"
+          LC_ALL=C sha256sum \
+            xcr-console-linux-aarch64.tar.gz \
+            xcr-console-linux-x86_64.tar.gz \
+            xcr-console-macos-arm64.tar.gz \
+            xcr-console-windows-x86_64.zip > "$SUMS_FILE"
+          sha256sum -c --strict "$SUMS_FILE"
+
+          # Canonical unsigned XCR_ARCHIVES_V1 archive inventory (sorted by target name,
+          # matching redeploy-testnet-node.sh targets and publish-node-release.sh --console).
+          # Intentionally suffixed `.unsigned` so it is never mistaken for a dual-signed
+          # `credits-archives.manifest` produced on the offline release-key machine.
+          MANIFEST_UNSIGNED="credits-archives.manifest.unsigned"
+          sha_of() { sha256sum "$1" | cut -d' ' -f1; }
+          cat > "$MANIFEST_UNSIGNED" <<EOF
+          format=XCR_ARCHIVES_V1
+          tag=${tag}
+          channel=${channel}
+          archive=node-linux-aarch64 xcr-console-linux-aarch64.tar.gz $(sha_of xcr-console-linux-aarch64.tar.gz)
+          archive=node-linux-x86_64 xcr-console-linux-x86_64.tar.gz $(sha_of xcr-console-linux-x86_64.tar.gz)
+          archive=node-macos-arm64 xcr-console-macos-arm64.tar.gz $(sha_of xcr-console-macos-arm64.tar.gz)
+          archive=node-windows-x86_64 xcr-console-windows-x86_64.zip $(sha_of xcr-console-windows-x86_64.zip)
+          EOF
+
+          # Cross-check every archive entry in the unsigned manifest against the actual files.
+          python3 - "$MANIFEST_UNSIGNED" "$tag" "$channel" <<'PY'
+          import hashlib, sys
+          from pathlib import Path
+
+          manifest_path, want_tag, want_channel = sys.argv[1], sys.argv[2], sys.argv[3]
+          lines = Path(manifest_path).read_text(encoding="utf-8").splitlines()
+          assert lines[0] == "format=XCR_ARCHIVES_V1", lines[0]
+          assert lines[1] == f"tag={want_tag}", lines[1]
+          assert lines[2] == f"channel={want_channel}", lines[2]
+          targets = []
+          for line in lines[3:]:
+              assert line.startswith("archive="), line
+              target, fname, want_sha = line[len("archive="):].split(" ")
+              targets.append(target)
+              got_sha = hashlib.sha256(Path(fname).read_bytes()).hexdigest()
+              assert got_sha == want_sha, f"{fname}: manifest {want_sha} != actual {got_sha}"
+          assert targets == sorted(targets), f"targets not sorted: {targets}"
+          assert {"node-linux-x86_64", "node-linux-aarch64", "node-macos-arm64", "node-windows-x86_64"} == set(targets)
+          print(f"Verified {len(targets)} archive entries in {manifest_path}.")
+          PY
+
+          {
+            echo "### Credits Console ${tag} SHA256SUMS"
+            echo '```'
+            cat "$SUMS_FILE"
+            echo '```'
+            echo "### Sign and attach \`credits-archives.manifest\`"
+            echo "Run on the offline release-key machine from \`xcr-core\`:"
+            echo '```sh'
+            echo "scripts/publish-node-release.sh --console ${tag} --wallet <launch-key-wallet>"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/xcr-console-*.tar.gz
+            dist/xcr-console-*.zip
+            dist/xcr-console-*-SHA256SUMS.txt
+
+      - name: Publish release archives to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -eu
+          set -euo pipefail
           tag="${GITHUB_REF_NAME}"
-          gh release create "$tag" dist/* \
-            --title "Credits Console $tag" \
-            --notes "Credits Console ${tag}. Linux and Windows archives of the xcr-console binary built from this repository."
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" \
+              --title "Credits Console $tag" \
+              --notes "Credits Console ${tag}. Reproducible Linux (x86_64, aarch64), macOS (arm64), and Windows (x86_64) archives of xcr-console. After verification, sign and attach credits-archives.manifest with scripts/publish-node-release.sh --console ${tag}."
+          fi
+          gh release upload "$tag" dist/* --clobber

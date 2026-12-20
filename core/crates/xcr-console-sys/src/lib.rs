@@ -18,10 +18,241 @@ pub use sanitize::{
 
 use std::collections::VecDeque;
 use std::io::{self, IsTerminal, Write};
-use std::sync::Once;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Once};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use xcr_sdk::ZeroizingPassphrase;
+
+/// OS termination signal or cooperative shutdown reason recorded by the graceful shutdown
+/// subsystem (`S5-C5`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ShutdownSignal {
+    /// No shutdown request has been received.
+    #[default]
+    None = 0,
+    /// Interactive interrupt (`SIGINT`, `CTRL_C_EVENT`, `CTRL_BREAK_EVENT`).
+    Interrupt = 1,
+    /// Service stop / termination / OS shutdown (`SIGTERM`, `CTRL_LOGOFF_EVENT`,
+    /// `CTRL_SHUTDOWN_EVENT`, or programmatic [`request_shutdown`]).
+    Terminate = 2,
+    /// Controlling console / terminal closed (`CTRL_CLOSE_EVENT`, `SIGHUP`).
+    ConsoleClose = 3,
+}
+
+impl ShutdownSignal {
+    #[inline]
+    pub(crate) const fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::Interrupt,
+            2 => Self::Terminate,
+            3 => Self::ConsoleClose,
+            _ => Self::None,
+        }
+    }
+
+    /// Stable lowercase identifier for logs and diagnostics.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Interrupt => "interrupt",
+            Self::Terminate => "terminate",
+            Self::ConsoleClose => "console-close",
+        }
+    }
+}
+
+impl core::fmt::Display for ShutdownSignal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+static SHUTDOWN_SIGNAL: AtomicU8 = AtomicU8::new(ShutdownSignal::None as u8);
+static GRACEFUL_SHUTDOWN_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+/// Async-signal-safe recorder invoked from OS signal / Win32 console-ctrl handlers and
+/// cooperative shutdown entrypoints. Preserves the first signal reason and sets
+/// `SHUTDOWN_REQUESTED` with `Ordering::SeqCst`.
+#[inline]
+pub(crate) fn record_shutdown_signal(signal: ShutdownSignal) {
+    let code = match signal {
+        ShutdownSignal::None => ShutdownSignal::Terminate as u8,
+        other => other as u8,
+    };
+    let _ = SHUTDOWN_SIGNAL.compare_exchange(
+        ShutdownSignal::None as u8,
+        code,
+        Ordering::SeqCst,
+        Ordering::SeqCst,
+    );
+    SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+#[cfg(any(windows, unix))]
+#[inline]
+pub(crate) fn is_graceful_shutdown_installed() -> bool {
+    GRACEFUL_SHUTDOWN_INSTALLED.load(Ordering::Acquire)
+}
+
+/// Installs process-wide, async-signal-safe OS graceful shutdown handlers (`S5-C5`) once per
+/// process (idempotent [`Once`] guard):
+/// - **Windows:** registers a `SetConsoleCtrlHandler` routine handling `CTRL_C_EVENT`,
+///   `CTRL_BREAK_EVENT`, `CTRL_CLOSE_EVENT`, `CTRL_LOGOFF_EVENT`, and `CTRL_SHUTDOWN_EVENT`,
+///   setting [`shutdown_requested`] cleanly and returning `TRUE` so daemons and TUI sessions
+///   flush `credit.wal` before exiting.
+/// - **Unix:** registers `SIGINT`, `SIGTERM`, and `SIGHUP` (respecting parent `SIG_IGN` such as
+///   `nohup`) handlers setting [`shutdown_requested`] with `Ordering::SeqCst`.
+pub fn install_graceful_shutdown_handlers() -> io::Result<()> {
+    static INSTALL_ONCE: Once = Once::new();
+    static INSTALL_FAILED: AtomicBool = AtomicBool::new(false);
+    static INSTALL_ERR_OS: AtomicI32 = AtomicI32::new(0);
+
+    INSTALL_ONCE.call_once(|| {
+        let res = {
+            #[cfg(windows)]
+            {
+                win::install_graceful_shutdown_handlers()
+            }
+            #[cfg(unix)]
+            {
+                unix::install_graceful_shutdown_handlers()
+            }
+            #[cfg(not(any(windows, unix)))]
+            {
+                Ok(())
+            }
+        };
+        match res {
+            Ok(()) => {
+                GRACEFUL_SHUTDOWN_INSTALLED.store(true, Ordering::Release);
+            }
+            Err(err) => {
+                INSTALL_ERR_OS.store(err.raw_os_error().unwrap_or(0), Ordering::Release);
+                INSTALL_FAILED.store(true, Ordering::Release);
+            }
+        }
+    });
+
+    if INSTALL_FAILED.load(Ordering::Acquire) {
+        let code = INSTALL_ERR_OS.load(Ordering::Acquire);
+        return Err(if code != 0 {
+            io::Error::from_raw_os_error(code)
+        } else {
+            io::Error::other("failed to install OS graceful shutdown signal handlers")
+        });
+    }
+    Ok(())
+}
+
+/// Returns `true` once an OS termination signal (`SIGTERM`, `SIGINT`, `SIGHUP`, or Windows
+/// `CTRL_*_EVENT`) or cooperative [`request_shutdown`] has been observed.
+#[inline]
+pub fn shutdown_requested() -> bool {
+    SHUTDOWN_REQUESTED.load(Ordering::SeqCst)
+}
+
+/// Returns the first [`ShutdownSignal`] reason recorded for the active shutdown request, or
+/// [`ShutdownSignal::None`] while running normally.
+#[inline]
+pub fn shutdown_signal() -> ShutdownSignal {
+    ShutdownSignal::from_u8(SHUTDOWN_SIGNAL.load(Ordering::SeqCst))
+}
+
+/// Requests cooperative in-process graceful shutdown (`ShutdownSignal::Terminate`).
+/// Safe to call from any thread or test harness.
+#[inline]
+pub fn request_shutdown() {
+    record_shutdown_signal(ShutdownSignal::Terminate);
+}
+
+/// Requests cooperative in-process graceful shutdown with an explicit [`ShutdownSignal`] reason.
+#[inline]
+pub fn request_shutdown_with_signal(signal: ShutdownSignal) {
+    record_shutdown_signal(signal);
+}
+
+/// Clears the global shutdown flag and recorded signal reason. Intended strictly for deterministic
+/// unit and integration tests.
+pub fn reset_shutdown_flag_for_test() {
+    SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+    SHUTDOWN_SIGNAL.store(ShutdownSignal::None as u8, Ordering::SeqCst);
+}
+
+/// Returns a `'static` reference to the process-wide atomic shutdown flag so polling loops can
+/// inspect it directly without indirection.
+#[inline]
+pub fn shutdown_flag_arc() -> &'static AtomicBool {
+    &SHUTDOWN_REQUESTED
+}
+
+/// Mirrors the global OS shutdown flag into a caller-owned stop flag (`Arc<AtomicBool>` /
+/// `&AtomicBool`). Returns `true` if either the OS shutdown flag or `stop` is set.
+#[inline]
+pub fn sync_shutdown_into(stop: &AtomicBool) -> bool {
+    if shutdown_requested() {
+        stop.store(true, Ordering::SeqCst);
+        return true;
+    }
+    stop.load(Ordering::SeqCst)
+}
+
+/// RAII handle returned by [`mirror_shutdown_into_arc`] that stops and joins the lightweight
+/// signal-mirroring helper thread immediately on `Drop`.
+pub struct ShutdownMirrorGuard {
+    cancel: Arc<(Mutex<bool>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for ShutdownMirrorGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.cancel;
+        if let Ok(mut cancelled) = lock.lock() {
+            *cancelled = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Spawns a lightweight background thread that mirrors [`shutdown_requested`] into a caller-owned
+/// `Arc<AtomicBool>` stop flag (for blocking runners such as `xcr-node` that observe an
+/// `Arc<AtomicBool>` stop token). The thread wakes immediately and joins on [`Drop`].
+pub fn mirror_shutdown_into_arc(
+    stop: Arc<AtomicBool>,
+    poll_interval: Duration,
+) -> io::Result<ShutdownMirrorGuard> {
+    let interval = poll_interval.clamp(Duration::from_millis(5), Duration::from_secs(1));
+    let cancel = Arc::new((Mutex::new(false), Condvar::new()));
+    let cancel_bg = Arc::clone(&cancel);
+    let thread = std::thread::Builder::new()
+        .name("xcr-signal-mirror".to_owned())
+        .spawn(move || {
+            let (lock, cvar) = &*cancel_bg;
+            let Ok(mut cancelled) = lock.lock() else {
+                return;
+            };
+            while !*cancelled {
+                if sync_shutdown_into(&stop) {
+                    break;
+                }
+                match cvar.wait_timeout(cancelled, interval) {
+                    Ok((guard, _)) => cancelled = guard,
+                    Err(_) => break,
+                }
+            }
+        })?;
+    Ok(ShutdownMirrorGuard {
+        cancel,
+        thread: Some(thread),
+    })
+}
 
 /// Minimum usable layout dimensions even if a terminal reports tiny numbers.
 pub const MIN_COLS: usize = 60;
@@ -232,7 +463,7 @@ impl RawSession {
             return Some(ev);
         }
         if !self.active {
-            if !timeout.is_zero() {
+            if !timeout.is_zero() && !shutdown_requested() {
                 std::thread::sleep(timeout.min(Duration::from_millis(50)));
             }
             return None;
@@ -673,5 +904,80 @@ mod tests {
         assert_eq!(pass.as_str(), "  correct horse  ");
         let lf = trim_line_zeroizing(b" lead\n".to_vec()).expect("valid utf8");
         assert_eq!(lf.as_str(), " lead");
+    }
+
+    #[test]
+    fn graceful_shutdown_handlers_install_idempotently_and_mirror_to_stop_flag() {
+        reset_shutdown_flag_for_test();
+        assert!(!shutdown_requested());
+        assert_eq!(shutdown_signal(), ShutdownSignal::None);
+        assert!(!shutdown_flag_arc().load(Ordering::SeqCst));
+
+        // Installing OS graceful shutdown handlers (Win32 SetConsoleCtrlHandler / POSIX signal)
+        // must succeed and remain strictly idempotent across repeated calls.
+        install_graceful_shutdown_handlers().expect("install graceful shutdown handlers");
+        install_graceful_shutdown_handlers().expect("idempotent second install");
+        assert!(!shutdown_requested());
+
+        // Cooperative shutdown sets flag + first-signal reason and mirrors cleanly into Arc<AtomicBool>.
+        let stop = Arc::new(AtomicBool::new(false));
+        assert!(!sync_shutdown_into(&stop));
+        let _mirror = mirror_shutdown_into_arc(Arc::clone(&stop), Duration::from_millis(10))
+            .expect("spawn shutdown mirror");
+
+        request_shutdown_with_signal(ShutdownSignal::ConsoleClose);
+        assert!(shutdown_requested());
+        assert!(shutdown_flag_arc().load(Ordering::SeqCst));
+        assert_eq!(shutdown_signal(), ShutdownSignal::ConsoleClose);
+        assert_eq!(shutdown_signal().as_str(), "console-close");
+
+        // Second signal preserves the first recorded signal reason (first-signal-wins CAS).
+        request_shutdown_with_signal(ShutdownSignal::Interrupt);
+        assert!(shutdown_requested());
+        assert_eq!(shutdown_signal(), ShutdownSignal::ConsoleClose);
+
+        // Background mirror propagates shutdown into `stop` promptly.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !stop.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(stop.load(Ordering::SeqCst));
+        assert!(sync_shutdown_into(&stop));
+
+        // Reset restores clean initial state for subsequent tests.
+        reset_shutdown_flag_for_test();
+        assert!(!shutdown_requested());
+        assert_eq!(shutdown_signal(), ShutdownSignal::None);
+
+        // `request_shutdown()` records `Terminate`.
+        request_shutdown();
+        assert!(shutdown_requested());
+        assert_eq!(shutdown_signal(), ShutdownSignal::Terminate);
+        assert_eq!(shutdown_signal().as_str(), "terminate");
+
+        reset_shutdown_flag_for_test();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_ctrl_event_mapping_covers_all_console_and_shutdown_events() {
+        assert_eq!(win::map_win_ctrl_type(0), Some(ShutdownSignal::Interrupt));
+        assert_eq!(win::map_win_ctrl_type(1), Some(ShutdownSignal::Interrupt));
+        assert_eq!(
+            win::map_win_ctrl_type(2),
+            Some(ShutdownSignal::ConsoleClose)
+        );
+        assert_eq!(win::map_win_ctrl_type(5), Some(ShutdownSignal::Terminate));
+        assert_eq!(win::map_win_ctrl_type(6), Some(ShutdownSignal::Terminate));
+        assert_eq!(win::map_win_ctrl_type(99), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_signal_mapping_covers_sigint_sigterm_and_sighup() {
+        assert_eq!(unix::map_unix_signal(2), Some(ShutdownSignal::Interrupt));
+        assert_eq!(unix::map_unix_signal(15), Some(ShutdownSignal::Terminate));
+        assert_eq!(unix::map_unix_signal(1), Some(ShutdownSignal::ConsoleClose));
+        assert_eq!(unix::map_unix_signal(99), None);
     }
 }

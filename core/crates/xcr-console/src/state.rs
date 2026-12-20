@@ -1,27 +1,34 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Application state, scoped background telemetry worker, zeroizing secret input buffers,
-//! single-unlock session caching, and adaptive low-power / SSH-friendly render/event loop.
+//! Application state, non-blocking 16 MiB background telemetry & action dispatch (`[S5-H2]`,
+//! `[S5-H5]`), OS graceful shutdown (`[S5-C5]`), zeroizing secret input buffers, single-unlock
+//! session caching, `DashboardExtras` (`SLH-DSA-256s` / Stateless Guardian / Auto-Cutover),
+//! and adaptive low-power / SSH-friendly render/event loop.
 
 use std::io::{self, Write};
 use std::process::ExitCode;
-use std::sync::Mutex;
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use xcr_console_node::{Layout, LiveSnapshot, fetch_snapshot};
+use xcr_console_node::{Layout, LiveSnapshot, MAINNET_GENESIS_UNIX, fetch_snapshot};
 use xcr_console_render::{BackdropCache, Canvas, Mode, RainField, ScreenPainter, Tone};
 use xcr_console_sys::{Event, Key, RawSession, is_unsafe_terminal_char};
 use xcr_console_ui::{
-    AppTab, DialogLine, Identity, ModalInput, ModalView, build_dashboard_canvas, overlay_modal,
+    AppTab, CutoverStatus, DashboardExtras, DialogLine, GuardianDisplayStatus, Identity,
+    ModalInput, ModalView, WalletSecurityStatus, build_dashboard_canvas_with_extras, overlay_modal,
 };
 use xcr_console_wallet::{
-    self as wallet_ops, NewWallet, PassiveStealthScan, SlotRole, ZeroizingSeed,
+    self as wallet_ops, NewWallet, PassiveStealthScan, SignatureScheme, SlotRole, ZeroizingSeed,
 };
 use xcr_sdk::ZeroizingPassphrase;
 use xcr_types::Address;
 
-use crate::actions::handle_dashboard_key;
+use crate::actions::{execute_wallet_action, handle_dashboard_key, receive_lines};
 use crate::modals::{build_modal_view, handle_modal_key};
+use crate::worker::{
+    ActionResult, ActionTx, BOUNDED_SHUTDOWN_WAIT, RenderTelemetry, SharedDashboardState,
+    StopSignal, TELEMETRY_INTERVAL, TelemetrySender, WorkerCmd, map_signature_scheme,
+    refresh_local_wallet_security, spawn_action_worker, spawn_telemetry_worker, telemetry_channel,
+};
 
 /// Active local 40-FPS render cadence while the user is interacting with the console.
 pub(crate) const ACTIVE_FRAME_BUDGET: Duration = Duration::from_millis(25);
@@ -32,11 +39,14 @@ pub(crate) const IDLE_FRAME_BUDGET: Duration = Duration::from_millis(350);
 /// Low-power poll cadence when ambient rain is paused (SSH sessions or `--no-rain`, `M2`).
 pub(crate) const STATIC_POLL_BUDGET: Duration = Duration::from_millis(250);
 
-const TELEMETRY_INTERVAL: Duration = Duration::from_secs(2);
 pub(crate) const PASSIVE_SCAN_BASE_INTERVAL: Duration = Duration::from_secs(30);
 pub(crate) const PASSIVE_SCAN_MAX_IDLE_INTERVAL: Duration = Duration::from_secs(180);
 pub(crate) const PASSIVE_SCAN_MAX_ERROR_INTERVAL: Duration = Duration::from_secs(300);
 pub(crate) const IDLE_LOCK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// Maximum single `poll_event` wait slice so OS signals and completed async worker results wake
+/// the TUI promptly without busy-spinning or unnecessary redraws (`[S5-H2]`, `[S5-C5]`).
+const EVENT_POLL_SIGNAL_SLICE: Duration = Duration::from_millis(50);
 
 /// Sanitizes untrusted RPC, handle, memo, receipt, or error text for single-line terminal/modal
 /// display (`H6`), stripping ANSI/C1 escape sequences (CSI, OSC, DCS, SOS, PM, APC, nF), C0/DEL/C1
@@ -58,6 +68,34 @@ pub(crate) fn sanitize_untrusted_multiline(raw: &str) -> String {
         out.push_str(&xcr_sdk::sanitize_terminal_text(&clean));
     }
     out
+}
+
+/// Current system Unix timestamp in seconds (monotonic fallback `0` if pre-epoch).
+pub(crate) fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Builds zero-I/O [`DashboardExtras`] combining cached [`WalletSecurityStatus`] (`SLH-DSA-256s`
+/// scheme badge, rotated account ID, escape policy, `StatelessGuardianKey` / WOTS+ low-leaf
+/// warning) and deterministic [`CutoverStatus`] countdown (`[S5-E5]`, `[S5-C4]`, `[CRIT-1]`).
+pub(crate) fn build_dashboard_extras(
+    wallet_security: &WalletSecurityStatus,
+    now_unix: u64,
+    network_name: &str,
+    auto_cutover_armed: bool,
+) -> DashboardExtras {
+    DashboardExtras {
+        wallet_security: wallet_security.clone(),
+        cutover: CutoverStatus::from_unix_clock(
+            now_unix,
+            MAINNET_GENESIS_UNIX,
+            network_name,
+            auto_cutover_armed,
+        ),
+    }
 }
 
 /// Wipes every byte of `s` (including spare capacity) with volatile zero writes (`H5`).
@@ -250,12 +288,6 @@ impl TrackedWallet {
             Self::WatchOnly { address } | Self::Unlocked { address, .. } => address,
         }
     }
-}
-
-pub(crate) enum WorkerCmd {
-    Refresh,
-    ResetWallet(Option<TrackedWallet>),
-    Stop,
 }
 
 /// Jittered exponential backoff scheduler for background passive stealth polling (`C3`).
@@ -502,6 +534,19 @@ pub(crate) enum PendingWalletAction {
     History,
     VerifyBackup,
     SweepNodeWallet,
+    RotatePqKey,
+    EscapeKey,
+    Guardian,
+}
+
+/// High-impact cryptographic account mutation awaiting passphrase confirmation via `SecretInputBuf`
+/// before execution on the 16 MiB background action worker (`[S5-E5]`, `[S5-C4]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SecurityConfirmOp {
+    RotatePqKey,
+    RegisterEscapeKey { escape_signed_only: bool },
+    RotateWithEscapeKey { scheme: SignatureScheme },
+    RegisterStatelessGuardian,
 }
 
 pub(crate) enum ActiveModal {
@@ -509,6 +554,10 @@ pub(crate) enum ActiveModal {
         title: String,
         tone: Tone,
         lines: Vec<DialogLine>,
+    },
+    Working {
+        title: String,
+        detail: String,
     },
     Unlock {
         buf: SecretInputBuf,
@@ -580,12 +629,40 @@ pub(crate) enum ActiveModal {
     SelectNetwork {
         current: String,
         was_running: bool,
+        auto_cutover_armed: bool,
+        testnet_pinned: bool,
+    },
+    PqKeyRotation {
+        account_address: String,
+        security: WalletSecurityStatus,
+        buf: String,
+        error: Option<String>,
+    },
+    EscapeKeyRecovery {
+        account_address: String,
+        security: WalletSecurityStatus,
+        buf: String,
+        error: Option<String>,
+    },
+    StatelessGuardian {
+        account_address: String,
+        guardian: GuardianDisplayStatus,
+        buf: String,
+        error: Option<String>,
+    },
+    SecurityConfirm {
+        title: String,
+        summary: String,
+        buf: SecretInputBuf,
+        error: Option<String>,
+        op: SecurityConfirmOp,
     },
 }
 
 impl ActiveModal {
     /// Returns `true` for any modal that handles passphrases, PINs, 24-word recovery seeds,
-    /// backup verification, wallet creation/restoration, or private payment details (`H5`).
+    /// backup verification, wallet creation/restoration, PQ key / escape-key / guardian
+    /// authorization, or private payment details (`H5`).
     pub(crate) fn is_sensitive(&self) -> bool {
         matches!(
             self,
@@ -600,6 +677,10 @@ impl ActiveModal {
                 | Self::SendAmount { .. }
                 | Self::SendMemo { .. }
                 | Self::SendConfirm { .. }
+                | Self::PqKeyRotation { .. }
+                | Self::EscapeKeyRecovery { .. }
+                | Self::StatelessGuardian { .. }
+                | Self::SecurityConfirm { .. }
         )
     }
 
@@ -609,8 +690,13 @@ impl ActiveModal {
             | Self::NewPinFirst { buf, .. }
             | Self::NewPinConfirm { buf, .. }
             | Self::RestoreWords { buf, .. }
-            | Self::VerifyBackup { buf, .. } => buf.clear(),
-            Self::BackupWords { buf, .. } | Self::SendMemo { buf, .. } => wipe_string(buf),
+            | Self::VerifyBackup { buf, .. }
+            | Self::SecurityConfirm { buf, .. } => buf.clear(),
+            Self::BackupWords { buf, .. }
+            | Self::SendMemo { buf, .. }
+            | Self::PqKeyRotation { buf, .. }
+            | Self::EscapeKeyRecovery { buf, .. }
+            | Self::StatelessGuardian { buf, .. } => wipe_string(buf),
             Self::SendConfirm { memo, buf, .. } => {
                 wipe_string(memo);
                 wipe_string(buf);
@@ -671,16 +757,24 @@ pub(crate) fn format_identity_label(layout: &Layout, payable_addr: &str, role: S
     }
 }
 
-/// Derives the active network's dashboard identity label and account `Address` directly from a
-/// cached `ZeroizingSeed` and `SlotRole` with ZERO Argon2id KDF derivations (`C3`, `H3`).
+/// Derives the active network's dashboard identity label and persistent account `Address` directly
+/// from a cached `ZeroizingSeed` and `SlotRole` with ZERO Argon2id KDF derivations (`C3`, `H3`,
+/// `[S5-E5]`). Honors any persisted `<wallet>.accountbinding` when `!role.is_decoy()`.
 pub(crate) fn derive_identity_from_seed(
     layout: &Layout,
     seed: &ZeroizingSeed,
     role: SlotRole,
 ) -> (String, Address) {
-    let keys =
-        xcr_sdk::wallet_keys::network_seed_zeroizing(seed.as_bytes(), layout.network_profile());
-    let address = xcr_sdk::account_keypair(keys.as_bytes()).address();
+    let address = wallet_ops::active_account_binding_for_role(layout, role).map_or_else(
+        || {
+            let keys = xcr_sdk::wallet_keys::network_seed_zeroizing(
+                seed.as_bytes(),
+                layout.network_profile(),
+            );
+            xcr_sdk::account_keypair(keys.as_bytes()).address()
+        },
+        |binding| binding.account_address,
+    );
     let payable_addr = xcr_sdk::format_payable_address(&address);
     let label = format_identity_label(layout, &payable_addr, role);
     (label, address)
@@ -703,6 +797,9 @@ pub(crate) struct AppState {
     pub(crate) watch_only: bool,
     pub(crate) watch_address: Option<Address>,
     pub(crate) who: Identity,
+    pub(crate) wallet_security: WalletSecurityStatus,
+    pub(crate) last_network_name: String,
+    pub(crate) applied_security_revision: u64,
     pub(crate) modal: Option<ActiveModal>,
     pub(crate) last_activity: Instant,
     pub(crate) needs_sensitive_wipe: bool,
@@ -712,9 +809,16 @@ pub(crate) struct AppState {
 impl AppState {
     pub(crate) fn new(layout: &Layout, initial_tab: AppTab) -> Self {
         let now = Instant::now();
+        let initial_network = layout.network_name();
         if wallet_ops::is_active_profile_watch_only(layout) {
             let empty_pin = ZeroizingPassphrase::new(String::new());
             if let Ok((text, addr)) = open_identity_label(layout, &empty_pin) {
+                let security = WalletSecurityStatus {
+                    signature_scheme: map_signature_scheme(wallet_ops::active_account_scheme(
+                        layout,
+                    )),
+                    ..WalletSecurityStatus::default()
+                };
                 return Self {
                     tab: initial_tab,
                     selected_action: 0,
@@ -722,6 +826,9 @@ impl AppState {
                     watch_only: true,
                     watch_address: Some(addr),
                     who: Identity::Open { text },
+                    wallet_security: security,
+                    last_network_name: initial_network,
+                    applied_security_revision: 0,
                     modal: None,
                     last_activity: now,
                     needs_sensitive_wipe: false,
@@ -751,6 +858,9 @@ impl AppState {
             watch_only: false,
             watch_address: None,
             who,
+            wallet_security: WalletSecurityStatus::default(),
+            last_network_name: initial_network,
+            applied_security_revision: 0,
             modal,
             last_activity: now,
             needs_sensitive_wipe: false,
@@ -760,6 +870,25 @@ impl AppState {
 
     pub(crate) fn is_unlocked(&self) -> bool {
         self.session.is_some()
+    }
+
+    pub(crate) fn is_working(&self) -> bool {
+        matches!(self.modal, Some(ActiveModal::Working { .. }))
+    }
+
+    pub(crate) fn active_account_address_display(&self) -> String {
+        if let Some(ref rot) = self.wallet_security.rotated_account_address
+            && !rot.is_empty()
+        {
+            return sanitize_untrusted_text(rot);
+        }
+        if let Some(ref session) = self.session {
+            return xcr_sdk::format_payable_address(&session.address);
+        }
+        if let Some(addr) = self.watch_address {
+            return xcr_sdk::format_payable_address(&addr);
+        }
+        String::new()
     }
 
     pub(crate) fn set_tab(&mut self, next: AppTab) {
@@ -781,8 +910,10 @@ impl AppState {
         std::mem::replace(&mut self.needs_sensitive_wipe, false)
     }
 
-    /// Caches the single-Argon2id unlocked `(ZeroizingSeed, SlotRole, stealth_cursor)` session
-    /// and notifies the background worker to poll passively with ZERO Argon2id derivations (`C3`, `H3`).
+    /// Caches the single-Argon2id unlocked `(ZeroizingSeed, SlotRole, stealth_cursor)` session,
+    /// refreshes local `SLH-DSA-256s` / rotated-binding metadata, and notifies the background
+    /// telemetry worker to poll stealth & guardian status with ZERO Argon2id derivations (`C3`,
+    /// `H3`, `[S5-E5]`, `[S5-C4]`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn unlock_with_session(
         &mut self,
@@ -792,12 +923,15 @@ impl AppState {
         role: SlotRole,
         payable_addr: &str,
         address: Address,
-        cmd_tx: &Sender<WorkerCmd>,
+        cmd_tx: &TelemetrySender,
     ) {
         let label = format_identity_label(layout, payable_addr, role);
         self.who = Identity::Open { text: label };
         self.watch_only = false;
         self.watch_address = None;
+        self.last_network_name = layout.network_name();
+        self.wallet_security =
+            refresh_local_wallet_security(layout, role, &WalletSecurityStatus::default());
         let worker_seed = seed.clone();
         self.session = Some(UnlockedSession {
             pin,
@@ -806,26 +940,310 @@ impl AppState {
             address,
             stealth_cursor: None,
         });
-        let _ = cmd_tx.send(WorkerCmd::ResetWallet(Some(TrackedWallet::Unlocked {
+        cmd_tx.send(WorkerCmd::ResetWallet(Some(TrackedWallet::Unlocked {
             address,
             seed: worker_seed,
             role,
             stealth_cursor: None,
         })));
-        let _ = cmd_tx.send(WorkerCmd::Refresh);
+        cmd_tx.send(WorkerCmd::Refresh);
     }
 
-    /// Immediately wipes & drops the cached seed and passphrase, notifies the background worker
-    /// to drop its cached seed, and schedules a sensitive framebuffer/input wipe (`C3`, `H5`).
-    pub(crate) fn lock_wallet(&mut self, layout: &Layout, cmd_tx: &Sender<WorkerCmd>) {
+    /// Immediately wipes & drops the cached seed and passphrase, resets security badges, notifies
+    /// the background worker to drop its cached seed, and schedules a sensitive wipe (`C3`, `H5`).
+    pub(crate) fn lock_wallet(&mut self, layout: &Layout, cmd_tx: &TelemetrySender) {
         self.session = None;
+        self.wallet_security = WalletSecurityStatus::default();
         self.who = if wallet_ops::has_active_wallet(layout) {
             Identity::Locked
         } else {
             Identity::Missing
         };
         self.needs_sensitive_wipe = true;
-        let _ = cmd_tx.send(WorkerCmd::ResetWallet(None));
+        cmd_tx.send(WorkerCmd::ResetWallet(None));
+    }
+
+    /// Detects an automatic or manual network transition (including the `2027-01-01T00:00:00Z`
+    /// Testnet -> Mainnet midnight cutover, `[CRIT-1]`) and re-derives the active account identity
+    /// and tracked wallet from the cached seed with ZERO Argon2id derivations so the TUI never
+    /// polls a Testnet address against Mainnet.
+    pub(crate) fn sync_network_transition(
+        &mut self,
+        layout: &Layout,
+        next_network_name: &str,
+        cmd_tx: &TelemetrySender,
+    ) -> bool {
+        if next_network_name.is_empty() || next_network_name == self.last_network_name {
+            return false;
+        }
+        self.last_network_name = next_network_name.to_owned();
+        if self.watch_only {
+            let empty = ZeroizingPassphrase::new(String::new());
+            if let Ok((text, addr)) = open_identity_label(layout, &empty) {
+                self.who = Identity::Open { text };
+                self.watch_address = Some(addr);
+                self.wallet_security = WalletSecurityStatus {
+                    signature_scheme: map_signature_scheme(wallet_ops::active_account_scheme(
+                        layout,
+                    )),
+                    ..WalletSecurityStatus::default()
+                };
+                cmd_tx.send(WorkerCmd::ResetWallet(Some(TrackedWallet::WatchOnly {
+                    address: addr,
+                })));
+            } else {
+                cmd_tx.send(WorkerCmd::ResetWallet(None));
+            }
+            cmd_tx.send(WorkerCmd::Refresh);
+            return true;
+        }
+        if let Some(session) = self.session.as_mut() {
+            let (text, addr) = derive_identity_from_seed(layout, &session.seed, session.role);
+            session.address = addr;
+            session.stealth_cursor = None;
+            let role = session.role;
+            let seed_clone = session.seed.clone();
+            self.who = Identity::Open { text };
+            self.wallet_security =
+                refresh_local_wallet_security(layout, role, &WalletSecurityStatus::default());
+            cmd_tx.send(WorkerCmd::ResetWallet(Some(TrackedWallet::Unlocked {
+                address: addr,
+                seed: seed_clone,
+                role,
+                stealth_cursor: None,
+            })));
+            cmd_tx.send(WorkerCmd::Refresh);
+            return true;
+        }
+        self.wallet_security = WalletSecurityStatus::default();
+        cmd_tx.send(WorkerCmd::Refresh);
+        true
+    }
+
+    /// Merges updated background `WalletSecurityStatus` while preserving session-local escape-key
+    /// registration flags when unlocked (`!role.is_decoy()`).
+    pub(crate) fn merge_background_security(&mut self, bg: &WalletSecurityStatus, revision: u64) {
+        self.applied_security_revision = revision;
+        if let Some(ref session) = self.session {
+            if session.role.is_decoy() {
+                self.wallet_security = WalletSecurityStatus::default();
+                return;
+            }
+            let prev_esc_reg = self.wallet_security.escape_key_registered;
+            let prev_esc_only = self.wallet_security.escape_signed_only;
+            self.wallet_security = WalletSecurityStatus {
+                signature_scheme: bg.signature_scheme,
+                key_rotated: bg.key_rotated,
+                rotated_account_address: bg.rotated_account_address.clone(),
+                escape_key_registered: bg.escape_key_registered || prev_esc_reg,
+                escape_signed_only: bg.escape_signed_only || prev_esc_only,
+                guardian: bg.guardian.clone(),
+            };
+        } else if self.watch_only {
+            self.wallet_security = bg.clone();
+        } else {
+            self.wallet_security = WalletSecurityStatus::default();
+        }
+    }
+
+    /// Applies an [`ActionResult`] delivered from the 16 MiB background action worker back into
+    /// the UI state (`[S5-H2]`, `[S5-H5]`, `[S5-E5]`, `[S5-C4]`).
+    pub(crate) fn apply_action_result(
+        &mut self,
+        result: ActionResult,
+        active_layout: &Layout,
+        cmd_tx: &TelemetrySender,
+        action_tx: &ActionTx,
+    ) {
+        self.touch_activity();
+        match result {
+            ActionResult::Unlocked {
+                layout,
+                pin,
+                after,
+                outcome,
+            } => {
+                self.mark_sensitive_wipe();
+                match outcome {
+                    Ok((seed, role, payable_addr, address)) => {
+                        self.modal = None;
+                        self.unlock_with_session(
+                            &layout,
+                            pin,
+                            seed,
+                            role,
+                            &payable_addr,
+                            address,
+                            cmd_tx,
+                        );
+                        execute_wallet_action(after, self, &layout, cmd_tx, action_tx);
+                    }
+                    Err(err) => {
+                        self.modal = Some(ActiveModal::Unlock {
+                            buf: SecretInputBuf::passphrase(),
+                            error: Some(sanitize_untrusted_text(&err)),
+                            after,
+                        });
+                    }
+                }
+            }
+            ActionResult::WalletCreated {
+                layout,
+                pin,
+                outcome,
+            } => {
+                self.mark_sensitive_wipe();
+                match outcome {
+                    Ok((created, unlocked)) => {
+                        if let Some((seed, role, payable_addr, addr)) = unlocked {
+                            self.unlock_with_session(
+                                &layout,
+                                pin,
+                                seed,
+                                role,
+                                &payable_addr,
+                                addr,
+                                cmd_tx,
+                            );
+                        }
+                        self.modal = Some(ActiveModal::BackupWords {
+                            created,
+                            buf: String::new(),
+                            reminded: false,
+                        });
+                    }
+                    Err(err) => {
+                        self.modal = Some(ActiveModal::Message {
+                            title: "Create Wallet Failed".to_owned(),
+                            tone: Tone::Danger,
+                            lines: vec![DialogLine::Text(sanitize_untrusted_text(&err))],
+                        });
+                    }
+                }
+            }
+            ActionResult::WalletRestored {
+                layout,
+                pin,
+                outcome,
+            } => {
+                self.mark_sensitive_wipe();
+                match outcome {
+                    Ok((info, unlocked)) => {
+                        if let Some((seed, role, payable_addr, addr)) = unlocked {
+                            self.unlock_with_session(
+                                &layout,
+                                pin,
+                                seed,
+                                role,
+                                &payable_addr,
+                                addr,
+                                cmd_tx,
+                            );
+                        }
+                        let mut lines = vec![
+                            DialogLine::Chip(
+                                Tone::Success,
+                                "Wallet restored and unlocked.".to_owned(),
+                            ),
+                            DialogLine::Blank,
+                        ];
+                        lines.extend(receive_lines(&info));
+                        self.modal = Some(ActiveModal::Message {
+                            title: "Wallet Restored".to_owned(),
+                            tone: Tone::Success,
+                            lines,
+                        });
+                    }
+                    Err(err) => {
+                        self.modal = Some(ActiveModal::Message {
+                            title: "Restore Failed".to_owned(),
+                            tone: Tone::Danger,
+                            lines: vec![DialogLine::Text(sanitize_untrusted_text(&err))],
+                        });
+                    }
+                }
+            }
+            ActionResult::BackupVerified { outcome } => {
+                self.mark_sensitive_wipe();
+                match outcome {
+                    Ok(report) => {
+                        let tone = match report.matches_active {
+                            Some(true) => Tone::Success,
+                            Some(false) => Tone::Warning,
+                            None => Tone::Primary,
+                        };
+                        let title = match report.matches_active {
+                            Some(true) => "Backup Verified — Exact Match",
+                            Some(false) => "Backup Mismatch — Different Wallet!",
+                            None => "Backup Checksum Valid (Dry-Run)",
+                        };
+                        self.modal = Some(ActiveModal::Message {
+                            title: title.to_owned(),
+                            tone,
+                            lines: vec![
+                                DialogLine::Chip(tone, sanitize_untrusted_text(&report.summary)),
+                                DialogLine::Blank,
+                                DialogLine::Muted("Derived stealth short code:".to_owned()),
+                                DialogLine::Code(sanitize_untrusted_text(&report.short_code)),
+                                DialogLine::Muted("Derived payable address:".to_owned()),
+                                DialogLine::Address(sanitize_untrusted_text(
+                                    &report.derived_address,
+                                )),
+                            ],
+                        });
+                    }
+                    Err(err) => {
+                        self.modal = Some(ActiveModal::VerifyBackup {
+                            buf: SecretInputBuf::backup_plate(),
+                            error: Some(sanitize_untrusted_text(&err)),
+                        });
+                    }
+                }
+            }
+            ActionResult::SecurityUpdated {
+                modal,
+                escape_registered,
+                escape_signed_only,
+                refresh_telemetry,
+                refresh_security,
+            } => {
+                self.mark_sensitive_wipe();
+                if let Some(ref session) = self.session {
+                    let mut next_sec = refresh_local_wallet_security(
+                        active_layout,
+                        session.role,
+                        &self.wallet_security,
+                    );
+                    if !session.role.is_decoy() {
+                        if let Some(reg) = escape_registered {
+                            next_sec.escape_key_registered = reg;
+                        }
+                        if let Some(only) = escape_signed_only {
+                            next_sec.escape_signed_only = only;
+                        }
+                    }
+                    self.wallet_security = next_sec;
+                }
+                if refresh_telemetry {
+                    cmd_tx.send(WorkerCmd::Refresh);
+                } else if refresh_security {
+                    cmd_tx.send(WorkerCmd::RefreshSecurity);
+                }
+                self.modal = Some(modal);
+            }
+            ActionResult::ModalReady {
+                modal,
+                refresh_telemetry,
+                refresh_security,
+            } => {
+                if refresh_telemetry {
+                    cmd_tx.send(WorkerCmd::Refresh);
+                } else if refresh_security {
+                    cmd_tx.send(WorkerCmd::RefreshSecurity);
+                }
+                self.modal = Some(modal);
+            }
+        }
     }
 
     /// Closes any open modal, flagging a sensitive wipe if the closed modal held sensitive content.
@@ -841,6 +1259,7 @@ impl AppState {
     pub(crate) fn clear_sensitive_state(&mut self) {
         self.close_modal();
         self.session = None;
+        self.wallet_security = WalletSecurityStatus::default();
         self.needs_sensitive_wipe = true;
     }
 
@@ -851,7 +1270,7 @@ impl AppState {
         &mut self,
         layout: &Layout,
         now: Instant,
-        cmd_tx: &Sender<WorkerCmd>,
+        cmd_tx: &TelemetrySender,
     ) -> bool {
         let was_backup_words = matches!(self.modal, Some(ActiveModal::BackupWords { .. }));
         if (self.watch_only || self.session.is_none()) && !was_backup_words {
@@ -861,13 +1280,14 @@ impl AppState {
             return false;
         }
         self.session = None;
+        self.wallet_security = WalletSecurityStatus::default();
         self.who = if wallet_ops::has_active_wallet(layout) {
             Identity::Locked
         } else {
             Identity::Missing
         };
         self.needs_sensitive_wipe = true;
-        let _ = cmd_tx.send(WorkerCmd::ResetWallet(None));
+        cmd_tx.send(WorkerCmd::ResetWallet(None));
         let notice = if was_backup_words {
             "Wallet automatically locked after 15 minutes of inactivity; recovery words, seed, and passphrase were wiped from memory and screen buffers. Press [u] to unlock."
         } else {
@@ -901,13 +1321,15 @@ pub(crate) fn flush_sensitive_wipe(
     true
 }
 
-/// Runs the interactive TUI with adaptive SSH/idle frame pacing (or emits a plain snapshot when
-/// stdout is piped).
+/// Runs the interactive TUI with adaptive SSH/idle frame pacing, non-blocking 16 MiB background
+/// workers, and OS graceful shutdown signal handling (or emits a plain snapshot when piped).
 pub fn run_tui(initial_tab: AppTab) -> ExitCode {
     run_tui_with_options(initial_tab, TuiOptions::from_env(false))
 }
 
 pub(crate) fn run_tui_with_options(initial_tab: AppTab, opts: TuiOptions) -> ExitCode {
+    let _ = xcr_console_sys::install_graceful_shutdown_handlers();
+
     // M2: Strictly non-blocking startup (zero UDP probes on the UI thread).
     let layout = Layout::from_env();
     let mode = xcr_console_render::mode();
@@ -916,246 +1338,311 @@ pub(crate) fn run_tui_with_options(initial_tab: AppTab, opts: TuiOptions) -> Exi
         return run_plain_snapshot(&layout, initial_tab);
     }
 
-    {
-        let mut raw = RawSession::enter(true);
-        let mut painter = ScreenPainter::new();
-        let mut backdrop_cache = BackdropCache::new();
-        let (mut cols, mut rows) = xcr_console_sys::size();
-        let mut rain = RainField::new(cols, rows);
-        let mut app = AppState::new(&layout, initial_tab);
+    let stop_signal = StopSignal::new();
+    let (cmd_tx, cmd_rx) = telemetry_channel(stop_signal.clone());
+    let (action_tx, action_rx, mut action_guard) = match spawn_action_worker(stop_signal.clone()) {
+        Ok(parts) => parts,
+        Err(err) => {
+            eprintln!(
+                "Could not spawn 16 MiB background action worker: {}",
+                sanitize_untrusted_text(&err.to_string())
+            );
+            return ExitCode::from(1);
+        }
+    };
 
-        let shared = Mutex::new(LiveSnapshot::empty(layout.network_name()));
-        let shared_layout = Mutex::new(layout.clone());
-        let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
-        let initial_watch_addr = app.watch_address;
+    let shared = Arc::new(Mutex::new(SharedDashboardState::new(
+        layout.network_name(),
+        layout.auto_cutover_to_mainnet(),
+    )));
+    let shared_layout = Arc::new(Mutex::new(layout.clone()));
 
-        std::thread::scope(|scope| {
-            let shared_ref = &shared;
-            let shared_layout_ref = &shared_layout;
-            let base_layout = layout.clone();
-            scope.spawn(move || {
-                // M2: Lazily probe live cloud seed node directories off the UI thread so TUI
-                // startup is instant while still auto-attaching on droplet servers.
-                let worker_layout = base_layout.with_live_server_node_dir();
-                if worker_layout.node_dir_override().is_some() {
-                    let mut guard = shared_layout_ref.lock().unwrap_or_else(|p| p.into_inner());
-                    *guard = worker_layout.clone();
-                }
+    let mut raw = RawSession::enter(true);
+    let mut painter = ScreenPainter::new();
+    let mut backdrop_cache = BackdropCache::new();
+    let (mut cols, mut rows) = xcr_console_sys::size();
+    let mut rain = RainField::new(cols, rows);
+    let mut app = AppState::new(&layout, initial_tab);
+    let initial_watch_addr = app.watch_address;
 
-                let mut tracked_wallet: Option<TrackedWallet> =
-                    initial_watch_addr.map(|address| TrackedWallet::WatchOnly { address });
-                let mut passive_scheduler = PassivePollScheduler::new(Instant::now());
-
-                loop {
-                    let now = Instant::now();
-                    if let Some(ref mut tracked) = tracked_wallet {
-                        let _ = poll_passive_stealth_once(
-                            &worker_layout,
-                            tracked,
-                            &mut passive_scheduler,
-                            now,
-                        );
-                    }
-                    let tracked_addr = tracked_wallet.as_ref().map(TrackedWallet::address);
-                    let data = fetch_snapshot(&worker_layout, tracked_addr);
-                    {
-                        let mut guard = shared_ref.lock().unwrap_or_else(|p| p.into_inner());
-                        guard.apply(data);
-                    }
-                    match cmd_rx.recv_timeout(TELEMETRY_INTERVAL) {
-                        Ok(WorkerCmd::Stop) | Err(RecvTimeoutError::Disconnected) => break,
-                        Ok(WorkerCmd::Refresh) => {
-                            passive_scheduler.reset_now(Instant::now());
-                        }
-                        Ok(WorkerCmd::ResetWallet(wallet_state)) => {
-                            tracked_wallet = wallet_state;
-                            passive_scheduler.reset_now(Instant::now());
-                            let mut guard = shared_ref.lock().unwrap_or_else(|p| p.into_inner());
-                            guard.reset_wallet_tracking();
-                        }
-                        Err(RecvTimeoutError::Timeout) => {}
-                    }
-                    while let Ok(extra) = cmd_rx.try_recv() {
-                        match extra {
-                            WorkerCmd::Stop => return,
-                            WorkerCmd::Refresh => {
-                                passive_scheduler.reset_now(Instant::now());
-                            }
-                            WorkerCmd::ResetWallet(wallet_state) => {
-                                tracked_wallet = wallet_state;
-                                passive_scheduler.reset_now(Instant::now());
-                                let mut guard =
-                                    shared_ref.lock().unwrap_or_else(|p| p.into_inner());
-                                guard.reset_wallet_tracking();
-                            }
-                        }
-                    }
-                }
-            });
-
-            let mut last_tick = Instant::now();
-            let mut dirty = true;
-            let mut last_rendered_readings = usize::MAX;
-
-            while !app.should_quit {
-                let now = Instant::now();
-                let dt = (now - last_tick).as_secs_f32().clamp(0.001, 0.08);
-                last_tick = now;
-
-                if app.maybe_auto_lock(&layout, now, &cmd_tx) {
-                    dirty = true;
-                }
-
-                if flush_sensitive_wipe(&mut app, None, &mut painter, &mut raw) {
-                    dirty = true;
-                }
-
-                let (cur_c, cur_r) = xcr_console_sys::size();
-                if (cur_c, cur_r) != (cols, rows) {
-                    cols = cur_c;
-                    rows = cur_r;
-                    rain.resize(cols, rows);
-                    painter.invalidate();
-                    dirty = true;
-                }
-
-                let idle_for = now.saturating_duration_since(app.last_activity);
-                let pacing = compute_frame_pacing(opts, idle_for);
-                if pacing.animate_rain {
-                    rain.step(dt);
-                    dirty = true;
-                }
-
-                let snap = {
-                    let guard = shared.lock().unwrap_or_else(|p| p.into_inner());
-                    guard.clone_snapshot()
-                };
-                if snap.readings != last_rendered_readings {
-                    dirty = true;
-                }
-
-                let rain_ref = pacing.paint_rain.then_some(&rain);
-
-                if dirty {
-                    let mut canvas = build_dashboard_canvas(
-                        app.tab,
-                        &snap.network_name,
-                        &app.who,
-                        &snap,
-                        app.selected_action,
-                        cols,
-                        rows,
-                        &mut backdrop_cache,
-                        rain_ref,
-                    );
-
-                    let is_sensitive_frame =
-                        app.modal.as_ref().is_some_and(ActiveModal::is_sensitive);
-                    let cursor = if let Some(modal_state) = &app.modal {
-                        let built = build_modal_view(modal_state);
-                        let view = ModalView {
-                            title: &built.title,
-                            tone: built.tone,
-                            lines: &built.lines,
-                            input: built.input.as_ref().map(|inp| ModalInput {
-                                label: &inp.label,
-                                value: &inp.value,
-                                secret: inp.secret,
-                                placeholder: &inp.placeholder,
-                            }),
-                            footer_hint: &built.footer_hint,
-                        };
-                        overlay_modal(&mut canvas, &view)
-                    } else {
-                        None
-                    };
-
-                    painter.present(&canvas, mode, cursor);
-                    if is_sensitive_frame {
-                        canvas.wipe_sensitive();
-                    }
-                    last_rendered_readings = snap.readings;
-                    dirty = false;
-                }
-
-                let elapsed = last_tick.elapsed();
-                let wait = pacing.frame_budget.saturating_sub(elapsed);
-                if let Some(first_ev) = raw.poll_event(wait) {
-                    let active_layout = shared_layout
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .clone();
-                    handle_event(
-                        first_ev,
-                        &mut app,
-                        &active_layout,
-                        &snap,
-                        cols,
-                        rows,
-                        &mut painter,
-                        &mut backdrop_cache,
-                        rain_ref,
-                        mode,
-                        &cmd_tx,
-                    );
-                    for _ in 0..32 {
-                        let Some(ev) = raw.poll_event(Duration::ZERO) else {
-                            break;
-                        };
-                        handle_event(
-                            ev,
-                            &mut app,
-                            &active_layout,
-                            &snap,
-                            cols,
-                            rows,
-                            &mut painter,
-                            &mut backdrop_cache,
-                            rain_ref,
-                            mode,
-                            &cmd_tx,
-                        );
-                        if app.should_quit {
-                            break;
-                        }
-                    }
-                    dirty = true;
-                }
-            }
-
+    let mut telemetry_guard = match spawn_telemetry_worker(
+        layout.clone(),
+        initial_watch_addr,
+        Arc::clone(&shared),
+        Arc::clone(&shared_layout),
+        cmd_rx,
+        stop_signal.clone(),
+        TELEMETRY_INTERVAL,
+    ) {
+        Ok(guard) => guard,
+        Err(err) => {
             app.clear_sensitive_state();
             let _ = flush_sensitive_wipe(&mut app, None, &mut painter, &mut raw);
-            let _ = cmd_tx.send(WorkerCmd::ResetWallet(None));
-            let _ = cmd_tx.send(WorkerCmd::Stop);
-        });
+            action_tx.request_stop();
+            drop(raw);
+            let _ = action_guard.wait_and_join_bounded(BOUNDED_SHUTDOWN_WAIT);
+            eprintln!(
+                "Could not spawn 16 MiB telemetry worker: {}",
+                sanitize_untrusted_text(&err.to_string())
+            );
+            return ExitCode::from(1);
+        }
+    };
+
+    let mut last_tick = Instant::now();
+    let mut dirty = true;
+    let mut last_rendered_readings = usize::MAX;
+    let mut last_cutover_minute = u64::MAX;
+
+    while !app.should_quit {
+        if xcr_console_sys::shutdown_requested() {
+            app.clear_sensitive_state();
+            app.should_quit = true;
+            break;
+        }
+
+        let now = Instant::now();
+        let dt = (now - last_tick).as_secs_f32().clamp(0.001, 0.08);
+        last_tick = now;
+
+        let active_layout = shared_layout
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+
+        // Drain completed jobs from the 16 MiB background action worker without blocking rendering.
+        while let Ok(action_res) = action_rx.try_recv() {
+            app.apply_action_result(action_res, &active_layout, &cmd_tx, &action_tx);
+            dirty = true;
+        }
+
+        if app.maybe_auto_lock(&active_layout, now, &cmd_tx) {
+            dirty = true;
+        }
+
+        if flush_sensitive_wipe(&mut app, None, &mut painter, &mut raw) {
+            dirty = true;
+        }
+
+        let (cur_c, cur_r) = xcr_console_sys::size();
+        if (cur_c, cur_r) != (cols, rows) {
+            cols = cur_c;
+            rows = cur_r;
+            rain.resize(cols, rows);
+            painter.invalidate();
+            dirty = true;
+        }
+
+        let idle_for = now.saturating_duration_since(app.last_activity);
+        let pacing = compute_frame_pacing(opts, idle_for);
+        if pacing.animate_rain {
+            rain.step(dt);
+            dirty = true;
+        }
+
+        let telemetry = {
+            let guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+            RenderTelemetry {
+                snap: guard.snapshot.clone_snapshot(),
+                wallet_security: guard.wallet_security.clone(),
+                auto_cutover_armed: guard.auto_cutover_armed,
+                security_revision: guard.security_revision,
+            }
+        };
+
+        if telemetry.security_revision != app.applied_security_revision {
+            app.merge_background_security(&telemetry.wallet_security, telemetry.security_revision);
+            dirty = true;
+        }
+        if telemetry.snap.network_name != app.last_network_name
+            && app.sync_network_transition(&active_layout, &telemetry.snap.network_name, &cmd_tx)
+        {
+            dirty = true;
+        }
+        if telemetry.snap.readings != last_rendered_readings {
+            dirty = true;
+        }
+
+        let now_unix = current_unix_secs();
+        let cutover_minute = now_unix / 60;
+        if app.tab == AppTab::Node && cutover_minute != last_cutover_minute {
+            last_cutover_minute = cutover_minute;
+            dirty = true;
+        }
+
+        let rain_ref = pacing.paint_rain.then_some(&rain);
+
+        if dirty {
+            let extras = build_dashboard_extras(
+                &app.wallet_security,
+                now_unix,
+                &telemetry.snap.network_name,
+                telemetry.auto_cutover_armed,
+            );
+            let mut canvas = build_dashboard_canvas_with_extras(
+                app.tab,
+                &telemetry.snap.network_name,
+                &app.who,
+                &telemetry.snap,
+                &extras,
+                app.selected_action,
+                cols,
+                rows,
+                &mut backdrop_cache,
+                rain_ref,
+            );
+
+            let is_sensitive_frame = app.modal.as_ref().is_some_and(ActiveModal::is_sensitive);
+            let cursor = if let Some(modal_state) = &app.modal {
+                let built = build_modal_view(modal_state);
+                let view = ModalView {
+                    title: &built.title,
+                    tone: built.tone,
+                    lines: &built.lines,
+                    input: built.input.as_ref().map(|inp| ModalInput {
+                        label: &inp.label,
+                        value: &inp.value,
+                        secret: inp.secret,
+                        placeholder: &inp.placeholder,
+                    }),
+                    footer_hint: &built.footer_hint,
+                };
+                overlay_modal(&mut canvas, &view)
+            } else {
+                None
+            };
+
+            painter.present(&canvas, mode, cursor);
+            if is_sensitive_frame {
+                canvas.wipe_sensitive();
+            }
+            last_rendered_readings = telemetry.snap.readings;
+            dirty = false;
+        }
+
+        // Wait up to `frame_budget` in <= 50ms slices so OS signals & completed async jobs wake
+        // immediately while keeping idle redraws at 0 FPS (zero CPU/SSH spin).
+        let budget_deadline = last_tick + pacing.frame_budget;
+        let max_slice = if app.is_working() {
+            Duration::from_millis(25)
+        } else {
+            EVENT_POLL_SIGNAL_SLICE
+        };
+        let mut polled_first: Option<Event> = None;
+        loop {
+            if xcr_console_sys::shutdown_requested() {
+                app.clear_sensitive_state();
+                app.should_quit = true;
+                break;
+            }
+            if let Ok(action_res) = action_rx.try_recv() {
+                app.apply_action_result(action_res, &active_layout, &cmd_tx, &action_tx);
+                dirty = true;
+                break;
+            }
+            let remaining = budget_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let slice = remaining.min(max_slice);
+            if let Some(ev) = raw.poll_event(slice) {
+                polled_first = Some(ev);
+                break;
+            }
+        }
+
+        if let Some(first_ev) = polled_first {
+            handle_event(
+                first_ev,
+                &mut app,
+                &active_layout,
+                &telemetry.snap,
+                telemetry.auto_cutover_armed,
+                cols,
+                &mut painter,
+                &cmd_tx,
+                &action_tx,
+            );
+            for _ in 0..32 {
+                if app.should_quit || xcr_console_sys::shutdown_requested() {
+                    break;
+                }
+                let Some(ev) = raw.poll_event(Duration::ZERO) else {
+                    break;
+                };
+                handle_event(
+                    ev,
+                    &mut app,
+                    &active_layout,
+                    &telemetry.snap,
+                    telemetry.auto_cutover_armed,
+                    cols,
+                    &mut painter,
+                    &cmd_tx,
+                    &action_tx,
+                );
+            }
+            dirty = true;
+        }
     }
 
-    println!("Credits console closed. The background miner/node keeps running if started.");
+    // Immediate sensitive memory/framebuffer wipe + raw terminal restore BEFORE bounded worker join
+    // so quit / SIGTERM / SIGINT / CTRL_CLOSE_EVENT exits cleanly in < 250ms!
+    app.clear_sensitive_state();
+    let _ = flush_sensitive_wipe(&mut app, None, &mut painter, &mut raw);
+    stop_signal.request_stop();
+    cmd_tx.send(WorkerCmd::ResetWallet(None));
+    cmd_tx.request_stop();
+    action_tx.request_stop();
+    drop(raw);
+
+    let _ = telemetry_guard.wait_and_join_bounded(BOUNDED_SHUTDOWN_WAIT);
+    let _ = action_guard.wait_and_join_bounded(BOUNDED_SHUTDOWN_WAIT);
+
+    if xcr_console_sys::shutdown_requested() {
+        println!(
+            "Credits console closed cleanly (signal={}). The background miner/node keeps running if started.",
+            xcr_console_sys::shutdown_signal()
+        );
+    } else {
+        println!("Credits console closed. The background miner/node keeps running if started.");
+    }
     ExitCode::SUCCESS
 }
 
 fn run_plain_snapshot(base_layout: &Layout, tab: AppTab) -> ExitCode {
     let layout = base_layout.clone().with_live_server_node_dir();
-    let (who, watch_addr) = if wallet_ops::is_active_profile_watch_only(&layout) {
+    let (who, watch_addr, wallet_security) = if wallet_ops::is_active_profile_watch_only(&layout) {
         let empty = ZeroizingPassphrase::new(String::new());
+        let sec = WalletSecurityStatus {
+            signature_scheme: map_signature_scheme(wallet_ops::active_account_scheme(&layout)),
+            ..WalletSecurityStatus::default()
+        };
         match open_identity_label(&layout, &empty) {
-            Ok((text, addr)) => (Identity::Open { text }, Some(addr)),
-            Err(_) => (Identity::Locked, None),
+            Ok((text, addr)) => (Identity::Open { text }, Some(addr), sec),
+            Err(_) => (Identity::Locked, None, WalletSecurityStatus::default()),
         }
     } else if wallet_ops::has_active_wallet(&layout) {
-        (Identity::Locked, None)
+        (Identity::Locked, None, WalletSecurityStatus::default())
     } else {
-        (Identity::Missing, None)
+        (Identity::Missing, None, WalletSecurityStatus::default())
     };
     let data = fetch_snapshot(&layout, watch_addr.as_ref());
     let mut snap = LiveSnapshot::empty(layout.network_name());
     snap.apply(data);
+    let extras = build_dashboard_extras(
+        &wallet_security,
+        current_unix_secs(),
+        &snap.network_name,
+        layout.auto_cutover_to_mainnet(),
+    );
     let mut cache = BackdropCache::new();
-    let mut canvas = build_dashboard_canvas(
+    let mut canvas = build_dashboard_canvas_with_extras(
         tab,
         &snap.network_name,
         &who,
         &snap,
+        &extras,
         0,
         100,
         30,
@@ -1174,13 +1661,11 @@ fn handle_event(
     app: &mut AppState,
     layout: &Layout,
     snap: &LiveSnapshot,
+    auto_cutover_armed: bool,
     cols: usize,
-    rows: usize,
     painter: &mut ScreenPainter,
-    backdrop_cache: &mut BackdropCache,
-    rain: Option<&RainField>,
-    mode: Mode,
-    cmd_tx: &Sender<WorkerCmd>,
+    cmd_tx: &TelemetrySender,
+    action_tx: &ActionTx,
 ) {
     match ev {
         Event::Resize(_, _) => {
@@ -1193,32 +1678,17 @@ fn handle_event(
         Event::Key(key) => {
             app.touch_activity();
             if app.modal.is_some() {
-                handle_modal_key(
-                    key,
-                    app,
-                    layout,
-                    snap,
-                    cols,
-                    rows,
-                    painter,
-                    backdrop_cache,
-                    rain,
-                    mode,
-                    cmd_tx,
-                );
+                handle_modal_key(key, app, layout, cmd_tx, action_tx);
             } else {
                 handle_dashboard_key(
                     key,
                     app,
                     layout,
                     snap,
+                    auto_cutover_armed,
                     cols,
-                    rows,
-                    painter,
-                    backdrop_cache,
-                    rain,
-                    mode,
                     cmd_tx,
+                    action_tx,
                 );
             }
         }
@@ -1229,6 +1699,7 @@ fn handle_event(
 mod tests {
     use super::*;
     use xcr_console_node::TempLayout;
+    use xcr_console_ui::AccountSignatureScheme;
 
     #[test]
     fn initial_state_reflects_wallet_presence_and_tab_switching_resets_cursor() {
@@ -1269,14 +1740,14 @@ mod tests {
         let (seed, role, payable, addr) =
             wallet_ops::unlock_active_wallet(&src_tmp.layout, &pin).unwrap();
         let mut full_state = AppState::new(&src_tmp.layout, AppTab::Wallet);
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = telemetry_channel(StopSignal::new());
         full_state.unlock_with_session(&src_tmp.layout, pin, seed, role, &payable, addr, &tx);
         // Drain initial unlock worker commands:
         assert!(matches!(
             rx.try_recv(),
-            Ok(WorkerCmd::ResetWallet(Some(TrackedWallet::Unlocked { .. })))
+            Some(WorkerCmd::ResetWallet(Some(TrackedWallet::Unlocked { .. })))
         ));
-        assert!(matches!(rx.try_recv(), Ok(WorkerCmd::Refresh)));
+        assert!(matches!(rx.try_recv(), Some(WorkerCmd::Refresh)));
         full_state.modal = None;
         full_state.needs_sensitive_wipe = false;
 
@@ -1285,7 +1756,7 @@ mod tests {
         assert!(!full_state.is_unlocked());
         assert!(full_state.needs_sensitive_wipe);
         assert!(matches!(full_state.who, Identity::Locked));
-        assert!(matches!(rx.try_recv(), Ok(WorkerCmd::ResetWallet(None))));
+        assert!(matches!(rx.try_recv(), Some(WorkerCmd::ResetWallet(None))));
     }
 
     #[test]
@@ -1297,7 +1768,7 @@ mod tests {
             wallet_ops::unlock_active_wallet(&tmp.layout, &pin).unwrap();
 
         let mut app = AppState::new(&tmp.layout, AppTab::Wallet);
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = telemetry_channel(StopSignal::new());
         app.unlock_with_session(&tmp.layout, pin, seed, role, &payable, addr, &tx);
         let _ = rx.try_recv();
         let _ = rx.try_recv();
@@ -1328,7 +1799,7 @@ mod tests {
             app.modal,
             Some(ActiveModal::Message { ref title, .. }) if title == "Session Auto-Locked"
         ));
-        assert!(matches!(rx.try_recv(), Ok(WorkerCmd::ResetWallet(None))));
+        assert!(matches!(rx.try_recv(), Some(WorkerCmd::ResetWallet(None))));
 
         // Verify flush_sensitive_wipe wipes canvas, painter, and raw session buffers cleanly:
         let mut cache = BackdropCache::new();
@@ -1616,5 +2087,76 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn dashboard_extras_populates_slh_dsa_256s_badge_guardian_warning_and_cutover_countdown() {
+        let security = WalletSecurityStatus {
+            signature_scheme: AccountSignatureScheme::SlhDsa256s,
+            key_rotated: true,
+            rotated_account_address: Some("address:deadbeef12345678".to_owned()),
+            escape_key_registered: true,
+            escape_signed_only: false,
+            guardian: GuardianDisplayStatus::LegacyWots {
+                remaining_leaves: 42,
+                total_leaves: 1_024,
+            },
+        };
+        let pre_genesis_clock = MAINNET_GENESIS_UNIX - (5 * 86_400 + 3 * 3_600 + 20 * 60);
+        let extras = build_dashboard_extras(&security, pre_genesis_clock, "testnet", true);
+
+        assert_eq!(
+            extras.wallet_security.signature_scheme,
+            AccountSignatureScheme::SlhDsa256s
+        );
+        assert!(extras.wallet_security.guardian.needs_rotation_warning());
+        assert!(matches!(
+            extras.cutover,
+            CutoverStatus::Countdown {
+                auto_cutover_armed: true,
+                target_unix,
+                ..
+            } if target_unix == MAINNET_GENESIS_UNIX
+        ));
+
+        let snap = LiveSnapshot::empty("testnet".to_owned());
+        let id = Identity::Open {
+            text: format!("@alice.xcr\naddress:{}", "ab12".repeat(16)),
+        };
+        let mut cache = BackdropCache::new();
+        let wallet_plain = build_dashboard_canvas_with_extras(
+            AppTab::Wallet,
+            "testnet",
+            &id,
+            &snap,
+            &extras,
+            0,
+            104,
+            32,
+            &mut cache,
+            None,
+        )
+        .render_full(Mode::Plain, None);
+        assert!(
+            wallet_plain.contains("SLH-DSA-256s (Post-Lattice)"),
+            "{wallet_plain}"
+        );
+        assert!(wallet_plain.contains("WOTS+ LOW"), "{wallet_plain}");
+
+        let node_plain = build_dashboard_canvas_with_extras(
+            AppTab::Node,
+            "testnet",
+            &id,
+            &snap,
+            &extras,
+            0,
+            104,
+            32,
+            &mut cache,
+            None,
+        )
+        .render_full(Mode::Plain, None);
+        assert!(node_plain.contains("AUTO-CUTOVER"), "{node_plain}");
+        assert!(node_plain.contains("5d 03h 20m"), "{node_plain}");
     }
 }

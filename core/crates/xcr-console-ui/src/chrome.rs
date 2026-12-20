@@ -5,8 +5,8 @@
 use xcr_console_node::{Net, START_NODE, Via};
 use xcr_console_render::{
     BLUE, BORDER, BORDER_STRONG, Canvas, MUTED, PRIMARY, PRIMARY_SOFT, Rect, Rgb, SURFACE,
-    SURFACE_RAISED, SURFACE_SUNKEN, Span, TEAL, TEXT, Tile, Tone, WHITE, amount, group,
-    str_display_width, whole_credits, wrap_words,
+    SURFACE_RAISED, SURFACE_SUNKEN, Span, TEAL, TEXT, Tile, Tone, WHITE, amount_compact, group,
+    str_display_width, whole_credits_compact, wrap_words,
 };
 
 use crate::model::{AppTab, action_cols_per_row};
@@ -109,8 +109,9 @@ pub(crate) fn draw_bottom_status_bar(
     canvas.put_spans(cx, y, cw.saturating_sub(right_w + 1), &left);
 }
 
-pub(crate) fn network_tiles(net: Option<Net>) -> [Tile; 6] {
+pub(crate) fn network_tiles(net: Option<Net>, tile_inner_w: usize) -> [Tile; 6] {
     let offline = if net.is_none() { "offline" } else { "" };
+    let budget = tile_inner_w.max(6);
     [
         Tile::new(
             "Epoch",
@@ -148,13 +149,16 @@ pub(crate) fn network_tiles(net: Option<Net>) -> [Tile; 6] {
         ),
         Tile::new(
             "Circulating",
-            net.map_or_else(|| "—".to_owned(), |n| whole_credits(n.supply_bits)),
+            net.map_or_else(
+                || "—".to_owned(),
+                |n| whole_credits_compact(n.supply_bits, budget),
+            ),
             "XCR",
             Tone::Neutral,
         ),
         Tile::new(
             "Burned",
-            net.map_or_else(|| "—".to_owned(), |n| amount(n.burned_bits)),
+            net.map_or_else(|| "—".to_owned(), |n| amount_compact(n.burned_bits, budget)),
             "XCR",
             Tone::Neutral,
         ),
@@ -273,13 +277,17 @@ pub(crate) fn draw_network_card(
         );
         cy += 1;
         if cy < y_limit {
+            let supply_budget = inner_w.saturating_sub(15).max(7);
             canvas.put_spans(
                 rect.x + 2,
                 cy,
                 inner_w,
                 &kv_spans(
                     "Supply",
-                    &format!("{} XCR", whole_credits(n.supply_bits)),
+                    &format!(
+                        "{} XCR",
+                        whole_credits_compact(n.supply_bits, supply_budget)
+                    ),
                     TEXT,
                 ),
             );

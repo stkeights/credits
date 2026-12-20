@@ -1,20 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Modal view projection and non-blocking modal keystroke state machine.
+//! Modal view projection and non-blocking modal keystroke state machine (`[S5-H2]`, `[S5-E5]`,
+//! `[S5-C4]`). All heavy Argon2id, post-quantum signing, and RPC operations dispatch asynchronously
+//! to the dedicated 16 MiB background action worker.
 
-use std::sync::mpsc::Sender;
-
-use xcr_console_node::{Layout, LiveSnapshot, MAINNET_GENESIS_ISO8601};
-use xcr_console_render::{BackdropCache, Mode, RainField, ScreenPainter, Tone};
+use xcr_console_node::{Layout, MAINNET_GENESIS_ISO8601};
+use xcr_console_render::Tone;
 use xcr_console_sys::{Key, is_unsafe_terminal_char};
-use xcr_console_ui::{DialogLine, Identity};
-use xcr_console_wallet as wallet_ops;
+use xcr_console_ui::{
+    DialogLine, Identity, ModalSpec, WalletSecurityStatus, build_escape_key_recovery_modal,
+    build_pq_key_rotation_modal, build_stateless_guardian_modal,
+};
+use xcr_console_wallet::{self as wallet_ops, SignatureScheme};
 use xcr_sdk::ZeroizingPassphrase;
 
-use crate::actions::{execute_wallet_action, paint_working_banner, receive_lines};
+use crate::actions::{enqueue_working_job, execute_wallet_action};
 use crate::state::{
-    ActiveModal, AppState, PendingWalletAction, SecretInputBuf, TrackedWallet, WorkerCmd,
+    ActiveModal, AppState, PendingWalletAction, SecretInputBuf, SecurityConfirmOp, TrackedWallet,
     derive_identity_from_seed, open_identity_label, sanitize_untrusted_multiline,
     sanitize_untrusted_text, wipe_string,
+};
+use crate::worker::{
+    ActionJob, ActionTx, TelemetrySender, WorkerCmd, map_signature_scheme,
+    refresh_local_wallet_security,
 };
 
 pub(crate) struct OwnedInput {
@@ -53,6 +60,24 @@ impl Drop for OwnedModal {
                     wipe_string(v);
                 }
             }
+        }
+    }
+}
+
+impl From<ModalSpec> for OwnedModal {
+    fn from(spec: ModalSpec) -> Self {
+        let input = spec.input_label.map(|label| OwnedInput {
+            label,
+            value: spec.input_value,
+            secret: spec.input_secret,
+            placeholder: spec.input_placeholder,
+        });
+        Self {
+            title: spec.title,
+            tone: spec.tone,
+            lines: spec.lines,
+            input,
+            footer_hint: spec.footer_hint,
         }
     }
 }
@@ -96,6 +121,20 @@ pub(crate) fn build_modal_view(modal: &ActiveModal) -> OwnedModal {
             lines: lines.clone(),
             input: None,
             footer_hint: "[Enter / Esc] Close".to_owned(),
+        },
+        ActiveModal::Working { title, detail } => OwnedModal {
+            title: sanitize_untrusted_text(title),
+            tone: Tone::Primary,
+            lines: vec![
+                DialogLine::Chip(Tone::Primary, sanitize_untrusted_text(detail)),
+                DialogLine::Blank,
+                DialogLine::Muted(
+                    "Running on 16 MiB background worker — UI remains live ([Ctrl+C] exits cleanly)."
+                        .to_owned(),
+                ),
+            ],
+            input: None,
+            footer_hint: "Please wait…  ·  [Ctrl+C] Quit cleanly".to_owned(),
         },
         ActiveModal::Unlock { buf, error, .. } => {
             let mut lines = vec![DialogLine::Muted(
@@ -457,6 +496,9 @@ pub(crate) fn build_modal_view(modal: &ActiveModal) -> OwnedModal {
             memo,
             buf,
         } => {
+            let exact_display = xcr_sdk::parse_decimal_xcr(amount)
+                .map(wallet_ops::format_exact_xcr)
+                .unwrap_or_else(|| format!("{} XCR", sanitize_untrusted_text(amount)));
             let mut lines = vec![
                 DialogLine::Chip(
                     Tone::Warning,
@@ -464,10 +506,7 @@ pub(crate) fn build_modal_view(modal: &ActiveModal) -> OwnedModal {
                         .to_owned(),
                 ),
                 DialogLine::Blank,
-                DialogLine::KeyVal(
-                    "Send".to_owned(),
-                    format!("{} XCR", sanitize_untrusted_text(amount)),
-                ),
+                DialogLine::KeyVal("Send".to_owned(), exact_display),
                 DialogLine::Muted("Recipient:".to_owned()),
                 DialogLine::Address(sanitize_untrusted_text(to)),
             ];
@@ -490,25 +529,117 @@ pub(crate) fn build_modal_view(modal: &ActiveModal) -> OwnedModal {
                 footer_hint: "Type 'yes' + [Enter] to send  ·  [Esc] Cancel".to_owned(),
             }
         }
-        ActiveModal::SelectNetwork { current, .. } => OwnedModal {
-            title: "Switch Network".to_owned(),
-            tone: Tone::Primary,
-            lines: vec![
-                DialogLine::KeyVal("Current".to_owned(), sanitize_untrusted_text(current)),
+        ActiveModal::SelectNetwork {
+            current,
+            auto_cutover_armed,
+            testnet_pinned,
+            ..
+        } => {
+            let mode_note = if *testnet_pinned {
+                "testnet-pinned (opted out of automatic Mainnet cutover)"
+            } else if *auto_cutover_armed {
+                "auto-cutover armed (Testnet → Mainnet at genesis)"
+            } else {
+                "explicit network selection"
+            };
+            OwnedModal {
+                title: "Switch Network".to_owned(),
+                tone: Tone::Primary,
+                lines: vec![
+                    DialogLine::KeyVal("Current".to_owned(), sanitize_untrusted_text(current)),
+                    DialogLine::KeyVal("Mode".to_owned(), mode_note.to_owned()),
+                    DialogLine::Blank,
+                    DialogLine::Text(
+                        "[1] testnet        — Practice network (auto-cutover pre-launch)"
+                            .to_owned(),
+                    ),
+                    DialogLine::Text(format!(
+                        "[2] mainnet        — Credits Mainnet (genesis {MAINNET_GENESIS_ISO8601})"
+                    )),
+                    DialogLine::Text(
+                        "[3] devnet         — Single-machine local devnet (1s epochs)".to_owned(),
+                    ),
+                    DialogLine::Text(format!(
+                        "[4] auto           — Testnet now, automatic Mainnet cutover at {MAINNET_GENESIS_ISO8601}"
+                    )),
+                    DialogLine::Text(
+                        "[5] testnet-pinned — Stay on Testnet past launch (--stay-on-testnet)"
+                            .to_owned(),
+                    ),
+                ],
+                input: None,
+                footer_hint: "Press [1]-[5]  ·  [Esc] Cancel".to_owned(),
+            }
+        }
+        ActiveModal::PqKeyRotation {
+            account_address,
+            security,
+            buf,
+            error,
+        } => OwnedModal::from(build_pq_key_rotation_modal(
+            account_address,
+            security,
+            buf,
+            error.as_deref(),
+        )),
+        ActiveModal::EscapeKeyRecovery {
+            account_address,
+            security,
+            buf,
+            error,
+        } => OwnedModal::from(build_escape_key_recovery_modal(
+            account_address,
+            security,
+            buf,
+            error.as_deref(),
+        )),
+        ActiveModal::StatelessGuardian {
+            account_address,
+            guardian,
+            buf,
+            error,
+        } => OwnedModal::from(build_stateless_guardian_modal(
+            account_address,
+            guardian,
+            buf,
+            error.as_deref(),
+        )),
+        ActiveModal::SecurityConfirm {
+            title,
+            summary,
+            buf,
+            error,
+            ..
+        } => {
+            let mut lines = vec![
+                DialogLine::Chip(Tone::Warning, sanitize_untrusted_text(summary)),
                 DialogLine::Blank,
-                DialogLine::Text(
-                    "[1] testnet  — Practice network (5 public seed droplets)".to_owned(),
+                DialogLine::Muted(
+                    "Re-enter your wallet passphrase to authorize this post-quantum security change (runs on 16 MiB background worker)."
+                        .to_owned(),
                 ),
-                DialogLine::Text(format!(
-                    "[2] mainnet  — Credits Mainnet (genesis {MAINNET_GENESIS_ISO8601})"
-                )),
-                DialogLine::Text(
-                    "[3] devnet   — Single-machine local devnet (1s epochs)".to_owned(),
-                ),
-            ],
-            input: None,
-            footer_hint: "Press [1], [2], or [3]  ·  [Esc] Cancel".to_owned(),
-        },
+            ];
+            if let Some(err) = error {
+                lines.push(DialogLine::Blank);
+                lines.push(DialogLine::Chip(Tone::Danger, sanitize_untrusted_text(err)));
+            }
+            OwnedModal {
+                title: sanitize_untrusted_text(title),
+                tone: if error.is_some() {
+                    Tone::Danger
+                } else {
+                    Tone::Warning
+                },
+                lines,
+                input: Some(OwnedInput {
+                    label: "Confirm passphrase".to_owned(),
+                    value: masked_length_proxy_count(buf.char_count()),
+                    secret: true,
+                    placeholder: "enter active wallet passphrase (hidden)".to_owned(),
+                }),
+                footer_hint: "[Enter] Authorize & Execute  ·  [Esc] Cancel".to_owned(),
+            }
+        }
     }
 }
 
@@ -526,19 +657,12 @@ pub(crate) fn edit_text_buffer(buf: &mut String, key: Key, max_chars: usize) -> 
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_modal_key(
     key: Key,
     app: &mut AppState,
     layout: &Layout,
-    snap: &LiveSnapshot,
-    cols: usize,
-    rows: usize,
-    painter: &mut ScreenPainter,
-    backdrop_cache: &mut BackdropCache,
-    rain: Option<&RainField>,
-    mode: Mode,
-    cmd_tx: &Sender<WorkerCmd>,
+    cmd_tx: &TelemetrySender,
+    action_tx: &ActionTx,
 ) {
     let Some(modal) = app.modal.take() else {
         return;
@@ -546,20 +670,7 @@ pub(crate) fn handle_modal_key(
     let prev_disc = std::mem::discriminant(&modal);
     let was_sensitive = modal.is_sensitive();
 
-    handle_modal_key_inner(
-        modal,
-        key,
-        app,
-        layout,
-        snap,
-        cols,
-        rows,
-        painter,
-        backdrop_cache,
-        rain,
-        mode,
-        cmd_tx,
-    );
+    handle_modal_key_inner(modal, key, app, layout, cmd_tx, action_tx);
 
     // H5: Whenever closing or leaving ANY sensitive modal, flag a full framebuffer + input wipe.
     let left_sensitive = was_sensitive
@@ -572,26 +683,24 @@ pub(crate) fn handle_modal_key(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn handle_modal_key_inner(
     mut modal: ActiveModal,
     key: Key,
     app: &mut AppState,
     layout: &Layout,
-    snap: &LiveSnapshot,
-    cols: usize,
-    rows: usize,
-    painter: &mut ScreenPainter,
-    backdrop_cache: &mut BackdropCache,
-    rain: Option<&RainField>,
-    mode: Mode,
-    cmd_tx: &Sender<WorkerCmd>,
+    cmd_tx: &TelemetrySender,
+    action_tx: &ActionTx,
 ) {
     match &mut modal {
         ActiveModal::Message { .. } => {
             if matches!(key, Key::Enter | Key::Esc | Key::Char('q' | ' ')) {
                 return;
             }
+            app.modal = Some(modal);
+        }
+        ActiveModal::Working { .. } => {
+            // Keep Working card active until the 16 MiB background worker returns an ActionResult.
+            // `Ctrl+C` is intercepted before modal dispatch in `handle_event` so exit is instant.
             app.modal = Some(modal);
         }
         ActiveModal::BackupWords { buf, reminded, .. } => {
@@ -610,27 +719,46 @@ fn handle_modal_key_inner(
             app.modal = Some(modal);
         }
         ActiveModal::SelectNetwork { was_running, .. } => {
+            enum NetChoice {
+                Named(&'static str),
+                Auto,
+                PinnedTestnet,
+            }
             let chosen = match key {
                 Key::Esc => return,
-                Key::Char('1') => Some("testnet"),
-                Key::Char('2') => Some("mainnet"),
-                Key::Char('3') => Some("devnet"),
+                Key::Char('1') => Some(NetChoice::Named("testnet")),
+                Key::Char('2') => Some(NetChoice::Named("mainnet")),
+                Key::Char('3') => Some(NetChoice::Named("devnet")),
+                Key::Char('4') => Some(NetChoice::Auto),
+                Key::Char('5') => Some(NetChoice::PinnedTestnet),
                 _ => None,
             };
-            if let Some(net) = chosen {
+            if let Some(choice) = chosen {
                 let running = *was_running;
-                app.modal = Some(match layout.set_network_name(net) {
+                let (res, label) = match choice {
+                    NetChoice::Named(net) => (layout.set_network_name(net), net),
+                    NetChoice::Auto => (layout.set_network_auto(), "auto (cutover armed)"),
+                    NetChoice::PinnedTestnet => (layout.pin_testnet(), "testnet-pinned"),
+                };
+                app.modal = Some(match res {
                     Ok(()) => {
+                        app.last_network_name = layout.network_name();
                         if app.watch_only {
                             let empty = ZeroizingPassphrase::new(String::new());
                             if let Ok((text, addr)) = open_identity_label(layout, &empty) {
                                 app.who = Identity::Open { text };
                                 app.watch_address = Some(addr);
-                                let _ = cmd_tx.send(WorkerCmd::ResetWallet(Some(
+                                app.wallet_security = WalletSecurityStatus {
+                                    signature_scheme: map_signature_scheme(
+                                        wallet_ops::active_account_scheme(layout),
+                                    ),
+                                    ..WalletSecurityStatus::default()
+                                };
+                                cmd_tx.send(WorkerCmd::ResetWallet(Some(
                                     TrackedWallet::WatchOnly { address: addr },
                                 )));
                             } else {
-                                let _ = cmd_tx.send(WorkerCmd::ResetWallet(None));
+                                cmd_tx.send(WorkerCmd::ResetWallet(None));
                             }
                         } else if let Some(session) = app.session.as_mut() {
                             // C3 & H3: Derive new network address from cached seed with ZERO Argon2id.
@@ -638,22 +766,28 @@ fn handle_modal_key_inner(
                                 derive_identity_from_seed(layout, &session.seed, session.role);
                             session.address = addr;
                             session.stealth_cursor = None;
+                            let role = session.role;
+                            let seed_clone = session.seed.clone();
                             app.who = Identity::Open { text };
-                            let _ = cmd_tx.send(WorkerCmd::ResetWallet(Some(
-                                TrackedWallet::Unlocked {
-                                    address: addr,
-                                    seed: session.seed.clone(),
-                                    role: session.role,
-                                    stealth_cursor: None,
-                                },
-                            )));
+                            app.wallet_security = refresh_local_wallet_security(
+                                layout,
+                                role,
+                                &WalletSecurityStatus::default(),
+                            );
+                            cmd_tx.send(WorkerCmd::ResetWallet(Some(TrackedWallet::Unlocked {
+                                address: addr,
+                                seed: seed_clone,
+                                role,
+                                stealth_cursor: None,
+                            })));
                         } else {
-                            let _ = cmd_tx.send(WorkerCmd::ResetWallet(None));
+                            app.wallet_security = WalletSecurityStatus::default();
+                            cmd_tx.send(WorkerCmd::ResetWallet(None));
                         }
-                        let _ = cmd_tx.send(WorkerCmd::Refresh);
+                        cmd_tx.send(WorkerCmd::Refresh);
                         let mut lines = vec![DialogLine::Chip(
                             Tone::Success,
-                            format!("Network switched to {net}."),
+                            format!("Network updated to {label}."),
                         )];
                         if running {
                             lines.push(DialogLine::Blank);
@@ -698,24 +832,17 @@ fn handle_modal_key_inner(
                         app.session = None;
                         app.watch_only = true;
                         app.watch_address = Some(address);
-                        let _ =
-                            cmd_tx.send(WorkerCmd::ResetWallet(Some(TrackedWallet::WatchOnly {
-                                address,
-                            })));
-                        let _ = cmd_tx.send(WorkerCmd::Refresh);
-                        execute_wallet_action(
-                            next_action,
-                            app,
-                            layout,
-                            snap,
-                            cols,
-                            rows,
-                            painter,
-                            backdrop_cache,
-                            rain,
-                            mode,
-                            cmd_tx,
-                        );
+                        app.wallet_security = WalletSecurityStatus {
+                            signature_scheme: map_signature_scheme(
+                                wallet_ops::active_account_scheme(layout),
+                            ),
+                            ..WalletSecurityStatus::default()
+                        };
+                        cmd_tx.send(WorkerCmd::ResetWallet(Some(TrackedWallet::WatchOnly {
+                            address,
+                        })));
+                        cmd_tx.send(WorkerCmd::Refresh);
+                        execute_wallet_action(next_action, app, layout, cmd_tx, action_tx);
                     }
                     return;
                 }
@@ -730,50 +857,17 @@ fn handle_modal_key_inner(
                     return;
                 }
                 let candidate = buf.take_passphrase();
-                paint_working_banner(
-                    "Unlocking Wallet",
-                    "Decrypting Argon2id key bundle…",
+                enqueue_working_job(
                     app,
-                    snap,
-                    cols,
-                    rows,
-                    painter,
-                    backdrop_cache,
-                    rain,
-                    mode,
+                    action_tx,
+                    "Unlocking Wallet",
+                    "Decrypting Argon2id key bundle on 16 MiB worker…",
+                    ActionJob::Unlock {
+                        layout: layout.clone(),
+                        pin: candidate,
+                        after: next_action,
+                    },
                 );
-                // C3 & H3: Run Argon2id ONCE via `unlock_active_wallet` and cache
-                // `(ZeroizingSeed, SlotRole, stealth_cursor)` for the rest of the session.
-                match wallet_ops::unlock_active_wallet(layout, &candidate) {
-                    Ok((seed, role, payable_addr, address)) => {
-                        app.unlock_with_session(
-                            layout,
-                            candidate,
-                            seed,
-                            role,
-                            &payable_addr,
-                            address,
-                            cmd_tx,
-                        );
-                        execute_wallet_action(
-                            next_action,
-                            app,
-                            layout,
-                            snap,
-                            cols,
-                            rows,
-                            painter,
-                            backdrop_cache,
-                            rain,
-                            mode,
-                            cmd_tx,
-                        );
-                    }
-                    Err(err) => {
-                        *error = Some(sanitize_untrusted_text(&err));
-                        app.modal = Some(modal);
-                    }
-                }
                 return;
             }
             app.modal = Some(modal);
@@ -870,10 +964,16 @@ fn handle_modal_key_inner(
                             app.who = Identity::Open { text };
                             app.watch_only = true;
                             app.watch_address = Some(addr);
-                            let _ = cmd_tx.send(WorkerCmd::ResetWallet(Some(
-                                TrackedWallet::WatchOnly { address: addr },
-                            )));
-                            let _ = cmd_tx.send(WorkerCmd::Refresh);
+                            app.wallet_security = WalletSecurityStatus {
+                                signature_scheme: map_signature_scheme(
+                                    wallet_ops::active_account_scheme(layout),
+                                ),
+                                ..WalletSecurityStatus::default()
+                            };
+                            cmd_tx.send(WorkerCmd::ResetWallet(Some(TrackedWallet::WatchOnly {
+                                address: addr,
+                            })));
+                            cmd_tx.send(WorkerCmd::Refresh);
                             app.modal = Some(ActiveModal::Message {
                                 title: "Watch-Only Profile Active".to_owned(),
                                 tone: Tone::Success,
@@ -890,7 +990,7 @@ fn handle_modal_key_inner(
                     }
                     app.watch_only = false;
                     app.watch_address = None;
-                    let _ = cmd_tx.send(WorkerCmd::Refresh);
+                    cmd_tx.send(WorkerCmd::Refresh);
                     app.modal = Some(ActiveModal::Unlock {
                         buf: SecretInputBuf::passphrase(),
                         error: Some(format!(
@@ -933,8 +1033,7 @@ fn handle_modal_key_inner(
                 return;
             }
             if key == Key::Enter {
-                let phrase = buf.as_str().trim();
-                if phrase.is_empty() {
+                if buf.as_str().trim().is_empty() {
                     *error = Some(
                         "Paste your 24 recovery words or RS(44,36) Century Backup plate."
                             .to_owned(),
@@ -942,41 +1041,19 @@ fn handle_modal_key_inner(
                     app.modal = Some(modal);
                     return;
                 }
-                let pin_ref = app.session.as_ref().map(|s| &s.pin);
-                let check = wallet_ops::verify_backup_dry_run(layout, pin_ref, phrase);
-                match check {
-                    Ok(report) => {
-                        buf.clear();
-                        let tone = match report.matches_active {
-                            Some(true) => Tone::Success,
-                            Some(false) => Tone::Warning,
-                            None => Tone::Primary,
-                        };
-                        let title = match report.matches_active {
-                            Some(true) => "Backup Verified — Exact Match",
-                            Some(false) => "Backup Mismatch — Different Wallet!",
-                            None => "Backup Checksum Valid (Dry-Run)",
-                        };
-                        app.modal = Some(ActiveModal::Message {
-                            title: title.to_owned(),
-                            tone,
-                            lines: vec![
-                                DialogLine::Chip(tone, sanitize_untrusted_text(&report.summary)),
-                                DialogLine::Blank,
-                                DialogLine::Muted("Derived stealth short code:".to_owned()),
-                                DialogLine::Code(sanitize_untrusted_text(&report.short_code)),
-                                DialogLine::Muted("Derived payable address:".to_owned()),
-                                DialogLine::Address(sanitize_untrusted_text(
-                                    &report.derived_address,
-                                )),
-                            ],
-                        });
-                    }
-                    Err(err) => {
-                        *error = Some(sanitize_untrusted_text(&err));
-                        app.modal = Some(modal);
-                    }
-                }
+                let phrase = buf.take_passphrase();
+                let pin_opt = app.session.as_ref().map(|s| s.pin.clone());
+                enqueue_working_job(
+                    app,
+                    action_tx,
+                    "Verifying Backup (Dry-Run)",
+                    "Deriving recovery keys strictly in RAM on 16 MiB worker…",
+                    ActionJob::VerifyBackup {
+                        layout: layout.clone(),
+                        pin: pin_opt,
+                        phrase,
+                    },
+                );
                 return;
             }
             app.modal = Some(modal);
@@ -1106,114 +1183,32 @@ fn handle_modal_key_inner(
                 let chosen = first.clone();
 
                 if let Some(mut words_phrase) = words_opt {
-                    paint_working_banner(
+                    let words_secret = words_phrase.take_passphrase();
+                    enqueue_working_job(
+                        app,
+                        action_tx,
                         "Restoring Wallet",
-                        "Deriving post-quantum keys & sealing wallet…",
-                        app,
-                        snap,
-                        cols,
-                        rows,
-                        painter,
-                        backdrop_cache,
-                        rain,
-                        mode,
+                        "Deriving post-quantum keys & sealing wallet on 16 MiB worker…",
+                        ActionJob::RestoreWallet {
+                            layout: layout.clone(),
+                            words: words_secret,
+                            pin: chosen,
+                            replace: rep,
+                        },
                     );
-                    let res = wallet_ops::restore_wallet(
-                        layout,
-                        words_phrase.as_str(),
-                        chosen.as_str(),
-                        rep,
-                    );
-                    words_phrase.clear();
-                    match res {
-                        Ok(info) => {
-                            if let Ok((seed, role, payable_addr, addr)) =
-                                wallet_ops::unlock_active_wallet(layout, &chosen)
-                            {
-                                app.unlock_with_session(
-                                    layout,
-                                    chosen,
-                                    seed,
-                                    role,
-                                    &payable_addr,
-                                    addr,
-                                    cmd_tx,
-                                );
-                            }
-                            let mut lines = vec![
-                                DialogLine::Chip(
-                                    Tone::Success,
-                                    "Wallet restored and unlocked.".to_owned(),
-                                ),
-                                DialogLine::Blank,
-                            ];
-                            lines.extend(receive_lines(&info));
-                            app.modal = Some(ActiveModal::Message {
-                                title: "Wallet Restored".to_owned(),
-                                tone: Tone::Success,
-                                lines,
-                            });
-                        }
-                        Err(err) => {
-                            app.modal = Some(ActiveModal::Message {
-                                title: "Restore Failed".to_owned(),
-                                tone: Tone::Danger,
-                                lines: vec![DialogLine::Text(sanitize_untrusted_text(&err))],
-                            });
-                        }
-                    }
                 } else {
-                    paint_working_banner(
-                        "Creating Wallet",
-                        "Generating 24-word seed & sealing wallet…",
+                    enqueue_working_job(
                         app,
-                        snap,
-                        cols,
-                        rows,
-                        painter,
-                        backdrop_cache,
-                        rain,
-                        mode,
+                        action_tx,
+                        "Creating Wallet",
+                        "Generating 24-word seed & sealing wallet on 16 MiB worker…",
+                        ActionJob::CreateWallet {
+                            layout: layout.clone(),
+                            desired_handle: handle_opt,
+                            pin: chosen,
+                            replace: rep,
+                        },
                     );
-                    let created_res = if handle_opt.is_some() {
-                        wallet_ops::create_profile_wallet(
-                            layout,
-                            handle_opt.as_deref(),
-                            chosen.as_str(),
-                            rep,
-                        )
-                    } else {
-                        wallet_ops::create_wallet(layout, chosen.as_str(), rep)
-                    };
-                    match created_res {
-                        Ok(created) => {
-                            if let Ok((seed, role, payable_addr, addr)) =
-                                wallet_ops::unlock_active_wallet(layout, &chosen)
-                            {
-                                app.unlock_with_session(
-                                    layout,
-                                    chosen,
-                                    seed,
-                                    role,
-                                    &payable_addr,
-                                    addr,
-                                    cmd_tx,
-                                );
-                            }
-                            app.modal = Some(ActiveModal::BackupWords {
-                                created,
-                                buf: String::new(),
-                                reminded: false,
-                            });
-                        }
-                        Err(err) => {
-                            app.modal = Some(ActiveModal::Message {
-                                title: "Create Wallet Failed".to_owned(),
-                                tone: Tone::Danger,
-                                lines: vec![DialogLine::Text(sanitize_untrusted_text(&err))],
-                            });
-                        }
-                    }
                 }
                 return;
             }
@@ -1370,28 +1365,276 @@ fn handle_modal_key_inner(
                 }
                 let recipient = to.clone();
                 let amt = amount.clone();
-                let mut note = std::mem::take(memo);
+                let note = ZeroizingPassphrase::new(std::mem::take(memo));
                 wipe_string(buf);
-                paint_working_banner(
-                    "Broadcasting Payment",
-                    "Signing & submitting payment to your local node…",
-                    app,
-                    snap,
-                    cols,
-                    rows,
-                    painter,
-                    backdrop_cache,
-                    rain,
-                    mode,
-                );
                 let Some(session) = app.session.as_ref() else {
-                    wipe_string(&mut note);
                     return;
                 };
-                let res = wallet_ops::send_payment(layout, &session.pin, &recipient, &amt, &note);
-                wipe_string(&mut note);
-                let _ = cmd_tx.send(WorkerCmd::Refresh);
-                app.modal = Some(payment_result_modal(res));
+                enqueue_working_job(
+                    app,
+                    action_tx,
+                    "Broadcasting Payment",
+                    "Signing & submitting payment to your local node on 16 MiB worker…",
+                    ActionJob::SendPayment {
+                        layout: layout.clone(),
+                        pin: session.pin.clone(),
+                        recipient,
+                        amount: amt,
+                        memo: note,
+                    },
+                );
+                return;
+            }
+            app.modal = Some(modal);
+        }
+        ActiveModal::PqKeyRotation {
+            security,
+            buf,
+            error,
+            ..
+        } => {
+            if key == Key::Esc {
+                wipe_string(buf);
+                return;
+            }
+            if edit_text_buffer(buf, key, 48) {
+                *error = None;
+                app.modal = Some(modal);
+                return;
+            }
+            if key == Key::Enter {
+                if security.escape_signed_only {
+                    *error = Some(
+                        "Escape-only policy active — press [Esc] then [e] Escape key to rotate."
+                            .to_owned(),
+                    );
+                    app.modal = Some(modal);
+                    return;
+                }
+                let choice = buf.trim().to_ascii_lowercase();
+                match choice.as_str() {
+                    "" | "slh-dsa-256s" | "slh-dsa" | "slh" | "0x07" | "post-lattice" => {
+                        wipe_string(buf);
+                        app.modal = Some(ActiveModal::SecurityConfirm {
+                            title: "Authorize SLH-DSA-256s Key Rotation".to_owned(),
+                            summary: "Rotate account signing key to FIPS 205 SLH-DSA-256s (0x07) while preserving persistent account address.".to_owned(),
+                            buf: SecretInputBuf::passphrase(),
+                            error: None,
+                            op: SecurityConfirmOp::RotatePqKey,
+                        });
+                    }
+                    "hybrid" | "ml-dsa-65" => {
+                        *error = Some(
+                            "Standard [k] rotates to Post-Lattice SLH-DSA-256s (0x07). Use [e] Escape key with 'rotate-hybrid' if you specifically need Hybrid ML-DSA-65."
+                                .to_owned(),
+                        );
+                        app.modal = Some(modal);
+                    }
+                    _ => {
+                        *error = Some(
+                            "Enter 'slh-dsa-256s' (or leave blank for SLH-DSA-256s 0x07)."
+                                .to_owned(),
+                        );
+                        app.modal = Some(modal);
+                    }
+                }
+                return;
+            }
+            app.modal = Some(modal);
+        }
+        ActiveModal::EscapeKeyRecovery {
+            security,
+            buf,
+            error,
+            ..
+        } => {
+            if key == Key::Esc {
+                wipe_string(buf);
+                return;
+            }
+            if edit_text_buffer(buf, key, 64) {
+                *error = None;
+                app.modal = Some(modal);
+                return;
+            }
+            if key == Key::Enter {
+                let raw = buf.trim().to_ascii_lowercase();
+                let resolved = match raw.as_str() {
+                    "" => {
+                        if security.escape_key_registered || security.escape_signed_only {
+                            Some((
+                                "Authorize Escape-Key Rotation (SLH-DSA-256s)",
+                                "Rotate account via hash-based FORS escape key to SLH-DSA-256s (0x07).",
+                                SecurityConfirmOp::RotateWithEscapeKey {
+                                    scheme: SignatureScheme::SlhDsa256s,
+                                },
+                            ))
+                        } else {
+                            Some((
+                                "Authorize FORS-SHAKE256 Escape Key Registration",
+                                "Register century-hardened FORS-SHAKE256-32x8 escape key on-chain.",
+                                SecurityConfirmOp::RegisterEscapeKey {
+                                    escape_signed_only: false,
+                                },
+                            ))
+                        }
+                    }
+                    "register" | "reg" => Some((
+                        "Authorize FORS-SHAKE256 Escape Key Registration",
+                        "Register century-hardened FORS-SHAKE256-32x8 escape key (standard + escape rotation).",
+                        SecurityConfirmOp::RegisterEscapeKey {
+                            escape_signed_only: false,
+                        },
+                    )),
+                    "register-escape-only" | "register --escape-only" | "escape-only" => Some((
+                        "Authorize Escape-Only FORS-SHAKE256 Registration",
+                        "Register FORS-SHAKE256 escape key with --escape-only (only escape key may rotate account).",
+                        SecurityConfirmOp::RegisterEscapeKey {
+                            escape_signed_only: true,
+                        },
+                    )),
+                    "rotate-slh-dsa-256s" | "rotate" | "slh-dsa-256s" | "0x07" => Some((
+                        "Authorize Escape-Key Rotation (SLH-DSA-256s)",
+                        "Rotate account via hash-based FORS escape key to SLH-DSA-256s (0x07).",
+                        SecurityConfirmOp::RotateWithEscapeKey {
+                            scheme: SignatureScheme::SlhDsa256s,
+                        },
+                    )),
+                    "rotate-hybrid" | "hybrid" | "ml-dsa-65" => Some((
+                        "Authorize Escape-Key Rotation (Hybrid ML-DSA-65)",
+                        "Rotate account via hash-based FORS escape key to Hybrid ML-DSA-65.",
+                        SecurityConfirmOp::RotateWithEscapeKey {
+                            scheme: SignatureScheme::HybridSchnorr25519MlDsa65,
+                        },
+                    )),
+                    _ => None,
+                };
+                if let Some((title, summary, op)) = resolved {
+                    wipe_string(buf);
+                    app.modal = Some(ActiveModal::SecurityConfirm {
+                        title: title.to_owned(),
+                        summary: summary.to_owned(),
+                        buf: SecretInputBuf::passphrase(),
+                        error: None,
+                        op,
+                    });
+                } else {
+                    *error = Some(
+                        "Enter 'register', 'register-escape-only', 'rotate-slh-dsa-256s', or 'rotate-hybrid'."
+                            .to_owned(),
+                    );
+                    app.modal = Some(modal);
+                }
+                return;
+            }
+            app.modal = Some(modal);
+        }
+        ActiveModal::StatelessGuardian { buf, error, .. } => {
+            if key == Key::Esc {
+                wipe_string(buf);
+                return;
+            }
+            if edit_text_buffer(buf, key, 48) {
+                *error = None;
+                app.modal = Some(modal);
+                return;
+            }
+            if key == Key::Enter {
+                let raw = buf.trim().to_ascii_lowercase();
+                match raw.as_str() {
+                    "" | "register" | "rotate-stateless" | "rotate" | "slh-dsa-256s" => {
+                        wipe_string(buf);
+                        app.modal = Some(ActiveModal::SecurityConfirm {
+                            title: "Authorize Stateless SLH-DSA-256s Guardian".to_owned(),
+                            summary: "Register or proactively rotate (zero 24h gap) to Stateless SLH-DSA-256s Guardian (unlimited 1,000-year signatures).".to_owned(),
+                            buf: SecretInputBuf::passphrase(),
+                            error: None,
+                            op: SecurityConfirmOp::RegisterStatelessGuardian,
+                        });
+                    }
+                    _ => {
+                        *error = Some(
+                            "Enter 'register' or 'rotate-stateless' (default: Stateless SLH-DSA-256s)."
+                                .to_owned(),
+                        );
+                        app.modal = Some(modal);
+                    }
+                }
+                return;
+            }
+            app.modal = Some(modal);
+        }
+        ActiveModal::SecurityConfirm { buf, error, op, .. } => {
+            if key == Key::Esc {
+                buf.clear();
+                return;
+            }
+            if buf.edit(key) {
+                *error = None;
+                app.modal = Some(modal);
+                return;
+            }
+            if key == Key::Enter {
+                if buf.is_empty() {
+                    *error = Some("Enter your wallet passphrase to confirm.".to_owned());
+                    app.modal = Some(modal);
+                    return;
+                }
+                let entered = buf.take_passphrase();
+                if let Some(session) = app.session.as_ref()
+                    && entered.as_str() != session.pin.as_str()
+                {
+                    *error = Some("Passphrase did not match the active wallet session.".to_owned());
+                    app.modal = Some(modal);
+                    return;
+                }
+                let chosen_op = *op;
+                match chosen_op {
+                    SecurityConfirmOp::RotatePqKey => enqueue_working_job(
+                        app,
+                        action_tx,
+                        "Rotating to SLH-DSA-256s (0x07)",
+                        "Generating FIPS 205 SLH-DSA-256s key & submitting rotation on 16 MiB worker…",
+                        ActionJob::RotatePqKey {
+                            layout: layout.clone(),
+                            pin: entered,
+                        },
+                    ),
+                    SecurityConfirmOp::RegisterEscapeKey { escape_signed_only } => {
+                        enqueue_working_job(
+                            app,
+                            action_tx,
+                            "Registering FORS-SHAKE256 Escape Key",
+                            "Deriving FORS-SHAKE256-32x8 escape root & submitting on 16 MiB worker…",
+                            ActionJob::RegisterEscapeKey {
+                                layout: layout.clone(),
+                                pin: entered,
+                                escape_signed_only,
+                            },
+                        );
+                    }
+                    SecurityConfirmOp::RotateWithEscapeKey { scheme } => enqueue_working_job(
+                        app,
+                        action_tx,
+                        "Rotating Account via Escape Key",
+                        "Signing FORS escape rotation & updating binding on 16 MiB worker…",
+                        ActionJob::RotateWithEscapeKey {
+                            layout: layout.clone(),
+                            pin: entered,
+                            scheme,
+                        },
+                    ),
+                    SecurityConfirmOp::RegisterStatelessGuardian => enqueue_working_job(
+                        app,
+                        action_tx,
+                        "Updating Stateless Guardian",
+                        "Registering Stateless SLH-DSA-256s Guardian on 16 MiB worker…",
+                        ActionJob::RegisterStatelessGuardian {
+                            layout: layout.clone(),
+                            pin: entered,
+                        },
+                    ),
+                }
                 return;
             }
             app.modal = Some(modal);
@@ -1402,10 +1645,12 @@ fn handle_modal_key_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc;
+    use std::time::Duration;
     use xcr_console_node::TempLayout;
-    use xcr_console_ui::AppTab;
+    use xcr_console_ui::{AccountSignatureScheme, AppTab, GuardianDisplayStatus};
     use xcr_console_wallet::SlotRole;
+
+    use crate::worker::{StopSignal, spawn_action_worker, telemetry_channel};
 
     #[test]
     fn text_buffer_handles_typing_and_backspace_cleanly() {
@@ -1509,12 +1754,66 @@ mod tests {
     }
 
     #[test]
+    fn pq_escape_and_guardian_modals_sanitize_untrusted_text_and_mask_security_confirm_secrets() {
+        let hostile_addr = "\x1b]52;c;pwn\x07address:deadbeef\u{202e}\u{e0041}";
+        let hostile_err = "\x1b[31mnode error\x1b[0m\u{202e}\u{2066}";
+        let sec = WalletSecurityStatus {
+            signature_scheme: AccountSignatureScheme::SlhDsa256s,
+            key_rotated: true,
+            rotated_account_address: Some("\x1b[32maddress:cafebabe\x1b[0m".to_owned()),
+            escape_key_registered: true,
+            escape_signed_only: false,
+            guardian: GuardianDisplayStatus::StatelessSlhDsa256s {
+                label: Some("\x1b]0;spoof\x07yubikey\u{202e}".to_owned()),
+            },
+        };
+
+        let pq_view = build_modal_view(&ActiveModal::PqKeyRotation {
+            account_address: hostile_addr.to_owned(),
+            security: sec.clone(),
+            buf: "\x1b[31mslh-dsa-256s".to_owned(),
+            error: Some(hostile_err.to_owned()),
+        });
+        assert!(pq_view.title.contains("SLH-DSA-256s"));
+        let pq_inp = pq_view.input.as_ref().expect("pq input");
+        assert!(!pq_inp.value.chars().any(is_unsafe_terminal_char));
+
+        let esc_view = build_modal_view(&ActiveModal::EscapeKeyRecovery {
+            account_address: hostile_addr.to_owned(),
+            security: sec.clone(),
+            buf: "rotate-slh-dsa-256s".to_owned(),
+            error: Some(hostile_err.to_owned()),
+        });
+        assert!(esc_view.title.contains("Escape-Key"));
+
+        let guard_view = build_modal_view(&ActiveModal::StatelessGuardian {
+            account_address: hostile_addr.to_owned(),
+            guardian: sec.guardian.clone(),
+            buf: "rotate-stateless".to_owned(),
+            error: Some(hostile_err.to_owned()),
+        });
+        assert!(guard_view.title.contains("Stateless Guardian"));
+
+        let confirm_view = build_modal_view(&ActiveModal::SecurityConfirm {
+            title: "\x1b[31mAuthorize\u{202e}".to_owned(),
+            summary: "\x1b]52;c;evil\x07Rotate key".to_owned(),
+            buf: SecretInputBuf::from_secret_str("ultra-secret-pass", 256),
+            error: Some(hostile_err.to_owned()),
+            op: SecurityConfirmOp::RotatePqKey,
+        });
+        assert!(!confirm_view.title.chars().any(is_unsafe_terminal_char));
+        let confirm_inp = confirm_view.input.as_ref().expect("confirm input");
+        assert!(confirm_inp.secret);
+        assert_ne!(confirm_inp.value, "ultra-secret-pass");
+        assert_eq!(confirm_inp.value.len(), "ultra-secret-pass".len());
+    }
+
+    #[test]
     fn closing_sensitive_modals_triggers_needs_sensitive_wipe_and_clears_buffers() {
         let tmp = TempLayout::new("modal-sensitive-wipe");
-        let snap = LiveSnapshot::empty("testnet".to_owned());
-        let mut painter = ScreenPainter::new();
-        let mut backdrop = BackdropCache::new();
-        let (tx, _rx) = mpsc::channel();
+        let stop = StopSignal::new();
+        let (tx, _rx) = telemetry_channel(stop.clone());
+        let (action_tx, _action_rx, mut action_guard) = spawn_action_worker(stop).unwrap();
 
         // 1. Escaping Unlock modal flags sensitive wipe:
         let mut app = AppState::new(&tmp.layout, AppTab::Wallet);
@@ -1530,36 +1829,12 @@ mod tests {
         app.needs_sensitive_wipe = false;
 
         // Typing inside Unlock stays on Unlock (no unnecessary wipe per keystroke):
-        handle_modal_key(
-            Key::Char('!'),
-            &mut app,
-            &tmp.layout,
-            &snap,
-            80,
-            24,
-            &mut painter,
-            &mut backdrop,
-            None,
-            Mode::Plain,
-            &tx,
-        );
+        handle_modal_key(Key::Char('!'), &mut app, &tmp.layout, &tx, &action_tx);
         assert!(!app.needs_sensitive_wipe);
         assert!(matches!(app.modal, Some(ActiveModal::Unlock { .. })));
 
         // Closing Unlock via Esc triggers sensitive wipe:
-        handle_modal_key(
-            Key::Esc,
-            &mut app,
-            &tmp.layout,
-            &snap,
-            80,
-            24,
-            &mut painter,
-            &mut backdrop,
-            None,
-            Mode::Plain,
-            &tx,
-        );
+        handle_modal_key(Key::Esc, &mut app, &tmp.layout, &tx, &action_tx);
         assert!(app.modal.is_none());
         assert!(
             app.needs_sensitive_wipe,
@@ -1574,26 +1849,15 @@ mod tests {
             buf: "yes".to_owned(),
             reminded: false,
         });
-        handle_modal_key(
-            Key::Enter,
-            &mut app,
-            &tmp.layout,
-            &snap,
-            80,
-            24,
-            &mut painter,
-            &mut backdrop,
-            None,
-            Mode::Plain,
-            &tx,
-        );
+        handle_modal_key(Key::Enter, &mut app, &tmp.layout, &tx, &action_tx);
         assert!(app.modal.is_none());
         assert!(
             app.needs_sensitive_wipe,
             "closing BackupWords modal must trigger sensitive wipe"
         );
 
-        // 3. Closing VerifyBackup, RestoreWords, and SendConfirm via Esc all flag sensitive wipe:
+        // 3. Closing VerifyBackup, RestoreWords, SendConfirm, PqKeyRotation, EscapeKeyRecovery,
+        //    StatelessGuardian, and SecurityConfirm via Esc all flag sensitive wipe:
         let sensitive_modals: Vec<ActiveModal> = vec![
             ActiveModal::VerifyBackup {
                 buf: SecretInputBuf::from_secret_str("word1 word2", 1024),
@@ -1609,26 +1873,42 @@ mod tests {
                 memo: "private payroll".to_owned(),
                 buf: String::new(),
             },
+            ActiveModal::PqKeyRotation {
+                account_address: "address:abcd".to_owned(),
+                security: WalletSecurityStatus::default(),
+                buf: "slh-dsa-256s".to_owned(),
+                error: None,
+            },
+            ActiveModal::EscapeKeyRecovery {
+                account_address: "address:abcd".to_owned(),
+                security: WalletSecurityStatus::default(),
+                buf: "register".to_owned(),
+                error: None,
+            },
+            ActiveModal::StatelessGuardian {
+                account_address: "address:abcd".to_owned(),
+                guardian: GuardianDisplayStatus::None,
+                buf: "register".to_owned(),
+                error: None,
+            },
+            ActiveModal::SecurityConfirm {
+                title: "Confirm".to_owned(),
+                summary: "Authorize".to_owned(),
+                buf: SecretInputBuf::from_secret_str("confirm-secret-pw", 256),
+                error: None,
+                op: SecurityConfirmOp::RotatePqKey,
+            },
         ];
         for modal in sensitive_modals {
             app.needs_sensitive_wipe = false;
             app.modal = Some(modal);
-            handle_modal_key(
-                Key::Esc,
-                &mut app,
-                &tmp.layout,
-                &snap,
-                80,
-                24,
-                &mut painter,
-                &mut backdrop,
-                None,
-                Mode::Plain,
-                &tx,
-            );
+            handle_modal_key(Key::Esc, &mut app, &tmp.layout, &tx, &action_tx);
             assert!(app.modal.is_none());
             assert!(app.needs_sensitive_wipe);
         }
+
+        action_tx.request_stop();
+        assert!(action_guard.wait_and_join_bounded(Duration::from_millis(250)));
     }
 
     #[test]
@@ -1650,48 +1930,29 @@ mod tests {
         xcr_secrets::zeroize_bytes(&mut decoy_raw);
         xcr_secrets::write_owner_only_file(&wallet_path, &paired).unwrap();
 
-        let snap = LiveSnapshot::empty("testnet".to_owned());
-        let mut painter = ScreenPainter::new();
-        let mut backdrop = BackdropCache::new();
-        let (tx, rx) = mpsc::channel();
+        let stop = StopSignal::new();
+        let (tx, rx) = telemetry_channel(stop.clone());
+        let (action_tx, action_rx, mut action_guard) = spawn_action_worker(stop).unwrap();
         let mut app = AppState::new(&tmp.layout, AppTab::Wallet);
         app.needs_sensitive_wipe = false;
 
-        // Type decoy PIN into Unlock modal and hit Enter:
+        // Type decoy PIN into Unlock modal and hit Enter -> dispatches off main thread!
         for ch in decoy_pin.chars() {
-            handle_modal_key(
-                Key::Char(ch),
-                &mut app,
-                &tmp.layout,
-                &snap,
-                80,
-                24,
-                &mut painter,
-                &mut backdrop,
-                None,
-                Mode::Plain,
-                &tx,
-            );
+            handle_modal_key(Key::Char(ch), &mut app, &tmp.layout, &tx, &action_tx);
         }
-        handle_modal_key(
-            Key::Enter,
-            &mut app,
-            &tmp.layout,
-            &snap,
-            80,
-            24,
-            &mut painter,
-            &mut backdrop,
-            None,
-            Mode::Plain,
-            &tx,
-        );
-
-        assert!(app.modal.is_none());
+        handle_modal_key(Key::Enter, &mut app, &tmp.layout, &tx, &action_tx);
+        assert!(app.is_working(), "Argon2id unlock must run off UI thread");
         assert!(
             app.needs_sensitive_wipe,
             "leaving Unlock modal must flag wipe"
         );
+
+        let unlock_res = action_rx
+            .recv_timeout(Duration::from_secs(15))
+            .expect("unlock result from 16 MiB worker");
+        app.apply_action_result(unlock_res, &tmp.layout, &tx, &action_tx);
+
+        assert!(app.modal.is_none());
         let session = app.session.as_ref().expect("cached unlocked session");
         assert_eq!(session.role, SlotRole::Decoy);
         assert_eq!(session.stealth_cursor, None);
@@ -1704,32 +1965,22 @@ mod tests {
         );
         assert!(matches!(
             rx.try_recv(),
-            Ok(WorkerCmd::ResetWallet(Some(TrackedWallet::Unlocked {
+            Some(WorkerCmd::ResetWallet(Some(TrackedWallet::Unlocked {
                 role: SlotRole::Decoy,
                 stealth_cursor: None,
                 ..
             })))
         ));
-        assert!(matches!(rx.try_recv(), Ok(WorkerCmd::Refresh)));
+        assert!(matches!(rx.try_recv(), Some(WorkerCmd::Refresh)));
 
         // Switch network to devnet using cached seed (zero Argon2id) and verify decoy isolation holds:
         app.modal = Some(ActiveModal::SelectNetwork {
             current: "testnet".to_owned(),
             was_running: false,
+            auto_cutover_armed: true,
+            testnet_pinned: false,
         });
-        handle_modal_key(
-            Key::Char('3'),
-            &mut app,
-            &tmp.layout,
-            &snap,
-            80,
-            24,
-            &mut painter,
-            &mut backdrop,
-            None,
-            Mode::Plain,
-            &tx,
-        );
+        handle_modal_key(Key::Char('3'), &mut app, &tmp.layout, &tx, &action_tx);
         let Identity::Open { ref text } = app.who else {
             panic!("expected Identity::Open after network switch");
         };
@@ -1739,11 +1990,14 @@ mod tests {
         );
         assert!(matches!(
             rx.try_recv(),
-            Ok(WorkerCmd::ResetWallet(Some(TrackedWallet::Unlocked {
+            Some(WorkerCmd::ResetWallet(Some(TrackedWallet::Unlocked {
                 role: SlotRole::Decoy,
                 stealth_cursor: None,
                 ..
             })))
         ));
+
+        action_tx.request_stop();
+        assert!(action_guard.wait_and_join_bounded(Duration::from_millis(250)));
     }
 }

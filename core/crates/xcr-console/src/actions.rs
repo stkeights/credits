@@ -1,21 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Dashboard shortcut dispatch, cursor navigation, and wallet/node action execution.
-
-use std::sync::mpsc::Sender;
+//! Non-blocking dashboard shortcut dispatch, cursor navigation, and async 16 MiB worker
+//! action queueing (`[S5-H2]`, `[S5-H5]`, `[S5-E5]`, `[S5-C4]`).
 
 use xcr_console_node::{Layout, LiveSnapshot};
-use xcr_console_render::{BackdropCache, Mode, RainField, ScreenPainter, Tone};
+use xcr_console_render::Tone;
 use xcr_console_sys::Key;
-use xcr_console_ui::{
-    AppTab, DialogLine, ModalView, action_cols_per_row, actions_for_tab, build_dashboard_canvas,
-    container_bounds, overlay_modal,
-};
-use xcr_console_wallet::{self as wallet_ops, ReceiveInfo};
+use xcr_console_ui::{AppTab, DialogLine, action_cols_per_row, actions_for_tab, container_bounds};
+use xcr_console_wallet::{self as wallet_ops, ReceiveInfo, SlotRole};
 use xcr_sdk::ZeroizingPassphrase;
 
 use crate::state::{
-    ActiveModal, AppState, PendingWalletAction, SecretInputBuf, WorkerCmd, sanitize_untrusted_text,
+    ActiveModal, AppState, PendingWalletAction, SecretInputBuf, sanitize_untrusted_text,
 };
+use crate::worker::{ActionJob, ActionTx, TelemetrySender, WorkerCmd};
 
 fn watch_only_blocked_modal(action_label: &str) -> ActiveModal {
     ActiveModal::Message {
@@ -36,46 +33,29 @@ fn watch_only_blocked_modal(action_label: &str) -> ActiveModal {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn paint_working_banner(
+/// Dispatches an async [`ActionJob`] onto the dedicated 16 MiB background worker thread and
+/// opens a non-blocking [`ActiveModal::Working`] card so the TUI render loop never stalls.
+pub(crate) fn enqueue_working_job(
+    app: &mut AppState,
+    action_tx: &ActionTx,
     title: &str,
     detail: &str,
-    app: &AppState,
-    snap: &LiveSnapshot,
-    cols: usize,
-    rows: usize,
-    painter: &mut ScreenPainter,
-    backdrop_cache: &mut BackdropCache,
-    rain: Option<&RainField>,
-    mode: Mode,
+    job: ActionJob,
 ) {
-    let mut canvas = build_dashboard_canvas(
-        app.tab,
-        &snap.network_name,
-        &app.who,
-        snap,
-        app.selected_action,
-        cols,
-        rows,
-        backdrop_cache,
-        rain,
-    );
-    let lines = [DialogLine::Chip(
-        Tone::Primary,
-        sanitize_untrusted_text(detail),
-    )];
-    let _ = overlay_modal(
-        &mut canvas,
-        &ModalView {
-            title,
-            tone: Tone::Primary,
-            lines: &lines,
-            input: None,
-            footer_hint: "Please wait…",
-        },
-    );
-    painter.present(&canvas, mode, None);
-    canvas.wipe_sensitive();
+    if action_tx.submit(job) {
+        app.modal = Some(ActiveModal::Working {
+            title: title.to_owned(),
+            detail: detail.to_owned(),
+        });
+    } else {
+        app.modal = Some(ActiveModal::Message {
+            title: sanitize_untrusted_text(title),
+            tone: Tone::Warning,
+            lines: vec![DialogLine::Text(
+                "Background worker is shutting down; action was not submitted.".to_owned(),
+            )],
+        });
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -84,13 +64,10 @@ pub(crate) fn handle_dashboard_key(
     app: &mut AppState,
     layout: &Layout,
     snap: &LiveSnapshot,
+    auto_cutover_armed: bool,
     cols: usize,
-    rows: usize,
-    painter: &mut ScreenPainter,
-    backdrop_cache: &mut BackdropCache,
-    rain: Option<&RainField>,
-    mode: Mode,
-    cmd_tx: &Sender<WorkerCmd>,
+    cmd_tx: &TelemetrySender,
+    action_tx: &ActionTx,
 ) {
     let actions = actions_for_tab(app.tab);
     let count = actions.len();
@@ -128,13 +105,9 @@ pub(crate) fn handle_dashboard_key(
                     app,
                     layout,
                     snap,
-                    cols,
-                    rows,
-                    painter,
-                    backdrop_cache,
-                    rain,
-                    mode,
+                    auto_cutover_armed,
                     cmd_tx,
+                    action_tx,
                 );
             }
         }
@@ -146,41 +119,24 @@ pub(crate) fn handle_dashboard_key(
         Key::Char(ch) => {
             let mut buf = [0u8; 4];
             let s = ch.encode_utf8(&mut buf).to_ascii_lowercase();
-            trigger_action_code(
-                &s,
-                app,
-                layout,
-                snap,
-                cols,
-                rows,
-                painter,
-                backdrop_cache,
-                rain,
-                mode,
-                cmd_tx,
-            );
+            trigger_action_code(&s, app, layout, snap, auto_cutover_armed, cmd_tx, action_tx);
         }
         Key::Backspace => {}
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn trigger_action_code(
     code: &str,
     app: &mut AppState,
     layout: &Layout,
     snap: &LiveSnapshot,
-    cols: usize,
-    rows: usize,
-    painter: &mut ScreenPainter,
-    backdrop_cache: &mut BackdropCache,
-    rain: Option<&RainField>,
-    mode: Mode,
-    cmd_tx: &Sender<WorkerCmd>,
+    auto_cutover_armed: bool,
+    cmd_tx: &TelemetrySender,
+    action_tx: &ActionTx,
 ) {
     match (app.tab, code) {
         (_, "r") => {
-            let _ = cmd_tx.send(WorkerCmd::Refresh);
+            cmd_tx.send(WorkerCmd::Refresh);
         }
         (_, "q") => {
             app.should_quit = true;
@@ -190,14 +146,8 @@ fn trigger_action_code(
                 PendingWalletAction::Receive,
                 app,
                 layout,
-                snap,
-                cols,
-                rows,
-                painter,
-                backdrop_cache,
-                rain,
-                mode,
                 cmd_tx,
+                action_tx,
             );
         }
         (AppTab::Wallet, "2") => {
@@ -205,19 +155,7 @@ fn trigger_action_code(
                 app.modal = Some(watch_only_blocked_modal("Send"));
                 return;
             }
-            require_unlocked_or_prompt(
-                PendingWalletAction::Send,
-                app,
-                layout,
-                snap,
-                cols,
-                rows,
-                painter,
-                backdrop_cache,
-                rain,
-                mode,
-                cmd_tx,
-            );
+            require_unlocked_or_prompt(PendingWalletAction::Send, app, layout, cmd_tx, action_tx);
         }
         (AppTab::Wallet, "3") => {
             app.modal = Some(ActiveModal::ChooseHandle {
@@ -236,14 +174,8 @@ fn trigger_action_code(
                 PendingWalletAction::PayThisWallet,
                 app,
                 layout,
-                snap,
-                cols,
-                rows,
-                painter,
-                backdrop_cache,
-                rain,
-                mode,
                 cmd_tx,
+                action_tx,
             );
         }
         (AppTab::Wallet, "h") => {
@@ -251,14 +183,8 @@ fn trigger_action_code(
                 PendingWalletAction::History,
                 app,
                 layout,
-                snap,
-                cols,
-                rows,
-                painter,
-                backdrop_cache,
-                rain,
-                mode,
                 cmd_tx,
+                action_tx,
             );
         }
         (AppTab::Wallet, "p") => {
@@ -279,14 +205,8 @@ fn trigger_action_code(
                     PendingWalletAction::VerifyBackup,
                     app,
                     layout,
-                    snap,
-                    cols,
-                    rows,
-                    painter,
-                    backdrop_cache,
-                    rain,
-                    mode,
                     cmd_tx,
+                    action_tx,
                 );
             } else {
                 app.modal = Some(ActiveModal::VerifyBackup {
@@ -304,14 +224,47 @@ fn trigger_action_code(
                 PendingWalletAction::SweepNodeWallet,
                 app,
                 layout,
-                snap,
-                cols,
-                rows,
-                painter,
-                backdrop_cache,
-                rain,
-                mode,
                 cmd_tx,
+                action_tx,
+            );
+        }
+        (AppTab::Wallet, "k") => {
+            if wallet_ops::is_active_profile_watch_only(layout) {
+                app.modal = Some(watch_only_blocked_modal("Rotate PQ Key"));
+                return;
+            }
+            require_unlocked_or_prompt(
+                PendingWalletAction::RotatePqKey,
+                app,
+                layout,
+                cmd_tx,
+                action_tx,
+            );
+        }
+        (AppTab::Wallet, "e") => {
+            if wallet_ops::is_active_profile_watch_only(layout) {
+                app.modal = Some(watch_only_blocked_modal("Escape Key"));
+                return;
+            }
+            require_unlocked_or_prompt(
+                PendingWalletAction::EscapeKey,
+                app,
+                layout,
+                cmd_tx,
+                action_tx,
+            );
+        }
+        (AppTab::Wallet, "g") => {
+            if wallet_ops::is_active_profile_watch_only(layout) {
+                app.modal = Some(watch_only_blocked_modal("Stateless Guardian"));
+                return;
+            }
+            require_unlocked_or_prompt(
+                PendingWalletAction::Guardian,
+                app,
+                layout,
+                cmd_tx,
+                action_tx,
             );
         }
         (AppTab::Wallet, "u") => {
@@ -346,94 +299,43 @@ fn trigger_action_code(
             }
         }
         (AppTab::Node, "1") => {
-            paint_working_banner(
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("Could not locate xcr-console executable: {e}"));
+            enqueue_working_job(
+                app,
+                action_tx,
                 "Starting Miner & Node",
                 "Launching detached background mesh peer…",
-                app,
-                snap,
-                cols,
-                rows,
-                painter,
-                backdrop_cache,
-                rain,
-                mode,
+                ActionJob::StartNode { exe },
             );
-            let msg = match std::env::current_exe() {
-                Ok(exe) => xcr_console_node::start_detached(&exe).map(|pid| {
-                    format!(
-                        "Miner & node running in background (pid {pid}). Closing this window leaves it earning."
-                    )
-                }),
-                Err(e) => Err(format!("Could not locate xcr-console executable: {e}")),
-            };
-            let _ = cmd_tx.send(WorkerCmd::Refresh);
-            app.modal = Some(match msg {
-                Ok(text) => ActiveModal::Message {
-                    title: "Miner & Node Started".to_owned(),
-                    tone: Tone::Success,
-                    lines: vec![DialogLine::Chip(
-                        Tone::Success,
-                        sanitize_untrusted_text(&text),
-                    )],
-                },
-                Err(err) => ActiveModal::Message {
-                    title: "Start Failed".to_owned(),
-                    tone: Tone::Danger,
-                    lines: vec![DialogLine::Text(sanitize_untrusted_text(&err))],
-                },
-            });
         }
         (AppTab::Node, "2") => {
-            paint_working_banner(
-                "Stopping Miner & Node",
-                "Sending clean shutdown to local background node…",
+            enqueue_working_job(
                 app,
-                snap,
-                cols,
-                rows,
-                painter,
-                backdrop_cache,
-                rain,
-                mode,
+                action_tx,
+                "Stopping Miner & Node",
+                "Sending graceful WAL-flush shutdown to local background node…",
+                ActionJob::StopNode,
             );
-            let res = xcr_console_node::stop();
-            let _ = cmd_tx.send(WorkerCmd::Refresh);
-            app.modal = Some(match res {
-                Ok(text) => ActiveModal::Message {
-                    title: "Miner & Node Stopped".to_owned(),
-                    tone: Tone::Primary,
-                    lines: vec![DialogLine::Text(sanitize_untrusted_text(&text))],
-                },
-                Err(err) => ActiveModal::Message {
-                    title: "Stop Failed".to_owned(),
-                    tone: Tone::Danger,
-                    lines: vec![DialogLine::Text(sanitize_untrusted_text(&err))],
-                },
-            });
         }
         (AppTab::Node, "3") => {
             app.modal = Some(ActiveModal::SelectNetwork {
                 current: sanitize_untrusted_text(&snap.network_name),
                 was_running: snap.node_status.running,
+                auto_cutover_armed,
+                testnet_pinned: layout.is_testnet_pinned(),
             });
         }
         _ => {}
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn require_unlocked_or_prompt(
     action: PendingWalletAction,
     app: &mut AppState,
     layout: &Layout,
-    snap: &LiveSnapshot,
-    cols: usize,
-    rows: usize,
-    painter: &mut ScreenPainter,
-    backdrop_cache: &mut BackdropCache,
-    rain: Option<&RainField>,
-    mode: Mode,
-    cmd_tx: &Sender<WorkerCmd>,
+    cmd_tx: &TelemetrySender,
+    action_tx: &ActionTx,
 ) {
     if !wallet_ops::has_active_wallet(layout) {
         app.modal = Some(ActiveModal::Message {
@@ -454,76 +356,43 @@ fn require_unlocked_or_prompt(
         });
         return;
     }
-    execute_wallet_action(
-        action,
-        app,
-        layout,
-        snap,
-        cols,
-        rows,
-        painter,
-        backdrop_cache,
-        rain,
-        mode,
-        cmd_tx,
-    );
+    execute_wallet_action(action, app, layout, cmd_tx, action_tx);
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_wallet_action(
     action: PendingWalletAction,
     app: &mut AppState,
     layout: &Layout,
-    snap: &LiveSnapshot,
-    cols: usize,
-    rows: usize,
-    painter: &mut ScreenPainter,
-    backdrop_cache: &mut BackdropCache,
-    rain: Option<&RainField>,
-    mode: Mode,
-    cmd_tx: &Sender<WorkerCmd>,
+    cmd_tx: &TelemetrySender,
+    action_tx: &ActionTx,
 ) {
     let is_watch_only = wallet_ops::is_active_profile_watch_only(layout);
     if !is_watch_only && !app.is_unlocked() {
         return;
     }
-    let empty_watch_pin = ZeroizingPassphrase::new(String::new());
 
     match action {
         PendingWalletAction::None => {}
         PendingWalletAction::Receive => {
-            paint_working_banner(
-                "Receive Credits",
-                "Deriving @handle, compact stealth ID & payable address…",
-                app,
-                snap,
-                cols,
-                rows,
-                painter,
-                backdrop_cache,
-                rain,
-                mode,
-            );
-            let res = if is_watch_only {
-                wallet_ops::receive_address(layout, &empty_watch_pin)
+            let (seed, role) = if is_watch_only {
+                (None, SlotRole::Alone)
             } else if let Some(session) = app.session.as_ref() {
-                // C3 & H3: Zero-Argon2id cached-seed derivation with strict SlotRole isolation.
-                wallet_ops::receive_address_with_seed(layout, &session.seed, session.role)
+                (Some(session.seed.clone()), session.role)
             } else {
                 return;
             };
-            app.modal = Some(match res {
-                Ok(info) => ActiveModal::Message {
-                    title: "Receive Credits".to_owned(),
-                    tone: Tone::Primary,
-                    lines: receive_lines(&info),
+            enqueue_working_job(
+                app,
+                action_tx,
+                "Receive Credits",
+                "Deriving @handle, compact stealth ID & payable address…",
+                ActionJob::Receive {
+                    layout: layout.clone(),
+                    is_watch_only,
+                    seed,
+                    role,
                 },
-                Err(err) => ActiveModal::Message {
-                    title: "Receive Credits".to_owned(),
-                    tone: Tone::Danger,
-                    lines: vec![DialogLine::Text(sanitize_untrusted_text(&err))],
-                },
-            });
+            );
         }
         PendingWalletAction::Send => {
             if is_watch_only {
@@ -536,124 +405,55 @@ pub(crate) fn execute_wallet_action(
             });
         }
         PendingWalletAction::PayThisWallet => {
-            paint_working_banner(
-                "Miner Rewards Target",
-                "Saving reward public key for your local miner/node…",
-                app,
-                snap,
-                cols,
-                rows,
-                painter,
-                backdrop_cache,
-                rain,
-                mode,
-            );
             let pin = if is_watch_only {
-                &empty_watch_pin
+                ZeroizingPassphrase::new(String::new())
             } else {
                 let Some(session) = app.session.as_ref() else {
                     return;
                 };
-                &session.pin
+                session.pin.clone()
             };
-            let res = wallet_ops::pay_this_wallet(layout, pin);
-            let _ = cmd_tx.send(WorkerCmd::Refresh);
-            app.modal = Some(match res {
-                Ok(line) => ActiveModal::Message {
-                    title: "Miner Rewards Target".to_owned(),
-                    tone: Tone::Success,
-                    lines: vec![DialogLine::Chip(
-                        Tone::Success,
-                        sanitize_untrusted_text(&line),
-                    )],
+            enqueue_working_job(
+                app,
+                action_tx,
+                "Miner Rewards Target",
+                "Saving reward public key for your local miner/node…",
+                ActionJob::PayThisWallet {
+                    layout: layout.clone(),
+                    pin,
                 },
-                Err(err) => ActiveModal::Message {
-                    title: "Miner Rewards Target".to_owned(),
-                    tone: Tone::Danger,
-                    lines: vec![DialogLine::Text(sanitize_untrusted_text(&err))],
-                },
-            });
+            );
         }
         PendingWalletAction::History => {
-            if is_watch_only {
-                paint_working_banner(
+            let (seed, role, title, detail) = if is_watch_only {
+                (
+                    None,
+                    SlotRole::Alone,
                     "Cold Treasury Audit",
                     "Scanning watched Account & Stealth outputs via local node…",
-                    app,
-                    snap,
-                    cols,
-                    rows,
-                    painter,
-                    backdrop_cache,
-                    rain,
-                    mode,
-                );
-                app.modal = Some(match xcr_console_node::local_rpc(layout) {
-                    Ok(node_addr) => match wallet_ops::watch_only_audit_lines(layout, node_addr) {
-                        Ok(audit_lines) => ActiveModal::Message {
-                            title: "Cold Treasury Audit (Watch-Only)".to_owned(),
-                            tone: Tone::Primary,
-                            lines: audit_lines
-                                .into_iter()
-                                .map(|line| DialogLine::Code(sanitize_untrusted_text(&line)))
-                                .collect(),
-                        },
-                        Err(err) => ActiveModal::Message {
-                            title: "Cold Treasury Audit (Watch-Only)".to_owned(),
-                            tone: Tone::Danger,
-                            lines: vec![DialogLine::Text(sanitize_untrusted_text(&err))],
-                        },
-                    },
-                    Err(err) => ActiveModal::Message {
-                        title: "Cold Treasury Audit (Watch-Only)".to_owned(),
-                        tone: Tone::Warning,
-                        lines: vec![DialogLine::Text(sanitize_untrusted_text(&err))],
-                    },
-                });
-                return;
-            }
-            paint_working_banner(
-                "Wallet Activity",
-                "Decrypting local activity log & stealth memos…",
-                app,
-                snap,
-                cols,
-                rows,
-                painter,
-                backdrop_cache,
-                rain,
-                mode,
-            );
-            let res = if let Some(session) = app.session.as_ref() {
-                // C3 & H3: Zero-Argon2id cached-seed activity lookup with SlotRole::Decoy isolation.
-                wallet_ops::recent_activity_lines_with_seed(layout, &session.seed, session.role, 16)
+                )
+            } else if let Some(session) = app.session.as_ref() {
+                (
+                    Some(session.seed.clone()),
+                    session.role,
+                    "Wallet Activity",
+                    "Decrypting segmented activity log & stealth memos…",
+                )
             } else {
                 return;
             };
-            app.modal = Some(match res {
-                Ok(entries) => {
-                    let mut lines = Vec::new();
-                    if entries.is_empty() {
-                        lines.push(DialogLine::Muted(
-                            "No payments or stealth memos recorded yet for this wallet.".to_owned(),
-                        ));
-                    } else {
-                        for item in entries {
-                            lines.push(DialogLine::Code(sanitize_untrusted_text(&item)));
-                        }
-                    }
-                    ActiveModal::Message {
-                        title: "Recent Wallet Activity".to_owned(),
-                        tone: Tone::Primary,
-                        lines,
-                    }
-                }
-                Err(err) => ActiveModal::Message {
-                    title: "Recent Wallet Activity".to_owned(),
-                    tone: Tone::Danger,
-                    lines: vec![DialogLine::Text(sanitize_untrusted_text(&err))],
+            enqueue_working_job(
+                app,
+                action_tx,
+                title,
+                detail,
+                ActionJob::History {
+                    layout: layout.clone(),
+                    is_watch_only,
+                    seed,
+                    role,
                 },
-            });
+            );
         }
         PendingWalletAction::VerifyBackup => {
             if is_watch_only {
@@ -670,42 +470,58 @@ pub(crate) fn execute_wallet_action(
                 app.modal = Some(watch_only_blocked_modal("Sweep Node"));
                 return;
             }
-            paint_working_banner(
-                "Sweep Node Wallet",
-                "Checking node.wallet balance & transferring available funds…",
-                app,
-                snap,
-                cols,
-                rows,
-                painter,
-                backdrop_cache,
-                rain,
-                mode,
-            );
             let Some(session) = app.session.as_ref() else {
                 return;
             };
-            let res = wallet_ops::sweep_node_wallet(layout, &session.pin);
-            let _ = cmd_tx.send(WorkerCmd::Refresh);
-            app.modal = Some(match res {
-                Ok(msg) => {
-                    let clean = sanitize_untrusted_text(&msg);
-                    let tone = if clean.starts_with("Swept ") {
-                        Tone::Success
-                    } else {
-                        Tone::Neutral
-                    };
-                    ActiveModal::Message {
-                        title: "Sweep Node Wallet".to_owned(),
-                        tone,
-                        lines: vec![DialogLine::Chip(tone, clean)],
-                    }
-                }
-                Err(err) => ActiveModal::Message {
-                    title: "Sweep Node Wallet".to_owned(),
-                    tone: Tone::Danger,
-                    lines: vec![DialogLine::Text(sanitize_untrusted_text(&err))],
+            enqueue_working_job(
+                app,
+                action_tx,
+                "Sweep Node Wallet",
+                "Checking node.wallet balance & transferring available funds…",
+                ActionJob::SweepNodeWallet {
+                    layout: layout.clone(),
+                    pin: session.pin.clone(),
                 },
+            );
+        }
+        PendingWalletAction::RotatePqKey => {
+            if is_watch_only {
+                app.modal = Some(watch_only_blocked_modal("Rotate PQ Key"));
+                return;
+            }
+            let account_address = app.active_account_address_display();
+            app.modal = Some(ActiveModal::PqKeyRotation {
+                account_address,
+                security: app.wallet_security.clone(),
+                buf: String::new(),
+                error: None,
+            });
+        }
+        PendingWalletAction::EscapeKey => {
+            if is_watch_only {
+                app.modal = Some(watch_only_blocked_modal("Escape Key"));
+                return;
+            }
+            let account_address = app.active_account_address_display();
+            app.modal = Some(ActiveModal::EscapeKeyRecovery {
+                account_address,
+                security: app.wallet_security.clone(),
+                buf: String::new(),
+                error: None,
+            });
+        }
+        PendingWalletAction::Guardian => {
+            if is_watch_only {
+                app.modal = Some(watch_only_blocked_modal("Stateless Guardian"));
+                return;
+            }
+            cmd_tx.send(WorkerCmd::RefreshSecurity);
+            let account_address = app.active_account_address_display();
+            app.modal = Some(ActiveModal::StatelessGuardian {
+                account_address,
+                guardian: app.wallet_security.guardian.clone(),
+                buf: String::new(),
+                error: None,
             });
         }
     }
@@ -755,8 +571,11 @@ pub(crate) fn receive_lines(info: &ReceiveInfo) -> Vec<DialogLine> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc;
+    use std::time::Duration;
     use xcr_console_node::TempLayout;
+
+    use crate::modals::{build_modal_view, handle_modal_key};
+    use crate::worker::{StopSignal, spawn_action_worker, telemetry_channel};
 
     #[test]
     fn receive_lines_surfaces_handle_and_compact_short_code_without_dumping_huge_uri() {
@@ -791,7 +610,9 @@ mod tests {
             wallet_ops::unlock_active_wallet(&tmp.layout, &pin).unwrap();
 
         let mut app = AppState::new(&tmp.layout, AppTab::Wallet);
-        let (tx, rx) = mpsc::channel();
+        let stop = StopSignal::new();
+        let (tx, rx) = telemetry_channel(stop.clone());
+        let (action_tx, _action_rx, mut action_guard) = spawn_action_worker(stop).unwrap();
         app.unlock_with_session(&tmp.layout, pin, seed, role, &payable, addr, &tx);
         let _ = rx.try_recv();
         let _ = rx.try_recv();
@@ -799,25 +620,23 @@ mod tests {
         app.needs_sensitive_wipe = false;
 
         let snap = LiveSnapshot::empty("testnet".to_owned());
-        let mut painter = ScreenPainter::new();
-        let mut backdrop = BackdropCache::new();
         handle_dashboard_key(
             Key::Char('u'),
             &mut app,
             &tmp.layout,
             &snap,
+            true,
             80,
-            24,
-            &mut painter,
-            &mut backdrop,
-            None,
-            Mode::Plain,
             &tx,
+            &action_tx,
         );
 
         assert!(!app.is_unlocked());
         assert!(app.needs_sensitive_wipe);
-        assert!(matches!(rx.try_recv(), Ok(WorkerCmd::ResetWallet(None))));
+        assert!(matches!(rx.try_recv(), Some(WorkerCmd::ResetWallet(None))));
+
+        action_tx.request_stop();
+        assert!(action_guard.wait_and_join_bounded(Duration::from_millis(250)));
     }
 
     #[test]
@@ -845,28 +664,27 @@ mod tests {
         assert!(role.is_decoy());
 
         let mut app = AppState::new(&tmp.layout, AppTab::Wallet);
-        let (tx, _rx) = mpsc::channel();
+        let stop = StopSignal::new();
+        let (tx, _rx) = telemetry_channel(stop.clone());
+        let (action_tx, action_rx, mut action_guard) = spawn_action_worker(stop).unwrap();
         app.unlock_with_session(&tmp.layout, decoy_pw, seed, role, &payable, addr, &tx);
         app.modal = None;
 
-        let snap = LiveSnapshot::empty("testnet".to_owned());
-        let mut painter = ScreenPainter::new();
-        let mut backdrop = BackdropCache::new();
-
-        // Receive action under decoy session must show decoy address and NEVER leak `@hiddenreal.xcr`:
+        // Receive action under decoy session dispatches to 16 MiB worker without blocking UI thread,
+        // shows decoy address, and NEVER leaks `@hiddenreal.xcr`:
         execute_wallet_action(
             PendingWalletAction::Receive,
             &mut app,
             &tmp.layout,
-            &snap,
-            80,
-            24,
-            &mut painter,
-            &mut backdrop,
-            None,
-            Mode::Plain,
             &tx,
+            &action_tx,
         );
+        assert!(app.is_working(), "Receive must run off main TUI thread");
+        let recv_res = action_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("receive action result");
+        app.apply_action_result(recv_res, &tmp.layout, &tx, &action_tx);
+
         let Some(ActiveModal::Message { ref lines, .. }) = app.modal else {
             panic!("expected Receive modal");
         };
@@ -885,20 +703,20 @@ mod tests {
             DialogLine::Blank => false,
         }));
 
-        // History action under decoy session uses `recent_activity_lines_with_seed` and stays empty:
+        // History action under decoy session runs off main thread via `recent_activity_lines_with_seed`:
         execute_wallet_action(
             PendingWalletAction::History,
             &mut app,
             &tmp.layout,
-            &snap,
-            80,
-            24,
-            &mut painter,
-            &mut backdrop,
-            None,
-            Mode::Plain,
             &tx,
+            &action_tx,
         );
+        assert!(app.is_working(), "History must run off main TUI thread");
+        let hist_res = action_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("history action result");
+        app.apply_action_result(hist_res, &tmp.layout, &tx, &action_tx);
+
         let Some(ActiveModal::Message { ref lines, .. }) = app.modal else {
             panic!("expected History modal");
         };
@@ -906,5 +724,149 @@ mod tests {
             l,
             DialogLine::Muted(s) if s.contains("No payments or stealth memos")
         )));
+
+        action_tx.request_stop();
+        assert!(action_guard.wait_and_join_bounded(Duration::from_millis(250)));
+    }
+
+    #[test]
+    fn k_e_g_hotkeys_open_pq_escape_and_guardian_modals_wipe_secrets_and_dispatch_off_thread() {
+        let tmp = TempLayout::new("actions-keg-modals");
+        let pass = "pq-security-pass-1";
+        let _w = wallet_ops::create_wallet(&tmp.layout, pass, false).unwrap();
+        let pin = ZeroizingPassphrase::new(pass.to_owned());
+        let (seed, role, payable, addr) =
+            wallet_ops::unlock_active_wallet(&tmp.layout, &pin).unwrap();
+
+        let mut app = AppState::new(&tmp.layout, AppTab::Wallet);
+        let stop = StopSignal::new();
+        let (tx, _rx) = telemetry_channel(stop.clone());
+        let (action_tx, action_rx, mut action_guard) = spawn_action_worker(stop).unwrap();
+        app.unlock_with_session(&tmp.layout, pin, seed, role, &payable, addr, &tx);
+        app.modal = None;
+
+        let snap = LiveSnapshot::empty("testnet".to_owned());
+
+        // 1. `[k]` opens PQ Key Rotation modal -> SecurityConfirm (`SecretInputBuf`) -> 16 MiB worker:
+        handle_dashboard_key(
+            Key::Char('k'),
+            &mut app,
+            &tmp.layout,
+            &snap,
+            true,
+            100,
+            &tx,
+            &action_tx,
+        );
+        assert!(matches!(app.modal, Some(ActiveModal::PqKeyRotation { .. })));
+        let built_k = build_modal_view(app.modal.as_ref().unwrap());
+        assert!(built_k.title.contains("SLH-DSA-256s"));
+
+        // Enter default (`slh-dsa-256s`) -> transitions to SecurityConfirm with SecretInputBuf:
+        app.needs_sensitive_wipe = false;
+        handle_modal_key(Key::Enter, &mut app, &tmp.layout, &tx, &action_tx);
+        assert!(matches!(
+            app.modal,
+            Some(ActiveModal::SecurityConfirm { .. })
+        ));
+        assert!(app.needs_sensitive_wipe);
+
+        // Type passphrase into SecurityConfirm and press Enter -> dispatches off main thread!
+        for ch in pass.chars() {
+            handle_modal_key(Key::Char(ch), &mut app, &tmp.layout, &tx, &action_tx);
+        }
+        app.needs_sensitive_wipe = false;
+        handle_modal_key(Key::Enter, &mut app, &tmp.layout, &tx, &action_tx);
+        assert!(
+            app.is_working(),
+            "PQ rotation must dispatch to 16 MiB background worker without blocking main thread"
+        );
+        assert!(app.needs_sensitive_wipe);
+        let k_res = action_rx
+            .recv_timeout(Duration::from_secs(15))
+            .expect("PQ rotation worker result");
+        app.apply_action_result(k_res, &tmp.layout, &tx, &action_tx);
+        // Without a running local node, worker returns sanitized failure modal (zero panics/ANSI):
+        let Some(ActiveModal::Message {
+            ref title,
+            ref lines,
+            ..
+        }) = app.modal
+        else {
+            panic!("expected PQ rotation result modal");
+        };
+        assert!(title.contains("PQ Key Rotation"));
+        assert!(!lines.is_empty());
+        app.close_modal();
+
+        // 2. `[e]` opens Escape Key Recovery modal and wipes on Esc:
+        app.needs_sensitive_wipe = false;
+        handle_dashboard_key(
+            Key::Char('e'),
+            &mut app,
+            &tmp.layout,
+            &snap,
+            true,
+            100,
+            &tx,
+            &action_tx,
+        );
+        assert!(matches!(
+            app.modal,
+            Some(ActiveModal::EscapeKeyRecovery { .. })
+        ));
+        let built_e = build_modal_view(app.modal.as_ref().unwrap());
+        assert!(built_e.title.contains("Escape-Key"));
+
+        // Type "register" -> SecurityConfirm -> Esc wipes secrets & triggers needs_sensitive_wipe:
+        for ch in "register".chars() {
+            handle_modal_key(Key::Char(ch), &mut app, &tmp.layout, &tx, &action_tx);
+        }
+        handle_modal_key(Key::Enter, &mut app, &tmp.layout, &tx, &action_tx);
+        assert!(matches!(
+            app.modal,
+            Some(ActiveModal::SecurityConfirm { .. })
+        ));
+        app.needs_sensitive_wipe = false;
+        handle_modal_key(Key::Esc, &mut app, &tmp.layout, &tx, &action_tx);
+        assert!(app.modal.is_none());
+        assert!(app.needs_sensitive_wipe);
+
+        // 3. `[g]` opens Stateless Guardian modal -> SecurityConfirm -> dispatches off main thread:
+        handle_dashboard_key(
+            Key::Char('g'),
+            &mut app,
+            &tmp.layout,
+            &snap,
+            true,
+            100,
+            &tx,
+            &action_tx,
+        );
+        assert!(matches!(
+            app.modal,
+            Some(ActiveModal::StatelessGuardian { .. })
+        ));
+        let built_g = build_modal_view(app.modal.as_ref().unwrap());
+        assert!(built_g.title.contains("Stateless Guardian"));
+
+        handle_modal_key(Key::Enter, &mut app, &tmp.layout, &tx, &action_tx);
+        assert!(matches!(
+            app.modal,
+            Some(ActiveModal::SecurityConfirm { .. })
+        ));
+        for ch in pass.chars() {
+            handle_modal_key(Key::Char(ch), &mut app, &tmp.layout, &tx, &action_tx);
+        }
+        handle_modal_key(Key::Enter, &mut app, &tmp.layout, &tx, &action_tx);
+        assert!(app.is_working());
+        let g_res = action_rx
+            .recv_timeout(Duration::from_secs(15))
+            .expect("Guardian worker result");
+        app.apply_action_result(g_res, &tmp.layout, &tx, &action_tx);
+        assert!(matches!(app.modal, Some(ActiveModal::Message { .. })));
+
+        action_tx.request_stop();
+        assert!(action_guard.wait_and_join_bounded(Duration::from_millis(250)));
     }
 }

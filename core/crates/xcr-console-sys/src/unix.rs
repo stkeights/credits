@@ -12,8 +12,8 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
-use crate::Event;
 use crate::ansi_input::UnixInputDecoder;
+use crate::{Event, ShutdownSignal};
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -109,6 +109,7 @@ const SIGHUP: i32 = 1;
 const SIGINT: i32 = 2;
 const SIGTERM: i32 = 15;
 const SIG_DFL: usize = 0;
+const SIG_IGN: usize = 1;
 const SIG_ERR: usize = usize::MAX;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -195,7 +196,65 @@ static SIGNAL_TERM_STATE: SignalTermState = SignalTermState {
     }),
 };
 
+#[inline]
+pub(crate) const fn map_unix_signal(sig: i32) -> Option<ShutdownSignal> {
+    match sig {
+        SIGINT => Some(ShutdownSignal::Interrupt),
+        SIGTERM => Some(ShutdownSignal::Terminate),
+        SIGHUP => Some(ShutdownSignal::ConsoleClose),
+        _ => None,
+    }
+}
+
+extern "C" fn graceful_shutdown_signal_handler(sig: i32) {
+    if let Some(reason) = map_unix_signal(sig) {
+        crate::record_shutdown_signal(reason);
+    } else {
+        crate::record_shutdown_signal(ShutdownSignal::Terminate);
+    }
+    // SAFETY: `signal` is async-signal-safe; re-arming preserves graceful handling even on
+    // strict System V semantics.
+    unsafe {
+        let _ = signal(sig, graceful_shutdown_signal_handler as *const () as usize);
+    }
+}
+
+pub(crate) fn install_graceful_shutdown_handlers() -> io::Result<()> {
+    let handler_addr = graceful_shutdown_signal_handler as *const () as usize;
+    // SAFETY: Installs async-signal-safe shutdown handlers for SIGINT, SIGTERM, and SIGHUP
+    // (preserving SIG_IGN on SIGHUP so `nohup` background daemons survive terminal logout).
+    unsafe {
+        if signal(SIGINT, handler_addr) == SIG_ERR {
+            return Err(io::Error::last_os_error());
+        }
+        if signal(SIGTERM, handler_addr) == SIG_ERR {
+            return Err(io::Error::last_os_error());
+        }
+        let prev_hup = signal(SIGHUP, handler_addr);
+        if prev_hup == SIG_ERR {
+            return Err(io::Error::last_os_error());
+        }
+        if prev_hup == SIG_IGN {
+            let _ = signal(SIGHUP, SIG_IGN);
+        }
+    }
+    Ok(())
+}
+
 extern "C" fn restore_terminal_on_signal(sig: i32) {
+    if crate::is_graceful_shutdown_installed() {
+        if let Some(reason) = map_unix_signal(sig) {
+            crate::record_shutdown_signal(reason);
+        } else {
+            crate::record_shutdown_signal(ShutdownSignal::Terminate);
+        }
+        // SAFETY: Re-arm handler so TUI exits cooperatively and restores termios on Drop
+        // instead of hard-killing the process mid-WAL-write.
+        unsafe {
+            let _ = signal(sig, restore_terminal_on_signal as *const () as usize);
+        }
+        return;
+    }
     // SAFETY: Uses only async-signal-safe POSIX functions (`tcsetattr`, `write`, `signal`, `raise`)
     // and reads `SIGNAL_TERM_STATE` only after observing `state == 2` with acquire ordering.
     unsafe {
@@ -260,16 +319,28 @@ impl PrevHandlers {
             return;
         }
         self.installed = false;
-        // SAFETY: Restores previous handlers and clears state so no future signal restores stale state.
+        // SAFETY: Restores previous handlers (preserving graceful shutdown handlers if installed)
+        // and clears state so no future signal restores stale termios state.
         unsafe {
-            if self.sigint != SIG_ERR {
-                let _ = signal(SIGINT, self.sigint);
-            }
-            if self.sigterm != SIG_ERR {
-                let _ = signal(SIGTERM, self.sigterm);
-            }
-            if self.sighup != SIG_ERR {
-                let _ = signal(SIGHUP, self.sighup);
+            if crate::is_graceful_shutdown_installed() {
+                let graceful = graceful_shutdown_signal_handler as *const () as usize;
+                let _ = signal(SIGINT, graceful);
+                let _ = signal(SIGTERM, graceful);
+                if self.sighup == SIG_IGN {
+                    let _ = signal(SIGHUP, SIG_IGN);
+                } else {
+                    let _ = signal(SIGHUP, graceful);
+                }
+            } else {
+                if self.sigint != SIG_ERR {
+                    let _ = signal(SIGINT, self.sigint);
+                }
+                if self.sigterm != SIG_ERR {
+                    let _ = signal(SIGTERM, self.sigterm);
+                }
+                if self.sighup != SIG_ERR {
+                    let _ = signal(SIGHUP, self.sighup);
+                }
             }
         }
         SIGNAL_TERM_STATE.state.store(0, Ordering::Release);
@@ -352,6 +423,9 @@ pub(crate) fn poll_tty_events(
     decoder: &mut UnixInputDecoder,
     queue: &mut VecDeque<Event>,
 ) {
+    if crate::shutdown_requested() {
+        return;
+    }
     let effective_timeout = if decoder.has_pending() {
         timeout.min(Duration::from_millis(25))
     } else {
@@ -408,6 +482,10 @@ pub(crate) fn read_fd0_line() -> Option<Vec<u8>> {
         } else {
             xcr_secrets::zeroize_bytes(core::slice::from_mut(&mut byte));
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                if crate::shutdown_requested() {
+                    xcr_secrets::wipe_vec(&mut raw);
+                    return None;
+                }
                 continue;
             }
             xcr_secrets::wipe_vec(&mut raw);
