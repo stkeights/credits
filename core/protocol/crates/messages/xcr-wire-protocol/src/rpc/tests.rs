@@ -1488,7 +1488,11 @@ mod wave_b2_rpc_hardening_tests {
                 NodeRpcRequest::ClearBatchAuction {
                     asset_id: h,
                     auction_id: h,
-                    orders: vec![vec![0xbb; BATCH_AUCTION_ORDER_WIRE_BYTES]; 3],
+                    orders: vec![
+                        vec![0xbb; 5_509],
+                        vec![0xbc; 30_007],
+                        vec![0xbd; BATCH_AUCTION_ORDER_WIRE_BYTES],
+                    ],
                 },
             ),
             (

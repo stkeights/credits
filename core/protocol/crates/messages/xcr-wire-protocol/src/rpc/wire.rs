@@ -185,8 +185,15 @@ pub const MAX_SCRIPT_VAULT_WITNESS_BYTES: usize = 320 * 1024;
 pub const MAX_EXECUTE_BUNDLE_OPS_BYTES: usize = 256 * 1024;
 /// Canonical fixed byte length of one encoded `BatchAuctionOrder` (`113` bytes).
 pub const BATCH_AUCTION_ORDER_WIRE_BYTES: usize = 113;
-/// Maximum batch-auction orders submitted in one [`crate::rpc::NodeRpcRequest::ClearBatchAuction`].
-pub const MAX_BATCH_AUCTION_ORDERS_PER_RPC: usize = 256;
+/// Maximum byte length of one signed `SignedBatchAuctionOrder` wire payload in
+/// [`crate::rpc::NodeRpcRequest::ClearBatchAuction`] (`32 KiB`, accommodating `113 B` order +
+/// `1 B` scheme + `32 B` pubkey + `4 B` sig len + `29,857 B` `SLH-DSA-256s` signature = `30,007 B`).
+pub const MAX_SIGNED_BATCH_AUCTION_ORDER_WIRE_BYTES: usize = 32 * 1024;
+/// Maximum signed batch-auction orders submitted in one
+/// [`crate::rpc::NodeRpcRequest::ClearBatchAuction`] (`20`, ensuring worst-case `SLH-DSA-256s`
+/// signed clear requests fit strictly inside `MAX_GOSSIPED_CONTRACT_RPC_BYTES` and
+/// `MAX_COOKIE_INNER_BYTES`).
+pub const MAX_BATCH_AUCTION_ORDERS_PER_RPC: usize = 20;
 /// Maximum encoded [`xcr_contracts::bundles::AtomicOpBundle`] payload in
 /// [`crate::rpc::NodeRpcRequest::SubmitAtomicOpBundle`] (`256 KiB`).
 pub const MAX_ATOMIC_BUNDLE_WIRE_BYTES: usize = 256 * 1024;
@@ -261,6 +268,14 @@ const _: () =
 // extension batch RPCs (`tag 117` `SubmitExtensionBatchWithDa`) fit strictly inside BOTH
 // `MAX_COOKIE_INNER_BYTES` (`1 MiB`) and `MAX_GOSSIPED_CONTRACT_RPC_BYTES` (`768 KiB`), and that
 // `SubmitConsensusTx` (`tag 102`) fits strictly inside `MAX_COOKIE_INNER_BYTES`.
+const MAX_TAG_107_CLEAR_BATCH_AUCTION_BYTES: usize = 1
+    + 32
+    + 32
+    + 2
+    + MAX_BATCH_AUCTION_ORDERS_PER_RPC * (4 + MAX_SIGNED_BATCH_AUCTION_ORDER_WIRE_BYTES);
+const _: () = assert!(MAX_TAG_107_CLEAR_BATCH_AUCTION_BYTES <= MAX_COOKIE_INNER_BYTES);
+const _: () =
+    assert!(MAX_TAG_107_CLEAR_BATCH_AUCTION_BYTES <= crate::p2p::MAX_GOSSIPED_CONTRACT_RPC_BYTES);
 const MAX_TAG_114_ROTATE_MULTISIG_WITH_ESCAPE_BYTES: usize = 1
     + 32
     + 33
