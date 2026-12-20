@@ -1443,7 +1443,8 @@ fn wave4b_hardening_bounds_and_new_messages() {
         assert_eq!(P2pMessage::decode(&msg.encode_unchecked()), None);
     }
 
-    // 10. SealReserves rejects zero stealth, zero relay_count, and zero/oversized dag op_count.
+    // 10. SealReserves rejects zero stealth, malformed relay refs, and zero/oversized dag op_count,
+    // while accepting the canonical quiet-epoch relay ref (zero digest, confirm_ms > 0, count 0).
     let mut zero_stealth = Vec::new();
     SealReserves {
         stealth: vec![(Address::from_bytes([1; 32]), Amount::ZERO)],
@@ -1452,15 +1453,51 @@ fn wave4b_hardening_bounds_and_new_messages() {
     .encode_into(&mut zero_stealth);
     assert_eq!(SealReserves::decode_from(&zero_stealth, &mut 0), None);
 
-    let mut zero_relay = Vec::new();
-    SealReserves::default()
-        .with_relay(SealRelayRef {
+    let quiet_relay = SealReserves::default().with_relay(SealRelayRef {
+        receipt_bundle_digest: Hash32::ZERO,
+        confirm_ms: 10,
+        relay_count: 0,
+    });
+    let mut quiet_relay_bytes = Vec::new();
+    assert!(quiet_relay.try_encode_into(&mut quiet_relay_bytes).is_ok());
+    assert_eq!(
+        SealReserves::decode_from(&quiet_relay_bytes, &mut 0),
+        Some(quiet_relay)
+    );
+
+    for bad_relay in [
+        // Zero confirm_ms is always invalid.
+        SealRelayRef {
             receipt_bundle_digest: Hash32::ZERO,
+            confirm_ms: 0,
+            relay_count: 0,
+        },
+        // Non-zero digest with zero relay_count is invalid.
+        SealRelayRef {
+            receipt_bundle_digest: Hash32::from_bytes([0xaa; 32]),
             confirm_ms: 10,
             relay_count: 0,
-        })
-        .encode_into(&mut zero_relay);
-    assert_eq!(SealReserves::decode_from(&zero_relay, &mut 0), None);
+        },
+        // Zero digest with positive relay_count is invalid.
+        SealRelayRef {
+            receipt_bundle_digest: Hash32::ZERO,
+            confirm_ms: 10,
+            relay_count: 1,
+        },
+        // Oversized relay_count above MAX_EPOCH_SEAL_SHARES is invalid.
+        SealRelayRef {
+            receipt_bundle_digest: Hash32::from_bytes([0xbb; 32]),
+            confirm_ms: 10,
+            relay_count: MAX_EPOCH_SEAL_SHARES as u32 + 1,
+        },
+    ] {
+        let reserves = SealReserves::default().with_relay(bad_relay);
+        let mut raw = Vec::new();
+        assert!(reserves.try_encode_into(&mut raw).is_err());
+        assert!(raw.is_empty());
+        reserves.encode_into(&mut raw);
+        assert_eq!(SealReserves::decode_from(&raw, &mut 0), None);
+    }
 
     for bad_ops in [0u32, MAX_SEAL_OPS as u32 + 1] {
         let mut bad_dag = Vec::new();

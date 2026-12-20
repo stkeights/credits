@@ -127,6 +127,30 @@ pub struct SealRelayRef {
     pub relay_count: u32,
 }
 
+/// Canonical wire validation shared by [`SealReserves::try_encode_into`] and
+/// [`SealReserves::decode_from`]:
+/// - Quiet epochs (`0` `EdgeRelay` shares) MUST use `receipt_bundle_digest == Hash32::ZERO` and
+///   `confirm_ms > 0` (matching `xcr_epoch_kernel::relay_bundle::judge_seal_relay_commitments`).
+/// - Active epochs (`1..=MAX_EPOCH_SEAL_SHARES`) MUST use a non-zero digest and `confirm_ms > 0`.
+fn validate_relay_ref(relay: &SealRelayRef) -> Result<(), WireError> {
+    if relay.confirm_ms == 0 {
+        return Err(WireError::LengthUnderflow { len: 0, min: 1 });
+    }
+    if relay.relay_count as usize > MAX_EPOCH_SEAL_SHARES {
+        return Err(WireError::LengthOverflow {
+            len: relay.relay_count as usize,
+            max: MAX_EPOCH_SEAL_SHARES,
+        });
+    }
+    if relay.relay_count == 0 && relay.receipt_bundle_digest != Hash32::ZERO {
+        return Err(WireError::InvalidDiscriminant(0));
+    }
+    if relay.relay_count > 0 && relay.receipt_bundle_digest == Hash32::ZERO {
+        return Err(WireError::InvalidDiscriminant(1));
+    }
+    Ok(())
+}
+
 /// A seal's BFT-DAG ordered-batch commitment (`CLAIM-CONS-01`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SealDagOrderRef {
@@ -260,10 +284,8 @@ impl SealReserves {
                 return Err(WireError::LengthUnderflow { len: 0, min: 1 });
             }
         }
-        if let Some(relay) = &self.relay
-            && relay.relay_count == 0
-        {
-            return Err(WireError::LengthUnderflow { len: 0, min: 1 });
+        if let Some(relay) = &self.relay {
+            validate_relay_ref(relay)?;
         }
         if let Some(dag) = &self.dag_batches {
             if dag.wave_count == 0 || dag.op_count == 0 {
@@ -389,14 +411,13 @@ impl SealReserves {
             let receipt_bundle_digest = Hash32::from_bytes(take32(bytes, pos)?);
             let confirm_ms = take_u64(bytes, pos)?;
             let relay_count = take_u32(bytes, pos)?;
-            if relay_count == 0 {
-                return None;
-            }
-            Some(SealRelayRef {
+            let relay_ref = SealRelayRef {
                 receipt_bundle_digest,
                 confirm_ms,
                 relay_count,
-            })
+            };
+            validate_relay_ref(&relay_ref).ok()?;
+            Some(relay_ref)
         } else {
             None
         };
