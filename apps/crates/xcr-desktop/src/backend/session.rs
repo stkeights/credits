@@ -82,8 +82,11 @@ pub(super) fn derive_identity_from_seed_for_wallet(
     wallet_path: Option<&Path>,
 ) -> DerivedIdentity {
     let keys_seed = ZeroizingSeed::new(xcr_sdk::network_seed(master, mode.network()));
-    let (addr, kp, _) =
-        xcr_wallet::key_change::active_account_for_wallet(wallet_path, keys_seed.as_bytes());
+    let (addr, kp, _) = xcr_wallet::key_change::active_account_for_wallet_on_network(
+        wallet_path,
+        keys_seed.as_bytes(),
+        mode.network(),
+    );
     let pk = kp.public_key();
     let stealth_uri = xcr_sdk::stealth_keypair(keys_seed.as_bytes())
         .meta_address()

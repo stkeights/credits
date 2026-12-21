@@ -331,11 +331,14 @@ impl Worker<'_> {
         let res = rpc_call(ep, &req, RPC_TIMEOUT);
         match receipt_result(res.map_err(|e| std::io::Error::other(network_error(&e)))) {
             Ok(_) => {
-                recipient_shield::remember_paid(seed, &shield_to);
+                let shield_note = match recipient_shield::remember_paid(seed, &shield_to) {
+                    Ok(()) => String::new(),
+                    Err(e) => format!(" Couldn't update your scam-shield book ({e})."),
+                };
                 self.after_refund(seed, text, plan);
                 let shown = self.show(plan.amount);
                 self.ok(format!(
-                    "Refunded {shown} to {} on till {lane}'s lane. Refunds can't be undone.",
+                    "Refunded {shown} to {} on till {lane}'s lane. Refunds can't be undone.{shield_note}",
                     short(text)
                 ));
                 true

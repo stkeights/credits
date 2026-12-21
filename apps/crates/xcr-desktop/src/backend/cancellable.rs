@@ -184,10 +184,13 @@ pub(super) fn handle(cmd: CancellableCommand, ctx: &CommandCtx<'_>) {
                     CancellableBook::remember_made(&book, &seed, &signed);
                     remember_paid(&ctx.data_dir(), state, &seed, &to);
                     // The scam shield knows them from now on, as after any payment.
-                    xcr_wallet::recipient_shield::remember_paid(
+                    let shield_note = match xcr_wallet::recipient_shield::remember_paid(
                         &seed,
                         &xcr_wallet::recipient_shield::ShieldTo::both(&to, recipient),
-                    );
+                    ) {
+                        Ok(()) => String::new(),
+                        Err(e) => format!(" Couldn't update your scam-shield book ({e})."),
+                    };
                     record_in_book(
                         &ctx.data_dir(),
                         state,
@@ -201,7 +204,7 @@ pub(super) fn handle(cmd: CancellableCommand, ctx: &CommandCtx<'_>) {
                         super::snapshot::set_toast_with_undo(
                             st,
                             format!(
-                                "Sent {}. You can cancel it for {}: Undo here, or under Pending payments on Pay.",
+                                "Sent {}. You can cancel it for {}: Undo here, or under Pending payments on Pay.{shield_note}",
                                 amount.format_display(),
                                 window_label(window_secs)
                             ),
