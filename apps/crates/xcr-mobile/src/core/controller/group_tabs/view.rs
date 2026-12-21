@@ -423,7 +423,7 @@ pub fn build(book_path: &Path, seed: &[u8; 32]) -> GroupTabsView {
             };
         }
     };
-    let me = xcr_sdk::account_keypair(seed).address();
+    let me = xcr_wallet::key_change::resolve_active_account_for_seed(seed).0;
     let tabs = book
         .tabs
         .iter()
@@ -457,13 +457,13 @@ pub fn signed_amount(net_bits: i128) -> String {
         n if n > 0 => "+",
         _ => "−",
     };
-    match u64::try_from(net_bits.unsigned_abs()) {
-        Ok(bits) => format!("{sign}{}", Amount::from_bits(bits).format_display()),
-        Err(_) => format!("{sign}{} bits", net_bits.unsigned_abs()),
-    }
+    format!(
+        "{sign}{}",
+        Amount::from_bits(net_bits.unsigned_abs()).format_display()
+    )
 }
 
 /// The size of a balance as an amount (balances beyond every XCR there is show as the most).
 pub fn magnitude(net_bits: i128) -> Amount {
-    Amount::from_bits(u64::try_from(net_bits.unsigned_abs()).unwrap_or(u64::MAX))
+    Amount::from_bits(net_bits.unsigned_abs())
 }

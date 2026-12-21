@@ -56,6 +56,7 @@ use crate::core::{Command, Controller, Snapshot, now_secs};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PasteField {
     BuyerKey,
+    MediatorKey,
     Ticket,
     ReleaseCode,
 }
@@ -89,6 +90,7 @@ pub struct State {
     sell_xcr: String,
     sell_price: String,
     buyer_key: String,
+    mediator_key: String,
     lock_xcr: String,
     bond_pct: u64,
     reference: String,
@@ -113,6 +115,7 @@ impl Default for State {
             sell_xcr: String::new(),
             sell_price: String::new(),
             buyer_key: String::new(),
+            mediator_key: String::new(),
             lock_xcr: String::new(),
             bond_pct: 15,
             reference: String::new(),
@@ -142,6 +145,7 @@ impl State {
         let text = text.trim().to_owned();
         match field {
             PasteField::BuyerKey => self.buyer_key = text,
+            PasteField::MediatorKey => self.mediator_key = text,
             PasteField::Ticket => self.ticket = text,
             PasteField::ReleaseCode => self.release_code = text,
         }
@@ -221,10 +225,7 @@ pub fn coins(
     match st.coins {
         CoinsView::Offers => coin_offers(ui, pal, snap),
         CoinsView::Make => make_coin_offer(ui, pal, snap, st),
-        CoinsView::Mine => {
-            my_swaps(ui, pal, snap, ctrl);
-            None
-        }
+        CoinsView::Mine => my_swaps(ui, pal, snap, ctrl),
     }
 }
 
@@ -319,6 +320,25 @@ fn coin_offers(ui: &mut Ui, pal: &Palette, snap: &Snapshot) -> Option<Review> {
                     )),
                 );
             }
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if widgets::pill(ui, pal, "Accept offer").clicked() {
+                        let exact_xcr = off.xcr_amount.format_display();
+                        review = Some(
+                            Review::new(
+                                "You're accepting a swap offer",
+                                "Accept offer",
+                                Command::AcceptSwapOffer(off.offer_id),
+                            )
+                            .hero(format!(
+                                "{exact_xcr} for {} {}",
+                                off.counter_amount, off.counter_asset
+                            ))
+                            .address("Offer from", Hash32(off.maker_address.0).to_hex()),
+                        );
+                    }
+                });
+            });
         }
     });
     review
@@ -389,7 +409,8 @@ fn make_coin_offer(ui: &mut Ui, pal: &Palette, snap: &Snapshot, st: &mut State) 
     review
 }
 
-fn my_swaps(ui: &mut Ui, pal: &Palette, snap: &Snapshot, ctrl: &Controller) {
+fn my_swaps(ui: &mut Ui, pal: &Palette, snap: &Snapshot, ctrl: &Controller) -> Option<Review> {
+    let mut review = None;
     let me = snap.address;
     let now = now_secs();
     let mine: Vec<&AtomicSwapOffer> = snap
@@ -441,6 +462,17 @@ fn my_swaps(ui: &mut Ui, pal: &Palette, snap: &Snapshot, ctrl: &Controller) {
                         .color(pal.text_muted),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if widgets::pill(ui, pal, "Cancel offer").clicked() {
+                        review = Some(
+                            Review::new(
+                                "You're cancelling your swap offer",
+                                "Cancel offer",
+                                Command::CancelSwapOffer(off.offer_id),
+                            )
+                            .hero(off.xcr_amount.format_display())
+                            .line("Returns", "Your locked XCR back to your wallet"),
+                        );
+                    }
                     if widgets::pill(ui, pal, "Copy hash").clicked() {
                         ui.ctx().copy_text(off.hashlock.to_hex());
                     }
@@ -514,6 +546,7 @@ fn my_swaps(ui: &mut Ui, pal: &Palette, snap: &Snapshot, ctrl: &Controller) {
             }
         }
     });
+    review
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -622,7 +655,7 @@ fn cash_offers(ui: &mut Ui, pal: &Palette, snap: &Snapshot, st: &mut State) {
 fn sell(ui: &mut Ui, pal: &Palette, snap: &Snapshot, st: &mut State) -> Option<Review> {
     let mut review = None;
     let cap = snap.fiat.max_trade_limit_xcr();
-    let cap_amt = Amount::from_credits(cap).unwrap_or(Amount::ZERO);
+    let cap_amt = Amount::from_credits(u128::from(cap)).unwrap_or(Amount::ZERO);
 
     widgets::group_header(ui, pal, "1. Post an offer");
     pal.card().show(ui, |ui| {
@@ -640,7 +673,10 @@ fn sell(ui: &mut Ui, pal: &Palette, snap: &Snapshot, st: &mut State) -> Option<R
         widgets::note(
             ui,
             pal,
-            &format!("You can sell up to {} XCR per trade for now. Each completed trade raises it.", xcr_primitives::group_thousands(cap)),
+            &format!(
+                "You can sell up to {} XCR per trade for now. Each completed trade raises it.",
+                xcr_primitives::group_thousands(u128::from(cap))
+            ),
         );
         let xcr = xcr_field(&st.sell_xcr);
         let price_ok = st.sell_price.trim().parse::<f64>().is_ok_and(|v| v > 0.0);
@@ -692,6 +728,26 @@ fn sell(ui: &mut Ui, pal: &Palette, snap: &Snapshot, st: &mut State) -> Option<R
         if paste {
             st.paste = Some(PasteField::BuyerKey);
         }
+        let on_mainnet = snap.network == crate::core::net::Network::Mainnet;
+        let (_, paste_med) = widgets::field_with_action(
+            ui,
+            pal,
+            if on_mainnet {
+                "Verified mediator PQ key (required)"
+            } else {
+                "Mediator key (optional on practice)"
+            },
+            &mut st.mediator_key,
+            if on_mainnet {
+                "Paste agreed quantum-safe Hybrid mediator key"
+            } else {
+                "Leave blank for practice demo mediator, or paste PQ key"
+            },
+            Some("Paste"),
+        );
+        if paste_med {
+            st.paste = Some(PasteField::MediatorKey);
+        }
         widgets::amount(ui, pal, "XCR to lock", &mut st.lock_xcr, "XCR", None);
         widgets::label(ui, pal, "Your safety bond");
         widgets::segmented(
@@ -711,6 +767,15 @@ fn sell(ui: &mut Ui, pal: &Palette, snap: &Snapshot, st: &mut State) -> Option<R
         let bond = trade.map(|t| seller_bond(t, st.bond_pct));
         let total = trade.zip(bond).map(|(t, b)| fiat_lock_total(t, b));
         let key_ok = xcr_wallet::fiat_escrow::decode_pubkey_hex66(&st.buyer_key).is_some();
+        let med_trimmed = st.mediator_key.trim();
+        let med_decoded = if med_trimmed.is_empty() {
+            None
+        } else {
+            xcr_wallet::fiat_escrow::decode_pubkey_hex66(med_trimmed)
+        };
+        let med_is_demo = med_decoded
+            .is_some_and(|pk| pk == xcr_wallet::fiat_escrow::default_community_mediator_pubkey());
+        let med_not_pq = med_decoded.is_some_and(|pk| !pk.scheme.is_quantum_safe_account());
         if let (Some(b), Some(t)) = (bond, total) {
             widgets::kv(
                 ui,
@@ -730,6 +795,16 @@ fn sell(ui: &mut Ui, pal: &Palette, snap: &Snapshot, st: &mut State) -> Option<R
             &[
                 (st.buyer_key.trim().is_empty(), "Paste the buyer's key"),
                 (!key_ok, "That key isn't valid"),
+                (
+                    on_mainnet && med_trimmed.is_empty(),
+                    "Paste a verified PQ mediator key",
+                ),
+                (
+                    !med_trimmed.is_empty() && med_decoded.is_none(),
+                    "That mediator key isn't valid",
+                ),
+                (on_mainnet && med_is_demo, "Demo mediator is off on Mainnet"),
+                (on_mainnet && med_not_pq, "Mainnet needs a PQ mediator key"),
                 (trade.is_none(), "Enter the XCR to lock"),
                 (trade.is_some_and(|a| a > cap_amt), "Over your trade limit"),
                 (
@@ -748,26 +823,28 @@ fn sell(ui: &mut Ui, pal: &Palette, snap: &Snapshot, st: &mut State) -> Option<R
             } else {
                 st.reference.trim().to_owned()
             };
-            review = Some(
-                Review::new(
-                    "You're locking XCR for a cash trade",
-                    format!("Lock {}", snap.show(total)),
-                    Command::LockFiatEscrow {
-                        buyer_key_hex: st.buyer_key.trim().to_owned(),
-                        trade,
-                        bond_pct: st.bond_pct,
-                        label: reference.clone(),
-                    },
-                )
-                .hero(snap.show(total))
-                .line("For the buyer", snap.show(trade))
-                .line("Your bond", snap.show(bond))
-                .line("Reference", reference)
-                .warn(
-                    "Only release after the money is in your bank account. If you never \
-                     release, the mediator can award the XCR and your bond to the buyer.",
-                ),
-            );
+            let mut rev = Review::new(
+                "You're locking XCR for a cash trade",
+                format!("Lock {}", snap.show(total)),
+                Command::LockFiatEscrow {
+                    buyer_key_hex: st.buyer_key.trim().to_owned(),
+                    mediator_key_hex: med_trimmed.to_owned(),
+                    trade,
+                    bond_pct: st.bond_pct,
+                    label: reference.clone(),
+                },
+            )
+            .hero(snap.show(total))
+            .line("For the buyer", snap.show(trade))
+            .line("Your bond", snap.show(bond))
+            .line("Reference", reference);
+            if !med_trimmed.is_empty() {
+                rev = rev.line("Mediator key", med_trimmed.to_owned());
+            }
+            review = Some(rev.warn(
+                "Only release after the money is in your bank account. If you never \
+                 release, the mediator can award the XCR and your bond to the buyer.",
+            ));
             st.buyer_key.clear();
             st.lock_xcr.clear();
         }

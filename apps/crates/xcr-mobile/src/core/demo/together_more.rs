@@ -59,7 +59,7 @@ pub(super) fn demo_group_tabs(me: Address) -> GroupTabsView {
     let member = |address, name: &str, net_xcr: i128| MemberRow {
         address,
         name: name.into(),
-        net_bits: net_xcr * i128::from(xcr_primitives::BITS_PER_CREDIT),
+        net_bits: net_xcr * (xcr_primitives::BITS_PER_CREDIT as i128),
         me: address == me,
     };
     let lisbon = TabCard {
@@ -71,7 +71,7 @@ pub(super) fn demo_group_tabs(me: Address) -> GroupTabsView {
             member(jon, "Jon", -10),
         ],
         counted: 2,
-        my_net_bits: -50 * i128::from(xcr_primitives::BITS_PER_CREDIT),
+        my_net_bits: -50 * (xcr_primitives::BITS_PER_CREDIT as i128),
         plan: vec![
             PlanRow {
                 from: "Sam".into(),

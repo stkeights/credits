@@ -164,6 +164,26 @@ pub trait Platform: 'static {
     /// `UIScreenCapturedDidChangeNotification`), so the cover goes up at once even if the app
     /// is idle. Called once, when the app starts.
     fn watch_screen_capture(&self, _changed: Arc<dyn Fn() + Send + Sync>) {}
+
+    /// Calls `changed` whenever the soft keyboard / IME frame changes (iOS
+    /// `UIKeyboardWillChangeFrameNotification`) so `safe_area()` updates immediately.
+    fn watch_keyboard(&self, _changed: Arc<dyn Fn() + Send + Sync>) {}
+
+    /// The OS dark-mode preference when winit cannot detect it directly (Android
+    /// `Configuration.UI_MODE_NIGHT_MASK`). `None` leaves detection to winit/egui.
+    fn system_dark_mode(&self) -> Option<bool> {
+        None
+    }
+
+    /// Syncs the native status-bar / navigation-bar icon polarity with the active theme
+    /// (`dark_bg = true` → light icons on Smoked Gunmetal; `false` → dark icons on Mist Pewter).
+    fn sync_status_bar(&self, _window: &Window, _dark_bg: bool) {}
+
+    /// The device's current local UTC offset in seconds (e.g. `-18_000` for UTC-5).
+    /// `None` gracefully falls back to UTC.
+    fn local_utc_offset_secs(&self) -> Option<i32> {
+        None
+    }
 }
 
 /// Derives insets from the window's inner rectangle. On iOS winit reports the safe area as the
@@ -246,6 +266,8 @@ struct Runner<P: Platform> {
     back: bool,
     /// The system's reduce-motion setting, read on every resume.
     reduce_motion: bool,
+    /// Last dark-mode polarity pushed to the native status/nav bar, to avoid redundant JNI/UIKit calls.
+    status_bar_dark: Option<bool>,
 }
 
 impl<P: Platform> Runner<P> {
@@ -264,6 +286,7 @@ impl<P: Platform> Runner<P> {
             next_repaint: None,
             back: false,
             reduce_motion: false,
+            status_bar_dark: None,
         }
     }
 
@@ -300,6 +323,9 @@ impl<P: Platform> Runner<P> {
             let ctx = self.ctx.clone();
             self.platform
                 .watch_screen_capture(Arc::new(move || ctx.request_repaint()));
+            let ctx = self.ctx.clone();
+            self.platform
+                .watch_keyboard(Arc::new(move || ctx.request_repaint()));
         }
     }
 
@@ -419,6 +445,8 @@ impl<P: Platform> Runner<P> {
             right: raw.right / zoom,
         };
         app.set_reduce_motion(&self.ctx, self.reduce_motion);
+        app.set_system_dark_mode(&self.ctx, self.platform.system_dark_mode());
+        app.set_utc_offset_secs(&self.ctx, self.platform.local_utc_offset_secs());
         // A link the system asked the app to open (`crate::open_link`).
         if let Some(link) = crate::links::take() {
             app.accept_link(link);
@@ -427,6 +455,11 @@ impl<P: Platform> Runner<P> {
 
         let back = std::mem::take(&mut self.back);
         let output = self.ctx.run(input, |ctx| app.ui(ctx, insets, back));
+        let is_dark = app.is_dark(&self.ctx);
+        if self.status_bar_dark != Some(is_dark) {
+            self.status_bar_dark = Some(is_dark);
+            self.platform.sync_status_bar(&live.window, is_dark);
+        }
         if let Some(h) = app.take_haptic() {
             self.platform.haptic(h);
         }

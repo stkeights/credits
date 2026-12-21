@@ -51,7 +51,7 @@ impl Worker {
         in_ticker: &str,
         max_in_units: u64,
         out_asset_id: Option<Hash32>,
-        min_out: u64,
+        min_out: u128,
     ) {
         let Some(seed) = self.seed() else { return };
         // The network fee is paid in XCR.

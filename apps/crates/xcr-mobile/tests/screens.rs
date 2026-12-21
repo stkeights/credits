@@ -242,6 +242,13 @@ const DEEPER: &[(&str, Setup)] = &[
         a.open_other_assets(Some(xcr_multichain::ExternalAsset::Ltc), true)
     }),
     ("other-assets-settings", |a| a.open_other_assets_settings()),
+    ("pay-subscriptions", |a| {
+        a.open_payments(PaymentsScreen::Subscriptions)
+    }),
+    ("pay-private-balance", |a| a.open(Route::PrivatePool)),
+    ("security-account-keys", |a| a.open(Route::KeyUpgrade)),
+    ("security-multisig", |a| a.open(Route::Multisig)),
+    ("security-cold-sign", |a| a.open(Route::ColdSign)),
 ];
 
 /// Restoring a wallet from a metal plate or a damaged phrase, on first run.
@@ -371,7 +378,7 @@ fn render_all_screens() {
     let dir = std::path::PathBuf::from(
         std::env::var("XCR_SCREENS_DIR").unwrap_or_else(|_| "target/screens".into()),
     );
-    std::fs::create_dir_all(&dir).unwrap();
+    xcr_secrets::ensure_owner_only_dir(&dir).unwrap();
     let save = |h: &mut Harness<'static, MobileApp>, name: &str| {
         h.render()
             .expect("render")

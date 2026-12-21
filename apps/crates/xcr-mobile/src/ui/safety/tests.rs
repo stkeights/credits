@@ -148,3 +148,146 @@ fn live_veto_banner_shows_on_active_claim_and_unfinalized_gifts_never_surface() 
         "unfinalized legacy gift must never render"
     );
 }
+
+#[test]
+fn vault_actions_require_review_and_never_sign_on_one_tap() {
+    let ctx = egui::Context::default();
+    let mut app = MobileApp::new(&ctx, Controller::offline(demo_snapshot(Appearance::Light)));
+    app.open_safeguards(Section::Vault);
+    app.safety.vault_deposit = "10".into();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(393.0, 2600.0))
+        .build_state(
+            |ctx, app: &mut MobileApp| app.ui(ctx, Insets::default(), false),
+            app,
+        );
+    h.run_steps(2);
+    assert!(h.state().review.is_none());
+
+    // Deposit must open the Review sheet (never sign immediately).
+    h.get_by_label("Move into Safety Vault").click();
+    h.run_steps(2);
+    assert!(
+        h.state().review.is_some(),
+        "Vault deposit bypassed Review sheet!"
+    );
+    h.state_mut().review = None;
+
+    // External withdrawal must open Review with a destination warning.
+    h.state_mut().safety.vault_withdraw = "20".into();
+    h.state_mut().safety.vault_destination = "address:9f2c41aa0b7e".into();
+    h.run_steps(2);
+    h.get_by_label("Queue withdrawal").click();
+    h.run_steps(2);
+    let rev = h
+        .state()
+        .review
+        .as_ref()
+        .expect("Vault withdrawal bypassed Review sheet!");
+    assert!(
+        rev.address.is_some(),
+        "external destination missing in Review"
+    );
+    assert!(
+        !rev.warnings.is_empty(),
+        "external withdrawal missing warning in Review"
+    );
+    h.state_mut().review = None;
+
+    // Emergency cancel must also open Review.
+    h.get_by_label("Emergency cancel").click();
+    h.run_steps(2);
+    assert!(
+        h.state().review.is_some(),
+        "Vault emergency cancel bypassed Review sheet!"
+    );
+}
+
+#[test]
+fn legacy_actions_require_review_and_structured_form_compiles() {
+    let mut snap = demo_snapshot(Appearance::Light);
+    snap.legacy.synced = true;
+    snap.legacy.status = xcr_p2p::LegacyOwnerStatusWire {
+        owner: snap.address,
+        has_policy: true,
+        recipient_count: 1,
+        inactivity_epochs: 525_600,
+        grace_epochs: 43_200,
+        last_active_epoch: 100,
+        claim_started_epoch: None,
+        finalized_epoch: None,
+        active_epoch: 200,
+    };
+    let ctx = egui::Context::default();
+    let mut app = MobileApp::new(&ctx, Controller::offline(snap));
+    app.open_safeguards(Section::Legacy);
+    app.safety.legacy_rows = vec![
+        super::LegacyRow {
+            who: "@alex.xcr".into(),
+            share: "60".into(),
+            note: "For the workshop".into(),
+        },
+        super::LegacyRow {
+            who: "@maya.xcr".into(),
+            share: "40".into(),
+            note: String::new(),
+        },
+    ];
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(393.0, 2600.0))
+        .build_state(
+            |ctx, app: &mut MobileApp| app.ui(ctx, Insets::default(), false),
+            app,
+        );
+    h.run_steps(2);
+    assert!(h.state().review.is_none());
+
+    // Save Legacy Split Plan opens Review.
+    h.get_by_label("Save Legacy Split Plan").click();
+    h.run_steps(2);
+    assert!(
+        h.state().review.is_some(),
+        "Save Legacy Split Plan bypassed Review sheet!"
+    );
+    h.state_mut().review = None;
+
+    // Clear Plan opens Review.
+    h.get_by_label("Clear Plan").click();
+    h.run_steps(2);
+    assert!(
+        h.state().review.is_some(),
+        "Clear Plan bypassed Review sheet!"
+    );
+    h.state_mut().review = None;
+
+    // Heartbeat Check-In opens Review.
+    h.get_by_label("Heartbeat Check-In").click();
+    h.run_steps(2);
+    assert!(
+        h.state().review.is_some(),
+        "Heartbeat Check-In bypassed Review sheet!"
+    );
+}
+
+#[test]
+fn grow_vault_tab_links_truthfully_to_security_safety_vault() {
+    let ctx = egui::Context::default();
+    let mut app = MobileApp::new(&ctx, Controller::offline(demo_snapshot(Appearance::Light)));
+    app.open_vault();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(393.0, 1400.0))
+        .build_state(
+            |ctx, app: &mut MobileApp| app.ui(ctx, Insets::default(), false),
+            app,
+        );
+    h.run_steps(2);
+    assert!(
+        h.query_by_label_contains("This lock is kept by the app on this phone")
+            .is_none(),
+        "false local-only vault claim must be removed"
+    );
+    h.get_by_label("Open Safety Vault").click();
+    h.run_steps(2);
+    assert_eq!(h.state().route(), Some(crate::ui::Route::Safeguards));
+    assert_eq!(h.state().safety.section, Section::Vault);
+}

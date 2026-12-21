@@ -63,8 +63,8 @@ pub(super) enum KeyKind {
 /// Network fees a new trading key may spend, as multiples of the smallest fee. Enough for an
 /// order at a busy moment, and for a few dozen orders a day; the owner can change both under
 /// "More limits".
-const FEE_PER_ORDER_DEFAULT: u64 = 4;
-const FEE_PER_DAY_DEFAULT: u64 = 100;
+const FEE_PER_ORDER_DEFAULT: u128 = 4;
+const FEE_PER_DAY_DEFAULT: u128 = 100;
 
 pub(super) struct TradeKeyState {
     pub(super) kind: KeyKind,
@@ -306,9 +306,9 @@ fn bind_review(
     delegate: String,
     band: TradeKeyBand,
     per: &str,
-    mid: Option<u64>,
+    mid: Option<u128>,
 ) -> Review {
-    let price = |bits: u64| format_xcr_bits(bits, false);
+    let price = |bits: u128| format_xcr_bits(bits, false);
     let buys = if band.max_buy_price_bits == 0 {
         String::from("Never")
     } else {

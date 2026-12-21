@@ -189,7 +189,7 @@ pub fn load(dir: &Path, owner: &Address, network: Network) -> Vec<SocketAddr> {
 
 /// Keeps `addrs` as this wallet's computer on `network`.
 pub fn save(dir: &Path, owner: &Address, network: Network, addrs: &[SocketAddr]) -> io::Result<()> {
-    std::fs::create_dir_all(dir)?;
+    xcr_secrets::ensure_owner_only_dir(dir)?;
     let text: String = addrs.iter().map(|a| format!("{a}\n")).collect();
     super::storage::write_atomic(&record_path(dir, owner, network), text.as_bytes())
 }

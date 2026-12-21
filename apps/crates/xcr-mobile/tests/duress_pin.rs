@@ -50,7 +50,7 @@ use xcr_wallet::offline::OfflineAction;
 use xcr_wallet::wallet_safety::SafetyAction;
 
 const PASSCODE: &str = "correct horse";
-const PIN: &str = "135790";
+const PIN: &str = "13579024";
 
 /// A duress PIN set inside a decoy lives in the app's process until the decoy locks (one app,
 /// one wallet open), so the tests that set one take turns.
@@ -203,7 +203,7 @@ fn the_duress_pin_opens_only_the_decoy() {
     // Inside the decoy, "setting a duress PIN" can't touch the real wallet.
     ctrl.send(Command::Safety(SafetyCommand::SetDuressPin {
         passcode: PIN.into(),
-        pin: "24680".into(),
+        pin: "24680135".into(),
         decoy_words: String::new(),
     }));
     wait(&ctrl, "pretend duress", |s| s.safety.duress_on);
@@ -224,7 +224,7 @@ fn the_duress_pin_opens_only_the_decoy() {
     ctrl.send(Command::Lock);
     wait(&ctrl, "lock", |s| s.locked);
     ctrl.send(Command::Unlock {
-        passcode: "24680".into(),
+        passcode: "24680135".into(),
     });
     let s = wait(&ctrl, "refused", wrong);
     assert!(s.locked);
@@ -298,8 +298,8 @@ fn a_decoy_takes_only_its_own_passcode_for_the_duress_pin_as_a_real_wallet_does(
     // The real wallet refuses the other wallet's passcode (its duress PIN), and a wrong one,
     // in the same words.
     let refused = (String::from("That isn't this wallet's password."), false);
-    assert_eq!(set(PIN, "731905"), refused);
-    assert_eq!(set("not a passcode", "731905"), refused);
+    assert_eq!(set(PIN, "73190582"), refused);
+    assert_eq!(set("not a passcode", "73190582"), refused);
     assert_eq!(remove(PIN), refused);
     ctrl.send(Command::Lock);
     wait(&ctrl, "lock", |s| s.locked);
@@ -311,15 +311,15 @@ fn a_decoy_takes_only_its_own_passcode_for_the_duress_pin_as_a_real_wallet_does(
     });
     wait(&ctrl, "decoy", |s| s.ready());
     let file = std::fs::read(dir.join("wallet.dat")).unwrap();
-    assert_eq!(set(PASSCODE, "731905"), refused);
+    assert_eq!(set(PASSCODE, "73190582"), refused);
     assert_eq!(remove(PASSCODE), refused);
-    assert_eq!(set("not a passcode", "731905"), refused);
+    assert_eq!(set("not a passcode", "73190582"), refused);
     assert!(!ctrl.snapshot().safety.duress_on);
-    assert_eq!(set(PIN, "731905"), ("Duress PIN is on.".into(), true));
+    assert_eq!(set(PIN, "73190582"), ("Duress PIN is on.".into(), true));
     // A second PIN is refused as a real wallet refuses one, but only for its own passcode.
-    let (second, ok) = set(PIN, "246802");
+    let (second, ok) = set(PIN, "24680219");
     assert!(!ok && second.contains("already set"), "{second}");
-    assert_eq!(set(PASSCODE, "246802"), refused);
+    assert_eq!(set(PASSCODE, "24680219"), refused);
     assert_eq!(remove(PASSCODE), refused);
     assert!(ctrl.snapshot().safety.duress_on);
     assert_eq!(remove(PIN), ("Duress PIN is off.".into(), true));

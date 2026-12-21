@@ -79,6 +79,21 @@ impl Worker {
         // Each network has its own keys and address; the seed's lock is released before
         // the state's is taken.
         tell_core_network(n);
+        // Persist the target network before publishing `st.network` so a restart immediately
+        // after observing the switch never reads the previous network from disk.
+        {
+            let st = read(&self.state);
+            crate::core::storage::Settings {
+                appearance: st.appearance,
+                hide_figures: st.hide_figures,
+                network: n,
+                handle: st.handle.clone(),
+                backup_confirmed: st.backup_confirmed,
+                device_bound: st.device_bound,
+                biometric_unlock: st.biometric_unlock,
+            }
+            .save(&self.paths);
+        }
         let switched = self.seed.lock().unwrap().as_mut().map(|s| {
             s.set_network(n.profile());
             UnlockedSeed::new(ZeroizingSeed::new(*s.master()), n.profile())

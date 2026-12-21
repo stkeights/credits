@@ -44,7 +44,9 @@ use xcr_primitives::Amount;
 use xcr_sdk::{UnlockedSeed, ZeroizingSeed, decode_mnemonic_24};
 
 use super::Worker;
-use super::shared::{apply_identity, mutate, network_error, read, toast};
+use super::shared::{
+    apply_identity, apply_identity_for_wallet, mutate, network_error, read, toast,
+};
 use super::wallet_move::PENDING_MOVE;
 use crate::core::MIN_PASSCODE_LEN;
 use crate::core::net::Network;
@@ -151,6 +153,9 @@ impl Worker {
             st.warranty = Default::default();
             // The Lightning payments are per wallet too.
             st.lightning = Default::default();
+            // Silent SOS and scam-shield settings clear atomically with `locked = true`.
+            st.shield = Default::default();
+            st.sos = Default::default();
         });
     }
 
@@ -165,9 +170,20 @@ impl Worker {
         // decoy alike, before it shows as open (`sos.rs`). Done again after the command, when
         // core is told which wallet opened, it finds them there and writes nothing.
         self.ensure_sos_covers();
-        let s = UnlockedSeed::new(s, read(&self.state).network.profile());
+        let network = read(&self.state).network.profile();
+        let s = UnlockedSeed::new(s, network);
         self.begin_session(role);
-        mutate(&self.state, |st| apply_identity(st, &s));
+        let wallet_path = (!role.is_decoy()).then(|| self.paths.wallet());
+        if let Some(wp) = &wallet_path {
+            xcr_wallet::key_change::register_active_account_wallet_for_network(
+                s.as_bytes(),
+                wp.clone(),
+                network,
+            );
+        }
+        mutate(&self.state, |st| {
+            apply_identity_for_wallet(st, &s, wallet_path.as_deref());
+        });
         self.load_notebook(s.as_bytes(), role);
         self.load_swaps_and_fiat();
         self.load_home_node();
@@ -235,11 +251,14 @@ impl Worker {
             store.remove(BIOMETRIC_SEED);
         }
 
-        let unlocked = UnlockedSeed::new(
-            ZeroizingSeed::new(seed),
-            read(&self.state).network.profile(),
-        );
+        let unlocked_network = read(&self.state).network.profile();
+        let unlocked = UnlockedSeed::new(ZeroizingSeed::new(seed), unlocked_network);
         let keys = *unlocked.as_bytes();
+        xcr_wallet::key_change::register_active_account_wallet_for_network(
+            &keys,
+            self.paths.wallet(),
+            unlocked_network,
+        );
         let network = mutate(&self.state, |st| {
             st.initialized = true;
             st.device_bound = key.is_some();

@@ -39,7 +39,8 @@ use xcr_primitives::{Address, Amount, Hash32, VaultState};
 use xcr_sdk::{DEFAULT_SAFETY_VAULT_TIMELOCK_MS, SlotRole, UnlockedSeed, WalletNotebook};
 use xcr_wallet::wallet_safety::{self, SafetyAction, SafetyView, notebook_path};
 
-use crate::core::controller::{Shared, Worker, apply_identity, mutate, read, toast};
+use crate::core::controller::shared::apply_identity_for_wallet;
+use crate::core::controller::{Shared, Worker, mutate, read, toast};
 use crate::core::net::Network;
 use crate::core::state::{LegacyView, ShamirView, Snapshot};
 use crate::core::storage::{
@@ -96,12 +97,25 @@ pub(crate) fn reset_network_scoped_state(
     st.shield = Default::default();
     st.estate = Default::default();
     st.sos = Default::default();
+    st.private_pool = Default::default();
+    st.key_upgrade = Default::default();
+    st.subscriptions = Default::default();
+    st.multisig = Default::default();
+    st.cold_sign = Default::default();
     st.safety.alerts.clear();
     st.safety.unseen = 0;
     st.safety.send_envelope = None;
 
     if let Some(s) = unlocked {
-        apply_identity(st, s);
+        let wallet_path = (!paths.decoy_open()).then(|| paths.wallet());
+        if let Some(wp) = &wallet_path {
+            xcr_wallet::key_change::register_active_account_wallet_for_network(
+                s.as_bytes(),
+                wp.clone(),
+                target_network.profile(),
+            );
+        }
+        apply_identity_for_wallet(st, s, wallet_path.as_deref());
         reload_notebook(paths, st, s.as_bytes());
         crate::core::controller::swaps::load_scoped_swaps_and_fiat(paths, st);
     } else {
@@ -173,6 +187,11 @@ pub(crate) fn clear_wallet_view(st: &mut Snapshot) {
     st.estate = fresh.estate;
     st.sos = fresh.sos;
     st.tax = fresh.tax;
+    st.private_pool = fresh.private_pool;
+    st.key_upgrade = fresh.key_upgrade;
+    st.subscriptions = fresh.subscriptions;
+    st.multisig = fresh.multisig;
+    st.cold_sign = fresh.cold_sign;
     st.last_sync = None;
     // A decoy made on this phone was never "backed up" here; don't nag about it.
     st.backup_confirmed = true;

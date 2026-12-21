@@ -47,7 +47,7 @@ use winit::platform::android::WindowExtAndroid;
 use winit::platform::android::activity::{AndroidApp, WindowManagerFlags};
 use winit::window::Window;
 use xcr_mobile::runner::Wake;
-use xcr_mobile::{Insets, Platform};
+use xcr_mobile::{Haptic, Insets, Platform};
 
 struct Android {
     app: AndroidApp,
@@ -63,20 +63,28 @@ impl Platform for Android {
     }
 
     fn safe_area(&self, window: &Window) -> Insets {
-        // The content rect is the part of the screen not covered by the status and
-        // navigation bars, in physical pixels.
+        // Combine winit's `content_rect()` with Android `WindowInsets` (`systemBars | ime`) so
+        // the bottom inset reflects both the gesture/nav bar and the live soft keyboard height.
         let r = window.content_rect();
         let size = window.inner_size();
-        if r.right <= r.left || r.bottom <= r.top {
-            return Insets::default();
+        let s = (window.scale_factor() as f32).max(1.0);
+        let mut insets = if r.right > r.left && r.bottom > r.top {
+            Insets {
+                top: r.top.max(0) as f32 / s,
+                left: r.left.max(0) as f32 / s,
+                right: (size.width as i32 - r.right).max(0) as f32 / s,
+                bottom: (size.height as i32 - r.bottom).max(0) as f32 / s,
+            }
+        } else {
+            Insets::default()
+        };
+        if let Ok(Some(win_insets)) = query_window_insets_px(&self.app) {
+            insets.top = insets.top.max(win_insets[0] as f32 / s);
+            insets.bottom = insets.bottom.max(win_insets[1] as f32 / s);
+            insets.left = insets.left.max(win_insets[2] as f32 / s);
+            insets.right = insets.right.max(win_insets[3] as f32 / s);
         }
-        let s = window.scale_factor() as f32;
-        Insets {
-            top: r.top.max(0) as f32 / s,
-            left: r.left.max(0) as f32 / s,
-            right: (size.width as i32 - r.right).max(0) as f32 / s,
-            bottom: (size.height as i32 - r.bottom).max(0) as f32 / s,
-        }
+        insets
     }
 
     fn set_clipboard(&self, text: &str) {
@@ -109,6 +117,41 @@ impl Platform for Android {
             self.app.clone(),
             self.data_dir(),
         )))
+    }
+
+    fn haptic(&self, haptic: Haptic) {
+        if let Err(e) = perform_haptic(&self.app, haptic) {
+            log::debug!("haptic: {e}");
+        }
+    }
+
+    fn reduce_motion(&self) -> bool {
+        query_reduce_motion(&self.app).unwrap_or(false)
+    }
+
+    fn text_scale(&self) -> f32 {
+        query_font_scale(&self.app).unwrap_or(1.0).clamp(1.0, 2.0)
+    }
+
+    fn take_opened_link(&self) -> Option<String> {
+        take_intent_uri(&self.app)
+            .inspect_err(|e| log::warn!("deep link: {e}"))
+            .ok()
+            .flatten()
+    }
+
+    fn system_dark_mode(&self) -> Option<bool> {
+        query_night_mode(&self.app).ok().flatten()
+    }
+
+    fn sync_status_bar(&self, _window: &Window, dark_bg: bool) {
+        if let Err(e) = apply_system_bar_polarity(&self.app, dark_bg) {
+            log::debug!("status bar polarity: {e}");
+        }
+    }
+
+    fn local_utc_offset_secs(&self) -> Option<i32> {
+        query_local_utc_offset_secs(&self.app).ok()
     }
 }
 
@@ -376,6 +419,366 @@ fn set_clipboard(app: &AndroidApp, text: &str) -> jni::errors::Result<()> {
             &[JValue::Object(&clip)],
         )?;
         Ok(())
+    })
+}
+
+/// Queries combined `[top, bottom, left, right]` insets in physical pixels for system bars + IME.
+/// Uses `WindowInsets.getInsets(Type.systemBars() | Type.ime())` on API 30+ (including API 35)
+/// and falls back to `getSystemWindowInset*()` on API 26–29.
+fn query_window_insets_px(app: &AndroidApp) -> jni::errors::Result<Option<[i32; 4]>> {
+    with_jni(app, |env, activity| {
+        let win = env
+            .call_method(activity, "getWindow", "()Landroid/view/Window;", &[])?
+            .l()?;
+        if win.is_null() {
+            return Ok(None);
+        }
+        let decor = env
+            .call_method(&win, "getDecorView", "()Landroid/view/View;", &[])?
+            .l()?;
+        if decor.is_null() {
+            return Ok(None);
+        }
+        let wi = env
+            .call_method(
+                &decor,
+                "getRootWindowInsets",
+                "()Landroid/view/WindowInsets;",
+                &[],
+            )?
+            .l()?;
+        if wi.is_null() {
+            return Ok(None);
+        }
+        let sdk = env
+            .get_static_field("android/os/Build$VERSION", "SDK_INT", "I")?
+            .i()?;
+        if sdk >= 30 {
+            let sys_bars = env
+                .call_static_method("android/view/WindowInsets$Type", "systemBars", "()I", &[])?
+                .i()?;
+            let ime = env
+                .call_static_method("android/view/WindowInsets$Type", "ime", "()I", &[])?
+                .i()?;
+            let ins = env
+                .call_method(
+                    &wi,
+                    "getInsets",
+                    "(I)Landroid/graphics/Insets;",
+                    &[JValue::Int(sys_bars | ime)],
+                )?
+                .l()?;
+            if ins.is_null() {
+                return Ok(None);
+            }
+            let top = env.get_field(&ins, "top", "I")?.i()?.max(0);
+            let bottom = env.get_field(&ins, "bottom", "I")?.i()?.max(0);
+            let left = env.get_field(&ins, "left", "I")?.i()?.max(0);
+            let right = env.get_field(&ins, "right", "I")?.i()?.max(0);
+            Ok(Some([top, bottom, left, right]))
+        } else {
+            let top = env
+                .call_method(&wi, "getSystemWindowInsetTop", "()I", &[])?
+                .i()?
+                .max(0);
+            let bottom = env
+                .call_method(&wi, "getSystemWindowInsetBottom", "()I", &[])?
+                .i()?
+                .max(0);
+            let left = env
+                .call_method(&wi, "getSystemWindowInsetLeft", "()I", &[])?
+                .i()?
+                .max(0);
+            let right = env
+                .call_method(&wi, "getSystemWindowInsetRight", "()I", &[])?
+                .i()?
+                .max(0);
+            Ok(Some([top, bottom, left, right]))
+        }
+    })
+}
+
+/// Reads and consumes an incoming `ACTION_VIEW` deep link (`xcr:` or `https://xcr-credits.com/pay#`)
+/// from the Activity's current Intent.
+fn take_intent_uri(app: &AndroidApp) -> jni::errors::Result<Option<String>> {
+    with_jni(app, |env, activity| {
+        let intent = env
+            .call_method(activity, "getIntent", "()Landroid/content/Intent;", &[])?
+            .l()?;
+        if intent.is_null() {
+            return Ok(None);
+        }
+        let action = env
+            .call_method(&intent, "getAction", "()Ljava/lang/String;", &[])?
+            .l()?;
+        if action.is_null() {
+            return Ok(None);
+        }
+        let action_str: String = env.get_string(&action.into())?.into();
+        if action_str != "android.intent.action.VIEW" {
+            return Ok(None);
+        }
+        let data_str = env
+            .call_method(&intent, "getDataString", "()Ljava/lang/String;", &[])?
+            .l()?;
+        if data_str.is_null() {
+            return Ok(None);
+        }
+        let uri: String = env.get_string(&data_str.into())?.into();
+        // Clear the intent's data so returning from background doesn't replay the same link.
+        let null_uri = JObject::null();
+        let _ = env.call_method(
+            &intent,
+            "setData",
+            "(Landroid/net/Uri;)Landroid/content/Intent;",
+            &[JValue::Object(&null_uri)],
+        );
+        Ok((!uri.trim().is_empty()).then_some(uri))
+    })
+}
+
+/// Queries `Configuration.uiMode & UI_MODE_NIGHT_MASK`: `Some(true)` for night, `Some(false)` for light.
+fn query_night_mode(app: &AndroidApp) -> jni::errors::Result<Option<bool>> {
+    const UI_MODE_NIGHT_MASK: i32 = 0x30;
+    const UI_MODE_NIGHT_NO: i32 = 0x10;
+    const UI_MODE_NIGHT_YES: i32 = 0x20;
+    with_jni(app, |env, activity| {
+        let res = env
+            .call_method(
+                activity,
+                "getResources",
+                "()Landroid/content/res/Resources;",
+                &[],
+            )?
+            .l()?;
+        if res.is_null() {
+            return Ok(None);
+        }
+        let cfg = env
+            .call_method(
+                &res,
+                "getConfiguration",
+                "()Landroid/content/res/Configuration;",
+                &[],
+            )?
+            .l()?;
+        if cfg.is_null() {
+            return Ok(None);
+        }
+        let ui_mode = env.get_field(&cfg, "uiMode", "I")?.i()?;
+        match ui_mode & UI_MODE_NIGHT_MASK {
+            UI_MODE_NIGHT_YES => Ok(Some(true)),
+            UI_MODE_NIGHT_NO => Ok(Some(false)),
+            _ => Ok(None),
+        }
+    })
+}
+
+/// Syncs Android status and navigation bar icon polarity with the active theme (`dark_bg = true`
+/// → light icons on Smoked Gunmetal `#0C0E11`; `false` → dark icons on Mist Pewter `#E6E9EF`).
+fn apply_system_bar_polarity(app: &AndroidApp, dark_bg: bool) -> jni::errors::Result<()> {
+    // WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS (8) | APPEARANCE_LIGHT_NAVIGATION_BARS (16)
+    const LIGHT_BARS_MASK: i32 = 8 | 16;
+    // View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR (0x2000) | SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR (0x0010)
+    const LEGACY_LIGHT_FLAGS: i32 = 0x2000 | 0x0010;
+    let bar_color: i32 = if dark_bg {
+        0xFF0C_0E11u32 as i32
+    } else {
+        0xFFE6_E9EFu32 as i32
+    };
+    with_jni(app, |env, activity| {
+        let win = env
+            .call_method(activity, "getWindow", "()Landroid/view/Window;", &[])?
+            .l()?;
+        if win.is_null() {
+            return Ok(());
+        }
+        let _ = env.call_method(&win, "setStatusBarColor", "(I)V", &[JValue::Int(bar_color)]);
+        let _ = env.call_method(
+            &win,
+            "setNavigationBarColor",
+            "(I)V",
+            &[JValue::Int(bar_color)],
+        );
+        let sdk = env
+            .get_static_field("android/os/Build$VERSION", "SDK_INT", "I")?
+            .i()?;
+        if sdk >= 30 {
+            let ctrl = env
+                .call_method(
+                    &win,
+                    "getInsetsController",
+                    "()Landroid/view/WindowInsetsController;",
+                    &[],
+                )?
+                .l()?;
+            if !ctrl.is_null() {
+                let appearance = if dark_bg { 0 } else { LIGHT_BARS_MASK };
+                env.call_method(
+                    &ctrl,
+                    "setSystemBarsAppearance",
+                    "(II)V",
+                    &[JValue::Int(appearance), JValue::Int(LIGHT_BARS_MASK)],
+                )?;
+            }
+        } else {
+            let decor = env
+                .call_method(&win, "getDecorView", "()Landroid/view/View;", &[])?
+                .l()?;
+            if !decor.is_null() {
+                let cur = env
+                    .call_method(&decor, "getSystemUiVisibility", "()I", &[])?
+                    .i()?;
+                let next = if dark_bg {
+                    cur & !LEGACY_LIGHT_FLAGS
+                } else {
+                    cur | LEGACY_LIGHT_FLAGS
+                };
+                env.call_method(
+                    &decor,
+                    "setSystemUiVisibility",
+                    "(I)V",
+                    &[JValue::Int(next)],
+                )?;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Triggers native Android haptic feedback (respecting the user's system haptic setting).
+fn perform_haptic(app: &AndroidApp, haptic: Haptic) -> jni::errors::Result<()> {
+    with_jni(app, |env, activity| {
+        let win = env
+            .call_method(activity, "getWindow", "()Landroid/view/Window;", &[])?
+            .l()?;
+        if win.is_null() {
+            return Ok(());
+        }
+        let decor = env
+            .call_method(&win, "getDecorView", "()Landroid/view/View;", &[])?
+            .l()?;
+        if decor.is_null() {
+            return Ok(());
+        }
+        let sdk = env
+            .get_static_field("android/os/Build$VERSION", "SDK_INT", "I")?
+            .i()?;
+        // HapticFeedbackConstants: CLOCK_TICK=4, CONFIRM=16 (API 30+), VIRTUAL_KEY=1,
+        // REJECT=17 (API 30+), LONG_PRESS=0.
+        let code = match haptic {
+            Haptic::Selection => 4,
+            Haptic::Success => {
+                if sdk >= 30 {
+                    16
+                } else {
+                    1
+                }
+            }
+            Haptic::Warning => {
+                if sdk >= 30 {
+                    17
+                } else {
+                    0
+                }
+            }
+        };
+        let _ = env.call_method(
+            &decor,
+            "performHapticFeedback",
+            "(I)Z",
+            &[JValue::Int(code)],
+        )?;
+        Ok(())
+    })
+}
+
+/// Queries Android's "Remove animations" accessibility setting (`animator_duration_scale == 0`).
+fn query_reduce_motion(app: &AndroidApp) -> jni::errors::Result<bool> {
+    with_jni(app, |env, activity| {
+        let resolver = env
+            .call_method(
+                activity,
+                "getContentResolver",
+                "()Landroid/content/ContentResolver;",
+                &[],
+            )?
+            .l()?;
+        if resolver.is_null() {
+            return Ok(false);
+        }
+        let key = env.new_string("animator_duration_scale")?;
+        let scale = env
+            .call_static_method(
+                "android/provider/Settings$Global",
+                "getFloat",
+                "(Landroid/content/ContentResolver;Ljava/lang/String;F)F",
+                &[
+                    JValue::Object(&resolver),
+                    JValue::Object(&key),
+                    JValue::Float(1.0),
+                ],
+            )?
+            .f()?;
+        Ok(scale <= 0.0)
+    })
+}
+
+/// Queries Android's system font scale (`Configuration.fontScale`).
+fn query_font_scale(app: &AndroidApp) -> jni::errors::Result<f32> {
+    with_jni(app, |env, activity| {
+        let res = env
+            .call_method(
+                activity,
+                "getResources",
+                "()Landroid/content/res/Resources;",
+                &[],
+            )?
+            .l()?;
+        if res.is_null() {
+            return Ok(1.0);
+        }
+        let cfg = env
+            .call_method(
+                &res,
+                "getConfiguration",
+                "()Landroid/content/res/Configuration;",
+                &[],
+            )?
+            .l()?;
+        if cfg.is_null() {
+            return Ok(1.0);
+        }
+        let scale = env.get_field(&cfg, "fontScale", "F")?.f()?;
+        Ok(if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        })
+    })
+}
+
+/// Queries the device's current local UTC offset in seconds via `java.util.TimeZone.getDefault()`.
+fn query_local_utc_offset_secs(app: &AndroidApp) -> jni::errors::Result<i32> {
+    with_jni(app, |env, _activity| {
+        let tz = env
+            .call_static_method(
+                "java/util/TimeZone",
+                "getDefault",
+                "()Ljava/util/TimeZone;",
+                &[],
+            )?
+            .l()?;
+        if tz.is_null() {
+            return Ok(0);
+        }
+        let now_ms = env
+            .call_static_method("java/lang/System", "currentTimeMillis", "()J", &[])?
+            .j()?;
+        let offset_ms = env
+            .call_method(&tz, "getOffset", "(J)I", &[JValue::Long(now_ms)])?
+            .i()?;
+        Ok(offset_ms / 1000)
     })
 }
 

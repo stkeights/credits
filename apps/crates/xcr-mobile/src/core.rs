@@ -91,12 +91,12 @@ pub(crate) fn fee() -> xcr_primitives::Amount {
 }
 
 /// An XCR amount split for display; the format lives in `xcr_primitives::Amount::display_parts`.
-pub fn xcr_parts(bits: u64) -> (String, String) {
+pub fn xcr_parts(bits: u128) -> (String, String) {
     xcr_primitives::Amount::from_bits(bits).display_parts()
 }
 
-/// Formats bits (`1 XCR = 1_000_000 bits`) as `1,284.52 XCR`, honouring hide-figures.
-pub fn format_xcr_bits(bits: u64, hide: bool) -> String {
+/// Formats bits (`1 XCR = BITS_PER_CREDIT bits`) as `1,284.52 XCR`, honouring hide-figures.
+pub fn format_xcr_bits(bits: u128, hide: bool) -> String {
     if hide {
         return String::from("•••• XCR");
     }
@@ -105,7 +105,7 @@ pub fn format_xcr_bits(bits: u64, hide: bool) -> String {
 }
 
 /// The same without the unit, for input boxes and inline maths.
-pub fn plain_xcr(bits: u64) -> String {
+pub fn plain_xcr(bits: u128) -> String {
     let (w, f) = xcr_parts(bits);
     let f = f.trim_end_matches('0').trim_end_matches('.');
     format!("{}{f}", w.replace(',', ""))
@@ -116,7 +116,7 @@ pub fn format_units(units: u64, ticker: &str, hide: bool) -> String {
     if hide {
         format!("•••• {ticker}")
     } else {
-        format!("{} {ticker}", group_thousands(units))
+        format!("{} {ticker}", group_thousands(u128::from(units)))
     }
 }
 
@@ -126,16 +126,17 @@ mod format_tests {
 
     #[test]
     fn amounts_read_like_money() {
-        assert_eq!(format_xcr_bits(1_284_520_000, false), "1,284.52 XCR");
-        assert_eq!(format_xcr_bits(5_000_000, false), "5.00 XCR");
-        assert_eq!(format_xcr_bits(1_234_567, false), "1.234567 XCR");
+        let m = xcr_primitives::BITS_PER_CREDIT / 1_000_000;
+        assert_eq!(format_xcr_bits(1_284_520_000 * m, false), "1,284.52 XCR");
+        assert_eq!(format_xcr_bits(5_000_000 * m, false), "5.00 XCR");
+        assert_eq!(format_xcr_bits(1_234_567 * m, false), "1.234567 XCR");
         assert_eq!(format_xcr_bits(0, false), "0.00 XCR");
         assert_eq!(
-            format_xcr_bits(1_000_000_000_000, false),
+            format_xcr_bits(1_000_000 * xcr_primitives::BITS_PER_CREDIT, false),
             "1,000,000.00 XCR"
         );
         assert_eq!(format_units(250_000, "SUN", false), "250,000 SUN");
-        assert_eq!(plain_xcr(1_284_520_000), "1284.52");
-        assert_eq!(plain_xcr(5_000_000), "5");
+        assert_eq!(plain_xcr(1_284_520_000 * m), "1284.52");
+        assert_eq!(plain_xcr(5_000_000 * m), "5");
     }
 }

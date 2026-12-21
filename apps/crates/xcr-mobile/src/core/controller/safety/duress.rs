@@ -212,7 +212,10 @@ impl Worker {
     }
 
     /// The passphrase this wallet's file is sealed with for `passcode`.
-    pub(super) fn sealing_pass(&self, passcode: &str) -> Result<String, String> {
+    pub(in crate::core::controller) fn sealing_pass(
+        &self,
+        passcode: &str,
+    ) -> Result<String, String> {
         if !read(&self.state).device_bound {
             return Ok(passcode.to_owned());
         }
@@ -228,12 +231,12 @@ impl Worker {
 
     /// Inside a decoy: `opened` if it is the decoy's own slot. The decoy's passcode is the
     /// duress PIN that opened it. The real wallet's passcode is refused as a real wallet
-    /// refuses its duress PIN ([`DuressError::NotTheWallet`], in the words of a wrong
+    /// refuses its duress PIN ([`DuressError::WrongPassword`], in the words of a wrong
     /// passcode).
     fn own<E>(&self, opened: Result<OpenedWallet, E>) -> Result<OpenedWallet, String> {
         let opened = opened.map_err(|_| DuressError::WrongPassword.to_string())?;
         if Some(*opened.seed.as_bytes()) != self.session_master() {
-            return Err(DuressError::NotTheWallet.to_string());
+            return Err(DuressError::WrongPassword.to_string());
         }
         Ok(opened)
     }

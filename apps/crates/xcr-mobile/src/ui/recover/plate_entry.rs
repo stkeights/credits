@@ -69,6 +69,7 @@ pub(super) struct State {
     code_open: bool,
     code: String,
     code_problem: Option<CodeProblem>,
+    pub(super) paste_code: bool,
     problem: Option<PlateProblem>,
     pub(super) found: Option<Found>,
 }
@@ -321,7 +322,8 @@ fn row_editor(ui: &mut Ui, pal: &Palette, st: &mut State, r: usize, cells: &[Cel
                         egui::TextEdit::singleline(&mut st.texts[i])
                             .id(id)
                             .font(xcr_ui::mono(18.0))
-                            .desired_width(64.0)
+                            .margin(egui::Margin::symmetric(12, 12))
+                            .min_size(egui::vec2(84.0, super::super::theme::TOUCH))
                             .char_limit(3)
                             .hint_text("000"),
                     )
@@ -386,7 +388,17 @@ fn code_box(ui: &mut Ui, pal: &Palette, st: &mut State) {
         .title("Paste the whole code")
         .show(ui, &theme, |ui| {
             ui.spacing_mut().item_spacing.y = xcr_ui::space::SM;
-            let r = widgets::field(ui, pal, "Backup code", &mut st.code, "xcrcentury1_…");
+            let (r, pasted) = widgets::field_with_action(
+                ui,
+                pal,
+                "Backup code",
+                &mut st.code,
+                "xcrcentury1_…",
+                Some("Paste"),
+            );
+            if pasted {
+                st.paste_code = true;
+            }
             if r.changed() && !st.code.trim().is_empty() {
                 let code = std::mem::take(&mut st.code);
                 st.take_code(&code);

@@ -231,10 +231,10 @@ fn swap(
 ) -> Option<Review> {
     let mut review = None;
     let hide = snap.hide_figures;
-    let amount_in = if st.buy {
+    let amount_in: Option<u128> = if st.buy {
         parse_decimal_xcr(st.amount.trim()).map(Amount::bits)
     } else {
-        st.amount.trim().parse::<u64>().ok()
+        st.amount.trim().parse::<u64>().ok().map(u128::from)
     }
     .filter(|v| *v > 0);
     let quote = amount_in.map(|a| {
@@ -242,9 +242,9 @@ fn swap(
             .quote_best_price_swap(&asset.asset_id, st.buy, a, st.slippage_bps)
     });
     let buy = st.buy;
-    let fmt_out = |v: u64| {
+    let fmt_out = |v: u128| {
         if buy {
-            format_units(v, &asset.ticker, false)
+            format_units(u64::try_from(v).unwrap_or(u64::MAX), &asset.ticker, false)
         } else {
             format_xcr_bits(v, false)
         }
@@ -407,7 +407,7 @@ fn swap(
 
         let over = match (st.buy, amount_in) {
             (true, Some(bits)) => Amount::from_bits(bits) > snap.available(),
-            (false, Some(units)) => units > asset.owner_balance,
+            (false, Some(units)) => units > u128::from(asset.owner_balance),
             _ => false,
         };
         let (label, can) = if st.amount.trim().is_empty() {
@@ -438,7 +438,7 @@ fn swap(
             let pay = if st.buy {
                 format_xcr_bits(a, false)
             } else {
-                format_units(a, &asset.ticker, false)
+                format_units(u64::try_from(a).unwrap_or(u64::MAX), &asset.ticker, false)
             };
             let mut r = Review::new(
                 "You're swapping",
@@ -534,7 +534,9 @@ fn limit(
         let price = parse_decimal_xcr(st.price.trim())
             .map(Amount::bits)
             .filter(|p| *p > 0);
-        let total = units.zip(price).map(|(u, p)| u.saturating_mul(p));
+        let total = units
+            .zip(price)
+            .map(|(u, p)| u128::from(u).saturating_mul(p));
         if let Some(t) = total {
             widgets::kv(
                 ui,
@@ -594,7 +596,7 @@ fn limit(
                 .line("Price", format!("{} each", format_xcr_bits(p, false)))
                 .line(
                     if st.buy { "Total cost" } else { "You receive" },
-                    format_xcr_bits(u.saturating_mul(p), false),
+                    format_xcr_bits(u128::from(u).saturating_mul(p), false),
                 )
                 .line(
                     "Order type",
@@ -693,7 +695,7 @@ fn book_row(
     ui: &mut Ui,
     pal: &Palette,
     col: Color32,
-    price: u64,
+    price: u128,
     units: u64,
     max_units: u64,
     price_field: &mut String,
@@ -717,7 +719,7 @@ fn book_row(
     p.text(
         Pos2::new(rect.right() - 4.0, rect.center().y),
         Align2::RIGHT_CENTER,
-        crate::core::group_thousands(units),
+        crate::core::group_thousands(u128::from(units)),
         FontId::monospace(SUBHEAD),
         pal.text,
     );

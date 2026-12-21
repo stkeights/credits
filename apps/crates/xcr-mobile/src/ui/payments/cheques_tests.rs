@@ -70,7 +70,7 @@ fn pending<'a>(h: &'a Harness<'static, MobileApp>) -> Option<&'a Command> {
 }
 
 fn xcr(n: u64) -> Amount {
-    Amount::from_credits(n).unwrap()
+    Amount::from_credits(u128::from(n)).unwrap()
 }
 
 #[test]
@@ -128,7 +128,7 @@ fn writing_a_cheque_signing_a_reading_and_cancelling_each_review_first() {
     assert!(matches!(
         pending(&h),
         Some(Command::Metered(MeteredCommand::SignReading { check_id, total }))
-            if *check_id == open.check_id && *total == Amount::from_bits(25_500_000)
+            if *check_id == open.check_id && *total == Amount::from_chips(2_550).unwrap()
     ));
     h.state_mut().review = None;
     h.run_steps(2);

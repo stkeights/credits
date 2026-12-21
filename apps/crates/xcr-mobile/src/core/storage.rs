@@ -60,7 +60,7 @@ pub struct Paths {
 
 impl Paths {
     pub fn new(dir: PathBuf) -> Self {
-        let _ = fs::create_dir_all(&dir);
+        let _ = xcr_secrets::ensure_owner_only_dir(&dir);
         Self {
             dir,
             decoy: Mutex::new(None),
@@ -290,7 +290,7 @@ mod tests {
         let _ = fs::remove_dir_all(&paths.dir);
     }
 
-    fn vault_with(bits: u64) -> VaultState {
+    fn vault_with(bits: u128) -> VaultState {
         VaultState::new(
             xcr_primitives::Amount::from_bits(bits),
             xcr_sdk::DEFAULT_SAFETY_VAULT_TIMELOCK_MS,

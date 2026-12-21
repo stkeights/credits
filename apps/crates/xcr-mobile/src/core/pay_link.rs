@@ -252,11 +252,13 @@ fn check_query(query: &str) -> Result<(), LinkError> {
 }
 
 fn check_amount(key: &str, value: &str) -> Result<(), LinkError> {
-    let digits = |v: &str| !v.is_empty() && v.len() <= 20 && v.bytes().all(|b| b.is_ascii_digit());
+    let digits = |v: &str, max: usize| {
+        !v.is_empty() && v.len() <= max && v.bytes().all(|b| b.is_ascii_digit())
+    };
     let amount = match key {
-        "chips" if digits(value) => value.parse::<u64>().ok().and_then(Amount::from_chips),
-        "bits" if digits(value) => value.parse::<u64>().ok().map(Amount::from_bits),
-        "amount" if value.len() <= 24 && value.bytes().all(|b| b.is_ascii_digit() || b == b'.') => {
+        "chips" if digits(value, 20) => value.parse::<u128>().ok().and_then(Amount::from_chips),
+        "bits" if digits(value, 39) => value.parse::<u128>().ok().map(Amount::from_bits),
+        "amount" if value.len() <= 40 && value.bytes().all(|b| b.is_ascii_digit() || b == b'.') => {
             parse_decimal_xcr(value)
         }
         _ => None,

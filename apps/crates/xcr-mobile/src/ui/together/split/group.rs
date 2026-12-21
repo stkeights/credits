@@ -201,7 +201,7 @@ fn settle(ui: &mut Ui, pal: &Palette, snap: &Snapshot, tab: &TabCard) -> Option<
         return None;
     }
     let total = tab.my_total();
-    let fees = Amount::from_bits(fee().bits().saturating_mul(tab.my_bundles.max(1) as u64));
+    let fees = Amount::from_bits(fee().bits().saturating_mul(tab.my_bundles.max(1) as u128));
     let paid_before = tab.my_unconfirmed().count() > 0;
     // Core's limit, said plainly: one payment can only ever spend from one wallet.
     widgets::note(
@@ -383,11 +383,12 @@ mod tests {
     #[test]
     fn standings_read_as_sentences_and_respect_hidden_figures() {
         let mut snap = demo_snapshot(Appearance::Light);
+        let five = 5 * (xcr_primitives::BITS_PER_CREDIT as i128);
         assert_eq!(my_standing(&snap, 0), "You're settled up");
-        assert!(my_standing(&snap, -5_000_000).starts_with("You owe 5"));
-        assert!(my_standing(&snap, 5_000_000).starts_with("You're owed 5"));
+        assert!(my_standing(&snap, -five).starts_with("You owe 5"));
+        assert!(my_standing(&snap, five).starts_with("You're owed 5"));
         assert!(standing(&snap, -1).starts_with("owes "));
         snap.hide_figures = true;
-        assert_eq!(my_standing(&snap, -5_000_000), "You owe •••• XCR");
+        assert_eq!(my_standing(&snap, -five), "You owe •••• XCR");
     }
 }

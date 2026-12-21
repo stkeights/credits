@@ -369,7 +369,7 @@ pub(super) fn sample_review(snap: &Snapshot) -> Review {
     xcr_review(
         snap,
         &Recipient::Stealth(snap.stealth_uri.clone()),
-        Amount::from_bits(25_000_000),
+        Amount::from_credits(25).unwrap(),
         String::from("Dinner on Friday"),
     )
 }
@@ -379,7 +379,7 @@ pub(super) fn sample_cancellable_review(snap: &Snapshot) -> Review {
     xcr_review(
         snap,
         &Recipient::Handle(String::from("@maya.xcr")),
-        Amount::from_bits(250_000_000),
+        Amount::from_credits(250).unwrap(),
         String::new(),
     )
 }

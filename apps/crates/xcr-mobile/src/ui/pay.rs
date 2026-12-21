@@ -97,6 +97,11 @@ const MORE: &[(Section, Icon, &str)] = &[
         Icon::Timer,
         "A cheque for fuel, charging or a taxi, paid by the meter",
     ),
+    (
+        Section::Subscriptions,
+        Icon::Refresh,
+        "Recurring payment schedules you control, or capped mandates",
+    ),
 ];
 
 #[allow(clippy::too_many_arguments)]
@@ -157,6 +162,12 @@ pub fn show(
                 "You're offline: pay from your allowance"
             };
             for (route, icon, title, sub) in [
+                (
+                    Route::PrivatePool,
+                    Icon::Security,
+                    "Private balance",
+                    "Private notes, viewing keys and clean-funds proofs",
+                ),
                 (
                     Route::Offline,
                     Icon::Offline,

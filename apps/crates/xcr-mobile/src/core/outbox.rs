@@ -40,7 +40,7 @@
 //! - **This wallet's own** payments signed to send later (core's relayed payments,
 //!   `xcr_wallet::offline`). Core keeps their codes in the wallet's offline record, sends them
 //!   from it by itself (`OfflineAction::Refresh`, with its own tries and waits) and says where
-//!   each stands; the outbox shows that ([`track_own`]) and never sends them on its own.
+//!   each stands; the outbox shows that (`track_own`) and never sends them on its own.
 //! - **Someone else's** signed code (`xcrrelay1_…` or `xcroffline1_…`) this phone was given to
 //!   pass on. The code is kept here, in full, until the network has it.
 //!
@@ -49,7 +49,7 @@
 //! folder. It is encrypted for the wallet's seed and written atomically.
 //!
 //! Sending is done once per item each time the phone sees a working node, then with longer
-//! and longer waits, and never more than [`MAX_TRIES`] times by itself: after that the item
+//! and longer waits, and never more than `MAX_TRIES` times by itself: after that the item
 //! says so and waits for the person ("Try again" or "Remove"). An item the network already has
 //! is marked done, never sent twice.
 
@@ -259,7 +259,7 @@ pub fn save(path: &Path, seed: &[u8; 32], items: &[OutboxItem]) -> io::Result<()
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        fs::create_dir_all(parent)?;
+        xcr_secrets::ensure_owner_only_dir(parent)?;
     }
     let sealed = seal_for_wallet(
         seed,

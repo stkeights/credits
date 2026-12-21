@@ -283,7 +283,7 @@ fn the_form_says_what_is_missing_and_makes_the_card() {
         "Use the customer's @handle or public address"
     );
     assert_eq!(
-        err(|d| d.customer = "3a".repeat(32)),
+        err(|d| d.customer = xcr_crypto::format_payable_address(&Address::from_bytes([0x3a; 32]))),
         "That's this wallet: enter the customer"
     );
     assert_eq!(err(|d| d.item = " ".into()), "Name the item");
@@ -341,7 +341,7 @@ fn the_book_is_sealed_for_its_wallet() {
     let path = book_file(&dir, &me, "practice");
     assert_eq!(
         path.file_name().unwrap(),
-        "warranties-010101010101-practice.dat"
+        "warranties-01010101010101010101010101010101-practice.dat"
     );
     assert_eq!(
         WarrantyBook::load(&path, &seed).unwrap(),
@@ -406,7 +406,7 @@ fn a_decoy_sessions_warranties_stay_in_their_own_folder() {
     let dir =
         std::env::temp_dir().join(format!("xcr-mobile-warranty-decoy-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    xcr_secrets::ensure_owner_only_dir(&dir).unwrap();
     let paths = crate::core::storage::Paths::new(dir.clone());
     let wallet = Address::from_bytes([3; 32]);
     let real = book_file(&paths.data(), &wallet, "mainnet");

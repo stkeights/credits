@@ -39,7 +39,7 @@
 //!   invoice reference (`inv=`, `xcr_sdk::PaymentRequestUri`). The payer's wallet puts that
 //!   reference first in the payment's private note ("Till 2", or "Till 2: 2 coffees" with a
 //!   note), so it reaches only this wallet. The payer can change it, so a label read back is
-//!   untrusted text and is always made safe to show ([`super::untrusted`]).
+//!   untrusted text and is always made safe to show (`super::untrusted`).
 //! - **Lanes.** The network numbers each wallet's payments so none is made twice. Receiving
 //!   never takes a number, so any number of tills can take payments into one wallet at once.
 //!   Sending does: two devices that send from one wallet at the same moment can take the same
@@ -288,7 +288,7 @@ fn append(path: &Path, seed: &[u8; 32], kind: &str, amount: Amount, reference: S
 
 /// Saves this device's name and number. `false` if it couldn't be written.
 pub fn save_setup(path: &Path, seed: &[u8; 32], setup: &TillSetup) -> bool {
-    let number = u64::from(setup.lane().unwrap_or(0));
+    let number = u128::from(setup.lane().unwrap_or(0));
     append(
         path,
         seed,

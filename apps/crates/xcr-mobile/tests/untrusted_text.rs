@@ -428,26 +428,32 @@ fn remote_handle_ports_are_digits_only() {
     assert!(parse_recipient("maya@pay.example.com:8443").is_ok());
 }
 
-/// The exact value of a decimal XCR amount in bits, worked out with wide integers.
-fn exact_bits(text: &str) -> Option<u128> {
+/// The exact value of a plain ASCII decimal XCR amount in bits (`10^12` bits per XCR):
+/// - `None`: not a plain ASCII decimal with `<= 12` fractional digits;
+/// - `Some(Some(bits))`: fits in `u128`;
+/// - `Some(None)`: syntactically valid plain decimal, but overflows `u128` (must be refused).
+fn exact_bits(text: &str) -> Option<Option<u128>> {
     let (whole, frac) = text.split_once('.').unwrap_or((text, ""));
     if whole.is_empty() && frac.is_empty() {
         return None;
     }
     if !whole.bytes().all(|b| b.is_ascii_digit())
         || !frac.bytes().all(|b| b.is_ascii_digit())
-        || frac.len() > 6
-        || whole.len() > 30
+        || frac.len() > xcr_primitives::AMOUNT_DECIMALS as usize
     {
         return None;
     }
-    let whole: u128 = if whole.is_empty() {
-        0
+    let frac: u128 = format!("{frac:0<12}").parse().ok()?;
+    let bits = if whole.is_empty() {
+        Some(frac)
     } else {
-        whole.parse().ok()?
+        whole
+            .parse::<u128>()
+            .ok()
+            .and_then(|w| w.checked_mul(xcr_primitives::BITS_PER_CREDIT))
+            .and_then(|w| w.checked_add(frac))
     };
-    let frac: u128 = format!("{frac:0<6}").parse().ok()?;
-    Some(whole * 1_000_000 + frac)
+    Some(bits)
 }
 
 #[test]
@@ -455,14 +461,14 @@ fn decimal_amounts_are_exact_or_refused_never_wrapped() {
     let mut rng = Rng(0xA11_0CA7E);
     let mut amounts: Vec<String> = [
         "0",
+        "0.000000000001",
         "0.000001",
         "18446744073709.551615",
-        "18446744073709.551616",
-        "18446744073709551615",
-        "18446744073709551616",
-        "184467440737095516150000",
-        "99999999999999999999999999999999999999.999999",
-        "1.0000001",
+        "340282366920938463463374607.431768211455",
+        "340282366920938463463374607.431768211456",
+        "340282366920938463463374608",
+        "99999999999999999999999999999999999999.999999999999",
+        "1.0000000000001",
         ".5",
         "5.",
         ".",
@@ -481,8 +487,8 @@ fn decimal_amounts_are_exact_or_refused_never_wrapped() {
     .map(|s| (*s).to_owned())
     .collect();
     for _ in 0..20_000 {
-        let whole_len = rng.below(26);
-        let frac_len = rng.below(9);
+        let whole_len = rng.below(32);
+        let frac_len = rng.below(15);
         let mut s: String = (0..whole_len)
             .map(|_| char::from(b'0' + rng.below(10) as u8))
             .collect();
@@ -495,14 +501,9 @@ fn decimal_amounts_are_exact_or_refused_never_wrapped() {
     amounts.extend(corpus(2_000));
 
     never_panics("parse_decimal_xcr", &amounts, |text| {
-        let got = parse_decimal_xcr(text).map(|a| u128::from(a.bits()));
-        if let Some(exact) = exact_bits(text) {
-            let want = (exact <= u128::from(u64::MAX)).then_some(exact);
+        let got = parse_decimal_xcr(text).map(|a| a.bits());
+        if let Some(want) = exact_bits(text) {
             assert_eq!(got, want, "{text:?}");
-        } else if let Some(bits) = got {
-            // Accepted in a form the plain reader above doesn't model (a `∀` or `XCR`
-            // around it, a leading `+`): still never more than fits.
-            assert!(bits <= u128::from(u64::MAX), "{text:?}");
         }
     });
     never_panics("payment link amounts", &amounts, |text| {
@@ -511,13 +512,18 @@ fn decimal_amounts_are_exact_or_refused_never_wrapped() {
             let Ok(parsed) = parse_recipient(&link) else {
                 continue;
             };
-            let Some(got) = parsed.amount.map(|a| u128::from(a.bits())) else {
+            let Some(got) = parsed.amount.map(|a| a.bits()) else {
                 continue;
             };
             let digits = text.bytes().all(|b| b.is_ascii_digit()) && !text.is_empty();
             match key {
                 "chips" if digits => {
-                    assert_eq!(Some(got), text.parse::<u128>().ok().map(|c| c * 10_000));
+                    assert_eq!(
+                        Some(got),
+                        text.parse::<u128>()
+                            .ok()
+                            .and_then(|c| c.checked_mul(xcr_primitives::BITS_PER_CHIP))
+                    );
                 }
                 "bits" if digits => assert_eq!(Some(got), text.parse::<u128>().ok()),
                 _ => {}
@@ -756,7 +762,7 @@ fn every_scannable_code_reader_survives_hostile_text() {
             reader(|t| xcr_sdk::SignedPresignedTransferV2::parse(&chain(), t)),
         ),
         (
-            "MeteredCheck::from_uri",
+            "MeteredCheque::from_uri",
             reader(|t| xcr_sdk::MeteredCheque::from_uri(&chain(), t)),
         ),
         (

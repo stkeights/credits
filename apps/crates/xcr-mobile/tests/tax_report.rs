@@ -45,7 +45,7 @@ use xcr_mobile::core::controller::tax::{Method, TaxCommand};
 use xcr_mobile::core::{Command, Controller, MemoryStore, Network, SecureStore, Snapshot};
 
 const PASSCODE: &str = "correct horse";
-const PIN: &str = "135790";
+const PIN: &str = "13579024";
 
 fn temp_dir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("xcr-tax-{tag}-{}", std::process::id()));

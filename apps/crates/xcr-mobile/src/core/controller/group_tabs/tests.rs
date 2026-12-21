@@ -74,7 +74,7 @@ impl Phone {
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("xcr-mobile-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    xcr_secrets::ensure_owner_only_dir(&dir).unwrap();
     dir
 }
 
@@ -187,7 +187,10 @@ fn each_phone_shows_the_same_tab_and_agreeing_signs_one_entry() {
         signed_amount(m.my_net_bits),
         format!("+{}", xcr("60").format_display())
     );
-    assert_eq!(j.my_net_bits, -10_000_000);
+    assert_eq!(
+        j.my_net_bits,
+        -10 * (xcr_primitives::BITS_PER_CREDIT as i128)
+    );
     assert_eq!(s.my_bundles, 1, "everything Sam owes goes in one payment");
     assert_eq!(s.my_total(), xcr("50"));
     assert!(m.my_payments.is_empty() && m.my_bundles == 0);

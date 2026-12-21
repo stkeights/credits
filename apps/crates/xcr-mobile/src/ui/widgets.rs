@@ -36,12 +36,10 @@
 //! draws the same kit widgets with one call. Only the few controls the kit doesn't have yet
 //! (a switch, a selectable chip, a hold-to-confirm button) are drawn here, from kit tokens.
 
-use egui::{
-    Align, Color32, CornerRadius, Id, Layout, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2,
-};
+use egui::{Align, Color32, Id, Layout, Response, Ui, Vec2};
 use xcr_ui::{
     AmountInput, Avatar, Banner, Button, ButtonKind, EmptyState, Icon, IconStyle, ListRow,
-    SegmentedControl, TextField, Theme, Tone as KitTone, Weight,
+    ProgressBar, SegmentedControl, Switch, TextField, Theme, Tone as KitTone, Weight,
 };
 
 use super::theme::{self, Palette, SPACE_S, TOUCH, TextRole};
@@ -167,65 +165,20 @@ pub fn chip_picker(
     picked
 }
 
-/// An on / off switch (the kit has none yet), in kit tokens. Returns its response; `changed()`
-/// is true when toggled. `label` is its accessible name.
+/// An accessible on / off switch backed by `xcr_ui::Switch`. Returns its response;
+/// `changed()` is true when toggled. `label` is its accessible name.
 pub fn switch(ui: &mut Ui, pal: &Palette, on: &mut bool, label: &str) -> Response {
-    let size = Vec2::new(52.0, 32.0);
-    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(size.x, TOUCH), Sense::click());
-    if resp.clicked() {
-        *on = !*on;
-        resp.mark_changed();
-    }
-    let value = *on;
-    let name = label.to_owned();
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, value, &name));
-    let t = if theme::reduce_motion(ui.ctx()) {
-        f32::from(u8::from(*on))
-    } else {
-        ui.ctx().animate_bool_responsive(resp.id, *on)
-    };
-    let track = Rect::from_center_size(rect.center(), size);
-    let fill = xcr_ui::lerp(pal.border_strong, pal.primary, t);
-    let p = ui.painter();
-    p.rect_filled(track, CornerRadius::same(255), fill);
-    let x = egui::lerp(track.left() + 16.0..=track.right() - 16.0, t);
-    let knob = if pal.is_dark && t > 0.5 {
-        pal.on_primary
-    } else {
-        Color32::WHITE
-    };
-    p.circle_filled(Pos2::new(x, track.center().y), 12.0, knob);
-    if resp.has_focus() {
-        p.rect_stroke(
-            track.expand(2.0),
-            CornerRadius::same(255),
-            Stroke::new(2.0_f32, pal.primary),
-            egui::StrokeKind::Outside,
-        );
-    }
-    resp
+    Switch::new(on, label).show(ui, &th(ui, pal))
 }
 
 /// A settings row: title, optional subtitle and a switch on the right. Returns true when it
 /// was toggled.
 pub fn switch_row(ui: &mut Ui, pal: &Palette, title: &str, sub: &str, on: &mut bool) -> bool {
-    ui.horizontal(|ui| {
-        ui.set_min_height(56.0);
-        let w = ui.available_width() - 60.0;
-        ui.vertical(|ui| {
-            ui.set_max_width(w);
-            ui.spacing_mut().item_spacing.y = 2.0;
-            ui.add(egui::Label::new(TextRole::Body.text(title).color(pal.text)).wrap());
-            if !sub.is_empty() {
-                ui.add(egui::Label::new(TextRole::Subhead.text(sub).color(pal.text_muted)).wrap());
-            }
-        });
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            switch(ui, pal, on, title).changed()
-        })
-        .inner
-    })
-    .inner
+    let mut s = Switch::new(on, title);
+    if !sub.is_empty() {
+        s = s.detail(sub);
+    }
+    s.show_row(ui, &th(ui, pal)).changed()
 }
 
 /// A row of equal-width segments (the kit's segmented control); returns true when the
@@ -438,24 +391,25 @@ pub fn status_row(
 /// so a screen reader announces more than a bare "progress indicator". Callers also put those
 /// words on screen: the bar never carries meaning by colour or length alone (WCAG 1.4.1).
 pub fn meter(ui: &mut Ui, fraction: f32, fill: Color32, words: &str) -> Response {
-    let r = ui.add(
-        egui::ProgressBar::new(fraction.clamp(0.0, 1.0))
-            .desired_height(8.0)
-            .fill(fill),
-    );
-    let words = words.to_owned();
-    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ProgressIndicator, true, &words));
-    r
+    let pal = theme::palette(ui.ctx());
+    let tone = if fill == pal.danger {
+        KitTone::Danger
+    } else if fill == pal.success {
+        KitTone::Success
+    } else if fill == pal.warning {
+        KitTone::Warning
+    } else {
+        KitTone::Info
+    };
+    ProgressBar::new(fraction.clamp(0.0, 1.0), words)
+        .tone(tone)
+        .height(8.0)
+        .show(ui, &th(ui, &pal))
 }
 
 /// A thin divider, indented past the leading avatar in lists.
 pub fn row_divider(ui: &mut Ui, pal: &Palette, indent: f32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-    ui.painter().hline(
-        (rect.left() + indent)..=rect.right(),
-        rect.center().y,
-        Stroke::new(1.0_f32, pal.border),
-    );
+    let _ = xcr_ui::row_divider(ui, &th(ui, pal), indent);
 }
 
 /// The heading above a group of cards (the kit's section header).

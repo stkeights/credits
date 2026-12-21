@@ -40,7 +40,7 @@
 //! is picked up immediately. [`set_reduce_motion`] passes the system's "reduce motion" setting
 //! to every component.
 
-use egui::{Id, TextStyle, Theme as EguiTheme, ThemePreference, Vec2};
+use egui::{Id, Theme as EguiTheme, ThemePreference};
 
 use crate::core::Appearance;
 
@@ -62,6 +62,8 @@ pub const SUBHEAD: f32 = TextRole::Subhead.size();
 pub const CAPTION: f32 = TextRole::Caption.size();
 
 const REDUCE_MOTION: &str = "xcr-mobile-reduce-motion";
+const SYSTEM_DARK: &str = "xcr-mobile-system-dark";
+const UTC_OFFSET_SECS: &str = "xcr-mobile-utc-offset";
 
 /// The colours for the theme egui is currently showing.
 pub fn palette(ctx: &egui::Context) -> Palette {
@@ -115,6 +117,37 @@ pub fn install(ctx: &egui::Context) {
     ctx.options_mut(|o| o.fallback_theme = EguiTheme::Light);
 }
 
+/// Records the OS dark-mode preference when the platform queries it directly (Android
+/// `Configuration.UI_MODE_NIGHT_MASK`). Used as `fallback_theme` when winit cannot detect it.
+pub fn set_system_dark_mode(ctx: &egui::Context, dark: Option<bool>) {
+    let prev = ctx.data(|d| d.get_temp::<Option<bool>>(Id::new(SYSTEM_DARK)));
+    if prev == Some(dark) {
+        return;
+    }
+    ctx.data_mut(|d| d.insert_temp(Id::new(SYSTEM_DARK), dark));
+    if let Some(is_dark) = dark {
+        ctx.options_mut(|o| {
+            o.fallback_theme = if is_dark {
+                EguiTheme::Dark
+            } else {
+                EguiTheme::Light
+            };
+        });
+    }
+}
+
+/// Records the device's local UTC offset in seconds (e.g. `-18000` for UTC-5). `None` falls
+/// back to UTC.
+pub fn set_utc_offset_secs(ctx: &egui::Context, offset: Option<i32>) {
+    ctx.data_mut(|d| d.insert_temp(Id::new(UTC_OFFSET_SECS), offset));
+}
+
+/// The device's local UTC offset in seconds, if known; `None` displays UTC.
+pub fn utc_offset_secs(ctx: &egui::Context) -> Option<i32> {
+    ctx.data(|d| d.get_temp::<Option<i32>>(Id::new(UTC_OFFSET_SECS)))
+        .flatten()
+}
+
 pub fn set_appearance(ctx: &egui::Context, appearance: Appearance) {
     ctx.set_theme(match appearance {
         Appearance::System => ThemePreference::System,
@@ -124,30 +157,5 @@ pub fn set_appearance(ctx: &egui::Context, appearance: Appearance) {
 }
 
 fn style(pal: Palette) -> egui::Style {
-    let mut style = egui::Style::default();
-    style.spacing.item_spacing = Vec2::new(SPACE_S, SPACE_S);
-    style.spacing.button_padding = Vec2::new(SPACE_L, SPACE_M);
-    style.spacing.interact_size = Vec2::new(TOUCH, TOUCH);
-    style.spacing.icon_width = 22.0;
-    style.spacing.icon_width_inner = 12.0;
-    style.spacing.scroll.floating = true;
-    style.spacing.scroll.bar_width = 4.0;
-    style.spacing.combo_height = 320.0;
-    style.animation_time = xcr_ui::motion::BASE;
-
-    for (s, font) in [
-        (TextStyle::Heading, TextRole::Title2.font()),
-        (TextStyle::Body, TextRole::Body.font()),
-        (
-            TextStyle::Button,
-            TextRole::Body.font_weighted(xcr_ui::Weight::Semibold),
-        ),
-        (TextStyle::Monospace, xcr_ui::mono(SUBHEAD)),
-        (TextStyle::Small, TextRole::Caption.font()),
-    ] {
-        style.text_styles.insert(s, font);
-    }
-
-    style.visuals = Theme::new(pal, Density::Phone).visuals();
-    style
+    Theme::new(pal, Density::Phone).style(Density::Phone)
 }

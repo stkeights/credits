@@ -82,7 +82,7 @@ fn choose(f: &Form, tab: &TabCard) -> Result<(Amount, SplitChoice), String> {
             return Err("Pick someone besides you".into());
         }
         // Core gives everyone at least one bit.
-        if amount.bits() < who.len() as u64 {
+        if amount.bits() < who.len() as u128 {
             return Err("Too small to split".into());
         }
         return Ok((amount, SplitChoice::Even(who)));
@@ -177,7 +177,7 @@ pub(super) fn form(
     }
     let chosen = choose(f, tab);
     if let Ok((amount, SplitChoice::Even(who))) = &chosen {
-        let each = Amount::from_bits(amount.bits() / who.len().max(1) as u64);
+        let each = Amount::from_bits(amount.bits() / who.len().max(1) as u128);
         widgets::note(ui, pal, &format!("About {} each.", snap.show(each)));
     }
     let missing = chosen.as_ref().err().map(String::as_str);
@@ -293,7 +293,7 @@ mod tests {
         f.left_out.insert(t.members[2].address);
         assert_eq!(choose(&f, &t).unwrap_err(), "Pick someone besides you");
         assert_eq!(
-            choose(&form("0.000002"), &t).unwrap_err(),
+            choose(&form("0.000000000002"), &t).unwrap_err(),
             "Too small to split"
         );
         let mut f = form("1");

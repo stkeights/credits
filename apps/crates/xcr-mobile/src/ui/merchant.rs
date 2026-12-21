@@ -175,7 +175,16 @@ pub fn show(
     if st.section == Section::Closed {
         st.section = Section::Pay;
     }
-    widgets::segmented(ui, pal, &mut st.section, SECTIONS);
+    // Five sections squeeze inside a single segmented track on 360 pt phones; use wrapped
+    // accessible touch chips so every label stays legible at full size.
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(xcr_ui::space::XS, xcr_ui::space::XS);
+        for &(section, label) in SECTIONS {
+            if widgets::chip(ui, pal, label, st.section == section).clicked() {
+                st.section = section;
+            }
+        }
+    });
     pal.card().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = super::theme::SPACE_M;
@@ -784,7 +793,7 @@ mod tests {
             );
         }
         // Nothing typed, zero, and something that isn't an amount.
-        for balance in ["", "0", "0.00", "1.2345678", "twelve"] {
+        for balance in ["", "0", "0.00", "1.2345678901234", "twelve"] {
             assert_eq!(
                 reserves_request(&typed(&entry, "alice@example", balance)),
                 Err("Enter the balance you expect"),

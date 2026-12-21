@@ -54,7 +54,7 @@ fn hash() -> Hash32 {
 }
 
 fn xcr(whole: u64) -> Amount {
-    Amount::from_credits(whole).unwrap()
+    Amount::from_credits(u128::from(whole)).unwrap()
 }
 
 /// An invoice made now (so it can still be paid), with `description` and `expiry`.

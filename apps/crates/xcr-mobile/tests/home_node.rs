@@ -47,7 +47,7 @@ use xcr_mobile::core::home_node::record_path;
 use xcr_mobile::core::{Command, Controller, MemoryStore, Network, SecureStore, Snapshot};
 
 const PASSCODE: &str = "correct horse";
-const PIN: &str = "135790";
+const PIN: &str = "13579024";
 /// Private addresses nothing answers on, so the tests never wait on a real node.
 const HOME: &str = "10.255.255.1:9501";
 const DECOY_HOME: &str = "10.255.255.2:9501";

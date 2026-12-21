@@ -106,15 +106,15 @@ pub(super) fn burn(
                 .wrap(),
             );
         });
-        let amount = match &st.burn_token {
+        let amount: Option<u128> = match &st.burn_token {
             None => parse_decimal_xcr(st.burn_amount.trim())
                 .filter(|a| !a.is_zero())
-                .map(|a| a.bits()),
+                .map(Amount::bits),
             Some(_) => st
                 .burn_amount
                 .trim()
                 .replace(',', "")
-                .parse::<u64>()
+                .parse::<u128>()
                 .ok()
                 .filter(|u| *u > 0),
         };

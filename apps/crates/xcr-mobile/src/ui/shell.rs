@@ -40,14 +40,14 @@ use std::sync::Arc;
 use egui::Margin;
 use xcr_ui::space;
 
-use super::chrome::margins;
+use super::chrome::horizontal_margins;
 use super::nav::{Go, Route, Tab, TradeScreen};
 use super::sheet::Review;
 use super::theme::Palette;
 use super::{
-    MobileApp, backup, cancellable, external, family, grow, home, merchant, needs_you, offline,
-    onboarding, ownership, pay, payments, plate, receive, safety, settings, theme, together, trade,
-    you,
+    MobileApp, backup, cancellable, cold_sign, external, family, grow, home, key_upgrade, merchant,
+    multisig, needs_you, offline, onboarding, ownership, pay, payments, plate, private_pool,
+    receive, safety, settings, theme, together, trade, you,
 };
 use crate::core::Snapshot;
 use crate::runner::{Haptic, Insets};
@@ -102,6 +102,8 @@ impl MobileApp {
             self.payments.scrub_secrets();
             self.safety.scrub_secrets();
             self.lightning.scrub_secrets();
+            self.private_pool.scrub_secrets();
+            self.key_upgrade.scrub_secrets();
         }
         // Scrub secret screens immediately upon navigating away from them.
         let cur_route = self.route();
@@ -114,6 +116,8 @@ impl MobileApp {
                 Some(Route::OtherAssets) => self.external.scrub_secrets(),
                 Some(Route::Payments) => self.payments.scrub_secrets(),
                 Some(Route::Lightning) => self.lightning.scrub_secrets(),
+                Some(Route::PrivatePool) => self.private_pool.scrub_secrets(),
+                Some(Route::KeyUpgrade) => self.key_upgrade.scrub_secrets(),
                 _ => {}
             }
             self.last_route = cur_route;
@@ -141,6 +145,8 @@ impl MobileApp {
             self.payments.scrub_secrets();
             self.external.scrub_secrets();
             self.lightning.scrub_secrets();
+            self.private_pool.scrub_secrets();
+            self.key_upgrade.scrub_secrets();
             capture_cover(ctx, &pal);
             return;
         }
@@ -349,17 +355,28 @@ impl MobileApp {
         pal: &Palette,
         insets: Insets,
     ) {
+        // Reserve full `f32` bottom keyboard/home-indicator height outside the scroll area so
+        // focused restore/passcode inputs scroll cleanly above a ~320pt mobile keyboard.
+        let bottom = insets.bottom.max(0.0);
+        if bottom > 0.0 {
+            egui::TopBottomPanel::bottom("onboarding-bottom-inset")
+                .frame(egui::Frame::NONE.fill(pal.bg))
+                .show_separator_line(false)
+                .exact_height(bottom)
+                .show(ctx, |_| {});
+        }
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(pal.bg).inner_margin(margins(
-                insets,
-                space::LG,
-                space::MD,
-            )))
+            .frame(
+                egui::Frame::NONE
+                    .fill(pal.bg)
+                    .inner_margin(horizontal_margins(insets, space::LG, space::MD)),
+            )
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         onboarding::show(ui, pal, snap, &self.ctrl, &mut self.onboarding);
+                        ui.add_space(space::XL);
                     });
             });
     }
@@ -379,13 +396,26 @@ impl MobileApp {
             go = Some(Go::Tab(t));
         }
 
-        let bottom = if route.is_none() { 0.0 } else { insets.bottom };
+        // On pushed screens, reserve the full `f32` bottom safe-area / keyboard inset outside
+        // `CentralPanel` (never cast to `i8`, which saturates at 127 pt on ~320 pt keyboards!).
+        let bottom = if route.is_none() {
+            0.0
+        } else {
+            insets.bottom.max(0.0)
+        };
+        if bottom > 0.0 {
+            egui::TopBottomPanel::bottom("screen-bottom-inset")
+                .frame(egui::Frame::NONE.fill(pal.bg))
+                .show_separator_line(false)
+                .exact_height(bottom)
+                .show(ctx, |_| {});
+        }
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(pal.bg).inner_margin(Margin {
-                left: (insets.left + space::SCREEN_MARGIN) as i8,
-                right: (insets.right + space::SCREEN_MARGIN) as i8,
+                left: (insets.left + space::SCREEN_MARGIN).clamp(0.0, 127.0) as i8,
+                right: (insets.right + space::SCREEN_MARGIN).clamp(0.0, 127.0) as i8,
                 top: 0,
-                bottom: bottom as i8,
+                bottom: 0,
             }))
             .show(ctx, |ui| {
                 let salt = (self.tab as u8, route.map(|r| r as u8));
@@ -425,8 +455,7 @@ impl MobileApp {
             None => match self.tab {
                 Tab::Home => {
                     let can_scan = self.camera.is_some();
-                    home::show(ui, pal, snap, ctrl, &mut self.wallet_move, can_scan, nav);
-                    None
+                    home::show(ui, pal, snap, ctrl, &mut self.wallet_move, can_scan, nav)
                 }
                 Tab::Pay => pay::show(
                     ui,
@@ -439,7 +468,7 @@ impl MobileApp {
                     nav,
                 ),
                 Tab::Trade => trade::show(ui, pal, snap, ctrl, &mut self.trade),
-                Tab::Grow => grow::show(ui, pal, snap, ctrl, &mut self.grow),
+                Tab::Grow => grow::show(ui, pal, snap, &mut self.grow, nav),
                 Tab::You => {
                     you::show(ui, pal, snap, nav);
                     None
@@ -482,9 +511,9 @@ impl MobileApp {
                 f.or(w).or(g)
             }
             Some(Route::Security) => {
-                safety::live_veto_banner(ui, pal, snap, ctrl);
+                let r = safety::live_veto_banner(ui, pal, snap);
                 settings::security(ui, pal, snap, ctrl, &mut self.settings, nav);
-                None
+                r
             }
             Some(Route::Safeguards) => safety::show(ui, pal, snap, ctrl, &mut self.safety),
             Some(Route::NeedsYou) => {
@@ -533,6 +562,14 @@ impl MobileApp {
             Some(Route::Warranties) => {
                 super::warranty::show_held(ui, pal, snap, ctrl, &mut self.warranties)
             }
+            Some(Route::PrivatePool) => {
+                private_pool::show(ui, pal, snap, ctrl, &mut self.private_pool)
+            }
+            Some(Route::KeyUpgrade) => {
+                key_upgrade::show(ui, pal, snap, ctrl, &mut self.key_upgrade)
+            }
+            Some(Route::Multisig) => multisig::show(ui, pal, snap, ctrl, &mut self.multisig),
+            Some(Route::ColdSign) => cold_sign::show(ui, pal, snap, ctrl, &mut self.cold_sign),
         }
     }
 
@@ -561,6 +598,10 @@ impl MobileApp {
             Route::OtherAssets => "Other assets",
             Route::TaxReport => "Tax report",
             Route::Warranties => "Warranties",
+            Route::PrivatePool => "Private balance",
+            Route::KeyUpgrade => "Account keys",
+            Route::Multisig => "Shared accounts",
+            Route::ColdSign => "Watch-only & offline signing",
         }
     }
 }

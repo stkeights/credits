@@ -54,16 +54,16 @@ pub(super) fn running(ui: &mut Ui, pal: &Palette, st: &mut State) {
             d as f32 / t.max(1) as f32,
             format!(
                 "Checking which phrases fit: {} of {}",
-                xcr_primitives::group_thousands(d),
-                xcr_primitives::group_thousands(t)
+                xcr_primitives::group_thousands(u128::from(d)),
+                xcr_primitives::group_thousands(u128::from(t))
             ),
         ),
         Progress::Comparing(d, t) => (
             d as f32 / t.max(1) as f32,
             format!(
                 "Comparing with your address: {} of {}",
-                xcr_primitives::group_thousands(d),
-                xcr_primitives::group_thousands(t)
+                xcr_primitives::group_thousands(u128::from(d)),
+                xcr_primitives::group_thousands(u128::from(t))
             ),
         ),
     };

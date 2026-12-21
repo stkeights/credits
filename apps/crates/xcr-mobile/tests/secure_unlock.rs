@@ -159,7 +159,7 @@ fn device_bound_wallet_and_biometric_unlock() {
 #[test]
 fn an_older_passcode_only_wallet_is_bound_on_unlock() {
     let dir = temp_dir("migrate");
-    std::fs::create_dir_all(&dir).unwrap();
+    xcr_secrets::ensure_owner_only_dir(&dir).unwrap();
     let seed = [0x42u8; 32];
     let file = xcr_sdk::seal_legacy_xcrenc03(&seed, PASSCODE, [1; 16], 1).unwrap();
     xcr_sdk::owner_only::write_owner_only_file(&dir.join("wallet.dat"), &file).unwrap();
@@ -191,7 +191,7 @@ fn an_older_passcode_only_wallet_is_bound_on_unlock() {
 #[test]
 fn a_wallet_from_a_newer_version_is_left_as_it_is() {
     let dir = temp_dir("newer");
-    std::fs::create_dir_all(&dir).unwrap();
+    xcr_secrets::ensure_owner_only_dir(&dir).unwrap();
     let mut file = xcr_sdk::seal_paired_wallet(&[0x43; 32], PASSCODE)
         .unwrap()
         .to_vec();

@@ -185,14 +185,14 @@ mod tests {
     }
 
     fn xcr(n: u64) -> Amount {
-        Amount::from_credits(n).unwrap()
+        Amount::from_credits(u128::from(n)).unwrap()
     }
 
     fn temp_book(name: &str) -> PathBuf {
         let dir =
             std::env::temp_dir().join(format!("xcr_mobile_meter_{name}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        xcr_secrets::ensure_owner_only_dir(&dir).unwrap();
         meter_book_file(&dir, &Address::from_bytes([9; 32]), "practice")
     }
 

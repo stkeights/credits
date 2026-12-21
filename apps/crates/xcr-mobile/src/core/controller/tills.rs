@@ -43,9 +43,9 @@
 use std::path::PathBuf;
 
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
-use xcr_primitives::Address;
-use xcr_sdk::sign_parallel_lane_pay;
-use xcr_wallet::cli_resolve_account_address;
+use xcr_primitives::{Address, Amount, ChainDomain, MIN_BASE_FEE_BITS};
+use xcr_sdk::{MAX_LANE_ID, parallel_lane_pay_digest, sign_self_contained};
+use xcr_wallet::cli_resolve_account_address_for_wallet;
 use xcr_wallet::community::receipt_result;
 use xcr_wallet::recipient_shield::{self, ShieldTo};
 
@@ -77,6 +77,65 @@ impl TillsCommand {
             Self::Refund(_) => Some("Refunding…"),
         }
     }
+}
+
+/// Builds and signs a [`NodeRpcRequest::ParallelLanePay`] using the active (possibly rotated,
+/// including post-lattice `SLH-DSA-256s` `0x07`) account keypair and canonical weight-scaled fee.
+#[allow(clippy::too_many_arguments)]
+fn build_parallel_lane_pay_request(
+    chain: &ChainDomain,
+    sender: Address,
+    kp: &mut xcr_crypto::Keypair,
+    recipient: Address,
+    lane_id: u32,
+    lane_seq: u64,
+    amount: Amount,
+    min_fee: Amount,
+) -> Result<(NodeRpcRequest, Amount), &'static str> {
+    if lane_id == 0 || lane_id > MAX_LANE_ID || amount.is_zero() {
+        return Err("lane_id must be 1..=10000 and amount > 0");
+    }
+    let sender_pubkey = kp.public_key();
+    let mut tx_fee = min_fee.max(Amount::from_bits(MIN_BASE_FEE_BITS));
+    for _ in 0..3 {
+        let tx_id = parallel_lane_pay_digest(
+            chain, &sender, &recipient, lane_id, lane_seq, amount, tx_fee,
+        );
+        let signature_bytes = sign_self_contained(kp, tx_id.as_bytes());
+        let req = NodeRpcRequest::ParallelLanePay {
+            tx_id,
+            sender,
+            sender_pubkey,
+            recipient,
+            lane_id,
+            lane_seq,
+            amount,
+            fee: tx_fee,
+            signature_bytes,
+        };
+        let needed =
+            xcr_state_transition::consensus_dispatch::weight_scaled_fee(&req, MIN_BASE_FEE_BITS);
+        if tx_fee >= needed {
+            return Ok((req, tx_fee));
+        }
+        tx_fee = needed;
+    }
+    let tx_id = parallel_lane_pay_digest(
+        chain, &sender, &recipient, lane_id, lane_seq, amount, tx_fee,
+    );
+    let signature_bytes = sign_self_contained(kp, tx_id.as_bytes());
+    let req = NodeRpcRequest::ParallelLanePay {
+        tx_id,
+        sender,
+        sender_pubkey,
+        recipient,
+        lane_id,
+        lane_seq,
+        amount,
+        fee: tx_fee,
+        signature_bytes,
+    };
+    Ok((req, tx_fee))
 }
 
 impl Worker {
@@ -151,7 +210,9 @@ impl Worker {
         }
         let ep = self.endpoint();
         let text = plan.to.as_str();
-        let Ok(recipient) = cli_resolve_account_address(text, ep) else {
+        let pin_wallet = self.handle_pin_wallet_path();
+        let Ok(recipient) = cli_resolve_account_address_for_wallet(Some(&pin_wallet), text, ep)
+        else {
             self.fail(format!(
                 "Couldn't find {} on the network. A refund on this till's lane goes to a public \
                  address or @handle that is registered.",
@@ -165,11 +226,12 @@ impl Worker {
             self.fail(e.to_string());
             return false;
         }
-        let me: Address = xcr_sdk::account_keypair(seed).address();
+        let (sender, mut kp, _) =
+            xcr_wallet::key_change::active_account_for_wallet(Some(&pin_wallet), seed);
         let lane_seq = match rpc_call(
             ep,
             &NodeRpcRequest::GetDeedsAndEndorsements {
-                owner_or_subject: Some(me),
+                owner_or_subject: Some(sender),
                 lane_id: lane,
             },
             RPC_TIMEOUT,
@@ -184,10 +246,11 @@ impl Worker {
                 return false;
             }
         };
-        let (sender, sender_pubkey, tx_id, signature_bytes) = match sign_parallel_lane_pay(
+        let (req, tx_fee) = match build_parallel_lane_pay_request(
             &self.chain(),
-            seed,
-            &recipient,
+            sender,
+            &mut kp,
+            recipient,
             lane,
             lane_seq,
             plan.amount,
@@ -199,21 +262,10 @@ impl Worker {
                 return false;
             }
         };
-        let res = rpc_call(
-            ep,
-            &NodeRpcRequest::ParallelLanePay {
-                tx_id,
-                sender,
-                sender_pubkey,
-                recipient,
-                lane_id: lane,
-                lane_seq,
-                amount: plan.amount,
-                fee: fee(),
-                signature_bytes,
-            },
-            RPC_TIMEOUT,
-        );
+        if !self.spendable_check(plan.amount.saturating_add(tx_fee)) {
+            return false;
+        }
+        let res = rpc_call(ep, &req, RPC_TIMEOUT);
         match receipt_result(res.map_err(|e| std::io::Error::other(network_error(&e)))) {
             Ok(_) => {
                 recipient_shield::remember_paid(seed, &shield_to);
@@ -241,5 +293,100 @@ impl Worker {
                 false
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parallel_lane_refund_signs_with_rotated_account_and_weight_scaled_fee() {
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_mob_s6_till_rot_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        xcr_secrets::ensure_owner_only_dir(&dir).unwrap();
+        let wallet_path = dir.join("wallet.dat");
+        let seed = [0x47u8; 32];
+        let network = xcr_consensus::NetworkProfile::TestnetBeta;
+        let preserved = Address::from_bytes([0x89u8; 32]);
+        let genesis = xcr_sdk::account_keypair(&seed).address();
+        assert_ne!(preserved, genesis);
+
+        let rec = xcr_crypto::custody_codecs::sidecars::AccountBindingRecord {
+            account_address: preserved,
+            active_scheme: xcr_crypto::SignatureScheme::SlhDsa256s,
+            generation: 2,
+        };
+        let encoded = xcr_crypto::custody_codecs::sidecars::encode_account_binding(&rec).unwrap();
+        let bp = xcr_wallet::sidecar_path_for_network(&wallet_path, network, "accountbinding");
+        xcr_secrets::write_owner_only_file(&bp, &encoded).unwrap();
+
+        let (active_addr, mut active_kp, _) =
+            xcr_wallet::key_change::active_account_for_wallet_on_network(
+                Some(&wallet_path),
+                &seed,
+                network,
+            );
+        assert_eq!(active_addr, preserved);
+        assert_eq!(
+            active_kp.public_key().scheme,
+            xcr_crypto::SignatureScheme::SlhDsa256s
+        );
+
+        let chain = network.chain_domain();
+        let recipient = Address::from_bytes([0x29u8; 32]);
+        let amount = Amount::from_credits(5).unwrap();
+        let (req, tx_fee) = build_parallel_lane_pay_request(
+            &chain,
+            active_addr,
+            &mut active_kp,
+            recipient,
+            4,
+            11,
+            amount,
+            fee(),
+        )
+        .expect("rotated SLH-DSA-256s parallel lane refund signs cleanly");
+
+        let min_required =
+            xcr_state_transition::consensus_dispatch::weight_scaled_fee(&req, MIN_BASE_FEE_BITS);
+        assert!(tx_fee >= min_required);
+        assert!(tx_fee.bits() > MIN_BASE_FEE_BITS);
+
+        let NodeRpcRequest::ParallelLanePay {
+            tx_id,
+            sender,
+            sender_pubkey,
+            fee: wire_fee,
+            signature_bytes,
+            ..
+        } = req
+        else {
+            panic!("expected ParallelLanePay");
+        };
+        assert_eq!(sender, preserved);
+        assert_ne!(sender, genesis);
+        assert_eq!(sender_pubkey, active_kp.public_key());
+        assert_eq!(wire_fee, tx_fee);
+        assert_eq!(
+            tx_id,
+            parallel_lane_pay_digest(&chain, &preserved, &recipient, 4, 11, amount, wire_fee)
+        );
+        assert!(
+            xcr_crypto::verify_agile_signature_bytes(
+                &sender_pubkey,
+                tx_id.as_bytes(),
+                &signature_bytes,
+                None,
+                None,
+            )
+            .is_ok()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -40,6 +40,7 @@ xcr-mobile = { path = "../../../crates/xcr-mobile", features = ["desktop-preview
 [package.metadata.android]
 package = "org.credits.mobile"
 apk_name = "credits-android"
+resources = "res"
 build_targets = ["aarch64-linux-android", "armv7-linux-androideabi", "x86_64-linux-android"]
 
 [package.metadata.android.sdk]
@@ -58,10 +59,23 @@ required = false
 
 [package.metadata.android.application]
 label = "Credits"
-theme = "@android:style/Theme.DeviceDefault.NoActionBar"
+icon = "@mipmap/ic_launcher"
+round_icon = "@mipmap/ic_launcher_round"
+theme = "@style/Theme.Credits.Launch"
 allow_backup = false
 
 [package.metadata.android.application.activity]
 config_changes = "orientation|screenSize|screenLayout|keyboardHidden|keyboard|uiMode"
 launch_mode = "singleTask"
 orientation = "portrait"
+
+[[package.metadata.android.application.activity.intent_filter]]
+actions = ["android.intent.action.VIEW"]
+categories = ["android.intent.category.DEFAULT", "android.intent.category.BROWSABLE"]
+data = [{ scheme = "xcr" }]
+
+[[package.metadata.android.application.activity.intent_filter]]
+actions = ["android.intent.action.VIEW"]
+categories = ["android.intent.category.DEFAULT", "android.intent.category.BROWSABLE"]
+auto_verify = true
+data = [{ scheme = "https", host = "xcr-credits.com", path_prefix = "/pay" }]

@@ -162,4 +162,27 @@ mod tests {
         );
         assert_eq!(timeout_drops.load(Ordering::SeqCst), 0);
     }
+
+    #[test]
+    fn android_manifest_and_launch_resources_declare_deep_links_and_theme() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let toml = std::fs::read_to_string(dir.join("Cargo.toml")).expect("Cargo.toml");
+        assert!(toml.contains("scheme = \"xcr\""));
+        assert!(toml.contains("host = \"xcr-credits.com\""));
+        assert!(toml.contains("path_prefix = \"/pay\""));
+        assert!(toml.contains("Theme.Credits.Launch"));
+        assert!(toml.contains("@mipmap/ic_launcher"));
+
+        let light = std::fs::read_to_string(dir.join("res/values/colors.xml")).expect("light");
+        let dark = std::fs::read_to_string(dir.join("res/values-night/colors.xml")).expect("dark");
+        assert!(
+            light.contains("#E6E9EF"),
+            "Mist Pewter launch color missing"
+        );
+        assert!(
+            dark.contains("#0C0E11"),
+            "Smoked Gunmetal launch color missing"
+        );
+        assert!(dir.join("res/mipmap-anydpi-v26/ic_launcher.xml").exists());
+    }
 }

@@ -61,11 +61,17 @@ pub(super) struct State {
     /// The word open for editing (0-based).
     current: usize,
     address: String,
+    pub(super) paste_address: bool,
     pub(super) search: Option<Search>,
     pub(super) outcome: Option<Outcome>,
 }
 
 impl State {
+    pub(super) fn deliver_address(&mut self, addr: &str) {
+        scrub(&mut self.address);
+        self.address = addr.trim().to_owned();
+        self.outcome = None;
+    }
     fn ensure(&mut self) {
         if self.texts.len() != WORDS {
             self.texts = vec![String::new(); WORDS];
@@ -320,7 +326,7 @@ fn search_card(ui: &mut Ui, pal: &Palette, st: &mut State, opts: &[Options], net
                 pal,
                 &format!(
                     "{} possible phrases. Only a few fit together; you choose yours.",
-                    xcr_primitives::group_thousands(n)
+                    xcr_primitives::group_thousands(u128::from(n))
                 ),
             ),
             Plan::NeedsAddress(n) => widgets::note(
@@ -328,7 +334,7 @@ fn search_card(ui: &mut Ui, pal: &Palette, st: &mut State, opts: &[Options], net
                 pal,
                 &format!(
                     "{} possible phrases: too many fit to choose from. Give an address of this wallet and the app finds the phrase that has it.",
-                    xcr_primitives::group_thousands(n)
+                    xcr_primitives::group_thousands(u128::from(n))
                 ),
             ),
             Plan::TooMany(_) => widgets::error(
@@ -343,7 +349,18 @@ fn search_card(ui: &mut Ui, pal: &Palette, st: &mut State, opts: &[Options], net
             } else {
                 "Your public address (optional)"
             };
-            if widgets::field(ui, pal, label, &mut st.address, "address:…").changed() {
+            let (r, pasted) = widgets::field_with_action(
+                ui,
+                pal,
+                label,
+                &mut st.address,
+                "address:…",
+                Some("Paste"),
+            );
+            if pasted {
+                st.paste_address = true;
+            }
+            if r.changed() {
                 st.outcome = None;
             }
             if typed_address && address.is_none() {

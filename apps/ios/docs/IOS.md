@@ -2,9 +2,9 @@
 
 # Credits for iPhone and iPad: platform guide
 
-`xcr-ios` is the iOS platform layer for **Credits (`XCR`)**. Wallet state, cryptography ([`xcr-org/xcr-protocol`](https://github.com/xcr-org/xcr-protocol) and [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core)) and the touch screens ([`xcr-org/xcr-client-shared`](https://github.com/xcr-org/xcr-client-shared)) are shared. This repository contains only the iOS bindings, the app metadata, the licence notices and the build checks.
+`xcr-ios` is the iOS platform layer for **Credits (`XCR`)**. Wallet state, cryptography ([`xcr-org/xcr-protocol`](https://github.com/xcr-org/xcr-protocol) and [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core)), the shared design system ([`xcr-org/xcr-ui`](https://github.com/xcr-org/xcr-ui)) and the touch screens ([`xcr-org/xcr-mobile`](https://github.com/xcr-org/xcr-mobile)) are shared. This directory contains only the iOS bindings, the app metadata, the licence notices and the build checks.
 
-For the wallet's screens and the design system, see [`docs/MOBILE.md`](https://github.com/xcr-org/xcr-client-shared/blob/main/docs/MOBILE.md) and [`docs/DESIGN.md`](https://github.com/xcr-org/xcr-client-shared/blob/main/docs/DESIGN.md) in `xcr-client-shared`. Those documents describe `xcr-client-shared` on `main`; this app has the screens of the commit `rev` pinned in [`crates/xcr-ios/Cargo.toml`](../crates/xcr-ios/Cargo.toml).
+For the wallet's screens and the design system, see [`docs/MOBILE.md`](../../docs/MOBILE.md) in `xcr-mobile` and [`docs/DESIGN.md`](https://github.com/xcr-org/xcr-ui/blob/main/docs/DESIGN.md) in `xcr-ui`. The iOS shell path-depends on `crates/xcr-mobile` and pins `xcr-ui` in [`crates/xcr-ios/Cargo.toml`](../crates/xcr-ios/Cargo.toml).
 
 ## Platform integration (`crates/xcr-ios`)
 

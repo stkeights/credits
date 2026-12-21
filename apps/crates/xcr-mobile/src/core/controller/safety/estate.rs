@@ -41,7 +41,7 @@
 //! the owner's private funds, once the plan is final.
 //!
 //! Neither side keeps a card on disk. The owner's cards live in the snapshot only while the
-//! screen that hands them over is open ([`EstateCommand::Forget`]); the heir's cards only until
+//! screen that hands them over is open (`EstateCommand::Forget`); the heir's cards only until
 //! the claim is done, the wallet locks or the screen is left.
 
 use std::fmt;

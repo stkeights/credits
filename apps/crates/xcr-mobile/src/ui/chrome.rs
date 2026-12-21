@@ -64,15 +64,20 @@ impl MobileApp {
         let theme = theme::kit(ctx);
         let mut go = None;
         let mut pop = false;
+        let h_left = (insets.left + space::SCREEN_MARGIN - 4.0).clamp(0.0, 127.0) as i8;
+        let h_right = (insets.right + space::SCREEN_MARGIN - 4.0).clamp(0.0, 127.0) as i8;
         egui::TopBottomPanel::top("header")
             .frame(egui::Frame::NONE.fill(pal.bg).inner_margin(Margin {
-                left: (insets.left + space::SCREEN_MARGIN - 4.0) as i8,
-                right: (insets.right + space::SCREEN_MARGIN - 4.0) as i8,
-                top: (insets.top + space::XS) as i8,
+                left: h_left,
+                right: h_right,
+                top: space::XS as i8,
                 bottom: space::XS as i8,
             }))
             .show_separator_line(false)
             .show(ctx, |ui| {
+                if insets.top > 0.0 {
+                    ui.add_space(insets.top);
+                }
                 ui.horizontal(|ui| {
                     ui.set_min_height(theme.density.min_target());
                     match route {
@@ -135,12 +140,14 @@ impl MobileApp {
         insets: Insets,
     ) -> Option<Tab> {
         let mut picked = None;
+        let left = insets.left.clamp(0.0, 127.0) as i8;
+        let right = insets.right.clamp(0.0, 127.0) as i8;
         egui::TopBottomPanel::bottom("tabs")
             .frame(egui::Frame::NONE.fill(pal.surface).inner_margin(Margin {
-                left: insets.left as i8,
-                right: insets.right as i8,
+                left,
+                right,
                 top: 0,
-                bottom: insets.bottom as i8,
+                bottom: 0,
             }))
             .show_separator_line(false)
             .show(ctx, |ui| {
@@ -202,6 +209,10 @@ impl MobileApp {
                         }
                     }
                 });
+                // Full `f32` bottom safe-area / keyboard inset (never truncated to `i8`).
+                if insets.bottom > 0.0 {
+                    ui.add_space(insets.bottom);
+                }
             });
         picked
     }
@@ -345,11 +356,11 @@ pub(super) fn network_chip(snap: &Snapshot) -> StatusChip {
     }
 }
 
-pub(super) fn margins(insets: Insets, h: f32, v: f32) -> Margin {
+pub(super) fn horizontal_margins(insets: Insets, h: f32, v: f32) -> Margin {
     Margin {
-        left: (insets.left + h) as i8,
-        right: (insets.right + h) as i8,
-        top: (insets.top + v) as i8,
-        bottom: (insets.bottom + v) as i8,
+        left: (insets.left + h).clamp(0.0, 127.0) as i8,
+        right: (insets.right + h).clamp(0.0, 127.0) as i8,
+        top: (insets.top + v).clamp(0.0, 127.0) as i8,
+        bottom: v.clamp(0.0, 127.0) as i8,
     }
 }

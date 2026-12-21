@@ -2,9 +2,9 @@
 
 # Credits for Android: platform guide
 
-`xcr-android` is the Android platform layer for **Credits (`XCR`)**. Wallet state, cryptography ([`xcr-org/xcr-protocol`](https://github.com/xcr-org/xcr-protocol) and [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core)) and the touch screens ([`xcr-org/xcr-client-shared`](https://github.com/xcr-org/xcr-client-shared)) are shared. This repository contains only the `NativeActivity` entry point, the Keystore and camera bindings, the manifest metadata, the linker settings, the licence notices and the build checks.
+`xcr-android` is the Android platform layer for **Credits (`XCR`)**. Wallet state, cryptography ([`xcr-org/xcr-protocol`](https://github.com/xcr-org/xcr-protocol) and [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core)), the shared design system ([`xcr-org/xcr-ui`](https://github.com/xcr-org/xcr-ui)) and the touch screens ([`xcr-org/xcr-mobile`](https://github.com/xcr-org/xcr-mobile)) are shared. This directory contains only the `NativeActivity` entry point, the Keystore and camera bindings, the manifest metadata, the linker settings, the licence notices and the build checks.
 
-For the wallet's screens and the design system, see [`docs/MOBILE.md`](https://github.com/xcr-org/xcr-client-shared/blob/main/docs/MOBILE.md) and [`docs/DESIGN.md`](https://github.com/xcr-org/xcr-client-shared/blob/main/docs/DESIGN.md) in `xcr-client-shared`. Those documents describe `xcr-client-shared` on `main`; this app has the screens of the commit `rev` pinned in [`crates/xcr-android/Cargo.toml`](../crates/xcr-android/Cargo.toml).
+For the wallet's screens and the design system, see [`docs/MOBILE.md`](../../docs/MOBILE.md) in `xcr-mobile` and [`docs/DESIGN.md`](https://github.com/xcr-org/xcr-ui/blob/main/docs/DESIGN.md) in `xcr-ui`. The Android shell path-depends on `crates/xcr-mobile` and pins `xcr-ui` in [`crates/xcr-android/Cargo.toml`](../crates/xcr-android/Cargo.toml).
 
 ## Platform integration (`crates/xcr-android`)
 

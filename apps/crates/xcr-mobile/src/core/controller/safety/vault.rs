@@ -129,7 +129,7 @@ pub(crate) fn record_paid_out(book: &mut AccountBook, seed: &[u8; 32], w: &Pendi
 /// Background poller hook: queries the metadata-only `LegacyOwnerStatusWire` of the wallet of
 /// `seed`, with a query the owner signs (a node tells nobody else whether a plan exists).
 pub(crate) fn poll_legacy_status(state: &Shared, seed: &[u8; 32], node: SocketAddr) {
-    let owner = xcr_sdk::account_keypair(seed).address();
+    let owner = xcr_wallet::key_change::resolve_active_account_for_seed(seed).0;
     if let Ok(status) = fetch_legacy_owner_status_with_seed(seed, node) {
         mutate(state, |st| {
             if st.address == owner {
@@ -144,7 +144,8 @@ impl Worker {
     /// Refreshes on-chain `VaultState` and `LegacyOwnerStatusWire` right after a Vault or Legacy
     /// transaction is accepted.
     pub(crate) fn sync_vault_and_legacy(&self, seed: &[u8; 32], node: SocketAddr) {
-        let owner = xcr_sdk::account_keypair(seed).address();
+        let pin_wallet = self.handle_pin_wallet_path();
+        let owner = xcr_wallet::key_change::active_account_for_wallet(Some(&pin_wallet), seed).0;
         let vault_opt = fetch_vault_state(node, &owner)
             .ok()
             .map(|w| vault_state_from_wire(&w));
@@ -226,7 +227,12 @@ impl Worker {
         let dest_addr = if dest_trimmed.is_empty() {
             st.address
         } else {
-            match xcr_wallet::cli_resolve_account_address(dest_trimmed, ep) {
+            let pin_wallet = self.handle_pin_wallet_path();
+            match xcr_wallet::cli_resolve_account_address_for_wallet(
+                Some(&pin_wallet),
+                dest_trimmed,
+                ep,
+            ) {
                 Ok(a) => a,
                 Err(e) => return self.fail(format!("Invalid destination address: {e}")),
             }
@@ -295,7 +301,7 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use xcr_p2p::VaultInfoWire;
-    use xcr_primitives::{Address, Amount, PendingWithdrawal};
+    use xcr_primitives::{Address, Amount, BITS_PER_CREDIT, PendingWithdrawal};
     use xcr_sdk::{AccountBook, KIND_RECEIVED};
 
     use super::{paid_out, record_paid_out, record_vault_fee};
@@ -306,7 +312,7 @@ mod tests {
     const SEED: [u8; 32] = [7; 32];
 
     fn xcr(n: u64) -> Amount {
-        Amount::from_bits(n * 1_000_000)
+        Amount::from_bits(u128::from(n) * BITS_PER_CREDIT)
     }
 
     fn wire(
@@ -356,7 +362,10 @@ mod tests {
         let shop = Address([2; 32]);
         let fee = Amount::from_bits(1_000);
         let now_ms = now_secs() * 1_000;
-        let less = |a: Amount, n: u64| a.checked_sub(Amount::from_bits(1_000 * n)).unwrap();
+        let less = |a: Amount, n: u64| {
+            a.checked_sub(Amount::from_bits(1_000 * u128::from(n)))
+                .unwrap()
+        };
 
         // 100 XCR in the Account, nothing in the Safety Vault.
         assert_eq!(

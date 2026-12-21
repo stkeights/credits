@@ -109,6 +109,8 @@ pub enum Section {
 pub enum PasteField {
     VaultDestination,
     LegacySpecs,
+    /// Structured Legacy Split row recipient address/handle.
+    LegacyRowWho(usize),
     ShamirShares,
     /// Shield: the co-pilot's private address or @handle.
     CoPilotTo,
@@ -130,6 +132,14 @@ pub enum PasteField {
     SosPack,
 }
 
+/// One structured recipient row in the Heartbeat Legacy Split form.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct LegacyRow {
+    pub(super) who: String,
+    pub(super) share: String,
+    pub(super) note: String,
+}
+
 pub struct State {
     pub(super) section: Section,
     pub(super) paste: Option<PasteField>,
@@ -147,14 +157,16 @@ pub struct State {
     decoy_words: String,
     off_passcode: String,
     // On-Chain Safety Vault:
-    vault_deposit: String,
-    vault_timelock_hours: u64,
-    vault_withdraw: String,
-    vault_destination: String,
+    pub(super) vault_deposit: String,
+    pub(super) vault_timelock_hours: u64,
+    pub(super) vault_withdraw: String,
+    pub(super) vault_destination: String,
     // Heartbeat Legacy Split:
-    legacy_specs: String,
-    legacy_inactivity_days: u64,
-    legacy_grace_days: u64,
+    pub(super) legacy_rows: Vec<LegacyRow>,
+    pub(super) legacy_raw_open: bool,
+    pub(super) legacy_specs: String,
+    pub(super) legacy_inactivity_days: u64,
+    pub(super) legacy_grace_days: u64,
     show_executor_qr: bool,
     // Shamir k-of-n Guardian Share Backup:
     shamir_threshold: u8,
@@ -193,6 +205,8 @@ impl Default for State {
             vault_timelock_hours: 24,
             vault_withdraw: String::new(),
             vault_destination: String::new(),
+            legacy_rows: vec![LegacyRow::default()],
+            legacy_raw_open: false,
             legacy_specs: String::new(),
             legacy_inactivity_days: 365,
             legacy_grace_days: 30,
@@ -237,6 +251,12 @@ impl State {
                 } else {
                     self.legacy_specs.push('\n');
                     self.legacy_specs.push_str(&trimmed);
+                }
+                self.legacy_rows = legacy::parse_raw_into_rows(&self.legacy_specs);
+            }
+            PasteField::LegacyRowWho(idx) => {
+                if let Some(row) = self.legacy_rows.get_mut(idx) {
+                    row.who = trimmed;
                 }
             }
             PasteField::ShamirShares => {
@@ -299,29 +319,44 @@ pub fn show(
         ui.ctx().request_repaint_after(REFRESH_EVERY);
     }
 
-    // Prominent 1-Tap Live Veto Banner across all Safeguards sections whenever a claim is open:
-    live_veto_banner(ui, pal, snap, ctrl);
+    // Prominent Live Veto Banner across all Safeguards sections whenever a claim is open:
+    let veto_review = live_veto_banner(ui, pal, snap);
 
     if st.section == Section::Shield {
-        return shield::shield(ui, pal, snap, ctrl, st);
+        return veto_review.or_else(|| shield::shield(ui, pal, snap, ctrl, st));
     }
     if st.section == Section::Estate {
-        return estate::estate(ui, pal, snap, ctrl, st);
+        return veto_review.or_else(|| estate::estate(ui, pal, snap, ctrl, st));
     }
     if st.section == Section::Sos {
-        return sos::sos(ui, pal, snap, ctrl, st);
+        return veto_review.or_else(|| sos::sos(ui, pal, snap, ctrl, st));
     }
-    match st.section {
-        Section::Alerts => alerts(ui, pal, snap, ctrl),
-        Section::Contacts => contacts(ui, pal, snap, ctrl, st),
-        Section::Envelopes => envelopes(ui, pal, snap, ctrl, st),
-        Section::Duress => duress(ui, pal, snap, ctrl, st),
-        Section::Vault => safety_vault(ui, pal, snap, ctrl, st),
+    let body_review = match st.section {
+        Section::Alerts => {
+            alerts(ui, pal, snap, ctrl);
+            None
+        }
+        Section::Contacts => {
+            contacts(ui, pal, snap, ctrl, st);
+            None
+        }
+        Section::Envelopes => {
+            envelopes(ui, pal, snap, ctrl, st);
+            None
+        }
+        Section::Duress => {
+            duress(ui, pal, snap, ctrl, st);
+            None
+        }
+        Section::Vault => safety_vault(ui, pal, snap, st),
         Section::Legacy => legacy_split(ui, pal, snap, ctrl, st),
-        Section::Shamir => shamir_backup(ui, pal, snap, ctrl, st),
-        Section::Shield | Section::Estate | Section::Sos => {}
-    }
-    None
+        Section::Shamir => {
+            shamir_backup(ui, pal, snap, ctrl, st);
+            None
+        }
+        Section::Shield | Section::Estate | Section::Sos => None,
+    };
+    veto_review.or(body_review)
 }
 
 #[cfg(test)]

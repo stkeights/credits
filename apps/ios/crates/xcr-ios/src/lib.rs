@@ -107,4 +107,31 @@ mod tests {
     fn host_preview_reports_not_screen_captured() {
         assert!(!is_screen_captured());
     }
+
+    #[test]
+    fn ios_plist_entitlements_and_launch_assets_declare_deep_links_and_colors() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let plist = std::fs::read_to_string(dir.join("ios/Info.plist")).expect("Info.plist");
+        assert!(plist.contains("<string>LaunchBackground</string>"));
+        assert!(plist.contains("<key>CFBundleURLTypes</key>"));
+        assert!(plist.contains("<string>xcr</string>"));
+
+        let ent = std::fs::read_to_string(dir.join("ios/Credits.entitlements"))
+            .expect("Credits.entitlements");
+        assert!(ent.contains("applinks:xcr-credits.com"));
+
+        let colors = std::fs::read_to_string(
+            dir.join("ios/Assets.xcassets/LaunchBackground.colorset/Contents.json"),
+        )
+        .expect("LaunchBackground colorset");
+        assert!(colors.contains("0.902"), "Mist Pewter light color missing");
+        assert!(
+            colors.contains("0.047"),
+            "Smoked Gunmetal dark color missing"
+        );
+        assert!(
+            dir.join("ios/Assets.xcassets/AppIcon.appiconset/Contents.json")
+                .exists()
+        );
+    }
 }

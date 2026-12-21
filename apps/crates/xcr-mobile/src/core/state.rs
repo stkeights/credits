@@ -220,6 +220,16 @@ pub struct Snapshot {
     /// Silent SOS: the owner's guardians (while opened with the duress PIN) and the people this
     /// wallet guards.
     pub sos: super::controller::safety::sos::SosView,
+    /// Private balance, viewing keys (`FVK` / `IVK`), and Proof of Innocence (`InnocentPayment`).
+    pub private_pool: super::controller::private_pool::PrivatePoolView,
+    /// Account post-quantum key suite, rotation generation, and FORS escape key status.
+    pub key_upgrade: super::controller::key_upgrade::KeyUpgradeView,
+    /// Recurring subscriptions (`XCRSUBS2` local pull-free schedules + network recurring mandates).
+    pub subscriptions: super::controller::subscriptions::SubscriptionsView,
+    /// Shared accounts (`m`-of-`n` multisig) public key, policy, shares, and combined replies.
+    pub multisig: super::controller::multisig::MultisigView,
+    /// Watch-only (`xcrwatch1:`) descriptor & air-gapped offline signing state.
+    pub cold_sign: super::controller::cold_sign::ColdSignView,
 }
 
 impl Default for Snapshot {
@@ -283,6 +293,11 @@ impl Default for Snapshot {
             shield: Default::default(),
             estate: Default::default(),
             sos: Default::default(),
+            private_pool: Default::default(),
+            key_upgrade: Default::default(),
+            subscriptions: Default::default(),
+            multisig: Default::default(),
+            cold_sign: Default::default(),
         }
     }
 }
@@ -311,8 +326,8 @@ impl Snapshot {
     }
 
     /// XCR plus every asset valued at its market mid price.
-    pub fn portfolio_value_bits(&self) -> u64 {
-        let assets: u64 = self
+    pub fn portfolio_value_bits(&self) -> u128 {
+        let assets: u128 = self
             .market
             .assets
             .iter()
@@ -320,9 +335,9 @@ impl Snapshot {
             .map(|a| {
                 self.market
                     .mid_price_bits(&a.asset_id)
-                    .map_or(0, |p| p.saturating_mul(a.owner_balance))
+                    .map_or(0, |p| p.saturating_mul(u128::from(a.owner_balance)))
             })
-            .fold(0u64, u64::saturating_add);
+            .fold(0u128, u128::saturating_add);
         self.balance.bits().saturating_add(assets)
     }
 

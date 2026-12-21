@@ -398,7 +398,7 @@ pub fn prompts(snap: &Snapshot, now: u64) -> Vec<Prompt> {
             });
         }
         if t.my_net_bits < 0 {
-            let owed = Amount::from_bits(u64::try_from(-t.my_net_bits).unwrap_or(u64::MAX));
+            let owed = Amount::from_bits(t.my_net_bits.unsigned_abs());
             out.push(Prompt {
                 urgency: Urgency::Whenever,
                 by_unix: 0,

@@ -44,9 +44,9 @@
 //! does, as core's `cli_lock_xcr_to_bolt11` sets it.
 //!
 //! Nothing here finds a person with Lightning or talks to a Lightning node: the two people
-//! agree the amount between themselves, and you send them a code ([`encode_code`]) that names
+//! agree the amount between themselves, and you send them a code (`encode_code`) that names
 //! the lock, the agreed XCR and the invoice. Their app checks the lock on the Credits network
-//! before they pay ([`check_lock`]).
+//! before they pay (`check_lock`).
 //!
 //! The lock is public on chain and carries the invoice's payment hash, which links the
 //! Lightning payment to the paying account. The screens say so.
@@ -217,7 +217,7 @@ pub fn lock_expiry(inv: &Invoice, now: u64) -> Result<u64, InvoiceError> {
 
 /// "1,250 sats", "1,250.5 sats".
 pub fn sats_words(msat: u64) -> String {
-    let whole = xcr_primitives::group_thousands(msat / 1_000);
+    let whole = xcr_primitives::group_thousands(u128::from(msat / 1_000));
     let frac = msat % 1_000;
     if frac == 0 {
         format!("{whole} sats")
@@ -232,13 +232,13 @@ pub fn centisats_per_xcr(msat: u64, xcr: Amount) -> Option<u128> {
     if xcr.is_zero() {
         return None;
     }
-    // msat / 1000 sats over bits / 1e6 XCR, times 100.
-    Some(u128::from(msat) * 100_000 / u128::from(xcr.bits()))
+    // msat / 1000 sats over bits / BITS_PER_CREDIT XCR, times 100.
+    Some(u128::from(msat).saturating_mul(xcr_primitives::BITS_PER_CREDIT / 10) / xcr.bits())
 }
 
 /// "1 XCR = 1,234.56 sats".
 pub fn rate_words(centisats: u128) -> String {
-    let whole = u64::try_from(centisats / 100).unwrap_or(u64::MAX);
+    let whole = centisats / 100;
     let frac = centisats % 100;
     if frac == 0 {
         format!("1 XCR = {} sats", xcr_primitives::group_thousands(whole))

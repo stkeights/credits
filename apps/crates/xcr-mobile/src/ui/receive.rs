@@ -159,6 +159,22 @@ pub fn show(ui: &mut Ui, pal: &Palette, snap: &Snapshot, st: &mut State) {
     });
 }
 
+/// Live registration fee for `name`, using the active network's launch Dutch-decay schedule.
+/// Falls back to the launch-hour upper bound (`0`) when offline so scarce 3–4 character handles
+/// never surprise the user with a higher charge on submission (`IFR-21`).
+pub(crate) fn live_handle_registration_fee(
+    name: &str,
+    snap: &Snapshot,
+) -> Option<xcr_primitives::Amount> {
+    let live_step = if snap.online { snap.epoch } else { 0 };
+    xcr_contracts::handles::handle_registration_fee_at(
+        name,
+        live_step,
+        xcr_contracts::handles::DEFAULT_HANDLE_LAUNCH_DUTCH_EPOCHS,
+        0,
+    )
+}
+
 /// Your `@handle`: claim one, or see the one you have.
 pub fn handle(ui: &mut Ui, pal: &Palette, snap: &Snapshot, st: &mut State) -> Option<Review> {
     let theme = widgets::th(ui, pal);
@@ -166,32 +182,45 @@ pub fn handle(ui: &mut Ui, pal: &Palette, snap: &Snapshot, st: &mut State) -> Op
     let _ = Card::new().show(ui, &theme, |ui| {
         ui.spacing_mut().item_spacing.y = xcr_ui::space::SM;
         if snap.handle.is_empty() {
+            let short_fee = live_handle_registration_fee("abc", snap)
+                .map(|a| a.format_display())
+                .unwrap_or_else(|| String::from("50.00 XCR"));
+            let long_fee = live_handle_registration_fee("alice", snap)
+                .map(|a| a.format_display())
+                .unwrap_or_else(|| String::from("0.10 XCR"));
             widgets::note(
                 ui,
                 pal,
-                "A short name people can pay instead of a long address. 3–24 letters, numbers, _ or -. Costs 1 XCR for 3–4 characters, 0.10 XCR for longer.",
+                &format!(
+                    "A short name people can pay instead of a long address. 3–24 letters, numbers, _ or -. Costs {short_fee} right now for 3–4 characters (steps down from 50.00 XCR to 1.00 XCR over the first 30 days), {long_fee} for longer."
+                ),
             );
-            let valid = xcr_sdk::normalize_xcr_handle(&st.handle).is_some();
+            let normal = xcr_sdk::normalize_xcr_handle(&st.handle);
+            let valid = normal.is_some();
             let err = (!st.handle.trim().is_empty() && !valid)
                 .then_some("Use 3–24 letters, numbers, _ or -");
             let _ = TextField::new("Handle", &mut st.handle)
                 .hint("@alice")
                 .error(err)
                 .show(ui, &theme);
+            let fee = normal
+                .as_deref()
+                .and_then(|h| live_handle_registration_fee(h, snap));
             let (label, can) = if st.handle.trim().is_empty() {
                 ("Choose a handle", false)
             } else if !valid {
                 ("Use 3–24 letters, numbers, _ or -", false)
+            } else if fee.is_some_and(|f| f > snap.available()) {
+                ("Not enough XCR for the fee", false)
             } else if snap.busy.is_some() {
                 ("Please wait…", false)
             } else {
                 ("Claim handle", true)
             };
             if widgets::primary(ui, pal, label, can).clicked()
-                && let Some(h) = xcr_sdk::normalize_xcr_handle(&st.handle)
+                && let (Some(h), Some(f)) = (normal, fee)
             {
-                let short = h.trim_start_matches('@').chars().count() <= 4;
-                let cost = if short { "1.00 XCR" } else { "0.10 XCR" };
+                let cost = f.format_display();
                 let shown = format!("@{}", h.trim_start_matches('@'));
                 review = Some(
                     Review::new(
@@ -215,4 +244,39 @@ pub fn handle(ui: &mut Ui, pal: &Palette, snap: &Snapshot, st: &mut State) -> Op
         }
     });
     review
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xcr_primitives::Amount;
+
+    #[test]
+    fn handle_fee_reflects_launch_dutch_decay_and_offline_upper_bound() {
+        let mut snap = Snapshot {
+            online: false,
+            epoch: 50_000,
+            ..Snapshot::default()
+        };
+        assert_eq!(
+            live_handle_registration_fee("bob", &snap),
+            Some(Amount::from_credits(50).unwrap())
+        );
+        assert_eq!(
+            live_handle_registration_fee("alice", &snap),
+            Some(Amount::from_chips(10).unwrap())
+        );
+
+        snap.online = true;
+        snap.epoch = xcr_contracts::handles::DEFAULT_HANDLE_LAUNCH_DUTCH_EPOCHS / 2;
+        let mid = live_handle_registration_fee("bob", &snap).unwrap();
+        assert!(mid > Amount::from_credits(1).unwrap());
+        assert!(mid < Amount::from_credits(50).unwrap());
+
+        snap.epoch = xcr_contracts::handles::DEFAULT_HANDLE_LAUNCH_DUTCH_EPOCHS;
+        assert_eq!(
+            live_handle_registration_fee("bob", &snap),
+            Some(Amount::from_credits(1).unwrap())
+        );
+    }
 }

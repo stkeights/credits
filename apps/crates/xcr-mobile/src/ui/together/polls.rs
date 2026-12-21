@@ -97,7 +97,7 @@ pub(super) fn polls(
                     .color(pal.text_muted),
             );
             let total = p.yes.saturating_add(p.no).saturating_add(p.abstain).max(1);
-            let pct = |v: u64| (v as f64 * 100.0 / total as f64).round() as u64;
+            let pct = |v: u128| (v as f64 * 100.0 / total as f64).round() as u64;
             ui.label(
                 RichText::new(format!(
                     "Yes {}% · No {}% · Abstain {}%",

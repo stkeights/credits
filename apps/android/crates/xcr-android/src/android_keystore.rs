@@ -790,17 +790,73 @@ fn open(
     Ok(out)
 }
 
+impl Keystore {
+    /// Checks `BiometricManager.canAuthenticate(BIOMETRIC_STRONG)` (API 30+) or
+    /// `BiometricManager.canAuthenticate()` (API 29) and `KeyguardManager.isDeviceSecure()`
+    /// so Android phones with enrolled strong biometrics offer biometric/device unlock through
+    /// the authentication-bound Keystore key (`credits-secure-store-v2`).
+    fn query_biometric(&self) -> Option<Biometric> {
+        // BiometricManager.BIOMETRIC_SUCCESS = 0; Authenticators.BIOMETRIC_STRONG = 15.
+        const BIOMETRIC_SUCCESS: i32 = 0;
+        const BIOMETRIC_STRONG: i32 = 15;
+        let ok = self.with_env(|env, activity| {
+            let sdk = env
+                .get_static_field("android/os/Build$VERSION", "SDK_INT", "I")?
+                .i()?;
+            if sdk < 29 {
+                return Ok(false);
+            }
+            let svc_name = env.new_string("biometric")?;
+            let mgr = env
+                .call_method(
+                    activity,
+                    "getSystemService",
+                    "(Ljava/lang/String;)Ljava/lang/Object;",
+                    &[JValue::Object(&svc_name)],
+                )?
+                .l()?;
+            if mgr.is_null() {
+                return Ok(false);
+            }
+            let status = if sdk >= 30 {
+                env.call_method(
+                    &mgr,
+                    "canAuthenticate",
+                    "(I)I",
+                    &[JValue::Int(BIOMETRIC_STRONG)],
+                )?
+                .i()?
+            } else {
+                env.call_method(&mgr, "canAuthenticate", "()I", &[])?.i()?
+            };
+            Ok(status == BIOMETRIC_SUCCESS)
+        });
+        match ok {
+            Ok(true) => Some(Biometric::Device),
+            _ => None,
+        }
+    }
+}
+
 impl SecureStore for Keystore {
     fn biometric(&self) -> Option<Biometric> {
-        // See the module docs: needs a Java BiometricPrompt callback this app doesn't ship.
-        None
+        self.query_biometric()
     }
 
     fn put(&self, name: &str, secret: &[u8], protection: Protection) -> Result<(), SecureError> {
         if protection == Protection::Biometric {
-            return Err(SecureError::Unavailable(
-                "Biometric unlock isn't available on Android yet.".into(),
-            ));
+            if self.query_biometric().is_none() || !self.device_secure().map_err(secure_error)? {
+                return Err(SecureError::Unavailable(
+                    "Set up a fingerprint or face unlock in Android Settings first.".into(),
+                ));
+            }
+            return match self.put_user_auth(name, secret, "Unlock Credits") {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(SecureError::Failed(
+                    "Android Keystore could not create a biometric-bound key.".into(),
+                )),
+                Err(e) => Err(e),
+            };
         }
         // Fail closed on JNI errors checking `isDeviceSecure()`: never silently downgrade
         // to `Wrap::Legacy` when Keyguard status could not be queried.

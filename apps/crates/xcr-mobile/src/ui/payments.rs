@@ -59,6 +59,7 @@ mod pay_buttons;
 mod presigned;
 mod presigned_later;
 mod shared;
+mod subscriptions;
 mod trade_keys;
 
 pub use cash_links::CashMode;
@@ -70,6 +71,7 @@ pub use metered::MeterMode;
 use metered::{MeterState, metered};
 use pay_buttons::{ButtonMode, pay_buttons};
 use presigned::{PreMode, presigned};
+use subscriptions::{SubsState, subscriptions};
 use trade_keys::TradeKeyState;
 
 /// Which part of "More ways to pay" is open.
@@ -84,6 +86,7 @@ pub enum Section {
     LocalCurrency,
     CashLinks,
     Metered,
+    Subscriptions,
 }
 
 impl Section {
@@ -98,6 +101,7 @@ impl Section {
             Section::LocalCurrency => "Request in dollars or euros",
             Section::CashLinks => "Cash links",
             Section::Metered => "Metered cheques",
+            Section::Subscriptions => "Subscriptions",
         }
     }
 }
@@ -119,6 +123,9 @@ pub enum PasteField {
     MeterCheque,
     MeterReading,
     TradeKey,
+    SubsRecipient,
+    SubsNetPayee,
+    SubsCancelId,
 }
 
 pub struct State {
@@ -156,6 +163,7 @@ pub struct State {
     pub(super) cash: CashState,
     pub(super) meter: MeterState,
     trade: TradeKeyState,
+    subs: SubsState,
     /// The phone has a camera the scanner can use.
     pub(super) can_scan: bool,
     /// A Scan button was tapped; the shell opens the scanner and routes what it reads.
@@ -200,6 +208,7 @@ impl Default for State {
             cash: CashState::default(),
             meter: MeterState::default(),
             trade: TradeKeyState::default(),
+            subs: SubsState::default(),
             can_scan: false,
             scan_requested: false,
             paste: None,
@@ -283,6 +292,9 @@ impl State {
             PasteField::MeterCheque => self.meter.cheque_in = t,
             PasteField::MeterReading => self.meter.reading_in = t,
             PasteField::TradeKey => self.trade.delegate = t,
+            PasteField::SubsRecipient => self.subs.deliver_local_recipient(&t),
+            PasteField::SubsNetPayee => self.subs.deliver_net_payee(&t),
+            PasteField::SubsCancelId => self.subs.deliver_cancel_id(&t),
         }
     }
 }
@@ -328,6 +340,9 @@ pub fn show(
             Section::LocalCurrency => review = local_currency(ui, pal, snap, ctrl, st),
             Section::CashLinks => review = cash_links(ui, pal, snap, ctrl, st),
             Section::Metered => review = metered(ui, pal, snap, ctrl, st),
+            Section::Subscriptions => {
+                review = subscriptions(ui, pal, snap, ctrl, &mut st.subs, &mut st.paste);
+            }
         }
     });
     review

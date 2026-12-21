@@ -44,7 +44,8 @@ use xcr_wallet::guardian::GuardianStatus;
 
 use super::{PasteField, State};
 use crate::core::controller::safety::SafetyCommand;
-use crate::core::{Command, Controller, Snapshot, plain_xcr};
+use crate::core::{Command, Snapshot, format_xcr_bits, plain_xcr};
+use crate::ui::Review;
 use crate::ui::home::hours_minutes;
 use crate::ui::theme::{Palette, SPACE_S};
 use crate::ui::widgets;
@@ -55,11 +56,11 @@ pub(super) fn safety_vault(
     ui: &mut Ui,
     pal: &Palette,
     snap: &Snapshot,
-    ctrl: &Controller,
     st: &mut State,
-) {
+) -> Option<Review> {
     let theme = widgets::th(ui, pal);
     let busy = snap.busy.is_some();
+    let mut review = None;
     let guardian_ready = matches!(snap.guardian.status, GuardianStatus::Ready { .. })
         || snap.vault.guardian_threshold > 0;
 
@@ -137,9 +138,23 @@ pub(super) fn safety_vault(
                         .blocked(busy.then_some("Please wait…"))
                         .show(ui, &theme);
                     if b.clicked() {
-                        ctrl.send(Command::Safety(SafetyCommand::VaultEmergencyCancel {
-                            withdrawal_id: w.id,
-                        }));
+                        review = Some(
+                            Review::new(
+                                "Cancel vault withdrawal",
+                                "Emergency cancel",
+                                Command::Safety(SafetyCommand::VaultEmergencyCancel {
+                                    withdrawal_id: w.id,
+                                }),
+                            )
+                            .hero(amt_str.clone())
+                            .summary(format!(
+                                "Stop queued withdrawal #{} and return {} to your Safety Vault.",
+                                w.id, amt_str
+                            ))
+                            .line("Withdrawal", format!("#{}", w.id))
+                            .line("Destination", w.destination.short_hex())
+                            .line("Network fee", "Free"),
+                        );
                     }
                     ui.add_space(SPACE_S);
                 }
@@ -201,10 +216,32 @@ pub(super) fn safety_vault(
                     .vault_timelock_hours
                     .saturating_mul(3_600_000)
                     .max(DEFAULT_SAFETY_VAULT_TIMELOCK_MS);
-                ctrl.send(Command::Safety(SafetyCommand::VaultDeposit {
-                    amount,
-                    timelock_ms,
-                }));
+                let window_lbl = if st.vault_timelock_hours == 168 {
+                    String::from("7 days")
+                } else {
+                    format!("{} hours", st.vault_timelock_hours)
+                };
+                let fee_str = format_xcr_bits(fee_amt.bits(), false);
+                let total_str = format_xcr_bits(amount.saturating_add(fee_amt).bits(), false);
+                let amt_str = format_xcr_bits(amount.bits(), false);
+                review = Some(
+                    Review::new(
+                        "Move into Safety Vault",
+                        "Move into vault",
+                        Command::Safety(SafetyCommand::VaultDeposit {
+                            amount,
+                            timelock_ms,
+                        }),
+                    )
+                    .hero(amt_str.clone())
+                    .summary(format!(
+                        "Lock {amt_str} in your Safety Vault with a {window_lbl} cooling window."
+                    ))
+                    .detail("Withdrawals wait out the cooling window and can be cancelled with zero network fee.")
+                    .line("Cooling window", window_lbl)
+                    .line("Network fee", fee_str)
+                    .total("Total debit", total_str),
+                );
                 st.vault_deposit.clear();
             }
         });
@@ -259,11 +296,42 @@ pub(super) fn safety_vault(
             if b.clicked()
                 && let Some(amount) = wd
             {
-                ctrl.send(Command::Safety(SafetyCommand::VaultQueueWithdrawal {
-                    amount,
-                    destination: std::mem::take(&mut st.vault_destination),
-                }));
+                let destination = std::mem::take(&mut st.vault_destination);
+                let dest_trimmed = destination.trim().to_owned();
+                let fee_amt = Amount::from_bits(MIN_BASE_FEE_BITS);
+                let fee_str = format_xcr_bits(fee_amt.bits(), false);
+                let amt_str = format_xcr_bits(amount.bits(), false);
+                let tl_hours = (snap.vault.timelock_ms / 3_600_000).max(1);
+                let mut rev = Review::new(
+                    "Queue vault withdrawal",
+                    "Queue withdrawal",
+                    Command::Safety(SafetyCommand::VaultQueueWithdrawal {
+                        amount,
+                        destination: dest_trimmed.clone(),
+                    }),
+                )
+                .hero(amt_str.clone())
+                .line("Cooling window", format!("{tl_hours} hours"))
+                .line("Network fee", fee_str)
+                .total("Amount queued", amt_str.clone());
+                if dest_trimmed.is_empty() {
+                    rev = rev
+                        .summary(format!(
+                            "Queue {amt_str} from your Safety Vault back to this wallet after {tl_hours} hours."
+                        ))
+                        .line("Destination", "This wallet");
+                } else {
+                    rev = rev
+                        .summary(format!(
+                            "Queue {amt_str} from your Safety Vault to another address after {tl_hours} hours."
+                        ))
+                        .address("Destination", dest_trimmed.clone())
+                        .warn("This withdrawal sends to another address once the cooling window ends. Check the address carefully.");
+                    rev = super::send::annotate(rev, snap, &dest_trimmed, amount);
+                }
+                review = Some(rev);
                 st.vault_withdraw.clear();
             }
         });
+    review
 }

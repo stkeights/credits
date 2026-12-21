@@ -267,15 +267,30 @@ pub(super) fn quiz(words: &str, mut seed: u64) -> Vec<(usize, Vec<String>)> {
         .collect()
 }
 
-/// The recovery words, numbered, in three columns.
+/// Chooses the recovery-word grid column count so words never clip at narrow widths or large
+/// Dynamic Type / font scales (≥ 1.5×).
+pub(super) fn word_grid_columns(avail_width: f32, zoom: f32) -> usize {
+    if zoom >= 1.75 || avail_width < 220.0 {
+        1
+    } else if zoom >= 1.4 || avail_width < 320.0 {
+        2
+    } else {
+        3
+    }
+}
+
+/// The recovery words, numbered, in a responsive 1-, 2- or 3-column grid.
 pub fn word_grid(ui: &mut Ui, pal: &Palette, words: &str) {
     pal.well().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        let col_w = (ui.available_width() - 16.0) / 3.0;
-        egui::Grid::new("words")
-            .num_columns(3)
+        let cols = word_grid_columns(ui.available_width(), ui.ctx().zoom_factor());
+        let gap = 8.0;
+        let col_w = ((ui.available_width() - gap * (cols.saturating_sub(1) as f32)) / cols as f32)
+            .max(96.0);
+        egui::Grid::new(("words", cols))
+            .num_columns(cols)
             .min_col_width(col_w)
-            .spacing([8.0, 10.0])
+            .spacing([gap, 10.0])
             .show(ui, |ui| {
                 for (i, w) in words.split_whitespace().enumerate() {
                     ui.horizontal(|ui| {
@@ -291,7 +306,7 @@ pub fn word_grid(ui: &mut Ui, pal: &Palette, words: &str) {
                                 .color(pal.text),
                         );
                     });
-                    if i % 3 == 2 {
+                    if i % cols == cols - 1 {
                         ui.end_row();
                     }
                 }

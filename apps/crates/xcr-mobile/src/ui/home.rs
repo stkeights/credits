@@ -43,7 +43,7 @@ use xcr_ui::{
 use super::activity_words::describe;
 use super::theme::Palette;
 use super::widgets::{self, Leading};
-use super::{Go, Route, wallet_move};
+use super::{Go, Review, Route, wallet_move};
 use crate::core::{
     Command, Controller, Snapshot, format_units, format_xcr_bits, now_secs, xcr_parts,
 };
@@ -60,13 +60,13 @@ pub fn show(
     wm: &mut wallet_move::State,
     can_scan: bool,
     nav: &mut Option<Go>,
-) {
+) -> Option<Review> {
     let theme = widgets::th(ui, pal);
     balance(ui, pal, snap, ctrl, can_scan, nav);
     // Someone this wallet guards sent an SOS: before anything else (`needs_you.rs`).
     super::needs_you::urgent(ui, pal, snap, ctrl, nav);
-    // A veto being decided now, with its own controls (`safety`).
-    super::safety::live_veto_banner(ui, pal, snap, ctrl);
+    // A veto being decided now, opening the confirmation sheet before signing (`safety`).
+    let review = super::safety::live_veto_banner(ui, pal, snap);
     // Everything else that needs the person, in one order of urgency, a few at most.
     super::needs_you::show(ui, pal, snap, ctrl, nav);
     wallet_move::show(ui, pal, snap, ctrl, wm);
@@ -84,11 +84,29 @@ pub fn show(
             &snap.show(snap.balance),
             None,
         );
+        let private_sub = if snap.private_pool.synced {
+            format!("{} private note(s)", snap.private_pool.note_count)
+        } else {
+            String::from("Private notes & viewing keys")
+        };
+        if widgets::list_row(
+            ui,
+            pal,
+            Leading::Icon(Icon::Security, xcr_ui::Tone::Info),
+            "Private balance",
+            &private_sub,
+            &snap.show(snap.private_pool.balance),
+            None,
+        )
+        .clicked()
+        {
+            *nav = Some(Go::Push(Route::PrivatePool));
+        }
         for a in snap.market.assets.iter().filter(|a| a.owner_balance > 0) {
             let detail = match snap.market.mid_price_bits(&a.asset_id) {
                 Some(p) => format!(
                     "≈ {}",
-                    format_xcr_bits(p.saturating_mul(a.owner_balance), hide)
+                    format_xcr_bits(p.saturating_mul(u128::from(a.owner_balance)), hide)
                 ),
                 None => String::from("Not traded yet"),
             };
@@ -131,6 +149,7 @@ pub fn show(
     }
 
     activity(ui, pal, snap, HOME_ACTIVITY, nav);
+    review
 }
 
 /// The balance card: total, available vs. in vault, the eye, and Send / Receive / Swap / Scan.
@@ -229,15 +248,17 @@ pub fn activity(ui: &mut Ui, pal: &Palette, snap: &Snapshot, limit: usize, nav: 
             return;
         }
         let now = now_secs();
+        let utc_offset = super::theme::utc_offset_secs(ui.ctx());
+        let today = local_day(now, utc_offset);
         let mut day = None;
         for a in snap.activity.iter().take(limit) {
-            let d = a.at_unix / 86_400;
+            let d = local_day(a.at_unix, utc_offset);
             if day != Some(d) {
                 day = Some(d);
-                let _ = day_header(ui, &theme, &day_label(d, now / 86_400));
+                let _ = day_header(ui, &theme, &day_label(d, today));
             }
             let (kind, words, amount) = describe(a, snap.hide_figures);
-            let time = time_label(a.at_unix, now);
+            let time = time_label(a.at_unix, now, utc_offset);
             let mut row = ActivityRow::new(kind, &words, &time, &amount);
             if !a.ok {
                 row = row.status(StatusChip::failed());
@@ -249,16 +270,23 @@ pub fn activity(ui: &mut Ui, pal: &Palette, snap: &Snapshot, limit: usize, nav: 
         *nav = Some(Go::Push(Route::Activity));
     }
     if limit == usize::MAX {
-        widgets::note(
-            ui,
-            pal,
-            "Days and times are in UTC. The list keeps your last 40 events on this phone.",
-        );
+        let tz_note = if super::theme::utc_offset_secs(ui.ctx()).is_some() {
+            "Days and times are in your phone's local time. The list keeps your last 40 events on this phone."
+        } else {
+            "Days and times are in UTC. The list keeps your last 40 events on this phone."
+        };
+        widgets::note(ui, pal, tz_note);
     }
 }
 
-/// "Today", "Yesterday", or "Mon 30 Nov" for a day number (days since 1970-01-01, UTC).
-fn day_label(day: u64, today: u64) -> String {
+/// Day number (days since 1970-01-01) in the local timezone when `utc_offset_secs` is known, or UTC.
+fn local_day(unix_secs: u64, utc_offset_secs: Option<i32>) -> i64 {
+    let shifted = (unix_secs as i64).saturating_add(i64::from(utc_offset_secs.unwrap_or(0)));
+    shifted.div_euclid(86_400)
+}
+
+/// "Today", "Yesterday", or "Mon 30 Nov" for a day number (days since 1970-01-01).
+fn day_label(day: i64, today: i64) -> String {
     match today.saturating_sub(day) {
         0 => String::from("Today"),
         1 => String::from("Yesterday"),
@@ -267,27 +295,34 @@ fn day_label(day: u64, today: u64) -> String {
             const MONTHS: [&str; 12] = [
                 "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
             ];
-            let (_, m, d) = civil_from_days(day as i64);
+            let (_, m, d) = civil_from_days(day);
             format!(
                 "{} {d} {}",
-                WEEKDAYS[(day % 7) as usize],
+                WEEKDAYS[day.rem_euclid(7) as usize],
                 MONTHS[(m - 1) as usize]
             )
         }
     }
 }
 
-/// "12 min ago" today, otherwise the UTC clock time.
-fn time_label(at: u64, now: u64) -> String {
+/// "12 min ago" today, otherwise local `HH:MM` (or `HH:MM UTC` when no local offset is available).
+fn time_label(at: u64, now: u64, utc_offset_secs: Option<i32>) -> String {
     let ago = now.saturating_sub(at);
     if ago < 60 {
         String::from("Just now")
     } else if ago < 3600 {
         format!("{} min ago", ago / 60)
-    } else if at / 86_400 == now / 86_400 {
+    } else if local_day(at, utc_offset_secs) == local_day(now, utc_offset_secs) {
         format!("{} h ago", ago / 3600)
     } else {
-        format!("{:02}:{:02} UTC", (at % 86_400) / 3600, (at % 3600) / 60)
+        let shifted = (at as i64).saturating_add(i64::from(utc_offset_secs.unwrap_or(0)));
+        let sec_of_day = shifted.rem_euclid(86_400) as u64;
+        let (hh, mm) = (sec_of_day / 3600, (sec_of_day % 3600) / 60);
+        if utc_offset_secs.is_some() {
+            format!("{hh:02}:{mm:02}")
+        } else {
+            format!("{hh:02}:{mm:02} UTC")
+        }
     }
 }
 
@@ -318,6 +353,9 @@ mod tests {
         assert_eq!(day_label(20_787, 20_790), "Mon 30 Nov");
         assert_eq!(hours_minutes(3 * 3600 + 20 * 60), "3 h 20 min");
         assert_eq!(hours_minutes(45 * 60), "45 min");
-        assert_eq!(time_label(1000, 1000 + 12 * 60), "12 min ago");
+        assert_eq!(time_label(1000, 1000 + 12 * 60, None), "12 min ago");
+        // Local offset (+2 hours) formats local clock time without "UTC".
+        assert_eq!(time_label(3600, 100_000, Some(7200)), "03:00");
+        assert_eq!(time_label(3600, 100_000, None), "01:00 UTC");
     }
 }

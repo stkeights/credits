@@ -68,8 +68,11 @@ pub fn demo_chain() -> xcr_primitives::ChainDomain {
     super::net::Network::Testnet.profile().chain_domain()
 }
 
-fn xcr(whole: u64, frac_bits: u64) -> Amount {
-    Amount::from_bits(whole * xcr_primitives::BITS_PER_CREDIT + frac_bits)
+fn xcr(whole: u64, frac_micros: u64) -> Amount {
+    let per_micro = xcr_primitives::BITS_PER_CREDIT / 1_000_000;
+    Amount::from_bits(
+        u128::from(whole) * xcr_primitives::BITS_PER_CREDIT + u128::from(frac_micros) * per_micro,
+    )
 }
 
 /// Cross-chain offers from others and one of ours, an outgoing swap, cash offers, and two
@@ -229,14 +232,18 @@ pub fn demo_snapshot(appearance: Appearance) -> Snapshot {
             total_lp_shares: 2_262,
         },
     ];
-    let order = |n: u8, maker, asset, sell, units, price| OrderRow {
-        order_id: Hash32([n; 32]),
-        maker,
-        asset_id: id(asset),
-        is_sell_asset: sell,
-        remaining_units: units,
-        price_bits_per_unit: price,
-        escrowed_xcr: Amount::from_bits(units * price),
+    let per_micro = xcr_primitives::BITS_PER_CREDIT / 1_000_000;
+    let order = |n: u8, maker, asset, sell, units: u64, price_micros: u128| {
+        let price = price_micros * per_micro;
+        OrderRow {
+            order_id: Hash32([n; 32]),
+            maker,
+            asset_id: id(asset),
+            is_sell_asset: sell,
+            remaining_units: units,
+            price_bits_per_unit: price,
+            escrowed_xcr: Amount::from_bits(u128::from(units) * price),
+        }
     };
     let orders = vec![
         order(10, other, 1, true, 900, 52_000),
@@ -341,6 +348,66 @@ pub fn demo_snapshot(appearance: Appearance) -> Snapshot {
         sos: demo_sos(other),
         tills: tills::demo_tills(me),
         warranty: warranty::demo_warranties(me, super::net::Network::Testnet),
+        private_pool: {
+            let eng = xcr_wallet::shielded_pool_engine::ShieldedPoolEngine::from_network_seed(
+                &seed,
+                super::net::Network::Testnet.profile(),
+                None,
+                None,
+            );
+            super::controller::private_pool::PrivatePoolView {
+                synced: true,
+                balance: xcr(120, 0),
+                note_count: 2,
+                private_address: eng.shielded_address_uri(),
+                fvk_uri: eng.fvk_uri(),
+                ivk_uri: eng.ivk_uri(),
+                last_proof_hex: String::new(),
+                last_accepted_summary: None,
+            }
+        },
+        key_upgrade: super::controller::key_upgrade::KeyUpgradeView {
+            synced: true,
+            active_scheme: String::from("Hybrid (ML-DSA-65)"),
+            generation: 0,
+            has_escape_key: false,
+            escape_signed_only: false,
+            escape_root_short: None,
+            escape_uses_remaining: None,
+        },
+        subscriptions: super::controller::subscriptions::SubscriptionsView {
+            loaded: true,
+            mandates: vec![xcr_sdk::SubscriptionMandate {
+                id: 1,
+                label: String::from("Cloud backup"),
+                recipient: String::from("@maya.xcr"),
+                amount: xcr(5, 0),
+                interval_secs: 30 * 86_400,
+                next_due_unix: now,
+                completed_cycles: 2,
+                active: true,
+            }],
+            last_mandate_id: None,
+        },
+        multisig: super::controller::multisig::MultisigView {
+            my_signing_key_hex: xcr_wallet::cold_signing::cli_export_watch_pubkey_hex_with_seed(
+                &seed,
+            )
+            .1,
+            created_policy: None,
+            signed_share_uri: None,
+            combined_reply_uri: None,
+        },
+        cold_sign: super::controller::cold_sign::ColdSignView {
+            watch_descriptor_uri: xcr_wallet::watch_only::cli_export_watch_descriptor_with_seed(
+                &seed,
+                Some("@sam.xcr"),
+            ),
+            inspected_summary: None,
+            prepared_request_uri: None,
+            prepared_bundle_text: None,
+            signed_reply_uri: None,
+        },
         ..Snapshot::default()
     }
 }
@@ -729,7 +796,8 @@ fn demo_metered(me: Address) -> super::controller::metered::MeteredView {
 fn demo_trade_keys(me: Address) -> super::controller::trade_keys::TradeKeysView {
     use super::controller::trade_keys::{BoundTradeKey, TradeKeysView};
     let now = super::now_secs();
-    let key = |b: u8, name: &str, asset: u8, buy: u64, revoked| {
+    let per_micro = xcr_primitives::BITS_PER_CREDIT / 1_000_000;
+    let key = |b: u8, name: &str, asset: u8, buy_micros: u128, revoked| {
         let pk = xcr_sdk::account_keypair(&[b; 32]).public_key();
         let mut code = [0u8; 33];
         code[0] = pk.scheme as u8;
@@ -740,8 +808,8 @@ fn demo_trade_keys(me: Address) -> super::controller::trade_keys::TradeKeysView 
             delegate_address: pk.to_address(),
             band: xcr_sdk::TradeKeyBand {
                 asset_id: id(asset),
-                min_sell_price_bits: 5_000_000,
-                max_buy_price_bits: buy,
+                min_sell_price_bits: 5_000_000 * per_micro,
+                max_buy_price_bits: buy_micros * per_micro,
                 max_units_per_order: Some(20),
                 max_units_per_day: 100,
                 max_fee_bits_per_order: 4 * xcr_primitives::MIN_BASE_FEE_BITS,

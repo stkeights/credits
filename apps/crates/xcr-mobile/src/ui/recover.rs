@@ -99,6 +99,22 @@ impl State {
     pub(super) fn holds_input(&self) -> bool {
         self.plate.holds_input() || self.phrase.holds_input()
     }
+
+    pub(super) fn take_plate_paste(&mut self) -> bool {
+        std::mem::take(&mut self.plate.paste_code)
+    }
+
+    pub(super) fn take_phrase_paste(&mut self) -> bool {
+        std::mem::take(&mut self.phrase.paste_address)
+    }
+
+    pub(super) fn deliver_plate_code(&mut self, code: &str) {
+        self.plate.take_code(code);
+    }
+
+    pub(super) fn deliver_phrase_address(&mut self, addr: &str) {
+        self.phrase.deliver_address(addr);
+    }
 }
 
 /// The two ways in, under the 24-word box. `typed` is what the box holds.

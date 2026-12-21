@@ -47,7 +47,7 @@
 //!   camera app, another app).
 //! - [`runner`]: the `winit` + `wgpu` + `egui` event loop, including surface teardown and
 //!   recreation across `Suspended` / `Resumed`.
-//! - [`preview`] (feature `desktop-preview`): phone-sized host preview runner shared by `xcr-ios`
+//! - `preview` (feature `desktop-preview`): phone-sized host preview runner shared by `xcr-ios`
 //!   and `xcr-android` so neither repository duplicates preview harness code.
 
 #![forbid(unsafe_code)]

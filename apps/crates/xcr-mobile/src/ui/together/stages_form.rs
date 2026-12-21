@@ -180,8 +180,8 @@ pub(super) fn editor(
 
 /// "25% when the goal is reached", "35% around 2027-02-01".
 fn stage_line(stage: &Stage, index: usize, deadline: u64, goal: Amount) -> String {
-    let share = u128::from(goal.bits()) * u128::from(stage.share_bps) / 10_000;
-    let share = Amount::from_bits(u64::try_from(share).unwrap_or(u64::MAX));
+    let share = goal.bits().saturating_mul(u128::from(stage.share_bps)) / 10_000;
+    let share = Amount::from_bits(share);
     let what = format!(
         "{} (about {} of the goal)",
         percent(stage.share_bps),

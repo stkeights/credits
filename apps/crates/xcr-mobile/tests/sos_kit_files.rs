@@ -45,7 +45,7 @@ use xcr_mobile::core::controller::safety::SafetyCommand;
 use xcr_mobile::core::{Command, Controller, MemoryStore, Network, SecureStore, Snapshot};
 
 const PASSCODE: &str = "correct horse";
-const PIN: &str = "135790";
+const PIN: &str = "13579024";
 const KITS: [&str; 2] = ["wallet.sos", "wallet.testnet.sos"];
 
 fn temp_dir(tag: &str) -> PathBuf {

@@ -50,7 +50,7 @@ use xcr_sdk::{
     MeterReading, MeteredCheque, format_utc_minute, sign_metered_cancel, sign_metered_cash,
 };
 use xcr_wallet::community::{is_on_chain, receipt_result};
-use xcr_wallet::{MeterBook, cli_resolve_account_address};
+use xcr_wallet::{MeterBook, cli_resolve_account_address_for_wallet};
 
 use super::{Worker, mutate, network_error, now_secs, read};
 use crate::core::net::Network;
@@ -313,7 +313,9 @@ impl Worker {
                 if !(MIN_VALID_SECS..=MAX_VALID_SECS).contains(&valid_secs) {
                     return self.fail("Pick how long the cheque is good for.");
                 }
-                let to = match cli_resolve_account_address(&payee, ep) {
+                let pin_wallet = self.handle_pin_wallet_path();
+                let to = match cli_resolve_account_address_for_wallet(Some(&pin_wallet), &payee, ep)
+                {
                     Ok(a) => a,
                     Err(e) => return self.fail(sentence(&network_error(&e))),
                 };

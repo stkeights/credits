@@ -145,8 +145,8 @@ pub fn show(
             t = pay.ticker
         ),
     );
-    let out_amount = if out.is_some() {
-        st.amount.trim().parse::<u64>().ok()
+    let out_amount: Option<u128> = if out.is_some() {
+        st.amount.trim().parse::<u128>().ok()
     } else {
         parse_decimal_xcr(st.amount.trim()).map(Amount::bits)
     }
@@ -267,12 +267,31 @@ mod tests {
     fn review_signs_the_quoted_limits_and_shows_both_sides() {
         let snap = demo_snapshot(Appearance::Light);
         let sun = snap.market.assets[0].clone();
+        let five_xcr = 5 * xcr_primitives::BITS_PER_CREDIT;
         // SUN bids from 0.048 XCR: exactly 5.00 XCR needs 105 SUN, plus 1% room = 107.
         let q = snap
             .market
-            .quote_converting_payment(&sun.asset_id, None, 5_000_000, 100)
+            .quote_converting_payment(&sun.asset_id, None, five_xcr, 100)
             .unwrap();
         assert_eq!((q.needed_in_units, q.max_in_units), (105, 107));
+
+        // Amounts above the legacy 18.45M XCR u64::MAX bits cap quote cleanly in u128!
+        let huge_xcr = 25_000_000 * xcr_primitives::BITS_PER_CREDIT;
+        assert!(huge_xcr > u128::from(u64::MAX));
+        let mut deep_orders = snap.market.orders.clone();
+        if let Some(bid) = deep_orders.iter_mut().find(|o| !o.is_sell_asset) {
+            bid.remaining_units = 1_000_000_000;
+            bid.escrowed_xcr = Amount::from_credits(100_000_000).unwrap();
+        }
+        let deep_market = crate::core::market::MarketSnapshot::new(
+            snap.market.assets.clone(),
+            snap.market.pools.clone(),
+            deep_orders,
+        );
+        let q_big = deep_market
+            .quote_converting_payment(&sun.asset_id, None, huge_xcr, 0)
+            .unwrap();
+        assert_eq!(q_big.min_out, huge_xcr);
         let r = review(&snap, &sun, None, "@maya.xcr", &q);
         assert_eq!(r.hero.as_deref(), Some("5.00 XCR"));
         assert!(
@@ -292,10 +311,7 @@ mod tests {
                 ..
             }) => {
                 assert_eq!(to, "@maya.xcr");
-                assert_eq!(
-                    (max_in_units, out_asset_id, min_out),
-                    (107, None, 5_000_000)
-                );
+                assert_eq!((max_in_units, out_asset_id, min_out), (107, None, five_xcr));
             }
             _ => panic!("expected a converting payment"),
         }

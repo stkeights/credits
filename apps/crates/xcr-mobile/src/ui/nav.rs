@@ -37,7 +37,10 @@
 
 use xcr_ui::Icon;
 
-use super::{family, lightning, merchant, offline, p2p, payments, safety, together};
+use super::{
+    cold_sign, family, lightning, merchant, multisig, offline, onboarding, p2p, payments,
+    private_pool, safety, together,
+};
 
 /// A screen inside the Trade tab, for deep links and screenshots.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -141,6 +144,14 @@ pub enum Route {
     TaxReport,
     /// The warranty cards this wallet holds, and checking one (from You).
     Warranties,
+    /// Private balance: deposits, private spends, viewing keys, and clean-funds proofs.
+    PrivatePool,
+    /// Post-quantum account key suite, rotation, and FORS escape key (from Security).
+    KeyUpgrade,
+    /// Shared accounts (`m`-of-`n` multisig, from Security).
+    Multisig,
+    /// Watch-only audit (`xcrwatch1:`) and air-gapped offline signing (from Security).
+    ColdSign,
 }
 
 impl Route {
@@ -148,7 +159,11 @@ impl Route {
         match self {
             Route::Activity | Route::Backup | Route::OtherAssets => Tab::Home,
             Route::NeedsYou => Tab::Home,
-            Route::Payments | Route::Handle | Route::Offline | Route::Merchant => Tab::Pay,
+            Route::Payments
+            | Route::Handle
+            | Route::Offline
+            | Route::Merchant
+            | Route::PrivatePool => Tab::Pay,
             Route::Outbox => Tab::Pay,
             Route::Lightning => Tab::Pay,
             _ => Tab::You,
@@ -209,4 +224,14 @@ pub(super) enum PasteTo {
     Lightning(lightning::PasteField),
     /// A warranty card to keep or check (You › Warranties).
     Warranty,
+    /// Restoring a wallet: 24 words, metal plate code, or damaged-phrase address.
+    Onboarding(onboarding::PasteField),
+    /// Private balance fields (Pay › Private balance).
+    PrivatePool(private_pool::PasteField),
+    /// New recovery phrase for account key rotation (You › Security › Account keys).
+    KeyUpgrade,
+    /// Shared accounts (`m`-of-`n` multisig) fields.
+    Multisig(multisig::PasteField),
+    /// Watch-only and offline signing fields.
+    ColdSign(cold_sign::PasteField),
 }

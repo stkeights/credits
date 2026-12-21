@@ -97,6 +97,7 @@ fn every_way_to_pay_is_two_taps_from_pay() {
         PaymentsScreen::LimitedKeys,
         PaymentsScreen::CashLinks,
         PaymentsScreen::Metered,
+        PaymentsScreen::Subscriptions,
     ] {
         let mut h = harness(|a| a.set_tab(Tab::Pay));
         tap(&mut h, s.title());
@@ -275,4 +276,36 @@ fn the_tax_report_says_it_is_not_advice_and_what_still_needs_a_price() {
     // Copying works without the wallet: the spreadsheet is built from the report on screen.
     tap(&mut h, "Copy as spreadsheet (CSV)");
     assert!(says(&h, "keep it somewhere private"));
+}
+
+#[test]
+fn wave5_mainnet_features_are_within_three_taps() {
+    // Private balance: 1 tap from Home, 2 taps from Pay.
+    let mut h = harness(|a| a.set_tab(Tab::Home));
+    tap(&mut h, "Private balance");
+    assert_eq!(h.state().route(), Some(Route::PrivatePool));
+
+    let mut h = harness(|a| a.set_tab(Tab::Pay));
+    tap(&mut h, "Private balance");
+    assert_eq!(h.state().route(), Some(Route::PrivatePool));
+
+    // Account keys, Shared accounts, Watch-only & offline signing: 3 taps from You, Back -> Security.
+    for (label, route) in [
+        ("Account keys", Route::KeyUpgrade),
+        ("Shared accounts", Route::Multisig),
+        ("Watch-only & offline signing", Route::ColdSign),
+    ] {
+        let mut h = harness(|a| a.set_tab(Tab::You));
+        tap(&mut h, "Security");
+        assert_eq!(h.state().route(), Some(Route::Security));
+        tap(&mut h, label);
+        assert_eq!(h.state().route(), Some(route), "{label}");
+        let snap = h.state().ctrl.snapshot();
+        h.state_mut().go_back(&snap);
+        assert_eq!(
+            h.state().route(),
+            Some(Route::Security),
+            "Back from {label}"
+        );
+    }
 }

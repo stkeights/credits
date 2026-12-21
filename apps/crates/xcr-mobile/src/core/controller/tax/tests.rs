@@ -51,7 +51,7 @@ const DAY: u64 = 86_400;
 const UNIT: i128 = 1_000_000;
 
 fn xcr(n: u64) -> Amount {
-    Amount::from_bits(n * 1_000_000)
+    Amount::from_credits(u128::from(n)).unwrap()
 }
 
 fn entry(ts: u64, kind: &str, amount: Amount) -> ActivityEntry {
@@ -183,7 +183,7 @@ fn average_cost_with_a_missing_price_takes_its_share_of_the_unknown() {
     let book = priced(&[(&h[1], 3), (&h[2], 4), (&h[3], 1)]);
     let r = build(&h, &book, 2026, "USD", Method::Average);
     // Half the pool has no cost, so half of the 15 sold has none.
-    assert_eq!(r.rows[2].cost_unknown, Amount::from_bits(7_500_000));
+    assert_eq!(r.rows[2].cost_unknown, Amount::from_chips(750).unwrap());
     assert_eq!(r.rows[2].cost, Some(225 * UNIT / 10));
     assert_eq!(r.rows[2].gain, None);
 }
@@ -270,7 +270,7 @@ fn the_spreadsheet_is_safe_exact_and_leaves_unknowns_empty() {
     assert_eq!(lines.len(), 6);
     assert_eq!(
         lines[1],
-        "2026-01-02 00:00:00,received,XCR,10.000000,USD,2.00,20.00,network_reference_price,,,,,\
+        "2026-01-02 00:00:00,received,XCR,10.000000000000,USD,2.00,20.00,network_reference_price,,,,,\
          ref-1767312000,\"'=HYPERLINK(\"\"http://x\"\"), lunch\""
     );
     // A cash link's reference spends the money: it never reaches the file.
@@ -278,13 +278,13 @@ fn the_spreadsheet_is_safe_exact_and_leaves_unknowns_empty() {
     assert!(lines[2].contains(",Cash link,"));
     assert_eq!(
         lines[3],
-        "2026-01-04 00:00:00,sent,XCR,15.000000,USD,4.00,60.00,network_reference_price,35.00,,\
+        "2026-01-04 00:00:00,sent,XCR,15.000000000000,USD,4.00,60.00,network_reference_price,35.00,,\
          25.00,fifo,ref-1767484800,'@SUM(A1)"
     );
     // No price for the last sale: no value, no gain, nothing made up.
     assert_eq!(
         lines[4],
-        "2026-01-05 00:00:00,sent,XCR,5.000000,USD,,,,15.00,,,fifo,ref-1767571200,"
+        "2026-01-05 00:00:00,sent,XCR,5.000000000000,USD,,,,15.00,,,fifo,ref-1767571200,"
     );
     assert_eq!(lines[5], "");
 
@@ -303,7 +303,7 @@ fn the_spreadsheet_shows_how_much_has_no_cost() {
     let book = priced(&[(&h[0], 1), (&h[1], 2)]);
     let csv = report_csv(&build(&h, &book, 2026, "EUR", Method::Average));
     // Priced in USD only, so in EUR nothing has a price or a cost.
-    assert!(csv.contains(",EUR,,,,,5.000000,,average_cost,"));
+    assert!(csv.contains(",EUR,,,,,5.000000000000,,average_cost,"));
 }
 
 #[test]
@@ -363,6 +363,7 @@ fn a_typed_price_wins_and_removing_it_shows_the_recorded_one_again() {
 fn temp_dir(tag: &str) -> std::path::PathBuf {
     let d = std::env::temp_dir().join(format!("xcr-mobile-tax-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
+    xcr_secrets::ensure_owner_only_dir(&d).unwrap();
     d
 }
 
@@ -386,11 +387,18 @@ fn each_wallet_has_its_own_encrypted_price_book() {
     let back = PriceBook::load(&file_a, &seed_a);
     assert_eq!(back, book);
     // The file says nothing to anyone without the wallet.
-    let raw = std::fs::read(&file_a).unwrap();
-    assert!(!raw.windows(3).any(|w| w == b"AUD"));
+    let seg_paths = xcr_sdk::EncryptedActivityLog::open_segmented_log(&file_a, &seed_a)
+        .unwrap()
+        .segment_paths()
+        .unwrap();
+    assert!(!seg_paths.is_empty(), "segmented price book should exist");
+    for sp in seg_paths {
+        let raw = std::fs::read(&sp).unwrap();
+        assert!(!raw.windows(3).any(|w| w == b"AUD"));
+    }
     assert_eq!(PriceBook::load(&file_a, &seed_b), PriceBook::default());
     // Bob's book is untouched and empty.
-    assert!(!file_b.exists());
+    assert!(!xcr_secrets::EncryptedSegmentedLog::has_segments(&file_b));
     assert_eq!(PriceBook::load(&file_b, &seed_b), PriceBook::default());
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -408,11 +416,15 @@ fn a_decoy_sessions_price_book_stays_in_its_own_folder() {
     let mut book = PriceBook::default();
     book.currency = Some("EUR".into());
     book.save(&decoy_file, &[0x41; 32]).unwrap();
-    assert!(decoy_file.exists());
+    assert!(xcr_secrets::EncryptedSegmentedLog::has_segments(
+        &decoy_file
+    ));
     assert!(paths.end_decoy());
     // The decoy's book went with its folder, and the app's folder never had one.
-    assert!(!decoy_file.exists());
-    assert!(!real.exists());
+    assert!(!xcr_secrets::EncryptedSegmentedLog::has_segments(
+        &decoy_file
+    ));
+    assert!(!xcr_secrets::EncryptedSegmentedLog::has_segments(&real));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

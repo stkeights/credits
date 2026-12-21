@@ -399,3 +399,93 @@ fn a_recorded_or_mirrored_screen_shows_only_the_cover() {
         "the backup screen is back"
     );
 }
+
+#[test]
+fn large_ime_bottom_inset_over_127pt_does_not_truncate_or_panic() {
+    let ime = Insets {
+        top: 47.0,
+        bottom: 320.0,
+        left: 0.0,
+        right: 0.0,
+    };
+    let ctx = egui::Context::default();
+    let app = MobileApp::new(&ctx, Controller::offline(demo_snapshot(Appearance::Light)));
+    let mut h = Harness::builder()
+        .with_size(SIZE)
+        .build_state(move |ctx, app: &mut MobileApp| app.ui(ctx, ime, false), app);
+    // Tab screen with 320pt IME inset: tab bar bottom space must shift past 127pt!
+    h.state_mut().open_send();
+    h.run_steps(2);
+    let home_tab = h.get_by_label("Home").raw_bounds().expect("tab bounds");
+    // Without i8 truncation (127pt), the tab bar sits above 320pt keyboard -> y1 <= 852 - 320 = 532.
+    assert!(
+        home_tab.y1 <= f64::from(SIZE.y - 300.0),
+        "tab bar truncated IME inset at i8 max (y1 = {})",
+        home_tab.y1
+    );
+
+    // Pushed screen + open Review sheet with 320pt IME inset.
+    h.state_mut().open(Route::Settings);
+    h.run_steps(2);
+    h.state_mut().show_sample_review();
+    h.run_steps(3);
+    let cancel_b = h
+        .get_by_label("Cancel")
+        .raw_bounds()
+        .expect("sheet Cancel bounds");
+    assert!(
+        cancel_b.y1 <= f64::from(SIZE.y - 300.0),
+        "review sheet truncated IME inset at i8 max (y1 = {})",
+        cancel_b.y1
+    );
+}
+
+#[test]
+fn restore_flows_expose_accessible_paste_buttons_and_backup_grid_adapts() {
+    let ctx = egui::Context::default();
+    let snap = crate::core::Snapshot {
+        initialized: false,
+        ..Default::default()
+    };
+    let app = MobileApp::new(&ctx, Controller::offline(snap));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(393.0, 1600.0))
+        .build_state(
+            |ctx, app: &mut MobileApp| app.ui(ctx, Insets::default(), false),
+            app,
+        );
+    // Navigate to Restore step.
+    h.run_steps(2);
+    h.get_by_label("Skip").click();
+    h.run_steps(2);
+    h.get_by_label("I have a recovery phrase").click();
+    h.run_steps(2);
+    h.get_by_label("Paste").click();
+    h.run_steps(2);
+    assert!(
+        h.state_mut().take_paste_request(),
+        "Restore Paste button did not request clipboard"
+    );
+    h.state_mut().deliver_paste("alpha beta gamma");
+    assert_eq!(h.state().onboarding.words, "alpha beta gamma");
+
+    // Plate restore code box Paste button.
+    h.state_mut().open_restore_from_plate();
+    h.run_steps(2);
+    h.get_by_label("I have it as a code (xcrcentury1_…)")
+        .click();
+    h.run_steps(2);
+    h.get_by_label("Paste").click();
+    h.run_steps(2);
+    assert!(
+        h.state_mut().take_paste_request(),
+        "Plate code Paste button did not request clipboard"
+    );
+
+    // Responsive backup word grid column counts.
+    assert_eq!(super::backup::word_grid_columns(360.0, 1.0), 3);
+    assert_eq!(super::backup::word_grid_columns(360.0, 1.5), 2);
+    assert_eq!(super::backup::word_grid_columns(280.0, 1.0), 2);
+    assert_eq!(super::backup::word_grid_columns(360.0, 1.8), 1);
+    assert_eq!(super::backup::word_grid_columns(200.0, 1.0), 1);
+}

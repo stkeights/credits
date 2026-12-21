@@ -133,7 +133,7 @@ fn a_refund_on_a_till_with_a_lane_reviews_the_lane_first() {
     match pending(&h) {
         Some(Command::Tills(TillsCommand::Refund(plan))) => {
             assert_eq!(plan.route, RefundRoute::Lane(2));
-            assert_eq!(plan.amount, Amount::from_bits(4_950_000));
+            assert_eq!(plan.amount, Amount::from_chips(495).unwrap());
             assert!(plan.paid_in.is_some());
         }
         other => panic!("expected a refund review, got {other:?}"),

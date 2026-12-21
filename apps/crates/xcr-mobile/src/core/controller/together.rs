@@ -82,7 +82,7 @@ pub enum TogetherCommand {
     /// `token` is `(asset id, ticker)`; `amount` is bits of XCR without one, units with one.
     Burn {
         token: Option<(Hash32, String)>,
-        amount: u64,
+        amount: u128,
         memo: String,
     },
     CheckBurn(String),

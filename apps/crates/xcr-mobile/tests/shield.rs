@@ -81,7 +81,7 @@ fn shield(c: ShieldCommand) -> Command {
 }
 
 fn xcr(n: u64) -> Amount {
-    Amount::from_credits(n).unwrap()
+    Amount::from_credits(u128::from(n)).unwrap()
 }
 
 #[test]

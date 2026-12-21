@@ -64,8 +64,8 @@ pub struct PoolView {
 }
 
 impl PoolView {
-    fn reserves(&self) -> (u64, u64) {
-        (self.reserve_xcr.bits(), self.reserve_asset)
+    fn reserves(&self) -> (u128, u128) {
+        (self.reserve_xcr.bits(), u128::from(self.reserve_asset))
     }
 }
 
@@ -76,7 +76,7 @@ pub struct OrderRow {
     pub asset_id: Hash32,
     pub is_sell_asset: bool,
     pub remaining_units: u64,
-    pub price_bits_per_unit: u64,
+    pub price_bits_per_unit: u128,
     pub escrowed_xcr: Amount,
 }
 
@@ -100,7 +100,7 @@ pub struct MarketSnapshot {
     pub feeds: Vec<(String, u64, u32, u64)>,
     asks: HashMap<Hash32, Vec<OrderRow>>,
     bids: HashMap<Hash32, Vec<OrderRow>>,
-    mids: HashMap<Hash32, u64>,
+    mids: HashMap<Hash32, u128>,
 }
 
 impl MarketSnapshot {
@@ -167,7 +167,7 @@ impl MarketSnapshot {
     }
 
     /// Reference price in bits per whole asset unit.
-    pub fn mid_price_bits(&self, id: &Hash32) -> Option<u64> {
+    pub fn mid_price_bits(&self, id: &Hash32) -> Option<u128> {
         self.mids.get(id).copied()
     }
 
@@ -176,7 +176,7 @@ impl MarketSnapshot {
         &self,
         id: &Hash32,
         buy_asset: bool,
-        amount_in: u64,
+        amount_in: u128,
         slippage_bps: u64,
     ) -> BestPriceQuote {
         xcr_sdk::quote_best_price_swap(
@@ -195,7 +195,7 @@ impl MarketSnapshot {
         &self,
         pay: &Hash32,
         out: Option<&Hash32>,
-        out_amount: u64,
+        out_amount: u128,
         slippage_bps: u64,
     ) -> Option<ConvertingQuote> {
         let bids: Vec<BookLevel> = self.bids(pay).iter().map(OrderRow::level).collect();
@@ -205,7 +205,7 @@ impl MarketSnapshot {
     }
 
     /// Asset units that match `xcr_bits` at the pool's current ratio, for adding liquidity.
-    pub fn pool_matching_units(&self, id: &Hash32, xcr_bits: u64) -> Option<u64> {
+    pub fn pool_matching_units(&self, id: &Hash32, xcr_bits: u128) -> Option<u128> {
         xcr_sdk::pool_matching_units(self.pool(id)?.reserves(), xcr_bits)
     }
 }
@@ -284,7 +284,7 @@ mod tests {
         Hash32([b; 32])
     }
 
-    fn order(asset: u8, sell: bool, units: u64, price: u64) -> OrderRow {
+    fn order(asset: u8, sell: bool, units: u64, price: u128) -> OrderRow {
         OrderRow {
             order_id: Hash32([units as u8 ^ price as u8; 32]),
             maker: Address::default(),
@@ -292,7 +292,7 @@ mod tests {
             is_sell_asset: sell,
             remaining_units: units,
             price_bits_per_unit: price,
-            escrowed_xcr: Amount::from_bits(units * price),
+            escrowed_xcr: Amount::from_bits(u128::from(units).saturating_mul(price)),
         }
     }
 

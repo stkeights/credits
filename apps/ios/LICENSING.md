@@ -23,8 +23,9 @@ Everything in this repository is free and open-source software, licensed under t
 Unlike the zero-dependency rules and node repositories (`xcr-protocol` and `xcr-core`), Credits
 for iPhone and iPad links permissively licensed Rust iOS/UIKit, Security.framework, Metal, UI, and
 TLS crates alongside [`xcr-org/xcr-protocol`](https://github.com/xcr-org/xcr-protocol),
-[`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core), and
-[`xcr-org/xcr-client-shared`](https://github.com/xcr-org/xcr-client-shared). Complete third-party notices and licence
+[`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core),
+[`xcr-org/xcr-ui`](https://github.com/xcr-org/xcr-ui), and
+[`xcr-org/xcr-mobile`](https://github.com/xcr-org/xcr-mobile). Complete third-party notices and licence
 texts for `aarch64-apple-ios` are bundled in
 [`crates/xcr-ios/assets/licences.txt`](crates/xcr-ios/assets/licences.txt) (shown in the app under
 **You › Settings › Open-source licences**) and verified on every `cargo test`

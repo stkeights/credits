@@ -116,10 +116,50 @@ pub fn security(
     nav: &mut Option<Go>,
 ) {
     let theme = widgets::th(ui, pal);
-    // What's in place first, then every safeguard grouped by what it's for, then lock and the
-    // phrase: the order of what most people come here to check.
+    // What's in place first, then every safeguard grouped by what it's for, then advanced
+    // signing keys, then lock and the phrase: the order of what most people come here to check.
     super::checkup::card(ui, pal, snap, nav);
     super::safety::hub(ui, pal, nav);
+
+    let _ = Card::new()
+        .title("Account keys & signing")
+        .show(ui, &theme, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let key_sub = if snap.key_upgrade.active_scheme.is_empty() {
+                "Post-quantum signing suite, key rotation & FORS escape key"
+            } else {
+                snap.key_upgrade.active_scheme.as_str()
+            };
+            for (route, icon, title, sub) in [
+                (Route::KeyUpgrade, Icon::Key, "Account keys", key_sub),
+                (
+                    Route::Multisig,
+                    Icon::Family,
+                    "Shared accounts",
+                    "Require m-of-n co-signers to approve a payment",
+                ),
+                (
+                    Route::ColdSign,
+                    Icon::Offline,
+                    "Watch-only & offline signing",
+                    "Export a watch code or sign transfers on an offline phone",
+                ),
+            ] {
+                if widgets::list_row(
+                    ui,
+                    pal,
+                    Leading::Icon(icon, Tone::Info),
+                    title,
+                    sub,
+                    "›",
+                    None,
+                )
+                .clicked()
+                {
+                    *nav = Some(Go::Push(route));
+                }
+            }
+        });
 
     let _ = Card::new().title("Unlock and lock").show(ui, &theme, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;

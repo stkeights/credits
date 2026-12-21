@@ -40,11 +40,11 @@ use xcr_primitives::Hash32;
 use xcr_sdk::parse_decimal_xcr;
 use xcr_ui::{Banner, Button, Card, Icon, ListRow, StatusChip, TextRole, Tone, Weight};
 
-use super::Review;
 use super::home::hours_minutes;
 use super::theme::Palette;
 use super::widgets;
-use crate::core::{Command, Controller, Snapshot, format_units, format_xcr_bits, plain_xcr};
+use super::{Go, Review};
+use crate::core::{Command, Snapshot, format_units, format_xcr_bits};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Mode {
@@ -69,8 +69,6 @@ pub struct State {
     units: String,
     units_touched: bool,
     lp: String,
-    deposit: String,
-    withdraw: String,
 }
 
 impl State {
@@ -83,8 +81,8 @@ pub fn show(
     ui: &mut Ui,
     pal: &Palette,
     snap: &Snapshot,
-    ctrl: &Controller,
     st: &mut State,
+    nav: &mut Option<Go>,
 ) -> Option<Review> {
     widgets::segmented(
         ui,
@@ -95,7 +93,7 @@ pub fn show(
     match st.mode {
         Mode::Pools => pools(ui, pal, snap, st),
         Mode::Vault => {
-            vault(ui, pal, snap, ctrl, st);
+            vault(ui, pal, snap, nav);
             None
         }
     }
@@ -128,7 +126,8 @@ fn pools(ui: &mut Ui, pal: &Palette, snap: &Snapshot, st: &mut State) -> Option<
         }
         for p in &snap.market.pools {
             let selected = st.pool == Some(p.asset_id);
-            let price = (p.reserve_asset > 0).then(|| p.reserve_xcr.bits() / p.reserve_asset);
+            let price =
+                (p.reserve_asset > 0).then(|| p.reserve_xcr.bits() / u128::from(p.reserve_asset));
             let sub = format!(
                 "{} + {}",
                 format_xcr_bits(p.reserve_xcr.bits(), false),
@@ -263,7 +262,7 @@ fn pools(ui: &mut Ui, pal: &Palette, snap: &Snapshot, st: &mut State) -> Option<
             PoolAction::Withdraw => {
                 let total = format!(
                     "The pool has {} shares in total.",
-                    crate::core::group_thousands(pool.total_lp_shares)
+                    crate::core::group_thousands(u128::from(pool.total_lp_shares))
                 );
                 let lp = st.lp.trim().parse::<u64>().ok().filter(|v| *v > 0);
                 let over = lp.is_some_and(|v| v > pool.total_lp_shares);
@@ -278,14 +277,19 @@ fn pools(ui: &mut Ui, pal: &Palette, snap: &Snapshot, st: &mut State) -> Option<
                     false,
                 );
                 let lp = st.lp.trim().parse::<u64>().ok().filter(|v| *v > 0);
-                let share = |r: u64, v: u64| {
-                    ((r as u128 * v as u128) / pool.total_lp_shares.max(1) as u128) as u64
+                let share = |r: u128, v: u64| {
+                    r.saturating_mul(u128::from(v)) / u128::from(pool.total_lp_shares.max(1))
                 };
                 let back = |v: u64| {
                     format!(
                         "{} + {}",
                         format_xcr_bits(share(pool.reserve_xcr.bits(), v), false),
-                        format_units(share(pool.reserve_asset, v), &pool.ticker, false)
+                        format_units(
+                            u64::try_from(share(u128::from(pool.reserve_asset), v))
+                                .unwrap_or(u64::MAX),
+                            &pool.ticker,
+                            false
+                        )
                     )
                 };
                 if let Some(v) = lp.filter(|v| *v <= pool.total_lp_shares) {
@@ -321,7 +325,7 @@ fn pools(ui: &mut Ui, pal: &Palette, snap: &Snapshot, st: &mut State) -> Option<
                         )
                         .summary(format!(
                             "You take {} shares out of the XCR / {} pool.",
-                            crate::core::group_thousands(v),
+                            crate::core::group_thousands(u128::from(v)),
                             pool.ticker
                         ))
                         .total("You get about", back(v)),
@@ -333,16 +337,20 @@ fn pools(ui: &mut Ui, pal: &Palette, snap: &Snapshot, st: &mut State) -> Option<
     review
 }
 
-/// The Safety Vault. It's a lock the app keeps on this phone, not a transaction, so its actions
-/// apply at once: putting money in is reversible after 24 hours, taking it out waits 24 hours
-/// and can be cancelled.
-fn vault(ui: &mut Ui, pal: &Palette, snap: &Snapshot, ctrl: &Controller, st: &mut State) {
+/// Read-only Safety Vault summary and shortcut to `Security › Safety Vault`, where every
+/// deposit, withdrawal, and cancel is signed after a review and hold-to-confirm.
+fn vault(ui: &mut Ui, pal: &Palette, snap: &Snapshot, nav: &mut Option<Go>) {
     let theme = widgets::th(ui, pal);
-    let busy = snap.busy.is_some();
+    let tl_hours = (snap.vault.timelock_ms / 3_600_000).max(1);
     let _ = Card::new().show(ui, &theme, |ui| {
+        ui.spacing_mut().item_spacing.y = xcr_ui::space::XS;
         ui.horizontal(|ui| {
-            ui.label(Icon::Vault.text(20.0, xcr_ui::IconStyle::Regular).color(pal.primary));
-            widgets::label(ui, pal, "In the vault");
+            ui.label(
+                Icon::Vault
+                    .text(20.0, xcr_ui::IconStyle::Regular)
+                    .color(pal.primary),
+            );
+            widgets::label(ui, pal, "In the Safety Vault");
         });
         ui.label(
             TextRole::Display
@@ -350,11 +358,38 @@ fn vault(ui: &mut Ui, pal: &Palette, snap: &Snapshot, ctrl: &Controller, st: &mu
                 .font(egui::FontId::new(32.0, Weight::Semibold.family()))
                 .color(pal.text),
         );
+        widgets::kv(
+            ui,
+            pal,
+            "Available to withdraw",
+            TextRole::Body
+                .text(snap.show(snap.vault.balance))
+                .color(pal.text),
+        );
+        widgets::kv(
+            ui,
+            pal,
+            "Cooling window",
+            TextRole::Body
+                .text(format!("{tl_hours} hours"))
+                .color(pal.text),
+        );
         widgets::note(
             ui,
             pal,
-            "Savings you can't spend on impulse, or have taken from an unlocked phone. Taking money out waits 24 hours, and you can cancel any time before then. This lock is kept by the app on this phone.",
+            "Every node on the network enforces this cooling timelock. Withdrawals wait out the \
+             window and can be cancelled with zero network fee. Deposits, withdrawals, and \
+             cancellations open a review before signing.",
         );
+        ui.add_space(xcr_ui::space::XS);
+        if Button::primary("Open Safety Vault")
+            .icon(Icon::Vault)
+            .full_width()
+            .show(ui, &theme)
+            .clicked()
+        {
+            *nav = Some(Go::Safeguards(super::safety::Section::Vault));
+        }
     });
 
     if !snap.vault.pending.is_empty() {
@@ -385,102 +420,23 @@ fn vault(ui: &mut Ui, pal: &Palette, snap: &Snapshot, ctrl: &Controller, st: &mu
                         .chip(chip)
                         .static_row()
                         .show(ui, &theme);
-                    ui.add(
-                        egui::ProgressBar::new(done)
-                            .desired_height(6.0)
-                            .fill(pal.primary),
-                    );
-                    if left > 0 {
-                        let b = Button::destructive("Cancel withdrawal")
-                            .compact()
-                            .blocked(busy.then_some("Please wait…"))
-                            .show(ui, &theme);
-                        if b.clicked() {
-                            ctrl.send(Command::VaultUndo(w.id));
-                        }
-                    }
+                    let bar_label = if left == 0 {
+                        String::from("Unlocked")
+                    } else {
+                        format!("Unlocks in {}", hours_minutes(left))
+                    };
+                    let _ = xcr_ui::ProgressBar::new(done, &bar_label)
+                        .height(6.0)
+                        .show(ui, &theme);
                     ui.add_space(xcr_ui::space::XS);
                 }
-                let _ = Banner::warning("Didn't start one of these?")
-                    .message("Cancel it, then lock your wallet and change your passcode.")
+                let b = Banner::warning("Didn't start one of these?")
+                    .message("Open Safety Vault to cancel it, then lock your wallet and change your passcode.")
+                    .action("Manage in Safety Vault")
                     .show(ui, &theme);
+                if b.action_clicked {
+                    *nav = Some(Go::Safeguards(super::safety::Section::Vault));
+                }
             });
     }
-
-    let _ = Card::new().title("Move money").show(ui, &theme, |ui| {
-        ui.spacing_mut().item_spacing.y = xcr_ui::space::SM;
-        let available = format!("Available: {}", snap.show(snap.available()));
-        let dep = parse_decimal_xcr(st.deposit.trim()).filter(|a| !a.is_zero());
-        let fee_amt = xcr_primitives::Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS);
-        let max_dep = snap
-            .available()
-            .checked_sub(fee_amt)
-            .unwrap_or(xcr_primitives::Amount::ZERO);
-        let over = dep.is_some_and(|a| a.saturating_add(fee_amt) > snap.available());
-        let (_, max) = widgets::amount_full(
-            ui,
-            pal,
-            "Into the vault",
-            &mut st.deposit,
-            "XCR",
-            &available,
-            over.then_some("That's more than you have available"),
-            true,
-        );
-        if max {
-            st.deposit = plain_xcr(max_dep.bits());
-        }
-        let dep = parse_decimal_xcr(st.deposit.trim()).filter(|a| !a.is_zero());
-        let (label, can) = if dep.is_none() {
-            ("Enter an amount", false)
-        } else if dep.is_some_and(|a| a.saturating_add(fee_amt) > snap.available()) {
-            ("Not enough XCR", false)
-        } else if busy {
-            ("Please wait…", false)
-        } else {
-            ("Move into vault", true)
-        };
-        if widgets::primary(ui, pal, label, can).clicked()
-            && let Some(a) = dep
-        {
-            ctrl.send(Command::VaultDeposit(a));
-            st.deposit.clear();
-        }
-
-        widgets::row_divider(ui, pal, 0.0);
-        let in_vault = format!("In the vault: {}", snap.show(snap.vault.balance));
-        let wd = parse_decimal_xcr(st.withdraw.trim()).filter(|a| !a.is_zero());
-        let over = wd.is_some_and(|a| a > snap.vault.balance);
-        widgets::amount_full(
-            ui,
-            pal,
-            "Out of the vault (after 24 hours)",
-            &mut st.withdraw,
-            "XCR",
-            &in_vault,
-            over.then_some("More than is in the vault"),
-            false,
-        );
-        let wd = parse_decimal_xcr(st.withdraw.trim()).filter(|a| !a.is_zero());
-        let (label, can) = if wd.is_none() {
-            ("Enter an amount", false)
-        } else if wd.is_some_and(|a| a > snap.vault.balance) {
-            ("More than is in the vault", false)
-        } else if busy {
-            ("Please wait…", false)
-        } else {
-            ("Start 24-hour withdrawal", true)
-        };
-        let b = Button::secondary(label)
-            .icon(Icon::Timer)
-            .blocked((!can).then_some(label))
-            .full_width()
-            .show(ui, &theme);
-        if b.clicked()
-            && let Some(a) = wd
-        {
-            ctrl.send(Command::VaultWithdraw(a));
-            st.withdraw.clear();
-        }
-    });
 }

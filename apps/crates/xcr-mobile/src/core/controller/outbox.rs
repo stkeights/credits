@@ -319,7 +319,8 @@ impl Worker {
     /// screen does; without, it only reads the record. Nothing happens for a wallet that never
     /// used offline payments.
     fn core_offline_view(&self, seed: &[u8; 32], refresh: bool) {
-        let me = xcr_sdk::account_keypair(seed).address();
+        let pin_wallet = self.handle_pin_wallet_path();
+        let me = xcr_wallet::key_change::active_account_for_wallet(Some(&pin_wallet), seed).0;
         let network = read(&self.state).network.tag();
         let dir = self.paths.data();
         if !offline_book_path(&dir, &me, network).exists() {

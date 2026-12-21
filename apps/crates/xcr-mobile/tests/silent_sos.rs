@@ -47,7 +47,7 @@ use xcr_mobile::core::controller::safety::sos::SosCommand;
 use xcr_mobile::core::{Command, Controller, MemoryStore, Network, SecureStore, Snapshot};
 
 const PASSCODE: &str = "correct horse";
-const PIN: &str = "135790";
+const PIN: &str = "13579024";
 
 fn temp_dir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("xcr-sos-{tag}-{}", std::process::id()));
@@ -147,7 +147,7 @@ fn sos_settings_open_only_in_the_real_wallet_and_the_decoy_shows_nothing() {
     let (decoy_short, _) = s.safety.new_decoy.clone().unwrap();
 
     // A wrong PIN: the same refusal.
-    ctrl.send(open(PASSCODE, "000000"));
+    ctrl.send(open(PASSCODE, "00000000"));
     let s = wait(&ctrl, "wrong pin", |s| !s.sos.open && toast(s) == refusal);
     assert!(!s.sos.open);
 
@@ -184,7 +184,7 @@ fn sos_settings_open_only_in_the_real_wallet_and_the_decoy_shows_nothing() {
 
     // A duress PIN set inside the decoy: the setup opens for it, empty and working, as it does
     // in a real wallet that has just set one.
-    const FAKE_PIN: &str = "246802";
+    const FAKE_PIN: &str = "24680219";
     ctrl.send(Command::Safety(SafetyCommand::SetDuressPin {
         passcode: PIN.into(),
         pin: FAKE_PIN.into(),
@@ -197,7 +197,7 @@ fn sos_settings_open_only_in_the_real_wallet_and_the_decoy_shows_nothing() {
     let last = ctrl.snapshot().toast.as_ref().map(|t| t.2);
     ctrl.send(Command::Safety(SafetyCommand::SetDuressPin {
         passcode: PIN.into(),
-        pin: "975310".into(),
+        pin: "97531086".into(),
         decoy_words: String::new(),
     }));
     let s = wait(&ctrl, "second pin", |s| {

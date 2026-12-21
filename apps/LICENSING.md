@@ -23,7 +23,7 @@ Everything in this repository is free and open-source software, licensed under t
 Unlike the zero-dependency rules and node repositories (`xcr-protocol` and `xcr-core`), Credits mobile links permissively licensed Rust Android NDK, JNI, UI, GPU, and TLS crates alongside
 [`xcr-org/xcr-protocol`](https://github.com/xcr-org/xcr-protocol),
 [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core), and
-[`xcr-org/xcr-client-shared`](https://github.com/xcr-org/xcr-client-shared). Complete third-party notices and licence
+[`xcr-org/xcr-ui`](https://github.com/xcr-org/xcr-ui). Complete third-party notices and licence
 texts for the shared engine and both platform targets (`aarch64-linux-android`, `armv7-linux-androideabi`, and
 `x86_64-linux-android`) are bundled in
 [`crates/xcr-mobile/assets/licences.txt`](crates/xcr-mobile/assets/licences.txt) (and platform copies under `android/` and `ios/`) (shown in the

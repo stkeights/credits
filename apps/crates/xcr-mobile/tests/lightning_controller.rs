@@ -51,7 +51,7 @@ const INVOICE: &str = "lntb210u1p5n8s6qpp5g6hhwkwr8wuu47pa0ntwhl8j0zyu6gsddpm5la
 const MADE: u64 = 1_765_000_000;
 
 fn xcr(whole: u64) -> Amount {
-    Amount::from_credits(whole).unwrap()
+    Amount::from_credits(u128::from(whole)).unwrap()
 }
 
 /// An invoice made now (so it can still be paid), with `description` and `expiry`.
@@ -60,7 +60,7 @@ fn fresh(sats: u64, description: &str, age: u64, expiry: u64) -> (String, [u8; 3
 }
 
 const PASSCODE: &str = "correct horse";
-const PIN: &str = "135790";
+const PIN: &str = "13579024";
 
 fn temp_dir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("xcr-ln-{tag}-{}", std::process::id()));

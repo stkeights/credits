@@ -46,7 +46,7 @@ use xcr_mobile::core::{Command, Controller, MemoryStore, Network, SecureStore, S
 use xcr_mobile::ui::checkup;
 
 const PASSCODE: &str = "correct horse";
-const PIN: &str = "135790";
+const PIN: &str = "13579024";
 
 fn temp_dir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("xcr-checkup-{tag}-{}", std::process::id()));

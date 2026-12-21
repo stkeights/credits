@@ -63,6 +63,8 @@ impl Worker {
             Command::PostSwapOffer { .. } | Command::PostFiatOffer { .. } => {
                 Some("Posting your offer…")
             }
+            Command::AcceptSwapOffer(_) => Some("Accepting offer…"),
+            Command::CancelSwapOffer(_) => Some("Cancelling offer…"),
             Command::LockHtlc { .. } | Command::LockFiatEscrow { .. } => Some("Locking funds…"),
             Command::RefundHtlc(_) => Some("Refunding…"),
             Command::FiatRelease { .. } => Some("Releasing…"),
@@ -87,6 +89,11 @@ impl Worker {
             Command::Metered(c) => c.busy_label(),
             Command::PresignedLater(c) => c.busy_label(),
             Command::TradeKeys(c) => c.busy_label(),
+            Command::PrivatePool(c) => c.busy_label(),
+            Command::KeyUpgrade(c) => c.busy_label(),
+            Command::Subscriptions(c) => c.busy_label(),
+            Command::Multisig(c) => c.busy_label(),
+            Command::ColdSign(c) => c.busy_label(),
             _ => None,
         };
         if let Some(l) = label {
@@ -211,6 +218,8 @@ impl Worker {
                 xcr,
                 timelock_secs,
             } => self.post_swap_offer(&counter_asset, &counter_amount, xcr, timelock_secs),
+            Command::AcceptSwapOffer(id) => self.accept_swap_offer(id),
+            Command::CancelSwapOffer(id) => self.cancel_swap_offer(id),
             Command::LockHtlc {
                 recipient,
                 xcr,
@@ -225,10 +234,11 @@ impl Worker {
             } => self.post_fiat_offer(&rail, &fiat_amount, xcr),
             Command::LockFiatEscrow {
                 buyer_key_hex,
+                mediator_key_hex,
                 trade,
                 bond_pct,
                 label,
-            } => self.lock_fiat_escrow(&buyer_key_hex, trade, bond_pct, &label),
+            } => self.lock_fiat_escrow(&buyer_key_hex, &mediator_key_hex, trade, bond_pct, &label),
             Command::ImportFiatTicket(ticket) => self.import_fiat_ticket(&ticket),
             Command::FiatPaid(vault_id) => self.fiat_paid(vault_id),
             Command::FiatRelease {
@@ -256,6 +266,11 @@ impl Worker {
             Command::PresignedLater(c) => self.handle_presigned_later(c),
             Command::TradeKeys(c) => self.handle_trade_keys(c),
             Command::Tax(c) => self.handle_tax(c),
+            Command::PrivatePool(c) => self.handle_private_pool(c),
+            Command::KeyUpgrade(c) => self.handle_key_upgrade(c),
+            Command::Subscriptions(c) => self.handle_subscriptions(c),
+            Command::Multisig(c) => self.handle_multisig(c),
+            Command::ColdSign(c) => self.handle_cold_sign(c),
         }
     }
 }

@@ -38,17 +38,17 @@
 //!
 //! **Nothing in the decoy may show that SOS exists.** So:
 //!
-//! - every wallet that opens is shown to core ([`Worker::sync_sos`] calls `silent_sos::arm`),
+//! - every wallet that opens is shown to core (`Worker::sync_sos` calls `silent_sos::arm`),
 //!   real or decoy, by the same code at the same moment; only core knows which one has guardians,
 //!   and it sends the alarm in the background, writing nothing and saying nothing;
 //! - setup needs the passcode and the duress PIN: the decoy's seed it opens is held on this
 //!   thread, never in the snapshot, and forgotten on lock; in the decoy, setup answers as in a
 //!   real wallet whose only duress PIN is one set in that session, and never reaches the real
-//!   kit ([`Worker::session_decoy_seed`] says why it does not just refuse);
+//!   kit (`Worker::session_decoy_seed` says why it does not just refuse);
 //! - the kit file is beside the wallet file, always the same size, made for every network
 //!   when the wallet file is made (or, for an older wallet, at its first opening, real or
 //!   decoy alike), so neither its presence nor its date says anything
-//!   ([`Worker::ensure_sos_covers`]).
+//!   (`Worker::ensure_sos_covers`).
 //!
 //! The guardian's side is in `sos/guard.rs`.
 
@@ -189,7 +189,9 @@ impl Worker {
         let mut armed = ARMED.lock().unwrap();
         match seed {
             Some(seed) => {
-                let me = xcr_sdk::account_keypair(&seed).address();
+                let pin_wallet = self.handle_pin_wallet_path();
+                let me =
+                    xcr_wallet::key_change::active_account_for_wallet(Some(&pin_wallet), &seed).0;
                 let kit = self.sos_kit();
                 if armed.as_ref() != Some(&(me, kit.clone())) {
                     self.ensure_sos_covers();
@@ -343,7 +345,12 @@ impl Worker {
                 my_name,
                 tickets,
             } => {
-                let meta = match xcr_wallet::resolve_recipient_destination(None, to.trim(), ep) {
+                let pin_wallet = self.handle_pin_wallet_path();
+                let meta = match xcr_wallet::resolve_recipient_destination(
+                    Some(&pin_wallet),
+                    to.trim(),
+                    ep,
+                ) {
                     Ok((meta, ..)) => meta,
                     Err(e) => return self.fail(format!("Couldn't find {}: {e}", to.trim())),
                 };

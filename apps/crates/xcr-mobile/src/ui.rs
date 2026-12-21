@@ -37,7 +37,7 @@
 //!
 //! The shell is a bottom bar with five labelled destinations (Home, Pay, Trade, Grow, You) and
 //! a stack of screens pushed over them (Together, Security, Settings…), which hide the bar and
-//! show Back. Anything that signs a transaction goes through the review sheet ([`sheet`]) first,
+//! show Back. Anything that signs a transaction goes through the review sheet (`sheet`) first,
 //! so a stray tap never moves money. The system Back gesture closes the scanner, then the sheet,
 //! then pops a screen, then returns to Home.
 
@@ -48,14 +48,17 @@ mod bundle;
 mod cancellable;
 mod checkup;
 mod chrome;
+mod cold_sign;
 mod convert;
 mod external;
 mod family;
 mod grow;
 mod home;
 mod home_node;
+mod key_upgrade;
 mod lightning;
 mod merchant;
+mod multisig;
 mod nav;
 mod needs_you;
 mod offline;
@@ -69,6 +72,7 @@ mod pay_link;
 mod payments;
 mod plate;
 mod platform;
+mod private_pool;
 mod receive;
 mod recover;
 mod safety;
@@ -144,6 +148,14 @@ pub struct MobileApp {
     lightning: lightning::State,
     /// The warranty cards this wallet holds, and checking one (You › Warranties).
     warranties: warranty::HeldState,
+    /// Private balance, viewing keys (`FVK`/`IVK`), and clean-funds proofs (Pay › Private balance).
+    private_pool: private_pool::State,
+    /// Post-quantum account key suite, rotation, and FORS escape key (You › Security › Account keys).
+    key_upgrade: key_upgrade::State,
+    /// Shared accounts (`m`-of-`n` multisig) under You › Security › Shared accounts.
+    multisig: multisig::State,
+    /// Watch-only (`xcrwatch1:`) and offline signing under You › Security.
+    cold_sign: cold_sign::State,
     /// A payment link opened from outside the app, waiting for the wallet to be unlocked.
     held_link: Option<crate::links::Incoming>,
     /// The last toast seen, so each one gives one haptic.
@@ -190,6 +202,10 @@ impl MobileApp {
             home_node: Default::default(),
             lightning: Default::default(),
             warranties: Default::default(),
+            private_pool: Default::default(),
+            key_upgrade: Default::default(),
+            multisig: Default::default(),
+            cold_sign: Default::default(),
             held_link: None,
             toast_seen: None,
             haptic: None,

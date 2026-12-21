@@ -57,6 +57,17 @@ impl Default for Step {
     }
 }
 
+/// Which restore input asked for the clipboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PasteField {
+    /// The 24-word recovery phrase box.
+    Words,
+    /// The whole metal-plate backup code (`xcrcentury1_…`).
+    PlateCode,
+    /// The optional/required public address on "Fix a damaged phrase".
+    PhraseAddress,
+}
+
 #[derive(Default)]
 pub struct State {
     step: Step,
@@ -68,9 +79,35 @@ pub struct State {
     biometric_prompted: bool,
     /// Restoring from a metal plate or a damaged phrase.
     pub(super) recover: super::recover::State,
+    /// A Paste button on the restore screen was tapped.
+    paste: Option<PasteField>,
 }
 
 impl State {
+    pub(super) fn take_paste(&mut self) -> Option<PasteField> {
+        if let Some(f) = self.paste.take() {
+            return Some(f);
+        }
+        if self.recover.take_plate_paste() {
+            return Some(PasteField::PlateCode);
+        }
+        if self.recover.take_phrase_paste() {
+            return Some(PasteField::PhraseAddress);
+        }
+        None
+    }
+
+    pub(super) fn deliver_paste(&mut self, field: PasteField, text: &str) {
+        let trimmed = text.trim();
+        match field {
+            PasteField::Words => {
+                super::backup::scrub_string(&mut self.words);
+                self.words = trimmed.to_owned();
+            }
+            PasteField::PlateCode => self.recover.deliver_plate_code(trimmed),
+            PasteField::PhraseAddress => self.recover.deliver_phrase_address(trimmed),
+        }
+    }
     fn clear_secrets(&mut self) {
         super::backup::scrub_string(&mut self.passcode);
         super::backup::scrub_string(&mut self.confirm);
@@ -324,6 +361,14 @@ fn create(
                         .desired_width(f32::INFINITY)
                         .hint_text("Paste or type your words, separated by spaces"),
                 );
+            });
+            ui.horizontal(|ui| {
+                if widgets::pill_icon(ui, pal, Icon::Copy, "Paste").clicked() {
+                    st.paste = Some(PasteField::Words);
+                }
+                if !st.words.is_empty() && widgets::pill(ui, pal, "Clear").clicked() {
+                    super::backup::scrub_string(&mut st.words);
+                }
             });
             if let Some(from) = st.recover.came_from {
                 widgets::ok_line(ui, pal, from);

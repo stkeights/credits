@@ -72,7 +72,7 @@ fn one_network_at_a_time() -> MutexGuard<'static, ()> {
 /// network the process is on now.
 fn signed_code(seed: [u8; 32], lane: u32, credits: u64) -> (String, Hash32) {
     let to = Address::from_bytes([0x5a; 32]);
-    let amount = Amount::from_credits(credits).unwrap();
+    let amount = Amount::from_credits(u128::from(credits)).unwrap();
     let fee = Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS);
     let (sender, sender_pubkey, tx_id, signature_bytes) =
         xcr_sdk::sign_parallel_lane_pay(&xcr_wallet::cli_chain(), &seed, &to, lane, 0, amount, fee)
@@ -94,7 +94,7 @@ fn signed_code(seed: [u8; 32], lane: u32, credits: u64) -> (String, Hash32) {
 fn temp_dir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("xcr-outbox-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
+    xcr_secrets::ensure_owner_only_dir(&d).unwrap();
     d
 }
 
@@ -445,7 +445,7 @@ fn outbox_files(dir: &std::path::Path) -> Vec<String> {
 fn the_decoy_keeps_its_own_outbox_and_never_writes_to_the_apps_folder() {
     let _turn = one_network_at_a_time();
     const PASSCODE: &str = "correct horse";
-    const PIN: &str = "135790";
+    const PIN: &str = "13579024";
     let dir = temp_dir("decoy");
     let store: Arc<dyn SecureStore> = Arc::new(MemoryStore::new(None));
     let ctrl = Controller::start(dir.clone(), Arc::new(|| {}), Some(store));

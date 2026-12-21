@@ -36,7 +36,7 @@
 //!
 //! With the shield on, a payment above the owner's amount to someone the wallet has never
 //! paid leaves with a cancel window, and the co-pilot is told. Core checks every send path it
-//! covers once it knows where the wallet keeps its shield book: [`Worker::sync_guards`] tells
+//! covers once it knows where the wallet keeps its shield book: `Worker::sync_guards` tells
 //! it after every command, so a wallet that has just been unlocked, switched to another
 //! network or moved is always registered before the next command runs.
 
@@ -131,11 +131,9 @@ fn outcome_text(outcome: ChangeOutcome, now: u64, at_once: &str, later: &str) ->
 impl Worker {
     /// Where the open wallet keeps its shield book.
     fn shield_book(&self, seed: &[u8; 32]) -> PathBuf {
-        shield_book_path(
-            &self.paths.data(),
-            &xcr_sdk::account_keypair(seed).address(),
-            read(&self.state).network,
-        )
+        let pin_wallet = self.handle_pin_wallet_path();
+        let me = xcr_wallet::key_change::active_account_for_wallet(Some(&pin_wallet), seed).0;
+        shield_book_path(&self.paths.data(), &me, read(&self.state).network)
     }
 
     /// Tells core which wallet is open and where its shield book is, so every send is checked
@@ -146,7 +144,9 @@ impl Worker {
         match seed {
             Some(seed) => {
                 recipient_shield::register_shield_store(&seed, self.shield_book(&seed));
-                let me = xcr_sdk::account_keypair(&seed).address();
+                let pin_wallet = self.handle_pin_wallet_path();
+                let me =
+                    xcr_wallet::key_change::active_account_for_wallet(Some(&pin_wallet), &seed).0;
                 let shown = read(&self.state);
                 if shown.address == me && (!shown.shield.loaded || shown.shield.owner != me) {
                     refresh(&self.state, &self.paths.data(), &seed, None);

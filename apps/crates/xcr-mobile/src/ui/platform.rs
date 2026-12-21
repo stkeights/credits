@@ -106,6 +106,26 @@ impl MobileApp {
             self.paste_into = PasteTo::Warranty;
             return true;
         }
+        if let Some(f) = self.onboarding.take_paste() {
+            self.paste_into = PasteTo::Onboarding(f);
+            return true;
+        }
+        if let Some(f) = self.private_pool.paste.take() {
+            self.paste_into = PasteTo::PrivatePool(f);
+            return true;
+        }
+        if std::mem::take(&mut self.key_upgrade.paste_requested) {
+            self.paste_into = PasteTo::KeyUpgrade;
+            return true;
+        }
+        if let Some(f) = self.multisig.paste.take() {
+            self.paste_into = PasteTo::Multisig(f);
+            return true;
+        }
+        if let Some(f) = self.cold_sign.paste.take() {
+            self.paste_into = PasteTo::ColdSign(f);
+            return true;
+        }
         false
     }
 
@@ -124,6 +144,11 @@ impl MobileApp {
             PasteTo::HomeNode => self.home_node.deliver_paste(text),
             PasteTo::Lightning(f) => self.lightning.deliver_paste(f, text),
             PasteTo::Warranty => self.warranties.deliver_paste(text),
+            PasteTo::Onboarding(f) => self.onboarding.deliver_paste(f, text),
+            PasteTo::PrivatePool(f) => self.private_pool.deliver_paste(f, text),
+            PasteTo::KeyUpgrade => self.key_upgrade.deliver_paste(text),
+            PasteTo::Multisig(f) => self.multisig.deliver_paste(f, text),
+            PasteTo::ColdSign(f) => self.cold_sign.deliver_paste(f, text),
             PasteTo::External => {
                 let snap = self.ctrl.snapshot();
                 self.external.deliver_paste(text, &snap);
@@ -163,5 +188,20 @@ impl MobileApp {
     /// Passes the system's reduce-motion setting on (the runner asks the platform).
     pub fn set_reduce_motion(&self, ctx: &egui::Context, reduce: bool) {
         theme::set_reduce_motion(ctx, reduce);
+    }
+
+    /// Passes the OS dark-mode preference when the platform queries it directly (e.g. Android).
+    pub fn set_system_dark_mode(&self, ctx: &egui::Context, dark: Option<bool>) {
+        theme::set_system_dark_mode(ctx, dark);
+    }
+
+    /// Passes the device's local UTC offset in seconds so timestamps show in local time.
+    pub fn set_utc_offset_secs(&self, ctx: &egui::Context, offset: Option<i32>) {
+        theme::set_utc_offset_secs(ctx, offset);
+    }
+
+    /// Whether the active UI theme is currently dark (used to sync native status-bar polarity).
+    pub fn is_dark(&self, ctx: &egui::Context) -> bool {
+        theme::palette(ctx).is_dark
     }
 }

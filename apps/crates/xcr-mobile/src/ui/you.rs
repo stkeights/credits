@@ -199,7 +199,7 @@ pub fn connectivity(ui: &mut Ui, pal: &Palette, snap: &Snapshot, ctrl: &Controll
         // The network settles shared changes once a minute (its "epoch"); the row counts
         // those minutes in plain words, as desktop's Node screen does (DESIGN.md §1.5,
         // GETTING_STARTED "What takes longer").
-        let minute = crate::core::group_thousands(snap.epoch);
+        let minute = crate::core::group_thousands(u128::from(snap.epoch));
         for (title, value, icon) in [
             ("Last update", synced.as_str(), Icon::Refresh),
             ("Network minute", minute.as_str(), Icon::Timer),

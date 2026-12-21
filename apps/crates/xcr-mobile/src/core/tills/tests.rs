@@ -160,7 +160,7 @@ fn paid(amount: &str, label: &str, refunded: &str) -> PaidIn {
 
 #[test]
 fn a_refund_uses_the_devices_lane_only_for_a_public_address() {
-    let public = "ab12cd34".repeat(8);
+    let public = xcr_crypto::format_payable_address(&Address::from_bytes([0xab; 32]));
     let p = paid("4.95", "Front counter", "");
     let plan = plan_refund(&public, "4.95", Some(&p), Some(2), xcr("100"), FEE).unwrap();
     assert_eq!(plan.route, RefundRoute::Lane(2));
@@ -200,7 +200,7 @@ fn a_refund_is_checked_before_the_review() {
         Err("Enter an amount like 5 or 2.50")
     );
     assert_eq!(
-        plan(to, "1.2345678", None, "5"),
+        plan(to, "1.2345678901234", None, "5"),
         Err("Enter an amount like 5 or 2.50")
     );
     // Never more than is left of the payment.
@@ -222,7 +222,7 @@ fn a_refund_is_checked_before_the_review() {
 fn temp_dir(tag: &str) -> std::path::PathBuf {
     let d = std::env::temp_dir().join(format!("xcr-mobile-tills-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
+    xcr_secrets::ensure_owner_only_dir(&d).unwrap();
     d
 }
 
@@ -292,9 +292,9 @@ fn a_decoy_sessions_till_book_stays_in_its_own_folder() {
         number: Some(3),
     };
     assert!(save_setup(&decoy, &[0x41; 32], &setup));
-    assert!(decoy.exists());
+    assert!(xcr_secrets::EncryptedSegmentedLog::has_segments(&decoy));
     assert!(paths.end_decoy());
-    assert!(!decoy.exists());
-    assert!(!real.exists());
+    assert!(!xcr_secrets::EncryptedSegmentedLog::has_segments(&decoy));
+    assert!(!xcr_secrets::EncryptedSegmentedLog::has_segments(&real));
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -37,8 +37,10 @@
 //! address in groups, the fee and the total, and a hold-to-confirm button. Cancel, a tap on the
 //! scrim and the system Back gesture all close it.
 
-use egui::{Align2, CornerRadius, Id, Margin, Pos2, Rect, Sense, Stroke, Ui, Vec2};
-use xcr_ui::{Banner, Button, Icon, TextRole, Weight, review_content, sheet_handle, space};
+use egui::{Align2, CornerRadius, Id, Margin, Sense, Stroke, Ui, Vec2};
+use xcr_ui::{
+    Banner, Button, HoldButton, Icon, TextRole, Weight, review_content, sheet_handle, space,
+};
 
 use super::theme::{self, Palette};
 use super::widgets;
@@ -146,43 +148,17 @@ impl Review {
     }
 }
 
-/// How long the confirm button must be held, in seconds.
-const HOLD_SECS: f64 = 0.6;
-
-/// The primary button that confirms only after being held for [`HOLD_SECS`], filling as it
-/// goes, so a stray tap never signs. A keyboard press or an accessibility action (a screen
-/// reader's double-tap) confirms at once: those are deliberate already.
+/// The primary button that confirms only after being held for [`HoldButton::DEFAULT_DURATION`]
+/// (0.6 s), filling as it goes, so a stray tap never signs. A keyboard press or an accessibility
+/// action (a screen reader's double-tap) confirms at once: those are deliberate already.
 pub fn hold_to_confirm(ui: &mut Ui, pal: &Palette, label: &str, enabled: bool) -> bool {
     let theme = widgets::th(ui, pal);
-    let resp = Button::primary(label)
-        .icon(Icon::Check)
+    HoldButton::new(label)
+        .icon(Some(Icon::Check))
         .blocked((!enabled).then_some(label))
-        .full_width()
-        .show(ui, &theme);
-    let id = resp.id.with("hold");
-    let now = ui.input(|i| i.time);
-    if resp.is_pointer_button_down_on() {
-        let start = ui.data_mut(|d| *d.get_temp_mut_or_insert_with(id, || now));
-        let t = ((now - start) / HOLD_SECS).clamp(0.0, 1.0) as f32;
-        let h = theme.density.button_height();
-        let bar = Rect::from_center_size(resp.rect.center(), Vec2::new(resp.rect.width(), h));
-        let fill = Rect::from_min_max(bar.min, Pos2::new(bar.left() + bar.width() * t, bar.max.y));
-        ui.painter().rect_filled(
-            fill,
-            CornerRadius::same(xcr_ui::radius::CONTROL),
-            pal.on_primary.gamma_multiply(0.25),
-        );
-        ui.ctx().request_repaint();
-        if t >= 1.0 && start.is_finite() {
-            // Confirmed once; releasing afterwards does nothing more.
-            ui.data_mut(|d| d.insert_temp(id, f64::INFINITY));
-            return true;
-        }
-        false
-    } else {
-        let held = ui.data_mut(|d| d.remove_temp::<f64>(id));
-        resp.clicked() && held.is_none()
-    }
+        .without_hint()
+        .show(ui, &theme)
+        .confirmed
 }
 
 /// What the sheet did this frame.
@@ -220,9 +196,10 @@ pub fn show(
     let width = screen.width().min(560.0);
     // Medium detent: at most 90% of the screen; the content scrolls inside.
     let max_h = (screen.height() - insets.top - space::XXL).max(240.0);
+    let bottom_inset = insets.bottom.max(0.0);
     // Room under the scrolling content for the confirm button, its caption, Cancel and the
-    // home indicator, so they are always on screen.
-    let controls = 250.0 + insets.bottom;
+    // home indicator / IME keyboard, so they are always on screen.
+    let controls = 250.0 + bottom_inset;
     let slide = (1.0 - t) * 420.0;
     let frame = pal.sheet().corner_radius(CornerRadius {
         nw: xcr_ui::radius::SHEET,
@@ -231,17 +208,17 @@ pub fn show(
         se: 0,
     });
     let frame = frame.inner_margin(Margin {
-        left: (space::LG + insets.left) as i8,
-        right: (space::LG + insets.right) as i8,
+        left: (space::LG + insets.left).clamp(0.0, 127.0) as i8,
+        right: (space::LG + insets.right).clamp(0.0, 127.0) as i8,
         top: space::XS as i8,
-        bottom: (insets.bottom + space::MD) as i8,
+        bottom: space::MD as i8,
     });
     let shown = egui::Area::new(Id::new("sheet"))
         .order(egui::Order::Tooltip)
         .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, slide))
         .show(ctx, |ui| {
             frame.show(ui, |ui| {
-                ui.set_width(width - 2.0 * space::LG - insets.left - insets.right);
+                ui.set_width((width - 2.0 * space::LG - insets.left - insets.right).max(200.0));
                 let theme = widgets::th(ui, &pal);
                 sheet_handle(ui, &theme);
                 egui::ScrollArea::vertical()
@@ -288,6 +265,10 @@ pub fn show(
                     .clicked()
                 {
                     out.close = true;
+                }
+                // Full `f32` bottom safe-area / keyboard inset (never truncated to `i8`).
+                if bottom_inset > 0.0 {
+                    ui.add_space(bottom_inset);
                 }
             });
         });

@@ -149,7 +149,7 @@ fn percentages_are_read_exactly_or_not_at_all() {
 fn followed_pledges_are_remembered_per_wallet_and_network() {
     let dir = std::env::temp_dir().join(format!("xcr-mobile-staged-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    xcr_secrets::ensure_owner_only_dir(&dir).unwrap();
     let seed = [3u8; 32];
     let me = xcr_sdk::account_keypair(&seed).address();
     let path = milestone_book_path(&dir, &me, "testnet");
@@ -176,8 +176,18 @@ fn followed_pledges_are_remembered_per_wallet_and_network() {
     // Sealed with the wallet's seed: another wallet reads nothing, and the IDs aren't in the
     // file as text.
     assert!(remembered(&path, &[4; 32]).is_empty());
-    let raw = std::fs::read(&path).unwrap();
+    let seg_paths = xcr_sdk::EncryptedActivityLog::open_segmented_log(&path, &seed)
+        .unwrap()
+        .segment_paths()
+        .unwrap();
+    assert!(
+        !seg_paths.is_empty(),
+        "segmented milestones book should exist"
+    );
     let hex = a.to_hex();
-    assert!(!raw.windows(hex.len()).any(|w| w == hex.as_bytes()));
+    for sp in seg_paths {
+        let raw = std::fs::read(&sp).unwrap();
+        assert!(!raw.windows(hex.len()).any(|w| w == hex.as_bytes()));
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

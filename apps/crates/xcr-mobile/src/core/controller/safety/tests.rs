@@ -288,7 +288,7 @@ fn the_shields_refusal_is_said_in_the_apps_words() {
     use xcr_wallet::recipient_shield::{ShieldTo, gate, register_shield_store, set_shield};
     let dir = std::env::temp_dir().join(format!("xcr-mobile-shield-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    xcr_secrets::ensure_owner_only_dir(&dir).unwrap();
     let seed = [0x7e; 32];
     let book = dir.join("shield.dat");
     register_shield_store(&seed, book.clone());
@@ -309,5 +309,113 @@ fn the_shields_refusal_is_said_in_the_apps_words() {
     assert!(plain.starts_with("Your scam shield stopped this payment: it names no recipient"));
     assert!(!plain.contains("xcr-cli"), "{plain}");
     assert!(super::shield::plain_refusal("Couldn't reach the network.").is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn biometric_unlock_and_network_switch_resolve_rotated_account_for_seed_helpers() {
+    use crate::core::secure::Biometric;
+
+    let dir = std::env::temp_dir().join(format!(
+        "xcr-mobile-s6-bio-rot-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store: Arc<dyn SecureStore> = Arc::new(MemoryStore::new(Some(Biometric::FaceId)));
+    let ctrl = Controller::start(dir.clone(), Arc::new(|| {}), Some(store));
+
+    let wait = |pred: &dyn Fn(&Snapshot) -> bool| -> Arc<Snapshot> {
+        let deadline = Instant::now() + Duration::from_secs(45);
+        loop {
+            let s = ctrl.snapshot();
+            if pred(&s) && s.busy.is_none() {
+                return s;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting on controller");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    ctrl.send(Command::SetNetwork(Network::Mainnet));
+    ctrl.send(Command::AddNode {
+        address: "127.0.0.1:9".into(),
+    });
+    ctrl.send(Command::CreateWallet {
+        passcode: "correct horse".into(),
+        recovery_words: None,
+    });
+    let created = wait(&|s| s.ready() && s.network == Network::Mainnet);
+    let words = ctrl.recovery_words().expect("recovery words");
+    let master = xcr_sdk::decode_mnemonic_24(&words).expect("decode 24 words");
+    let main_net_seed = xcr_sdk::network_seed(&master, Network::Mainnet.profile());
+    let test_net_seed = xcr_sdk::network_seed(&master, Network::Testnet.profile());
+
+    ctrl.send(Command::EnableBiometric {
+        passcode: "correct horse".into(),
+    });
+    let bio_on = wait(&|s| s.biometric_unlock);
+    assert!(bio_on.biometric_unlock);
+
+    // Lock the wallet, then persist rotated account bindings on BOTH Mainnet and Testnet.
+    ctrl.send(Command::Lock);
+    let _ = wait(&|s| s.locked);
+
+    let wallet_path = dir.join("wallet.dat");
+    let main_preserved = Address::from_bytes([0x71u8; 32]);
+    let test_preserved = Address::from_bytes([0x72u8; 32]);
+    assert_ne!(created.address, main_preserved);
+    assert_ne!(created.address, test_preserved);
+
+    for (net, addr, scheme) in [
+        (
+            Network::Mainnet,
+            main_preserved,
+            xcr_crypto::SignatureScheme::SlhDsa256s,
+        ),
+        (
+            Network::Testnet,
+            test_preserved,
+            xcr_crypto::SignatureScheme::HybridMlDsa87,
+        ),
+    ] {
+        let rec = xcr_crypto::custody_codecs::sidecars::AccountBindingRecord {
+            account_address: addr,
+            active_scheme: scheme,
+            generation: 1,
+        };
+        let encoded = xcr_crypto::custody_codecs::sidecars::encode_account_binding(&rec).unwrap();
+        let bp =
+            xcr_wallet::sidecar_path_for_network(&wallet_path, net.profile(), "accountbinding");
+        xcr_secrets::write_owner_only_file(&bp, &encoded).unwrap();
+    }
+
+    // Biometric unlock MUST resolve the rotated Mainnet account and register net_seed.
+    ctrl.send(Command::UnlockWithBiometric);
+    let bio_unlocked = wait(&|s| s.ready() && s.address == main_preserved);
+    assert_eq!(bio_unlocked.address, main_preserved);
+    let (resolved_main, kp_main, _) =
+        xcr_wallet::key_change::resolve_active_account_for_seed(&main_net_seed);
+    assert_eq!(resolved_main, main_preserved);
+    assert_eq!(
+        kp_main.public_key().scheme,
+        xcr_crypto::SignatureScheme::SlhDsa256s
+    );
+
+    // Switching networks MUST re-register the newly active network's net_seed so seed-only
+    // xcr-wallet helpers resolve the rotated Testnet account seamlessly.
+    ctrl.send(Command::SetNetwork(Network::Testnet));
+    let switched_test = wait(&|s| s.network == Network::Testnet && s.address == test_preserved);
+    assert_eq!(switched_test.address, test_preserved);
+    let (resolved_test, kp_test, _) =
+        xcr_wallet::key_change::resolve_active_account_for_seed(&test_net_seed);
+    assert_eq!(resolved_test, test_preserved);
+    assert_eq!(
+        kp_test.public_key().scheme,
+        xcr_crypto::SignatureScheme::HybridMlDsa87
+    );
+
+    ctrl.send(Command::Lock);
+    let _ = wait(&|s| s.locked);
     let _ = std::fs::remove_dir_all(&dir);
 }

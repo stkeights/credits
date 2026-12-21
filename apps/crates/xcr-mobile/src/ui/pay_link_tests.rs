@@ -213,7 +213,7 @@ fn until_shown(h: &mut Harness<'static, MobileApp>) {
 #[test]
 fn a_link_opens_after_unlock_with_either_passcode() {
     const PASSCODE: &str = "correct horse";
-    const PIN: &str = "135790";
+    const PIN: &str = "13579024";
     let dir = std::env::temp_dir().join(format!("xcr-pay-links-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let store: Arc<dyn SecureStore> = Arc::new(MemoryStore::new(None));

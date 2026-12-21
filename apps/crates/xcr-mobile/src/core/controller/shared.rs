@@ -106,18 +106,43 @@ pub(super) fn toast(st: &mut Snapshot, msg: impl Into<String>, ok: bool) {
 }
 
 /// Shows the unlocked wallet as it is on the network in use (keys are per network).
+/// Use [`apply_identity_for_wallet`] for non-decoy wallets so persisted `<wallet>.accountbinding`
+/// rotations are honored (`C-30`).
 pub(super) fn apply_identity(st: &mut Snapshot, unlocked: &UnlockedSeed) {
+    apply_identity_for_wallet(st, unlocked, None);
+}
+
+/// Shows the unlocked wallet as it is on the network in use, honoring any persisted
+/// `<wallet>.accountbinding` key rotation when `wallet_path` is `Some` (primary wallet, never
+/// decoy; `C-30`).
+pub(super) fn apply_identity_for_wallet(
+    st: &mut Snapshot,
+    unlocked: &UnlockedSeed,
+    wallet_path: Option<&std::path::Path>,
+) {
     let seed = unlocked.as_bytes();
-    let kp = xcr_sdk::account_keypair(seed);
-    let addr = kp.address();
+    let (addr, kp, binding) = xcr_wallet::key_change::active_account_for_wallet(wallet_path, seed);
+    let pubkey = kp.public_key();
+    let stealth_kp = xcr_sdk::stealth_keypair(seed);
     st.address = addr;
     st.short_address = addr.short_hex();
     st.full_address_hex = Hash32(addr.0).to_hex();
-    st.stealth_uri = xcr_sdk::stealth_keypair(seed).meta_address().to_uri();
+    st.stealth_uri = stealth_kp.meta_address().to_uri();
     st.stealth_code.clear();
     st.trade_key_hex = my_trade_pubkey_hex(seed);
-    st.watch_key_hex = crate::core::home_node::watch_key_hex(&kp.public_key());
+    st.watch_key_hex = crate::core::home_node::watch_key_hex(&pubkey);
     st.seed_outdated = !xcr_sdk::is_current_seed(unlocked.master());
+    super::private_pool::populate_local_keys(&mut st.private_pool, seed, st.network);
+    st.key_upgrade.active_scheme = super::key_upgrade::scheme_label(pubkey.scheme);
+    st.key_upgrade.generation = binding.map_or(0, |b| b.generation);
+    st.multisig.my_signing_key_hex = st.watch_key_hex.clone();
+    st.cold_sign.watch_descriptor_uri = xcr_sdk::WatchOnlyDescriptor {
+        account_address: addr,
+        account_pubkey: pubkey,
+        stealth_view_key: xcr_crypto::wallet_derivation::stealth_view_key(seed),
+        handle_hint: (!st.handle.trim().is_empty()).then(|| st.handle.trim().to_owned()),
+    }
+    .encode_uri();
     st.locked = false;
 }
 
@@ -160,5 +185,61 @@ pub(super) fn short(s: &str) -> String {
             .rev()
             .collect();
         format!("{head}…{tail}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::net::Network;
+    use xcr_sdk::ZeroizingSeed;
+
+    #[test]
+    fn rotated_account_binding_is_honored_for_primary_wallet_and_isolated_from_decoy() {
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_mob_c30_rot_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        xcr_secrets::ensure_owner_only_dir(&dir).unwrap();
+        let wallet_path = dir.join("wallet.dat");
+        let net = Network::Testnet;
+        xcr_wallet::set_cli_network(net.profile());
+
+        let unlocked = UnlockedSeed::new(ZeroizingSeed::new([0x55u8; 32]), net.profile());
+        let mut st_gen = Snapshot {
+            network: net,
+            ..Snapshot::default()
+        };
+        apply_identity(&mut st_gen, &unlocked);
+
+        let preserved = Address::from_bytes([0x8cu8; 32]);
+        assert_ne!(st_gen.address, preserved);
+        let rec = xcr_crypto::custody_codecs::sidecars::AccountBindingRecord {
+            account_address: preserved,
+            active_scheme: xcr_crypto::SignatureScheme::HybridMlDsa87,
+            generation: 2,
+        };
+        let encoded = xcr_crypto::custody_codecs::sidecars::encode_account_binding(&rec).unwrap();
+        let bp =
+            xcr_wallet::sidecar_path_for_network(&wallet_path, net.profile(), "accountbinding");
+        xcr_secrets::write_owner_only_file(&bp, &encoded).unwrap();
+
+        let mut st_rot = Snapshot {
+            network: net,
+            ..Snapshot::default()
+        };
+        apply_identity_for_wallet(&mut st_rot, &unlocked, Some(&wallet_path));
+        assert_eq!(st_rot.address, preserved);
+
+        let mut st_decoy = Snapshot {
+            network: net,
+            ..Snapshot::default()
+        };
+        apply_identity_for_wallet(&mut st_decoy, &unlocked, None);
+        assert_eq!(st_decoy.address, st_gen.address);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

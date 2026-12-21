@@ -44,6 +44,7 @@ use crate::core::tills::{PaidIn, TillSetup, TillsView};
 const DAY: u64 = 1_796_256_000;
 
 pub(super) fn demo_tills(me: Address) -> TillsView {
+    let m = xcr_primitives::BITS_PER_CREDIT / 1_000_000;
     TillsView {
         loaded_for: Some((me, Network::Testnet)),
         setup: TillSetup {
@@ -53,19 +54,19 @@ pub(super) fn demo_tills(me: Address) -> TillsView {
         paid_in: vec![
             PaidIn {
                 at_unix: DAY + 14 * 3_600 + 12 * 60,
-                amount: Amount::from_bits(4_950_000),
+                amount: Amount::from_bits(4_950_000 * m),
                 label: String::from("Front counter"),
                 refunded: Amount::ZERO,
             },
             PaidIn {
                 at_unix: DAY + 13 * 3_600 + 40 * 60,
-                amount: Amount::from_bits(18_000_000),
+                amount: Amount::from_bits(18_000_000 * m),
                 label: String::from("Order 17"),
-                refunded: Amount::from_bits(6_000_000),
+                refunded: Amount::from_bits(6_000_000 * m),
             },
             PaidIn {
                 at_unix: DAY + 11 * 3_600 + 5 * 60,
-                amount: Amount::from_bits(2_500_000),
+                amount: Amount::from_bits(2_500_000 * m),
                 label: String::new(),
                 refunded: Amount::ZERO,
             },

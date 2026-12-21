@@ -75,8 +75,8 @@ impl Worker {
         asset_id: Hash32,
         ticker: &str,
         buy_asset: bool,
-        amount_in: u64,
-        min_out: u64,
+        amount_in: u128,
+        min_out: u128,
     ) {
         let Some(seed) = self.seed() else { return };
         if buy_asset
@@ -110,13 +110,13 @@ impl Worker {
         ticker: &str,
         sell_asset: bool,
         units: u64,
-        price_bits: u64,
+        price_bits: u128,
         immediate_or_cancel: bool,
     ) {
         let Some(seed) = self.seed() else { return };
         if !sell_asset
             && !self.spendable_check(Amount::from_bits(
-                units
+                u128::from(units)
                     .saturating_mul(price_bits)
                     .saturating_add(MIN_BASE_FEE_BITS),
             ))
@@ -177,7 +177,7 @@ impl Worker {
             Ok(_) => self.ok(format!(
                 "Put {} and {} {ticker} into the {ticker} pool.",
                 xcr.format_display(),
-                xcr_primitives::group_thousands(units)
+                xcr_primitives::group_thousands(u128::from(units))
             )),
             Err(e) => self.fail(format!("Couldn't add liquidity: {e}")),
         }
@@ -198,7 +198,7 @@ impl Worker {
             Ok(_) => self.ok(format!(
                 "Took {} pool shares out of the {ticker} pool. Your part of both sides is back in \
                  your wallet.",
-                xcr_primitives::group_thousands(lp_shares)
+                xcr_primitives::group_thousands(u128::from(lp_shares))
             )),
             Err(e) => self.fail(format!("Couldn't withdraw liquidity: {e}")),
         }

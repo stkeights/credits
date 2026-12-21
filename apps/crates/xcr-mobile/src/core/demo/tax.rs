@@ -51,8 +51,11 @@ fn year_start(year: i64) -> u64 {
     u64::try_from((era * 146_097 + doe - 719_468) * 86_400).unwrap_or(0)
 }
 
-fn xcr(whole: u64, frac_bits: u64) -> Amount {
-    Amount::from_bits(whole * 1_000_000 + frac_bits)
+fn xcr(whole: u64, frac_micros: u64) -> Amount {
+    let per_micro = xcr_primitives::BITS_PER_CREDIT / 1_000_000;
+    Amount::from_bits(
+        u128::from(whole) * xcr_primitives::BITS_PER_CREDIT + u128::from(frac_micros) * per_micro,
+    )
 }
 
 pub(super) fn demo_tax(me: Address, network: Network) -> TaxView {

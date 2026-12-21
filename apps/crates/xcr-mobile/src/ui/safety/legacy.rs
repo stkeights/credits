@@ -41,9 +41,10 @@ use xcr_sdk::QrCode;
 use xcr_ui::{Banner, Button, Card, Icon};
 use xcr_wallet::inheritance::parse_legacy_recipient_specs;
 
-use super::{PasteField, State};
+use super::{LegacyRow, PasteField, State};
 use crate::core::controller::safety::{EPOCHS_PER_DAY, SafetyCommand};
-use crate::core::{Command, Controller, Snapshot};
+use crate::core::{Command, Controller, Snapshot, format_xcr_bits};
+use crate::ui::Review;
 use crate::ui::theme::{BODY, CAPTION, Palette};
 use crate::ui::widgets::{self, Tone};
 
@@ -51,12 +52,12 @@ const INACTIVITY_DAY_CHOICES: [u64; 5] = [30, 90, 180, 365, 730];
 
 const GRACE_DAY_CHOICES: [u64; 3] = [30, 60, 90];
 
-/// Prominent 1-Tap Live Veto Banner shown whenever `claim_started_epoch.is_some()` and the
-/// policy has not finalized yet.
-pub fn live_veto_banner(ui: &mut Ui, pal: &Palette, snap: &Snapshot, ctrl: &Controller) {
+/// Prominent Live Veto Banner shown whenever `claim_started_epoch.is_some()` and the policy has
+/// not finalized yet. Returns a [`Review`] for the confirmation sheet so nothing signs on one tap.
+pub fn live_veto_banner(ui: &mut Ui, pal: &Palette, snap: &Snapshot) -> Option<Review> {
     let st = &snap.legacy.status;
     let (Some(started), None) = (st.claim_started_epoch, st.finalized_epoch) else {
-        return;
+        return None;
     };
     let theme = widgets::th(ui, pal);
     let end_epoch = started.saturating_add(st.grace_epochs);
@@ -76,8 +77,78 @@ pub fn live_veto_banner(ui: &mut Ui, pal: &Palette, snap: &Snapshot, ctrl: &Cont
         .action("Cancel Legacy Claim")
         .show(ui, &theme);
     if b.action_clicked && snap.busy.is_none() {
-        ctrl.send(Command::Safety(SafetyCommand::CancelLegacyClaim));
+        return Some(cancel_claim_review());
     }
+    None
+}
+
+fn cancel_claim_review() -> Review {
+    Review::new(
+        "Cancel Legacy claim",
+        "Cancel Legacy Claim",
+        Command::Safety(SafetyCommand::CancelLegacyClaim),
+    )
+    .summary("Stop the active Legacy claim immediately and keep your wallet active.")
+    .line("Network fee", "Free")
+}
+
+/// Formats structured recipient rows into the canonical `<who>:<share>[:<note>]` spec parsed by
+/// `parse_legacy_recipient_specs`.
+pub(super) fn rows_to_spec(rows: &[LegacyRow]) -> String {
+    rows.iter()
+        .filter(|r| !r.who.trim().is_empty() || !r.share.trim().is_empty())
+        .map(|r| {
+            let who = r.who.trim();
+            let share = r.share.trim().trim_end_matches('%');
+            let note = r.note.trim();
+            if note.is_empty() {
+                format!("{who}:{share}")
+            } else {
+                format!("{who}:{share}:{note}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Splits a pasted `<who>:<share>[:<note>]` list (newline or `;` separated) into structured rows.
+pub(super) fn parse_raw_into_rows(raw: &str) -> Vec<LegacyRow> {
+    let mut rows = Vec::new();
+    for entry in raw.split(['\n', ';']) {
+        let line = entry.trim();
+        if line.is_empty() {
+            continue;
+        }
+        // Addresses may start with `address/private:` or `address:` which contain a colon.
+        let (who, rest) = if let Some(prefix_end) = line
+            .strip_prefix("address/private:")
+            .map(|_| "address/private:".len())
+            .or_else(|| line.strip_prefix("address:").map(|_| "address:".len()))
+        {
+            match line[prefix_end..].find(':') {
+                Some(idx) => (&line[..prefix_end + idx], &line[prefix_end + idx + 1..]),
+                None => (line, ""),
+            }
+        } else {
+            match line.find(':') {
+                Some(idx) => (&line[..idx], &line[idx + 1..]),
+                None => (line, ""),
+            }
+        };
+        let (share, note) = match rest.find(':') {
+            Some(idx) => (&rest[..idx], &rest[idx + 1..]),
+            None => (rest, ""),
+        };
+        rows.push(LegacyRow {
+            who: who.trim().to_owned(),
+            share: share.trim().trim_end_matches('%').to_owned(),
+            note: note.trim().to_owned(),
+        });
+    }
+    if rows.is_empty() {
+        rows.push(LegacyRow::default());
+    }
+    rows
 }
 
 pub(super) fn legacy_split(
@@ -86,10 +157,15 @@ pub(super) fn legacy_split(
     snap: &Snapshot,
     ctrl: &Controller,
     st: &mut State,
-) {
+) -> Option<Review> {
     let theme = widgets::th(ui, pal);
     let busy = snap.busy.is_some();
     let ls = &snap.legacy.status;
+    let mut review = None;
+
+    if st.legacy_rows.is_empty() {
+        st.legacy_rows.push(LegacyRow::default());
+    }
 
     widgets::callout(
         ui,
@@ -140,7 +216,7 @@ pub(super) fn legacy_split(
                     .full_width()
                     .show(ui, &theme);
                 if veto.clicked() {
-                    ctrl.send(Command::Safety(SafetyCommand::CancelLegacyClaim));
+                    review = Some(cancel_claim_review());
                 }
             }
 
@@ -150,7 +226,15 @@ pub(super) fn legacy_split(
                 .full_width()
                 .show(ui, &theme);
             if ping.clicked() {
-                ctrl.send(Command::Safety(SafetyCommand::ProofOfLife));
+                review = Some(
+                    Review::new(
+                        "Heartbeat check-in",
+                        "Send check-in",
+                        Command::Safety(SafetyCommand::ProofOfLife),
+                    )
+                    .summary("Reset your Legacy inactivity timer to today.")
+                    .line("Network fee", "Free"),
+                );
             }
             widgets::note(
                 ui,
@@ -164,7 +248,17 @@ pub(super) fn legacy_split(
                     .full_width()
                     .show(ui, &theme);
                 if clr.clicked() {
-                    ctrl.send(Command::Safety(SafetyCommand::ClearLegacyPolicy));
+                    let fee_str = format_xcr_bits(MIN_BASE_FEE_BITS, false);
+                    review = Some(
+                        Review::new(
+                            "Clear Legacy plan",
+                            "Clear Plan",
+                            Command::Safety(SafetyCommand::ClearLegacyPolicy),
+                        )
+                        .summary("Remove your active Heartbeat Legacy Split plan from this network.")
+                        .warn("Once cleared, no recipients will inherit through this plan until you save a new one.")
+                        .line("Network fee", fee_str),
+                    );
                 }
             }
         });
@@ -176,40 +270,122 @@ pub(super) fn legacy_split(
             widgets::note(
                 ui,
                 pal,
-                "One person per line (or separated by ;): <who>:<share>[:<message>]. The shares must add up to 100%. To leave someone a short private message, use their @handle or private address (address/private:…).",
+                "Add each person and their share so the shares add up to 100%. Use their @handle or private address if you want to leave a private note.",
             );
-            pal.well().show(ui, |ui| {
-                ui.add(
-                    egui::TextEdit::multiline(&mut st.legacy_specs)
-                        .frame(false)
-                        .font(xcr_ui::mono(13.5))
-                        .desired_rows(4)
-                        .desired_width(f32::INFINITY)
-                        .hint_text(
-                            "address/private:…:60:All my love forever\naddress/private:…:40:Build the workshop",
-                        ),
-                );
-            });
-            ui.horizontal(|ui| {
-                if widgets::pill_icon(ui, pal, Icon::Copy, "Paste").clicked() {
-                    st.paste = Some(PasteField::LegacySpecs);
+
+            let mut remove_idx = None;
+            let row_count = st.legacy_rows.len();
+            for (idx, row) in st.legacy_rows.iter_mut().enumerate() {
+                ui.push_id(("legacy-row", idx), |ui| {
+                    if idx > 0 {
+                        widgets::row_divider(ui, pal, 0.0);
+                    }
+                    ui.horizontal(|ui| {
+                        widgets::label(ui, pal, &format!("Person {}", idx + 1));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if row_count > 1 && widgets::pill(ui, pal, "Remove").clicked() {
+                                remove_idx = Some(idx);
+                            }
+                        });
+                    });
+                    let (_, pasted) = widgets::field_with_action(
+                        ui,
+                        pal,
+                        "Recipient (@handle or address)",
+                        &mut row.who,
+                        "@alex.xcr or address/private:…",
+                        Some("Paste"),
+                    );
+                    if pasted {
+                        st.paste = Some(PasteField::LegacyRowWho(idx));
+                    }
+                    widgets::field(ui, pal, "Share (%)", &mut row.share, "e.g. 50");
+                    widgets::field(
+                        ui,
+                        pal,
+                        "Private note (optional)",
+                        &mut row.note,
+                        "Opens only once the plan is carried out",
+                    );
+                });
+            }
+            if let Some(i) = remove_idx {
+                st.legacy_rows.remove(i);
+            }
+
+            ui.horizontal_wrapped(|ui| {
+                if widgets::pill_icon(ui, pal, Icon::Add, "Add person").clicked() {
+                    st.legacy_rows.push(LegacyRow::default());
                 }
-                if !st.legacy_specs.is_empty() && widgets::pill(ui, pal, "Clear").clicked() {
-                    st.legacy_specs.clear();
+                let raw_label = if st.legacy_raw_open {
+                    "Hide raw list"
+                } else {
+                    "Paste a list instead"
+                };
+                if widgets::pill(ui, pal, raw_label).clicked() {
+                    st.legacy_raw_open = !st.legacy_raw_open;
+                    if st.legacy_raw_open && st.legacy_specs.trim().is_empty() {
+                        st.legacy_specs = rows_to_spec(&st.legacy_rows);
+                    }
                 }
             });
 
-            let parsed_specs = if st.legacy_specs.trim().is_empty() {
+            if st.legacy_raw_open {
+                pal.well().show(ui, |ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::multiline(&mut st.legacy_specs)
+                            .frame(false)
+                            .font(xcr_ui::mono(13.5))
+                            .desired_rows(3)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("@alex.xcr:60:Private note\n@maya.xcr:40"),
+                    );
+                    if resp.changed() {
+                        st.legacy_rows = parse_raw_into_rows(&st.legacy_specs);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if widgets::pill_icon(ui, pal, Icon::Copy, "Paste").clicked() {
+                        st.paste = Some(PasteField::LegacySpecs);
+                    }
+                    if !st.legacy_specs.is_empty() && widgets::pill(ui, pal, "Clear").clicked() {
+                        st.legacy_specs.clear();
+                        st.legacy_rows = vec![LegacyRow::default()];
+                    }
+                });
+            }
+
+            let compiled_spec = rows_to_spec(&st.legacy_rows);
+            let sum_pct: f64 = st
+                .legacy_rows
+                .iter()
+                .filter_map(|r| r.share.trim().trim_end_matches('%').parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .sum();
+            let bar_frac = (sum_pct / 100.0).clamp(0.0, 1.0) as f32;
+            let bar_tone = if (sum_pct - 100.0).abs() < 0.005 {
+                xcr_ui::Tone::Success
+            } else if sum_pct > 100.0 {
+                xcr_ui::Tone::Danger
+            } else {
+                xcr_ui::Tone::Info
+            };
+            let _ = xcr_ui::ProgressBar::new(bar_frac, &format!("{sum_pct:.0}% of 100% allocated"))
+                .tone(bar_tone)
+                .show_label(true)
+                .show(ui, &theme);
+
+            let parsed_specs = if compiled_spec.trim().is_empty() {
                 None
             } else {
-                Some(parse_legacy_recipient_specs(&st.legacy_specs))
+                Some(parse_legacy_recipient_specs(&compiled_spec))
             };
             if let Some(res) = &parsed_specs {
                 match res {
                     Ok(specs) => widgets::ok_line(
                         ui,
                         pal,
-                        &format!("{} recipient(s) · 100.00% allocated", specs.len()),
+                        &format!("{} · 100.00% allocated", people(specs.len() as u64)),
                     ),
                     Err(err) => widgets::error(ui, pal, err),
                 }
@@ -252,12 +428,30 @@ pub(super) fn legacy_split(
             } else {
                 ("Save Legacy Split Plan", true)
             };
-            if widgets::primary(ui, pal, label, can).clicked() {
-                ctrl.send(Command::Safety(SafetyCommand::SaveLegacyPolicy {
-                    recipients_spec: st.legacy_specs.clone(),
-                    inactivity_days: st.legacy_inactivity_days,
-                    grace_days: st.legacy_grace_days,
-                }));
+            if widgets::primary(ui, pal, label, can).clicked()
+                && let Some(Ok(specs)) = &parsed_specs
+            {
+                let fee_str = format_xcr_bits(fee_amt.bits(), false);
+                let count_words = people(specs.len() as u64);
+                review = Some(
+                    Review::new(
+                        "Save Legacy plan",
+                        "Save Legacy Split Plan",
+                        Command::Safety(SafetyCommand::SaveLegacyPolicy {
+                            recipients_spec: compiled_spec,
+                            inactivity_days: st.legacy_inactivity_days,
+                            grace_days: st.legacy_grace_days,
+                        }),
+                    )
+                    .summary(format!(
+                        "Save a Heartbeat Legacy Split plan for {count_words} (100% allocated)."
+                    ))
+                    .detail("Nobody is informed while you are active. You can cancel or update this plan at any time.")
+                    .line("Recipients", count_words)
+                    .line("Inactivity window", format!("{} days", st.legacy_inactivity_days))
+                    .line("Live-veto grace", format!("{} days", st.legacy_grace_days))
+                    .line("Network fee", fee_str),
+                );
             }
         });
 
@@ -382,6 +576,7 @@ pub(super) fn legacy_split(
                 }
             }
         });
+    review
 }
 
 /// How many people a plan names, as words: "1 person", "3 people" (desktop's Legacy plan card
@@ -389,7 +584,7 @@ pub(super) fn legacy_split(
 fn people(n: impl Into<u64>) -> String {
     match n.into() {
         1 => String::from("1 person"),
-        n => format!("{} people", crate::core::group_thousands(n)),
+        n => format!("{} people", crate::core::group_thousands(u128::from(n))),
     }
 }
 
@@ -403,7 +598,7 @@ fn epochs_as_time(epochs: u64) -> String {
         if n == 1 {
             format!("1 {one}")
         } else {
-            format!("{} {one}s", crate::core::group_thousands(n))
+            format!("{} {one}s", crate::core::group_thousands(u128::from(n)))
         }
     };
     if epochs >= EPOCHS_PER_DAY && epochs.is_multiple_of(EPOCHS_PER_DAY) {

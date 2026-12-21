@@ -35,21 +35,21 @@
 //! Warranty cards: a shop's warranty for a sale, carried by a deed (`docs/GETTING_STARTED.md`
 //! §9: "Deeds are one-of-a-kind items: a ticket, a warranty, a licence…").
 //!
-//! - **On the network.** The shop issues a deed in the collection [`COLLECTION`] to the
+//! - **On the network.** The shop issues a deed in the collection `COLLECTION` to the
 //!   customer's address, with the item as its title. The deed holds only the fingerprint of the
 //!   card's text (`xcr_sdk::deed_content_hash`), who issued it and who holds it now. Only the
 //!   holder can send it on; nobody can take it back, the shop included.
-//! - **The text.** The card's words are written in one fixed layout ([`WarrantyCard::to_text`])
+//! - **The text.** The card's words are written in one fixed layout (`WarrantyCard::to_text`)
 //!   so every wallet reads them the same way, and anyone holding the text can check it against
 //!   the deed. The shop gives the customer the text with the deed's id after it
-//!   ([`share_text`]); the id is not part of the fingerprint, since the id only exists once the
+//!   (`share_text`); the id is not part of the fingerprint, since the id only exists once the
 //!   deed is issued.
 //! - **Kept per wallet.** Both sides keep the texts in an encrypted book per wallet and network
-//!   under the wallet's data folder ([`WarrantyBook`]), so a decoy session's book stays in its
+//!   under the wallet's data folder (`WarrantyBook`), so a decoy session's book stays in its
 //!   own folder. A shop's "void" mark lives only there: it changes nothing on the network.
 //!
 //! Everything read from a card is someone else's text, so it is checked against the same limits
-//! as when it was written and is plain one-line text ([`super::untrusted`]) before it is shown.
+//! as when it was written and is plain one-line text (`super::untrusted`) before it is shown.
 //! The same layout, limits and words as Credits Desktop's `warranty`.
 
 use xcr_primitives::{Address, Hash32};

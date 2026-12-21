@@ -67,7 +67,7 @@ fn pending<'a>(h: &'a Harness<'static, MobileApp>) -> Option<&'a Command> {
 }
 
 fn xcr(n: u64) -> Amount {
-    Amount::from_credits(n).unwrap()
+    Amount::from_credits(u128::from(n)).unwrap()
 }
 
 /// A cash link as its text, without deriving anything.

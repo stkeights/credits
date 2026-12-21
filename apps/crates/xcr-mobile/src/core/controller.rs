@@ -71,24 +71,34 @@ mod ownership;
 pub mod cancellable;
 /// Cash links: money sent as a link, with a PIN told another way.
 pub mod cash_links;
+/// Watch-only (`xcrwatch1:`) audit & air-gapped offline signing (`cold_sign`).
+pub mod cold_sign;
 /// Splitting shared costs with friends (Together, "Split").
 pub mod group_tabs;
 /// Your own computer as this phone's node: adding it from its code, and removing it.
 pub mod home_node;
+/// Account key upgrades (`ML-DSA-65` / `ML-DSA-87` / `SLH-DSA-256s`) and FORS escape keys.
+pub mod key_upgrade;
 /// Paying a Lightning invoice with XCR through someone who has Lightning.
 pub mod lightning;
 /// Metered cheques: a ceiling, cashed for what a signed meter reading says.
 pub mod metered;
 /// Pledges paid in stages that their backers can stop (Together, "Pledges").
 pub mod milestones;
+/// Shared accounts (`m`-of-`n` multisig).
+pub mod multisig;
 /// Paying with no internet and sending with poor internet (`xcr_wallet::offline`).
 mod offline;
 /// Payments waiting for a connection, sent once the phone reaches the network.
 pub mod outbox;
 /// Pre-signed sends with a date, and cancelling a lane's unsent ones up to a point.
 pub mod presigned_later;
+/// Private balance (`ShieldedPoolEngine`: deposits, private spends, viewing keys, clean-funds proofs).
+pub mod private_pool;
 /// Alerts, contacts, envelopes and the duress PIN (the Safeguards screen).
 pub mod safety;
+/// Recurring subscriptions & mandates (`XCRSUBS2` + network recurring mandates).
+pub mod subscriptions;
 /// The tax report: a year's payments with prices, cost and gains, worked out on the phone.
 pub mod tax;
 /// Tills: this device's name and number, and refunds from a till.
@@ -131,7 +141,11 @@ mod wallet_move;
 pub use command::Command;
 pub use external::external_network;
 use poller::Poller;
-use shared::{Books, apply_identity, fee, mutate, network_error, now_secs, read, receipt, toast};
+#[cfg(test)]
+use shared::apply_identity;
+use shared::{
+    Books, apply_identity_for_wallet, fee, mutate, network_error, now_secs, read, receipt, toast,
+};
 pub use swaps::{MAX_CROSS_CHAIN_TIMELOCK_SECS, safe_taker_timelock_secs};
 
 type Shared = Arc<Mutex<Arc<Snapshot>>>;
@@ -195,8 +209,11 @@ impl Controller {
             && let Ok(raw) = fs::read(paths.wallet())
             && let Ok(s) = open_wallet_bytes(&raw, None)
         {
+            let _ = xcr_wallet::load_wallet_seed_with_role_zeroizing(&xcr_wallet::WalletFile::new(
+                paths.wallet(),
+            ));
             let s = UnlockedSeed::new(s, init.network.profile());
-            apply_identity(&mut init, &s);
+            apply_identity_for_wallet(&mut init, &s, Some(&paths.wallet()));
             // The vault's ledger is sealed for the wallet: it opens with the wallet.
             load_vault_for_network(&paths, init.network, s.as_bytes(), &mut init.vault);
             init.balance = init.total_in_vault();
@@ -467,6 +484,13 @@ impl Worker {
     fn here(&self) -> (xcr_primitives::Address, Network) {
         let st = read(&self.state);
         (st.address, st.network)
+    }
+
+    /// Scoped wallet anchor path for persistent `<wallet>.handlepins` TOFU verification and
+    /// rotated-account lookup: points at `wallet.dat` during primary sessions and an isolated
+    /// anchor inside the decoy's throwaway folder during duress sessions.
+    pub(super) fn handle_pin_wallet_path(&self) -> std::path::PathBuf {
+        self.paths.data().join("wallet.dat")
     }
 
     fn save_settings(&self) {

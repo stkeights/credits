@@ -44,8 +44,8 @@ use super::lightning::LightningCommand;
 use super::tills::TillsCommand;
 use super::warranty::WarrantyCommand;
 use super::{
-    cancellable, cash_links, group_tabs, metered, milestones, presigned_later, safety, together,
-    trade_keys,
+    cancellable, cash_links, cold_sign, group_tabs, key_upgrade, metered, milestones, multisig,
+    presigned_later, private_pool, safety, subscriptions, together, trade_keys,
 };
 use crate::core::net::Network;
 use crate::core::state::Appearance;
@@ -119,7 +119,7 @@ pub enum Command {
         in_ticker: String,
         max_in_units: u64,
         out_asset_id: Option<Hash32>,
-        min_out: u64,
+        min_out: u128,
     },
     /// Run up to 16 steps all-or-nothing, signed with `max_xcr_debit` from
     /// `xcr_sdk::check_bundle`. See `controller/trade_plans.rs`.
@@ -131,15 +131,15 @@ pub enum Command {
         asset_id: Hash32,
         ticker: String,
         buy_asset: bool,
-        amount_in: u64,
-        min_out: u64,
+        amount_in: u128,
+        min_out: u128,
     },
     PlaceOrder {
         asset_id: Hash32,
         ticker: String,
         sell_asset: bool,
         units: u64,
-        price_bits: u64,
+        price_bits: u128,
         immediate_or_cancel: bool,
     },
     CancelOrder {
@@ -171,6 +171,8 @@ pub enum Command {
         xcr: Amount,
         timelock_secs: u64,
     },
+    AcceptSwapOffer(Hash32),
+    CancelSwapOffer(Hash32),
     /// Take an offer: lock `xcr` to its maker under the offer's hashlock.
     LockHtlc {
         recipient: String,
@@ -189,6 +191,7 @@ pub enum Command {
     /// Seller: lock the trade and bond with the buyer whose key is `buyer_key_hex`.
     LockFiatEscrow {
         buyer_key_hex: String,
+        mediator_key_hex: String,
         trade: Amount,
         bond_pct: u64,
         label: String,
@@ -245,6 +248,16 @@ pub enum Command {
     TradeKeys(trade_keys::TradeKeyCommand),
     /// The tax report: working it out, the currency and method, and prices typed in.
     Tax(super::tax::TaxCommand),
+    /// Private balance: deposits, private spends, withdrawals, viewing keys, clean-funds proofs.
+    PrivatePool(private_pool::PrivatePoolCommand),
+    /// Account key upgrades (`ML-DSA-87` / `SLH-DSA-256s`) and FORS escape keys.
+    KeyUpgrade(key_upgrade::KeyUpgradeCommand),
+    /// Recurring subscriptions (`XCRSUBS2` local pull-free schedules + network recurring mandates).
+    Subscriptions(subscriptions::SubscriptionsCommand),
+    /// Shared accounts (`m`-of-`n` multisig).
+    Multisig(multisig::MultisigCommand),
+    /// Watch-only audit (`xcrwatch1:`) and offline signing (`cold_sign`).
+    ColdSign(cold_sign::ColdSignCommand),
 }
 
 impl fmt::Debug for Command {
@@ -379,6 +392,8 @@ impl fmt::Debug for Command {
                 .field("xcr", xcr)
                 .field("timelock_secs", timelock_secs)
                 .finish(),
+            Self::AcceptSwapOffer(id) => f.debug_tuple("AcceptSwapOffer").field(id).finish(),
+            Self::CancelSwapOffer(id) => f.debug_tuple("CancelSwapOffer").field(id).finish(),
             Self::LockHtlc {
                 xcr,
                 hashlock,
@@ -428,6 +443,11 @@ impl fmt::Debug for Command {
             Self::PresignedLater(c) => f.debug_tuple("PresignedLater").field(c).finish(),
             Self::TradeKeys(c) => f.debug_tuple("TradeKeys").field(c).finish(),
             Self::Tax(c) => f.debug_tuple("Tax").field(c).finish(),
+            Self::PrivatePool(c) => f.debug_tuple("PrivatePool").field(c).finish(),
+            Self::KeyUpgrade(c) => f.debug_tuple("KeyUpgrade").field(c).finish(),
+            Self::Subscriptions(c) => f.debug_tuple("Subscriptions").field(c).finish(),
+            Self::Multisig(c) => f.debug_tuple("Multisig").field(c).finish(),
+            Self::ColdSign(c) => f.debug_tuple("ColdSign").field(c).finish(),
         }
     }
 }
