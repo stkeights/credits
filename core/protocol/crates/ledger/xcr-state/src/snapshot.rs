@@ -1317,6 +1317,7 @@ impl<'a> DebitOverlay<'a> {
             | WalRecord::RecordSealCompute { .. }
             | WalRecord::RestoreReleaseHandover { .. }
             | WalRecord::SetPqPoolFastState { .. }
+            | WalRecord::AppendPqPoolFastFrozen { .. }
             | WalRecord::SetSignalTally { .. }
             | WalRecord::SetHolderTally { .. }
             | WalRecord::SetTrailingFeeEms { .. }
@@ -1686,6 +1687,7 @@ fn collect_debited_accounts<S: DebitStateLookup>(
         | WalRecord::RecordSealCompute { .. }
         | WalRecord::RestoreReleaseHandover { .. }
         | WalRecord::SetPqPoolFastState { .. }
+        | WalRecord::AppendPqPoolFastFrozen { .. }
         | WalRecord::SetSignalTally { .. }
         | WalRecord::SetHolderTally { .. }
         | WalRecord::SetTrailingFeeEms { .. }
@@ -3498,6 +3500,73 @@ mod tests {
             fresh.state_commitment_true_384(),
             src.state_commitment_true_384()
         );
+
+        // RP-2 Defect 1: strict atomic replace on `SetPqPoolFastState` even when `anchors` is
+        // empty, and clean multi-chunk `AppendPqPoolFastFrozen` overwrite onto non-empty state!
+        let f1 = (hash_u64(0x90_0001), EpochId(10), hash_u64(0x91_0001));
+        let f2 = (hash_u64(0x90_0002), EpochId(10), hash_u64(0x91_0002));
+        let mut s = LedgerState::new();
+        s.apply_in_memory(
+            WalRecord::SetPqPoolFastState {
+                anchors: vec![hash_u64(0xAA01)],
+                frozen: vec![f1, f2],
+            },
+            true,
+        );
+        s.apply_in_memory(
+            WalRecord::SetPqPoolFastState {
+                anchors: Vec::new(),
+                frozen: vec![f2],
+            },
+            true,
+        );
+        assert!(s.pq_pool_fast.anchors.is_empty());
+        assert_eq!(s.pq_pool_fast.frozen, vec![f2]);
+
+        let mut empty_anchor_large = crate::PqPoolFastState {
+            anchors: Vec::new(),
+            frozen: (0..2_100u64)
+                .map(|i| {
+                    (
+                        hash_u64(0xB0_0000 + i),
+                        EpochId(20),
+                        hash_u64(0xC0_0000 + i),
+                    )
+                })
+                .collect(),
+        };
+        empty_anchor_large.frozen.sort_unstable();
+        let snap_recs = empty_anchor_large.to_snapshot_records();
+        assert_eq!(snap_recs.len(), 3);
+        assert!(matches!(snap_recs[0], WalRecord::SetPqPoolFastState { .. }));
+        assert!(matches!(
+            snap_recs[1],
+            WalRecord::AppendPqPoolFastFrozen { .. }
+        ));
+        assert!(matches!(
+            snap_recs[2],
+            WalRecord::AppendPqPoolFastFrozen { .. }
+        ));
+        // Replay onto a state that already has stale anchors & stale frozen rows: chunk 0 MUST
+        // wipe stale state and chunks 1..2 MUST append the remaining rows cleanly.
+        let mut target = LedgerState::new();
+        target.apply_in_memory(
+            WalRecord::SetPqPoolFastState {
+                anchors: vec![hash_u64(0xDEAD)],
+                frozen: vec![f1],
+            },
+            true,
+        );
+        for rec in snap_recs {
+            let wire = rec.to_tagged_bytes();
+            assert!(wire.len() <= MAX_EXPECTED_BYTES);
+            let decoded = WalRecord::decode(wire[0], &wire[1..]).unwrap();
+            assert!(target.apply_snapshot_record(decoded, true));
+        }
+        assert_eq!(target.pq_pool_fast, empty_anchor_large);
+        let mut expected = LedgerState::new();
+        expected.apply_in_memory(empty_anchor_large.to_record(), true);
+        assert_eq!(target.state_merkle_root(), expected.state_merkle_root());
     }
 
     #[test]

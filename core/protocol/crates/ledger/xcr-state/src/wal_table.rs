@@ -366,6 +366,9 @@ payload_table! {
     TAG_SET_PQ_POOL_CLEAN_FRONTIER => SetPqPoolCleanFrontier {
         frontier: Blob16(4096),
     },
+    TAG_APPEND_PQ_POOL_FAST_FROZEN => AppendPqPoolFastFrozen {
+        frozen: Counted32(MAX_PQ_POOL_FROZEN_ROWS, (Hash, Epoch, Hash)),
+    },
 }
 
 impl WalRecord {

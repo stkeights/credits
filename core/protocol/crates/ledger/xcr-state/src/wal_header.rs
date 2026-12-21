@@ -374,6 +374,7 @@ pub const fn is_known_wal_tag(tag: u8) -> bool {
         || tag == crate::wal_record::TAG_PRUNE_FREE_TRANSFERS_BEFORE_DAY
         || tag == crate::wal_record::TAG_COMPACT_RETIRED_ERA
         || tag == crate::wal_record::TAG_SET_PQ_POOL_CLEAN_FRONTIER
+        || tag == crate::wal_record::TAG_APPEND_PQ_POOL_FAST_FROZEN
 }
 
 #[cfg(test)]

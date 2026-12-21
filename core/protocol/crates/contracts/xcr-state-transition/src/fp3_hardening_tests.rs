@@ -2048,20 +2048,30 @@ fn da_c3_f02_f12_and_da_p4_med03_fast_pay_archival_slot_innocence_mode_and_emerg
     .expect("deferred innocence validation must succeed against real tx.id");
     assert_eq!(locks.get(&(sender, nonce)), Some(&tx_id));
 
-    // 2. DA-C3 F-02: `payment_slot_is_spent` returns `true` after cold archival!
+    // 2. DA-C3 F-02 + RP-2 Defect 2: `payment_slot_is_spent` GCs pre-archival slots strictly below
+    //    `stub.nonce_floor`, while PRESERVING unspent `number >= stub.nonce_floor` locks across
+    //    `Archive -> Revive` to prevent Fast-Pay double-spend equivocation!
     assert!(!payment_slot_is_spent(&state, &sender, nonce, &tx_id));
     let archived_addr = addr_u64(0xA200);
     state.archived_stubs.insert(
         archived_addr,
         ArchivedAccountStub {
-            nonce_floor: 0,
+            nonce_floor: 5,
             outstanding: 1,
             archived_bits: 100,
         },
     );
     assert!(
-        payment_slot_is_spent(&state, &archived_addr, 0, &hash_u64(0xDEAD)),
-        "cold-archived account slot must be reported spent/superseded to avoid PaymentGuards bloat"
+        payment_slot_is_spent(&state, &archived_addr, 4, &hash_u64(0xDEAD)),
+        "pre-archival slot strictly below stub.nonce_floor must be GC'd"
+    );
+    assert!(
+        !payment_slot_is_spent(&state, &archived_addr, 5, &hash_u64(0xDEAD)),
+        "RP-2 Defect 2: slot at stub.nonce_floor MUST remain locked across Archive -> Revive"
+    );
+    assert!(
+        !payment_slot_is_spent(&state, &archived_addr, 6, &hash_u64(0xDEAD)),
+        "RP-2 Defect 2: slot above stub.nonce_floor MUST remain locked across Archive -> Revive"
     );
 
     // 3. DA-P4-MED-03: `SubmitEmergencyPoolExit` rejects underpaid non-zero fee!
@@ -2191,4 +2201,353 @@ fn da_p4_low_01_releasing_conflicting_spend_purges_dead_multi_nullifier_frozen_r
     );
     let _ = PqPoolFastState::default();
     let _ = DAILY_ARCHIVAL_INTERVAL;
+}
+
+#[test]
+fn rp2_defect1_apply_sealed_pool_spends_releases_cleanly_when_anchors_empty() {
+    use xcr_stark_circuits::pool::{NoteFrontier, NoteTree, SpendingKey, anchor_key, create_note};
+    use xcr_stark_circuits::pool_air::SpendInput;
+    use xcr_stark_circuits::pool_tx::{build_pool_tx, note_bytes};
+
+    let ch = chain();
+    let rules = *RuleSchedule::for_network(NetworkProfile::LocalDevnet).rules_at(EpochId(1));
+    let fee =
+        crate::pq_pool::pq_pool_weight_min_fee_bits(160 * 1024, rules.min_base_fee_bits) as u64;
+    let value = fee.saturating_mul(10);
+    let mut state = LedgerState::new();
+    let owner = SpendingKey::from_seed(&[0xC1; 32]);
+    let (note, enc) = create_note(&owner.address(), value, b"", &[0xC2; 32]).unwrap();
+    let mut tree = NoteTree::new();
+    let pos = tree.append(enc.cm).unwrap() as u32;
+    let mut frontier = NoteFrontier::default();
+    frontier.append(enc.cm).unwrap();
+    let root_key = anchor_key(0, &frontier.root());
+    state.apply_snapshot_record(
+        WalRecord::SnapshotPqPool {
+            nullifiers: Vec::new(),
+            notes: vec![note_bytes(&enc)],
+            roots: vec![root_key],
+            frontier: frontier.to_bytes(),
+            pool_balance: Amount::from_bits(u128::from(value)),
+        },
+        true,
+    );
+    state.apply_in_memory(
+        WalRecord::RecordEpochSettlement {
+            epoch: EpochId(1),
+            minted_emission: Amount::from_bits(u128::from(value)),
+            worker_fees: Amount::ZERO,
+            burned_fees: Amount::ZERO,
+            payouts: Vec::new(),
+        },
+        true,
+    );
+    let input = SpendInput {
+        note,
+        position: pos,
+        path: tree.path(u64::from(pos)).unwrap(),
+        ask: owner.ask,
+        nk: owner.nk,
+    };
+    let out_note = create_note(&owner.address(), value - fee, b"", &[0xC4; 32]).unwrap();
+    let spend_tx = build_pool_tx(
+        &ch,
+        tree.root(),
+        &[input],
+        &[out_note],
+        fee,
+        None,
+        None,
+        [0xC3; 32],
+    )
+    .unwrap();
+    let spend = crate::pool_spends::PoolSpend::decode(&ch, &spend_tx.to_bytes()).unwrap();
+    let nf_shared = spend.nullifiers[0];
+    let unrelated_id = hash_u64(0x7777_AAAA);
+    let nf_unrelated = hash_u64(0x7777_BBBB);
+
+    // Crucial RP-2 Defect 1 precondition: `anchors` is EMPTY while two frozen rows exist!
+    state.apply_in_memory(
+        WalRecord::SetPqPoolFastState {
+            anchors: Vec::new(),
+            frozen: vec![
+                (nf_shared, EpochId(1), spend.id),
+                (nf_unrelated, EpochId(1), unrelated_id),
+            ],
+        },
+        true,
+    );
+    assert!(state.pq_pool_fast.anchors.is_empty());
+
+    let list = SealPoolSpendList {
+        releases: vec![spend.id],
+        spends: Vec::new(),
+    };
+    let applied = crate::pool_spends::apply_sealed_pool_spends(
+        &ch,
+        EpochId(2),
+        &list,
+        &|id| (*id == spend.id).then(|| spend.clone()),
+        &state,
+        &rules,
+    )
+    .expect("releasing frozen spend with empty anchors MUST succeed");
+    assert!(
+        applied.outcomes.iter().any(|(id, _)| *id == spend.id),
+        "released spend must appear in applied outcomes"
+    );
+    for rec in applied.records {
+        state.apply_in_memory(rec, true);
+    }
+    assert!(state.pq_pool_fast.anchors.is_empty());
+    assert_eq!(
+        state.pq_pool_fast.frozen,
+        vec![(nf_unrelated, EpochId(1), unrelated_id)],
+        "empty-anchors release must thaw spend.id and leave only unrelated frozen rows"
+    );
+}
+
+#[test]
+fn rp2_defect2_fast_pay_lock_survives_archive_then_revive_preventing_equivocation() {
+    use xcr_state::archival::{ArchiveRecord, ArchivedAccountLeaf};
+
+    let ch = chain();
+    let ctx = test_ctx(NOW);
+    let mut state = LedgerState::new();
+    let alice = account_keypair(&[0xD1; 32]);
+    let bob = account_keypair(&[0xD2; 32]);
+    let carol = account_keypair(&[0xD3; 32]);
+    fund_account(&mut state, &alice, xcr(100));
+    fund_account(&mut state, &bob, xcr(10));
+    fund_account(&mut state, &carol, xcr(10));
+    // Advance alice to nonce 3.
+    let mut st = state.accounts.get(&alice.address()).unwrap().clone();
+    st.state.nonce = 3;
+    state.upsert_account_mem(alice.address(), st, true);
+
+    let fee = Amount::from_bits(ctx.min_fee.bits() * 4);
+    let (vc1, commit1) = plaintext_fast_transfer_commitment(&alice.address(), 3, xcr(5));
+    let kind1 = TransactionKind::FastTransfer {
+        from: alice.address(),
+        to_stealth: bob.address(),
+        amount: xcr(5),
+        fee,
+        nonce: 3,
+        commitment: commit1,
+        stealth_view_tag: 0,
+        innocence_nullifier: None,
+    };
+    let tx1_id = tx_signing_digest(&ch, &kind1);
+    let tx1 = Transaction::new(tx1_id, kind1, Vec::new());
+
+    let mut locks: BTreeMap<(Address, u64), Hash32> = BTreeMap::new();
+    validate_fast_transfer_state_with_innocence_mode(
+        &ch,
+        &tx1,
+        &vc1,
+        &[],
+        &state,
+        &mut locks,
+        true,
+        ctx.min_fee.bits(),
+        EpochId(1),
+        NOW / 86_400,
+        None,
+        None,
+        false,
+    )
+    .expect("first fast transfer locks (alice, 3) -> tx1_id");
+    assert_eq!(locks.get(&(alice.address(), 3)), Some(&tx1_id));
+
+    // Archive alice (preserving nonce_floor == 3).
+    let leaf = ArchivedAccountLeaf {
+        address: alice.address(),
+        public_key: alice.public_key(),
+        balance: xcr(100),
+        nonce: 3,
+        daily_limit: xcr(1_000_000),
+        archived_at_epoch: EpochId(10),
+        archive_seq: 0,
+        aux_commitment: Hash32::ZERO,
+    };
+    state.apply_in_memory(
+        WalRecord::Archive(ArchiveRecord::Archive {
+            archive_root: hash_u64(0xA9C1),
+            addresses: vec![alice.address()],
+            evict_key_bundles: false,
+        }),
+        true,
+    );
+    assert!(!state.accounts.contains_key(&alice.address()));
+    // Validator GC sweep runs `payment_slot_is_spent`: MUST NOT drop `(alice, 3)`!
+    locks.retain(|&(addr, num), id| !payment_slot_is_spent(&state, &addr, num, id));
+    assert_eq!(
+        locks.get(&(alice.address(), 3)),
+        Some(&tx1_id),
+        "GC MUST retain unspent lock at nonce == stub.nonce_floor across Archive"
+    );
+
+    // Revive alice back into `state.accounts` at nonce == 3.
+    state.apply_in_memory(
+        WalRecord::Archive(ArchiveRecord::Revive {
+            archive_root: hash_u64(0xA9C1),
+            leaf,
+        }),
+        true,
+    );
+    assert_eq!(state.accounts.get(&alice.address()).unwrap().state.nonce, 3);
+
+    // Conflicting transfer `tx2` at the same `(alice, 3)` MUST be rejected against preserved lock!
+    let (vc2, commit2) = plaintext_fast_transfer_commitment(&alice.address(), 3, xcr(6));
+    let kind2 = TransactionKind::FastTransfer {
+        from: alice.address(),
+        to_stealth: carol.address(),
+        amount: xcr(6),
+        fee,
+        nonce: 3,
+        commitment: commit2,
+        stealth_view_tag: 0,
+        innocence_nullifier: None,
+    };
+    let tx2_id = tx_signing_digest(&ch, &kind2);
+    let tx2 = Transaction::new(tx2_id, kind2, Vec::new());
+    let err = validate_fast_transfer_state_with_innocence_mode(
+        &ch,
+        &tx2,
+        &vc2,
+        &[],
+        &state,
+        &mut locks,
+        true,
+        ctx.min_fee.bits(),
+        EpochId(12),
+        NOW / 86_400,
+        None,
+        None,
+        false,
+    )
+    .expect_err("conflicting fast transfer at (alice, 3) after Archive->Revive MUST be rejected");
+    assert_eq!(
+        err,
+        crate::fast_pay::PaymentRejection::EquivocationLock,
+        "expected EquivocationLock rejection on conflicting (alice, 3) after Archive->Revive"
+    );
+}
+
+#[test]
+fn rp2_defect4_agent_quota_spend_accepts_hybrid_multisig_agent_key() {
+    use crate::restricted_keys::{
+        agent_quota_policy_register_digest, agent_quota_spend_digest, execute_agent_quota_spend,
+        register_agent_quota_policy,
+    };
+    use xcr_contracts::restricted_keys::AgentQuotaPolicy;
+
+    let ch = chain();
+    let ctx = test_ctx(NOW);
+    let mut state = LedgerState::new();
+    let mut owner = account_keypair(&[0xE1; 32]);
+    let recipient = account_keypair(&[0xE2; 32]);
+    fund_account(&mut state, &owner, xcr(100));
+    fund_account(&mut state, &recipient, xcr(10));
+
+    let (agent_policy, mut ak0, mut ak1, _ak2) =
+        make_hybrid_multisig(0xE3, 0xE4, 0xE5, SignatureScheme::HybridSchnorr25519MlDsa65);
+    let agent_pk = agent_policy.account_public_key();
+
+    let policy = AgentQuotaPolicy {
+        agent_key: agent_pk,
+        max_bits_per_tx: xcr(10).bits(),
+        max_bits_per_epoch: xcr(25).bits(),
+        allowed_recipients: vec![recipient.address()],
+        expiry_epoch: Some(1_000),
+        revoked_by_owner: false,
+    };
+    let fee_upsert = xcr(1);
+    let reg_salt = [0x41u8; 16];
+    let upsert_tx_id =
+        agent_quota_policy_register_digest(&ch, &owner.address(), &policy, fee_upsert, &reg_salt);
+    let upsert_sig = sign_self_contained(&mut owner, upsert_tx_id.as_bytes());
+    let upsert_out = register_agent_quota_policy(
+        &ch,
+        &owner.address(),
+        &owner.public_key(),
+        policy.clone(),
+        fee_upsert,
+        &reg_salt,
+        &upsert_sig,
+        &state,
+        &ctx,
+    );
+    apply_outcome(&mut state, upsert_out);
+
+    let spend_amount = xcr(2);
+    let spend_fee = xcr(1);
+    let epoch = 0u64;
+    let salt = [0x42u8; 16];
+    let spend_tx_id = agent_quota_spend_digest(
+        &ch,
+        &owner.address(),
+        &recipient.address(),
+        spend_amount,
+        spend_fee,
+        epoch,
+        &salt,
+    );
+    // 1-of-3 signature MUST fail.
+    let single_sig = ak0.sign(spend_tx_id.as_bytes()).to_bytes();
+    let bad_out = execute_agent_quota_spend(
+        &ch,
+        &owner.address(),
+        &policy,
+        0,
+        &recipient.address(),
+        spend_amount,
+        spend_fee,
+        epoch,
+        &salt,
+        &single_sig,
+        &state,
+        &ctx,
+    );
+    assert!(matches!(
+        bad_out,
+        Outcome::Answer(NodeRpcResponse::ContractReceipt {
+            accepted: false,
+            ..
+        })
+    ));
+
+    // Valid 2-of-3 HybridMultisig signature MUST succeed!
+    let msig_bytes = sign_multisig(&agent_policy, &mut ak0, &mut ak1, spend_tx_id.as_bytes());
+    let ok_out = execute_agent_quota_spend(
+        &ch,
+        &owner.address(),
+        &policy,
+        0,
+        &recipient.address(),
+        spend_amount,
+        spend_fee,
+        epoch,
+        &salt,
+        &msig_bytes,
+        &state,
+        &ctx,
+    );
+    let before_recipient = state
+        .accounts
+        .get(&recipient.address())
+        .unwrap()
+        .state
+        .balance;
+    apply_outcome(&mut state, ok_out);
+    assert_eq!(
+        state
+            .accounts
+            .get(&recipient.address())
+            .unwrap()
+            .state
+            .balance,
+        before_recipient.saturating_add(spend_amount),
+        "HybridMultisig agent_key spend must settle cleanly"
+    );
 }

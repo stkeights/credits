@@ -1837,24 +1837,34 @@ impl LedgerState {
         mut frozen: Vec<(Hash32, EpochId, Hash32)>,
         update_acc: bool,
     ) {
-        // Chunked snapshot continuation (`DA-P5-1`): when `anchors` is empty and `frozen` is
-        // non-empty, preserve existing `anchors` and merge `frozen` additively (sorted, deduped,
-        // capped at `MAX_PQ_POOL_FROZEN_ROWS`). When `anchors` is non-empty (or both are empty),
-        // replace the fast-state atomically.
-        let next = if anchors.is_empty() && !frozen.is_empty() {
-            let mut merged_frozen = self.pq_pool_fast.frozen.clone();
-            merged_frozen.append(&mut frozen);
-            merged_frozen.sort_unstable();
-            merged_frozen.dedup();
-            merged_frozen.truncate(crate::wal_record::MAX_PQ_POOL_FROZEN_ROWS);
-            crate::PqPoolFastState {
-                anchors: self.pq_pool_fast.anchors.clone(),
-                frozen: merged_frozen,
-            }
-        } else {
-            frozen.sort_unstable();
-            frozen.dedup();
-            crate::PqPoolFastState { anchors, frozen }
+        // Strict atomic-replace semantics (`RP-2` Defect 1): never infer additive merge from
+        // `anchors.is_empty()`, because legitimate thaws with empty `anchors` MUST overwrite prior
+        // frozen rows. Chunked snapshot continuations use explicit `AppendPqPoolFastFrozen`.
+        frozen.sort_unstable();
+        frozen.dedup();
+        frozen.truncate(crate::wal_record::MAX_PQ_POOL_FROZEN_ROWS);
+        let next = crate::PqPoolFastState { anchors, frozen };
+        if update_acc && self.pq_pool_fast != next {
+            let old_h = (!self.pq_pool_fast.is_empty()).then(|| self.pq_pool_fast.leaf_hash());
+            let new_h = (!next.is_empty()).then(|| next.leaf_hash());
+            self.state_tree.replace(old_h.as_ref(), new_h);
+        }
+        self.pq_pool_fast = next;
+    }
+
+    pub(super) fn apply_append_pq_pool_fast_frozen(
+        &mut self,
+        mut frozen: Vec<(Hash32, EpochId, Hash32)>,
+        update_acc: bool,
+    ) {
+        let mut merged_frozen = self.pq_pool_fast.frozen.clone();
+        merged_frozen.append(&mut frozen);
+        merged_frozen.sort_unstable();
+        merged_frozen.dedup();
+        merged_frozen.truncate(crate::wal_record::MAX_PQ_POOL_FROZEN_ROWS);
+        let next = crate::PqPoolFastState {
+            anchors: self.pq_pool_fast.anchors.clone(),
+            frozen: merged_frozen,
         };
         if update_acc && self.pq_pool_fast != next {
             let old_h = (!self.pq_pool_fast.is_empty()).then(|| self.pq_pool_fast.leaf_hash());

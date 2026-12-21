@@ -443,11 +443,13 @@ impl PqPoolFastState {
         }
     }
 
-    /// Emits `SetPqPoolFastState` snapshot records chunked to `<= 800` frozen rows (`<= 59.7 KiB`)
+    /// Emits snapshot records for this fast state chunked to `<= 800` frozen rows (`<= 59.7 KiB`)
     /// per record so every snapshot record stays well within the `64 KiB` / `96 KiB` sync cap.
     ///
-    /// Chunk 0 carries `self.anchors` (replacing state when `anchors` is non-empty); continuation
-    /// chunks carry `anchors: Vec::new()` and merge their `frozen` rows additively.
+    /// Chunk 0 emits [`WalRecord::SetPqPoolFastState`] carrying `self.anchors` and the first slice
+    /// of frozen rows (preserving strict atomic-replace semantics unconditionally, even when
+    /// `self.anchors` is empty); continuation chunks `idx > 0` emit
+    /// [`WalRecord::AppendPqPoolFastFrozen`] to merge remaining frozen rows additively (`RP-2`).
     pub fn to_snapshot_records(&self) -> Vec<WalRecord> {
         const SNAPSHOT_FROZEN_CHUNK: usize = 800;
         if self.is_empty() {
@@ -462,13 +464,17 @@ impl PqPoolFastState {
         self.frozen
             .chunks(SNAPSHOT_FROZEN_CHUNK)
             .enumerate()
-            .map(|(idx, chunk)| WalRecord::SetPqPoolFastState {
-                anchors: if idx == 0 {
-                    self.anchors.clone()
+            .map(|(idx, chunk)| {
+                if idx == 0 {
+                    WalRecord::SetPqPoolFastState {
+                        anchors: self.anchors.clone(),
+                        frozen: chunk.to_vec(),
+                    }
                 } else {
-                    Vec::new()
-                },
-                frozen: chunk.to_vec(),
+                    WalRecord::AppendPqPoolFastFrozen {
+                        frozen: chunk.to_vec(),
+                    }
+                }
             })
             .collect()
     }

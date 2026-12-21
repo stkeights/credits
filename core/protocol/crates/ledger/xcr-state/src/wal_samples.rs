@@ -387,6 +387,7 @@ const KINDS: &[(&str, Build, &[&str])] = &[
     ),
     ("CompactRetiredEra", compact_retired_era, &[]),
     ("SetPqPoolCleanFrontier", set_pq_pool_clean_frontier, &[]),
+    ("AppendPqPoolFastFrozen", append_pq_pool_fast_frozen, &[]),
 ];
 
 /// Every sample: each kind at each size, each optional part alone, and the extra cases.

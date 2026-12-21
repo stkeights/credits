@@ -1005,11 +1005,13 @@ pub fn payment_slot_is_spent(
     if let Some(held) = state.accounts.get(addr) {
         return held.state.nonce > number;
     }
-    // `DA-C3 F-02`: Once an account has been cold-archived out of `state.accounts` (leaving an
-    // `archived_stub`), any pre-archival fast-payment slot is permanently superseded and can
-    // be garbage-collected out of `PaymentGuards` instead of leaking forever.
-    if state.archived_stub(addr).is_some() {
-        return true;
+    // `DA-C3 F-02` + `RP-2` Defect 2: Once an account has been cold-archived out of
+    // `state.accounts`, pre-archival slots strictly below `stub.nonce_floor` are permanently
+    // superseded and may be GC'd out of `PaymentGuards`, while unspent slots `number >=
+    // stub.nonce_floor` MUST remain locked across `Archive -> Revive` to preserve Fast-Pay
+    // anti-equivocation safety.
+    if let Some(stub) = state.archived_stub(addr) {
+        return stub.nonce_floor > number;
     }
     number == 0
         && !state.stealth_utxos.contains_key(addr)

@@ -51,10 +51,7 @@ use xcr_contracts::restricted_keys::{
     TradeKeyBand, TradeKeyUsage, check_trade_key_order_with_caps, restricted_key_bind_digest,
     restricted_key_use_digest, verify_restricted_key_sig, verify_trade_key_bind_in,
 };
-use xcr_crypto::{
-    PublicKey, chain_domain_hash, verify_agile_account_signature_bytes,
-    verify_agile_signature_bytes,
-};
+use xcr_crypto::{PublicKey, chain_domain_hash, verify_agile_account_signature_bytes};
 use xcr_primitives::{Address, Amount, ChainDomain, EpochId, Hash32};
 use xcr_state::{
     ArchivedAccountStub, LedgerState, MAX_POLL_VOTERS, StoredOrder, StoredTradeKey, WalRecord,
@@ -994,7 +991,7 @@ pub fn execute_agent_quota_spend_tracked(
         Ok(next) => next,
         Err(err) => return (reject(state, tx_id, err), None),
     };
-    if verify_agile_signature_bytes(
+    if verify_agile_account_signature_bytes(
         &persisted_policy.agent_key,
         tx_id.as_bytes(),
         agent_signature_bytes,

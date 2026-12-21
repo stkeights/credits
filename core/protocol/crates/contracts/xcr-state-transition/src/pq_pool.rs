@@ -450,29 +450,28 @@ impl<'a> PqPoolOverlay<'a> {
     pub(crate) fn apply_record(&mut self, record: &WalRecord) {
         match record {
             WalRecord::SetPqPoolFastState { anchors, frozen } => {
-                // Match `LedgerState::apply_set_pq_pool_fast_state` chunked continuation semantics
-                // (`DA-P5-1`).
-                let next = if anchors.is_empty() && !frozen.is_empty() {
-                    let cur = self.pq_pool_fast();
-                    let mut merged = cur.frozen.clone();
-                    merged.extend_from_slice(frozen);
-                    merged.sort_unstable();
-                    merged.dedup();
-                    merged.truncate(xcr_state::wal_record::MAX_PQ_POOL_FROZEN_ROWS);
-                    PqPoolFastState {
-                        anchors: cur.anchors.clone(),
-                        frozen: merged,
-                    }
-                } else {
-                    let mut sorted_frozen = frozen.clone();
-                    sorted_frozen.sort_unstable();
-                    sorted_frozen.dedup();
-                    PqPoolFastState {
-                        anchors: anchors.clone(),
-                        frozen: sorted_frozen,
-                    }
-                };
-                self.pq_pool_fast = Some(next);
+                // Strict atomic-replace semantics matching `LedgerState::apply_set_pq_pool_fast_state`
+                // (`RP-2` Defect 1).
+                let mut sorted_frozen = frozen.clone();
+                sorted_frozen.sort_unstable();
+                sorted_frozen.dedup();
+                sorted_frozen.truncate(xcr_state::wal_record::MAX_PQ_POOL_FROZEN_ROWS);
+                self.pq_pool_fast = Some(PqPoolFastState {
+                    anchors: anchors.clone(),
+                    frozen: sorted_frozen,
+                });
+            }
+            WalRecord::AppendPqPoolFastFrozen { frozen } => {
+                let cur = self.pq_pool_fast();
+                let mut merged = cur.frozen.clone();
+                merged.extend_from_slice(frozen);
+                merged.sort_unstable();
+                merged.dedup();
+                merged.truncate(xcr_state::wal_record::MAX_PQ_POOL_FROZEN_ROWS);
+                self.pq_pool_fast = Some(PqPoolFastState {
+                    anchors: cur.anchors.clone(),
+                    frozen: merged,
+                });
             }
             WalRecord::UpsertPqPool {
                 tx_id,

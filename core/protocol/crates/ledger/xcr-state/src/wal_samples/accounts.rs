@@ -853,3 +853,12 @@ pub(super) fn set_pq_pool_clean_frontier(m: &mut Maker) -> WalRecord {
         frontier: m.s.bytes(len),
     }
 }
+
+pub(super) fn append_pq_pool_fast_frozen(m: &mut Maker) -> WalRecord {
+    let n = m.pick(0, 2, 4);
+    WalRecord::AppendPqPoolFastFrozen {
+        frozen: (0..n)
+            .map(|_| (m.hash(), EpochId(m.u64()), m.hash()))
+            .collect(),
+    }
+}

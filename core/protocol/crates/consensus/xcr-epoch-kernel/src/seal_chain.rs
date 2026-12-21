@@ -77,6 +77,7 @@ use crate::seal::{
     RelaySealContext, SEAL_TIME_MAX_AHEAD_SECS, SealShares, SupplyBeforeSeal, committee_root,
     seal_body_digest_v3, seal_chain_domain_hash, seal_header_id, seal_outcome,
     seal_outcome_with_relay_context, verify_seal_shares_with_bounded_decay,
+    verify_seal_shares_with_zk_verifier_and_eligible_relays,
 };
 
 /// Canonical Mainnet `Epoch 0` seal pin (`None` prior to launch; set in the first post-launch
@@ -731,7 +732,11 @@ pub fn check_seal_link_after_prolonged_silence_with_context(
             link.header.time_unix,
             epoch_interval_secs,
         );
-        let verified = verify_seal_shares_with_bounded_decay(
+        let committee_relays: Option<BTreeSet<Address>> = tip
+            .committee
+            .as_ref()
+            .map(|c| c.members().iter().map(|m| m.address).collect());
+        let verified = verify_seal_shares_with_zk_verifier_and_eligible_relays(
             rules,
             link.header.epoch,
             &link.header.epoch_seed,
@@ -739,6 +744,8 @@ pub fn check_seal_link_after_prolonged_silence_with_context(
             last_seal_shares,
             recovery_shares,
             silent_intervals,
+            None,
+            committee_relays.as_ref(),
         )
         .map_err(|r| ChainRejected(r.0))?;
         let outcome = seal_outcome_with_relay_context(
@@ -1078,7 +1085,9 @@ fn check_seal_link_inner(
             // Only cryptographically verified shares bound to `header.body_digest` via an
             // `EpochWorkWitness` may advance `next_verified_work`.
             if let Some(witness) = work_witness {
-                let verified = verify_seal_shares_with_bounded_decay(
+                let committee_relays: BTreeSet<Address> =
+                    committee.members().iter().map(|m| m.address).collect();
+                let verified = verify_seal_shares_with_zk_verifier_and_eligible_relays(
                     rules,
                     header.epoch,
                     &header.epoch_seed,
@@ -1086,6 +1095,8 @@ fn check_seal_link_inner(
                     &witness.prev_seal_shares,
                     &witness.shares,
                     witness.silent_intervals,
+                    None,
+                    Some(&committee_relays),
                 )
                 .map_err(|r| ChainRejected(r.0))?;
                 let verified_epoch_work = verified.dag.cumulative_physical_work_u128();
@@ -4303,6 +4314,302 @@ mod prolonged_silence_chain_tests {
         assert_eq!(
             sc.recursive_checkpoint_anchor().unwrap().anchor_epoch,
             EpochId(ep0 + 12)
+        );
+    }
+
+    #[test]
+    fn rp2_defect3_certified_witness_and_blackout_recovery_accept_committee_edge_relay() {
+        use xcr_consensus::{SealPrecommit, SealVoteKind, seal_vote_signing_bytes};
+        use xcr_crypto::{Keypair, SignatureScheme};
+
+        let chain = NetworkProfile::Mainnet.chain_domain();
+        let rules = RuleSchedule::for_network(NetworkProfile::Mainnet);
+        let epoch = EpochId(10);
+
+        let mut inc_kps: Vec<Keypair> = (0u8..4)
+            .map(|i| Keypair::from_seed(SignatureScheme::Ed25519, [0x41 + i; 32]))
+            .collect();
+        // Incumbent 0 acts strictly as an EdgeRelay-only validator (does NOT mine CpuVm);
+        // incumbents 1..=3 mine decayed CpuVm shares.
+        let relay_kp = &inc_kps[0];
+        let outsider_kp = Keypair::from_seed(SignatureScheme::Ed25519, [0x99; 32]);
+
+        let incumbent_comm = QuorumCommittee::new(
+            epoch,
+            inc_kps
+                .iter()
+                .map(|kp| QuorumMember {
+                    address: kp.address(),
+                    public_key: kp.public_key(),
+                    weight: 100,
+                    wan_rtt_ms: 10,
+                })
+                .collect(),
+        );
+        let tip_time = 1_850_000_000u64;
+        let recovery_time = tip_time + 6 * 3_600;
+        let epoch_seed = Hash32([0x5a; 32]);
+        let tip_seal_id = Hash32([0x5b; 32]);
+        let tip = ChainTip {
+            next_epoch: epoch,
+            seal_id: tip_seal_id,
+            next_epoch_seed: epoch_seed,
+            committee: Some(incumbent_comm.clone()),
+            time_unix: tip_time,
+            endurance: Amount::ZERO,
+            cumulative_work: 500_000,
+            claimed_header_work: 500_000,
+        };
+
+        let r_sealing = rules.rules_at(epoch);
+        let prev_high_q8 = 28 * DIFFICULTY_Q8_ONE_BIT;
+        let silent = prolonged_silence_elapsed_intervals(tip_time, recovery_time, 60);
+        let base_q8 = crate::epoch::derive_decayed_difficulty_bounded_q8(
+            r_sealing,
+            Some(prev_high_q8),
+            &[],
+            0,
+        );
+        let decayed_q8 = crate::epoch::derive_decayed_difficulty_bounded_q8(
+            r_sealing,
+            Some(prev_high_q8),
+            &[],
+            silent,
+        );
+
+        let mut shares: Vec<(ComputeShare, PublicKey, PublicKey)> = inc_kps[1..]
+            .iter()
+            .map(|kp| {
+                let sh = ComputeShare::mine_cpu_share_with_baseline(
+                    epoch,
+                    &epoch_seed,
+                    kp.address(),
+                    None,
+                    vec![],
+                    0,
+                    0,
+                    decayed_q8,
+                    base_q8,
+                    &r_sealing.ponc_vm,
+                );
+                (sh, kp.public_key(), kp.public_key())
+            })
+            .collect();
+        let relay_pow_bits = xcr_ponc::EpochShareDag::new(
+            epoch,
+            epoch_seed,
+            r_sealing.min_cpu_zero_bits,
+            r_sealing.ponc_vm,
+        )
+        .with_edge_relay(true)
+        .effective_edge_relay_pow_bits();
+        let parent_id = shares[0].0.id;
+        let relay_sh = ComputeShare::mine_edge_relay_share(
+            epoch,
+            &epoch_seed,
+            relay_kp.address(),
+            vec![parent_id],
+            16,
+            Hash32([0x7c; 32]),
+            relay_pow_bits,
+        )
+        .expect("authenticated committee edge relay share");
+        shares.push((relay_sh, relay_kp.public_key(), relay_kp.public_key()));
+
+        let committee_relays: BTreeSet<Address> =
+            incumbent_comm.members().iter().map(|m| m.address).collect();
+        let verified = verify_seal_shares_with_zk_verifier_and_eligible_relays(
+            &rules,
+            epoch,
+            &epoch_seed,
+            Some(prev_high_q8),
+            &[],
+            &shares,
+            silent,
+            None,
+            Some(&committee_relays),
+        )
+        .expect("committee-eligible EdgeRelay share verifies cleanly");
+
+        let supply_before = SupplyBeforeSeal::default();
+        let outcome = seal_outcome_with_relay_context(
+            &rules,
+            epoch,
+            &epoch_seed,
+            Amount::ZERO,
+            supply_before,
+            &verified,
+            SecurityEndurancePool {
+                balance: tip.endurance,
+            },
+            tip.committee.as_ref(),
+            None,
+            None,
+        );
+        let reserves = SealReserves::default();
+        let state_root = Hash32([0x78; 32]);
+        let header = crate::seal::seal_header_v2(
+            &chain,
+            0,
+            epoch,
+            &epoch_seed,
+            &tip_seal_id,
+            recovery_time,
+            state_root,
+            tip.cumulative_work,
+            &[],
+            &reserves,
+            Amount::ZERO,
+            &shares,
+            &outcome,
+        );
+        let seal_id = seal_header_id(&chain, &header);
+        let mut precommits = Vec::new();
+        for kp in &mut inc_kps[..3] {
+            let msg = seal_vote_signing_bytes(
+                &chain,
+                epoch,
+                0,
+                SealVoteKind::Precommit,
+                Some(seal_id),
+                state_root,
+                Some(recovery_time),
+                None,
+            );
+            precommits.push(SealPrecommit {
+                validator: kp.address(),
+                signature: kp.sign(&msg).to_bytes(),
+                state_root,
+                wide_state_commitment: None,
+                reported_unix: Some(recovery_time),
+            });
+        }
+        let link = SealLink {
+            header,
+            proof: SealProof::Certified(SealCertificate {
+                epoch,
+                round: 0,
+                seal_id,
+                precommits,
+            }),
+            next_committee: SealLink::seats_of(&outcome.next_committee),
+        };
+
+        // 1. Prolonged-silence recovery accepts incumbent committee EdgeRelay-only share.
+        let next_tip = check_seal_link_after_prolonged_silence_with_context(
+            &chain,
+            &rules,
+            1,
+            &tip,
+            &link,
+            &BTreeMap::new(),
+            recovery_time,
+            60,
+            Some(prev_high_q8),
+            supply_before,
+            &[],
+            &shares,
+            None,
+            &[],
+            &reserves,
+            Amount::ZERO,
+            None,
+        )
+        .expect(
+            "RP-2 Defect 3: prolonged-silence recovery must accept incumbent committee EdgeRelay",
+        );
+        assert_eq!(next_tip.next_epoch, EpochId(epoch.0 + 1));
+
+        // 2. Certified `EpochWorkWitness` verification accepts incumbent committee EdgeRelay-only share.
+        let witness = EpochWorkWitness {
+            prev_difficulty_q8: Some(prev_high_q8),
+            prev_seal_shares: Vec::new(),
+            shares: shares.clone(),
+            silent_intervals: silent,
+            ops: Vec::new(),
+            reserves: reserves.clone(),
+            settled_fees: Amount::ZERO,
+            trailing_fee_ems_after_bits: outcome
+                .uses_supply_line_body_v2
+                .then_some(outcome.trailing_fee_ems_after_bits),
+        };
+        let next_tip_witness = check_seal_link_with_witness_at(
+            &chain,
+            &rules,
+            1,
+            None,
+            None,
+            recovery_time,
+            Some(&witness),
+            &tip,
+            &link,
+            &BTreeMap::new(),
+        )
+        .expect(
+            "RP-2 Defect 3: certified EpochWorkWitness must accept incumbent committee EdgeRelay",
+        );
+        assert_eq!(next_tip_witness.next_epoch, EpochId(epoch.0 + 1));
+
+        // 3. Adversarial check: a non-committee outsider EdgeRelay-only share MUST still be rejected!
+        let mut bad_shares = shares;
+        bad_shares.pop();
+        let bad_relay_sh = ComputeShare::mine_edge_relay_share(
+            epoch,
+            &epoch_seed,
+            outsider_kp.address(),
+            vec![parent_id],
+            16,
+            Hash32([0x7d; 32]),
+            relay_pow_bits,
+        )
+        .expect("authenticated outsider edge relay share");
+        bad_shares.push((
+            bad_relay_sh,
+            outsider_kp.public_key(),
+            outsider_kp.public_key(),
+        ));
+        let bad_witness = EpochWorkWitness {
+            shares: bad_shares.clone(),
+            ..witness
+        };
+        assert!(
+            check_seal_link_with_witness_at(
+                &chain,
+                &rules,
+                1,
+                None,
+                None,
+                recovery_time,
+                Some(&bad_witness),
+                &tip,
+                &link,
+                &BTreeMap::new(),
+            )
+            .is_err(),
+            "non-committee outsider EdgeRelay-only share MUST be rejected in work witness"
+        );
+        assert!(
+            check_seal_link_after_prolonged_silence_with_context(
+                &chain,
+                &rules,
+                1,
+                &tip,
+                &link,
+                &BTreeMap::new(),
+                recovery_time,
+                60,
+                Some(prev_high_q8),
+                supply_before,
+                &[],
+                &bad_shares,
+                None,
+                &[],
+                &reserves,
+                Amount::ZERO,
+                None,
+            )
+            .is_err(),
+            "non-committee outsider EdgeRelay-only share MUST be rejected in recovery"
         );
     }
 }

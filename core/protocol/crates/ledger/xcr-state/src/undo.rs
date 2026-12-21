@@ -1381,7 +1381,7 @@ impl LedgerUndoLog {
                     }
                 }
             }
-            WalRecord::SetPqPoolFastState { .. } => {
+            WalRecord::SetPqPoolFastState { .. } | WalRecord::AppendPqPoolFastFrozen { .. } => {
                 if self.pq_pool_fast.is_none() {
                     self.pq_pool_fast = Some(state.pq_pool_fast.clone());
                 }
@@ -3196,6 +3196,9 @@ mod tests {
             WalRecord::SetPqPoolFastState {
                 anchors: vec![hash_u64(219)],
                 frozen: vec![(hash_u64(220), EpochId(5), hash_u64(221))],
+            },
+            WalRecord::AppendPqPoolFastFrozen {
+                frozen: vec![(hash_u64(229), EpochId(6), hash_u64(230))],
             },
             WalRecord::SetSignalTally {
                 last_epoch: Some(EpochId(5)),

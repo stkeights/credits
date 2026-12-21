@@ -149,10 +149,11 @@ fn kind(record: &WalRecord) -> &'static str {
         WalRecord::PruneFreeTransfersBeforeDay { .. } => "PruneFreeTransfersBeforeDay",
         WalRecord::CompactRetiredEra { .. } => "CompactRetiredEra",
         WalRecord::SetPqPoolCleanFrontier { .. } => "SetPqPoolCleanFrontier",
+        WalRecord::AppendPqPoolFastFrozen { .. } => "AppendPqPoolFastFrozen",
     }
 }
 
-const KIND_COUNT: usize = 85;
+const KIND_COUNT: usize = 86;
 
 /// One line per sample: its name, size, tag, length and the SHA-256 of `tag ‖ payload`, and
 /// the bytes themselves when there are few.

@@ -872,6 +872,10 @@ impl LedgerState {
                 self.apply_set_pq_pool_fast_state(anchors, frozen, update_acc);
                 true
             }
+            WalRecord::AppendPqPoolFastFrozen { frozen } => {
+                self.apply_append_pq_pool_fast_frozen(frozen, update_acc);
+                true
+            }
             WalRecord::SetSignalTally { last_epoch, rows } => {
                 self.apply_set_signal_tally(last_epoch, rows, update_acc);
                 true

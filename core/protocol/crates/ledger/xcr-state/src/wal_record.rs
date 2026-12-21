@@ -200,6 +200,9 @@ pub const TAG_COMPACT_RETIRED_ERA: u8 = 98;
 /// WAL record tag for [`WalRecord::SetPqPoolCleanFrontier`] (`CR-05` incremental `O(32)`
 /// clean-origin shielded-pool note frontier for `HolderSignalAir`).
 pub const TAG_SET_PQ_POOL_CLEAN_FRONTIER: u8 = 99;
+/// WAL record tag for [`WalRecord::AppendPqPoolFastFrozen`] (`RP-2` Defect 1: explicit additive
+/// frozen-row continuation for chunked [`crate::PqPoolFastState`] snapshots).
+pub const TAG_APPEND_PQ_POOL_FAST_FROZEN: u8 = 100;
 /// Maximum owners or pruned cascaded escrows carried by one [`WalRecord::CompactSettledLegacy`].
 pub const MAX_COMPACT_LEGACY_BATCH: usize = 4_096;
 /// Maximum `(Address, EpochId, u64)` entries carried by one [`WalRecord::SetRevivedAccountNonces`].
@@ -802,6 +805,14 @@ pub enum WalRecord {
     /// Persists the active-era incremental `O(32)` clean-origin shielded-pool `NoteFrontier`
     /// across WAL replay and snapshots (`TAG_SET_PQ_POOL_CLEAN_FRONTIER = 99`, `CR-05`).
     SetPqPoolCleanFrontier { frontier: Vec<u8> },
+    /// Appends additional frozen `(nullifier, epoch, tx_id)` rows into [`crate::PqPoolFastState`]
+    /// without altering `anchors` or existing frozen rows (`TAG_APPEND_PQ_POOL_FAST_FROZEN = 100`).
+    ///
+    /// Emitted by [`crate::PqPoolFastState::to_snapshot_records`] for continuation chunks `idx > 0`
+    /// so [`WalRecord::SetPqPoolFastState`] preserves strict atomic-replace semantics unconditionally.
+    AppendPqPoolFastFrozen {
+        frozen: Vec<(Hash32, EpochId, Hash32)>,
+    },
 }
 
 impl WalRecord {
@@ -1051,7 +1062,8 @@ impl WalRecord {
             | Self::CompactSettledLegacy { .. }
             | Self::PruneFreeTransfersBeforeDay { .. }
             | Self::CompactRetiredEra { .. }
-            | Self::SetPqPoolCleanFrontier { .. } => Amount::ZERO,
+            | Self::SetPqPoolCleanFrontier { .. }
+            | Self::AppendPqPoolFastFrozen { .. } => Amount::ZERO,
         }
     }
 }
