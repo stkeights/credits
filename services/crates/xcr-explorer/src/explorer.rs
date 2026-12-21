@@ -59,6 +59,42 @@ use xcr_state::{StateLeaf, verify_account_inclusion_proof};
 use xcr_http_kit::jsonrpc::handle_jsonrpc_post_readonly;
 use xcr_http_kit::{Incoming, Intake, json_escape, percent_decode, query_param};
 
+/// Peer endpoint tracked by the explorer, separating explicitly configured `--seeds`
+/// (`trusted_seed = true`) from untrusted LAN/DHT-discovered peers (`trusted_seed = false`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExplorerSeed {
+    pub label: String,
+    pub addr: SocketAddr,
+    pub trusted_seed: bool,
+}
+
+impl ExplorerSeed {
+    /// Explicitly configured operator `--seeds` endpoint permitted to vote on quorum state root.
+    pub fn trusted(label: impl Into<String>, addr: SocketAddr) -> Self {
+        Self {
+            label: label.into(),
+            addr,
+            trusted_seed: true,
+        }
+    }
+
+    /// Untrusted LAN/DHT-discovered peer (observational only; NEVER permitted to vote on quorum).
+    pub fn untrusted(label: impl Into<String>, addr: SocketAddr) -> Self {
+        Self {
+            label: label.into(),
+            addr,
+            trusted_seed: false,
+        }
+    }
+}
+
+fn trusted_seeds_from_pairs(seeds: &[(String, SocketAddr)]) -> Vec<ExplorerSeed> {
+    seeds
+        .iter()
+        .map(|(label, addr)| ExplorerSeed::trusted(label.clone(), *addr))
+        .collect()
+}
+
 struct NodeSample {
     endpoint: SocketAddr,
     trusted_seed: bool,
@@ -136,16 +172,23 @@ fn probe_single_node(ep: SocketAddr, trusted_seed: bool) -> NodeSample {
     }
 }
 
-/// Probes configured trusted seeds in parallel and optionally probes discovered mesh peers
-/// (marked `trusted_seed = false`, NEVER permitted to vote on canonical `state_root` or `epoch`).
-fn sample_live_mesh(seeds: &[(String, SocketAddr)]) -> Vec<NodeSample> {
-    let mut known: BTreeSet<SocketAddr> = seeds.iter().map(|(_, ep)| *ep).collect();
+/// Probes configured peers in parallel using each peer's explicit `trusted_seed` flag, and
+/// optionally probes additional mesh peers reported by reachable trusted seeds (`trusted_seed =
+/// false`, NEVER permitted to vote on canonical `state_root` or `epoch`).
+fn sample_live_mesh(peers: &[ExplorerSeed]) -> Vec<NodeSample> {
+    let mut known: BTreeMap<SocketAddr, bool> = BTreeMap::new();
+    for peer in peers {
+        known
+            .entry(peer.addr)
+            .and_modify(|trusted| *trusted |= peer.trusted_seed)
+            .or_insert(peer.trusted_seed);
+    }
     let mut samples: Vec<NodeSample> = Vec::with_capacity(known.len() + 8);
 
     thread::scope(|s| {
         let mut handles = Vec::with_capacity(known.len());
-        for &ep in &known {
-            handles.push(s.spawn(move || probe_single_node(ep, true)));
+        for (&ep, &trusted) in &known {
+            handles.push(s.spawn(move || probe_single_node(ep, trusted)));
         }
         for h in handles {
             if let Ok(p) = h.join() {
@@ -169,7 +212,8 @@ fn sample_live_mesh(seeds: &[(String, SocketAddr)]) -> Vec<NodeSample> {
             Duration::from_millis(500),
         ) {
             for peer in peers {
-                if is_public_ip(&peer.ip()) && known.insert(peer) {
+                if is_public_ip(&peer.ip()) && !known.contains_key(&peer) {
+                    known.insert(peer, false);
                     discovered.push(peer);
                     if discovered.len() >= 12 {
                         break;
@@ -199,9 +243,14 @@ fn sample_live_mesh(seeds: &[(String, SocketAddr)]) -> Vec<NodeSample> {
     samples
 }
 
-/// Probes only configured trusted seeds in parallel to establish quorum canonical state.
-fn sample_trusted_seeds(seeds: &[(String, SocketAddr)]) -> Vec<NodeSample> {
-    let known: BTreeSet<SocketAddr> = seeds.iter().map(|(_, ep)| *ep).collect();
+/// Probes ONLY explicitly trusted seeds (`trusted_seed == true`) in parallel to establish quorum
+/// canonical state. Untrusted LAN/DHT peers are skipped so they can never influence quorum.
+fn sample_trusted_seeds(peers: &[ExplorerSeed]) -> Vec<NodeSample> {
+    let known: BTreeSet<SocketAddr> = peers
+        .iter()
+        .filter(|p| p.trusted_seed)
+        .map(|p| p.addr)
+        .collect();
     let mut samples: Vec<NodeSample> = Vec::with_capacity(known.len());
     thread::scope(|s| {
         let mut handles = Vec::with_capacity(known.len());
@@ -215,6 +264,17 @@ fn sample_trusted_seeds(seeds: &[(String, SocketAddr)]) -> Vec<NodeSample> {
         }
     });
     samples
+}
+
+fn canonical_quorum_from_samples(samples: &[NodeSample]) -> Option<(Hash32, usize)> {
+    let trusted_online = samples
+        .iter()
+        .filter(|p| p.online && p.trusted_seed)
+        .count();
+    let root = select_canonical_sample(samples)
+        .0
+        .and_then(|s| s.state_root)?;
+    (trusted_online > 0).then_some((root, trusted_online))
 }
 
 /// Selects the canonical ledger sample by strict majority quorum across configured trusted seeds
@@ -253,10 +313,11 @@ fn select_canonical_sample(samples: &[NodeSample]) -> (Option<&NodeSample>, bool
     //    never trust a single outlier's `max_by_key(epoch)`; pick the highest-vote group
     //    breaking ties by median/lowest epoch, and mark `consensus_synced = false`.
     let max_votes = groups.values().map(Vec::len).max().unwrap_or(0);
-    let mut top_groups: Vec<((u64, Option<[u8; 32]>), &Vec<&NodeSample>)> = groups
+    type QuorumGroup<'a, 'b> = ((u64, Option<[u8; 32]>), &'a [&'b NodeSample]);
+    let mut top_groups: Vec<QuorumGroup<'_, '_>> = groups
         .iter()
         .filter(|(_, m)| m.len() == max_votes)
-        .map(|(k, m)| (*k, m))
+        .map(|(k, m)| (*k, m.as_slice()))
         .collect();
     top_groups.sort_by_key(|((epoch, root), _)| (*epoch, *root));
     // Lower median resists a single forged `epoch = u64::MAX` outlier when votes tie.
@@ -272,7 +333,8 @@ pub fn explorer_snapshot_json(seeds: &[(String, SocketAddr)]) -> String {
     explorer_snapshot_json_for_network(seeds, NetworkProfile::TestnetBeta)
 }
 
-/// Builds the network-only explorer JSON snapshot for `network` (`Mainnet` or `TestnetBeta`).
+/// Builds the network-only explorer JSON snapshot for `network` (`Mainnet` or `TestnetBeta`)
+/// from explicitly configured trusted seeds.
 ///
 /// Publishes strictly aggregate network and ledger state — zero individual devices, server
 /// regions, IP addresses, or machine counts.
@@ -280,32 +342,37 @@ pub fn explorer_snapshot_json_for_network(
     seeds: &[(String, SocketAddr)],
     network: NetworkProfile,
 ) -> String {
-    build_explorer_json(seeds, network).0
+    let peers = trusted_seeds_from_pairs(seeds);
+    explorer_snapshot_json_with_peers(&peers, network)
+}
+
+/// Builds the network-only explorer JSON snapshot for `network` using explicit [`ExplorerSeed`]
+/// trust flags (only `trusted_seed == true` endpoints may establish quorum).
+pub fn explorer_snapshot_json_with_peers(
+    peers: &[ExplorerSeed],
+    network: NetworkProfile,
+) -> String {
+    build_explorer_json(peers, network).0
 }
 
 fn build_explorer_json(
-    seeds: &[(String, SocketAddr)],
+    peers: &[ExplorerSeed],
     network: NetworkProfile,
-) -> (String, Option<Hash32>) {
-    let samples = sample_live_mesh(seeds);
+) -> (String, Option<(Hash32, usize)>) {
+    let samples = sample_live_mesh(peers);
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let canonical_root = select_canonical_sample(&samples)
-        .0
-        .and_then(|s| s.state_root);
-    (
-        explorer_json_from(&samples, network, now_unix),
-        canonical_root,
-    )
+    let quorum = canonical_quorum_from_samples(&samples);
+    (explorer_json_from(&samples, network, now_unix), quorum)
 }
 
 /// The snapshot for what the probed nodes answered.
 ///
 /// Everything in it that comes from a peer is a number, an amount or a hash, each read into
 /// its own type and written out again by this function: no text a peer sent is copied into the
-/// snapshot. The scheduled job that publishes it (`.github/workflows/explorer.yml`) checks the
+/// snapshot. The scheduled job that publishes it (`.github/workflows/explorer-snapshot.yml`) checks the
 /// file once more before it goes anywhere.
 fn explorer_json_from(samples: &[NodeSample], network: NetworkProfile, now_unix: u64) -> String {
     let countdown_secs =
@@ -340,7 +407,7 @@ fn explorer_json_from(samples: &[NodeSample], network: NetworkProfile, now_unix:
         };
 
     format!(
-        r#"{{"generated_unix":{},"network":"{}","mainnet_genesis_utc":"{}","seconds_to_mainnet_genesis":{},"network_online":{},"consensus_synced":{},"epoch":{},"circulating_supply":"{}","total_burned":"{}","finalized_tx_count":{},"canonical_state_root":"{}"}}"#,
+        r#"{{"generated_unix":{},"network":"{}","mainnet_genesis_utc":"{}","seconds_to_mainnet_genesis":{},"network_online":{},"consensus_synced":{},"epoch":{},"circulating_supply":"{}","total_burned":"{}","finalized_tx_count":{},"finalized_tx_count_str":"{}","canonical_state_root":"{}"}}"#,
         now_unix,
         network.chain_id(),
         MAINNET_GENESIS_ISO8601,
@@ -351,18 +418,13 @@ fn explorer_json_from(samples: &[NodeSample], network: NetworkProfile, now_unix:
         circulating_str,
         burned_str,
         tx_count,
+        tx_count,
         json_escape(&canonical_root),
     )
 }
 
 fn verify_inspect_reply_against_canonical(
-    address: xcr_primitives::Address,
-    balance: Amount,
-    nonce: u64,
-    daily_limit: Amount,
-    daily_spent: Amount,
-    current_day: u64,
-    key_record_commitment: Hash32,
+    leaf: &StateLeaf,
     authenticated_root: Hash32,
     inclusion_proof_bytes: &[u8],
     canonical_state_root: Option<Hash32>,
@@ -373,25 +435,45 @@ fn verify_inspect_reply_against_canonical(
     if authenticated_root != canonical {
         return false;
     }
-    verify_account_inclusion_proof(
-        inclusion_proof_bytes,
-        &StateLeaf {
-            address,
-            balance,
-            nonce,
-            daily_limit,
-            daily_spent,
-            current_day,
-            key_record_commitment,
-        },
-        &canonical,
-    )
+    verify_account_inclusion_proof(inclusion_proof_bytes, leaf, &canonical)
+}
+
+fn query_peers_inspect(
+    peers: &[ExplorerSeed],
+    query: &str,
+    timeout: Duration,
+) -> Vec<(SocketAddr, bool, NodeRpcResponse)> {
+    let mut unique: BTreeMap<SocketAddr, bool> = BTreeMap::new();
+    for peer in peers {
+        unique
+            .entry(peer.addr)
+            .and_modify(|trusted| *trusted |= peer.trusted_seed)
+            .or_insert(peer.trusted_seed);
+    }
+    let mut replies = Vec::new();
+    thread::scope(|s| {
+        let mut handles = Vec::with_capacity(unique.len());
+        for (ep, trusted) in unique {
+            let qs = query.to_owned();
+            handles.push(s.spawn(move || {
+                rpc_call(ep, &NodeRpcRequest::InspectQuery { query: qs }, timeout)
+                    .ok()
+                    .map(|resp| (ep, trusted, resp))
+            }));
+        }
+        for h in handles {
+            if let Ok(Some(item)) = h.join() {
+                replies.push(item);
+            }
+        }
+    });
+    replies
 }
 
 fn build_inspect_json(
-    seeds: &[(String, SocketAddr)],
+    peers: &[ExplorerSeed],
     raw_q: &str,
-    cached_canonical_root: Option<Hash32>,
+    cached_quorum: Option<(Hash32, usize)>,
 ) -> String {
     let q = raw_q.trim();
     if q.len() < 6 || q.len() > 140 || !is_plain_id(q) {
@@ -399,50 +481,85 @@ fn build_inspect_json(
             .to_owned();
     }
 
-    let canonical_root = cached_canonical_root.or_else(|| {
-        let samples = sample_trusted_seeds(seeds);
-        select_canonical_sample(&samples)
-            .0
-            .and_then(|s| s.state_root)
+    let quorum = cached_quorum.or_else(|| {
+        let samples = sample_trusted_seeds(peers);
+        canonical_quorum_from_samples(&samples)
     });
+    let canonical_root = quorum.map(|(root, _)| root);
+    let trusted_quorum_threshold = quorum.map_or(usize::MAX, |(_, online)| (online / 2) + 1);
 
-    let mut replies: Vec<NodeRpcResponse> = Vec::new();
-    thread::scope(|s| {
-        let mut handles = Vec::new();
-        for (_, addr) in seeds {
-            let ep = *addr;
-            let qs = q.to_owned();
-            handles.push(s.spawn(move || {
-                rpc_call(
-                    ep,
-                    &NodeRpcRequest::InspectQuery { query: qs },
-                    Duration::from_millis(1_100),
-                )
-                .ok()
-            }));
-        }
-        for h in handles {
-            if let Ok(Some(resp)) = h.join() {
-                replies.push(resp);
-            }
-        }
-    });
+    let replies = query_peers_inspect(peers, q, Duration::from_millis(1_100));
 
-    // Prefer a hit whose `authenticated_root` matches the trusted-seed quorum `canonical_root`.
+    // Count distinct trusted-seed votes for transaction (`kind == 2`) hits matching `canonical_root`
+    // so a single rogue/untrusted peer can never forge `root_verified: true`.
+    let mut trusted_tx_votes: BTreeMap<String, usize> = BTreeMap::new();
+    for (_, trusted, resp) in &replies {
+        if *trusted
+            && let NodeRpcResponse::InspectResult {
+                kind: 2,
+                target_hex,
+                authenticated_root,
+                ..
+            } = resp
+            && is_plain_id(target_hex)
+            && canonical_root == Some(*authenticated_root)
+        {
+            *trusted_tx_votes.entry(target_hex.clone()).or_insert(0) += 1;
+        }
+    }
+
+    // Prefer a verified hit matching the trusted-seed quorum `canonical_root`.
     let mut best_hit: Option<NodeRpcResponse> = None;
-    for resp in replies {
+    let mut best_verified = false;
+    for (_, _, resp) in replies {
         if let NodeRpcResponse::InspectResult {
             kind,
+            ref target_hex,
+            address,
+            balance,
+            nonce,
+            daily_limit,
+            daily_spent,
+            current_day,
+            key_record_commitment,
+            public_key,
+            last_touched_epoch,
             authenticated_root,
+            ref inclusion_proof_bytes,
             ..
-        } = &resp
-            && *kind != 0
+        } = resp
+            && kind != 0
+            && is_plain_id(target_hex)
         {
-            if canonical_root == Some(*authenticated_root) {
+            let verified = if kind == 1 {
+                verify_inspect_reply_against_canonical(
+                    &StateLeaf {
+                        address,
+                        balance,
+                        nonce,
+                        daily_limit,
+                        daily_spent,
+                        current_day,
+                        key_record_commitment,
+                        public_key,
+                        last_touched_epoch,
+                    },
+                    authenticated_root,
+                    inclusion_proof_bytes,
+                    canonical_root,
+                )
+            } else {
+                canonical_root == Some(authenticated_root)
+                    && trusted_tx_votes.get(target_hex).copied().unwrap_or(0)
+                        >= trusted_quorum_threshold
+            };
+            if verified {
                 best_hit = Some(resp);
+                best_verified = true;
                 break;
             }
-            if best_hit.is_none() {
+            if best_hit.is_none() || (!best_verified && canonical_root == Some(authenticated_root))
+            {
                 best_hit = Some(resp);
             }
         }
@@ -458,6 +575,8 @@ fn build_inspect_json(
         daily_spent,
         current_day,
         key_record_commitment,
+        public_key,
+        last_touched_epoch,
         epoch,
         authenticated_root,
         inclusion_proof_bytes,
@@ -474,21 +593,26 @@ fn build_inspect_json(
 
     if kind == 1 {
         let merkle_verified = verify_inspect_reply_against_canonical(
-            address,
-            balance,
-            nonce,
-            daily_limit,
-            daily_spent,
-            current_day,
-            key_record_commitment,
+            &StateLeaf {
+                address,
+                balance,
+                nonce,
+                daily_limit,
+                daily_spent,
+                current_day,
+                key_record_commitment,
+                public_key,
+                last_touched_epoch,
+            },
             authenticated_root,
             &inclusion_proof_bytes,
             canonical_root,
         );
         format!(
-            r#"{{"found":true,"type":"account","target":"{}","balance":"{}","nonce":{},"epoch":{},"merkle_verified":{},"proof_bytes":{},"authenticated_root":"{}"}}"#,
+            r#"{{"found":true,"type":"account","target":"{}","balance":"{}","nonce":{},"nonce_str":"{}","epoch":{},"merkle_verified":{},"proof_bytes":{},"authenticated_root":"{}"}}"#,
             json_escape(&target_hex),
             balance.format_symbolic(),
+            nonce,
             nonce,
             epoch.0,
             merkle_verified,
@@ -496,7 +620,7 @@ fn build_inspect_json(
             authenticated_root,
         )
     } else {
-        let root_verified = canonical_root.is_some_and(|cr| authenticated_root == cr);
+        let root_verified = best_verified;
         format!(
             r#"{{"found":true,"type":"transaction","target":"{}","epoch":{},"root_verified":{},"state_root":"{}"}}"#,
             json_escape(&target_hex),
@@ -507,12 +631,117 @@ fn build_inspect_json(
     }
 }
 
-/// Discovers live Testnet peers via LAN broadcast + BitTorrent Mainline DHT (zero hardcoded seeds).
+/// Verifies `/api/checkout-status` strictly against the trusted-seed quorum `canonical_root`:
+/// - rejects malformed or oversized (`> 140` byte) queries before emitting any UDP RPC;
+/// - requires Merkle inclusion verification via [`verify_inspect_reply_against_canonical`] for
+///   account balance hits (`kind == 1`);
+/// - requires strict majority confirmation across online trusted seeds for finalized transaction
+///   hits (`kind == 2`), never trusting a single unverified peer response for `{"paid":true}`.
+fn build_checkout_status_response(
+    peers: &[ExplorerSeed],
+    raw_q: &str,
+    min_amt: Amount,
+    cached_quorum: Option<(Hash32, usize)>,
+) -> (&'static str, String) {
+    let q = raw_q.trim();
+    if q.len() < 6 || q.len() > 140 || !is_plain_id(q) {
+        return (
+            "400 Bad Request",
+            r#"{"paid":false,"error":"invalid address or transaction id"}"#.to_owned(),
+        );
+    }
+
+    let Some((canonical_root, trusted_online)) = cached_quorum.or_else(|| {
+        let samples = sample_trusted_seeds(peers);
+        canonical_quorum_from_samples(&samples)
+    }) else {
+        return ("200 OK", r#"{"paid":false}"#.to_owned());
+    };
+    let quorum = (trusted_online / 2) + 1;
+
+    let replies = query_peers_inspect(peers, q, Duration::from_millis(800));
+    let mut tx_confirmations: BTreeMap<String, (usize, Amount)> = BTreeMap::new();
+
+    for (_, trusted, resp) in replies {
+        let NodeRpcResponse::InspectResult {
+            kind,
+            target_hex,
+            address,
+            balance,
+            nonce,
+            daily_limit,
+            daily_spent,
+            current_day,
+            key_record_commitment,
+            public_key,
+            last_touched_epoch,
+            authenticated_root,
+            inclusion_proof_bytes,
+            ..
+        } = resp
+        else {
+            continue;
+        };
+        if kind == 0 || !is_plain_id(&target_hex) {
+            continue;
+        }
+        if kind == 1 {
+            if balance >= min_amt
+                && verify_inspect_reply_against_canonical(
+                    &StateLeaf {
+                        address,
+                        balance,
+                        nonce,
+                        daily_limit,
+                        daily_spent,
+                        current_day,
+                        key_record_commitment,
+                        public_key,
+                        last_touched_epoch,
+                    },
+                    authenticated_root,
+                    &inclusion_proof_bytes,
+                    Some(canonical_root),
+                )
+            {
+                return (
+                    "200 OK",
+                    format!(
+                        r#"{{"paid":true,"target":"{}","balance":"{}"}}"#,
+                        json_escape(&target_hex),
+                        balance.format_symbolic()
+                    ),
+                );
+            }
+        } else if kind == 2 && trusted && authenticated_root == canonical_root {
+            let entry = tx_confirmations
+                .entry(target_hex.clone())
+                .or_insert((0, balance));
+            entry.0 += 1;
+            if entry.0 >= quorum {
+                return (
+                    "200 OK",
+                    format!(
+                        r#"{{"paid":true,"target":"{}","balance":"{}"}}"#,
+                        json_escape(&target_hex),
+                        balance.format_symbolic()
+                    ),
+                );
+            }
+        }
+    }
+
+    ("200 OK", r#"{"paid":false}"#.to_owned())
+}
+
+/// Discovers live Testnet peers via LAN broadcast + BitTorrent Mainline DHT (untrusted discovery).
 pub fn default_explorer_seeds() -> Vec<(String, SocketAddr)> {
     explorer_seeds_for_network(NetworkProfile::TestnetBeta)
 }
 
-/// Discovers live peers for `network` via LAN broadcast + BitTorrent Mainline DHT (zero hardcoded seeds).
+/// Discovers live peers for `network` via LAN broadcast + BitTorrent Mainline DHT (zero hardcoded
+/// seeds). Callers passing these into [`serve_explorer_with_peers`] should prefer
+/// [`explorer_discovered_peers_for_network`] so discovered peers stay marked `trusted_seed = false`.
 pub fn explorer_seeds_for_network(network: NetworkProfile) -> Vec<(String, SocketAddr)> {
     xcr_p2p::resolve_network_bootstrap_peers(network, Duration::from_millis(2_500))
         .into_iter()
@@ -521,18 +750,44 @@ pub fn explorer_seeds_for_network(network: NetworkProfile) -> Vec<(String, Socke
         .collect()
 }
 
-/// Runs the public read-only HTTP Testnet Explorer on `listener`.
+/// Discovers live peers for `network` via LAN broadcast + BitTorrent Mainline DHT, marking every
+/// discovered peer `trusted_seed = false` so untrusted DHT peers cannot spoof explorer quorum.
+pub fn explorer_discovered_peers_for_network(network: NetworkProfile) -> Vec<ExplorerSeed> {
+    explorer_seeds_for_network(network)
+        .into_iter()
+        .map(|(label, addr)| ExplorerSeed::untrusted(label, addr))
+        .collect()
+}
+
+/// Runs the public read-only HTTP Testnet Explorer on `listener` using explicit trusted seeds.
 pub fn serve_explorer(listener: TcpListener, seeds: Vec<(String, SocketAddr)>) -> io::Result<()> {
     serve_explorer_for_network(listener, seeds, NetworkProfile::TestnetBeta)
 }
 
-/// Runs the public read-only HTTP Explorer on `listener` for `network`.
+/// Runs the public read-only HTTP Explorer on `listener` for `network` using explicit trusted seeds.
 pub fn serve_explorer_for_network(
     listener: TcpListener,
     seeds: Vec<(String, SocketAddr)>,
     network: NetworkProfile,
 ) -> io::Result<()> {
-    let mut cached_snapshot: Option<(Instant, String, Option<Hash32>)> = None;
+    let peers = trusted_seeds_from_pairs(&seeds);
+    serve_explorer_with_peers(listener, peers, network)
+}
+
+struct CachedExplorerSnapshot {
+    fetched_at: Instant,
+    json: String,
+    quorum: Option<(Hash32, usize)>,
+}
+
+/// Runs the public read-only HTTP Explorer on `listener` for `network` with explicit per-peer
+/// `trusted_seed` flags (only `--seeds` endpoints are trusted for quorum verification).
+pub fn serve_explorer_with_peers(
+    listener: TcpListener,
+    peers: Vec<ExplorerSeed>,
+    network: NetworkProfile,
+) -> io::Result<()> {
+    let mut cached_snapshot: Option<CachedExplorerSnapshot> = None;
 
     let intake = Intake::start(listener, 32_768)?;
     loop {
@@ -554,13 +809,17 @@ pub fn serve_explorer_for_network(
                 Cow::Borrowed(EXPLORER_HTML),
             ),
             ("GET", "/api/explorer") => {
-                let fresh = if let Some((ts, ref json, _)) = cached_snapshot
-                    && ts.elapsed() < Duration::from_millis(2_000)
+                let fresh = if let Some(ref snap) = cached_snapshot
+                    && snap.fetched_at.elapsed() < Duration::from_millis(2_000)
                 {
-                    json.clone()
+                    snap.json.clone()
                 } else {
-                    let (built, root) = build_explorer_json(&seeds, network);
-                    cached_snapshot = Some((Instant::now(), built.clone(), root));
+                    let (built, quorum) = build_explorer_json(&peers, network);
+                    cached_snapshot = Some(CachedExplorerSnapshot {
+                        fetched_at: Instant::now(),
+                        json: built.clone(),
+                        quorum,
+                    });
                     built
                 };
                 (
@@ -573,14 +832,14 @@ pub fn serve_explorer_for_network(
                 let q = query_param(query, "q")
                     .map(percent_decode)
                     .unwrap_or_default();
-                let cached_root = cached_snapshot
+                let cached_quorum = cached_snapshot
                     .as_ref()
-                    .filter(|(ts, _, _)| ts.elapsed() < Duration::from_millis(2_000))
-                    .and_then(|(_, _, root)| *root);
+                    .filter(|s| s.fetched_at.elapsed() < Duration::from_millis(2_000))
+                    .and_then(|s| s.quorum);
                 (
                     "200 OK",
                     "application/json; charset=utf-8",
-                    Cow::Owned(build_inspect_json(&seeds, &q, cached_root)),
+                    Cow::Owned(build_inspect_json(&peers, &q, cached_quorum)),
                 )
             }
             ("GET", "/api/qr.svg") => {
@@ -606,7 +865,7 @@ pub fn serve_explorer_for_network(
                     .map(percent_decode)
                     .unwrap_or_default();
                 let min_amt_res = match query_param(query, "min_chips") {
-                    Some(v) => v.parse::<u64>().ok().and_then(Amount::from_chips),
+                    Some(v) => v.parse::<u128>().ok().and_then(Amount::from_chips),
                     None => Amount::from_chips(1),
                 };
                 let Some(min_amt) = min_amt_res else {
@@ -618,42 +877,22 @@ pub fn serve_explorer_for_network(
                     );
                     continue;
                 };
-                let mut paid_json: Cow<'static, str> = Cow::Borrowed(r#"{"paid":false}"#);
-                if addr_str.trim().len() >= 6 {
-                    for (_, ep) in &seeds {
-                        if let Ok(NodeRpcResponse::InspectResult {
-                            kind,
-                            target_hex,
-                            balance,
-                            ..
-                        }) = rpc_call(
-                            *ep,
-                            &NodeRpcRequest::InspectQuery {
-                                query: addr_str.trim().to_owned(),
-                            },
-                            Duration::from_millis(800),
-                        ) && kind != 0
-                            && is_plain_id(&target_hex)
-                        {
-                            if kind == 2 || balance >= min_amt {
-                                paid_json = Cow::Owned(format!(
-                                    r#"{{"paid":true,"target":"{}","balance":"{}"}}"#,
-                                    json_escape(&target_hex),
-                                    balance.format_symbolic()
-                                ));
-                            }
-                            break;
-                        }
-                    }
-                }
-                ("200 OK", "application/json; charset=utf-8", paid_json)
+                let cached_quorum = cached_snapshot
+                    .as_ref()
+                    .filter(|s| s.fetched_at.elapsed() < Duration::from_millis(2_000))
+                    .and_then(|s| s.quorum);
+                let (st, paid_json) =
+                    build_checkout_status_response(&peers, &addr_str, min_amt, cached_quorum);
+                (st, "application/json; charset=utf-8", Cow::Owned(paid_json))
             }
             ("OPTIONS", "/rpc") => ("200 OK", "application/json", Cow::Borrowed("")),
             ("POST", "/rpc") => {
                 let http_body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
-                let primary_ep = seeds
-                    .first()
-                    .map(|(_, ep)| *ep)
+                let primary_ep = peers
+                    .iter()
+                    .find(|p| p.trusted_seed)
+                    .or_else(|| peers.first())
+                    .map(|p| p.addr)
                     .unwrap_or_else(|| "127.0.0.1:9501".parse().unwrap());
                 (
                     "200 OK",
@@ -765,7 +1004,7 @@ const EXPLORER_HTML: &str = r#"<!DOCTYPE html>
   <header>
     <div class="brand">
       <h1>∀ Credits (XCR) — Public Network Explorer</h1>
-      <p>Sub-Second Finality · Private by Default · Zero Premine (∀ 0.000000 XCR at Epoch 0)</p>
+      <p>Sub-Second Finality · Private by Default · Zero Premine (∀ 0.000000000000 XCR at Epoch 0)</p>
     </div>
     <div id="health-pill" class="pill"><span class="dot"></span><span id="health-text">Checking network…</span></div>
   </header>
@@ -810,13 +1049,19 @@ const EXPLORER_HTML: &str = r#"<!DOCTYPE html>
   <div class="section">
     <h2>Run a Node</h2>
     <p id="run-node-desc" style="color:var(--muted);font-size:0.88rem">Join this network as a sovereign node in one command:</p>
-    <pre id="run-node-cmd" class="mono">xcr-node peer --testnet --bind 0.0.0.0:9501 --data-dir ./my-testnet-node</pre>
+    <pre id="run-node-cmd" class="mono">xcr-console peer --testnet --bind 0.0.0.0:9501 --data-dir ./my-testnet-node</pre>
   </div>
 </div>
 
 <script>
 function escapeHtml(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+function formatUintDecimal(strVal, fallbackNum) {
+  const raw = typeof strVal === 'string' && /^\d+$/.test(strVal)
+    ? strVal
+    : String(fallbackNum ?? 0);
+  return raw.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
 }
 function fmtCountdown(sec, genesisUtc) {
   const n = Number(sec || 0);
@@ -828,9 +1073,9 @@ function fmtCountdown(sec, genesisUtc) {
   return `Mainnet Genesis Standby: ${d}d ${h}h ${m}m (${utc})`;
 }
 function runNodeCommandFor(net) {
-  if (net === 'xcr-mainnet-2027') return 'xcr-node peer --mainnet --bind 0.0.0.0:9500 --data-dir ./my-mainnet-node';
-  if (net === 'xcr-devnet-local') return 'xcr-node daemon --bind 127.0.0.1:9500 --data-dir ./my-devnet-node';
-  return 'xcr-node peer --testnet --bind 0.0.0.0:9501 --data-dir ./my-testnet-node';
+  if (net === 'xcr-mainnet-2027') return 'xcr-console peer --mainnet --bind 0.0.0.0:9500 --data-dir ./my-mainnet-node';
+  if (net === 'xcr-devnet-local') return 'xcr-console daemon --bind 127.0.0.1:9500 --data-dir ./my-devnet-node';
+  return 'xcr-console peer --testnet --bind 0.0.0.0:9501 --data-dir ./my-testnet-node';
 }
 async function runInspect() {
   const q = document.getElementById('qInput').value.trim();
@@ -848,14 +1093,18 @@ async function runInspect() {
       : '<div class="bad" style="margin-bottom:6px">✗ Merkle Proof Verification Failed (Root Mismatch or Invalid Proof)</div>';
     box.innerHTML = `
       ${banner}
-      <div>Pocket Address: <strong class="mono">${escapeHtml(r.target)}</strong> · Balance: <strong>${escapeHtml(r.balance)}</strong> · Nonce: <strong>${escapeHtml(r.nonce)}</strong></div>
+      <div>Pocket Address: <strong class="mono">${escapeHtml(r.target)}</strong> · Balance: <strong>${escapeHtml(r.balance)}</strong> · Nonce: <strong>${escapeHtml(r.nonce_str ?? r.nonce)}</strong></div>
       <div class="mono" style="color:var(--muted);margin-top:4px">Merkle Inclusion Verified: ${escapeHtml(r.merkle_verified)} (${escapeHtml(r.proof_bytes)} bytes · Root ${escapeHtml(r.authenticated_root)})</div>
     `;
   } else {
+    const ok = r.root_verified === true;
+    const banner = ok
+      ? '<div class="ok" style="margin-bottom:6px">✓ Finalized Transaction Confirmed</div>'
+      : '<div class="bad" style="margin-bottom:6px">✗ Unverified Transaction Reply (Canonical State Root Not Verified)</div>';
     box.innerHTML = `
-      <div class="ok" style="margin-bottom:6px">✓ Finalized Transaction Confirmed</div>
+      ${banner}
       <div class="mono">Tx ID: <strong>${escapeHtml(r.target)}</strong></div>
-      <div class="mono" style="color:var(--muted);margin-top:4px">Epoch ${escapeHtml(r.epoch)} · State Root: ${escapeHtml(r.state_root)}</div>
+      <div class="mono" style="color:var(--muted);margin-top:4px">Epoch ${escapeHtml(r.epoch)} · Root Verified: ${escapeHtml(r.root_verified)} · State Root: ${escapeHtml(r.state_root)}</div>
     `;
   }
 }
@@ -866,7 +1115,7 @@ async function refresh() {
     document.getElementById('m-epoch').textContent = d.network_online ? d.epoch : '—';
     document.getElementById('m-supply').textContent = d.network_online ? d.circulating_supply : '—';
     document.getElementById('m-burned').textContent = d.network_online ? d.total_burned : '—';
-    document.getElementById('m-txs').textContent = d.network_online ? Number(d.finalized_tx_count || 0).toLocaleString() : '—';
+    document.getElementById('m-txs').textContent = d.network_online ? formatUintDecimal(d.finalized_tx_count_str, d.finalized_tx_count) : '—';
     document.getElementById('m-root').textContent = d.canonical_state_root || '—';
     document.getElementById('m-genesis').textContent = fmtCountdown(d.seconds_to_mainnet_genesis, d.mainnet_genesis_utc);
     document.getElementById('run-node-cmd').textContent = runNodeCommandFor(d.network);
@@ -936,7 +1185,7 @@ mod tests {
         let (code_ovf, body_ovf) = http_request(
             addr,
             "GET",
-            "/api/checkout-status?address=abcdef123456&min_chips=18446744073709551615",
+            "/api/checkout-status?address=abcdef123456&min_chips=340282366920938463463374607431768211455",
         )
         .unwrap();
         assert_eq!(code_ovf, 400, "{body_ovf}");
@@ -981,7 +1230,7 @@ mod tests {
             trusted_seed: true,
             online,
             epoch,
-            circulating_supply: Amount::from_bits(u64::MAX),
+            circulating_supply: Amount::from_bits(u128::from(u64::MAX)),
             total_burned: Amount::from_bits(75),
             finalized_tx_count: u64::MAX,
             state_root: root.map(Hash32),
@@ -1087,16 +1336,341 @@ mod tests {
 
         // Proof verified against a forged non-canonical root MUST return false (C-4).
         assert!(!verify_inspect_reply_against_canonical(
-            xcr_primitives::Address::default(),
-            Amount::from_bits(10),
-            1,
-            Amount::ZERO,
-            Amount::ZERO,
-            0,
-            Hash32::ZERO,
+            &StateLeaf {
+                address: xcr_primitives::Address::default(),
+                balance: Amount::from_bits(10),
+                nonce: 1,
+                daily_limit: Amount::ZERO,
+                daily_spent: Amount::ZERO,
+                current_day: 0,
+                key_record_commitment: Hash32::ZERO,
+                public_key: xcr_sdk::account_keypair(&[0u8; 32]).public_key(),
+                last_touched_epoch: xcr_primitives::EpochId(0),
+            },
             evil_root,
             &[],
             Some(good_root),
         ));
+    }
+
+    fn spawn_mock_rpc_peer(
+        handler: impl Fn(NodeRpcRequest) -> Option<NodeRpcResponse> + Send + 'static,
+    ) -> (SocketAddr, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let mut server =
+            xcr_p2p::DatagramEndpoint::bind_loopback(0xe701, Duration::from_millis(50)).unwrap();
+        let addr = server.local_addr();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                if let Ok((src, pkt)) = server.recv_packet()
+                    && let Some(req) = NodeRpcRequest::decode(&pkt.frame.payload)
+                    && let Some(resp) = handler(req)
+                {
+                    let _ = server.send_1rtt_raw(
+                        src,
+                        xcr_p2p::ChannelTag::ClientRpcResponse,
+                        &resp.encode(),
+                    );
+                }
+            }
+        });
+        (addr, stop)
+    }
+
+    #[test]
+    fn checkout_status_rejects_oversized_or_malformed_queries_and_verifies_quorum_merkle_proof() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use xcr_primitives::{Address, EpochId};
+        use xcr_state::AuthenticatedStateTree;
+
+        // 1. Oversized (> 140 chars), too-short, or non-plain queries must fail closed with
+        //    400 Bad Request without emitting ANY UDP RPC packet (prevents 30 KB amplification).
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let (spy_addr, spy_stop) = spawn_mock_rpc_peer(move |_| {
+            hits_bg.fetch_add(1, Ordering::SeqCst);
+            None
+        });
+        let spy_peers = vec![ExplorerSeed::trusted("Spy", spy_addr)];
+        let min_amt = Amount::from_chips(1).unwrap();
+        let oversized = "a".repeat(141);
+        for bad in [
+            "",
+            "abc",
+            &oversized,
+            "<script>alert(1)</script>",
+            "ab cd ef",
+        ] {
+            let (st, body) = build_checkout_status_response(&spy_peers, bad, min_amt, None);
+            assert_eq!(st, "400 Bad Request", "bad query {bad:?}: {body}");
+            assert!(body.contains(r#""paid":false"#), "{body}");
+        }
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "invalid checkout-status query must never send UDP traffic"
+        );
+        spy_stop.store(true, Ordering::Relaxed);
+
+        // 2. Build a real Merkle leaf with nonce = u64::MAX (> 2^53) and balance = 500 chips.
+        let kp = xcr_sdk::account_keypair(&[0x5Au8; 32]);
+        let leaf = StateLeaf {
+            address: kp.address(),
+            balance: Amount::from_chips(500).unwrap(),
+            nonce: u64::MAX,
+            daily_limit: Amount::from_credits(1_000).unwrap(),
+            daily_spent: Amount::ZERO,
+            current_day: 1,
+            key_record_commitment: Hash32::ZERO,
+            public_key: kp.public_key(),
+            last_touched_epoch: EpochId(42),
+        };
+        let tree = AuthenticatedStateTree::build(vec![leaf]);
+        let canonical_root = tree.root();
+        let (_, branch) = tree.prove(&leaf.address).unwrap();
+        let valid_proof = branch.to_bytes();
+        let target_hex = leaf.address.to_string();
+
+        // 2a. Untrusted DHT peer (`trusted_seed = false`) alone must NEVER establish quorum
+        //     or make `/api/checkout-status` report `{"paid":true}`!
+        let leaf_untrusted = leaf;
+        let proof_untrusted = valid_proof.clone();
+        let target_untrusted = target_hex.clone();
+        let (dht_addr, dht_stop) = spawn_mock_rpc_peer(move |req| match req {
+            NodeRpcRequest::GetNetworkTelemetry => Some(NodeRpcResponse::NetworkTelemetry {
+                epoch: EpochId(42),
+                circulating_supply: Amount::from_credits(100).unwrap(),
+                total_burned: Amount::ZERO,
+                finalized_tx_count: u64::MAX,
+                state_root: canonical_root,
+                validator_address: Address::default(),
+                connected_peers: 4,
+                active_miners: 4,
+                peers_seen_24h: 4,
+            }),
+            NodeRpcRequest::InspectQuery { .. } => Some(NodeRpcResponse::InspectResult {
+                kind: 1,
+                target_hex: target_untrusted.clone(),
+                address: leaf_untrusted.address,
+                balance: leaf_untrusted.balance,
+                nonce: leaf_untrusted.nonce,
+                daily_limit: leaf_untrusted.daily_limit,
+                daily_spent: leaf_untrusted.daily_spent,
+                current_day: leaf_untrusted.current_day,
+                key_record_commitment: leaf_untrusted.key_record_commitment,
+                public_key: leaf_untrusted.public_key,
+                last_touched_epoch: leaf_untrusted.last_touched_epoch,
+                epoch: EpochId(42),
+                authenticated_root: canonical_root,
+                inclusion_proof_bytes: proof_untrusted.clone(),
+            }),
+            _ => None,
+        });
+        let untrusted_only = vec![ExplorerSeed::untrusted("DHT-Peer-1", dht_addr)];
+        let (st_untrusted, body_untrusted) =
+            build_checkout_status_response(&untrusted_only, &target_hex, min_amt, None);
+        assert_eq!(st_untrusted, "200 OK");
+        assert_eq!(body_untrusted, r#"{"paid":false}"#);
+        let snap_untrusted =
+            explorer_snapshot_json_with_peers(&untrusted_only, NetworkProfile::TestnetBeta);
+        assert!(snap_untrusted.contains(r#""consensus_synced":false"#));
+        assert!(snap_untrusted.contains(r#""network_online":false"#));
+
+        // 2b. Single trusted seed returning a forged/bad Merkle proof MUST return `{"paid":false}`.
+        let leaf_bad = leaf;
+        let target_bad = target_hex.clone();
+        let (bad_addr, bad_stop) = spawn_mock_rpc_peer(move |req| match req {
+            NodeRpcRequest::GetNetworkTelemetry => Some(NodeRpcResponse::NetworkTelemetry {
+                epoch: EpochId(42),
+                circulating_supply: Amount::from_credits(100).unwrap(),
+                total_burned: Amount::ZERO,
+                finalized_tx_count: 10,
+                state_root: canonical_root,
+                validator_address: Address::default(),
+                connected_peers: 4,
+                active_miners: 4,
+                peers_seen_24h: 4,
+            }),
+            NodeRpcRequest::InspectQuery { .. } => Some(NodeRpcResponse::InspectResult {
+                kind: 1,
+                target_hex: target_bad.clone(),
+                address: leaf_bad.address,
+                balance: leaf_bad.balance,
+                nonce: leaf_bad.nonce,
+                daily_limit: leaf_bad.daily_limit,
+                daily_spent: leaf_bad.daily_spent,
+                current_day: leaf_bad.current_day,
+                key_record_commitment: leaf_bad.key_record_commitment,
+                public_key: leaf_bad.public_key,
+                last_touched_epoch: leaf_bad.last_touched_epoch,
+                epoch: EpochId(42),
+                authenticated_root: canonical_root,
+                inclusion_proof_bytes: vec![0xDE, 0xAD, 0xBE, 0xEF],
+            }),
+            _ => None,
+        });
+        let (st_forged, body_forged) = build_checkout_status_response(
+            &[ExplorerSeed::trusted("BadProofSeed", bad_addr)],
+            &target_hex,
+            min_amt,
+            None,
+        );
+        assert_eq!(st_forged, "200 OK");
+        assert_eq!(body_forged, r#"{"paid":false}"#);
+        bad_stop.store(true, Ordering::Relaxed);
+
+        // 2c. Explicitly trusted seed returning valid Merkle proof matching `canonical_root`
+        //     passes both `/api/checkout-status` AND `/api/inspect` (with lossless `nonce_str`).
+        let trusted_peer = vec![ExplorerSeed::trusted("TrustedSeed", dht_addr)];
+        let (st_ok, body_ok) =
+            build_checkout_status_response(&trusted_peer, &target_hex, min_amt, None);
+        assert_eq!(st_ok, "200 OK");
+        assert!(body_ok.contains(r#""paid":true"#), "{body_ok}");
+        let inspect_json = build_inspect_json(&trusted_peer, &target_hex, None);
+        assert!(
+            inspect_json.contains(r#""merkle_verified":true"#),
+            "{inspect_json}"
+        );
+        assert!(
+            inspect_json.contains(r#""nonce_str":"18446744073709551615""#),
+            "{inspect_json}"
+        );
+        dht_stop.store(true, Ordering::Relaxed);
+
+        // 2d. 3 trusted seeds: 1 rogue claiming `kind == 2` (tx paid) while 2 honest say not found
+        //     -> MUST refuse `{"paid":true}` and report `root_verified:false`.
+        let tx_hex = "ab".repeat(32);
+        let pub_key = kp.public_key();
+        let mk_tx_peer = |confirm_tx: bool, tx_id: String| {
+            spawn_mock_rpc_peer(move |req| match req {
+                NodeRpcRequest::GetNetworkTelemetry => Some(NodeRpcResponse::NetworkTelemetry {
+                    epoch: EpochId(42),
+                    circulating_supply: Amount::from_credits(100).unwrap(),
+                    total_burned: Amount::ZERO,
+                    finalized_tx_count: 10,
+                    state_root: canonical_root,
+                    validator_address: Address::default(),
+                    connected_peers: 3,
+                    active_miners: 3,
+                    peers_seen_24h: 3,
+                }),
+                NodeRpcRequest::InspectQuery { .. } => {
+                    if confirm_tx {
+                        Some(NodeRpcResponse::InspectResult {
+                            kind: 2,
+                            target_hex: tx_id.clone(),
+                            address: Address::default(),
+                            balance: Amount::ZERO,
+                            nonce: 0,
+                            daily_limit: Amount::ZERO,
+                            daily_spent: Amount::ZERO,
+                            current_day: 0,
+                            key_record_commitment: Hash32::ZERO,
+                            public_key: pub_key,
+                            last_touched_epoch: EpochId(42),
+                            epoch: EpochId(42),
+                            authenticated_root: canonical_root,
+                            inclusion_proof_bytes: Vec::new(),
+                        })
+                    } else {
+                        Some(NodeRpcResponse::InspectResult {
+                            kind: 0,
+                            target_hex: String::new(),
+                            address: Address::default(),
+                            balance: Amount::ZERO,
+                            nonce: 0,
+                            daily_limit: Amount::ZERO,
+                            daily_spent: Amount::ZERO,
+                            current_day: 0,
+                            key_record_commitment: Hash32::ZERO,
+                            public_key: pub_key,
+                            last_touched_epoch: EpochId(0),
+                            epoch: EpochId(42),
+                            authenticated_root: canonical_root,
+                            inclusion_proof_bytes: Vec::new(),
+                        })
+                    }
+                }
+                _ => None,
+            })
+        };
+        let (p1, s1) = mk_tx_peer(true, tx_hex.clone());
+        let (p2, s2) = mk_tx_peer(false, tx_hex.clone());
+        let (p3, s3) = mk_tx_peer(false, tx_hex.clone());
+        let minority_peers = vec![
+            ExplorerSeed::trusted("Rogue", p1),
+            ExplorerSeed::trusted("HonestA", p2),
+            ExplorerSeed::trusted("HonestB", p3),
+        ];
+        let (st_min, body_min) =
+            build_checkout_status_response(&minority_peers, &tx_hex, min_amt, None);
+        assert_eq!(st_min, "200 OK");
+        assert_eq!(body_min, r#"{"paid":false}"#);
+        let inspect_min = build_inspect_json(&minority_peers, &tx_hex, None);
+        assert!(
+            inspect_min.contains(r#""root_verified":false"#),
+            "{inspect_min}"
+        );
+        s1.store(true, Ordering::Relaxed);
+        s2.store(true, Ordering::Relaxed);
+        s3.store(true, Ordering::Relaxed);
+
+        // 2e. 3 trusted seeds: 2 honest confirm `kind == 2` against `canonical_root` -> verified!
+        let (q1, qs1) = mk_tx_peer(true, tx_hex.clone());
+        let (q2, qs2) = mk_tx_peer(true, tx_hex.clone());
+        let (q3, qs3) = mk_tx_peer(false, tx_hex.clone());
+        let majority_peers = vec![
+            ExplorerSeed::trusted("HonestA", q1),
+            ExplorerSeed::trusted("HonestB", q2),
+            ExplorerSeed::trusted("Lagging", q3),
+        ];
+        let (st_maj, body_maj) =
+            build_checkout_status_response(&majority_peers, &tx_hex, min_amt, None);
+        assert_eq!(st_maj, "200 OK");
+        assert!(body_maj.contains(r#""paid":true"#), "{body_maj}");
+        let inspect_maj = build_inspect_json(&majority_peers, &tx_hex, None);
+        assert!(
+            inspect_maj.contains(r#""root_verified":true"#),
+            "{inspect_maj}"
+        );
+        qs1.store(true, Ordering::Relaxed);
+        qs2.store(true, Ordering::Relaxed);
+        qs3.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn explorer_html_checks_root_verified_uses_xcr_console_and_preserves_u64_precision() {
+        assert!(EXPLORER_HTML.contains("r.root_verified === true"));
+        assert!(EXPLORER_HTML.contains("Unverified Transaction Reply"));
+        assert!(EXPLORER_HTML.contains("xcr-console peer"));
+        assert!(EXPLORER_HTML.contains("xcr-console daemon"));
+        assert!(!EXPLORER_HTML.contains("xcr-node"));
+        assert!(EXPLORER_HTML.contains("formatUintDecimal(d.finalized_tx_count_str"));
+        assert!(EXPLORER_HTML.contains("r.nonce_str ?? r.nonce"));
+        assert!(!EXPLORER_HTML.contains("Number(d.finalized_tx_count"));
+
+        let huge = NodeSample {
+            endpoint: "203.0.113.7:9501".parse().unwrap(),
+            trusted_seed: true,
+            online: true,
+            epoch: 7,
+            circulating_supply: Amount::from_credits(10).unwrap(),
+            total_burned: Amount::ZERO,
+            finalized_tx_count: u64::MAX,
+            state_root: Some(Hash32([0x44; 32])),
+        };
+        let json = explorer_json_from(&[huge], NetworkProfile::Mainnet, 1_800_000_000);
+        assert!(
+            json.contains(r#""finalized_tx_count":18446744073709551615"#),
+            "{json}"
+        );
+        assert!(
+            json.contains(r#""finalized_tx_count_str":"18446744073709551615""#),
+            "{json}"
+        );
     }
 }

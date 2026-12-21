@@ -9,12 +9,12 @@ description = "Keyless read-only public network explorer and validator state sna
 
 [dependencies]
 # Security invariant: xcr-explorer MUST NOT depend on xcr-wallet.
-xcr-http-kit = { git = "https://github.com/xcr-org/xcr-gateway.git" }
-xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git" }
-xcr-state = { git = "https://github.com/xcr-org/xcr-protocol.git" }
-xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git" }
-xcr-p2p = { git = "https://github.com/xcr-org/xcr-core.git" }
-xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git" }
+xcr-http-kit = { git = "https://github.com/xcr-org/xcr-gateway.git", rev = "ca2bca7a6c4fb57400900e75bcc4b367e6436626" }
+xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "e718278ab7ec546d856034662a823fb676477622" }
+xcr-state = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "e718278ab7ec546d856034662a823fb676477622" }
+xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "e718278ab7ec546d856034662a823fb676477622" }
+xcr-p2p = { git = "https://github.com/xcr-org/xcr-core.git", rev = "7462c5429197c0bba08f112042b4f8eb0e80cf09" }
+xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", rev = "7462c5429197c0bba08f112042b4f8eb0e80cf09" }
 
 [lints]
 workspace = true

@@ -7,13 +7,26 @@ use std::env;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::process::{self, Command};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use xcr_consensus::NetworkProfile;
+use xcr_consensus::{MAINNET_GENESIS_UNIX, NetworkProfile};
 use xcr_explorer::{
-    explorer_seeds_for_network, explorer_snapshot_json_for_network, serve_explorer_for_network,
+    ExplorerSeed, explorer_discovered_peers_for_network, explorer_snapshot_json_with_peers,
+    serve_explorer_with_peers,
 };
 
 const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8080";
+
+/// Resolves the default network profile using the canonical [`MAINNET_GENESIS_UNIX`] cutover
+/// (`Mainnet` once `now_unix >= MAINNET_GENESIS_UNIX`, `TestnetBeta` before), matching
+/// `xcr-console` auto-cutover semantics when no explicit CLI network flag is passed.
+fn default_network_for_unix(now_unix: u64) -> NetworkProfile {
+    if now_unix >= MAINNET_GENESIS_UNIX {
+        NetworkProfile::Mainnet
+    } else {
+        NetworkProfile::TestnetBeta
+    }
+}
 
 fn browser_url_for(local: SocketAddr) -> String {
     let host = match local.ip() {
@@ -60,9 +73,13 @@ fn parse_seeds(spec: &str) -> Result<Vec<(String, SocketAddr)>, String> {
 }
 
 fn main() {
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     let mut http_bind: Option<String> = None;
-    let mut network = NetworkProfile::TestnetBeta;
-    let mut custom_seeds: Vec<(String, SocketAddr)> = Vec::new();
+    let mut network = default_network_for_unix(now_unix);
+    let mut custom_seeds: Vec<ExplorerSeed> = Vec::new();
     let mut snapshot_path: Option<PathBuf> = None;
     let mut open_browser = false;
 
@@ -108,7 +125,11 @@ fn main() {
             }
             "--seeds" if i + 1 < args.len() => {
                 match parse_seeds(&args[i + 1]) {
-                    Ok(parsed) => custom_seeds.extend(parsed),
+                    Ok(parsed) => custom_seeds.extend(
+                        parsed
+                            .into_iter()
+                            .map(|(label, addr)| ExplorerSeed::trusted(label, addr)),
+                    ),
                     Err(e) => {
                         eprintln!("{e}");
                         process::exit(2);
@@ -125,12 +146,16 @@ fn main() {
         }
     }
 
-    if custom_seeds.is_empty() {
-        custom_seeds = explorer_seeds_for_network(network);
-    }
+    let peers = if custom_seeds.is_empty() {
+        // LAN/DHT-discovered peers stay `trusted_seed = false` so untrusted DHT peers can never
+        // spoof explorer quorum or canonical root verification.
+        explorer_discovered_peers_for_network(network)
+    } else {
+        custom_seeds
+    };
 
     if let Some(path) = snapshot_path {
-        let json = explorer_snapshot_json_for_network(&custom_seeds, network);
+        let json = explorer_snapshot_json_with_peers(&peers, network);
         if let Err(e) = std::fs::write(&path, json.as_bytes()) {
             eprintln!("failed to write {}: {e}", path.display());
             process::exit(1);
@@ -157,7 +182,7 @@ fn main() {
     if open_browser {
         try_open_browser(&browser_url);
     }
-    if let Err(err) = serve_explorer_for_network(listener, custom_seeds, network) {
+    if let Err(err) = serve_explorer_with_peers(listener, peers, network) {
         eprintln!("explorer error: {err}");
         process::exit(1);
     }
@@ -166,6 +191,22 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_network_auto_cuts_over_at_mainnet_genesis_unix() {
+        assert_eq!(
+            default_network_for_unix(MAINNET_GENESIS_UNIX - 1),
+            NetworkProfile::TestnetBeta
+        );
+        assert_eq!(
+            default_network_for_unix(MAINNET_GENESIS_UNIX),
+            NetworkProfile::Mainnet
+        );
+        assert_eq!(
+            default_network_for_unix(MAINNET_GENESIS_UNIX + 3_600),
+            NetworkProfile::Mainnet
+        );
+    }
 
     #[test]
     fn seed_specs_parse_named_and_bare_endpoints() {

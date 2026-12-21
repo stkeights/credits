@@ -35,13 +35,13 @@
 # Supply-chain rules for xcr-explorer, checked in CI by `cargo deny check`
 # (.github/workflows/ci.yml) against the locked dependency graph in Cargo.lock.
 #
-# Like xcr-core, the gateway uses no third-party crates: its only dependencies are xcr-core's
+# Like xcr-core, the explorer uses no third-party crates: its only dependencies are xcr-core's
 # crates, taken from xcr-core's Git repository at a release tag (Cargo.toml). These rules make
 # that a CI check instead of a release-day grep: a crate from any registry, or from a Git
 # repository outside xcr-org, fails it, and so does any crate not under Apache-2.0.
 
 [graph]
-# Every platform the gateway is built for, so a platform-only dependency can't slip past.
+# Every platform the explorer is built for, so a platform-only dependency can't slip past.
 targets = [
     "x86_64-unknown-linux-gnu",
     "aarch64-unknown-linux-gnu",
@@ -58,7 +58,7 @@ ignore = []
 
 [licenses]
 version = 2
-# The gateway and every xcr-core crate are the project's own, under Apache-2.0.
+# The explorer and every xcr-core crate are the project's own, under Apache-2.0.
 allow = ["Apache-2.0"]
 confidence-threshold = 0.93
 private = { ignore = false }
