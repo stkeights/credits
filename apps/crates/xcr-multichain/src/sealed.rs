@@ -41,13 +41,10 @@
 //! derivation, or magic AAD strands users' encrypted multichain history and state files.
 //! See `xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
 
-use std::fs;
 use std::io;
 use std::path::Path;
 
-use xcr_crypto::multichain_hd::{
-    SealedRecordKind, open_multichain_record, seal_multichain_record,
-};
+use xcr_crypto::multichain_hd::{SealedRecordKind, open_multichain_record, seal_multichain_record};
 use zeroize::Zeroize;
 
 /// One kind of sealed file.
@@ -67,15 +64,16 @@ pub(crate) fn open(kind: &Kind, master_seed: &[u8; 32], raw: &[u8]) -> Option<Ve
     open_multichain_record(kind, master_seed, raw)
 }
 
-/// Replaces the file at `path` in one step, so a crash cannot leave half a file.
+/// Replaces the file at `path` crash-safely with owner-only permissions: ensures the parent
+/// directory is restricted to the current OS user (`xcr_secrets::ensure_owner_only_dir`) and
+/// writes via a random sibling temporary file + `fsync` + durable atomic rename
+/// (`xcr_secrets::write_owner_only_file`), eliminating predictable `.tmp` races and world-readable
+/// exposure windows.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
+        xcr_secrets::ensure_owner_only_dir(parent)?;
     }
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, path)
+    xcr_secrets::write_owner_only_file(path, bytes)
 }
 
 /// Appends `text` with a two-byte length, cut at a character boundary at `max` bytes.
@@ -138,5 +136,35 @@ impl<'a> Reader<'a> {
 
     pub fn at_end(&self) -> bool {
         self.pos == self.data.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn write_atomic_creates_owner_only_file_and_ignores_predictable_dot_tmp() {
+        let dir = std::env::temp_dir().join(format!("xcr-mc-sealed-atomic-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let target = dir.join("state.sealed");
+
+        // Pre-seed a predictable `<target>.tmp` decoy after creating dir to prove write_atomic
+        // uses randomized temp paths and never touches `<target>.tmp`.
+        xcr_secrets::ensure_owner_only_dir(&dir).unwrap();
+        let predictable_tmp = dir.join("state.sealed.tmp");
+        fs::write(&predictable_tmp, b"decoy").unwrap();
+
+        write_atomic(&target, b"first-version").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"first-version");
+        assert!(xcr_secrets::is_owner_only(&target));
+        assert_eq!(fs::read(&predictable_tmp).unwrap(), b"decoy");
+
+        write_atomic(&target, b"second-version").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"second-version");
+        assert!(xcr_secrets::is_owner_only(&target));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

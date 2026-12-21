@@ -138,7 +138,7 @@ impl Rig {
     fn new(tag: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("xcr-mc-app-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        xcr_secrets::ensure_owner_only_dir(&dir).unwrap();
         fs::write(store::settings_path(&dir), "rates=off\n").unwrap();
         let chain = Arc::new(Mutex::new(Chain {
             sats: START,
@@ -553,7 +553,7 @@ fn a_history_that_will_not_open_is_set_aside_not_overwritten() {
 fn test_coins_are_never_priced() {
     let dir = std::env::temp_dir().join(format!("xcr-mc-app-practice-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    xcr_secrets::ensure_owner_only_dir(&dir).unwrap();
     let chain = Arc::new(Mutex::new(Chain {
         sats: 100_000_000,
         payment_confirmed: false,
@@ -720,7 +720,7 @@ mod evm_engine_tests {
     fn a_reverted_payment_becomes_a_fee_only_record() {
         let dir = std::env::temp_dir().join(format!("xcr-mc-app-evm-rev-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        xcr_secrets::ensure_owner_only_dir(&dir).unwrap();
         fs::write(store::settings_path(&dir), "rates=off\n").unwrap();
         let chain = Arc::new(Mutex::new(EvmChain {
             eth: 1_000_000_000_000_000,

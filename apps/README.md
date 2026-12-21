@@ -9,7 +9,7 @@ The phone wallet engine and the Android / iOS shells live in [`xcr-org/xcr-mobil
 | Crate | Used by | Purpose |
 | :--- | :--- | :--- |
 | `crates/xcr-ui` | [`xcr-desktop`](https://github.com/xcr-org/xcr-desktop), [`xcr-mobile`](https://github.com/xcr-org/xcr-mobile) | The design system for `egui`: colour, spacing and type tokens, the embedded fonts (Credits Inter, JetBrains Mono), Phosphor icons, the brand mark, light and dark palettes checked against WCAG AA, phone and desktop density, and the shared components. |
-| `crates/xcr-multichain` | [`xcr-mobile`](https://github.com/xcr-org/xcr-mobile), [`xcr-desktop`](https://github.com/xcr-org/xcr-desktop) | The opt-in "Other assets" wallet for **Bitcoin and Litecoin**, derived on the device from the Credits wallet's master seed. Unshipped engines for Ethereum, Base, Arbitrum, Solana and the XRP Ledger live separately in `xcr-chain-review` and are not linked into this workspace until reviewed. It is off until the user turns it on, and it contacts no server while it is off. |
+| `crates/xcr-multichain` | [`xcr-mobile`](https://github.com/xcr-org/xcr-mobile), [`xcr-desktop`](https://github.com/xcr-org/xcr-desktop) | The opt-in "Other assets" wallet for **Bitcoin and Litecoin**, derived on the device from the Credits wallet's master seed. Additional chains (Ethereum, Base, Arbitrum, Solana and the XRP Ledger) are not linked into this workspace until reviewed. It is off until the user turns it on, and it contacts no server while it is off. |
 
 ## Build and test
 

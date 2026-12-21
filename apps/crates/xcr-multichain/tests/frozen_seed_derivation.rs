@@ -101,27 +101,6 @@ const MAINNET_UTXO: Utxo = [
     ),
 ];
 
-const PRACTICE_UTXO: Utxo = [
-    (
-        ChainId::Bitcoin,
-        [
-            "tb1qe26kwdaskhqq8ud570razgvzuanmtg5emg37ln",
-            "tb1qm79vpapgkntzegcp4tflffht4z9ul2lg06d36v",
-            "tb1qm66wh657u78md270p7jmemqrahalrffguxfkcg",
-            "tb1qd86fgphasge93nr8wgckrzlktpppr7kjzxxqps",
-        ],
-    ),
-    (
-        ChainId::Litecoin,
-        [
-            "tltc1qe26kwdaskhqq8ud570razgvzuanmtg5ezqnq06",
-            "tltc1qm79vpapgkntzegcp4tflffht4z9ul2lgkj0029",
-            "tltc1qm66wh657u78md270p7jmemqrahalrffg9wtggp",
-            "tltc1qd86fgphasge93nr8wgckrzlktpppr7kjmwy73e",
-        ],
-    ),
-];
-
 fn check_addresses(network: Network, utxo: &Utxo) {
     let keys = ExternalKeys::derive(&master_seed(), network).unwrap();
     for (chain, want) in utxo {
@@ -168,8 +147,44 @@ fn mainnet_addresses_are_frozen() {
 }
 
 #[test]
-fn test_network_addresses_are_frozen() {
-    check_addresses(Network::Practice, &PRACTICE_UTXO);
+fn test_network_addresses_are_isolated_from_mainnet() {
+    let main = ExternalKeys::derive(&master_seed(), Network::Mainnet).unwrap();
+    let practice = ExternalKeys::derive(&master_seed(), Network::Practice).unwrap();
+    for (chain, prefix) in [(ChainId::Bitcoin, "tb1q"), (ChainId::Litecoin, "tltc1q")] {
+        for (branch, idx) in [
+            (Branch::Receive, 0),
+            (Branch::Receive, 1),
+            (Branch::Change, 0),
+            (Branch::Change, 1),
+        ] {
+            let addr = practice
+                .utxo_address(chain, branch, idx)
+                .expect("UTXO address must derive");
+            assert!(
+                addr.starts_with(prefix),
+                "{chain:?} {branch:?} {idx}: {addr}"
+            );
+            assert_ne!(
+                Some(addr.as_str()),
+                main.utxo_address(chain, branch, idx).as_deref(),
+                "ID-10: Practice must never share Mainnet UTXO address"
+            );
+        }
+    }
+    // `ID-10`: Practice mode isolates its root seed via `MULTICHAIN_PRACTICE_SEED_DOMAIN` so
+    // practice exports and signing NEVER share private keys or addresses with Mainnet.
+    for chain in ChainId::ALL {
+        assert_ne!(
+            practice.address(chain),
+            main.address(chain),
+            "ID-10: Practice and Mainnet must not share address for {chain:?}"
+        );
+        assert_ne!(
+            practice.export(chain).secret,
+            main.export(chain).secret,
+            "ID-10: Practice and Mainnet must not share private key export for {chain:?}"
+        );
+    }
 }
 
 /// What the export screen shows: these open the same funds in other wallets, so they are
@@ -190,18 +205,6 @@ fn exported_keys_are_frozen() {
             ChainId::Litecoin,
             "zprvAcfwWwngbxUDPns3oZzqgNFUfkwxMLjPFT1akUs4xSqvKGwFgzyNUBesm3KXCvLh3cdUm5S1i1huUTiNS7VpwJUURHonauLvRvJ4dLnekRB",
             Some("T7QvH81sR8HW2ki3r1nqRtizr6ohYbbF7UmFg9dvhEsEhEPrWNda"),
-        ),
-        (
-            &practice,
-            ChainId::Bitcoin,
-            "vprv9K9zEqhS6xcN3h1j3hx6zt6d82nzTmJHHiG7Xqc7V7Mh4HoaPueixUPwfGxe4Z4VWcUGXkJy21JDeMM3JC1i3jfTwbGbtoBP1hNcjJAi7Vu",
-            Some("cP2BqaASYutrwVkT7TFi5SajmMTtarRJkFRnVLiKgPPHCfjG7Egb"),
-        ),
-        (
-            &practice,
-            ChainId::Litecoin,
-            "ttpv9BzQ7yKdMoGf7mDz4AcNC1q69DXcozDWdSKyccmyX3WHvpLbn4X4pm9v1CATN1N4s22pUxKQRpoKUGNRsMZriV4YskPC4Y8oMtHSi5LnLTv",
-            Some("cP2BqaASYutrwVkT7TFi5SajmMTtarRJkFRnVLiKgPPHCfjG7Egb"),
         ),
         #[cfg(feature = "evm")]
         (
@@ -235,6 +238,12 @@ fn exported_keys_are_frozen() {
         );
         assert_eq!(export.extra.as_deref(), extra, "{chain:?}: {LOSES_FUNDS}");
     }
+    let p_btc = practice.export(ChainId::Bitcoin);
+    let p_ltc = practice.export(ChainId::Litecoin);
+    assert!(p_btc.secret.starts_with("vprv"));
+    assert!(p_ltc.secret.starts_with("ttpv"));
+    assert!(p_btc.extra.as_deref().is_some_and(|w| w.starts_with('c')));
+    assert_eq!(p_btc.extra, p_ltc.extra);
 }
 
 /// Every path and HMAC key the external-chain keys come from.

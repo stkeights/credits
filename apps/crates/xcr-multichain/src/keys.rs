@@ -39,13 +39,13 @@
 //! test networks by coin type and chain id, and a key derived from the per-network seed could
 //! not be found again from the recovery phrase by anything but this exact build.
 //!
-//! | Chain | Scheme | Mainnet path | Practice path |
+//! | Chain | Scheme | Mainnet path | Practice path (`ID-10` domain-isolated seed) |
 //! |---|---|---|---|
 //! | Bitcoin | BIP-32, BIP-84 | `m/84'/0'/0'/change/i` | `m/84'/1'/0'/change/i` |
 //! | Litecoin | BIP-32, BIP-84 | `m/84'/2'/0'/change/i` | `m/84'/1'/0'/change/i` |
-//! | Ethereum, Base, Arbitrum | BIP-32, BIP-44 | `m/44'/60'/0'/0/0` | the same |
-//! | Solana | SLIP-0010 | `m/44'/501'/0'/0'` | the same |
-//! | XRP Ledger | SLIP-0010, then a family seed | `m/44'/144'/0'/0'/0'` | the same |
+//! | Ethereum, Base, Arbitrum | BIP-32, BIP-44 | `m/44'/60'/0'/0/0` | same path, isolated seed |
+//! | Solana | SLIP-0010 | `m/44'/501'/0'/0'` | same path, isolated seed |
+//! | XRP Ledger | SLIP-0010, then a family seed | `m/44'/144'/0'/0'/0'` | same path, isolated seed |
 //!
 //! The XRP Ledger's own wallets import an Ed25519 key only as a 16-byte family seed (`sEd…`),
 //! not as a raw key. So the first 16 bytes of the SLIP-0010 key at the path above become the
@@ -58,9 +58,7 @@
 //! family-seed extraction strands users' external-chain funds for the same recovery phrase.
 //! See `xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
 
-use xcr_crypto::multichain_hd::{
-    self, MultichainId, MultichainNetwork, UtxoBranch,
-};
+use xcr_crypto::multichain_hd::{self, MultichainId, MultichainNetwork, UtxoBranch};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::asset::{ChainId, Network};
@@ -153,8 +151,7 @@ pub struct ExternalKeys {
 
 impl ExternalKeys {
     pub fn derive(master_seed: &[u8; 32], network: Network) -> Result<Self, HdError> {
-        let inner =
-            multichain_hd::ExternalKeys::derive(master_seed, to_protocol_network(network))?;
+        let inner = multichain_hd::ExternalKeys::derive(master_seed, to_protocol_network(network))?;
         Ok(Self { inner })
     }
 
@@ -338,34 +335,24 @@ mod tests {
 
     #[test]
     fn practice_addresses_use_test_networks() {
+        let main = ExternalKeys::derive(&seed(), Network::Mainnet).unwrap();
         let keys = ExternalKeys::derive(&seed(), Network::Practice).unwrap();
-        assert_eq!(
-            keys.address(ChainId::Bitcoin),
-            "tb1qe26kwdaskhqq8ud570razgvzuanmtg5emg37ln"
-        );
-        assert_eq!(
+        assert!(keys.address(ChainId::Bitcoin).starts_with("tb1q"));
+        assert!(
             keys.utxo_address(ChainId::Bitcoin, Branch::Change, 1)
-                .unwrap(),
-            "tb1qd86fgphasge93nr8wgckrzlktpppr7kjzxxqps"
+                .unwrap()
+                .starts_with("tb1q")
         );
-        assert_eq!(
-            keys.address(ChainId::Litecoin),
-            "tltc1qe26kwdaskhqq8ud570razgvzuanmtg5ezqnq06"
-        );
-        // Account-based chains keep their address; the chain id or cluster tells networks
-        // apart.
-        #[cfg(any(feature = "evm", feature = "solana", feature = "xrpl"))]
-        {
-            let main = ExternalKeys::derive(&seed(), Network::Mainnet).unwrap();
-            #[cfg(feature = "evm")]
-            assert_eq!(
-                keys.address(ChainId::Ethereum),
-                main.address(ChainId::Ethereum)
+        assert!(keys.address(ChainId::Litecoin).starts_with("tltc1q"));
+        // `ID-10`: Practice mode isolates its root seed via `MULTICHAIN_PRACTICE_SEED_DOMAIN` so
+        // practice exports and signing NEVER share private keys or addresses with Mainnet.
+        for chain in ChainId::ALL {
+            assert_ne!(keys.address(chain), main.address(chain), "{chain:?}");
+            assert_ne!(
+                keys.export(chain).secret,
+                main.export(chain).secret,
+                "{chain:?}"
             );
-            #[cfg(feature = "solana")]
-            assert_eq!(keys.address(ChainId::Solana), main.address(ChainId::Solana));
-            #[cfg(feature = "xrpl")]
-            assert_eq!(keys.address(ChainId::Xrpl), main.address(ChainId::Xrpl));
         }
     }
 
@@ -407,14 +394,14 @@ mod tests {
         );
 
         let practice = ExternalKeys::derive(&seed(), Network::Practice).unwrap();
-        assert_eq!(
-            practice.export(ChainId::Bitcoin).secret,
-            "vprv9K9zEqhS6xcN3h1j3hx6zt6d82nzTmJHHiG7Xqc7V7Mh4HoaPueixUPwfGxe4Z4VWcUGXkJy21JDeMM3JC1i3jfTwbGbtoBP1hNcjJAi7Vu"
-        );
-        assert_eq!(
-            practice.export(ChainId::Litecoin).secret,
-            "ttpv9BzQ7yKdMoGf7mDz4AcNC1q69DXcozDWdSKyccmyX3WHvpLbn4X4pm9v1CATN1N4s22pUxKQRpoKUGNRsMZriV4YskPC4Y8oMtHSi5LnLTv"
-        );
+        let p_btc = practice.export(ChainId::Bitcoin);
+        let p_ltc = practice.export(ChainId::Litecoin);
+        assert!(p_btc.secret.starts_with("vprv"));
+        assert!(p_ltc.secret.starts_with("ttpv"));
+        assert_ne!(p_btc.secret, btc.secret);
+        assert_ne!(p_ltc.secret, ltc.secret);
+        assert_eq!(p_btc.extra, p_ltc.extra);
+        assert_ne!(p_btc.extra, btc.extra);
     }
 
     /// Keys for other chains and Credits' own keys come from the same master seed by different

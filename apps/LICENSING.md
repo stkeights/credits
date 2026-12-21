@@ -20,7 +20,7 @@ Everything in this repository is free and open-source software, licensed under t
 
 ## Third-party code
 
-Unlike the zero-dependency rules and node repositories (`xcr-immutable` and `xcr-core`), this
+Unlike the zero-dependency rules and node repositories (`xcr-protocol` and `xcr-core`), this
 workspace links permissively licensed Rust UI, GPU, windowing, QR, and TLS crates (including
 `egui`, `egui-phosphor`, `wgpu`, `winit`, `rustls`, `rqrr`, and `arboard`) alongside
 [`xcr-org/xcr-protocol`](https://github.com/xcr-org/xcr-protocol) and
