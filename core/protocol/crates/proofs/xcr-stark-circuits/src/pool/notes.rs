@@ -80,8 +80,10 @@ pub(super) const NOTE_PLAIN_FLAG_ASSET: u16 = 0x8000;
 pub const NOTE_PLAINTEXT_BYTES: usize = 32 + 2 + MEMO_PADDED_BYTES;
 /// Byte length of a [`CompactNoteHeader`] (`view_tag (1) || eph_pk (32) || shard_hint (2 LE)`).
 pub const COMPACT_NOTE_HEADER_BYTES: usize = 35;
-/// Maximum allowed byte length of an optional Outgoing Viewing Key (`P-03`) receipt ciphertext.
-pub const MAX_OUT_CIPHERTEXT_BYTES: usize = 1024;
+/// Maximum allowed byte length of an optional Outgoing Viewing Key (`P-03`) receipt or native
+/// `OmrParams::PRODUCTION` / `PRODUCTION_LOW_FP` `b"XOMI"` clue payload (`<= 2,352` bytes so a
+/// full V3 encrypted note stays `<= 4,094 <= 4,096 = MAX_PQ_NOTE_BYTES`).
+pub const MAX_OUT_CIPHERTEXT_BYTES: usize = 2352;
 /// Domain tag for the V3 post-quantum combined X25519 + ML-KEM-768 view tag.
 pub const PQ_VIEW_TAG_V3_DOMAIN: &str = "XCR.POOL.NOTE.VIEWTAG.V3";
 /// Domain tag for the V3 hybrid X25519 + ML-KEM-768 note encryption & MAC shared secret.
