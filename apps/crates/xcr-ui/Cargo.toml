@@ -12,7 +12,7 @@ workspace = true
 
 [dependencies]
 xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git" }
-egui = "0.31"
+egui = { version = "0.31", features = ["accesskit"] }
 # Phosphor icons (MIT), regular and fill. 0.9 is the release built for egui 0.31.
 egui-phosphor = { version = "0.9", default-features = false, features = ["regular", "fill"] }
 
