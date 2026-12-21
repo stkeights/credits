@@ -7,7 +7,7 @@ Standalone Solidity atomic-swap contract ([`CreditAtomicSwap.sol`](CreditAtomicS
 - **Pull-withdrawal griefing defense:** Direct push failures during `claim` or `refund` (e.g., USDC/USDT address blacklisting or reverting ETH receiver contracts) settle cleanly into `claimableTokens[token][beneficiary]` for withdrawal via `withdrawClaimable`.
 - **Token and callback safety:** Single reentrancy lock across all state-changing entrypoints, exact-amount receipt verification (rejecting fee-on-transfer and bonus tokens), and support for non-returning ERC-20 tokens (USDT).
 
-> **Audit status:** `CreditAtomicSwap.sol` has not yet undergone an independent third-party audit, and the project has deployed it on no chain. Review the expiry gap and finality rules in [`CreditAtomicSwap.sol`](CreditAtomicSwap.sol) and `xcr-core`'s `docs/BITCOIN_ETHEREUM_XRP.md` (§5) before use.
+> **Audit status:** `CreditAtomicSwap.sol` has not yet undergone an independent third-party audit, and the project has deployed it on no chain. Review the expiry gap and finality rules in [`CreditAtomicSwap.sol`](CreditAtomicSwap.sol) and [`BITCOIN_ETHEREUM_XRP.md`](https://github.com/xcr-org/.github/blob/main/docs/BITCOIN_ETHEREUM_XRP.md) (§5) before use.
 
 ## Test
 

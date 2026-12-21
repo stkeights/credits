@@ -73,8 +73,9 @@ pragma solidity 0.8.38;
 /// the other side that much later, and a claim sent before `expiry` can be held out until after
 /// it. So the gap between the two expiries is at least **one hour plus that window**: 1 hour on
 /// Ethereum, 13 hours on Optimism or Base, 25 hours on Arbitrum One (and on any chain whose
-/// window you do not know). The same rule is written in xcr-core `docs/BITCOIN_ETHEREUM_XRP.md`
-/// (section 5.2) and applied by the web wallet (`SwapSchedule` in
+/// window you do not know). The same rule is written in
+/// https://github.com/xcr-org/.github/blob/main/docs/BITCOIN_ETHEREUM_XRP.md (section 5.2) and
+/// applied by the web wallet (`SwapSchedule` in
 /// `xcr-web-wallet`'s `crates/xcr-web-wallet/src/live_wallet/instruments.rs`).
 ///
 /// **Wait for finality before answering a lock or revealing the preimage.** A lock that is

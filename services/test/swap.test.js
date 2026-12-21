@@ -659,3 +659,69 @@ test('oversized or return-data-bomb ERC-20 transfer payloads settle into claimab
     assert.equal(await tokenBalance(c, tok, bobSafe), 2000n);
   }
 });
+
+test('uint64 expiries past Year 2106 (> 2^32) and Year 3027 lock, claim, and refund cleanly', async () => {
+  for (const [idx, ts] of [4_300_000_000n, 33_355_766_400n].entries()) {
+    const { c, swap, alice, bob } = await setup();
+    c.setTime(ts);
+
+    // ETH lock -> claim before expiry (verifying exact uint64 expiry stored without 32-bit truncation)
+    const pClaim = secret(0xe0 + idx * 4);
+    const claimExpiry = ts + 2n * 3600n;
+    const lockedClaim = await lockEth(c, swap, alice, bob, pClaim, claimExpiry, 1000n, 70 + idx * 4);
+    assert.ok(lockedClaim.ok, `ETH lock at timestamp ${ts}`);
+    const claimId = b32(lockedClaim.ret);
+    assert.equal(await escrowField(c, swap, claimId, 3), claimExpiry);
+    c.setTime(claimExpiry - 1n);
+    assert.equal(
+      (await c.send(alice, swap, call(REFUND, ['bytes32'], [claimId]))).revertId,
+      errorId('EscrowNotYetExpired'),
+    );
+    const bobBefore = await c.balance(bob);
+    assert.ok((await c.send(bob, swap, call(CLAIM, ['bytes32', 'bytes32'], [claimId, pClaim]))).ok);
+    assert.equal((await c.balance(bob)) - bobBefore, 1000n);
+    assert.equal(await escrowStatus(c, swap, claimId), CLAIMED);
+
+    // ETH lock -> claim rejected at expiry, refund succeeds at expiry
+    c.setTime(ts);
+    const pRefund = secret(0xe1 + idx * 4);
+    const refundExpiry = ts + 2n * 3600n;
+    const lockedRefund = await lockEth(c, swap, alice, bob, pRefund, refundExpiry, 1200n, 71 + idx * 4);
+    assert.ok(lockedRefund.ok, `ETH refund-path lock at timestamp ${ts}`);
+    const refundId = b32(lockedRefund.ret);
+    assert.equal(await escrowField(c, swap, refundId, 3), refundExpiry);
+    c.setTime(refundExpiry);
+    assert.equal(
+      (await c.send(bob, swap, call(CLAIM, ['bytes32', 'bytes32'], [refundId, pRefund]))).revertId,
+      errorId('EscrowExpired'),
+    );
+    const aliceBefore = await c.balance(alice);
+    assert.ok((await c.send(alice, swap, call(REFUND, ['bytes32'], [refundId]))).ok);
+    assert.equal((await c.balance(alice)) - aliceBefore, 1200n);
+    assert.equal(await escrowStatus(c, swap, refundId), REFUNDED);
+
+    // ERC-20 lock -> claim & refund at the same far-future uint64 epoch
+    c.setTime(ts);
+    const tok = await token(c, 0);
+    await fundAndApprove(c, tok, alice, swap, 5000n);
+    const pTokClaim = secret(0xe2 + idx * 4);
+    const tokClaimExpiry = ts + MIN;
+    const tokClaimRes = await lockToken(c, swap, tok, alice, bob, pTokClaim, tokClaimExpiry, 2000n);
+    assert.ok(tokClaimRes.ok, `ERC-20 lock (claim) at timestamp ${ts}`);
+    const tokClaimId = b32(tokClaimRes.ret);
+    assert.equal(await escrowField(c, swap, tokClaimId, 3), tokClaimExpiry);
+    assert.ok((await c.send(bob, swap, call(CLAIM, ['bytes32', 'bytes32'], [tokClaimId, pTokClaim]))).ok);
+    assert.equal(await tokenBalance(c, tok, bob), 2000n);
+
+    const pTokRefund = secret(0xe3 + idx * 4);
+    const tokRefundExpiry = ts + MAX;
+    const tokRefundRes = await lockToken(c, swap, tok, alice, bob, pTokRefund, tokRefundExpiry, 3000n);
+    assert.ok(tokRefundRes.ok, `ERC-20 lock (refund) at timestamp ${ts}`);
+    const tokRefundId = b32(tokRefundRes.ret);
+    assert.equal(await escrowField(c, swap, tokRefundId, 3), tokRefundExpiry);
+    c.setTime(tokRefundExpiry);
+    assert.ok((await c.send(alice, swap, call(REFUND, ['bytes32'], [tokRefundId]))).ok);
+    assert.equal(await tokenBalance(c, tok, alice), 3000n);
+    assert.equal(await tokenBalance(c, tok, swap), 0n);
+  }
+});
