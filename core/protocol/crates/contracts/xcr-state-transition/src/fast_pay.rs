@@ -1077,7 +1077,14 @@ pub fn locked_payment_superseded(
         }
         _ => false,
     };
-    stale_after_key_rotation || direct_stealth_spend_cannot_apply(state, tx)
+    let stealth_stale = matches!(
+        &tx.kind,
+        TransactionKind::DirectStealthTransfer {
+            input_one_time_address,
+            ..
+        } if input_one_time_address == addr
+    ) && direct_stealth_spend_cannot_apply(state, tx);
+    stale_after_key_rotation || stealth_stale
 }
 
 /// Unapplied `DirectStealthTransfer` spending `stealth_addr` recorded in `locks` or via

@@ -377,6 +377,16 @@ pub fn rotate(
         fee_burned: fs.burned,
         account_updates: vec![(account, new_bal)],
     }];
+    // `RP4-HIGH-02`: Atomically cache the new hybrid key bundle already proven in
+    // `cert.new_key_pop_sig` so post-rotation `locked_payment_superseded` immediately supersedes
+    // any pre-rotation compact `FastTransfer` lock instead of hitting a `KeyBundleRequired`
+    // Catch-22 deadlock.
+    if let Some(bundle) = cert.new_key_pop_sig.hybrid_key_bundle() {
+        records.push(WalRecord::PublishKeyBundle {
+            address: account,
+            bundle: bundle.clone(),
+        });
+    }
     if let Some(nullifier) = escape_nullifier {
         records.push(WalRecord::RecordSpentNullifiers {
             nullifiers: vec![nullifier],
@@ -1025,6 +1035,15 @@ pub fn rotate_multisig_with_escape(
         fee_burned: fs.burned,
         account_updates: vec![(*account, new_bal)],
     }];
+    // `RP4-HIGH-02`: Atomically cache the new hybrid key bundle already proven in
+    // `new_key_pop_sig` so post-rotation `locked_payment_superseded` immediately supersedes
+    // pre-rotation compact locks.
+    if let Some(bundle) = new_key_pop_sig.hybrid_key_bundle() {
+        records.push(WalRecord::PublishKeyBundle {
+            address: *account,
+            bundle: bundle.clone(),
+        });
+    }
     if !fors_nullifiers.is_empty() {
         records.push(WalRecord::RecordSpentNullifiers {
             nullifiers: fors_nullifiers,

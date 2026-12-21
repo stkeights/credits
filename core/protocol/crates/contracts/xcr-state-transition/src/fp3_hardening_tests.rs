@@ -2646,15 +2646,12 @@ fn rp3_high01_locked_payment_superseded_preserves_key_record_locks_across_archiv
         "evicting key_bundles cache MUST NOT falsely drop compact fast-pay lock"
     );
 
-    // B. Stale mismatched `key_bundles` entry MUST NOT falsely supersede a valid self-contained tx!
-    let stale_bundle = alice_rotated.hybrid_key_bundle().unwrap();
-    state.apply_in_memory(
-        WalRecord::PublishKeyBundle {
-            address: alice_addr,
-            bundle: stale_bundle.clone(),
-        },
-        true,
-    );
+    // B. Stale mismatched `key_bundles` entry (injected directly into cache) MUST NOT falsely
+    //    supersede a valid self-contained tx (`RP4-MED-01`: assert the stale entry is truly live
+    //    in `state.key_bundles` during verification so this check is non-vacuous!).
+    let stale_bundle = alice_rotated.hybrid_key_bundle().unwrap().clone();
+    state.key_bundles.insert(alice_addr, stale_bundle.clone());
+    assert_eq!(state.key_bundles.get(&alice_addr), Some(&stale_bundle));
     assert!(
         !locked_payment_superseded(&ch, &state, &alice_addr, &tx_self),
         "stale cached key bundle must not falsely reject self-contained tx signed by active_pubkey"
@@ -2663,8 +2660,9 @@ fn rp3_high01_locked_payment_superseded_preserves_key_record_locks_across_archiv
         !locked_payment_superseded(&ch, &state, &alice_addr, &tx_compact),
         "stale cached key bundle must fail-safe (not supersede) compact tx"
     );
+    state.remove_cached_key_bundle(&alice_addr);
 
-    // Restore matching bundle, then run `Archive` with `evict_key_bundles: true`!
+    // Restore matching bundle, assert present, then run `Archive` with `evict_key_bundles: true`!
     state.apply_in_memory(
         WalRecord::PublishKeyBundle {
             address: alice_addr,
@@ -2672,6 +2670,7 @@ fn rp3_high01_locked_payment_superseded_preserves_key_record_locks_across_archiv
         },
         true,
     );
+    assert_eq!(state.key_bundles.get(&alice_addr), Some(&alice_bundle));
     let leaf = ArchivedAccountLeaf {
         address: alice_addr,
         public_key: alice.public_key(),
@@ -2692,6 +2691,7 @@ fn rp3_high01_locked_payment_superseded_preserves_key_record_locks_across_archiv
     );
     assert!(!state.accounts.contains_key(&alice_addr));
     assert!(state.key_records.contains_key(&alice_addr));
+    assert!(!state.key_bundles.contains_key(&alice_addr));
     assert!(
         !locked_payment_superseded(&ch, &state, &alice_addr, &tx_self),
         "RP3-HIGH-01: Archive MUST NOT supersede active self-contained lock for KeyRecord account"
@@ -2701,7 +2701,8 @@ fn rp3_high01_locked_payment_superseded_preserves_key_record_locks_across_archiv
         "RP3-HIGH-01: Archive + evict_key_bundles MUST NOT supersede compact lock for KeyRecord account"
     );
 
-    // Revive, then run real `ArchiveRootOnly` with `evict_key_bundles: true`!
+    // Revive, re-populate bundle (and assert present!), then run real `ArchiveRootOnly` with
+    // `evict_key_bundles: true`!
     state.apply_in_memory(
         WalRecord::Archive(ArchiveRecord::Revive {
             archive_root: hash_u64(0xA9C2),
@@ -2709,6 +2710,14 @@ fn rp3_high01_locked_payment_superseded_preserves_key_record_locks_across_archiv
         }),
         true,
     );
+    state.apply_in_memory(
+        WalRecord::PublishKeyBundle {
+            address: alice_addr,
+            bundle: alice_bundle.clone(),
+        },
+        true,
+    );
+    assert_eq!(state.key_bundles.get(&alice_addr), Some(&alice_bundle));
     let (archive_ro_rec, ro_opt, _dust) = state
         .archive_root_only_plan(&[alice_addr], EpochId(20), Amount::ZERO, true)
         .expect("archive_root_only_plan succeeds")
@@ -2718,6 +2727,7 @@ fn rp3_high01_locked_payment_superseded_preserves_key_record_locks_across_archiv
     let (ro_leaf, _ro_proof) = ro_batch.tree.prove(&alice_addr).expect("alice leaf proof");
     state.apply_in_memory(archive_ro_rec, true);
     assert!(!state.accounts.contains_key(&alice_addr));
+    assert!(!state.key_bundles.contains_key(&alice_addr));
     assert!(
         !locked_payment_superseded(&ch, &state, &alice_addr, &tx_self),
         "RP3-HIGH-01: ArchiveRootOnly MUST NOT supersede self-contained lock for KeyRecord account"
@@ -2727,7 +2737,8 @@ fn rp3_high01_locked_payment_superseded_preserves_key_record_locks_across_archiv
         "RP3-HIGH-01: ArchiveRootOnly MUST NOT supersede compact lock for KeyRecord account"
     );
 
-    // ReviveRootOnly back into hot state, then rotate key -> NOW both locks MUST be superseded!
+    // ReviveRootOnly back into hot state, then run a REAL `NodeRpcRequest::RotateAccountKey`
+    // (`Hybrid65 -> Hybrid65`, `RP4-HIGH-02`) WITHOUT any synthetic `PublishKeyBundle` injection!
     state.apply_in_memory(
         WalRecord::ReviveRootOnly {
             archive_root: ro_root,
@@ -2735,14 +2746,64 @@ fn rp3_high01_locked_payment_superseded_preserves_key_record_locks_across_archiv
         },
         true,
     );
+    let rot_cert = xcr_contracts::key_rotation::sign_key_rotation(
+        &ch,
+        &alice_addr,
+        2,
+        &[0xF1; 32],
+        &[0xF2; 32],
+        EpochId(25),
+    )
+    .expect("valid Hybrid65->Hybrid65 rotation cert");
+    let rot_wire = KeyRotationWire::from_cert(&rot_cert);
+    let rot_out = crate::key_rotation::rotate(&ch, &rot_wire, &state, &ctx, EpochId(25));
+    let rot_change = apply_outcome(&mut state, rot_out);
+    assert!(
+        rot_change.records.iter().any(
+            |r| matches!(r, WalRecord::PublishKeyBundle { address, .. } if *address == alice_addr)
+        ),
+        "RP4-HIGH-02: RotateAccountKey to Hybrid65 must atomically emit PublishKeyBundle"
+    );
+    assert!(
+        locked_payment_superseded(&ch, &state, &alice_addr, &tx_self),
+        "real Hybrid65->Hybrid65 rotation MUST immediately supersede pre-rotation self-contained lock"
+    );
+    assert!(
+        locked_payment_superseded(&ch, &state, &alice_addr, &tx_compact),
+        "RP4-HIGH-02: real Hybrid65->Hybrid65 rotation MUST immediately supersede pre-rotation compact lock without synthetic PublishKeyBundle"
+    );
+
+    // C. RP4-HIGH-01: Cross-scheme rotation (`SLH-DSA-256s -> Hybrid65`, even with ZERO cached
+    //    `key_bundles`) MUST immediately supersede pre-rotation `SLH-DSA-256s` fast-pay lock!
+    let mut slh = Keypair::from_seed(SignatureScheme::SlhDsa256s, [0xF8; 32]);
+    let slh_addr = slh.address();
+    let slh_new_hybrid = account_keypair(&[0xF9; 32]);
+    fund_account(&mut state, &slh, xcr(100));
+    let (_vc_slh, commit_slh) = plaintext_fast_transfer_commitment(&slh_addr, 0, xcr(2));
+    let kind_slh = TransactionKind::FastTransfer {
+        from: slh_addr,
+        to_stealth: bob.address(),
+        amount: xcr(2),
+        fee,
+        nonce: 0,
+        commitment: commit_slh,
+        stealth_view_tag: 0,
+        innocence_nullifier: None,
+    };
+    let tx_slh_id = tx_signing_digest(&ch, &kind_slh);
+    let tx_slh = Transaction::new(
+        tx_slh_id,
+        kind_slh,
+        slh.sign(tx_slh_id.as_bytes()).to_bytes(),
+    );
     state.apply_in_memory(
         WalRecord::SetKeyRecord {
             tx_id: None,
-            address: alice_addr,
+            address: slh_addr,
             record: KeyRecord {
-                active_pubkey: alice_rotated.public_key(),
-                generation: 2,
-                escape_root: key_record.escape_root,
+                active_pubkey: slh_new_hybrid.public_key(),
+                generation: 1,
+                escape_root: None,
                 escape_signed_only: false,
             },
             fee_burned: Amount::ZERO,
@@ -2750,21 +2811,10 @@ fn rp3_high01_locked_payment_superseded_preserves_key_record_locks_across_archiv
         },
         true,
     );
-    // Self-contained tx signed by OLD key is superseded immediately (even before new bundle cached)!
+    // Explicitly guarantee `state.key_bundles[slh_addr]` is `None`!
+    assert!(!state.key_bundles.contains_key(&slh_addr));
     assert!(
-        locked_payment_superseded(&ch, &state, &alice_addr, &tx_self),
-        "actual key rotation MUST supersede pre-rotation self-contained lock"
-    );
-    // Once the rotated key's bundle is published, compact tx signed by OLD key is also superseded!
-    state.apply_in_memory(
-        WalRecord::PublishKeyBundle {
-            address: alice_addr,
-            bundle: alice_rotated.hybrid_key_bundle().unwrap().clone(),
-        },
-        true,
-    );
-    assert!(
-        locked_payment_superseded(&ch, &state, &alice_addr, &tx_compact),
-        "actual key rotation with published new bundle MUST supersede pre-rotation compact lock"
+        locked_payment_superseded(&ch, &state, &slh_addr, &tx_slh),
+        "RP4-HIGH-01: cross-scheme SLH-DSA-256s -> Hybrid65 rotation MUST supersede old SLH-DSA lock even with no cached key bundle"
     );
 }

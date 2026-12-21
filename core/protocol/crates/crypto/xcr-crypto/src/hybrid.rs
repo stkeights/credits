@@ -703,10 +703,21 @@ pub fn verify_account_spend<'s>(
                 Err(SpendSignatureError::Invalid)
             }
         }
-        None => match signature.hybrid_key_bundle() {
-            None => Err(SpendSignatureError::KeyBundleRequired),
-            Some(embedded) if public_key.verify(message, signature) => Ok(Some(embedded)),
-            Some(_) => Err(SpendSignatureError::Invalid),
+        None => match signature {
+            crate::Signature::Hybrid {
+                key_bundle: None, ..
+            } => Err(SpendSignatureError::KeyBundleRequired),
+            crate::Signature::Hybrid {
+                key_bundle: Some(embedded),
+                ..
+            } => {
+                if public_key.verify(message, signature) {
+                    Ok(Some(embedded))
+                } else {
+                    Err(SpendSignatureError::Invalid)
+                }
+            }
+            _ => Err(SpendSignatureError::Invalid),
         },
     }
 }
