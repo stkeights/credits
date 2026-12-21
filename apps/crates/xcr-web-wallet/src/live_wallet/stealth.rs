@@ -37,7 +37,7 @@
 use std::time::{Duration, Instant};
 
 use xcr_crypto::{StealthOutput, open_stealth_memo};
-use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, StealthOutputRecordV2, rpc_call};
+use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, StealthOutputRecordV3, rpc_call};
 use xcr_primitives::Amount;
 
 use super::{LIVE_RPC_TIMEOUT, LiveWalletGateway};
@@ -51,7 +51,8 @@ pub(super) const STEALTH_SWEEP_RETRY: Duration = Duration::from_secs(15);
 impl LiveWalletGateway {
     pub(super) fn sweep_gateway_stealth_outputs(&mut self, force: bool) -> String {
         let Some(ref seed_guard) = self.unlocked_seed else {
-            return r#"{"scanned":0,"claimed":0,"amount":"∀ 0.000000 XCR","memos":[]}"#.to_owned();
+            return r#"{"scanned":0,"claimed":0,"amount":"∀ 0.000000000000 XCR","memos":[]}"#
+                .to_owned();
         };
         let wait = if self.last_sweep_failed {
             STEALTH_SWEEP_RETRY
@@ -59,36 +60,54 @@ impl LiveWalletGateway {
             STEALTH_SWEEP_DEBOUNCE
         };
         if !force && self.last_stealth_sweep.is_some_and(|t| t.elapsed() < wait) {
-            return r#"{"scanned":0,"claimed":0,"amount":"∀ 0.000000 XCR","memos":[]}"#.to_owned();
+            return r#"{"scanned":0,"claimed":0,"amount":"∀ 0.000000000000 XCR","memos":[]}"#
+                .to_owned();
         }
         self.last_stealth_sweep = Some(Instant::now());
 
         let mut master_seed = *seed_guard.as_bytes();
         let chain = seed_guard.chain_domain();
-        let account_kp = xcr_sdk::account_keypair(&master_seed);
+        let (active_addr, account_kp) = super::session::active_account_for_wallet_network(
+            &self.wallet_path,
+            self.network,
+            &master_seed,
+        );
         let stealth_kp = xcr_sdk::stealth_keypair(&master_seed);
 
-        let outputs: Vec<StealthOutputRecordV2> = match xcr_p2p::fetch_all_stealth_outputs(
+        let outputs: Vec<StealthOutputRecordV3> = match xcr_p2p::fetch_all_stealth_outputs_v3(
             self.node_addr,
             Duration::from_millis(2_500),
         ) {
             Ok(outputs) => outputs,
-            Err(_) => match rpc_call(
+            Err(_) => match xcr_p2p::fetch_all_stealth_outputs(
                 self.node_addr,
-                &NodeRpcRequest::GetStealthOutputs,
-                LIVE_RPC_TIMEOUT,
+                Duration::from_millis(2_500),
             ) {
-                Ok(NodeRpcResponse::StealthOutputs { outputs }) => outputs
+                Ok(outputs) => outputs
                     .into_iter()
-                    .map(|(a, amt, eph, vt, ct)| (a, amt, eph, vt, Vec::new(), ct))
+                    .map(|(a, amt, eph, vt, memo, ct)| {
+                        (a, amt, eph, vt, memo, ct, [0u8; 16], Vec::new())
+                    })
                     .collect(),
-                _ => {
-                    xcr_crypto::zeroize_bytes(&mut master_seed);
-                    self.last_sweep_failed = true;
-                    self.last_stealth_sweep = Some(Instant::now());
-                    return r#"{"scanned":0,"claimed":0,"amount":"∀ 0.000000 XCR","memos":[]}"#
-                        .to_owned();
-                }
+                Err(_) => match rpc_call(
+                    self.node_addr,
+                    &NodeRpcRequest::GetStealthOutputs,
+                    LIVE_RPC_TIMEOUT,
+                ) {
+                    Ok(NodeRpcResponse::StealthOutputs { outputs }) => outputs
+                        .into_iter()
+                        .map(|(a, amt, eph, vt, ct)| {
+                            (a, amt, eph, vt, Vec::new(), ct, [0u8; 16], Vec::new())
+                        })
+                        .collect(),
+                    _ => {
+                        xcr_crypto::zeroize_bytes(&mut master_seed);
+                        self.last_sweep_failed = true;
+                        self.last_stealth_sweep = Some(Instant::now());
+                        return r#"{"scanned":0,"claimed":0,"amount":"∀ 0.000000000000 XCR","memos":[]}"#
+                            .to_owned();
+                    }
+                },
             },
         };
         self.last_sweep_failed = false;
@@ -106,13 +125,24 @@ impl LiveWalletGateway {
             .into_iter()
             .filter(|o| !self.scanned_non_mine.contains(&o.0))
             .map(
-                |(one_time_address, paid, ephemeral_pub, view_tag, enc_memo, kem_ciphertext)| {
+                |(
+                    one_time_address,
+                    paid,
+                    ephemeral_pub,
+                    view_tag,
+                    enc_memo,
+                    kem_ciphertext,
+                    janus_tag,
+                    out_ciphertext,
+                )| {
                     (
                         StealthOutput {
                             ephemeral_pub,
                             kem_ciphertext,
                             view_tag,
                             one_time_address,
+                            janus_tag,
+                            out_ciphertext,
                         },
                         (paid, enc_memo),
                     )
@@ -122,25 +152,27 @@ impl LiveWalletGateway {
         let opened = stealth_kp.scan_and_open_many_with_memo_key(&fresh);
         for ((cand, (paid, enc_memo)), opened_keys) in fresh.iter().zip(memos).zip(opened) {
             let one_time_address = cand.one_time_address;
-            if let Some((stealth_tweak, memo_key)) = opened_keys {
-                // Sealed under the output's memo key, never under `stealth_tweak`, which the claim
-                // below publishes.
+            if let Some((mut stealth_tweak, mut memo_key)) = opened_keys {
+                // Sealed under the output's memo key, never under `stealth_tweak`, which must
+                // remain private (`C-11`).
                 let dec_memo = open_stealth_memo(&memo_key, &enc_memo);
-                let account_addr = self.account_addr.unwrap_or_else(|| account_kp.address());
-                let sig64 = stealth_kp.sign_claim(&chain, &one_time_address, &account_addr);
+                xcr_crypto::zeroize_bytes(&mut memo_key);
+                let account_addr = self.account_addr.unwrap_or(active_addr);
+                let claim_bytes = stealth_kp
+                    .sign_claim(&chain, &one_time_address, &account_addr, &stealth_tweak)
+                    .to_bytes();
+                xcr_crypto::zeroize_bytes(&mut stealth_tweak);
                 if let Ok(NodeRpcResponse::StealthClaimReceipt {
                     accepted: true,
                     claimed_amount,
                     ..
                 }) = rpc_call(
                     self.node_addr,
-                    &NodeRpcRequest::ClaimStealthUtxo {
+                    &NodeRpcRequest::ClaimStealthUtxoV3 {
                         one_time_address,
                         claimant_account: account_addr,
                         claimant_pubkey: account_kp.public_key(),
-                        spend_pub: stealth_kp.meta_address().spend_pub,
-                        stealth_tweak,
-                        claim_signature: sig64,
+                        claim_bytes,
                     },
                     LIVE_RPC_TIMEOUT,
                 ) {
@@ -176,7 +208,9 @@ impl LiveWalletGateway {
                         memos_json.push(format!("\"{}\"", json_escape(&m)));
                     }
                 }
-            } else {
+            } else if cand.janus_tag != [0u8; 16] {
+                // Only cache non-mine outputs when fetched with a populated V3 Janus tag so a
+                // fallback V2 fetch never permanently hides a real V3 output (`C-10`).
                 self.scanned_non_mine.insert(one_time_address);
             }
         }

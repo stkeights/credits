@@ -48,3 +48,15 @@ pub const WALLET_AND_POS_HTML: &str = concat!(
     include_str!("../web/wallet.js"),
     include_str!("../web/wallet_tail.html"),
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wallet_js_caps_raw_chips_and_raw_bits_length_and_u128_range() {
+        assert!(WALLET_AND_POS_HTML.contains("trimmedChips.length <= 29"));
+        assert!(WALLET_AND_POS_HTML.contains("chips * 10_000_000_000n <= MAX_U128"));
+        assert!(WALLET_AND_POS_HTML.contains("trimmedBits.length <= 39"));
+    }
+}

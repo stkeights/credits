@@ -62,7 +62,11 @@ fn error_json(why: &str) -> String {
 /// The checkout's answer for invoice `inv`: paid once what was paid towards it reaches the price
 /// the shop set (`expected_bits`). An invoice with no price from the shop is never paid, whatever
 /// arrived for it.
-pub(super) fn checkout_answer(inv: &str, expected_bits: Option<u64>, settled_bits: u64) -> String {
+pub(super) fn checkout_answer(
+    inv: &str,
+    expected_bits: Option<u128>,
+    settled_bits: u128,
+) -> String {
     match expected_bits {
         Some(expected) if settled_bits >= expected => format!(
             r#"{{"paid":true,"amount":"{}","invoice":"{}"}}"#,
@@ -269,7 +273,7 @@ impl LiveWalletGateway {
             xcr_crypto::zeroize_bytes(&mut seed);
             return fail("This shop only covers fees for payments to itself.");
         }
-        if req.amount.bits() < COVER_FEE_MIN_PAYMENT_BITS {
+        if req.amount.bits() < u128::from(COVER_FEE_MIN_PAYMENT_BITS) {
             xcr_crypto::zeroize_bytes(&mut seed);
             return fail("This shop covers fees for payments of 0.01 XCR or more.");
         }
@@ -312,7 +316,7 @@ pub(super) const CLAIM_FEE_KIND: &str = "claim fee";
 /// with a price, exactly; a payment short by one bit is short. The checkout gets the same figure
 /// from memory (`super::checkout_index`); this is what that is checked against.
 #[cfg(test)]
-pub(super) fn paid_towards_reference(log: &EncryptedActivityLog, reference: &str) -> u64 {
+pub(super) fn paid_towards_reference(log: &EncryptedActivityLog, reference: &str) -> u128 {
     log.entries()
         .iter()
         .filter(|e| {
@@ -320,7 +324,7 @@ pub(super) fn paid_towards_reference(log: &EncryptedActivityLog, reference: &str
                 && memo_names_reference(&e.memo, reference)
         })
         .map(|e| e.amount.bits())
-        .fold(0u64, u64::saturating_add)
+        .fold(0u128, u128::saturating_add)
 }
 
 /// True if a received payment's memo is for order `reference`, exactly: `ORDER-1` never matches
@@ -346,10 +350,10 @@ mod tests {
             std::process::id(),
             std::thread::current().id()
         ));
-        std::fs::create_dir_all(&dir).unwrap();
+        xcr_sdk::owner_only::ensure_owner_only_dir(&dir).unwrap();
         let path = dir.join("w.history");
         let seed = [7u8; 32];
-        let add = |kind: &str, bits: u64, memo: &str| {
+        let add = |kind: &str, bits: u128, memo: &str| {
             EncryptedActivityLog::append_and_persist(
                 &path,
                 &seed,

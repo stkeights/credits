@@ -62,8 +62,34 @@ use xcr_web_wallet::live_wallet::serve_live_wallet_gateway;
 const DEVNET: xcr_consensus::NetworkProfile = xcr_consensus::NetworkProfile::LocalDevnet;
 const CHILD_DAEMON_ENV: &str = "XCR_TEST_GATEWAY_BROWSER_DAEMON_DATADIR";
 const RUN_ENV: &str = "XCR_BROWSER_TESTS";
-/// The wallet's fee for a private payment, in bits.
-const FEE_BITS: u64 = 500;
+/// Computes the canonical weight-scaled fee for a Hybrid65 fast transfer at `nonce`.
+fn fee_for_nonce(nonce: u64) -> u128 {
+    let sig_len = if nonce == 0 {
+        xcr_crypto::HYBRID_SIGNATURE_WITH_KEY_BYTES
+    } else {
+        xcr_crypto::HYBRID_SIGNATURE_BYTES
+    };
+    let kind = xcr_primitives::TransactionKind::FastTransfer {
+        from: xcr_primitives::Address::default(),
+        to_stealth: xcr_primitives::Address::default(),
+        stealth_view_tag: 0,
+        amount: xcr_primitives::Amount::from_bits(1),
+        fee: xcr_primitives::Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS),
+        nonce,
+        commitment: xcr_primitives::Hash32::ZERO,
+        innocence_nullifier: None,
+    };
+    let probe = xcr_p2p::NodeRpcRequest::SubmitBulletproofFastPay {
+        tx: xcr_primitives::Transaction::new(
+            xcr_primitives::Hash32::ZERO,
+            kind,
+            vec![0u8; sig_len],
+        ),
+        value_commitment: [0u8; 32],
+        bulletproof_672: Vec::new(),
+    };
+    xcr_state_transition::weight_scaled_fee(&probe, xcr_primitives::MIN_BASE_FEE_BITS).bits()
+}
 
 struct DaemonGuard {
     child: Option<Child>,
@@ -129,7 +155,7 @@ fn start_gateway(wallet: &Path, node: SocketAddr, public: bool) -> SocketAddr {
     addr
 }
 
-fn balance_bits(wallet: &Path, node: SocketAddr) -> u64 {
+fn balance_bits(wallet: &Path, node: SocketAddr) -> u128 {
     match cli_get_balance(&WalletFile::new(wallet), node).unwrap().1 {
         NodeRpcResponse::AccountInfo { balance, .. } => balance.bits(),
         other => panic!("{other:?}"),
@@ -311,7 +337,7 @@ fn the_micropass_works_in_a_real_browser() {
     let dir: PathBuf =
         env::temp_dir().join(format!("xcr_gw_micropass_browser_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    xcr_sdk::owner_only::ensure_owner_only_dir(&dir).unwrap();
     let d = spawn_daemon("the_micropass_works_in_a_real_browser", &dir);
     let node = d.addr;
     let shop_wallet = dir.join("shop.wallet");
@@ -365,16 +391,17 @@ fn the_micropass_works_in_a_real_browser() {
     // What the script says the visitor paid is what left the visitor's wallet: every payment
     // the browser made, the fee on each, and nothing for the declined or blocked requests.
     let summary = fs::read_to_string(&summary).unwrap();
-    let number = |k: &str| -> u64 {
+    let number = |k: &str| -> u128 {
         json_string_field(&summary, k)
             .and_then(|v| v.parse().ok())
             .unwrap_or_else(|| panic!("no {k} in {}", json_escape(&summary)))
     };
     let (payments, paid_bits) = (number("payments"), number("paid_bits"));
     assert!(payments > 0);
+    let total_fees: u128 = (0..payments as u64).map(fee_for_nonce).sum();
     assert_eq!(
         start - balance_bits(&visitor_wallet, node),
-        paid_bits + payments * FEE_BITS
+        paid_bits + total_fees
     );
     println!("browser: {payments} payments, {paid_bits} bits, and the wallet's balance agrees");
     drop(d);

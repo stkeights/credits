@@ -62,10 +62,10 @@ const SHOP = env('XCR_SHOP');
 const WALLET = env('XCR_WALLET');
 const WALLET_LAUNCHER = env('XCR_WALLET_LAUNCHER');
 const [NEWS, BLOG, MAG, HOSTILE] = env('XCR_SITES').split(',');
-const BITS_PER_XCR = 1_000_000;
+const BITS_PER_XCR = 1_000_000_000_000n;
 
 let payments = 0;
-let paidBits = 0;
+let paidBits = 0n;
 let checks = 0;
 
 function ok(what) {
@@ -125,9 +125,18 @@ async function resultMessages(page) {
   );
 }
 
+function parseXcrToBits(amount) {
+  const s = String(amount).trim();
+  if (!/^\d+(\.\d{1,12})?$/.test(s)) {
+    throw new Error(`invalid XCR amount: ${amount}`);
+  }
+  const [whole, frac = ''] = s.split('.');
+  return BigInt(whole) * BITS_PER_XCR + BigInt(frac.padEnd(12, '0'));
+}
+
 function countPaid(amount) {
   payments += 1;
-  paidBits += Math.round(Number(amount) * BITS_PER_XCR);
+  paidBits += parseXcrToBits(amount);
 }
 
 /// The site was told of a payment, and its own server had the shop's gateway accept the proof.

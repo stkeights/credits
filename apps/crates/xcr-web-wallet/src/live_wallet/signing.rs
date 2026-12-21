@@ -173,7 +173,7 @@ impl LiveWalletGateway {
     }
 
     /// Signs a cold transfer request from a multisig account as one member (this wallet),
-    /// returning the `xcrshare1_` member signature for the combiner and the review
+    /// returning the `xcrmsigshare1_` member signature for the combiner and the review
     /// (`docs/QUANTUM_READINESS.md` item 10).
     pub(super) fn handle_multisig_sign(&self, policy_uri: &str, request_text: &str) -> String {
         let Some(ref seed) = self.unlocked_seed else {
@@ -221,7 +221,7 @@ mod tests {
             std::process::id(),
             &xcr_primitives::Hash32(xcr_crypto::os_random_32()).to_hex()[..8]
         ));
-        std::fs::create_dir_all(&dir).unwrap();
+        xcr_sdk::owner_only::ensure_owner_only_dir(&dir).unwrap();
         let node: SocketAddr = "127.0.0.1:1".parse().unwrap();
         let gw = LiveWalletGateway::open(
             &dir.join("cold.wallet"),
@@ -241,7 +241,7 @@ mod tests {
             3,
             shop,
             Amount::from_chips(1_250).unwrap(),
-            Amount::from_bits(500),
+            Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS),
             "table 4",
             [0x11; 32],
         )
@@ -267,10 +267,17 @@ mod tests {
             assert!(json.contains(r#""signed_uri":"xcrsigned2_"#), "{json}");
         }
 
+        // Legacy unchecked `xcrunsigned1_` requests are refused by default to prevent blind
+        // signing (`16 H-03`), while review still surfaces the unchecked-recipient warning.
         let old = gw.handle_cold_sign(&req.transfer.to_uri());
-        assert!(old.contains(r#""ok":true"#), "{old}");
-        assert!(old.contains(r#""recipient_checked":false"#), "{old}");
-        assert!(old.contains("Recipient not checked"), "{old}");
+        assert!(old.contains(r#""ok":false"#), "{old}");
+        let old_rev = gw.handle_cold_review(&req.transfer.to_uri());
+        assert!(old_rev.contains(r#""ok":true"#), "{old_rev}");
+        assert!(
+            old_rev.contains(r#""recipient_checked":false"#),
+            "{old_rev}"
+        );
+        assert!(old_rev.contains("Recipient not checked"), "{old_rev}");
 
         let other = gw.handle_cold_sign(&request(Address::from_bytes([9; 32])).to_uri());
         assert!(other.contains(r#""ok":false"#), "{other}");

@@ -238,7 +238,7 @@ impl LiveWalletGateway {
         if password.is_empty() {
             return ask_password("Type the wallet password to see the recovery words.");
         }
-        let Ok(raw) = fs::read(&self.wallet_path) else {
+        let Ok(raw) = xcr_wallet::duress_pin::read_wallet_file(&self.wallet_path) else {
             return refuse(
                 "500 Internal Server Error",
                 "The wallet file can't be read.",
@@ -292,7 +292,7 @@ impl LiveWalletGateway {
                     r#"{"ok":false,"error":"wallet is encrypted — supply passphrase in JSON body to split shares","password_required":true}"#.to_owned(),
                 );
             }
-            let Ok(raw) = fs::read(&self.wallet_path) else {
+            let Ok(raw) = xcr_wallet::duress_pin::read_wallet_file(&self.wallet_path) else {
                 return (
                     "500 Internal Server Error",
                     r#"{"ok":false,"error":"wallet file missing"}"#.to_owned(),
@@ -441,7 +441,7 @@ mod tests {
             std::process::id(),
             &xcr_primitives::Hash32(xcr_crypto::os_random_32()).to_hex()[..8]
         ));
-        fs::create_dir_all(&dir).unwrap();
+        xcr_sdk::owner_only::ensure_owner_only_dir(&dir).unwrap();
         dir
     }
 

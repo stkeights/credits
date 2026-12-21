@@ -27,11 +27,10 @@ pub(crate) const BACKUP_NEEDS_POST: &str = r#"{"error":"Recovery words are shown
 
 /// Re-exported `HTTP 402` challenge, `MCP` JSON-RPC server, and scoped AI-agent allowance types.
 pub mod agent_pay {
-    #[allow(deprecated)]
     pub use xcr_http402::agent_allowance::{
         AGENT_CHANNEL_EXTRA_SECS, APPROVAL_TTL_SECS, AgentStreamChannel, ApprovalState,
         MAX_AGENT_STREAM_CHANNELS, MAX_PENDING_APPROVALS, PendingApproval, ScopedAgentAccount,
-        ScopedAgentPocket, ScopedAgentPolicy, agent_overview_json, policy_from_query,
+        ScopedAgentPolicy, agent_overview_json, policy_from_query,
     };
     pub use xcr_http402::http402_auth::{
         DEFAULT_402_TTL_SECS, Http402Challenge, Http402Credential, Http402Gate,

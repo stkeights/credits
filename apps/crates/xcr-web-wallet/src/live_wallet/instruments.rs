@@ -44,15 +44,16 @@
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use xcr_consensus::NetworkProfile;
-use xcr_crypto::chacha20poly1305::{open_in_place, seal_in_place};
-use xcr_crypto::{domain_hash, os_random_fill, zeroize_bytes};
+use xcr_consensus::{NetworkProfile, RuleSchedule};
+use xcr_contracts::sealed_blobs::{PersistedHtlcRecord, open_htlc_records, seal_htlc_records};
+use xcr_crypto::{domain_hash, max_signature_bytes_for_scheme, os_random_fill, zeroize_bytes};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
-use xcr_primitives::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
+use xcr_primitives::{Address, Amount, EpochId, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::owner_only::write_owner_only_file;
 use xcr_sdk::{
-    AtomicSwapOffer, LimitedKeyGrant, PayChanVoucher, TokenIssue, generate_htlc_secret,
-    hex_decode_array, hex_encode, sign_htlc_lock, sign_paychan_open,
+    LimitedKeyGrant, PayChanVoucher, TokenIssue, generate_htlc_secret, hex_decode_array,
+    htlc_lock_signing_digest, paychan_open_signing_digest, paychan_tick_digest,
+    sign_self_contained,
 };
 
 use super::{LIVE_RPC_TIMEOUT, LiveWalletGateway};
@@ -222,26 +223,8 @@ impl SwapSchedule {
     }
 }
 
-const HTLC_STORE_MAGIC: [u8; 8] = *b"XCRHTLC1";
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct PersistedHtlcRecord {
-    pub escrow_id: Hash32,
-    pub preimage: [u8; 32],
-    pub hashlock: Hash32,
-    pub recipient: Address,
-    pub amount_bits: u64,
-    pub salt: [u8; 16],
-    pub own_lock_expiry_unix: u64,
-    pub counter_lock_must_expire_by_unix: u64,
-    pub asset: String,
-    pub created_unix: u64,
-}
-
-fn htlc_store_key(seed: &[u8; 32]) -> [u8; 32] {
-    domain_hash("XCR.GW.HTLC_STORE_KEY.V1", &[seed]).0
-}
-
+/// Loads and authenticates locally persisted `XCRHTLC1` records using `xcr-protocol`'s
+/// canonical [`xcr_contracts::sealed_blobs::open_htlc_records`] codec.
 pub(super) fn load_persisted_htlc_records(
     path: &Path,
     seed: &[u8; 32],
@@ -249,58 +232,11 @@ pub(super) fn load_persisted_htlc_records(
     let Ok(raw) = std::fs::read(path) else {
         return Vec::new();
     };
-    if raw.len() < 8 + 12 + 16 || raw[..8] != HTLC_STORE_MAGIC {
-        return Vec::new();
-    }
-    let Ok(nonce) = <[u8; 12]>::try_from(&raw[8..20]) else {
-        return Vec::new();
-    };
-    let Ok(tag) = <[u8; 16]>::try_from(&raw[raw.len() - 16..]) else {
-        return Vec::new();
-    };
-    let mut data = raw[20..raw.len() - 16].to_vec();
-    let mut key = htlc_store_key(seed);
-    let ok = open_in_place(&key, &nonce, &HTLC_STORE_MAGIC, &mut data, &tag);
-    zeroize_bytes(&mut key);
-    if !ok {
-        zeroize_bytes(&mut data);
-        return Vec::new();
-    }
-    let out = match std::str::from_utf8(&data) {
-        Ok(text) => text
-            .lines()
-            .filter_map(|line| {
-                let mut f = line.splitn(10, '\t');
-                let escrow_id = Hash32::from_bytes(hex_decode_array::<32>(f.next()?)?);
-                let preimage = hex_decode_array::<32>(f.next()?)?;
-                let hashlock = Hash32::from_bytes(hex_decode_array::<32>(f.next()?)?);
-                let recipient = Address::from_bytes(hex_decode_array::<32>(f.next()?)?);
-                let amount_bits = f.next()?.parse().ok()?;
-                let salt = hex_decode_array::<16>(f.next()?)?;
-                let own_lock_expiry_unix = f.next()?.parse().ok()?;
-                let counter_lock_must_expire_by_unix = f.next()?.parse().ok()?;
-                let created_unix = f.next()?.parse().ok()?;
-                let asset = f.next()?.to_owned();
-                Some(PersistedHtlcRecord {
-                    escrow_id,
-                    preimage,
-                    hashlock,
-                    recipient,
-                    amount_bits,
-                    salt,
-                    own_lock_expiry_unix,
-                    counter_lock_must_expire_by_unix,
-                    asset,
-                    created_unix,
-                })
-            })
-            .collect(),
-        Err(_) => Vec::new(),
-    };
-    zeroize_bytes(&mut data);
-    out
+    open_htlc_records(seed, &raw).unwrap_or_default()
 }
 
+/// Durably appends/upserts an HTLC recovery record into the owner-only `XCRHTLC1` sidecar using
+/// `xcr-protocol`'s canonical [`xcr_contracts::sealed_blobs::seal_htlc_records`] codec.
 pub(super) fn append_persisted_htlc_record(
     path: &Path,
     seed: &[u8; 32],
@@ -310,40 +246,9 @@ pub(super) fn append_persisted_htlc_record(
     records.retain(|r| r.escrow_id != rec.escrow_id);
     records.push(rec.clone());
 
-    let mut plain = String::new();
-    for r in &records {
-        let clean_asset: String = r
-            .asset
-            .chars()
-            .filter(|c| !matches!(c, '\t' | '\r' | '\n'))
-            .collect();
-        plain.push_str(&format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
-            r.escrow_id.to_hex(),
-            hex_encode(&r.preimage),
-            r.hashlock.to_hex(),
-            Hash32(r.recipient.0).to_hex(),
-            r.amount_bits,
-            hex_encode(&r.salt),
-            r.own_lock_expiry_unix,
-            r.counter_lock_must_expire_by_unix,
-            r.created_unix,
-            clean_asset,
-        ));
-    }
-    let mut data = plain.into_bytes();
-    let mut key = htlc_store_key(seed);
     let mut nonce = [0u8; 12];
     os_random_fill(&mut nonce);
-    let tag = seal_in_place(&key, &nonce, &HTLC_STORE_MAGIC, &mut data);
-    zeroize_bytes(&mut key);
-
-    let mut sealed = Vec::with_capacity(8 + 12 + data.len() + 16);
-    sealed.extend_from_slice(&HTLC_STORE_MAGIC);
-    sealed.extend_from_slice(&nonce);
-    sealed.extend_from_slice(&data);
-    sealed.extend_from_slice(&tag);
-    zeroize_bytes(&mut data);
+    let sealed = seal_htlc_records(seed, &nonce, &records);
 
     let res = write_owner_only_file(path, &sealed);
     for r in &mut records {
@@ -353,25 +258,22 @@ pub(super) fn append_persisted_htlc_record(
 }
 
 impl LiveWalletGateway {
-    pub(super) fn resolve_account_target(&self, s: &str) -> Option<Address> {
+    /// Resolves a full payable account address (`address:…`, raw 64-hex, or `@handle.xcr`) via
+    /// `xcr-wallet`'s persistent `<wallet>.handlepins` TOFU resolver (`IFR-05`), never falling
+    /// back to unpinned remote `InspectQuery` lookups.
+    pub(super) fn resolve_account_target(&self, s: &str) -> Result<Address, String> {
         let t = s.trim();
         if t.len() == 64
             && let Some(raw) = decode_hex32_gw(t)
         {
-            return Some(Address::from_bytes(raw));
+            return Ok(Address::from_bytes(raw));
         }
-        if let Ok(NodeRpcResponse::InspectResult {
-            kind: 1, address, ..
-        }) = rpc_call(
+        xcr_wallet::cli_resolve_account_address_for_wallet(
+            Some(&self.wallet_path),
+            t,
             self.node_addr,
-            &NodeRpcRequest::InspectQuery {
-                query: t.to_owned(),
-            },
-            LIVE_RPC_TIMEOUT,
-        ) {
-            return Some(address);
-        }
-        None
+        )
+        .map_err(|e| e.to_string())
     }
 
     pub(super) fn handle_htlc_lock_and_offer(
@@ -379,17 +281,22 @@ impl LiveWalletGateway {
         to_str: &str,
         amount: Amount,
         asset: &str,
-        counter_amt: &str,
+        _counter_amt: &str,
     ) -> String {
         let Some(ref seed) = self.unlocked_seed else {
+            return r#"{"ok":false,"error":"Unlock wallet first"}"#.to_owned();
+        };
+        let Some((sender, mut sender_kp)) = self.active_account() else {
             return r#"{"ok":false,"error":"Unlock wallet first"}"#.to_owned();
         };
         if !swap_open_on(self.network, asset) {
             return format!(r#"{{"ok":false,"error":"{EVM_SWAPS_CLOSED_ON_MAINNET}"}}"#);
         }
-        let Some(recipient) = self.resolve_account_target(to_str) else {
-            return r#"{"ok":false,"error":"Unknown or unresolvable recipient handle/address"}"#
-                .to_owned();
+        let recipient = match self.resolve_account_target(to_str) {
+            Ok(addr) => addr,
+            Err(e) => {
+                return format!(r#"{{"ok":false,"error":"{}"}}"#, json_escape(&e));
+            }
         };
         let mut os_ent = xcr_crypto::os_random_32();
         let mut ent = domain_hash("XCR.GW.HTLC.V1", &[&os_ent]).0;
@@ -404,17 +311,47 @@ impl LiveWalletGateway {
         let exp = schedule.own_lock_expiry_unix;
         // Public salt must not reveal bytes of the HTLC preimage entropy.
         let salt = xcr_crypto::os_random_16();
-        let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
-        let (sender, sender_pubkey, escrow_id, signature_bytes) = sign_htlc_lock(
-            &seed.chain_domain(),
-            seed.as_bytes(),
-            &recipient,
+        let chain = seed.chain_domain();
+        let sender_pubkey = sender_kp.public_key();
+        let probe_req = NodeRpcRequest::LockHtlc {
+            escrow_id: Hash32::ZERO,
+            sender,
+            sender_pubkey,
+            recipient,
             amount,
-            fee,
-            &hashlock,
-            exp,
+            fee: Amount::from_bits(MIN_BASE_FEE_BITS),
+            hashlock,
+            expiry_unix: exp,
             salt,
-        );
+            signature_bytes: vec![0u8; max_signature_bytes_for_scheme(sender_pubkey.scheme)],
+        };
+        let initial_fee = xcr_state_transition::weight_scaled_fee(&probe_req, MIN_BASE_FEE_BITS);
+        let Ok((req, _fee)) =
+            super::pay::build_weight_fee_request(MIN_BASE_FEE_BITS, initial_fee, |fee| {
+                let escrow_id = htlc_lock_signing_digest(
+                    &chain, &sender, &recipient, amount, fee, &hashlock, exp, &salt,
+                );
+                let signature_bytes = sign_self_contained(&mut sender_kp, escrow_id.as_bytes());
+                Ok::<_, ()>(NodeRpcRequest::LockHtlc {
+                    escrow_id,
+                    sender,
+                    sender_pubkey,
+                    recipient,
+                    amount,
+                    fee,
+                    hashlock,
+                    expiry_unix: exp,
+                    salt,
+                    signature_bytes,
+                })
+            })
+        else {
+            zeroize_bytes(&mut preimage);
+            return r#"{"ok":false,"error":"failed to sign HTLC lock"}"#.to_owned();
+        };
+        let NodeRpcRequest::LockHtlc { escrow_id, .. } = req else {
+            unreachable!("built LockHtlc request");
+        };
         // GW-07: Persist HTLC preimage, salt, recipient, and refund/claim deadlines durably
         // (AEAD-encrypted, owner-only, fsynced) BEFORE broadcasting LockHtlc so a dropped HTTP
         // connection or crash never strands locked XCR or reveals an unrecoverable offer.
@@ -442,68 +379,142 @@ impl LiveWalletGateway {
         }
         zeroize_bytes(&mut rec.preimage);
 
-        let out = match rpc_call(
-            self.node_addr,
-            &NodeRpcRequest::LockHtlc {
+        // LockHtlc already debits and escrows `amount` on-chain for `recipient`. Do NOT also
+        // broadcast `PostSwapOffer` (which escrows `amount` a second time on-chain and previously
+        // swallowed RPC errors with `let _ =`). Board offers are accepted/cancelled via
+        // `POST /api/swap/accept` and `POST /api/swap/cancel`.
+        let out = match rpc_call(self.node_addr, &req, LIVE_RPC_TIMEOUT) {
+            Ok(NodeRpcResponse::ContractReceipt { accepted: true, .. }) => format!(
+                r#"{{"ok":true,"escrow_id":"{}","preimage":"{}","hashlock":"{}","expiry_unix":{},"counter_lock_secs":{},"counter_lock_must_expire_by_unix":{},"claim_margin_secs":{}}}"#,
                 escrow_id,
-                sender,
-                sender_pubkey,
-                recipient,
-                amount,
-                fee,
+                Hash32(preimage),
                 hashlock,
-                expiry_unix: exp,
-                salt,
-                signature_bytes,
-            },
-            LIVE_RPC_TIMEOUT,
-        ) {
-            Ok(NodeRpcResponse::ContractReceipt { accepted: true, .. }) => {
-                if let Ok(offer) = AtomicSwapOffer::sign_new(
-                    &seed.chain_domain(),
-                    seed.as_bytes(),
-                    amount,
-                    asset,
-                    counter_amt,
-                    hashlock,
-                    schedule.taker_lock_secs,
-                    schedule.offer_expiry_unix,
-                ) {
-                    let _ = rpc_call(
-                        self.node_addr,
-                        &NodeRpcRequest::PostSwapOffer {
-                            offer_bytes: offer.to_bytes(),
-                        },
-                        LIVE_RPC_TIMEOUT,
-                    );
-                }
-                format!(
-                    r#"{{"ok":true,"escrow_id":"{}","preimage":"{}","hashlock":"{}","expiry_unix":{},"counter_lock_secs":{},"counter_lock_must_expire_by_unix":{},"claim_margin_secs":{}}}"#,
-                    escrow_id,
-                    Hash32(preimage),
-                    hashlock,
-                    exp,
-                    schedule.taker_lock_secs,
-                    schedule.latest_taker_lock_expiry_unix(),
-                    schedule.claim_margin_secs
-                )
-            }
+                exp,
+                schedule.taker_lock_secs,
+                schedule.latest_taker_lock_expiry_unix(),
+                schedule.claim_margin_secs
+            ),
             Ok(NodeRpcResponse::ContractReceipt { message, .. }) => {
                 format!(r#"{{"ok":false,"error":"{}"}}"#, json_escape(&message))
             }
-            _ => r#"{"ok":false,"error":"HTLC RPC failed"}"#.to_owned(),
+            Ok(NodeRpcResponse::Error(msg)) => {
+                format!(r#"{{"ok":false,"error":"{}"}}"#, json_escape(&msg))
+            }
+            Ok(other) => format!(
+                r#"{{"ok":false,"error":"unexpected HTLC lock reply: {}"}}"#,
+                json_escape(&format!("{other:?}"))
+            ),
+            Err(e) => format!(
+                r#"{{"ok":false,"error":"HTLC RPC failed: {}"}}"#,
+                json_escape(&e.to_string())
+            ),
         };
         zeroize_bytes(&mut preimage);
         out
+    }
+
+    /// Accepts an active on-chain `AtomicSwapOffer` (`POST /api/swap/accept`, `C-18`), delegating
+    /// to `xcr_wallet::atomic_swaps::cli_accept_swap_offer_with_keypair` with the wallet's active
+    /// (potentially rotated) account keypair.
+    pub(super) fn handle_accept_swap_offer(&self, offer_id_hex: &str) -> String {
+        let Some((taker, mut taker_kp)) = self.active_account() else {
+            return r#"{"ok":false,"error":"Unlock wallet first"}"#.to_owned();
+        };
+        let Some(raw) = decode_hex32_gw(offer_id_hex.trim()) else {
+            return r#"{"ok":false,"error":"offer_id must be 64 hex chars"}"#.to_owned();
+        };
+        let offer_id = Hash32::from_bytes(raw);
+        match xcr_wallet::atomic_swaps::cli_accept_swap_offer_with_keypair(
+            taker,
+            &mut taker_kp,
+            offer_id,
+            self.node_addr,
+        ) {
+            Ok(NodeRpcResponse::ContractReceipt {
+                accepted: true,
+                contract_id,
+                message,
+                ..
+            }) => format!(
+                r#"{{"ok":true,"offer_id":"{}","escrow_id":"{}","message":"{}"}}"#,
+                offer_id,
+                contract_id,
+                json_escape(&message)
+            ),
+            Ok(NodeRpcResponse::ContractReceipt { message, .. }) => {
+                format!(r#"{{"ok":false,"error":"{}"}}"#, json_escape(&message))
+            }
+            Ok(NodeRpcResponse::Error(msg)) => {
+                format!(r#"{{"ok":false,"error":"{}"}}"#, json_escape(&msg))
+            }
+            Ok(other) => format!(
+                r#"{{"ok":false,"error":"unexpected swap accept reply: {}"}}"#,
+                json_escape(&format!("{other:?}"))
+            ),
+            Err(e) => format!(
+                r#"{{"ok":false,"error":"swap accept RPC failed: {}"}}"#,
+                json_escape(&e.to_string())
+            ),
+        }
+    }
+
+    /// Cancels an active on-chain `AtomicSwapOffer` as its maker (`POST /api/swap/cancel`, `C-18`),
+    /// delegating to `xcr_wallet::atomic_swaps::cli_cancel_swap_offer_with_keypair` with the
+    /// wallet's active (potentially rotated) account keypair.
+    pub(super) fn handle_cancel_swap_offer(&self, offer_id_hex: &str) -> String {
+        let Some((maker, mut maker_kp)) = self.active_account() else {
+            return r#"{"ok":false,"error":"Unlock wallet first"}"#.to_owned();
+        };
+        let Some(raw) = decode_hex32_gw(offer_id_hex.trim()) else {
+            return r#"{"ok":false,"error":"offer_id must be 64 hex chars"}"#.to_owned();
+        };
+        let offer_id = Hash32::from_bytes(raw);
+        match xcr_wallet::atomic_swaps::cli_cancel_swap_offer_with_keypair(
+            maker,
+            &mut maker_kp,
+            offer_id,
+            self.node_addr,
+        ) {
+            Ok(NodeRpcResponse::ContractReceipt {
+                accepted: true,
+                contract_id,
+                message,
+                ..
+            }) => format!(
+                r#"{{"ok":true,"offer_id":"{}","contract_id":"{}","message":"{}"}}"#,
+                offer_id,
+                contract_id,
+                json_escape(&message)
+            ),
+            Ok(NodeRpcResponse::ContractReceipt { message, .. }) => {
+                format!(r#"{{"ok":false,"error":"{}"}}"#, json_escape(&message))
+            }
+            Ok(NodeRpcResponse::Error(msg)) => {
+                format!(r#"{{"ok":false,"error":"{}"}}"#, json_escape(&msg))
+            }
+            Ok(other) => format!(
+                r#"{{"ok":false,"error":"unexpected swap cancel reply: {}"}}"#,
+                json_escape(&format!("{other:?}"))
+            ),
+            Err(e) => format!(
+                r#"{{"ok":false,"error":"swap cancel RPC failed: {}"}}"#,
+                json_escape(&e.to_string())
+            ),
+        }
     }
 
     pub(super) fn handle_paychan_open(&self, payee_str: &str, deposit: Amount) -> String {
         let Some(ref seed) = self.unlocked_seed else {
             return r#"{"ok":false,"error":"Unlock wallet first"}"#.to_owned();
         };
-        let Some(payee) = self.resolve_account_target(payee_str) else {
-            return r#"{"ok":false,"error":"Unknown or unresolvable payee handle/address"}"#
-                .to_owned();
+        let Some((payer, mut payer_kp)) = self.active_account() else {
+            return r#"{"ok":false,"error":"Unlock wallet first"}"#.to_owned();
+        };
+        let payee = match self.resolve_account_target(payee_str) {
+            Ok(addr) => addr,
+            Err(e) => {
+                return format!(r#"{{"ok":false,"error":"{}"}}"#, json_escape(&e));
+            }
         };
         let os_ent = xcr_crypto::os_random_32();
         let ent = domain_hash("XCR.GW.CHAN.V1", &[&os_ent]).0;
@@ -513,31 +524,52 @@ impl LiveWalletGateway {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
-        let (payer, payer_pubkey, channel_id, signature_bytes) = sign_paychan_open(
-            &seed.chain_domain(),
-            seed.as_bytes(),
-            &payee,
+        let expiry_unix = now.saturating_add(3_600);
+        let chain = seed.chain_domain();
+        let payer_pubkey = payer_kp.public_key();
+        let probe_req = NodeRpcRequest::OpenPayChannel {
+            channel_id: Hash32::ZERO,
+            payer,
+            payer_pubkey,
+            payee,
             deposit,
-            fee,
-            now.saturating_add(3_600),
+            fee: Amount::from_bits(MIN_BASE_FEE_BITS),
+            expiry_unix,
             salt,
-        );
-        match rpc_call(
-            self.node_addr,
-            &NodeRpcRequest::OpenPayChannel {
-                channel_id,
-                payer,
-                payer_pubkey,
-                payee,
-                deposit,
-                fee,
-                expiry_unix: now.saturating_add(3_600),
-                salt,
-                signature_bytes,
-            },
-            LIVE_RPC_TIMEOUT,
-        ) {
+            signature_bytes: vec![0u8; max_signature_bytes_for_scheme(payer_pubkey.scheme)],
+        };
+        let initial_fee = xcr_state_transition::weight_scaled_fee(&probe_req, MIN_BASE_FEE_BITS);
+        let Ok((req, _fee)) =
+            super::pay::build_weight_fee_request(MIN_BASE_FEE_BITS, initial_fee, |fee| {
+                let channel_id = paychan_open_signing_digest(
+                    &chain,
+                    &payer,
+                    &payee,
+                    deposit,
+                    fee,
+                    expiry_unix,
+                    &salt,
+                );
+                let signature_bytes = sign_self_contained(&mut payer_kp, channel_id.as_bytes());
+                Ok::<_, ()>(NodeRpcRequest::OpenPayChannel {
+                    channel_id,
+                    payer,
+                    payer_pubkey,
+                    payee,
+                    deposit,
+                    fee,
+                    expiry_unix,
+                    salt,
+                    signature_bytes,
+                })
+            })
+        else {
+            return r#"{"ok":false,"error":"failed to sign PayChan open"}"#.to_owned();
+        };
+        let NodeRpcRequest::OpenPayChannel { channel_id, .. } = req else {
+            unreachable!("built OpenPayChannel request");
+        };
+        match rpc_call(self.node_addr, &req, LIVE_RPC_TIMEOUT) {
             Ok(NodeRpcResponse::ContractReceipt { accepted: true, .. }) => {
                 format!(r#"{{"ok":true,"channel_id":"{}"}}"#, channel_id)
             }
@@ -552,15 +584,20 @@ impl LiveWalletGateway {
         let Some(ref seed) = self.unlocked_seed else {
             return r#"{"ok":false,"error":"Unlock wallet first"}"#.to_owned();
         };
+        let Some((_, mut payer_kp)) = self.active_account() else {
+            return r#"{"ok":false,"error":"Unlock wallet first"}"#.to_owned();
+        };
         let Some(raw) = decode_hex32_gw(cid_hex.trim()) else {
             return r#"{"ok":false,"error":"Invalid 64-hex channel_id"}"#.to_owned();
         };
-        let v = PayChanVoucher::sign_tick(
-            &seed.chain_domain(),
-            seed.as_bytes(),
-            Hash32::from_bytes(raw),
-            cumulative,
-        );
+        let channel_id = Hash32::from_bytes(raw);
+        let msg = paychan_tick_digest(&seed.chain_domain(), &channel_id, cumulative);
+        let signature_bytes = sign_self_contained(&mut payer_kp, msg.as_bytes());
+        let v = PayChanVoucher {
+            channel_id,
+            cumulative_amount: cumulative,
+            signature_bytes,
+        };
         format!(r#"{{"ok":true,"voucher":"{}"}}"#, v.to_uri())
     }
 
@@ -619,39 +656,72 @@ impl LiveWalletGateway {
         let Some(ref seed) = self.unlocked_seed else {
             return r#"{"ok":false,"error":"Unlock wallet first"}"#.to_owned();
         };
+        let Some((issuer, mut issuer_kp)) = self.active_account() else {
+            return r#"{"ok":false,"error":"Unlock wallet first"}"#.to_owned();
+        };
+        let t = ticker.trim().to_ascii_uppercase();
+        if !TokenIssue::is_valid_ticker(&t) || supply == 0 {
+            return r#"{"ok":false,"error":"Invalid ticker or supply"}"#.to_owned();
+        }
         let os_ent = xcr_crypto::os_random_32();
         let ent = domain_hash("XCR.GW.TOKEN.V1", &[&os_ent]).0;
         let mut salt = [0u8; 16];
         salt.copy_from_slice(&ent[..16]);
-        let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
-        let Ok(mint) = TokenIssue::sign_new(
-            &seed.chain_domain(),
-            seed.as_bytes(),
-            ticker,
-            supply,
-            0,
-            fee,
+        let chain = seed.chain_domain();
+        let issuer_pubkey = issuer_kp.public_key();
+        let token_bond = Amount::from_bits(
+            RuleSchedule::for_network(self.network)
+                .rules_at(EpochId(0))
+                .state_hygiene
+                .token_issue_bond_bits,
+        );
+        let probe_req = NodeRpcRequest::IssueToken {
+            asset_id: Hash32::ZERO,
+            issuer,
+            issuer_pubkey,
+            ticker: t.clone(),
+            total_supply: supply,
+            decimals: 0,
+            fee: Amount::from_bits(MIN_BASE_FEE_BITS),
             salt,
-        ) else {
-            return r#"{"ok":false,"error":"Invalid ticker or supply"}"#.to_owned();
+            signature_bytes: vec![0u8; max_signature_bytes_for_scheme(issuer_pubkey.scheme)],
         };
-        match rpc_call(
-            self.node_addr,
-            &NodeRpcRequest::IssueToken {
-                asset_id: mint.asset_id,
-                issuer: mint.issuer,
-                issuer_pubkey: mint.issuer_pubkey,
-                ticker: mint.ticker,
-                total_supply: mint.total_supply,
-                decimals: mint.decimals,
-                fee: mint.fee,
-                salt: mint.salt,
-                signature_bytes: mint.signature_bytes,
-            },
-            LIVE_RPC_TIMEOUT,
-        ) {
+        let initial_fee =
+            xcr_state_transition::weight_scaled_fee(&probe_req, MIN_BASE_FEE_BITS).max(token_bond);
+        let Ok((req, _fee)) =
+            super::pay::build_weight_fee_request(MIN_BASE_FEE_BITS, initial_fee, |fee| {
+                let effective_fee = fee.max(token_bond);
+                let asset_id = TokenIssue::compute_asset_id(
+                    &chain,
+                    &issuer,
+                    &t,
+                    u128::from(supply),
+                    0,
+                    effective_fee,
+                    &salt,
+                );
+                let signature_bytes = sign_self_contained(&mut issuer_kp, asset_id.as_bytes());
+                Ok::<_, ()>(NodeRpcRequest::IssueToken {
+                    asset_id,
+                    issuer,
+                    issuer_pubkey,
+                    ticker: t.clone(),
+                    total_supply: supply,
+                    decimals: 0,
+                    fee: effective_fee,
+                    salt,
+                    signature_bytes,
+                })
+            })
+        else {
+            return r#"{"ok":false,"error":"failed to sign token mint"}"#.to_owned();
+        };
+        let NodeRpcRequest::IssueToken { asset_id, .. } = req else {
+            unreachable!("built IssueToken request");
+        };
+        match rpc_call(self.node_addr, &req, LIVE_RPC_TIMEOUT) {
             Ok(NodeRpcResponse::ContractReceipt { accepted: true, .. }) => {
-                format!(r#"{{"ok":true,"asset_id":"{}"}}"#, mint.asset_id)
+                format!(r#"{{"ok":true,"asset_id":"{}"}}"#, asset_id)
             }
             Ok(NodeRpcResponse::ContractReceipt { message, .. }) => {
                 format!(r#"{{"ok":false,"error":"{}"}}"#, json_escape(&message))
@@ -819,7 +889,7 @@ mod tests {
             std::process::id(),
             &Hash32(xcr_crypto::os_random_32()).to_hex()[..8]
         ));
-        std::fs::create_dir_all(&dir).unwrap();
+        xcr_sdk::owner_only::ensure_owner_only_dir(&dir).unwrap();
         let wallet_path = dir.join("htlc.wallet");
         let blackhole = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         blackhole.set_nonblocking(true).unwrap();
@@ -849,12 +919,440 @@ mod tests {
         let seed_bytes = gw.unlocked_seed.as_ref().unwrap().as_bytes();
         let records = load_persisted_htlc_records(&sidecar, seed_bytes);
         assert_eq!(records.len(), 1);
-        assert_eq!(records[0].amount_bits, 2_000_000);
+        assert_eq!(records[0].amount_bits, 2 * xcr_primitives::BITS_PER_CREDIT);
         assert_eq!(
             xcr_crypto::sha256(&records[0].preimage),
             records[0].hashlock.0
         );
-        assert!(!String::from_utf8_lossy(&raw).contains(&hex_encode(&records[0].preimage)));
+        assert!(
+            !String::from_utf8_lossy(&raw).contains(&xcr_sdk::hex_encode(&records[0].preimage))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_account_target_enforces_handle_tofu_pin_and_never_uses_inspect_query() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::Duration;
+        use xcr_p2p::{ChannelTag, DatagramEndpoint};
+
+        let dir = std::env::temp_dir().join(format!(
+            "xcr-ww-tofu-{}-{}",
+            std::process::id(),
+            &Hash32(xcr_crypto::os_random_32()).to_hex()[..8]
+        ));
+        xcr_sdk::owner_only::ensure_owner_only_dir(&dir).unwrap();
+        let wallet_path = dir.join("tofu.wallet");
+
+        let mut ep = DatagramEndpoint::bind_loopback(0x9a41, Duration::from_millis(80)).unwrap();
+        let node_addr = ep.local_addr();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let saw_inspect = Arc::new(AtomicUsize::new(0));
+        let saw_inspect_bg = Arc::clone(&saw_inspect);
+        let call_count = Arc::new(AtomicUsize::new(0));
+        let call_count_bg = Arc::clone(&call_count);
+
+        let owner_a = Address::from_bytes([0x31; 32]);
+        let owner_b = Address::from_bytes([0x32; 32]);
+        let stealth_a = xcr_sdk::stealth_keypair(&[0x31; 32])
+            .meta_address()
+            .to_uri();
+        let stealth_b = xcr_sdk::stealth_keypair(&[0x32; 32])
+            .meta_address()
+            .to_uri();
+
+        let srv = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((src, pkt)) = ep.recv_packet() else {
+                    continue;
+                };
+                let Some(req) = NodeRpcRequest::decode(&pkt.frame.payload) else {
+                    continue;
+                };
+                let resp = match req {
+                    NodeRpcRequest::ResolveHandle { .. } => {
+                        let n = call_count_bg.fetch_add(1, Ordering::Relaxed);
+                        if n == 0 {
+                            NodeRpcResponse::HandleResolution {
+                                found: true,
+                                normalized_name: "alice".into(),
+                                owner: owner_a,
+                                stealth_uri: stealth_a.clone(),
+                                owner_since_epoch: 10,
+                            }
+                        } else {
+                            NodeRpcResponse::HandleResolution {
+                                found: true,
+                                normalized_name: "alice".into(),
+                                owner: owner_b,
+                                stealth_uri: stealth_b.clone(),
+                                owner_since_epoch: 11,
+                            }
+                        }
+                    }
+                    NodeRpcRequest::InspectQuery { .. } => {
+                        saw_inspect_bg.fetch_add(1, Ordering::Relaxed);
+                        NodeRpcResponse::Error("InspectQuery forbidden".into())
+                    }
+                    NodeRpcRequest::GetAccount { .. } => NodeRpcResponse::AccountInfo {
+                        found: true,
+                        balance: Amount::from_credits(100).unwrap(),
+                        nonce: 0,
+                        daily_limit: Amount::from_credits(250).unwrap(),
+                    },
+                    _ => NodeRpcResponse::Error("unexpected".into()),
+                };
+                let _ = ep.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+            }
+        });
+
+        let gw = LiveWalletGateway::open(
+            &wallet_path,
+            None,
+            node_addr,
+            "devnet".into(),
+            NetworkProfile::LocalDevnet,
+        )
+        .unwrap();
+
+        // First resolution pins `@alice.xcr` to `owner_a` in `<wallet>.handlepins`.
+        assert_eq!(gw.resolve_account_target("@alice.xcr").unwrap(), owner_a);
+        // Second resolution sees spoofed/reassigned `owner_b` and MUST fail closed!
+        let err = gw
+            .resolve_account_target("@alice.xcr")
+            .expect_err("TOFU pin change must be refused");
+        assert!(
+            err.to_lowercase().contains("changed")
+                || err.to_lowercase().contains("pin")
+                || err.to_lowercase().contains("tofu"),
+            "unexpected TOFU refusal message: {err}"
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+        assert_eq!(saw_inspect.load(Ordering::Relaxed), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn htlc_lock_avoids_post_swap_offer_double_lock_and_accept_cancel_roundtrip() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::Duration;
+        use xcr_p2p::{ChannelTag, DatagramEndpoint};
+
+        let dir = std::env::temp_dir().join(format!(
+            "xcr-ww-swap-ops-{}-{}",
+            std::process::id(),
+            &Hash32(xcr_crypto::os_random_32()).to_hex()[..8]
+        ));
+        xcr_sdk::owner_only::ensure_owner_only_dir(&dir).unwrap();
+        let wallet_path = dir.join("swap.wallet");
+
+        let mut ep = DatagramEndpoint::bind_loopback(0x9a42, Duration::from_millis(80)).unwrap();
+        let node_addr = ep.local_addr();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let saw_lock = Arc::new(AtomicUsize::new(0));
+        let saw_post = Arc::new(AtomicUsize::new(0));
+        let saw_accept = Arc::new(AtomicUsize::new(0));
+        let saw_cancel = Arc::new(AtomicUsize::new(0));
+        let sl = Arc::clone(&saw_lock);
+        let sp = Arc::clone(&saw_post);
+        let sa = Arc::clone(&saw_accept);
+        let sc = Arc::clone(&saw_cancel);
+        let offer_id = Hash32::from_bytes([0x5a; 32]);
+
+        let srv = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((src, pkt)) = ep.recv_packet() else {
+                    continue;
+                };
+                let Some(req) = NodeRpcRequest::decode(&pkt.frame.payload) else {
+                    continue;
+                };
+                let resp = match req {
+                    NodeRpcRequest::GetAccount { .. } => NodeRpcResponse::AccountInfo {
+                        found: true,
+                        balance: Amount::from_credits(100).unwrap(),
+                        nonce: 0,
+                        daily_limit: Amount::from_credits(250).unwrap(),
+                    },
+                    NodeRpcRequest::LockHtlc { escrow_id, .. } => {
+                        sl.fetch_add(1, Ordering::Relaxed);
+                        NodeRpcResponse::ContractReceipt {
+                            accepted: true,
+                            contract_id: escrow_id,
+                            amount: Amount::ZERO,
+                            new_state_root: Hash32::ZERO,
+                            message: "htlc locked".into(),
+                        }
+                    }
+                    NodeRpcRequest::PostSwapOffer { .. } => {
+                        sp.fetch_add(1, Ordering::Relaxed);
+                        NodeRpcResponse::Error("must not double-lock via PostSwapOffer".into())
+                    }
+                    NodeRpcRequest::AcceptSwapOffer {
+                        offer_id: oid,
+                        signature_bytes,
+                        ..
+                    } => {
+                        assert_eq!(oid, offer_id);
+                        assert!(!signature_bytes.is_empty());
+                        sa.fetch_add(1, Ordering::Relaxed);
+                        NodeRpcResponse::ContractReceipt {
+                            accepted: true,
+                            contract_id: oid,
+                            amount: Amount::ZERO,
+                            new_state_root: Hash32::ZERO,
+                            message: "offer accepted".into(),
+                        }
+                    }
+                    NodeRpcRequest::CancelSwapOffer {
+                        offer_id: oid,
+                        signature_bytes,
+                        ..
+                    } => {
+                        assert_eq!(oid, offer_id);
+                        assert!(!signature_bytes.is_empty());
+                        sc.fetch_add(1, Ordering::Relaxed);
+                        NodeRpcResponse::ContractReceipt {
+                            accepted: true,
+                            contract_id: oid,
+                            amount: Amount::ZERO,
+                            new_state_root: Hash32::ZERO,
+                            message: "offer cancelled".into(),
+                        }
+                    }
+                    _ => NodeRpcResponse::Error("unexpected".into()),
+                };
+                let _ = ep.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+            }
+        });
+
+        let gw = LiveWalletGateway::open(
+            &wallet_path,
+            None,
+            node_addr,
+            "devnet".into(),
+            NetworkProfile::LocalDevnet,
+        )
+        .unwrap();
+
+        let rcpt_hex = "ab".repeat(32);
+        let lock_resp = gw.handle_htlc_lock_and_offer(
+            &rcpt_hex,
+            Amount::from_credits(2).unwrap(),
+            "BTC-LN",
+            "0.001",
+        );
+        assert!(lock_resp.contains(r#""ok":true"#), "{lock_resp}");
+
+        let acc_resp = gw.handle_accept_swap_offer(&offer_id.to_hex());
+        assert!(acc_resp.contains(r#""ok":true"#), "{acc_resp}");
+
+        let can_resp = gw.handle_cancel_swap_offer(&offer_id.to_hex());
+        assert!(can_resp.contains(r#""ok":true"#), "{can_resp}");
+
+        let bad_resp = gw.handle_accept_swap_offer("not-hex");
+        assert!(bad_resp.contains(r#""ok":false"#), "{bad_resp}");
+
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+        assert_eq!(saw_lock.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            saw_post.load(Ordering::Relaxed),
+            0,
+            "LockHtlc must NOT also PostSwapOffer and double-lock XCR"
+        );
+        assert_eq!(saw_accept.load(Ordering::Relaxed), 1);
+        assert_eq!(saw_cancel.load(Ordering::Relaxed), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotated_slh_dsa_256s_account_signs_htlc_paychan_and_token_mint_with_weight_scaled_fees() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::Duration;
+        use xcr_crypto::SignatureScheme;
+        use xcr_crypto::custody_codecs::sidecars::{AccountBindingRecord, encode_account_binding};
+        use xcr_p2p::{ChannelTag, DatagramEndpoint};
+
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_ww_rot_slh_inst_{}_{}",
+            std::process::id(),
+            &Hash32(xcr_crypto::os_random_32()).to_hex()[..8]
+        ));
+        xcr_sdk::owner_only::ensure_owner_only_dir(&dir).unwrap();
+        let wallet_path = dir.join("rotated.wallet");
+        let master_seed = xcr_sdk::new_master_seed();
+        crate::live_wallet::session::write_plain_seed_file(&wallet_path, &master_seed).unwrap();
+
+        let net = NetworkProfile::LocalDevnet;
+        let net_seed = xcr_sdk::network_seed(&master_seed, net);
+        let original_account = xcr_sdk::account_keypair(&net_seed).address();
+        let rotated_slh_pk = xcr_sdk::slh_dsa_256s_account_keypair(&net_seed).public_key();
+        let binding_path =
+            xcr_wallet::sidecar_path_for_network(&wallet_path, net, "accountbinding");
+        let binding_bytes = encode_account_binding(&AccountBindingRecord {
+            account_address: original_account,
+            active_scheme: SignatureScheme::SlhDsa256s,
+            generation: 1,
+        })
+        .unwrap();
+        xcr_sdk::owner_only::write_owner_only_file(&binding_path, &binding_bytes).unwrap();
+
+        let mut ep = DatagramEndpoint::bind_loopback(0xe702, Duration::from_millis(50)).unwrap();
+        let node_addr = ep.local_addr();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let saw_htlc = Arc::new(AtomicUsize::new(0));
+        let saw_paychan = Arc::new(AtomicUsize::new(0));
+        let saw_token = Arc::new(AtomicUsize::new(0));
+        let sh = Arc::clone(&saw_htlc);
+        let sp = Arc::clone(&saw_paychan);
+        let st = Arc::clone(&saw_token);
+
+        let srv = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((src, pkt)) = ep.recv_packet() else {
+                    continue;
+                };
+                let Some(req) = NodeRpcRequest::decode(&pkt.frame.payload) else {
+                    continue;
+                };
+                let resp = match &req {
+                    NodeRpcRequest::LockHtlc {
+                        escrow_id,
+                        sender,
+                        sender_pubkey,
+                        fee,
+                        signature_bytes,
+                        ..
+                    } => {
+                        assert_eq!(*sender, original_account);
+                        assert_eq!(*sender_pubkey, rotated_slh_pk);
+                        assert_eq!(signature_bytes.len(), xcr_sdk::SLH_DSA_256S_WIRE_SIG_BYTES);
+                        let min_fee =
+                            xcr_state_transition::weight_scaled_fee(&req, MIN_BASE_FEE_BITS);
+                        assert!(*fee >= min_fee, "HTLC fee {fee} < {min_fee}");
+                        assert!(
+                            xcr_sdk::verify_agile_account_message(
+                                sender_pubkey,
+                                escrow_id.as_bytes(),
+                                signature_bytes,
+                            )
+                            .is_ok()
+                        );
+                        sh.fetch_add(1, Ordering::Relaxed);
+                        NodeRpcResponse::ContractReceipt {
+                            accepted: true,
+                            contract_id: *escrow_id,
+                            amount: Amount::ZERO,
+                            new_state_root: Hash32::ZERO,
+                            message: "htlc ok".into(),
+                        }
+                    }
+                    NodeRpcRequest::OpenPayChannel {
+                        channel_id,
+                        payer,
+                        payer_pubkey,
+                        fee,
+                        signature_bytes,
+                        ..
+                    } => {
+                        assert_eq!(*payer, original_account);
+                        assert_eq!(*payer_pubkey, rotated_slh_pk);
+                        assert_eq!(signature_bytes.len(), xcr_sdk::SLH_DSA_256S_WIRE_SIG_BYTES);
+                        let min_fee =
+                            xcr_state_transition::weight_scaled_fee(&req, MIN_BASE_FEE_BITS);
+                        assert!(*fee >= min_fee, "PayChan fee {fee} < {min_fee}");
+                        assert!(
+                            xcr_sdk::verify_agile_account_message(
+                                payer_pubkey,
+                                channel_id.as_bytes(),
+                                signature_bytes,
+                            )
+                            .is_ok()
+                        );
+                        sp.fetch_add(1, Ordering::Relaxed);
+                        NodeRpcResponse::ContractReceipt {
+                            accepted: true,
+                            contract_id: *channel_id,
+                            amount: Amount::ZERO,
+                            new_state_root: Hash32::ZERO,
+                            message: "paychan ok".into(),
+                        }
+                    }
+                    NodeRpcRequest::IssueToken {
+                        asset_id,
+                        issuer,
+                        issuer_pubkey,
+                        fee,
+                        signature_bytes,
+                        ..
+                    } => {
+                        assert_eq!(*issuer, original_account);
+                        assert_eq!(*issuer_pubkey, rotated_slh_pk);
+                        assert_eq!(signature_bytes.len(), xcr_sdk::SLH_DSA_256S_WIRE_SIG_BYTES);
+                        let min_fee =
+                            xcr_state_transition::weight_scaled_fee(&req, MIN_BASE_FEE_BITS);
+                        assert!(*fee >= min_fee, "IssueToken fee {fee} < {min_fee}");
+                        assert!(
+                            xcr_sdk::verify_agile_account_message(
+                                issuer_pubkey,
+                                asset_id.as_bytes(),
+                                signature_bytes,
+                            )
+                            .is_ok()
+                        );
+                        st.fetch_add(1, Ordering::Relaxed);
+                        NodeRpcResponse::ContractReceipt {
+                            accepted: true,
+                            contract_id: *asset_id,
+                            amount: Amount::ZERO,
+                            new_state_root: Hash32::ZERO,
+                            message: "token ok".into(),
+                        }
+                    }
+                    NodeRpcRequest::GetAccount { .. } => NodeRpcResponse::AccountInfo {
+                        found: true,
+                        balance: Amount::from_credits(100).unwrap(),
+                        nonce: 0,
+                        daily_limit: Amount::from_credits(1_000).unwrap(),
+                    },
+                    _ => NodeRpcResponse::Error("unexpected".into()),
+                };
+                let _ = ep.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+            }
+        });
+
+        let gw =
+            LiveWalletGateway::open(&wallet_path, None, node_addr, "devnet".into(), net).unwrap();
+        let rcpt_hex = "cd".repeat(32);
+
+        let htlc_resp = gw.handle_htlc_lock_and_offer(
+            &rcpt_hex,
+            Amount::from_credits(1).unwrap(),
+            "BTC-LN",
+            "",
+        );
+        assert!(htlc_resp.contains(r#""ok":true"#), "{htlc_resp}");
+
+        let chan_resp = gw.handle_paychan_open(&rcpt_hex, Amount::from_credits(1).unwrap());
+        assert!(chan_resp.contains(r#""ok":true"#), "{chan_resp}");
+
+        let tok_resp = gw.handle_asset_mint("ROTATED", 1_000);
+        assert!(tok_resp.contains(r#""ok":true"#), "{tok_resp}");
+
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+        assert_eq!(saw_htlc.load(Ordering::Relaxed), 1);
+        assert_eq!(saw_paychan.load(Ordering::Relaxed), 1);
+        assert_eq!(saw_token.load(Ordering::Relaxed), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

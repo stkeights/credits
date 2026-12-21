@@ -216,12 +216,14 @@ impl LiveWalletGateway {
             Ok(NodeRpcResponse::LightAccountProof {
                 found: true,
                 authenticated_root,
+                public_key,
                 balance,
                 nonce,
                 daily_limit,
                 daily_spent,
                 current_day,
                 key_record_commitment,
+                last_touched_epoch,
                 inclusion_proof_bytes,
             }) => {
                 let verified =
@@ -229,12 +231,14 @@ impl LiveWalletGateway {
                         branch.verify(
                             &StateLeaf {
                                 address: account_addr,
+                                public_key,
                                 balance,
                                 nonce,
                                 daily_limit,
                                 daily_spent,
                                 current_day,
                                 key_record_commitment,
+                                last_touched_epoch,
                             },
                             &authenticated_root,
                         )

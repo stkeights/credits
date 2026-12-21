@@ -110,7 +110,7 @@ fn no_node() -> SocketAddr {
 fn temp_dir(tag: &str) -> PathBuf {
     let d = env::temp_dir().join(format!("xcr_gw_cross_origin_{tag}_{}", std::process::id()));
     let _ = fs::remove_dir_all(&d);
-    fs::create_dir_all(&d).unwrap();
+    xcr_sdk::owner_only::ensure_owner_only_dir(&d).unwrap();
     d
 }
 

@@ -51,7 +51,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use xcr_consensus::NetworkProfile;
 use xcr_crypto::StealthMetaAddress;
-use xcr_primitives::{Address, Amount, Hash32, VaultState};
+#[cfg(test)]
+use xcr_primitives::Hash32;
+use xcr_primitives::{Address, Amount, VaultState};
 use xcr_sdk::{
     PaymentRequestUri, QrCode, UnlockedSeed, format_pay_button_json, format_well_known_pay_json,
 };
@@ -85,6 +87,9 @@ mod vouchers;
 
 const LIVE_RPC_TIMEOUT: Duration = Duration::from_secs(8);
 const WALLET_LOCKED_JSON: &str = r#"{"accepted":false,"ok":false,"error":"wallet is locked"}"#;
+/// Maximum HTTP request size (`256 KiB`) accepted by the live web-wallet gateway so `SLH-DSA-256s`
+/// and multisig payloads (`~60–192 KiB`) succeed without truncation or `413` rejection.
+pub const MAX_LIVE_WALLET_REQUEST_BYTES: usize = 256 * 1024;
 
 struct LiveWalletGateway {
     wallet_path: PathBuf,
@@ -338,7 +343,7 @@ pub fn serve_live_wallet_gateway_with_options(
 
     gw.record_stream_income();
     let wallet_addr = listeners.wallet_addr();
-    let intake = Intake::start_gateway(listeners, 32_768)?;
+    let intake = Intake::start_gateway(listeners, MAX_LIVE_WALLET_REQUEST_BYTES)?;
     let mut gate = crate::operator::gate_for(
         wallet_addr,
         operator_token,
@@ -799,6 +804,28 @@ pub fn serve_live_wallet_gateway_with_options(
                     ),
                 }
             }
+            ("POST", "/api/swap/accept") => {
+                let raw_body = req_text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+                let offer_id = body_string_param(raw_body, "offer_id")
+                    .or_else(|| query_param(query, "offer_id").map(percent_decode))
+                    .unwrap_or_default();
+                (
+                    "200 OK",
+                    "application/json",
+                    Cow::Owned(gw.handle_accept_swap_offer(&offer_id)),
+                )
+            }
+            ("POST", "/api/swap/cancel") => {
+                let raw_body = req_text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+                let offer_id = body_string_param(raw_body, "offer_id")
+                    .or_else(|| query_param(query, "offer_id").map(percent_decode))
+                    .unwrap_or_default();
+                (
+                    "200 OK",
+                    "application/json",
+                    Cow::Owned(gw.handle_cancel_swap_offer(&offer_id)),
+                )
+            }
             ("POST", "/api/paychan/open") => {
                 let to = query_param(query, "to")
                     .map(percent_decode)
@@ -1054,7 +1081,7 @@ pub fn serve_live_wallet_gateway_with_options(
                         // `account=1`: an exchange's deposit link, paid to its public account.
                         let account = query_param(query, "pocket").is_some_and(|v| v == "1");
                         let target = if cover || account {
-                            Hash32(account_addr.0).to_hex()
+                            xcr_crypto::format_payable_address(&account_addr)
                         } else {
                             stealth_meta.to_uri()
                         };
@@ -1125,10 +1152,14 @@ pub fn serve_live_wallet_gateway_with_options(
                         )
                     } else {
                         let to = match surface {
-                            crate::server::Surface::Public => Hash32(account_addr.0).to_hex(),
+                            crate::server::Surface::Public => {
+                                xcr_crypto::format_payable_address(&account_addr)
+                            }
                             crate::server::Surface::Wallet => query_param(query, "to")
                                 .map(percent_decode)
-                                .unwrap_or_else(|| Hash32(account_addr.0).to_hex()),
+                                .unwrap_or_else(|| {
+                                    xcr_crypto::format_payable_address(&account_addr)
+                                }),
                         };
                         let amount = query_param(query, "amount")
                             .map(percent_decode)
@@ -1447,7 +1478,7 @@ pub fn serve_live_wallet_gateway_with_options(
                     let configured = gate.resource_price(&resource);
                     let has_caller_price = query_param(query, "amount").is_some()
                         || query_param(query, "chips").is_some();
-                    let default_chips = 10u64;
+                    let default_chips = 10u128;
                     let price = if has_caller_price {
                         parse_amount_or_chips(query, 0).unwrap_or(Amount::ZERO)
                     } else {
@@ -1733,7 +1764,7 @@ mod tests {
             &Hash32(xcr_crypto::os_random_32()).to_hex()[..8]
         ));
         let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
+        xcr_sdk::owner_only::ensure_owner_only_dir(&d).unwrap();
         d
     }
 
@@ -1930,7 +1961,7 @@ mod tests {
             &wallet,
             LiveGatewayOptions {
                 webhook_secret: TEST_SECRET.into(),
-                http402_prices: vec![("/v1/model".into(), Amount::from_bits(500_000))],
+                http402_prices: vec![("/v1/model".into(), Amount::from_chips(50).unwrap())],
                 ..LiveGatewayOptions::default()
             },
         );
@@ -1948,7 +1979,13 @@ mod tests {
         let (ch_code, ch_body) =
             crate::http_request(public, "GET", "/api/402/challenge?resource=/v1/model").unwrap();
         assert_eq!(ch_code, 402, "{ch_body}");
-        assert!(ch_body.contains(r#""amount_bits":500000"#), "{ch_body}");
+        assert!(
+            ch_body.contains(&format!(
+                r#""amount_bits":{}"#,
+                Amount::from_chips(50).unwrap().bits()
+            )),
+            "{ch_body}"
+        );
 
         let intent =
             crate::webhook::CheckoutIntent::sign(TEST_SECRET, "ORD-402-OK", 250_000, now + 600);
@@ -2173,6 +2210,53 @@ mod tests {
         let (c_post, _) =
             crate::http_request(public, "GET", "/api/402/challenge?resource=/v1/test").unwrap();
         assert_eq!(c_post, 402);
+
+        stop_test_gw(owner, &token, dir);
+    }
+
+    #[test]
+    fn live_wallet_intake_cap_allows_slh_dsa_256s_and_rejects_over_256_kib() {
+        const { assert!(MAX_LIVE_WALLET_REQUEST_BYTES >= 256 * 1024) };
+        assert_eq!(MAX_LIVE_WALLET_REQUEST_BYTES, 256 * 1024);
+
+        let dir = temp_dir("slh_dsa_256s_live_wallet_body_cap");
+        let wallet = dir.join("owner.wallet");
+        let (public, owner, token) = start_test_gw(
+            &wallet,
+            LiveGatewayOptions {
+                webhook_secret: TEST_SECRET.into(),
+                ..LiveGatewayOptions::default()
+            },
+        );
+
+        // ~128 KiB POST /api/relay body passes HTTP intake (reaches relay handler, NOT 413).
+        let medium = " ".repeat(128 * 1024);
+        let (med_code, _, med_body) = crate::http_exchange(
+            public,
+            "POST",
+            "/api/relay",
+            "Content-Type: text/plain\r\n",
+            medium.as_bytes(),
+        )
+        .unwrap();
+        assert_ne!(
+            med_code, 413,
+            "128 KiB body must not be rejected as 413 on live_wallet: {med_body}"
+        );
+        assert_eq!(med_code, 400, "{med_body}");
+        assert!(med_body.contains("nothing to pass on"), "{med_body}");
+
+        // > 256 KiB POST body is rejected with 413 Payload Too Large.
+        let oversized = vec![b'a'; MAX_LIVE_WALLET_REQUEST_BYTES + 1];
+        let (over_code, _, over_body) = crate::http_exchange(
+            public,
+            "POST",
+            "/api/relay",
+            "Content-Type: text/plain\r\n",
+            &oversized,
+        )
+        .unwrap();
+        assert_eq!(over_code, 413, "{over_body}");
 
         stop_test_gw(owner, &token, dir);
     }

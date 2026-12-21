@@ -77,7 +77,7 @@ pub(super) fn request_host(raw_http: &str) -> Option<String> {
     })
 }
 
-/// Parses `?amount=<decimal XCR>` or `?chips=<u64>`.
+/// Parses `?amount=<decimal XCR>` or `?chips=<u128>`.
 ///
 /// Returns `Ok(None)` if neither parameter is present, `Ok(Some(amt))` when valid, and `Err(...)`
 /// when a parameter is present but malformed or overflows `Amount` (never falling back to zero).
@@ -90,7 +90,7 @@ pub(super) fn parse_explicit_amount_or_chips(query: &str) -> Result<Option<Amoun
     }
     if let Some(chips_str) = query_param(query, "chips") {
         let chips = chips_str
-            .parse::<u64>()
+            .parse::<u128>()
             .map_err(|_| "invalid or overflowing chips amount")?;
         return Amount::from_chips(chips)
             .map(Some)
@@ -99,7 +99,7 @@ pub(super) fn parse_explicit_amount_or_chips(query: &str) -> Result<Option<Amoun
     Ok(None)
 }
 
-pub(super) fn parse_amount_or_chips(query: &str, default_chips: u64) -> Option<Amount> {
+pub(super) fn parse_amount_or_chips(query: &str, default_chips: u128) -> Option<Amount> {
     match parse_explicit_amount_or_chips(query) {
         Ok(Some(amt)) => Some(amt),
         Ok(None) => Amount::from_chips(default_chips),
@@ -119,11 +119,11 @@ mod tests {
             Amount::from_chips(250)
         );
         assert_eq!(
-            parse_amount_or_chips("chips=18446744073709551615", 100),
+            parse_amount_or_chips("chips=340282366920938463463374607431768211455", 100),
             None
         );
         assert_eq!(
-            parse_amount_or_chips("chips=99999999999999999999999", 100),
+            parse_amount_or_chips("chips=999999999999999999999999999999999999999", 100),
             None
         );
         assert_eq!(parse_amount_or_chips("amount=notanumber", 100), None);

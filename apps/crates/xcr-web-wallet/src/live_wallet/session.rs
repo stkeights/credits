@@ -66,7 +66,42 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Resolves the active `(account_address, active_keypair)` for `wallet_path` on `network`,
+/// honoring any persisted `<wallet>.accountbinding` sidecar after post-quantum key rotation
+/// (`C-30`) so rotated wallets show their real account address and sign with their rotated key.
+pub(super) fn active_account_for_wallet_network(
+    wallet_path: &Path,
+    network: NetworkProfile,
+    net_seed: &[u8; 32],
+) -> (xcr_primitives::Address, xcr_crypto::Keypair) {
+    if xcr_wallet::cli_network() == network {
+        let (addr, kp, _) =
+            xcr_wallet::key_change::active_account_for_wallet(Some(wallet_path), net_seed);
+        return (addr, kp);
+    }
+    let binding_path = xcr_wallet::sidecar_path_for_network(wallet_path, network, "accountbinding");
+    if let Ok(raw) = xcr_sdk::owner_only::read_owner_only_file(&binding_path)
+        && let Some(rec) = xcr_crypto::custody_codecs::sidecars::decode_account_binding(&raw)
+        && let Some(kp) = xcr_sdk::account_keypair_for_scheme(net_seed, rec.active_scheme)
+    {
+        return (rec.account_address, kp);
+    }
+    let (addr, kp, _) = xcr_wallet::key_change::resolve_active_account_for_seed(net_seed);
+    (addr, kp)
+}
+
 impl LiveWalletGateway {
+    /// Returns the active `(account_address, active_keypair)` for the currently unlocked wallet,
+    /// honoring any persisted `<wallet>.accountbinding` key rotation (`C-30`).
+    pub(super) fn active_account(&self) -> Option<(xcr_primitives::Address, xcr_crypto::Keypair)> {
+        let seed = self.unlocked_seed.as_ref()?;
+        Some(active_account_for_wallet_network(
+            &self.wallet_path,
+            self.network,
+            seed.as_bytes(),
+        ))
+    }
+
     /// Scrubs all in-RAM signing keys, derived gates, stream hubs, pending micropass prompts,
     /// and cached receive material, and notifies the receipt worker so locked state fails closed.
     pub(super) fn lock(&mut self, receipt_desk: &mut ReceiptDesk) {
@@ -96,7 +131,7 @@ impl LiveWalletGateway {
             let raw = read_wallet_file(wallet_path)?;
             let encrypted_on_disk = is_encrypted_wallet_bytes(&raw);
             let password = initial_password.filter(|p| !p.is_empty());
-            match open_wallet_on_disk(wallet_path, &raw, password) {
+            match open_wallet_on_disk(wallet_path, &raw, password, network) {
                 Ok(seed) => Self::from_unlocked(
                     wallet_path.to_path_buf(),
                     seed,
@@ -154,7 +189,7 @@ impl LiveWalletGateway {
             if let Some(parent) = wallet_path.parent()
                 && !parent.as_os_str().is_empty()
             {
-                fs::create_dir_all(parent)?;
+                xcr_sdk::owner_only::ensure_owner_only_dir(parent)?;
             }
             let mut seed = xcr_sdk::new_master_seed();
             let encrypted_on_disk = if let Some(pw) = initial_password.filter(|p| !p.is_empty()) {
@@ -208,8 +243,8 @@ impl LiveWalletGateway {
         }
         let seed = UnlockedSeed::new(seed, network);
         let sb = seed.as_bytes();
-        let account_kp = xcr_sdk::account_keypair(sb);
-        let account_addr = account_kp.address();
+        let (account_addr, _account_kp) =
+            active_account_for_wallet_network(&wallet_path, network, sb);
 
         if network != NetworkProfile::Mainnet
             && let Ok(NodeRpcResponse::AccountInfo { found: false, .. }) = rpc_call(
@@ -505,7 +540,7 @@ impl LiveWalletGateway {
                     );
                 }
             };
-            match open_wallet_on_disk(&self.wallet_path, &raw, Some(password)) {
+            match open_wallet_on_disk(&self.wallet_path, &raw, Some(password), self.network) {
                 Ok(seed) => {
                     match Self::from_unlocked(
                         self.wallet_path.clone(),
@@ -577,18 +612,41 @@ impl LiveWalletGateway {
 /// apps do. An encrypted file opens with `password` ([`unlock_and_pair`]): an older format
 /// (such as a one-slot `XCRENC03` file earlier gateways wrote) is written again as the current
 /// two-slot file once it has opened, and the old file is kept beside it as `<name>.v<old>.bak`
-/// (owner-only) until the next open in the current format. A plain `XCRSEED1` file opens as it
-/// is. A wrong passphrase is [`io::ErrorKind::PermissionDenied`]; a file a newer version wrote
-/// is refused and left as it is.
+/// (owner-only) until the next open in the current format. A plain `XCRSEED1` file opens only when
+/// `password` is `None`; supplying a passphrase for a plaintext `XCRSEED1` file fails closed with
+/// [`io::ErrorKind::PermissionDenied`] (never silently dropping `password`). A wrong passphrase is
+/// [`io::ErrorKind::PermissionDenied`]; a file a newer version wrote is refused and left as it is.
 pub(super) fn open_wallet_on_disk(
     path: &Path,
     raw: &[u8],
     password: Option<&str>,
+    network: NetworkProfile,
 ) -> io::Result<ZeroizingSeed> {
-    match password {
-        Some(pw) if is_encrypted_wallet_bytes(raw) => unlock_and_pair(path, pw).map(|o| o.seed),
-        _ => open_wallet_file(path).map(|o| o.seed),
+    let opened = match password {
+        Some(pw) => {
+            if raw.starts_with(&PLAIN_WALLET_MAGIC) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "wallet file is unencrypted plaintext (XCRSEED1); refusing to accept passphrase",
+                ));
+            }
+            // Always invoke `unlock_and_pair` when a passphrase was provided so a TOCTOU swap to
+            // plaintext `XCRSEED1` on disk also fails closed instead of falling back to
+            // `open_wallet_file`.
+            unlock_and_pair(path, pw)?
+        }
+        None => open_wallet_file(path)?,
+    };
+    if !opened.role.is_decoy() {
+        let mut net_seed = xcr_sdk::network_seed(opened.seed.as_bytes(), network);
+        xcr_wallet::register_active_account_wallet_for_network(
+            &net_seed,
+            path.to_path_buf(),
+            network,
+        );
+        xcr_crypto::zeroize_bytes(&mut net_seed);
     }
+    Ok(opened.seed)
 }
 
 pub(super) fn write_plain_seed_file(path: &Path, seed: &[u8; 32]) -> io::Result<()> {
@@ -652,8 +710,50 @@ mod tests {
             std::process::id(),
             &Hash32(xcr_crypto::os_random_32()).to_hex()[..8]
         ));
-        fs::create_dir_all(&dir).unwrap();
+        xcr_sdk::owner_only::ensure_owner_only_dir(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn open_wallet_on_disk_rejects_plaintext_xcrseed1_when_passphrase_supplied() {
+        let dir = scratch_dir("id03");
+        let path = dir.join("plain.wallet");
+        let seed = xcr_sdk::new_master_seed();
+        write_plain_seed_file(&path, &seed).unwrap();
+        let raw = fs::read(&path).unwrap();
+        assert!(raw.starts_with(&PLAIN_WALLET_MAGIC));
+
+        // Legitimate open with no passphrase still works on a plaintext wallet.
+        let opened = open_wallet_on_disk(&path, &raw, None, NetworkProfile::LocalDevnet).unwrap();
+        assert_eq!(opened.as_bytes(), &seed);
+
+        // Supplying ANY passphrase against a plaintext XCRSEED1 file MUST fail closed.
+        let err = match open_wallet_on_disk(
+            &path,
+            &raw,
+            Some("any-wrong-passphrase"),
+            NetworkProfile::LocalDevnet,
+        ) {
+            Ok(_) => panic!("plaintext XCRSEED1 must reject supplied passphrase"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        // Even if the caller passes stale encrypted bytes while disk holds plaintext XCRSEED1
+        // (TOCTOU swap), `open_wallet_on_disk` must still fail closed via `unlock_and_pair`.
+        let fake_enc_prefix = b"XCRENC06\x00\x00\x00\x00";
+        let err_toctou = match open_wallet_on_disk(
+            &path,
+            fake_enc_prefix,
+            Some("pass"),
+            NetworkProfile::LocalDevnet,
+        ) {
+            Ok(_) => panic!("TOCTOU swap to plaintext XCRSEED1 must fail closed"),
+            Err(e) => e,
+        };
+        assert_eq!(err_toctou.kind(), io::ErrorKind::PermissionDenied);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -722,7 +822,7 @@ mod tests {
 
         // Pair a duress decoy slot on disk.
         let decoy_seed =
-            xcr_wallet::duress_pin::set_duress_pin(&path, "real-pass-1", "9999", None).unwrap();
+            xcr_wallet::duress_pin::set_duress_pin(&path, "real-pass-1", "99998888", None).unwrap();
         let before = fs::read(&path).unwrap();
 
         // Calling unlock while already unlocked without current_password MUST NOT overwrite!
@@ -736,7 +836,7 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), before);
 
         // Supplying the duress PIN as current_password while the real wallet is unlocked MUST fail.
-        let (st, body) = gw.handle_unlock_or_encrypt(peer, "attacker-pass", Some("9999"));
+        let (st, body) = gw.handle_unlock_or_encrypt(peer, "attacker-pass", Some("99998888"));
         assert_eq!(st, "403 Forbidden", "{body}");
         assert_eq!(fs::read(&path).unwrap(), before);
 
@@ -750,8 +850,65 @@ mod tests {
             real_opened.seed.as_bytes(),
             gw.unlocked_seed.as_ref().unwrap().master()
         );
-        let decoy_opened = open_any_wallet(&rotated, Some("9999")).unwrap();
+        let decoy_opened = open_any_wallet(&rotated, Some("99998888")).unwrap();
         assert_eq!(decoy_opened.seed.as_bytes(), &decoy_seed);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotated_account_binding_is_honored_on_open_and_signing() {
+        let dir = scratch_dir("c30-rotated");
+        let path = dir.join("rotated.wallet");
+        let node: SocketAddr = "127.0.0.1:1".parse().unwrap();
+
+        let gw0 = LiveWalletGateway::open(
+            &path,
+            None,
+            node,
+            "devnet".into(),
+            NetworkProfile::LocalDevnet,
+        )
+        .unwrap();
+        let genesis_addr = gw0.account_addr.expect("unlocked genesis address");
+        drop(gw0);
+
+        let preserved_account = xcr_primitives::Address::from_bytes([0x7du8; 32]);
+        assert_ne!(preserved_account, genesis_addr);
+        let binding = xcr_crypto::custody_codecs::sidecars::AccountBindingRecord {
+            account_address: preserved_account,
+            active_scheme: xcr_crypto::SignatureScheme::HybridMlDsa87,
+            generation: 2,
+        };
+        let encoded = xcr_crypto::custody_codecs::sidecars::encode_account_binding(&binding)
+            .expect("encode rotated binding");
+        let binding_path = xcr_wallet::sidecar_path_for_network(
+            &path,
+            NetworkProfile::LocalDevnet,
+            "accountbinding",
+        );
+        xcr_sdk::owner_only::write_owner_only_file(&binding_path, &encoded).unwrap();
+
+        let gw1 = LiveWalletGateway::open(
+            &path,
+            None,
+            node,
+            "devnet".into(),
+            NetworkProfile::LocalDevnet,
+        )
+        .unwrap();
+        assert_eq!(gw1.account_addr, Some(preserved_account));
+        let (active_addr, active_kp) = gw1.active_account().expect("active account");
+        assert_eq!(active_addr, preserved_account);
+        assert_eq!(
+            active_kp.public_key().scheme,
+            xcr_crypto::SignatureScheme::HybridMlDsa87
+        );
+        let state = gw1.state_json();
+        assert!(
+            state.contains(&preserved_account.to_string()),
+            "state_json must display rotated account address: {state}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -110,7 +110,7 @@ fn send(addr: SocketAddr, method: &str, target: &str, headers: &str, body: &str)
 fn temp_dir(tag: &str) -> PathBuf {
     let d = env::temp_dir().join(format!("xcr_gw_micropass_{tag}_{}", std::process::id()));
     let _ = fs::remove_dir_all(&d);
-    fs::create_dir_all(&d).unwrap();
+    xcr_sdk::owner_only::ensure_owner_only_dir(&d).unwrap();
     d
 }
 
@@ -652,7 +652,10 @@ fn nothing_over_the_ceiling_or_from_a_site_without_a_budget_is_paid_unasked() {
         ("a contact name", good.replace(&recipient, "@alice")),
         (
             "no amount",
-            good.replace(r#""amount_bits":"10000""#, r#""amount_bits":"0""#),
+            good.replace(
+                &format!(r#""amount_bits":"{}""#, xcr_primitives::BITS_PER_CHIP),
+                r#""amount_bits":"0""#,
+            ),
         ),
     ] {
         let r = ask(&bad);
@@ -778,7 +781,35 @@ fn a_site_is_paid_within_its_budget_and_the_visitor_is_asked_beyond_it() {
         cli_init_wallet(&WalletFile::new(&visitor_wallet), [0xC2; 32], node).unwrap();
     let shop = start_shop_gateway(&shop_wallet, node);
     let wallet = start_gateway(&visitor_wallet, node);
-    let fee = 500u64; // the wallet's fee for a private payment
+    let fee_for_nonce = |nonce: u64| -> u128 {
+        let sig_len = if nonce == 0 {
+            xcr_crypto::HYBRID_SIGNATURE_WITH_KEY_BYTES
+        } else {
+            xcr_crypto::HYBRID_SIGNATURE_BYTES
+        };
+        let kind = xcr_primitives::TransactionKind::FastTransfer {
+            from: xcr_primitives::Address::default(),
+            to_stealth: xcr_primitives::Address::default(),
+            stealth_view_tag: 0,
+            amount: Amount::from_bits(1),
+            fee: Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS),
+            nonce,
+            commitment: xcr_primitives::Hash32::ZERO,
+            innocence_nullifier: None,
+        };
+        let probe = xcr_p2p::NodeRpcRequest::SubmitBulletproofFastPay {
+            tx: xcr_primitives::Transaction::new(
+                xcr_primitives::Hash32::ZERO,
+                kind,
+                vec![0u8; sig_len],
+            ),
+            value_commitment: [0u8; 32],
+            bulletproof_672: Vec::new(),
+        };
+        xcr_state_transition::weight_scaled_fee(&probe, xcr_primitives::MIN_BASE_FEE_BITS).bits()
+    };
+    let fees_for_payments = |count: u64| -> u128 { (0..count).map(&fee_for_nonce).sum() };
+    let chip = xcr_primitives::BITS_PER_CHIP;
     let spent = |start: Amount| start.bits() - balance(&visitor_wallet, node).bits();
 
     // The visitor gives the news site 0.05 XCR a month, at most 0.02 at once.
@@ -805,7 +836,7 @@ fn a_site_is_paid_within_its_budget_and_the_visitor_is_asked_beyond_it() {
     assert_eq!(paid.decision(), "paid", "{}", paid.body);
     assert!(paid.body.contains(r#""auto":true"#), "{}", paid.body);
     assert!(!paid.cors() && !paid.has_header("set-cookie"));
-    assert_eq!(spent(start), 10_000 + fee);
+    assert_eq!(spent(start), chip + fees_for_payments(1));
     let authorization = json_string_field(&paid.body, "authorization").unwrap();
 
     // What the site is handed: its own challenge back, the amount, and a random receipt id.
@@ -817,7 +848,7 @@ fn a_site_is_paid_within_its_budget_and_the_visitor_is_asked_beyond_it() {
     );
     assert_eq!(cred.resource, "/articles/1");
     assert_eq!(cred.mac_hex, json_string_field(&ch1, "mac").unwrap());
-    assert_eq!(cred.paid_bits, 10_000);
+    assert_eq!(cred.paid_bits, chip);
     let visitor_hex = xcr_primitives::Hash32(visitor_account.0).to_hex();
     let state = send(wallet, "GET", "/api/state", &same_origin(wallet), "").body;
     let visitor_stealth = json_string_field(&state, "stealth_uri").unwrap();
@@ -859,7 +890,7 @@ fn a_site_is_paid_within_its_budget_and_the_visitor_is_asked_beyond_it() {
     let replay = ask(NEWS, &ch1);
     assert_eq!(replay.decision(), "refused", "{}", replay.body);
     assert!(replay.body.contains("already paid"), "{}", replay.body);
-    assert_eq!(spent(start), 10_000 + fee);
+    assert_eq!(spent(start), chip + fees_for_payments(1));
     // Nor through another site with no budget of its own.
     assert_eq!(ask("https://evil.example", &ch1).decision(), "refused");
 
@@ -867,7 +898,7 @@ fn a_site_is_paid_within_its_budget_and_the_visitor_is_asked_beyond_it() {
     let ch2 = challenge(shop, "/articles/2", "0.03");
     let asked = ask(NEWS, &ch2);
     assert_eq!(asked.decision(), "confirm", "{}", asked.body);
-    assert_eq!(spent(start), 10_000 + fee);
+    assert_eq!(spent(start), chip + fees_for_payments(1));
     let confirm_id = json_string_field(&asked.body, "confirm_id").unwrap();
     // The site can't confirm for the visitor, even holding the id.
     let forged = send(
@@ -881,7 +912,7 @@ fn a_site_is_paid_within_its_budget_and_the_visitor_is_asked_beyond_it() {
         &format!(r#"{{"confirm_id":"{confirm_id}"}}"#),
     );
     assert_eq!(forged.code, 403, "{}", forged.body);
-    assert_eq!(spent(start), 10_000 + fee);
+    assert_eq!(spent(start), chip + fees_for_payments(1));
     // The visitor presses Pay.
     let confirmed = confirm(&format!(r#"{{"confirm_id":"{confirm_id}"}}"#));
     assert_eq!(confirmed.decision(), "paid", "{}", confirmed.body);
@@ -890,13 +921,13 @@ fn a_site_is_paid_within_its_budget_and_the_visitor_is_asked_beyond_it() {
         "{}",
         confirmed.body
     );
-    assert_eq!(spent(start), 40_000 + 2 * fee);
+    assert_eq!(spent(start), 4 * chip + fees_for_payments(2));
     // Pressing it twice pays once.
     assert_eq!(
         confirm(&format!(r#"{{"confirm_id":"{confirm_id}"}}"#)).decision(),
         "refused"
     );
-    assert_eq!(spent(start), 40_000 + 2 * fee);
+    assert_eq!(spent(start), 4 * chip + fees_for_payments(2));
     let ok = verify(
         &json_string_field(&confirmed.body, "authorization").unwrap(),
         "/articles/2",
@@ -915,15 +946,15 @@ fn a_site_is_paid_within_its_budget_and_the_visitor_is_asked_beyond_it() {
         "{}",
         asked.body
     );
-    assert_eq!(spent(start), 40_000 + 2 * fee);
+    assert_eq!(spent(start), 4 * chip + fees_for_payments(2));
     let last = ask(NEWS, &challenge(shop, "/articles/4", "0.01"));
     assert_eq!(last.decision(), "paid", "{}", last.body);
-    assert_eq!(spent(start), 50_000 + 3 * fee);
+    assert_eq!(spent(start), 5 * chip + fees_for_payments(3));
     for amount in ["0.01", "0.000001"] {
         let r = ask(NEWS, &challenge(shop, "/articles/5", amount));
         assert_eq!(r.decision(), "confirm", "{amount}: {}", r.body);
     }
-    assert_eq!(spent(start), 50_000 + 3 * fee);
+    assert_eq!(spent(start), 5 * chip + fees_for_payments(3));
     let sites = send(
         wallet,
         "GET",
@@ -956,7 +987,7 @@ fn a_site_is_paid_within_its_budget_and_the_visitor_is_asked_beyond_it() {
         ask(blog, &challenge(shop, "/posts/3", "0.005")).decision(),
         "confirm"
     );
-    assert_eq!(spent(start), 60_000 + 5 * fee);
+    assert_eq!(spent(start), 6 * chip + fees_for_payments(5));
     // The news site's budget is its own: still used up.
     assert_eq!(
         ask(NEWS, &challenge(shop, "/articles/6", "0.001")).decision(),
@@ -988,5 +1019,5 @@ fn a_site_is_paid_within_its_budget_and_the_visitor_is_asked_beyond_it() {
     assert_eq!(lock.code, 200);
     let r = ask(blog, &challenge(shop, "/posts/4", "0.001"));
     assert_eq!(r.decision(), "refused", "{}", r.body);
-    assert_eq!(spent(start), 60_000 + 5 * fee);
+    assert_eq!(spent(start), 6 * chip + fees_for_payments(5));
 }

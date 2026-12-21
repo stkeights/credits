@@ -41,9 +41,9 @@ use std::borrow::Cow;
 use std::io;
 use std::path::Path;
 
-use xcr_consensus::EpochLifecycleEngine;
-use xcr_crypto::Keypair;
-use xcr_primitives::{Address, Amount};
+use xcr_consensus::{QuorumCommittee, RuleSchedule};
+use xcr_crypto::{HybridKeyBundle, Keypair};
+use xcr_primitives::{Address, Amount, EpochId, Hash32, MonetaryPhase};
 use xcr_sdk::{
     CreditWallet, PaymentRequestUri, QrCode, encode_mnemonic_24, format_well_known_pay_json,
     parse_decimal_xcr,
@@ -59,11 +59,25 @@ use crate::{
     percent_decode, query_param,
 };
 
+/// Maximum HTTP request size (`256 KiB`) accepted by the standalone web-wallet gateway, matching
+/// [`crate::live_wallet::MAX_LIVE_WALLET_REQUEST_BYTES`] so `SLH-DSA-256s` and multisig payloads
+/// succeed consistently.
+pub(crate) const MAX_STANDALONE_REQUEST_BYTES: usize = 256 * 1024;
+
+pub(super) struct StandaloneEpochState {
+    pub(super) current_epoch: EpochId,
+    pub(super) current_epoch_seed: Hash32,
+    pub(super) active_committee: Option<QuorumCommittee>,
+    pub(super) phase: MonetaryPhase,
+}
+
 struct GatewayRuntime {
     ledger: PersistentLedger,
-    lifecycle: EpochLifecycleEngine,
+    rules: RuleSchedule,
+    epoch_state: StandaloneEpochState,
     validators: Vec<(Address, Keypair)>,
     wallet: CreditWallet,
+    wallet_key_bundle: Option<HybridKeyBundle>,
     merchant: CreditWallet,
     /// The network every signature in this process is made for.
     chain: xcr_primitives::ChainDomain,
@@ -90,7 +104,7 @@ pub fn serve_gateway_with_token(
     let rendered_wallet_html = WALLET_AND_POS_HTML.replace("__XCR_CSRF_TOKEN__", &csrf_token);
 
     let wallet_addr = listeners.wallet_addr();
-    let intake = Intake::start_gateway(listeners, 16_384)?;
+    let intake = Intake::start_gateway(listeners, MAX_STANDALONE_REQUEST_BYTES)?;
     let mut gate = crate::operator::gate_for(
         wallet_addr,
         operator_token,
@@ -223,7 +237,7 @@ pub fn serve_gateway_with_token(
                 let parsed_amt = if let Some(amt_s) = query_param(query, "amount") {
                     parse_decimal_xcr(&percent_decode(amt_s))
                 } else if let Some(chips_s) = query_param(query, "chips") {
-                    chips_s.parse::<u64>().ok().and_then(Amount::from_chips)
+                    chips_s.parse::<u128>().ok().and_then(Amount::from_chips)
                 } else {
                     Amount::from_chips(100)
                 };
@@ -297,15 +311,18 @@ pub fn serve_gateway_with_token(
                 Cow::Owned(rt.handle_light_verify()),
             ),
             ("POST", "/api/pay") => {
-                let chips_res = if let Some(amt_s) = query_param(query, "amount") {
-                    parse_decimal_xcr(&percent_decode(amt_s))
-                        .map(|parsed| (parsed.bits() / 10_000).max(1))
+                let amount_res = if let Some(amt_s) = query_param(query, "amount") {
+                    parse_decimal_xcr(&percent_decode(amt_s)).filter(|a| !a.is_zero())
                 } else if let Some(chips_s) = query_param(query, "chips") {
-                    chips_s.parse::<u64>().ok()
+                    chips_s
+                        .parse::<u128>()
+                        .ok()
+                        .and_then(Amount::from_chips)
+                        .filter(|a| !a.is_zero())
                 } else {
-                    Some(100)
+                    Amount::from_chips(100)
                 };
-                match chips_res {
+                match amount_res {
                     None => (
                         "400 Bad Request",
                         "application/json",
@@ -313,12 +330,12 @@ pub fn serve_gateway_with_token(
                             r#"{"accepted":false,"error":"invalid or overflowing XCR amount"}"#,
                         ),
                     ),
-                    Some(chips) => {
+                    Some(amount) => {
                         let invoice = query_param(query, "invoice")
                             .map(percent_decode)
                             .unwrap_or_else(|| "POS-0001".to_owned());
                         let regulated = query_param(query, "regulated") != Some("0");
-                        match rt.handle_pay(chips, &invoice, regulated) {
+                        match rt.handle_pay(amount, &invoice, regulated) {
                             Ok(json) => ("200 OK", "application/json", Cow::Owned(json)),
                             Err(e) => (
                                 "500 Internal Server Error",
@@ -354,11 +371,11 @@ pub fn serve_gateway_with_token(
             ("POST", "/api/scan-stealth") => (
                 "200 OK",
                 "application/json",
-                Cow::Borrowed(r#"{"scanned":0,"claimed":0,"amount":"∀ 0.000000 XCR"}"#),
+                Cow::Borrowed(r#"{"scanned":0,"claimed":0,"amount":"∀ 0.000000000000 XCR"}"#),
             ),
             ("POST", "/api/vault/queue") => {
                 let credits = query_param(query, "credits")
-                    .and_then(|v| v.parse::<u64>().ok())
+                    .and_then(|v| v.parse::<u128>().ok())
                     .unwrap_or(50);
                 let res = match Amount::from_credits(credits).and_then(|amt| {
                     rt.wallet
@@ -421,7 +438,7 @@ mod tests {
         let mut dir = env::temp_dir();
         dir.push(format!("xcr_gateway_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        xcr_sdk::owner_only::ensure_owner_only_dir(&dir).unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -474,10 +491,30 @@ mod tests {
         assert_eq!(code_pay, 200);
         assert!(pay_json.contains(r#""accepted":true"#), "{pay_json}");
         assert!(pay_json.contains(r#""latency_ms":"#), "{pay_json}");
-        assert!(pay_json.contains(r#""bulletproof_bytes":672"#));
-        assert!(pay_json.contains(r#""fee_endurance":"0.000075 XCR""#));
-        assert!(pay_json.contains(r#""fee_burned":"0.000075 XCR""#));
+        assert!(pay_json.contains(r#""bulletproof_bytes":0"#), "{pay_json}");
+        let split = xcr_primitives::FeeSplit::compute(Amount::from_bits(
+            xcr_primitives::MIN_BASE_FEE_BITS * 10,
+        ));
+        assert!(
+            pay_json.contains(&format!(r#""fee_endurance":"{}""#, split.endurance_deposit)),
+            "{pay_json}"
+        );
+        assert!(
+            pay_json.contains(&format!(r#""fee_burned":"{}""#, split.burned)),
+            "{pay_json}"
+        );
         assert!(pay_json.contains(r#""decrypted_invoice":"CAFE-ZRH-99""#));
+
+        // Sub-chip decimal payment (`0.0001` XCR = 100_000_000 bits < 1 chip) settles cleanly
+        // without overcharging 1 chip, and zero amounts are rejected with 400 Bad Request (`S6 #6`).
+        let (code_sub, sub_json) = op(
+            "POST",
+            "/api/pay?amount=0.0001&invoice=SUB-CHIP&regulated=0",
+        );
+        assert_eq!(code_sub, 200, "{sub_json}");
+        assert!(sub_json.contains(r#""accepted":true"#), "{sub_json}");
+        let (code_zero, zero_json) = op("POST", "/api/pay?amount=0");
+        assert_eq!(code_zero, 400, "{zero_json}");
 
         // Standalone /api/export-mnemonic matches /api/backup when called with session CSRF token:
         let (exp_code, exp_body) = crate::operator::operator_request(
@@ -589,7 +626,7 @@ mod tests {
         let mut dir = env::temp_dir();
         dir.push(format!("xcr_gateway_stall_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        xcr_sdk::owner_only::ensure_owner_only_dir(&dir).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let srv_dir = dir.clone();
@@ -630,6 +667,59 @@ mod tests {
             started.elapsed()
         );
         drop(stalled);
+
+        let _ = crate::operator::operator_request(addr, &token, "POST", "/api/shutdown", "", b"");
+        handle.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn standalone_intake_cap_allows_slh_dsa_256s_and_rejects_over_256_kib() {
+        const { assert!(MAX_STANDALONE_REQUEST_BYTES >= 256 * 1024) };
+        assert_eq!(MAX_STANDALONE_REQUEST_BYTES, 256 * 1024);
+
+        let mut dir = env::temp_dir();
+        dir.push(format!(
+            "xcr_standalone_body_cap_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        xcr_sdk::owner_only::ensure_owner_only_dir(&dir).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_dir = dir.clone();
+        let listeners = GatewayListeners::wallet_only(listener);
+        let handle = thread::spawn(move || serve_gateway(listeners, &srv_dir).unwrap());
+        let token = operator_token(&dir);
+
+        // ~128 KiB POST body reaches the route handler cleanly (NOT 413 Payload Too Large).
+        let medium = format!(r#"{{"data":"{}"}}"#, " ".repeat(128 * 1024));
+        let (med_code, med_body) = crate::operator::operator_request(
+            addr,
+            &token,
+            "POST",
+            "/api/checkout-status",
+            "Content-Type: application/json\r\n",
+            medium.as_bytes(),
+        )
+        .unwrap();
+        assert_ne!(
+            med_code, 413,
+            "128 KiB body must not be rejected as 413 on standalone: {med_body}"
+        );
+
+        // > 256 KiB POST body is rejected with 413 Payload Too Large.
+        let oversized = vec![b'a'; MAX_STANDALONE_REQUEST_BYTES + 1];
+        let (over_code, over_body) = crate::operator::operator_request(
+            addr,
+            &token,
+            "POST",
+            "/api/checkout-status",
+            "Content-Type: application/json\r\n",
+            &oversized,
+        )
+        .unwrap();
+        assert_eq!(over_code, 413, "{over_body}");
 
         let _ = crate::operator::operator_request(addr, &token, "POST", "/api/shutdown", "", b"");
         handle.join().unwrap();

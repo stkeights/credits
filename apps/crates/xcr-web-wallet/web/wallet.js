@@ -33,6 +33,8 @@
 // ============================================================================================== //
 
     const CSRF = "__XCR_CSRF_TOKEN__";
+    const BITS_PER_XCR = 1_000_000_000_000n;
+    const MAX_U128 = (1n << 128n) - 1n;
     let posWatchTimer = null;
     let toastTimer = null;
     let qrScanTimer = null;
@@ -205,8 +207,26 @@
       if (dest) document.getElementById('payTo').value = decodeURIComponent(dest);
       if (q) {
         const params = new URLSearchParams(q);
-        if (params.get('chips')) document.getElementById('payAmount').value = (Number(params.get('chips')) / 100).toFixed(2);
-        if (params.get('bits')) document.getElementById('payAmount').value = (Number(params.get('bits')) / 1000000).toFixed(6);
+        const rawChips = params.get('chips');
+        if (rawChips) {
+          const trimmedChips = rawChips.trim();
+          if (trimmedChips.length <= 29 && /^\d+$/.test(trimmedChips)) {
+            const chips = BigInt(trimmedChips);
+            if (chips * 10_000_000_000n <= MAX_U128) {
+              document.getElementById('payAmount').value = `${chips / 100n}.${String(chips % 100n).padStart(2, '0')}`;
+            }
+          }
+        }
+        const rawBits = params.get('bits');
+        if (rawBits) {
+          const trimmedBits = rawBits.trim();
+          if (trimmedBits.length <= 39 && /^\d+$/.test(trimmedBits)) {
+            const parsedBits = BigInt(trimmedBits);
+            if (parsedBits <= MAX_U128) {
+              document.getElementById('payAmount').value = formatBitsToXcr(parsedBits);
+            }
+          }
+        }
         const inv = params.get('inv') || '';
         const memo = params.get('memo') || '';
         const combined = inv && memo ? `${inv}: ${memo}` : (inv || memo);
@@ -744,17 +764,21 @@
       if (r.ok) showToast('✓ Multisig member share signed');
     }
     let activeChanId = '';
-    let activeChanDepositBits = 0;
-    let activeChanCumulativeBits = 0;
+    let activeChanDepositBits = 0n;
+    let activeChanCumulativeBits = 0n;
     function parseXcrToBits(raw) {
       const s = String(raw || '').trim();
-      if (!/^\d+(\.\d{1,6})?$/.test(s)) return 0;
+      if (!/^\d+(\.\d{1,12})?$/.test(s)) return 0n;
       const [whole, frac = ''] = s.split('.');
-      return Number(whole) * 1_000_000 + Number(frac.padEnd(6, '0'));
+      const total = BigInt(whole) * BITS_PER_XCR + BigInt(frac.padEnd(12, '0'));
+      if (total > MAX_U128) return 0n;
+      return total;
     }
     function formatBitsToXcr(bits) {
-      const whole = Math.floor(bits / 1_000_000);
-      const frac = String(bits % 1_000_000).padStart(6, '0');
+      const val = typeof bits === 'bigint' ? bits : BigInt(bits);
+      if (val < 0n) return '0.000000000000';
+      const whole = val / BITS_PER_XCR;
+      const frac = String(val % BITS_PER_XCR).padStart(12, '0');
       return `${whole}.${frac}`;
     }
     async function lockHtlcSwap() {
@@ -772,7 +796,7 @@
       const rawTo = (toEl && toEl.value.trim()) || document.getElementById('payTo').value.trim();
       const depStr = (document.getElementById('chanDep').value || '5.00').trim();
       const depBits = parseXcrToBits(depStr);
-      if (depBits <= 0) {
+      if (depBits <= 0n) {
         showToast('Enter a valid PayChan deposit amount in XCR.');
         return;
       }
@@ -780,9 +804,9 @@
       if (r.ok) {
         activeChanId = r.channel_id;
         activeChanDepositBits = depBits;
-        activeChanCumulativeBits = 0;
+        activeChanCumulativeBits = 0n;
         document.getElementById('chanBox').value = r.channel_id;
-        document.getElementById('chanStatus').textContent = `Channel open: 0.000000 / ${formatBitsToXcr(depBits)} XCR signed`;
+        document.getElementById('chanStatus').textContent = `Channel open: 0.000000000000 / ${formatBitsToXcr(depBits)} XCR signed`;
       } else {
         document.getElementById('chanStatus').textContent = `Error: ${r.error || 'Failed to open channel'}`;
       }
@@ -792,12 +816,12 @@
       const cid = activeChanId || document.getElementById('chanBox').value.trim();
       const stepStr = (document.getElementById('chanStep').value || '1.25').trim();
       const stepBits = parseXcrToBits(stepStr);
-      if (!cid || stepBits <= 0) {
+      if (!cid || stepBits <= 0n) {
         showToast('Open a channel (or enter a 64-hex channel ID) and positive tick step.');
         return;
       }
       const nextBits = activeChanCumulativeBits + stepBits;
-      if (activeChanDepositBits > 0 && nextBits > activeChanDepositBits) {
+      if (activeChanDepositBits > 0n && nextBits > activeChanDepositBits) {
         showToast(`Cumulative ${formatBitsToXcr(nextBits)} XCR exceeds channel deposit ${formatBitsToXcr(activeChanDepositBits)} XCR.`);
         return;
       }
@@ -807,7 +831,7 @@
         activeChanId = cid;
         activeChanCumulativeBits = nextBits;
         document.getElementById('chanBox').value = r.voucher;
-        const cap = activeChanDepositBits > 0 ? ` / ${formatBitsToXcr(activeChanDepositBits)}` : '';
+        const cap = activeChanDepositBits > 0n ? ` / ${formatBitsToXcr(activeChanDepositBits)}` : '';
         document.getElementById('chanStatus').textContent = `Signed cumulative voucher: ${nextXcr}${cap} XCR`;
       } else {
         document.getElementById('chanStatus').textContent = `Error: ${r.error || 'Tick failed'}`;
@@ -818,8 +842,8 @@
       const r = await apiPost(`/api/paychan/close?voucher=${v}`);
       if (r.ok) {
         activeChanId = '';
-        activeChanDepositBits = 0;
-        activeChanCumulativeBits = 0;
+        activeChanDepositBits = 0n;
+        activeChanCumulativeBits = 0n;
         document.getElementById('chanStatus').textContent = 'Channel settled.';
       }
       showToast(r.message || r.error || 'Closed');

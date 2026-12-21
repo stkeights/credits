@@ -37,17 +37,87 @@
 
 use std::time::Duration;
 
-use xcr_bulletproofs::BulletproofRange64;
 use xcr_crypto::{
-    Scalar, StealthMetaAddress, derive_stealth_output_with_memo_key, domain_hash,
+    HYBRID_SIGNATURE_BYTES, HYBRID_SIGNATURE_WITH_KEY_BYTES, HYBRID87_SIGNATURE_BYTES,
+    HYBRID87_SIGNATURE_WITH_KEY_BYTES, SignatureScheme, StealthMetaAddress, StealthOutput,
+    derive_stealth_output_with_memo_key, domain_hash, max_signature_bytes_for_scheme,
     seal_stealth_memo, zeroize_bytes,
 };
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
-use xcr_primitives::{Amount, FeeSplit, Transaction, TransactionKind};
+use xcr_primitives::{
+    Address, Amount, ChainDomain, FeeSplit, Hash32, MIN_BASE_FEE_BITS, Transaction, TransactionKind,
+};
 use xcr_sdk::{EncryptedActivityLog, parse_decimal_xcr};
 
 use super::{LIVE_RPC_TIMEOUT, LiveWalletGateway};
 use crate::json_escape;
+
+/// Exact canonical wire signature length emitted by `xcr_sdk::sign_fast_transfer_agile` for
+/// `(scheme, nonce)`, used to size the initial weight-scaled fee probe without double-signing.
+pub(super) fn expected_fast_transfer_sig_bytes(scheme: SignatureScheme, nonce: u64) -> usize {
+    match scheme {
+        SignatureScheme::HybridSchnorr25519MlDsa65 => {
+            if nonce == 0 {
+                HYBRID_SIGNATURE_WITH_KEY_BYTES
+            } else {
+                HYBRID_SIGNATURE_BYTES
+            }
+        }
+        SignatureScheme::HybridMlDsa87 => {
+            if nonce == 0 {
+                HYBRID87_SIGNATURE_WITH_KEY_BYTES
+            } else {
+                HYBRID87_SIGNATURE_BYTES
+            }
+        }
+        other => max_signature_bytes_for_scheme(other),
+    }
+}
+
+/// Computes the canonical weight-scaled minimum fee for a compact `SubmitBulletproofFastPay`
+/// signed by `scheme` at `nonce` using `xcr_state_transition::weight_scaled_fee`.
+pub(super) fn fast_transfer_weight_fee(scheme: SignatureScheme, nonce: u64) -> Amount {
+    let kind = TransactionKind::FastTransfer {
+        from: Address::default(),
+        to_stealth: Address::default(),
+        stealth_view_tag: 0,
+        amount: Amount::from_bits(1),
+        fee: Amount::from_bits(MIN_BASE_FEE_BITS),
+        nonce,
+        commitment: Hash32::ZERO,
+        innocence_nullifier: None,
+    };
+    let probe = NodeRpcRequest::SubmitBulletproofFastPay {
+        tx: Transaction::new(
+            Hash32::ZERO,
+            kind,
+            vec![0u8; expected_fast_transfer_sig_bytes(scheme, nonce)],
+        ),
+        value_commitment: [0u8; 32],
+        bulletproof_672: Vec::new(),
+    };
+    xcr_state_transition::weight_scaled_fee(&probe, MIN_BASE_FEE_BITS)
+}
+
+/// Builds and signs an RPC request whose fee satisfies `xcr_state_transition::weight_scaled_fee`
+/// for its canonical wire weight at `base_fee_bits` (including ~30 KB `SLH-DSA-256s` signatures).
+pub(super) fn build_weight_fee_request<E>(
+    base_fee_bits: u128,
+    initial_fee: Amount,
+    mut build: impl FnMut(Amount) -> Result<NodeRpcRequest, E>,
+) -> Result<(NodeRpcRequest, Amount), E> {
+    let mut fee = initial_fee.max(Amount::from_bits(base_fee_bits));
+    for _ in 0..3 {
+        let req = build(fee)?;
+        let needed = xcr_state_transition::weight_scaled_fee(&req, base_fee_bits);
+        if fee >= needed {
+            return Ok((req, fee));
+        }
+        fee = needed;
+    }
+    let req = build(fee)?;
+    Ok((req, fee))
+}
 
 /// Splits a legacy `dest:amount[:memo]` leg even when `dest` contains colons (such as
 /// `address/private:...` or `xcr:...`).
@@ -185,6 +255,97 @@ pub(super) fn resolve_effective_amount(
     }
 }
 
+/// Builds an IFR-11 compact zero-Bulletproof `SubmitBulletproofFastPay` request (`0`-byte range
+/// proof) supporting arbitrary `u128` amounts (including payments above the `u64::MAX`-bit
+/// Bulletproof64 ceiling).
+///
+/// Returns `(rpc_request, stealth_output, memo_key)`. The caller MUST zeroize `memo_key` after
+/// sealing any stealth memo.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_compact_fast_pay_request(
+    chain: &ChainDomain,
+    master_seed: &[u8; 32],
+    account_addr: Address,
+    nonce: u64,
+    target_meta: &StealthMetaAddress,
+    recipient_label: &str,
+    effective_memo: &str,
+    amount: Amount,
+    fee: Amount,
+) -> Result<(NodeRpcRequest, StealthOutput, [u8; 32]), &'static str> {
+    let (_, mut kp, _) = xcr_wallet::key_change::resolve_active_account_for_seed(master_seed);
+    build_compact_fast_pay_request_with_keypair(
+        chain,
+        master_seed,
+        &mut kp,
+        account_addr,
+        nonce,
+        target_meta,
+        recipient_label,
+        effective_memo,
+        amount,
+        fee,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_compact_fast_pay_request_with_keypair(
+    chain: &ChainDomain,
+    master_seed: &[u8; 32],
+    kp: &mut xcr_crypto::Keypair,
+    account_addr: Address,
+    nonce: u64,
+    target_meta: &StealthMetaAddress,
+    recipient_label: &str,
+    effective_memo: &str,
+    amount: Amount,
+    fee: Amount,
+) -> Result<(NodeRpcRequest, StealthOutput, [u8; 32]), &'static str> {
+    let mut eph_seed = domain_hash(
+        "XCR.CLI.EPH.V1",
+        &[
+            master_seed,
+            &nonce.to_le_bytes(),
+            recipient_label.as_bytes(),
+            effective_memo.as_bytes(),
+        ],
+    )
+    .0;
+    let Some((stealth_out, mut stealth_tweak, memo_key)) =
+        derive_stealth_output_with_memo_key(target_meta, &eph_seed)
+    else {
+        zeroize_bytes(&mut eph_seed);
+        return Err("recipient stealth address has an invalid ML-KEM key");
+    };
+    zeroize_bytes(&mut eph_seed);
+    zeroize_bytes(&mut stealth_tweak);
+
+    // IFR-11 compact zero-range-proof commitment (`0` Bulletproof bytes): saves 672 B per packet,
+    // skips client Bulletproof64 CPU, and supports full `u128` payment amounts without any cap.
+    let (v_commit_bytes, commitment_hash) =
+        xcr_consensus::plaintext_fast_transfer_commitment(&account_addr, nonce, amount);
+    let kind = TransactionKind::FastTransfer {
+        from: account_addr,
+        to_stealth: stealth_out.one_time_address,
+        stealth_view_tag: stealth_out.view_tag,
+        amount,
+        fee,
+        nonce,
+        commitment: commitment_hash,
+        innocence_nullifier: None,
+    };
+    let (tx_id, sig_bytes) = xcr_sdk::sign_fast_transfer_agile(chain, kp, &kind)
+        .map_err(|_| "active account keypair failed to sign FastTransfer")?;
+
+    let req = NodeRpcRequest::SubmitBulletproofFastPay {
+        tx: Transaction::new(tx_id, kind, sig_bytes),
+        value_commitment: v_commit_bytes,
+        bulletproof_672: Vec::new(),
+    };
+    Ok((req, stealth_out, memo_key))
+}
+
 impl LiveWalletGateway {
     /// Resolves a recipient (or, when it's blank, the invoice text) with the resolver every
     /// wallet shares, using this wallet's saved contacts and node. Unrecognised text is an
@@ -245,7 +406,6 @@ impl LiveWalletGateway {
                 .to_owned();
         };
         let master_seed = seed_guard.as_bytes();
-        let fee = Amount::from_bits(500);
 
         let (target_meta, uri_amt, uri_memo) = match self.resolve_target(recipient, invoice) {
             Ok(t) => t,
@@ -260,8 +420,12 @@ impl LiveWalletGateway {
             }
         };
 
-        let mut kp = xcr_sdk::account_keypair(master_seed);
-        let account_addr = self.account_addr.unwrap_or_else(|| kp.address());
+        let (active_addr, mut active_kp) = super::session::active_account_for_wallet_network(
+            &self.wallet_path,
+            self.network,
+            master_seed,
+        );
+        let account_addr = self.account_addr.unwrap_or(active_addr);
 
         let Ok(NodeRpcResponse::AccountInfo {
             found: true, nonce, ..
@@ -283,62 +447,51 @@ impl LiveWalletGateway {
             uri_memo.unwrap_or_default()
         };
 
-        let mut eph_seed = domain_hash(
-            "XCR.CLI.EPH.V1",
-            &[
-                master_seed,
-                &nonce.to_le_bytes(),
-                recipient.as_bytes(),
-                effective_memo.as_bytes(),
-            ],
-        )
-        .0;
-        let Some((stealth_out, _stealth_tweak, mut memo_key)) =
-            derive_stealth_output_with_memo_key(&target_meta, &eph_seed)
-        else {
-            zeroize_bytes(&mut eph_seed);
-            return r#"{"accepted":false,"ok":false,"error":"recipient stealth address has an invalid ML-KEM key"}"#
-                .to_owned();
+        let mut fee = fast_transfer_weight_fee(active_kp.public_key().scheme, nonce);
+        let (req, stealth_out, mut memo_key) = {
+            let mut built = None;
+            for _ in 0..3 {
+                match build_compact_fast_pay_request_with_keypair(
+                    &seed_guard.chain_domain(),
+                    master_seed,
+                    &mut active_kp,
+                    account_addr,
+                    nonce,
+                    &target_meta,
+                    recipient,
+                    &effective_memo,
+                    amount,
+                    fee,
+                ) {
+                    Ok((candidate_req, out, mut mk)) => {
+                        let needed = xcr_state_transition::weight_scaled_fee(
+                            &candidate_req,
+                            MIN_BASE_FEE_BITS,
+                        );
+                        if fee >= needed {
+                            built = Some((candidate_req, out, mk));
+                            break;
+                        }
+                        zeroize_bytes(&mut mk);
+                        fee = needed;
+                    }
+                    Err(e) => {
+                        return format!(
+                            r#"{{"accepted":false,"ok":false,"error":"{}"}}"#,
+                            json_escape(e)
+                        );
+                    }
+                }
+            }
+            match built {
+                Some(b) => b,
+                None => {
+                    return r#"{"accepted":false,"ok":false,"error":"failed to converge weight-scaled fee"}"#
+                        .to_owned();
+                }
+            }
         };
-        zeroize_bytes(&mut eph_seed);
-
-        // The blinding and the proof's randomness come from the output's memo key, never from
-        // `stealth_tweak`, which the recipient publishes when it claims (XCR-07).
-        let gamma =
-            Scalar::hash_from_parts("XCR.GW.BP_GAMMA.V2", &[&memo_key, &nonce.to_le_bytes()]);
-        let mut bp_seed = domain_hash("XCR.GW.BP_SEED.V2", &[&memo_key, &nonce.to_le_bytes()]).0;
-        let Some((v_commit, bp_proof)) = BulletproofRange64::prove(amount, gamma, 64, &bp_seed)
-        else {
-            zeroize_bytes(&mut bp_seed);
-            zeroize_bytes(&mut memo_key);
-            return r#"{"accepted":false,"error":"Bulletproof prove failed"}"#.to_owned();
-        };
-        zeroize_bytes(&mut bp_seed);
-        let bp_bytes = bp_proof.to_bytes();
-
-        let commitment_hash = domain_hash("XCR.CLI.COMMIT_TAG.V1", &[&v_commit.to_bytes()]);
-        let kind = TransactionKind::FastTransfer {
-            from: account_addr,
-            to_stealth: stealth_out.one_time_address,
-            stealth_view_tag: stealth_out.view_tag,
-            amount,
-            fee,
-            nonce,
-            commitment: commitment_hash,
-            innocence_nullifier: None,
-        };
-        let (tx_id, sig_bytes) =
-            xcr_sdk::sign_fast_transfer(&seed_guard.chain_domain(), &mut kp, &kind);
-
-        let req = NodeRpcRequest::SubmitBulletproofFastPay {
-            tx: Transaction {
-                id: tx_id,
-                kind,
-                signature_bytes: sig_bytes,
-            },
-            value_commitment: v_commit.to_bytes(),
-            bulletproof_672: bp_bytes.clone(),
-        };
+        let bp_bytes_len = 0usize;
 
         let out = match rpc_call(self.node_addr, &req, LIVE_RPC_TIMEOUT) {
             Ok(NodeRpcResponse::FastPayReceipt {
@@ -353,12 +506,9 @@ impl LiveWalletGateway {
                 let encrypted_memo = seal_stealth_memo(&memo_key, &effective_memo);
                 let announce_err = match rpc_call(
                     self.node_addr,
-                    &NodeRpcRequest::AnnounceStealthOutputV2 {
-                        one_time_address: stealth_out.one_time_address,
-                        ephemeral_pub: stealth_out.ephemeral_pub,
-                        view_tag: stealth_out.view_tag,
+                    &NodeRpcRequest::AnnounceStealthOutputV3 {
+                        output_bytes: stealth_out.to_bytes(),
                         encrypted_memo,
-                        kem_ciphertext: stealth_out.kem_ciphertext.clone(),
                     },
                     Duration::from_millis(2_500),
                 ) {
@@ -381,7 +531,7 @@ impl LiveWalletGateway {
                         r#"{{"accepted":true,"tx_id":"{}","latency_ms":{},"bulletproof_bytes":{},"fee_worker":"{}","fee_endurance":"{}","fee_burned":"{}","decrypted_invoice":"{}","state_root":"{}","announce_ok":true}}"#,
                         tx_id,
                         finality_latency_ms,
-                        bp_bytes.len(),
+                        bp_bytes_len,
                         fee_worker,
                         fs.endurance_deposit,
                         fee_burned,
@@ -392,7 +542,7 @@ impl LiveWalletGateway {
                         r#"{{"accepted":true,"tx_id":"{}","latency_ms":{},"bulletproof_bytes":{},"fee_worker":"{}","fee_endurance":"{}","fee_burned":"{}","decrypted_invoice":"{}","state_root":"{}","announce_ok":false,"announce_warning":"{}"}}"#,
                         tx_id,
                         finality_latency_ms,
-                        bp_bytes.len(),
+                        bp_bytes_len,
                         fee_worker,
                         fs.endurance_deposit,
                         fee_burned,
@@ -541,7 +691,7 @@ mod tests {
             std::process::id(),
             &xcr_primitives::Hash32(xcr_crypto::os_random_32()).to_hex()[..8]
         ));
-        std::fs::create_dir_all(&dir).unwrap();
+        xcr_sdk::owner_only::ensure_owner_only_dir(&dir).unwrap();
         let node: SocketAddr = "127.0.0.1:1".parse().unwrap();
         let mut gw = LiveWalletGateway::open(
             &dir.join("w.wallet"),
@@ -562,5 +712,116 @@ mod tests {
         assert!(resp.contains("nothing was sent"), "{resp}");
         assert!(resp.contains("leg 2"), "{resp}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compact_fast_pay_builds_cleanly_for_u128_amounts_above_u64_max_bits() {
+        let chain = xcr_consensus::NetworkProfile::LocalDevnet.chain_domain();
+        let master_seed = [0x41u8; 32];
+        let sender_kp = xcr_sdk::account_keypair(&master_seed);
+        let account_addr = sender_kp.address();
+        let recipient_meta = xcr_sdk::stealth_keypair(&[0x42u8; 32]).meta_address();
+        let fee = Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS);
+
+        // 25,000,000 XCR = 25 * 10^18 bits > u64::MAX (18.446744...M XCR Bulletproof64 cap).
+        let huge_amount = Amount::from_credits(25_000_000).unwrap();
+        assert!(huge_amount.bits() > u128::from(u64::MAX));
+
+        for amount in [Amount::from_credits(25).unwrap(), huge_amount] {
+            let (req, stealth_out, mut memo_key) = build_compact_fast_pay_request(
+                &chain,
+                &master_seed,
+                account_addr,
+                7,
+                &recipient_meta,
+                "merchant",
+                "large settlement",
+                amount,
+                fee,
+            )
+            .expect("compact fast pay must build cleanly for arbitrary u128 amounts");
+            zeroize_bytes(&mut memo_key);
+
+            let (expected_v_commit, expected_commit_hash) =
+                xcr_consensus::plaintext_fast_transfer_commitment(&account_addr, 7, amount);
+            let encoded = req.encode();
+            assert_eq!(NodeRpcRequest::decode(&encoded), Some(req.clone()));
+
+            match req {
+                NodeRpcRequest::SubmitBulletproofFastPay {
+                    tx,
+                    value_commitment,
+                    bulletproof_672,
+                } => {
+                    assert!(bulletproof_672.is_empty());
+                    assert_eq!(value_commitment, expected_v_commit);
+                    match &tx.kind {
+                        TransactionKind::FastTransfer {
+                            from,
+                            to_stealth,
+                            amount: tx_amt,
+                            nonce,
+                            commitment,
+                            ..
+                        } => {
+                            assert_eq!(*from, account_addr);
+                            assert_eq!(*to_stealth, stealth_out.one_time_address);
+                            assert_eq!(*tx_amt, amount);
+                            assert_eq!(*nonce, 7);
+                            assert_eq!(*commitment, expected_commit_hash);
+                        }
+                        other => panic!("expected FastTransfer, got {other:?}"),
+                    }
+                    let sig = xcr_crypto::Signature::from_bytes(&tx.signature_bytes)
+                        .expect("valid signature bytes");
+                    assert!(
+                        xcr_crypto::verify_account_spend(
+                            &sender_kp.public_key(),
+                            tx.id.as_bytes(),
+                            &sig,
+                            sender_kp.hybrid_key_bundle(),
+                        )
+                        .is_ok()
+                    );
+                }
+                other => panic!("expected SubmitBulletproofFastPay, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn fast_transfer_weight_fee_covers_slh_dsa_256s_and_hybrid_signature_sizes() {
+        let chain = xcr_consensus::NetworkProfile::LocalDevnet.chain_domain();
+        let seed = [0x88u8; 32];
+        let mut slh_kp = xcr_sdk::slh_dsa_256s_account_keypair(&seed);
+        let rotated_addr = xcr_sdk::account_keypair(&seed).address();
+        let recipient_meta = xcr_sdk::stealth_keypair(&[0x89u8; 32]).meta_address();
+        let fee = fast_transfer_weight_fee(SignatureScheme::SlhDsa256s, 3);
+        let (req, _, mut mk) = build_compact_fast_pay_request_with_keypair(
+            &chain,
+            &seed,
+            &mut slh_kp,
+            rotated_addr,
+            3,
+            &recipient_meta,
+            "merchant",
+            "slh-test",
+            Amount::from_credits(5).unwrap(),
+            fee,
+        )
+        .unwrap();
+        zeroize_bytes(&mut mk);
+
+        let exact = xcr_state_transition::weight_scaled_fee(&req, MIN_BASE_FEE_BITS);
+        assert_eq!(fee, exact);
+        assert!(
+            fee.bits() >= MIN_BASE_FEE_BITS * 59,
+            "SLH-DSA-256s fast transfer must cover ~30 KB wire weight: {fee}"
+        );
+        assert!(fee > fast_transfer_weight_fee(SignatureScheme::HybridSchnorr25519MlDsa65, 0));
+        assert!(
+            fast_transfer_weight_fee(SignatureScheme::HybridSchnorr25519MlDsa65, 0)
+                > fast_transfer_weight_fee(SignatureScheme::HybridSchnorr25519MlDsa65, 1)
+        );
     }
 }

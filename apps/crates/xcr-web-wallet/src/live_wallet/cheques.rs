@@ -19,9 +19,11 @@ impl LiveWalletGateway {
         let Some(ref seed) = self.unlocked_seed else {
             return r#"{"ok":false,"error":"Unlock wallet first"}"#.to_owned();
         };
-        let Some(payee) = self.resolve_account_target(payee_str) else {
-            return r#"{"ok":false,"error":"Unknown or unresolvable payee handle/address"}"#
-                .to_owned();
+        let payee = match self.resolve_account_target(payee_str) {
+            Ok(addr) => addr,
+            Err(e) => {
+                return format!(r#"{{"ok":false,"error":"{}"}}"#, json_escape(&e));
+            }
         };
         let mut os_ent = xcr_crypto::os_random_32();
         let mut ent = domain_hash("XCR.GW.CHK.V1", &[&os_ent]).0;

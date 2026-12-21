@@ -82,9 +82,9 @@
         <label>Encrypted Stealth Memo (`<= 64B` X25519 + ML-KEM-768)
           <input type="text" id="payInvoice" value="POS-ZRH-COFFEE-0108" />
         </label>
-        <button onclick="tapPay()">Tap to Pay (672B Bulletproof + Hybrid Schnorr / ML-DSA-65)</button>
+        <button onclick="tapPay()">Tap to Pay (Compact Zero-Proof + Hybrid Schnorr / ML-DSA-65)</button>
         <div id="posResult" class="receipt">
-          <span style="color:var(--muted)">Ready for 1-RTT payment (0.000500 XCR / 500 bits standard private fee; 10 bits protocol minimum).</span>
+          <span style="color:var(--muted)">Ready for 1-RTT payment (0.000010 XCR protocol minimum fee).</span>
         </div>
       </div>
 
@@ -198,7 +198,7 @@
           <button class="sec" onclick="coldSignUi()">Review &amp; Cold-Sign</button>
         </div>
         <label>Signed Merchant Website Embed (`0%` Card Fees)
-          <input type="text" readonly onclick="this.select()" class="mono" value='&lt;script src="/embed/xcr-checkout.js"&gt;&lt;/script&gt;&lt;div class="xcr-pay-button" data-invoice="ORDER-1042" data-amount-bits="4950000" data-expires="1767225600" data-sig="…64-hex…" data-memo="Order"&gt;&lt;/div&gt;' />
+          <input type="text" readonly onclick="this.select()" class="mono" value='&lt;script src="/embed/xcr-checkout.js"&gt;&lt;/script&gt;&lt;div class="xcr-pay-button" data-invoice="ORDER-1042" data-amount-bits="4950000000000" data-expires="1767225600" data-sig="…64-hex…" data-memo="Order"&gt;&lt;/div&gt;' />
         </label>
       </div>
 
@@ -208,7 +208,7 @@
         <input type="text" id="msigPolicy" placeholder="Paste the account's xcrmsig1_... policy" class="mono" autocomplete="off" spellcheck="false" />
         <input type="text" id="msigUnsigned" placeholder="Paste xcrunsigned2_... (or its QR parts) from the multisig account" class="mono" autocomplete="off" spellcheck="false" />
         <button class="sec" onclick="signMultisig()">Review &amp; Sign as This Member</button>
-        <textarea id="msigBox" rows="2" class="mono" placeholder="xcrshare1_... member signature: send it to whoever combines the shares" autocomplete="off" spellcheck="false"></textarea>
+        <textarea id="msigBox" rows="2" class="mono" placeholder="xcrmsigshare1_... member signature: send it to whoever combines the shares" autocomplete="off" spellcheck="false"></textarea>
       </div>
 
       <!-- 11. HTLC Atomic Swaps & Streaming PayChan -->

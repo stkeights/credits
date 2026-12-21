@@ -38,24 +38,60 @@
 use std::io;
 use std::path::Path;
 
-use xcr_bulletproofs::{BulletproofRange64, Iso20022Memo};
+use xcr_bulletproofs::Iso20022Memo;
 use xcr_consensus::{
-    EpochLifecycleEngine, FastPathEngine, MAINNET_GENESIS_UNIX, NetworkProfile,
-    VerifiableGenesisBeacon,
+    DEFAULT_SEED_VDF_ITERATIONS, FastPathEngine, MAINNET_GENESIS_UNIX, NetworkProfile,
+    QuorumCommittee, RuleSchedule, VerifiableGenesisBeacon, prove_ungrindable_epoch_seed,
 };
-use xcr_crypto::{Keypair, Scalar, SignatureScheme, domain_hash};
-use xcr_ponc::{ComputeShare, EpochShareDag, PoncVmConfig};
+use xcr_crypto::{Keypair, SignatureScheme};
+use xcr_ponc::{ComputeShare, EpochSettlement, EpochShareDag, PoncVmConfig};
 use xcr_primitives::{Address, Amount, EpochId, Hash32, MonetaryPhase};
 use xcr_sdk::CreditWallet;
 use xcr_state::{AuthenticatedStateTree, StateLeaf};
 use xcr_wal_store::{PersistentLedger, WalRecord};
 
-use super::GatewayRuntime;
+use super::{GatewayRuntime, StandaloneEpochState};
 use crate::json_escape;
+
+impl StandaloneEpochState {
+    fn advance_epoch(
+        &mut self,
+        ledger: &PersistentLedger,
+        rules: &RuleSchedule,
+        dag: &EpochShareDag,
+        directory: &[(Address, xcr_crypto::PublicKey, u16)],
+    ) -> (EpochId, EpochSettlement) {
+        let closed_epoch = self.current_epoch;
+        let settlement = dag.settle_epoch(Amount::ZERO);
+        let next_epoch = EpochId(closed_epoch.0.saturating_add(1));
+        let _active_rules = rules.rules_at(next_epoch);
+        let committee = QuorumCommittee::elect_from_settlement(next_epoch, &settlement, directory);
+        let state_root = ledger.state_merkle_root();
+        let seed_proof = prove_ungrindable_epoch_seed(
+            &self.current_epoch_seed,
+            next_epoch,
+            &state_root,
+            &state_root,
+            DEFAULT_SEED_VDF_ITERATIONS,
+        );
+        self.current_epoch = next_epoch;
+        self.current_epoch_seed = seed_proof.output_seed;
+        self.active_committee = Some(committee);
+        self.phase = MonetaryPhase::Phase1Bootstrap {
+            epoch: next_epoch,
+            circulating_supply: ledger
+                .circulating_supply
+                .saturating_add(settlement.minted_emission),
+            total_burned: ledger.total_burned,
+        };
+        (closed_epoch, settlement)
+    }
+}
 
 impl GatewayRuntime {
     pub(super) fn open(data_dir: &Path) -> io::Result<Self> {
         let mut ledger = PersistentLedger::open(data_dir.join("gateway.wal"))?;
+        let rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
 
         let beacon = VerifiableGenesisBeacon {
             external_randomness_hex:
@@ -63,7 +99,16 @@ impl GatewayRuntime {
             public_headline: "Credits (XCR) 1 January 2027 Fair Genesis — Money For All".to_owned(),
             launch_timestamp_unix: MAINNET_GENESIS_UNIX,
         };
-        let mut lifecycle = EpochLifecycleEngine::from_fair_genesis(beacon);
+        let mut epoch_state = StandaloneEpochState {
+            current_epoch: EpochId(0),
+            current_epoch_seed: beacon.derive_epoch0_seed(),
+            active_committee: None,
+            phase: MonetaryPhase::Phase1Bootstrap {
+                epoch: EpochId(0),
+                circulating_supply: Amount::ZERO,
+                total_burned: Amount::ZERO,
+            },
+        };
 
         let v1 = Keypair::from_seed(SignatureScheme::Ed25519, [0x11; 32]);
         let v2 = Keypair::from_seed(SignatureScheme::Ed25519, [0x22; 32]);
@@ -83,11 +128,11 @@ impl GatewayRuntime {
             .map(|(i, (a, kp))| (*a, kp.public_key(), 150 + (i as u16) * 15))
             .collect();
         let vm_cfg = PoncVmConfig::devnet_profile();
-        let mut dag0 = EpochShareDag::new(EpochId(0), lifecycle.current_epoch_seed, 3, vm_cfg);
+        let mut dag0 = EpochShareDag::new(EpochId(0), epoch_state.current_epoch_seed, 3, vm_cfg);
         for (i, (addr, _)) in validators.iter().enumerate() {
             let sh = ComputeShare::mine_cpu_share(
                 EpochId(0),
-                &lifecycle.current_epoch_seed,
+                &epoch_state.current_epoch_seed,
                 *addr,
                 None,
                 dag0.tip_ids(2),
@@ -98,13 +143,12 @@ impl GatewayRuntime {
             dag0.submit_share(sh)
                 .map_err(|e| io::Error::other(format!("genesis PoNC share rejected: {e:?}")))?;
         }
-        let r0 = lifecycle.advance_epoch(&dag0, Amount::ZERO, 5_000, &dir);
+        let (_, r0_settlement) = epoch_state.advance_epoch(&ledger, &rules, &dag0, &dir);
 
         // The demo wallet holds the largest epoch-0 PoNC reward (at least a quarter of the
         // emission with four miners). Which miner earns most is hash luck, so the largest is
         // taken rather than the first.
-        let earned_account = r0
-            .settlement
+        let earned_account = r0_settlement
             .payouts
             .iter()
             .map(|&(_, amt, _)| amt)
@@ -127,15 +171,14 @@ impl GatewayRuntime {
         );
 
         if ledger.circulating_supply.is_zero() && ledger.finalized_txs.is_empty() {
-            let payouts = r0
-                .settlement
+            let payouts = r0_settlement
                 .payouts
                 .iter()
                 .map(|&(a, amt, _)| (a, amt))
                 .collect();
             ledger.append(WalRecord::RecordEpochSettlement {
                 epoch: EpochId(0),
-                minted_emission: r0.settlement.minted_emission,
+                minted_emission: r0_settlement.minted_emission,
                 worker_fees: Amount::ZERO,
                 burned_fees: Amount::ZERO,
                 payouts,
@@ -149,11 +192,16 @@ impl GatewayRuntime {
             wallet.account = stored.state.clone();
         }
 
+        let wallet_key_bundle = xcr_sdk::account_keypair(&[0x51; 32])
+            .hybrid_key_bundle()
+            .cloned();
         Ok(Self {
             ledger,
-            lifecycle,
+            rules,
+            epoch_state,
             validators,
             wallet,
+            wallet_key_bundle,
             merchant,
             // The chain this process runs is a local development chain: its signatures are
             // made for, and checked against, the local devnet's domain.
@@ -162,7 +210,7 @@ impl GatewayRuntime {
     }
 
     pub(super) fn state_json(&self) -> String {
-        let phase_label = match self.lifecycle.phase {
+        let phase_label = match self.epoch_state.phase {
             MonetaryPhase::Phase1Bootstrap { .. } => "Phase 1 Sound Money",
         };
         let mut pending_items = String::new();
@@ -178,7 +226,7 @@ impl GatewayRuntime {
         }
         format!(
             r#"{{"locked":false,"encrypted_on_disk":false,"live_mode":false,"network":"standalone","epoch":{},"phase":"{}","circulating_supply":"{}","total_burned":"{}","state_root":"{}","pocket_address":"{}","stealth_uri":"{}","pocket_balance":"{}","pocket_daily_spent":"{}","pocket_daily_limit":"{}","pocket_nonce":{},"vault_balance":"{}","vault_pending":[{}]}}"#,
-            self.lifecycle.current_epoch.0,
+            self.epoch_state.current_epoch.0,
             phase_label,
             self.ledger.circulating_supply.format_symbolic(),
             self.ledger.total_burned.format_symbolic(),
@@ -196,33 +244,18 @@ impl GatewayRuntime {
 
     pub(super) fn handle_pay(
         &mut self,
-        chips: u64,
+        amount: Amount,
         invoice: &str,
         regulated: bool,
     ) -> io::Result<String> {
-        let Some(amount) = Amount::from_chips(chips).filter(|a| !a.is_zero()) else {
-            return Ok(r#"{"accepted":false,"error":"invalid chip amount"}"#.to_owned());
-        };
-        let fee = Amount::from_bits(500);
-
-        // 1. Generate real 672-byte 64-bit Logarithmic Bulletproof (`BulletproofRange64`):
-        let bp_gamma = Scalar::hash_from_parts(
-            "XCR.GW.BP_GAMMA.V1",
-            &[&self.wallet.account.nonce.to_le_bytes(), invoice.as_bytes()],
-        );
-        let bp_seed = domain_hash(
-            "XCR.GW.BP_SEED.V1",
-            &[&self.wallet.account.nonce.to_le_bytes(), invoice.as_bytes()],
-        )
-        .0;
-        let Some((bp_commit, bp_proof)) = BulletproofRange64::prove(amount, bp_gamma, 64, &bp_seed)
-        else {
-            return Ok(r#"{"accepted":false,"error":"Bulletproof generation failed"}"#.to_owned());
-        };
-        let bp_wire = bp_proof.to_bytes();
-        if !bp_proof.verify(&bp_commit, 64) {
-            return Ok(r#"{"accepted":false,"error":"Bulletproof self-check failed"}"#.to_owned());
+        if amount.is_zero() {
+            return Ok(r#"{"accepted":false,"error":"invalid XCR amount"}"#.to_owned());
         }
+        let fee = Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS * 10);
+
+        // 1. IFR-11 compact zero-range-proof mode (`0` Bulletproof bytes): avoids the 64-bit
+        // Bulletproof cap so standalone payments >= 18.45M XCR (> u64::MAX bits) work up to u128.
+        let bp_wire_len = 0usize;
 
         // 2. Attach the optional encrypted ISO-20022 commercial memo:
         let memo = if regulated {
@@ -247,12 +280,15 @@ impl GatewayRuntime {
             memo,
         );
 
-        let Some(committee) = self.lifecycle.active_committee.clone() else {
+        let Some(committee) = self.epoch_state.active_committee.clone() else {
             self.wallet.account = pre_account;
             return Ok(r#"{"accepted":false,"error":"no active validator committee"}"#.to_owned());
         };
         let mut engine = FastPathEngine::new(committee, self.chain);
         engine.register_account(self.wallet.account_public_key(), pre_account.clone());
+        if let Some(ref bundle) = self.wallet_key_bundle {
+            engine.sync_key_bundle(self.wallet.account_address(), bundle.clone());
+        }
 
         match engine.execute_1rtt_transfer(&prepared.transaction, &mut self.validators, 1) {
             Ok(cert) => {
@@ -280,7 +316,7 @@ impl GatewayRuntime {
                     fee_worker: cert.fee_split.worker_reward,
                     fee_burned: cert.fee_split.burned,
                     nullifier: None,
-                    epoch: self.lifecycle.current_epoch,
+                    epoch: self.epoch_state.current_epoch,
                 })?;
 
                 Ok(format!(
@@ -288,7 +324,7 @@ impl GatewayRuntime {
                     prepared.transaction.id,
                     cert.estimated_latency_ms,
                     cert.estimated_latency_ms,
-                    bp_wire.len(),
+                    bp_wire_len,
                     cert.fee_split.worker_reward,
                     cert.fee_split.endurance_deposit,
                     cert.fee_split.burned,
@@ -307,8 +343,8 @@ impl GatewayRuntime {
     }
 
     pub(super) fn handle_mine_epoch(&mut self) -> io::Result<String> {
-        let epoch = self.lifecycle.current_epoch;
-        let seed = self.lifecycle.current_epoch_seed;
+        let epoch = self.epoch_state.current_epoch;
+        let seed = self.epoch_state.current_epoch_seed;
         let vm_cfg = PoncVmConfig::devnet_profile();
         let mut dag = EpochShareDag::new(epoch, seed, 3, vm_cfg);
         for (i, (addr, _)) in self.validators.iter().enumerate() {
@@ -331,26 +367,24 @@ impl GatewayRuntime {
             .enumerate()
             .map(|(i, (a, kp))| (*a, kp.public_key(), 150 + (i as u16) * 15))
             .collect();
-        let rep = self
-            .lifecycle
-            .advance_epoch(&dag, Amount::ZERO, 5_000, &dir);
+        let (closed_epoch, settlement) =
+            self.epoch_state
+                .advance_epoch(&self.ledger, &self.rules, &dag, &dir);
 
-        let user_cut = rep
-            .settlement
+        let user_cut = settlement
             .payouts
             .first()
             .map(|p| p.1)
             .unwrap_or(Amount::ZERO);
         let _ = self.wallet.account.credit(user_cut);
-        let payouts = rep
-            .settlement
+        let payouts = settlement
             .payouts
             .iter()
             .map(|&(a, amt, _)| (a, amt))
             .collect();
         self.ledger.append(WalRecord::RecordEpochSettlement {
-            epoch: rep.closed_epoch,
-            minted_emission: rep.settlement.minted_emission,
+            epoch: closed_epoch,
+            minted_emission: settlement.minted_emission,
             worker_fees: Amount::ZERO,
             burned_fees: Amount::ZERO,
             payouts,
@@ -363,7 +397,7 @@ impl GatewayRuntime {
 
         Ok(format!(
             r#"{{"epoch":{},"credited":"{}"}}"#,
-            self.lifecycle.current_epoch.0,
+            self.epoch_state.current_epoch.0,
             user_cut.format_symbolic()
         ))
     }
@@ -374,7 +408,7 @@ impl GatewayRuntime {
         };
         let _ = self.wallet.account.credit(drip);
         self.ledger.append(WalRecord::RecordEpochSettlement {
-            epoch: self.lifecycle.current_epoch,
+            epoch: self.epoch_state.current_epoch,
             minted_emission: drip,
             worker_fees: Amount::ZERO,
             burned_fees: Amount::ZERO,
@@ -397,7 +431,7 @@ impl GatewayRuntime {
             .ledger
             .accounts
             .iter()
-            .map(|(&address, sp)| StateLeaf::of_account(address, &sp.state))
+            .map(|(&address, sp)| StateLeaf::of_account(address, sp.public_key, &sp.state))
             .collect();
         let tree = AuthenticatedStateTree::build(leaves);
         let root = tree.root();
@@ -410,5 +444,57 @@ impl GatewayRuntime {
             r#"{{"verified":{},"proof_bytes":{},"root":"{}"}}"#,
             ok, bytes, root
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn standalone_handle_pay_accepts_u128_amounts_above_u64_max_bits() {
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_ww_standalone_u128_{}_{}",
+            std::process::id(),
+            &Hash32(xcr_crypto::os_random_32()).to_hex()[..8]
+        ));
+        xcr_sdk::owner_only::ensure_owner_only_dir(&dir).unwrap();
+        let mut rt = GatewayRuntime::open(&dir).unwrap();
+
+        // 25,000,000 XCR = 2_500_000_000 chips = 25 * 10^18 bits > u64::MAX (Bulletproof64 cap).
+        let huge_chips = 2_500_000_000u128;
+        let huge_amt = Amount::from_chips(huge_chips).unwrap();
+        assert!(huge_amt.bits() > u128::from(u64::MAX));
+
+        rt.wallet.account.balance = Amount::from_credits(30_000_000).unwrap();
+        rt.wallet.account.daily_limit = Amount::from_credits(30_000_000).unwrap();
+        rt.ledger
+            .append(WalRecord::UpsertAccount {
+                address: rt.wallet.account_address(),
+                public_key: rt.wallet.account_public_key(),
+                state: rt.wallet.account.clone(),
+            })
+            .unwrap();
+
+        let resp = rt.handle_pay(huge_amt, "LARGE-U128-PAY", false).unwrap();
+        assert!(resp.contains(r#""accepted":true"#), "{resp}");
+        assert!(resp.contains(r#""bulletproof_bytes":0"#), "{resp}");
+
+        // Regression (S6 #6): sub-chip amounts (e.g. 0.0001 XCR = 100_000_000 bits < 1 chip)
+        // must debit the EXACT sub-chip amount + fee, never truncating or overcharging 1 chip!
+        let sub_chip = xcr_sdk::parse_decimal_xcr("0.0001").unwrap();
+        assert_eq!(sub_chip.bits(), 100_000_000);
+        assert!(sub_chip.bits() < xcr_primitives::BITS_PER_CHIP);
+        let bal_before = rt.wallet.account.balance.bits();
+        let sub_resp = rt.handle_pay(sub_chip, "SUB-CHIP-EXACT", false).unwrap();
+        assert!(sub_resp.contains(r#""accepted":true"#), "{sub_resp}");
+        let expected_fee = xcr_primitives::MIN_BASE_FEE_BITS * 10;
+        assert_eq!(
+            bal_before - rt.wallet.account.balance.bits(),
+            sub_chip.bits() + expected_fee,
+            "standalone handle_pay must debit exact sub-chip bits, never overcharging 1 chip"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
