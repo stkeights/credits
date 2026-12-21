@@ -1036,15 +1036,47 @@ pub fn unapplied_payment_vote(
 /// Whether a locked payment vote for `addr` has been superseded by either an Account key rotation
 /// (making its signature invalid against the active key) or a live stealth output amount change
 /// (`docs/KEY_ROTATION_PLAN.md` §4, `IFR-10`).
+///
+/// Resolves `record.active_pubkey` directly from `state.key_records` without requiring `addr` to
+/// be hot in `state.accounts` (preserving active anti-equivocation locks across `Archive`/`Revive`
+/// and `ArchiveRootOnly`/`ReviveRootOnly`), and never treats a missing or evicted local hybrid key
+/// bundle (`PaymentRejection::KeyBundleRequired`) as key rotation (`RP3-HIGH-01`).
 pub fn locked_payment_superseded(
     chain: &ChainDomain,
     state: &LedgerState,
     addr: &Address,
     tx: &Transaction,
 ) -> bool {
-    let stale_after_key_rotation = state.key_records.contains_key(addr)
-        && SenderKey::of(tx, state)
-            .is_none_or(|key| check_fast_transfer_signature(chain, tx, &key).is_err());
+    let stale_after_key_rotation = match &tx.kind {
+        TransactionKind::FastTransfer { from, .. }
+        | TransactionKind::BatchFastTransfer { from, .. }
+            if from == addr =>
+        {
+            if let Some(record) = state.key_records.get(addr) {
+                let bundle = (record.active_pubkey.scheme
+                    == SignatureScheme::HybridSchnorr25519MlDsa65)
+                    .then(|| {
+                        state
+                            .key_bundles
+                            .get(addr)
+                            .filter(|b| b.commitment() == record.active_pubkey.merkle_root)
+                            .cloned()
+                    })
+                    .flatten();
+                let key = SenderKey {
+                    public_key: record.active_pubkey,
+                    bundle,
+                };
+                matches!(
+                    check_fast_transfer_signature(chain, tx, &key),
+                    Err(PaymentRejection::InvalidSignature | PaymentRejection::MalformedSignature)
+                )
+            } else {
+                false
+            }
+        }
+        _ => false,
+    };
     stale_after_key_rotation || direct_stealth_spend_cannot_apply(state, tx)
 }
 

@@ -4572,7 +4572,7 @@ mod prolonged_silence_chain_tests {
             shares: bad_shares.clone(),
             ..witness
         };
-        assert!(
+        assert_eq!(
             check_seal_link_with_witness_at(
                 &chain,
                 &rules,
@@ -4585,10 +4585,11 @@ mod prolonged_silence_chain_tests {
                 &link,
                 &BTreeMap::new(),
             )
-            .is_err(),
-            "non-committee outsider EdgeRelay-only share MUST be rejected in work witness"
+            .err(),
+            Some(ChainRejected("a seal's PoNC proof is invalid")),
+            "non-committee outsider EdgeRelay-only share MUST be rejected specifically by PoNC share verification in work witness"
         );
-        assert!(
+        assert_eq!(
             check_seal_link_after_prolonged_silence_with_context(
                 &chain,
                 &rules,
@@ -4608,8 +4609,9 @@ mod prolonged_silence_chain_tests {
                 Amount::ZERO,
                 None,
             )
-            .is_err(),
-            "non-committee outsider EdgeRelay-only share MUST be rejected in recovery"
+            .err(),
+            Some(ChainRejected("a seal's PoNC proof is invalid")),
+            "non-committee outsider EdgeRelay-only share MUST be rejected specifically by PoNC share verification in recovery"
         );
     }
 }
