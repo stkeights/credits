@@ -47,6 +47,11 @@ pub fn active_wallet_path(layout: &Layout) -> PathBuf {
     profile_wallet_path(layout, &profile)
 }
 
+/// Returns the per-profile state directory path (`layout.wallets_dir()/state/<slug>`).
+pub(crate) fn profile_state_dir(layout: &Layout, slug: &str) -> PathBuf {
+    layout.wallets_dir().join("state").join(slug)
+}
+
 /// Returns the owner-only per-profile state directory (`layout.wallets_dir()/state/<slug>`)
 /// used to isolate profile-scoped atomic-swap secrets/expectations and offline allowance books
 /// so separate profiles under the same `Layout` never share or collide in `layout.root` (`S6 #10`).
@@ -60,6 +65,127 @@ pub(crate) fn active_profile_state_dir(layout: &Layout) -> Result<PathBuf, Strin
     xcr_secrets::ensure_owner_only_dir(&state_root).map_err(|e| e.to_string())?;
     xcr_secrets::ensure_owner_only_dir(&profile_dir).map_err(|e| e.to_string())?;
     Ok(profile_dir)
+}
+
+/// Role-aware variant of [`active_profile_state_dir`] (`HI-30`): routes duress decoy sessions
+/// (`SlotRole::Decoy`) into [`xcr_wallet::SidecarScope::for_role`]'s isolated `temp_dir()` scratch
+/// directory so decoy operations behave indistinguishably from an empty primary wallet while
+/// writing ZERO files into primary `wallets/state/<slug>` or `layout.root`.
+pub(crate) fn profile_state_dir_for_role(
+    layout: &Layout,
+    wallet_path: &Path,
+    net_seed: &[u8; 32],
+    role: SlotRole,
+) -> Result<PathBuf, String> {
+    match xcr_wallet::SidecarScope::for_role(wallet_path, net_seed, role) {
+        xcr_wallet::SidecarScope::Primary => active_profile_state_dir(layout),
+        xcr_wallet::SidecarScope::Decoy { slot_dir } => {
+            let state_dir = slot_dir.join("profile_state");
+            xcr_secrets::ensure_owner_only_dir(&slot_dir).map_err(|e| e.to_string())?;
+            xcr_secrets::ensure_owner_only_dir(&state_dir).map_err(|e| e.to_string())?;
+            Ok(state_dir)
+        }
+    }
+}
+
+/// Isolated owner-only scratch node directory inside [`xcr_wallet::SidecarScope::for_role`]'s
+/// `temp_dir()` slot used for duress decoy reward-routing / `node.wallet` isolation (`HI-30`)
+/// without ever reading or mutating `layout.node_dir()`.
+pub(crate) fn decoy_node_dir(wallet_path: &Path, net_seed: &[u8; 32]) -> Result<PathBuf, String> {
+    match xcr_wallet::SidecarScope::for_role(wallet_path, net_seed, SlotRole::Decoy) {
+        xcr_wallet::SidecarScope::Decoy { slot_dir } => {
+            let node_dir = slot_dir.join("node");
+            xcr_secrets::ensure_owner_only_dir(&slot_dir).map_err(|e| e.to_string())?;
+            xcr_secrets::ensure_owner_only_dir(&node_dir).map_err(|e| e.to_string())?;
+            Ok(node_dir)
+        }
+        xcr_wallet::SidecarScope::Primary => unreachable!(),
+    }
+}
+
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+fn is_directory_typed(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+        meta.is_dir() || (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.is_dir()
+    }
+}
+
+/// Removes `wallets/state/<slug>` (old atomic-swap secrets/expectations and offline allowance
+/// books) cleanly without traversing parent symlinks/junctions or following link targets
+/// (`HI-34`, `RC1-H3`). Returns `Ok(true)` if an entry was removed, `Ok(false)` if absent.
+pub(crate) fn wipe_profile_state_dir(layout: &Layout, slug: &str) -> std::io::Result<bool> {
+    let mut comps = Path::new(slug).components();
+    let single_normal = matches!(
+        (comps.next(), comps.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    );
+    if slug.is_empty()
+        || slug == "."
+        || slug == ".."
+        || slug.contains(['/', '\\', ':', '\0'])
+        || !single_normal
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid profile state directory slug",
+        ));
+    }
+    let wallets_dir = layout.wallets_dir();
+    let state_root = wallets_dir.join("state");
+    for parent in [&wallets_dir, &state_root] {
+        let parent_meta = match fs::symlink_metadata(parent) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        if is_symlink_or_reparse(&parent_meta) || !parent_meta.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to wipe profile state through non-directory or symlink/reparse parent {}",
+                    parent.display()
+                ),
+            ));
+        }
+    }
+    let dir = profile_state_dir(layout, slug);
+    let meta = match fs::symlink_metadata(&dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if is_symlink_or_reparse(&meta) {
+        if is_directory_typed(&meta) {
+            fs::remove_dir(&dir)?;
+        } else {
+            fs::remove_file(&dir)?;
+        }
+    } else if meta.is_dir() {
+        fs::remove_dir_all(&dir)?;
+    } else {
+        fs::remove_file(&dir)?;
+    }
+    Ok(true)
 }
 
 /// Returns the wallet file path for a normalized profile slug.
@@ -374,5 +500,140 @@ pub fn active_account_scheme_badge(layout: &Layout, role: SlotRole) -> String {
         )
     } else {
         format_signature_scheme(active_account_scheme_for_role(layout, role)).to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xcr_console_node::TempLayout;
+
+    fn create_dir_link(link: &Path, target: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            // NTFS directory junction works without administrator privileges on Windows:
+            std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .status()
+                .is_ok_and(|s| s.success())
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (link, target);
+            false
+        }
+    }
+
+    fn unlink_dir_link_cleanup(link: &Path) {
+        #[cfg(windows)]
+        {
+            let _ = fs::remove_dir(link);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = fs::remove_file(link);
+        }
+    }
+
+    #[test]
+    fn rc1_h3_wipe_profile_state_dir_hardened_against_parent_and_leaf_links() {
+        let tmp = TempLayout::new("profiles-rc1-h3-wipe");
+        let layout = &tmp.layout;
+        layout.ensure_dirs().unwrap();
+
+        // 1. Real `wallets/state/alice` with nested files is wiped cleanly:
+        let real_state = layout.wallets_dir().join("state").join("alice");
+        xcr_secrets::ensure_owner_only_dir(&layout.wallets_dir().join("state")).unwrap();
+        xcr_secrets::ensure_owner_only_dir(&real_state).unwrap();
+        xcr_secrets::write_owner_only_file(&real_state.join("swap.dat"), b"secret").unwrap();
+        assert!(wipe_profile_state_dir(layout, "alice").unwrap());
+        assert!(!real_state.exists());
+        assert!(!wipe_profile_state_dir(layout, "alice").unwrap());
+
+        // Invalid traversal slugs are rejected fail-closed:
+        assert_eq!(
+            wipe_profile_state_dir(layout, "..").unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            wipe_profile_state_dir(layout, "a/b").unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+
+        // External target directory outside `wallets/state` that MUST NEVER lose files:
+        let external = layout.root.join("external_precious");
+        let external_alice = external.join("alice");
+        fs::create_dir_all(&external_alice).unwrap();
+        let precious_file = external_alice.join("important.txt");
+        fs::write(&precious_file, b"do not delete").unwrap();
+
+        // 2. Symlink / NTFS junction at `wallets/state/alice` unlinks ONLY the link and preserves
+        //    external target files:
+        let leaf_link = layout.wallets_dir().join("state").join("alice");
+        assert!(
+            create_dir_link(&leaf_link, &external_alice),
+            "test must create directory symlink/junction at leaf"
+        );
+        assert!(wipe_profile_state_dir(layout, "alice").unwrap());
+        assert!(
+            fs::symlink_metadata(&leaf_link).is_err(),
+            "leaf link itself must be removed"
+        );
+        assert!(
+            precious_file.is_file(),
+            "external target file MUST survive wiping a symlink/junction leaf!"
+        );
+
+        // 3. Symlink / NTFS junction at `wallets/state` itself MUST fail closed and preserve
+        //    external target files:
+        let state_root = layout.wallets_dir().join("state");
+        fs::remove_dir_all(&state_root).unwrap();
+        assert!(
+            create_dir_link(&state_root, &external),
+            "test must create directory symlink/junction at wallets/state"
+        );
+        let parent_err = wipe_profile_state_dir(layout, "alice")
+            .expect_err("symlink/junction wallets/state must fail closed");
+        assert_eq!(parent_err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(
+            precious_file.is_file(),
+            "external target file MUST survive refused symlinked wallets/state!"
+        );
+        unlink_dir_link_cleanup(&state_root);
+
+        // 4. Symlink / NTFS junction at `wallets` itself MUST fail closed:
+        let wallets_dir = layout.wallets_dir();
+        fs::remove_dir_all(&wallets_dir).unwrap();
+        let external_wallets = layout.root.join("external_wallets");
+        let ext_state_alice = external_wallets.join("state").join("alice");
+        fs::create_dir_all(&ext_state_alice).unwrap();
+        let ext_wallets_file = ext_state_alice.join("keep.txt");
+        fs::write(&ext_wallets_file, b"keep").unwrap();
+        assert!(
+            create_dir_link(&wallets_dir, &external_wallets),
+            "test must create directory symlink/junction at wallets"
+        );
+        let wallets_err = wipe_profile_state_dir(layout, "alice")
+            .expect_err("symlink/junction wallets dir must fail closed");
+        assert_eq!(wallets_err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(
+            ext_wallets_file.is_file(),
+            "external target file MUST survive refused symlinked wallets dir!"
+        );
+        unlink_dir_link_cleanup(&wallets_dir);
+
+        // 5. RC2-H3: Windows drive-relative (`D:foo`) and NUL-containing slugs MUST fail closed
+        //    with `InvalidInput` even on direct library calls:
+        for bad_slug in ["D:foo", "C:bar", "alice\0bob", "../escape", ""] {
+            let err = wipe_profile_state_dir(layout, bad_slug)
+                .expect_err("drive-relative, NUL, and traversal slugs must be rejected");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        }
     }
 }

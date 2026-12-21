@@ -18,8 +18,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use xcr_console_node::Layout;
 use xcr_console_sys::{is_unsafe_terminal_char, sanitize_terminal_text};
-use xcr_crypto::{PublicKey, StealthViewKey};
-use xcr_p2p::NodeRpcRequest;
+use xcr_crypto::custody_codecs::sidecars::{
+    AccountBindingRecord, decode_account_binding, encode_account_binding,
+};
+use xcr_crypto::{PublicKey, SignatureScheme, StealthViewKey};
+use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::{Address, Amount, BITS_PER_CREDIT};
 use xcr_sdk::ZeroizingPassphrase;
 use xcr_sdk::watch_only as sdk_watch;
@@ -87,23 +90,16 @@ impl From<sdk_watch::WatchOnlyDescriptor> for WatchOnlyDescriptor {
 }
 
 impl WatchOnlyDescriptor {
-    fn to_sdk(&self, handle_hint: Option<String>) -> sdk_watch::WatchOnlyDescriptor {
-        sdk_watch::WatchOnlyDescriptor {
-            account_address: self.account_address,
-            account_pubkey: self.account_pubkey,
-            stealth_view_key: self.stealth_view_key.clone(),
-            handle_hint,
-        }
-    }
-
     /// Validates this descriptor and delegates canonical `xcrwatch1:<hex>` URI encoding to
-    /// [`xcr_sdk::watch_only::WatchOnlyDescriptor::encode_uri`] (Boundary Audit P2.6).
+    /// [`xcr_sdk::watch_only::WatchOnlyDescriptor::encode_uri`] (Boundary Audit P2.6, `MD-18`).
+    ///
+    /// For cross-wallet rotated accounts (`self.account_pubkey.to_address() != self.account_address`),
+    /// encodes a canonical genesis-self-consistent `xcrwatch1:<hex>` base URI paired with an
+    /// explicit `?account=address:<64-hex>` rotated account parameter so export/import round-trips
+    /// cleanly without forging mismatched V1 payload bytes.
     pub fn to_uri(&self) -> Result<String, String> {
-        if self.account_pubkey.to_address() != self.account_address {
-            return Err(
-                "Watch-only descriptor account public key does not match account address."
-                    .to_owned(),
-            );
+        if self.account_address == Address::default() {
+            return Err("Watch-only descriptor account address cannot be all-zero.".to_owned());
         }
         let clean_handle = match self.handle.as_deref() {
             Some(raw) => {
@@ -127,14 +123,36 @@ impl WatchOnlyDescriptor {
             }
             None => None,
         };
-        Ok(self.to_sdk(clean_handle).encode_uri())
+        let genesis_addr = self.account_pubkey.to_address();
+        let base_sdk = sdk_watch::WatchOnlyDescriptor {
+            account_address: genesis_addr,
+            account_pubkey: self.account_pubkey,
+            stealth_view_key: self.stealth_view_key.clone(),
+            handle_hint: clean_handle,
+        };
+        let base_uri = base_sdk.encode_uri();
+        if genesis_addr == self.account_address {
+            Ok(base_uri)
+        } else {
+            Ok(format!(
+                "{base_uri}?account={}",
+                xcr_crypto::format_payable_address(&self.account_address)
+            ))
+        }
     }
 
-    /// Parses and validates a canonical `xcrwatch1:<hex>` watch-only descriptor URI by delegating
+    /// Parses and validates a canonical `xcrwatch1:<hex>` watch-only descriptor URI (plus optional
+    /// `?account=address:<64-hex>` for cross-wallet rotated accounts, `MD-18`) by delegating
     /// wire framing, constant-time checksum, version, public key, and `StealthViewKey` verification
     /// to [`xcr_sdk::watch_only::WatchOnlyDescriptor::decode_uri`] (Boundary Audit P2.6).
     pub fn from_uri(uri: &str) -> Result<Self, String> {
-        let sdk_desc = sdk_watch::WatchOnlyDescriptor::decode_uri(uri).map_err(str::to_owned)?;
+        let trimmed = uri.trim();
+        let (base_uri, query_opt) = match trimmed.split_once('?') {
+            Some((base, query)) => (base, Some(query)),
+            None => (trimmed, None),
+        };
+        let sdk_desc =
+            sdk_watch::WatchOnlyDescriptor::decode_uri(base_uri).map_err(str::to_owned)?;
         if let Some(ref handle) = sdk_desc.handle_hint
             && handle.chars().any(is_unsafe_terminal_char)
         {
@@ -143,7 +161,36 @@ impl WatchOnlyDescriptor {
                     .to_owned(),
             );
         }
-        Ok(Self::from(sdk_desc))
+        let mut desc = Self::from(sdk_desc);
+        if let Some(query) = query_opt {
+            if query.chars().any(is_unsafe_terminal_char) {
+                return Err(
+                    "Watch-only descriptor query contains unsafe control or BiDi characters."
+                        .to_owned(),
+                );
+            }
+            let raw_account = query.strip_prefix("account=").ok_or_else(|| {
+                "Unsupported watch-only descriptor query parameter (expected ?account=address:...)."
+                    .to_owned()
+            })?;
+            if raw_account.contains('&') || raw_account.contains('?') || raw_account.contains('#') {
+                return Err(
+                    "Watch-only descriptor query must contain only a single account parameter."
+                        .to_owned(),
+                );
+            }
+            let rotated_addr = xcr_crypto::parse_payable_address(raw_account).ok_or_else(|| {
+                "Invalid rotated account address in watch-only descriptor query.".to_owned()
+            })?;
+            if rotated_addr == Address::default() {
+                return Err(
+                    "Rotated account address in watch-only descriptor cannot be all-zero."
+                        .to_owned(),
+                );
+            }
+            desc.account_address = rotated_addr;
+        }
+        Ok(desc)
     }
 
     /// Formats the optional handle hint as canonical `@handle.xcr` (when valid) or sanitized text.
@@ -163,6 +210,30 @@ pub(crate) fn watch_sidecar_path(wallet_path: &Path) -> PathBuf {
     let mut os = wallet_path.as_os_str().to_owned();
     os.push(".watch");
     PathBuf::from(os)
+}
+
+/// Companion `XCRABND1` sidecar (`<wallet_path>.watch.account`) storing the explicit persistent
+/// `account_address` when a watch-only profile tracks a cross-wallet rotated account (`MD-18`).
+pub(crate) fn watch_rotated_account_sidecar_path(wallet_path: &Path) -> PathBuf {
+    let mut os = wallet_path.as_os_str().to_owned();
+    os.push(".watch.account");
+    PathBuf::from(os)
+}
+
+/// Removes `<wallet_path>.watch` and any `<wallet_path>.watch.account` companion, ignoring ONLY
+/// `io::ErrorKind::NotFound` (`MD-23`, `MD-18`).
+pub(crate) fn remove_watch_sidecars(wallet_path: &Path) -> Result<(), String> {
+    for p in [
+        watch_sidecar_path(wallet_path),
+        watch_rotated_account_sidecar_path(wallet_path),
+    ] {
+        match fs::remove_file(&p) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn is_wallet_path_watch_only(wallet_path: &Path) -> bool {
@@ -196,7 +267,23 @@ pub(crate) fn load_watch_descriptor(wallet_path: &Path) -> Result<WatchOnlyDescr
             "Watch-only descriptor handle contains unsafe control or BiDi characters.".to_owned(),
         );
     }
-    Ok(WatchOnlyDescriptor::from(sdk_desc))
+    let mut desc = WatchOnlyDescriptor::from(sdk_desc);
+    let rotated_path = watch_rotated_account_sidecar_path(wallet_path);
+    match xcr_secrets::read_owner_only_file(&rotated_path) {
+        Ok(raw) => {
+            let rec = decode_account_binding(&raw).ok_or_else(|| {
+                "Watch-only rotated account binding (.watch.account) is corrupt.".to_owned()
+            })?;
+            desc.account_address = rec.account_address;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "Watch-only rotated account binding (.watch.account) could not be loaded: {e}"
+            ));
+        }
+    }
+    Ok(desc)
 }
 
 pub(crate) fn load_active_watch_descriptor(layout: &Layout) -> Result<WatchOnlyDescriptor, String> {
@@ -233,26 +320,30 @@ pub fn export_active_watch_descriptor(layout: &Layout, passphrase: &str) -> Resu
 
     let handle = read_claimed_handle_norm_for_role(svc.wallet_path(), role)
         .or_else(|| read_pending_handle_norm_for_role(svc.wallet_path(), role));
-    let active_addr = session.account_address();
+    let active_acct = session.active_account();
+    let active_addr = active_acct.address;
 
     let sdk_desc =
         sdk_watch::WatchOnlyDescriptor::from_master_seed(session.network_seed(), handle.as_deref());
-    if sdk_desc.account_pubkey.to_address() != active_addr {
-        return Err(
-            "Cannot export watch-only descriptor for a cross-wallet rotated account: this seed's genesis public key does not match the bound persistent account address. Export from the original account wallet or re-bind in-place."
-                .to_owned(),
-        );
+    let genesis_addr = sdk_desc.account_address;
+    let mut desc = WatchOnlyDescriptor::from(sdk_desc);
+    // MD-18 / RC1-H1: For cross-wallet rotated accounts (`active_addr != genesis_addr`), bind
+    // `desc.account_pubkey` to the session's active signing `PublicKey` (matching the on-chain
+    // `KeyRecord.active_pubkey` across ML-DSA-65, ML-DSA-87, SLH-DSA, and SLH-DSA-256s), while
+    // keeping unrotated and in-place genesis accounts (`active_addr == genesis_addr`) 100%
+    // unchanged canonical `xcrwatch1:<hex>` with zero `?account=` suffix.
+    if active_addr != genesis_addr {
+        desc.account_address = active_addr;
+        desc.account_pubkey = active_acct.public_key();
     }
-    if let Some(ref h) = sdk_desc.handle_hint
-        && h.chars().any(is_unsafe_terminal_char)
-    {
-        return Err(
-            "Watch-only descriptor handle cannot contain control or BiDi characters.".to_owned(),
-        );
-    }
-    let uri = sdk_desc.encode_uri();
+    let uri = desc.to_uri()?;
     // Fail closed if the serialized descriptor would ever fail `from_uri` on import (`[MEDIUM-5]`).
-    let _ = WatchOnlyDescriptor::from_uri(&uri)?;
+    let roundtrip = WatchOnlyDescriptor::from_uri(&uri)?;
+    if roundtrip.account_address != active_addr || roundtrip.account_pubkey != desc.account_pubkey {
+        return Err(
+            "Watch-only descriptor account binding failed round-trip verification.".to_owned(),
+        );
+    }
     Ok(uri)
 }
 
@@ -282,10 +373,63 @@ pub fn import_watch_only_profile(
     }
 
     let watch_path = watch_sidecar_path(&wallet_path);
-    let sdk_desc = desc.to_sdk(desc.handle.clone());
-    sdk_desc
+    let genesis_addr = desc.account_pubkey.to_address();
+    // RC1-H1: If importing a cross-wallet rotated account while a local node is reachable and
+    // already holds an on-chain `KeyRecord` for `desc.account_address`, fail closed immediately
+    // when the on-chain active public key disagrees with `desc.account_pubkey` (while still
+    // permitting air-gapped offline import when no local node is running).
+    if desc.account_address != genesis_addr
+        && let Ok(node_addr) = xcr_console_node::local_rpc(layout)
+        && let Ok(NodeRpcResponse::KeyRecordInfo {
+            account,
+            record: Some(rec),
+        }) = WalletSessionService::rpc_call_bounded(
+            node_addr,
+            &NodeRpcRequest::GetKeyRecord {
+                account: desc.account_address,
+            },
+            Duration::from_millis(1_200),
+        )
+        && account == desc.account_address
+        && rec.active_pubkey != desc.account_pubkey
+    {
+        return Err(
+            "SECURITY ALERT: rotated watch-only account binding could not be verified on-chain (on-chain KeyRecord active public key does not match descriptor)."
+                .to_owned(),
+        );
+    }
+    let base_sdk = sdk_watch::WatchOnlyDescriptor {
+        account_address: genesis_addr,
+        account_pubkey: desc.account_pubkey,
+        stealth_view_key: desc.stealth_view_key.clone(),
+        handle_hint: desc.handle.clone(),
+    };
+    base_sdk
         .save_watch_file(&watch_path)
         .map_err(|e| e.to_string())?;
+    let rotated_path = watch_rotated_account_sidecar_path(&wallet_path);
+    if desc.account_address != genesis_addr {
+        let scheme = match desc.account_pubkey.scheme {
+            SignatureScheme::HybridSchnorr25519MlDsa65
+            | SignatureScheme::HybridMlDsa87
+            | SignatureScheme::SlhDsa
+            | SignatureScheme::SlhDsa256s => desc.account_pubkey.scheme,
+            _ => xcr_sdk::ACCOUNT_SCHEME,
+        };
+        let encoded = encode_account_binding(&AccountBindingRecord {
+            account_address: desc.account_address,
+            active_scheme: scheme,
+            generation: 1,
+        })
+        .ok_or_else(|| "Failed to encode rotated watch-only account binding.".to_owned())?;
+        xcr_secrets::write_owner_only_file(&rotated_path, &encoded).map_err(|e| e.to_string())?;
+    } else {
+        match fs::remove_file(&rotated_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
 
     write_active_profile(layout, &slug)?;
 
@@ -378,15 +522,27 @@ fn collect_watch_only_snapshot_with_options(
         read_wallet_handle_display(&wallet_path).or_else(|| descriptor.display_handle());
     let watch_path = watch_sidecar_path(&wallet_path);
 
-    // S5-E3: Delegate to streaming compact stealth header scanning (`GetStealthHeadersSince` ->
-    // `GetStealthAnnouncementsBySeq`) via `cli_watch_audit_report_with_options` so cold-treasury
-    // audits run in O(1) RAM with zero 64-batch / 16.77M truncation and full remote Merkle proofs.
+    // S5-E3 / MD-18 / RC1-H1 / RC2-H1a / RC2-H1b: Delegate BOTH unrotated AND cross-wallet
+    // rotated watch-only audits to `xcr_wallet::watch_only::cli_watch_audit_report_for_account_with_options`
+    // so rotated profiles:
+    //   1. authenticate live on-chain `GetKeyRecord(rotated_addr)` (`active_pubkey == descriptor.account_pubkey`),
+    //   2. never query the unregistered dummy `descriptor.account_pubkey.to_address()` on remote nodes,
+    //   3. bind `key_record_commitment`, `authenticated_root == status.state_root`, `balance <= circulating_supply`,
+    //      Merkle inclusion proof, and monotonic `<watch>.rootpin` checks directly to `rotated_addr`,
+    //   4. stream stealth outputs in O(1) RAM with exact Squad C7 proof-flag semantics.
+    let base_addr = descriptor.account_pubkey.to_address();
+    let rotated_account =
+        (descriptor.account_address != base_addr).then_some(descriptor.account_address);
     let report = WalletSessionService::run_legacy_cli_for_network(layout.network_profile(), || {
-        xcr_wallet::watch_only::cli_watch_audit_report_with_options(&watch_path, node_addr, options)
+        xcr_wallet::watch_only::cli_watch_audit_report_for_account_with_options(
+            &watch_path,
+            rotated_account,
+            node_addr,
+            options,
+        )
     })
     .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
 
-    let account_found = !report.account_balance.is_zero() || report.account_nonce > 0;
     let mut seen_addresses = BTreeSet::new();
     let mut matched_outputs = Vec::with_capacity(report.stealth_outputs.len());
     for mut receipt in report.stealth_outputs {
@@ -406,6 +562,8 @@ fn collect_watch_only_snapshot_with_options(
         });
     }
 
+    let account_found =
+        rotated_account.is_some() || !report.account_balance.is_zero() || report.account_nonce > 0;
     let (stealth_balance, _) = sum_watched_balances(
         report.account_balance,
         matched_outputs.iter().map(|item| item.amount),
@@ -415,6 +573,10 @@ fn collect_watch_only_snapshot_with_options(
     //   `report.stealth_outputs_proved == false`, and `report.total_balance == report.proved_total_balance`
     //   (never inflating the proved total with unproved remote stealth hints).
     // - On a trusted local loopback node, `report.total_balance == account + stealth`.
+    let account_balance = report.account_balance;
+    let account_balance_proved = report.account_balance_proved;
+    let stealth_outputs_proved = report.stealth_outputs_proved;
+    let proved_total_balance = report.proved_total_balance;
     let total_balance = report.total_balance;
 
     Ok(TreasuryAuditSnapshot {
@@ -422,12 +584,12 @@ fn collect_watch_only_snapshot_with_options(
         descriptor,
         handle_display,
         account_found,
-        account_balance: report.account_balance,
+        account_balance,
         stealth_balance,
         total_balance,
-        account_balance_proved: report.account_balance_proved,
-        stealth_outputs_proved: report.stealth_outputs_proved,
-        proved_total_balance: report.proved_total_balance,
+        account_balance_proved,
+        stealth_outputs_proved,
+        proved_total_balance,
         matched_outputs,
     })
 }
@@ -1217,27 +1379,14 @@ mod tests {
             export_active_watch_descriptor(&tmp_a.layout, "victim-passphrase-1").expect("export A");
         let uri_b = export_active_watch_descriptor(&tmp_b.layout, "attacker-passphrase-2")
             .expect("export B");
-        let desc_a = WatchOnlyDescriptor::from_uri(&uri_a).expect("parse A");
+        let _desc_a = WatchOnlyDescriptor::from_uri(&uri_a).expect("parse A");
         let desc_b = WatchOnlyDescriptor::from_uri(&uri_b).expect("parse B");
 
-        // `to_uri` rejects mismatched (account_address, account_pubkey):
-        let mismatched = WatchOnlyDescriptor {
-            account_address: desc_a.account_address,
-            account_pubkey: desc_b.account_pubkey,
-            stealth_view_key: desc_a.stealth_view_key.clone(),
-            handle: desc_a.handle.clone(),
-        };
-        assert!(
-            mismatched
-                .to_uri()
-                .unwrap_err()
-                .contains("does not match account address")
-        );
-
-        // Forge raw bytes with victim's account_address + attacker's account_pubkey and a valid checksum:
+        // Raw forged V1 `xcrwatch1:<hex>` with victim's account_address + attacker's account_pubkey
+        // inside the binary payload (and valid checksum) MUST still be rejected fail-closed!
         let mut forged =
             hex_decode(uri_a.strip_prefix(WATCH_ONLY_URI_PREFIX).unwrap()).expect("hex A");
-        let attacker_pk = xcr_node::pay_to_bytes(&desc_b.account_pubkey);
+        let attacker_pk = xcr_contracts::reward_policy::pay_to_bytes(&desc_b.account_pubkey);
         forged[33..66].copy_from_slice(&attacker_pk);
         let payload_end = forged.len() - 4;
         let csum = domain_hash(WATCH_ONLY_CHECKSUM_DOMAIN, &[&forged[..payload_end]]).0;
@@ -1247,6 +1396,17 @@ mod tests {
         let err = WatchOnlyDescriptor::from_uri(&forged_uri).unwrap_err();
         assert!(err.contains("does not match account_address"), "err={err}");
         assert!(import_watch_only_profile(&tmp_a.layout, "forged", &forged_uri).is_err());
+
+        // Malformed / unknown / all-zero query parameters on `xcrwatch1:` MUST also be rejected:
+        assert!(WatchOnlyDescriptor::from_uri(&format!("{uri_a}?foo=bar")).is_err());
+        assert!(
+            WatchOnlyDescriptor::from_uri(&format!(
+                "{uri_a}?account={}",
+                xcr_crypto::format_payable_address(&Address::default())
+            ))
+            .is_err()
+        );
+        assert!(WatchOnlyDescriptor::from_uri(&format!("{uri_a}?account=notanaddress")).is_err());
     }
 
     #[test]
@@ -1447,8 +1607,9 @@ mod tests {
         assert_eq!(decoded.account_pubkey.to_address(), genesis_addr);
         assert_eq!(decoded.handle.as_deref(), Some("rotatedvault"));
 
-        // 2. Cross-wallet rotation (`account_address != genesis_addr`) MUST fail closed instead of
-        //    emitting an un-importable `xcrwatch1:...` URI (`[MEDIUM-5]`):
+        // 2. Cross-wallet rotation (`account_address != genesis_addr`) MUST export, import, persist,
+        //    and round-trip cleanly via active signing pubkey + explicit rotated `account_address`
+        //    (`MD-18`, `RC1-H1`):
         let cross_wallet_addr = Address::from_bytes([0xab; 32]);
         assert_ne!(cross_wallet_addr, genesis_addr);
         let cross_binding = xcr_sdk::RotatedAccountBinding {
@@ -1459,12 +1620,100 @@ mod tests {
         session
             .save_account_binding(&cross_binding)
             .expect("save cross-wallet rotated accountbinding");
-        let cross_err = export_active_watch_descriptor(layout, real_pass).expect_err(
-            "cross-wallet rotated account must fail closed instead of emitting un-importable URI",
+        let expected_active_pk = session.active_account().public_key();
+        assert_eq!(
+            expected_active_pk.scheme,
+            xcr_crypto::SignatureScheme::SlhDsa256s
+        );
+        let cross_uri = export_active_watch_descriptor(layout, real_pass)
+            .expect("cross-wallet rotated account must export cleanly (MD-18)");
+        assert!(cross_uri.contains("?account=address:"));
+        let cross_decoded = WatchOnlyDescriptor::from_uri(&cross_uri)
+            .expect("cross-wallet rotated URI must decode cleanly");
+        assert_eq!(cross_decoded.account_address, cross_wallet_addr);
+        assert_eq!(cross_decoded.account_pubkey, expected_active_pk);
+        assert_eq!(cross_decoded.handle.as_deref(), Some("rotatedvault"));
+
+        // Importing onto a cold-treasury watch machine persists BOTH `.watch` and `.watch.account`
+        // and reloads the exact rotated `account_address` and active signing `account_pubkey`:
+        let watch_tmp = TempLayout::new("watch-rotated-cross-import");
+        import_watch_only_profile(&watch_tmp.layout, "treasury", &cross_uri)
+            .expect("import cross-wallet rotated watch profile");
+        let reloaded = load_active_watch_descriptor(&watch_tmp.layout)
+            .expect("reload cross-wallet rotated watch profile");
+        assert_eq!(reloaded.account_address, cross_wallet_addr);
+        assert_eq!(reloaded.account_pubkey, expected_active_pk);
+        assert_eq!(
+            reloaded.stealth_view_key.meta_address(),
+            cross_decoded.stealth_view_key.meta_address()
+        );
+
+        // Live watch-only audit authenticates `GetKeyRecord` and queries `cross_wallet_addr`
+        // (NOT `genesis_addr`):
+        let mut server = DatagramEndpoint::bind_loopback(0x77a7_c018, Duration::from_millis(25))
+            .expect("bind rotated watch audit mock");
+        let server_addr = server.local_addr();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((src, pkt)) = server.recv_packet() else {
+                    continue;
+                };
+                let Some(req) = NodeRpcRequest::decode(&pkt.frame.payload) else {
+                    continue;
+                };
+                let resp = match req {
+                    NodeRpcRequest::GetKeyRecord { account } if account == cross_wallet_addr => {
+                        NodeRpcResponse::KeyRecordInfo {
+                            account,
+                            record: Some(xcr_contracts::key_rotation::KeyRecord {
+                                generation: 3,
+                                active_pubkey: expected_active_pk,
+                                escape_root: None,
+                                escape_signed_only: false,
+                            }),
+                        }
+                    }
+                    NodeRpcRequest::GetAccount { address } if address == cross_wallet_addr => {
+                        NodeRpcResponse::AccountInfo {
+                            found: true,
+                            balance: Amount::from_credits(777).unwrap(),
+                            nonce: 5,
+                            daily_limit: xcr_primitives::DEFAULT_ACCOUNT_DAILY_LIMIT,
+                        }
+                    }
+                    NodeRpcRequest::GetAccount { .. } => NodeRpcResponse::AccountInfo {
+                        found: false,
+                        balance: Amount::ZERO,
+                        nonce: 0,
+                        daily_limit: xcr_primitives::DEFAULT_ACCOUNT_DAILY_LIMIT,
+                    },
+                    NodeRpcRequest::GetStealthHeadersSince { .. } => {
+                        NodeRpcResponse::StealthHeadersSince {
+                            headers: Vec::new(),
+                            next_seq: 0,
+                            total_seq: 0,
+                            has_more: false,
+                        }
+                    }
+                    other => panic!("unexpected RPC in rotated watch audit: {other:?}"),
+                };
+                let _ = server.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+            }
+        });
+        let audit_lines = watch_only_audit_lines(&watch_tmp.layout, server_addr)
+            .expect("audit cross-wallet rotated watch profile");
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+        let audit_text = audit_lines.join("\n");
+        assert!(
+            audit_text.contains("777.000000000000 XCR"),
+            "audit must report rotated account balance 777 XCR:\n{audit_text}"
         );
         assert!(
-            cross_err.contains("cross-wallet rotated"),
-            "err={cross_err}"
+            audit_text.contains(&xcr_crypto::format_payable_address(&cross_wallet_addr)),
+            "audit must display rotated account address:\n{audit_text}"
         );
 
         // 3. Decoy session must IGNORE the real wallet's `.accountbinding` and export its own
@@ -1476,5 +1725,233 @@ mod tests {
         assert_ne!(decoy_decoded.account_address, cross_wallet_addr);
         assert_ne!(decoy_decoded.account_address, genesis_addr);
         assert_eq!(decoy_decoded.handle, None);
+    }
+
+    #[test]
+    fn rc1_h1_rotated_watch_only_authenticates_key_record_rejects_typos_and_fixes_loopback_proof_flags()
+     {
+        use std::sync::atomic::AtomicU8;
+
+        let src_tmp = TempLayout::new("watch-rc1-h1-src");
+        let real_pass = "watch-rc1-h1-pass-99";
+        let _created =
+            create_profile_wallet(&src_tmp.layout, Some("@vault.xcr"), real_pass, false).unwrap();
+        let wallet_path = active_wallet_path(&src_tmp.layout);
+        let network = src_tmp.layout.network_profile();
+
+        let mut session = WalletSessionService::new(&wallet_path, network)
+            .unlock(&ZeroizingPassphrase::new(real_pass.to_owned()))
+            .expect("unlock primary");
+        let rotated_addr = Address::from_bytes([0xcd; 32]);
+        let binding = xcr_sdk::RotatedAccountBinding {
+            account_address: rotated_addr,
+            active_scheme: xcr_crypto::SignatureScheme::SlhDsa256s,
+            generation: 2,
+        };
+        session.save_account_binding(&binding).unwrap();
+        let active_pk = session.active_account().public_key();
+        assert_eq!(active_pk.scheme, xcr_crypto::SignatureScheme::SlhDsa256s);
+
+        let valid_uri = export_active_watch_descriptor(&src_tmp.layout, real_pass).unwrap();
+        assert!(valid_uri.contains("?account=address:"));
+
+        // 1. 1-char corruption in `?account=address:...` MUST be rejected by `from_uri`:
+        let mut typo_uri = valid_uri.clone();
+        let last = typo_uri.pop().unwrap();
+        typo_uri.push(if last == 'a' { 'b' } else { 'a' });
+        let typo_err = WatchOnlyDescriptor::from_uri(&typo_uri)
+            .expect_err("1-char corruption in ?account=address:... must fail checksum");
+        assert!(
+            typo_err.contains("Invalid rotated account address"),
+            "typo_err={typo_err}"
+        );
+
+        // Prepare an offline-imported watch-only profile for live audit tests:
+        let watch_tmp = TempLayout::new("watch-rc1-h1-dst");
+        import_watch_only_profile(&watch_tmp.layout, "vaultwatch", &valid_uri)
+            .expect("air-gapped offline import succeeds when no local node is running");
+        let loaded = load_active_watch_descriptor(&watch_tmp.layout).unwrap();
+        let (stealth_out, _, memo_key) = derive_stealth_output_with_memo_key(
+            &loaded.stealth_view_key.meta_address(),
+            &[0x63; 32],
+        )
+        .unwrap();
+        let enc_memo = seal_stealth_memo(&memo_key, "Rotated treasury inflow");
+        let stealth_amt = Amount::from_credits(25).unwrap();
+        let acct_amt = Amount::from_credits(500).unwrap();
+
+        // Wrong pubkey representing a victim account owned by someone else:
+        let wrong_pk = xcr_sdk::account_keypair(&[0xee; 32]).public_key();
+        assert_ne!(wrong_pk, active_pk);
+
+        // KeyRecord response mode: 0 = missing (None), 1 = mismatched pubkey, 2 = valid matching KeyRecord
+        let mode = Arc::new(AtomicU8::new(0));
+        let mode_bg = Arc::clone(&mode);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let mut server = DatagramEndpoint::bind_loopback(0x77a7_c101, Duration::from_millis(25))
+            .expect("bind rc1-h1 mock server");
+        let server_addr = server.local_addr();
+        let srv = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((src, pkt)) = server.recv_packet() else {
+                    continue;
+                };
+                let Some(req) = NodeRpcRequest::decode(&pkt.frame.payload) else {
+                    continue;
+                };
+                let resp = match req {
+                    NodeRpcRequest::GetKeyRecord { account } if account == rotated_addr => {
+                        let rec = match mode_bg.load(Ordering::SeqCst) {
+                            0 => None,
+                            1 => Some(xcr_contracts::key_rotation::KeyRecord {
+                                generation: 2,
+                                active_pubkey: wrong_pk,
+                                escape_root: None,
+                                escape_signed_only: false,
+                            }),
+                            _ => Some(xcr_contracts::key_rotation::KeyRecord {
+                                generation: 2,
+                                active_pubkey: active_pk,
+                                escape_root: None,
+                                escape_signed_only: false,
+                            }),
+                        };
+                        NodeRpcResponse::KeyRecordInfo {
+                            account,
+                            record: rec,
+                        }
+                    }
+                    NodeRpcRequest::GetAccount { address } if address == rotated_addr => {
+                        NodeRpcResponse::AccountInfo {
+                            found: true,
+                            balance: acct_amt,
+                            nonce: 4,
+                            daily_limit: xcr_primitives::DEFAULT_ACCOUNT_DAILY_LIMIT,
+                        }
+                    }
+                    // RC2-H1a: Dummy `base_addr = active_pk.to_address()` MUST NEVER be queried!
+                    NodeRpcRequest::GetStealthHeadersSince { since_seq, .. } => {
+                        if since_seq == 0 {
+                            NodeRpcResponse::StealthHeadersSince {
+                                headers: vec![xcr_p2p::rpc::CompactStealthHeaderWire {
+                                    seq: 0,
+                                    view_tag: stealth_out.view_tag,
+                                    pq_view_tag: stealth_out.view_tag,
+                                    epoch_hint: 1,
+                                    short_digest: [
+                                        stealth_out.one_time_address.0[0],
+                                        stealth_out.one_time_address.0[1],
+                                    ],
+                                }],
+                                next_seq: 1,
+                                total_seq: 1,
+                                has_more: false,
+                            }
+                        } else {
+                            NodeRpcResponse::StealthHeadersSince {
+                                headers: Vec::new(),
+                                next_seq: 1,
+                                total_seq: 1,
+                                has_more: false,
+                            }
+                        }
+                    }
+                    NodeRpcRequest::GetStealthAnnouncementsBySeq { seqs } => {
+                        let recs = seqs
+                            .into_iter()
+                            .filter(|&s| s == 0)
+                            .map(|s| {
+                                (
+                                    s,
+                                    (
+                                        stealth_out.one_time_address,
+                                        stealth_amt,
+                                        stealth_out.ephemeral_pub,
+                                        stealth_out.view_tag,
+                                        enc_memo.clone(),
+                                        stealth_out.kem_ciphertext.clone(),
+                                        stealth_out.janus_tag,
+                                        stealth_out.out_ciphertext.clone(),
+                                    ),
+                                )
+                            })
+                            .collect();
+                        NodeRpcResponse::StealthAnnouncementsBySeq { records: recs }
+                    }
+                    other => panic!("unexpected RPC in rc1-h1 test: {other:?}"),
+                };
+                let _ = server.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+            }
+        });
+
+        // 2a. Missing on-chain KeyRecord (forged `?account=address:<unrotated_victim>`) fails closed:
+        mode.store(0, Ordering::SeqCst);
+        let err_missing = watch_only_proof_summary_with_options(
+            &watch_tmp.layout,
+            server_addr,
+            &StealthScanOptions::default(),
+        )
+        .expect_err("missing on-chain KeyRecord must fail closed");
+        assert!(
+            err_missing.contains(
+                "SECURITY ALERT: rotated watch-only account binding could not be verified on-chain"
+            ),
+            "err_missing={err_missing}"
+        );
+
+        // 2b. Mismatched on-chain KeyRecord active_pubkey fails closed:
+        mode.store(1, Ordering::SeqCst);
+        let err_mismatch = watch_only_proof_summary_with_options(
+            &watch_tmp.layout,
+            server_addr,
+            &StealthScanOptions::default(),
+        )
+        .expect_err("mismatched on-chain KeyRecord active_pubkey must fail closed");
+        assert!(
+            err_mismatch.contains(
+                "SECURITY ALERT: rotated watch-only account binding could not be verified on-chain"
+            ),
+            "err_mismatch={err_mismatch}"
+        );
+
+        // 2c. Online `import_watch_only_profile` rejects immediately when local node reports a
+        //     mismatched KeyRecord, leaving zero `.watch` / `.watch.account` files on disk:
+        let online_tmp = TempLayout::new("watch-rc1-h1-online-reject");
+        online_tmp.layout.ensure_dirs().unwrap();
+        let _lock = xcr_console_node::try_acquire_node_lock(&online_tmp.layout.node_dir()).unwrap();
+        fs::write(
+            xcr_console_node::layout::bound_port_file(&online_tmp.layout.node_dir()),
+            format!("{}\n", server_addr.port()),
+        )
+        .unwrap();
+        let import_err = import_watch_only_profile(&online_tmp.layout, "spoofed", &valid_uri)
+            .expect_err("online import must reject mismatched on-chain KeyRecord");
+        assert!(
+            import_err.contains("SECURITY ALERT"),
+            "import_err={import_err}"
+        );
+        let rejected_wallet = profile_wallet_path(&online_tmp.layout, "spoofed");
+        assert!(!watch_sidecar_path(&rejected_wallet).exists());
+        assert!(!watch_rotated_account_sidecar_path(&rejected_wallet).exists());
+
+        // 3. Legitimate rotated account with matching on-chain KeyRecord succeeds AND reports
+        //    exact local-loopback proof flags matching Squad C7 unrotated semantics:
+        mode.store(2, Ordering::SeqCst);
+        let summary = watch_only_proof_summary_with_options(
+            &watch_tmp.layout,
+            server_addr,
+            &StealthScanOptions::default(),
+        )
+        .expect("matching on-chain KeyRecord must succeed");
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+
+        assert!(!summary.account_balance_proved);
+        assert!(!summary.stealth_outputs_proved);
+        assert_eq!(summary.proved_total_balance, Amount::ZERO);
+        assert_eq!(summary.account_balance, acct_amt);
+        assert_eq!(summary.unspent_stealth_balance, stealth_amt);
+        assert_eq!(summary.total_balance, Amount::from_credits(525).unwrap());
     }
 }

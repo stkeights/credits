@@ -162,11 +162,16 @@ pub fn recent_activity_lines_with_seed(
     // isolate `SlotRole::Decoy`, and never silently skip unclaimed hits (`[S5-E3]`, `[S5-H6]`).
     if let Ok(addr) = xcr_console_node::local_rpc(layout) {
         let svc = WalletSessionService::new(&wallet_path, network);
-        let mut session = svc.session_from_network_seed(keys.as_bytes(), role, false);
+        let mut session = svc
+            .session_from_network_seed(keys.as_bytes(), role, false)
+            .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
         let existing_cursor = svc
             .session_from_network_seed(keys.as_bytes(), role, true)
+            .map_err(|e| sanitize_terminal_text(&e.to_string()))?
             .load_stealth_cursor(addr);
-        let _ = session.save_stealth_cursor(addr, existing_cursor);
+        session
+            .save_stealth_cursor(addr, existing_cursor)
+            .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
         if let Ok((_scanned, _next_seq, live_matches)) =
             session
                 .stealth_engine()

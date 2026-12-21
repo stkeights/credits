@@ -11,6 +11,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use xcr_consensus::NetworkProfile;
 use xcr_console_node::Layout;
 use xcr_console_sys::{is_unsafe_terminal_char, sanitize_terminal_text};
+use xcr_contracts::reward_policy::{
+    PAY_TO_FILE, PAY_TO_POLICY_FILE, RewardTargetSpec, SignedRewardPolicy, pay_to_bytes,
+    pay_to_handle_bytes, pay_to_pubkey,
+};
 use xcr_crypto::{PublicKey, Signature, SignatureScheme};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::{Address, Amount, BITS_PER_CREDIT, MIN_BASE_FEE_BITS};
@@ -33,7 +37,7 @@ use xcr_wallet::stealth::StealthScanOptions;
 use crate::activity::append_history_dedup;
 use crate::passphrase::{PIN_REFUSED, parse_pin, parse_unlock_secret};
 use crate::profiles::{
-    DEFAULT_PROFILE, active_profile_name, active_wallet_path, any_wallet_exists,
+    DEFAULT_PROFILE, active_profile_name, active_wallet_path, any_wallet_exists, decoy_node_dir,
     format_signature_scheme, has_active_wallet, normalize_profile_slug, profile_wallet_path,
     promote_pending_handle_for_role, read_pending_handle_norm_for_role, read_wallet_handle_display,
     read_wallet_handle_display_for_role, save_pending_handle, write_active_profile,
@@ -53,7 +57,6 @@ pub const DEFAULT_TX_FEE: Amount = Amount::from_bits(MIN_BASE_FEE_BITS);
 
 const PAY_TO_OWNER_FILE: &str = "pay_to.owner";
 const PAY_TO_HANDLE_FILE: &str = "pay_to";
-const PAY_TO_POLICY_FILE: &str = "pay_to.policy";
 const NODE_WALLET_FILE: &str = "node.wallet";
 const LEGACY_MINER_WALLET_FILE: &str = "miner.wallet";
 /// Cooldown window (1 consensus epoch = 60s) preventing duplicate random-salt handle registration
@@ -197,12 +200,12 @@ pub fn create_wallet(layout: &Layout, pin: &str, replace: bool) -> Result<NewWal
     let replacing_existing = wallet_present(&path) || wallet_present(&watch_path);
     save_wallet_seed_atomic(&path, &passphrase, seed.as_bytes(), replace)?;
     if replacing_existing {
-        let _ = WalletSessionService::new(&path, layout.network_profile())
-            .wipe_all_sidecars_all_networks();
+        let slug = active_profile_name(layout);
+        WalletSessionService::new(&path, layout.network_profile())
+            .wipe_all_sidecars_and_profile_state(layout, &slug)
+            .map_err(|e| e.to_string())?;
     }
-    if wallet_present(&watch_path) {
-        let _ = fs::remove_file(&watch_path);
-    }
+    crate::watch_only::remove_watch_sidecars(&path)?;
     record_new_wallet_birthday_epoch(layout, &path, &passphrase)?;
     let words = xcr_sdk::encode_mnemonic_24(seed.as_bytes());
     let card = xcr_sdk::format_backup_card_24(seed.as_bytes());
@@ -266,11 +269,10 @@ pub fn create_profile_wallet(
     let passphrase = ZeroizingPassphrase::new(pin.to_owned());
     save_wallet_seed_atomic(&path, &passphrase, seed.as_bytes(), replace)?;
     if replacing_existing {
-        let _ = WalletSessionService::new(&path, layout.network_profile())
-            .wipe_all_sidecars_all_networks();
-        if wallet_present(&watch_path) {
-            let _ = fs::remove_file(&watch_path);
-        }
+        WalletSessionService::new(&path, layout.network_profile())
+            .wipe_all_sidecars_and_profile_state(layout, &slug)
+            .map_err(|e| e.to_string())?;
+        crate::watch_only::remove_watch_sidecars(&path)?;
     }
     record_new_wallet_birthday_epoch(layout, &path, &passphrase)?;
 
@@ -287,7 +289,7 @@ pub fn create_profile_wallet(
             let network = layout.network_profile();
             let keys = xcr_sdk::wallet_keys::network_seed_zeroizing(seed.as_bytes(), network);
             let pk = xcr_sdk::account_keypair(keys.as_bytes()).public_key();
-            let _ = write_pay_to_with_owner(layout, &slug, &pk);
+            write_pay_to_with_owner(layout, &slug, &pk)?;
             if network == NetworkProfile::TestnetBeta && layout.auto_cutover_to_mainnet() {
                 let mainnet_keys = xcr_sdk::wallet_keys::network_seed_zeroizing(
                     seed.as_bytes(),
@@ -298,11 +300,12 @@ pub fn create_profile_wallet(
                     "{slug}\t{}\n",
                     xcr_crypto::format_payable_address(&mainnet_pk.to_address())
                 );
-                let _ = xcr_console_node::stage_mainnet_pay_to(
+                xcr_console_node::stage_mainnet_pay_to(
                     &layout.node_dir(),
-                    &xcr_node::pay_to_bytes(&mainnet_pk),
+                    &pay_to_bytes(&mainnet_pk),
                     Some(&mainnet_owner),
-                );
+                )
+                .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
             }
         }
     }
@@ -347,12 +350,12 @@ pub fn restore_wallet(
     let passphrase = ZeroizingPassphrase::new(pin.to_owned());
     save_wallet_seed_atomic(&path, &passphrase, seed.as_bytes(), replace)?;
     if replacing_existing {
-        let _ = WalletSessionService::new(&path, layout.network_profile())
-            .wipe_all_sidecars_all_networks();
+        let slug = active_profile_name(layout);
+        WalletSessionService::new(&path, layout.network_profile())
+            .wipe_all_sidecars_and_profile_state(layout, &slug)
+            .map_err(|e| e.to_string())?;
     }
-    if wallet_present(&watch_path) {
-        let _ = fs::remove_file(&watch_path);
-    }
+    crate::watch_only::remove_watch_sidecars(&path)?;
     receive_address_with_seed(layout, &seed, SlotRole::Alone)
 }
 
@@ -945,10 +948,7 @@ pub fn send_compact_payment_for_account(
     let amount = xcr_sdk::parse_decimal_xcr(amount)
         .ok_or_else(|| "Could not read that amount. Use a number such as 1.50.".to_owned())?;
     let svc = WalletSessionService::for_layout(layout);
-    let session = svc.unlock(pin)?;
-    if session.is_decoy() {
-        return Err("Account-bound compact payment is unavailable for this session.".to_owned());
-    }
+    let _session = svc.unlock(pin)?;
     let wallet = open_wallet_for_layout(layout, pin)?;
     let resp = svc
         .run_legacy_cli(|| {
@@ -1008,11 +1008,8 @@ fn resolve_target_spending_wallet(
         return Err(PIN_REFUSED.to_owned());
     }
     let target_wallet = xcr_wallet::WalletFile::with_passphrase(path, target_pin.clone());
-    let (_master, target_role) = xcr_wallet::load_master_seed_with_role_zeroizing(&target_wallet)
+    let (_master, _target_role) = xcr_wallet::load_master_seed_with_role_zeroizing(&target_wallet)
         .map_err(|_| PIN_REFUSED.to_owned())?;
-    if target_role.is_decoy() {
-        return Err("Account key rotation is unavailable for this session.".to_owned());
-    }
     Ok(target_wallet)
 }
 
@@ -1020,10 +1017,10 @@ fn resolve_target_spending_wallet(
 /// via [`xcr_wallet::key_change::cli_rotate_account_to_slh_dsa_256s`] (`[S5-E5]`).
 ///
 /// - When `target_profile` is `None`, rotates in-place onto the active wallet's domain-separated
-///   `SLH-DSA-256s` keypair and persists `<wallet>.accountbinding`.
+///   `SLH-DSA-256s` keypair and persists `<wallet>.accountbinding` (isolated via `SidecarScope`).
 /// - When `target_profile` is `Some((profile_name, target_pin))`, rotates ownership onto that
 ///   existing spending profile wallet and persists `<target>.accountbinding`.
-/// - Enforces watch-only refusal and strict `SlotRole::Decoy` isolation (`H3`).
+/// - Enforces watch-only refusal and strict `SlotRole::Decoy` sidecar isolation (`H3`, `HI-30`).
 pub fn rotate_account_to_slh_dsa_256s(
     layout: &Layout,
     pin: &ZeroizingPassphrase,
@@ -1037,11 +1034,8 @@ pub fn rotate_account_to_slh_dsa_256s(
     }
     let addr = require_node_for_wallet(layout)?;
     let current_wallet = open_wallet_for_layout(layout, pin)?;
-    let (_master, role) = xcr_wallet::load_master_seed_with_role_zeroizing(&current_wallet)
+    let (_master, _role) = xcr_wallet::load_master_seed_with_role_zeroizing(&current_wallet)
         .map_err(|_| PIN_REFUSED.to_owned())?;
-    if role.is_decoy() {
-        return Err("Account key rotation is unavailable for this session.".to_owned());
-    }
     let target_wallet = resolve_target_spending_wallet(layout, &current_wallet, target_profile)?;
     let svc = WalletSessionService::for_layout(layout);
     let resp = svc
@@ -1132,11 +1126,8 @@ pub fn register_escape_key_shake256(
     }
     let addr = require_node_for_wallet(layout)?;
     let wallet = open_wallet_for_layout(layout, pin)?;
-    let (_master, role) = xcr_wallet::load_master_seed_with_role_zeroizing(&wallet)
+    let (_master, _role) = xcr_wallet::load_master_seed_with_role_zeroizing(&wallet)
         .map_err(|_| PIN_REFUSED.to_owned())?;
-    if role.is_decoy() {
-        return Err("Escape key registration is unavailable for this session.".to_owned());
-    }
     let svc = WalletSessionService::for_layout(layout);
     let resp = svc
         .run_legacy_cli(|| {
@@ -1204,11 +1195,8 @@ pub fn rotate_account_with_escape_key(
     }
     let addr = require_node_for_wallet(layout)?;
     let escape_wallet = open_wallet_for_layout(layout, pin)?;
-    let (_master, role) = xcr_wallet::load_master_seed_with_role_zeroizing(&escape_wallet)
+    let (_master, _role) = xcr_wallet::load_master_seed_with_role_zeroizing(&escape_wallet)
         .map_err(|_| PIN_REFUSED.to_owned())?;
-    if role.is_decoy() {
-        return Err("Escape key rotation is unavailable for this session.".to_owned());
-    }
     let target_wallet = resolve_target_spending_wallet(layout, &escape_wallet, target_profile)?;
     let svc = WalletSessionService::for_layout(layout);
     let resp = svc
@@ -1279,11 +1267,8 @@ pub fn replace_escape_key(
     }
     let addr = require_node_for_wallet(layout)?;
     let old_wallet = open_wallet_for_layout(layout, pin)?;
-    let (_master, role) = xcr_wallet::load_master_seed_with_role_zeroizing(&old_wallet)
+    let (_master, _role) = xcr_wallet::load_master_seed_with_role_zeroizing(&old_wallet)
         .map_err(|_| PIN_REFUSED.to_owned())?;
-    if role.is_decoy() {
-        return Err("Escape key replacement is unavailable for this session.".to_owned());
-    }
     let new_wallet =
         resolve_target_spending_wallet(layout, &old_wallet, Some((new_profile, new_pin)))?;
     let svc = WalletSessionService::for_layout(layout);
@@ -1488,19 +1473,18 @@ pub fn register_stateless_guardian(
     let addr = require_node_for_wallet(layout)?;
     let svc = WalletSessionService::for_layout(layout);
     let session = svc.unlock(pin)?;
-    if session.is_decoy() {
-        return Err("Guardian registration is unavailable for this session.".to_owned());
-    }
     let wallet = open_wallet_for_layout(layout, pin)?;
     let target_scheme = scheme.unwrap_or(SignatureScheme::SlhDsa256s);
     let network = svc.network();
     let msg = svc
         .run_legacy_cli(|| {
-            xcr_wallet::register_active_account_wallet_for_network(
-                session.network_seed(),
-                wallet.path().to_path_buf(),
-                network,
-            );
+            if !session.is_decoy() {
+                xcr_wallet::register_active_account_wallet_for_network(
+                    session.network_seed(),
+                    wallet.path().to_path_buf(),
+                    network,
+                );
+            }
             xcr_wallet::guardian::cli_register_stateless_guardian(
                 &wallet,
                 &layout.root,
@@ -1530,17 +1514,16 @@ pub fn authorize_stateless_guardian(
     let addr = require_node_for_wallet(layout)?;
     let svc = WalletSessionService::for_layout(layout);
     let session = svc.unlock(pin)?;
-    if session.is_decoy() {
-        return Err("Guardian authorization is unavailable for this session.".to_owned());
-    }
     let wallet = open_wallet_for_layout(layout, pin)?;
     let network = svc.network();
     svc.run_legacy_cli(|| {
-        xcr_wallet::register_active_account_wallet_for_network(
-            session.network_seed(),
-            wallet.path().to_path_buf(),
-            network,
-        );
+        if !session.is_decoy() {
+            xcr_wallet::register_active_account_wallet_for_network(
+                session.network_seed(),
+                wallet.path().to_path_buf(),
+                network,
+            );
+        }
         xcr_wallet::guardian::cli_authorize_stateless_guardian(
             &wallet,
             &layout.root,
@@ -1976,9 +1959,6 @@ pub fn revive_retired_era_note(
 ) -> Result<String, String> {
     let addr = require_node_for_wallet(layout)?;
     let session = WalletSessionService::for_layout(layout).unlock(pin)?;
-    if session.is_decoy() {
-        return Err("Retired-era note revival is unavailable for this session.".to_owned());
-    }
     let resp = session
         .pool_engine()
         .revive_retired_era_note(req, addr)
@@ -2021,9 +2001,6 @@ pub fn emergency_exit_pool_note(
 ) -> Result<String, String> {
     let addr = require_node_for_wallet(layout)?;
     let session = WalletSessionService::for_layout(layout).unlock(pin)?;
-    if session.is_decoy() {
-        return Err("Emergency pool exit is unavailable for this session.".to_owned());
-    }
     let resp = session
         .pool_engine()
         .emergency_exit_note(req, addr)
@@ -2097,7 +2074,28 @@ pub fn pay_this_wallet_with_override(
     } else {
         let session = svc.unlock(pin)?;
         if session.is_decoy() {
-            return Err("Miner reward target cannot be modified from this session.".to_owned());
+            // HI-30: Preserve plausible deniability without touching `layout.node_dir()` or
+            // exposing a decoy-only refusal string: persist decoy reward routing solely inside the
+            // isolated `SidecarScope::Decoy` temp directory.
+            let decoy_dir = decoy_node_dir(svc.wallet_path(), session.network_seed())?;
+            let decoy_pk = xcr_sdk::account_keypair(session.network_seed()).public_key();
+            let profile = active_profile_name(layout);
+            xcr_secrets::write_owner_only_file(
+                &decoy_dir.join(PAY_TO_FILE),
+                &pay_to_bytes(&decoy_pk),
+            )
+            .map_err(|e| e.to_string())?;
+            let payable = xcr_crypto::format_payable_address(&decoy_pk.to_address());
+            xcr_secrets::write_owner_only_file(
+                &decoy_dir.join(PAY_TO_OWNER_FILE),
+                format!("{profile}\t{payable}\n").as_bytes(),
+            )
+            .map_err(|e| e.to_string())?;
+            return if xcr_console_node::status_at(layout).running {
+                Ok("This wallet is saved as the reward address. Running nodes hot-reload pay_to.policy on the next epoch (or restart the node to apply immediately). Coins already in the node's own wallet stay there.".to_owned())
+            } else {
+                Ok("This wallet is saved as the reward address. The node pays it when it starts. Coins already in the node's own wallet stay there.".to_owned())
+            };
         }
         let active = session.active_account();
         let genesis_kp = xcr_sdk::account_keypair(session.network_seed());
@@ -2152,15 +2150,14 @@ pub fn pay_this_wallet_with_override(
     let mut replaced_policy_rev: Option<u64> = None;
     if force_owner && fs::symlink_metadata(&policy_path).is_ok() {
         if let Some(ref mut genesis_kp) = genesis_kp_opt {
-            let next_rev = match xcr_node::load_reward_policy_from_dir(&node_dir) {
+            let next_rev = match xcr_console_node::load_reward_policy_from_dir(&node_dir) {
                 Ok(Some(existing)) => existing.revision.saturating_add(1),
                 Ok(None) | Err(_) => 1,
             };
-            let target = xcr_node::RewardTargetSpec::pubkey(pk, 1)
+            let target = RewardTargetSpec::pubkey(pk, 1)
                 .ok_or_else(|| "Invalid reward target public key.".to_owned())?;
-            let policy =
-                xcr_node::SignedRewardPolicy::sign_with_keypair(genesis_kp, next_rev, vec![target])
-                    .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
+            let policy = SignedRewardPolicy::sign_with_keypair(genesis_kp, next_rev, vec![target])
+                .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
             xcr_secrets::write_owner_only_file(&policy_path, &policy.to_bytes())
                 .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
             replaced_policy_rev = Some(next_rev);
@@ -2178,15 +2175,15 @@ pub fn pay_this_wallet_with_override(
         );
         xcr_console_node::stage_mainnet_pay_to(
             &node_dir,
-            &xcr_node::pay_to_bytes(&mainnet_pk),
+            &pay_to_bytes(&mainnet_pk),
             Some(&mainnet_owner),
         )
         .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
 
         if let Some(next_rev) = replaced_policy_rev {
-            let mainnet_target = xcr_node::RewardTargetSpec::pubkey(mainnet_pk, 1)
+            let mainnet_target = RewardTargetSpec::pubkey(mainnet_pk, 1)
                 .ok_or_else(|| "Invalid Mainnet reward target public key.".to_owned())?;
-            let mainnet_policy = xcr_node::SignedRewardPolicy::sign_with_keypair(
+            let mainnet_policy = SignedRewardPolicy::sign_with_keypair(
                 &mut mainnet_genesis_kp,
                 next_rev,
                 vec![mainnet_target],
@@ -2218,7 +2215,7 @@ pub fn watch_and_mine_handle(layout: &Layout, raw_handle: &str) -> Result<String
     // Respect owner policy / lock if a local wallet profile already locked `pay_to`,
     // and FAIL CLOSED on any corrupt or unreadable `pay_to.policy` (`18 M-06`)!
     let node_dir = layout.node_dir();
-    match xcr_node::load_reward_policy_from_dir(&node_dir) {
+    match xcr_console_node::load_reward_policy_from_dir(&node_dir) {
         Ok(Some(_)) => {
             return Err(
                 "Refused to change miner reward target: node/pay_to.policy is locked by owner signature."
@@ -2250,15 +2247,21 @@ pub fn watch_and_mine_handle(layout: &Layout, raw_handle: &str) -> Result<String
         ));
     }
 
-    let handle_bytes = xcr_node::pay_to_handle_bytes(&norm)
-        .unwrap_or_else(|| format!("{canonical}\n").into_bytes());
-    xcr_secrets::write_owner_only_file(&node_dir.join(xcr_node::PAY_TO_FILE), &handle_bytes)
+    let handle_bytes =
+        pay_to_handle_bytes(&norm).unwrap_or_else(|| format!("{canonical}\n").into_bytes());
+    xcr_secrets::write_owner_only_file(&node_dir.join(PAY_TO_FILE), &handle_bytes)
         .map_err(|e| e.to_string())?;
     xcr_secrets::write_owner_only_file(
         &node_dir.join(PAY_TO_HANDLE_FILE),
         format!("{canonical}\n").as_bytes(),
     )
     .map_err(|e| e.to_string())?;
+    // HI-33: Pre-stage network-neutral `@handle.xcr` for Launch-Night auto-cutover so zero-secret
+    // `mine-to @handle.xcr` reward routing survives midnight cutover cleanly into `node-mainnet/pay_to.pub`.
+    if layout.network_profile() == NetworkProfile::TestnetBeta && layout.auto_cutover_to_mainnet() {
+        xcr_console_node::stage_mainnet_pay_to(&node_dir, &handle_bytes, None)
+            .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
+    }
 
     let rpc_target = xcr_console_node::local_rpc(layout).ok();
     if let Some(addr) = rpc_target {
@@ -2303,14 +2306,19 @@ pub fn watch_and_mine_handle(layout: &Layout, raw_handle: &str) -> Result<String
 pub fn sweep_node_wallet(layout: &Layout, pin: &ZeroizingPassphrase) -> Result<String, String> {
     let svc = WalletSessionService::for_layout(layout);
     let session = svc.unlock(pin)?;
-    if session.is_decoy() {
-        return Err("Node wallet sweep is unavailable for this session.".to_owned());
-    }
     let role = session.role();
 
+    // HI-30: Under a duress decoy session, look only inside the isolated `SidecarScope::Decoy`
+    // scratch node directory so real `layout.node_dir()/node.wallet` is never read or swept,
+    // returning the exact normal no-wallet error without any decoy-only oracle message.
+    let node_dir = if session.is_decoy() {
+        decoy_node_dir(svc.wallet_path(), session.network_seed())?
+    } else {
+        layout.node_dir()
+    };
     let node_wallet_path = {
-        let current = layout.node_dir().join(NODE_WALLET_FILE);
-        let legacy = layout.node_dir().join(LEGACY_MINER_WALLET_FILE);
+        let current = node_dir.join(NODE_WALLET_FILE);
+        let legacy = node_dir.join(LEGACY_MINER_WALLET_FILE);
         if current.is_file() || !legacy.is_file() {
             current
         } else {
@@ -2448,7 +2456,7 @@ pub(crate) fn open_wallet_for_layout(
 
 fn reward_target_unclaimed(layout: &Layout) -> bool {
     let node_dir = layout.node_dir();
-    !node_dir.join(xcr_node::PAY_TO_FILE).exists()
+    !node_dir.join(PAY_TO_FILE).exists()
         && !node_dir.join(PAY_TO_HANDLE_FILE).exists()
         && !node_dir.join(PAY_TO_POLICY_FILE).exists()
         && !node_dir.join(PAY_TO_OWNER_FILE).exists()
@@ -2474,7 +2482,7 @@ fn check_reward_hijack_guard(
 ) -> Result<(), String> {
     let node_dir = layout.node_dir();
     // Fail closed on corrupt or unverifiable `pay_to.policy` (`18 M-06`)!
-    match xcr_node::load_reward_policy_from_dir(&node_dir) {
+    match xcr_console_node::load_reward_policy_from_dir(&node_dir) {
         Ok(Some(signed_policy)) if signed_policy.owner_pubkey != *my_pk => {
             let existing_addr =
                 xcr_crypto::format_payable_address(&signed_policy.owner_pubkey.to_address());
@@ -2511,9 +2519,9 @@ fn check_reward_hijack_guard(
         ));
     }
 
-    let pay_to_path = node_dir.join(xcr_node::PAY_TO_FILE);
+    let pay_to_path = node_dir.join(PAY_TO_FILE);
     if let Ok(bytes) = fs::read(&pay_to_path)
-        && let Some(existing_pk) = xcr_node::pay_to_pubkey(&bytes)
+        && let Some(existing_pk) = pay_to_pubkey(&bytes)
         && existing_pk != *my_pk
     {
         let existing_addr = xcr_crypto::format_payable_address(&existing_pk.to_address());
@@ -2532,18 +2540,19 @@ fn write_pay_to_with_owner(
 ) -> Result<(), String> {
     layout.ensure_dirs().map_err(|e| e.to_string())?;
     let node_dir = layout.node_dir();
-    xcr_secrets::write_owner_only_file(
-        &node_dir.join(xcr_node::PAY_TO_FILE),
-        &xcr_node::pay_to_bytes(pk),
-    )
-    .map_err(|e| e.to_string())?;
+    xcr_secrets::write_owner_only_file(&node_dir.join(PAY_TO_FILE), &pay_to_bytes(pk))
+        .map_err(|e| e.to_string())?;
     let payable = xcr_crypto::format_payable_address(&pk.to_address());
     xcr_secrets::write_owner_only_file(
         &node_dir.join(PAY_TO_OWNER_FILE),
         format!("{profile_slug}\t{payable}\n").as_bytes(),
     )
     .map_err(|e| e.to_string())?;
-    let _ = fs::remove_file(node_dir.join(PAY_TO_HANDLE_FILE));
+    match fs::remove_file(node_dir.join(PAY_TO_HANDLE_FILE)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
+    }
     Ok(())
 }
 
@@ -2624,11 +2633,16 @@ fn scan_and_claim_stealth_for_wallet(
 ) -> Result<PassiveStealthScan, String> {
     let svc = WalletSessionService::new(wallet_path, network);
     let mut session = if let Some(seq) = explicit_from_seq {
-        let mut mem_session = svc.session_from_network_seed(keys, role, false);
-        let _ = mem_session.save_stealth_cursor(node_addr, seq);
+        let mut mem_session = svc
+            .session_from_network_seed(keys, role, false)
+            .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
+        mem_session
+            .save_stealth_cursor(node_addr, seq)
+            .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
         mem_session
     } else {
         svc.session_from_network_seed(keys, role, true)
+            .map_err(|e| sanitize_terminal_text(&e.to_string()))?
     };
 
     let (scanned, next_seq, matches) = session
@@ -2773,15 +2787,15 @@ fn write_pending_handle_op(
     submitted_epoch: u64,
     submitted_unix: u64,
     tx_id: xcr_primitives::Hash32,
-) {
+) -> std::io::Result<()> {
     let payload = format!(
         "{norm}\t{submitted_epoch}\t{submitted_unix}\t{}\n",
         tx_id.to_hex()
     );
-    let _ = xcr_secrets::write_owner_only_file(
+    xcr_secrets::write_owner_only_file(
         &pending_handle_op_path(wallet_path, network),
         payload.as_bytes(),
-    );
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2863,7 +2877,11 @@ fn maybe_auto_claim_pending_handle(
         return;
     };
 
-    write_pending_handle_op(wallet_path, network, &norm, current_epoch, now, tx_id);
+    if write_pending_handle_op(wallet_path, network, &norm, current_epoch, now, tx_id).is_err() {
+        // Fail closed BEFORE spending handle-registration fees if the anti-duplicate cooldown
+        // marker cannot be durably recorded (`18 M-08`, `MD-23`).
+        return;
+    }
     if let Ok(NodeRpcResponse::ContractReceipt { accepted: true, .. }) =
         WalletSessionService::rpc_call_bounded(node_addr, &req, Duration::from_millis(1_200))
     {
@@ -3142,12 +3160,8 @@ pub fn issue_fee_sponsorship_voucher(
     }
     let trimmed = beneficiary_spec.trim();
     let svc = WalletSessionService::for_layout(layout);
-    // `[MEDIUM-3]`: Unlock and refuse `SlotRole::Decoy` BEFORE resolving handles so a duress
-    // session can NEVER read or mutate the primary wallet's `<wallet>.handlepins` sidecar.
     let session = svc.unlock(pin)?;
-    if session.is_decoy() {
-        return Err("Fee sponsorship vouchers are unavailable for this session.".to_owned());
-    }
+    let role = session.role();
     drop(session);
     let beneficiary = if let Some(addr) = xcr_crypto::parse_payable_address(trimmed) {
         addr
@@ -3158,8 +3172,16 @@ pub fn issue_fee_sponsorship_voucher(
     } else {
         let addr = require_node_for_wallet(layout)?;
         let wallet_path = active_wallet_path(layout);
+        // HI-30 / RC1-H2: Always pass an explicit role-scoped pin anchor so `SlotRole::Decoy`
+        // uses its isolated ephemeral temp anchor and NEVER touches primary `<wallet>.handlepins`,
+        // global `default.wallet.handlepins`, or any `.decoy.*` file beside `wallet_path`.
+        let pin_anchor = xcr_wallet::handles::handle_pins_anchor_for_role(&wallet_path, role);
         svc.run_legacy_cli(|| {
-            xcr_wallet::cli_resolve_account_address_for_wallet(Some(&wallet_path), trimmed, addr)
+            xcr_wallet::cli_resolve_account_address_for_wallet(
+                Some(pin_anchor.as_path()),
+                trimmed,
+                addr,
+            )
         })
         .map_err(|e| {
             format!(
@@ -3534,7 +3556,7 @@ mod tests {
         let sealed = xcr_secrets::read_owner_only_file(&layout.wallet_file()).unwrap();
         assert!(xcr_sdk::is_encrypted_wallet_bytes(&sealed));
         assert!(!sealed.windows(32).any(|w| w == created.words.as_bytes()));
-        assert!(!layout.node_dir().join(xcr_node::PAY_TO_FILE).exists());
+        assert!(!layout.node_dir().join(PAY_TO_FILE).exists());
         let untouched = status_at(layout);
         assert!(untouched.reward_line.contains("node's own wallet"));
         assert!(!untouched.reward_line.contains(&created.address));
@@ -3589,8 +3611,7 @@ mod tests {
         )
         .unwrap();
         assert!(chosen.contains("when it starts"));
-        let pay = xcr_secrets::read_owner_only_file(&layout.node_dir().join(xcr_node::PAY_TO_FILE))
-            .unwrap();
+        let pay = xcr_secrets::read_owner_only_file(&layout.node_dir().join(PAY_TO_FILE)).unwrap();
         assert_eq!(pay.len(), 33);
         let status = status_at(layout);
         assert!(status.reward_line.contains(&created.address));
@@ -3683,7 +3704,7 @@ mod tests {
             layout.root.join("wallets").join("alice.wallet")
         );
         assert!(pending_handle_path(&active_wallet_path(layout)).is_file());
-        assert!(layout.node_dir().join(xcr_node::PAY_TO_FILE).is_file());
+        assert!(layout.node_dir().join(PAY_TO_FILE).is_file());
         let alice_status = status_at(layout);
         assert!(alice_status.reward_line.contains(&alice.address));
 
@@ -4429,49 +4450,67 @@ mod tests {
                         }
                     }
                     NodeRpcRequest::RotateAccountKey(wire) => {
-                        assert_eq!(wire.account, real_genesis_addr);
-                        assert_eq!(wire.new_pubkey.scheme, SignatureScheme::SlhDsa256s);
-                        if wire.generation == 1 {
-                            assert_eq!(wire.new_pubkey, expected_slh_pk);
+                        if wire.account != real_genesis_addr {
+                            NodeRpcResponse::ContractReceipt {
+                                accepted: false,
+                                contract_id: Hash32::ZERO,
+                                amount: Amount::ZERO,
+                                new_state_root: Hash32::ZERO,
+                                message: "account not found".into(),
+                            }
                         } else {
-                            assert_eq!(wire.generation, 2);
-                            assert_eq!(wire.new_pubkey, expected_target_slh_pk);
-                        }
-                        let mut g = kr_bg.lock().unwrap();
-                        let prev = *g;
-                        *g = Some(KeyRecord {
-                            active_pubkey: wire.new_pubkey,
-                            generation: wire.generation,
-                            escape_root: prev.and_then(|p| p.escape_root),
-                            escape_signed_only: prev.is_some_and(|p| p.escape_signed_only),
-                        });
-                        NodeRpcResponse::ContractReceipt {
-                            accepted: true,
-                            contract_id: Hash32::from_bytes([0xaa; 32]),
-                            amount: Amount::ZERO,
-                            new_state_root: Hash32::from_bytes([0x22; 32]),
-                            message: "rotated".into(),
+                            assert_eq!(wire.new_pubkey.scheme, SignatureScheme::SlhDsa256s);
+                            if wire.generation == 1 {
+                                assert_eq!(wire.new_pubkey, expected_slh_pk);
+                            } else {
+                                assert_eq!(wire.generation, 2);
+                                assert_eq!(wire.new_pubkey, expected_target_slh_pk);
+                            }
+                            let mut g = kr_bg.lock().unwrap();
+                            let prev = *g;
+                            *g = Some(KeyRecord {
+                                active_pubkey: wire.new_pubkey,
+                                generation: wire.generation,
+                                escape_root: prev.and_then(|p| p.escape_root),
+                                escape_signed_only: prev.is_some_and(|p| p.escape_signed_only),
+                            });
+                            NodeRpcResponse::ContractReceipt {
+                                accepted: true,
+                                contract_id: Hash32::from_bytes([0xaa; 32]),
+                                amount: Amount::ZERO,
+                                new_state_root: Hash32::from_bytes([0x22; 32]),
+                                message: "rotated".into(),
+                            }
                         }
                     }
                     NodeRpcRequest::RegisterEscapeKey(reg) => {
-                        assert_eq!(reg.account, real_genesis_addr);
-                        assert_eq!(reg.escape_root, expected_shake_root);
-                        assert!(reg.escape_signed_only);
-                        let mut g = kr_bg.lock().unwrap();
-                        let prev_gen = g.map_or(0, |r| r.generation);
-                        let active_pk = g.map_or(reg.pubkey, |r| r.active_pubkey);
-                        *g = Some(KeyRecord {
-                            active_pubkey: active_pk,
-                            generation: prev_gen,
-                            escape_root: Some(reg.escape_root),
-                            escape_signed_only: reg.escape_signed_only,
-                        });
-                        NodeRpcResponse::ContractReceipt {
-                            accepted: true,
-                            contract_id: reg.tx_id,
-                            amount: reg.fee,
-                            new_state_root: Hash32::from_bytes([0x23; 32]),
-                            message: "escape registered".into(),
+                        if reg.account != real_genesis_addr {
+                            NodeRpcResponse::ContractReceipt {
+                                accepted: false,
+                                contract_id: reg.tx_id,
+                                amount: Amount::ZERO,
+                                new_state_root: Hash32::ZERO,
+                                message: "account not found".into(),
+                            }
+                        } else {
+                            assert_eq!(reg.escape_root, expected_shake_root);
+                            assert!(reg.escape_signed_only);
+                            let mut g = kr_bg.lock().unwrap();
+                            let prev_gen = g.map_or(0, |r| r.generation);
+                            let active_pk = g.map_or(reg.pubkey, |r| r.active_pubkey);
+                            *g = Some(KeyRecord {
+                                active_pubkey: active_pk,
+                                generation: prev_gen,
+                                escape_root: Some(reg.escape_root),
+                                escape_signed_only: reg.escape_signed_only,
+                            });
+                            NodeRpcResponse::ContractReceipt {
+                                accepted: true,
+                                contract_id: reg.tx_id,
+                                amount: reg.fee,
+                                new_state_root: Hash32::from_bytes([0x23; 32]),
+                                message: "escape registered".into(),
+                            }
                         }
                     }
                     NodeRpcRequest::GetGuardianKey { owner } => {
@@ -4499,22 +4538,31 @@ mod tests {
                         NodeRpcResponse::GuardianKeyRecord(wire)
                     }
                     NodeRpcRequest::RegisterGuardianKey(reg) => {
-                        assert_eq!(reg.owner, real_genesis_addr);
-                        let mut guard = gd_bg.lock().unwrap();
-                        let next = GuardianRecord::after_registration(
-                            guard.as_ref(),
-                            reg.generation,
-                            reg.new_root,
-                            reg.active_from_unix,
-                        )
-                        .expect("valid guardian record");
-                        *guard = Some(next);
-                        NodeRpcResponse::ContractReceipt {
-                            accepted: true,
-                            contract_id: reg.tx_id,
-                            amount: Amount::ZERO,
-                            new_state_root: Hash32::from_bytes([0x24; 32]),
-                            message: "guardian registered".into(),
+                        if reg.owner != real_genesis_addr {
+                            NodeRpcResponse::ContractReceipt {
+                                accepted: false,
+                                contract_id: reg.tx_id,
+                                amount: Amount::ZERO,
+                                new_state_root: Hash32::ZERO,
+                                message: "account not found".into(),
+                            }
+                        } else {
+                            let mut guard = gd_bg.lock().unwrap();
+                            let next = GuardianRecord::after_registration(
+                                guard.as_ref(),
+                                reg.generation,
+                                reg.new_root,
+                                reg.active_from_unix,
+                            )
+                            .expect("valid guardian record");
+                            *guard = Some(next);
+                            NodeRpcResponse::ContractReceipt {
+                                accepted: true,
+                                contract_id: reg.tx_id,
+                                amount: Amount::ZERO,
+                                new_state_root: Hash32::from_bytes([0x24; 32]),
+                                message: "guardian registered".into(),
+                            }
                         }
                     }
                     other => panic!("unexpected RPC in slh/guardian test: {other:?}"),
@@ -4523,16 +4571,25 @@ mod tests {
             }
         });
 
-        // 1. Decoy PIN refuses rotation / escape registration / stateless guardian cleanly without
-        //    mutating any real sidecars:
-        assert!(rotate_account_to_slh_dsa_256s(layout, &decoy_pin, None).is_err());
-        assert!(register_escape_key_shake256(layout, &decoy_pin, true).is_err());
-        assert!(
+        // 1. Decoy PIN targets ONLY its own isolated decoy account (never `real_genesis_addr` or
+        //    real sidecars) and NEVER emits a decoy-only "unavailable for this session" oracle (`HI-30`):
+        for err in [
+            rotate_account_to_slh_dsa_256s(layout, &decoy_pin, None).unwrap_err(),
+            register_escape_key_shake256(layout, &decoy_pin, true).unwrap_err(),
             rotate_account_with_escape_key(layout, &decoy_pin, None, SignatureScheme::SlhDsa256s)
-                .is_err()
-        );
-        assert!(register_stateless_guardian(layout, &decoy_pin, None).is_err());
+                .unwrap_err(),
+            register_stateless_guardian(layout, &decoy_pin, None).unwrap_err(),
+        ] {
+            assert!(
+                !err.contains("unavailable for this session"),
+                "HI-30 decoy oracle leaked: {err}"
+            );
+        }
         assert_eq!(active_account_binding(layout), None);
+        assert!(
+            !layout.root.join("guardian").exists(),
+            "decoy guardian attempt must never create primary guardian dir"
+        );
 
         // 2. Register FORS-SHAKE256 escape key with `--escape-only` (`escape_signed_only = true`),
         //    then rotate directly via `rotate_account_with_escape_key` to `SLH-DSA-256s` (`0x07`)!
@@ -5086,7 +5143,7 @@ mod tests {
         );
         pay_this_wallet_with_override(layout, &pin, true)
             .expect("force_owner must atomically sign/replace corrupt pay_to.policy");
-        let reloaded = xcr_node::load_reward_policy_from_dir(&layout.node_dir())
+        let reloaded = xcr_console_node::load_reward_policy_from_dir(&layout.node_dir())
             .expect("replaced pay_to.policy must verify cleanly")
             .expect("replaced pay_to.policy must exist");
         assert!(reloaded.verify());
@@ -5375,14 +5432,14 @@ mod tests {
         let mainnet_dir = layout.node_dir_for_network("mainnet");
 
         let testnet_pub_bytes =
-            xcr_secrets::read_owner_only_file(&testnet_dir.join(xcr_node::PAY_TO_FILE)).unwrap();
-        let testnet_pk = xcr_node::pay_to_pubkey(&testnet_pub_bytes).expect("testnet pubkey");
+            xcr_secrets::read_owner_only_file(&testnet_dir.join(PAY_TO_FILE)).unwrap();
+        let testnet_pk = pay_to_pubkey(&testnet_pub_bytes).expect("testnet pubkey");
 
         let staged_pub_bytes = xcr_secrets::read_owner_only_file(
             &testnet_dir.join(xcr_console_node::MAINNET_STAGED_PAY_TO_FILE),
         )
         .expect("staged mainnet_pay_to.pub must exist");
-        let staged_pk = xcr_node::pay_to_pubkey(&staged_pub_bytes).expect("staged mainnet pubkey");
+        let staged_pk = pay_to_pubkey(&staged_pub_bytes).expect("staged mainnet pubkey");
         let staged_domain = String::from_utf8(
             xcr_secrets::read_owner_only_file(
                 &testnet_dir.join(xcr_console_node::MAINNET_STAGED_PAY_TO_DOMAIN_FILE),
@@ -5441,15 +5498,49 @@ mod tests {
         assert!(migrated.copied_pay_to_policy);
 
         let promoted_pub =
-            xcr_secrets::read_owner_only_file(&mainnet_dir.join(xcr_node::PAY_TO_FILE)).unwrap();
-        assert_eq!(
-            xcr_node::pay_to_pubkey(&promoted_pub),
-            Some(expected_mainnet_pk)
-        );
-        let promoted_pol = xcr_node::load_reward_policy_from_dir(&mainnet_dir)
+            xcr_secrets::read_owner_only_file(&mainnet_dir.join(PAY_TO_FILE)).unwrap();
+        assert_eq!(pay_to_pubkey(&promoted_pub), Some(expected_mainnet_pk));
+        let promoted_pol = xcr_console_node::load_reward_policy_from_dir(&mainnet_dir)
             .unwrap()
             .expect("promoted mainnet pay_to.policy");
         assert_eq!(promoted_pol.owner_pubkey, expected_mainnet_pk);
+    }
+
+    #[test]
+    fn mine_to_handle_pre_stages_and_auto_cuts_over_to_mainnet_pay_to_pub() {
+        let tmp = TempLayout::new("ops-hi33-mine-to-cutover");
+        let layout = &tmp.layout;
+        layout
+            .set_network_name_at("auto", xcr_console_node::MAINNET_GENESIS_UNIX - 3_600)
+            .unwrap();
+
+        let msg = watch_and_mine_handle(layout, "@Alice.XCR")
+            .expect("zero-secret mine-to on TestnetBeta/auto");
+        assert!(msg.contains("@alice.xcr"), "msg={msg}");
+
+        let testnet_dir = layout.node_dir_for_network("testnet");
+        let mainnet_dir = layout.node_dir_for_network("mainnet");
+
+        // Pre-staged Mainnet files exist with Mainnet ChainDomain attestation:
+        let staged_pub = xcr_secrets::read_owner_only_file(
+            &testnet_dir.join(xcr_console_node::MAINNET_STAGED_PAY_TO_FILE),
+        )
+        .expect("mine-to must pre-stage mainnet_pay_to.pub");
+        assert_eq!(staged_pub, pay_to_handle_bytes("alice").unwrap());
+
+        // Launch-Night cutover promotes `@alice.xcr` straight into `node-mainnet/pay_to.pub`:
+        let migrated =
+            xcr_console_node::migrate_pay_to_for_mainnet_cutover(&testnet_dir, &mainnet_dir)
+                .expect("cutover migration");
+        assert!(migrated.copied_pay_to_pub);
+        let promoted = xcr_secrets::read_owner_only_file(&mainnet_dir.join(PAY_TO_FILE)).unwrap();
+        assert_eq!(promoted, b"@alice.xcr");
+        assert_eq!(
+            xcr_console_node::read_pay_to_target(&mainnet_dir),
+            Some(xcr_contracts::reward_policy::RewardTarget::Handle(
+                "alice".to_owned()
+            ))
+        );
     }
 
     #[test]
@@ -5473,6 +5564,15 @@ mod tests {
         xcr_secrets::ensure_owner_only_dir(&fors_dir).unwrap();
         xcr_secrets::write_owner_only_file(&fors_dir.join("leaf0"), b"used").unwrap();
 
+        // HI-34: Populate `wallets/state/<slug>` for BOTH default AND sibling profile `"bob"`:
+        let default_state = crate::profiles::active_profile_state_dir(layout).unwrap();
+        let old_swap_secret = default_state.join("swap_secrets.dat");
+        xcr_secrets::write_owner_only_file(&old_swap_secret, b"stale-swap-secret").unwrap();
+        let bob_state = crate::profiles::profile_state_dir(layout, "bob");
+        xcr_secrets::ensure_owner_only_dir(&bob_state).unwrap();
+        let bob_swap_secret = bob_state.join("swap_secrets.dat");
+        xcr_secrets::write_owner_only_file(&bob_swap_secret, b"bob-swap-secret").unwrap();
+
         let fresh_seed = xcr_sdk::new_master_seed();
         let fresh_words = xcr_sdk::encode_mnemonic_24(&fresh_seed);
         restore_wallet(layout, &fresh_words, "restore-new-pass-2", true)
@@ -5483,6 +5583,37 @@ mod tests {
         assert!(!pending_p.exists(), "stale .stealthpending must be wiped");
         assert!(!rootpin_p.exists(), "stale .rootpin must be wiped");
         assert!(!fors_dir.exists(), "stale .fors-leaves dir must be wiped");
+        assert!(
+            !default_state.exists(),
+            "HI-34: restore_wallet(replace=true) must wipe wallets/state/<slug>"
+        );
+        assert!(
+            bob_swap_secret.is_file(),
+            "wiping default profile state must leave sibling profile bob untouched"
+        );
+
+        // Also verify `create_wallet(..., replace=true)` and `create_profile_wallet(..., replace=true)` wipe state:
+        let default_state_2 = crate::profiles::active_profile_state_dir(layout).unwrap();
+        xcr_secrets::write_owner_only_file(&default_state_2.join("offline-default.dat"), b"old")
+            .unwrap();
+        create_wallet(layout, "create-replace-pass-3", true).expect("create_wallet replace");
+        assert!(
+            !default_state_2.exists(),
+            "HI-34: create_wallet(replace=true) must wipe wallets/state/default"
+        );
+
+        let _alice = create_profile_wallet(layout, Some("@alice.xcr"), "alice-pass-1", false)
+            .expect("create alice");
+        let alice_state = crate::profiles::active_profile_state_dir(layout).unwrap();
+        xcr_secrets::write_owner_only_file(&alice_state.join("swap_secrets.dat"), b"alice-old")
+            .unwrap();
+        create_profile_wallet(layout, Some("@alice.xcr"), "alice-pass-2", true)
+            .expect("create_profile_wallet replace");
+        assert!(
+            !alice_state.exists(),
+            "HI-34: create_profile_wallet(replace=true) must wipe wallets/state/alice"
+        );
+        assert!(bob_swap_secret.is_file());
     }
 
     #[test]
@@ -5669,8 +5800,8 @@ mod tests {
             .expect("in-place SLH-DSA-256s rotated wallet must update pay_to without self-lockout");
         let testnet_dir = layout.node_dir_for_network("testnet");
         let saved_pub_bytes =
-            xcr_secrets::read_owner_only_file(&testnet_dir.join(xcr_node::PAY_TO_FILE)).unwrap();
-        let saved_pub = xcr_node::pay_to_pubkey(&saved_pub_bytes).expect("testnet pay_to.pub");
+            xcr_secrets::read_owner_only_file(&testnet_dir.join(PAY_TO_FILE)).unwrap();
+        let saved_pub = pay_to_pubkey(&saved_pub_bytes).expect("testnet pay_to.pub");
         assert_eq!(saved_pub, testnet_genesis_pk);
         assert_eq!(saved_pub.to_address(), testnet_genesis_pk.to_address());
 
@@ -5678,7 +5809,7 @@ mod tests {
             &testnet_dir.join(xcr_console_node::MAINNET_STAGED_PAY_TO_FILE),
         )
         .unwrap();
-        assert_eq!(staged_pub, xcr_node::pay_to_bytes(&mainnet_genesis_pk));
+        assert_eq!(staged_pub, pay_to_bytes(&mainnet_genesis_pk));
 
         // 2. Cross-wallet rotated account (`account_address != genesis_addr`) MUST fail closed
         //    directing the user to `@handle.xcr` routing (`mine-to` / `reward-split`):
@@ -5730,17 +5861,52 @@ mod tests {
 
         let decoy_pin = ZeroizingPassphrase::new(decoy_pass.to_owned());
         let sweep_err = sweep_node_wallet(layout, &decoy_pin)
-            .expect_err("decoy session must fail closed in sweep_node_wallet");
-        assert!(sweep_err.contains("unavailable"), "err={sweep_err}");
+            .expect_err("decoy session must not sweep real node.wallet");
+        // HI-30: Plausible deniability — must NOT leak a decoy-only "unavailable for this session" oracle!
+        assert!(
+            !sweep_err.contains("unavailable for this session"),
+            "HI-30 decoy oracle leaked: {sweep_err}"
+        );
+        assert!(
+            sweep_err.contains("No node.wallet file exists yet"),
+            "expected normal missing-wallet message, got: {sweep_err}"
+        );
+        // Real `node.wallet` bytes remain completely untouched:
+        assert_eq!(
+            xcr_secrets::read_owner_only_file(&node_wallet_path).unwrap(),
+            raw_node
+        );
 
-        let sponsor_err = issue_fee_sponsorship_voucher(layout, &decoy_pin, "@target.xcr", "0.01", 3600)
-            .expect_err("decoy session must fail closed in issue_fee_sponsorship_voucher before handle resolution");
-        assert!(sponsor_err.contains("unavailable"), "err={sponsor_err}");
+        // Decoy `pay_this_wallet` succeeds plausibly without mutating primary `layout.node_dir()/pay_to.pub`:
+        let orig_pay_to =
+            xcr_secrets::read_owner_only_file(&layout.node_dir().join(PAY_TO_FILE)).unwrap();
+        let pay_msg = pay_this_wallet(layout, &decoy_pin)
+            .expect("decoy pay_this_wallet returns plausible response");
+        assert!(pay_msg.contains("reward address"), "pay_msg={pay_msg}");
+        assert_eq!(
+            xcr_secrets::read_owner_only_file(&layout.node_dir().join(PAY_TO_FILE)).unwrap(),
+            orig_pay_to,
+            "decoy pay_this_wallet must never overwrite primary layout.node_dir()/pay_to.pub"
+        );
+
+        // Decoy `issue_fee_sponsorship_voucher` against a direct address succeeds using the decoy
+        // key (zero decoy-only oracle string) and NEVER touches primary `.handlepins`:
+        let ben_addr = xcr_crypto::format_payable_address(&Address::from_bytes([0x44; 32]));
+        let voucher = issue_fee_sponsorship_voucher(layout, &decoy_pin, &ben_addr, "0.01", 3600)
+            .expect("decoy sponsor voucher issues plausibly under decoy key");
+        assert!(voucher.starts_with(SPONSOR_VOUCHER_PREFIX));
+        let sponsor_err =
+            issue_fee_sponsorship_voucher(layout, &decoy_pin, "@target.xcr", "0.01", 3600)
+                .expect_err("offline handle lookup fails normally");
+        assert!(
+            !sponsor_err.contains("unavailable for this session"),
+            "HI-30 decoy oracle leaked: {sponsor_err}"
+        );
         let pins_path =
             xcr_wallet::SidecarKind::HandlePins.path_for(&wallet_path, layout.network_profile());
         assert!(
             !pins_path.exists(),
-            "decoy sponsorship refusal must never create or touch primary .handlepins"
+            "decoy sponsorship must never create or touch primary .handlepins"
         );
     }
 
@@ -6180,5 +6346,119 @@ mod tests {
 
         stop.store(true, Ordering::Relaxed);
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn rc1_h2_decoy_sponsorship_handle_lookup_uses_isolated_anchor_only() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use xcr_p2p::{ChannelTag, DatagramEndpoint};
+
+        let tmp = TempLayout::new("ops-rc1-h2-decoy-sponsor");
+        let layout = &tmp.layout;
+        let real_pass = "sponsor-real-pass-99";
+        let decoy_pass = "sponsor-decoy-pin-11";
+        let _w = create_wallet(layout, real_pass, false).unwrap();
+        let wallet_path = active_wallet_path(layout);
+        let mut decoy_raw = xcr_sdk::new_master_seed();
+        let decoy_words = xcr_sdk::encode_mnemonic_24(&decoy_raw);
+        xcr_secrets::zeroize_bytes(&mut decoy_raw);
+        xcr_wallet::duress_pin::set_duress_pin(
+            &wallet_path,
+            real_pass,
+            decoy_pass,
+            Some(&decoy_words),
+        )
+        .unwrap();
+
+        let decoy_pins = xcr_wallet::handles::decoy_handle_pins_path(&wallet_path);
+        let _ = fs::remove_file(&decoy_pins);
+
+        let target_owner = Address::from_bytes([0x66; 32]);
+        let target_stealth = xcr_sdk::stealth_keypair(&[0x67; 32])
+            .meta_address()
+            .to_uri();
+
+        let mut server =
+            DatagramEndpoint::bind_loopback(0xc6c9, Duration::from_millis(25)).unwrap();
+        let port = server.local_addr().port();
+        layout.ensure_dirs().unwrap();
+        let _node_lock = xcr_console_node::try_acquire_node_lock(&layout.node_dir()).unwrap();
+        xcr_secrets::write_owner_only_file(
+            &xcr_console_node::layout::bound_port_file(&layout.node_dir()),
+            format!("{port}\n").as_bytes(),
+        )
+        .unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let stealth_bg = target_stealth.clone();
+        let srv = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((src, pkt)) = server.recv_packet() else {
+                    continue;
+                };
+                let Some(req) = NodeRpcRequest::decode(&pkt.frame.payload) else {
+                    continue;
+                };
+                let resp = match req {
+                    NodeRpcRequest::ResolveHandle { .. } => NodeRpcResponse::HandleResolution {
+                        found: true,
+                        normalized_name: "target".to_owned(),
+                        owner: target_owner,
+                        stealth_uri: stealth_bg.clone(),
+                        owner_since_epoch: 12,
+                    },
+                    other => panic!("unexpected RPC in decoy sponsorship handle test: {other:?}"),
+                };
+                let _ = server.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+            }
+        });
+
+        let decoy_pin = ZeroizingPassphrase::new(decoy_pass.to_owned());
+        let voucher =
+            issue_fee_sponsorship_voucher(layout, &decoy_pin, "@target.xcr", "0.01", 3600)
+                .expect("decoy sponsorship via @handle.xcr must succeed");
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+
+        assert!(voucher.starts_with(SPONSOR_VOUCHER_PREFIX));
+
+        // Primary `.handlepins` MUST NOT be created or mutated, and ZERO `.decoy.*` forensic
+        // files may exist beside `wallet_path`:
+        let primary_pins =
+            xcr_wallet::SidecarKind::HandlePins.path_for(&wallet_path, layout.network_profile());
+        assert!(
+            !primary_pins.exists(),
+            "decoy sponsorship must never create primary .handlepins"
+        );
+        let wallet_dir = wallet_path.parent().unwrap();
+        for entry in fs::read_dir(wallet_dir).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.contains(".decoy."),
+                "decoy forensic tell leaked beside wallet: {name}"
+            );
+            assert!(
+                !name.contains("handlepins"),
+                "handlepins file leaked into wallet dir: {name}"
+            );
+        }
+
+        // Verify the isolated decoy temp anchor actually recorded the TOFU pin (proving
+        // `Some(pin_anchor)` was passed instead of `None` / global `default.wallet.handlepins`):
+        let decoy_anchor =
+            xcr_wallet::handles::handle_pins_anchor_for_role(&wallet_path, SlotRole::Decoy);
+        let decoy_records = WalletSessionService::for_layout(layout)
+            .run_legacy_cli(|| xcr_wallet::handles::load_handle_pins(&decoy_anchor))
+            .expect("load isolated decoy handlepins");
+        assert!(
+            decoy_records.iter().any(|r| r.normalized_name == "target"),
+            "expected isolated decoy handlepins to record @target.xcr: {decoy_records:?}"
+        );
+        let _ = fs::remove_file(&decoy_pins);
+        let mut lock_os = decoy_pins.as_os_str().to_owned();
+        lock_os.push(".lock");
+        let _ = fs::remove_file(PathBuf::from(lock_os));
     }
 }

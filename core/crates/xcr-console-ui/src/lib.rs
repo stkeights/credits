@@ -1169,7 +1169,7 @@ mod tests {
             hide_balance: false,
         };
         let mut cache = BackdropCache::new();
-        for (cols, rows) in [(64, 22), (80, 24), (104, 32), (144, 42)] {
+        for (cols, rows) in [(64, 22), (72, 22), (80, 24), (84, 25), (104, 32), (144, 42)] {
             for tab in [AppTab::Wallet, AppTab::Node] {
                 let plain = build_dashboard_canvas_with_extras(
                     tab, "mainnet", &id, &snap, &extras, 0, cols, rows, &mut cache, None,
@@ -1185,6 +1185,40 @@ mod tests {
                         "overflow on Year 3027 {tab:?} {cols}x{rows}: {line:?}"
                     );
                 }
+            }
+        }
+
+        // Also verify locked wallet and hidden-balance privacy mode keep epoch 525,600,000 visible on 80x24:
+        let hidden_extras = DashboardExtras {
+            hide_balance: true,
+            ..extras
+        };
+        for (label, ident, ext) in [
+            ("locked", Identity::Locked, &hidden_extras),
+            ("hidden", id, &hidden_extras),
+        ] {
+            let plain = build_dashboard_canvas_with_extras(
+                AppTab::Wallet,
+                "mainnet",
+                &ident,
+                &snap,
+                ext,
+                0,
+                80,
+                24,
+                &mut cache,
+                None,
+            )
+            .render_full(Mode::Plain, None);
+            assert!(
+                plain.contains("525,600,000"),
+                "Year 3027 epoch 525,600,000 missing on Wallet ({label}) 80x24:\n{plain}"
+            );
+            for line in plain.lines() {
+                assert!(
+                    str_display_width(line) <= 80,
+                    "overflow on Wallet ({label}) 80x24: {line:?}"
+                );
             }
         }
     }

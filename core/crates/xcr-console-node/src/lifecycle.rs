@@ -548,31 +548,47 @@ pub fn migrate_pay_to_for_mainnet_cutover(
     }
 
     // 3) If no Mainnet `pay_to.pub` was promoted and none already exists in `mainnet_dir`,
-    //    migrate ONLY network-neutral `@handle.xcr` text (`pay_to.handle` or `pay_to`) into
-    //    `mainnet_dir/pay_to.handle`. NEVER copy TestnetBeta `pay_to.pub`, `pay_to.policy`, or
-    //    `pay_to.owner` into `mainnet_dir`.
+    //    migrate ONLY network-neutral `@handle.xcr` text (`pay_to.handle`, `pay_to`, or a
+    //    handle-encoded `pay_to.pub` — strictly NEVER a 33-byte TestnetBeta pubkey!) into BOTH
+    //    `mainnet_dir/pay_to.handle` AND canonical `mainnet_dir/pay_to.pub` (`HI-33`).
+    //    NEVER copy TestnetBeta 33-byte `pay_to.pub`, `pay_to.policy`, or `pay_to.owner` into
+    //    `mainnet_dir`.
     if !result.copied_pay_to_pub
         && fs::symlink_metadata(mainnet_dir.join(xcr_node::PAY_TO_FILE)).is_err()
     {
-        let handle_candidate = match read_owner_only_if_present(
-            &testnet_dir.join(PAY_TO_HANDLE_MIGRATE_FILE),
-            MAX_PAY_TO_META_MIGRATE_BYTES,
-        )? {
-            Some(bytes) => Some(bytes),
-            None => read_owner_only_if_present(
-                &testnet_dir.join(PAY_TO_HANDLE_FILE),
+        let mut handle_norm: Option<String> = None;
+        for candidate_name in [PAY_TO_HANDLE_MIGRATE_FILE, PAY_TO_HANDLE_FILE] {
+            if let Some(raw_handle) = read_owner_only_if_present(
+                &testnet_dir.join(candidate_name),
                 MAX_PAY_TO_META_MIGRATE_BYTES,
-            )?,
-        };
-        if let Some(raw_handle) = handle_candidate
-            && let Ok(text) = std::str::from_utf8(&raw_handle)
-            && let Some(RewardTarget::Handle(norm)) = RewardTarget::from_handle(text.trim())
+            )? && let Ok(text) = std::str::from_utf8(&raw_handle)
+                && let Some(RewardTarget::Handle(norm)) = RewardTarget::from_handle(text.trim())
+            {
+                handle_norm = Some(norm);
+                break;
+            }
+        }
+        if handle_norm.is_none()
+            && let Some(raw_pub) = read_owner_only_if_present(
+                &testnet_dir.join(xcr_node::PAY_TO_FILE),
+                MAX_PAY_TO_PUB_MIGRATE_BYTES,
+            )?
+            && let Some(RewardTarget::Handle(norm)) = xcr_node::pay_to_target(&raw_pub)
         {
-            let canonical = format!("@{norm}.xcr\n");
+            handle_norm = Some(norm);
+        }
+        if let Some(norm) = handle_norm {
+            let canonical_line = format!("@{norm}.xcr\n");
             result.copied_pay_to_handle = write_if_missing_owner_only(
                 &mainnet_dir.join(PAY_TO_HANDLE_MIGRATE_FILE),
-                canonical.as_bytes(),
+                canonical_line.as_bytes(),
             )?;
+            if let Some(canonical_pay_to) = xcr_node::pay_to_handle_bytes(&norm) {
+                result.copied_pay_to_pub = write_if_missing_owner_only(
+                    &mainnet_dir.join(xcr_node::PAY_TO_FILE),
+                    &canonical_pay_to,
+                )?;
+            }
         }
     }
 
@@ -698,7 +714,9 @@ pub fn run_at(layout: &Layout) -> Result<(), String> {
 /// Same as [`run_at`], additionally observing a caller-owned cooperative `stop` flag (`[S5-C5]`).
 pub fn run_at_with_stop_flag(layout: &Layout, stop: Arc<AtomicBool>) -> Result<(), String> {
     let _ = xcr_console_sys::install_graceful_shutdown_handlers();
-    let _log_rotator = start_log_rotation_monitor_from_env_or_path(Some(layout.log_file()));
+    // Capture the running executable path BEFORE any cutover or upgrade file mutation (`AGENTS.md`).
+    let current_exe = std::env::current_exe().ok();
+    let mut log_rotator = start_log_rotation_monitor_from_env_or_path(Some(layout.log_file()));
 
     let mut prepared = prepare(layout)?;
     let mut current_network = layout.network_profile();
@@ -804,6 +822,38 @@ pub fn run_at_with_stop_flag(layout: &Layout, stop: Arc<AtomicBool>) -> Result<(
                         migrated.copied_pay_to_handle
                     );
                 }
+                let _ = io::stdout().flush();
+
+                // MD-22: Stop rotating `node-testnet/node.log` immediately upon cutover.
+                drop(log_rotator.take());
+
+                // When running detached with stdout/stderr redirected to `node-testnet/node.log`
+                // (`XCR_NODE_LOG_FILE` set by `spawn_child`), hand off to a fresh `xcr-console run`
+                // targeting `mainnet_dir` with stdout/stderr and `XCR_NODE_LOG_FILE` bound to
+                // `mainnet_dir/node.log` so TUI "Recent node log" stays live post-cutover and
+                // Mainnet logs never bleed into `node-testnet/node.log`.
+                if std::env::var_os(NODE_LOG_FILE_ENV).is_some()
+                    && let Some(exe) = current_exe.as_deref()
+                {
+                    let child =
+                        spawn_cutover_mainnet_detached(exe, layout, &mainnet_dir).map_err(|e| {
+                            format!(
+                                "failed re-execing Mainnet node with log bound to {}: {e}",
+                                mainnet_dir.join("node.log").display()
+                            )
+                        })?;
+                    let child_pid = child.id();
+                    let _ = xcr_secrets::write_owner_only_file(
+                        &mainnet_dir.join("node.pid"),
+                        format!("{child_pid}\n").as_bytes(),
+                    );
+                    return Ok(());
+                }
+
+                // Foreground / systemd mode (no `XCR_NODE_LOG_FILE` redirect): rebind log rotation
+                // monitor onto `mainnet_dir/node.log` and continue in-process on Mainnet.
+                log_rotator =
+                    start_log_rotation_monitor_for_explicit_path(mainnet_dir.join("node.log"));
 
                 current_network = NetworkProfile::Mainnet;
                 auto_cutover = false;
@@ -922,7 +972,30 @@ fn format_reward_target_label(target: &RewardTarget) -> String {
     }
 }
 
-pub(crate) fn describe_reward_routing(node_dir: &Path) -> String {
+/// Loads and cryptographically verifies `<node_dir>/pay_to.policy` via `xcr-node` (`DM-C1`).
+pub fn load_reward_policy_from_dir(
+    node_dir: &Path,
+) -> io::Result<Option<xcr_node::SignedRewardPolicy>> {
+    xcr_node::load_reward_policy_from_dir(node_dir)
+}
+
+/// Verifies owner consistency and atomically persists `<node_dir>/pay_to.policy` via `xcr-node`
+/// (`DM-C1`).
+pub fn save_reward_policy_to_dir(
+    node_dir: &Path,
+    policy: &xcr_node::SignedRewardPolicy,
+) -> io::Result<()> {
+    xcr_node::save_reward_policy_to_dir(node_dir, policy)
+}
+
+/// Reads the configured plain `pay_to.pub` reward target (`PublicKey` or `@handle.xcr`) from
+/// `node_dir` via `xcr-node` (`DM-C1`).
+pub fn read_pay_to_target(node_dir: &Path) -> Option<RewardTarget> {
+    xcr_node::read_pay_to_target(node_dir)
+}
+
+/// Human-readable description of the active reward routing configured inside `node_dir`.
+pub fn describe_reward_routing(node_dir: &Path) -> String {
     if let Ok(Some(policy)) = xcr_node::load_reward_policy_from_dir(node_dir) {
         if policy.targets.len() == 1 {
             return match &policy.targets[0].target {
@@ -1853,6 +1926,21 @@ impl Drop for LogRotationMonitorGuard {
     }
 }
 
+fn start_log_rotation_monitor_for_explicit_path(path: PathBuf) -> Option<LogRotationMonitorGuard> {
+    match validate_node_log_file_path(&path) {
+        Ok(()) => Some(LogRotationMonitorGuard::start(
+            path,
+            MAX_NODE_LOG_BYTES,
+            MAX_ROTATED_LOG_FILES,
+            NODE_LOG_MONITOR_INTERVAL,
+        )),
+        Err(err) => {
+            eprintln!("[xcr-console] warning: disabling log rotation for unsafe path ({err})");
+            None
+        }
+    }
+}
+
 pub(crate) fn start_log_rotation_monitor_from_env_or_path(
     fallback_path: Option<PathBuf>,
 ) -> Option<LogRotationMonitorGuard> {
@@ -1998,21 +2086,7 @@ fn open_owner_only_log(path: &Path) -> io::Result<fs::File> {
     open_owner_only_log_with_cap(path, MAX_NODE_LOG_BYTES)
 }
 
-fn spawn_child(exe: &Path, layout: &Layout, breakaway: bool) -> io::Result<Child> {
-    let log_path = layout.log_file();
-    let log = open_owner_only_log(&log_path)?;
-    let log_err = log.try_clone()?;
-    let mut cmd = Command::new(exe);
-    cmd.arg("run")
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log))
-        .stderr(Stdio::from(log_err))
-        .current_dir(&layout.root)
-        .env("CREDITS_HOME", &layout.root)
-        .env(NODE_LOG_FILE_ENV, &log_path);
-    if let Some(override_dir) = layout.node_dir_override() {
-        cmd.env("CREDITS_NODE_DIR", override_dir);
-    }
+fn configure_detached_command(cmd: &mut Command, breakaway: bool) {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -2035,6 +2109,85 @@ fn spawn_child(exe: &Path, layout: &Layout, breakaway: bool) -> io::Result<Child
     {
         let _ = breakaway;
     }
+}
+
+fn build_cutover_mainnet_command(
+    exe: &Path,
+    layout: &Layout,
+    mainnet_dir: &Path,
+    breakaway: bool,
+) -> io::Result<(Command, PathBuf)> {
+    xcr_secrets::ensure_owner_only_dir(mainnet_dir)?;
+    let log_path = mainnet_dir.join("node.log");
+    let log = open_owner_only_log(&log_path)?;
+    let log_err = log.try_clone()?;
+    let mut cmd = Command::new(exe);
+    cmd.arg("run")
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log))
+        .stderr(Stdio::from(log_err))
+        .current_dir(&layout.root)
+        .env("CREDITS_HOME", &layout.root)
+        .env("CREDITS_NETWORK", "mainnet")
+        .env(NODE_LOG_FILE_ENV, &log_path);
+    if layout.node_dir_override().is_some() {
+        cmd.env("CREDITS_NODE_DIR", mainnet_dir);
+    } else {
+        cmd.env_remove("CREDITS_NODE_DIR");
+    }
+    configure_detached_command(&mut cmd, breakaway);
+    Ok((cmd, log_path))
+}
+
+fn spawn_cutover_mainnet_detached(
+    exe: &Path,
+    layout: &Layout,
+    mainnet_dir: &Path,
+) -> io::Result<Child> {
+    let resolved = resolve_node_exe(exe);
+    #[cfg(windows)]
+    {
+        match build_cutover_mainnet_command(&resolved, layout, mainnet_dir, true)
+            .and_then(|(mut cmd, _)| cmd.spawn())
+        {
+            Ok(child) => Ok(child),
+            Err(_) => {
+                let (mut cmd, _) =
+                    build_cutover_mainnet_command(&resolved, layout, mainnet_dir, false)?;
+                cmd.spawn()
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let (mut cmd, _) = build_cutover_mainnet_command(&resolved, layout, mainnet_dir, false)?;
+        cmd.spawn()
+    }
+}
+
+fn spawn_child(exe: &Path, layout: &Layout, breakaway: bool) -> io::Result<Child> {
+    let log_path = layout.log_file();
+    let log = open_owner_only_log(&log_path)?;
+    let log_err = log.try_clone()?;
+    let mut cmd = Command::new(exe);
+    cmd.arg("run")
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log))
+        .stderr(Stdio::from(log_err))
+        .current_dir(&layout.root)
+        .env("CREDITS_HOME", &layout.root)
+        .env(NODE_LOG_FILE_ENV, &log_path);
+    if let Some(override_dir) = layout.node_dir_override() {
+        cmd.env("CREDITS_NODE_DIR", override_dir);
+    } else {
+        cmd.env_remove("CREDITS_NODE_DIR");
+    }
+    if let Some(network_override) = layout.network_override() {
+        cmd.env("CREDITS_NETWORK", network_override);
+    } else {
+        cmd.env_remove("CREDITS_NETWORK");
+    }
+    configure_detached_command(&mut cmd, breakaway);
     cmd.spawn()
 }
 
@@ -2398,15 +2551,276 @@ fn parse_proc_cmdline(raw: &[u8]) -> Vec<String> {
         .collect()
 }
 
-#[cfg(any(unix, test))]
-fn paths_equivalent(a: &Path, b: &Path) -> bool {
+#[cfg(windows)]
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path
+    }
+}
+
+fn collapse_lexical_path(path: &Path) -> PathBuf {
+    let mut parts: Vec<std::path::Component<'_>> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if matches!(parts.last(), Some(std::path::Component::Normal(_))) {
+                    parts.pop();
+                } else if !matches!(
+                    parts.last(),
+                    Some(std::path::Component::RootDir | std::path::Component::Prefix(_))
+                ) {
+                    parts.push(comp);
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        PathBuf::from(".")
+    } else {
+        parts.into_iter().collect()
+    }
+}
+
+/// Normalizes `p` for collision-safe path equivalence (`RC1-M2`):
+/// 1. Resolves directly via `fs::canonicalize` when `p` already exists.
+/// 2. Absolutizes relative paths against `std::env::current_dir()` and lexically collapses `.`/`..`.
+/// 3. Walks upward to canonicalize the deepest existing ancestor (resolving symlinked/junctioned
+///    parents even when the leaf path does not exist yet), re-appends the non-existent tail, and
+///    strips any Windows `\\?\` verbatim prefix consistently.
+fn normalize_path_for_compare(p: &Path) -> PathBuf {
+    if p.as_os_str().is_empty() {
+        return PathBuf::new();
+    }
+    if let Ok(canon) = fs::canonicalize(p) {
+        #[cfg(windows)]
+        return strip_windows_verbatim_prefix(canon);
+        #[cfg(not(windows))]
+        return canon;
+    }
+    let abs = if p.is_relative() {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(p),
+            Err(_) => p.to_path_buf(),
+        }
+    } else {
+        p.to_path_buf()
+    };
+    let collapsed = collapse_lexical_path(&abs);
+    let mut ancestor = collapsed.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let resolved = loop {
+        if let Ok(canon) = fs::canonicalize(ancestor) {
+            let mut out = canon;
+            for seg in tail.into_iter().rev() {
+                out.push(seg);
+            }
+            break out;
+        }
+        let Some(name) = ancestor.file_name() else {
+            break collapsed;
+        };
+        tail.push(name.to_os_string());
+        match ancestor.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() && parent != ancestor => {
+                ancestor = parent;
+            }
+            _ => break collapsed,
+        }
+    };
+    let final_path = collapse_lexical_path(&resolved);
+    #[cfg(windows)]
+    {
+        strip_windows_verbatim_prefix(final_path)
+    }
+    #[cfg(not(windows))]
+    {
+        final_path
+    }
+}
+
+pub(crate) fn paths_equivalent(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
-    match (fs::canonicalize(a), fs::canonicalize(b)) {
-        (Ok(ca), Ok(cb)) => ca == cb,
+    let na = normalize_path_for_compare(a);
+    let nb = normalize_path_for_compare(b);
+    if na == nb {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        na.to_string_lossy()
+            .eq_ignore_ascii_case(&nb.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Space-safe parser for unsplit `ps -o args=` output on macOS/BSD (`MD-22`):
+/// validates the executable image name from `ps -o comm=`, skips any spaces inside the executable
+/// directory path (e.g. `/Applications/Credits App/xcr-console`), verifies the headless subcommand
+/// (`run`, `peer`, `daemon`), and extracts `--data-dir <path>` / `--data-dir=<path>` without
+/// splitting on spaces inside paths such as `/Users/Alice Smith/Library/Application Support/...`.
+#[cfg(any(all(unix, not(target_os = "linux")), test))]
+fn raw_ps_cmdline_matches_node_for_dir(
+    comm_name: &str,
+    raw_cmdline: &str,
+    data_dir: &Path,
+) -> bool {
+    if !is_expected_node_image(comm_name) {
+        return false;
+    }
+    let comm_base = comm_name
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(comm_name.trim());
+    if comm_base.is_empty() {
+        return false;
+    }
+    let trimmed = raw_cmdline.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    // Locate the executable basename token at the start of `raw_cmdline`, allowing spaces inside
+    // parent directory names (e.g. `/Applications/Credits Wallet/xcr-console peer ...`).
+    let mut after_exe: Option<&str> = None;
+    let mut search_from = 0usize;
+    while let Some(rel) = trimmed[search_from..].find(comm_base) {
+        let start = search_from + rel;
+        let end = start + comm_base.len();
+        let preceded_ok = start == 0 || matches!(trimmed.as_bytes()[start - 1], b'/' | b'\\');
+        let followed_ok =
+            end == trimmed.len() || trimmed[end..].starts_with(|c: char| c.is_ascii_whitespace());
+        if preceded_ok && followed_ok {
+            after_exe = Some(trimmed[end..].trim_start());
+            break;
+        }
+        search_from = start + 1;
+    }
+    let Some(rest) = after_exe else {
+        return false;
+    };
+    if rest.is_empty() {
+        return false;
+    }
+
+    let (subcmd, flags_raw) = match rest.find(|c: char| c.is_ascii_whitespace()) {
+        Some(idx) => (&rest[..idx], rest[idx..].trim_start()),
+        None => (rest, ""),
+    };
+    match subcmd {
+        "run" => true,
+        "peer" | "daemon" => {
+            let explicit_dir = extract_ps_data_dir(flags_raw);
+            match explicit_dir {
+                Some(dir) => paths_equivalent(Path::new(dir), data_dir),
+                None => true,
+            }
+        }
         _ => false,
     }
+}
+
+#[cfg(any(all(unix, not(target_os = "linux")), test))]
+fn is_known_peer_or_daemon_flag_prefix(s: &str) -> bool {
+    const KNOWN_FLAGS: &[&str] = &[
+        "--testnet",
+        "--mainnet",
+        "--devnet",
+        "--network",
+        "--stay-on-testnet",
+        "--no-auto-cutover",
+        "--bind",
+        "--data-dir",
+        "--mainnet-data-dir",
+        "--seed",
+        "--min-quorum-peers",
+        "--epoch-ms",
+        "--threads",
+        "--no-gpu",
+        "--auto-update",
+        "--help",
+        "-h",
+    ];
+    KNOWN_FLAGS.iter().any(|flag| {
+        s.strip_prefix(flag).is_some_and(|tail| {
+            tail.is_empty()
+                || tail.starts_with('=')
+                || tail.starts_with(|c: char| c.is_ascii_whitespace())
+        })
+    })
+}
+
+/// Extracts the last `--data-dir <path>` or `--data-dir=<path>` value from an unsplit `ps -o args=`
+/// flag tail while preserving internal spaces inside `<path>`.
+#[cfg(any(all(unix, not(target_os = "linux")), test))]
+fn extract_ps_data_dir(flags: &str) -> Option<&str> {
+    let mut last_dir: Option<&str> = None;
+    let bytes = flags.as_bytes();
+    let needle = "--data-dir";
+    let mut pos = 0usize;
+    while let Some(rel) = flags[pos..].find(needle) {
+        let start = pos + rel;
+        let boundary_before = start == 0 || bytes[start - 1].is_ascii_whitespace();
+        let after_flag = start + needle.len();
+        if boundary_before && after_flag < flags.len() {
+            let sep = bytes[after_flag];
+            if sep == b'=' || sep.is_ascii_whitespace() {
+                let val_start = if sep == b'=' {
+                    after_flag + 1
+                } else {
+                    let mut idx = after_flag;
+                    while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+                        idx += 1;
+                    }
+                    idx
+                };
+                if val_start < flags.len() {
+                    let tail = &flags[val_start..];
+                    // Find the earliest whitespace followed by a known CLI flag boundary,
+                    // preserving any spaces inside the directory path itself.
+                    let mut val_end = tail.len();
+                    let tbytes = tail.as_bytes();
+                    let mut k = 0usize;
+                    while k < tbytes.len() {
+                        if tbytes[k].is_ascii_whitespace() {
+                            let mut next_tok = k;
+                            while next_tok < tbytes.len() && tbytes[next_tok].is_ascii_whitespace()
+                            {
+                                next_tok += 1;
+                            }
+                            if next_tok < tail.len()
+                                && is_known_peer_or_daemon_flag_prefix(&tail[next_tok..])
+                            {
+                                val_end = k;
+                                break;
+                            }
+                            k = next_tok;
+                        } else {
+                            k += 1;
+                        }
+                    }
+                    let candidate = tail[..val_end].trim().trim_matches('"').trim_matches('\'');
+                    if !candidate.is_empty() {
+                        last_dir = Some(candidate);
+                    }
+                }
+            }
+        }
+        pos = after_flag;
+    }
+    last_dir
 }
 
 /// Verifies a parsed `/proc/<pid>/cmdline` or `ps -o args=` belongs to a headless node subcommand
@@ -2510,13 +2924,17 @@ fn proc_cmdline_matches_node_for_dir(pid: u32, data_dir: &Path) -> bool {
 
 #[cfg(all(unix, not(target_os = "linux")))]
 fn proc_cmdline_matches_node_for_dir(pid: u32, data_dir: &Path) -> bool {
-    // Tighten non-Linux Unix (`macOS` / `BSD`) PID check via `xcr_console_sys::process_cmdline`
-    // (`ps -o args=`) so interactive TUIs or other `--data-dir` daemons are never signaled (`18 M-04`).
+    // Tighten non-Linux Unix (`macOS` / `BSD`) PID check via `ps -o comm=` + unsplit
+    // `ps -o args=` (`MD-22`, `18 M-04`) so paths containing spaces (e.g.
+    // `/Users/Alice Smith/Library/Application Support/...`) work without splitting on whitespace,
+    // while interactive TUIs or other `--data-dir` daemons are never signaled.
+    let Some(comm) = xcr_console_sys::process_image_name(pid) else {
+        return false;
+    };
     let Some(cmdline) = xcr_console_sys::process_cmdline(pid) else {
         return false;
     };
-    let args: Vec<String> = cmdline.split_whitespace().map(str::to_owned).collect();
-    cmdline_matches_node_for_dir(&args, data_dir)
+    raw_ps_cmdline_matches_node_for_dir(&comm, &cmdline, data_dir)
 }
 
 #[cfg(not(unix))]
@@ -2949,19 +3367,28 @@ mod tests {
         );
 
         // When network-neutral `@handle.xcr` text is present and no pre-staged Mainnet key exists,
-        // migrate ONLY `pay_to.handle` while leaving `node-mainnet/pay_to.pub` clean!
+        // migrate BOTH `pay_to.handle` AND canonical `@alice.xcr` into `node-mainnet/pay_to.pub`
+        // (`HI-33`) so `xcr-node` routes Mainnet rewards to `@alice.xcr` immediately on cutover,
+        // while strictly NEVER copying any 33-byte TestnetBeta pubkey!
         xcr_secrets::write_owner_only_file(&testnet_dir.join(PAY_TO_HANDLE_FILE), b"@Alice.XCR\n")
             .unwrap();
         let handle_migrated = migrate_pay_to_for_mainnet_cutover(&testnet_dir, &mainnet_dir)
             .expect("network-neutral handle migration");
-        assert!(!handle_migrated.copied_pay_to_pub);
+        assert!(handle_migrated.copied_pay_to_pub);
         assert!(!handle_migrated.copied_pay_to_policy);
         assert!(!handle_migrated.copied_pay_to_owner);
         assert!(handle_migrated.copied_pay_to_handle);
-        assert!(!mainnet_dir.join(xcr_node::PAY_TO_FILE).exists());
         assert_eq!(
             fs::read_to_string(mainnet_dir.join(PAY_TO_HANDLE_MIGRATE_FILE)).unwrap(),
             "@alice.xcr\n"
+        );
+        assert_eq!(
+            fs::read(mainnet_dir.join(xcr_node::PAY_TO_FILE)).unwrap(),
+            xcr_node::pay_to_handle_bytes("alice").unwrap()
+        );
+        assert_eq!(
+            read_pay_to_target(&mainnet_dir),
+            Some(RewardTarget::Handle("alice".to_owned()))
         );
     }
 
@@ -3509,5 +3936,158 @@ mod tests {
             &tmp.layout.node_dir()
         ));
         assert!(!verify_pid_for_termination(0, &tmp.layout.node_dir()));
+    }
+
+    #[test]
+    fn macos_bsd_ps_cmdline_matching_handles_paths_with_spaces_and_rejects_foreign_dirs() {
+        let space_dir =
+            Path::new("/Users/Alice Smith/Library/Application Support/Credits/node-mainnet");
+        let other_space_dir =
+            Path::new("/Users/Alice Smith/Library/Application Support/Credits/node-testnet");
+
+        // Spaces in BOTH executable path and `--data-dir` path match cleanly (`MD-22`):
+        let cmd_with_spaces = "/Applications/Credits Wallet/xcr-console peer --testnet --data-dir /Users/Alice Smith/Library/Application Support/Credits/node-mainnet --threads 4";
+        assert!(raw_ps_cmdline_matches_node_for_dir(
+            "xcr-console",
+            cmd_with_spaces,
+            space_dir
+        ));
+        assert!(!raw_ps_cmdline_matches_node_for_dir(
+            "xcr-console",
+            cmd_with_spaces,
+            other_space_dir
+        ));
+
+        // `--data-dir=<path with spaces>` form at end-of-line also matches cleanly:
+        let cmd_eq_spaces = "/usr/local/bin/xcr-console daemon --data-dir=/Users/Alice Smith/Library/Application Support/Credits/node-mainnet";
+        assert!(raw_ps_cmdline_matches_node_for_dir(
+            "xcr-console",
+            cmd_eq_spaces,
+            space_dir
+        ));
+        assert!(!raw_ps_cmdline_matches_node_for_dir(
+            "xcr-console",
+            cmd_eq_spaces,
+            Path::new("/Users/Alice Smith/Library/Application Support/Credits/node-mainnet2")
+        ));
+
+        // `run` subcommand matches; interactive TUI and foreign binaries are rejected:
+        assert!(raw_ps_cmdline_matches_node_for_dir(
+            "xcr-console",
+            "/Applications/Credits Wallet/xcr-console run",
+            space_dir
+        ));
+        assert!(!raw_ps_cmdline_matches_node_for_dir(
+            "xcr-console",
+            "/Applications/Credits Wallet/xcr-console --wallet",
+            space_dir
+        ));
+        assert!(!raw_ps_cmdline_matches_node_for_dir(
+            "python3",
+            "python3 peer --data-dir /Users/Alice Smith/Library/Application Support/Credits/node-mainnet",
+            space_dir
+        ));
+    }
+
+    #[test]
+    fn cutover_mainnet_command_binds_log_and_env_to_mainnet_dir() {
+        let tmp = TempLayout::new("cutover-log-handoff");
+        let layout = &tmp.layout;
+        layout.ensure_dirs().unwrap();
+        let testnet_log = layout.node_dir_for_network("testnet").join("node.log");
+        let mainnet_dir = layout.node_dir_for_network("mainnet");
+
+        let (cmd, bound_log) = build_cutover_mainnet_command(
+            Path::new("/usr/local/bin/xcr-console"),
+            layout,
+            &mainnet_dir,
+            false,
+        )
+        .expect("build cutover mainnet command");
+        assert_eq!(bound_log, mainnet_dir.join("node.log"));
+        assert_ne!(bound_log, testnet_log);
+        assert!(bound_log.is_file());
+        assert!(xcr_secrets::is_owner_only(&bound_log));
+
+        let envs: Vec<_> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| {
+                Some((
+                    k.to_string_lossy().into_owned(),
+                    v?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect();
+        assert!(
+            envs.iter()
+                .any(|(k, v)| k == "CREDITS_NETWORK" && v == "mainnet")
+        );
+        assert!(
+            envs.iter()
+                .any(|(k, v)| k == NODE_LOG_FILE_ENV && Path::new(v) == bound_log)
+        );
+    }
+
+    #[test]
+    fn rc1_m2_paths_equivalent_handles_relative_parent_collapse_and_symlinked_parents() {
+        let tmp = TempLayout::new("paths-equiv-rc1-m2");
+        fs::create_dir_all(&tmp.layout.root).unwrap();
+
+        // 1. Relative vs absolute non-existent paths match:
+        let cwd = std::env::current_dir().expect("cwd");
+        let unique_leaf = format!("xcr-nonexistent-rc1-m2-{}", std::process::id());
+        let rel = PathBuf::from(".").join(&unique_leaf);
+        let abs = cwd.join(&unique_leaf);
+        assert!(
+            paths_equivalent(&rel, &abs),
+            "relative {:?} must match absolute {:?}",
+            rel,
+            abs
+        );
+
+        // 2. Uncollapsed `..` non-existent paths match:
+        let uncollapsed = tmp.layout.root.join("missing-sub").join("..").join("node");
+        let direct = tmp.layout.root.join("node");
+        assert!(
+            paths_equivalent(&uncollapsed, &direct),
+            "uncollapsed {:?} must match {:?}",
+            uncollapsed,
+            direct
+        );
+
+        // 3. Symlinked / NTFS-junctioned parent with non-existent leaf matches real parent:
+        let real_parent = tmp.layout.root.join("real-parent");
+        let link_parent = tmp.layout.root.join("link-parent");
+        fs::create_dir_all(&real_parent).unwrap();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&real_parent, &link_parent).is_ok();
+        #[cfg(windows)]
+        let linked = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link_parent)
+            .arg(&real_parent)
+            .status()
+            .is_ok_and(|s| s.success());
+        #[cfg(not(any(unix, windows)))]
+        let linked = false;
+        assert!(linked, "must create parent directory symlink/junction");
+        assert!(
+            paths_equivalent(
+                &link_parent.join("future-node"),
+                &real_parent.join("future-node")
+            ),
+            "symlinked parent with non-existent leaf must resolve equivalent"
+        );
+        #[cfg(windows)]
+        let _ = fs::remove_dir(&link_parent);
+        #[cfg(not(windows))]
+        let _ = fs::remove_file(&link_parent);
+
+        // 4. Distinct paths and empty paths still return false:
+        assert!(!paths_equivalent(
+            &tmp.layout.root.join("node-a"),
+            &tmp.layout.root.join("node-b")
+        ));
+        assert!(!paths_equivalent(Path::new(""), Path::new(".")));
     }
 }

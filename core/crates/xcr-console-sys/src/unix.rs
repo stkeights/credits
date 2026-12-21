@@ -953,7 +953,7 @@ fn unix_pid_exists(pid_i32: c_int) -> bool {
 /// Reads a single line directly from fd 0 byte-by-byte into a fixed pre-allocated zeroizing buffer
 /// (never reallocating and rejecting overflow so secret heap chunks never leak, `18 M-02`).
 pub(crate) fn read_fd0_line(max_bytes: usize) -> Option<Vec<u8>> {
-    let mut raw = crate::SecretLineBuf::with_fixed_capacity(max_bytes);
+    let mut raw = crate::SecretLineBuf::with_line_capacity(max_bytes);
     let mut byte = 0u8;
     let mut overflowed = false;
     loop {
@@ -962,25 +962,15 @@ pub(crate) fn read_fd0_line(max_bytes: usize) -> Option<Vec<u8>> {
         if n == 1 {
             let b = byte;
             xcr_secrets::zeroize_bytes(core::slice::from_mut(&mut byte));
-            if b == b'\n' {
-                if overflowed {
-                    return None;
-                }
-                let _ = raw.try_push(b);
-                return Some(raw.into_vec());
-            }
-            if overflowed {
-                continue;
-            }
-            if !raw.try_push(b) {
-                overflowed = true;
+            if crate::push_secret_stream_byte(&mut raw, &mut overflowed, b) {
+                return raw.finish_line(max_bytes, overflowed);
             }
         } else if n == 0 {
             xcr_secrets::zeroize_bytes(core::slice::from_mut(&mut byte));
-            if overflowed || raw.is_empty() {
+            if raw.is_empty() {
                 return None;
             }
-            return Some(raw.into_vec());
+            return raw.finish_line(max_bytes, overflowed);
         } else {
             xcr_secrets::zeroize_bytes(core::slice::from_mut(&mut byte));
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {

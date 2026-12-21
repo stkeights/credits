@@ -758,7 +758,7 @@ pub(crate) fn read_stdin_line(max_bytes: usize) -> Option<Vec<u8>> {
     if handle == 0 || handle == -1 {
         return None;
     }
-    let mut raw = crate::SecretLineBuf::with_fixed_capacity(max_bytes);
+    let mut raw = crate::SecretLineBuf::with_line_capacity(max_bytes);
     let mut byte = 0u8;
     let mut overflowed = false;
     loop {
@@ -778,25 +778,15 @@ pub(crate) fn read_stdin_line(max_bytes: usize) -> Option<Vec<u8>> {
         }
         if read_bytes == 0 {
             xcr_secrets::zeroize_bytes(core::slice::from_mut(&mut byte));
-            if overflowed || raw.is_empty() {
+            if raw.is_empty() {
                 return None;
             }
-            return Some(raw.into_vec());
+            return raw.finish_line(max_bytes, overflowed);
         }
         let b = byte;
         xcr_secrets::zeroize_bytes(core::slice::from_mut(&mut byte));
-        if b == b'\n' {
-            if overflowed {
-                return None;
-            }
-            let _ = raw.try_push(b);
-            return Some(raw.into_vec());
-        }
-        if overflowed {
-            continue;
-        }
-        if !raw.try_push(b) {
-            overflowed = true;
+        if crate::push_secret_stream_byte(&mut raw, &mut overflowed, b) {
+            return raw.finish_line(max_bytes, overflowed);
         }
     }
 }
@@ -852,12 +842,11 @@ pub(crate) fn read_no_echo_line(max_bytes: usize) -> Option<Vec<u8>> {
         }
     };
 
-    // Read directly via `ReadConsoleW` into a fixed pre-allocated zeroizing buffer (avoiding
-    // `StdinLock`'s BufReader and preventing realloc heap leaks, `18 M-02`).
-    let mut raw = crate::SecretLineBuf::with_fixed_capacity(max_bytes);
+    // Read directly via `ReadConsoleW` into a fixed pre-allocated zeroizing buffer sized for
+    // `max_bytes + 2` (`\r\n`, `LO-11`), avoiding `StdinLock` and realloc heap leaks (`18 M-02`).
+    let mut raw = crate::SecretLineBuf::with_line_capacity(max_bytes);
     let mut wbuf = [0u16; 256];
     let mut pending_hi: Option<u16> = None;
-    let mut utf8_tmp = [0u8; 4];
     let mut overflowed = false;
 
     loop {
@@ -874,59 +863,21 @@ pub(crate) fn read_no_echo_line(max_bytes: usize) -> Option<Vec<u8>> {
         };
         if !ok || chars_read == 0 {
             xcr_secrets::zeroize_slice(&mut wbuf);
-            xcr_secrets::zeroize_bytes(&mut utf8_tmp);
             wipe_option_u16(&mut pending_hi);
             // Fail closed on Win32 error or Ctrl-C / shutdown interruption so a partial or
             // cancelled secret read is never returned as valid input.
-            if !ok || crate::shutdown_requested() || overflowed || raw.is_empty() {
+            if !ok || crate::shutdown_requested() || raw.is_empty() {
                 return None;
             }
-            return Some(raw.into_vec());
+            return raw.finish_line(max_bytes, overflowed);
         }
         let n = (chars_read as usize).min(wbuf.len());
-        let mut saw_newline = false;
-        for &unit in &wbuf[..n] {
-            if unit == u16::from(b'\n') {
-                if !overflowed {
-                    let _ = raw.try_push(b'\n');
-                }
-                saw_newline = true;
-                break;
-            }
-            if overflowed {
-                continue;
-            }
-            if (0xD800..=0xDBFF).contains(&unit) {
-                pending_hi = Some(unit);
-            } else if (0xDC00..=0xDFFF).contains(&unit) {
-                let hi = pending_hi;
-                wipe_option_u16(&mut pending_hi);
-                if let Some(hi) = hi
-                    && let Some(Ok(ch)) = char::decode_utf16([hi, unit]).next()
-                {
-                    let encoded = ch.encode_utf8(&mut utf8_tmp);
-                    if !raw.try_extend(encoded.as_bytes()) {
-                        overflowed = true;
-                    }
-                }
-            } else {
-                wipe_option_u16(&mut pending_hi);
-                if let Some(ch) = char::from_u32(u32::from(unit)) {
-                    let encoded = ch.encode_utf8(&mut utf8_tmp);
-                    if !raw.try_extend(encoded.as_bytes()) {
-                        overflowed = true;
-                    }
-                }
-            }
-        }
-        xcr_secrets::zeroize_bytes(&mut utf8_tmp);
+        let saw_newline =
+            crate::push_secret_utf16_chunk(&mut raw, &mut pending_hi, &mut overflowed, &wbuf[..n]);
         xcr_secrets::zeroize_slice(&mut wbuf[..n]);
         if saw_newline {
             wipe_option_u16(&mut pending_hi);
-            if overflowed {
-                return None;
-            }
-            return Some(raw.into_vec());
+            return raw.finish_line(max_bytes, overflowed);
         }
     }
 }

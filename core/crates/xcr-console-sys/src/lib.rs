@@ -35,9 +35,19 @@ pub(crate) struct SecretLineBuf {
 }
 
 impl SecretLineBuf {
+    #[cfg(test)]
     pub(crate) fn with_fixed_capacity(cap: usize) -> Self {
         Self {
             buf: Vec::with_capacity(cap.max(1)),
+        }
+    }
+
+    /// Allocates a fixed, non-reallocating buffer sized for `max_payload_bytes` plus up to 2 bytes
+    /// of trailing CRLF (`\r\n`) line ending so valid `max_payload_bytes`-byte secrets are never
+    /// rejected off-by-1/2 on Windows Console or piped CRLF stdin (`LO-11`).
+    pub(crate) fn with_line_capacity(max_payload_bytes: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(max_payload_bytes.max(1).saturating_add(2)),
         }
     }
 
@@ -65,10 +75,110 @@ impl SecretLineBuf {
         true
     }
 
+    /// Strips at most one trailing `\n` and one trailing `\r` (zeroizing removed line-ending
+    /// bytes in place), enforces `payload_len <= max_payload_bytes`, and returns the inner buffer
+    /// (or `None`, wiping all bytes on drop, if `overflowed` or payload exceeds `max_payload_bytes`).
+    pub(crate) fn finish_line(
+        mut self,
+        max_payload_bytes: usize,
+        overflowed: bool,
+    ) -> Option<Vec<u8>> {
+        if overflowed {
+            return None;
+        }
+        if self.buf.last() == Some(&b'\n') {
+            if let Some(last) = self.buf.last_mut() {
+                xcr_secrets::zeroize_bytes(core::slice::from_mut(last));
+            }
+            self.buf.pop();
+        }
+        if self.buf.last() == Some(&b'\r') {
+            if let Some(last) = self.buf.last_mut() {
+                xcr_secrets::zeroize_bytes(core::slice::from_mut(last));
+            }
+            self.buf.pop();
+        }
+        if self.buf.len() > max_payload_bytes {
+            return None;
+        }
+        Some(self.into_vec())
+    }
+
     #[inline]
     pub(crate) fn into_vec(mut self) -> Vec<u8> {
         core::mem::take(&mut self.buf)
     }
+}
+
+/// Feeds one byte from a byte-oriented stdin stream into `raw`, tracking line completion and
+/// fixed-buffer overflow (`LO-11`). Returns `true` when `\n` terminates the line.
+#[cfg_attr(not(any(windows, unix, test)), allow(dead_code))]
+#[inline]
+pub(crate) fn push_secret_stream_byte(
+    raw: &mut SecretLineBuf,
+    overflowed: &mut bool,
+    b: u8,
+) -> bool {
+    if b == b'\n' {
+        if !*overflowed && !raw.try_push(b) {
+            *overflowed = true;
+        }
+        return true;
+    }
+    if !*overflowed && !raw.try_push(b) {
+        *overflowed = true;
+    }
+    false
+}
+
+/// Feeds a UTF-16 slice (as returned by Windows `ReadConsoleW`) into `raw`, tracking surrogate
+/// pairs, line completion (`\n`), and fixed-buffer overflow (`LO-11`). Returns `true` when `\n`
+/// terminates the line.
+#[cfg(any(windows, test))]
+pub(crate) fn push_secret_utf16_chunk(
+    raw: &mut SecretLineBuf,
+    pending_hi: &mut Option<u16>,
+    overflowed: &mut bool,
+    units: &[u16],
+) -> bool {
+    let mut utf8_tmp = [0u8; 4];
+    let mut saw_newline = false;
+    for &unit in units {
+        if unit == u16::from(b'\n') {
+            if !*overflowed && !raw.try_push(b'\n') {
+                *overflowed = true;
+            }
+            saw_newline = true;
+            break;
+        }
+        if *overflowed {
+            continue;
+        }
+        if (0xD800..=0xDBFF).contains(&unit) {
+            *pending_hi = Some(unit);
+        } else if (0xDC00..=0xDFFF).contains(&unit) {
+            let hi = *pending_hi;
+            wipe_option_u16(pending_hi);
+            if let Some(hi) = hi
+                && let Some(Ok(ch)) = char::decode_utf16([hi, unit]).next()
+            {
+                let encoded = ch.encode_utf8(&mut utf8_tmp);
+                if !raw.try_extend(encoded.as_bytes()) {
+                    *overflowed = true;
+                }
+            }
+        } else {
+            wipe_option_u16(pending_hi);
+            if let Some(ch) = char::from_u32(u32::from(unit)) {
+                let encoded = ch.encode_utf8(&mut utf8_tmp);
+                if !raw.try_extend(encoded.as_bytes()) {
+                    *overflowed = true;
+                }
+            }
+        }
+    }
+    xcr_secrets::zeroize_bytes(&mut utf8_tmp);
+    saw_newline
 }
 
 impl Drop for SecretLineBuf {
@@ -711,30 +821,23 @@ pub fn read_secret_line_with_cap(prompt: &str, max_bytes: usize) -> Option<Zeroi
         #[cfg(not(any(windows, unix)))]
         let raw = {
             use std::io::Read as _;
-            let mut buf = SecretLineBuf::with_fixed_capacity(cap);
+            let mut buf = SecretLineBuf::with_line_capacity(cap);
             let mut byte = [0u8; 1];
             let mut overflowed = false;
             loop {
                 match io::stdin().read(&mut byte) {
                     Ok(0) => {
                         xcr_secrets::zeroize_bytes(&mut byte);
-                        if overflowed || buf.is_empty() {
+                        if buf.is_empty() {
                             return None;
                         }
-                        break buf.into_vec();
+                        break buf.finish_line(cap, overflowed)?;
                     }
                     Ok(_) => {
                         let b = byte[0];
                         xcr_secrets::zeroize_bytes(&mut byte);
-                        if b == b'\n' {
-                            if overflowed {
-                                return None;
-                            }
-                            let _ = buf.try_push(b);
-                            break buf.into_vec();
-                        }
-                        if !overflowed && !buf.try_push(b) {
-                            overflowed = true;
+                        if push_secret_stream_byte(&mut buf, &mut overflowed, b) {
+                            break buf.finish_line(cap, overflowed)?;
                         }
                     }
                     Err(_) => {
@@ -1145,6 +1248,105 @@ mod tests {
         );
         assert!(!buf.try_extend(b"more"));
         drop(buf);
+    }
+
+    #[test]
+    fn secret_line_buf_accepts_exact_511_and_512_byte_crlf_passphrases_without_reallocation() {
+        let cap = DEFAULT_SECRET_LINE_CAPACITY;
+        let run_stream = |input: &[u8]| -> Option<String> {
+            let mut raw = SecretLineBuf::with_line_capacity(cap);
+            let initial_ptr = raw.buf.as_ptr();
+            let mut overflowed = false;
+            for &b in input {
+                if push_secret_stream_byte(&mut raw, &mut overflowed, b) {
+                    assert_eq!(raw.buf.as_ptr(), initial_ptr, "must never reallocate");
+                    return raw
+                        .finish_line(cap, overflowed)
+                        .and_then(trim_line_zeroizing)
+                        .map(|p| p.as_str().to_owned());
+                }
+            }
+            assert_eq!(raw.buf.as_ptr(), initial_ptr, "must never reallocate");
+            if raw.is_empty() {
+                return None;
+            }
+            raw.finish_line(cap, overflowed)
+                .and_then(trim_line_zeroizing)
+                .map(|p| p.as_str().to_owned())
+        };
+
+        let run_utf16 = |input: &str| -> Option<String> {
+            let units: Vec<u16> = input.encode_utf16().collect();
+            let mut raw = SecretLineBuf::with_line_capacity(cap);
+            let initial_ptr = raw.buf.as_ptr();
+            let mut pending_hi = None;
+            let mut overflowed = false;
+            for chunk in units.chunks(256) {
+                if push_secret_utf16_chunk(&mut raw, &mut pending_hi, &mut overflowed, chunk) {
+                    wipe_option_u16(&mut pending_hi);
+                    assert_eq!(raw.buf.as_ptr(), initial_ptr, "must never reallocate");
+                    return raw
+                        .finish_line(cap, overflowed)
+                        .and_then(trim_line_zeroizing)
+                        .map(|p| p.as_str().to_owned());
+                }
+            }
+            wipe_option_u16(&mut pending_hi);
+            assert_eq!(raw.buf.as_ptr(), initial_ptr, "must never reallocate");
+            if raw.is_empty() {
+                return None;
+            }
+            raw.finish_line(cap, overflowed)
+                .and_then(trim_line_zeroizing)
+                .map(|p| p.as_str().to_owned())
+        };
+
+        let pass_511 = "a".repeat(511);
+        let pass_512 = "b".repeat(512);
+        let pass_513 = "c".repeat(513);
+
+        // 511-byte and 512-byte CRLF passphrases MUST succeed on both byte streams & Windows UTF-16 console:
+        assert_eq!(
+            run_stream(format!("{pass_511}\r\n").as_bytes()).as_deref(),
+            Some(pass_511.as_str())
+        );
+        assert_eq!(
+            run_stream(format!("{pass_512}\r\n").as_bytes()).as_deref(),
+            Some(pass_512.as_str())
+        );
+        assert_eq!(
+            run_stream(format!("{pass_512}\n").as_bytes()).as_deref(),
+            Some(pass_512.as_str())
+        );
+        assert_eq!(
+            run_stream(pass_512.as_bytes()).as_deref(),
+            Some(pass_512.as_str())
+        );
+        assert_eq!(
+            run_utf16(&format!("{pass_511}\r\n")).as_deref(),
+            Some(pass_511.as_str())
+        );
+        assert_eq!(
+            run_utf16(&format!("{pass_512}\r\n")).as_deref(),
+            Some(pass_512.as_str())
+        );
+        assert_eq!(
+            run_utf16(&format!("{pass_512}\n")).as_deref(),
+            Some(pass_512.as_str())
+        );
+
+        // Empty newline / CRLF preserves empty-line return, while immediate EOF returns None:
+        assert_eq!(run_stream(b"\r\n").as_deref(), Some(""));
+        assert_eq!(run_stream(b"\n").as_deref(), Some(""));
+        assert_eq!(run_stream(b""), None);
+        assert_eq!(run_utf16("\r\n").as_deref(), Some(""));
+
+        // 513-byte payloads MUST fail closed regardless of LF, CRLF, or EOF:
+        assert_eq!(run_stream(format!("{pass_513}\r\n").as_bytes()), None);
+        assert_eq!(run_stream(format!("{pass_513}\n").as_bytes()), None);
+        assert_eq!(run_stream(pass_513.as_bytes()), None);
+        assert_eq!(run_utf16(&format!("{pass_513}\r\n")), None);
+        assert_eq!(run_utf16(&format!("{pass_513}\n")), None);
     }
 
     #[test]

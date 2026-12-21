@@ -23,6 +23,17 @@ pub const NETWORK_MODE_TESTNET_ONLY: &str = "testnet-only";
 pub struct Layout {
     pub root: PathBuf,
     node_dir_override: Option<PathBuf>,
+    network_override: Option<&'static str>,
+}
+
+fn parse_credits_network_env(val: Option<OsString>) -> Option<&'static str> {
+    let raw = val?.into_string().ok()?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "mainnet" => Some("mainnet"),
+        "testnet" => Some("testnet"),
+        "devnet" => Some("devnet"),
+        _ => None,
+    }
 }
 
 impl Layout {
@@ -65,9 +76,11 @@ impl Layout {
             None => try_default_root_with(&env_get, temp_dir, cwd)?,
         };
         let node_dir_override = env_get("CREDITS_NODE_DIR").map(PathBuf::from);
+        let network_override = parse_credits_network_env(env_get("CREDITS_NETWORK"));
         Ok(Self {
             root,
             node_dir_override,
+            network_override,
         })
     }
 
@@ -100,6 +113,7 @@ impl Layout {
                 Self {
                     root: fallback,
                     node_dir_override: env_get("CREDITS_NODE_DIR").map(PathBuf::from),
+                    network_override: parse_credits_network_env(env_get("CREDITS_NETWORK")),
                 }
             }
         }
@@ -112,7 +126,7 @@ impl Layout {
         if self.node_dir_override.is_some() {
             return self.node_dir_override.clone();
         }
-        detect_server_node_dir(&self.root, Self::current_unix_secs())
+        detect_server_node_dir(&self.root, Self::current_unix_secs(), self.network_override)
     }
 
     /// Returns `self` attached to a live cloud seed server data directory when detected by
@@ -129,11 +143,18 @@ impl Layout {
         self.node_dir_override.as_deref()
     }
 
+    /// Explicit validated `CREDITS_NETWORK` override (`"mainnet"`, `"testnet"`, or `"devnet"`),
+    /// if set in the process environment (`RC1-M1`).
+    pub fn network_override(&self) -> Option<&'static str> {
+        self.network_override
+    }
+
     /// A layout rooted at `root`. Tests use this so they never touch the real home directory.
     pub fn from_root(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
             node_dir_override: None,
+            network_override: None,
         }
     }
 
@@ -295,6 +316,9 @@ impl Layout {
     /// cutover unless explicitly opted out via `"testnet-pinned"`/`"testnet-only"`,
     /// `XCR_PIN_TESTNET=1`, or [`xcr_node::set_auto_cutover_to_mainnet`].
     pub fn auto_cutover_to_mainnet(&self) -> bool {
+        if self.network_override.is_some() {
+            return false;
+        }
         if self.is_testnet_pinned() || !xcr_node::auto_cutover_to_mainnet_enabled() {
             return false;
         }
@@ -340,8 +364,12 @@ impl Layout {
     }
 
     /// `testnet`, `mainnet`, or `devnet` evaluated at Unix timestamp `now_unix`.
-    /// A missing or unrecognised `network.txt` defaults via [`Self::default_network_name_at`].
+    /// Honors a validated `CREDITS_NETWORK` override (`RC1-M1`) before consulting `network.txt`;
+    /// a missing or unrecognised `network.txt` defaults via [`Self::default_network_name_at`].
     pub fn network_name_at(&self, now_unix: u64) -> String {
+        if let Some(net) = self.network_override {
+            return net.to_owned();
+        }
         resolve_active_network_in_root(&self.root, now_unix).to_owned()
     }
 
@@ -395,7 +423,9 @@ impl Layout {
             format!("{persisted}\n").as_bytes(),
         )
         .map_err(|e| e.to_string())?;
-        xcr_secrets::ensure_owner_only_dir(&self.node_dir_at(now_unix)).map_err(|e| e.to_string())
+        let persisted_net = resolve_active_network_in_root(&self.root, now_unix);
+        xcr_secrets::ensure_owner_only_dir(&self.node_dir_for_network(persisted_net))
+            .map_err(|e| e.to_string())
     }
 
     /// Explicitly opts this installation out of automatic Mainnet cutover (`"testnet-pinned"`).
@@ -552,19 +582,26 @@ fn server_node_dir_candidates_for_network(active_net: &str) -> &'static [&'stati
     }
 }
 
-fn detect_server_node_dir(root: &Path, now_unix: u64) -> Option<PathBuf> {
+fn detect_server_node_dir(
+    root: &Path,
+    now_unix: u64,
+    network_override: Option<&'static str>,
+) -> Option<PathBuf> {
     #[cfg(unix)]
     {
-        detect_server_node_dir_with(
+        let active_net =
+            network_override.unwrap_or_else(|| resolve_active_network_in_root(root, now_unix));
+        detect_server_node_dir_candidates_with(
             root,
-            now_unix,
+            active_net,
             env_nonempty("CREDITS_HOME").is_some(),
-            |path| crate::lifecycle::probe_live_rpc_in_dir(path).is_some(),
+            server_node_dir_candidates_for_network(active_net),
+            &mut |path| crate::lifecycle::probe_live_rpc_in_dir(path).is_some(),
         )
     }
     #[cfg(not(unix))]
     {
-        let _ = (root, now_unix);
+        let _ = (root, now_unix, network_override);
         None
     }
 }
@@ -669,11 +706,12 @@ fn detect_server_node_dir_with(
     credits_home_set: bool,
     mut probe_live: impl FnMut(&Path) -> bool,
 ) -> Option<PathBuf> {
+    let active_net = resolve_active_network_in_root(root, now_unix);
     detect_server_node_dir_candidates_with(
         root,
-        now_unix,
+        active_net,
         credits_home_set,
-        server_node_dir_candidates_for_network(resolve_active_network_in_root(root, now_unix)),
+        server_node_dir_candidates_for_network(active_net),
         &mut probe_live,
     )
 }
@@ -681,7 +719,7 @@ fn detect_server_node_dir_with(
 #[cfg(any(unix, test))]
 fn detect_server_node_dir_candidates_with(
     root: &Path,
-    now_unix: u64,
+    active_net: &str,
     credits_home_set: bool,
     candidates: &[&str],
     probe_live: &mut impl FnMut(&Path) -> bool,
@@ -689,7 +727,6 @@ fn detect_server_node_dir_candidates_with(
     if credits_home_set {
         return None;
     }
-    let active_net = resolve_active_network_in_root(root, now_unix);
     let local_layout = Layout::from_root(root);
     let local_node = local_layout.node_dir_for_network(active_net);
     // Always verify live RPC before letting a stale `bound_port` left by SIGKILL shadow a live
@@ -1092,7 +1129,7 @@ mod tests {
         let candidates = [server_str.as_str()];
         let found = detect_server_node_dir_candidates_with(
             &tmp.layout.root,
-            genesis,
+            "mainnet",
             false,
             &candidates,
             &mut |p| p == server_node,
@@ -1106,7 +1143,7 @@ mod tests {
         // When local node IS live, local node wins and server node is not attached:
         let found_when_local_live = detect_server_node_dir_candidates_with(
             &tmp.layout.root,
-            genesis,
+            "mainnet",
             false,
             &candidates,
             &mut |p| p == local_node || p == server_node,
@@ -1117,7 +1154,7 @@ mod tests {
         fs::write(server_node.join("network.txt"), "testnet\n").unwrap();
         let found_wrong_net = detect_server_node_dir_candidates_with(
             &tmp.layout.root,
-            genesis,
+            "mainnet",
             false,
             &candidates,
             &mut |p| p == server_node,
@@ -1128,7 +1165,7 @@ mod tests {
         fs::remove_file(server_node.join("network.txt")).unwrap();
         let found_missing_net = detect_server_node_dir_candidates_with(
             &tmp.layout.root,
-            genesis,
+            "mainnet",
             false,
             &candidates,
             &mut |p| p == server_node,
@@ -1345,5 +1382,88 @@ mod tests {
         fs::write(&poisoned, b"not a directory").unwrap();
         let err = validated_temp_fallback_dir(&tmp.layout.root, "bob").unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn rc1_m1_credits_network_env_overrides_clock_and_falls_back_cleanly_on_invalid() {
+        let tmp = TempLayout::new("credits-network-env");
+        fs::create_dir_all(&tmp.layout.root).unwrap();
+        let pre_genesis = xcr_consensus::MAINNET_GENESIS_UNIX - 3_600;
+        let at_genesis = xcr_consensus::MAINNET_GENESIS_UNIX;
+        let fake_temp = std::env::temp_dir();
+
+        // Even with clock before `MAINNET_GENESIS_UNIX` (e.g. NTP backward step during cutover
+        // re-exec) and `network.txt = "auto"`, `CREDITS_NETWORK=mainnet` deterministically forces
+        // Mainnet and disables re-cutover:
+        fs::write(tmp.layout.network_file(), "auto\n").unwrap();
+        let mainnet_layout = Layout::from_env_with(
+            |key| match key {
+                "CREDITS_HOME" => Some(tmp.layout.root.as_os_str().to_owned()),
+                "CREDITS_NETWORK" => Some(OsString::from("  MainNet \t")),
+                _ => None,
+            },
+            &fake_temp,
+            None,
+        );
+        assert_eq!(mainnet_layout.network_override(), Some("mainnet"));
+        assert_eq!(mainnet_layout.network_name_at(pre_genesis), "mainnet");
+        assert_eq!(mainnet_layout.network_profile(), NetworkProfile::Mainnet);
+        assert_eq!(
+            mainnet_layout.node_dir_at(pre_genesis),
+            tmp.layout.root.join("node-mainnet")
+        );
+        assert!(!mainnet_layout.auto_cutover_to_mainnet());
+
+        // `CREDITS_NETWORK=devnet` and `CREDITS_NETWORK=testnet` are also honored cleanly:
+        let devnet_layout = Layout::from_env_with(
+            |key| match key {
+                "CREDITS_HOME" => Some(tmp.layout.root.as_os_str().to_owned()),
+                "CREDITS_NETWORK" => Some(OsString::from("devnet")),
+                _ => None,
+            },
+            &fake_temp,
+            None,
+        );
+        assert_eq!(devnet_layout.network_override(), Some("devnet"));
+        assert_eq!(devnet_layout.network_name_at(at_genesis), "devnet");
+        assert_eq!(devnet_layout.network_profile(), NetworkProfile::LocalDevnet);
+        assert!(!devnet_layout.auto_cutover_to_mainnet());
+
+        let testnet_layout = Layout::from_env_with(
+            |key| match key {
+                "CREDITS_HOME" => Some(tmp.layout.root.as_os_str().to_owned()),
+                "CREDITS_NETWORK" => Some(OsString::from("TESTNET")),
+                _ => None,
+            },
+            &fake_temp,
+            None,
+        );
+        assert_eq!(testnet_layout.network_override(), Some("testnet"));
+        assert_eq!(testnet_layout.network_name_at(at_genesis), "testnet");
+        assert!(
+            !testnet_layout.auto_cutover_to_mainnet(),
+            "RC2-M1a: explicit CREDITS_NETWORK=testnet must disable automatic Mainnet cutover"
+        );
+
+        // Invalid `CREDITS_NETWORK=bogus` falls back safely without panicking:
+        let bogus_layout = Layout::from_env_with(
+            |key| match key {
+                "CREDITS_HOME" => Some(tmp.layout.root.as_os_str().to_owned()),
+                "CREDITS_NETWORK" => Some(OsString::from("bogus")),
+                _ => None,
+            },
+            &fake_temp,
+            None,
+        );
+        assert_eq!(bogus_layout.network_override(), None);
+        assert_eq!(bogus_layout.network_name_at(pre_genesis), "testnet");
+        assert_eq!(bogus_layout.network_name_at(at_genesis), "mainnet");
+
+        // RC2-M1b: `set_network_name_at` ensures the newly persisted network's data directory even
+        // when `CREDITS_NETWORK` overrides the active view:
+        mainnet_layout
+            .set_network_name_at("devnet", pre_genesis)
+            .unwrap();
+        assert!(tmp.layout.root.join("node-devnet").is_dir());
     }
 }

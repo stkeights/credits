@@ -7,19 +7,19 @@ use std::fs;
 use xcr_consensus::NetworkProfile;
 use xcr_console_node::Layout;
 use xcr_console_sys::{is_unsafe_terminal_char, sanitize_terminal_text};
-use xcr_node::{RewardTargetSpec, SignedRewardPolicy};
+use xcr_contracts::reward_policy::{RewardTargetSpec, SignedRewardPolicy};
 pub use xcr_sdk::device_pairing::DevicePairingReceiver;
 use xcr_sdk::{ZeroizingPassphrase, ZeroizingSeed};
 use xcr_wallet::SidecarKind;
 use xcr_wallet::handle_onboarding::{
     CompletedWalletPairingKind, cli_approve_device_pairing, cli_approve_device_pairing_full_seed,
-    cli_complete_device_pairing_into_wallet,
+    cli_complete_device_pairing_into_wallet_verified,
 };
 
 use crate::passphrase::{PIN_REFUSED, parse_pin, parse_unlock_secret};
 use crate::profiles::{
-    active_handle_badge_for_role, active_wallet_path, has_active_wallet, normalize_profile_slug,
-    profile_wallet_path, write_active_profile,
+    active_handle_badge_for_role, active_profile_name, active_wallet_path, decoy_node_dir,
+    has_active_wallet, normalize_profile_slug, profile_wallet_path, write_active_profile,
 };
 use crate::session_service::WalletSessionService;
 
@@ -87,9 +87,10 @@ pub fn parse_reward_split_spec(spec_csv: &str) -> Result<Vec<RewardTargetSpec>, 
 }
 
 /// Signs and saves an owner-locked `pay_to.policy` in `layout.node_dir()` using the unlocked
-/// active wallet (honoring rotated `SLH-DSA-256s` accounts and blocking `SlotRole::Decoy`).
+/// active wallet (honoring rotated `SLH-DSA-256s` accounts and isolating `SlotRole::Decoy` into
+/// its scratch node directory for plausible deniability without touching primary `layout.node_dir()`).
 /// If an existing `pay_to.policy` is already signed by a different owner,
-/// [`xcr_node::save_reward_policy_to_dir`] refuses the overwrite (`PermissionDenied`).
+/// [`xcr_console_node::save_reward_policy_to_dir`] refuses the overwrite (`PermissionDenied`).
 ///
 /// When operating on Testnet / `auto` mode with Mainnet auto-cutover armed (`C-C08`), ALSO
 /// pre-stages a `ChainDomain::Mainnet`-bound, Mainnet-key-signed reward policy via
@@ -103,25 +104,43 @@ pub fn set_reward_split_policy(
     let targets = parse_reward_split_spec(spec_csv)?;
     let svc = WalletSessionService::for_layout(layout);
     let session = svc.unlock(pin)?;
-    if session.is_decoy() {
-        return Err("Reward split policy cannot be modified from this session.".to_owned());
-    }
     let network = svc.network();
     // `[HIGH-1]`: Sign `SignedRewardPolicy` with the stable genesis account keypair derived from
     // `session.network_seed()` so `owner_pubkey.to_address()` remains consistent with `xcr-node`
     // `[C-C07]` owner verification before and after in-place `SLH-DSA-256s` rotation (zero owner
     // self-lockout).
     let mut genesis_kp = xcr_sdk::account_keypair(session.network_seed());
+
+    // HI-30: Under a duress decoy session, route `pay_to.policy` strictly to the isolated
+    // `SidecarScope::Decoy` scratch node dir so primary `layout.node_dir()/pay_to.policy` is
+    // NEVER read, parsed, created, or overwritten, while avoiding a decoy-only oracle refusal.
+    if session.is_decoy() {
+        let decoy_dir = decoy_node_dir(svc.wallet_path(), session.network_seed())?;
+        let next_rev = match xcr_console_node::load_reward_policy_from_dir(&decoy_dir) {
+            Ok(Some(existing)) => existing.revision.saturating_add(1),
+            Ok(None) | Err(_) => 1,
+        };
+        let policy = SignedRewardPolicy::sign_with_keypair(&mut genesis_kp, next_rev, targets)
+            .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
+        xcr_console_node::save_reward_policy_to_dir(&decoy_dir, &policy)
+            .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
+        let reward_line = xcr_console_node::describe_reward_routing(&decoy_dir);
+        return Ok(format!(
+            "Saved owner-signed reward policy (revision {next_rev}). {}",
+            sanitize_terminal_text(&reward_line)
+        ));
+    }
+
     layout.ensure_dirs().map_err(|e| e.to_string())?;
     let node_dir = layout.node_dir();
-    let next_rev = match xcr_node::load_reward_policy_from_dir(&node_dir) {
+    let next_rev = match xcr_console_node::load_reward_policy_from_dir(&node_dir) {
         Ok(Some(existing)) => existing.revision.saturating_add(1),
         Ok(None) => 1,
         Err(e) => return Err(sanitize_terminal_text(&e.to_string())),
     };
     let policy = SignedRewardPolicy::sign_with_keypair(&mut genesis_kp, next_rev, targets.clone())
         .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
-    xcr_node::save_reward_policy_to_dir(&node_dir, &policy)
+    xcr_console_node::save_reward_policy_to_dir(&node_dir, &policy)
         .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
 
     // C-C08: Pre-stage Mainnet-derived, ChainDomain::Mainnet-tagged reward policy on Testnet/auto.
@@ -290,12 +309,15 @@ pub fn complete_device_pairing_into_profile(
 
     let network = layout.network_profile();
     let stage_grant_path = SidecarKind::PairedGrant.path_for(&stage_path, network);
+    let node_addr = xcr_console_node::local_rpc(layout).ok();
     let completed = WalletSessionService::run_legacy_cli_for_network(network, || {
-        cli_complete_device_pairing_into_wallet(
+        cli_complete_device_pairing_into_wallet_verified(
             receiver,
             bundle_uri.trim(),
             confirmation_words.trim(),
             expected_sender_addr.as_ref(),
+            None,
+            node_addr,
             &stage_wallet,
         )
     })
@@ -352,7 +374,15 @@ pub fn complete_device_pairing_into_profile(
         return Err(e.to_string());
     }
     if replacing_existing {
-        let _ = WalletSessionService::new(&target_path, network).wipe_all_sidecars_all_networks();
+        let target_slug = paired_slug
+            .clone()
+            .unwrap_or_else(|| active_profile_name(layout));
+        if let Err(e) = WalletSessionService::new(&target_path, network)
+            .wipe_all_sidecars_and_profile_state(layout, &target_slug)
+        {
+            cleanup_stage();
+            return Err(e.to_string());
+        }
     }
     if let CompletedWalletPairingKind::ScopedDeviceGrant { ref grant_uri } = completed.kind {
         let target_grant_path = SidecarKind::PairedGrant.path_for(&target_path, network);
@@ -364,9 +394,7 @@ pub fn complete_device_pairing_into_profile(
     }
     cleanup_stage();
 
-    if fs::symlink_metadata(&watch_path).is_ok() {
-        let _ = fs::remove_file(&watch_path);
-    }
+    crate::watch_only::remove_watch_sidecars(&target_path)?;
     if let Some(ref slug) = paired_slug {
         write_active_profile(layout, slug)?;
     }
@@ -795,7 +823,7 @@ mod tests {
 
         // Verify Testnet policy is signed by Testnet key, while staged Mainnet policy is signed by
         // Mainnet-derived key AND carries ChainDomain::Mainnet attestation:
-        let testnet_pol = xcr_node::load_reward_policy_from_dir(&testnet_dir)
+        let testnet_pol = xcr_console_node::load_reward_policy_from_dir(&testnet_dir)
             .unwrap()
             .expect("testnet pay_to.policy");
         let staged_bytes = xcr_secrets::read_owner_only_file(
@@ -832,7 +860,7 @@ mod tests {
             xcr_console_node::migrate_pay_to_for_mainnet_cutover(&testnet_dir, &mainnet_dir)
                 .expect("cutover migration");
         assert!(migrated.copied_pay_to_policy);
-        let promoted = xcr_node::load_reward_policy_from_dir(&mainnet_dir)
+        let promoted = xcr_console_node::load_reward_policy_from_dir(&mainnet_dir)
             .unwrap()
             .expect("promoted mainnet pay_to.policy");
         assert_eq!(promoted.owner_pubkey, staged_pol.owner_pubkey);
@@ -876,7 +904,7 @@ mod tests {
         assert!(rev2.contains("revision 2"));
 
         let testnet_dir = layout.node_dir_for_network("testnet");
-        let pol = xcr_node::load_reward_policy_from_dir(&testnet_dir)
+        let pol = xcr_console_node::load_reward_policy_from_dir(&testnet_dir)
             .unwrap()
             .expect("rev 2 testnet policy");
         let testnet_sess = WalletSessionService::new(&wallet_path, NetworkProfile::TestnetBeta)
@@ -938,28 +966,30 @@ mod tests {
         let decoy_pin = ZeroizingPassphrase::new(decoy_pass.to_owned());
         let policy_path = layout.node_dir().join("pay_to.policy");
 
-        // 1. Before any policy exists: duress PIN MUST be refused without creating `pay_to.policy`.
-        let err_missing = set_reward_split_policy(layout, &decoy_pin, "@decoy.xcr=100")
-            .expect_err("duress PIN must not create pay_to.policy");
+        // 1. Before any policy exists: duress PIN MUST isolate into decoy scratch dir (returning a
+        //    plausible normal response with ZERO decoy-only oracle text) without creating `pay_to.policy`.
+        let decoy_msg_1 = set_reward_split_policy(layout, &decoy_pin, "@decoy.xcr=100")
+            .expect("HI-30: decoy policy save must behave plausibly without oracle refusal");
         assert!(
-            err_missing.contains("cannot be modified from this session"),
-            "unexpected error: {err_missing}"
+            decoy_msg_1.contains("Saved owner-signed reward policy")
+                && decoy_msg_1.contains("@decoy.xcr"),
+            "unexpected decoy message: {decoy_msg_1}"
         );
         assert!(
             !policy_path.exists(),
-            "duress PIN must never create pay_to.policy"
+            "duress PIN must never create primary pay_to.policy"
         );
 
-        // 2. Owner saves a real policy; duress PIN MUST NOT overwrite or alter it.
+        // 2. Owner saves a real policy; duress PIN MUST NOT overwrite, alter, or leak it.
         set_reward_split_policy(layout, &real_pin, "@alice.xcr=60,@bob.xcr=40")
             .expect("real owner saves policy");
         let owner_policy_bytes =
             xcr_secrets::read_owner_only_file(&policy_path).expect("read owner pay_to.policy");
-        let err_existing = set_reward_split_policy(layout, &decoy_pin, "@decoy.xcr=100")
-            .expect_err("duress PIN must not overwrite existing pay_to.policy");
+        let decoy_msg_2 = set_reward_split_policy(layout, &decoy_pin, "@decoy.xcr=100")
+            .expect("HI-30: decoy policy update must isolate cleanly");
         assert!(
-            err_existing.contains("cannot be modified from this session"),
-            "unexpected error: {err_existing}"
+            !decoy_msg_2.contains("@alice.xcr") && !decoy_msg_2.contains("@bob.xcr"),
+            "decoy response must never leak primary reward targets: {decoy_msg_2}"
         );
         assert_eq!(
             xcr_secrets::read_owner_only_file(&policy_path).unwrap(),
@@ -967,15 +997,12 @@ mod tests {
             "pay_to.policy bytes must remain untouched after duress attempt"
         );
 
-        // 3. Even if `pay_to.policy` is corrupt on disk, duress PIN MUST reject BEFORE reading it
+        // 3. Even if `pay_to.policy` is corrupt on disk, duress PIN MUST NOT read or fail on it
         // (proving decoy isolation short-circuits before touching `layout.node_dir()/pay_to.policy`).
         xcr_secrets::write_owner_only_file(&policy_path, b"corrupt-policy-bytes").unwrap();
-        let err_corrupt = set_reward_split_policy(layout, &decoy_pin, "@decoy.xcr=100")
-            .expect_err("duress PIN must reject before reading pay_to.policy");
-        assert!(
-            err_corrupt.contains("cannot be modified from this session"),
-            "duress PIN must not leak/parse pay_to.policy state, got: {err_corrupt}"
-        );
+        let decoy_msg_3 = set_reward_split_policy(layout, &decoy_pin, "@decoy.xcr=100")
+            .expect("duress PIN must not read/parse corrupt primary pay_to.policy");
+        assert!(decoy_msg_3.contains("Saved owner-signed reward policy"));
         assert_eq!(
             xcr_secrets::read_owner_only_file(&policy_path).unwrap(),
             b"corrupt-policy-bytes"
@@ -1163,5 +1190,133 @@ mod tests {
             full_msg.contains(&expected_slh_signing_addr),
             "msg={full_msg}"
         );
+
+        // 4. HI-34: Replacing an existing profile via `complete_device_pairing_into_profile(..., replace=true)`
+        //    MUST wipe its stale `wallets/state/<slug>` directory (old swap secrets / offline books):
+        let dst_state = crate::profiles::active_profile_state_dir(&dst_full_tmp.layout).unwrap();
+        let stale_swap = dst_state.join("swap_secrets.dat");
+        xcr_secrets::write_owner_only_file(&stale_swap, b"old-paired-swap-secret").unwrap();
+        assert!(stale_swap.is_file());
+        let rx_replace = DevicePairingReceiver::new();
+        let approved_replace = approve_device_pairing_for_active_wallet(
+            src_layout,
+            &src_pin,
+            &rx_replace.request_uri(),
+            rx_replace.verification_words(),
+        )
+        .unwrap();
+        complete_device_pairing_into_profile(
+            &dst_full_tmp.layout,
+            rx_replace,
+            &approved_replace.bundle_uri,
+            &approved_replace.confirmation_words,
+            Some(&approved_replace.sender_address),
+            None,
+            "full-pin-replace-100",
+            true,
+        )
+        .expect("pairing overwrite with replace=true");
+        assert!(
+            !dst_state.exists(),
+            "HI-34: pairing replace=true must wipe stale wallets/state/<slug>"
+        );
+    }
+
+    #[test]
+    fn pairing_verifies_rotated_account_address_via_live_node_get_key_record() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        use xcr_p2p::{ChannelTag, DatagramEndpoint, NodeRpcRequest, NodeRpcResponse};
+
+        let src_tmp = xcr_console_node::TempLayout::new("pair-w2p3-src");
+        let dst_tmp = xcr_console_node::TempLayout::new("pair-w2p3-dst");
+        let pass = "pair-w2p3-pass-99";
+        let _w = create_profile_wallet(&src_tmp.layout, Some("@rotpair.xcr"), pass, false).unwrap();
+        let pin = ZeroizingPassphrase::new(pass.to_owned());
+        let src_wallet = active_wallet_path(&src_tmp.layout);
+        let net = src_tmp.layout.network_profile();
+
+        let mut sess = WalletSessionService::new(&src_wallet, net)
+            .unlock(&pin)
+            .unwrap();
+        let genesis_addr = xcr_sdk::account_keypair(sess.network_seed()).address();
+        sess.save_account_binding(&xcr_sdk::RotatedAccountBinding {
+            account_address: genesis_addr,
+            active_scheme: xcr_crypto::SignatureScheme::SlhDsa256s,
+            generation: 1,
+        })
+        .unwrap();
+        let rotated_pk = WalletSessionService::new(&src_wallet, net)
+            .unlock(&pin)
+            .unwrap()
+            .active_account()
+            .public_key();
+
+        let rx = DevicePairingReceiver::new();
+        let approved = approve_device_pairing_for_active_wallet(
+            &src_tmp.layout,
+            &pin,
+            &rx.request_uri(),
+            rx.verification_words(),
+        )
+        .unwrap();
+
+        // Bind a mock local node on `dst_tmp.layout` serving authentic `GetKeyRecord(genesis_addr)`:
+        dst_tmp.layout.ensure_dirs().unwrap();
+        let mut server =
+            DatagramEndpoint::bind_loopback(0xc6d3, Duration::from_millis(25)).unwrap();
+        let port = server.local_addr().port();
+        let _lock = xcr_console_node::try_acquire_node_lock(&dst_tmp.layout.node_dir()).unwrap();
+        xcr_secrets::write_owner_only_file(
+            &xcr_console_node::layout::bound_port_file(&dst_tmp.layout.node_dir()),
+            format!("{port}\n").as_bytes(),
+        )
+        .unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((src, pkt)) = server.recv_packet() else {
+                    continue;
+                };
+                let Some(req) = NodeRpcRequest::decode(&pkt.frame.payload) else {
+                    continue;
+                };
+                if let NodeRpcRequest::GetKeyRecord { account } = req {
+                    assert_eq!(account, genesis_addr);
+                    let resp = NodeRpcResponse::KeyRecordInfo {
+                        account,
+                        record: Some(xcr_contracts::key_rotation::KeyRecord {
+                            generation: 1,
+                            active_pubkey: rotated_pk,
+                            escape_root: None,
+                            escape_signed_only: false,
+                        }),
+                    };
+                    let _ =
+                        server.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+                }
+            }
+        });
+
+        // With live local node serving on-chain `GetKeyRecord`, pinning the persistent rotated
+        // `approved.account_address` succeeds via `cli_complete_device_pairing_into_wallet_verified`!
+        let msg = complete_device_pairing_into_profile(
+            &dst_tmp.layout,
+            rx,
+            &approved.bundle_uri,
+            &approved.confirmation_words,
+            Some(&approved.account_address),
+            None,
+            "verified-pin-88",
+            false,
+        )
+        .expect("on-chain GetKeyRecord verifies rotated sender account address");
+        assert!(msg.contains("Paired wallet"), "msg={msg}");
+
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
     }
 }

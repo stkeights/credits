@@ -549,6 +549,16 @@ fn parse_peer_args(args: &[String]) -> Result<ParsedPeerArgs, String> {
         }
     }
 
+    if let Some(ref m_dir) = mainnet_data_dir
+        && crate::lifecycle::paths_equivalent(&data_dir, m_dir)
+    {
+        return Err(format!(
+            "--mainnet-data-dir '{}' must be distinct from --data-dir '{}' to prevent Testnet/Mainnet WAL and identity collision on cutover",
+            m_dir.display(),
+            data_dir.display()
+        ));
+    }
+
     if !network.allows_operator_consensus_overrides() {
         if explicit_min_quorum_peers.is_some() {
             return Err(format!(
@@ -1110,6 +1120,38 @@ mod tests {
             stop,
         );
         assert_eq!(code, ExitCode::SUCCESS);
+
+        // MD-22: Explicit `--mainnet-data-dir` equal to `--data-dir` MUST be rejected with ExitCode(2):
+        assert!(
+            parse_peer_args(&to_vec(&[
+                "--testnet",
+                "--data-dir",
+                "/root/peer-data",
+                "--mainnet-data-dir",
+                "/root/peer-data",
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_peer_args(&to_vec(&[
+                "--testnet",
+                "--data-dir",
+                "./peer-data",
+                "--mainnet-data-dir=peer-data",
+            ]))
+            .is_err()
+        );
+        let same_dir_code = run_peer_with_stop_flag(
+            &to_vec(&[
+                "--testnet",
+                "--data-dir",
+                &dir.to_string_lossy(),
+                "--mainnet-data-dir",
+                &dir.to_string_lossy(),
+            ]),
+            Arc::new(AtomicBool::new(true)),
+        );
+        assert_eq!(same_dir_code, ExitCode::from(2));
     }
 
     #[test]

@@ -479,7 +479,7 @@ pub fn cancellable_send_fee_bits() -> u128 {
 pub fn send_cancellable_with_session(
     layout: &Layout,
     master_seed: &ZeroizingSeed,
-    _role: SlotRole,
+    role: SlotRole,
     recipient_str: &str,
     amount_str: &str,
     window_secs: u64,
@@ -487,13 +487,30 @@ pub fn send_cancellable_with_session(
     let amt = xcr_sdk::parse_decimal_xcr(amount_str.trim())
         .filter(|a| !a.is_zero())
         .ok_or_else(|| "Enter a positive decimal XCR amount.".to_owned())?;
+    let trimmed_recipient = recipient_str.trim();
+    if trimmed_recipient.starts_with("address/private:") || trimmed_recipient.starts_with("xcrsid")
+    {
+        return Err(
+            "A cancellable send needs the recipient's public address or @handle, not a private address: the network has to know who it settles to."
+                .to_owned(),
+        );
+    }
     let node_addr = xcr_console_node::local_rpc(layout)?;
     let svc = WalletSessionService::for_layout(layout);
+    let wallet_path = active_wallet_path(layout);
+    // RC1-H2: Route handle resolution through the explicit role-scoped handle-pin anchor so
+    // `SlotRole::Decoy` uses its isolated ephemeral temp anchor and NEVER touches primary
+    // `<wallet>.handlepins` or global `default.wallet.handlepins`.
+    let pin_anchor = xcr_wallet::handles::handle_pins_anchor_for_role(&wallet_path, role);
     let net_seed =
         xcr_sdk::wallet_keys::network_seed_zeroizing(master_seed.as_bytes(), svc.network());
     let (signed, resp) = svc
         .run_legacy_cli(|| {
-            let recipient = cancellable::cancellable_recipient(recipient_str.trim(), node_addr)?;
+            let recipient = xcr_wallet::cli_resolve_account_address_for_wallet(
+                Some(pin_anchor.as_path()),
+                trimmed_recipient,
+                node_addr,
+            )?;
             cancellable::send_cancellable_with_seed(
                 net_seed.as_bytes(),
                 recipient,
@@ -698,5 +715,153 @@ mod tests {
         assert_eq!(parse_cancel_window("1h"), Some(3600));
         assert_eq!(parse_cancel_window("24h"), Some(86400));
         assert!(cancellable_send_fee_bits() > 0);
+    }
+
+    #[test]
+    fn rc1_h2_decoy_cancellable_send_handle_lookup_uses_isolated_anchor_only() {
+        use std::fs;
+        use std::path::PathBuf;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        use xcr_p2p::{ChannelTag, DatagramEndpoint, NodeRpcRequest};
+        use xcr_primitives::{Address, Hash32};
+
+        let tmp = TempLayout::new("tui-rc1-h2-decoy-cancellable");
+        let layout = &tmp.layout;
+        let real_pass = "cancel-real-pass-99";
+        let decoy_pin = "cancel-decoy-pin-11";
+        let _w = crate::create_wallet(layout, real_pass, false).unwrap();
+        let _setup = configure_duress_pin(layout, real_pass, decoy_pin).unwrap();
+
+        let decoy_pw = xcr_sdk::ZeroizingPassphrase::new(decoy_pin.to_owned());
+        let (decoy_seed, decoy_role, _, _) =
+            crate::unlock_active_wallet(layout, &decoy_pw).unwrap();
+        assert!(decoy_role.is_decoy());
+
+        // Private stealth addresses must still be rejected cleanly:
+        let priv_err = send_cancellable_with_session(
+            layout,
+            &decoy_seed,
+            decoy_role,
+            "address/private:abcd",
+            "1.0",
+            600,
+        )
+        .expect_err("private address must be rejected for cancellable send");
+        assert!(
+            priv_err.contains("public address or @handle"),
+            "err={priv_err}"
+        );
+
+        let wallet_path = active_wallet_path(layout);
+        let decoy_pins = xcr_wallet::handles::decoy_handle_pins_path(&wallet_path);
+        let _ = fs::remove_file(&decoy_pins);
+
+        let carol_owner = Address::from_bytes([0x77; 32]);
+        let carol_stealth = xcr_sdk::stealth_keypair(&[0x78; 32])
+            .meta_address()
+            .to_uri();
+
+        let mut server =
+            DatagramEndpoint::bind_loopback(0xc6ca, Duration::from_millis(25)).unwrap();
+        let port = server.local_addr().port();
+        layout.ensure_dirs().unwrap();
+        let _node_lock = xcr_console_node::try_acquire_node_lock(&layout.node_dir()).unwrap();
+        xcr_secrets::write_owner_only_file(
+            &xcr_console_node::layout::bound_port_file(&layout.node_dir()),
+            format!("{port}\n").as_bytes(),
+        )
+        .unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let stealth_bg = carol_stealth.clone();
+        let srv = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((src, pkt)) = server.recv_packet() else {
+                    continue;
+                };
+                let Some(req) = NodeRpcRequest::decode(&pkt.frame.payload) else {
+                    continue;
+                };
+                let resp = match req {
+                    NodeRpcRequest::ResolveHandle { .. } => NodeRpcResponse::HandleResolution {
+                        found: true,
+                        normalized_name: "carol".to_owned(),
+                        owner: carol_owner,
+                        stealth_uri: stealth_bg.clone(),
+                        owner_since_epoch: 19,
+                    },
+                    NodeRpcRequest::CreateCancellableSend {
+                        send_id,
+                        recipient,
+                        amount,
+                        ..
+                    } => {
+                        assert_eq!(recipient, carol_owner);
+                        NodeRpcResponse::ContractReceipt {
+                            accepted: true,
+                            contract_id: send_id,
+                            amount,
+                            new_state_root: Hash32::ZERO,
+                            message: "accepted".to_owned(),
+                        }
+                    }
+                    other => panic!("unexpected RPC in decoy cancellable test: {other:?}"),
+                };
+                let _ = server.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+            }
+        });
+
+        let msg = send_cancellable_with_session(
+            layout,
+            &decoy_seed,
+            decoy_role,
+            "@carol.xcr",
+            "1.0",
+            600,
+        )
+        .expect("decoy cancellable send via @carol.xcr must succeed");
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+
+        assert!(msg.contains("cancellable for 10 minutes"), "msg={msg}");
+
+        // Primary `.handlepins` MUST NOT exist, and ZERO `.decoy.*` / `handlepins` files may be
+        // written beside `wallet_path`:
+        let primary_pins =
+            xcr_wallet::SidecarKind::HandlePins.path_for(&wallet_path, layout.network_profile());
+        assert!(
+            !primary_pins.exists(),
+            "decoy cancellable send must never create primary .handlepins"
+        );
+        let wallet_dir = wallet_path.parent().unwrap();
+        for entry in fs::read_dir(wallet_dir).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.contains(".decoy."),
+                "decoy forensic tell leaked beside wallet: {name}"
+            );
+            assert!(
+                !name.contains("handlepins"),
+                "handlepins file leaked into wallet dir: {name}"
+            );
+        }
+
+        // Verify the isolated decoy temp anchor recorded `@carol.xcr`:
+        let decoy_anchor =
+            xcr_wallet::handles::handle_pins_anchor_for_role(&wallet_path, SlotRole::Decoy);
+        let decoy_records = WalletSessionService::for_layout(layout)
+            .run_legacy_cli(|| xcr_wallet::handles::load_handle_pins(&decoy_anchor))
+            .expect("load isolated decoy handlepins");
+        assert!(
+            decoy_records.iter().any(|r| r.normalized_name == "carol"),
+            "expected isolated decoy handlepins to record @carol.xcr: {decoy_records:?}"
+        );
+        let _ = fs::remove_file(&decoy_pins);
+        let mut lock_os = decoy_pins.as_os_str().to_owned();
+        lock_os.push(".lock");
+        let _ = fs::remove_file(PathBuf::from(lock_os));
     }
 }

@@ -131,7 +131,7 @@ Constitutional Holder Consent (`UPGRADES.md §12`), & Stage-2 Node RPCs (`235–
                                       Post cross-chain HTLC atomic swap offer (saves secret owner-only)
   accept-swap-offer <offer_id_64hex>  Accept an active on-chain atomic swap offer (RPC 217)
   cancel-swap-offer <offer_id_64hex>  Cancel your active on-chain atomic swap offer (RPC 218)
-  fiat-escrow-lock <buyer_pk_66hex> <trade_xcr> [--bond <xcr>] [--mediator <66hex>] [--label <text>]
+  fiat-escrow-lock <buyer_pk_66hex> <trade_xcr> [--buyer-address <addr>] [--bond <xcr>] [--mediator <66hex>] [--label <text>]
                                       Lock 2-of-3 CredScript fiat escrow vault (--mediator required on Mainnet)
   fiat-escrow-inspect <xcrfiat1_...>  Inspect & verify a 2-of-3 fiat escrow ticket for active network
   fiat-escrow-buyer-sign <xcrfiat1_...>
@@ -3811,6 +3811,7 @@ fn cli_cancel_swap_offer(offer_id_hex: &str) -> ExitCode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FiatEscrowLockCliOpts {
     pub(crate) buyer_pubkey_hex: String,
+    pub(crate) buyer_address: Option<String>,
     pub(crate) trade_xcr: String,
     pub(crate) bond_xcr: Option<String>,
     pub(crate) mediator_pubkey_hex: Option<String>,
@@ -3819,12 +3820,29 @@ pub(crate) struct FiatEscrowLockCliOpts {
 
 pub(crate) fn parse_fiat_escrow_lock_args(args: &[&str]) -> Result<FiatEscrowLockCliOpts, ()> {
     let mut pos: Vec<&str> = Vec::new();
+    let mut buyer_address: Option<String> = None;
     let mut bond_xcr: Option<String> = None;
     let mut mediator_pubkey_hex: Option<String> = None;
     let mut fiat_label = "FIAT".to_owned();
     let mut i = 0;
     while i < args.len() {
         match args[i] {
+            "--buyer-address" if i + 1 < args.len() => {
+                let v = args[i + 1].trim();
+                if v.is_empty() {
+                    return Err(());
+                }
+                buyer_address = Some(v.to_owned());
+                i += 2;
+            }
+            arg if arg.starts_with("--buyer-address=") => {
+                let v = arg.trim_start_matches("--buyer-address=").trim();
+                if v.is_empty() {
+                    return Err(());
+                }
+                buyer_address = Some(v.to_owned());
+                i += 1;
+            }
             "--bond" if i + 1 < args.len() => {
                 let v = args[i + 1].trim();
                 if v.is_empty() {
@@ -3877,6 +3895,7 @@ pub(crate) fn parse_fiat_escrow_lock_args(args: &[&str]) -> Result<FiatEscrowLoc
     }
     Ok(FiatEscrowLockCliOpts {
         buyer_pubkey_hex: pos[0].to_owned(),
+        buyer_address,
         trade_xcr: pos[1].to_owned(),
         bond_xcr,
         mediator_pubkey_hex,
@@ -3890,10 +3909,11 @@ fn cli_fiat_escrow_lock(opts: &FiatEscrowLockCliOpts) -> ExitCode {
         Ok(s) => s,
         Err(code) => return code,
     };
-    match wallet_ops::fiat_escrow_lock(
+    match wallet_ops::fiat_escrow_lock_with_buyer_address(
         &layout,
         &secret,
         &opts.buyer_pubkey_hex,
+        opts.buyer_address.as_deref(),
         &opts.trade_xcr,
         opts.bond_xcr.as_deref(),
         opts.mediator_pubkey_hex.as_deref(),
@@ -5391,11 +5411,14 @@ mod tests {
         assert!(parse_post_swap_offer_args(&["25.0", "BTC", "0.005", "0"]).is_err());
 
         let buyer_hex = format!("04{}", "11".repeat(32));
+        let buyer_addr = "33".repeat(32);
         let med_hex = format!("04{}", "22".repeat(32));
         assert_eq!(
             parse_fiat_escrow_lock_args(&[
                 &buyer_hex,
                 "50.0",
+                "--buyer-address",
+                &buyer_addr,
                 "--bond",
                 "5.0",
                 "--mediator",
@@ -5403,13 +5426,15 @@ mod tests {
                 "--label=USD:Wise"
             ]),
             Ok(FiatEscrowLockCliOpts {
-                buyer_pubkey_hex: buyer_hex,
+                buyer_pubkey_hex: buyer_hex.clone(),
+                buyer_address: Some(buyer_addr),
                 trade_xcr: "50.0".to_owned(),
                 bond_xcr: Some("5.0".to_owned()),
                 mediator_pubkey_hex: Some(med_hex),
                 fiat_label: "USD:Wise".to_owned(),
             })
         );
+        assert!(parse_fiat_escrow_lock_args(&[&buyer_hex, "50.0", "--buyer-address="]).is_err());
         assert!(parse_fiat_escrow_lock_args(&["only-one"]).is_err());
 
         assert_eq!(

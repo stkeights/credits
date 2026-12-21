@@ -152,17 +152,33 @@ fn check_directory_permissions(layout: &Layout, node_dir: &Path) -> ReadinessChe
                 ),
             };
         }
-        if let Ok(entries) = std::fs::read_dir(&wallets_dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.is_file() && !xcr_secrets::is_owner_only(&p) {
-                    return ReadinessCheck {
-                        label: LABEL,
-                        ok: false,
-                        detail: format!("{} is readable by other local users.", p.display()),
-                    };
-                }
+        let entries = match std::fs::read_dir(&wallets_dir) {
+            Ok(e) => e,
+            Err(err) => {
+                return ReadinessCheck {
+                    label: LABEL,
+                    ok: false,
+                    detail: format!("Could not inspect {}: {err}", wallets_dir.display()),
+                };
             }
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() && !xcr_secrets::is_owner_only(&p) {
+                return ReadinessCheck {
+                    label: LABEL,
+                    ok: false,
+                    detail: format!("{} is readable by other local users.", p.display()),
+                };
+            }
+        }
+        let state_root = wallets_dir.join("state");
+        if let Some(fail_detail) = check_owner_only_tree(&state_root, 4) {
+            return ReadinessCheck {
+                label: LABEL,
+                ok: false,
+                detail: fail_detail,
+            };
         }
     }
     let wallet_file = layout.wallet_file();
@@ -194,6 +210,76 @@ fn check_directory_permissions(layout: &Layout, node_dir: &Path) -> ReadinessChe
         ok: true,
         detail: "Owner-only permissions verified on wallet and node directories.".to_owned(),
     }
+}
+
+/// Hard bound on total directory entries visited by [`check_owner_only_tree`] so an adversarial
+/// or bloated `wallets/state` tree cannot stall Launch-Night readiness checks (`RC1-L1`).
+const MAX_OWNER_ONLY_TREE_ENTRIES: usize = 4_096;
+
+fn check_owner_only_tree(root: &Path, max_depth: usize) -> Option<String> {
+    let mut remaining_entries = MAX_OWNER_ONLY_TREE_ENTRIES;
+    check_owner_only_tree_with_budget(root, max_depth, &mut remaining_entries)
+}
+
+fn check_owner_only_tree_with_budget(
+    root: &Path,
+    max_depth: usize,
+    remaining_entries: &mut usize,
+) -> Option<String> {
+    let meta = match std::fs::symlink_metadata(root) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            return Some(format!("Could not inspect {}: {err}", root.display()));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Some(format!(
+            "{} is a symlink (refusing non-regular wallet state path).",
+            root.display()
+        ));
+    }
+    if !xcr_secrets::is_owner_only(root) {
+        return Some(format!(
+            "{} is readable by other local users.",
+            root.display()
+        ));
+    }
+    if meta.is_dir() {
+        if max_depth == 0 {
+            return Some(format!(
+                "{} exceeds wallet state directory depth bound.",
+                root.display()
+            ));
+        }
+        let entries = match std::fs::read_dir(root) {
+            Ok(e) => e,
+            Err(err) => {
+                return Some(format!("Could not inspect {}: {err}", root.display()));
+            }
+        };
+        for entry_res in entries {
+            if *remaining_entries == 0 {
+                return Some(format!(
+                    "{} exceeds wallet state entry count bound (max {MAX_OWNER_ONLY_TREE_ENTRIES} entries).",
+                    root.display()
+                ));
+            }
+            *remaining_entries -= 1;
+            let entry = match entry_res {
+                Ok(e) => e,
+                Err(err) => {
+                    return Some(format!("Could not read entry in {}: {err}", root.display()));
+                }
+            };
+            if let Some(detail) =
+                check_owner_only_tree_with_budget(&entry.path(), max_depth - 1, remaining_entries)
+            {
+                return Some(detail);
+            }
+        }
+    }
+    None
 }
 
 fn check_reward_routing(node_dir: &Path, network: NetworkProfile) -> ReadinessCheck {
@@ -893,5 +979,117 @@ mod tests {
             let link_live = check_wal_health(&wal_path, true);
             assert!(!link_live.ok);
         }
+    }
+
+    #[test]
+    fn check_directory_permissions_enforces_owner_only_on_wallets_state_tree() {
+        let tmp = TempLayout::new("readiness-wallets-state-perms");
+        let layout = &tmp.layout;
+        layout.ensure_dirs().unwrap();
+        let node_dir = layout.node_dir();
+
+        // 1. Properly restricted owner-only `wallets/state/<slug>` and secret file pass:
+        let state_root = layout.wallets_dir().join("state");
+        let alice_state = state_root.join("alice");
+        xcr_secrets::ensure_owner_only_dir(&state_root).unwrap();
+        xcr_secrets::ensure_owner_only_dir(&alice_state).unwrap();
+        let secret_file = alice_state.join("swap_secrets.dat");
+        xcr_secrets::write_owner_only_file(&secret_file, b"secret").unwrap();
+        let ok_check = check_directory_permissions(layout, &node_dir);
+        assert!(
+            ok_check.ok,
+            "owner-only wallets/state must pass: {ok_check:?}"
+        );
+
+        // 2. A non-owner-only file inside `wallets/state/<slug>` MUST fail readiness (`HI-34`):
+        let exposed = alice_state.join("exposed_offline.dat");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::write(&exposed, b"exposed").unwrap();
+            fs::set_permissions(&exposed, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            // Create outside the protected `layout.root` tree and move in so the file retains its
+            // default inherited multi-user temp DACL (not owner-only).
+            let outside = std::env::temp_dir().join(format!(
+                "xcr_readiness_exposed_{}_{:?}.dat",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            fs::write(&outside, b"exposed").unwrap();
+            fs::rename(&outside, &exposed).unwrap();
+        }
+        if !xcr_secrets::is_owner_only(&exposed) {
+            let fail_file = check_directory_permissions(layout, &node_dir);
+            assert!(
+                !fail_file.ok,
+                "exposed file inside wallets/state/<slug> must fail readiness: {fail_file:?}"
+            );
+            assert!(fail_file.detail.contains("readable by other local users"));
+        }
+        let _ = fs::remove_file(&exposed);
+
+        // 3. A non-owner-only `wallets/state/<slug>` directory itself MUST fail readiness (`HI-34`):
+        let bad_slug_dir = state_root.join("bob");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::create_dir_all(&bad_slug_dir).unwrap();
+            fs::set_permissions(&bad_slug_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let outside_dir = std::env::temp_dir().join(format!(
+                "xcr_readiness_exposed_dir_{}_{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = fs::remove_dir_all(&outside_dir);
+            fs::create_dir_all(&outside_dir).unwrap();
+            fs::rename(&outside_dir, &bad_slug_dir).unwrap();
+        }
+        if !xcr_secrets::is_owner_only(&bad_slug_dir) {
+            let fail_dir = check_directory_permissions(layout, &node_dir);
+            assert!(
+                !fail_dir.ok,
+                "exposed wallets/state/<slug> dir must fail readiness: {fail_dir:?}"
+            );
+            assert!(fail_dir.detail.contains("readable by other local users"));
+        }
+    }
+
+    #[test]
+    fn rc1_l1_check_owner_only_tree_fails_closed_when_entry_budget_exceeded() {
+        let tmp = TempLayout::new("readiness-rc1-l1-budget");
+        let layout = &tmp.layout;
+        layout.ensure_dirs().unwrap();
+
+        let state_root = layout.wallets_dir().join("state");
+        let alice_state = state_root.join("alice");
+        xcr_secrets::ensure_owner_only_dir(&state_root).unwrap();
+        xcr_secrets::ensure_owner_only_dir(&alice_state).unwrap();
+        xcr_secrets::write_owner_only_file(&alice_state.join("a.dat"), b"1").unwrap();
+        xcr_secrets::write_owner_only_file(&alice_state.join("b.dat"), b"2").unwrap();
+
+        // 3 total entries (`alice`, `a.dat`, `b.dat`) fit within budget = 3:
+        let mut exact_budget = 3;
+        assert_eq!(
+            check_owner_only_tree_with_budget(&state_root, 4, &mut exact_budget),
+            None
+        );
+        assert_eq!(exact_budget, 0);
+
+        // Adding a 4th entry exceeds budget = 3 and MUST fail closed cleanly:
+        xcr_secrets::write_owner_only_file(&alice_state.join("c.dat"), b"3").unwrap();
+        let mut tight_budget = 3;
+        let err = check_owner_only_tree_with_budget(&state_root, 4, &mut tight_budget)
+            .expect("exceeding entry budget must fail closed");
+        assert!(err.contains("entry count bound"), "err={err}");
+
+        // Default production budget (`MAX_OWNER_ONLY_TREE_ENTRIES = 4_096`) passes:
+        assert_eq!(MAX_OWNER_ONLY_TREE_ENTRIES, 4_096);
+        assert_eq!(check_owner_only_tree(&state_root, 4), None);
     }
 }

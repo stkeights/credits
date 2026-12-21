@@ -115,32 +115,38 @@ impl WalletSessionService {
     ) -> WalletSession {
         let net_seed =
             xcr_sdk::wallet_keys::network_seed_zeroizing(master_seed.as_bytes(), self.network);
-        self.session_from_network_seed(net_seed.as_bytes(), role, true)
+        WalletSession::from_network_seed(
+            *net_seed.as_bytes(),
+            self.network,
+            Some(self.wallet_path.clone()),
+            role,
+        )
     }
 
     /// Constructs a [`WalletSession`] from an already-derived network seed and [`SlotRole`].
     ///
     /// When `disk_backed` is `false`, sidecar reads/writes never mutate on-disk cursor files while
-    /// still honoring any non-decoy rotated `XCRABND1` `.accountbinding` in memory.
+    /// still honoring any non-decoy rotated `XCRABND1` `.accountbinding` in memory, propagating
+    /// any binding-load error cleanly (`MD-23`).
     pub fn session_from_network_seed(
         &self,
         net_seed: &[u8; 32],
         role: SlotRole,
         disk_backed: bool,
-    ) -> WalletSession {
+    ) -> io::Result<WalletSession> {
         if disk_backed {
-            return WalletSession::from_network_seed(
+            return Ok(WalletSession::from_network_seed(
                 *net_seed,
                 self.network,
                 Some(self.wallet_path.clone()),
                 role,
-            );
+            ));
         }
         let mut session = WalletSession::from_network_seed(*net_seed, self.network, None, role);
         if let Some(binding) = self.load_account_binding_for_role(role) {
-            let _ = session.save_account_binding(&binding);
+            session.save_account_binding(&binding)?;
         }
-        session
+        Ok(session)
     }
 
     /// Loads any authenticated `XCRABND1` `.accountbinding` for `self.network` directly via
@@ -163,8 +169,13 @@ impl WalletSessionService {
     /// Resolves the active signing [`ActiveAccount`] (`SLH-DSA-256s` / `HybridMlDsa87` / `SlhDsa` /
     /// `Hybrid65`) for `net_seed` and `role` on `self.network` (zero global `cli_network` mutation).
     pub fn active_account_for_seed(&self, net_seed: &[u8; 32], role: SlotRole) -> ActiveAccount {
-        self.session_from_network_seed(net_seed, role, false)
-            .active_account()
+        WalletSession::from_network_seed(
+            *net_seed,
+            self.network,
+            Some(self.wallet_path.clone()),
+            role,
+        )
+        .active_account()
     }
 
     /// Resolves the canonical on-chain `Account` [`Address`] for `net_seed` and `role` on
@@ -180,17 +191,16 @@ impl WalletSessionService {
     }
 
     /// Exhaustively removes all 32 [`SidecarKind::ALL`] sidecars across EVERY [`NetworkProfile`]
-    /// (`Mainnet`, `TestnetBeta`, `LocalDevnet`) plus console-specific handle sidecars
-    /// (`.pending_handle`, `.claimed_handle`, `.pending_handle_op`) when replacing or restoring a
-    /// wallet seed file.
+    /// (`Mainnet`, `TestnetBeta`, `LocalDevnet`) via [`WalletVault::wipe_all_sidecars_at`] plus
+    /// console-specific handle sidecars (`.pending_handle`, `.claimed_handle`,
+    /// `.pending_handle_op`) when replacing or restoring a wallet seed file (`HI-34`).
     pub fn wipe_all_sidecars_all_networks(&self) -> io::Result<usize> {
-        let mut total = 0usize;
+        let mut total = WalletVault::wipe_all_sidecars_at(&self.wallet_path)?;
         for net in [
             NetworkProfile::Mainnet,
             NetworkProfile::TestnetBeta,
             NetworkProfile::LocalDevnet,
         ] {
-            total += WalletVault::from_path(&self.wallet_path, net).wipe_all_sidecars()?;
             let pending_op =
                 xcr_wallet::sidecar_path_for_network(&self.wallet_path, net, "pending_handle_op");
             match fs::remove_file(&pending_op) {
@@ -208,6 +218,21 @@ impl WalletSessionService {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
             }
+        }
+        Ok(total)
+    }
+
+    /// Layout-aware exhaustive wipe removing both [`Self::wipe_all_sidecars_all_networks`] AND
+    /// the profile's isolated state directory `wallets/state/<slug>` (old atomic-swap secrets,
+    /// expectations, and offline allowance books; `HI-34`).
+    pub fn wipe_all_sidecars_and_profile_state(
+        &self,
+        layout: &Layout,
+        slug: &str,
+    ) -> io::Result<usize> {
+        let mut total = self.wipe_all_sidecars_all_networks()?;
+        if crate::profiles::wipe_profile_state_dir(layout, slug)? {
+            total += 1;
         }
         Ok(total)
     }

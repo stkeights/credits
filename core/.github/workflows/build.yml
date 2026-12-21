@@ -85,8 +85,21 @@ jobs:
           rev_proto = read_pin("contrib/repro/xcr-protocol.rev")
 
           lock_text = Path("Cargo.lock").read_text(encoding="utf-8")
-          proto_shas = sorted(set(re.findall(r'source = "git\+https://github\.com/xcr-org/xcr-protocol\.git#([0-9a-f]{40})"', lock_text)))
-          core_shas = sorted(set(re.findall(r'source = "git\+https://github\.com/xcr-org/xcr-core\.git#([0-9a-f]{40})"', lock_text)))
+          seen_revs = {"xcr-protocol": set(), "xcr-core": set()}
+          for src_match in re.finditer(r'^source\s*=\s*"([^"]+)"', lock_text, re.MULTILINE):
+              src = src_match.group(1)
+              git_match = re.fullmatch(
+                  r"git\+https://github\.com/xcr-org/(xcr-protocol|xcr-core)\.git(?:\?rev=([0-9a-f]{40}))?#([0-9a-f]{40})",
+                  src,
+              )
+              if not git_match:
+                  sys.exit(f"::error::Cargo.lock contains unexpected dependency source: {src}")
+              repo, query_rev, frag_sha = git_match.group(1), git_match.group(2), git_match.group(3)
+              if query_rev and query_rev != frag_sha:
+                  sys.exit(f"::error::Cargo.lock rev/fragment mismatch for {repo}: {src}")
+              seen_revs[repo].add(frag_sha)
+          proto_shas = sorted(seen_revs["xcr-protocol"])
+          core_shas = sorted(seen_revs["xcr-core"])
           if len(proto_shas) != 1:
               sys.exit(f"::error::Expected exactly 1 pinned xcr-protocol SHA in Cargo.lock, found: {proto_shas}")
           if len(core_shas) != 1:
@@ -514,6 +527,8 @@ jobs:
     needs: [readiness-gate]
     runs-on: windows-latest
     timeout-minutes: 90
+    outputs:
+      unsigned_sha256: ${{ steps.stage-unsigned.outputs.unsigned_sha256 }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -580,6 +595,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Stage unsigned xcr-console.exe and checksum for signing job
+        id: stage-unsigned
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -587,6 +603,7 @@ jobs:
           Copy-Item target\x86_64-pc-windows-msvc\release\xcr-console.exe dist\xcr-console.exe
           $hash = (Get-FileHash dist\xcr-console.exe -Algorithm SHA256).Hash.ToLowerInvariant()
           Set-Content -NoNewline -Path dist\xcr-console.exe.unsigned.sha256 -Value "$hash  xcr-console.exe`n"
+          "unsigned_sha256=$hash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Upload unsigned Windows binary for signing
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -621,6 +638,30 @@ jobs:
         with:
           name: unsigned-windows-x86_64
           path: unsigned
+
+      - name: Verify unsigned Windows binary SHA-256 integrity
+        shell: pwsh
+        env:
+          EXPECTED_SHA256: ${{ needs.windows.outputs.unsigned_sha256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expected = "$($env:EXPECTED_SHA256)".Trim().ToLowerInvariant()
+          if ($expected -notmatch '^[0-9a-f]{64}$') {
+            throw "Missing or invalid needs.windows.outputs.unsigned_sha256: '$expected'"
+          }
+          $fileLine = (Get-Content -Raw -Path 'unsigned\xcr-console.exe.unsigned.sha256').Trim()
+          if ($fileLine -notmatch '^([0-9a-fA-F]{64})\s+\*?xcr-console\.exe$') {
+            throw "Malformed unsigned\xcr-console.exe.unsigned.sha256: '$fileLine'"
+          }
+          $fileExpected = $Matches[1].ToLowerInvariant()
+          $actual = (Get-FileHash 'unsigned\xcr-console.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) {
+            throw "SHA-256 mismatch between unsigned\xcr-console.exe ($actual) and needs.windows.outputs.unsigned_sha256 ($expected)"
+          }
+          if ($actual -ne $fileExpected) {
+            throw "SHA-256 mismatch between unsigned\xcr-console.exe ($actual) and unsigned\xcr-console.exe.unsigned.sha256 ($fileExpected)"
+          }
+          Write-Host "Verified unsigned\xcr-console.exe SHA-256 matches build output and checksum file: $actual"
 
       - name: Verify signing configuration (fail closed on Mainnet tags)
         id: config
